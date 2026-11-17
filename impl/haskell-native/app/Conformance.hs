@@ -19,15 +19,22 @@ import Jed.Types
 import Jed.Value
 import Jed.Zone
 import System.IO hiding (Handle)
+import System.Timeout (timeout)
 import Text.Read (readMaybe)
 
 data FileResult = FileResult {frPassed :: Int, frTotal :: Int, frOk :: Bool, frInapplicable :: Bool}
 
 runFiles :: Bool -> [FilePath] -> IO Bool
 runFiles verbose files = do
-  results <- forM files $ \f -> runFile verbose f `catch` \(e :: SomeException) -> do
-    putStrLn ("FAIL " ++ f ++ ": harness error: " ++ take 300 (show e))
-    pure (FileResult 0 1 False False)
+  results <- forM files $ \f -> do
+    r <- timeout 30000000 (runFile verbose f `catch` \(e :: SomeException) -> do
+      putStrLn ("FAIL " ++ f ++ ": harness error: " ++ take 300 (show e))
+      pure (FileResult 0 1 False False))
+    case r of
+      Just x -> pure x
+      Nothing -> do
+        putStrLn ("FAIL " ++ f ++ ": timeout")
+        pure (FileResult 0 1 False False)
   let applicable = filter (not . frInapplicable) results
       passedFiles = length (filter frOk applicable)
       recs = sum (map frPassed applicable)

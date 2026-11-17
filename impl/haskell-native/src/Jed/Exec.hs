@@ -63,7 +63,8 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     base <- maybe (readIORef committed) pure working
     readOnly <- readIORef (txReadOnly tx)
     when (isJust working && readOnly && writes stmt) $ throwIO (sqlError "25006" "cannot execute statement in a read-only transaction")
-    let ctx = QCtx base args meter M.empty Nothing hooksFor
+    inits <- newIORef []
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -78,6 +79,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     run ctx base = case stmt of
       _ | isQueryStatement stmt -> do
         p <- planStatement ctx stmt
+        runInits ctx meter
         rows <- collectPlan p meter
         pure (ExecResult (plNames p) (plTypes p) rows, base)
       SCreateTable {} -> (,) noRows <$> createTable ctx base stmt
@@ -356,6 +358,7 @@ insert ctx snap st = do
           Just Default -> defaultExpr r c
           Just e -> resolveAssignment r e (colType c)
           Nothing -> defaultExpr r c
+      runInits ctx m
       forM exprRows $ \es -> do
         guard m
         mapM (\e -> exRun e m) es
@@ -368,6 +371,7 @@ insert ctx snap st = do
       projection <- forM (zip [0 ..] cols) $ \(i, c) -> case lookup i (zip targets [0 :: Int ..]) of
         Just srcIdx -> resolveAssignment sr (ColName ["column" ++ show srcIdx]) (colType c)
         Nothing -> defaultExpr r c
+      runInits ctx m
       rows <- collectPlan p m
       forM rows $ \row -> do
         setFrame sframe row
@@ -440,6 +444,7 @@ targetScan ctx t alias wh = do
       contradiction = case pred' of
         Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
         _ -> False
+  runInits ctx m
   if contradiction
     then pure ([], frame, r)
     else do

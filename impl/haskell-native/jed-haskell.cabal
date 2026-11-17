@@ -51,6 +51,8 @@ library
         Jed.Gen.Functions
         Jed.Gen.SqlStates
         Jed.Gen.DatetimeUnits
+        Jed.Gen.ArgCoercion
+        Jed.Gen.Keywords
         Jed.JsonCore
         Jed.Compare
         Jed.Casts

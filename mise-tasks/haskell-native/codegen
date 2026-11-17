@@ -73,6 +73,17 @@ body += "\n-- | (code, name, least field)\nintervalQualifiers :: [(Int, String, 
   units.fetch("interval_qualifier").map { |f| "(#{f.fetch('code')}, #{q.call(f.fetch('name'))}, #{q.call(f.fetch('least'))})" }.join("\n  , ") + "\n  ]\n"
 outputs["DatetimeUnits.hs"] = body
 
+coercions = TomlRB.load_file(File.join(spec, "types/compare.toml")).fetch("arg_coercion")
+body = header.call("ArgCoercion", "spec/types/compare.toml arg_coercion")
+body += "-- | (from type id or literal origin, to type id, cost)\nargCoercions :: [(String, String, Int)]\nargCoercions =\n  [ " +
+  coercions.map { |c| "(#{q.call(c.fetch('from'))}, #{q.call(c.fetch('to'))}, #{c.fetch('cost')})" }.join("\n  , ") + "\n  ]\n"
+outputs["ArgCoercion.hs"] = body
+
+keywords = TomlRB.load_file(File.join(spec, "grammar/pg_keywords.toml")).fetch("keywords").map { _1.fetch("word") }
+body = header.call("Keywords", "spec/grammar/pg_keywords.toml")
+body += "-- | PostgreSQL keywords quote_ident double-quotes (every non-unreserved keyword).\nquotedKeywords :: [String]\nquotedKeywords =\n  #{list.call(keywords)}\n"
+outputs["Keywords.hs"] = body
+
 stale = []
 outputs.each do |name, content|
   path = File.join(out_dir, name)

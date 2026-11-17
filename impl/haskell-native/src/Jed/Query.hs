@@ -8,6 +8,7 @@ module Jed.Query
   , planStatement
   , runPlan
   , collectPlan
+  , runInits
   , queryHooks
   , baseHooks
   , storageKey
@@ -68,7 +69,23 @@ data QCtx = QCtx
   , qcCtes :: M.Map Name CteDef
   , qcOuter :: Maybe Resolver
   , qcHooksFor :: QCtx -> Hooks
+  , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ uncorrelated subqueries, folded once at plan setup
   }
+
+-- | Run every registered initplan not yet run, in registration order (cost.md §3 "Subqueries").
+runInits :: QCtx -> Meter -> IO ()
+runInits ctx m = do
+  inits <- readIORef (qcInits ctx)
+  forM_ inits $ \(done, act) -> do
+    d <- readIORef done
+    unless d $ do
+      writeIORef done True
+      act m
+
+registerInit :: QCtx -> (Meter -> IO ()) -> IO ()
+registerInit ctx act = do
+  done <- newIORef False
+  modifyIORef' (qcInits ctx) (++ [(done, act)])
 
 data CteDef = CteDef
   { cdNames :: [Name]
@@ -127,8 +144,8 @@ baseHooks ctx h =
 nestedCtx :: QCtx -> Resolver -> QCtx
 nestedCtx ctx r = ctx {qcOuter = Just r}
 
--- | Uncorrelated subqueries fold once (an initplan); correlated ones run per evaluation (cost.md
--- §3 "Subqueries").
+-- | Uncorrelated subqueries fold once at plan setup (an initplan); correlated ones run per
+-- evaluation and charge their node afterwards (cost.md §3 "Subqueries").
 subqueryExpr :: QCtx -> Resolver -> Statement -> Bool -> IO Expression
 subqueryExpr ctx r st isExists = do
   corrRef <- newIORef False
@@ -136,34 +153,30 @@ subqueryExpr ctx r st isExists = do
   p <- planStatement (nestedCtx ctx r') st
   correlated <- readIORef corrRef
   unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
-  cache <- newIORef Nothing
   let t = if isExists then tBool else head (plTypes p)
-      evalOnce m = do
-        if isExists
-          then do
-            found <- newIORef False
-            plRun p m (\_ -> writeIORef found True >> pure False)
-            vBool <$> readIORef found
-          else do
-            rows <- newIORef []
-            plRun p m (\row -> modifyIORef' rows (row :) >> pure True)
-            rs <- readIORef rows
-            case rs of
-              [] -> pure (nullOf t)
-              [[v]] -> pure v
-              [_] -> pure (nullOf t)
-              _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
-      run m
-        | correlated = evalOnce m
-        | otherwise = do
-            c <- readIORef cache
-            case c of
-              Just v -> pure v
-              Nothing -> do
-                v <- evalOnce m
-                writeIORef cache (Just v)
-                pure v
-  pure (mkExpr t run) {exColl = if null (plColls p) then collNone else collAsColumn (head (plColls p))}
+      coll = if isExists || null (plColls p) then collNone else collAsColumn (head (plColls p))
+      consume rows
+        | isExists = pure (vBool (not (null rows)))
+        | otherwise = case rows of
+            [] -> pure (nullOf t)
+            [row] -> pure (head row)
+            _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
+  if correlated
+    then pure . (\e -> e {exColl = coll}) . mkExpr t $ \m -> do
+      rows <- collectPlan p m
+      v <- consume rows
+      charge m costOperatorEval
+      pure v
+    else do
+      cell <- newIORef Nothing
+      registerInit ctx $ \m -> do
+        rows <- collectPlan p m
+        v <- consume rows
+        writeIORef cell (Just v)
+      pure (mkConst t (\m -> do
+        runInits ctx m
+        v <- readIORef cell
+        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure v)) {exColl = coll}
 
 membershipExpr :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
 membershipExpr ctx r subj st neg = do
@@ -174,38 +187,33 @@ membershipExpr ctx r subj st neg = do
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
   either throwIO pure (compatible (exType s) (head (plTypes p)))
-  cache <- newIORef Nothing
-  let rowsOf m
-        | correlated = collectPlan p m
-        | otherwise = do
-            c <- readIORef cache
-            case c of
-              Just rs -> pure rs
-              Nothing -> do
-                rs <- collectPlan p m
-                writeIORef cache (Just rs)
-                pure rs
-  pure . mkExpr tBool $ \m -> do
-    operation m
-    sv <- exRun s m
-    rs <- rowsOf m
-    res <-
-      if null rs
-        then pure (vBool False)
-        else
-          if isNull sv
-            then pure (nullOf tBool)
-            else do
-              let go unknown [] = pure (if unknown then nullOf tBool else vBool False)
-                  go unknown (row : rest) = do
-                    let v = head row
-                    if isNull v
-                      then go True rest
-                      else do
-                        o <- compareM m sv v
-                        if o == EQ then pure (vBool True) else go unknown rest
-              go False rs
-    pure (if neg then (if isNull res then res else vBool (not (boolOf res))) else res)
+  let member m rows = do
+        unless correlated (operation m)
+        sv <- exRun s m
+        let go matched unknown [] = pure (if matched then vBool (not neg) else if unknown then nullOf tBool else vBool neg)
+            go matched unknown (row : rest) = do
+              operation m
+              let v = head row
+              if isNull sv || isNull v
+                then go matched True rest
+                else do
+                  o <- compareM m sv v
+                  go (matched || o == EQ) unknown rest
+        go False False rows
+  if correlated
+    then pure . mkExpr tBool $ \m -> do
+      operation m
+      rows <- collectPlan p m
+      member m rows
+    else do
+      cell <- newIORef Nothing
+      registerInit ctx $ \m -> do
+        rows <- collectPlan p m
+        writeIORef cell (Just rows)
+      pure . mkExpr tBool $ \m -> do
+        runInits ctx m
+        rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+        member m rows
 
 -- Storage helpers --------------------------------------------------------------------------------
 
