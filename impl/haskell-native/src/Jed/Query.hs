@@ -40,7 +40,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
-import Jed.Estimate (ENode (..), estCost, literalValueOf, opNodes)
+import Jed.Estimate (ENode (..), Est (..), Units (..), noUnits, leafNode, estCost, literalValueOf, opNodes)
 import Jed.Physical
 import Jed.Join
 import Jed.Sequences
@@ -400,7 +400,11 @@ planFrom ctx from = case from of
       Just a -> do
         let names = cols ++ drop (length cols) (map bName (relBindings rel))
         pure rel {relBindings = [b {bQualifier = [a], bName = n} | (b, n) <- zip (relBindings rel) names], relLabels = [a], relTable = Nothing}
-  FFunction _ _ _ _ _ -> throwIO (featureNotSupported "table functions are not implemented yet")
+  FFunction fc alias cols _ _ -> do
+    frame <- newFrame
+    r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+    (rel, _) <- planSrf r fc alias cols
+    pure rel
   FJsonTable _ -> throwIO (featureNotSupported "JSON_TABLE is not implemented yet")
 
 runCte :: CteDef -> Meter -> ([Value] -> IO Bool) -> IO ()
@@ -676,22 +680,165 @@ flattenFrom (f : fs) = do
       FJoin l rgt kind _ _ _ -> kind `elem` ["right", "full"] || hasRightFull l || hasRightFull rgt
       _ -> False
 
+-- | A FROM-clause set-returning function (functions.md §10, grammar.md §35): a computed relation
+-- charging one generated_row per element at the source. Returns whether its arguments read a
+-- sibling column (an implicitly LATERAL call).
+planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> IO (Rel, Bool)
+planSrf r fc alias cols = do
+  let fname = fName fc
+  before <- touched r
+  args <- mapM (\a -> resolve r a Nothing) (fArgs fc)
+  after <- touched r
+  let lateral = after /= before
+  (colName', colType', gen) <- case fname of
+    "generate_series" -> seriesGenerator args
+    _ -> throwIO (featureNotSupported ("table function " ++ fname ++ " is not implemented yet"))
+  when (length cols > 1) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+  let label = fromMaybe fname alias
+      outName = case cols of
+        (c : _) -> c
+        [] -> maybe colName' id alias
+      b = (binding [label] outName colType') {bScalarFunction = True}
+      rows = estimateSeries args
+      est = Est rows rows noUnits {uOther = rows, uOps = sum (map opNodes args)}
+      node = leafNode ("SRF " ++ fname) "-" est
+      run m sink = do
+        vals <- mapM (\a -> exRun a m) args
+        gen m vals (\v -> sink [v])
+  pure (Rel [b] run Nothing [label] (Just node) IS.empty, lateral)
+
+-- | generate_series over the promoted integer type, or the numeric overload when any argument is
+-- decimal.
+seriesGenerator :: [Expression] -> IO (String, SqlType, Meter -> [Value] -> (Value -> IO Bool) -> IO ())
+seriesGenerator args = do
+  unless (length args `elem` [2, 3]) $ throwIO (undefinedFunction "function generate_series does not exist")
+  let ts = map exType args
+      known = [t | t <- ts, tKind t /= KUnknown]
+  when (any isFloat known || any (\t -> not (isInteger t) && tKind t /= KDecimal) known) $
+    throwIO (undefinedFunction ("function generate_series(" ++ joinWith ", " (map typeName ts) ++ ") does not exist"))
+  if any ((== KDecimal) . tKind) known
+    then pure ("generate_series", tDecimal, numericSeries)
+    else do
+      let t = foldl promote tI64 [x | x <- known] `seq` foldl promote (if null known then tI64 else head known) known
+          promote a b = if fixedWidth' b > fixedWidth' a then b else a
+          fixedWidth' x = case tKind x of
+            KI16 -> 2 :: Int
+            KI32 -> 4
+            _ -> 8
+      pure ("generate_series", t, integerSeries t)
+  where
+    joinWith sep = foldr1 (\a b -> a ++ sep ++ b)
+    integerSeries t m vals emit
+      | any isNull vals = pure ()
+      | otherwise = do
+          let start = toInteger (intOf (head vals))
+              stop = toInteger (intOf (vals !! 1))
+              step = if length vals == 3 then toInteger (intOf (vals !! 2)) else 1
+              (lo, hi) = (intMinOf t, intMaxOf t)
+          when (step == 0) $ throwIO (sqlError "22023" "step size cannot be equal to zero")
+          let go v
+                | (step > 0 && v > stop) || (step < 0 && v < stop) = pure ()
+                | otherwise = do
+                    guard m
+                    chargeN m costGeneratedRow
+                    continue <- emit (vInt t (fromInteger v))
+                    let next = v + step
+                    when (continue && next >= lo && next <= hi) (go next)
+          go start
+    numericSeries m vals emit
+      | any isNull vals = pure ()
+      | otherwise = do
+          let dec v = if isInteger (vType v) then decFromInteger (toInteger (intOf v)) else decOf v
+              start = dec (head vals)
+              stop = dec (vals !! 1)
+              step = if length vals == 3 then dec (vals !! 2) else decFromInteger 1
+          when (decIsZero step) $ throwIO (sqlError "22023" "step size cannot equal zero")
+          let positive = not (decIsNegative step)
+              go v = do
+                decimalWork m "compare" v stop
+                guard m
+                let past = if positive then v > stop else v < stop
+                unless past $ do
+                  chargeN m costGeneratedRow
+                  continue <- emit (vDec v)
+                  decimalWork m "+" v step
+                  when continue $ case decChecked (decAddUncapped v step) of
+                    Right next -> go next
+                    Left _ -> pure ()
+          go start
+
+intMinOf, intMaxOf :: SqlType -> Integer
+intMinOf t = case tKind t of
+  KI16 -> -32768
+  KI32 -> -2147483648
+  _ -> toInteger (minBound :: Int64)
+intMaxOf t = case tKind t of
+  KI16 -> 32767
+  KI32 -> 2147483647
+  _ -> toInteger (maxBound :: Int64)
+
+-- | estimator.md §7.2: an exact checked count for literal bounds, else default_srf_rows.
+estimateSeries :: [Expression] -> Int64
+estimateSeries args = case mapM literalValueOf args of
+  Just vals
+    | any isNull vals -> 0
+    | all (isInteger . vType) vals ->
+        let [a, b] = take 2 (map (toInteger . intOf) vals)
+            st = if length vals == 3 then toInteger (intOf (vals !! 2)) else 1
+         in count a b st
+    | all (\v -> isInteger (vType v) || tKind (vType v) == KDecimal) vals ->
+        let decs = [if isInteger (vType v) then decFromInteger (toInteger (intOf v)) else decOf v | v <- vals]
+            sc = maximum (map dScale decs)
+            unscaled d = dCoef d * 10 ^ (sc - dScale d)
+            us = map unscaled decs
+            st = if length us == 3 then us !! 2 else 10 ^ sc
+         in if all (\u -> u >= toInteger (minBound :: Int64) && u <= toInteger (maxBound :: Int64)) us then count (head us) (us !! 1) st else 1000
+  _ -> 1000
+  where
+    count a b st
+      | st == 0 = 0
+      | st > 0 && a > b = 0
+      | st < 0 && a < b = 0
+      | otherwise = let n = (b - a) `div` st + 1 in fromInteger (min n (toInteger (maxBound :: Int64)))
+
 isJoinFrom :: From -> Bool
 isJoinFrom = \case
   FJoin {} -> True
   _ -> False
 
+-- | One non-SRF FROM input: a parenthesized join is one derived input whose body is `SELECT *`
+-- over it (grammar.md §15).
+planLeafWith :: QCtx -> From -> IO Rel
+planLeafWith ctx f = case f of
+  FGrouped inner Nothing [] | isJoinFrom inner -> do
+    shapeRel <- planFrom ctx f
+    p <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [inner] [] Nothing [] [] False))
+    pure shapeRel {relRun = plRun p, relNode = plExplain p, relTable = Nothing}
+  _ -> planFrom ctx f
+
 -- | Plan each FROM input, resolve each join's ON (or USING/NATURAL equalities) over the inputs to
 -- its left and itself, and build the combined bindings.
 planMultiFrom :: QCtx -> Frame -> [From] -> [(String, Maybe Expr, [Name], Bool)] -> IO (Rel, [LeafIn], [[(Index, Maybe Expression)]], [EdgeIn])
 planMultiFrom ctx frame froms edgeSyn = do
-  rels <- forM froms $ \f -> case f of
-    -- a parenthesized join is one derived input whose body is `SELECT *` over it (grammar.md §15)
-    FGrouped inner Nothing [] | isJoinFrom inner -> do
-      shapeRel <- planFrom ctx f
-      p <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [inner] [] Nothing [] [] False))
-      pure shapeRel {relRun = plRun p, relNode = plExplain p, relTable = Nothing}
-    _ -> planFrom ctx f
+  let planLeaf = planLeafWith ctx
+  srfLateral <- newIORef IS.empty
+  relsRef <- newIORef []
+  rels <- forM (zip [0 :: Int ..] froms) $ \(fi, f) -> case f of
+    FFunction fc alias cols _ _ -> do
+      prior <- readIORef relsRef
+      sr <- newResolver (qcArgs ctx) (concatMap relBindings (reverse prior)) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+      (rl, lat) <- planSrf sr fc alias cols
+      when lat $ modifyIORef' srfLateral (IS.insert fi)
+      modifyIORef' relsRef (rl :)
+      pure rl
+    _ -> do
+      rl <- planLeaf f
+      modifyIORef' relsRef (rl :)
+      pure rl
+  let planLeaf' = ()
+  let _ = planLeaf'
+  lateralSet <- readIORef srfLateral
+
   let labelsSeen = scanl (++) [] (map relLabels rels)
   forM_ (zip (tail rels) (tail labelsSeen)) $ \(rl, seen) ->
     forM_ (relLabels rl) $ \lab -> when (lab `elem` seen) $ throwIO (sqlError "42712" ("table name \"" ++ lab ++ "\" specified more than once"))
@@ -751,7 +898,7 @@ planMultiFrom ctx frame froms edgeSyn = do
               (_, FFunction fc alias _ _ _) -> (LSrf, "SRF " ++ fromMaybe (fName fc) alias)
               _ -> (LOther, "Subquery")
          in LeafIn (relBindings rl) (relRun rl) (fmap fst (relTable rl)) label (relNode rl) False kind
-      ins = [li {liBindings = bs} | (li, bs) <- zip (map leafIn (zip rels froms)) leafBindings]
+      ins = [li {liBindings = bs, liLateral = IS.member i lateralSet} | (i, li, bs) <- zip3 [0 ..] (map leafIn (zip rels froms)) leafBindings]
       combined = Rel allBindings (\_ _ -> pure ()) Nothing (concatMap relLabels rels) Nothing IS.empty
   ot <- readIORef onTouched
   pure (combined {relTouched = ot}, ins, preds, edges)

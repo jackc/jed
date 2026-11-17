@@ -326,10 +326,7 @@ relationEst _ l acc = case liBase (lIn l) of
                 rows = if acINL acc then estSel s scanRows else min logical scanRows
              in Est rows logical (addUnits (eUnits base) noUnits {uOps = satMulE (opNodes f) scanRows})
   Nothing ->
-    let body = maybe emptyEst enEst (liBody (lIn l))
-        produced = case liKind (lIn l) of
-          LSrf -> Est defaultSrfRows defaultSrfRows noUnits {uOther = defaultSrfRows}
-          _ -> body
+    let produced = maybe emptyEst enEst (liBody (lIn l))
      in case lPushed l of
           [] -> produced
           ps ->
@@ -349,7 +346,9 @@ relationNode env tch l acc est =
           let detail = case lPushed l of
                 [] -> "-"
                 ps -> "filter:conjuncts=" ++ show (length ps)
-           in ENode (liLabel (lIn l)) detail est (maybe [] pure (liBody (lIn l)))
+           in if liKind (lIn l) == LSrf
+                then ENode (maybe (liLabel (lIn l)) enLabel (liBody (lIn l))) detail est []
+                else ENode (liLabel (lIn l)) detail est (maybe [] pure (liBody (lIn l)))
   where
     _ = env
 
@@ -785,7 +784,8 @@ execute env st pkOrdered zeroWindow m sink = do
         when (final && zeroWindow) $ writeIORef stopRef True
         out <- newIORef []
         let push p = if final then emitFinal p else modifyIORef' out (p :) >> pure True
-        innerRows <- if acINL access then pure [] else produceLeaf env m leaf access
+        let perOuter = acINL access || liLateral (lIn leaf)
+        innerRows <- if perOuter then pure [] else produceLeaf env m leaf access
         matchedInner <- newIORef IS.empty
         hashTable <- case stAlg step of
           AlgHash -> Just <$> buildHash m (stKeys step) env inner innerRows
@@ -795,7 +795,7 @@ execute env st pkOrdered zeroWindow m sink = do
               stop <- readIORef stopRef
               unless stop $ do
                 candidates <-
-                  if acINL access
+                  if perOuter
                     then do
                       setFrame frame (assemble env p)
                       rs <- produceLeaf env m leaf access

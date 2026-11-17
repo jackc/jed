@@ -5,6 +5,7 @@ module Jed.Storage.Cell
   ( Cell (..)
   , Row (..)
   , plainCell
+  , fixedBytesOf
   , cellValue
   , cellWeight
   , cellPlainWeight
@@ -48,9 +49,16 @@ data Cell = Cell
   , cStoredLen :: !Int
   , cRawLen :: !Int
   , cChainTag :: B.ByteString
+  , cFixed :: Maybe B.ByteString -- ^ a fixed-width value's leaf bytes, memoized lazily
   }
 
 newtype Row = Row {rowCells :: [Cell]}
+
+-- | A non-NULL fixed-width value's body bytes (decimal is sized by its typmod in the leaf codec).
+fixedBytesOf :: Value -> Maybe B.ByteString
+fixedBytesOf v
+  | isNull v || fixedWidth (vType v) <= 0 || tKind (vType v) == KDecimal = Nothing
+  | otherwise = either (const Nothing) Just (encodeBody v)
 
 shortText :: SqlType -> Bool
 shortText t = tKind t `elem` [KText, KBytea, KJson, KJsonpath]
@@ -64,7 +72,7 @@ isNullCell c = maybe False isNull (cValue c) && cTag c == 0 && B.null (cStored c
 
 plainCell :: Value -> Result Cell
 plainCell v
-  | isNull v || fixedWidth (vType v) /= 0 = Right (Cell (vType v) (Just v) 0 B.empty 0 0 0 B.empty)
+  | isNull v || fixedWidth (vType v) /= 0 = Right (Cell (vType v) (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
   | otherwise = do
       content <- case vDatum v of
         DText s -> Right (encode s)
@@ -72,7 +80,7 @@ plainCell v
         DJsonpath p -> Right (encode (jpCanonical p))
         DBytes b -> Right b
         _ -> encodeBody v
-      Right (Cell (vType v) (Just v) 0 content 0 (B.length content) (B.length content) B.empty)
+      Right (Cell (vType v) (Just v) 0 content 0 (B.length content) (B.length content) B.empty Nothing)
 
 -- | The record weight of a cell in its current disposition.
 cellWeight :: Cell -> Int64
@@ -116,7 +124,7 @@ cellLeafBytes c
 -- | Parse a variable-width cell's leaf span (format.md "Leaf node").
 cellFromLeafBytes :: SqlType -> Int -> B.ByteString -> Result Cell
 cellFromLeafBytes t tagBytes bs
-  | B.null bs = Right (Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty)
+  | B.null bs = Right (Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty Nothing)
   | otherwise = do
       let tag = fromIntegral (B.head bs) :: Int
       case tag of
@@ -127,16 +135,16 @@ cellFromLeafBytes t tagBytes bs
               raw <- if tag == 4 then rUnsigned 4 else pure len
               ct <- rRaw tagBytes
               rEnd
-              pure (Cell t Nothing tag B.empty (fromInteger first) (fromInteger len) (fromInteger raw) ct)) bs
+              pure (Cell t Nothing tag B.empty (fromInteger first) (fromInteger len) (fromInteger raw) ct Nothing)) bs
         3 -> runReader (do
               _ <- rU8
               raw <- rUnsigned 4
               n <- rU16
               stored <- rRaw n
               rEnd
-              pure (Cell t Nothing 3 stored 0 n (fromInteger raw) B.empty)) bs
-        5 | shortText t -> let c = B.drop 1 bs in Right (Cell t Nothing 0 c 0 (B.length c) (B.length c) B.empty)
-        0 | not (shortText t) -> let c = B.drop 1 bs in Right (Cell t Nothing 0 c 0 (B.length c) (B.length c) B.empty)
+              pure (Cell t Nothing 3 stored 0 n (fromInteger raw) B.empty Nothing)) bs
+        5 | shortText t -> let c = B.drop 1 bs in Right (Cell t Nothing 0 c 0 (B.length c) (B.length c) B.empty Nothing)
+        0 | not (shortText t) -> let c = B.drop 1 bs in Right (Cell t Nothing 0 c 0 (B.length c) (B.length c) B.empty Nothing)
         _ -> Left (corrupt "invalid variable value tag")
 
 -- | Decode a cell to its value. External cells in memory keep their stored bytes.
@@ -264,4 +272,4 @@ readCost (Row cells) touched pageSize =
     (zip cells touched)
 
 _unused :: Bool
-_unused = isNullCell (Cell tText Nothing 0 B.empty 0 0 0 B.empty) || when False (pure ()) == Just ()
+_unused = isNullCell (Cell tText Nothing 0 B.empty 0 0 0 B.empty Nothing) || when False (pure ()) == Just ()

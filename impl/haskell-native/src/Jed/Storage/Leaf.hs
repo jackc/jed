@@ -12,6 +12,7 @@ module Jed.Storage.Leaf
 
 import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
+import Data.Array (Array, listArray, (!))
 import qualified Data.ByteString as B
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
@@ -122,7 +123,9 @@ layout lc entries sizing = do
         let cell = rowCells (eRow e) !! c
         if w == 0
           then Right (cellLeafBytes cell)
-          else do
+          else case cFixed cell of
+           Just bytes -> Right (Just bytes)
+           Nothing -> do
             v <- cellValue cell
             if isNull v
               then Right Nothing
@@ -157,6 +160,13 @@ fixedRegion t cells w sizing =
       -- kind 6 (v54): the admissible layout of least size, narrower width then lower base first
       sorted = sort present
       np = length sorted
+      sortedArr = listArray (0, np - 1) sorted :: Array Int Integer
+      -- the count of sorted values <= top, by binary search
+      upperIndex top = goU 0 np
+        where
+          goU lo hi
+            | lo >= hi = lo
+            | otherwise = let mid = (lo + hi) `div` 2 in if sortedArr ! mid <= top then goU (mid + 1) hi else goU lo mid
       k6 =
         if not (offsettable t) || null present
           then Nothing
@@ -166,9 +176,9 @@ fixedRegion t cells w sizing =
                   | bw <- [0, 1, 2, 4]
                   , bw < bw1
                   , bw < w
-                  , (j, base) <- distinctWithIndex sorted
+                  , (j, base) <- distinctWithIndex (take 17 sorted)
                   , let top = base + (if bw == 0 then 0 else 2 ^ (8 * bw) - 1)
-                  , let above = np - upperIndex sorted top
+                  , let above = np - upperIndex top
                   , let e = j + above
                   , e >= 1
                   , e <= 16
@@ -188,7 +198,8 @@ fixedRegion t cells w sizing =
         1 -> plainSize - saving1
         6 -> plainSize - saving6
         _ -> plainSize
-      bitmap = B.pack [foldl (\a j -> if isNothing (cells !! (i * 8 + j)) then a .|. (0x80 `shiftR` j) else a) 0 [0 .. min 7 (n - i * 8 - 1)] | i <- [0 .. bitmapLen - 1]]
+      cellArr = listArray (0, n - 1) cells :: Array Int (Maybe B.ByteString)
+      bitmap = B.pack [foldl (\a j -> if isNothing (cellArr ! (i * 8 + j)) then a .|. (0x80 `shiftR` j) else a) 0 [0 .. min 7 (n - i * 8 - 1)] | i <- [0 .. bitmapLen - 1]]
       bytes = case kind of
         0 -> build (BB.word8 0 <> BB.byteString bitmap <> mconcat [BB.byteString (fromMaybe (B.replicate w 0) c) | c <- cells])
         1 ->
@@ -199,6 +210,7 @@ fixedRegion t cells w sizing =
           let Just (_, bw, base, _) = k6
               top = base + (if bw == 0 then 0 else 2 ^ (8 * bw) - 1)
               excRows = [i | (i, Just b) <- zip [0 :: Int ..] cells, let v = beUnsigned b, v < base || v > top]
+              excSet = excRows
            in build $
                 BB.word8 6 <> BB.byteString bitmap <> putUnsigned base w <> BB.word8 (fromIntegral bw) <> BB.word8 (fromIntegral (length excRows))
                   <> mconcat [BB.word16BE (fromIntegral i) | i <- excRows]
@@ -207,8 +219,8 @@ fixedRegion t cells w sizing =
    in (size, if sizing then B.empty else bytes)
   where
     fst4 (a, _, _, _) = a
-    distinctWithIndex xs = [(j, x) | (j, x) <- zip [0 ..] xs, j == 0 || xs !! (j - 1) /= x]
-    upperIndex xs top = length (takeWhile (<= top) xs)
+    distinctWithIndex xs = [(j, x) | (j, x, prev) <- zip3 [0 ..] xs (Nothing : map Just xs), maybe True (/= x) prev]
+
 
 variableRegion :: SqlType -> [Maybe B.ByteString] -> Bool -> (Int, B.ByteString)
 variableRegion t cells sizing =
@@ -330,7 +342,7 @@ decodeLeaf lc tagBytes payload count = do
           let off = lcKeyOffsets lc !! c
               w = fixedWidth t
           v <- runReader (decodeBody t) (B.take w (B.drop off k))
-          Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty)
+          Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
       else decodeRegion t tagBytes region count
   pure [Entry k (Row [columns !! c !! i | c <- [0 .. ncols - 1]]) | (i, k) <- zip [0 ..] keys]
   where
@@ -351,8 +363,8 @@ decodeRegion t tagBytes region n = do
               let u = beSigned bytes
               Right (Value t (DDec (Decimal u (tScale t))))
             else runReader (decodeBody t) bytes
-        Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty)
-      nullCell = Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty
+        Right (Cell t (Just v) 0 B.empty 0 0 0 B.empty (fixedBytesOf v))
+      nullCell = Cell t (Just (nullOf t)) 0 B.empty 0 0 0 B.empty Nothing
   if w /= 0
     then do
       let bm = B.take bitmapLen body
