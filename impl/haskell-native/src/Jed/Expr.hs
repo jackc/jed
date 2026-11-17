@@ -32,6 +32,7 @@ module Jed.Expr
 import Control.Exception (throwIO)
 import Data.Array
 import Data.IORef
+import Data.Int (Int64)
 import qualified Data.IntSet as IS
 import Jed.Ast
 import Jed.Error
@@ -99,6 +100,7 @@ data Node
   | NAdmitted String [Expression] -- ^ cast/neg/not/arith/compare/isnull/distinct/case/coalesce/greatest/array
   | NAnd Expression Expression
   | NOr Expression Expression
+  | NSub Bool Int64 [Expression] -- ^ an expression subquery: correlated?, its estimated plan cost, operands
   | NCall String [Expression] -- ^ a function call over its resolved arguments (never folded)
   | NParam Int Value -- ^ a bound parameter (a plan-time literal of the custom plan, estimator.md §6.1)
   | NOuter Expression -- ^ a correlated reference to an enclosing scope's column

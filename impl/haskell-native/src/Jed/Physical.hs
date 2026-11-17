@@ -263,7 +263,7 @@ estimatePipeline ph sh =
           let input = eRows (enEst scanNode)
               logical = estSel (predSel w) (eLogical (enEst scanNode))
               rows = min logical input
-              u = addUnits (eUnits (enEst scanNode)) noUnits {uOps = satMulE (opNodes w) input}
+              u = addUnits (eUnits (enEst scanNode)) noUnits {uOps = satMulE (opNodes w) input, uOther = subqueryCost input w}
               detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
            in ENode "Filter" detail (Est rows logical u) [scanNode]
       afterAgg = case shAgg sh of
@@ -276,7 +276,8 @@ estimatePipeline ph sh =
               (rows, ops) = case agHaving ag of
                 Just h -> (estSel (predSel h) rows0, satAddE ops0 (satMulE (opNodes h) rows0))
                 Nothing -> (rows0, ops0)
-              u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satMulE input (fromIntegral (agCount ag))}
+              subs = satAddE (subqueryCostList input (agGroups ag ++ agArgs ag)) (maybe 0 (subqueryCost rows0) (agHaving ag))
+              u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satAddE subs (satMulE input (fromIntegral (agCount ag)))}
               detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
            in ENode "Aggregate" detail (Est rows rows u) [afterFilter]
       (afterDistinct, distinctInput) =
@@ -290,7 +291,7 @@ estimatePipeline ph sh =
         if shOrderCount sh > 0 && not (orderElided (phOrder ph))
           then
             let e = enEst afterDistinct
-                u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList (shOrderExprs sh)) (eRows e)}
+                u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList (shOrderExprs sh)) (eRows e), uOther = subqueryCostList (eRows e) (shOrderExprs sh)}
                 detail = "keys=" ++ show (shOrderCount sh) ++ maybe "" (\k -> ", top-k=" ++ show k) (topKFor (phOrder ph) sh)
              in ENode "Sort" detail e {eUnits = u} [afterDistinct]
           else afterDistinct
@@ -306,7 +307,7 @@ estimatePipeline ph sh =
       root = afterLimit
       re = enEst root
       projRows = maybe (eRows re) id distinctInput
-      ru = addUnits (eUnits re) noUnits {uOps = satMulE (opNodesList (shProj sh)) projRows, uProduced = eRows re}
+      ru = addUnits (eUnits re) noUnits {uOps = satMulE (opNodesList (shProj sh)) projRows, uProduced = eRows re, uOther = subqueryCostList projRows (shProj sh)}
    in root {enEst = re {eUnits = ru}}
 
 -- | Charge only the streaming scan's up-front block (a LIMIT 0 window).

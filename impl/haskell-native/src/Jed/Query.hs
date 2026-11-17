@@ -40,7 +40,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
-import Jed.Estimate (ENode, literalValueOf, opNodes)
+import Jed.Estimate (ENode (..), estCost, literalValueOf, opNodes)
 import Jed.Physical
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -226,8 +226,9 @@ subqueryExpr ctx r st isExists = do
             [] -> pure (nullOf t)
             [row] -> pure (head row)
             _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
+  let subNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) []
   if correlated
-    then pure . (\e -> e {exColl = coll}) . mkExpr t $ \m -> do
+    then pure . (\e -> e {exColl = coll, exNode = subNode}) . mkExpr t $ \m -> do
       rows <- collectPlan p m
       v <- consume rows
       charge m costOperatorEval
@@ -241,7 +242,7 @@ subqueryExpr ctx r st isExists = do
       pure (mkConst t (\m -> do
         runInits ctx m
         v <- readIORef cell
-        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure v)) {exColl = coll}
+        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure v)) {exColl = coll, exNode = subNode}
 
 membershipExpr :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
 membershipExpr ctx r subj st neg = do
@@ -265,8 +266,9 @@ membershipExpr ctx r subj st neg = do
                   o <- compareM m sv v
                   go (matched || o == EQ) unknown rest
         go False False rows
+  let subNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [s]
   if correlated
-    then pure . mkExpr tBool $ \m -> do
+    then pure . (\e -> e {exNode = subNode}) . mkExpr tBool $ \m -> do
       operation m
       rows <- collectPlan p m
       member m rows
@@ -275,7 +277,7 @@ membershipExpr ctx r subj st neg = do
       registerInit ctx $ \m -> do
         rows <- collectPlan p m
         writeIORef cell (Just rows)
-      pure . mkExpr tBool $ \m -> do
+      pure . (\e -> e {exNode = subNode}) . mkExpr tBool $ \m -> do
         runInits ctx m
         rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
         member m rows
@@ -987,8 +989,7 @@ finalizeAgg spec st = case agName spec of
 
 planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
 planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
-  let aggExprs = foldr (\x acc -> if x `elem` acc then acc else x : acc) [] (reverse aggExprs0)
-      aggList = reverse aggExprs
+  let aggList = aggExprs0
   -- grouping keys (expressions over the input)
   groupExprs <- fmap concat . forM (selGroup sel) $ \g -> case g of
     Lit LInteger t -> do

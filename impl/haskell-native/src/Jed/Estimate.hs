@@ -22,6 +22,8 @@ module Jed.Estimate
   , conjunctsOf
   , opNodes
   , opNodesList
+  , subqueryCost
+  , subqueryCostList
   , estLiteral
   , estIsNull
   , literalValueOf
@@ -147,7 +149,7 @@ estLiteral e = case (exFolded e, exNode e) of
 literalValueOf :: Expression -> Maybe Value
 literalValueOf e = case (exFolded e, exNode e) of
   (Just v, _) -> Just v
-  (_, NParam _ v) -> Just v
+  (_, NParam _ v) | tKind (vType v) /= KUnknown -> Just v
   _ -> Nothing
 
 estIsNull :: Expression -> Bool
@@ -312,7 +314,25 @@ opNodes e = case exFolded e of
     NChain cs -> fromIntegral (max 0 (length cs - 1)) + sum (map opNodes cs)
     NAdmitted _ os -> 1 + sum (map opNodes os)
     NCall _ os -> 1 + sum (map opNodes os)
+    NSub _ _ os -> 1 + sum (map opNodes os)
     NLeaf -> if exConstant e then 0 else 1
+
+-- | Hidden expression subplans attributed at the invoking node: once when uncorrelated, once per
+-- invocation when correlated (estimator.md §8.2).
+subqueryCost :: Int64 -> Expression -> Int64
+subqueryCost inv e = case exNode e of
+  NSub corr c os -> foldl satAddE (satMulE c (if corr then inv else 1)) (map (subqueryCost inv) os)
+  NCompare _ x y -> satAddE (subqueryCost inv x) (subqueryCost inv y)
+  NAnd l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)
+  NOr l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)
+  NAdmitted _ os -> foldl satAddE 0 (map (subqueryCost inv) os)
+  NCall _ os -> foldl satAddE 0 (map (subqueryCost inv) os)
+  NIn _ cs -> foldl satAddE 0 (map (subqueryCost inv) cs)
+  NChain cs -> foldl satAddE 0 (map (subqueryCost inv) cs)
+  _ -> 0
+
+subqueryCostList :: Int64 -> [Expression] -> Int64
+subqueryCostList inv = foldl (\acc e -> satAddE acc (subqueryCost inv e)) 0
 
 opNodesList :: [Expression] -> Int64
 opNodesList = foldr (satAddE . opNodes) 0

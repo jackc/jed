@@ -343,6 +343,10 @@ parameter r i context
       if rExplainProbe r
         then pure (mkConst (fromMaybe tUnknown context) (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))))
         else throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+  | tKind (vType (rArgs r !! (i - 1))) == KUnknown && isNull (rArgs r !! (i - 1)) = do
+      -- an unbound probe parameter (plain EXPLAIN without values): typed by context, value unknown
+      let t = fromMaybe tUnknown context
+      pure (mkConst t (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i)))) {exNode = NParam i (rArgs r !! (i - 1))}
   | otherwise = do
       let v0 = rArgs r !! (i - 1)
       v <- case context of
@@ -1169,6 +1173,7 @@ foldExpression e = do
     NColumn _ -> pure x
     NParam _ _ -> pure x
     NCall _ _ -> pure x
+    NSub {} -> pure x
     NOuter _ -> pure x
     NIn _ _ -> pure x
     NChain _ -> pure x

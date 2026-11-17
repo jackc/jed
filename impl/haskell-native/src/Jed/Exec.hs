@@ -31,7 +31,7 @@ import Jed.Meter
 import Jed.Query
 import Jed.Resolve
 import Jed.Access (inventory, estimateCandidates, runAccess)
-import Jed.Estimate (estCost)
+import Jed.Estimate (estCost, ENode (..), Est (..))
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -94,6 +94,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         runInits ctx meter
         rows <- collectPlan p meter
         pure (ExecResult (plNames p) (plTypes p) rows, base)
+      SExplain inner analyze verbose costs lane -> (\r -> (r, base)) <$> explain ctx inner analyze verbose costs lane
       SCreateTable {} -> (,) noRows <$> createTable ctx base stmt
       SDropTable names ifExists cascade -> (,) noRows <$> dropTables base names ifExists cascade
       SInsert {} -> insert ctx base stmt
@@ -189,6 +190,29 @@ transaction committed tx action name ro = do
     lastIndex n sps = case [i | (i, (m, _)) <- zip [0 ..] sps, m == n] of
       [] -> Nothing
       is -> Just (last is)
+
+-- EXPLAIN (explain.md) ------------------------------------------------------------------------------
+
+explain :: QCtx -> Statement -> Bool -> Bool -> Bool -> Bool -> IO ExecResult
+explain ctx inner analyze verbose costs lane = do
+  when (analyze || verbose || lane) $ throwIO (featureNotSupported "EXPLAIN options are not implemented yet")
+  unless (isQueryStatement inner) $ throwIO (featureNotSupported "EXPLAIN of this statement is not implemented yet")
+  -- parameters without values are planned unbound (estimator.md §6.1 probe)
+  let probeArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)
+  p <- planStatement ctx {qcArgs = probeArgs} inner
+  node <- maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+  let flatten d n = (d, n) : concatMap (flatten (d + 1)) (enKids n)
+      rows = flatten (0 :: Int) node
+      m = qcMeter ctx
+  out <- forM rows $ \(d, n) -> do
+    chargeN m costRowProduced
+    guard m
+    let base = [vInt tI32 (fromIntegral d), vText (enLabel n), vText (enDetail n)]
+        est = [vInt64 (eRows (enEst n)), vInt64 (estCost (enEst n))]
+    pure (base ++ (if costs then est else []))
+  let names = ["depth", "node", "detail"] ++ (if costs then ["est_rows", "est_cost"] else [])
+      types = [tI32, tText, tText] ++ (if costs then [tI64, tI64] else [])
+  pure (ExecResult names types out)
 
 -- DDL --------------------------------------------------------------------------------------------
 
