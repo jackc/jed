@@ -1,0 +1,46 @@
+cabal-version:      3.0
+name:               jed-haskell
+version:            0.1.0.0
+synopsis:           Experimental native Haskell core of the jed embedded SQL database
+license:            NONE
+build-type:         Simple
+
+common shared
+    default-language: GHC2021
+    default-extensions:
+        LambdaCase
+        MultiWayIf
+        OverloadedStrings
+        BangPatterns
+    ghc-options: -O1 -Wall -Wno-name-shadowing -Wno-unused-matches -Wno-unused-do-bind
+                 -Wno-incomplete-uni-patterns -Wno-x-partial
+    build-depends:
+        base ==4.20.*,
+        bytestring,
+        containers,
+        array,
+        deepseq,
+        mtl,
+        directory,
+        filepath
+
+library
+    import:           shared
+    hs-source-dirs:   src
+    exposed-modules:
+        Jed.Error
+        Jed.Utf8
+        Jed.Lexer
+        Jed.Ast
+        Jed.Parser
+    build-depends:
+        unix,
+        stm
+
+executable jed-hs
+    import:           shared
+    hs-source-dirs:   app
+    main-is:          Main.hs
+    other-modules:    CorpusFile
+    build-depends:    jed-haskell
+    ghc-options:      -rtsopts "-with-rtsopts=-A64m"

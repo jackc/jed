@@ -1,0 +1,3 @@
+packages: .
+-- Offline: the experiment builds from GHC boot packages until the crypto slice adds crypton.
+active-repositories: :none
