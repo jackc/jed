@@ -14,6 +14,7 @@ module Jed.Query
   , storageKey
   , resolveAssignment
   , tableRowValues
+  , aggregateNames
   ) where
 
 import Control.Exception (throwIO)

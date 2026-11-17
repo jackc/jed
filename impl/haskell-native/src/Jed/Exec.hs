@@ -87,6 +87,8 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SInsert {} -> insert ctx base stmt
       SUpdate {} -> update ctx base stmt
       SDelete {} -> delete ctx base stmt
+      SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
+      SDropIndex names ifExists _ -> (,) noRows <$> dropIndexes base names ifExists
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
 
@@ -266,11 +268,20 @@ columnOrdinal cols n = case lookup n (zip (map colName cols) [0 ..]) of
   Just i -> pure i
   Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" named in key does not exist"))
 
--- | PostgreSQL's ChooseRelationName: "<table>_<cols>_<suffix>" with the smallest free number.
+-- | PostgreSQL's ChooseRelationName: "<table>_<cols>_<suffix>" with the smallest free number,
+-- truncating the longer of table/column parts so the name fits 63 bytes.
 autoName :: Snapshot -> Name -> [Name] -> String -> Name
-autoName snap table cols suffix =
-  let base = table ++ "_" ++ foldr1 (\a b -> a ++ "_" ++ b) cols
-   in head [n | i <- [0 :: Int ..], let n = base ++ "_" ++ suffix ++ (if i == 0 then "" else show i), not (relationTaken snap n)]
+autoName snap table cols suffix = autoNameJoined snap table (foldr1 (\a b -> a ++ "_" ++ b) cols) suffix
+
+autoNameJoined :: Snapshot -> Name -> String -> String -> Name
+autoNameJoined snap table column kind =
+  head [n | i <- [0 :: Int ..], let label = kind ++ (if i == 0 then "" else show i), let n = fit label table column, not (relationTaken snap n)]
+  where
+    blen = B.length . encode
+    fit label l r
+      | blen l + blen r > 63 - blen label - 2 =
+          if blen l > blen r then fit label (init l) r else fit label l (init r)
+      | otherwise = l ++ "_" ++ r ++ "_" ++ label
 
 objectName :: Name -> Maybe Name -> String -> Name
 objectName table col suffix = table ++ maybe "" ("_" ++) col ++ "_" ++ suffix
@@ -376,19 +387,20 @@ insert ctx snap st = do
       forM rows $ \row -> do
         setFrame sframe row
         mapM (\e -> exRun e m) projection
-  (t', n) <- foldM (\(tb, k) vals -> do tb' <- insertRow ctx tb vals; pure (tb', k + 1 :: Int)) (t, 0) candidates
+  fns <- indexKeyFns ctx t
+  (t', n) <- foldM (\(tb, k) vals -> do tb' <- insertRow ctx fns tb vals; pure (tb', k + 1 :: Int)) (t, 0) candidates
   let _ = n
   pure (ExecResult [] [] [], putTable t' snap)
 
 -- | Validate and store one row: NOT NULL, CHECK, primary-key and unique-index uniqueness.
-insertRow :: QCtx -> Table -> [Value] -> IO Table
-insertRow ctx t vals = do
+insertRow :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO Table
+insertRow ctx fns t vals = do
   let m = qcMeter ctx
   guard m
   validateRow ctx t vals
   key <- either throwIO pure (storageKey t vals (tblNextRowId t))
   when (isJust (treeGet (tblRows t) key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
-  ixs <- forM (tblIndexes t) $ \ix -> indexInsert ix vals key
+  ixs <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> indexInsert fn ix vals key
   row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
   tree' <- either throwIO pure (treePut (tblRows t) (Entry key row))
   pure t {tblRows = tree', tblIndexes = ixs, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}
@@ -406,27 +418,168 @@ validateRow ctx t vals = do
       v <- exRun e (qcMeter ctx)
       when (not (isNull v) && not (boolOf v)) $ throwIO (sqlError "23514" ("new row for relation \"" ++ tblName t ++ "\" violates check constraint \"" ++ chkName c ++ "\""))
 
--- | An index entry key: one ordered slot per element, then the storage key.
-indexEntryKey :: Index -> [Value] -> B.ByteString -> IO B.ByteString
-indexEntryKey ix vals storage = do
-  slots <- forM (ixKeys ix) $ \k -> either throwIO pure (encodeOrderedSlot (vals !! ikColumn k) (ikDesc k) (ikNullsFirst k))
-  pure (B.concat slots `B.append` storage)
+-- | An index entry builder: the entry key (ordered slots, then the storage key) and, for a unique
+-- index whose key holds no NULL, the slot prefix that must not repeat. Nothing for a row a
+-- partial index's predicate excludes. Key evaluation is unmetered (Java Indexes.Evaluator).
+type IxKeyFn = [Value] -> B.ByteString -> IO (Maybe (B.ByteString, Maybe B.ByteString))
 
-indexInsert :: Index -> [Value] -> B.ByteString -> IO Index
-indexInsert ix vals storage = do
-  key <- indexEntryKey ix vals storage
-  when (ixUnique ix && not (any (isNull . (vals !!) . ikColumn) (ixKeys ix))) $ do
-    prefix <- B.concat <$> forM (ixKeys ix) (\k -> either throwIO pure (encodeOrderedSlot (vals !! ikColumn k) (ikDesc k) (ikNullsFirst k)))
-    let clash = any (\e -> prefix `B.isPrefixOf` eKey e && B.drop (B.length prefix) (eKey e) /= storage) (treeEntries (ixTree ix))
-    when clash $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ ixName ix ++ "\""))
+indexKeyFn :: QCtx -> Table -> Index -> IO IxKeyFn
+indexKeyFn ctx t ix
+  | all (isNothing . ikExpr) (ixKeys ix) && isNothing (ixPredicate ix) =
+      pure $ \vals storage -> build (map ((vals !!) . ikColumn) (ixKeys ix)) storage
+  | otherwise = do
+      frame <- newFrame
+      r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
+      keys <- forM (ixKeys ix) $ \k -> resolve r (keySyntax k) (Just (ikType k))
+      pred' <- forM (ixPredicate ix) (writtenPredicate r . snd)
+      pure $ \vals storage -> unmetered m $ do
+        setFrame frame vals
+        ok <- case pred' of
+          Nothing -> pure True
+          Just p -> do
+            v <- exRun p m
+            pure (not (isNull v) && boolOf v)
+        if not ok
+          then pure Nothing
+          else do
+            vs <- mapM (\e -> exRun e m) keys
+            build vs storage
+  where
+    m = qcMeter ctx
+    keySyntax k = maybe (ColName [colName (tblColumns t !! ikColumn k)]) snd (ikExpr k)
+    build vs storage = do
+      slots <- forM (zip vs (ixKeys ix)) $ \(v, k) -> either throwIO pure (encodeOrderedSlot v (ikDesc k) (ikNullsFirst k))
+      let prefix = B.concat slots
+      pure (Just (prefix `B.append` storage, if ixUnique ix && not (any isNull vs) then Just prefix else Nothing))
+
+indexKeyFns :: QCtx -> Table -> IO [IxKeyFn]
+indexKeyFns ctx t = mapM (indexKeyFn ctx t) (tblIndexes t)
+
+-- | The first byte string greater than every string with this prefix.
+prefixAfter :: B.ByteString -> Maybe B.ByteString
+prefixAfter p = case B.findIndexEnd (/= 255) p of
+  Nothing -> Nothing
+  Just i -> Just (B.snoc (B.take i p) (B.index p i + 1))
+
+indexPut :: Index -> (B.ByteString, Maybe B.ByteString) -> IO Index
+indexPut ix (key, unique) = do
+  forM_ unique $ \prefix -> do
+    let clash = treeRange (ixTree ix) (Just (prefix, True)) (fmap (\u -> (u, False)) (prefixAfter prefix))
+    unless (null clash) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ ixName ix ++ "\""))
   tree' <- either throwIO pure (treePut (ixTree ix) (Entry key (Row [])))
   pure ix {ixTree = tree'}
 
-indexRemove :: Index -> [Value] -> B.ByteString -> IO Index
-indexRemove ix vals storage = do
-  key <- indexEntryKey ix vals storage
-  tree' <- either throwIO pure (treeRemove (ixTree ix) key)
-  pure ix {ixTree = tree'}
+indexInsert :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
+indexInsert fn ix vals storage = fn vals storage >>= maybe (pure ix) (indexPut ix)
+
+indexRemove :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
+indexRemove fn ix vals storage =
+  fn vals storage >>= \case
+    Nothing -> pure ix
+    Just (key, _) -> do
+      tree' <- either throwIO pure (treeRemove (ixTree ix) key)
+      pure ix {ixTree = tree'}
+
+createIndex :: QCtx -> Snapshot -> Statement -> IO Snapshot
+createIndex ctx snap st = do
+  let tname = last (ciTable st)
+  when (M.member tname (snViews snap)) $ throwIO (sqlError "42809" ("\"" ++ tname ++ "\" is not a table"))
+  t <- tableOf snap (ciTable st)
+  case ciMethod st of
+    "btree" -> pure ()
+    "gist" -> throwIO (featureNotSupported "index method gist is not implemented yet")
+    "gin" -> throwIO (featureNotSupported "index method gin is not implemented yet")
+    other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
+  let m = qcMeter ctx
+  frame <- newFrame
+  r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
+  (keys, parts) <-
+    foldM
+      ( \(ks, ps) kd -> do
+          let syntax = unwrap (ikdExpr kd)
+          when (isJust (ikdOpclass kd)) $ throwIO (featureNotSupported "explicit index operator class is not supported")
+          (col, e) <- case syntax of
+            ColName [n] -> do
+              e <- resolve r syntax Nothing
+              pure (fromMaybe (-1) (tableColumnIndex t n), e)
+            ColName _ -> throwIO (syntaxError "qualified index column")
+            _ -> do
+              validateIndexExpression syntax
+              e <- resolve r syntax Nothing
+              pure (-1, e)
+          unless (indexable (exType e)) $ throwIO (featureNotSupported ("type " ++ typeName (exType e) ++ " is not indexable"))
+          let storedExpr = case ikdExpr kd of
+                Stored txt ex -> Just (txt, ex)
+                ex -> Just ("", ex)
+              key = IndexKey col (if col >= 0 then Nothing else storedExpr) (exType e) (ikdDesc kd) (fromMaybe (ikdDesc kd) (ikdNullsFirst kd)) "C"
+              part = if col >= 0 then colName (tblColumns t !! col) else case syntax of
+                Call f -> fName f
+                _ -> "expr"
+              cand = head [c | i <- [0 :: Int ..], let c = if i == 0 then part else part ++ show i, c `notElem` ps]
+          pure (ks ++ [key], ps ++ [cand])
+      )
+      ([], [])
+      (ciKeys st)
+  predicate <- forM (ciWhere st) $ \w -> do
+    validateIndexExpression (unwrap w)
+    e <- resolve r w (Just tBool)
+    when (exType e /= tBool) $ throwIO (typeMismatch "index predicate must be boolean")
+    pure (case w of Stored txt ex -> (txt, ex); ex -> ("", ex))
+  name <- case ciName st of
+    Nothing -> pure (autoNameJoined snap tname (foldr1 (\a b -> a ++ "_" ++ b) parts) "idx")
+    Just qn -> do
+      when (take 4 (last qn) == "jed_") $ throwIO (sqlError "42939" ("index name \"" ++ last qn ++ "\" is reserved"))
+      pure (last qn)
+  if relationTaken snap name
+    then if ciIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+    else do
+      let ix0 = Index name keys (ciUnique st) False predicate 0 (emptyTree pageSizeDefault indexCodec)
+      fn <- indexKeyFn ctx t ix0
+      chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
+      guard m
+      entries <- fmap concat . forM (treeEntries (tblRows t)) $ \e -> do
+        chargeN m costStorageRowRead
+        guard m
+        vals <- tableRowValues t e
+        maybe [] pure <$> fn vals (eKey e)
+      ix <- foldM indexPut ix0 (sortOn fst entries)
+      pure (putTable t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])} snap)
+
+-- | Index expressions and predicates admit no subqueries, aggregates or window functions.
+validateIndexExpression :: Expr -> IO ()
+validateIndexExpression e = do
+  case e of
+    Subquery _ -> throwIO (featureNotSupported "cannot use subquery in index expression")
+    Exists _ -> throwIO (featureNotSupported "cannot use subquery in index expression")
+    In _ _ (Just _) _ -> throwIO (featureNotSupported "cannot use subquery in index expression")
+    WindowCall {} -> throwIO (sqlError "42P20" "window functions are not allowed in index expressions")
+    Param _ -> throwIO (sqlError "42P02" "there is no parameter in index expression")
+    Call f | fName f `elem` aggregateNames -> throwIO (sqlError "42803" "aggregate functions are not allowed in index expressions")
+    _ -> pure ()
+  mapM_ validateIndexExpression (children e)
+
+indexable :: SqlType -> Bool
+indexable t = case tKind t of
+  KJson -> False
+  KJsonpath -> False
+  KUnknown -> False
+  KRecord -> False
+  KArray -> maybe True indexable (tElement t)
+  KRange -> maybe True indexable (tElement t)
+  KComposite -> all (indexable . fieldType) (tFields t)
+  _ -> True
+
+dropIndexes :: Snapshot -> [QName] -> Bool -> IO Snapshot
+dropIndexes snap0 names ifExists = foldM one snap0 (map last names)
+  where
+    one snap n = case [t | t <- M.elems (snTables snap), any ((== n) . ixName) (tblIndexes t)] of
+      [] | relationTaken snap n -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
+         | ifExists -> pure snap
+         | otherwise -> throwIO (sqlError "42704" ("index \"" ++ n ++ "\" does not exist"))
+      (t : _) -> do
+        when (any (\ix -> ixName ix == n && ixConstraint ix) (tblIndexes t)) $
+          throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because constraint " ++ n ++ " on table " ++ tblName t ++ " requires it"))
+        pure (putTable t {tblIndexes = filter ((/= n) . ixName) (tblIndexes t)} snap)
 
 -- | The rows a DELETE/UPDATE target scan visits: full scan with page block + per-row reads + WHERE.
 targetScan :: QCtx -> Table -> Maybe Name -> Maybe Expr -> IO ([(B.ByteString, [Value], Row)], Frame, Resolver)
@@ -465,11 +618,12 @@ delete :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 delete ctx snap st = do
   t <- tableOf snap (delTable st)
   (hits, _, _) <- targetScan ctx t (delAlias st) (delWhere st)
+  fns <- indexKeyFns ctx t
   t' <-
     foldM
       ( \tb (key, vals, _) -> do
           tree' <- either throwIO pure (treeRemove (tblRows tb) key)
-          ixs <- forM (tblIndexes tb) $ \ix -> indexRemove ix vals key
+          ixs <- forM (zip fns (tblIndexes tb)) $ \(fn, ix) -> indexRemove fn ix vals key
           pure tb {tblRows = tree', tblIndexes = ixs}
       )
       t
@@ -485,6 +639,7 @@ update ctx snap st = do
     Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))
   when (length (nub (map fst targets)) /= length targets) $ throwIO (sqlError "42601" "multiple assignments to same column")
   (hits, frame, r) <- targetScan ctx t (updAlias st) (updWhere st)
+  fns <- indexKeyFns ctx t
   assigns <- forM targets $ \(i, e) -> case e of
     Default -> (,) i <$> defaultExpr r (cols !! i)
     ColName ["default"] -> (,) i <$> defaultExpr r (cols !! i)
@@ -504,9 +659,9 @@ update ctx snap st = do
           newKey <- either throwIO pure (storageKey tb vals' 0)
           let newKey' = if null (tblPrimaryKey tb) then key else newKey
           tree1 <- either throwIO pure (treeRemove (tblRows tb) key)
-          ixs1 <- forM (tblIndexes tb) $ \ix -> indexRemove ix vals key
+          ixs1 <- forM (zip fns (tblIndexes tb)) $ \(fn, ix) -> indexRemove fn ix vals key
           when (newKey' /= key && isJust (treeGet tree1 newKey')) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName tb ++ "_pkey\""))
-          ixs2 <- forM ixs1 $ \ix -> indexInsert ix vals' newKey'
+          ixs2 <- forM (zip fns ixs1) $ \(fn, ix) -> indexInsert fn ix vals' newKey'
           let changed = [not (valuesEqual a b) || isJust (lookup i assignsIdx) | (i, (a, b)) <- zip [0 :: Int ..] (zip vals vals')]
               assignsIdx = [(i, ()) | (i, _) <- assigns]
           row' <- planRow (Just m) pageSizeDefault newKey' vals' (Just row) (Just changed) (tblPrimaryKey tb)
