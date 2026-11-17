@@ -1,0 +1,179 @@
+-- | Typed SQL values. NULL is explicit and keeps its type (spec/design/types.md).
+module Jed.Value
+  ( Value (..)
+  , Datum (..)
+  , Interval (..)
+  , SqlArr (..)
+  , SqlRange (..)
+  , nullOf
+  , isNull
+  , vBool
+  , vInt
+  , vInt64
+  , vText
+  , vDec
+  , vFloat
+  , vBytes
+  , vDate
+  , vTs
+  , vInterval
+  , vUuid
+  , vJsonb
+  , vJson
+  , vArray
+  , vRow
+  , boolOf
+  , intOf
+  , textOf
+  , decOf
+  , floatOf
+  , arrOf
+  , rowOf
+  , relabel
+  , arrayEmpty
+  , arrayVector
+  , intervalSpan
+  ) where
+
+import qualified Data.ByteString as B
+import Data.Int (Int64)
+import Data.Word (Word64)
+import Jed.Decimal
+import Jed.JsonTypes
+import Jed.Types
+
+-- | Calendar months, calendar days and an independent microsecond duration.
+data Interval = Interval {ivMonths :: !Int, ivDays :: !Int, ivMicros :: !Int64}
+  deriving (Show)
+
+-- | The canonical 128-bit span ((months*30 + days) * 86_400_000_000 + micros) — equality and order.
+intervalSpan :: Interval -> Integer
+intervalSpan (Interval m d u) = (toInteger m * 30 + toInteger d) * 86400000000 + toInteger u
+
+instance Eq Interval where
+  a == b = intervalSpan a == intervalSpan b
+
+instance Ord Interval where
+  compare a b = compare (intervalSpan a) (intervalSpan b)
+
+-- | Rectangular row-major array; dimensions belong to the value, not the type.
+data SqlArr = SqlArr {arrDims :: [Int], arrLower :: [Int], arrElems :: [Value]}
+  deriving (Show)
+
+-- | Canonical range; Nothing endpoints are unbounded.
+data SqlRange = SqlRange
+  { rgEmpty :: !Bool
+  , rgLower :: Maybe Value
+  , rgUpper :: Maybe Value
+  , rgLowerInc :: !Bool
+  , rgUpperInc :: !Bool
+  }
+  deriving (Show)
+
+data Datum
+  = DNull
+  | DBool !Bool
+  | DInt !Int64 -- ^ i16/i32/i64
+  | DFloat !Double -- ^ f32 values are kept already narrowed
+  | DText String
+  | DDec !Decimal
+  | DBytes !B.ByteString
+  | DUuid !Word64 !Word64
+  | DDate !Int -- ^ days since 1970-01-01 (i32 range incl. ±infinity sentinels)
+  | DTs !Int64 -- ^ microseconds since 1970-01-01 (timestamp/timestamptz)
+  | DInterval !Interval
+  | DJson String -- ^ json keeps its text
+  | DJsonb Json
+  | DJsonpath JsonPath
+  | DArray SqlArr
+  | DRange SqlRange
+  | DRow [Value]
+  deriving (Show)
+
+data Value = Value {vType :: SqlType, vDatum :: Datum}
+  deriving (Show)
+
+nullOf :: SqlType -> Value
+nullOf t = Value t DNull
+
+isNull :: Value -> Bool
+isNull v = case vDatum v of DNull -> True; _ -> False
+
+vBool :: Bool -> Value
+vBool b = Value tBool (DBool b)
+
+vInt :: SqlType -> Int64 -> Value
+vInt t n = Value t (DInt n)
+
+vInt64 :: Int64 -> Value
+vInt64 = vInt tI64
+
+vText :: String -> Value
+vText s = Value tText (DText s)
+
+vDec :: Decimal -> Value
+vDec d = Value tDecimal (DDec d)
+
+vFloat :: SqlType -> Double -> Value
+vFloat t d = Value t (DFloat d)
+
+vBytes :: B.ByteString -> Value
+vBytes b = Value tBytea (DBytes b)
+
+vDate :: Int -> Value
+vDate d = Value tDate (DDate d)
+
+vTs :: SqlType -> Int64 -> Value
+vTs t u = Value t (DTs u)
+
+vInterval :: Interval -> Value
+vInterval i = Value tInterval (DInterval i)
+
+vUuid :: Word64 -> Word64 -> Value
+vUuid h l = Value tUuid (DUuid h l)
+
+vJsonb :: Json -> Value
+vJsonb j = Value tJsonb (DJsonb j)
+
+vJson :: String -> Value
+vJson s = Value tJson (DJson s)
+
+vArray :: SqlType -> SqlArr -> Value
+vArray t a = Value t (DArray a)
+
+vRow :: SqlType -> [Value] -> Value
+vRow t fs = Value t (DRow fs)
+
+boolOf :: Value -> Bool
+boolOf v = case vDatum v of DBool b -> b; _ -> False
+
+intOf :: Value -> Int64
+intOf v = case vDatum v of DInt n -> n; _ -> 0
+
+textOf :: Value -> String
+textOf v = case vDatum v of DText s -> s; _ -> ""
+
+decOf :: Value -> Decimal
+decOf v = case vDatum v of
+  DDec d -> d
+  DInt n -> decFromInteger (toInteger n)
+  _ -> decZero 0
+
+floatOf :: Value -> Double
+floatOf v = case vDatum v of DFloat d -> d; _ -> 0
+
+arrOf :: Value -> SqlArr
+arrOf v = case vDatum v of DArray a -> a; _ -> arrayEmpty
+
+rowOf :: Value -> [Value]
+rowOf v = case vDatum v of DRow fs -> fs; _ -> []
+
+relabel :: SqlType -> Value -> Value
+relabel t v = v {vType = t}
+
+arrayEmpty :: SqlArr
+arrayEmpty = SqlArr [] [] []
+
+arrayVector :: [Value] -> SqlArr
+arrayVector [] = arrayEmpty
+arrayVector xs = SqlArr [length xs] [1] xs

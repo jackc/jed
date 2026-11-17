@@ -1,0 +1,247 @@
+-- | Immutable type descriptors (spec/design/types.md). Container types keep their declared types.
+module Jed.Types
+  ( Kind (..)
+  , SqlType (..)
+  , Field (..)
+  , scalar
+  , tUnknown
+  , tBool
+  , tI16
+  , tI32
+  , tI64
+  , tF32
+  , tF64
+  , tText
+  , tDecimal
+  , tBytea
+  , tUuid
+  , tDate
+  , tTimestamp
+  , tTimestamptz
+  , tInterval
+  , tJson
+  , tJsonb
+  , tJsonpath
+  , tArray
+  , tRange
+  , tRecord
+  , tComposite
+  , tDecimalMod
+  , tVarchar
+  , tTimestampP
+  , tIntervalQ
+  , isInteger
+  , isFloat
+  , isNumeric
+  , isComposite
+  , typeName
+  , resultTypeName
+  , withoutModifiers
+  , integerBounds
+  , intervalQualifierNames
+  , intervalQualifierLeast
+  , rangeElementOk
+  ) where
+
+import Data.Int (Int64)
+
+data Kind
+  = KBool
+  | KI16
+  | KI32
+  | KI64
+  | KF32
+  | KF64
+  | KText
+  | KDecimal
+  | KBytea
+  | KUuid
+  | KDate
+  | KTimestamp
+  | KTimestamptz
+  | KInterval
+  | KJson
+  | KJsonb
+  | KJsonpath
+  | KArray
+  | KComposite
+  | KRange
+  | KUnknown
+  | KRecord
+  deriving (Eq, Ord, Show, Enum, Bounded)
+
+data Field = Field {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
+  deriving (Eq, Ord, Show)
+
+data SqlType = SqlType
+  { tKind :: !Kind
+  , tPrecision :: !Int -- ^ decimal p / temporal precision; -1 = none
+  , tScale :: !Int -- ^ decimal s / interval qualifier code; -1 = none
+  , tMaxLength :: !Int -- ^ varchar(n); -1 = none
+  , tElement :: Maybe SqlType
+  , tName :: Maybe String -- ^ composite type name
+  , tFields :: [Field]
+  }
+  deriving (Eq, Ord, Show)
+
+scalar :: Kind -> SqlType
+scalar k = SqlType k (-1) (-1) (-1) Nothing Nothing []
+
+tUnknown, tBool, tI16, tI32, tI64, tF32, tF64, tText, tDecimal, tBytea, tUuid, tDate, tTimestamp, tTimestamptz, tInterval, tJson, tJsonb, tJsonpath :: SqlType
+tUnknown = scalar KUnknown
+tBool = scalar KBool
+tI16 = scalar KI16
+tI32 = scalar KI32
+tI64 = scalar KI64
+tF32 = scalar KF32
+tF64 = scalar KF64
+tText = scalar KText
+tDecimal = scalar KDecimal
+tBytea = scalar KBytea
+tUuid = scalar KUuid
+tDate = scalar KDate
+tTimestamp = scalar KTimestamp
+tTimestamptz = scalar KTimestamptz
+tInterval = scalar KInterval
+tJson = scalar KJson
+tJsonb = scalar KJsonb
+tJsonpath = scalar KJsonpath
+
+-- | An array of an array is the same array type (dimensions belong to values).
+tArray :: SqlType -> SqlType
+tArray e
+  | tKind e == KArray = e
+  | otherwise = (scalar KArray) {tElement = Just e}
+
+tRange :: SqlType -> SqlType
+tRange e = (scalar KRange) {tElement = Just e}
+
+rangeElementOk :: SqlType -> Bool
+rangeElementOk e = tKind e `elem` [KI32, KI64, KDecimal, KDate, KTimestamp, KTimestamptz]
+
+tRecord :: [Field] -> SqlType
+tRecord fs = (scalar KRecord) {tFields = fs}
+
+tComposite :: String -> [Field] -> SqlType
+tComposite n fs = (scalar KComposite) {tName = Just n, tFields = fs}
+
+tDecimalMod :: Int -> Int -> SqlType
+tDecimalMod p s = tDecimal {tPrecision = p, tScale = s}
+
+tVarchar :: Int -> SqlType
+tVarchar n = tText {tMaxLength = n}
+
+tTimestampP :: Bool -> Int -> SqlType
+tTimestampP zoned p = (if zoned then tTimestamptz else tTimestamp) {tPrecision = min 6 p}
+
+tIntervalQ :: Int -> Int -> SqlType
+tIntervalQ q p
+  | q == 0 && p == -1 = tInterval
+  | otherwise = tInterval {tPrecision = if p < 0 then p else min 6 p, tScale = q}
+
+isInteger, isFloat, isNumeric, isComposite :: SqlType -> Bool
+isInteger t = tKind t `elem` [KI16, KI32, KI64]
+isFloat t = tKind t `elem` [KF32, KF64]
+isNumeric t = isInteger t || isFloat t || tKind t == KDecimal
+isComposite t = tKind t == KComposite || tKind t == KRecord
+
+integerBounds :: Kind -> (Int64, Int64)
+integerBounds = \case
+  KI16 -> (-32768, 32767)
+  KI32 -> (-2147483648, 2147483647)
+  _ -> (minBound, maxBound)
+
+-- | The thirteen SQL interval qualifiers (datetime_units.toml order) and their least field.
+intervalQualifierNames :: [String]
+intervalQualifierNames =
+  [ "year", "month", "day", "hour", "minute", "second", "year to month", "day to hour", "day to minute"
+  , "day to second", "hour to minute", "hour to second", "minute to second"
+  ]
+
+intervalQualifierLeast :: Int -> String
+intervalQualifierLeast q = case q of
+  1 -> "year"
+  2 -> "month"
+  3 -> "day"
+  4 -> "hour"
+  5 -> "minute"
+  6 -> "second"
+  7 -> "month"
+  8 -> "hour"
+  9 -> "minute"
+  10 -> "second"
+  11 -> "minute"
+  12 -> "second"
+  13 -> "second"
+  _ -> "second"
+
+kindName :: Kind -> String
+kindName = \case
+  KBool -> "boolean"
+  KI16 -> "i16"
+  KI32 -> "i32"
+  KI64 -> "i64"
+  KF32 -> "f32"
+  KF64 -> "f64"
+  KText -> "text"
+  KDecimal -> "decimal"
+  KBytea -> "bytea"
+  KUuid -> "uuid"
+  KDate -> "date"
+  KTimestamp -> "timestamp"
+  KTimestamptz -> "timestamptz"
+  KInterval -> "interval"
+  KJson -> "json"
+  KJsonb -> "jsonb"
+  KJsonpath -> "jsonpath"
+  KArray -> "array"
+  KComposite -> "composite"
+  KRange -> "range"
+  KUnknown -> "unknown"
+  KRecord -> "record"
+
+-- | Display name with modifiers (error messages, catalog).
+typeName :: SqlType -> String
+typeName t = case tKind t of
+  KDecimal -> if tPrecision t < 0 then "decimal" else "decimal(" ++ show (tPrecision t) ++ "," ++ show (tScale t) ++ ")"
+  KTimestamp -> "timestamp" ++ prec
+  KTimestamptz -> "timestamptz" ++ prec
+  KInterval ->
+    "interval"
+      ++ (if tScale t <= 0 then "" else " " ++ intervalQualifierNames !! (tScale t - 1))
+      ++ prec
+  KText -> if tMaxLength t < 0 then "text" else "varchar(" ++ show (tMaxLength t) ++ ")"
+  KArray -> maybe "unknown" typeName (tElement t) ++ "[]"
+  KRange -> case fmap tKind (tElement t) of
+    Just KI32 -> "i32range"
+    Just KI64 -> "i64range"
+    Just KDecimal -> "numrange"
+    Just KDate -> "daterange"
+    Just KTimestamp -> "tsrange"
+    Just KTimestamptz -> "tstzrange"
+    _ -> "range"
+  KComposite -> maybe "record" id (tName t)
+  k -> kindName k
+  where
+    prec = if tPrecision t < 0 then "" else "(" ++ show (tPrecision t) ++ ")"
+
+-- | The `# types:` directive name: the resolved scalar type without display typmods.
+resultTypeName :: SqlType -> String
+resultTypeName t = case tKind t of
+  KDecimal -> "decimal"
+  KText -> "text"
+  KTimestamp -> "timestamp"
+  KTimestamptz -> "timestamptz"
+  KInterval -> "interval"
+  KArray -> maybe "unknown" resultTypeName (tElement t) ++ "[]"
+  _ -> typeName t
+
+withoutModifiers :: SqlType -> SqlType
+withoutModifiers t = case tKind t of
+  KText -> tText
+  KDecimal -> tDecimal
+  KTimestamp -> tTimestamp
+  KTimestamptz -> tTimestamptz
+  KInterval -> tInterval
+  KArray -> tArray (maybe tUnknown withoutModifiers (tElement t))
+  _ -> t

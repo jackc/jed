@@ -33,6 +33,15 @@ library
         Jed.Lexer
         Jed.Ast
         Jed.Parser
+        Jed.Decimal
+        Jed.Types
+        Jed.JsonTypes
+        Jed.Value
+        Jed.Temporal
+        Jed.Crc32
+        Jed.Lz4
+        Jed.Zone
+        Jed.Render
     build-depends:
         unix,
         stm
