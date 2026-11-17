@@ -59,6 +59,10 @@ library
         Jed.Resolve
         Jed.Session
         Jed.Engine
+        Jed.Encoding
+        Jed.Storage.Cell
+        Jed.Storage.Leaf
+        Jed.Storage.Tree
     build-depends:
         unix,
         stm
