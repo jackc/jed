@@ -40,6 +40,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
+import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Tree
@@ -73,6 +74,7 @@ data QCtx = QCtx
   , qcHooksFor :: QCtx -> Hooks
   , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ uncorrelated subqueries, folded once at plan setup
   , qcDeps :: IORef [(Int, Name)] -- ^ relations and types the plan bound (0 table, 1 view, 3 type)
+  , qcSeq :: IORef SeqState -- ^ statement-local sequence counters and session history
   }
 
 recordDep :: QCtx -> Int -> Name -> IO ()
@@ -144,6 +146,9 @@ baseHooks ctx h =
     { hkSubquery = \r syn st isExists -> subqueryExpr ctx r st isExists
     , hkMembership = \r subj st neg -> membershipExpr ctx r subj st neg
     , hkRowCtor = rowConstructor
+    , hkCall = \r f -> do
+        x <- sequenceCall (qcSnapshot ctx) (qcSeq ctx) (recordDep ctx 2) (resolve r) f
+        maybe (hkCall h r f) (pure . Just) x
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)

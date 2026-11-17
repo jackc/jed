@@ -30,6 +30,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
+import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf
 import Jed.Storage.Tree
@@ -45,10 +46,11 @@ data TxState = TxState
   , txReadOnly :: IORef Bool
   , txFailed :: IORef Bool
   , txSavepoints :: IORef [(Name, Snapshot)]
+  , txSeqHistory :: IORef SeqHistory -- ^ the session's currval/lastval history
   }
 
 newTxState :: IO TxState
-newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef []
+newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef (M.empty, Nothing)
 
 pageSizeDefault :: Int
 pageSizeDefault = 8192
@@ -66,13 +68,18 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     when (isJust working && readOnly && writes stmt) $ throwIO (sqlError "25006" "cannot execute statement in a read-only transaction")
     inits <- newIORef []
     deps <- newIORef []
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps
+    hist <- readIORef (txSeqHistory tx)
+    seqs <- newIORef (newSeqState hist)
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
         when (isJust working) $ writeIORef (txFailed tx) True
         throwIO e
-      Right (out, snap') -> do
+      Right (out, snap0) -> do
+        sq <- readIORef seqs
+        let snap' = applySequences sq snap0
+        writeIORef (txSeqHistory tx) (ssHistory sq, ssLast sq)
         case working of
           Just _ -> writeIORef (txWorking tx) (Just snap')
           Nothing -> writeIORef committed snap'
@@ -91,6 +98,9 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SDelete {} -> delete ctx base stmt
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
       SCreateView {} -> (,) noRows <$> createView ctx base stmt
+      SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
+      SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
+      SDropSequence names ie cascade -> (,) noRows <$> dropSequences base (map last names) ie cascade
       SDropView names ifExists cascade -> (,) noRows <$> dropViews base (map last names) ifExists cascade
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
@@ -195,17 +205,39 @@ createTable ctx snap st = do
       r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
       let defs = ctColumns st
       forM_ (zip [0 :: Int ..] defs) $ \(i, d) -> when (cdName d `elem` map cdName (take i defs)) $ throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" specified more than once"))
-      cols <- forM defs $ \d -> do
-        t <- resolveType r (cdType d)
+      snapRef <- newIORef snap
+      let reserved = [n | c <- ctConstraints st ++ concatMap cdConstraints defs, conKind c `elem` ["unique", "exclude"], Just n <- [conName c]]
+      cols <- forM (zip [0 :: Int ..] defs) $ \(ci, d) -> do
+        serial <- serialType (cdType d)
+        t <- maybe (resolveType r (cdType d)) pure serial
         storable t
         let cons = cdConstraints d
-            notNull = any ((== "not_null") . conKind) cons || any ((== "primary_key") . conKind) cons
+            notNull0 = any ((== "not_null") . conKind) cons || any ((== "primary_key") . conKind) cons
             defaults = [e | c <- cons, conKind c == "default", Just e <- [conExpr c]]
         when (length defaults > 1) $ throwIO (syntaxError ("multiple default values specified for column \"" ++ cdName d ++ "\""))
-        dflt <- case defaults of
-          [e] -> Just <$> columnDefault r e t
-          _ -> pure Nothing
-        pure (Column (cdName d) t notNull dflt 0 "C" Nothing)
+        case (serial, cdIdentity d) of
+          (Nothing, Nothing) -> do
+            dflt <- case defaults of
+              [e] -> Just <$> columnDefault r e t
+              _ -> pure Nothing
+            pure (Column (cdName d) t notNull0 dflt 0 "C" Nothing)
+          _ -> do
+            when (not (null defaults) || (isJust serial && isJust (cdIdentity d))) $ throwIO (syntaxError ("multiple default values specified for column \"" ++ cdName d ++ "\" of table \"" ++ name ++ "\""))
+            unless (isInteger t) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
+            cur <- readIORef snapRef
+            let explicitName = cdIdentity d >>= idSequenceName
+                seqN = fromMaybe (autoNameReserved cur name (cdName d) "seq" (name : reserved)) explicitName
+            when (isJust explicitName && take 4 seqN == "jed_") $ throwIO (sqlError "42939" ("sequence name \"" ++ seqN ++ "\" is reserved"))
+            when (seqN == name || relationTaken cur seqN) $ throwIO (sqlError "42P07" ("relation \"" ++ seqN ++ "\" already exists"))
+            let opts = maybe [] idOptions (cdIdentity d) ++ [SeqOption "as" Nothing (Just (plainType (typeName t)))]
+            def0 <- sequenceDefinition (resolveType r) seqN Nothing opts
+            let sq = def0 {seqOwner = Just (name, ci)}
+            writeIORef snapRef cur {snSequences = M.insert seqN sq (snSequences cur)}
+            seqInstall (qcSeq ctx) sq
+            let (txt, ex) = defaultNextval seqN
+                ident = maybe 0 (\i -> if idAlways i then 2 else 1) (cdIdentity d)
+            pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident "C" Nothing)
+      snap1 <- readIORef snapRef
       let tableCons = ctConstraints st ++ concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c `elem` ["primary_key", "unique", "check"]] | d <- defs]
           pks = [c | c <- tableCons, conKind c == "primary_key"]
       when (length pks > 1) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ name ++ "\" are not allowed"))
@@ -216,7 +248,8 @@ createTable ctx snap st = do
       let cols' = [if i `elem` pk then c {colNotNull = True} else c | (i, c) <- zip [0 ..] cols]
           types = map colType cols'
       forM_ pk $ \o -> unless (keyable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
-      let tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] []
+      let snap = snap1
+          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] []
       -- UNIQUE constraints become unique indexes (constraints.md §5)
       tbl1 <-
         foldM
@@ -280,8 +313,11 @@ autoName :: Snapshot -> Name -> [Name] -> String -> Name
 autoName snap table cols suffix = autoNameJoined snap table (foldr1 (\a b -> a ++ "_" ++ b) cols) suffix
 
 autoNameJoined :: Snapshot -> Name -> String -> String -> Name
-autoNameJoined snap table column kind =
-  head [n | i <- [0 :: Int ..], let label = kind ++ (if i == 0 then "" else show i), let n = fit label table column, not (relationTaken snap n)]
+autoNameJoined snap table column kind = autoNameReserved snap table column kind []
+
+autoNameReserved :: Snapshot -> Name -> String -> String -> [Name] -> Name
+autoNameReserved snap table column kind reserved =
+  head [n | i <- [0 :: Int ..], let label = kind ++ (if i == 0 then "" else show i), let n = fit label table column, not (relationTaken snap n), n `notElem` reserved, n /= table]
   where
     blen = B.length . encode
     fit label l r
@@ -341,7 +377,8 @@ dropTables snap names ifExists cascade = do
     if null dependents
       then pure snap
       else if cascade then dropViews snap dependents False True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
-  pure (foldl (flip dropTable) snap' ns)
+  let owned = [seqName q | q <- M.elems (snSequences snap'), Just (o, _) <- [seqOwner q], o `elem` ns]
+  pure (foldl (flip dropTable) snap' {snSequences = foldr M.delete (snSequences snap') owned} ns)
 
 -- RETURNING ---------------------------------------------------------------------------------------
 
@@ -400,6 +437,68 @@ retFinish m (Just rt) = do
     guard m
     mapM (\e -> exRun e m) (rtExprs rt)
   pure (ExecResult (rtNames rt) (map exType (rtExprs rt)) rows)
+
+-- Sequences ---------------------------------------------------------------------------------------
+
+createSequence :: QCtx -> Snapshot -> Name -> Bool -> [SeqOption] -> IO Snapshot
+createSequence ctx snap name ine opts = do
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("sequence name \"" ++ name ++ "\" is reserved"))
+  if relationTaken snap name
+    then if ine then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+    else do
+      r <- plainResolver ctx
+      sq <- sequenceDefinition (resolveType r) name Nothing opts
+      seqInstall (qcSeq ctx) sq
+      pure snap {snSequences = M.insert name sq (snSequences snap)}
+
+plainResolver :: QCtx -> IO Resolver
+plainResolver ctx = do
+  frame <- newFrame
+  newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+
+alterSequence :: QCtx -> Snapshot -> Name -> Bool -> Maybe Name -> [SeqOption] -> IO Snapshot
+alterSequence ctx snap name ifExists newName opts = do
+  st <- readIORef (qcSeq ctx)
+  case seqLookup snap st name of
+    Nothing -> if ifExists then pure snap else throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+    Just prev -> case newName of
+      Just nn -> do
+        when (take 4 nn == "jed_") $ throwIO (sqlError "42939" ("sequence name \"" ++ nn ++ "\" is reserved"))
+        when (relationTaken snap nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
+        let renamed = prev {seqName = nn}
+            fixCol c = case colDefault c of
+              Just (DefExpr txt e) | sequenceReferenced name e -> let (t', e') = defaultNextval nn in c {colDefault = Just (DefExpr (if txt == fst (defaultNextval name) then t' else txt) e')}
+              _ -> c
+            tables = M.map (\t -> t {tblColumns = map fixCol (tblColumns t)}) (snTables snap)
+        seqDiscard (qcSeq ctx) name
+        seqInstall (qcSeq ctx) renamed
+        modifyIORef' (qcSeq ctx) $ \x -> x {ssHistory = maybe (ssHistory x) (\v -> M.insert nn v (M.delete name (ssHistory x))) (M.lookup name (ssHistory x)), ssLast = if ssLast x == Just name then Just nn else ssLast x}
+        pure snap {snTables = tables, snSequences = M.insert nn renamed (M.delete name (snSequences snap))}
+      Nothing -> do
+        r <- plainResolver ctx
+        sq <- sequenceDefinition (resolveType r) name (Just prev) opts
+        seqInstall (qcSeq ctx) sq
+        pure snap {snSequences = M.insert name sq (snSequences snap)}
+
+sequenceReferenced :: Name -> Expr -> Bool
+sequenceReferenced n e = case unwrap e of
+  Call f | fName f `elem` ["nextval", "currval", "setval"], (Lit LString txt : _) <- fArgs f, Just n' <- pureSeqName txt -> n' == n || any (sequenceReferenced n) (fArgs f)
+  x -> any (sequenceReferenced n) (children x)
+  where
+    pureSeqName t = let t' = filter (/= ' ') t in Just (if take 1 t' == "\"" then filter (/= '"') t' else map toLowerA t')
+    toLowerA c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+
+dropSequences :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
+dropSequences snap0 names ifExists cascade = foldM one snap0 names
+  where
+    one snap n = case M.lookup n (snSequences snap) of
+      Nothing -> if ifExists then pure snap else throwIO (undefinedTable ("sequence \"" ++ n ++ "\" does not exist"))
+      Just sq -> do
+        let referenced = or [sequenceReferenced n e | t <- M.elems (snTables snap), c <- tblColumns t, Just (DefExpr _ e) <- [colDefault c]]
+        when (isJust (seqOwner sq) || referenced) $ throwIO (sqlError (if cascade then "0A000" else "2BP01") ("cannot drop sequence " ++ n ++ " because other objects depend on it"))
+        let users = [viewName v | v <- M.elems (snViews snap), (2, n) `elem` viewDeps v]
+        snap' <- if null users then pure snap else if cascade then dropViews snap users False True else throwIO (sqlError "2BP01" ("cannot drop sequence " ++ n ++ " because other objects depend on it"))
+        pure snap' {snSequences = M.delete n (snSequences snap')}
 
 -- Views and composite types ------------------------------------------------------------------------
 
@@ -549,6 +648,11 @@ defaultExpr r c = case colDefault c of
 insert :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 insert ctx snap st = do
   t <- tableOf snap (insTable st)
+  candidates <- insertSource ctx t st
+  insertWith ctx snap t st candidates
+
+insertSource :: QCtx -> Table -> Statement -> IO (([Value] -> IO ()) -> IO ())
+insertSource ctx t st = do
   when (insDefaults st && (not (null (insColumns st)) || isJust (insOverriding st))) $ throwIO (syntaxError "DEFAULT VALUES cannot have a column list")
   targets <- if null (insColumns st) then pure [0 .. length (tblColumns t) - 1] else forM (insColumns st) $ \n -> case tableColumnIndex t n of
     Just i -> pure i
@@ -556,10 +660,9 @@ insert ctx snap st = do
   when (length (nub targets) /= length targets) $ throwIO (sqlError "42701" "column specified more than once")
   frame <- newFrame
   r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-  ret <- newReturning ctx t (insAlias st) (insReturning st) False
   let m = qcMeter ctx
       cols = tblColumns t
-  candidates <- case insQuery st of
+  case insQuery st of
     Nothing -> do
       let rows = if insDefaults st then [[]] else insRows st
       exprRows <- forM rows $ \row -> do
@@ -567,12 +670,17 @@ insert ctx snap st = do
         let assigned = M.fromList (zip targets row)
         forM (zip [0 ..] cols) $ \(i, c) -> case M.lookup i assigned of
           Just Default -> defaultExpr r c
-          Just e -> resolveAssignment r e (colType c)
+          Just e
+            | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
+            | otherwise -> do
+                when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
+                resolveAssignment r e (colType c)
           Nothing -> defaultExpr r c
-      runInits ctx m
-      forM exprRows $ \es -> do
-        guard m
-        mapM (\e -> exRun e m) es
+      pure $ \emit -> do
+        runInits ctx m
+        forM_ exprRows $ \es -> do
+          guard m
+          mapM (\e -> exRun e m) es >>= emit
     Just q -> do
       p <- planStatement ctx q
       when (length (plTypes p) /= length targets) $ throwIO (syntaxError "INSERT has more target columns than expressions")
@@ -580,17 +688,260 @@ insert ctx snap st = do
       let bs = [binding [] ("column" ++ show i) ty | (i, ty) <- zip [0 :: Int ..] (plTypes p)]
       sr <- newResolver (qcArgs ctx) bs sframe Nothing (queryHooks ctx) (Just m)
       projection <- forM (zip [0 ..] cols) $ \(i, c) -> case lookup i (zip targets [0 :: Int ..]) of
-        Just srcIdx -> resolveAssignment sr (ColName ["column" ++ show srcIdx]) (colType c)
+        Just _ | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
+        Just srcIdx -> do
+          when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
+          resolveAssignment sr (ColName ["column" ++ show srcIdx]) (colType c)
         Nothing -> defaultExpr r c
-      runInits ctx m
-      rows <- collectPlan p m
-      forM rows $ \row -> do
-        setFrame sframe row
-        mapM (\e -> exRun e m) projection
+      pure $ \emit -> do
+        runInits ctx m
+        runPlan p m $ \row -> do
+          setFrame sframe row
+          mapM (\e -> exRun e m) projection >>= emit
+          pure True
+
+insertWith :: QCtx -> Snapshot -> Table -> Statement -> (([Value] -> IO ()) -> IO ()) -> IO (ExecResult, Snapshot)
+insertWith ctx snap t st candidates = do
+  let m = qcMeter ctx
+  ret <- newReturning ctx t (insAlias st) (insReturning st) False
   fns <- indexKeyFns ctx t
-  t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; retAdd ret Nothing (Just vals); pure tb') t candidates
-  out <- retFinish m ret
-  pure (out, putTable t' snap)
+  case insConflict st of
+    Nothing -> do
+      rowsRef <- newIORef []
+      candidates (\vals -> modifyIORef' rowsRef (vals :))
+      rows <- reverse <$> readIORef rowsRef
+      t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; retAdd ret Nothing (Just vals); pure tb') t rows
+      out <- retFinish m ret
+      pure (out, if null rows then snap else putTable t' snap)
+    Just cf -> do
+      up <- newUpsert ctx t st cf fns
+      candidates (upsertAccept ctx up ret)
+      t' <- upsertFinish ctx up
+      out <- retFinish m ret
+      pure (out, putTable t' snap)
+
+-- ON CONFLICT ---------------------------------------------------------------------------------------
+
+-- | An arbiter: the primary key (Nothing) or a unique index, with the keys this statement wrote.
+data Arbiter = Arbiter {arIndex :: Maybe (Index, IxKeyFn), arAffected :: IORef (M.Map B.ByteString ())}
+
+data Upsert = Upsert
+  { upTable :: Table
+  , upConflict :: Conflict
+  , upFns :: [IxKeyFn]
+  , upArbiters :: [Arbiter]
+  , upFrame :: Frame
+  , upTargets :: [Int]
+  , upAssigns :: [Expression]
+  , upWhere :: Maybe Expression
+  , upRemaining :: IORef Tree
+  , upRowId :: IORef Integer
+  , upInserts :: IORef [([Value], B.ByteString)]
+  , upUpdates :: IORef [([Value], B.ByteString, B.ByteString)]
+  , upAddChanges :: IORef [[Maybe IxChange]]
+  , upUpdChanges :: IORef [[Maybe IxChange]]
+  , upPaired :: IORef Bool
+  , upRekeyed :: IORef Bool
+  }
+
+primaryKeyName :: Name -> Name
+primaryKeyName t = fit t ++ "_pkey"
+  where
+    fit x = if B.length (encode x) > 58 then fit (init x) else x
+
+newUpsert :: QCtx -> Table -> Statement -> Conflict -> [IxKeyFn] -> IO Upsert
+newUpsert ctx t st cf fns = do
+  let m = qcMeter ctx
+      label = fromMaybe (tblName t) (insAlias st)
+      cols = tblColumns t
+  arbIxs <- chooseArbiters ctx t st cf
+  arbiters <- forM arbIxs $ \ai -> do
+    fn <- forM ai $ \ix -> (,) ix <$> indexKeyFn ctx t ix
+    Arbiter fn <$> newIORef M.empty
+  frame <- newFrame
+  let excluded = [(binding ["excluded"] (colName c) (colType c)) {bQualifiedOnly = True} | c <- cols]
+  r <- newResolver (qcArgs ctx) (tableBindings t (insAlias st) ++ excluded) frame Nothing (queryHooks ctx) (Just m)
+  when (label == "excluded") $ mapM_ ambiguousExcluded (map snd (cfAssignments cf) ++ maybe [] pure (cfWhere cf))
+  assigns <- foldM (\acc (n, e) -> do
+      i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t n)
+      when (i `elem` map fst acc) $ throwIO (syntaxError ("multiple assignments to same column \"" ++ n ++ "\""))
+      let c = cols !! i
+          isDefault = case e of
+            Default -> True
+            _ -> False
+      when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ n ++ "\" can only be updated to DEFAULT"))
+      x <- if isDefault then defaultExpr r c else resolveAssignment r e (colType c)
+      pure (acc ++ [(i, x)])) [] (cfAssignments cf)
+  wh <- forM (cfWhere cf) $ \w -> do
+    e <- writtenPredicate r w
+    when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
+    pure e
+  Upsert t cf fns arbiters frame (map fst assigns) (map snd assigns) wh
+    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False
+
+ambiguousExcluded :: Expr -> IO ()
+ambiguousExcluded e = do
+  case e of
+    ColName ("excluded" : _ : _) -> throwIO (sqlError "42P09" "table reference \"excluded\" is ambiguous")
+    _ -> pure ()
+  mapM_ ambiguousExcluded (children e)
+
+chooseArbiters :: QCtx -> Table -> Statement -> Conflict -> IO [Maybe Index]
+chooseArbiters ctx t st cf
+  | null (cfColumns cf) && isNothing (cfConstraint cf) = do
+      unless (cfNothing cf) $ throwIO (sqlError "42601" "ON CONFLICT DO UPDATE requires inference specification or constraint name")
+      pure ([Nothing | not (null (tblPrimaryKey t))] ++ [Just ix | ix <- tblIndexes t, ixUnique ix])
+  | Just cn <- cfConstraint cf =
+      if not (null (tblPrimaryKey t)) && cn == primaryKeyName (tblName t)
+        then pure [Nothing]
+        else case [ix | ix <- tblIndexes t, ixUnique ix, ixConstraint ix, ixName ix == cn] of
+          (ix : _) -> pure [Just ix]
+          [] -> throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ tblName t ++ "\" does not exist"))
+  | otherwise = do
+      cols <- foldM (\acc (n, coll, opc, ordered) -> do
+          when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
+          i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
+          let ty = colType (tblColumns t !! i)
+              collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && (tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText))) coll
+              opcOk = maybe True (const True) opc
+          pure (if i `elem` map fst acc then acc else acc ++ [(i, collOk && opcOk)])) [] (cfColumns cf)
+      forM_ (cfPredicate cf) $ \p -> do
+        frame <- newFrame
+        r <- newResolver [] (tableBindings t (insAlias st)) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+        _ <- resolve r p Nothing
+        pure ()
+      let requested = sortOn id (map fst cols)
+          decorations = all snd cols
+      if decorations && requested == sortOn id (tblPrimaryKey t) && not (null requested)
+        then pure [Nothing]
+        else do
+          let candidatesFor partial = [ix | decorations, ix <- tblIndexes t, ixUnique ix, isJust (ixPredicate ix) == partial, all ((>= 0) . ikColumn) (ixKeys ix), sortOn id (map ikColumn (ixKeys ix)) == requested, not partial || predicateMatches (cfPredicate cf) (ixPredicate ix)]
+          case candidatesFor False ++ candidatesFor True of
+            (ix : _) -> pure [Just ix]
+            [] -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")
+  where
+    predicateMatches (Just p) (Just (_, ip)) = conjuncts (unwrap ip) `allIn` conjuncts (unwrap p)
+    predicateMatches _ _ = False
+    allIn xs ys = all (`elem` ys) xs
+
+arbiterKey :: Table -> Arbiter -> [Value] -> IO (Maybe B.ByteString)
+arbiterKey t ar vals = case arIndex ar of
+  Nothing -> Just <$> either throwIO pure (storageKey t vals 0)
+  Just (_, fn) -> fmap (>>= snd) (fn vals B.empty)
+
+arbiterExisting :: Upsert -> Arbiter -> Maybe B.ByteString -> IO (Maybe Entry)
+arbiterExisting _ _ Nothing = pure Nothing
+arbiterExisting up ar (Just prefix) = do
+  remaining <- readIORef (upRemaining up)
+  case arIndex ar of
+    Nothing -> pure (treeGet remaining prefix)
+    Just (ix, _) -> do
+      let hits = treeRange (ixTree ix) (Just (prefix, True)) (fmap (\u -> (u, False)) (prefixAfter prefix))
+          rows = [e | h <- hits, Just e <- [treeGet remaining (B.drop (B.length prefix) (eKey h))]]
+      pure (case rows of
+              (e : _) -> Just e
+              [] -> Nothing)
+
+upsertAccept :: QCtx -> Upsert -> Maybe Ret -> [Value] -> IO ()
+upsertAccept ctx up ret proposed = do
+  let m = qcMeter ctx
+      t = upTable up
+  guard m
+  validateRow ctx t proposed
+  let search [] affected = pure (Nothing, affected)
+      search (ar : rest) affected = do
+        k <- arbiterKey t ar proposed
+        ex <- arbiterExisting up ar k
+        case ex of
+          Just e -> pure (Just e, affected)
+          Nothing -> do
+            aff <- readIORef (arAffected ar)
+            search rest (affected || maybe False (`M.member` aff) k)
+  (existing, affected) <- search (upArbiters up) False
+  if cfNothing (upConflict up) && (isJust existing || affected)
+    then pure ()
+    else do
+      when (isNothing existing && affected) $ throwIO (sqlError "21000" "ON CONFLICT DO UPDATE command cannot affect row a second time")
+      proceed <- case existing of
+        Nothing -> pure (Just (proposed, Nothing))
+        Just e -> do
+          old <- tableRowValues t e
+          setFrame (upFrame up) (old ++ proposed)
+          ok <- case upWhere up of
+            Nothing -> pure True
+            Just w -> do
+              v <- exRun w m
+              pure (not (isNull v) && boolOf v)
+          if not ok
+            then pure Nothing
+            else do
+              news <- forM (zip (upTargets up) (upAssigns up)) $ \(i, x) -> (,) i <$> exRun x m
+              let vals = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
+              validateRow ctx t vals
+              modifyIORef' (upRemaining up) (\tr -> either (const tr) id (treeRemove tr (eKey e)))
+              pure (Just (vals, Just (old, eKey e)))
+      forM_ proceed $ \(vals, oldInfo) -> do
+        rowId <- readIORef (upRowId up)
+        newKey <- case oldInfo of
+          Just (_, ok) | null (tblPrimaryKey t) -> pure ok
+          _ -> either throwIO pure (storageKey t vals rowId)
+        case oldInfo of
+          Just (_, ok) | ok /= newKey -> writeIORef (upRekeyed up) True >> writeIORef (upPaired up) False
+          _ -> pure ()
+        when (isNothing oldInfo && null (tblPrimaryKey t)) $ writeIORef (upRowId up) (rowId + 1)
+        case oldInfo of
+          Nothing -> do
+            modifyIORef' (upInserts up) ((vals, newKey) :)
+            cs <- stageIndexChanges (upFns up) Nothing (Just (vals, newKey))
+            modifyIORef' (upAddChanges up) (cs :)
+          Just (old, ok) -> do
+            modifyIORef' (upUpdates up) ((vals, ok, newKey) :)
+            cs <- stageIndexChanges (upFns up) (Just (old, ok)) (Just (vals, newKey))
+            modifyIORef' (upUpdChanges up) (cs :)
+        forM_ (upArbiters up) $ \ar -> do
+          k <- arbiterKey t ar vals
+          forM_ k $ \key -> modifyIORef' (arAffected ar) (M.insert key ())
+        retAdd ret (fmap fst oldInfo) (Just vals)
+
+upsertFinish :: QCtx -> Upsert -> IO Table
+upsertFinish ctx up = do
+  let t = upTable up
+      m = qcMeter ctx
+  inserts <- reverse <$> readIORef (upInserts up)
+  updates <- reverse <$> readIORef (upUpdates up)
+  if null inserts && null updates
+    then pure t
+    else do
+      rekeyed <- readIORef (upRekeyed up)
+      remaining <- readIORef (upRemaining up)
+      phys0 <- if rekeyed then either throwIO pure (foldM (\tr (_, ok, _) -> treeRemove tr ok) (tblRows t) updates) else pure (tblRows t)
+      let staged = [(v, k) | (v, k) <- inserts] ++ [(v, k) | (v, _, k) <- updates]
+      (_, phys) <- foldM (\(tr, ph) (vals, key) -> do
+          when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName (tblName t) ++ "\""))
+          row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
+          tr' <- either throwIO pure (treePut tr (Entry key row))
+          ph' <- either throwIO pure (treePut ph (Entry key row))
+          pure (tr', ph')) (remaining, phys0) staged
+      rowId <- readIORef (upRowId up)
+      paired <- readIORef (upPaired up)
+      adds <- perIndex (length (tblIndexes t)) . reverse <$> readIORef (upAddChanges up)
+      upds <- perIndex (length (tblIndexes t)) . reverse <$> readIORef (upUpdChanges up)
+      ixs <- forM (zip3 (tblIndexes t) adds upds) $ \(ix, add, upd) -> do
+        let putAll tr cs = foldM (\x (IxChange _ n _) -> maybe (Right x) (\k -> treePut x (Entry k (Row []))) n) tr cs
+            pairedOn tr = foldM (\x (IxChange o n _) -> do
+                                    x1 <- maybe (Right x) (treeRemove x) o
+                                    maybe (Right x1) (\k -> treePut x1 (Entry k (Row []))) n) tr upd
+        if paired && not (ixUnique ix)
+          then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn)
+          else do
+            removed <- either throwIO pure (foldM (\x (IxChange o _ _) -> maybe (Right x) (treeRemove x) o) (ixTree ix) upd)
+            v1 <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) ix {ixTree = removed} add
+            v2 <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) v1 upd
+            if paired then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn) else pure v2
+      pure t {tblRows = phys, tblNextRowId = rowId, tblIndexes = ixs}
+
+identityAlways :: Column -> SqlError
+identityAlways c = sqlError "428C9" ("cannot insert a non-DEFAULT value into column \"" ++ colName c ++ "\"")
 
 -- | Validate and store one row: NOT NULL, CHECK, primary-key and unique-index uniqueness.
 insertRow :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO Table

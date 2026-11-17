@@ -427,7 +427,7 @@ lookup' r parts wholeRow
                     Just e -> do
                       writeIORef (rOuterReference r) True
                       modifyIORef' (rOuterReads r) (+ 1)
-                      rOnCorrelated r
+                      rOnCorrelated outer
                       pure (Just e)
                     Nothing -> finish prefixKnown
                 _ -> finish prefixKnown
