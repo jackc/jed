@@ -42,6 +42,18 @@ library
         Jed.Lz4
         Jed.Zone
         Jed.Render
+        Jed.Collation
+        Jed.Env
+        Jed.Meter
+        Jed.Gen.Costs
+        Jed.Gen.Estimator
+        Jed.Gen.Scalars
+        Jed.Gen.Functions
+        Jed.Gen.SqlStates
+        Jed.Gen.DatetimeUnits
+        Jed.JsonCore
+        Jed.Compare
+        Jed.Casts
     build-depends:
         unix,
         stm
