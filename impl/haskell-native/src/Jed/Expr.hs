@@ -160,7 +160,7 @@ data Hooks = Hooks
   , hkArrayCtor :: Resolver -> [Expr] -> Maybe Statement -> Maybe SqlType -> IO Expression
   , hkAccess :: Resolver -> Expr -> [Subscript] -> IO Expression
   , hkQuantArray :: Resolver -> String -> Expr -> String -> Expr -> IO Expression
-  , hkRowCtor :: Resolver -> [Expr] -> Maybe SqlType -> IO Expression
+  , hkRowCtor :: Resolver -> [Expr] -> Maybe SqlType -> Bool -> IO Expression -- ^ explicit cast context
   , hkField :: Resolver -> Expr -> Maybe Name -> IO Expression
   , hkTemporal :: String -> Expression -> Expression -> IO (Maybe Expression)
   , hkNegInterval :: Expression -> IO Expression
@@ -181,7 +181,7 @@ noHooks =
     , hkArrayCtor = \_ _ _ _ -> throwIO (featureNotSupported "arrays are not implemented yet")
     , hkAccess = \_ _ _ -> throwIO (featureNotSupported "array subscripts are not implemented yet")
     , hkQuantArray = \_ _ _ _ _ -> throwIO (featureNotSupported "ANY/ALL is not implemented yet")
-    , hkRowCtor = \_ _ _ -> throwIO (featureNotSupported "row constructors are not implemented yet")
+    , hkRowCtor = \_ _ _ _ -> throwIO (featureNotSupported "row constructors are not implemented yet")
     , hkField = \_ _ _ -> throwIO (featureNotSupported "field selection is not implemented yet")
     , hkTemporal = \_ _ _ -> pure Nothing
     , hkNegInterval = \_ -> throwIO (featureNotSupported "interval negation is not implemented yet")

@@ -14,7 +14,8 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
-import Data.List (find, nub, sortBy, sortOn)
+import Data.Bits ((.&.), (.|.))
+import Data.List (find, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
@@ -64,7 +65,8 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     readOnly <- readIORef (txReadOnly tx)
     when (isJust working && readOnly && writes stmt) $ throwIO (sqlError "25006" "cannot execute statement in a read-only transaction")
     inits <- newIORef []
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits
+    deps <- newIORef []
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -88,6 +90,10 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SUpdate {} -> update ctx base stmt
       SDelete {} -> delete ctx base stmt
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
+      SCreateView {} -> (,) noRows <$> createView ctx base stmt
+      SDropView names ifExists cascade -> (,) noRows <$> dropViews base (map last names) ifExists cascade
+      SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
+      SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists _ -> (,) noRows <$> dropIndexes base names ifExists
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
@@ -321,7 +327,7 @@ validateDefault e0 = go (unwrap e0)
       mapM_ go (children e)
 
 dropTables :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
-dropTables snap names ifExists _ = do
+dropTables snap names ifExists cascade = do
   let ns = nub (map last names)
   forM_ ns $ \n -> case lookupTable snap n of
     Just _ -> pure ()
@@ -330,7 +336,142 @@ dropTables snap names ifExists _ = do
           throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a table"))
       | ifExists -> pure ()
       | otherwise -> throwIO (undefinedTable ("table \"" ++ n ++ "\" does not exist"))
-  pure (foldl (flip dropTable) snap ns)
+  let dependents = [viewName v | v <- M.elems (snViews snap), any (\(k, d) -> k == 0 && d `elem` ns) (viewDeps v)]
+  snap' <-
+    if null dependents
+      then pure snap
+      else if cascade then dropViews snap dependents False True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
+  pure (foldl (flip dropTable) snap' ns)
+
+-- Views and composite types ------------------------------------------------------------------------
+
+createView :: QCtx -> Snapshot -> Statement -> IO Snapshot
+createView ctx snap st = do
+  let name = last (cvName st)
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("view name \"" ++ name ++ "\" is reserved"))
+  let taken = relationTaken snap name
+  if taken && cvIfNotExists st
+    then pure snap
+    else do
+      when (writes (cvQuery st)) $ throwIO (featureNotSupported "views must not contain data-modifying statements in WITH")
+      writeIORef (qcDeps ctx) []
+      p <- planStatement ctx (cvQuery st)
+      deps <- nub . reverse <$> readIORef (qcDeps ctx)
+      flags <- parseViewOptions (cvOptions st)
+      when (cvCheckOption st /= 0 && (flags .&. 12) /= 0) $ throwIO (sqlError "22023" "check option specified more than once")
+      let checkOption
+            | cvCheckOption st /= 0 = cvCheckOption st
+            | flags .&. 4 /= 0 = 1
+            | flags .&. 8 /= 0 = 2
+            | otherwise = 0
+          types = plTypes p
+      when (length (cvColumns st) > length types) $ throwIO (syntaxError "CREATE VIEW specifies more column names than columns")
+      let names = [if i < length (cvColumns st) then cvColumns st !! i else plNames p !! i | i <- [0 .. length types - 1]]
+      forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
+      forM_ types $ \t -> when (tKind t == KRecord || (tKind t == KArray && fmap tKind (tElement t) == Just KRecord)) $ throwIO (sqlError "42P16" "column has pseudo-type record")
+      when (null names) $ throwIO (featureNotSupported "views must have at least one column")
+      cols <-
+        if taken
+          then do
+            unless (cvReplace st) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+            prev <- maybe (throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))) pure (M.lookup name (snViews snap))
+            when (length names < length (viewColumns prev)) $ throwIO (sqlError "42P16" "cannot drop columns from view")
+            forM_ (zip names (viewColumns prev)) $ \(n, vc) -> when (n /= vcName vc) $ throwIO (sqlError "42P16" ("cannot change name of view column \"" ++ vcName vc ++ "\" to \"" ++ n ++ "\""))
+            pure (zipWith (\n i -> ViewColumn n (if i < length (viewColumns prev) then vcDefault (viewColumns prev !! i) else Nothing)) names [0 ..])
+          else pure [ViewColumn n Nothing | n <- names]
+      let v = View name cols (cvDefinition st) (cvQuery st) deps checkOption (flags .&. 3)
+          snap' = snap {snViews = M.insert name v (snViews snap)}
+      when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))
+      pure snap'
+
+viewCycle :: Snapshot -> Name -> Name -> [Name] -> Bool
+viewCycle snap start cur visited
+  | cur `elem` visited = False
+  | otherwise = case M.lookup cur (snViews snap) of
+      Nothing -> False
+      Just v -> or [d == start || viewCycle snap start d (cur : visited) | (1, d) <- viewDeps v]
+
+parseViewOptions :: [(Name, String)] -> IO Int
+parseViewOptions opts = foldM step 0 (zip [0 :: Int ..] opts)
+  where
+    step flags (i, (n, raw)) = do
+      when (n `elem` map fst (take i opts)) $ throwIO (sqlError "22023" ("parameter \"" ++ n ++ "\" specified more than once"))
+      let v = map toLowerC raw
+      if n == "check_option"
+        then case v of
+          "local" -> pure (flags .|. 4)
+          "cascaded" -> pure (flags .|. 8)
+          _ -> throwIO (sqlError "22023" "invalid value for enum option \"check_option\"")
+        else do
+          bit <- case n of
+            "security_barrier" -> pure 1
+            "security_invoker" -> pure 2
+            _ -> throwIO (sqlError "22023" ("unrecognized parameter \"" ++ n ++ "\""))
+          let yes = v == "1" || v == "on" || (not (null v) && (v `isPrefixOf` "true" || v `isPrefixOf` "yes"))
+              no = v == "0" || (not (null v) && (v `isPrefixOf` "false" || v `isPrefixOf` "no")) || (length v >= 2 && v `isPrefixOf` "off")
+          unless (yes || no) $ throwIO (sqlError "22023" ("invalid value for boolean option \"" ++ n ++ "\""))
+          pure (if yes then flags .|. bit else flags)
+    toLowerC c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+
+dropViews :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
+dropViews snap names ifExists cascade = do
+  drops0 <- fmap concat . forM names $ \n -> do
+    when (M.member n (snTables snap)) $ throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a view"))
+    if M.member n (snViews snap)
+      then pure [n]
+      else if ifExists then pure [] else throwIO (undefinedTable ("view \"" ++ n ++ "\" does not exist"))
+  let close ds =
+        let more = [viewName v | v <- M.elems (snViews snap), viewName v `notElem` ds, any (\(k, d) -> k == 1 && d `elem` ds) (viewDeps v)]
+         in if null more then pure ds else if cascade then close (ds ++ more) else throwIO (sqlError "2BP01" ("cannot drop view " ++ head ds ++ " because other objects depend on it"))
+  drops <- close (nub drops0)
+  pure snap {snViews = foldr M.delete (snViews snap) drops}
+
+createType :: QCtx -> Snapshot -> Name -> [ColumnDef] -> IO Snapshot
+createType ctx snap name defs = do
+  let builtin = either (const False) (const True) (namedType name)
+  when (M.member name (snTypes snap) || builtin) $ throwIO (sqlError "42710" ("type \"" ++ name ++ "\" already exists"))
+  frame <- newFrame
+  r <- newResolver [] [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  fields <-
+    foldM
+      ( \acc d -> do
+          when (cdName d `elem` map fieldName acc) $ throwIO (sqlError "42701" ("attribute \"" ++ cdName d ++ "\" specified more than once"))
+          notNull <- foldM (\nn c -> case conKind c of
+                                "not_null" -> pure True
+                                "null" -> pure nn
+                                _ -> throwIO (featureNotSupported "composite type attributes cannot have constraints")) False (cdConstraints d)
+          t <- resolveType r (cdType d)
+          pure (acc ++ [TField (cdName d) t notNull])
+      )
+      []
+      defs
+  let t = tComposite name fields
+  when (compositeDepth t > 32) $ throwIO (sqlError "54001" "composite type nesting exceeds 32 levels")
+  pure snap {snTypes = M.insert name t (snTypes snap)}
+
+compositeDepth :: SqlType -> Int
+compositeDepth t = case tKind t of
+  KArray -> maybe 0 compositeDepth (tElement t)
+  KComposite -> 1 + maximum (0 : map (compositeDepth . fieldType) (tFields t))
+  _ -> 0
+
+typeDependsOn :: Name -> SqlType -> Bool
+typeDependsOn n t = case tKind t of
+  KArray -> maybe False (typeDependsOn n) (tElement t)
+  KComposite -> tName t == Just n || any (typeDependsOn n . fieldType) (tFields t)
+  _ -> False
+
+dropTypes :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
+dropTypes snap0 names ifExists cascade = foldM one snap0 names
+  where
+    one snap n
+      | not (M.member n (snTypes snap)) = if ifExists then pure snap else throwIO (sqlError "42704" ("type \"" ++ n ++ "\" does not exist"))
+      | otherwise = do
+          let used = any (any (typeDependsOn n . colType) . tblColumns) (M.elems (snTables snap)) || any (\t -> tName t /= Just n && typeDependsOn n t) (M.elems (snTypes snap))
+          when used $ throwIO (sqlError (if cascade then "0A000" else "2BP01") ("cannot drop type " ++ n ++ " because other objects depend on it"))
+          let views = [viewName v | v <- M.elems (snViews snap), (3, n) `elem` viewDeps v]
+          snap' <- if null views then pure snap else if cascade then dropViews snap views False True else throwIO (sqlError "2BP01" ("cannot drop type " ++ n ++ " because other objects depend on it"))
+          pure snap' {snTypes = M.delete n (snTypes snap')}
 
 -- DML --------------------------------------------------------------------------------------------
 

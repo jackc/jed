@@ -23,7 +23,7 @@ module Jed.Catalog
   ) where
 
 import qualified Data.Map.Strict as M
-import Jed.Ast (Expr, Name)
+import Jed.Ast (Expr, Name, Statement)
 import Jed.Expr
 import Jed.Storage.Tree
 import Jed.Types
@@ -105,6 +105,8 @@ data View = View
   { viewName :: Name
   , viewColumns :: [ViewColumn]
   , viewDefinition :: String
+  , viewQuery :: Statement
+  , viewDeps :: [(Int, Name)] -- ^ (0 table, 1 view, 3 type)
   , viewCheckOption :: Int
   , viewFlags :: Int
   }

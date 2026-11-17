@@ -260,7 +260,7 @@ resolveInner r syntax context = case syntax of
     pure e
   Quantified op s q (Just arr) Nothing -> hkQuantArray (rHooks r) r op s q arr
   Quantified op s q _ (Just st) -> hkQuantified (rHooks r) r op s q st
-  RowCtor vs -> hkRowCtor (rHooks r) r vs context
+  RowCtor vs -> hkRowCtor (rHooks r) r vs context False
   Field b n -> hkField (rHooks r) r b n
   Access b subs -> hkAccess (rHooks r) r b subs
   Lit k text -> literal r k text context
@@ -465,7 +465,7 @@ castExpr r value tn = do
   case value of
     Lit LString t | tKind target == KDate && isClockDate t -> pure (dateLiteralExpr t)
     RowCtor _ | isComposite target -> do
-      v <- hkRowCtor (rHooks r) r (case value of RowCtor vs -> vs; _ -> []) (Just target)
+      v <- hkRowCtor (rHooks r) r (case value of RowCtor vs -> vs; _ -> []) (Just target) True
       pure (mkExpr target (\m -> operation m >> exRun v m)) {exConstant = exConstant v}
     _ -> do
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False

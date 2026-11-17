@@ -15,9 +15,10 @@ module Jed.Query
   , resolveAssignment
   , tableRowValues
   , aggregateNames
+  , recordDep
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (catch, throwIO)
 import Control.Monad (foldM, forM, forM_, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -71,7 +72,11 @@ data QCtx = QCtx
   , qcOuter :: Maybe Resolver
   , qcHooksFor :: QCtx -> Hooks
   , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ uncorrelated subqueries, folded once at plan setup
+  , qcDeps :: IORef [(Int, Name)] -- ^ relations and types the plan bound (0 table, 1 view, 3 type)
   }
+
+recordDep :: QCtx -> Int -> Name -> IO ()
+recordDep ctx k n = modifyIORef' (qcDeps ctx) ((k, n) :)
 
 -- | Run every registered initplan not yet run, in registration order (cost.md §3 "Subqueries").
 runInits :: QCtx -> Meter -> IO ()
@@ -138,8 +143,59 @@ baseHooks ctx h =
   h
     { hkSubquery = \r syn st isExists -> subqueryExpr ctx r st isExists
     , hkMembership = \r subj st neg -> membershipExpr ctx r subj st neg
-    , hkNamedType = \n -> pure (M.lookup n (snTypes (qcSnapshot ctx)))
+    , hkRowCtor = rowConstructor
+    , hkField = fieldSelect
+    , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
+        Just t -> recordDep ctx 3 n >> pure (Just t)
+        Nothing -> pure Nothing
     }
+
+-- | ROW(...) / (a, b): an anonymous record, or the named composite its context supplies.
+rowConstructor :: Resolver -> [Expr] -> Maybe SqlType -> Bool -> IO Expression
+rowConstructor r vals context explicit = do
+  let named = maybe False (\t -> tKind t == KComposite) context
+      ctxFields = maybe [] tFields context
+      cannotCast = sqlError "42846" "cannot cast type record to composite type"
+  when (named && length ctxFields /= length vals) $ throwIO cannotCast
+  parts <- forM (zip [0 :: Int ..] vals) $ \(i, v) -> do
+    let wanted = if named then Just (fieldType (ctxFields !! i)) else Nothing
+    e0 <-
+      ( case wanted of
+          Nothing -> resolve r v Nothing
+          Just w -> if explicit then resolve r v (Just w) else resolveAssignment r v w
+        )
+        `catch` \(err :: SqlError) -> if errCode err `elem` ["42804", "0A000"] then throwIO cannotCast else throwIO err
+    let e = if tKind (exType e0) == KUnknown then constExpr (nullOf (fromMaybe tText wanted)) else e0
+    forM_ wanted $ \w -> unless (castAllowed (exType e) w) $ throwIO cannotCast
+    pure (e, TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
+  let ty = if named then fromMaybe (tRecord []) context else tRecord (map snd parts)
+      es = map fst parts
+  pure
+    (mkExpr ty $ \m -> do
+        operation m
+        vs <- forM (zip es (tFields ty)) $ \(e, f) -> do
+          v <- exRun e m
+          castValue (Just m) v (fieldType f)
+        pure (vRow ty vs))
+      {exConstant = all exConstant es}
+
+-- | (expr).field over a composite value.
+fieldSelect :: Resolver -> Expr -> Maybe Name -> IO Expression
+fieldSelect r base name = do
+  b <- resolve r base Nothing
+  unless (tKind (exType b) `elem` [KComposite, KRecord]) $ throwIO (sqlError "42809" "column notation .field applied to a type that is not a composite type")
+  case name of
+    Nothing -> throwIO (featureNotSupported "row expansion (.*) is not allowed here")
+    Just n -> case lookup n (zip (map fieldName (tFields (exType b))) [0 :: Int ..]) of
+      Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" not found in data type " ++ typeName (exType b)))
+      Just i -> do
+        let ty = fieldType (tFields (exType b) !! i)
+        pure
+          (mkExpr ty $ \m -> do
+              operation m
+              v <- exRun b m
+              pure (if isNull v then nullOf ty else rowOf v !! i))
+            {exConstant = exConstant b}
 
 -- | A nested query's context: its resolver's outer scope is the referencing resolver.
 nestedCtx :: QCtx -> Resolver -> QCtx
@@ -298,6 +354,7 @@ planFrom ctx from = case from of
         pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label])
       _ -> case lookupTable (qcSnapshot ctx) name of
         Just t -> do
+          recordDep ctx 0 name
           let label = fromMaybe name alias
           when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
           let names = cols ++ drop (length cols) (map colName (tblColumns t))
@@ -305,12 +362,16 @@ planFrom ctx from = case from of
           pure (Rel bs (scanTable t) (Just (t, alias)) [label])
         Nothing -> case M.lookup name (snViews (qcSnapshot ctx)) of
           Just v -> do
-            st <- either throwIO pure (parseViewBody (viewDefinition v))
-            p <- planStatement ctx {qcCtes = M.empty} st
+            recordDep ctx 1 name
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v)
             let label = fromMaybe name alias
-                names0 = zipWith (\vc n -> if null (vcName vc) then n else vcName vc) (viewColumns v ++ repeat (ViewColumn "" Nothing)) (plNames p)
+                n = length (viewColumns v)
+                names0 = map vcName (viewColumns v)
                 names = cols ++ drop (length cols) names0
-            pure (Rel [(binding [label] n t') {bColl = collAsColumn c} | (n, t', c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing [label])
+            when (length cols > n) $ throwIO (sqlError "42P10" "view has fewer columns than aliases specified")
+            -- a frozen star list: columns added to a base table later stay out of the view
+            let run m sink = plRun p m (\row -> sink (take n row))
+            pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label])
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
   FDerived st alias cols _ -> do
     p <- planStatement ctx {qcOuter = Nothing} st
@@ -328,9 +389,6 @@ planFrom ctx from = case from of
         pure rel {relBindings = [b {bQualifier = [a], bName = n} | (b, n) <- zip (relBindings rel) names], relLabels = [a], relTable = Nothing}
   FFunction _ _ _ _ _ -> throwIO (featureNotSupported "table functions are not implemented yet")
   FJsonTable _ -> throwIO (featureNotSupported "JSON_TABLE is not implemented yet")
-
-parseViewBody :: String -> Result Statement
-parseViewBody _ = Left (featureNotSupported "views are not implemented yet")
 
 runCte :: CteDef -> Meter -> ([Value] -> IO Bool) -> IO ()
 runCte cte m sink = plRun (cdPlan cte) m sink
