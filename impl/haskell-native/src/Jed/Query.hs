@@ -676,11 +676,22 @@ flattenFrom (f : fs) = do
       FJoin l rgt kind _ _ _ -> kind `elem` ["right", "full"] || hasRightFull l || hasRightFull rgt
       _ -> False
 
+isJoinFrom :: From -> Bool
+isJoinFrom = \case
+  FJoin {} -> True
+  _ -> False
+
 -- | Plan each FROM input, resolve each join's ON (or USING/NATURAL equalities) over the inputs to
 -- its left and itself, and build the combined bindings.
 planMultiFrom :: QCtx -> Frame -> [From] -> [(String, Maybe Expr, [Name], Bool)] -> IO (Rel, [LeafIn], [[(Index, Maybe Expression)]], [EdgeIn])
 planMultiFrom ctx frame froms edgeSyn = do
-  rels <- mapM (planFrom ctx) froms
+  rels <- forM froms $ \f -> case f of
+    -- a parenthesized join is one derived input whose body is `SELECT *` over it (grammar.md §15)
+    FGrouped inner Nothing [] | isJoinFrom inner -> do
+      shapeRel <- planFrom ctx f
+      p <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [inner] [] Nothing [] [] False))
+      pure shapeRel {relRun = plRun p, relNode = plExplain p, relTable = Nothing}
+    _ -> planFrom ctx f
   let labelsSeen = scanl (++) [] (map relLabels rels)
   forM_ (zip (tail rels) (tail labelsSeen)) $ \(rl, seen) ->
     forM_ (relLabels rl) $ \lab -> when (lab `elem` seen) $ throwIO (sqlError "42712" ("table name \"" ++ lab ++ "\" specified more than once"))

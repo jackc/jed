@@ -95,14 +95,17 @@ constSource :: (Int -> Bool) -> SqlType -> Expression -> Bool
 constSource sibling t e = case (exFolded e, exNode e) of
   (Just v, _) -> isNull v || familyMatch (vType v)
   (_, NParam _ _) -> True
-  (_, NOuter _) -> True
-  (_, NColumn i) -> sibling i
+  (_, NOuter x) -> promoted (exType x)
+  (_, NColumn i) -> sibling i && promoted (exType e)
   _ -> False
   where
+    -- a literal must be of the key's own family; a column source may be a promoted numeric
     familyMatch vt
-      | isInteger t = isInteger vt || tKind vt == KDecimal
-      | tKind t == KDecimal = isInteger vt || tKind vt == KDecimal
+      | isInteger t = isInteger vt
       | isFloat t = tKind vt == tKind t
+      | otherwise = tKind vt == tKind t
+    promoted vt
+      | isInteger t || tKind t == KDecimal = isInteger vt || tKind vt == KDecimal
       | otherwise = tKind vt == tKind t
 
 siblingSource :: Expression -> Bool
