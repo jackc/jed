@@ -343,6 +343,64 @@ dropTables snap names ifExists cascade = do
       else if cascade then dropViews snap dependents False True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
   pure (foldl (flip dropTable) snap' ns)
 
+-- RETURNING ---------------------------------------------------------------------------------------
+
+-- | A RETURNING projection, resolved before the mutation and evaluated over every changed row once
+-- the statement has succeeded (Java Returning).
+data Ret = Ret
+  { rtNames :: [String]
+  , rtExprs :: [Expression]
+  , rtFrame :: Frame
+  , rtBaseOld :: Bool
+  , rtOldVis :: Bool
+  , rtNewVis :: Bool
+  , rtNulls :: [Value]
+  , rtPending :: IORef [([Value], [Value])]
+  , rtResolver :: Resolver
+  }
+
+newReturning :: QCtx -> Table -> Maybe Name -> Maybe Returning -> Bool -> IO (Maybe Ret)
+newReturning _ _ _ Nothing _ = pure Nothing
+newReturning ctx t alias (Just ret) baseOld = do
+  let target = fromMaybe (tblName t) alias
+      oldA = retOld ret
+      newA = retNew ret
+      oldRenamed = oldA /= "old"
+      newRenamed = newA /= "new"
+  when ((oldRenamed && oldA == target) || (newRenamed && newA == target) || (oldRenamed && newRenamed && oldA == newA)) $
+    throwIO (sqlError "42712" "table name specified more than once")
+  let oldVis = target /= oldA && not (newRenamed && newA == oldA)
+      newVis = target /= newA && not (oldRenamed && oldA == newA)
+      colBindings q = [(binding [q] (colName c) (colType c)) {bQualifiedOnly = True, bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone} | c <- tblColumns t]
+      bs = tableBindings t alias ++ (if oldVis then colBindings oldA else []) ++ (if newVis then colBindings newA else [])
+  frame <- newFrame
+  r <- newResolver (qcArgs ctx) bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  parts <- fmap concat . forM (retItems ret) $ \it -> case itemExpr it of
+    Star q -> do
+      let qual = if null q then target else last q
+      unless (qual == target || (oldVis && qual == oldA) || (newVis && qual == newA)) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ qual ++ "\""))
+      forM (tblColumns t) $ \c -> (,) (colName c) <$> resolve r (ColName [qual, colName c]) Nothing
+    e -> do
+      x <- resolve r e Nothing
+      pure [(fromMaybe (outputName e) (itemAlias it), x)]
+  pending <- newIORef []
+  pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r))
+
+retAdd :: Maybe Ret -> Maybe [Value] -> Maybe [Value] -> IO ()
+retAdd Nothing _ _ = pure ()
+retAdd (Just rt) old new = modifyIORef' (rtPending rt) ((fromMaybe (rtNulls rt) old, fromMaybe (rtNulls rt) new) :)
+
+retFinish :: Meter -> Maybe Ret -> IO ExecResult
+retFinish _ Nothing = pure (ExecResult [] [] [])
+retFinish m (Just rt) = do
+  pending <- reverse <$> readIORef (rtPending rt)
+  rows <- forM pending $ \(old, new) -> do
+    setFrame (rtFrame rt) ((if rtBaseOld rt then old else new) ++ (if rtOldVis rt then old else []) ++ (if rtNewVis rt then new else []))
+    charge m costRowProduced
+    guard m
+    mapM (\e -> exRun e m) (rtExprs rt)
+  pure (ExecResult (rtNames rt) (map exType (rtExprs rt)) rows)
+
 -- Views and composite types ------------------------------------------------------------------------
 
 createView :: QCtx -> Snapshot -> Statement -> IO Snapshot
@@ -498,6 +556,7 @@ insert ctx snap st = do
   when (length (nub targets) /= length targets) $ throwIO (sqlError "42701" "column specified more than once")
   frame <- newFrame
   r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  ret <- newReturning ctx t (insAlias st) (insReturning st) False
   let m = qcMeter ctx
       cols = tblColumns t
   candidates <- case insQuery st of
@@ -529,9 +588,9 @@ insert ctx snap st = do
         setFrame sframe row
         mapM (\e -> exRun e m) projection
   fns <- indexKeyFns ctx t
-  (t', n) <- foldM (\(tb, k) vals -> do tb' <- insertRow ctx fns tb vals; pure (tb', k + 1 :: Int)) (t, 0) candidates
-  let _ = n
-  pure (ExecResult [] [] [], putTable t' snap)
+  t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; retAdd ret Nothing (Just vals); pure tb') t candidates
+  out <- retFinish m ret
+  pure (out, putTable t' snap)
 
 -- | Validate and store one row: NOT NULL, CHECK, primary-key and unique-index uniqueness.
 insertRow :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO Table
@@ -722,9 +781,13 @@ dropIndexes snap0 names ifExists = foldM one snap0 (map last names)
           throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because constraint " ++ n ++ " on table " ++ tblName t ++ " requires it"))
         pure (putTable t {tblIndexes = filter ((/= n) . ixName) (tblIndexes t)} snap)
 
--- | The rows a DELETE/UPDATE target scan visits: full scan with page block + per-row reads + WHERE.
-targetScan :: QCtx -> Table -> Maybe Name -> Maybe Expr -> IO ([(B.ByteString, [Value], Row)], Frame, Resolver)
-targetScan ctx t alias wh = do
+-- | A DELETE/UPDATE target: resolve the WHERE predicate over the table's columns, run initplans,
+-- then stream the scan (page block first, one storage_row_read per row, then the filter) calling
+-- the visitor for each accepted row (cost.md §3).
+data Target = Target {tgFrame :: Frame, tgResolver :: Resolver, tgPred :: Maybe Expression, tgContradiction :: Bool}
+
+targetPlan :: QCtx -> Table -> Maybe Name -> Maybe Expr -> IO Target
+targetPlan ctx t alias wh = do
   frame <- newFrame
   r <- newResolver (qcArgs ctx) (tableBindings t alias) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
   pred' <- forM wh $ \w -> do
@@ -734,84 +797,152 @@ targetScan ctx t alias wh = do
     writeIORef (rFold r) old
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
-  let m = qcMeter ctx
-      contradiction = case pred' of
+  let contradiction = case pred' of
         Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
         _ -> False
+  pure (Target frame r pred' contradiction)
+
+targetScan :: QCtx -> Table -> Target -> (Entry -> [Value] -> IO ()) -> IO ()
+targetScan ctx t tg visit = do
+  let m = qcMeter ctx
   runInits ctx m
-  if contradiction
-    then pure ([], frame, r)
-    else do
-      chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
-      hits <- fmap concat . forM (treeEntries (tblRows t)) $ \e -> do
-        chargeN m costStorageRowRead
-        vals <- tableRowValues t e
-        setFrame frame vals
-        ok <- case pred' of
-          Nothing -> pure True
-          Just p -> do
-            v <- exRun p m
-            pure (not (isNull v) && boolOf v)
-        pure [(eKey e, vals, eRow e) | ok]
-      pure (hits, frame, r)
+  unless (tgContradiction tg) $ do
+    chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
+    guard m
+    forM_ (treeEntries (tblRows t)) $ \e -> do
+      chargeN m costStorageRowRead
+      guard m
+      vals <- tableRowValues t e
+      setFrame (tgFrame tg) vals
+      ok <- case tgPred tg of
+        Nothing -> pure True
+        Just p -> do
+          v <- exRun p m
+          pure (not (isNull v) && boolOf v)
+      when ok (visit e vals)
+
+-- | One staged index edit: the old entry to remove, the new entry to add, and its unique prefix.
+data IxChange = IxChange (Maybe B.ByteString) (Maybe B.ByteString) (Maybe B.ByteString)
+
+stageIndexChanges :: [IxKeyFn] -> Maybe ([Value], B.ByteString) -> Maybe ([Value], B.ByteString) -> IO [Maybe IxChange]
+stageIndexChanges fns old new = forM fns $ \fn -> do
+  o <- maybe (pure Nothing) (\(vs, k) -> fn vs k) old
+  n <- maybe (pure Nothing) (\(vs, k) -> fn vs k) new
+  pure $ case (o, n) of
+    (Nothing, Nothing) -> Nothing
+    (Just (a, _), Just (b, _)) | a == b -> Nothing
+    _ -> Just (IxChange (fmap fst o) (fmap fst n) (n >>= snd))
+
+-- | Apply staged edits in the statement's canonical order (Java IndexMutation.apply): paired
+-- non-unique updates edit in row order; otherwise every removal precedes every insertion, which
+-- validates uniqueness as an end-state rule; a paired unique index keeps the paired physical order.
+applyIndexChanges :: Bool -> Table -> [[IxChange]] -> IO Table
+applyIndexChanges paired t perIndex = do
+  ixs <- forM (zip (tblIndexes t) perIndex) $ \(ix, changes) -> do
+    let tree0 = ixTree ix
+        pairedTree = foldM (\tr (IxChange o n _) -> do
+                                tr1 <- maybe (Right tr) (treeRemove tr) o
+                                maybe (Right tr1) (\k -> treePut tr1 (Entry k (Row []))) n) tree0 changes
+    if paired && not (ixUnique ix)
+      then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree
+      else do
+        removed <- either throwIO pure (foldM (\tr (IxChange o _ _) -> maybe (Right tr) (treeRemove tr) o) tree0 changes)
+        validated <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) ix {ixTree = removed} changes
+        if paired then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree else pure validated
+  pure t {tblIndexes = ixs}
 
 delete :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 delete ctx snap st = do
   t <- tableOf snap (delTable st)
-  (hits, _, _) <- targetScan ctx t (delAlias st) (delWhere st)
+  unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
+  tg <- targetPlan ctx t (delAlias st) (delWhere st)
+  ret <- newReturning ctx t (delAlias st) (delReturning st) True
   fns <- indexKeyFns ctx t
-  t' <-
-    foldM
-      ( \tb (key, vals, _) -> do
-          tree' <- either throwIO pure (treeRemove (tblRows tb) key)
-          ixs <- forM (zip fns (tblIndexes tb)) $ \(fn, ix) -> indexRemove fn ix vals key
-          pure tb {tblRows = tree', tblIndexes = ixs}
-      )
-      t
-      hits
-  pure (ExecResult [] [] [], putTable t' snap)
+  treeRef <- newIORef (tblRows t)
+  changesRef <- newIORef []
+  targetScan ctx t tg $ \e vals -> do
+    cs <- stageIndexChanges fns (Just (vals, eKey e)) Nothing
+    modifyIORef' changesRef (cs :)
+    tr <- readIORef treeRef
+    tr' <- either throwIO pure (treeRemove tr (eKey e))
+    writeIORef treeRef tr'
+    retAdd ret (Just vals) Nothing
+  changes <- reverse <$> readIORef changesRef
+  out <- retFinish (qcMeter ctx) ret
+  if null changes
+    then pure (out, snap)
+    else do
+      tree <- readIORef treeRef
+      t' <- applyIndexChanges False t {tblRows = tree} (perIndex (length (tblIndexes t)) changes)
+      pure (out, putTable t' snap)
+
+perIndex :: Int -> [[Maybe IxChange]] -> [[IxChange]]
+perIndex n rows = [[c | row <- rows, Just c <- [row !! i]] | i <- [0 .. n - 1]]
 
 update :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 update ctx snap st = do
   t <- tableOf snap (updTable st)
+  unless (null (updFrom st)) $ throwIO (featureNotSupported "UPDATE FROM is not implemented yet")
   let cols = tblColumns t
+      m = qcMeter ctx
+  tg <- targetPlan ctx t (updAlias st) (updWhere st)
+  let r = tgResolver tg
   targets <- forM (updAssignments st) $ \(n, e) -> case tableColumnIndex t n of
     Just i -> pure (i, e)
     Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))
-  when (length (nub (map fst targets)) /= length targets) $ throwIO (sqlError "42601" "multiple assignments to same column")
-  (hits, frame, r) <- targetScan ctx t (updAlias st) (updWhere st)
+  forM_ (zip [0 :: Int ..] targets) $ \(k, (i, _)) -> when (i `elem` map fst (take k targets)) $ throwIO (sqlError "42701" ("multiple assignments to same column \"" ++ colName (cols !! i) ++ "\""))
+  assigns <- forM targets $ \(i, e) -> do
+    let c = cols !! i
+        isDefault = case e of
+          Default -> True
+          _ -> False
+    when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
+    (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
+  ret <- newReturning ctx t (updAlias st) (updReturning st) False
   fns <- indexKeyFns ctx t
-  assigns <- forM targets $ \(i, e) -> case e of
-    Default -> (,) i <$> defaultExpr r (cols !! i)
-    ColName ["default"] -> (,) i <$> defaultExpr r (cols !! i)
-    _ -> (,) i <$> resolveAssignment r e (colType (cols !! i))
-  let m = qcMeter ctx
-  -- phase one: compute every new row; phase two: validate and write (all-or-nothing)
-  newRows <- forM hits $ \(key, vals, row) -> do
-    setFrame frame vals
-    news <- forM assigns $ \(i, e) -> (,) i <$> exRun e m
+  let changed = [i `elem` map fst assigns | i <- [0 .. length cols - 1]]
+      pkAssigned = any (`elem` tblPrimaryKey t) (map fst assigns)
+  treeRef <- newIORef (tblRows t)
+  physRef <- newIORef (tblRows t)
+  replRef <- newIORef (M.empty :: M.Map B.ByteString Entry)
+  orderRef <- newIORef []
+  changesRef <- newIORef []
+  targetScan ctx t tg $ \e vals -> do
+    news <- forM assigns $ \(i, ex) -> (,) i <$> exRun ex m
     let vals' = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
-    pure (key, vals, vals', row)
-  t' <-
-    foldM
-      ( \tb (key, vals, vals', row) -> do
-          guard m
-          validateRow ctx tb vals'
-          newKey <- either throwIO pure (storageKey tb vals' 0)
-          let newKey' = if null (tblPrimaryKey tb) then key else newKey
-          tree1 <- either throwIO pure (treeRemove (tblRows tb) key)
-          ixs1 <- forM (zip fns (tblIndexes tb)) $ \(fn, ix) -> indexRemove fn ix vals key
-          when (newKey' /= key && isJust (treeGet tree1 newKey')) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName tb ++ "_pkey\""))
-          ixs2 <- forM (zip fns ixs1) $ \(fn, ix) -> indexInsert fn ix vals' newKey'
-          let changed = [not (valuesEqual a b) || isJust (lookup i assignsIdx) | (i, (a, b)) <- zip [0 :: Int ..] (zip vals vals')]
-              assignsIdx = [(i, ()) | (i, _) <- assigns]
-          row' <- planRow (Just m) pageSizeDefault newKey' vals' (Just row) (Just changed) (tblPrimaryKey tb)
-          tree2 <- either throwIO pure (treePut tree1 (Entry newKey' row'))
-          pure tb {tblRows = tree2, tblIndexes = ixs2}
-      )
-      t
-      newRows
-  pure (ExecResult [] [] [], putTable t' snap)
+    key <- if null (tblPrimaryKey t) then pure (eKey e) else either throwIO pure (storageKey t vals' 0)
+    validateRow ctx t vals'
+    repl <- readIORef replRef
+    when (M.member key repl) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
+    cs <- stageIndexChanges fns (Just (vals, eKey e)) (Just (vals', key))
+    modifyIORef' changesRef (cs :)
+    modifyIORef' treeRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
+    when pkAssigned $ modifyIORef' physRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
+    row' <- planRow (Just m) pageSizeDefault key vals' (Just (eRow e)) (Just changed) (tblPrimaryKey t)
+    writeIORef replRef (M.insert key (Entry key row') repl)
+    modifyIORef' orderRef (key :)
+    retAdd ret (Just vals) (Just vals')
+  order <- reverse <$> readIORef orderRef
+  repl <- readIORef replRef
+  forM_ order $ \k -> do
+    let entry = repl M.! k
+    tr <- readIORef treeRef
+    when (isJust (treeGet tr k)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
+    tr' <- either throwIO pure (treePut tr entry)
+    writeIORef treeRef tr'
+    ph <- readIORef physRef
+    ph' <- either throwIO pure (treePut ph entry)
+    writeIORef physRef ph'
+  changes <- reverse <$> readIORef changesRef
+  if null order
+    then do
+      out <- retFinish m ret
+      pure (out, snap)
+    else do
+      phys <- readIORef physRef
+      t' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} (perIndex (length (tblIndexes t)) changes)
+      out <- retFinish m ret
+      pure (out, putTable t' snap)
 
 _unused :: (Int64, Maybe Int)
 _unused = (0, find (const True) [])
