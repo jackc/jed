@@ -31,7 +31,7 @@ the spec, then the cores.
 - **Go is pure Go: no cgo, no FFI.**
 - Other languages (wrapped or native) and the rationale: [cores.md](spec/design/cores.md).
 - **Frozen experiments** (`impl/ruby-native`, `impl/swift-native`, `impl/csharp-native`,
-  `impl/java-native`) are opt-in: excluded from normal tests, benchmarks, CI and the website, and
+  `impl/java-native`, `impl/haskell-native`) are opt-in: excluded from normal tests, benchmarks, CI and the website, and
   not updated by new features. **Touch one only when explicitly asked.** Each has its own
   `spec/design/*-native-experiment.md`. Never cite their measurements as general parity.
 

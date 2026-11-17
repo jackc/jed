@@ -23,6 +23,12 @@ failing test the day it is written. Everything below follows from taking that li
 
 ## 1. The principle: a core only earns its place if it can *disagree*
 
+The [native Haskell experiment](haskell-native-experiment.md), authorized 2026-11-17 at
+`b0b51810c` (v55), is the first core chosen to *disagree* rather than to reach a host: its
+non-strict evaluator surfaces spec assumptions about evaluation, error and cost order that every
+eager core satisfies by accident. Findings go to the maintainer; the core matches the supported
+cores until each is decided.
+
 The [native Java experiment](java-native-experiment.md) was authorized 2026-11-14
 at `3e5962f9affc06c768df1688765162a65a893848` (v53), targeting Linux x86-64 and
 Java 25, with matched JDK 28/value-class comparisons. Its frozen correctness and

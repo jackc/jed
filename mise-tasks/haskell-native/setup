@@ -1,0 +1,41 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Explicit opt-in: install the checksum-pinned GHC and cabal for the Haskell experiment"
+require_relative "../../impl/haskell-native/tools/tasks"
+
+H = HaskellNativeTasks
+abort "Haskell setup supports Linux x86-64 only" unless RUBY_PLATFORM.include?("linux") && RUBY_PLATFORM.include?("x86_64")
+FileUtils.mkdir_p(H::DEV)
+File.open(File.join(H::DEV, ".setup.lock"), "w") do |lock|
+  lock.flock(File::LOCK_EX)
+  H::TOOLCHAINS.fetch("artifacts").each do |name, item|
+    destination = H.artifact_dir(name)
+    checksum = item.fetch("sha256")
+    marker = File.join(destination, ".archive.sha256")
+    next if File.file?(marker) && File.read(marker).strip == checksum
+    Dir.mktmpdir("install-", H::DEV) do |temporary|
+      archive = File.join(temporary, item.fetch("url").split("/").last)
+      puts "Downloading #{name} #{item.fetch('version')}"
+      $stdout.flush
+      H.command!("curl", "--fail", "--location", "--retry", "2", "--silent", "--show-error", "--output", archive, item.fetch("url"))
+      abort "SHA-256 mismatch for #{name}; refusing installation" unless Digest::SHA256.file(archive).hexdigest == checksum
+      unpacked = File.join(temporary, "unpacked")
+      FileUtils.mkdir_p(unpacked)
+      FileUtils.rm_rf(destination)
+      case item.fetch("kind")
+      when "ghc-bindist"
+        H.command!("tar", "-xJf", archive, "--strip-components=1", "-C", unpacked)
+        H.command!("./configure", "--prefix=#{destination}", chdir: unpacked)
+        H.command!("make", "install", chdir: unpacked)
+      when "binary"
+        H.command!("tar", "-xJf", archive, "-C", unpacked)
+        FileUtils.mkdir_p(destination)
+        FileUtils.mv(File.join(unpacked, "cabal"), File.join(destination, "cabal"))
+      end
+      File.write(marker, checksum + "\n")
+    end
+  end
+end
+H.command!(File.join(H.ghc_bin, "ghc"), "--version")
+H.command!(H.cabal, "--version")
+puts "Haskell toolchain installed under #{H::DEV}"

@@ -97,3 +97,6 @@
 # artifacts mirror the per-core ignores above; Cargo.lock / package-lock.json ARE committed.
 /migrate/rust/target/
 /migrate/ts/node_modules
+
+# Opt-in native Haskell experiment; toolchain and cabal home live under .dev/.
+/impl/haskell-native/dist-newstyle/

@@ -60,3 +60,8 @@ recorded in its own docs:
   [csharp-native-crypto.md](csharp-native-crypto.md)
 - Java — `org.bouncycastle:bcprov-jdk18on:1.86` for Argon2id only; JDK FFM for host OS calls:
   [java-native-experiment.md](java-native-experiment.md)
+- Haskell (2026-11-17) — the GHC 9.10.3 boot packages (`base`, `bytestring`, `containers`,
+  `array`, `directory`, `filepath`, `unix`, `stm`, `deepseq`, `mtl`/`transformers`); `crypton =
+  2.2.7` under clause 3 for SHA-2/MD5/AES-GCM/HKDF/Argon2id, transitive pins in the committed
+  freeze file; GHC `Integer` (GMP) under decimal arithmetic only:
+  [haskell-native-experiment.md](haskell-native-experiment.md)
