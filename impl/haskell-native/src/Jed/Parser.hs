@@ -2052,8 +2052,9 @@ expression minimum' = expression' minimum' False
 
 expression' :: Int -> Bool -> P Expr
 expression' minimum' stopSimilar = nested $ do
-  left0 <- primary
-  let loop left compared = do
+  (left0, acc0) <- primaryA
+  let loop left compared = loopA left acc0 compared
+      loopA left accessible compared = do
         -- postfix level (80)
         postfixDone <-
           if 80 >= minimum'
@@ -2073,20 +2074,20 @@ expression' minimum' stopSimilar = nested $ do
                           d <- take' "."
                           if d
                             then do
-                              unless (fieldAccessible left) $ syntax "syntax error at or near \".\""
+                              unless (accessible || isField left) $ syntax "syntax error at or near \".\""
                               s <- take' "*"
                               if s then pure (Just (Field left Nothing)) else Just . Field left . Just <$> identifier
                             else pure Nothing
             else pure Nothing
         case postfixDone of
-          Just l' -> loop l' compared
+          Just l' -> loopA l' False compared
           Nothing -> do
             atz <- if 55 >= minimum' then (\a b c -> a && b && c) <$> is "at" <*> ahead 1 "time" <*> ahead 2 "zone" else pure False
             if atz
               then do
                 _ <- advance >> advance >> advance
                 z <- expression 56
-                loop (call "timezone" [z, left]) compared
+                loopA (call "timezone" [z, left]) False compared
               else do
                 nt <- is "not"
                 nxtPred <- or <$> mapM (ahead 1) ["in", "between", "like", "ilike", "similar"]
@@ -2103,13 +2104,11 @@ expression' minimum' stopSimilar = nested $ do
                       when (prec == 35 && compared) $ syntax "syntax error: comparison operators do not associate"
                       setAt (a + if negated then 2 else 1)
                       l' <- infix' opText prec negated left
-                      loop l' (compared || prec == 35)
+                      loopA l' False (compared || prec == 35)
   loop left0 False
 
-fieldAccessible :: Expr -> Bool
-fieldAccessible = \case
-  Paren _ -> True
-  Subquery _ -> True
+isField :: Expr -> Bool
+isField = \case
   Field _ _ -> True
   _ -> False
 
@@ -2230,11 +2229,15 @@ infix' op prec negated left = case op of
     normOp o = if o == "!=" then "<>" else o
 
 primary :: P Expr
-primary = do
+primary = fst <$> primaryA
+
+-- | A primary plus whether it is a field-access base (a parenthesized expression or subquery).
+primaryA :: P (Expr, Bool)
+primaryA = do
   t <- peek
   dotNext <- ahead 1 "."
   if
-    | isNameTok t && dotNext -> qualified
+    | isNameTok t && dotNext -> (\e -> (e, False)) <$> qualified
     | tokIs "(" t -> do
         _ <- advance
         eqs <- expressionQueryStart
@@ -2242,7 +2245,7 @@ primary = do
           then do
             q <- readQuery
             expect ")"
-            pure (Subquery q)
+            pure (Subquery q, True)
           else do
             e <- expression 0
             c <- take' ","
@@ -2250,11 +2253,11 @@ primary = do
               then do
                 rest <- sepBy1 (expression 0)
                 expect ")"
-                pure (RowCtor (e : rest))
+                pure (RowCtor (e : rest), False)
               else do
                 expect ")"
-                pure (Paren e)
-    | otherwise -> primaryWord t
+                pure (e, True)
+    | otherwise -> (\e -> (e, False)) <$> primaryWord t
   where
     qualified = do
       f <- identifier

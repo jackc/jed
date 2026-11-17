@@ -1,0 +1,206 @@
+-- | The shared corpus harness contract (spec/design/conformance.md): one fresh database per file,
+-- record directives applied per record, rows compared by sort mode, costs and metadata checked.
+module Conformance (runFiles) where
+
+import Control.Exception (SomeException, catch, evaluate, throwIO, try)
+import Control.Monad (forM, forM_, unless, when)
+import CorpusFile
+import Data.Char (isSpace, toLower)
+import Data.IORef
+import Data.List (intercalate, isPrefixOf, sort)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isJust)
+import Jed.Engine
+import Jed.Env
+import Jed.Error
+import Jed.Render
+import Jed.Session
+import Jed.Types
+import Jed.Value
+import Jed.Zone
+import System.IO hiding (Handle)
+import Text.Read (readMaybe)
+
+data FileResult = FileResult {frPassed :: Int, frTotal :: Int, frOk :: Bool, frInapplicable :: Bool}
+
+runFiles :: Bool -> [FilePath] -> IO Bool
+runFiles verbose files = do
+  results <- forM files $ \f -> runFile verbose f `catch` \(e :: SomeException) -> do
+    putStrLn ("FAIL " ++ f ++ ": harness error: " ++ take 300 (show e))
+    pure (FileResult 0 1 False False)
+  let applicable = filter (not . frInapplicable) results
+      passedFiles = length (filter frOk applicable)
+      recs = sum (map frPassed applicable)
+      total = sum (map frTotal applicable)
+  putStrLn ("files: " ++ show passedFiles ++ "/" ++ show (length applicable) ++ " passed (" ++ show (length results - length applicable) ++ " inapplicable); records: " ++ show recs ++ "/" ++ show total)
+  pure (passedFiles == length applicable)
+
+readUtf8 :: FilePath -> IO String
+readUtf8 f = do
+  h <- openFile f ReadMode
+  hSetEncoding h utf8
+  s <- hGetContents h
+  _ <- evaluate (length s)
+  hClose h
+  pure s
+
+trim :: String -> String
+trim = f . f where f = reverse . dropWhile isSpace
+
+runFile :: Bool -> FilePath -> IO FileResult
+runFile verbose file = do
+  content <- readUtf8 file
+  let fds = fileDirectives content
+      skipMemory = any (\(k, v) -> k == "skip" && ("memory" `isPrefixOf` v)) fds
+      concurrency = any (\(k, v) -> k == "format" && trim v == "concurrency") fds
+  if skipMemory || concurrency
+    then do
+      when verbose $ putStrLn ("INAPPLICABLE " ++ file)
+      pure (FileResult 0 0 True True)
+    else case readCorpus content of
+      Left e -> do
+        putStrLn ("FAIL " ++ file ++ ": " ++ e)
+        pure (FileResult 0 1 False False)
+      Right recs -> do
+        if any (\(k, _) -> k `elem` ["fixture", "attach", "load-collation"]) fds
+          then do
+            putStrLn ("FAIL " ++ file ++ ": unsupported file directive")
+            pure (FileResult 0 (length recs) False False)
+          else do
+            env <- buildEnvironment file fds
+            db <- newMemoryDatabase env
+            h <- newSession db
+            clockRef <- newIORef Nothing
+            failures <- newIORef (0 :: Int)
+            passed <- newIORef (0 :: Int)
+            forM_ recs $ \r -> do
+              res <- try (runRecord h r) :: IO (Either SomeException ())
+              case res of
+                Right () -> modifyIORef' passed (+ 1)
+                Left e -> do
+                  n <- readIORef failures
+                  when (n == 0 || verbose) $ putStrLn ("FAIL " ++ file ++ ":" ++ show (recLine r) ++ ": " ++ take 160 (oneLine (recSql r)) ++ "\n    " ++ take 400 (show e))
+                  writeIORef failures (n + 1)
+            let _ = clockRef
+            n <- readIORef failures
+            p <- readIORef passed
+            when (n == 0) $ putStrLn ("PASS " ++ file ++ ": " ++ show (length recs) ++ " records")
+            pure (FileResult p (length recs) (n == 0) False)
+  where
+    oneLine = map (\c -> if c == '\n' then ' ' else c)
+
+buildEnvironment :: FilePath -> [(String, String)] -> IO Environment
+buildEnvironment _ _ = pure emptyEnvironment
+
+failH :: String -> IO a
+failH = ioError . userError
+
+runRecord :: Handle -> Record -> IO ()
+runRecord h r = do
+  let ds = recDirectives r
+      get k = M.lookup k ds
+      num k d = fromMaybe d (get k >>= readMaybe . trim)
+      sref = sesSettings (hSession h)
+  zone <- case get "timezone" of
+    Nothing -> pure utcZone
+    Just name -> do
+      env <- readIORef (dbEnv (hDb h))
+      either throwIO pure (envZone env (trim name) False)
+  modifyIORef' sref $ \s ->
+    s
+      { stMaxCost = num "max_cost" 0
+      , stMaxScalarBytes = num "max_scalar_bytes" 0
+      , stMaxQueryMemory = num "max_query_memory_bytes" 0
+      , stWorkMem = num "work_mem" 268435456
+      , stMaxSqlLength = num "max_sql_length" 1048576
+      , stZone = zone
+      , stZoneName = maybe "UTC" trim (get "timezone")
+      , stAllowDdl = get "allow_ddl" /= Just "off"
+      }
+  let header = words (recHeader r)
+      isQuery = take 1 header == ["query"]
+      tags = if isQuery && length header >= 2 then header !! 1 else ""
+      sortMode = if isQuery && length header >= 3 then header !! 2 else "nosort"
+  expectedError <-
+    if isQuery
+      then pure Nothing
+      else case header of
+        ["statement", "ok"] -> pure Nothing
+        ("statement" : "error" : code : _) -> pure (Just code)
+        _ -> failH ("unsupported statement header " ++ recHeader r)
+  params <- case get "params" of
+    Nothing -> pure []
+    Just p | null (trim p) -> pure []
+    Just p -> do
+      res <- runSql h ("SELECT " ++ p) []
+      case qrRows res of
+        [row] -> pure row
+        _ -> failH "parameter expression did not produce one row"
+  outcome <- try (runSql h (recSql r) params) :: IO (Either SqlError QueryResult)
+  case (expectedError, outcome) of
+    (Just code, Left e) -> do
+      unless (errCode e == code) $ failH ("SQLSTATE: expected " ++ code ++ ", got " ++ errCode e ++ " (" ++ errMessage e ++ ")")
+      checkCost (fromIntegral (errCost e))
+    (Just code, Right _) -> failH ("SQLSTATE: expected " ++ code ++ ", got success")
+    (Nothing, Left e) -> failH ("unexpected SQLSTATE " ++ errCode e ++ ": " ++ errMessage e)
+    (Nothing, Right res) -> do
+      checkCost (qrCost res)
+      when isQuery $ do
+        case get "names" of
+          Just ns -> let want = map trim (splitComma ns) in unless (want == qrNames res) $ failH ("names: expected " ++ show want ++ ", got " ++ show (qrNames res))
+          Nothing -> pure ()
+        case get "types" of
+          Just ts -> let want = map trim (splitComma ts); got = map resultTypeName (qrTypes res) in unless (want == got) $ failH ("types: expected " ++ show want ++ ", got " ++ show got)
+          Nothing -> pure ()
+        settings <- readIORef sref
+        let cells = concatMap (map (renderValue (stZone settings))) (qrRows res)
+            width = max 1 (length tags)
+            actual = sortCells sortMode width cells
+            expected = sortCells sortMode width (recExpected r)
+        unless (length expected == length actual) $ failH ("value count: expected " ++ show (length expected) ++ ", got " ++ show (length actual) ++ "\n    got: " ++ take 300 (show (take 12 actual)))
+        forM_ (zip3 [0 :: Int ..] expected actual) $ \(i, e, a) ->
+          unless (e == a || (tags !! (i `mod` width) == 'R' && realEqual e a)) $
+            failH ("cell " ++ show i ++ ": expected " ++ e ++ ", got " ++ a)
+  where
+    checkCost actual = case M.lookup "cost" (recDirectives r) of
+      Just c -> case readMaybe (trim c) :: Maybe Integer of
+        Just want -> unless (want == toInteger actual) $ failH ("cost: expected " ++ show want ++ ", got " ++ show actual)
+        Nothing -> failH "invalid cost directive"
+      Nothing -> pure ()
+
+splitComma :: String -> [String]
+splitComma s = case break (== ',') s of
+  (a, []) -> [a]
+  (a, _ : rest) -> a : splitComma rest
+
+sortCells :: String -> Int -> [String] -> [String]
+sortCells mode width cells = case mode of
+  "nosort" -> cells
+  "valuesort" -> sort cells
+  _ -> concat (sort (chunks cells))
+  where
+    chunks [] = []
+    chunks xs = take width xs : chunks (drop width xs)
+
+realEqual :: String -> String -> Bool
+realEqual a b = case (parseD a, parseD b) of
+  (Just x, Just y)
+    | isNaN x -> isNaN y
+    | x == y -> True
+    | isInfinite x || isInfinite y -> False
+    | otherwise -> abs (x - y) <= 1e-9 * max 1 (max (abs x) (abs y))
+  _ -> False
+  where
+    parseD s = case map toLower s of
+      "nan" -> Just (0 / 0)
+      "infinity" -> Just (1 / 0)
+      "-infinity" -> Just (-1 / 0)
+      t -> readMaybe (fixup t) :: Maybe Double
+    fixup t = case t of
+      ('-' : '.' : r) -> "-0." ++ r
+      ('.' : r) -> "0." ++ r
+      _ -> let (m, e) = break (== 'e') t in (if last' m == '.' then m ++ "0" else m) ++ (case e of ('e' : '+' : x) -> 'e' : x; _ -> e)
+    last' x = if null x then ' ' else last x
+
+_unused :: (Value, SqlType, Bool, String)
+_unused = (vBool True, tBool, isJust (Nothing :: Maybe Int), intercalate "" [])

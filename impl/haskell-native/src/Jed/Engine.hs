@@ -1,0 +1,148 @@
+-- | Statement execution: prepare a parsed statement against the current snapshot, run it under a
+-- fresh cost meter, and return a fully drained result (the corpus observes rows, types, names and
+-- the final cost only after draining — cost.md "cost-invariant-under-full-drain").
+module Jed.Engine
+  ( Database (..)
+  , QueryResult (..)
+  , newMemoryDatabase
+  , newSession
+  , runSql
+  , Handle (..)
+  ) where
+
+import Control.Exception (catch, throwIO)
+import Control.Monad (forM, unless, when)
+import Data.IORef
+import Data.Int (Int64)
+import qualified Data.Map.Strict as M
+import Jed.Ast
+import Jed.AstUtil
+import Jed.Env
+import Jed.Error
+import Jed.Expr
+import Jed.Gen.Costs
+import Jed.Meter
+import Jed.Parser
+import Jed.Resolve
+import Jed.Session
+import Jed.Types
+import Jed.Utf8 (utf8Length)
+import Jed.Value
+
+data Database = Database
+  { dbEnv :: IORef Environment
+  }
+
+data Handle = Handle {hDb :: Database, hSession :: Session}
+
+data QueryResult = QueryResult
+  { qrNames :: [String]
+  , qrTypes :: [SqlType]
+  , qrRows :: [[Value]]
+  , qrCost :: Int64
+  }
+
+newMemoryDatabase :: Environment -> IO Database
+newMemoryDatabase env = Database <$> newIORef env
+
+newSession :: Database -> IO Handle
+newSession db = Handle db <$> newSessionState
+
+-- | Parse and execute one statement with bound parameters. Errors carry the accrued cost.
+runSql :: Handle -> String -> [Value] -> IO QueryResult
+runSql h sql args = do
+  st <- readIORef (sesSettings (hSession h))
+  when (stMaxSqlLength st > 0 && fromIntegral (utf8Length sql) > stMaxSqlLength st) $
+    throwIO (sqlError "54000" "SQL text exceeds input length limit")
+  stmt <- either throwIO pure (parseStatement sql)
+  env <- readIORef (dbEnv (hDb h))
+  meter <- newMeter (sesCost (hSession h)) (stMaxCost st) (stMaxQueryMemory st) (stMaxScalarBytes st) (stZone st) env (stVariables st)
+  let withCost act =
+        act `catch` \(e :: SqlError) -> do
+          c <- meterCost meter
+          throwIO e {errCost = toInteger c}
+  withCost $ do
+    guard meter
+    (names, types, rows) <- execute h meter stmt args
+    c <- meterCost meter
+    pure (QueryResult names types rows c)
+
+execute :: Handle -> Meter -> Statement -> [Value] -> IO ([String], [SqlType], [[Value]])
+execute h meter stmt args = case stmt of
+  SSelect sel | null (selFrom sel) -> selectNoFrom h meter sel args
+  _ -> throwIO (featureNotSupported "statement is not implemented yet")
+
+-- | FROM-less SELECT over the one virtual row (grammar.md §34): no scan units.
+selectNoFrom :: Handle -> Meter -> Select -> [Value] -> IO ([String], [SqlType], [[Value]])
+selectNoFrom _ meter sel args = do
+  when (selHasGroup sel || isJust' (selHaving sel) || not (null (selDistinctOn sel))) $
+    throwIO (featureNotSupported "relational query execution is not implemented yet")
+  frame <- newFrame
+  r <- newResolver args [] frame Nothing noHooks (Just meter)
+  let items = selItems sel
+  projections <- forM items $ \it -> resolveFolded r (itemExpr it) Nothing
+  let names = [maybe (outputName (itemExpr it)) id (itemAlias it) | it <- items]
+  wh <- case selWhere sel of
+    Nothing -> pure Nothing
+    Just w -> do
+      e <- resolveFolded r w (Just tBool)
+      e' <- case w of
+        Binary "and" _ _ -> resolveFoldedFilter r w
+        _ -> pure e
+      when (exType e' /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
+      pure (Just e')
+  -- ORDER BY over one row needs no comparison; validate ordinals
+  forM_' (selOrder sel) $ \o -> case oExpr o of
+    Lit LInteger t -> do
+      n <- either throwIO pure (parseIntegerLiteral t)
+      when (n < 1 || n > toInteger (length projections)) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
+    ColName [n] | n `elem` names -> pure ()
+    e -> () <$ resolve r e Nothing
+  lim <- mapM (\l -> resolve r l (Just tI64)) (selLimit sel)
+  off <- mapM (\l -> resolve r l (Just tI64)) (selOffset sel)
+  take' <- bound lim maxBound "2201W"
+  skip <- bound off 0 "2201X"
+  let contradiction = case wh of
+        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
+        _ -> False
+  if take' == 0 || contradiction
+    then pure (names, map exType projections, [])
+    else do
+      guard meter
+      ok <- case wh of
+        Nothing -> pure True
+        Just e -> do
+          v <- exRun e meter
+          pure (not (isNull v) && boolOf v)
+      if not ok || skip /= 0
+        then pure (names, map exType projections, [])
+        else do
+          chargeN meter costRowProduced
+          vals <- mapM (\e -> exRun e meter) projections
+          pure (names, map exType projections, [vals])
+  where
+    isJust' = maybe False (const True)
+    bound Nothing d _ = pure d
+    bound (Just e) d st = do
+      v <- exRun e meter
+      if isNull v
+        then pure d
+        else do
+          let n = intOf v
+          when (n < 0) $ throwIO (sqlError st (if st == "2201W" then "LIMIT must not be negative" else "OFFSET must not be negative"))
+          pure n
+    forM_' xs f = mapM_ f xs
+
+resolveFoldedFilter :: Resolver -> Expr -> IO Expression
+resolveFoldedFilter r w = do
+  old <- readIORef (rFold r)
+  writeIORef (rFold r) True
+  e <- filterPredicate r w
+  writeIORef (rFold r) old
+  pure e
+
+_unusedMap :: M.Map Int Int
+_unusedMap = M.empty
+
+_unusedUnless :: IO ()
+_unusedUnless = unless True (pure ())

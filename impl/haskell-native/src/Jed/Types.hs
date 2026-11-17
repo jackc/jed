@@ -70,7 +70,7 @@ data Kind
   | KRecord
   deriving (Eq, Ord, Show, Enum, Bounded)
 
-data Field = Field {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
+data Field = TField {fieldName :: String, fieldType :: SqlType, fieldNotNull :: Bool}
   deriving (Eq, Ord, Show)
 
 data SqlType = SqlType

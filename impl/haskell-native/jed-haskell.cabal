@@ -54,6 +54,11 @@ library
         Jed.JsonCore
         Jed.Compare
         Jed.Casts
+        Jed.AstUtil
+        Jed.Expr
+        Jed.Resolve
+        Jed.Session
+        Jed.Engine
     build-depends:
         unix,
         stm
@@ -63,5 +68,6 @@ executable jed-hs
     hs-source-dirs:   app
     main-is:          Main.hs
     other-modules:    CorpusFile
+                      Conformance
     build-depends:    jed-haskell
     ghc-options:      -rtsopts "-with-rtsopts=-A64m"

@@ -1,6 +1,14 @@
+{-# LANGUAGE ScopedTypeVariables #-}
 module Main (main) where
 
 import CorpusFile
+import Conformance
+import Jed.Engine
+import Jed.Env
+import Jed.Render
+import Jed.Zone
+import Jed.Types
+import Control.Exception (try)
 import Control.Monad (forM, forM_)
 import Data.List (isPrefixOf)
 import Jed.Error
@@ -15,6 +23,19 @@ main = do
   args <- getArgs
   case args of
     ("parse-corpus" : files) -> parseCorpus files
+    ("conformance" : "-v" : files) -> runFiles True files >>= \ok -> if ok then pure () else exitFailure
+    ("conformance" : files) -> runFiles False files >>= \ok -> if ok then pure () else exitFailure
+    ("query" : sql : _) -> do
+      db <- newMemoryDatabase emptyEnvironment
+      h <- newSession db
+      r <- try (runSql h sql [])
+      case r of
+        Left (e :: SqlError) -> putStrLn ("ERROR " ++ errCode e ++ ": " ++ errMessage e ++ " (cost " ++ show (errCost e) ++ ")")
+        Right res -> do
+          putStrLn ("names: " ++ show (qrNames res))
+          putStrLn ("types: " ++ show (map resultTypeName (qrTypes res)))
+          mapM_ (putStrLn . unwords . map (renderValue utcZone)) (qrRows res)
+          putStrLn ("cost: " ++ show (qrCost res))
     ("parse" : sql : _) -> print (parseStatement sql)
     _ -> hPutStrLn stderr "usage: jed-hs parse-corpus FILES | parse SQL" >> exitFailure
 

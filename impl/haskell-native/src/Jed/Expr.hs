@@ -1,0 +1,210 @@
+-- | Resolved expressions and the resolver context. An 'Expression' is a typed evaluation kernel
+-- over the current row frame. Function families plug in through 'Hooks' so this module stays at
+-- the bottom of the dependency graph.
+module Jed.Expr
+  ( Expression (..)
+  , Node (..)
+  , Coll (..)
+  , collNone
+  , collImplicit
+  , collExplicit
+  , collMerge
+  , collComparison
+  , collRequire
+  , collAsColumn
+  , collatable
+  , Binding (..)
+  , binding
+  , Frame
+  , newFrame
+  , setFrame
+  , readSlot
+  , Resolver (..)
+  , Hooks (..)
+  , noHooks
+  , constExpr
+  , constantValue
+  , runExpr
+  , mkExpr
+  , mkConst
+  ) where
+
+import Control.Exception (throwIO)
+import Data.Array
+import Data.IORef
+import qualified Data.IntSet as IS
+import Jed.Ast
+import Jed.Error
+import Jed.Meter
+import Jed.Types
+import Jed.Value
+
+-- | SQL collation derivation strength: 0 none, 1 implicit, 2 explicit.
+data Coll = Coll {cName :: Maybe String, cStrength :: !Int, cConflict :: !Bool, cInheritedMissing :: !Bool}
+  deriving (Eq, Show)
+
+collNone :: Coll
+collNone = Coll Nothing 0 False False
+
+collImplicit :: Maybe String -> Coll
+collImplicit Nothing = collNone
+collImplicit (Just n) = Coll (Just n) 1 False False
+
+collExplicit :: String -> Coll
+collExplicit n = Coll (Just n) 2 False False
+
+collAsColumn :: Coll -> Coll
+collAsColumn c
+  | cConflict c = Coll Nothing 0 True True
+  | cStrength c == 0 = c
+  | otherwise = collImplicit (cName c)
+
+collatable :: SqlType -> Bool
+collatable t = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+
+collMerge :: Coll -> Coll -> Result Coll
+collMerge a b
+  | cStrength a == 2 && cStrength b == 2 && cName a /= cName b = Left (sqlError "42P21" "collation mismatch between explicit collations")
+  | cStrength a == 2 = Right a
+  | cStrength b == 2 = Right b
+  | cConflict a && cStrength b /= 0 = Right b
+  | cConflict b && cStrength a /= 0 = Right a
+  | cConflict a || cConflict b || (cStrength a /= 0 && cStrength b /= 0 && cName a /= cName b) = Right (Coll Nothing 0 True False)
+  | cStrength a == 0 = Right b
+  | otherwise = Right a
+
+collComparison :: Coll -> Coll -> Result Coll
+collComparison a b = collMerge (if cInheritedMissing a then collNone else a) (if cInheritedMissing b then collNone else b)
+
+collRequire :: Coll -> Result String
+collRequire c
+  | cConflict c = Left (sqlError "42P22" "could not determine which collation to use for string comparison")
+  | otherwise = Right (maybe "C" id (cName c))
+
+data Expression = Expression
+  { exType :: SqlType
+  , exRun :: Meter -> IO Value
+  , exConstant :: Bool
+  , exColl :: Coll
+  , exFolded :: Maybe Value -- ^ a plan-time folded constant (planner.md §3.7)
+  , exNode :: Node -- ^ the resolved node kind, for folding and plan inspection
+  }
+
+-- | Resolved node kinds the folding pass and planner inspect (planner.md §3.7).
+data Node
+  = NLeaf -- ^ column, parameter, or any non-admitted kind
+  | NConst
+  | NColumn Int
+  | NAdmitted String [Expression] -- ^ cast/neg/not/arith/compare/isnull/distinct/case/coalesce/greatest/array
+  | NAnd Expression Expression
+  | NOr Expression Expression
+
+mkExpr :: SqlType -> (Meter -> IO Value) -> Expression
+mkExpr t f = Expression t f False collNone Nothing NLeaf
+
+mkConst :: SqlType -> (Meter -> IO Value) -> Expression
+mkConst t f = Expression t f True collNone Nothing NLeaf
+
+constExpr :: Value -> Expression
+constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst
+
+constantValue :: Expression -> Maybe Value
+constantValue = exFolded
+
+runExpr :: Expression -> Meter -> IO Value
+runExpr = exRun
+
+-- | One visible column (or whole-row field) in a scope.
+data Binding = Binding
+  { bQualifier :: [Name]
+  , bName :: Name
+  , bType :: SqlType
+  , bQualifiedOnly :: Bool
+  , bScalarFunction :: Bool
+  , bColl :: Coll
+  , bWholeName :: Name
+  , bWholeNotNull :: Bool
+  , bWholeNullable :: Bool
+  , bWholeAllowed :: Bool
+  }
+  deriving (Show)
+
+binding :: [Name] -> Name -> SqlType -> Binding
+binding q n t = Binding q n t False False collNone n False False True
+
+type Frame = IORef (Array Int Value)
+
+newFrame :: IO Frame
+newFrame = newIORef (listArray (0, -1) [])
+
+setFrame :: Frame -> [Value] -> IO ()
+setFrame f vs = writeIORef f $! listArray (0, length vs - 1) vs
+
+readSlot :: Frame -> Int -> IO Value
+readSlot f i = do
+  a <- readIORef f
+  let (_, hi) = bounds a
+  if i > hi then throwIO (sqlError "XX000" ("internal: frame slot " ++ show i ++ " unavailable")) else pure (a ! i)
+
+-- | Extension points resolved by the engine (subqueries, functions, sequences, …).
+data Hooks = Hooks
+  { hkCall :: Resolver -> FuncCall -> IO (Maybe Expression)
+  , hkSubquery :: Resolver -> Expr -> Statement -> Bool -> IO Expression -- ^ scalar (False) / EXISTS (True)
+  , hkMembership :: Resolver -> Expr -> Statement -> Bool -> IO Expression -- ^ IN (subquery)
+  , hkQuantified :: Resolver -> String -> Expr -> String -> Statement -> IO Expression
+  , hkRowComparison :: Resolver -> String -> Expr -> Expr -> IO Expression
+  , hkNamedType :: String -> IO (Maybe SqlType)
+  , hkBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression) -- ^ family operators (json, range, array, regex, like…)
+  , hkUnary :: Resolver -> String -> Expr -> IO (Maybe Expression)
+  , hkJsonSql :: Resolver -> JsonSqlCall -> IO Expression
+  , hkArrayCtor :: Resolver -> [Expr] -> Maybe Statement -> Maybe SqlType -> IO Expression
+  , hkAccess :: Resolver -> Expr -> [Subscript] -> IO Expression
+  , hkQuantArray :: Resolver -> String -> Expr -> String -> Expr -> IO Expression
+  , hkRowCtor :: Resolver -> [Expr] -> Maybe SqlType -> IO Expression
+  , hkField :: Resolver -> Expr -> Maybe Name -> IO Expression
+  , hkTemporal :: String -> Expression -> Expression -> IO (Maybe Expression)
+  , hkNegInterval :: Expression -> IO Expression
+  }
+
+noHooks :: Hooks
+noHooks =
+  Hooks
+    { hkCall = \_ _ -> pure Nothing
+    , hkSubquery = \_ _ _ _ -> throwIO (featureNotSupported "subqueries are not implemented yet")
+    , hkMembership = \_ _ _ _ -> throwIO (featureNotSupported "IN subqueries are not implemented yet")
+    , hkQuantified = \_ _ _ _ _ -> throwIO (featureNotSupported "quantified subqueries are not implemented yet")
+    , hkRowComparison = \_ _ _ _ -> throwIO (featureNotSupported "row comparison is not implemented yet")
+    , hkNamedType = \_ -> pure Nothing
+    , hkBinary = \_ _ _ _ -> pure Nothing
+    , hkUnary = \_ _ _ -> pure Nothing
+    , hkJsonSql = \_ _ -> throwIO (featureNotSupported "SQL/JSON functions are not implemented yet")
+    , hkArrayCtor = \_ _ _ _ -> throwIO (featureNotSupported "arrays are not implemented yet")
+    , hkAccess = \_ _ _ -> throwIO (featureNotSupported "array subscripts are not implemented yet")
+    , hkQuantArray = \_ _ _ _ _ -> throwIO (featureNotSupported "ANY/ALL is not implemented yet")
+    , hkRowCtor = \_ _ _ -> throwIO (featureNotSupported "row constructors are not implemented yet")
+    , hkField = \_ _ _ -> throwIO (featureNotSupported "field selection is not implemented yet")
+    , hkTemporal = \_ _ _ -> pure Nothing
+    , hkNegInterval = \_ -> throwIO (featureNotSupported "interval negation is not implemented yet")
+    }
+
+data Resolver = Resolver
+  { rArgs :: [Value]
+  , rBindings :: [Binding]
+  , rFrame :: Frame
+  , rOuter :: Maybe Resolver
+  , rHooks :: Hooks
+  , rMeter :: Maybe Meter -- ^ the statement meter (plan-time literal input, zones)
+  , rTouched :: IORef IS.IntSet
+  , rForbidden :: IS.IntSet
+  , rLocalReads :: IORef Int
+  , rOuterReads :: IORef Int
+  , rOuterReference :: IORef Bool
+  , rGrouped :: [Binding]
+  , rPersisted :: Bool
+  , rExcludedNames :: [Name]
+  , rExcludedAlias :: Maybe Name
+  , rOnCorrelated :: IO ()
+  , rTouchObserver :: Int -> IO ()
+  , rExplainProbe :: Bool
+  , rFold :: IORef Bool -- ^ plan-time constant folding enabled for this resolution context
+  }

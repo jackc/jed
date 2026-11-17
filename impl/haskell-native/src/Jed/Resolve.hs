@@ -1,0 +1,1210 @@
+-- | The expression resolver: parse tree → typed evaluation kernels (types.md, functions.md,
+-- cost.md §3). Operator families outside the core (JSON, ranges, arrays, regex, temporal, …) plug in
+-- through 'Hooks'.
+--
+-- Evaluation is strict and pre-order, LHS before RHS, because the spec pins it: cost.md §3 "Eager
+-- operands, except the sanctioned short-circuits". The sanctioned short-circuits (AND/OR, CASE,
+-- COALESCE) are the only places an operand may go unevaluated.
+module Jed.Resolve
+  ( newResolver
+  , childResolver
+  , resolve
+  , resolveFolded
+  , resolveType
+  , predicate
+  , filterPredicate
+  , writtenPredicate
+  , common
+  , compatible
+  , numericType
+  , requireComparable
+  , compareM
+  , widenFloat
+  , negateBool
+  , parseIntegerLiteral
+  , isIntegral
+  , foldExpression
+  , foldWith
+  , touched
+  , markTouched
+  , lookupName
+  , exprNodes
+  , exprCorrelated
+  ) where
+
+import Control.Exception (catch, throwIO, try)
+import Control.Monad (forM, unless, when, zipWithM)
+import Data.Bits (shiftL)
+import Data.Char (digitToInt, isDigit, isHexDigit)
+import Data.IORef
+import qualified Data.IntSet as IS
+import Data.Int (Int64)
+import Data.List (findIndex, isPrefixOf, sortBy)
+import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Ord (comparing)
+import GHC.Float (float2Double)
+import Jed.Ast
+import Jed.AstUtil
+import Jed.Casts
+import Jed.Compare
+import Jed.Decimal
+import Jed.Error
+import Jed.Expr
+import Jed.Gen.Costs
+import Jed.JsonCore
+import Jed.Meter
+import Jed.Temporal (isClockDate)
+import Jed.Types
+import Jed.Value
+import Jed.Collation
+import Jed.Env
+import Jed.Zone (utcZone)
+import qualified Data.ByteString as B
+import Jed.JsonTypes
+import Jed.Render (renderValue)
+import Jed.Utf8 (utf8Length)
+
+newResolver :: [Value] -> [Binding] -> Frame -> Maybe Resolver -> Hooks -> Maybe Meter -> IO Resolver
+newResolver args bs frame outer hooks meter = do
+  t <- newIORef IS.empty
+  lr <- newIORef 0
+  orr <- newIORef 0
+  oref <- newIORef False
+  fold <- newIORef False
+  pure
+    Resolver
+      { rArgs = args
+      , rBindings = bs
+      , rFrame = frame
+      , rOuter = outer
+      , rHooks = hooks
+      , rMeter = meter
+      , rTouched = t
+      , rForbidden = IS.empty
+      , rLocalReads = lr
+      , rOuterReads = orr
+      , rOuterReference = oref
+      , rGrouped = []
+      , rPersisted = False
+      , rExcludedNames = []
+      , rExcludedAlias = Nothing
+      , rOnCorrelated = pure ()
+      , rTouchObserver = \_ -> pure ()
+      , rExplainProbe = False
+      , rFold = fold
+      }
+
+-- | A nested scope (subquery) over the given bindings and frame.
+childResolver :: Resolver -> [Binding] -> Frame -> IO Resolver
+childResolver parent bs frame = newResolver (rArgs parent) bs frame (Just parent) (rHooks parent) (rMeter parent)
+
+touched :: Resolver -> IO IS.IntSet
+touched r = readIORef (rTouched r)
+
+markTouched :: Resolver -> Int -> IO ()
+markTouched r i = do
+  when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
+  modifyIORef' (rLocalReads r) (+ 1)
+  modifyIORef' (rTouched r) (IS.insert i)
+  rTouchObserver r i
+
+-- | Resolve with plan-time constant folding on (planner.md §3.7: filters, HAVING, select items, keys).
+resolveFolded :: Resolver -> Expr -> Maybe SqlType -> IO Expression
+resolveFolded r e ctx = do
+  old <- readIORef (rFold r)
+  writeIORef (rFold r) True
+  x <- resolve r e ctx `catch` \(err :: SqlError) -> writeIORef (rFold r) old >> throwIO err
+  writeIORef (rFold r) old
+  pure x
+
+resolve :: Resolver -> Expr -> Maybe SqlType -> IO Expression
+resolve r syntax context0 = do
+  let keepsContext = case syntax of
+        Lit _ _ -> True
+        Param _ -> True
+        ArrayCtor _ _ -> True
+        RowCtor _ -> True
+        Conditional {} -> True
+        Stored _ _ -> True
+        Collate _ _ -> True
+        _ -> False
+      context = if keepsContext then context0 else Nothing
+  e <- resolveInner r syntax context
+  -- collation derivation for collatable results
+  coll <- deriveCollation r syntax e
+  pure e {exColl = coll, exConstant = exConstant e || constantSyntax syntax}
+
+deriveCollation :: Resolver -> Expr -> Expression -> IO Coll
+deriveCollation r syntax e
+  | not (collatable (exType e)) = pure collNone
+  | otherwise = case syntax of
+      ColName _ -> pure (exColl e)
+      Collate _ _ -> pure (exColl e)
+      Stored _ _ -> pure (exColl e)
+      Subquery _ -> pure (exColl e)
+      _
+        | rPersisted r && not (isConcat syntax) -> pure collNone
+        | otherwise -> do
+            let kids = case syntax of
+                  Conditional _ arms o -> map snd arms ++ [o]
+                  Cast v _ -> [v]
+                  Call f -> fArgs f
+                  _ -> children syntax
+            if null kids
+              then pure (exColl e)
+              else do
+                cs <- forM kids $ \k -> exColl <$> resolve r (case k of NamedArg _ v -> v; _ -> k) Nothing
+                let castToText = case syntax of Cast _ _ -> tKind (exType e) == KText && tMaxLength (exType e) < 0; _ -> False
+                throwR $ foldl (\acc c -> acc >>= \a -> if cInheritedMissing c && not castToText then Right a else collMerge a c) (Right collNone) cs
+  where
+    isConcat (Binary "||" _ _) = True
+    isConcat _ = False
+
+constantSyntax :: Expr -> Bool
+constantSyntax = \case
+  Extrema _ as -> all constantSyntax as
+  Stored _ e -> constantSyntax e
+  Lit _ _ -> True
+  Param _ -> True
+  Cast (Lit LString t) tn | tnName tn == "date" && isClockDate t -> False
+  Cast v _ -> constantSyntax v
+  RowCtor vs -> all constantSyntax vs
+  Field b _ -> constantSyntax b
+  ArrayCtor vs Nothing -> all constantSyntax vs
+  Access b subs -> constantSyntax b && all (\s -> maybe True constantSyntax (subLo s) && maybe True constantSyntax (subHi s)) subs
+  Quantified _ s _ (Just a) Nothing -> constantSyntax s && constantSyntax a
+  Unary _ v -> constantSyntax v
+  Binary _ a b -> constantSyntax a && constantSyntax b
+  Between s l h _ -> constantSyntax s && constantSyntax l && constantSyntax h
+  In s vs Nothing _ -> constantSyntax s && all constantSyntax vs
+  Call f -> all constantSyntax (fArgs f) && fName f `notElem` ["now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval"]
+  Conditional i arms o -> maybe True constantSyntax i && all (constantSyntax . fst) arms && all (constantSyntax . snd) arms && constantSyntax o
+  _ -> False
+
+-- | Integer literal text (radix forms allowed) → value; magnitude above 2^63 is 42601, a bare
+-- 2^63 is 22003.
+parseIntegerLiteral :: String -> Result Integer
+parseIntegerLiteral text =
+  let neg = take 1 text == "-"
+      mag0 = if neg then drop 1 text else text
+      (radix, mag) = case mag0 of
+        ('0' : c : rest) | c `elem` ("xX" :: String) -> (16, rest)
+        ('0' : c : rest) | c `elem` ("oO" :: String) -> (8, rest)
+        ('0' : c : rest) | c `elem` ("bB" :: String) -> (2, rest)
+        _ -> (10 :: Integer, mag0)
+      v = foldl (\a c -> a * radix + toInteger (digitToInt c)) 0 mag
+   in if not (all isHexDigit mag) || null mag
+        then Left (syntaxError "invalid integer literal")
+        else
+          if v > 2 ^ (63 :: Int)
+            then Left (syntaxError "integer literal magnitude exceeds 2^63")
+            else
+              if not neg && v == 2 ^ (63 :: Int)
+                then Left (overflow "integer out of range")
+                else Right (if neg then negate v else v)
+
+isIntegral :: SqlType -> Bool
+isIntegral = isInteger
+
+resolveType :: Resolver -> TypeName -> IO SqlType
+resolveType r tn = do
+  base <- case namedType (tnName tn) of
+    Right t -> pure t
+    Left err -> do
+      named <- hkNamedType (rHooks r) (tnName tn)
+      maybe (throwIO err) pure named
+  t1 <-
+    if tKind base == KInterval
+      then do
+        let t = if tnInterval tn /= 0 || tnPrecision tn >= 0 then tIntervalQ (tnInterval tn) (tnPrecision tn) else base
+        when (tnDims tn /= 0 && tnInterval tn /= 0) $ throwIO (featureNotSupported "qualified interval arrays are not supported")
+        pure t
+      else
+        if tnPrecision tn /= -1
+          then case tKind base of
+            KDecimal -> do
+              let p = tnPrecision tn
+                  s = if tnScale tn < 0 then 0 else tnScale tn
+              when (p < 1 || p > 1000 || s < 0 || s > p) $ throwIO (sqlError "22023" "NUMERIC precision must be between 1 and 1000")
+              pure (tDecimalMod p s)
+            KText -> do
+              let n = tnPrecision tn
+              when (n < 1 || n > 10485760) $ throwIO (sqlError "22023" "length for type varchar must be at least 1")
+              pure (tVarchar n)
+            KTimestamp -> pure (tTimestampP False (tnPrecision tn))
+            KTimestamptz -> pure (tTimestampP True (tnPrecision tn))
+            _ -> throwIO (featureNotSupported ("type modifier is not allowed for type \"" ++ tnName tn ++ "\""))
+          else pure base
+  pure (if tnDims tn /= 0 then tArray t1 else t1)
+
+resolveInner :: Resolver -> Expr -> Maybe SqlType -> IO Expression
+resolveInner r syntax context = case syntax of
+  Extrema "nullif" as -> nullIf r as
+  Extrema k as -> extrema r k as
+  JsonSql j -> hkJsonSql (rHooks r) r j
+  WindowCall {} -> throwIO (sqlError "42P20" "window functions are not allowed here")
+  Collate v name -> do
+    val <- resolve r v (if isNothing context && isNullLit v then Just tText else context)
+    unless (collatable (exType val)) $ throwIO (typeMismatch "collations are not supported by this type")
+    case rMeter r of
+      Just _ -> pure ()
+      Nothing -> pure ()
+    pure val {exColl = collExplicit name}
+  Stored _ e -> resolve r e context
+  Paren e -> resolve r e context
+  Subquery q -> hkSubquery (rHooks r) r syntax q False
+  Exists q -> hkSubquery (rHooks r) r syntax q True
+  ArrayCtor vs q -> do
+    e <- hkArrayCtor (rHooks r) r vs q context
+    pure e
+  Quantified op s q (Just arr) Nothing -> hkQuantArray (rHooks r) r op s q arr
+  Quantified op s q _ (Just st) -> hkQuantified (rHooks r) r op s q st
+  RowCtor vs -> hkRowCtor (rHooks r) r vs context
+  Field b n -> hkField (rHooks r) r b n
+  Access b subs -> hkAccess (rHooks r) r b subs
+  Lit k text -> literal r k text context
+  ColName parts -> do
+    m <- lookupName r parts
+    case m of
+      Just e -> pure e
+      Nothing -> throwIO (undefinedColumn ("column \"" ++ joinDots parts ++ "\" does not exist"))
+  Param i -> parameter r i context
+  Cast v tn -> castExpr r v tn
+  Unary op v -> unary r op v
+  Binary op a b -> binary r op a b False
+  Between s lo hi neg -> do
+    e <- binary r "and" (Binary ">=" s lo) (Binary "<=" s hi) False
+    if neg then negateBool r e else pure e
+  In s vs Nothing neg -> do
+    comps <- mapM (\c -> binary r "=" s c False) vs
+    let e =
+          mkExpr tBool $ \m -> do
+            mapM_ (\_ -> operation m) (drop 1 comps)
+            let go unknown [] = pure (if unknown then nullOf tBool else vBool False)
+                go unknown (c : cs) = do
+                  v <- exRun c m
+                  if isNull v then go True cs else if boolOf v then pure (vBool True) else go unknown cs
+            go False comps
+    if neg then negateBool r e else pure e
+  In s _ (Just q) neg -> hkMembership (rHooks r) r s q neg
+  Call f
+    | fName f == "merge_action" -> do
+        res <- hkCall (rHooks r) r f
+        maybe (throwIO (syntaxError "MERGE_ACTION() can only be used in the RETURNING list of a MERGE command")) pure res
+    | otherwise -> callExpr r f
+  Conditional input arms otherwise' -> conditional r input arms otherwise' context
+  Default -> throwIO (syntaxError "DEFAULT is not allowed in this context")
+  NamedArg _ _ -> throwIO (syntaxError "named argument is not allowed here")
+  Star _ -> throwIO (syntaxError "\"*\" is not allowed here")
+  _ -> throwIO (featureNotSupported "expression is not implemented yet")
+
+joinDots :: [String] -> String
+joinDots [] = ""
+joinDots [x] = x
+joinDots (x : xs) = x ++ "." ++ joinDots xs
+
+literal :: Resolver -> LitKind -> String -> Maybe SqlType -> IO Expression
+literal r k text context = case k of
+  LInteger -> do
+    n <- throwR (parseIntegerLiteral text)
+    case context of
+      Just t | isInteger t -> constExpr <$> throwR (valueOfInteger t n)
+      Just t | tKind t == KDecimal -> pure (constExpr (vDec (decFromInteger n)))
+      Just t | isFloat t -> constExpr <$> throwR (valueOfFloat t (if tKind t == KF32 then floatNarrow (fromInteger n) else fromInteger n))
+      _ -> constExpr <$> throwR (valueOfInteger tI64 n)
+  LDecimal -> do
+    d <- throwR (decParse text)
+    case context of
+      Just t | isFloat t -> constExpr <$> castValue Nothing (vDec d) t
+      _ -> pure (constExpr (vDec d))
+  LString -> case context of
+    Just t | tKind t == KDate && isClockDate text -> pure (dateLiteralExpr text)
+    Just t | tKind t `elem` [KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KJson, KJsonb, KJsonpath, KArray, KRange, KComposite] ->
+      constExpr <$> literalValue (rMeter r) text t
+    _ -> pure (constExpr (vText text))
+  LWord -> pure . constExpr $ case text of
+    "null" -> nullOf (fromMaybe tUnknown context)
+    _ -> vBool (text == "true")
+
+-- | 'today' / 'now' / … read the statement clock in the session zone, per evaluation.
+dateLiteralExpr :: String -> Expression
+dateLiteralExpr text = mkExpr tDate $ \m -> do
+  operation m
+  castValue (Just m) (vText text) tDate
+
+parameter :: Resolver -> Int -> Maybe SqlType -> IO Expression
+parameter r i context
+  | i > length (rArgs r) =
+      if rExplainProbe r
+        then pure (mkConst (fromMaybe tUnknown context) (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))))
+        else throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+  | otherwise = do
+      let v0 = rArgs r !! (i - 1)
+      v <- case context of
+        Just t | isInteger t && isInteger (vType v0) ->
+          if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
+        Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
+        _ -> pure v0
+      pure (mkConst (vType v) (\_ -> pure v))
+
+-- | Column lookup with qualifier rules, ambiguity, LATERAL forbidding and outer correlation.
+lookupName :: Resolver -> [Name] -> IO (Maybe Expression)
+lookupName r parts = do
+  c <- lookup' r parts False
+  case c of
+    Just _ -> pure c
+    Nothing -> if length parts /= 1 then pure Nothing else lookup' r parts True
+
+lookup' :: Resolver -> [Name] -> Bool -> IO (Maybe Expression)
+lookup' r parts wholeRow
+  | (length parts == 1 && (head parts `elem` rExcludedNames r || Just (head parts) == rExcludedAlias r))
+      || (length parts > 1 && Just (parts !! (length parts - 2)) == rExcludedAlias r) =
+      pure Nothing
+  | otherwise = do
+      let bs = zip [0 :: Int ..] (rBindings r)
+          prefix = init parts
+          lastName = last parts
+      whole <-
+        if wholeRow
+          then do
+            let cands = [(i, b) | (i, b) <- bs, bWholeAllowed b, bQualifier b == parts]
+            case [i | (i, b) <- cands, bScalarFunction b] of
+              (i : _) -> do
+                markTouched r i
+                let b = rBindings r !! i
+                pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i)))
+              [] ->
+                if null cands
+                  then pure Nothing
+                  else do
+                    when (rPersisted r) $ throwIO (featureNotSupported "whole-row references are not supported in persisted indexes")
+                    let nullable = any (bWholeNullable . snd) cands
+                        sentinel = case [i | (i, b) <- cands, bWholeNotNull b] of (s : _) -> Just s; [] -> Nothing
+                    when (nullable && isNothing sentinel) $ throwIO (featureNotSupported "a nullable whole-row reference requires a NOT NULL column")
+                    mapM_ (markTouched r . fst) cands
+                    let ty = tRecord [TField (bWholeName b) (bType b) False | (_, b) <- cands]
+                        positions = map fst cands
+                        guardSlot = if nullable then sentinel else Nothing
+                    pure . Just . mkExpr ty $ \m -> do
+                      skip <- case guardSlot of
+                        Just g -> do
+                          operation m
+                          operation m
+                          v <- readSlot (rFrame r) g
+                          pure (isNull v)
+                        Nothing -> pure False
+                      if skip
+                        then pure (nullOf ty)
+                        else do
+                          operation m
+                          vs <- mapM (readSlot (rFrame r)) positions
+                          pure (vRow ty vs)
+          else pure Nothing
+      case whole of
+        Just e -> pure (Just e)
+        Nothing -> do
+          let qualifierMatches b =
+                (null prefix && not (bQualifiedOnly b))
+                  || (not (null prefix) && prefix == bQualifier b)
+                  || (length prefix == 1 && not (null (bQualifier b)) && head prefix == last (bQualifier b))
+              matches = [i | (i, b) <- bs, if wholeRow then bScalarFunction b && bQualifier b == parts else bName b == lastName && qualifierMatches b]
+          case matches of
+            (_ : _ : _) -> throwIO (sqlError "42702" ("column reference \"" ++ lastName ++ "\" is ambiguous"))
+            [i] -> do
+              when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
+              markTouched r i
+              let b = rBindings r !! i
+              pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i)))
+            [] -> do
+              when (any (\b -> bName b == lastName && ((null prefix && not (bQualifiedOnly b)) || (not (null prefix) && prefix == bQualifier b))) (rGrouped r)) $
+                throwIO (sqlError "42803" ("subquery uses ungrouped column \"" ++ joinDots parts ++ "\" from outer query"))
+              let prefixKnown = not (null prefix) && any (\b -> prefix == bQualifier b || (length prefix == 1 && not (null (bQualifier b)) && head prefix == last (bQualifier b))) (rBindings r)
+              case rOuter r of
+                Just outer | not prefixKnown -> do
+                  inh <- lookup' outer parts wholeRow
+                  case inh of
+                    Just e -> do
+                      writeIORef (rOuterReference r) True
+                      modifyIORef' (rOuterReads r) (+ 1)
+                      rOnCorrelated r
+                      pure (Just e)
+                    Nothing -> finish prefixKnown
+                _ -> finish prefixKnown
+  where
+    finish prefixKnown = do
+      let prefix = init parts
+      when (not (null prefix) && not prefixKnown && isNothing (rOuter r)) $
+        throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ joinDots prefix ++ "\""))
+      when (not (null prefix) && not prefixKnown && isJust (rOuter r)) $ do
+        -- the qualifier is unknown in every scope
+        known <- anyScopeKnows r prefix
+        unless known $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ joinDots prefix ++ "\""))
+      pure Nothing
+
+anyScopeKnows :: Resolver -> [Name] -> IO Bool
+anyScopeKnows r prefix = do
+  let here = any (\b -> prefix == bQualifier b || (length prefix == 1 && not (null (bQualifier b)) && head prefix == last (bQualifier b))) (rBindings r)
+  if here then pure True else maybe (pure False) (`anyScopeKnows` prefix) (rOuter r)
+
+negateBool :: Resolver -> Expression -> IO Expression
+negateBool r operand =
+  pure
+    (mkExpr tBool $ \m -> do
+        operation m
+        v <- exRun operand m
+        pure (if isNull v then v else vBool (not (boolOf v))))
+      {exNode = NAdmitted "not" [operand]}
+      >>= foldWith r
+
+-- Casts ------------------------------------------------------------------------------------------
+
+castExpr :: Resolver -> Expr -> TypeName -> IO Expression
+castExpr r value tn = do
+  target <- resolveType r tn
+  case value of
+    Lit LString t | tKind target == KDate && isClockDate t -> pure (dateLiteralExpr t)
+    RowCtor _ | isComposite target -> do
+      v <- hkRowCtor (rHooks r) r (case value of RowCtor vs -> vs; _ -> []) (Just target)
+      pure (mkExpr target (\m -> operation m >> exRun v m)) {exConstant = exConstant v}
+    _ -> do
+      let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
+          inputContext
+            | isInteger target || isNullLit value || needsCtx = Just target
+            | tKind target == KBool && isIntegerLit value = Just tI32
+            | otherwise = Nothing
+      operand <- resolve r value inputContext
+      if isNullLit value
+        then do
+          let v = nullOf target
+          if tKind target `elem` [KArray, KRange, KText, KJsonpath] || isComposite target
+            then pure (constExpr v)
+            else foldWith r (mkConst target (\m -> operation m >> pure v)) {exNode = NAdmitted "cast" [constExpr (nullOf tUnknown)]}
+        else
+          if tKind target `elem` [KRange, KArray] && exType operand == target
+            then pure operand
+            else do
+              let from = exType operand
+              when ((tKind from == KRecord && tKind target == KComposite) || (not (castAllowed from target) && (isComposite from || isComposite target))) $
+                throwIO (sqlError "42846" ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
+              unless (castAllowed from target) $
+                throwIO (sqlError (if tKind target == KJsonpath then "42846" else "42804") ("cannot cast type " ++ typeName from ++ " to " ++ typeName target))
+              case value of
+                Lit LString t -> do
+                  parsed <- literalValue (rMeter r) t target
+                  if isComposite target then pure (mkConst target (\m -> operation m >> pure parsed)) else pure (constExpr parsed)
+                _ -> do
+                  let e =
+                        mkExpr target $ \m -> do
+                          operation m
+                          src <- exRun operand m
+                          res <- castValue (Just m) src target
+                          unless (exConstant operand || isNull res) $
+                            if
+                              | tKind target == KText && tKind from == KJsonb -> scalarInput m (jsonRenderedBytes (jsonOf src))
+                              | tKind target == KText && tKind from == KBytea -> scalarInput m (2 + 2 * fromIntegral (bytesLen src))
+                              | tKind target == KText && (tKind from == KArray || isComposite from) ->
+                                  scalarInput m (fromIntegral (utf8Length (renderValue (mZone m) src)))
+                              | tKind target == KJson && tKind from == KJsonb -> scalarInput m (jsonRenderedBytes (jsonOf src))
+                              | otherwise -> pure ()
+                          pure res
+                  foldWith r e {exNode = if foldCastable target then NAdmitted "cast" [operand] else NLeaf}
+  where
+    foldCastable t = tKind t /= KArray
+
+arrayNeedsContext :: [Expr] -> Bool
+arrayNeedsContext vs = all (\v -> isNullLit v || case v of ArrayCtor ws Nothing -> arrayNeedsContext ws; _ -> False) vs
+
+bytesLen :: Value -> Int
+bytesLen v = case vDatum v of DBytes b -> B.length b; _ -> 0
+
+jsonOf :: Value -> Json
+jsonOf v = case vDatum v of DJsonb j -> j; _ -> JNull
+
+-- Unary ------------------------------------------------------------------------------------------
+
+unary :: Resolver -> String -> Expr -> IO Expression
+unary r op v = do
+  fam <- hkUnary (rHooks r) r op v
+  case fam of
+    Just e -> pure e
+    Nothing -> do
+      operand <- resolve r v (if op == "not" then Just tBool else Nothing)
+      when (op == "not" && exType operand /= tBool) $ throwIO (typeMismatch "argument of NOT must be type boolean")
+      if op == "+" || op == "-"
+        then
+          if op == "-" && tKind (exType operand) == KInterval
+            then hkNegInterval (rHooks r) operand
+            else do
+              unless (isNumeric (exType operand)) $ throwIO (undefinedFunction ("operator does not exist: " ++ op ++ " " ++ typeName (exType operand)))
+              let t = exType operand
+                  e = mkExpr t $ \m -> do
+                    operation m
+                    x <- exRun operand m
+                    if isNull x || op == "+"
+                      then pure x
+                      else case vDatum x of
+                        DInt n -> if n == minBound then throwIO (overflow (typeName t ++ " out of range")) else throwR (valueOfInteger t (negate (toInteger n)))
+                        DFloat f -> pure (Value t (DFloat (negate f)))
+                        DDec d -> pure (Value t (DDec (decNegate d)))
+                        _ -> pure x
+              foldWith r e {exNode = if op == "-" then NAdmitted "neg" [operand] else NLeaf}
+        else do
+          let e = mkExpr tBool $ \m -> do
+                operation m
+                x <- exRun operand m
+                pure $ case op of
+                  "not" -> if isNull x then x else vBool (not (boolOf x))
+                  _
+                    | op `elem` ["is null", "is unknown"] -> vBool (if isComposite (vType x) then allNull x else isNull x)
+                    | op `elem` ["is not null", "is not unknown"] -> vBool (if isComposite (vType x) then allPresent x else not (isNull x))
+                    | op == "is true" -> vBool (not (isNull x) && boolOf x)
+                    | op == "is false" -> vBool (not (isNull x) && not (boolOf x))
+                    | op == "is not true" -> vBool (isNull x || not (boolOf x))
+                    | op == "is not false" -> vBool (isNull x || boolOf x)
+                    | otherwise -> nullOf tBool
+          when (op `notElem` ["not", "is null", "is unknown", "is not null", "is not unknown", "is true", "is false", "is not true", "is not false"]) $
+            throwIO (featureNotSupported ("unary operator " ++ op ++ " is not implemented"))
+          foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then "isnull" else "isbool") [operand]}
+  where
+    isSuffix a b = reverse a `isPrefixOf` reverse b
+    allNull x = isNull x || all isNull (rowOf x)
+    allPresent x = not (isNull x) && not (any isNull (rowOf x))
+
+-- Binary -----------------------------------------------------------------------------------------
+
+-- | A filter context's top-level AND chain: conjuncts are cost-ordered (uncorrelated first, then
+-- by node count) and evaluation stops at the first non-TRUE conjunct (cost.md §3).
+filterPredicate :: Resolver -> Expr -> IO Expression
+filterPredicate r syntax = case syntax of
+  Binary "and" _ _ -> binary r "and" (leftOf syntax) (rightOf syntax) True
+  Between s lo hi False -> binary r "and" (Binary ">=" s lo) (Binary "<=" s hi) True
+  _ -> resolve r syntax (Just tBool)
+  where
+    leftOf (Binary _ a _) = a
+    leftOf e = e
+    rightOf (Binary _ _ b) = b
+    rightOf e = e
+
+predicate :: Resolver -> Expr -> IO Expression
+predicate = filterPredicate
+
+writtenPredicate :: Resolver -> Expr -> IO Expression
+writtenPredicate r syntax = case syntax of
+  Binary "and" a b -> do
+    l <- writtenPredicate r a
+    rr <- writtenPredicate r b
+    when (exType l /= tBool || exType rr /= tBool) $ throwIO (typeMismatch "argument of AND must be type boolean")
+    pure . mkExpr tBool $ \m -> do
+      operation m
+      v <- exRun l m
+      if isNull v || not (boolOf v) then pure v else exRun rr m
+  _ -> resolve r syntax (Just tBool)
+
+binary :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
+binary r op a b filterCtx
+  | filterCtx && op == "and" = do
+      let terms = conjuncts (Binary "and" a b)
+      exprs <- forM terms $ \t -> do
+        e <- filterPredicate r t
+        when (exType e /= tBool) $ throwIO (typeMismatch "argument of AND must be type boolean")
+        pure e
+      -- folded constant TRUE conjuncts are dropped and FALSE ones decide (planner.md §3.7), then
+      -- the chain is cost-ordered (planner.md §3.0)
+      keys <- forM (zip3 [0 :: Int ..] terms exprs) $ \(i, t, e) -> do
+        corr <- exprCorrelated r t
+        pure ((if corr then 1 else 0 :: Int, exprNodesE e t), i)
+      let order = map snd (sortBy (comparing fst) keys)
+          changed = order /= [0 .. length terms - 1]
+      if changed
+        then
+          pure . mkExpr tBool $ \m -> do
+            chargeN m (fromIntegral (length exprs - 1) * costOperatorEval)
+            let go [] = pure (vBool True)
+                go (i : is) = do
+                  v <- exRun (exprs !! i) m
+                  if isNull v || not (boolOf v) then pure v else go is
+            go order
+        else filterWritten r (Binary "and" a b) exprs
+  | otherwise = binaryWritten r op a b filterCtx
+
+-- | Rebuild the written left-deep AND spine over already-resolved conjuncts.
+filterWritten :: Resolver -> Expr -> [Expression] -> IO Expression
+filterWritten r syntax exprs = do
+  ref <- newIORef exprs
+  let build s = case s of
+        Binary "and" x y -> do
+          l <- build x
+          rr <- build y
+          foldConnectiveFilter l rr
+        _ -> do
+          es <- readIORef ref
+          writeIORef ref (drop 1 es)
+          pure (head es)
+  build syntax
+  where
+    foldConnectiveFilter l rr = do
+      let e = mkExpr tBool $ \m -> do
+            operation m
+            v <- exRun l m
+            if isNull v || not (boolOf v) then pure v else exRun rr m
+      foldWith r e {exNode = NAnd l rr}
+
+binaryWritten :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
+binaryWritten r op a b filterCtx = do
+  rowCmp <- case (a, b) of
+    (RowCtor _, Subquery _) | op `elem` ["=", "<>", "!=", "<", ">", "<=", ">="] -> Just <$> hkRowComparison (rHooks r) r op a b
+    _ -> pure Nothing
+  case rowCmp of
+    Just e -> pure e
+    Nothing -> do
+      fam <- if op `elem` ["and", "or"] then pure Nothing else hkBinary (rHooks r) r op a b
+      case fam of
+        Just e -> pure e
+        Nothing
+          | op == "and" || op == "or" -> do
+              left <- case a of
+                Binary "and" x y | filterCtx -> binary r "and" x y True
+                _ -> resolve r a (Just tBool)
+              right <- case b of
+                Binary "and" x y | filterCtx -> binary r "and" x y True
+                _ -> resolve r b (Just tBool)
+              when (exType left /= tBool || exType right /= tBool) $ throwIO (typeMismatch ("argument of " ++ (if op == "and" then "AND" else "OR") ++ " must be type boolean"))
+              let e = mkExpr tBool $ \m -> do
+                    operation m
+                    x <- exRun left m
+                    if op == "and" && ((filterCtx && isNull x) || (not (isNull x) && not (boolOf x)))
+                      then pure x
+                      else
+                        if op == "or" && not (isNull x) && boolOf x
+                          then pure x
+                          else do
+                            y <- exRun right m
+                            if not (isNull y) && boolOf y == (op == "or")
+                              then pure y
+                              else if isNull x || isNull y then pure (nullOf tBool) else pure y
+              foldWith r e {exNode = if op == "and" then NAnd left right else NOr left right}
+          | otherwise -> operands
+  where
+    isCompare = op `elem` ["=", "<>", "!=", "<", ">", "<=", ">=", "is distinct from", "is not distinct from"]
+    operands = do
+      (x0, y0) <-
+        if isCompare && (isParam a || isParam b)
+          then do
+            x <- resolve r a Nothing
+            y <- resolve r b Nothing
+            x' <- if isNullLit a then resolve r a (Just (exType y)) else pure x
+            y' <- if isNullLit b then resolve r b (Just (exType x')) else pure y
+            pure (x', y')
+          else
+            if isNullLit a || (isAdaptable a && not (isAdaptable b) && not (isNullLit b))
+              then do
+                y <- resolve r b Nothing
+                let ctx
+                      | temporalStringContext a (exType y) = tInterval
+                      | isNullLit a && tKind (exType y) == KInterval && op == "*" = tDecimal
+                      | otherwise = exType y
+                x <- resolve r a (Just ctx)
+                pure (x, y)
+              else do
+                x <- resolve r a Nothing
+                let ctx
+                      | temporalStringContext b (exType x) = Just tInterval
+                      | isNullLit b && tKind (exType x) == KInterval && (op == "*" || op == "/") = Just tDecimal
+                      | isNullLit b || isAdaptable b = Just (exType x)
+                      | otherwise = Nothing
+                y <- resolve r b ctx
+                pure (x, y)
+      (x1, y1) <-
+        if isComposite (exType x0) && isComposite (exType y0)
+          then pure (x0, y0)
+          else pure (x0, y0)
+      (x, y) <-
+        if isFloat (exType x1) && isFloat (exType y1) && exType x1 /= exType y1
+          then do
+            x' <- if tKind (exType x1) == KF32 then widenFloat r x1 else pure x1
+            y' <- if tKind (exType y1) == KF32 then widenFloat r y1 else pure y1
+            pure (x', y')
+          else pure (x1, y1)
+      if isCompare
+        then comparison x y
+        else
+          if op == "||"
+            then concatOp x y
+            else do
+              t <- hkTemporal (rHooks r) op x y
+              case t of
+                Just e -> pure e
+                Nothing -> arithmetic x y
+    isParam (Param _) = True
+    isParam _ = False
+    temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz] && case s of Lit LString _ -> True; _ -> False
+    comparison x y = do
+      throwR (compatible (exType x) (exType y))
+      coll <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
+      collation <- case rMeter r of
+        Just m -> throwR (envCollationM m coll)
+        Nothing -> pure Nothing
+      let e = mkExpr tBool $ \m -> do
+            operation m
+            xv <- exRun x m
+            yv <- exRun y m
+            if op == "is distinct from" || op == "is not distinct from"
+              then do
+                eq <-
+                  if isNull xv && isNull yv
+                    then pure True
+                    else if isNull xv || isNull yv then pure False else (== EQ) <$> compareM m xv yv
+                pure (vBool ((op == "is not distinct from") == eq))
+              else
+                if isNull xv || isNull yv
+                  then pure (nullOf tBool)
+                  else
+                    if isComposite (vType xv)
+                      then compositeSqlCompare m op (rowOf xv) (rowOf yv)
+                      else do
+                        o <- if op `elem` ["=", "!=", "<>"] then compareM m xv yv else collatedCompare m collation xv yv
+                        pure . vBool $ case op of
+                          "=" -> o == EQ
+                          "<" -> o == LT
+                          ">" -> o == GT
+                          "<=" -> o /= GT
+                          ">=" -> o /= LT
+                          _ -> o /= EQ
+      foldWith r e {exNode = NAdmitted (if op `elem` ["is distinct from", "is not distinct from"] then "distinct" else "compare") [x, y]}
+    concatOp x y = do
+      let bytes = tKind (exType x) == KBytea && tKind (exType y) == KBytea
+      unless (bytes || (tKind (exType x) == KText && tKind (exType y) == KText)) $
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+      let rt = if bytes then tBytea else tText
+      pure . mkExpr rt $ \m -> do
+        operation m
+        xv <- exRun x m
+        if isNull xv
+          then pure (nullOf rt)
+          else do
+            yv <- exRun y m
+            if isNull yv
+              then pure (nullOf rt)
+              else do
+                let v = case (vDatum xv, vDatum yv) of
+                      (DBytes p, DBytes q) -> vBytes (B.append p q)
+                      _ -> vText (textOf xv ++ textOf yv)
+                unless (exConstant x && exConstant y) $ scalarInput m (payloadBytes v)
+                pure v
+    arithmetic x y = do
+      when (any (\t -> tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) [exType x, exType y]) $
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+      unless (isNumeric (exType x) && isNumeric (exType y)) $
+        throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+      rt <- throwR (numericType (exType x) (exType y))
+      unless (op `elem` ["+", "-", "*", "/", "%"]) $ throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+      let e = mkExpr rt $ \m -> do
+            operation m
+            xv <- exRun x m
+            yv <- exRun y m
+            if isNull xv || isNull yv
+              then pure (nullOf rt)
+              else
+                if isInteger rt
+                  then throwR (integerOp op (toInteger (intOf xv)) (toInteger (intOf yv)) rt)
+                  else
+                    if isFloat rt
+                      then throwR (floatOp op (floatOf xv) (floatOf yv) rt)
+                      else do
+                        let dx = decOf xv
+                            dy = decOf yv
+                        when ((op == "/" || op == "%") && decIsZero dy) $ throwIO divisionByZero
+                        decimalWork m op dx dy
+                        d <- throwR $ case op of
+                          "+" -> decAdd dx dy
+                          "-" -> decSub dx dy
+                          "*" -> decMul dx dy
+                          "/" -> decDiv dx dy
+                          _ -> decMod dx dy
+                        pure (vDec d)
+      foldWith r e {exNode = NAdmitted "arith" [x, y]}
+
+envCollationM :: Meter -> String -> Result (Maybe Collation)
+envCollationM _ "C" = Right Nothing
+envCollationM m name = Just <$> envCollation (mEnv m) name
+
+payloadBytes :: Value -> Int64
+payloadBytes v = case vDatum v of
+  DText t -> fromIntegral (utf8Length t)
+  DBytes b -> fromIntegral (B.length b)
+  _ -> 0
+
+compareM :: Meter -> Value -> Value -> IO Ordering
+compareM m a b = do
+  when (tKind (vType a) `elem` [KJson, KJsonpath]) $ throwIO (undefinedFunction "could not identify a comparison function for type json")
+  compareValuesM m a b
+
+widenFloat :: Resolver -> Expression -> IO Expression
+widenFloat r src =
+  pure
+    (mkExpr tF64 $ \m -> do
+        operation m
+        v <- exRun src m
+        castValue Nothing v tF64)
+      {exConstant = exConstant src, exNode = NAdmitted "cast" [src]}
+      >>= foldWith r
+
+integerOp :: String -> Integer -> Integer -> SqlType -> Result Value
+integerOp op a b t = do
+  let (lo64, hi64) = (toInteger (minBound :: Int64), toInteger (maxBound :: Int64))
+  v <- case op of
+    "+" -> Right (a + b)
+    "-" -> Right (a - b)
+    "*" -> Right (a * b)
+    "/"
+      | b == 0 -> Left divisionByZero
+      | a == lo64 && b == -1 -> Left (overflow (typeName t ++ " out of range"))
+      | otherwise -> Right (a `quot` b)
+    "%"
+      | b == 0 -> Left divisionByZero
+      | b == -1 -> Right 0
+      | otherwise -> Right (a `rem` b)
+    _ -> Left (featureNotSupported ("integer operator not implemented: " ++ op))
+  if v < lo64 || v > hi64 then Left (overflow (typeName t ++ " out of range")) else valueOfInteger t v
+
+floatOp :: String -> Double -> Double -> SqlType -> Result Value
+floatOp op a b t = do
+  if (op == "/" || op == "%") && b == 0 && not (isNaN a) then Left divisionByZero else pure ()
+  let raw = case op of
+        "+" -> a + b
+        "-" -> a - b
+        "*" -> a * b
+        "/" -> a / b
+        _ -> fmod a b
+      res = if tKind t == KF32 then floatNarrow raw else raw
+  if isInfinite res && not (isInfinite a) && not (isInfinite b) && not (isNaN a) && not (isNaN b) then Left (overflow "value out of range: overflow") else pure ()
+  if res == 0 && a /= 0 && b /= 0 && (op == "*" || (op == "/" && not (isInfinite b))) then Left (overflow "value out of range: underflow") else pure ()
+  pure (Value t (DFloat res))
+  where
+    fmod x y
+      | isNaN x || isNaN y || isInfinite x || y == 0 = 0 / 0
+      | isInfinite y = x
+      | otherwise =
+          let q = fromInteger (truncate (x / y)) :: Double
+              rr = x - q * y
+           in if rr == 0 then (if x < 0 then -0.0 else 0) else rr
+
+numericType :: SqlType -> SqlType -> Result SqlType
+numericType a b
+  | isInteger a && isInteger b = Right (if tKind a == KI64 || tKind b == KI64 then tI64 else if tKind a == KI32 || tKind b == KI32 then tI32 else tI16)
+  | (isInteger a || tKind a == KDecimal) && (isInteger b || tKind b == KDecimal) = Right tDecimal
+  | isFloat a && isFloat b = Right (if tKind a == KF64 || tKind b == KF64 then tF64 else tF32)
+  | otherwise = Left (typeMismatch ("arithmetic types must be compatible: " ++ typeName a ++ " and " ++ typeName b))
+
+-- | Result-type unification for CASE/COALESCE/set operations (types.md §4).
+common :: SqlType -> SqlType -> Result SqlType
+common a b
+  | tKind a == KUnknown = Right b
+  | tKind b == KUnknown = Right a
+  | a == b = Right a
+  | tKind a == KRange || tKind b == KRange = Left (typeMismatch "different range types")
+  | isComposite a || isComposite b = compositeCommon a b
+  | tKind a == KArray && tKind b == KArray = do
+      compatible a b
+      tArray <$> common (elemOf a) (elemOf b)
+  | tKind a == tKind b = Right $ case tKind a of
+      KText -> tText
+      KDecimal -> tDecimal
+      KTimestamp -> tTimestamp
+      KTimestamptz -> tTimestamptz
+      KInterval -> tInterval
+      _ -> a
+  | not (isNumeric a && isNumeric b) || isFloat a /= isFloat b = Left (typeMismatch ("types " ++ typeName a ++ " and " ++ typeName b ++ " cannot be matched"))
+  | otherwise = numericType a b
+  where
+    elemOf t = fromMaybe tUnknown (tElement t)
+
+compositeCommon :: SqlType -> SqlType -> Result SqlType
+compositeCommon a b
+  | a == b = Right a
+  | isComposite a && isComposite b && length (tFields a) == length (tFields b) =
+      if tKind a == KComposite && tKind b == KComposite
+        then Left (typeMismatch "composite types differ")
+        else
+          if tKind a == KComposite
+            then Right a
+            else
+              if tKind b == KComposite
+                then Right b
+                else do
+                  ts <- zipWithM (\x y -> common (fieldType x) (fieldType y)) (tFields a) (tFields b)
+                  Right (tRecord [TField (fieldName x) t False | (x, t) <- zip (tFields a) ts])
+  | otherwise = Left (typeMismatch "composite types differ")
+
+compatible :: SqlType -> SqlType -> Result ()
+compatible a b
+  | tKind a `elem` [KJson, KJsonpath] || tKind b `elem` [KJson, KJsonpath] = Left (undefinedFunction ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
+  | tKind a == KUnknown || tKind b == KUnknown = Right ()
+  | tKind a == KRange || tKind b == KRange = if a == b then Right () else Left (typeMismatch "different range types")
+  | isComposite a || isComposite b =
+      if isComposite a && isComposite b && length (tFields a) == length (tFields b)
+        then mapM_ (\(x, y) -> compatible (fieldType x) (fieldType y)) (zip (tFields a) (tFields b))
+        else Left (typeMismatch ("cannot compare " ++ typeName a ++ " and " ++ typeName b))
+  | tKind a == KArray && tKind b == KArray =
+      let ea = fromMaybe tUnknown (tElement a)
+          eb = fromMaybe tUnknown (tElement b)
+       in if ea == eb || (isInteger ea && isInteger eb) || withoutModifiers ea == withoutModifiers eb then Right () else Left (typeMismatch "incompatible array element types")
+  | tKind a == tKind b = Right ()
+  | (isInteger a && isInteger b) || ((isInteger a || tKind a == KDecimal) && (isInteger b || tKind b == KDecimal)) || (isFloat a && isFloat b) = Right ()
+  | otherwise = Left (typeMismatch ("operator does not exist: " ++ typeName a ++ " = " ++ typeName b))
+
+requireComparable :: SqlType -> Result ()
+requireComparable t
+  | tKind t `elem` [KJson, KJsonpath] = Left (undefinedFunction ("could not identify a comparison function for type " ++ typeName t))
+  | tKind t == KArray = requireComparable (fromMaybe tUnknown (tElement t))
+  | isComposite t = mapM_ (requireComparable . fieldType) (tFields t)
+  | otherwise = Right ()
+
+-- Conditionals -----------------------------------------------------------------------------------
+
+nullIf :: Resolver -> [Expr] -> IO Expression
+nullIf r [first, second] = do
+  (x, y) <-
+    if isNullLit first || isAdaptable first
+      then do
+        y <- resolve r second Nothing
+        x <- resolve r first (Just (if tKind (exType y) == KUnknown then tText else exType y))
+        pure (x, y)
+      else do
+        x <- resolve r first Nothing
+        y <- resolve r second (if isNullLit second || isAdaptable second then Just (exType x) else Nothing)
+        pure (x, y)
+  throwR (compatible (exType x) (exType y))
+  throwR (requireComparable (exType x))
+  throwR (requireComparable (exType y))
+  _ <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
+  let rt = if isInteger (exType x) && tKind (exType y) == KDecimal then tDecimal else exType x
+  pure . mkExpr rt $ \m -> do
+    operation m
+    xv <- exRun x m
+    yv <- exRun y m
+    eq <- if not (isNull xv) && not (isNull yv) then (== EQ) <$> compareM m xv yv else pure False
+    if eq then pure (nullOf rt) else castValue Nothing xv rt
+nullIf _ _ = throwIO (syntaxError "NULLIF requires two arguments")
+
+extrema :: Resolver -> String -> [Expr] -> IO Expression
+extrema r kind as = do
+  args <- mapM (\a -> resolve r a Nothing) as
+  t0 <- throwR (foldl (\acc e -> acc >>= \t -> common t (exType e)) (Right tUnknown) args)
+  let rt = if tKind t0 == KUnknown then tText else t0
+  throwR (requireComparable rt)
+  coll <- throwR (foldl (\acc e -> acc >>= \c -> collMerge c (exColl e)) (Right collNone) args >>= collRequire)
+  collation <- case rMeter r of
+    Just m -> throwR (envCollationM m coll)
+    Nothing -> pure Nothing
+  let e = mkExpr rt $ \m -> do
+        operation m
+        let go winner [] = pure winner
+            go winner (a : rest) = do
+              v <- exRun a m
+              if isNull v
+                then go winner rest
+                else do
+                  v' <- castValue Nothing v rt
+                  if isNull winner
+                    then go v' rest
+                    else do
+                      o <- collatedCompare m collation v' winner
+                      go (if (kind == "greatest" && o == GT) || (kind /= "greatest" && o == LT) then v' else winner) rest
+        go (nullOf rt) args
+  foldWith r e {exNode = NAdmitted "greatest" args}
+
+conditional :: Resolver -> Maybe Expr -> [(Expr, Expr)] -> Expr -> Maybe SqlType -> IO Expression
+conditional r input arms otherwise' context = do
+  inp <- mapM (\i -> resolve r i Nothing) input
+  (conds, results, rtype) <- go arms context [] []
+  other <- resolve r otherwise' rtype
+  rtype' <- if isNullLit otherwise' then pure rtype else Just <$> maybe (pure (exType other)) (\t -> throwR (common t (exType other))) rtype
+  let selected0 = fromMaybe tText rtype'
+      selected =
+        if isNullLit otherwise'
+          then case tKind selected0 of
+            KText -> tText
+            KDecimal -> tDecimal
+            KTimestamp -> tTimestamp
+            KTimestamptz -> tTimestamptz
+            KInterval -> tInterval
+            _ -> selected0
+          else selected0
+  let e = mkExpr selected $ \m -> do
+        operation m
+        subject <- mapM (\i -> exRun i m) inp
+        let loop [] = exRun other m >>= \v -> castValue Nothing v selected
+            loop ((c, res) : rest) = do
+              cv <- exRun c m
+              case inp of
+                Just i -> do
+                  operation m
+                  when (tKind (exType i) == KF32 && tKind (exType c) == KF64) (operation m)
+                _ -> pure ()
+              matches <- case subject of
+                Nothing -> pure (not (isNull cv) && boolOf cv)
+                Just s -> if isNull cv || isNull s then pure False else (== EQ) <$> compareM m s cv
+              if matches then exRun res m >>= \v -> castValue Nothing v selected else loop rest
+        loop (zip conds results)
+  foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds results] ++ [other])}
+  where
+    go [] rt cs rs = pure (reverse cs, reverse rs, rt)
+    go ((cond, res) : rest) rt cs rs = do
+      c0 <- resolve r cond (Just (maybe tBool (const tUnknown) input))
+      c <- case input of
+        Nothing -> do
+          when (exType c0 /= tBool) $ throwIO (typeMismatch "argument of CASE/WHEN must be type boolean")
+          pure c0
+        Just i -> do
+          ie <- resolve r i Nothing
+          cr <- if isNullLit cond || isAdaptable cond then resolve r cond (Just (exType ie)) else pure c0
+          _ <- throwR (collComparison (exColl ie) (exColl cr) >>= collRequire)
+          throwR (compatible (exType ie) (exType cr))
+          if tKind (exType ie) == KF64 && tKind (exType cr) == KF32 then widenFloat r cr else pure cr
+      result <- resolve r res rt
+      rt' <- if isNullLit res then pure rt else Just <$> maybe (pure (exType result)) (\t -> throwR (common t (exType result))) rt
+      go rest rt' (c : cs) (result : rs)
+
+-- Calls ------------------------------------------------------------------------------------------
+
+callExpr :: Resolver -> FuncCall -> IO Expression
+callExpr r f = do
+  fam <- hkCall (rHooks r) r f
+  case fam of
+    Just e -> pure e
+    Nothing
+      | fName f == "coalesce" -> do
+          when (null (fArgs f)) $ throwIO (syntaxError "COALESCE requires at least one argument")
+          let loop [] t acc = pure (reverse acc, t)
+              loop (a : rest) t acc = do
+                e <- resolve r a t
+                t' <- if isNullLit a then pure t else Just <$> maybe (pure (exType e)) (\x -> throwR (common x (exType e))) t
+                loop rest t' (e : acc)
+          (args, t) <- loop (fArgs f) Nothing []
+          let rt = fromMaybe tText t
+              e = mkExpr rt $ \m -> do
+                operation m
+                let go [] = pure (nullOf rt)
+                    go (a : rest) = do
+                      v <- exRun a m
+                      if isNull v then go rest else castValue Nothing v rt
+                go args
+          foldWith r e {exNode = NAdmitted "coalesce" args}
+      | otherwise -> throwIO (undefinedFunction ("function " ++ fName f ++ "() does not exist"))
+
+-- Collated comparison ------------------------------------------------------------------------------
+
+collatedCompare :: Meter -> Maybe Collation -> Value -> Value -> IO Ordering
+collatedCompare m Nothing a b = compareM m a b
+collatedCompare m (Just c) a b = case (vDatum a, vDatum b, colSortKey c) of
+  (DText x, DText y, Just key) -> do
+    chargeN m (fromIntegral (length x + length y) * costCollate)
+    pure (compare (key x) (key y))
+  (DArray x, DArray y, Just _) -> do
+    let go [] _ = pure EQ
+        go _ [] = pure EQ
+        go (p : ps) (q : qs) = do
+          o <-
+            if isNull p || isNull q
+              then pure (if isNull p == isNull q then EQ else if isNull p then GT else LT)
+              else collatedCompare m (Just c) p q
+          if o /= EQ then pure o else go ps qs
+    o <- go (arrElems x) (arrElems y)
+    if o /= EQ then pure o else pure (compareValues a b)
+  _ -> compareM m a b
+
+-- Constant folding (planner.md §3.7) ----------------------------------------------------------------
+
+inFoldDomain :: Value -> Bool
+inFoldDomain v = case vDatum v of
+  DNull -> True
+  DInt _ -> True
+  DBool _ -> True
+  DText _ -> True
+  DDec _ -> True
+  DBytes _ -> True
+  DUuid _ _ -> True
+  DFloat _ -> True
+  DArray a -> all (\e -> tKind (vType e) /= KArray && inFoldDomain e) (arrElems a)
+  _ -> False
+
+-- | Fold an admitted node whose operands are fold-domain constants, then drop a constant AND/OR
+-- operand that cannot change the value. A failing evaluation leaves the node as written.
+foldWith :: Resolver -> Expression -> IO Expression
+foldWith r e = do
+  on <- readIORef (rFold r)
+  if on then foldExpression e else pure e
+
+foldExpression :: Expression -> IO Expression
+foldExpression e = do
+  return e >>= \x -> case exNode x of
+    NLeaf -> pure x
+    NConst -> pure x
+    NColumn _ -> pure x
+    node -> do
+      let operands = case node of
+            NAdmitted _ os -> os
+            NAnd l rr -> [l, rr]
+            NOr l rr -> [l, rr]
+            _ -> []
+          allConst = all (maybe False inFoldDomain . exFolded) operands
+      enabled <- pure True
+      folded <-
+        if enabled && allConst
+          then do
+            sc <- newSessionCost
+            fm <- newMeter sc 10000 0 0 utcZone emptyEnvironment mempty
+            res <- try (exRun x fm) :: IO (Either SqlError Value)
+            case res of
+              Right v | inFoldDomain v -> pure (Just ((constExpr v) {exType = exType x, exColl = exColl x}))
+              _ -> pure Nothing
+          else pure Nothing
+      case folded of
+        Just f -> pure f
+        Nothing -> pure (connective x)
+  where
+    connective x = case exNode x of
+      NAnd l rr -> case exFolded l of
+        Just v | not (isNull v) && tKind (vType v) == KBool -> if not (boolOf v) then constExpr (vBool False) else rr
+        _ -> case exFolded rr of
+          Just v | not (isNull v) && tKind (vType v) == KBool && boolOf v -> l
+          _ -> x
+      NOr l rr -> case exFolded l of
+        Just v | not (isNull v) && tKind (vType v) == KBool -> if boolOf v then constExpr (vBool True) else rr
+        _ -> case exFolded rr of
+          Just v | not (isNull v) && tKind (vType v) == KBool && not (boolOf v) -> l
+          _ -> x
+      _ -> x
+
+-- Planner inspection ----------------------------------------------------------------------------
+
+-- | Node count used for conjunct ordering (planner.md §3.0), on the folded tree.
+exprNodesE :: Expression -> Expr -> Int64
+exprNodesE e syntax = case exFolded e of
+  Just _ -> 0
+  Nothing -> exprNodes syntax
+
+exprNodes :: Expr -> Int64
+exprNodes = \case
+  Lit _ _ -> 0
+  ColName _ -> 0
+  Param _ -> 0
+  Star _ -> 0
+  Stored _ e -> exprNodes e
+  Subquery _ -> 1
+  Exists _ -> 1
+  In s _ (Just _) _ -> 1 + exprNodes s
+  In s vs Nothing neg -> fromIntegral (max 0 (length vs - 1)) + fromIntegral (length vs) * (1 + exprNodes s) + (if neg then 1 else 0) + sum (map exprNodes vs)
+  Between s lo hi neg -> 3 + (if neg then 1 else 0) + 2 * exprNodes s + exprNodes lo + exprNodes hi
+  e -> 1 + sum (map exprNodes (children e))
+
+exprCorrelated :: Resolver -> Expr -> IO Bool
+exprCorrelated _ e = pure (go e)
+  where
+    go x = case x of
+      Subquery _ -> True
+      Exists _ -> True
+      In _ _ (Just _) _ -> True
+      Quantified _ _ _ _ (Just _) -> True
+      _ -> any go (children x)

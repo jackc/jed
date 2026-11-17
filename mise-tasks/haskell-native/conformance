@@ -1,0 +1,19 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+#MISE description="Explicit opt-in: run the Haskell experiment against corpus files (memory mode)"
+#USAGE flag "--all" help="Run every .test file in the corpus"
+#USAGE flag "--suite <name>" help="Run one suite directory"
+#USAGE flag "--file <path>" help="Run one file"
+#USAGE flag "-v --verbose" help="Report every failing record"
+require_relative "../../impl/haskell-native/tools/tasks"
+H = HaskellNativeTasks
+base = File.join(H::ROOT, "spec/conformance/suites")
+files = if ENV["usage_file"] then [File.expand_path(ENV["usage_file"])]
+        elsif ENV["usage_suite"] then Dir.glob(File.join(base, ENV["usage_suite"], "**/*.test")).sort
+        else Dir.glob(File.join(base, "**/*.test")).sort
+        end
+H.cabal!("build", "-v0", "exe:jed-hs")
+bin = Dir.glob(File.join(H::CORE, "dist-newstyle/build/**/jed-hs/jed-hs")).find { File.executable?(_1) }
+args = ["conformance"]
+args << "-v" if ENV["usage_verbose"] == "true"
+exec(H.env, bin, *args, *files)
