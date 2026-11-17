@@ -1,0 +1,770 @@
+-- | Base-relation access paths (spec/design/planner.md §5, cost.md §3 "bounded scan",
+-- "index-bounded scan", "canonical interval sets"): the complete legal candidate inventory for one
+-- table over its resolved access predicate, each candidate's estimate (estimator.md §8.1), and its
+-- execution — an up-front page block followed by the admitted rows in the path's emission order.
+-- Every path keeps the complete WHERE as its residual, so a bound only narrows the rows scanned.
+module Jed.Access
+  ( AccessKind (..)
+  , Candidate (..)
+  , Bound (..)
+  , inventory
+  , candidateSel
+  , estimateCandidates
+  , scanEstimate
+  , runAccess
+  , streamAccess
+  , accessBlockOnly
+  , walkIndex
+  , indexEntryStorageKey
+  , candidateDetail
+  , candidateHasStorageOrder
+  , candidateIndexName
+  , fullCandidate
+  , accessProvesEmpty
+  , siblingSource
+  ) where
+
+import Control.Monad (foldM, forM)
+import qualified Data.ByteString as B
+import Data.Int (Int64)
+import Data.List (sortBy)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Ord (comparing)
+import Jed.Catalog
+import Jed.Casts (throwR)
+import Jed.Decimal (decFromInteger)
+import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
+import Jed.Estimate
+import Jed.Ast (Name)
+import Jed.Expr hiding (cName)
+import Jed.Gen.Costs
+import Jed.Meter
+import Jed.Render (renderValue)
+import Jed.Storage.Leaf (Entry (..))
+import Jed.Storage.Tree
+import Jed.Types
+import Jed.Utf8 (encode)
+import Jed.Value hiding (Interval)
+import Jed.Zone (utcZone)
+
+-- | The canonical access-path order (estimator.toml tie_break).
+data AccessKind = AkPk | AkBtree | AkGist | AkGin | AkPkSet | AkIndexSet | AkFull
+  deriving (Eq, Ord, Show)
+
+-- | One normalized bound term: key <op> source.
+data Term = Term {tOp :: String, tSrc :: Expression}
+
+-- | A key element consumed by a bound.
+data Member = Member
+  { mName :: Name
+  , mType :: SqlType
+  , mDesc :: Bool
+  , mNullsFirst :: Bool
+  , mSlot :: Bool -- ^ an index slot (tagged, direction-aware) rather than a bare PK key
+  , mEqs :: [Expression]
+  , mTerms :: [Term] -- ^ range terms (for an equality member, kept only for contradictions)
+  }
+
+-- | A disjunct of an interval set: an AND of same-key terms.
+newtype Spec = Spec [Term]
+
+data Bound
+  = BPk [Member] (Maybe Member)
+  | BIndex Index [Member] (Maybe Member)
+  | BIndexScan Index -- ^ a full partial-index scan (indexes.md §9.2)
+  | BPkSet Member [Spec] [Term]
+  | BIndexSet Index Member [Spec] [Term]
+  | BFull
+
+data Candidate = Candidate {cKind :: AccessKind, cName :: Name, cBound :: Bound, cSibling :: Bool}
+
+fullCandidate :: Candidate
+fullCandidate = Candidate AkFull "" BFull False
+
+candidateHasStorageOrder :: Candidate -> Bool
+candidateHasStorageOrder c = cKind c `notElem` [AkBtree, AkIndexSet]
+
+candidateIndexName :: Candidate -> Maybe Name
+candidateIndexName c = if cKind c `elem` [AkBtree, AkIndexSet] then Just (cName c) else Nothing
+
+-- Detection -------------------------------------------------------------------------------------
+
+-- | A source constant for the scan: a literal, a bound parameter, an outer column, or (for an
+-- index-nested-loop inner) a sibling relation's column.
+constSource :: (Int -> Bool) -> SqlType -> Expression -> Bool
+constSource sibling t e = case (exFolded e, exNode e) of
+  (Just v, _) -> isNull v || familyMatch (vType v)
+  (_, NParam _ _) -> True
+  (_, NOuter _) -> True
+  (_, NColumn i) -> sibling i
+  _ -> False
+  where
+    familyMatch vt
+      | isInteger t = isInteger vt
+      | isFloat t = tKind vt == tKind t
+      | otherwise = tKind vt == tKind t
+
+siblingSource :: Expression -> Bool
+siblingSource e = case exNode e of
+  NColumn _ -> isNothing (exFolded e)
+  _ -> False
+
+flipOp :: String -> String
+flipOp = \case
+  "<" -> ">"
+  "<=" -> ">="
+  ">" -> "<"
+  ">=" -> "<="
+  o -> o
+
+boundTerm :: (Int -> Bool) -> Int -> SqlType -> Expression -> Maybe Term
+boundTerm sibling col t e = case exNode e of
+  NCompare op x y
+    | op `elem` ["=", "<", "<=", ">", ">="] ->
+        if isCol x && constSource sibling t y
+          then Just (Term op y)
+          else if isCol y && constSource sibling t x then Just (Term (flipOp op) x) else Nothing
+  _ -> Nothing
+  where
+    isCol x = case exNode x of
+      NColumn i -> i == col && isNothing (exFolded x)
+      _ -> False
+
+-- | Walk an AND tree (never an OR) for bound terms on one column.
+termsOn :: (Int -> Bool) -> Int -> SqlType -> [Expression] -> [Term]
+termsOn sibling col t = concatMap go
+  where
+    go e = case exNode e of
+      NAnd l r -> go l ++ go r
+      NChain cs -> concatMap go cs
+      _ -> maybe [] pure (boundTerm sibling col t e)
+
+keyable :: SqlType -> Bool
+keyable t = tKind t `notElem` [KArray, KRange, KComposite, KRecord, KJson, KJsonb, KJsonpath, KUnknown]
+
+-- | A maximal equality prefix plus an optional range member over key columns (cost.md §3).
+prefixBound :: (Int -> Bool) -> [Expression] -> [(Int, Member)] -> Maybe ([Member], Maybe Member)
+prefixBound sibling cs = go []
+  where
+    go acc [] = finish acc Nothing
+    go acc ((col, m) : rest)
+      | not (keyable (mType m)) = finish acc Nothing
+      | otherwise =
+          let ts = termsOn sibling col (mType m) cs
+              eqs = [tSrc x | x <- ts, tOp x == "="]
+              rs = [x | x <- ts, tOp x /= "="]
+           in if not (null eqs)
+                then go (acc ++ [m {mEqs = eqs, mTerms = rs}]) rest
+                else finish acc (if null rs then Nothing else Just m {mTerms = rs})
+    finish acc rng = if null acc && isNothing rng then Nothing else Just (acc, rng)
+
+pkMembers :: Table -> [(Int, Member)]
+pkMembers t = [(c, Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
+
+indexMembers :: Table -> Index -> Maybe [(Int, Member)]
+indexMembers t ix
+  | ixKind ix /= 0 = Nothing
+  | otherwise = forM (ixKeys ix) $ \k ->
+      if ikColumn k < 0 then Nothing else Just (ikColumn k, Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+
+-- | The first OR/IN conjunct reducing to a pure same-key disjunction, and its clip.
+intervalSet :: (Int -> Bool) -> [Expression] -> Int -> SqlType -> Maybe ([Spec], [Term])
+intervalSet sibling cs col t =
+  case [(i, specs) | (i, c) <- zip [0 :: Int ..] cs, isDisjunction c, Just specs <- [reduce c]] of
+    ((i, specs) : _) -> Just (specs, concat [termsOn sibling col t [c] | (j, c) <- zip [0 ..] cs, j /= i, isJust (boundTerm sibling col t c)])
+    [] -> Nothing
+  where
+    isDisjunction c = case exNode c of
+      NOr _ _ -> True
+      NIn _ _ -> True
+      _ -> False
+    reduce e = case exNode e of
+      NOr l r -> (++) <$> reduce l <*> reduce r
+      NIn _ comps -> concat <$> mapM reduce comps
+      _ -> do
+        ts <- leaf e
+        if null ts then Nothing else Just [Spec ts]
+    leaf e = case exNode e of
+      NAnd l r -> (++) <$> leaf l <*> leaf r
+      NChain xs -> concat <$> mapM leaf xs
+      _ -> (: []) <$> boundTerm sibling col t e
+
+-- | Whether a partial index's predicate is implied by the WHERE (indexes.md §9.1): every top-level
+-- predicate conjunct appears among the WHERE's conjuncts.
+partialImplied :: [Expression] -> Maybe Expression -> Bool
+partialImplied _ Nothing = True
+partialImplied cs (Just p) = all (\x -> any (structEq x) cs) (conjunctsOf p)
+
+-- | The complete candidate inventory in canonical order (planner.md §5.1). Index predicates are
+-- supplied already resolved against the table's columns.
+inventory :: Table -> [(Index, Maybe Expression)] -> Bool -> (Int -> Bool) -> Maybe Expression -> [Candidate]
+inventory t ixPreds single sibling wh = case wh of
+  Nothing -> [fullCandidate]
+  Just w ->
+    let cs = conjunctsOf w
+        sib = any siblingSource
+        pk = case prefixBound sibling cs (pkMembers t) of
+          Just (eqs, rng) | not (null (tblPrimaryKey t)) -> [Candidate AkPk "" (BPk eqs rng) (usesSibling eqs rng)]
+          _ -> []
+        eligible = [(ix, ms) | (ix, p) <- ixPreds, partialImplied cs p, Just ms <- [indexMembers t ix]]
+        btree = [Candidate AkBtree (ixName ix) (BIndex ix eqs rng) (usesSibling eqs rng) | (ix, ms) <- eligible, Just (eqs, rng) <- [prefixBound sibling cs ms]]
+        partialScans =
+          [ Candidate AkBtree (ixName ix) (BIndexScan ix) False
+          | single
+          , (ix, p) <- ixPreds
+          , isJust p
+          , partialImplied cs p
+          , ixKind ix == 0
+          , ixName ix `notElem` map cName btree
+          ]
+        pkSet = case tblPrimaryKey t of
+          [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs c (colType (tblColumns t !! c)) of
+            Just (specs, clip) -> [Candidate AkPkSet "" (BPkSet (snd (head (pkMembers t))) specs clip) (specsSibling specs clip)]
+            Nothing -> []
+          _ -> []
+        ixSets =
+          [ Candidate AkIndexSet (ixName ix) (BIndexSet ix m specs clip) (specsSibling specs clip)
+          | (ix, ms) <- eligible
+          , (c, m) <- take 1 ms
+          , keyable (mType m)
+          , Just (specs, clip) <- [intervalSet sibling cs c (mType m)]
+          ]
+        usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
+        specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]))
+     in sortCandidates (pk ++ btree ++ partialScans ++ pkSet ++ ixSets) ++ [fullCandidate]
+
+sortCandidates :: [Candidate] -> [Candidate]
+sortCandidates = sortBy (comparing (\c -> (cKind c, encode (cName c))))
+
+-- Estimates -------------------------------------------------------------------------------------
+
+intMin, intMax :: SqlType -> Integer
+intMin t = case tKind t of
+  KI16 -> -32768
+  KI32 -> -2147483648
+  _ -> toInteger (minBound :: Int64)
+intMax t = case tKind t of
+  KI16 -> 32767
+  KI32 -> 2147483647
+  _ -> toInteger (maxBound :: Int64)
+
+-- | Equality sources that can never match: a NULL, an out-of-range integer, or two literals that
+-- disagree.
+eqImpossible :: Member -> Bool
+eqImpossible m = or [impossible s || any (\p -> boundsContradict "=" p "=" s) (take i (mEqs m)) | (i, s) <- zip [0 ..] (mEqs m)]
+  where
+    impossible s = estIsNull s || outOfRange s
+    outOfRange s = case literalValueOf s of
+      Just v | isInteger (mType m), isInteger (vType v), not (isNull v) -> let n = toInteger (intOf v) in n < intMin (mType m) || n > intMax (mType m)
+      _ -> False
+
+rangeTermsSel :: SqlType -> [Term] -> Sel
+rangeTermsSel t ts
+  | null ts = SAll
+  | otherwise = go [] ts False False False
+  where
+    go _ [] hasEq hasLo hasHi
+      | hasEq = SFrac fracEquality
+      | hasLo && hasHi = SFrac fracPairedRange
+      | otherwise = SFrac fracInequality
+    go prior (x : rest) hasEq hasLo hasHi
+      | estIsNull (tSrc x) = SZero
+      | tOp x == "=" && outOfRange (tSrc x) = SZero
+      | any (\p -> boundsContradict (tOp p) (tSrc p) (tOp x) (tSrc x)) prior = SZero
+      | otherwise =
+          go (prior ++ [x]) rest (hasEq || tOp x == "=") (hasLo || tOp x `elem` [">", ">="]) (hasHi || tOp x `elem` ["<", "<="])
+    outOfRange s = case literalValueOf s of
+      Just v | isInteger t, isInteger (vType v), not (isNull v) -> let n = toInteger (intOf v) in n < intMin t || n > intMax t
+      _ -> False
+
+foldEqPrefix :: Int -> Sel
+foldEqPrefix 0 = SAll
+foldEqPrefix n = foldl1 SAnd (replicate n (SFrac fracEquality))
+
+orSels :: [Sel] -> Sel
+orSels [] = SZero
+orSels [x] = x
+orSels xs = let (a, b) = splitAt (length xs `div` 2) xs in SOr (orSels a) (orSels b)
+
+intervalSel :: SqlType -> [Spec] -> [Term] -> Bool -> Sel
+intervalSel t specs clip uniquePoints =
+  let parts =
+        [ if uniquePoints && not (null ts) && all ((== "=") . tOp) ts
+            then (case rangeTermsSel t ts of SZero -> SZero; _ -> SUnique)
+            else rangeTermsSel t ts
+        | Spec ts <- specs
+        ]
+      d = orSels parts
+   in if null clip then d else SAnd d (rangeTermsSel t clip)
+
+-- | A candidate's structural access selectivity (estimator.md §7, §8.1).
+candidateSel :: Table -> [(Index, Maybe Expression)] -> Candidate -> Sel
+candidateSel t ixPreds c = case cBound c of
+  BFull -> SAll
+  BPk eqs rng
+    | any eqImpossible eqs -> SZero
+    | length eqs == length (tblPrimaryKey t) && isNothing rng -> SUnique
+    | otherwise -> prefixSel eqs rng
+  BIndex ix eqs rng
+    | any eqImpossible eqs -> SZero
+    | ixUnique ix && length eqs == length (ixKeys ix) && isNothing rng -> SUnique
+    | otherwise -> partialExtra ix (length eqs + maybe 0 (const 1) rng) (prefixSel eqs rng)
+  BIndexScan ix -> partialExtra ix 0 SAll
+  BPkSet m specs clip -> intervalSel (mType m) specs clip True
+  BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSel (mType m) specs clip (ixUnique ix && length (ixKeys ix) == 1))
+  where
+    prefixSel eqs rng = case rng of
+      Nothing -> foldEqPrefix (length eqs)
+      Just m -> SAnd (foldEqPrefix (length eqs)) (rangeTermsSel (mType m) (mTerms m))
+    -- a partial index ANDs each predicate conjunct reading no constrained key column (§7)
+    partialExtra ix constrained access = case (access, lookup (ixName ix) [(ixName i, p) | (i, p) <- ixPreds]) of
+      (SZero, _) -> SZero
+      (SUnique, _) -> SUnique
+      (_, Just (Just p)) ->
+        let readCols = [ikColumn k | k <- take constrained (ixKeys ix)]
+         in foldl (\acc cj -> if any (`elem` readCols) (columnsOf cj) then acc else SAnd acc (predSel cj)) access (conjunctsOf p)
+      _ -> access
+
+columnsOf :: Expression -> [Int]
+columnsOf e = case exNode e of
+  NColumn i -> [i]
+  NCompare _ x y -> columnsOf x ++ columnsOf y
+  NAnd l r -> columnsOf l ++ columnsOf r
+  NOr l r -> columnsOf l ++ columnsOf r
+  NAdmitted _ os -> concatMap columnsOf os
+  NCall _ os -> concatMap columnsOf os
+  NIn _ cs -> concatMap columnsOf cs
+  NChain cs -> concatMap columnsOf cs
+  _ -> []
+
+accessProvesEmpty :: Table -> [(Index, Maybe Expression)] -> [Candidate] -> Bool
+accessProvesEmpty t ixPreds cs = any (\c -> case candidateSel t ixPreds c of SZero -> True; _ -> False) cs
+
+indexTreeOf :: Table -> Name -> Maybe Tree
+indexTreeOf t n = case [ixTree ix | ix <- tblIndexes t, ixName ix == n] of
+  (x : _) -> Just x
+  [] -> Nothing
+
+usesIndexFetch :: AccessKind -> Bool
+usesIndexFetch k = k `elem` [AkBtree, AkGist, AkGin, AkIndexSet]
+
+-- | Per-candidate estimates over the complete WHERE (Go estimateScanCandidates): scan rows,
+-- access pages (+ table point fetches), residual work per scan row, and optional row production.
+estimateCandidates :: Table -> [(Index, Maybe Expression)] -> [Candidate] -> Maybe Expression -> Bool -> [(Candidate, Est)]
+estimateCandidates t ixPreds cands wh produces =
+  let n = fromIntegral (treeSize (tblRows t))
+      sels = map (candidateSel t ixPreds) cands
+      empty' = any (\s -> case s of SZero -> True; _ -> False) sels
+      outSel = if empty' then SZero else maybe SAll predSel wh
+      outRows = estSel outSel n
+      tHeight = fromIntegral (treeHeight (tblRows t))
+      filterNodes = maybe 0 opNodes wh
+   in [ (c, Est outRows n units)
+      | (c, s) <- zip cands sels
+      , let scanRows = estSel s n
+            (nodes, height) = case candidateIndexName c of
+              Just nm | Just tr <- indexTreeOf t nm -> (fromIntegral (scanPageCount tr), fromIntegral (treeHeight tr))
+              _ -> (fromIntegral (scanPageCount (tblRows t)), tHeight)
+            access = if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
+            pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
+            units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0}
+      ]
+
+-- | The selected scan's own node estimate: access work and row reads only; rows are scan rows,
+-- logical rows the table's row count (Go estimateSelectedScan).
+scanEstimate :: Table -> [(Index, Maybe Expression)] -> Candidate -> Est
+scanEstimate t ixPreds c =
+  case estimateCandidates t ixPreds [c] Nothing False of
+    [(_, Est _ n u)] -> Est (uRow u) n u {uOps = 0, uProduced = 0}
+    _ -> emptyEst
+
+-- Execution -------------------------------------------------------------------------------------
+
+-- | A lower bound is inclusive; an upper bound carries its inclusivity.
+type Interval = (Maybe B.ByteString, Maybe (B.ByteString, Bool))
+
+successor :: B.ByteString -> Maybe B.ByteString
+successor p = case B.findIndexEnd (/= 255) p of
+  Nothing -> Nothing
+  Just i -> Just (B.snoc (B.take i p) (B.index p i + 1))
+
+data KeyVal = KNull | KOut Ordering | KBytes B.ByteString
+
+-- | Encode a source value in the member's key space.
+keyOf :: Member -> Value -> IO (Maybe KeyVal)
+keyOf m v
+  | isNull v = pure (Just KNull)
+  | isInteger (mType m) && isInteger (vType v) =
+      let n = toInteger (intOf v)
+       in if n < intMin (mType m)
+            then pure (Just (KOut LT))
+            else if n > intMax (mType m) then pure (Just (KOut GT)) else enc (vInt (mType m) (fromInteger n))
+  | tKind (mType m) == KDecimal && isInteger (vType v) = enc (vDec (decFromInteger (toInteger (intOf v))))
+  | tKind (mType m) == tKind (vType v) = enc v {vType = mType m}
+  | otherwise = pure Nothing
+  where
+    enc x = do
+      bytes <- throwR (if mSlot m then encodeOrderedSlot x (mDesc m) (mNullsFirst m) else encodeKey x)
+      pure (Just (KBytes bytes))
+
+sourceValue :: Meter -> Expression -> IO Value
+sourceValue m e = case (exFolded e, exNode e) of
+  (Just v, _) -> pure v
+  (_, NParam _ v) -> pure v
+  _ -> unmetered m (exRun e m)
+
+presentTag :: Member -> B.ByteString
+presentTag m = B.singleton $ case (mDesc m, mNullsFirst m) of
+  (False, False) -> 0
+  (False, True) -> 1
+  (True, True) -> 0xFF
+  (True, False) -> 0xFE
+
+-- | The base interval of a member under prefix p (absent bounds).
+baseInterval :: Member -> B.ByteString -> Interval
+baseInterval m p
+  | mSlot m = let q = p <> presentTag m in (Just q, fmap (\s -> (s, False)) (successor q))
+  | B.null p = (Nothing, Nothing)
+  | otherwise = (Just p, fmap (\s -> (s, False)) (successor p))
+
+raiseLo :: Interval -> B.ByteString -> Interval
+raiseLo (lo, hi) k = (Just (maybe k (max k) lo), hi)
+
+lowerHi :: Interval -> (B.ByteString, Bool) -> Interval
+lowerHi (lo, hi) h = (lo, Just (maybe h (minHi h) hi))
+  where
+    minHi a@(x, ix) b@(y, iy) = case compare x y of
+      LT -> a
+      GT -> b
+      EQ -> (x, ix && iy)
+
+intervalEmpty :: Interval -> Bool
+intervalEmpty (Just l, Just (h, inc)) = l > h || (l == h && not inc)
+intervalEmpty _ = False
+
+-- | Apply one term (with key bytes k already prefixed) to an interval; Nothing = empty.
+applyTerm :: Member -> String -> B.ByteString -> Interval -> Maybe Interval
+applyTerm m op0 k iv =
+  let op = if mDesc m then flipOp op0 else op0
+   in case op of
+        "=" ->
+          if mSlot m
+            then Just (lowerHi (raiseLo iv k) (maybe (k, True) (\s -> (s, False)) (successor k)))
+            else Just (lowerHi (raiseLo iv k) (k, True))
+        ">=" -> Just (raiseLo iv k)
+        ">" -> fmap (raiseLo iv) (successor k)
+        "<=" -> Just (maybe iv (\s -> lowerHi iv (s, False)) (successor k))
+        "<" -> Just (lowerHi iv (k, False))
+        _ -> Just iv
+
+-- | Apply terms whose sources are evaluated now; an out-of-range integer either drops its term or
+-- empties the interval.
+applyTerms :: Meter -> Member -> B.ByteString -> [Term] -> Interval -> IO (Maybe Interval)
+applyTerms m mem p ts iv0 = foldM step (Just iv0) ts
+  where
+    step Nothing _ = pure Nothing
+    step (Just iv) (Term op src) = do
+      v <- sourceValue m src
+      kv <- keyOf mem v
+      pure $ case kv of
+        Nothing -> Just iv
+        Just KNull -> Nothing
+        Just (KOut LT) -> if op `elem` ["=", "<", "<="] then Nothing else Just iv
+        Just (KOut _) -> if op `elem` ["=", ">", ">="] then Nothing else Just iv
+        Just (KBytes k) -> applyTerm mem op (p <> k) iv
+
+-- | The equality prefix bytes, or Nothing when provably empty.
+eqPrefix :: Meter -> [Member] -> IO (Maybe B.ByteString)
+eqPrefix m = foldM step (Just B.empty)
+  where
+    step Nothing _ = pure Nothing
+    step (Just p) mem = do
+      keys <- forM (mEqs mem) $ \s -> sourceValue m s >>= keyOf mem
+      case keys of
+        (Just (KBytes k) : rest)
+          | all (sameAs k) rest -> do
+              -- the member's own ranges must admit the point
+              ok <- applyTerms m mem B.empty (mTerms mem) (Just k, Just (k, True))
+              pure (if maybe True intervalEmpty ok then Nothing else Just (p <> k))
+        _ -> pure Nothing
+    sameAs k (Just (KBytes k')) = k == k'
+    sameAs _ _ = False
+
+-- | Canonical disjoint intervals of a set: clip each disjunct, drop empties, sort, merge.
+canonicalSet :: Meter -> Member -> [Spec] -> [Term] -> IO [Interval]
+canonicalSet m mem specs clip = do
+  ivs <- forM specs $ \(Spec ts) -> do
+    a <- applyTerms m mem B.empty ts (baseInterval mem B.empty)
+    case a of
+      Nothing -> pure Nothing
+      Just iv -> applyTerms m mem B.empty clip iv
+  let live = [iv | Just iv <- ivs, not (intervalEmpty iv)]
+      sorted = sortBy (comparing fst) live
+      fixed = not (mSlot mem) && fixedWidthType (mType mem)
+  pure (merge fixed sorted)
+  where
+    merge _ [] = []
+    merge fixed (x : xs) = go x xs
+      where
+        go cur [] = [cur]
+        go cur@(clo, chi) (n@(nlo, nhi) : rest)
+          | touches chi nlo = go (clo, maxHi chi nhi) rest
+          | otherwise = cur : go n rest
+        touches Nothing _ = True
+        touches _ Nothing = True
+        touches (Just (h, inc)) (Just l) = l <= h || (fixed && inc && successor h == Just l)
+        maxHi Nothing _ = Nothing
+        maxHi _ Nothing = Nothing
+        maxHi a@(Just (x', ix)) b@(Just (y, iy)) = case compare x' y of
+          GT -> a
+          LT -> b
+          EQ -> Just (x', ix || iy)
+
+fixedWidthType :: SqlType -> Bool
+fixedWidthType t = tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KUuid, KInterval] && fixedWidth t >= 0
+
+boundOf :: Interval -> (Bound', Bound')
+boundOf (lo, hi) = (fmap (\l -> (l, True)) lo, hi)
+
+type Bound' = Maybe (B.ByteString, Bool)
+
+-- | Strip an index entry's key slots to recover the row's storage key.
+storageKeyOf :: Index -> B.ByteString -> B.ByteString
+storageKeyOf ix key = go (ixKeys ix) key
+  where
+    go [] rest = rest
+    go (k : ks) bs = go ks (B.drop (slotLength k bs) bs)
+
+slotLength :: IndexKey -> B.ByteString -> Int
+slotLength k bs
+  | B.null bs = 0
+  | tag == nullTag = 1
+  | otherwise = 1 + bodyLength (ikType k) (if ikDesc k then B.map (255 -) (B.drop 1 bs) else B.drop 1 bs)
+  where
+    tag = B.head bs
+    nullTag = case (ikDesc k, ikNullsFirst k) of
+      (False, False) -> 1
+      (False, True) -> 0
+      (True, True) -> 0xFE
+      (True, False) -> 0xFF
+
+bodyLength :: SqlType -> B.ByteString -> Int
+bodyLength t bs = case tKind t of
+  KText -> term 0
+  KBytea -> term 0
+  KDecimal -> case B.uncons bs of
+    Just (4, _) -> 1
+    Just (5, rest) -> 1 + 4 + decTerm 0 (B.drop 4 rest) 0
+    Just (3, rest) -> 1 + 4 + decTerm 0 (B.drop 4 rest) 255
+    _ -> 1
+  KInterval -> 16
+  _ -> max 0 (fixedWidth t)
+  where
+    term i
+      | i + 1 >= B.length bs = B.length bs
+      | B.index bs i == 0 && B.index bs (i + 1) == 1 = i + 2
+      | B.index bs i == 0 = term (i + 2)
+      | otherwise = term (i + 1)
+    decTerm i rest terminator
+      | i >= B.length rest = i
+      | B.index rest i == terminator = i + 1
+      | otherwise = decTerm (i + 1) rest terminator
+
+-- | Run an access path: charge its page block, then return the admitted table entries in the
+-- path's emission order (storage order, or the named index's order).
+runAccess :: Meter -> Table -> Candidate -> IO [Entry]
+runAccess m t c = case cBound c of
+  BFull -> do
+    block (scanPageCount tree)
+    pure (treeEntries tree)
+  BPk eqs rng -> do
+    pre <- eqPrefix m eqs
+    case pre of
+      Nothing -> pure []
+      Just p -> do
+        iv <-
+          if length eqs == length (tblPrimaryKey t) && isNothing rng
+            then pure (Just (Just p, Just (p, True)))
+            else case rng of
+              Nothing -> pure (Just (baseInterval (head eqs) {mSlot = False} p))
+              Just mem -> applyTerms m mem p (mTerms mem) (baseInterval mem p)
+        tableInterval iv
+  BPkSet mem specs clip -> do
+    ivs <- canonicalSet m mem specs clip
+    let parts = [(rangePageCount tree lo hi, treeRange tree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
+    block (sum (map fst parts))
+    pure (concatMap snd parts)
+  BIndex ix eqs rng -> do
+    pre <- eqPrefix m eqs
+    case pre of
+      Nothing -> pure []
+      Just p -> do
+        iv <- case rng of
+          Nothing -> pure (Just (Just p, fmap (\s -> (s, False)) (successor p)))
+          Just mem -> applyTerms m mem p (mTerms mem) (baseInterval mem p)
+        case iv of
+          Just i | not (intervalEmpty i) -> indexIntervals ix [i]
+          _ -> pure []
+  BIndexScan ix -> indexIntervals ix [(Nothing, Nothing)]
+  BIndexSet ix mem specs clip -> do
+    ivs <- canonicalSet m mem specs clip
+    indexIntervals ix ivs
+  where
+    tree = tblRows t
+    block n = do
+      chargeN m (fromIntegral n * costPageRead)
+      guard m
+    tableInterval iv = case iv of
+      Just i | not (intervalEmpty i) -> do
+        let (lo, hi) = boundOf i
+        block (rangePageCount tree lo hi)
+        pure (treeRange tree lo hi)
+      _ -> pure []
+    indexIntervals ix ivs = do
+      let itree = ixTree ix
+          parts = [(rangePageCount itree lo hi, treeRange itree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
+          keys = [storageKeyOf ix (eKey e) | e <- concatMap snd parts]
+          fetches = [(pointPageCount tree k, treeGet tree k) | k <- keys]
+      block (sum (map fst parts) + sum (map fst fetches))
+      pure (catMaybes (map snd fetches))
+
+-- | The streaming (LIMIT short-circuit) form: a contiguous bound charges its page block up front;
+-- an ordered-index bound charges its index block up front and each row's point fetch on pull; an
+-- interval set charges each interval's block on its first pull (cost.md §3 "LIMIT short-circuit").
+-- The sink returns False to stop. A storage-order path may be walked in reverse.
+streamAccess :: Meter -> Table -> Candidate -> Bool -> (Entry -> IO Bool) -> IO ()
+streamAccess m t c rev sink = case cBound c of
+  BIndex ix eqs rng -> do
+    pre <- eqPrefix m eqs
+    case pre of
+      Nothing -> pure ()
+      Just p -> do
+        iv <- case rng of
+          Nothing -> pure (Just (Just p, fmap (\s -> (s, False)) (successor p)))
+          Just mem -> applyTerms m mem p (mTerms mem) (baseInterval mem p)
+        case iv of
+          Just i | not (intervalEmpty i) -> do
+            let (lo, hi) = boundOf i
+            block (rangePageCount (ixTree ix) lo hi)
+            _ <- fetchEach ix (treeRange (ixTree ix) lo hi)
+            pure ()
+          _ -> pure ()
+  BIndexScan ix -> walkIndex m t ix sink
+  BIndexSet ix mem specs clip -> do
+    ivs <- canonicalSet m mem specs clip
+    let go [] = pure ()
+        go (iv : rest) = do
+          let (lo, hi) = boundOf iv
+          block (rangePageCount (ixTree ix) lo hi)
+          more <- fetchEach ix (treeRange (ixTree ix) lo hi)
+          if more then go rest else pure ()
+    go ivs >> pure ()
+  BPkSet mem specs clip -> do
+    ivs <- canonicalSet m mem specs clip
+    let tree = tblRows t
+        go [] = pure ()
+        go (iv : rest) = do
+          let (lo, hi) = boundOf iv
+          block (rangePageCount tree lo hi)
+          more <- each (orient (treeRange tree lo hi))
+          if more then go rest else pure ()
+    go (orient ivs)
+  _ -> do
+    es <- runAccess m t c
+    _ <- each (orient es)
+    pure ()
+  where
+    orient xs = if rev then reverse xs else xs
+    block n = do
+      chargeN m (fromIntegral n * costPageRead)
+      guard m
+    each [] = pure True
+    each (e : es) = do
+      continue <- sink e
+      if continue then each es else pure False
+    fetchEach ix entries = go entries
+      where
+        go [] = pure True
+        go (e : es) = do
+          let k = storageKeyOf ix (eKey e)
+          block (pointPageCount (tblRows t) k)
+          case treeGet (tblRows t) k of
+            Nothing -> go es
+            Just row -> do
+              continue <- sink row
+              if continue then go es else pure False
+
+-- | The up-front block a streaming scan charges before its first pull (LIMIT 0 reads no row).
+accessBlockOnly :: Meter -> Table -> Candidate -> IO ()
+accessBlockOnly m t c = case cBound c of
+  BIndex {} -> indexBlock
+  BIndexScan ix -> charge' (scanPageCount (ixTree ix))
+  BPkSet {} -> pure ()
+  BIndexSet {} -> pure ()
+  _ -> () <$ runAccess m t c
+  where
+    charge' n = chargeN m (fromIntegral n * costPageRead) >> guard m
+    indexBlock = case cBound c of
+      BIndex ix eqs rng -> do
+        pre <- eqPrefix m eqs
+        case pre of
+          Nothing -> pure ()
+          Just p -> do
+            iv <- case rng of
+              Nothing -> pure (Just (Just p, fmap (\s -> (s, False)) (successor p)))
+              Just mem -> applyTerms m mem p (mTerms mem) (baseInterval mem p)
+            case iv of
+              Just i | not (intervalEmpty i) -> let (lo, hi) = boundOf i in charge' (rangePageCount (ixTree ix) lo hi)
+              _ -> pure ()
+      _ -> pure ()
+
+-- | A whole-index walk in key order with lazy point fetches (the order-only top-N walk).
+walkIndex :: Meter -> Table -> Index -> (Entry -> IO Bool) -> IO ()
+walkIndex m t ix sink = do
+  chargeN m (fromIntegral (scanPageCount (ixTree ix)) * costPageRead)
+  guard m
+  let go [] = pure ()
+      go (e : es) = do
+        let k = storageKeyOf ix (eKey e)
+        chargeN m (fromIntegral (pointPageCount (tblRows t) k) * costPageRead)
+        guard m
+        case treeGet (tblRows t) k of
+          Nothing -> go es
+          Just row -> do
+            continue <- sink row
+            if continue then go es else pure ()
+  go (treeEntries (ixTree ix))
+
+indexEntryStorageKey :: Index -> B.ByteString -> B.ByteString
+indexEntryStorageKey = storageKeyOf
+
+-- Rendering -------------------------------------------------------------------------------------
+
+renderSource :: Expression -> String
+renderSource e = case (exFolded e, exNode e) of
+  (_, NParam i _) -> "$" ++ show i
+  (_, NOuter _) -> "outer"
+  (Just v, _) -> case vDatum v of
+    DText s -> "'" ++ concatMap (\ch -> if ch == '\'' then "''" else [ch]) s ++ "'"
+    _ -> renderValue utcZone v
+  (_, NColumn _) -> "join"
+  _ -> "<value>"
+
+memberText :: Member -> [String]
+memberText mem = [mName mem ++ " = " ++ renderSource s | s <- mEqs mem]
+
+candidateDetail :: Candidate -> String
+candidateDetail c = prefix ++ case cBound c of
+  BFull -> "Full scan"
+  BPk eqs rng -> "PK bound: " ++ joinAnd (concatMap memberText eqs ++ maybe [] (\mem -> [mName mem ++ " " ++ tOp x ++ " " ++ renderSource (tSrc x) | x <- mTerms mem]) rng)
+  BIndex ix _ _ -> "Index bound: using " ++ ixName ix
+  BIndexScan ix -> "Index scan: using " ++ ixName ix
+  BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs)
+  BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs)
+  where
+    prefix = if cSibling c then "Index-nested-loop " else ""
+    joinAnd [] = ""
+    joinAnd xs = foldr1 (\a b -> a ++ " and " ++ b) xs
+
+_unusedA :: (Maybe Int -> Int, [Maybe Int] -> [Int])
+_unusedA = (fromMaybe 0, mapMaybe id)

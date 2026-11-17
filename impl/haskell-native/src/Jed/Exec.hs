@@ -30,6 +30,9 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
+import Jed.Access (inventory, estimateCandidates, runAccess)
+import Jed.Estimate (estCost)
+import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf
@@ -1148,19 +1151,21 @@ targetPlan ctx t alias wh = do
     writeIORef (rFold r) old
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
-  let contradiction = case pred' of
-        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
-        _ -> False
-  pure (Target frame r pred' contradiction)
+  pure (Target frame r pred' (whereContradiction pred'))
 
 targetScan :: QCtx -> Table -> Target -> (Entry -> [Value] -> IO ()) -> IO ()
 targetScan ctx t tg visit = do
   let m = qcMeter ctx
   runInits ctx m
   unless (tgContradiction tg) $ do
-    chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
-    guard m
-    forM_ (treeEntries (tblRows t)) $ \e -> do
+    -- the mutation target's costed access path (estimator.md §9.3): access work plus the WHERE per
+    -- scan row, cheapest first in canonical order; its emission order is the visitation order
+    preds <- resolveIndexPredicates (queryHooks ctx) t
+    let cands = inventory t preds True (const False) (tgPred tg)
+        scored = [(estCost e, c) | (c, e) <- estimateCandidates t preds cands (tgPred tg) False]
+        chosen = snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
+    entries <- runAccess m t chosen
+    forM_ entries $ \e -> do
       chargeN m costStorageRowRead
       guard m
       vals <- tableRowValues t e

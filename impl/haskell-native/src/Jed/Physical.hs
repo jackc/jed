@@ -1,0 +1,343 @@
+-- | Physical selection for a one-base-relation SELECT (planner.md §4 rules 1, 4, 5, 8;
+-- estimator.md §9.1): compose every access candidate with the order it naturally provides, add the
+-- order-only B-tree walks a LIMIT admits, estimate each complete pipeline through LIMIT/OFFSET and
+-- take the cheapest (ties keep canonical access order). The same estimate renders EXPLAIN.
+module Jed.Physical
+  ( OrderChoice (..)
+  , Phys (..)
+  , AggShape (..)
+  , Shape (..)
+  , OrderKey
+  , choosePhys
+  , estimatePipeline
+  , physSource
+  , physStart
+  , orderElided
+  , physStreaming
+  , whereContradiction
+  , resolveIndexPredicates
+  , topK
+  ) where
+
+import Control.Exception (catch)
+import Control.Monad (forM)
+import qualified Data.ByteString as B
+import Data.Int (Int64)
+import Data.List (sortBy)
+import Data.Maybe (isJust, isNothing)
+import Data.Ord (comparing)
+import Jed.Access
+import Jed.Ast (Expr (..), Name)
+import Jed.Catalog
+import Jed.Encoding (fixedWidth)
+import Jed.Error (SqlError)
+import Jed.Estimate
+import Jed.Expr hiding (cName)
+import Jed.Gen.Costs
+import Jed.Meter
+import Jed.Resolve (newResolver, resolve)
+import Jed.Storage.Leaf (Entry (..))
+import Jed.Storage.Tree
+import Jed.Types
+import Jed.Utf8 (encode)
+import Jed.Value
+
+data OrderChoice = OrdNone | OrdPk Bool | OrdIndex Index
+
+data Phys = Phys
+  { phTable :: Table
+  , phPreds :: [(Index, Maybe Expression)]
+  , phCand :: Candidate
+  , phOrder :: OrderChoice
+  }
+
+data AggShape = AggShape {agGroups :: [Expression], agArgs :: [Expression], agCount :: Int, agHaving :: Maybe Expression}
+
+-- | The logical facts the pipeline estimate needs (Go estimateSelectPlan's inputs).
+data Shape = Shape
+  { shWhere :: Maybe Expression
+  , shAgg :: Maybe AggShape
+  , shDistinct :: Bool
+  , shOrderCount :: Int
+  , shOrderExprs :: [Expression] -- ^ computed (non-column) ORDER BY keys, evaluated pre-sort
+  , shLimit :: Maybe Int64
+  , shOffset :: Maybe Int64
+  , shProj :: [Expression]
+  , shTouched :: Int
+  }
+
+-- | A bare-column ORDER BY key: (column ordinal, descending, effective NULLS FIRST).
+type OrderKey = (Int, Bool, Bool)
+
+-- | Partial-index predicates resolved over the table's own columns.
+resolveIndexPredicates :: Hooks -> Table -> IO [(Index, Maybe Expression)]
+resolveIndexPredicates hooks t = forM (tblIndexes t) $ \ix -> case ixPredicate ix of
+  Nothing -> pure (ix, Nothing)
+  Just (_, p) -> do
+    frame <- newFrame
+    r <- newResolver [] (tableBindings t Nothing) frame Nothing hooks Nothing
+    e <- (Just <$> resolve r p (Just tBool)) `catch` \(_ :: SqlError) -> pure Nothing
+    pure (ix, e)
+
+-- | planner.md §3.1: a WHERE proven never TRUE from literals alone.
+whereContradiction :: Maybe Expression -> Bool
+whereContradiction Nothing = False
+whereContradiction (Just w) = any falseConjunct cs || columnContradiction cs
+  where
+    cs = conjunctsOf w
+    falseConjunct c = case exFolded c of
+      Just v -> isNull v || (tKind (vType v) == KBool && not (boolOf v))
+      Nothing -> case exNode c of
+        NParam _ v -> isNull v || (tKind (vType v) == KBool && not (boolOf v))
+        NCompare op x y | estLiteral x && estLiteral y -> estIsNull x || estIsNull y || boundsContradict "=" x op y && op /= "<>"
+        _ -> False
+    columnContradiction = go []
+      where
+        go _ [] = False
+        go seen (c : rest) = case bareCmp c of
+          Just cmp@(col, _, lit)
+            | estIsNull lit -> True
+            | any (\(c2, o2, l2) -> c2 == col && boundsContradict o2 l2 (snd3 cmp) lit) seen -> True
+            | otherwise -> go (cmp : seen) rest
+          Nothing -> go seen rest
+    snd3 (_, b, _) = b
+    bareCmp c = case exNode c of
+      NCompare op x y
+        | op `elem` ["=", "<", "<=", ">", ">="] -> case (colOf x, colOf y) of
+            (Just i, _) | estLiteral y -> Just (i, op, y)
+            (_, Just i) | estLiteral x -> Just (i, flipO op, x)
+            _ -> Nothing
+      _ -> Nothing
+    colOf e = case exNode e of
+      NColumn i | isNothing (exFolded e) -> Just i
+      _ -> Nothing
+    flipO = \case
+      "<" -> ">"
+      "<=" -> ">="
+      ">" -> "<"
+      ">=" -> "<="
+      o -> o
+
+pkFixedWidth :: Table -> Bool
+pkFixedWidth t = not (null (tblPrimaryKey t)) && all (\c -> fixedWidth (colType (tblColumns t !! c)) > 0) (tblPrimaryKey t)
+
+-- | ORDER BY satisfied by primary-key order: Just reverse.
+pkOrder :: Table -> [OrderKey] -> Maybe Bool
+pkOrder t keys
+  | null pk || null keys = Nothing
+  | rev && length keys < length pk = Nothing
+  | otherwise =
+      if and [d == rev && c == pk !! i | (i, (c, d, _)) <- zip [0 ..] (take (length pk) keys)] then Just rev else Nothing
+  where
+    pk = tblPrimaryKey t
+    (_, rev, _) = head keys
+
+-- | Every B-tree whose column keys are exactly the ORDER BY keys, in name order.
+indexOrders :: Table -> [(Index, Maybe Expression)] -> Maybe Expression -> [OrderKey] -> [Index]
+indexOrders t preds wh keys
+  | not (pkFixedWidth t) = []
+  | otherwise =
+      sortBy (comparing (encode . ixName))
+        [ ix
+        | (ix, p) <- preds
+        , ixKind ix == 0
+        , maybe True (\pe -> maybe False (\w -> all (\x -> any (structEq x) (conjunctsOf w)) (conjunctsOf pe)) wh) p
+        , all ((>= 0) . ikColumn) (ixKeys ix)
+        , length (ixKeys ix) == length keys
+        , and [ikColumn k == c && ikDesc k == d && ikNullsFirst k == nf | (k, (c, d, nf)) <- zip (ixKeys ix) keys]
+        ]
+
+orderElided :: OrderChoice -> Bool
+orderElided = \case
+  OrdNone -> False
+  _ -> True
+
+-- | Whether the selected single-relation plan streams its scan under LIMIT (Go streamingScanEligible).
+physStreaming :: Phys -> Shape -> Bool
+physStreaming ph sh
+  | isJust (shAgg sh) = False
+  | shOrderCount sh == 0 = isJust (shLimit sh) && not (shDistinct sh)
+  | otherwise = case phOrder ph of
+      OrdPk _ -> cKind (phCand ph) `elem` [AkFull, AkPk, AkPkSet, AkGin, AkGist]
+      OrdIndex ix -> cKind (phCand ph) /= AkFull && candidateIndexName (phCand ph) == Just (ixName ix)
+      OrdNone -> False
+
+topK :: Phys -> Shape -> Maybe Int64
+topK ph sh = topKFor (phOrder ph) sh
+
+topKFor :: OrderChoice -> Shape -> Maybe Int64
+topKFor ord sh
+  | isJust (shAgg sh) || shDistinct sh || shOrderCount sh == 0 || orderElided ord = Nothing
+  | otherwise = case shLimit sh of
+      Nothing -> Nothing
+      Just 0 -> Just 0
+      Just l -> let o = maybe 0 id (shOffset sh) in if o > maxBound - l then Nothing else Just (o + l)
+
+-- | Choose the cheapest complete single-relation pipeline (estimator.md §9.1).
+choosePhys :: Table -> [(Index, Maybe Expression)] -> Shape -> Maybe [OrderKey] -> Phys
+choosePhys t preds sh orderKeys =
+  let cands = inventory t preds True (const False) (shWhere sh)
+      keys = maybe [] id orderKeys
+      plainOrder = isNothing (shAgg sh) && shOrderCount sh > 0 && isJust orderKeys
+      pkOk = if plainOrder then pkOrder t keys else Nothing
+      ixOrders =
+        if plainOrder && isNothing pkOk && not (shDistinct sh)
+          then indexOrders t preds (shWhere sh) keys
+          else []
+      withOrder c
+        | candidateHasStorageOrder c = maybe OrdNone OrdPk pkOk
+        | otherwise = case [ix | ix <- ixOrders, Just (ixName ix) == candidateIndexName c] of
+            (ix : _) -> OrdIndex ix
+            [] -> OrdNone
+      base = [(c, withOrder c) | c <- cands]
+      orderOnly =
+        [ (Candidate AkBtree (ixName ix) BFull False, OrdIndex ix)
+        | isJust (shLimit sh)
+        , ix <- ixOrders
+        , ixName ix `notElem` [cName c | (c, _) <- base, cKind c == AkBtree]
+        ]
+      pipelines = sortBy (comparing (\(c, _) -> (cKind c, encode (cName c)))) (base ++ orderOnly)
+      scored = [(estCost (enEst (estimatePipeline (mk c o) sh)), mk c o) | (c, o) <- pipelines]
+      mk c o = Phys t preds (realCandidate c o) o
+      realCandidate c o = case (cBound c, o) of
+        (BFull, OrdIndex _) -> c
+        _ -> c
+   in snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
+
+-- | The selected scan estimate for a pipeline candidate.
+scanFor :: Phys -> Est
+scanFor ph =
+  let t = phTable ph
+      est = scanEstimate t (phPreds ph) (phCand ph)
+   in case (phOrder ph, cBound (phCand ph)) of
+        (OrdIndex ix, BFull) ->
+          let u = eUnits est
+           in est {eUnits = u {uPage = satAddE (fromIntegral (scanPageCount (ixTree ix))) (satMulE (eRows est) (fromIntegral (treeHeight (tblRows t))))}}
+        _ -> est
+
+-- | The complete pipeline estimate, rendered as EXPLAIN nodes (estimator.md §8.3).
+estimatePipeline :: Phys -> Shape -> ENode
+estimatePipeline ph sh =
+  let t = phTable ph
+      contradiction = whereContradiction (shWhere sh)
+      scan0 = if contradiction then emptyEst else scanFor ph
+      streaming = isJust (shLimit sh) && not (shDistinct sh) && (physStreaming ph sh || isIndexOrder)
+      isIndexOrder = case phOrder ph of
+        OrdIndex _ -> True
+        _ -> False
+      scan =
+        if streaming
+          then
+            let target = satAddE (maybe 0 id (shLimit sh)) (maybe 0 id (shOffset sh))
+                cap = case shWhere sh of
+                  Just w -> requiredInput (predSel w) target (eRows scan0)
+                  Nothing -> target
+             in capScan cap scan0
+          else scan0
+      capScan cap0 e =
+        let u = eUnits e
+            old = uRow u
+            cap = min (max 0 cap0) old
+            delta = old - cap
+            height = fromIntegral (treeHeight (tblRows t))
+            pages
+              | cap == old = uPage u
+              | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet] && not (isFullBound (phCand ph)) = uPage u - min (uPage u) (satMulE delta height)
+              | OrdIndex ix <- phOrder ph, isFullBound (phCand ph) = satAddE (clampPages cap (fromIntegral (scanPageCount (ixTree ix))) (fromIntegral (treeHeight (ixTree ix)))) (satMulE cap height)
+              | otherwise = min (uPage u) (clampPages cap (fromIntegral (scanPageCount (tblRows t))) height)
+         in if cap == old then e else e {eRows = cap, eUnits = u {uRow = cap, uPage = pages}}
+      isFullBound c = case cBound c of
+        BFull -> True
+        _ -> False
+      orderNote = case phOrder ph of
+        OrdPk False -> "; ordered: pk ordered"
+        OrdPk True -> "; ordered: pk ordered (reverse)"
+        OrdIndex ix -> "; ordered: index order: " ++ ixName ix
+        OrdNone -> ""
+      scanDetail = candidateDetail (phCand ph) ++ (if shTouched sh > 0 then "; touched=" ++ show (shTouched sh) else "") ++ orderNote
+      scanNode = leafNode ("Scan " ++ tblName t) scanDetail scan
+      -- residual Filter
+      afterFilter = case shWhere sh of
+        Nothing -> scanNode
+        Just w ->
+          let input = eRows (enEst scanNode)
+              logical = estSel (predSel w) (eLogical (enEst scanNode))
+              rows = min logical input
+              u = addUnits (eUnits (enEst scanNode)) noUnits {uOps = satMulE (opNodes w) input}
+              detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
+           in ENode "Filter" detail (Est rows logical u) [scanNode]
+      afterAgg = case shAgg sh of
+        Nothing -> afterFilter
+        Just ag ->
+          let input = eRows (enEst afterFilter)
+              groupsN = length (agGroups ag)
+              rows0 = if groupsN > 0 then min input (satPowE defaultDistinctValues groupsN) else 1
+              ops0 = satAddE (satMulE (opNodesList (agGroups ag)) input) (satMulE (opNodesList (agArgs ag)) input)
+              (rows, ops) = case agHaving ag of
+                Just h -> (estSel (predSel h) rows0, satAddE ops0 (satMulE (opNodes h) rows0))
+                Nothing -> (rows0, ops0)
+              u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satMulE input (fromIntegral (agCount ag))}
+              detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
+           in ENode "Aggregate" detail (Est rows rows u) [afterFilter]
+      (afterDistinct, distinctInput) =
+        if shDistinct sh
+          then
+            let input = eRows (enEst afterAgg)
+                rows = min input (satPowE defaultDistinctValues (length (shProj sh)))
+             in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterAgg))) [afterAgg], Just input)
+          else (afterAgg, Nothing)
+      afterSort =
+        if shOrderCount sh > 0 && not (orderElided (phOrder ph))
+          then
+            let e = enEst afterDistinct
+                u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList (shOrderExprs sh)) (eRows e)}
+                detail = "keys=" ++ show (shOrderCount sh) ++ maybe "" (\k -> ", top-k=" ++ show k) (topKFor (phOrder ph) sh)
+             in ENode "Sort" detail e {eUnits = u} [afterDistinct]
+          else afterDistinct
+      afterLimit =
+        if isJust (shLimit sh) || isJust (shOffset sh)
+          then
+            let e = enEst afterSort
+                rows = windowRows (eRows e) (shLimit sh) (shOffset sh)
+                detail = unwords ([("limit=" ++) . show =<< maybe [] pure (shLimit sh)] ++ [("offset=" ++) . show =<< maybe [] pure (shOffset sh)])
+             in ENode "Limit" (if null detail then "-" else detail) (Est rows rows (eUnits e)) [afterSort]
+          else afterSort
+      -- the outermost node owns the projection and row production
+      root = afterLimit
+      re = enEst root
+      projRows = maybe (eRows re) id distinctInput
+      ru = addUnits (eUnits re) noUnits {uOps = satMulE (opNodesList (shProj sh)) projRows, uProduced = eRows re}
+   in root {enEst = re {eUnits = ru}}
+
+-- | Charge only the streaming scan's up-front block (a LIMIT 0 window).
+physStart :: Phys -> Meter -> IO ()
+physStart ph m = case (phOrder ph, cBound (phCand ph)) of
+  (OrdIndex ix, BFull) -> chargeN m (fromIntegral (scanPageCount (ixTree ix)) * costPageRead) >> guard m
+  _ -> accessBlockOnly m (phTable ph) (phCand ph)
+
+-- | Run the selected access path, feeding decoded rows (storage_row_read per row) to the sink.
+physSource :: Phys -> Bool -> (Entry -> IO [Value]) -> Meter -> ([Value] -> IO Bool) -> IO ()
+physSource ph lazy decode m sink = do
+  let t = phTable ph
+      deliver e = do
+        chargeN m costStorageRowRead
+        guard m
+        vals <- decode e
+        sink vals
+      rev = case phOrder ph of
+        OrdPk r -> r
+        _ -> False
+  case (phOrder ph, cBound (phCand ph)) of
+    (OrdIndex ix, BFull) -> walkIndex m t ix deliver
+    _
+      | lazy -> streamAccess m t (phCand ph) rev deliver
+      | otherwise -> do
+          es <- runAccess m t (phCand ph)
+          let go [] = pure ()
+              go (e : rest) = do
+                c <- deliver e
+                if c then go rest else pure ()
+          go (if rev then reverse es else es)
+
+_unusedP :: (B.ByteString, Expr)
+_unusedP = (B.empty, Default)

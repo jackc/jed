@@ -286,7 +286,11 @@ resolveInner r syntax context = case syntax of
                   v <- exRun c m
                   if isNull v then go True cs else if boolOf v then pure (vBool True) else go unknown cs
             go False comps
-    if neg then negateBool r e else pure e
+    let subj = case comps of
+          (c : _) | NCompare _ x _ <- exNode c -> x
+          _ -> constExpr (nullOf tUnknown)
+        e' = e {exNode = NIn subj comps}
+    if neg then negateBool r e' else pure e'
   In s _ (Just q) neg -> hkMembership (rHooks r) r s q neg
   Call f
     | fName f == "merge_action" -> do
@@ -346,7 +350,7 @@ parameter r i context
           if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         _ -> pure v0
-      pure (mkConst (vType v) (\_ -> pure v))
+      pure (mkConst (vType v) (\_ -> pure v)) {exNode = NParam i v}
 
 -- | Column lookup with qualifier rules, ambiguity, LATERAL forbidding and outer correlation.
 lookupName :: Resolver -> [Name] -> IO (Maybe Expression)
@@ -373,7 +377,7 @@ lookup' r parts wholeRow
               (i : _) -> do
                 markTouched r i
                 let b = rBindings r !! i
-                pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i)))
+                pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing))
               [] ->
                 if null cands
                   then pure Nothing
@@ -415,7 +419,7 @@ lookup' r parts wholeRow
               when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
               markTouched r i
               let b = rBindings r !! i
-              pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i)))
+              pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing))
             [] -> do
               when (any (\b -> bName b == lastName && ((null prefix && not (bQualifiedOnly b)) || (not (null prefix) && prefix == bQualifier b))) (rGrouped r)) $
                 throwIO (sqlError "42803" ("subquery uses ungrouped column \"" ++ joinDots parts ++ "\" from outer query"))
@@ -428,7 +432,7 @@ lookup' r parts wholeRow
                       writeIORef (rOuterReference r) True
                       modifyIORef' (rOuterReads r) (+ 1)
                       rOnCorrelated outer
-                      pure (Just e)
+                      pure (Just e {exNode = NOuter e})
                     Nothing -> finish prefixKnown
                 _ -> finish prefixKnown
   where
@@ -565,7 +569,7 @@ unary r op v = do
                     | otherwise -> nullOf tBool
           when (op `notElem` ["not", "is null", "is unknown", "is not null", "is not unknown", "is true", "is false", "is not true", "is not false"]) $
             throwIO (featureNotSupported ("unary operator " ++ op ++ " is not implemented"))
-          foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then "isnull" else "isbool") [operand]}
+          foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then (if "not" `isPrefixOf` drop 3 op then "isnotnull" else "isnull") else "isbool") [operand]}
   where
     isSuffix a b = reverse a `isPrefixOf` reverse b
     allNull x = isNull x || all isNull (rowOf x)
@@ -604,11 +608,18 @@ writtenPredicate r syntax = case syntax of
 binary :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
 binary r op a b filterCtx
   | filterCtx && op == "and" = do
-      let terms = conjuncts (Binary "and" a b)
-      exprs <- forM terms $ \t -> do
+      let terms0 = conjuncts (Binary "and" a b)
+      exprs0 <- forM terms0 $ \t -> do
         e <- filterPredicate r t
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of AND must be type boolean")
         pure e
+      let foldedTrue e = case exFolded e of
+            Just v -> not (isNull v) && tKind (vType v) == KBool && boolOf v
+            Nothing -> False
+          kept = [(t, e) | (t, e) <- zip terms0 exprs0, not (foldedTrue e)]
+          dropped = length kept /= length terms0
+          terms = map fst kept
+          exprs = map snd kept
       -- folded constant TRUE conjuncts are dropped and FALSE ones decide (planner.md §3.7), then
       -- the chain is cost-ordered (planner.md §3.0)
       keys <- forM (zip3 [0 :: Int ..] terms exprs) $ \(i, t, e) -> do
@@ -616,16 +627,17 @@ binary r op a b filterCtx
         pure ((if corr then 1 else 0 :: Int, exprNodesE e t), i)
       let order = map snd (sortBy (comparing fst) keys)
           changed = order /= [0 .. length terms - 1]
-      if changed
+      let tagged = [x {exSyntax = Just t} | (t, x) <- zip terms exprs]
+      if null exprs then pure (constExpr (vBool True)) else if length exprs == 1 then pure (head tagged) else if changed || dropped
         then
-          pure . mkExpr tBool $ \m -> do
+          pure . (\x -> x {exNode = NChain [tagged !! i | i <- order]}) . mkExpr tBool $ \m -> do
             chargeN m (fromIntegral (length exprs - 1) * costOperatorEval)
             let go [] = pure (vBool True)
                 go (i : is) = do
                   v <- exRun (exprs !! i) m
                   if isNull v || not (boolOf v) then pure v else go is
             go order
-        else filterWritten r (Binary "and" a b) exprs
+        else (\x -> x {exNode = NChain tagged}) <$> filterWritten r (Binary "and" a b) exprs
   | otherwise = binaryWritten r op a b filterCtx
 
 -- | Rebuild the written left-deep AND spine over already-resolved conjuncts.
@@ -771,7 +783,7 @@ binaryWritten r op a b filterCtx = do
                           "<=" -> o /= GT
                           ">=" -> o /= LT
                           _ -> o /= EQ
-      foldWith r e {exNode = NAdmitted (if op `elem` ["is distinct from", "is not distinct from"] then "distinct" else "compare") [x, y]}
+      foldWith r e {exNode = if op `elem` ["is distinct from", "is not distinct from"] then NAdmitted (if op == "is distinct from" then "distinct" else "notdistinct") [x, y] else NCompare (if op == "!=" then "<>" else op) x y}
     concatOp x y = do
       let bytes = tKind (exType x) == KBytea && tKind (exType y) == KBytea
       unless (bytes || (tKind (exType x) == KText && tKind (exType y) == KText)) $
@@ -1101,7 +1113,9 @@ callExpr r f = do
           args <- mapM (\a -> resolve r a Nothing) (fArgs f')
           res <- scalarCall (fName f') args (callOrigins (fArgs f'))
           case res of
-            Just e -> pure e
+            Just e -> pure (case exNode e of
+                              NLeaf -> e {exNode = NCall (fName f') args}
+                              _ -> e)
             Nothing -> throwIO (undefinedFunction ("function " ++ fName f ++ "() does not exist"))
 
 -- Collated comparison ------------------------------------------------------------------------------
@@ -1153,11 +1167,17 @@ foldExpression e = do
     NLeaf -> pure x
     NConst -> pure x
     NColumn _ -> pure x
+    NParam _ _ -> pure x
+    NCall _ _ -> pure x
+    NOuter _ -> pure x
+    NIn _ _ -> pure x
+    NChain _ -> pure x
     node -> do
       let operands = case node of
             NAdmitted _ os -> os
             NAnd l rr -> [l, rr]
             NOr l rr -> [l, rr]
+            NCompare _ l rr -> [l, rr]
             _ -> []
           allConst = all (maybe False inFoldDomain . exFolded) operands
       enabled <- pure True

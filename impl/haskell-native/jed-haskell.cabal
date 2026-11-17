@@ -71,6 +71,9 @@ library
         Jed.Exec
         Jed.Functions
         Jed.Sequences
+        Jed.Estimate
+        Jed.Access
+        Jed.Physical
     build-depends:
         unix,
         stm

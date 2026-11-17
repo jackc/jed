@@ -88,6 +88,7 @@ data Expression = Expression
   , exColl :: Coll
   , exFolded :: Maybe Value -- ^ a plan-time folded constant (planner.md §3.7)
   , exNode :: Node -- ^ the resolved node kind, for folding and plan inspection
+  , exSyntax :: Maybe Expr -- ^ the source syntax of a filter conjunct (node counts)
   }
 
 -- | Resolved node kinds the folding pass and planner inspect (planner.md §3.7).
@@ -98,15 +99,21 @@ data Node
   | NAdmitted String [Expression] -- ^ cast/neg/not/arith/compare/isnull/distinct/case/coalesce/greatest/array
   | NAnd Expression Expression
   | NOr Expression Expression
+  | NCall String [Expression] -- ^ a function call over its resolved arguments (never folded)
+  | NParam Int Value -- ^ a bound parameter (a plan-time literal of the custom plan, estimator.md §6.1)
+  | NOuter Expression -- ^ a correlated reference to an enclosing scope's column
+  | NCompare String Expression Expression -- ^ = <> < <= > >= over coerced operands
+  | NIn Expression [Expression] -- ^ an IN list's subject and per-value comparisons
+  | NChain [Expression] -- ^ a filter context's AND chain in evaluation (cost) order
 
 mkExpr :: SqlType -> (Meter -> IO Value) -> Expression
-mkExpr t f = Expression t f False collNone Nothing NLeaf
+mkExpr t f = Expression t f False collNone Nothing NLeaf Nothing
 
 mkConst :: SqlType -> (Meter -> IO Value) -> Expression
-mkConst t f = Expression t f True collNone Nothing NLeaf
+mkConst t f = Expression t f True collNone Nothing NLeaf Nothing
 
 constExpr :: Value -> Expression
-constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst
+constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst Nothing
 
 constantValue :: Expression -> Maybe Value
 constantValue = exFolded

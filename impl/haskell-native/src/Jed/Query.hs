@@ -40,6 +40,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
+import Jed.Estimate (ENode, literalValueOf, opNodes)
+import Jed.Physical
 import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf (Entry (..))
@@ -53,6 +55,7 @@ data Plan = Plan
   , plTypes :: [SqlType]
   , plColls :: [Coll]
   , plRun :: Meter -> ([Value] -> IO Bool) -> IO ()
+  , plExplain :: Maybe ENode -- ^ the selected physical plan with its estimate (explain.md)
   }
 
 runPlan :: Plan -> Meter -> ([Value] -> IO Bool) -> IO ()
@@ -663,6 +666,23 @@ pkOrderElided rel ords keys = case relTable rel of
      in if prefixOk && allAsc then Just False else if prefixOk && allDesc && length ords >= length pk then Just True else Nothing
   _ -> Nothing
 
+-- | The single-base-relation physical inputs: (shape, table, resolved partial-index predicates).
+singlePhys :: QCtx -> Rel -> Resolver -> Maybe Expression -> Maybe Expression -> Maybe Expression -> (Int -> Shape) -> IO (Maybe (Shape, Table, [(Index, Maybe Expression)]))
+singlePhys ctx rel r _ _ _ mkShape = case relTable rel of
+  Just (t, _) -> do
+    tch <- touched r
+    preds <- resolveIndexPredicates (queryHooks ctx) t
+    pure (Just (mkShape (IS.size tch), t, preds))
+  Nothing -> pure Nothing
+
+bareColumn :: Expression -> Bool
+bareColumn e = case exNode e of
+  NColumn _ -> isNothing (exFolded e)
+  _ -> False
+
+literalInt :: Maybe Expression -> Maybe Int64
+literalInt me = me >>= literalValueOf >>= \v -> if isNull v then Nothing else Just (intOf v)
+
 planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> IO Plan
 planPlain ctx sel rel frame r items names wh lim off = do
   projections <- forM items $ \it -> resolveFolded r (itemExpr it) Nothing
@@ -674,15 +694,34 @@ planPlain ctx sel rel frame r items names wh lim off = do
     either throwIO pure (requireComparable (exType e))
     pure e
   when distinct $ forM_ orderSyntax $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
-  let elided = pkOrderElided rel (selOrder sel) orderSyntax
+  physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
+    { shWhere = wh
+    , shAgg = Nothing
+    , shDistinct = distinct
+    , shOrderCount = length (selOrder sel)
+    , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
+    , shLimit = literalInt lim
+    , shOffset = literalInt off
+    , shProj = projections
+    , shTouched = tch
+    }
+  let orderCols = forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
+        NColumn i | Nothing <- exFolded k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
+        _ -> Nothing
+      phys = fmap (\(mk, t, preds) -> let sh = mk in choosePhys t preds sh orderCols) physInfo
+      explainNode = fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+      elided = case phys of
+        Just ph -> case phOrder ph of
+          OrdPk rv -> Just rv
+          OrdIndex _ -> Just False
+          OrdNone -> Nothing
+        Nothing -> pkOrderElided rel (selOrder sel) orderSyntax
       reverseScan = elided == Just True
       blockingSort = not (null (selOrder sel)) && isNothing elided
       types = map exType projections
       colls = map exColl projections
       dirs = selOrder sel
-      contradiction = case wh of
-        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
-        _ -> False
+      contradiction = whereContradiction wh
       passes m = case wh of
         Nothing -> pure True
         Just e -> do
@@ -692,12 +731,46 @@ planPlain ctx sel rel frame r items names wh lim off = do
         chargeN m costRowProduced
         vals <- mapM (\p -> exRun p m) projections
         out vals
-      source m sink = if reverseScan then reverseRun rel m sink else relRun rel m sink
+      streamDistinct = distinct && not blockingSort && isJust elided
+      lazy = not blockingSort && (not distinct || streamDistinct)
+      source m sink = case (phys, relTable rel) of
+        (Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
+        _ -> if reverseScan then reverseRun rel m sink else relRun rel m sink
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
-        if contradiction || (limitN == 0 && not blockingSort && not distinct)
+        if contradiction
           then pure ()
+          else if limitN == 0 && lazy
+            then forM_ phys (\ph -> physStart ph m)
+          else if streamDistinct
+            then do
+              -- DISTINCT served by PK scan order dedups streaming and stops when the window fills
+              seen <- newIORef []
+              skipRef <- newIORef skipN
+              remRef <- newIORef limitN
+              source m $ \vals -> do
+                setFrame frame vals
+                ok <- passes m
+                if not ok
+                  then pure True
+                  else do
+                    pv <- mapM (\p -> exRun p m) projections
+                    mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
+                    sn <- readIORef seen
+                    if any (rowEq pv) sn
+                      then pure True
+                      else do
+                        writeIORef seen (pv : sn)
+                        s <- readIORef skipRef
+                        if s > 0
+                          then writeIORef skipRef (s - 1) >> pure True
+                          else do
+                            chargeN m costRowProduced
+                            continue <- out pv
+                            modifyIORef' remRef (subtract 1)
+                            rm <- readIORef remRef
+                            pure (continue && rm > 0)
           else
             if not blockingSort && not distinct
               then do
@@ -776,7 +849,7 @@ planPlain ctx sel rel frame r items names wh lim off = do
                         setFrame frame vals
                         produce m out
       forM_' xs f = let go [] = pure (); go (x : rest) = do { c <- f x; when c (go rest) } in go xs
-  pure (Plan names types colls (\m out -> run m out))
+  pure (Plan names types colls (\m out -> run m out) explainNode)
   where
     reverseRun rl m sink = do
       rows <- collectRel rl m
@@ -980,18 +1053,32 @@ planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
     pure e
   orderSyntax <- orderKeyExprs gr items names (selOrder sel)
   orderKeys <- forM orderSyntax $ \k -> resolve gr (substitute subTable k) Nothing
+  physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
+    { shWhere = wh
+    , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
+    , shDistinct = selDistinct sel
+    , shOrderCount = length (selOrder sel)
+    , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
+    , shLimit = literalInt lim
+    , shOffset = literalInt off
+    , shProj = projections
+    , shTouched = tch
+    }
+  let phys = fmap (\(sh, t, preds) -> choosePhys t preds sh Nothing) physInfo
+      explainNode = fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+      aggSource m sink = case (phys, relTable rel) of
+        (Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
+        _ -> relRun rel m sink
   let types = map exType projections
       colls = map exColl projections
       grouped = selHasGroup sel
-      contradiction = case wh of
-        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
-        _ -> False
+      contradiction = whereContradiction wh
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
         groupsRef <- newIORef ([] :: [([Value], [AggState])])
         unless contradiction $
-          relRun rel m $ \vals -> do
+          aggSource m $ \vals -> do
             setFrame frame vals
             ok <- case wh of
               Nothing -> pure True
@@ -1077,7 +1164,7 @@ planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
             mapM_ (\v -> chargeN m costRowProduced >> out v) w
           else go window
   let _ = nk
-  pure (Plan names types colls run)
+  pure (Plan names types colls run explainNode)
 
 -- VALUES and set operations ------------------------------------------------------------------------
 
@@ -1184,7 +1271,7 @@ planSetOp ctx stmt ords lim off = do
                     c <- out x
                     when c (go xs)
               go result
-        pure (Plan (plNames lp) types colls run)
+        pure (Plan (plNames lp) types colls run Nothing)
       _ -> planStatement ctx s
     convert types row = zipWithM (\t v -> castValue Nothing v t) types row
     toUpperC c = if c >= 'a' && c <= 'z' then toEnum (fromEnum c - 32) else c
