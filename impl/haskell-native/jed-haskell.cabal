@@ -69,6 +69,7 @@ library
         Jed.Payload
         Jed.Query
         Jed.Exec
+        Jed.Functions
     build-depends:
         unix,
         stm

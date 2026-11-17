@@ -50,6 +50,7 @@ import Jed.Compare
 import Jed.Decimal
 import Jed.Error
 import Jed.Expr
+import Jed.Functions (scalarCall, normalizeNamed, callOrigins)
 import Jed.Gen.Costs
 import Jed.JsonCore
 import Jed.Meter
@@ -1091,7 +1092,17 @@ callExpr r f = do
                       if isNull v then go rest else castValue Nothing v rt
                 go args
           foldWith r e {exNode = NAdmitted "coalesce" args}
-      | otherwise -> throwIO (undefinedFunction ("function " ++ fName f ++ "() does not exist"))
+      | fName f `elem` ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ->
+          throwIO (sqlError "42803" ("aggregate function " ++ fName f ++ "() is not allowed in this context"))
+      | fDistinct f || fStar f || not (null (fOrder f)) || isJust (fFilter f) ->
+          throwIO (sqlError "42809" (fName f ++ " is not an aggregate function"))
+      | otherwise -> do
+          f' <- normalizeNamed f
+          args <- mapM (\a -> resolve r a Nothing) (fArgs f')
+          res <- scalarCall (fName f') args (callOrigins (fArgs f'))
+          case res of
+            Just e -> pure e
+            Nothing -> throwIO (undefinedFunction ("function " ++ fName f ++ "() does not exist"))
 
 -- Collated comparison ------------------------------------------------------------------------------
 

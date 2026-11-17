@@ -19,6 +19,7 @@ module Jed.Casts
   , valueOfFloat
   , valueOfTimestamp
   , namedType
+  , kindId
   , floatNarrow
   , intervalNegate
   , throwR
