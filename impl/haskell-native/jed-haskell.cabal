@@ -63,6 +63,10 @@ library
         Jed.Storage.Cell
         Jed.Storage.Leaf
         Jed.Storage.Tree
+        Jed.Catalog
+        Jed.Payload
+        Jed.Query
+        Jed.Exec
     build-depends:
         unix,
         stm

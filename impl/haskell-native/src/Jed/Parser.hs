@@ -1797,7 +1797,7 @@ createIndex unique = do
     d <- take' "desc"
     unless d (() <$ take' "asc")
     nf <- nullsClause
-    pure (IndexKey (Stored txt e) d nf opc explicitDir)
+    pure (IndexKeyDef (Stored txt e) d nf opc explicitDir)
   expect ")"
   wh <- do
     w <- take' "where"

@@ -1,0 +1,1139 @@
+-- | Relational query planning and execution (grammar.md §5–§34, cost.md §3). Plans push rows into a
+-- sink that may stop the producer (the LIMIT short-circuit). Every metered event follows the
+-- accrual rules of cost.md §3: page_read blocks before a scan's rows, storage_row_read at the top of
+-- the scan loop, filter evaluation, then the blocking stages, then row_produced at projection.
+module Jed.Query
+  ( Plan (..)
+  , QCtx (..)
+  , planStatement
+  , runPlan
+  , collectPlan
+  , queryHooks
+  , baseHooks
+  , storageKey
+  , resolveAssignment
+  , tableRowValues
+  ) where
+
+import Control.Exception (throwIO)
+import Control.Monad (foldM, forM, forM_, unless, when, zipWithM, zipWithM_)
+import qualified Data.ByteString as B
+import Data.IORef
+import qualified Data.IntSet as IS
+import Data.Int (Int64)
+import Data.List (elemIndex, find, findIndex, isPrefixOf, nub, sortBy)
+import qualified Data.Map.Strict as M
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Jed.Ast
+import Jed.AstUtil
+import Jed.Casts
+import Jed.Catalog
+import Jed.Compare
+import Jed.Decimal
+import Jed.Encoding
+import Jed.Error
+import Jed.Expr
+import Jed.Gen.Costs
+import Jed.Meter
+import Jed.Payload
+import Jed.Resolve
+import Jed.Storage.Cell
+import Jed.Storage.Leaf (Entry (..))
+import Jed.Storage.Tree
+import Jed.Types
+import Jed.Value
+
+-- | A planned query: output metadata and a row producer.
+data Plan = Plan
+  { plNames :: [String]
+  , plTypes :: [SqlType]
+  , plColls :: [Coll]
+  , plRun :: Meter -> ([Value] -> IO Bool) -> IO ()
+  }
+
+runPlan :: Plan -> Meter -> ([Value] -> IO Bool) -> IO ()
+runPlan = plRun
+
+collectPlan :: Plan -> Meter -> IO [[Value]]
+collectPlan p m = do
+  ref <- newIORef []
+  plRun p m (\row -> modifyIORef' ref (row :) >> pure True)
+  reverse <$> readIORef ref
+
+-- | Planning context shared by a statement's nested queries.
+data QCtx = QCtx
+  { qcSnapshot :: Snapshot
+  , qcArgs :: [Value]
+  , qcMeter :: Meter
+  , qcCtes :: M.Map Name CteDef
+  , qcOuter :: Maybe Resolver
+  , qcHooksFor :: QCtx -> Hooks
+  }
+
+data CteDef = CteDef
+  { cdNames :: [Name]
+  , cdTypes :: [SqlType]
+  , cdColls :: [Coll]
+  , cdRows :: IORef (Maybe [[Value]])
+  , cdPlan :: Plan
+  , cdRefs :: Int
+  }
+
+-- Statements -------------------------------------------------------------------------------------
+
+planStatement :: QCtx -> Statement -> IO Plan
+planStatement ctx stmt = case stmt of
+  SSelect sel -> planSelect ctx sel
+  SValues rows ords lim off -> planValuesQuery ctx rows ords lim off
+  SSetOp {} -> planSetOp ctx stmt [] Nothing Nothing
+  SQueryTail inner ords lim off -> case inner of
+    SSetOp {} -> planSetOp ctx inner ords lim off
+    _ -> planTail ctx inner ords lim off
+  SWith _ ctes body -> do
+    ctx' <- foldM addCte ctx ctes
+    planStatement ctx' body
+  _ -> throwIO (featureNotSupported "statement cannot be used as a query")
+
+addCte :: QCtx -> Cte -> IO QCtx
+addCte ctx cte = do
+  when (M.member (cteName cte) (qcCtes ctx) && False) $ throwIO (sqlError "42712" "duplicate WITH query name")
+  p <- planStatement ctx (cteBody cte)
+  let names = if null (cteColumns cte) then plNames p else cteColumns cte ++ drop (length (cteColumns cte)) (plNames p)
+  when (length (cteColumns cte) > length (plNames p)) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length (plNames p)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+  rows <- newIORef Nothing
+  pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p 0) (qcCtes ctx)}
+
+-- | A query with ORDER BY / LIMIT / OFFSET over an arbitrary inner query (a parenthesized one).
+planTail :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
+planTail ctx inner ords lim off = do
+  p <- planStatement ctx inner
+  wrapOrderLimit ctx p ords lim off
+
+-- Hooks ------------------------------------------------------------------------------------------
+
+-- | Subquery / function hooks bound to a planning context.
+queryHooks :: QCtx -> Hooks
+queryHooks ctx = qcHooksFor ctx ctx
+
+baseHooks :: QCtx -> Hooks -> Hooks
+baseHooks ctx h =
+  h
+    { hkSubquery = \r syn st isExists -> subqueryExpr ctx r st isExists
+    , hkMembership = \r subj st neg -> membershipExpr ctx r subj st neg
+    , hkNamedType = \n -> pure (M.lookup n (snTypes (qcSnapshot ctx)))
+    }
+
+-- | A nested query's context: its resolver's outer scope is the referencing resolver.
+nestedCtx :: QCtx -> Resolver -> QCtx
+nestedCtx ctx r = ctx {qcOuter = Just r}
+
+-- | Uncorrelated subqueries fold once (an initplan); correlated ones run per evaluation (cost.md
+-- §3 "Subqueries").
+subqueryExpr :: QCtx -> Resolver -> Statement -> Bool -> IO Expression
+subqueryExpr ctx r st isExists = do
+  corrRef <- newIORef False
+  let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
+  p <- planStatement (nestedCtx ctx r') st
+  correlated <- readIORef corrRef
+  unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
+  cache <- newIORef Nothing
+  let t = if isExists then tBool else head (plTypes p)
+      evalOnce m = do
+        if isExists
+          then do
+            found <- newIORef False
+            plRun p m (\_ -> writeIORef found True >> pure False)
+            vBool <$> readIORef found
+          else do
+            rows <- newIORef []
+            plRun p m (\row -> modifyIORef' rows (row :) >> pure True)
+            rs <- readIORef rows
+            case rs of
+              [] -> pure (nullOf t)
+              [[v]] -> pure v
+              [_] -> pure (nullOf t)
+              _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
+      run m
+        | correlated = evalOnce m
+        | otherwise = do
+            c <- readIORef cache
+            case c of
+              Just v -> pure v
+              Nothing -> do
+                v <- evalOnce m
+                writeIORef cache (Just v)
+                pure v
+  pure (mkExpr t run) {exColl = if null (plColls p) then collNone else collAsColumn (head (plColls p))}
+
+membershipExpr :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
+membershipExpr ctx r subj st neg = do
+  corrRef <- newIORef False
+  let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
+  p <- planStatement (nestedCtx ctx r') st
+  correlated <- readIORef corrRef
+  when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
+  s <- resolve r subj (Just (head (plTypes p)))
+  either throwIO pure (compatible (exType s) (head (plTypes p)))
+  cache <- newIORef Nothing
+  let rowsOf m
+        | correlated = collectPlan p m
+        | otherwise = do
+            c <- readIORef cache
+            case c of
+              Just rs -> pure rs
+              Nothing -> do
+                rs <- collectPlan p m
+                writeIORef cache (Just rs)
+                pure rs
+  pure . mkExpr tBool $ \m -> do
+    operation m
+    sv <- exRun s m
+    rs <- rowsOf m
+    res <-
+      if null rs
+        then pure (vBool False)
+        else
+          if isNull sv
+            then pure (nullOf tBool)
+            else do
+              let go unknown [] = pure (if unknown then nullOf tBool else vBool False)
+                  go unknown (row : rest) = do
+                    let v = head row
+                    if isNull v
+                      then go True rest
+                      else do
+                        o <- compareM m sv v
+                        if o == EQ then pure (vBool True) else go unknown rest
+              go False rs
+    pure (if neg then (if isNull res then res else vBool (not (boolOf res))) else res)
+
+-- Storage helpers --------------------------------------------------------------------------------
+
+-- | A row's storage key: the primary-key slots, or the 8-byte synthetic rowid.
+storageKey :: Table -> [Value] -> Integer -> Result B.ByteString
+storageKey t vals rowid
+  | null (tblPrimaryKey t) = Right (B.pack [fromIntegral (((rowid + 2 ^ (63 :: Int)) `div` (256 ^ i)) `mod` 256) | i <- [7, 6 .. 0 :: Int]])
+  | otherwise = B.concat <$> mapM (\o -> encodeKey (vals !! o)) (tblPrimaryKey t)
+
+tableRowValues :: Table -> Entry -> IO [Value]
+tableRowValues t e = do
+  vs <- either throwIO pure (rowValues (eRow e))
+  pure [relabelTo (colType c) v | (c, v) <- zip (tblColumns t) vs]
+  where
+    relabelTo ty v = v {vType = ty}
+
+-- | Coerce an expression to a target column type in assignment mode (types.md §5).
+resolveAssignment :: Resolver -> Expr -> SqlType -> IO Expression
+resolveAssignment r syntax target = do
+  let unwrapped = unwrap syntax
+      context = if isComposite target && not (isRowOrLit unwrapped) then Nothing else Just target
+  case unwrapped of
+    Lit LString _ | isInteger target || tKind target == KDecimal || tKind target == KBool -> throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type text"))
+    _ -> pure ()
+  src <- case unwrapped of
+    Lit LString t | isFloat target -> constExpr <$> literalValue Nothing t target
+    _ -> resolve r syntax context
+  let st = exType src
+  when (isComposite target && tKind st == KRecord) $ throwIO (sqlError "42846" "cannot cast type record")
+  when ((tKind target == KArray && tKind st == KArray || tKind target == KRange && tKind st == KRange) && withoutModifiers st /= withoutModifiers target && st /= target) $
+    throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
+  unless
+    ( tKind st == KUnknown
+        || withoutModifiers st == withoutModifiers target
+        || (isInteger st && isInteger target)
+        || (isInteger st && tKind target == KDecimal)
+        || (tKind st == KF32 && tKind target == KF64)
+        || (tKind st == KJsonb && tKind target == KJson)
+        || tKind st == tKind target
+    )
+    $ throwIO (typeMismatch ("column is of type " ++ typeName target ++ " but expression is of type " ++ typeName st))
+  pure
+    (mkExpr target $ \m -> do
+        v <- exRun src m
+        case vDatum v of
+          DText s | tKind target == KText && tMaxLength target >= 0 && length s > tMaxLength target -> do
+            let (keep, rest) = splitAt (tMaxLength target) s
+            unless (all (== ' ') rest) $ throwIO (sqlError "22001" ("value too long for type character varying(" ++ show (tMaxLength target) ++ ")"))
+            pure (Value target (DText keep))
+          _ -> castValue Nothing v target)
+      {exConstant = exConstant src}
+  where
+    isRowOrLit e = case e of
+      RowCtor _ -> True
+      Lit _ _ -> True
+      Param _ -> True
+      _ -> False
+
+-- Relations --------------------------------------------------------------------------------------
+
+-- | A FROM relation: bindings plus a producer that fills its slot range of the shared frame.
+data Rel = Rel
+  { relBindings :: [Binding]
+  , relRun :: Meter -> ([Value] -> IO Bool) -> IO ()
+  , relTable :: Maybe (Table, Maybe Name) -- ^ a base table (for access paths)
+  , relLabels :: [Name] -- ^ visible labels (duplicate check)
+  }
+
+-- | Plan one FROM item. Base tables scan in storage-key order.
+planFrom :: QCtx -> From -> IO Rel
+planFrom ctx from = case from of
+  FTable qn alias cols -> do
+    let name = last qn
+    case M.lookup name (qcCtes ctx) of
+      Just cte | length qn == 1 -> do
+        let label = fromMaybe name alias
+            names = cdNames cte ++ []
+            names' = cols ++ drop (length cols) names
+        when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+        let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
+        pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label])
+      _ -> case lookupTable (qcSnapshot ctx) name of
+        Just t -> do
+          let label = fromMaybe name alias
+          when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+          let names = cols ++ drop (length cols) (map colName (tblColumns t))
+              bs = [b {bName = n} | (b, n) <- zip (tableBindings t (Just label)) names]
+          pure (Rel bs (scanTable t) (Just (t, alias)) [label])
+        Nothing -> case M.lookup name (snViews (qcSnapshot ctx)) of
+          Just v -> do
+            st <- either throwIO pure (parseViewBody (viewDefinition v))
+            p <- planStatement ctx {qcCtes = M.empty} st
+            let label = fromMaybe name alias
+                names0 = zipWith (\vc n -> if null (vcName vc) then n else vcName vc) (viewColumns v ++ repeat (ViewColumn "" Nothing)) (plNames p)
+                names = cols ++ drop (length cols) names0
+            pure (Rel [(binding [label] n t') {bColl = collAsColumn c} | (n, t', c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing [label])
+          Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+  FDerived st alias cols _ -> do
+    p <- planStatement ctx {qcOuter = Nothing} st
+    when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+    let names = cols ++ drop (length cols) (plNames p)
+        q = maybe [] pure alias
+    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing (maybe [] pure alias))
+  FJoin l r kind on using natural -> planJoin ctx l r kind on using natural
+  FGrouped inner alias cols -> do
+    rel <- planFrom ctx inner
+    case alias of
+      Nothing -> pure rel
+      Just a -> do
+        let names = cols ++ drop (length cols) (map bName (relBindings rel))
+        pure rel {relBindings = [b {bQualifier = [a], bName = n} | (b, n) <- zip (relBindings rel) names], relLabels = [a], relTable = Nothing}
+  FFunction _ _ _ _ _ -> throwIO (featureNotSupported "table functions are not implemented yet")
+  FJsonTable _ -> throwIO (featureNotSupported "JSON_TABLE is not implemented yet")
+
+parseViewBody :: String -> Result Statement
+parseViewBody _ = Left (featureNotSupported "views are not implemented yet")
+
+runCte :: CteDef -> Meter -> ([Value] -> IO Bool) -> IO ()
+runCte cte m sink = plRun (cdPlan cte) m sink
+
+-- | A full scan: the page block first (nodes + touched overflow pages + decompressions), then one
+-- storage_row_read per row at the top of the loop (cost.md §3).
+scanTable :: Table -> Meter -> ([Value] -> IO Bool) -> IO ()
+scanTable t m sink = do
+  let tree = tblRows t
+  chargeN m (fromIntegral (scanPageCount tree) * costPageRead)
+  let go [] = pure ()
+      go (e : es) = do
+        chargeN m costStorageRowRead
+        vs <- tableRowValues t e
+        continue <- sink vs
+        when continue (go es)
+  go (treeEntries tree)
+
+planJoin :: QCtx -> From -> From -> String -> Maybe Expr -> [Name] -> Bool -> IO Rel
+planJoin ctx l r kind on using natural = do
+  left <- planFrom ctx l
+  right <- planFrom ctx r
+  let lb = relBindings left
+      rb = relBindings right
+      nl = length lb
+      nr = length rb
+  forM_ (relLabels right) $ \lab -> when (lab `elem` relLabels left) $ throwIO (sqlError "42712" ("table name \"" ++ lab ++ "\" specified more than once"))
+  usingCols <-
+    if natural
+      then pure [n | n <- map bName lb, n `elem` map bName rb]
+      else pure using
+  forM_ usingCols $ \c -> do
+    when (c `notElem` map bName lb || c `notElem` map bName rb) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
+  frame <- newFrame
+  r0 <- newResolver (qcArgs ctx) (lb ++ rb) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  let usingConds = [Binary "=" (ColName [lq, c]) (ColName [rq, c]) | c <- usingCols, let lq = qualOf lb c, let rq = qualOf rb c]
+      qualOf bs c = case [b | b <- bs, bName b == c] of (b : _) -> if null (bQualifier b) then "" else last (bQualifier b); [] -> ""
+  cond <- case (on, usingConds) of
+    (Just e, _) -> Just <$> resolveFoldedPredicate r0 e
+    (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
+    _ -> pure Nothing
+  forM_ cond $ \c -> when (exType c /= tBool) $ throwIO (typeMismatch "argument of JOIN/ON must be type boolean")
+  let nullsL = map (nullOf . bType) lb
+      nullsR = map (nullOf . bType) rb
+      matches m vals = case cond of
+        Nothing -> pure True
+        Just c -> do
+          setFrame frame vals
+          v <- exRun c m
+          pure (not (isNull v) && boolOf v)
+      run m sink = do
+        -- each input materializes once (cost.md §3 JOIN: nested loop over materialized inputs)
+        lrows <- collectRel left m
+        rrows <- collectRel right m
+        matchedR <- newIORef IS.empty
+        stopRef <- newIORef False
+        let emit vals = do
+              stop <- readIORef stopRef
+              if stop
+                then pure False
+                else do
+                  c <- sink vals
+                  unless c (writeIORef stopRef True)
+                  pure c
+        forM_ lrows $ \lv -> do
+          stop <- readIORef stopRef
+          unless stop $ do
+            anyMatch <- newIORef False
+            forM_ (zip [0 :: Int ..] rrows) $ \(j, rv) -> do
+              s <- readIORef stopRef
+              unless s $ do
+                ok <- matches m (lv ++ rv)
+                when ok $ do
+                  writeIORef anyMatch True
+                  modifyIORef' matchedR (IS.insert j)
+                  _ <- emit (lv ++ rv)
+                  pure ()
+            am <- readIORef anyMatch
+            when (not am && kind `elem` ["left", "full"]) $ () <$ emit (lv ++ nullsR)
+        when (kind `elem` ["right", "full"]) $ do
+          ms <- readIORef matchedR
+          forM_ (zip [0 :: Int ..] rrows) $ \(j, rv) ->
+            unless (IS.member j ms) $ () <$ emit (nullsL ++ rv)
+      nullable bs = [b {bWholeNullable = True} | b <- bs]
+      lb' = if kind `elem` ["right", "full"] then nullable lb else lb
+      rb' = if kind `elem` ["left", "full"] then nullable rb else rb
+      -- USING columns merge: hide the right side's copies from bare lookup
+      rbHidden = [if bName b `elem` usingCols then b {bQualifiedOnly = True} else b | b <- rb']
+      lbHidden = [if bName b `elem` usingCols && kind == "right" then b {bQualifiedOnly = True} else b | b <- lb']
+  let _ = (nl, nr)
+  pure (Rel (lbHidden ++ rbHidden) run Nothing (relLabels left ++ relLabels right))
+
+collectRel :: Rel -> Meter -> IO [[Value]]
+collectRel rel m = do
+  ref <- newIORef []
+  relRun rel m (\row -> modifyIORef' ref (row :) >> pure True)
+  reverse <$> readIORef ref
+
+resolveFoldedPredicate :: Resolver -> Expr -> IO Expression
+resolveFoldedPredicate r e = do
+  old <- readIORef (rFold r)
+  writeIORef (rFold r) True
+  x <- filterPredicate r e
+  writeIORef (rFold r) old
+  pure x
+
+-- SELECT -----------------------------------------------------------------------------------------
+
+aggregateNames :: [String]
+aggregateNames = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"]
+
+isAggregateCall :: Expr -> Bool
+isAggregateCall (Call f) = fName f `elem` aggregateNames
+isAggregateCall _ = False
+
+-- | Aggregate calls in an expression, outermost first, not descending into subqueries.
+collectAggregates :: Expr -> [Expr]
+collectAggregates e
+  | isAggregateCall e = [e]
+  | otherwise = case e of
+      Subquery _ -> []
+      Exists _ -> []
+      In s vs (Just _) _ -> collectAggregates s ++ concatMap collectAggregates vs
+      _ -> concatMap collectAggregates (children e)
+
+-- | Replace subtrees with synthetic column names.
+substitute :: [(Expr, Expr)] -> Expr -> Expr
+substitute table e = case lookup e table of
+  Just r -> r
+  Nothing -> case e of
+    Unary op v -> Unary op (sub v)
+    Binary op a b -> Binary op (sub a) (sub b)
+    Cast v t -> Cast (sub v) t
+    Collate v n -> Collate (sub v) n
+    Call f -> Call f {fArgs = map sub (fArgs f)}
+    Conditional i arms o -> Conditional (fmap sub i) [(sub c, sub r) | (c, r) <- arms] (sub o)
+    Extrema k as -> Extrema k (map sub as)
+    In s vs q n -> In (sub s) (map sub vs) q n
+    Between s l h n -> Between (sub s) (sub l) (sub h) n
+    ArrayCtor vs q -> ArrayCtor (map sub vs) q
+    RowCtor vs -> RowCtor (map sub vs)
+    Access b subs -> Access (sub b) [Subscript (fmap sub lo) (fmap sub hi) sl | Subscript lo hi sl <- subs]
+    Field b n -> Field (sub b) n
+    Stored t x -> Stored t (sub x)
+    Quantified op s q a st -> Quantified op (sub s) q (fmap sub a) st
+    _ -> e
+  where
+    sub = substitute table
+
+-- | Expand `*` and `t.*` against the FROM bindings.
+expandItems :: [Binding] -> [Item] -> IO [Item]
+expandItems bs items = concat <$> mapM expand items
+  where
+    expand it = case itemExpr it of
+      Star [] -> do
+        when (null bs) $ throwIO (syntaxError "SELECT * with no tables specified is not valid")
+        pure [Item (slotRef i b) Nothing | (i, b) <- zip [0 ..] bs, not (bQualifiedOnly b) || True, visibleStar b]
+      Star q -> do
+        let ms = [(i, b) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == last q]
+        when (null ms) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
+        pure [Item (slotRef i b) Nothing | (i, b) <- ms]
+      _ -> pure [it]
+    visibleStar b = not (bQualifiedOnly b && bName b `elem` map bName [x | x <- bs, not (bQualifiedOnly x)])
+    slotRef _ b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
+
+-- | The empty FROM: one virtual zero-column row, no scan units.
+virtualRel :: Rel
+virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing []
+
+planFromList :: QCtx -> [From] -> IO Rel
+planFromList _ [] = pure virtualRel
+planFromList ctx [f] = planFrom ctx f
+planFromList ctx (f : fs) = do
+  first <- planFrom ctx f
+  foldM
+    ( \acc g -> do
+        right <- planFrom ctx g
+        forM_ (relLabels right) $ \lab -> when (lab `elem` relLabels acc) $ throwIO (sqlError "42712" ("table name \"" ++ lab ++ "\" specified more than once"))
+        pure
+          (Rel (relBindings acc ++ relBindings right)
+            (\m sink -> do
+                ls <- collectRel acc m
+                rs <- collectRel right m
+                stopRef <- newIORef False
+                forM_ ls $ \l -> forM_ rs $ \r -> do
+                  s <- readIORef stopRef
+                  unless s $ do
+                    c <- sink (l ++ r)
+                    unless c (writeIORef stopRef True))
+            Nothing
+            (relLabels acc ++ relLabels right))
+    )
+    first
+    fs
+
+constBound :: Resolver -> Maybe Expr -> IO (Maybe Expression)
+constBound _ Nothing = pure Nothing
+constBound r (Just e) = do
+  x <- resolve r e (Just tI64)
+  unless (isInteger (exType x) || tKind (exType x) == KUnknown) $ throwIO (typeMismatch "argument of LIMIT must be type bigint")
+  pure (Just x)
+
+evalBound :: Meter -> Maybe Expression -> Int64 -> String -> IO Int64
+evalBound _ Nothing d _ = pure d
+evalBound m (Just e) d st = do
+  v <- exRun e m
+  if isNull v
+    then pure d
+    else do
+      let n = intOf v
+      when (n < 0) $ throwIO (sqlError st (if st == "2201W" then "LIMIT must not be negative" else "OFFSET must not be negative"))
+      pure n
+
+planSelect :: QCtx -> Select -> IO Plan
+planSelect ctx sel = do
+  rel <- planFromList ctx (selFrom sel)
+  frame <- newFrame
+  r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  items <- expandItems (relBindings rel) (selItems sel)
+  let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
+      aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel)
+      isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs)
+  forM_ (selWhere sel) $ \w -> unless (null (collectAggregates w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
+  wh <- forM (selWhere sel) $ \w -> do
+    e <- resolveFoldedPredicate r w
+    when (exType e /= tBool && tKind (exType e) /= KUnknown) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
+    pure e
+  constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  lim <- constBound constR (selLimit sel)
+  off <- constBound constR (selOffset sel)
+  if isAgg
+    then planAggregate ctx sel rel frame r items names wh lim off aggExprs
+    else planPlain ctx sel rel frame r items names wh lim off
+
+-- | Resolve ORDER BY keys: an ordinal or output label binds the projection, else an input
+-- expression (grammar.md §10).
+orderKeyExprs :: Resolver -> [Item] -> [String] -> [Order] -> IO [Expr]
+orderKeyExprs _ items names ords = forM ords $ \o -> case oExpr o of
+  Lit LInteger t -> do
+    n <- either throwIO pure (parseIntegerLiteral t)
+    when (n < 1 || n > toInteger (length items)) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
+    pure (itemExpr (items !! (fromInteger n - 1)))
+  ColName [nm] | nm `elem` names -> do
+    let idxs = [i | (i, n) <- zip [0 ..] names, n == nm]
+        exprs = nub' [itemExpr (items !! i) | i <- idxs]
+    when (length exprs > 1) $ throwIO (sqlError "42702" ("ORDER BY \"" ++ nm ++ "\" is ambiguous"))
+    pure (head exprs)
+  e -> pure e
+  where
+    nub' = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
+
+-- | Whether ORDER BY is served by the base table's primary-key order (cost.md §3).
+pkOrderElided :: Rel -> [Order] -> [Expr] -> Maybe Bool
+pkOrderElided rel ords keys = case relTable rel of
+  Just (t, alias) | not (null (tblPrimaryKey t)) && not (null ords) ->
+    let pk = tblPrimaryKey t
+        label = fromMaybe (tblName t) alias
+        colOf e = case e of
+          ColName [n] -> lookup n (zip (map bName (relBindings rel)) [0 ..])
+          ColName [q, n] | q == label -> lookup n (zip (map bName (relBindings rel)) [0 ..])
+          _ -> Nothing
+        okAt i (o, k) = i < length pk && colOf k == Just (pk !! i) && isNothing (oNullsFirst o) && all (/= KUnknown) [] && collOk (pk !! i)
+        collOk c = colCollation (tblColumns t !! c) == "C" || not (collatable (colType (tblColumns t !! c)))
+        allAsc = all (not . oDesc) ords
+        allDesc = all oDesc ords
+        prefixOk = and (zipWith3 (\i o k -> okAt i (o, k)) [0 ..] ords keys) && length ords <= length pk
+     in if prefixOk && allAsc then Just False else if prefixOk && allDesc && length ords >= length pk then Just True else Nothing
+  _ -> Nothing
+
+planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> IO Plan
+planPlain ctx sel rel frame r items names wh lim off = do
+  projections <- forM items $ \it -> resolveFolded r (itemExpr it) Nothing
+  let distinct = selDistinct sel && null (selDistinctOn sel)
+  when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
+  orderSyntax <- orderKeyExprs r items names (selOrder sel)
+  orderKeys <- forM orderSyntax $ \k -> do
+    e <- resolve r k Nothing
+    either throwIO pure (requireComparable (exType e))
+    pure e
+  when distinct $ forM_ orderSyntax $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+  let elided = pkOrderElided rel (selOrder sel) orderSyntax
+      reverseScan = elided == Just True
+      blockingSort = not (null (selOrder sel)) && isNothing elided
+      types = map exType projections
+      colls = map exColl projections
+      dirs = selOrder sel
+      contradiction = case wh of
+        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
+        _ -> False
+      passes m = case wh of
+        Nothing -> pure True
+        Just e -> do
+          v <- exRun e m
+          pure (not (isNull v) && boolOf v)
+      produce m out = do
+        chargeN m costRowProduced
+        vals <- mapM (\p -> exRun p m) projections
+        out vals
+      source m sink = if reverseScan then reverseRun rel m sink else relRun rel m sink
+      run m out = do
+        limitN <- evalBound m lim maxBound "2201W"
+        skipN <- evalBound m off 0 "2201X"
+        if contradiction || (limitN == 0 && not blockingSort && not distinct)
+          then pure ()
+          else
+            if not blockingSort && not distinct
+              then do
+                -- streaming: scan → filter → window → project; stop when the window fills
+                skipRef <- newIORef skipN
+                remRef <- newIORef limitN
+                source m $ \vals -> do
+                  setFrame frame vals
+                  ok <- passes m
+                  if not ok
+                    then pure True
+                    else do
+                      s <- readIORef skipRef
+                      if s > 0
+                        then writeIORef skipRef (s - 1) >> pure True
+                        else do
+                          continue <- produce m out
+                          modifyIORef' remRef (subtract 1)
+                          rm <- readIORef remRef
+                          pure (continue && rm > 0)
+              else
+                if distinct && not blockingSort
+                  then do
+                    -- eager DISTINCT: project every filtered row, dedup, then window
+                    seen <- newIORef []
+                    kept <- newIORef []
+                    source m $ \vals -> do
+                      setFrame frame vals
+                      ok <- passes m
+                      when ok $ do
+                        pv <- mapM (\p -> exRun p m) projections
+                        mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
+                        sn <- readIORef seen
+                        unless (any (rowEq pv) sn) $ do
+                          writeIORef seen (pv : sn)
+                          modifyIORef' kept (pv :)
+                      pure True
+                    rows <- reverse <$> readIORef kept
+                    let window = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
+                    forM_' window $ \pv -> chargeN m costRowProduced >> out pv
+                  else do
+                    -- blocking sort: evaluate keys pre-sort, sort stably, window, project
+                    acc <- newIORef []
+                    source m $ \vals -> do
+                      setFrame frame vals
+                      ok <- passes m
+                      when ok $ do
+                        if distinct
+                          then do
+                            pv <- mapM (\p -> exRun p m) projections
+                            ks <- mapM (\k -> exRun k m) orderKeys
+                            mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                            modifyIORef' acc ((ks, vals, Just pv) :)
+                          else do
+                            ks <- mapM (\k -> exRun k m) orderKeys
+                            mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                            modifyIORef' acc ((ks, vals, Nothing) :)
+                      pure True
+                    rows0 <- reverse <$> readIORef acc
+                    sorted <- sortRows m orderKeys dirs rows0
+                    rows <-
+                      if distinct
+                        then do
+                          seen <- newIORef []
+                          fmap catMaybes . forM sorted $ \(ks, vals, Just pv) -> do
+                            mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
+                            sn <- readIORef seen
+                            if any (rowEq pv) sn
+                              then pure Nothing
+                              else writeIORef seen (pv : sn) >> pure (Just (ks, vals, Just pv))
+                        else pure sorted
+                    let window = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
+                    forM_' window $ \(_, vals, mpv) -> case mpv of
+                      Just pv -> chargeN m costRowProduced >> out pv
+                      Nothing -> do
+                        setFrame frame vals
+                        produce m out
+      forM_' xs f = let go [] = pure (); go (x : rest) = do { c <- f x; when c (go rest) } in go xs
+  pure (Plan names types colls (\m out -> run m out))
+  where
+    reverseRun rl m sink = do
+      rows <- collectRel rl m
+      let go [] = pure ()
+          go (x : xs) = do
+            c <- sink x
+            when c (go xs)
+      go (reverse rows)
+
+rowEq :: [Value] -> [Value] -> Bool
+rowEq a b = length a == length b && and (zipWith valuesEqual a b)
+
+chargeSortKey :: Meter -> Expression -> Value -> IO ()
+chargeSortKey m e v
+  | isNull v = pure ()
+  | otherwise = do
+      let p = payload v
+      when (p > 0) $ chargeN m (p * costSortKey)
+  where
+    _ = e
+
+-- | Stable sort by keys with per-key direction and NULL placement (NULLs last ascending).
+sortRows :: Meter -> [Expression] -> [Order] -> [([Value], a, b)] -> IO [([Value], a, b)]
+sortRows _ _ ords rows = pure (sortBy cmp rows)
+  where
+    cmp (ka, _, _) (kb, _, _) = mconcat (zipWith3 one ords ka kb)
+    one o a b =
+      let nullsFirst = fromMaybe (oDesc o) (oNullsFirst o)
+       in case (isNull a, isNull b) of
+            (True, True) -> EQ
+            (True, False) -> if nullsFirst then LT else GT
+            (False, True) -> if nullsFirst then GT else LT
+            _ -> let c = compareValues a b in if oDesc o then invert c else c
+    invert LT = GT
+    invert GT = LT
+    invert EQ = EQ
+
+-- Aggregation ------------------------------------------------------------------------------------
+
+data AggSpec = AggSpec
+  { agName :: String
+  , agArg :: Maybe Expression -- ^ Nothing for count(*)
+  , agDistinct :: Bool
+  , agFilter :: Maybe Expression
+  , agType :: SqlType
+  , agExtra :: Maybe Expression -- ^ string_agg delimiter
+  }
+
+data AggState = AggState {asCount :: !Integer, asValue :: Maybe Value, asSeen :: [Value], asList :: [Value]}
+
+emptyAgg :: AggState
+emptyAgg = AggState 0 Nothing [] []
+
+aggResultType :: String -> SqlType -> IO SqlType
+aggResultType name t = case name of
+  "count" -> pure tI64
+  "sum"
+    | tKind t `elem` [KI16, KI32] -> pure tI64
+    | tKind t `elem` [KI64, KDecimal] -> pure tDecimal
+    | isFloat t || tKind t == KInterval -> pure t
+    | otherwise -> bad
+  "avg"
+    | isInteger t || tKind t == KDecimal -> pure tDecimal
+    | isFloat t -> pure tF64
+    | tKind t == KInterval -> pure tInterval
+    | otherwise -> bad
+  _ | name `elem` ["min", "max"] -> do
+    either throwIO pure (requireComparable t)
+    pure (withoutModifiers t)
+  _ | name `elem` ["bool_and", "bool_or", "every"] -> if tKind t == KBool then pure tBool else bad
+  "string_agg" -> pure t
+  "array_agg" -> pure (tArray t)
+  _ -> bad
+  where
+    bad = throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName t ++ ") does not exist"))
+
+accumulate :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> IO AggState
+accumulate m spec st v extra = case agName spec of
+  "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
+  _ | isNull v -> pure st
+  "sum" -> do
+    nv <- case asValue st of
+      Nothing -> castValue Nothing v (agType spec)
+      Just acc -> addValues m (agType spec) acc v
+    pure st {asValue = Just nv, asCount = asCount st + 1}
+  "avg" -> do
+    let sumT = if isFloat (agType spec) then tF64 else if tKind (agType spec) == KInterval then tInterval else tDecimal
+    nv <- case asValue st of
+      Nothing -> castValue Nothing v sumT
+      Just acc -> addValues m sumT acc v
+    pure st {asValue = Just nv, asCount = asCount st + 1}
+  n | n `elem` ["min", "max"] -> case asValue st of
+    Nothing -> pure st {asValue = Just v}
+    Just acc -> do
+      o <- compareM m v acc
+      pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
+  n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
+  "bool_or" -> pure st {asValue = Just (vBool (boolOf v || maybe False boolOf (asValue st)))}
+  "string_agg" -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tText) extra]}
+  "array_agg" -> pure st {asList = asList st ++ [v]}
+  _ -> pure st
+
+addValues :: Meter -> SqlType -> Value -> Value -> IO Value
+addValues m t acc v = case tKind t of
+  KI64 -> do
+    let s = toInteger (intOf acc) + toInteger (intOf v)
+    either throwIO pure (valueOfInteger tI64 s)
+  KDecimal -> do
+    d <- either throwIO pure (decChecked (decAddUncapped (decOf acc) (decOf v)))
+    pure (vDec d)
+  KF64 -> pure (vFloat t (floatOf acc + floatOf v))
+  KF32 -> pure (vFloat t (floatNarrow (floatOf acc + floatOf v)))
+  _ -> pure acc
+  where
+    _ = m
+
+finalizeAgg :: AggSpec -> AggState -> IO Value
+finalizeAgg spec st = case agName spec of
+  "count" -> pure (vInt tI64 (fromInteger (asCount st)))
+  "avg" -> case asValue st of
+    Nothing -> pure (nullOf (agType spec))
+    Just s
+      | isFloat (agType spec) -> pure (vFloat tF64 (floatOf s / fromInteger (asCount st)))
+      | otherwise -> do
+          d <- either throwIO pure (decDiv (decOf s) (decFromInteger (asCount st)))
+          pure (vDec d)
+  "string_agg" ->
+    if null (asList st)
+      then pure (nullOf (agType spec))
+      else pure (vText (concat (zipWith (\i v -> (if i == 0 then "" else textOf' (asSeen st !! i)) ++ textOf v) [0 :: Int ..] (asList st))))
+  "array_agg" -> if null (asList st) then pure (nullOf (agType spec)) else pure (vArray (agType spec) (arrayVector (asList st)))
+  _ -> pure (fromMaybe (nullOf (agType spec)) (asValue st))
+  where
+    textOf' v = if isNull v then "" else textOf v
+
+planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
+planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
+  let aggExprs = foldr (\x acc -> if x `elem` acc then acc else x : acc) [] (reverse aggExprs0)
+      aggList = reverse aggExprs
+  -- grouping keys (expressions over the input)
+  groupExprs <- fmap concat . forM (selGroup sel) $ \g -> case g of
+    Lit LInteger t -> do
+      n <- either throwIO pure (parseIntegerLiteral t)
+      when (n < 1 || n > toInteger (length items)) $ throwIO (sqlError "42P10" ("GROUP BY position " ++ show n ++ " is not in select list"))
+      pure [itemExpr (items !! (fromInteger n - 1))]
+    ColName [nm] | nm `notElem` map bName (relBindings rel), Just i <- elemIndex nm names -> pure [itemExpr (items !! i)]
+    Call f | fName f == "$grouping_tuple" -> pure (fArgs f)
+    _ -> pure [g]
+  forM_ groupExprs $ \g -> unless (null (collectAggregates g)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in GROUP BY")
+  keyExprs <- forM groupExprs $ \g -> resolve r g Nothing
+  specs <- forM aggList $ \case
+    Call f -> do
+      when (fWithinGroup f) $ throwIO (featureNotSupported "ordered-set aggregates are not implemented yet")
+      forM_ (fArgs f) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+      (arg, extra) <-
+        if fStar f
+          then do
+            unless (fName f == "count") $ throwIO (undefinedFunction ("function " ++ fName f ++ "(*) does not exist"))
+            pure (Nothing, Nothing)
+          else case fArgs f of
+            [a] | fName f /= "string_agg" -> do
+              e <- resolve r a Nothing
+              pure (Just e, Nothing)
+            [a, d] | fName f == "string_agg" -> do
+              e <- resolve r a Nothing
+              de <- resolve r d (Just (exType e))
+              pure (Just e, Just de)
+            [] | fName f == "count" -> throwIO (undefinedFunction "function count() does not exist")
+            _ -> throwIO (undefinedFunction ("function " ++ fName f ++ " does not exist"))
+      filt <- forM (fFilter f) $ \fe -> do
+        e <- resolve r fe (Just tBool)
+        when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
+        pure e
+      t <- maybe (pure tI64) (\a -> aggResultType (fName f) (exType a)) arg
+      pure (AggSpec (fName f) arg (fDistinct f) filt t extra)
+    _ -> throwIO (sqlError "XX000" "internal: aggregate expected")
+  -- the synthetic group row: [key…, aggregate…]
+  let nk = length keyExprs
+      keyBindings =
+        [ case g of
+            ColName parts | Just b <- findBinding parts -> b
+            _ -> (binding ["$group"] ("k" ++ show i) (exType ke)) {bQualifiedOnly = True, bColl = exColl ke}
+        | (i, g, ke) <- zip3 [0 :: Int ..] groupExprs keyExprs
+        ]
+      findBinding parts = case [b | b <- rBindings r, bName b == last parts, length parts == 1 || bQualifier b == init parts || (not (null (bQualifier b)) && last (bQualifier b) == head parts)] of
+        (b : _) -> Just b
+        [] -> Nothing
+      aggBindings = [(binding ["$agg"] ("a" ++ show i) (agType s)) {bQualifiedOnly = True} | (i, s) <- zip [0 :: Int ..] specs]
+      subTable =
+        [(a, ColName ["$agg", "a" ++ show i]) | (i, a) <- zip [0 :: Int ..] aggList]
+          ++ [(g, ColName ["$group", "k" ++ show i]) | (i, g) <- zip [0 :: Int ..] groupExprs, not (isColName g)]
+      isColName (ColName _) = True
+      isColName _ = False
+  gframe <- newFrame
+  gr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings) gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  let gr = gr0 {rGrouped = rBindings r}
+  projections <- forM items $ \it -> resolveFolded gr (substitute subTable (itemExpr it)) Nothing
+  having <- forM (selHaving sel) $ \h -> do
+    e <- resolveFoldedPredicate gr (substitute subTable h)
+    when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
+    pure e
+  orderSyntax <- orderKeyExprs gr items names (selOrder sel)
+  orderKeys <- forM orderSyntax $ \k -> resolve gr (substitute subTable k) Nothing
+  let types = map exType projections
+      colls = map exColl projections
+      grouped = selHasGroup sel
+      contradiction = case wh of
+        Just e | Just v <- exFolded e -> isNull v || not (boolOf v)
+        _ -> False
+      run m out = do
+        limitN <- evalBound m lim maxBound "2201W"
+        skipN <- evalBound m off 0 "2201X"
+        groupsRef <- newIORef ([] :: [([Value], [AggState])])
+        unless contradiction $
+          relRun rel m $ \vals -> do
+            setFrame frame vals
+            ok <- case wh of
+              Nothing -> pure True
+              Just e -> do
+                v <- exRun e m
+                pure (not (isNull v) && boolOf v)
+            when ok $ do
+              ks <- mapM (\k -> exRun k m) keyExprs
+              mapM_ (\v -> let p = payload v in when (p > 0) (chargeN m (p * costHashKey))) ks
+              gs <- readIORef groupsRef
+              let (before, found) = break (\(k, _) -> rowEq k ks) gs
+              states0 <- case found of
+                ((_, st) : _) -> pure st
+                [] -> pure (replicate (length specs) emptyAgg)
+              states1 <- forM (zip specs states0) $ \(spec, st) -> do
+                pass <- case agFilter spec of
+                  Nothing -> pure True
+                  Just f -> do
+                    v <- exRun f m
+                    pure (not (isNull v) && boolOf v)
+                if not pass
+                  then pure st
+                  else do
+                    v <- maybe (pure (vInt tI64 1)) (\a -> exRun a m) (agArg spec)
+                    extra <- mapM (\d -> exRun d m) (agExtra spec)
+                    if agDistinct spec
+                      then do
+                        let p = payload v
+                        when (p > 0) (chargeN m (p * costHashKey))
+                        if any (valuesEqual v) (asSeen st) || isNull v
+                          then pure st
+                          else do
+                            chargeN m costAggregateAccumulate
+                            st' <- accumulate m spec st v extra
+                            pure st' {asSeen = v : asSeen st}
+                      else do
+                        chargeN m costAggregateAccumulate
+                        accumulate m spec st v extra
+              case found of
+                (_ : rest) -> writeIORef groupsRef (before ++ [(ks, states1)] ++ rest)
+                [] -> writeIORef groupsRef (gs ++ [(ks, states1)])
+            pure True
+        gs0 <- readIORef groupsRef
+        let gs = if not grouped && null gs0 then [([], replicate (length specs) emptyAgg)] else gs0
+        groupRows <- forM gs $ \(ks, sts) -> do
+          avs <- zipWithM finalizeAgg specs sts
+          pure (ks ++ avs)
+        kept <- fmap catMaybes . forM groupRows $ \gv -> do
+          setFrame gframe gv
+          ok <- case having of
+            Nothing -> pure True
+            Just h -> do
+              v <- exRun h m
+              pure (not (isNull v) && boolOf v)
+          if ok
+            then do
+              ks <- mapM (\k -> exRun k m) orderKeys
+              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+              pure (Just (ks, gv, ()))
+            else pure Nothing
+        sorted <- if null orderKeys then pure kept else sortRows m orderKeys (selOrder sel) kept
+        let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
+            go [] = pure ()
+            go ((_, gv, _) : rest) = do
+              setFrame gframe gv
+              chargeN m costRowProduced
+              vals <- mapM (\p -> exRun p m) projections
+              c <- out vals
+              when c (go rest)
+        if selDistinct sel
+          then do
+            -- DISTINCT over grouped rows
+            seen <- newIORef []
+            outRows <- newIORef []
+            forM_ sorted $ \(_, gv, _) -> do
+              setFrame gframe gv
+              vals <- mapM (\p -> exRun p m) projections
+              mapM_ (\v -> chargeN m (payload v * costHashKey)) vals
+              sn <- readIORef seen
+              unless (any (rowEq vals) sn) $ writeIORef seen (vals : sn) >> modifyIORef' outRows (vals :)
+            rows <- reverse <$> readIORef outRows
+            let w = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
+            mapM_ (\v -> chargeN m costRowProduced >> out v) w
+          else go window
+  let _ = nk
+  pure (Plan names types colls run)
+
+-- VALUES and set operations ------------------------------------------------------------------------
+
+-- | A VALUES relation: each row's expressions, typed by set-operation unification.
+planValuesRel :: QCtx -> [[Expr]] -> IO ([SqlType], [Coll], Meter -> ([Value] -> IO Bool) -> IO ())
+planValuesRel ctx rows = do
+  let width = length (head rows)
+  forM_ rows $ \row -> when (length row /= width) $ throwIO (syntaxError "VALUES lists must all be the same length")
+  frame <- newFrame
+  r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  exprs0 <- forM rows $ \row -> forM row $ \e -> case e of
+    Default -> throwIO (syntaxError "DEFAULT is not allowed in this context")
+    _ -> resolve r e Nothing
+  types0 <- forM [0 .. width - 1] $ \c -> either throwIO pure (foldl (\acc row -> acc >>= \t -> common t (exType (row !! c))) (Right tUnknown) exprs0)
+  let types = [if tKind t == KUnknown then tText else t | t <- types0]
+  exprs <- forM (zip rows exprs0) $ \(row, es) -> forM (zip3 [0 ..] row es) $ \(c, syn, e) ->
+    if isNullLit syn || (isAdaptable syn && exType e /= types !! c)
+      then resolve r syn (Just (types !! c))
+      else pure e
+  let run m sink = do
+        let go [] = pure ()
+            go (es : rest) = do
+              vals <- forM (zip [0 ..] es) $ \(c, e) -> exRun e m >>= \v -> castValue Nothing v (types !! c)
+              chargeN m costRowProduced
+              ok <- sink vals
+              when ok (go rest)
+        go exprs
+  pure (types, replicate width collNone, run)
+
+planValuesQuery :: QCtx -> [[Expr]] -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
+planValuesQuery ctx rows ords lim off = do
+  (types, colls, run) <- planValuesRel ctx rows
+  let names = ["column" ++ show i | i <- [1 .. length types]]
+      sel = Select [Item (Star []) Nothing] Nothing ords lim off False [] [] Nothing [] [] False
+      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"]
+  frame <- newFrame
+  r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  items <- expandItems (relBindings rel) (selItems sel)
+  constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  l <- constBound constR lim
+  o <- constBound constR off
+  let _ = colls
+  planPlain ctx sel rel frame r items names Nothing l o
+
+-- | Wrap a plan in ORDER BY / LIMIT / OFFSET over its output columns.
+wrapOrderLimit :: QCtx -> Plan -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
+wrapOrderLimit ctx p ords lim off
+  | null ords && isNothing lim && isNothing off = pure p
+  | otherwise = do
+      frame <- newFrame
+      let bs = [(binding [] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 (plNames p) (plTypes p) (plColls p)]
+      r <- newResolver (qcArgs ctx) bs frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+      keys <- forM ords $ \o -> case oExpr o of
+        Lit LInteger t -> do
+          n <- either throwIO pure (parseIntegerLiteral t)
+          when (n < 1 || n > toInteger (length (plNames p))) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
+          pure (mkExpr (plTypes p !! (fromInteger n - 1)) (\_ -> readSlot frame (fromInteger n - 1)))
+        ColName [_] -> resolve r (oExpr o) Nothing
+        _ -> throwIO (featureNotSupported "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+      constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+      l <- constBound constR lim
+      o <- constBound constR off
+      pure
+        p
+          { plRun = \m out -> do
+              limitN <- evalBound m l maxBound "2201W"
+              skipN <- evalBound m o 0 "2201X"
+              rows <- collectPlan p m
+              keyed <- forM rows $ \row -> do
+                setFrame frame row
+                ks <- mapM (\k -> exRun k m) keys
+                mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks keys)
+                pure (ks, row, ())
+              sorted <- if null keys then pure keyed else sortRows m keys ords keyed
+              let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
+                  go [] = pure ()
+                  go ((_, row, _) : rest) = do
+                    c <- out row
+                    when c (go rest)
+              go window
+          }
+
+planSetOp :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
+planSetOp ctx stmt ords lim off = do
+  p <- setOp stmt
+  wrapOrderLimit ctx p ords lim off
+  where
+    setOp s = case s of
+      SSetOp l r kind al -> do
+        lp <- setOp l
+        rp <- setOp r
+        when (length (plTypes lp) /= length (plTypes rp)) $ throwIO (syntaxError ("each " ++ map toUpperC kind ++ " query must have the same number of columns"))
+        types <- forM (zip (plTypes lp) (plTypes rp)) $ \(a, b) -> do
+          t <- either throwIO pure (common a b)
+          pure (if tKind t == KUnknown then tText else t)
+        colls <- forM (zip (plColls lp) (plColls rp)) $ \(a, b) -> either throwIO pure (collMerge (collAsColumn a) (collAsColumn b))
+        let run m out = do
+              ls <- collectPlan lp m >>= mapM (convert types)
+              rs <- collectPlan rp m >>= mapM (convert types)
+              unless (kind == "union" && al) $ mapM_ (\row -> mapM_ (\v -> let pl = payload v in when (pl > 0) (chargeN m (pl * costHashKey))) row) (ls ++ rs)
+              let result = combine kind al ls rs
+                  go [] = pure ()
+                  go (x : xs) = do
+                    c <- out x
+                    when c (go xs)
+              go result
+        pure (Plan (plNames lp) types colls run)
+      _ -> planStatement ctx s
+    convert types row = zipWithM (\t v -> castValue Nothing v t) types row
+    toUpperC c = if c >= 'a' && c <= 'z' then toEnum (fromEnum c - 32) else c
+
+-- | Multiset set operations over NULL-safe value-canonical row identity (grammar.md §25).
+combine :: String -> Bool -> [[Value]] -> [[Value]] -> [[Value]]
+combine kind al ls rs = case (kind, al) of
+  ("union", True) -> ls ++ rs
+  ("union", False) -> dedup (ls ++ rs)
+  ("intersect", False) -> [x | x <- dedup ls, any (rowEq x) rs]
+  ("intersect", True) -> multiIntersect ls rs
+  ("except", False) -> [x | x <- dedup ls, not (any (rowEq x) rs)]
+  ("except", True) -> multiExcept ls rs
+  _ -> ls
+  where
+    dedup = foldl (\acc x -> if any (rowEq x) acc then acc else acc ++ [x]) []
+    multiIntersect [] _ = []
+    multiIntersect (x : xs) ys = case break (rowEq x) ys of
+      (a, _ : b) -> x : multiIntersect xs (a ++ b)
+      _ -> multiIntersect xs ys
+    multiExcept [] _ = []
+    multiExcept (x : xs) ys = case break (rowEq x) ys of
+      (a, _ : b) -> multiExcept xs (a ++ b)
+      _ -> x : multiExcept xs ys

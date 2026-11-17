@@ -199,12 +199,12 @@ data Generated = Generated {genExpr :: Expr, genStored :: Maybe Bool}
   deriving (Eq, Show)
 
 data ColumnDef = ColumnDef
-  { colName :: Name
-  , colType :: TypeName
-  , colConstraints :: [Constraint]
-  , colIdentity :: Maybe Identity
-  , colCollation :: Maybe Name
-  , colGenerated :: Maybe Generated
+  { cdName :: Name
+  , cdType :: TypeName
+  , cdConstraints :: [Constraint]
+  , cdIdentity :: Maybe Identity
+  , cdCollation :: Maybe Name
+  , cdGenerated :: Maybe Generated
   }
   deriving (Eq, Show)
 
@@ -254,12 +254,12 @@ data AlterAction = AlterAction
 alterAction :: String -> AlterAction
 alterAction a = AlterAction a Nothing Nothing Nothing Nothing Nothing Nothing False Nothing [] Nothing
 
-data IndexKey = IndexKey
-  { ikExpr :: Expr -- ^ Stored text + expression
-  , ikDesc :: Bool
-  , ikNullsFirst :: Maybe Bool
-  , ikOpclass :: Maybe Name
-  , ikExplicitDirection :: Bool
+data IndexKeyDef = IndexKeyDef
+  { ikdExpr :: Expr -- ^ Stored text + expression
+  , ikdDesc :: Bool
+  , ikdNullsFirst :: Maybe Bool
+  , ikdOpclass :: Maybe Name
+  , ikdExplicitDirection :: Bool
   }
   deriving (Eq, Show)
 
@@ -342,7 +342,7 @@ data Statement
       , ciUnique :: Bool
       , ciIfNotExists :: Bool
       , ciMethod :: Name
-      , ciKeys :: [IndexKey]
+      , ciKeys :: [IndexKeyDef]
       , ciWhere :: Maybe Expr
       }
   | SDropIndex [QName] Bool Bool

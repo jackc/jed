@@ -28,12 +28,16 @@ import Jed.Session
 import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
+import Jed.Catalog (Snapshot, emptySnapshot)
+import Jed.Exec
+import Jed.Query (QCtx, baseHooks)
 
 data Database = Database
   { dbEnv :: IORef Environment
+  , dbCommitted :: IORef Snapshot
   }
 
-data Handle = Handle {hDb :: Database, hSession :: Session}
+data Handle = Handle {hDb :: Database, hSession :: Session, hTx :: TxState}
 
 data QueryResult = QueryResult
   { qrNames :: [String]
@@ -43,10 +47,10 @@ data QueryResult = QueryResult
   }
 
 newMemoryDatabase :: Environment -> IO Database
-newMemoryDatabase env = Database <$> newIORef env
+newMemoryDatabase env = Database <$> newIORef env <*> newIORef emptySnapshot
 
 newSession :: Database -> IO Handle
-newSession db = Handle db <$> newSessionState
+newSession db = Handle db <$> newSessionState <*> newTxState
 
 -- | Parse and execute one statement with bound parameters. Errors carry the accrued cost.
 runSql :: Handle -> String -> [Value] -> IO QueryResult
@@ -68,9 +72,12 @@ runSql h sql args = do
     pure (QueryResult names types rows c)
 
 execute :: Handle -> Meter -> Statement -> [Value] -> IO ([String], [SqlType], [[Value]])
-execute h meter stmt args = case stmt of
-  SSelect sel | null (selFrom sel) -> selectNoFrom h meter sel args
-  _ -> throwIO (featureNotSupported "statement is not implemented yet")
+execute h meter stmt args = do
+  r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
+  pure (erNames r, erTypes r, erRows r)
+
+hooksFor :: QCtx -> Hooks
+hooksFor ctx = baseHooks ctx noHooks
 
 -- | FROM-less SELECT over the one virtual row (grammar.md §34): no scan units.
 selectNoFrom :: Handle -> Meter -> Select -> [Value] -> IO ([String], [SqlType], [[Value]])
