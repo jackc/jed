@@ -1185,7 +1185,7 @@ targetScan ctx t tg visit = do
     -- the mutation target's costed access path (estimator.md §9.3): access work plus the WHERE per
     -- scan row, cheapest first in canonical order; its emission order is the visitation order
     preds <- resolveIndexPredicates (queryHooks ctx) t
-    let cands = inventory t preds True (const False) (tgPred tg)
+    let cands = inventory 0 t preds True (const False) (tgPred tg)
         scored = [(estCost e, c) | (c, e) <- estimateCandidates t preds cands (tgPred tg) False]
         chosen = snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
     entries <- runAccess m t chosen

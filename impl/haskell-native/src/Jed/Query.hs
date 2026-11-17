@@ -42,6 +42,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), estCost, literalValueOf, opNodes)
 import Jed.Physical
+import Jed.Join
 import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf (Entry (..))
@@ -347,6 +348,8 @@ data Rel = Rel
   , relRun :: Meter -> ([Value] -> IO Bool) -> IO ()
   , relTable :: Maybe (Table, Maybe Name) -- ^ a base table (for access paths)
   , relLabels :: [Name] -- ^ visible labels (duplicate check)
+  , relNode :: Maybe ENode -- ^ a produced relation's body plan estimate (EXPLAIN child)
+  , relTouched :: IS.IntSet -- ^ columns a multi-relation FROM's ON clauses read
   }
 
 -- | Plan one FROM item. Base tables scan in storage-key order.
@@ -361,7 +364,7 @@ planFrom ctx from = case from of
             names' = cols ++ drop (length cols) names
         when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
         let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
-        pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label])
+        pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] (plExplain (cdPlan cte)) IS.empty)
       _ -> case lookupTable (qcSnapshot ctx) name of
         Just t -> do
           recordDep ctx 0 name
@@ -369,7 +372,7 @@ planFrom ctx from = case from of
           when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
           let names = cols ++ drop (length cols) (map colName (tblColumns t))
               bs = [b {bName = n} | (b, n) <- zip (tableBindings t (Just label)) names]
-          pure (Rel bs (scanTable t) (Just (t, alias)) [label])
+          pure (Rel bs (scanTable t) (Just (t, alias)) [label] Nothing IS.empty)
         Nothing -> case M.lookup name (snViews (qcSnapshot ctx)) of
           Just v -> do
             recordDep ctx 1 name
@@ -381,14 +384,14 @@ planFrom ctx from = case from of
             when (length cols > n) $ throwIO (sqlError "42P10" "view has fewer columns than aliases specified")
             -- a frozen star list: columns added to a base table later stay out of the view
             let run m sink = plRun p m (\row -> sink (take n row))
-            pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label])
+            pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
   FDerived st alias cols _ -> do
     p <- planStatement ctx {qcOuter = Nothing} st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
-    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing (maybe [] pure alias))
+    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing (maybe [] pure alias) (plExplain p) IS.empty)
   FJoin l r kind on using natural -> planJoin ctx l r kind on using natural
   FGrouped inner alias cols -> do
     rel <- planFrom ctx inner
@@ -489,7 +492,7 @@ planJoin ctx l r kind on using natural = do
       rbHidden = [if bName b `elem` usingCols then b {bQualifiedOnly = True} else b | b <- rb']
       lbHidden = [if bName b `elem` usingCols && kind == "right" then b {bQualifiedOnly = True} else b | b <- lb']
   let _ = (nl, nr)
-  pure (Rel (lbHidden ++ rbHidden) run Nothing (relLabels left ++ relLabels right))
+  pure (Rel (lbHidden ++ rbHidden) run Nothing (relLabels left ++ relLabels right) Nothing IS.empty)
 
 collectRel :: Rel -> Meter -> IO [[Value]]
 collectRel rel m = do
@@ -566,7 +569,7 @@ expandItems bs items = concat <$> mapM expand items
 
 -- | The empty FROM: one virtual zero-column row, no scan units.
 virtualRel :: Rel
-virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing []
+virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing [] Nothing IS.empty
 
 planFromList :: QCtx -> [From] -> IO Rel
 planFromList _ [] = pure virtualRel
@@ -589,7 +592,8 @@ planFromList ctx (f : fs) = do
                     c <- sink (l ++ r)
                     unless c (writeIORef stopRef True))
             Nothing
-            (relLabels acc ++ relLabels right))
+            (relLabels acc ++ relLabels right)
+            Nothing IS.empty)
     )
     first
     fs
@@ -614,9 +618,13 @@ evalBound m (Just e) d st = do
 
 planSelect :: QCtx -> Select -> IO Plan
 planSelect ctx sel = do
-  rel <- planFromList ctx (selFrom sel)
   frame <- newFrame
+  multi <- case flattenFrom (selFrom sel) of
+    Just (leaves, edges) | length leaves >= 2 -> Just <$> planMultiFrom ctx frame leaves edges
+    _ -> pure Nothing
+  rel <- maybe (planFromList ctx (selFrom sel)) (\(rl, _, _, _) -> pure rl) multi
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  mapM_ (markTouched r) (IS.toList (relTouched rel))
   items <- expandItems (relBindings rel) (selItems sel)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
       aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel)
@@ -629,9 +637,113 @@ planSelect ctx sel = do
   constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   lim <- constBound constR (selLimit sel)
   off <- constBound constR (selOffset sel)
+  let jp = fmap (\(_, ins, preds, edges) -> prepareJoin ins preds edges frame wh) multi
   if isAgg
-    then planAggregate ctx sel rel frame r items names wh lim off aggExprs
-    else planPlain ctx sel rel frame r items names wh lim off
+    then planAggregate ctx sel rel frame r items names wh jp lim off aggExprs
+    else planPlain ctx sel rel frame r items names wh jp lim off
+
+-- | The authored left-deep chain of FROM inputs and the joins introducing each later input
+-- (grammar.md §15): comma items are CROSS joins; a nested right-side join is one opaque input.
+flattenFrom :: [From] -> Maybe ([From], [(String, Maybe Expr, [Name], Bool)])
+flattenFrom [] = Nothing
+flattenFrom (f : fs) = do
+  (l0, e0) <- chain f
+  foldl
+    ( \acc g -> do
+        (ls, es) <- acc
+        case g of
+          FJoin {} | not (hasRightFull g) -> do
+            (gl, ge) <- chain g
+            pure (ls ++ gl, es ++ [("cross", Nothing, [], False)] ++ [(k ++ "@" ++ show (length ls), o, u, nat) | (k, o, u, nat) <- ge])
+          _ -> pure (ls ++ [g], es ++ [("cross", Nothing, [], False)])
+    )
+    (Just (l0, e0))
+    fs
+  where
+    chain x = case x of
+      FGrouped inner Nothing [] | isJoin inner && not (hasRightFull inner) -> chain inner
+      FJoin l rgt kind on using natural -> do
+        (ls, es) <- chain l
+        let leaf = case rgt of
+              FJoin {} -> FGrouped rgt Nothing []
+              _ -> rgt
+        pure (ls ++ [leaf], es ++ [(kind, on, using, natural)])
+      _ -> Just ([x], [])
+    isJoin x = case x of
+      FJoin {} -> True
+      _ -> False
+    hasRightFull x = case x of
+      FJoin l rgt kind _ _ _ -> kind `elem` ["right", "full"] || hasRightFull l || hasRightFull rgt
+      _ -> False
+
+-- | Plan each FROM input, resolve each join's ON (or USING/NATURAL equalities) over the inputs to
+-- its left and itself, and build the combined bindings.
+planMultiFrom :: QCtx -> Frame -> [From] -> [(String, Maybe Expr, [Name], Bool)] -> IO (Rel, [LeafIn], [[(Index, Maybe Expression)]], [EdgeIn])
+planMultiFrom ctx frame froms edgeSyn = do
+  rels <- mapM (planFrom ctx) froms
+  let labelsSeen = scanl (++) [] (map relLabels rels)
+  forM_ (zip (tail rels) (tail labelsSeen)) $ \(rl, seen) ->
+    forM_ (relLabels rl) $ \lab -> when (lab `elem` seen) $ throwIO (sqlError "42712" ("table name \"" ++ lab ++ "\" specified more than once"))
+  let scopeOf j = let (k, _, _, _) = edgeSyn !! j in case break (== '@') k of
+        (_, '@' : start) -> read start
+        _ -> 0 :: Int
+      edgeSyn' = [(takeWhile (/= '@') k, o, u, nat) | (k, o, u, nat) <- edgeSyn]
+      kinds = map (\(k, _, _, _) -> k) edgeSyn'
+      nullableAt i = or [ (k == "left" && i == j + 1) || (k == "right" && i <= j) || (k == "full" && i <= j + 1) | (j, k) <- zip [0 ..] kinds ]
+      usingOf j = let (_, _, u, nat) = edgeSyn !! j in (u, nat)
+      -- USING/NATURAL: the right input's copies hide from bare lookup
+      hidden i bs
+        | i == 0 = bs
+        | otherwise =
+            let (u, nat) = usingOf (i - 1)
+                leftNames = concatMap (map bName . relBindings) (take i rels)
+                cols = if nat then [bName b | b <- bs, bName b `elem` leftNames] else u
+             in if kinds !! (i - 1) == "right" then bs else [if bName b `elem` cols then b {bQualifiedOnly = True} else b | b <- bs]
+      rightHidden i bs =
+        let later = [(j, u, nat) | j <- [i .. length kinds - 1], kinds !! j == "right", let (u, nat) = usingOf j]
+            cols = concat [if nat then [bName b | b <- relBindings (rels !! (j + 1)), bName b `elem` map bName bs] else u | (j, u, nat) <- later]
+         in [if bName b `elem` cols then b {bQualifiedOnly = True} else b | b <- bs]
+      leafBindings = [rightHidden i (hidden i [if nullableAt i then b {bWholeNullable = True} else b | b <- relBindings rl]) | (i, rl) <- zip [0 ..] rels]
+      allBindings = concat leafBindings
+  onTouched <- newIORef IS.empty
+  edges <- forM (zip [0 :: Int ..] edgeSyn') $ \(j, (kind, on, using, natural)) -> do
+    let scope = scopeOf j
+        pad = [b {bQualifiedOnly = True, bQualifier = ["$hidden" ++ show i]} | (i, b) <- zip [0 :: Int ..] (concat (take scope leafBindings))]
+        prefixBindings = pad ++ concat (take (j + 2 - scope) (drop scope leafBindings))
+        leftBs = concat (take (j + 1 - scope) (drop scope leafBindings))
+        rightBs = relBindings (rels !! (j + 1))
+        cols = if natural then [bName b | b <- rightBs, not (bQualifiedOnly b), bName b `elem` map bName leftBs] else using
+        qualOf bs c = case [b | b <- bs, bName b == c, not (bQualifiedOnly b)] ++ [b | b <- bs, bName b == c] of
+          (b : _) -> b
+          [] -> binding [] c tUnknown
+        conds = [Binary "=" (ColName (bQualifier (qualOf leftBs c) ++ [c])) (ColName (bQualifier (qualOf rightBs c) ++ [c])) | c <- cols]
+    forM_ cols $ \c -> when (c `notElem` map bName leftBs || c `notElem` map bName rightBs) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
+    r0 <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+    cond <- case (on, conds) of
+      (Just e, _) -> Just <$> resolveFoldedPredicate r0 e
+      (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
+      _ -> pure Nothing
+    forM_ cond $ \c -> when (exType c /= tBool) $ throwIO (typeMismatch "argument of JOIN/ON must be type boolean")
+    tc <- touched r0
+    modifyIORef' onTouched (IS.union tc)
+    pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond)
+  let offs = scanl (+) 0 (map length leafBindings)
+  preds <- forM (zip rels offs) $ \(rl, off) -> case relTable rl of
+    Just (t, _) -> resolveIndexPredicatesAt off (queryHooks ctx) t
+    Nothing -> pure []
+  let leafIn (rl, f) =
+        let (kind, label) = case (relTable rl, f) of
+              (Just (t, _), _) -> (LBase, "Scan " ++ tblName t)
+              (_, FTable qn alias _) | M.member (last qn) (qcCtes ctx) -> (LCte, "CTE Scan " ++ fromMaybe (last qn) alias)
+              (_, FTable qn alias _) -> (LDerived, "Subquery " ++ fromMaybe (last qn) alias)
+              (_, FDerived _ alias _ _) -> (LDerived, maybe "Subquery" ("Subquery " ++) alias)
+              (_, FFunction fc alias _ _ _) -> (LSrf, "SRF " ++ fromMaybe (fName fc) alias)
+              _ -> (LOther, "Subquery")
+         in LeafIn (relBindings rl) (relRun rl) (fmap fst (relTable rl)) label (relNode rl) False kind
+      ins = [li {liBindings = bs} | (li, bs) <- zip (map leafIn (zip rels froms)) leafBindings]
+      combined = Rel allBindings (\_ _ -> pure ()) Nothing (concatMap relLabels rels) Nothing IS.empty
+  ot <- readIORef onTouched
+  pure (combined {relTouched = ot}, ins, preds, edges)
 
 -- | Resolve ORDER BY keys: an ordinal or output label binds the projection, else an input
 -- expression (grammar.md §10).
@@ -685,8 +797,8 @@ bareColumn e = case exNode e of
 literalInt :: Maybe Expression -> Maybe Int64
 literalInt me = me >>= literalValueOf >>= \v -> if isNull v then Nothing else Just (intOf v)
 
-planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> IO Plan
-planPlain ctx sel rel frame r items names wh lim off = do
+planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> IO Plan
+planPlain ctx sel rel frame r items names wh jp lim off = do
   projections <- forM items $ \it -> resolveFolded r (itemExpr it) Nothing
   let distinct = selDistinct sel && null (selDistinctOn sel)
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
@@ -707,24 +819,41 @@ planPlain ctx sel rel frame r items names wh lim off = do
     , shProj = projections
     , shTouched = tch
     }
+  tchAll <- touched r
   let orderCols = forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
         NColumn i | Nothing <- exFolded k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
         _ -> Nothing
       phys = fmap (\(mk, t, preds) -> let sh = mk in choosePhys t preds sh orderCols) physInfo
-      explainNode = fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
-      elided = case phys of
-        Just ph -> case phOrder ph of
+      joinShape = Shape
+        { shWhere = jp >>= pResidual
+        , shAgg = Nothing
+        , shDistinct = distinct
+        , shOrderCount = length (selOrder sel)
+        , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
+        , shLimit = literalInt lim
+        , shOffset = literalInt off
+        , shProj = projections
+        , shTouched = 0
+        }
+      joinChoice = fmap (\p -> pChoose p joinShape orderCols tchAll) jp
+      explainNode = case joinChoice of
+        Just jc -> Just (pipelineAbove (chNode jc) joinShape (chPkOrdered jc) (if chPkOrdered jc then Nothing else topKFor OrdNone joinShape) (whereContradiction wh))
+        Nothing -> fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+      elided = case (joinChoice, phys) of
+        (Just jc, _) -> if chPkOrdered jc then Just False else Nothing
+        (_, Just ph) -> case phOrder ph of
           OrdPk rv -> Just rv
           OrdIndex _ -> Just False
           OrdNone -> Nothing
-        Nothing -> pkOrderElided rel (selOrder sel) orderSyntax
+        _ -> pkOrderElided rel (selOrder sel) orderSyntax
       reverseScan = elided == Just True
       blockingSort = not (null (selOrder sel)) && isNothing elided
       types = map exType projections
       colls = map exColl projections
       dirs = selOrder sel
       contradiction = whereContradiction wh
-      passes m = case wh of
+      filterE = maybe wh pResidual jp
+      passes m = case filterE of
         Nothing -> pure True
         Just e -> do
           v <- exRun e m
@@ -735,8 +864,9 @@ planPlain ctx sel rel frame r items names wh lim off = do
         out vals
       streamDistinct = distinct && not blockingSort && isJust elided
       lazy = not blockingSort && (not distinct || streamDistinct)
-      source m sink = case (phys, relTable rel) of
-        (Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
+      source m sink = case (joinChoice, phys, relTable rel) of
+        (Just jc, _, _) -> chRun jc m sink
+        (_, Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
         _ -> if reverseScan then reverseRun rel m sink else relRun rel m sink
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
@@ -744,7 +874,9 @@ planPlain ctx sel rel frame r items names wh lim off = do
         if contradiction
           then pure ()
           else if limitN == 0 && lazy
-            then forM_ phys (\ph -> physStart ph m)
+            then case joinChoice of
+              Just jc -> chRunZero jc m
+              Nothing -> forM_ phys (\ph -> physStart ph m)
           else if streamDistinct
             then do
               -- DISTINCT served by PK scan order dedups streaming and stops when the window fills
@@ -987,8 +1119,8 @@ finalizeAgg spec st = case agName spec of
   where
     textOf' v = if isNull v then "" else textOf v
 
-planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
-planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
+planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
+planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   let aggList = aggExprs0
   -- grouping keys (expressions over the input)
   groupExprs <- fmap concat . forM (selGroup sel) $ \g -> case g of
@@ -1065,10 +1197,26 @@ planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
     , shProj = projections
     , shTouched = tch
     }
+  tchAll <- touched r
   let phys = fmap (\(sh, t, preds) -> choosePhys t preds sh Nothing) physInfo
-      explainNode = fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
-      aggSource m sink = case (phys, relTable rel) of
-        (Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
+      joinShape = Shape
+        { shWhere = jp >>= pResidual
+        , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
+        , shDistinct = selDistinct sel
+        , shOrderCount = length (selOrder sel)
+        , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
+        , shLimit = literalInt lim
+        , shOffset = literalInt off
+        , shProj = projections
+        , shTouched = 0
+        }
+      joinChoice = fmap (\p -> pChoose p joinShape Nothing tchAll) jp
+      explainNode = case joinChoice of
+        Just jc -> Just (pipelineAbove (chNode jc) joinShape False Nothing (whereContradiction wh))
+        Nothing -> fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+      aggSource m sink = case (joinChoice, phys, relTable rel) of
+        (Just jc, _, _) -> chRun jc m sink
+        (_, Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
         _ -> relRun rel m sink
   let types = map exType projections
       colls = map exColl projections
@@ -1081,7 +1229,7 @@ planAggregate ctx sel rel frame r items names wh lim off aggExprs0 = do
         unless contradiction $
           aggSource m $ \vals -> do
             setFrame frame vals
-            ok <- case wh of
+            ok <- case maybe wh pResidual jp of
               Nothing -> pure True
               Just e -> do
                 v <- exRun e m
@@ -1200,15 +1348,16 @@ planValuesQuery ctx rows ords lim off = do
   (types, colls, run) <- planValuesRel ctx rows
   let names = ["column" ++ show i | i <- [1 .. length types]]
       sel = Select [Item (Star []) Nothing] Nothing ords lim off False [] [] Nothing [] [] False
-      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"]
+      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"] Nothing IS.empty
   frame <- newFrame
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  mapM_ (markTouched r) (IS.toList (relTouched rel))
   items <- expandItems (relBindings rel) (selItems sel)
   constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   l <- constBound constR lim
   o <- constBound constR off
   let _ = colls
-  planPlain ctx sel rel frame r items names Nothing l o
+  planPlain ctx sel rel frame r items names Nothing Nothing l o
 
 -- | Wrap a plan in ORDER BY / LIMIT / OFFSET over its output columns.
 wrapOrderLimit :: QCtx -> Plan -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan

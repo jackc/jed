@@ -1,0 +1,885 @@
+-- | Multi-relation SELECT planning (planner.md §3.2–§3.5, §4 rules 1–3 and 6–8; estimator.md
+-- §8.2/§9.2/§10; cost.md §3 "JOIN"): WHERE and ON scan pushdown, per-relation access paths, the
+-- index-nested-loop / hash / nested-loop step algorithms, the fixed authored-order policy for fenced
+-- shapes and the costed left-deep search for INNER/CROSS islands, and execution in the selected
+-- physical order with every row placed in its source slot interval.
+module Jed.Join
+  ( LeafIn (..)
+  , LeafKind (..)
+  , EdgeIn (..)
+  , Prepared (..)
+  , Choice (..)
+  , prepareJoin
+  ) where
+
+import Control.Monad (foldM, forM, forM_, unless, when)
+import Data.Bits (shiftL, xor, (.&.))
+import qualified Data.ByteString as B
+import Data.IORef
+import qualified Data.IntSet as IS
+import Data.Int (Int64)
+import Data.List (sortBy, sortOn)
+import qualified Data.Map.Strict as M
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Ord (comparing)
+import Data.Word (Word64)
+import Jed.Access
+import Jed.Ast (Name)
+import Jed.Casts (throwR)
+import Jed.Catalog
+import Jed.Encoding (encodeKey, fixedWidth)
+import Jed.Estimate
+import Jed.Expr hiding (cName)
+import Jed.Gen.Costs
+import Jed.Gen.Functions (FunctionFact (..), functionFacts)
+import Jed.Meter
+import Jed.Physical
+import Jed.Storage.Leaf (Entry (..))
+import Jed.Storage.Cell (rowValues)
+import Jed.Types
+import Jed.Utf8 (encode)
+import Jed.Value
+
+data LeafKind = LBase | LDerived | LCte | LSrf | LOther
+  deriving (Eq)
+
+-- | One FROM input in authored order.
+data LeafIn = LeafIn
+  { liBindings :: [Binding]
+  , liRun :: Meter -> ([Value] -> IO Bool) -> IO ()
+  , liBase :: Maybe Table
+  , liLabel :: String
+  , liBody :: Maybe ENode
+  , liLateral :: Bool
+  , liKind :: LeafKind
+  }
+
+-- | The join introducing leaf k+1: its kind and complete resolved ON.
+data EdgeIn = EdgeIn {eiKind :: String, eiOn :: Maybe Expression}
+
+data Leaf = Leaf
+  { lOrd :: Int
+  , lOff :: Int
+  , lWidth :: Int
+  , lIn :: LeafIn
+  , lPreds :: [(Index, Maybe Expression)]
+  , lPushed :: [Expression] -- ^ the scan-pushed filter's conjuncts, cost-ordered
+  , lAccessPred :: Maybe Expression -- ^ WHERE plus pushed ON conjuncts (the access predicate)
+  , lInventory :: [Candidate]
+  }
+
+data Algorithm = AlgINL | AlgHash | AlgNested
+  deriving (Eq, Ord)
+
+data Access = Access {acCand :: Candidate, acINL :: Bool, acOnIndex :: Int}
+
+data Step = Step {stAlg :: Algorithm, stOns :: [Int], stKeys :: [(Int, Int, SqlType)]}
+
+-- | A (partial) left-deep physical plan.
+data State = State
+  { sOrder :: [Int]
+  , sAccess :: [Access]
+  , sSteps :: [Step]
+  , sEst :: Est
+  , sOrdered :: Bool
+  }
+
+data Prepared = Prepared
+  { pResidual :: Maybe Expression -- ^ the post-join WHERE residual
+  , pChoose :: Shape -> Maybe [OrderKey] -> IS.IntSet -> Choice
+  }
+
+data Choice = Choice
+  { chNode :: ENode -- ^ the FROM tree's root node
+  , chPkOrdered :: Bool -- ^ ORDER BY served by the driver's PK order (the join top-N)
+  , chRun :: Meter -> ([Value] -> IO Bool) -> IO ()
+  , chRunZero :: Meter -> IO () -- ^ a LIMIT 0 window over a join top-N: no final-step work
+  }
+
+-- Pushdown safety (planner.md §3.5) -----------------------------------------------------------------
+
+nonTrappingFunctions :: [String]
+nonTrappingFunctions = [ffName f | f <- functionFacts, not (ffTraps f), all (\g -> not (ffTraps g)) [g | g <- functionFacts, ffName g == ffName f]]
+
+valueSafe :: Expression -> Bool
+valueSafe e = case (exFolded e, exNode e) of
+  (Just _, _) -> True
+  (_, NColumn _) -> True
+  (_, NParam _ _) -> True
+  (_, NConst) -> True
+  (_, NCall n os) -> n `elem` nonTrappingFunctions && all valueSafe os
+  (_, NAdmitted "cast" [x]) -> castSafe (exType x) (exType e) && valueSafe x
+  _ -> False
+  where
+    castSafe from to
+      | isInteger from && isInteger to = fixedWidth to >= fixedWidth from
+      | isInteger from && tKind to == KDecimal = True
+      | tKind from == KF32 && tKind to == KF64 = True
+      | tKind to == KText = tKind from `notElem` [KF32, KF64]
+      | otherwise = from == to
+
+pushSafe :: Expression -> Bool
+pushSafe e = case exFolded e of
+  Just _ -> True
+  Nothing -> case exNode e of
+    NAnd l r -> pushSafe l && pushSafe r
+    NOr l r -> pushSafe l && pushSafe r
+    NChain cs -> all pushSafe cs
+    NIn _ cs -> all pushSafe cs
+    NAdmitted "not" [x] -> pushSafe x
+    NCompare op x y -> op `elem` ["=", "<>", "<", "<=", ">", ">="] && valueSafe x && valueSafe y
+    NAdmitted k os | k `elem` ["isnull", "isnotnull", "distinct", "notdistinct"] -> all valueSafe os
+    NColumn _ -> True
+    _ -> False
+
+-- | Global column slots an expression reads (Nothing when it has an outer reference or subquery).
+columnSlots :: Expression -> Maybe [Int]
+columnSlots e = case exFolded e of
+  Just _ -> Just []
+  Nothing -> case exNode e of
+    NColumn i -> Just [i]
+    NOuter _ -> Nothing
+    NSub {} -> Nothing
+    NParam _ _ -> Just []
+    NConst -> Just []
+    NCompare _ x y -> (++) <$> columnSlots x <*> columnSlots y
+    NAnd l r -> (++) <$> columnSlots l <*> columnSlots r
+    NOr l r -> (++) <$> columnSlots l <*> columnSlots r
+    NAdmitted _ os -> concat <$> mapM columnSlots os
+    NCall _ os -> concat <$> mapM columnSlots os
+    NIn _ cs -> concat <$> mapM columnSlots cs
+    NChain cs -> concat <$> mapM columnSlots cs
+    NLeaf -> if exConstant e then Just [] else Nothing
+
+relationOf :: [Leaf] -> Int -> Maybe Int
+relationOf ls i = case [lOrd l | l <- ls, i >= lOff l, i < lOff l + lWidth l] of
+  (o : _) -> Just o
+  [] -> Nothing
+
+-- | The single relation every referenced column belongs to.
+soleRelation :: [Leaf] -> Expression -> Maybe Int
+soleRelation ls e = case columnSlots e of
+  Just cols@(_ : _) -> case mapMaybe (relationOf ls) cols of
+    rs@(r : _) | length rs == length cols && all (== r) rs -> Just r
+    _ -> Nothing
+  _ -> Nothing
+
+-- | A left-deep AND over resolved conjuncts (n − 1 AND nodes, short-circuit).
+andChain :: [Expression] -> Maybe Expression
+andChain [] = Nothing
+andChain [x] = Just x
+andChain xs =
+  Just
+    (mkExpr tBool $ \m -> do
+        chargeN m (fromIntegral (length xs - 1) * costOperatorEval)
+        let go [] = pure (vBool True)
+            go (c : cs) = do
+              v <- exRun c m
+              if isNull v || not (boolOf v) then pure v else go cs
+        go xs)
+      {exNode = NChain xs}
+
+-- | Cost order for a rebuilt pushed filter (planner.md §3.0): node count, stable.
+costOrder :: [Expression] -> [Expression]
+costOrder = map snd . sortBy (comparing fst) . map (\x -> (opNodes x, x))
+
+-- Preparation ----------------------------------------------------------------------------------------
+
+prepareJoin :: [LeafIn] -> [[(Index, Maybe Expression)]] -> [EdgeIn] -> Frame -> Maybe Expression -> Prepared
+prepareJoin ins predsPer edges frame wh =
+  let offs = scanl (+) 0 (map (length . liBindings) ins)
+      n = length ins
+      leaves0 = [Leaf o off (length (liBindings li)) li ps [] Nothing [] | (o, li, off, ps) <- zip4' [0 ..] ins offs predsPer]
+      contradiction = whereContradiction wh
+      -- NULL-extension marks (planner.md §3.2)
+      extended i = or [ (eiKind e == "left" && i == k + 1) || (eiKind e == "right" && i <= k) || (eiKind e == "full" && i <= k + 1) | (k, e) <- zip [0 ..] edges ]
+      extendedBefore k i = or [ (eiKind e == "left" && i == j + 1) || (eiKind e == "right" && i <= j) || (eiKind e == "full" && i <= j + 1) | (j, e) <- zip [0 ..] (take k edges) ]
+      lateralAt i = liLateral (ins !! i)
+      -- ON pushdown (§3.3): per edge, conjunct -> target relation
+      onPush =
+        [ [ (c, target)
+          | c <- maybe [] conjunctsOf (eiOn e)
+          , let target = case soleRelation leaves0 c of
+                  Just i
+                    | pushSafe c && not (lateralAt i) && allowed k (eiKind e) i -> Just i
+                  _ -> Nothing
+          ]
+        | (k, e) <- zip [0 ..] edges
+        ]
+      allowed k kind i = case kind of
+        "inner" -> i <= k + 1 && (i == k + 1 || not (extendedBefore k i))
+        "cross" -> i <= k + 1 && (i == k + 1 || not (extendedBefore k i))
+        "left" -> i == k + 1
+        "right" -> i <= k && not (extendedBefore k i)
+        _ -> False
+      -- WHERE scan pushdown (§3.2), only with two or more relations
+      wherePush =
+        [ (c, target)
+        | c <- maybe [] conjunctsOf wh
+        , let target = case soleRelation leaves0 c of
+                Just i | n >= 2 && not contradiction && pushSafe c && not (lateralAt i) && not (extended i) -> Just i
+                _ -> Nothing
+        ]
+      pushedFor i = costOrder ([c | ons <- onPush, (c, Just t) <- ons, t == i] ++ [c | (c, Just t) <- wherePush, t == i])
+      residualOn k = andChain [c | (c, Nothing) <- onPush !! k]
+      residualWhere =
+        if any (isJust . snd) wherePush then andChain [c | (c, Nothing) <- wherePush] else wh
+      accessPred i = andChain' (maybe [] conjunctsOf wh ++ [c | ons <- onPush, (c, Just t) <- ons, t == i])
+      andChain' [] = Nothing
+      andChain' xs = Just ((constExpr (vBool True)) {exNode = NChain xs, exFolded = Nothing})
+      leaves =
+        [ l
+            { lPushed = pushedFor (lOrd l)
+            , lAccessPred = accessPred (lOrd l)
+            , lInventory = case liBase (lIn l) of
+                Just t -> inventory (lOff l) t (lPreds l) False (const False) (accessPred (lOrd l))
+                Nothing -> []
+            }
+        | l <- leaves0
+        ]
+      env = Env leaves edges (map residualOn [0 .. length edges - 1]) residualWhere frame (sum (map lWidth leaves))
+   in Prepared residualWhere (choose env)
+
+zip4' :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
+zip4' (a : as) (b : bs) (c : cs) (d : ds) = (a, b, c, d) : zip4' as bs cs ds
+zip4' _ _ _ _ = []
+
+data Env = Env
+  { evLeaves :: [Leaf]
+  , evEdges :: [EdgeIn]
+  , evResOn :: [Maybe Expression]
+  , evResWhere :: Maybe Expression
+  , evFrame :: Frame
+  , evWidth :: Int
+  }
+
+isBaseLeaf :: Leaf -> Bool
+isBaseLeaf l = liKind (lIn l) == LBase && not (liLateral (lIn l))
+
+-- INL inventory (cost.md §3 "JOIN"; Go inventoryINLCandidates) -----------------------------------
+
+-- | Sibling-dependent access paths of an inner base relation, bound by columns of the physical left.
+inlCandidates :: Env -> Leaf -> (Int -> Bool) -> Maybe Expression -> Maybe Expression -> [Candidate]
+inlCandidates _ l sibling on whereF = case liBase (lIn l) of
+  Nothing -> []
+  Just t ->
+    let pred' = case catMaybes [on, whereF] of
+          [] -> Nothing
+          xs -> Just ((constExpr (vBool True)) {exNode = NChain (concatMap conjunctsOf xs), exFolded = Nothing})
+        cands = inventory (lOff l) t (lPreds l) False sibling pred'
+        keep c = cSibling c && case (cKind c, cBound c) of
+          (AkPk, _) -> True
+          (AkBtree, _) -> True
+          (AkPkSet, _) -> True
+          (AkIndexSet, _) -> True
+          _ -> False
+     in [c | c <- cands, keep c, inlShape c]
+  where
+    -- the B-tree INL bound is a single leading-column equality (Go: column-only, equality only)
+    inlShape c = case cKind c of
+      AkBtree -> True
+      _ -> True
+
+-- | Hash keys for appending `inner` after the physical left `outers` over the given ON edges.
+hashKeys :: Env -> [Int] -> Int -> [Int] -> Maybe [(Int, Int, SqlType)]
+hashKeys env outers inner onIdx
+  | null onIdx = Nothing
+  | any (\k -> isNothing (eiOn (evEdges env !! k))) onIdx = Nothing
+  | otherwise =
+      let conj = concat [conjunctsOf c | k <- onIdx, Just c <- [eiOn (evEdges env !! k)]]
+          leaves = evLeaves env
+          inRange o i = let l = leaves !! o in i >= lOff l && i < lOff l + lWidth l
+          isOuter i = any (`inRange` i) outers
+          safeLeaf x = case (exFolded x, exNode x) of
+            (Just _, _) -> True
+            (_, NColumn _) -> True
+            _ -> False
+          leafSafe c = case exNode c of
+            NCompare op x y -> op `elem` ["=", "<>"] && safeLeaf x && safeLeaf y
+            _ -> False
+          keyOf c = case exNode c of
+            NCompare "=" x y | NColumn a <- exNode x, NColumn b <- exNode y, isNothing (exFolded x), isNothing (exFolded y) ->
+              let (lft, rgt) = if inRange inner a && isOuter b then (b, a) else (a, b)
+               in if isOuter lft && inRange inner rgt && exType x == exType y && hashable (exType x) then Just (lft, rgt, exType x) else Nothing
+            _ -> Nothing
+       in if all leafSafe conj
+            then case mapMaybe keyOf conj of
+              [] -> Nothing
+              ks -> Just ks
+            else Nothing
+  where
+    hashable t = tKind t `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath] && (tKind t `notElem` [KArray, KRange] || maybe False (\e -> tKind e `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath, KArray]) (tElement t))
+
+-- Estimation ------------------------------------------------------------------------------------------
+
+relationEst :: Env -> Leaf -> Access -> Est
+relationEst _ l acc = case liBase (lIn l) of
+  Just t ->
+    let base = scanEstimate t (lPreds l) (acCand acc)
+     in case lPushed l of
+          [] -> base
+          ps ->
+            let f = fromMaybe (constExpr (vBool True)) (andChain ps)
+                s = predSel f
+                scanRows = eRows base
+                logical = estSel s (eLogical base)
+                rows = if acINL acc then estSel s scanRows else min logical scanRows
+             in Est rows logical (addUnits (eUnits base) noUnits {uOps = satMulE (opNodes f) scanRows})
+  Nothing ->
+    let body = maybe emptyEst enEst (liBody (lIn l))
+        produced = case liKind (lIn l) of
+          LSrf -> Est defaultSrfRows defaultSrfRows noUnits {uOther = defaultSrfRows}
+          _ -> body
+     in case lPushed l of
+          [] -> produced
+          ps ->
+            let f = fromMaybe (constExpr (vBool True)) (andChain ps)
+                logical = estSel (predSel f) (eLogical produced)
+             in Est (min logical (eRows produced)) logical (addUnits (eUnits produced) noUnits {uOps = satMulE (opNodes f) (eRows produced)})
+
+relationNode :: Env -> IS.IntSet -> Leaf -> Access -> Est -> ENode
+relationNode env tch l acc est =
+  let touchedN = IS.size (IS.filter (\i -> i >= lOff l && i < lOff l + lWidth l) tch)
+      pushedNote = case lPushed l of
+        [] -> ""
+        ps -> "; filter:conjuncts=" ++ show (length ps)
+   in case liBase (lIn l) of
+        Just t -> leafNode ("Scan " ++ tblName t) (candidateDetail (acCand acc) ++ (if touchedN > 0 then "; touched=" ++ show touchedN else "") ++ pushedNote) est
+        Nothing ->
+          let detail = case lPushed l of
+                [] -> "-"
+                ps -> "filter:conjuncts=" ++ show (length ps)
+           in ENode (liLabel (lIn l)) detail est (maybe [] pure (liBody (lIn l)))
+  where
+    _ = env
+
+hashWidth :: SqlType -> Int64
+hashWidth t = let w = fixedWidth t in if w > 0 && tKind t `notElem` [KText, KBytea, KDecimal] then fromIntegral w else defaultVariableKeyBytes
+
+-- | The left-deep join tree's estimate in physical order (Go estimateNWayJoinTree), with the final
+-- step's ordered-LIMIT discount when the driver order serves the query.
+treeEstimate :: Env -> IS.IntSet -> State -> Maybe (Shape, Bool) -> (Est, ENode)
+treeEstimate env tch st topN = go (length (sOrder st))
+  where
+    leaves = evLeaves env
+    go 1 =
+      let o = head (sOrder st)
+          acc = head (sAccess st)
+          e = if whereContradiction (evResWhere env) then emptyEst else relationEst env (leaves !! o) acc
+       in (e, relationNode env tch (leaves !! o) acc e)
+    go k =
+      let (outerE, outerN) = go (k - 1)
+          innerO = sOrder st !! (k - 1)
+          acc = sAccess st !! (k - 1)
+          step = sSteps st !! (k - 2)
+          innerLeaf = leaves !! innerO
+          innerPer = relationEst env innerLeaf acc
+          bound = acINL acc
+          lateral = liLateral (lIn innerLeaf)
+          fullPairs = satMulE (eRows outerE) (eRows innerPer)
+          fullLogical0 = if bound then fullPairs else satMulE (eLogical outerE) (eLogical innerPer)
+          ons = [c | i <- stOns step, Just c <- [evResOnFull i]]
+          applyOn rows = foldl (\r c -> estSel (predSel c) r) rows ons
+          (fullRows1, fullLogical1) = if bound then (fullPairs, fullLogical0) else (applyOn fullPairs, applyOn fullLogical0)
+          kinds = [eiKind (evEdges env !! i) | i <- stOns step]
+          stepKind
+            | any (`elem` ["left", "right", "full"]) kinds = head [x | x <- kinds, x `elem` ["left", "right", "full"]]
+            | null (stOns step) = "cross"
+            | otherwise = "inner"
+          (fullRows2, fullLogical2)
+            | stepKind `elem` ["left", "full"] = (max fullRows1 (eRows outerE), max fullLogical1 (eLogical outerE))
+            | otherwise = (fullRows1, fullLogical1)
+          (fullRows, fullLogical)
+            | stepKind `elem` ["right", "full"] = (max fullRows2 (eRows innerPer), max fullLogical2 (eLogical innerPer))
+            | otherwise = (fullRows2, fullLogical2)
+          finalStep = k == length (evLeaves env)
+          (outerCalls, delivered) = case topN of
+            Just (sh, True) | finalStep, Just lim <- shLimit sh ->
+              let target = satAddE lim (fromMaybe 0 (shOffset sh))
+                  post = maybe fullRows (\w -> estSel (predSel w) fullRows) (evResWhere env)
+               in if target == 0
+                    then (0, 0)
+                    else
+                      if post > target && fullRows > 0
+                        then
+                          let oc = min (eRows outerE) (ceilMulDiv target (eRows outerE) post)
+                           in (oc, min fullRows (ceilMulDiv oc fullRows (eRows outerE)))
+                        else (eRows outerE, fullRows)
+            _ -> (eRows outerE, fullRows)
+          (innerE, visited)
+            | bound || lateral = let r = repeatEst outerCalls innerPer in (r, eRows r)
+            | outerCalls < eRows outerE = (innerPer, ceilMulDiv outerCalls fullPairs (eRows outerE))
+            | otherwise = (innerPer, fullPairs)
+          rootUnits0 = addUnits (eUnits outerE) (eUnits innerE)
+          (rootUnits1, invocations) = case stAlg step of
+            AlgHash ->
+              let ws = [(hashWidth t, hashWidth t) | (_, _, t) <- stKeys step]
+                  buildBytes = foldl satAddE 0 (map fst ws)
+                  probeBytes = foldl satAddE 0 (map snd ws)
+                  framed = foldl satAddE 0 [satAddE 4 (min a b) | (a, b) <- ws]
+                  extra = satAddE (satMulE (eRows innerPer) buildBytes) (satAddE (satMulE outerCalls probeBytes) (satMulE delivered framed))
+               in (addUnits rootUnits0 noUnits {uOther = extra}, delivered)
+            _ -> (rootUnits0, visited)
+          onNodes = foldl satAddE 0 (map opNodes resOns)
+          resOns = [c | i <- stOns step, Just c <- [evResOn env !! i]]
+          subs = foldl satAddE 0 (map (subqueryCost invocations) resOns)
+          rootUnits = addUnits rootUnits1 noUnits {uOps = satMulE onNodes invocations, uOther = subs}
+          rootE = Est delivered fullLogical rootUnits
+          innerNode = relationNode env tch innerLeaf acc innerE
+          label = if stAlg step == AlgHash then "Hash Join" else "Nested Loop"
+          detail =
+            stepKind
+              ++ (if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else "")
+              ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
+       in (rootE, ENode label detail rootE [outerN, innerNode])
+    -- selectivity uses the residual ON (estimator.md §8.3)
+    evResOnFull i = evResOn env !! i
+
+ceilMulDiv :: Int64 -> Int64 -> Int64 -> Int64
+ceilMulDiv a b d
+  | a <= 0 || b <= 0 || d <= 0 = 0
+  | otherwise =
+      let q = (toInteger a * toInteger b + toInteger d - 1) `div` toInteger d
+       in if q > toInteger maxEstimate then maxEstimate else fromInteger q
+
+repeatEst :: Int64 -> Est -> Est
+repeatEst n (Est r l u) = Est (satMulE r n) (satMulE l n) (repeatUnits n u)
+
+-- Search ----------------------------------------------------------------------------------------------
+
+kindRank :: Candidate -> (AccessKind, B.ByteString)
+kindRank c = (cKind c, encode (cName c))
+
+compareState :: State -> State -> Ordering
+compareState a b =
+  compare (sOrder a) (sOrder b)
+    <> mconcat [compare (kindRank (acCand x)) (kindRank (acCand y)) <> (if acINL x && acINL y then compare (acOnIndex x) (acOnIndex y) else EQ) | (x, y) <- zip (sAccess a) (sAccess b)]
+    <> mconcat [compare (stAlg x) (stAlg y) <> compare (stOns x) (stOns y) | (x, y) <- zip (sSteps a) (sSteps b)]
+
+stateCost :: State -> Int64
+stateCost = estCost . sEst
+
+refresh :: Env -> IS.IntSet -> State -> State
+refresh env tch st = st {sEst = fst (treeEstimate env tch st Nothing)}
+
+-- | ON edges whose dependencies become complete when `after` joins.
+newlyReady :: Env -> [Int] -> [Int] -> [Int]
+newlyReady env before after =
+  [ k
+  | (k, e) <- zip [0 ..] (evEdges env)
+  , Just on <- [eiOn e]
+  , let deps = (k + 1) : maybe [] (mapMaybe (relationOf (evLeaves env))) (columnSlots on)
+  , all (`elem` after) deps
+  , not (all (`elem` before) deps)
+  ]
+
+expand :: Env -> IS.IntSet -> State -> [Int] -> [State]
+expand env tch st allowed =
+  sortBy compareState . concat $
+    [ inlStates ++ ordinary
+    | inner <- allowed
+    , inner `notElem` sOrder st
+    , let after = sOrder st ++ [inner]
+          ons = newlyReady env (sOrder st) after
+          leaf = evLeaves env !! inner
+          sibling i = any (\o -> let l = evLeaves env !! o in i >= lOff l && i < lOff l + lWidth l) (sOrder st)
+          inl =
+            sortBy (comparing (\(c, k) -> (kindRank c, k)))
+              ( [(c, k) | k <- ons, c <- inlCandidates env leaf sibling (eiOn (evEdges env !! k)) Nothing]
+                  ++ [(c, -1) | c <- inlCandidates env leaf sibling Nothing (evResWhereFull env)]
+              )
+          inlStates = [refresh env tch (append st inner (Access c True k) (Step AlgINL ons [])) | (c, k) <- inl]
+          hk = hashKeys env (sOrder st) inner ons
+          ordinary =
+            concat
+              [ maybe [] (\ks -> [refresh env tch (append st inner (Access c False (-1)) (Step AlgHash ons ks))]) hk
+                  ++ [refresh env tch (append st inner (Access c False (-1)) (Step AlgNested ons []))]
+              | c <- lInventory leaf
+              ]
+    ]
+  where
+    append s inner acc step = s {sOrder = sOrder s ++ [inner], sAccess = sAccess s ++ [acc], sSteps = sSteps s ++ [step]}
+
+evResWhereFull :: Env -> Maybe Expression
+evResWhereFull env = case [c | l <- evLeaves env, c <- lPushed l] of
+  _ -> evWhereAll env
+
+evWhereAll :: Env -> Maybe Expression
+evWhereAll = evResWhere
+
+insertFrontier :: [State] -> State -> [State]
+insertFrontier frontier cand =
+  let c = stateCost cand
+      r = eRows (sEst cand)
+      lg = eLogical (sEst cand)
+      dominatedBy p =
+        let pc = stateCost p
+            pr = eRows (sEst p)
+            pl = eLogical (sEst p)
+            weak = pc <= c && pr <= r && pl <= lg
+            strict = pc < c || pr < r || pl < lg
+         in (weak && strict) || (pc == c && pr == r && pl == lg && compareState p cand /= GT)
+      dominates p =
+        let pc = stateCost p
+            pr = eRows (sEst p)
+            pl = eLogical (sEst p)
+         in c <= pc && r <= pr && lg <= pl && (c < pc || r < pr || lg < pl)
+   in if any dominatedBy frontier then frontier else sortBy compareState ([p | p <- frontier, not (dominates p)] ++ [cand])
+
+-- | Island segments of the authored chain (estimator.md §10.1).
+segments :: Env -> [Either Int [Int]]
+segments env = go 0
+  where
+    ls = evLeaves env
+    n = length ls
+    movable i = i == 0 || eiKind (evEdges env !! (i - 1)) `elem` ["inner", "cross"]
+    go i
+      | i >= n = []
+      | isBaseLeaf (ls !! i) && movable i =
+          let island = i : takeWhile (\j -> isBaseLeaf (ls !! j) && movable j && j > 0) [i + 1 .. n - 1]
+              run = takeContig island
+           in if length run >= 2 then Right run : go (i + length run) else Left i : go (i + 1)
+      | otherwise = Left i : go (i + 1)
+    takeContig (x : xs) = x : map snd (takeWhile (\(a, b) -> b == a + 1) (zip (x : xs) xs))
+    takeContig [] = []
+
+-- | The legacy fixed selector (planner.md §5.1) over one relation's inventory.
+legacyCandidate :: [Candidate] -> Candidate
+legacyCandidate cs =
+  let first k = [c | c <- cs, cKind c == k]
+      setReplaces = [c | c <- first AkPkSet, hasClip c]
+      hasClip c = case cBound c of
+        BPkSet _ _ clip -> not (null clip)
+        BIndexSet _ _ _ clip -> not (null clip)
+        _ -> False
+      btreeChoice = case first AkBtree of
+        (b : _) -> case [s | s <- first AkIndexSet, cName s == cName b, hasClip s] of
+          (s : _) -> [s]
+          [] -> [b]
+        [] -> []
+      order = setReplaces ++ take 1 (first AkPk) ++ btreeChoice ++ take 1 (first AkGist) ++ take 1 (first AkGin) ++ take 1 (first AkPkSet) ++ take 1 (first AkIndexSet)
+   in case order of
+        (c : _) -> c
+        [] -> case first AkFull of
+          (c : _) -> c
+          [] -> fullCandidate
+
+-- | Choose the physical plan for the complete SELECT shape.
+choose :: Env -> Shape -> Maybe [OrderKey] -> IS.IntSet -> Choice
+choose env sh orderKeys tch =
+  let ls = evLeaves env
+      n = length ls
+      legacyAccess o =
+        let l = ls !! o
+            inlRule
+              | o > 0 && isBaseLeaf l && eiKind (evEdges env !! (o - 1)) `elem` ["inner", "cross", "left"] =
+                  let sib i = i < lOff l
+                   in case inlCandidates env l sib (eiOn (evEdges env !! (o - 1))) (evWhereAll env) of
+                        (c : _) -> Just c
+                        [] -> Nothing
+              | otherwise = Nothing
+         in case inlRule of
+              Just c -> Access c True (o - 1)
+              Nothing -> Access (if isBaseLeaf l || isJust (liBase (lIn l)) then legacyCandidate (lInventory l) else fullCandidate) False (-1)
+      -- the fixed authored-order plan
+      fixedSteps =
+        [ let acc = legacyAccess o
+              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && all isBaseLeaf ls then hashKeys env [0] 1 [0] else Nothing
+           in Step (if acINL acc then AlgINL else maybe AlgNested (const AlgHash) hk) [o - 1 | isJust (eiOn (evEdges env !! (o - 1)))] (fromMaybe [] hk)
+        | o <- [1 .. n - 1]
+        ]
+      fixedState = State [0 .. n - 1] (map legacyAccess [0 .. n - 1]) fixedSteps emptyEst False
+      allBaseInner = all isBaseLeaf ls && all (\e -> eiKind e `elem` ["inner", "cross"]) (evEdges env)
+      selected
+        | n == 2 && allBaseInner = twoRelation
+        | n >= 3 && any isIsland (segments env) = nway
+        | otherwise = fixedState
+      isIsland = either (const False) (const True)
+      finalCost st =
+        let pk = joinPkOrderedFor st
+            (_, node) = treeEstimate env tch st (Just (sh, pk))
+         in (estCost (enEst (pipelineAbove node sh (pk || False) (if pk then Nothing else topKFor OrdNone sh) False)), pk)
+      -- §9.2: both orientations, every outer/inner access pair, hash/nested, and sibling INL
+      twoRelation =
+        let cands =
+              sortBy compareState
+                [ st
+                | [o, i] <- [[0, 1], [1, 0]]
+                , let hk = hashKeys env [o] i [0 | isJust (eiOn (evEdges env !! 0))]
+                      onsI = [0 | isJust (eiOn (evEdges env !! 0))]
+                      sib x = let l = ls !! o in x >= lOff l && x < lOff l + lWidth l
+                , oc <- lInventory (ls !! o)
+                , st <-
+                    [ State [o, i] [Access oc False (-1), Access ic False (-1)] [Step alg onsI ks] emptyEst False
+                    | ic <- lInventory (ls !! i)
+                    , (alg, ks) <- maybe [] (\k -> [(AlgHash, k)]) hk ++ [(AlgNested, [])]
+                    ]
+                      ++ [ State [o, i] [Access oc False (-1), Access ic True 0] [Step AlgINL onsI []] emptyEst False
+                         | ic <- inlCandidates env (ls !! i) sib (eiOn (evEdges env !! 0)) (evWhereAll env)
+                         ]
+                ]
+         in pickMin cands
+      pickMin cands = case cands of
+        [] -> fixedState
+        _ -> snd (foldl1 (\a b -> if fst (fst b) < fst (fst a) then b else a) [(finalCost c, c) | c <- cands])
+      -- §10: segments, DP per island through eight relations, greedy above
+      nway =
+        let segs = segments env
+            stepFixed mprefix o =
+              let acc = legacyAccess o
+               in case mprefix of
+                    Nothing -> refresh env tch (State [o] [acc] [] emptyEst False)
+                    Just p -> refresh env tch p {sOrder = sOrder p ++ [o], sAccess = sAccess p ++ [acc], sSteps = sSteps p ++ [Step (if acINL acc then AlgINL else AlgNested) [o - 1] []], sOrdered = False}
+            run mprefix [] = mprefix
+            run mprefix (Left o : rest) = run (Just (stepFixed mprefix o)) rest
+            run mprefix (Right island : rest) = case searchIsland mprefix island of
+              Just st -> run (Just st) rest
+              Nothing -> Nothing
+         in maybe fixedState id (run Nothing segs)
+      initial o c = let st = refresh env tch (State [o] [Access c False (-1)] [] emptyEst False) in st {sOrdered = driverOrdered o c}
+      driverOrdered o c =
+        isNothing (shAgg sh) && not (shDistinct sh) && shOrderCount sh > 0 && isJust orderKeys && isJust (shLimit sh)
+          && (cKind c == AkFull || cKind c == AkPk)
+          && maybe False (\t -> pkOrder' t o == Just False) (liBase (lIn (ls !! o)))
+      pkOrder' t o = case orderKeys of
+        Just ks -> pkOrder t [(c - lOff (ls !! o), d, nf) | (c, d, nf) <- ks]
+        Nothing -> Nothing
+      searchIsland mprefix island
+        | length island <= 8 =
+            let firstStates = case mprefix of
+                  Just p -> [p]
+                  Nothing -> [initial o c | o <- island, c <- lInventory (ls !! o)]
+                maskOf st = sum [shiftL 1 pos | (pos, o) <- zip [0 :: Int ..] island, o `elem` sOrder st] :: Int
+                key st = (maskOf st, sOrdered st)
+                start = foldl (\mp st -> M.insertWith (\_ old -> insertFrontier old st) (key st) [st] mp) M.empty firstStates
+                sizes = [if isJust mprefix then 0 else 1 .. length island - 1]
+                grow mp size =
+                  foldl
+                    ( \acc (k, sts) ->
+                        if popCount' (fst k) /= size
+                          then acc
+                          else foldl (\a st -> foldl (\b c -> M.alter (Just . maybe [c] (`insertFrontier` c)) (key c) b) a (map (keepOrder st) (expand env tch st island))) acc sts
+                    )
+                    mp
+                    [(k, v) | (k, v) <- M.toAscList mp]
+                final = foldl grow start sizes
+                full = (shiftL 1 (length island)) - 1
+                completed = sortBy compareState (concat [M.findWithDefault [] (full, b) final | b <- [False, True]])
+                scoreOf st = if length (sOrder st) == n then fst (finalCost st) else stateCost st
+             in case completed of
+                  [] -> Nothing
+                  _ -> Just (snd (foldl1 (\a b -> if fst b < fst a then b else a) [(scoreOf st, st) | st <- completed]))
+        | otherwise =
+            let start = case mprefix of
+                  Just p -> Just p
+                  Nothing -> case sortBy (\a b -> compare (stateCost a) (stateCost b) <> compareState a b) [initial o c | o <- island, c <- lInventory (ls !! o)] of
+                    (s : _) -> Just s
+                    [] -> Nothing
+                target = length island + maybe 0 (length . sOrder) mprefix
+                loop st
+                  | length (sOrder st) >= target = Just st
+                  | otherwise = case sortBy (\a b -> compare (stateCost a) (stateCost b) <> compareState a b) (map (keepOrder st) (expand env tch st island)) of
+                      (s : _) -> loop s
+                      [] -> Nothing
+             in start >>= loop
+      keepOrder parent child = child {sOrdered = sOrdered parent && stepPreserves child}
+      stepPreserves _ = True
+      popCount' x = length (filter (== '1') (showBits x))
+      showBits 0 = ""
+      showBits x = (if x .&. 1 == 1 then '1' else '0') : showBits (x `div` 2)
+      -- rule 7: join sort-elision (cost.md §3 "JOIN" top-N)
+      joinPkOrderedFor st =
+        let o = head (sOrder st)
+            innerAcc = last (sAccess st)
+            driverAcc = head (sAccess st)
+         in n >= 2
+              && allBaseInnerOf
+              && isNothing (shAgg sh)
+              && not (shDistinct sh)
+              && shOrderCount sh > 0
+              && isJust orderKeys
+              && isJust (shLimit sh)
+              && not (acINL driverAcc)
+              && cKind (acCand driverAcc) `elem` [AkFull, AkPk]
+              && (not (acINL innerAcc) || cKind (acCand innerAcc) `elem` [AkPk, AkBtree, AkGin, AkGist])
+              && maybe False (\t -> length (fromMaybe [] orderKeys) <= length (tblPrimaryKey t) && pkOrder' t o == Just False) (liBase (lIn (ls !! o)))
+      allBaseInnerOf = allBaseInner
+      chosen = selected
+      pkOrdered = joinPkOrderedFor chosen
+      (_, rootNode) = treeEstimate env tch chosen (Just (sh, pkOrdered))
+      node = if pkOrdered then rootNode {enDetail = enDetail rootNode ++ "; ordered: join pk ordered"} else rootNode
+   in Choice node pkOrdered (execute env chosen pkOrdered False) (\m -> execute env chosen pkOrdered True m (\_ -> pure False))
+
+-- Execution -------------------------------------------------------------------------------------------
+
+type Partial = M.Map Int [Value]
+
+assemble :: Env -> Partial -> [Value]
+assemble env p = concat [fromMaybe (map (nullOf . bType) (liBindings (lIn l))) (M.lookup (lOrd l) p) | l <- evLeaves env]
+
+-- | Produce a relation's rows (after its pushed filter) for one materialization or INL call.
+produceLeaf :: Env -> Meter -> Leaf -> Access -> IO [[Value]]
+produceLeaf env m l acc = do
+  rowsRef <- newIORef []
+  let frame = evFrame env
+      pushed = andChain (lPushed l)
+      admit vals = do
+        ok <- case pushed of
+          Nothing -> pure True
+          Just f -> do
+            setFrame frame (assemble env (M.singleton (lOrd l) vals))
+            v <- exRun f m
+            pure (not (isNull v) && boolOf v)
+        when ok $ modifyIORef' rowsRef (vals :)
+  case liBase (lIn l) of
+    Just t -> do
+      entries <- runAccess m t (acCand acc)
+      forM_ entries $ \e -> do
+        chargeN m costStorageRowRead
+        guard m
+        vals <- decodeRow t e
+        admit vals
+    Nothing -> liRun (lIn l) m (\vals -> admit vals >> pure True)
+  reverse <$> readIORef rowsRef
+
+decodeRow :: Table -> Entry -> IO [Value]
+decodeRow t e = do
+  vs <- either (\err -> ioError (userError (show err))) pure (rowValues (eRow e))
+  pure [v {vType = colType c} | (c, v) <- zip (tblColumns t) vs]
+
+execute :: Env -> State -> Bool -> Bool -> Meter -> ([Value] -> IO Bool) -> IO ()
+execute env st pkOrdered zeroWindow m sink = do
+  let ls = evLeaves env
+      frame = evFrame env
+      n = length (sOrder st)
+  stopRef <- newIORef False
+  -- the driver
+  firstRows <- produceLeaf env m (ls !! head (sOrder st)) (head (sAccess st))
+  let start = [M.singleton (head (sOrder st)) r | r <- firstRows]
+      onPass ons p = case ons of
+        [] -> pure True
+        cs -> do
+          setFrame frame (assemble env p)
+          let go [] = pure True
+              go (c : rest) = do
+                v <- exRun c m
+                if not (isNull v) && boolOf v then go rest else pure False
+          go cs
+      emitFinal p = do
+        stop <- readIORef stopRef
+        if stop
+          then pure False
+          else do
+            c <- sink (assemble env p)
+            unless c (writeIORef stopRef True)
+            pure c
+  let stepLoop acc [] = pure acc
+      stepLoop acc ((k, (inner, access, step)) : rest) = do
+        let leaf = ls !! inner
+            final = k == n - 1 && pkOrdered
+            ons = [c | i <- stOns step, Just c <- [evResOn env !! i]]
+            kinds = [eiKind (evEdges env !! i) | i <- stOns step]
+            outerKind = case [x | x <- kinds, x `elem` ["left", "right", "full"]] of
+              (x : _) -> x
+              [] -> "inner"
+        when (final && zeroWindow) $ writeIORef stopRef True
+        out <- newIORef []
+        let push p = if final then emitFinal p else modifyIORef' out (p :) >> pure True
+        innerRows <- if acINL access then pure [] else produceLeaf env m leaf access
+        matchedInner <- newIORef IS.empty
+        hashTable <- case stAlg step of
+          AlgHash -> Just <$> buildHash m (stKeys step) env inner innerRows
+          _ -> pure Nothing
+        let loopOuter [] = pure ()
+            loopOuter (p : ps) = do
+              stop <- readIORef stopRef
+              unless stop $ do
+                candidates <-
+                  if acINL access
+                    then do
+                      setFrame frame (assemble env p)
+                      rs <- produceLeaf env m leaf access
+                      pure (zip [0 ..] rs)
+                    else case hashTable of
+                      Just ht -> probeHash m (stKeys step) env p ht
+                      Nothing -> pure (zip [0 ..] innerRows)
+                anyMatch <- newIORef False
+                let loopInner [] = pure True
+                    loopInner ((j, r) : rs) = do
+                      let combined = M.insert inner r p
+                      ok <- onPass ons combined
+                      continue <-
+                        if ok
+                          then do
+                            writeIORef anyMatch True
+                            modifyIORef' matchedInner (IS.insert j)
+                            push combined
+                          else pure True
+                      if continue then loopInner rs else pure False
+                _ <- loopInner candidates
+                am <- readIORef anyMatch
+                when (not am && outerKind `elem` ["left", "full"]) $ () <$ push p
+                loopOuter ps
+        loopOuter acc
+        when (outerKind `elem` ["right", "full"]) $ do
+          ms <- readIORef matchedInner
+          forM_ (zip [0 :: Int ..] innerRows) $ \(j, r) -> unless (IS.member j ms) $ () <$ push (M.singleton inner r)
+        rows <- reverse <$> readIORef out
+        stepLoop rows rest
+  final <- stepLoop start (zip [1 ..] (zip3 (tail (sOrder st)) (tail (sAccess st)) (sSteps st)))
+  if n == 1 || not pkOrdered
+    then do
+      let go [] = pure ()
+          go (p : ps) = do
+            c <- sink (assemble env p)
+            when c (go ps)
+      go final
+    else pure ()
+
+-- Hash join (cost.md §3 "Deterministic in-memory hash JOIN") -----------------------------------------
+
+data HashTable = HashTable (M.Map Word64 [(B.ByteString, Int, [Value])])
+
+fnv1a :: B.ByteString -> Word64
+fnv1a = B.foldl' (\h b -> (h `xor` fromIntegral b) * 1099511628211) 14695981039346656037
+
+-- | A key tuple's framed bytes, charging max(1, len) per component (and 1 for a NULL component).
+keyTuple :: Meter -> Int64 -> [(Value, SqlType)] -> IO (Maybe B.ByteString)
+keyTuple m unit parts = do
+  encoded <- forM parts $ \(v, t) -> do
+    guard m
+    if isNull v
+      then chargeN m unit >> pure Nothing
+      else do
+        k <- throwR (encodeKey v {vType = t})
+        chargeN m (unit * fromIntegral (max 1 (B.length k)))
+        pure (Just k)
+  pure $ case sequence encoded of
+    Nothing -> Nothing
+    Just ks -> Just (B.concat [frame32 (B.length k) <> k | k <- ks])
+  where
+    frame32 len = B.pack [fromIntegral (len `div` (256 ^ i) `mod` 256) | i <- [3, 2, 1, 0 :: Int]]
+
+buildHash :: Meter -> [(Int, Int, SqlType)] -> Env -> Int -> [[Value]] -> IO HashTable
+buildHash m keys env inner rows = do
+  let l = evLeaves env !! inner
+  entries <- fmap catMaybes . forM (zip [0 ..] rows) $ \(pos, r) -> do
+    k <- keyTuple m costHashBuild [(r !! (right - lOff l), t) | (_, right, t) <- keys]
+    pure (fmap (\bytes -> (fnv1a bytes, (bytes, pos, r))) k)
+  pure (HashTable (M.fromListWith (flip (++)) [(h, [e]) | (h, e) <- entries]))
+
+probeHash :: Meter -> [(Int, Int, SqlType)] -> Env -> Partial -> HashTable -> IO [(Int, [Value])]
+probeHash m keys env p (HashTable table) = do
+  let row = assemble env p
+  k <- keyTuple m costHashProbe [(row !! left, t) | (left, _, t) <- keys]
+  case k of
+    Nothing -> pure []
+    Just bytes -> do
+      let bucket = M.findWithDefault [] (fnv1a bytes) table
+      fmap catMaybes . forM bucket $ \(eb, pos, r) -> do
+        guard m
+        chargeN m (costHashProbe * fromIntegral (max 1 (min (B.length eb) (B.length bytes))))
+        pure (if eb == bytes then Just (pos, r) else Nothing)
+
+_unusedJ :: (Maybe Int -> Bool, [Int] -> [Int], Int -> Int)
+_unusedJ = (isNothing, sortOn id, id)

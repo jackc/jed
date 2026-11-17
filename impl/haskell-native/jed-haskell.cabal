@@ -74,6 +74,7 @@ library
         Jed.Estimate
         Jed.Access
         Jed.Physical
+        Jed.Join
     build-depends:
         unix,
         stm

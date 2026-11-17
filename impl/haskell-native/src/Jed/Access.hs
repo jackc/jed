@@ -32,7 +32,7 @@ import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Ord (comparing)
 import Jed.Catalog
 import Jed.Casts (throwR)
-import Jed.Decimal (decFromInteger)
+import Jed.Decimal (decFromInteger, decToIntegerExact)
 import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Name)
@@ -76,10 +76,10 @@ data Bound
   | BIndexSet Index Member [Spec] [Term]
   | BFull
 
-data Candidate = Candidate {cKind :: AccessKind, cName :: Name, cBound :: Bound, cSibling :: Bool}
+data Candidate = Candidate {cKind :: AccessKind, cName :: Name, cBound :: Bound, cSibling :: Bool, cOffset :: Int}
 
 fullCandidate :: Candidate
-fullCandidate = Candidate AkFull "" BFull False
+fullCandidate = Candidate AkFull "" BFull False 0
 
 candidateHasStorageOrder :: Candidate -> Bool
 candidateHasStorageOrder c = cKind c `notElem` [AkBtree, AkIndexSet]
@@ -100,7 +100,8 @@ constSource sibling t e = case (exFolded e, exNode e) of
   _ -> False
   where
     familyMatch vt
-      | isInteger t = isInteger vt
+      | isInteger t = isInteger vt || tKind vt == KDecimal
+      | tKind t == KDecimal = isInteger vt || tKind vt == KDecimal
       | isFloat t = tKind vt == tKind t
       | otherwise = tKind vt == tKind t
 
@@ -158,14 +159,14 @@ prefixBound sibling cs = go []
                 else finish acc (if null rs then Nothing else Just m {mTerms = rs})
     finish acc rng = if null acc && isNothing rng then Nothing else Just (acc, rng)
 
-pkMembers :: Table -> [(Int, Member)]
-pkMembers t = [(c, Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
+pkMembers :: Int -> Table -> [(Int, Member)]
+pkMembers off t = [(off + c, Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
 
-indexMembers :: Table -> Index -> Maybe [(Int, Member)]
-indexMembers t ix
+indexMembers :: Int -> Table -> Index -> Maybe [(Int, Member)]
+indexMembers off t ix
   | ixKind ix /= 0 = Nothing
   | otherwise = forM (ixKeys ix) $ \k ->
-      if ikColumn k < 0 then Nothing else Just (ikColumn k, Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+      if ikColumn k < 0 then Nothing else Just (off + ikColumn k, Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
 
 -- | The first OR/IN conjunct reducing to a pure same-key disjunction, and its clip.
 intervalSet :: (Int -> Bool) -> [Expression] -> Int -> SqlType -> Maybe ([Spec], [Term])
@@ -197,19 +198,19 @@ partialImplied cs (Just p) = all (\x -> any (structEq x) cs) (conjunctsOf p)
 
 -- | The complete candidate inventory in canonical order (planner.md §5.1). Index predicates are
 -- supplied already resolved against the table's columns.
-inventory :: Table -> [(Index, Maybe Expression)] -> Bool -> (Int -> Bool) -> Maybe Expression -> [Candidate]
-inventory t ixPreds single sibling wh = case wh of
-  Nothing -> [fullCandidate]
+inventory :: Int -> Table -> [(Index, Maybe Expression)] -> Bool -> (Int -> Bool) -> Maybe Expression -> [Candidate]
+inventory off t ixPreds single sibling wh = case wh of
+  Nothing -> [fullCandidate {cOffset = off}]
   Just w ->
     let cs = conjunctsOf w
         sib = any siblingSource
-        pk = case prefixBound sibling cs (pkMembers t) of
-          Just (eqs, rng) | not (null (tblPrimaryKey t)) -> [Candidate AkPk "" (BPk eqs rng) (usesSibling eqs rng)]
+        pk = case prefixBound sibling cs (pkMembers off t) of
+          Just (eqs, rng) | not (null (tblPrimaryKey t)) -> [Candidate AkPk "" (BPk eqs rng) (usesSibling eqs rng) off]
           _ -> []
-        eligible = [(ix, ms) | (ix, p) <- ixPreds, partialImplied cs p, Just ms <- [indexMembers t ix]]
-        btree = [Candidate AkBtree (ixName ix) (BIndex ix eqs rng) (usesSibling eqs rng) | (ix, ms) <- eligible, Just (eqs, rng) <- [prefixBound sibling cs ms]]
+        eligible = [(ix, ms) | (ix, p) <- ixPreds, partialImplied cs p, Just ms <- [indexMembers off t ix]]
+        btree = [Candidate AkBtree (ixName ix) (BIndex ix eqs rng) (usesSibling eqs rng) off | (ix, ms) <- eligible, Just (eqs, rng) <- [prefixBound sibling cs ms]]
         partialScans =
-          [ Candidate AkBtree (ixName ix) (BIndexScan ix) False
+          [ Candidate AkBtree (ixName ix) (BIndexScan ix) False off
           | single
           , (ix, p) <- ixPreds
           , isJust p
@@ -218,12 +219,12 @@ inventory t ixPreds single sibling wh = case wh of
           , ixName ix `notElem` map cName btree
           ]
         pkSet = case tblPrimaryKey t of
-          [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs c (colType (tblColumns t !! c)) of
-            Just (specs, clip) -> [Candidate AkPkSet "" (BPkSet (snd (head (pkMembers t))) specs clip) (specsSibling specs clip)]
+          [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs (off + c) (colType (tblColumns t !! c)) of
+            Just (specs, clip) -> [Candidate AkPkSet "" (BPkSet (snd (head (pkMembers off t))) specs clip) (specsSibling specs clip) off]
             Nothing -> []
           _ -> []
         ixSets =
-          [ Candidate AkIndexSet (ixName ix) (BIndexSet ix m specs clip) (specsSibling specs clip)
+          [ Candidate AkIndexSet (ixName ix) (BIndexSet ix m specs clip) (specsSibling specs clip) off
           | (ix, ms) <- eligible
           , (c, m) <- take 1 ms
           , keyable (mType m)
@@ -231,7 +232,7 @@ inventory t ixPreds single sibling wh = case wh of
           ]
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
         specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]))
-     in sortCandidates (pk ++ btree ++ partialScans ++ pkSet ++ ixSets) ++ [fullCandidate]
+     in sortCandidates (pk ++ btree ++ partialScans ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
 sortCandidates :: [Candidate] -> [Candidate]
 sortCandidates = sortBy (comparing (\c -> (cKind c, encode (cName c))))
@@ -321,7 +322,7 @@ candidateSel t ixPreds c = case cBound c of
       (SZero, _) -> SZero
       (SUnique, _) -> SUnique
       (_, Just (Just p)) ->
-        let readCols = [ikColumn k | k <- take constrained (ixKeys ix)]
+        let readCols = [cOffset c + ikColumn k | k <- take constrained (ixKeys ix)]
          in foldl (\acc cj -> if any (`elem` readCols) (columnsOf cj) then acc else SAnd acc (predSel cj)) access (conjunctsOf p)
       _ -> access
 
@@ -388,7 +389,7 @@ successor p = case B.findIndexEnd (/= 255) p of
   Nothing -> Nothing
   Just i -> Just (B.snoc (B.take i p) (B.index p i + 1))
 
-data KeyVal = KNull | KOut Ordering | KBytes B.ByteString
+data KeyVal = KNull | KOut Ordering | KNoMatch | KBytes B.ByteString
 
 -- | Encode a source value in the member's key space.
 keyOf :: Member -> Value -> IO (Maybe KeyVal)
@@ -400,6 +401,12 @@ keyOf m v
             then pure (Just (KOut LT))
             else if n > intMax (mType m) then pure (Just (KOut GT)) else enc (vInt (mType m) (fromInteger n))
   | tKind (mType m) == KDecimal && isInteger (vType v) = enc (vDec (decFromInteger (toInteger (intOf v))))
+  | isInteger (mType m) && tKind (vType v) == KDecimal = case decToIntegerExact (decOf v) of
+      Right n
+        | n < intMin (mType m) -> pure (Just (KOut LT))
+        | n > intMax (mType m) -> pure (Just (KOut GT))
+        | otherwise -> enc (vInt (mType m) (fromInteger n))
+      Left _ -> pure (Just KNoMatch)
   | tKind (mType m) == tKind (vType v) = enc v {vType = mType m}
   | otherwise = pure Nothing
   where
@@ -469,6 +476,7 @@ applyTerms m mem p ts iv0 = foldM step (Just iv0) ts
       pure $ case kv of
         Nothing -> Just iv
         Just KNull -> Nothing
+        Just KNoMatch -> if op == "=" then Nothing else Just iv
         Just (KOut LT) -> if op `elem` ["=", "<", "<="] then Nothing else Just iv
         Just (KOut _) -> if op `elem` ["=", ">", ">="] then Nothing else Just iv
         Just (KBytes k) -> applyTerm mem op (p <> k) iv

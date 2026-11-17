@@ -16,7 +16,12 @@ module Jed.Physical
   , physStreaming
   , whereContradiction
   , resolveIndexPredicates
+  , resolveIndexPredicatesAt
   , topK
+  , topKFor
+  , pipelineAbove
+  , pkOrder
+  , scanNodeFor
   ) where
 
 import Control.Exception (catch)
@@ -71,11 +76,16 @@ type OrderKey = (Int, Bool, Bool)
 
 -- | Partial-index predicates resolved over the table's own columns.
 resolveIndexPredicates :: Hooks -> Table -> IO [(Index, Maybe Expression)]
-resolveIndexPredicates hooks t = forM (tblIndexes t) $ \ix -> case ixPredicate ix of
+resolveIndexPredicates = resolveIndexPredicatesAt 0
+
+-- | Partial-index predicates over the table's columns placed at a slot offset.
+resolveIndexPredicatesAt :: Int -> Hooks -> Table -> IO [(Index, Maybe Expression)]
+resolveIndexPredicatesAt off hooks t = forM (tblIndexes t) $ \ix -> case ixPredicate ix of
   Nothing -> pure (ix, Nothing)
   Just (_, p) -> do
     frame <- newFrame
-    r <- newResolver [] (tableBindings t Nothing) frame Nothing hooks Nothing
+    let pad = [(binding ["$pad"] ("$" ++ show i) tUnknown) {bQualifiedOnly = True} | i <- [1 .. off]]
+    r <- newResolver [] (pad ++ tableBindings t Nothing) frame Nothing hooks Nothing
     e <- (Just <$> resolve r p (Just tBool)) `catch` \(_ :: SqlError) -> pure Nothing
     pure (ix, e)
 
@@ -176,7 +186,7 @@ topKFor ord sh
 -- | Choose the cheapest complete single-relation pipeline (estimator.md §9.1).
 choosePhys :: Table -> [(Index, Maybe Expression)] -> Shape -> Maybe [OrderKey] -> Phys
 choosePhys t preds sh orderKeys =
-  let cands = inventory t preds True (const False) (shWhere sh)
+  let cands = inventory 0 t preds True (const False) (shWhere sh)
       keys = maybe [] id orderKeys
       plainOrder = isNothing (shAgg sh) && shOrderCount sh > 0 && isJust orderKeys
       pkOk = if plainOrder then pkOrder t keys else Nothing
@@ -191,7 +201,7 @@ choosePhys t preds sh orderKeys =
             [] -> OrdNone
       base = [(c, withOrder c) | c <- cands]
       orderOnly =
-        [ (Candidate AkBtree (ixName ix) BFull False, OrdIndex ix)
+        [ (Candidate AkBtree (ixName ix) BFull False 0, OrdIndex ix)
         | isJust (shLimit sh)
         , ix <- ixOrders
         , ixName ix `notElem` [cName c | (c, _) <- base, cKind c == AkBtree]
@@ -214,6 +224,11 @@ scanFor ph =
           let u = eUnits est
            in est {eUnits = u {uPage = satAddE (fromIntegral (scanPageCount (ixTree ix))) (satMulE (eRows est) (fromIntegral (treeHeight (tblRows t))))}}
         _ -> est
+
+-- | A base relation's Scan node for a selected candidate (no streaming cap).
+scanNodeFor :: Table -> [(Index, Maybe Expression)] -> Candidate -> Int -> String -> Est -> ENode
+scanNodeFor t _ c tch extra est =
+  leafNode ("Scan " ++ tblName t) (candidateDetail c ++ (if tch > 0 then "; touched=" ++ show tch else "") ++ extra) est
 
 -- | The complete pipeline estimate, rendered as EXPLAIN nodes (estimator.md §8.3).
 estimatePipeline :: Phys -> Shape -> ENode
@@ -256,16 +271,22 @@ estimatePipeline ph sh =
         OrdNone -> ""
       scanDetail = candidateDetail (phCand ph) ++ (if shTouched sh > 0 then "; touched=" ++ show (shTouched sh) else "") ++ orderNote
       scanNode = leafNode ("Scan " ++ tblName t) scanDetail scan
-      -- residual Filter
-      afterFilter = case shWhere sh of
-        Nothing -> scanNode
+   in pipelineAbove scanNode sh (orderElided (phOrder ph)) (topKFor (phOrder ph) sh) contradiction
+
+-- | The SELECT pipeline above a FROM tree's root node, in executor order (Go estimateSelectPlan):
+-- residual Filter, Aggregate, Distinct, Sort, Limit; the outermost node owns projection and
+-- row production (estimator.md §8.3).
+pipelineAbove :: ENode -> Shape -> Bool -> Maybe Int64 -> Bool -> ENode
+pipelineAbove fromNode sh elided topk contradiction =
+  let afterFilter = case shWhere sh of
+        Nothing -> fromNode
         Just w ->
-          let input = eRows (enEst scanNode)
-              logical = estSel (predSel w) (eLogical (enEst scanNode))
+          let input = eRows (enEst fromNode)
+              logical = estSel (predSel w) (eLogical (enEst fromNode))
               rows = min logical input
-              u = addUnits (eUnits (enEst scanNode)) noUnits {uOps = satMulE (opNodes w) input, uOther = subqueryCost input w}
+              u = addUnits (eUnits (enEst fromNode)) noUnits {uOps = satMulE (opNodes w) input, uOther = subqueryCost input w}
               detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
-           in ENode "Filter" detail (Est rows logical u) [scanNode]
+           in ENode "Filter" detail (Est rows logical u) [fromNode]
       afterAgg = case shAgg sh of
         Nothing -> afterFilter
         Just ag ->
@@ -288,11 +309,11 @@ estimatePipeline ph sh =
              in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterAgg))) [afterAgg], Just input)
           else (afterAgg, Nothing)
       afterSort =
-        if shOrderCount sh > 0 && not (orderElided (phOrder ph))
+        if shOrderCount sh > 0 && not elided
           then
             let e = enEst afterDistinct
                 u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList (shOrderExprs sh)) (eRows e), uOther = subqueryCostList (eRows e) (shOrderExprs sh)}
-                detail = "keys=" ++ show (shOrderCount sh) ++ maybe "" (\k -> ", top-k=" ++ show k) (topKFor (phOrder ph) sh)
+                detail = "keys=" ++ show (shOrderCount sh) ++ maybe "" (\k -> ", top-k=" ++ show k) topk
              in ENode "Sort" detail e {eUnits = u} [afterDistinct]
           else afterDistinct
       afterLimit =
@@ -303,7 +324,6 @@ estimatePipeline ph sh =
                 detail = unwords ([("limit=" ++) . show =<< maybe [] pure (shLimit sh)] ++ [("offset=" ++) . show =<< maybe [] pure (shOffset sh)])
              in ENode "Limit" (if null detail then "-" else detail) (Est rows rows (eUnits e)) [afterSort]
           else afterSort
-      -- the outermost node owns the projection and row production
       root = afterLimit
       re = enEst root
       projRows = maybe (eRows re) id distinctInput
