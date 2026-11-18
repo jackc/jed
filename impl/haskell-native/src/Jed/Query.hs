@@ -19,6 +19,7 @@ module Jed.Query
   , resolveAssignment
   , tableRowValues
   , aggregateNames
+  , collectAggregates
   , substitute
   , recordDep
   ) where
@@ -97,6 +98,7 @@ data QCtx = QCtx
   , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ uncorrelated subqueries, folded once at plan setup
   , qcDeps :: IORef [(Int, Name)] -- ^ relations and types the plan bound (0 table, 1 view, 3 type)
   , qcSeq :: IORef SeqState -- ^ statement-local sequence counters and session history
+  , qcStars :: Maybe (IORef [(Select, Int, [Item])]) -- ^ CREATE VIEW's `*` expansions (views.md §5); planning without pushdown
   }
 
 recordDep :: QCtx -> Int -> Name -> IO ()
@@ -887,7 +889,9 @@ expandItems bs items = concat <$> mapM expand items
     expand it = case itemExpr it of
       Star [] -> do
         when (null bs) $ throwIO (syntaxError "SELECT * with no tables specified is not valid")
-        pure [Item (slotRef i b) Nothing | (i, b) <- zip [0 ..] bs, not (bQualifiedOnly b) || True, visibleStar b]
+        -- a USING / NATURAL merged column (one whose other copy is hidden) is referenced bare
+        let merged b = not (bQualifiedOnly b) && any (\x -> bQualifiedOnly x && bName x == bName b && bQualifier x /= bQualifier b && not (null (bQualifier x)) && take 1 (head (bQualifier x)) /= "$") bs
+        pure [Item (if merged b then ColName [bName b] else slotRef i b) Nothing | (i, b) <- zip [0 ..] bs, visibleStar b]
       Star q -> do
         let ms = [(i, b) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == last q]
         when (null ms) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
@@ -947,7 +951,7 @@ evalBound m (Just e) d st = do
 
 planSelect :: QCtx -> Select -> IO Plan
 planSelect ctx sel0 = do
-  sel <- pushIntoBodies ctx sel0
+  sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx sel0
   frame <- newFrame
   multi <- case flattenFrom (selFrom sel) of
     Just (leaves, edges) | length leaves >= 2 -> Just <$> planMultiFrom ctx frame leaves edges
@@ -956,6 +960,9 @@ planSelect ctx sel0 = do
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   mapM_ (markTouched r) (IS.toList (relTouched rel))
   items <- expandItems (relBindings rel) (selItems sel)
+  forM_ (qcStars ctx) $ \ref -> do
+    expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel0 k <$> expandItems (relBindings rel) [it]
+    modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
       aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel)
       isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs)

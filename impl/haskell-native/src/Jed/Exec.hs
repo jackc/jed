@@ -8,7 +8,7 @@ module Jed.Exec
   , newTxState
   ) where
 
-import Control.Exception (catch, throwIO)
+import Control.Exception (SomeException, catch, throwIO)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -43,6 +43,10 @@ import Jed.Storage.Tree
 import Jed.Types
 import Jed.Utf8 (encode)
 import Jed.Value
+import Jed.ViewWrite
+import Jed.ViewRewrite
+import Jed.Parser (parseStatement)
+import qualified Data.IntMap.Strict as IM
 
 data ExecResult = ExecResult {erNames :: [String], erTypes :: [SqlType], erRows :: [[Value]]}
 
@@ -76,7 +80,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef (newSeqState hist)
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -500,14 +504,18 @@ alterTable ctx snap0 name ifExists actions viewOnly
     m = qcMeter ctx
     alterViewNamed = case actions of
       [a] | aaAction a == "rename_table", Just nn <- aaNewName a -> do
+        when (take 4 nn == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ nn ++ "\" is reserved"))
         when (relationTaken snap0 nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
         let v = (snViews snap0) M.! name
-        pure snap0 {snViews = M.insert nn v {viewName = nn} (M.delete name (snViews snap0))}
+            moved = M.map (\w -> w {viewDeps = [if d == (1, name) then (1, nn) else d | d <- viewDeps w]}) (M.insert nn v {viewName = nn} (M.delete name (snViews snap0)))
+        rewriteDependents snap0 {snViews = moved} (1, nn) (renameRelationIn name nn)
       [a] | aaAction a == "rename_column", Just old <- aaName a, Just nn <- aaNewName a -> do
         let v = (snViews snap0) M.! name
         unless (old `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ old ++ "\" does not exist"))
         when (nn `elem` map vcName (viewColumns v)) $ throwIO (sqlError "42701" ("column \"" ++ nn ++ "\" of relation \"" ++ name ++ "\" already exists"))
-        pure snap0 {snViews = M.insert name v {viewColumns = [if vcName c == old then c {vcName = nn} else c | c <- viewColumns v]} (snViews snap0)}
+        let k = length (takeWhile (/= old) (map vcName (viewColumns v)))
+        snapR <- rewriteDependents snap0 (1, name) (freezeColumnsIn name k (map vcName (viewColumns v)))
+        pure snapR {snViews = M.insert name v {viewColumns = [if vcName c == old then c {vcName = nn} else c | c <- viewColumns v]} (snViews snapR)}
       _ -> do
         let v = (snViews snap0) M.! name
         v' <- foldM alterViewColumn v actions
@@ -516,13 +524,46 @@ alterTable ctx snap0 name ifExists actions viewOnly
       ("set_default", Just c) -> do
         unless (c `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" does not exist"))
         let txt = case aaExpr a of
-              Just (Stored t _) -> t
-              _ -> ""
-        pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Just txt} else vc | vc <- viewColumns v]}
+              Just (Stored t e) | not (isNullLit e) -> Just t
+              _ -> Nothing
+        pure v {viewColumns = [if vcName vc == c then vc {vcDefault = txt} else vc | vc <- viewColumns v]}
       ("drop_default", Just c) -> pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Nothing} else vc | vc <- viewColumns v]}
+      ("set_option", Just n) -> do
+        bits <- parseViewOptions [(n, fromMaybe "true" (aaNewName a))]
+        if n == "check_option"
+          then do
+            unless (autoUpdatable snap0 (viewQuery v)) $ throwIO (featureNotSupported "WITH CHECK OPTION is supported only on automatically updatable views")
+            pure v {viewCheckOption = if bits .&. 4 /= 0 then 1 else 2}
+          else do
+            let bit = if n == "security_barrier" then 1 else 2
+            pure v {viewFlags = (viewFlags v .&. (3 - bit)) .|. (bits .&. bit)}
+      ("reset_option", Just n) -> pure $ case n of
+        "check_option" -> v {viewCheckOption = 0}
+        "security_barrier" -> v {viewFlags = viewFlags v .&. 2}
+        "security_invoker" -> v {viewFlags = viewFlags v .&. 1}
+        _ -> v
       _ -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is a view"))
     colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t c)
     viewsOn snap t = [v | v <- M.elems (snViews snap), (0, tblName t) `elem` viewDeps v]
+    -- the views that reference column i of t (views.md §6): those whose body, with the column gone
+    -- (and its alias-list entries removed), no longer plans to the same output columns
+    columnDependents snap t i = do
+      let cols = tblColumns t
+          t0 = t {tblColumns = take i cols ++ drop (i + 1) cols, tblIndexes = [], tblChecks = [], tblPrimaryKey = [], tblForeignKeys = []}
+      scratch <- rewriteDependents (putTable t0 snap) (0, tblName t) (dropColumnEntryIn (tblName t) i)
+      fmap concat . forM (viewsOn snap t) $ \v -> do
+        let v' = fromMaybe v (M.lookup (viewName v) (snViews scratch))
+            n = length (viewColumns v)
+            planOn sn q = do
+              inits <- newIORef []
+              deps <- newIORef []
+              unmetered m (Just <$> planStatement ctx {qcSnapshot = sn, qcInits = inits, qcDeps = deps, qcCtes = M.empty, qcOuter = Nothing} q)
+                `catch` (\(_ :: SomeException) -> pure Nothing)
+        before <- planOn snap (viewQuery v)
+        after <- planOn scratch (viewQuery v')
+        pure $ case (before, after) of
+          (Just b, Just a') | take n (plTypes b) == take n (plTypes a') && length (plTypes a') >= n -> []
+          _ -> [viewName v]
     step scanned (snap, tname) a = do
       let validationScan tv = do
             done <- readIORef scanned
@@ -539,7 +580,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
           let fks = M.map (\c -> c {tblForeignKeys = [if fkParent fk == tname then fk {fkParent = nn} else fk | fk <- tblForeignKeys c]}) (snTables (dropTable tname snap))
               seqs = M.map (\q -> case seqOwner q of Just (o, i) | o == tname -> q {seqOwner = Just (nn, i)}; _ -> q) (snSequences snap)
               views = M.map (\v -> v {viewDeps = [if d == (0, tname) then (0, nn) else d | d <- viewDeps v]}) (snViews snap)
-          pure (putTable t {tblName = nn} snap {snTables = fks, snSequences = seqs, snViews = views}, nn)
+          snapR <- rewriteDependents (putTable t {tblName = nn} snap {snTables = fks, snSequences = seqs, snViews = views}) (0, nn) (renameRelationIn tname nn)
+          pure (snapR, nn)
         "rename_column" -> do
           let Just old = aaName a
               Just nn = aaNewName a
@@ -547,7 +589,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
           when (nn `elem` map colName cols) $ throwIO (sqlError "42701" ("column \"" ++ nn ++ "\" of relation \"" ++ tname ++ "\" already exists"))
           let tbl = [(ColName [old], ColName [nn]), (ColName [tname, old], ColName [tname, nn])]
               re e = substitute tbl e
-          put t
+          snapR <- rewriteDependents snap (0, tname) (freezeColumnsIn tname i (map colName cols))
+          pure . (\x -> (x, tname)) . flip putTable snapR $ t
             { tblColumns = [if j == i then c {colName = nn} else c | (j, c) <- zip [0 ..] cols]
             , tblChecks = [c {chkExpr = re (chkExpr c)} | c <- tblChecks t]
             , tblIndexes = [ix {ixKeys = [k {ikExpr = fmap (\(tx, e) -> (tx, re e)) (ikExpr k)} | k <- ixKeys ix], ixPredicate = fmap (\(tx, e) -> (tx, re e)) (ixPredicate ix)} | ix <- tblIndexes t]
@@ -680,7 +723,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
             Nothing -> if aaIfExists a then pure (snap, tname) else throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
             Just i -> do
               when (i `elem` tblPrimaryKey t) $ throwIO (featureNotSupported "dropping a primary key column is not implemented yet")
-              let usedByView = not (null (viewsOn snap t))
+              dependents <- columnDependents snap t i
+              let usedByView = not (null dependents)
               when (usedByView && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
               let keepIx ix = not (any (\k -> ikColumn k == i || maybe False (\(_, e) -> mentions n e) (ikExpr k)) (ixKeys ix)) && maybe True (\(_, e) -> not (mentions n e)) (ixPredicate ix)
                   shift k = k {ikColumn = if ikColumn k > i then ikColumn k - 1 else ikColumn k}
@@ -700,8 +744,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
                            | fk <- tblForeignKeys t, i `notElem` fkLocal fk, (tname, fkName fk) `notElem` dropped ]
                   snapF = snap {snTables = M.map (\c -> if tblName c == tname then c else c {tblForeignKeys = [if fkParent fk == tname then fk {fkReferenced = map sh (fkReferenced fk)} else fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` dropped]}) (snTables snap)}
               t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
-              let views = if usedByView then [viewName v | v <- viewsOn snap t] else []
-              snapV <- if null views then pure snapF else dropViews snapF views False True
+              snapV0 <- if null dependents then pure snapF else dropViews snapF dependents False True
+              snapV <- rewriteDependents snapV0 (0, tname) (dropColumnEntryIn tname i)
               pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
         "type" -> do
           let Just n = aaName a
@@ -865,12 +909,48 @@ data Ret = Ret
   , rtNulls :: [Value]
   , rtPending :: IORef [([Value], [Value])]
   , rtResolver :: Resolver
+  , rtSide :: Maybe (Frame, Frame) -- ^ a view target's old / new frames (its old./new. columns are virtual)
   }
 
-newReturning :: QCtx -> Table -> Maybe Name -> Maybe Returning -> Bool -> IO (Maybe Ret)
+-- | A DML target's name scope (views.md §15.2): a table's columns, or a view's columns, virtual
+-- over the base row.
+data TScope = TScope
+  { tsTable :: Table
+  , tsName :: Name
+  , tsColumns :: [Name]
+  , tsOpen :: Frame -> Maybe Name -> IO ([Binding], IM.IntMap (IO Expression))
+  , tsFilters :: Frame -> IO [Expression]
+  , tsView :: Maybe VTarget
+  }
+
+tableScope :: Table -> TScope
+tableScope t = TScope t (tblName t) (map colName (tblColumns t)) (\_ a -> pure (tableBindings t a, IM.empty)) (\_ -> pure []) Nothing
+
+viewTScope :: VTarget -> TScope
+viewTScope vt =
+  let top = vlView (head (vtLevels vt))
+   in TScope (vtTable vt) (viewName top) (map vcName (viewColumns top)) (viewScope vt) (viewFilters vt) (Just vt)
+
+scopedResolver :: QCtx -> TScope -> Frame -> Maybe Name -> IO Resolver
+scopedResolver ctx sc frame alias = do
+  (bs, virt) <- tsOpen sc frame alias
+  r <- newResolver (qcArgs ctx) bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  pure r {rVirtual = virt}
+
+-- | The check-option checks of a write through a view, over their own frame (views.md §15.6).
+newChecks :: QCtx -> TScope -> IO ([Value] -> IO ())
+newChecks ctx sc = case tsView sc of
+  Nothing -> pure (\_ -> pure ())
+  Just vt -> do
+    frame <- newFrame
+    cs <- viewChecks vt frame
+    pure (runViewChecks (qcMeter ctx) frame cs)
+
+newReturning :: QCtx -> TScope -> Maybe Name -> Maybe Returning -> Bool -> IO (Maybe Ret)
 newReturning _ _ _ Nothing _ = pure Nothing
-newReturning ctx t alias (Just ret) baseOld = do
-  let target = fromMaybe (tblName t) alias
+newReturning ctx sc alias (Just ret) baseOld = do
+  let t = tsTable sc
+      target = fromMaybe (tsName sc) alias
       oldA = retOld ret
       newA = retNew ret
       oldRenamed = oldA /= "old"
@@ -880,19 +960,33 @@ newReturning ctx t alias (Just ret) baseOld = do
   let oldVis = target /= oldA && not (newRenamed && newA == oldA)
       newVis = target /= newA && not (oldRenamed && oldA == newA)
       colBindings q = [(binding [q] (colName c) (colType c)) {bQualifiedOnly = True, bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone} | c <- tblColumns t]
-      bs = tableBindings t alias ++ (if oldVis then colBindings oldA else []) ++ (if newVis then colBindings newA else [])
   frame <- newFrame
-  r <- newResolver (qcArgs ctx) bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  side <- case tsView sc of
+    Nothing -> pure Nothing
+    Just _ -> Just <$> ((,) <$> newFrame <*> newFrame)
+  (bs0, virt0) <- tsOpen sc frame alias
+  let sideScope vis q pick = if not vis then pure ([], IM.empty) else case side of
+        Nothing -> pure (colBindings q, IM.empty)
+        Just fs -> do
+          (b, v) <- tsOpen sc (pick fs) (Just q)
+          pure ([x {bQualifiedOnly = True} | x <- b], v)
+  (oldBs, oldVirt) <- sideScope oldVis oldA fst
+  (newBs, newVirt) <- sideScope newVis newA snd
+  let n0 = length bs0
+      n1 = n0 + length oldBs
+      bs = bs0 ++ oldBs ++ newBs
+  r0 <- newResolver (qcArgs ctx) bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  let r = r0 {rVirtual = IM.unions [virt0, IM.mapKeys (+ n0) oldVirt, IM.mapKeys (+ n1) newVirt]}
   parts <- fmap concat . forM (retItems ret) $ \it -> case itemExpr it of
     Star q -> do
       let qual = if null q then target else last q
       unless (qual == target || (oldVis && qual == oldA) || (newVis && qual == newA)) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ qual ++ "\""))
-      forM (tblColumns t) $ \c -> (,) (colName c) <$> resolve r (ColName [qual, colName c]) Nothing
+      forM (tsColumns sc) $ \c -> (,) c <$> resolve r (ColName [qual, c]) Nothing
     e -> do
       x <- resolve r e Nothing
       pure [(fromMaybe (outputName e) (itemAlias it), x)]
   pending <- newIORef []
-  pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r))
+  pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r side))
 
 retAdd :: Maybe Ret -> Maybe [Value] -> Maybe [Value] -> IO ()
 retAdd Nothing _ _ = pure ()
@@ -903,7 +997,12 @@ retFinish _ Nothing = pure (ExecResult [] [] [])
 retFinish m (Just rt) = do
   pending <- reverse <$> readIORef (rtPending rt)
   rows <- forM pending $ \(old, new) -> do
-    setFrame (rtFrame rt) ((if rtBaseOld rt then old else new) ++ (if rtOldVis rt then old else []) ++ (if rtNewVis rt then new else []))
+    case rtSide rt of
+      Nothing -> setFrame (rtFrame rt) ((if rtBaseOld rt then old else new) ++ (if rtOldVis rt then old else []) ++ (if rtNewVis rt then new else []))
+      Just (fo, fn) -> do
+        setFrame (rtFrame rt) (if rtBaseOld rt then old else new)
+        setFrame fo old
+        setFrame fn new
     charge m costRowProduced
     guard m
     mapM (\e -> exRun e m) (rtExprs rt)
@@ -983,8 +1082,19 @@ createView ctx snap st = do
     else do
       when (writes (cvQuery st)) $ throwIO (featureNotSupported "views must not contain data-modifying statements in WITH")
       writeIORef (qcDeps ctx) []
-      p <- planStatement ctx (cvQuery st)
+      starLog <- newIORef []
+      p <- planStatement ctx {qcStars = Just starLog} (cvQuery st)
       deps <- nub . reverse <$> readIORef (qcDeps ctx)
+      -- freeze `*` in the stored text, then verify the expanded body plans to the same columns (§5)
+      expansions <- readIORef starLog
+      (definition, query) <- case freezeStars (cvDefinition st) expansions of
+        Nothing -> pure (cvDefinition st, cvQuery st)
+        Just txt -> do
+          q <- either throwIO pure (parseStatement txt)
+          p2 <- (Just <$> planStatement ctx q) `catch` (\(_ :: SqlError) -> pure Nothing)
+          case p2 of
+            Just p2' | plNames p2' == plNames p && plTypes p2' == plTypes p -> pure (txt, q)
+            _ -> throwIO (featureNotSupported "cannot freeze the view's * expansion: an expanded column is ambiguous")
       flags <- parseViewOptions (cvOptions st)
       when (cvCheckOption st /= 0 && (flags .&. 12) /= 0) $ throwIO (sqlError "22023" "check option specified more than once")
       let checkOption
@@ -993,6 +1103,7 @@ createView ctx snap st = do
             | flags .&. 8 /= 0 = 2
             | otherwise = 0
           types = plTypes p
+      when (checkOption /= 0 && not (autoUpdatable snap (cvQuery st))) $ throwIO (featureNotSupported "WITH CHECK OPTION is supported only on automatically updatable views")
       when (length (cvColumns st) > length types) $ throwIO (syntaxError "CREATE VIEW specifies more column names than columns")
       let names = [if i < length (cvColumns st) then cvColumns st !! i else plNames p !! i | i <- [0 .. length types - 1]]
       forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
@@ -1007,7 +1118,7 @@ createView ctx snap st = do
             forM_ (zip names (viewColumns prev)) $ \(n, vc) -> when (n /= vcName vc) $ throwIO (sqlError "42P16" ("cannot change name of view column \"" ++ vcName vc ++ "\" to \"" ++ n ++ "\""))
             pure (zipWith (\n i -> ViewColumn n (if i < length (viewColumns prev) then vcDefault (viewColumns prev !! i) else Nothing)) names [0 ..])
           else pure [ViewColumn n Nothing | n <- names]
-      let v = View name cols (cvDefinition st) (cvQuery st) deps checkOption (flags .&. 3)
+      let v = View name cols definition query deps checkOption (flags .&. 3)
           snap' = snap {snViews = M.insert name v (snViews snap)}
       when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))
       pure snap'
@@ -1122,12 +1233,36 @@ defaultExpr r c = case colDefault c of
 
 insert :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 insert ctx snap st = do
-  t <- tableOf snap (insTable st)
-  candidates <- insertSource ctx t st
-  insertWith ctx snap t st candidates
+  let setTargets = case insConflict st of
+        Just cf | not (cfNothing cf) -> map fst (cfAssignments cf)
+        _ -> []
+      listed
+        | insDefaults st = Just []
+        | null (insColumns st) = Nothing
+        | otherwise = Just (insColumns st)
+  mv <- prepareViewWrite ctx {qcSnapshot = snap} (insTable st) WInsert listed setTargets
+  case mv of
+    Nothing -> do
+      t <- tableOf snap (insTable st)
+      candidates <- insertSource ctx t st []
+      insertWith ctx snap (tableScope t) t st candidates
+    Just vt -> do
+      let t = vtTable vt
+          cols = tblColumns t
+      conflict' <- forM (insConflict st) $ \cf -> do
+        sets <- forM (zip (cfAssignments cf) (vtSetTargets vt ++ repeat 0)) $ \((n, e), b) -> do
+          e' <- case e of
+            Default -> viewSetDefault vt n
+            _ -> pure e
+          pure (colName (cols !! b), e')
+        pure cf {cfAssignments = if cfNothing cf then cfAssignments cf else sets}
+      let st' = st {insTable = [tblName t], insColumns = if insDefaults st then [] else [colName (cols !! i) | i <- vtTargets vt], insConflict = conflict'}
+      defs <- forM (vtDefaults vt) $ \(b, (vn, cn, txt)) -> (,) b <$> viewDefaultExpr vn cn (fromMaybe "" txt)
+      candidates <- insertSource ctx t st' defs
+      insertWith ctx snap (viewTScope vt) t st' candidates
 
-insertSource :: QCtx -> Table -> Statement -> IO (([Value] -> IO ()) -> IO ())
-insertSource ctx t st = do
+insertSource :: QCtx -> Table -> Statement -> [(Int, Expr)] -> IO (([Value] -> IO ()) -> IO ())
+insertSource ctx t st viewDefs = do
   when (insDefaults st && (not (null (insColumns st)) || isJust (insOverriding st))) $ throwIO (syntaxError "DEFAULT VALUES cannot have a column list")
   targets <- if null (insColumns st) then pure [0 .. length (tblColumns t) - 1] else forM (insColumns st) $ \n -> case tableColumnIndex t n of
     Just i -> pure i
@@ -1144,13 +1279,13 @@ insertSource ctx t st = do
         unless (insDefaults st) $ when (length row /= length targets) $ throwIO (syntaxError (if length row > length targets then "INSERT has more expressions than target columns" else "INSERT has more target columns than expressions"))
         let assigned = M.fromList (zip targets row)
         forM (zip [0 ..] cols) $ \(i, c) -> case M.lookup i assigned of
-          Just Default -> defaultExpr r c
+          Just Default -> fill r i c
           Just e
             | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
             | otherwise -> do
                 when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
                 resolveAssignment r e (colType c)
-          Nothing -> defaultExpr r c
+          Nothing -> fill r i c
       pure $ \emit -> do
         runInits ctx m
         forM_ exprRows $ \es -> do
@@ -1167,31 +1302,41 @@ insertSource ctx t st = do
         Just srcIdx -> do
           when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
           resolveAssignment sr (ColName ["column" ++ show srcIdx]) (colType c)
-        Nothing -> defaultExpr r c
+        Nothing -> fill r i c
       pure $ \emit -> do
         runInits ctx m
         runPlan p m $ \row -> do
           setFrame sframe row
           mapM (\e -> exRun e m) projection >>= emit
           pure True
+  where
+    -- an omitted or DEFAULT column: a view column default (a supplied value), else the column's own
+    fill r i c = case lookup i viewDefs of
+      Just e
+        | colIdentity c /= 0 && insOverriding st == Just "user" -> defaultExpr r c
+        | otherwise -> do
+            when (colIdentity c == 2 && insOverriding st /= Just "system") $ throwIO (identityAlways c)
+            resolveAssignment r e (colType c)
+      Nothing -> defaultExpr r c
 
-insertWith :: QCtx -> Snapshot -> Table -> Statement -> (([Value] -> IO ()) -> IO ()) -> IO (ExecResult, Snapshot)
-insertWith ctx snap t st candidates = do
+insertWith :: QCtx -> Snapshot -> TScope -> Table -> Statement -> (([Value] -> IO ()) -> IO ()) -> IO (ExecResult, Snapshot)
+insertWith ctx snap sc t st candidates = do
   let m = qcMeter ctx
-  ret <- newReturning ctx t (insAlias st) (insReturning st) False
+  ret <- newReturning ctx sc (insAlias st) (insReturning st) False
+  check <- newChecks ctx sc
   fns <- indexKeyFns ctx t
   case insConflict st of
     Nothing -> do
       rowsRef <- newIORef []
       candidates (\vals -> modifyIORef' rowsRef (vals :))
       rows <- reverse <$> readIORef rowsRef
-      t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; retAdd ret Nothing (Just vals); pure tb') t rows
+      t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; check vals; retAdd ret Nothing (Just vals); pure tb') t rows
       let snap' = if null rows then snap else putTable t' snap
       childCheck snap' t' allColumns rows
       out <- retFinish m ret
       pure (out, snap')
     Just cf -> do
-      up <- newUpsert ctx t st cf fns
+      up <- newUpsert ctx sc t st cf fns check
       candidates (upsertAccept ctx up ret)
       t' <- upsertFinish ctx up
       ins <- map fst <$> readIORef (upInserts up)
@@ -1230,6 +1375,8 @@ data Upsert = Upsert
   , upPaired :: IORef Bool
   , upRekeyed :: IORef Bool
   , upOld :: IORef [([Value], [Value])] -- ^ (old, new) of each DO UPDATE row
+  , upExFrame :: Maybe Frame -- ^ a view target's excluded frame (its excluded.c columns are virtual)
+  , upCheck :: [Value] -> IO () -- ^ the check-option checks of a write through a view
   }
 
 primaryKeyName :: Name -> Name
@@ -1237,18 +1384,28 @@ primaryKeyName t = fit t ++ "_pkey"
   where
     fit x = if B.length (encode x) > 58 then fit (init x) else x
 
-newUpsert :: QCtx -> Table -> Statement -> Conflict -> [IxKeyFn] -> IO Upsert
-newUpsert ctx t st cf fns = do
+newUpsert :: QCtx -> TScope -> Table -> Statement -> Conflict -> [IxKeyFn] -> ([Value] -> IO ()) -> IO Upsert
+newUpsert ctx sc t st cf fns check = do
   let m = qcMeter ctx
-      label = fromMaybe (tblName t) (insAlias st)
+      label = fromMaybe (tsName sc) (insAlias st)
       cols = tblColumns t
-  arbIxs <- chooseArbiters ctx t st cf
+  arbIxs <- chooseArbiters ctx sc t st cf
   arbiters <- forM arbIxs $ \ai -> do
     fn <- forM ai $ \ix -> (,) ix <$> indexKeyFn ctx t ix
     Arbiter fn <$> newIORef M.empty
   frame <- newFrame
+  exFrame <- case tsView sc of
+    Nothing -> pure Nothing
+    Just _ -> Just <$> newFrame
   let excluded = [(binding ["excluded"] (colName c) (colType c)) {bQualifiedOnly = True} | c <- cols]
-  r <- newResolver (qcArgs ctx) (tableBindings t (insAlias st) ++ excluded) frame Nothing (queryHooks ctx) (Just m)
+  (bs0, virt0) <- tsOpen sc frame (insAlias st)
+  (exBs, exVirt) <- case exFrame of
+    Nothing -> pure (excluded, IM.empty)
+    Just fe -> do
+      (b, v) <- tsOpen sc fe (Just "excluded")
+      pure ([x {bQualifiedOnly = True} | x <- b], v)
+  r0 <- newResolver (qcArgs ctx) (bs0 ++ exBs) frame Nothing (queryHooks ctx) (Just m)
+  let r = r0 {rVirtual = IM.union virt0 (IM.mapKeys (+ length bs0) exVirt)}
   when (label == "excluded") $ mapM_ ambiguousExcluded (map snd (cfAssignments cf) ++ maybe [] pure (cfWhere cf))
   assigns <- foldM (\acc (n, e) -> do
       i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t n)
@@ -1265,7 +1422,7 @@ newUpsert ctx t st cf fns = do
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
   Upsert t cf fns arbiters frame (map fst assigns) (map snd assigns) wh
-    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef []
+    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef [] <*> pure exFrame <*> pure check
 
 ambiguousExcluded :: Expr -> IO ()
 ambiguousExcluded e = do
@@ -1274,11 +1431,12 @@ ambiguousExcluded e = do
     _ -> pure ()
   mapM_ ambiguousExcluded (children e)
 
-chooseArbiters :: QCtx -> Table -> Statement -> Conflict -> IO [Maybe Index]
-chooseArbiters ctx t st cf
+chooseArbiters :: QCtx -> TScope -> Table -> Statement -> Conflict -> IO [Maybe Index]
+chooseArbiters ctx sc t st cf
   | null (cfColumns cf) && isNothing (cfConstraint cf) = do
       unless (cfNothing cf) $ throwIO (sqlError "42601" "ON CONFLICT DO UPDATE requires inference specification or constraint name")
       pure ([Nothing | not (null (tblPrimaryKey t))] ++ [Just ix | ix <- tblIndexes t, ixUnique ix])
+  | Just cn <- cfConstraint cf, isJust (tsView sc) = throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ tsName sc ++ "\" does not exist"))
   | Just cn <- cfConstraint cf =
       if not (null (tblPrimaryKey t)) && cn == primaryKeyName (tblName t)
         then pure [Nothing]
@@ -1286,13 +1444,21 @@ chooseArbiters ctx t st cf
           (ix : _) -> pure [Just ix]
           [] -> throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ tblName t ++ "\" does not exist"))
   | otherwise = do
-      cols <- foldM (\acc (n, coll, opc, ordered) -> do
+      -- through a view, every name is a view column (42703) before any leads to an expression (42P10)
+      viewIdx <- forM (tsView sc) $ \vt -> do
+        pos <- forM (cfColumns cf) $ \(n, _, _, ordered) -> do
           when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
-          i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
+          maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (lookup n (zip (tsColumns sc) [0 ..]))
+        forM pos $ \k -> either (\_ -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")) pure (follow (vtLevels vt) 0 k)
+      cols <- foldM (\acc (k, (n, coll, opc, ordered)) -> do
+          when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
+          i <- case viewIdx of
+            Just is -> pure (is !! k)
+            Nothing -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
           let ty = colType (tblColumns t !! i)
               collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && (tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText))) coll
               opcOk = maybe True (const True) opc
-          pure (if i `elem` map fst acc then acc else acc ++ [(i, collOk && opcOk)])) [] (cfColumns cf)
+          pure (if i `elem` map fst acc then acc else acc ++ [(i, collOk && opcOk)])) [] (zip [0 :: Int ..] (cfColumns cf))
       forM_ (cfPredicate cf) $ \p -> do
         frame <- newFrame
         r <- newResolver [] (tableBindings t (insAlias st)) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
@@ -1354,7 +1520,9 @@ upsertAccept ctx up ret proposed = do
         Nothing -> pure (Just (proposed, Nothing))
         Just e -> do
           old <- tableRowValues t e
-          setFrame (upFrame up) (old ++ proposed)
+          case upExFrame up of
+            Nothing -> setFrame (upFrame up) (old ++ proposed)
+            Just fe -> setFrame (upFrame up) old >> setFrame fe proposed
           ok <- case upWhere up of
             Nothing -> pure True
             Just w -> do
@@ -1366,8 +1534,10 @@ upsertAccept ctx up ret proposed = do
               news <- forM (zip (upTargets up) (upAssigns up)) $ \(i, x) -> (,) i <$> exRun x m
               let vals = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
               validateRow ctx t vals
+              upCheck up vals
               modifyIORef' (upRemaining up) (\tr -> either (const tr) id (treeRemove tr (eKey e)))
               pure (Just (vals, Just (old, eKey e)))
+      when (isNothing existing) $ upCheck up proposed
       forM_ proceed $ \(vals, oldInfo) -> do
         rowId <- readIORef (upRowId up)
         newKey <- case oldInfo of
@@ -1740,17 +1910,19 @@ dropIndexes snap0 names ifExists cascade = foldM one snap0 (map last names)
 -- the visitor for each accepted row (cost.md §3).
 data Target = Target {tgFrame :: Frame, tgResolver :: Resolver, tgPred :: Maybe Expression, tgContradiction :: Bool}
 
-targetPlan :: QCtx -> Table -> Maybe Name -> Maybe Expr -> IO Target
-targetPlan ctx t alias wh = do
+targetPlan :: QCtx -> TScope -> Maybe Name -> Maybe Expr -> IO Target
+targetPlan ctx sc alias wh = do
   frame <- newFrame
-  r <- newResolver (qcArgs ctx) (tableBindings t alias) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-  pred' <- forM wh $ \w -> do
+  r <- scopedResolver ctx sc frame alias
+  viewWhere <- tsFilters sc frame
+  pred0 <- forM wh $ \w -> do
     old <- readIORef (rFold r)
     writeIORef (rFold r) True
     e <- filterPredicate r w
     writeIORef (rFold r) old
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
+  let pred' = andChain (viewWhere ++ maybe [] pure pred0)
   pure (Target frame r pred' (whereContradiction pred'))
 
 targetScan :: QCtx -> Table -> Target -> (Entry -> [Value] -> IO ()) -> IO ()
@@ -1817,10 +1989,12 @@ applyIndexChanges paired t perIndex = do
 
 delete :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 delete ctx snap st = do
-  t <- tableOf snap (delTable st)
+  mv <- prepareViewWrite ctx {qcSnapshot = snap} (delTable st) WDelete Nothing []
+  sc <- maybe (tableScope <$> tableOf snap (delTable st)) (pure . viewTScope) mv
+  let t = tsTable sc
   unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
-  tg <- targetPlan ctx t (delAlias st) (delWhere st)
-  ret <- newReturning ctx t (delAlias st) (delReturning st) True
+  tg <- targetPlan ctx sc (delAlias st) (delWhere st)
+  ret <- newReturning ctx sc (delAlias st) (delReturning st) True
   run <- rootRun
   snap' <- deleteCore ctx run snap t (targetScan ctx t tg) ret
   flushRun ctx run snap'
@@ -1855,12 +2029,23 @@ perIndex :: Int -> [[[IxChange]]] -> [[IxChange]]
 perIndex n rows = [concat [row !! i | row <- rows] | i <- [0 .. n - 1]]
 
 update :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
-update ctx snap st = do
-  t <- tableOf snap (updTable st)
+update ctx snap st0 = do
+  mv <- prepareViewWrite ctx {qcSnapshot = snap} (updTable st0) WUpdate (Just (map fst (updAssignments st0))) []
+  (sc, st) <- case mv of
+    Nothing -> (\t -> (tableScope t, st0)) <$> tableOf snap (updTable st0)
+    Just vt -> do
+      let bt = vtTable vt
+      assigns <- forM (zip (updAssignments st0) (vtTargets vt)) $ \((n, e), b) -> do
+        e' <- case e of
+          Default -> viewSetDefault vt n
+          _ -> pure e
+        pure (colName (tblColumns bt !! b), e')
+      pure (viewTScope vt, st0 {updTable = [tblName bt], updAssignments = assigns})
+  let t = tsTable sc
   unless (null (updFrom st)) $ throwIO (featureNotSupported "UPDATE FROM is not implemented yet")
   let cols = tblColumns t
       m = qcMeter ctx
-  tg <- targetPlan ctx t (updAlias st) (updWhere st)
+  tg <- targetPlan ctx sc (updAlias st) (updWhere st)
   let r = tgResolver tg
   targets <- forM (updAssignments st) $ \(n, e) -> case tableColumnIndex t n of
     Just i -> pure (i, e)
@@ -1873,9 +2058,10 @@ update ctx snap st = do
           _ -> False
     when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
     (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
-  ret <- newReturning ctx t (updAlias st) (updReturning st) False
+  ret <- newReturning ctx sc (updAlias st) (updReturning st) False
+  check <- newChecks ctx sc
   run <- rootRun
-  snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) ret
+  snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) check ret
   flushRun ctx run snap'
   out <- retFinish m ret
   pure (out, snap')
@@ -1883,8 +2069,8 @@ update ctx snap st = do
 -- | Rewrite every row the source visits with the computed assignments (two-phase: every new row
 -- validated and staged, then written), then settle the outgoing foreign keys of the assigned
 -- columns and run the parent-side referential closure.
-updateCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> [Int] -> ([Value] -> IO [(Int, Value)]) -> Maybe Ret -> IO Snapshot
-updateCore ctx run snap t source assigned compute ret = do
+updateCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> [Int] -> ([Value] -> IO [(Int, Value)]) -> ([Value] -> IO ()) -> Maybe Ret -> IO Snapshot
+updateCore ctx run snap t source assigned compute check ret = do
   let cols = tblColumns t
       m = qcMeter ctx
   fns <- indexKeyFns ctx t
@@ -1930,6 +2116,7 @@ updateCore ctx run snap t source assigned compute ret = do
       phys <- readIORef physRef
       t' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} (perIndex (length (tblIndexes t)) changes)
       pairs <- reverse <$> readIORef pairsRef
+      mapM_ (check . snd) pairs
       let snap1 = putTable t' snap
       childCheck snap1 t' assigned (map snd pairs)
       parentUpdated ctx run snap1 (tblName t) pairs
@@ -2051,7 +2238,7 @@ runAction ctx run snap childName fk action isUpdate transitions = do
               forM (zip casts newTup) $ \((l, f), v) -> (,) l <$> f v
             3 -> pure [(l, nullOf (colType (cols !! l))) | l <- fkLocal fk]
             _ -> forM defaults $ \(l, e) -> (,) l <$> exRun e m
-      updateCore ctx run' snap child source (fkLocal fk) compute Nothing
+      updateCore ctx run' snap child source (fkLocal fk) compute (\_ -> pure ()) Nothing
 
 _unused :: (Int64, Maybe Int)
 _unused = (0, find (const True) [])

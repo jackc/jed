@@ -106,6 +106,7 @@ needs catalog snap = stmtNeeds []
             reads = maybe False readsColumn (delWhere st) || maybe False (any (readsColumn . itemExpr) . retItems) (delReturning st)
          in [("delete", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (delUsing st) ++ maybeNeeds ctes (delWhere st) ++ returningNeeds ctes (delReturning st)
+              ++ viewNeeds t
       SMerge {} ->
         let t = last (mrgTable st)
             kinds = [k | w <- mrgWhens st, k <- case mwAction w of "update" -> ["update"]; "delete" -> ["delete"]; "insert" -> ["insert"]; _ -> []]
@@ -117,11 +118,22 @@ needs catalog snap = stmtNeeds []
 
     -- the catalog expressions a write makes the engine evaluate (session.md §5.3)
     targetNeeds t = case M.lookup t (snTables snap) of
-      Nothing -> []
+      Nothing -> case M.lookup t (snViews snap) of
+        Just v -> viewNeeds t ++ maybe [] targetNeeds (viewBase v)
+        Nothing -> []
       Just tb ->
         concat [exprNeeds [] e | c <- tblColumns tb, Just (DefExpr _ e) <- [colDefault c]]
           ++ concat [exprNeeds [] (chkExpr c) | c <- tblChecks tb]
           ++ concat [exprNeeds [] e | c <- tblColumns tb, Just (_, e) <- [colGenerated c]]
+
+    -- a write through a view evaluates its chain's functions (views.md §15.4)
+    viewNeeds t = case M.lookup t (snViews snap) of
+      Just v | not (M.member t (snTables snap)) -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
+      _ -> []
+    viewBase v = case viewQuery v of
+      SSelect sel | [FTable qn _ _] <- selFrom sel -> Just (last qn)
+      SQueryTail (SSelect sel) _ _ _ | [FTable qn _ _] <- selFrom sel -> Just (last qn)
+      _ -> Nothing
 
     returningNeeds ctes = maybe [] (\r -> concatMap (exprNeeds ctes . itemExpr) (retItems r))
 

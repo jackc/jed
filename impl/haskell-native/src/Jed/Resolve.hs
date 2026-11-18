@@ -38,6 +38,7 @@ import Data.Bits (shiftL)
 import Data.Char (digitToInt, isDigit, isHexDigit)
 import Data.IORef
 import qualified Data.IntSet as IS
+import qualified Data.IntMap.Strict as IM
 import Data.Int (Int64)
 import Data.List (findIndex, isPrefixOf, sortBy)
 import Data.Maybe (fromMaybe, isJust, isNothing)
@@ -95,6 +96,7 @@ newResolver args bs frame outer hooks meter = do
       , rExplainProbe = False
       , rFold = fold
       , rCollFrames = frames
+      , rVirtual = IM.empty
       }
 
 -- | A nested scope (subquery) over the given bindings and frame.
@@ -439,7 +441,9 @@ lookup' r parts wholeRow
               when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
               markTouched r i
               let b = rBindings r !! i
-              pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing))
+              case IM.lookup i (rVirtual r) of
+                Just act -> Just <$> act
+                Nothing -> pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing))
             [] -> do
               when (any (\b -> bName b == lastName && ((null prefix && not (bQualifiedOnly b)) || (not (null prefix) && prefix == bQualifier b))) (rGrouped r)) $
                 throwIO (sqlError "42803" ("subquery uses ungrouped column \"" ++ joinDots parts ++ "\" from outer query"))

@@ -34,6 +34,7 @@ import Data.Array
 import Data.IORef
 import Data.Int (Int64)
 import qualified Data.IntSet as IS
+import qualified Data.IntMap.Strict as IM
 import Jed.Ast
 import Jed.Error
 import Jed.Meter
@@ -222,4 +223,5 @@ data Resolver = Resolver
   , rExplainProbe :: Bool
   , rFold :: IORef Bool -- ^ plan-time constant folding enabled for this resolution context
   , rCollFrames :: IORef [[(Expr, Coll)]] -- ^ collations of the children resolved under each open resolve
+  , rVirtual :: IM.IntMap (IO Expression) -- ^ bindings that resolve to an expression (a write through a view, views.md §15.2)
   }

@@ -85,6 +85,8 @@ library
         Jed.Patterns
         Jed.TextBuild
         Jed.RangeFns
+        Jed.ViewWrite
+        Jed.ViewRewrite
     build-depends:
         unix,
         stm

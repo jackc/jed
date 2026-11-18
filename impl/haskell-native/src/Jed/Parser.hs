@@ -5,6 +5,9 @@ module Jed.Parser
   , parseExpression
   , renderTokens
   , Parsed (..)
+  , FromSpan (..)
+  , StarSpan (..)
+  , parseSpans
   ) where
 
 import Control.Monad (unless, when)
@@ -18,7 +21,23 @@ import Jed.Ast
 import Jed.Error
 import Jed.Lexer
 
-data PS = PS {psToks :: !(Array Int Token), psAt :: !Int, psDepth :: !Int}
+data PS = PS {psToks :: !(Array Int Token), psAt :: !Int, psDepth :: !Int, psCtes :: [Name], psSpans :: [FromSpan], psStars :: [StarSpan]}
+
+-- | A `*` / `rel.*` select item's token span [from, to) within its SELECT (views.md §5).
+data StarSpan = StarSpan {ssSelect :: Select, ssItem :: Int, ssFrom :: Int, ssTo :: Int}
+
+-- | A FROM table item's token span, for the token edits of a rename (views.md §7): the name's last
+-- token, where its alias ends, and its column alias list's parentheses. @fsCte@ when the name is
+-- unqualified and a CTE of that name is in scope (the item binds the CTE, not a relation).
+data FromSpan = FromSpan
+  { fsName :: QName
+  , fsNameTok :: Int
+  , fsAliasEnd :: Int
+  , fsAlias :: Maybe Name
+  , fsList :: Maybe (Int, Int) -- ^ the alias list's '(' and ')' token indexes
+  , fsListNames :: [Name]
+  , fsCte :: Bool
+  }
 
 newtype P a = P {runP :: PS -> Either SqlError (a, PS)}
 
@@ -135,7 +154,7 @@ parseStatement :: String -> Result Statement
 parseStatement sql = do
   toks <- scan sql
   let arr = listArray (0, length toks - 1) toks
-  (st, s) <- runP top (PS arr 0 0)
+  (st, s) <- runP top (PS arr 0 0 [] [] [])
   let _ = s
   pure st
   where
@@ -150,10 +169,23 @@ parseExpression :: String -> Result Expr
 parseExpression sql = do
   toks <- scan sql
   let arr = listArray (0, length toks - 1) toks
-  (e, _) <- runP (expression 0 <* endP) (PS arr 0 0)
+  (e, _) <- runP (expression 0 <* endP) (PS arr 0 0 [] [] [])
   pure e
   where
     endP = do
+      t <- peek
+      unless (tKind t == TEnd) $ syntax ("syntax error at or near \"" ++ tText t ++ "\"")
+
+-- | Parse a stored query body and report its tokens and FROM table spans (in token order).
+parseSpans :: String -> Result (Statement, [Token], [FromSpan], [StarSpan])
+parseSpans sql = do
+  toks <- scan sql
+  let arr = listArray (0, length toks - 1) toks
+  (st, s) <- runP (statement <* endP) (PS arr 0 0 [] [] [])
+  pure (st, toks, reverse (psSpans s), reverse (psStars s))
+  where
+    endP = do
+      _ <- take' ";"
       t <- peek
       unless (tKind t == TEnd) $ syntax ("syntax error at or near \"" ++ tText t ++ "\"")
 
@@ -391,8 +423,11 @@ readQuery = do
 withClause :: P Statement
 withClause = do
   rec' <- take' "recursive"
-  let cte = do
+  saved <- P $ \st -> Right (psCtes st, st)
+  let pushCte n = P $ \st -> Right ((), st {psCtes = n : psCtes st})
+      cte = do
         n <- identifier
+        when rec' (pushCte n)
         cols <- optionalNames
         expect "as"
         mat <- do
@@ -439,6 +474,7 @@ withClause = do
               expect "using"
               path <- identifier
               pure (Just (by, mark, v, o, path))
+        unless rec' (pushCte n)
         pure (Cte n cols mat body search cyc)
       ctesLoop acc = do
         c <- cte
@@ -446,6 +482,7 @@ withClause = do
         if more then ctesLoop (c : acc) else pure (reverse (c : acc))
   ctes <- ctesLoop []
   body <- statement
+  P $ \st -> Right ((), st {psCtes = saved})
   case body of
     SWith {} -> syntax "multiple WITH clauses not allowed"
     _ -> pure ()
@@ -538,7 +575,8 @@ select = do
     a <- is "all"
     nxt <- ahead 1 "from"
     when (a && not nxt) (() <$ advance)
-  items' <- items
+  spanned <- spannedItems
+  let items' = map (\(i, _, _) -> i) spanned
   into <- do
     i <- take' "into"
     if not i
@@ -585,6 +623,8 @@ select = do
         pure (n, ws)
       else pure []
   let sel = Select items' where' [] Nothing Nothing distinct from group having distinctOn windows hasGroup
+      stars = [StarSpan sel k a b | (k, (Item (Star _) _, a, b)) <- zip [0 ..] spanned]
+  P $ \st -> Right ((), st {psStars = reverse stars ++ psStars st})
   case into of
     Nothing -> pure (SSelect sel)
     Just (tmp, n) -> pure (SCreateTable n tmp False [] [] (Just (SSelect sel)) [] Nothing True)
@@ -720,7 +760,18 @@ groupingTerm = nested $ do
                 _ -> pure e
 
 items :: P [Item]
-items = sepBy1 $ do
+items = map (\(i, _, _) -> i) <$> spannedItems
+
+-- | The select list with each item's token span.
+spannedItems :: P [(Item, Int, Int)]
+spannedItems = sepBy1 $ do
+  from <- getAt
+  it <- oneItem
+  to <- getAt
+  pure (it, from, to)
+
+oneItem :: P Item
+oneItem = do
   st <- take' "*"
   e <- if st then pure (Star []) else expression 0
   a <- take' "as"
@@ -928,8 +979,14 @@ source = nested $ do
               pure (FFunction (FuncCall (head tbl) args False False [] Nothing False) alias cols defs lateral)
             else do
               when lateral $ syntax "LATERAL requires a query or table function"
+              nameEnd <- getAt
               al <- sourceAlias
+              aliasEnd <- getAt
               cols <- if isJust al then optionalNames else pure []
+              listEnd <- getAt
+              ctes <- P $ \st -> Right (psCtes st, st)
+              let sp = FromSpan tbl (nameEnd - 1) aliasEnd al (if listEnd > aliasEnd then Just (aliasEnd, listEnd - 1) else Nothing) cols (length tbl == 1 && head tbl `elem` ctes)
+              P $ \st -> Right ((), st {psSpans = sp : psSpans st})
               pure (FTable tbl al cols)
 
 functionArgs :: Bool -> P [Expr]
