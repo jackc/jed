@@ -902,8 +902,31 @@ binaryWritten r op a b filterCtx = do
               let strLit e = case e of
                     Lit LString _ -> True
                     _ -> False
-              x <- if strLit a && tKind (exType y) == KArray then resolve r a (Just (exType y)) else pure x
-              y <- if strLit b && tKind (exType x) == KArray then resolve r b (Just (exType x)) else pure y
+              -- an integer literal (or a constructor of them) adopts the other side's integer element type
+              -- (only when the value fits it; a wider literal widens the result instead)
+              let litValue e = case e of
+                    Lit LInteger t -> case reads t :: [(Integer, String)] of
+                      [(n, "")] -> Just n
+                      _ -> Nothing
+                    Unary "-" q -> negate <$> litValue q
+                    Paren q -> litValue q
+                    _ -> Nothing
+                  fits t e = case (litValue e, fmap tKind (tElement t)) of
+                    (Just n, Just KI16) -> n >= -32768 && n <= 32767
+                    (Just n, Just KI32) -> n >= -2147483648 && n <= 2147483647
+                    (Just n, Just KI64) -> n >= -9223372036854775808 && n <= 9223372036854775807
+                    _ -> False
+                  intCtor t e = case e of
+                    ArrayCtor es Nothing -> not (null es) && all (\q -> fits t q || isNullLit q) es && any (fits t) es
+                    _ -> False
+                  intElem t = tKind t == KArray && maybe False isInteger (tElement t)
+                  adaptTo syn other cur
+                    | strLit syn && tKind other == KArray = resolve r syn (Just other)
+                    | intElem other && intCtor other syn = resolve r syn (Just other)
+                    | intElem other && fits other syn = resolve r syn (tElement other)
+                    | otherwise = pure cur
+              x <- adaptTo a (exType y) x
+              y <- adaptTo b (exType x) y
               arr <- if tKind (exType x) == KArray || tKind (exType y) == KArray then hkConcat (rHooks r) x y (isNullLit a) (isNullLit b) else pure Nothing
               maybe (concatOp x y) pure arr
             else do

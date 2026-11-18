@@ -87,7 +87,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] []
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -158,7 +158,11 @@ withStatementE :: Maybe Bool -> QCtx -> Snapshot -> Bool -> [Cte] -> Statement -
 withStatementE mode ctx0 base recursive ctes primary = do
   forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
   seq0 <- readIORef (qcSeq ctx0)
-  (ctx, working, partsRev) <- foldM step (ctx0, base, []) (zip [0 :: Int ..] ctes)
+  -- every foreign-key check of a data-modifying WITH waits for the end of the statement (§7)
+  deferRef <- newIORef []
+  let ownsDefer = any (dmlBody . cteBody) ctes && isNothing (qcFkDefer ctx0)
+      ctx1 = if ownsDefer then ctx0 {qcFkDefer = Just deferRef} else ctx0
+  (ctx, working, partsRev) <- foldM step (ctx1, base, []) (zip [0 :: Int ..] ctes)
   let m = qcMeter ctx
       dry = mode == Just True
       explaining = isJust mode
@@ -182,6 +186,9 @@ withStatementE mode ctx0 base recursive ctes primary = do
             rows <- collectPlan p m
             pure ((ExecResult (plNames p) (plTypes p) rows, working), plExplain p)
   when dry $ writeIORef (qcSeq ctx0) seq0
+  when (ownsDefer && not dry) $ do
+    queue <- reverse <$> readIORef deferRef
+    mapM_ ($ snd out) queue
   let parts = reverse partsRev
       defNode c = case M.lookup (cteName c) (qcCtes ctx) of
         Just d -> do
@@ -527,7 +534,9 @@ createTableAs ctx snap st = do
         then do
           -- WITH NO DATA (or a taken name): the output columns only, from a discarded unmetered run
           let SWith rec' ctes body = q
-          (res, _) <- unmetered (qcMeter ctx) (withStatement ctx snap rec' ctes body)
+          -- its foreign-key checks are queued and never settled: no part of the query runs
+          discard <- newIORef []
+          (res, _) <- unmetered (qcMeter ctx) (withStatement ctx {qcFkDefer = Just discard} snap rec' ctes body)
           pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing False, Nothing)
         else do
           inits <- newIORef []
@@ -1859,7 +1868,7 @@ insertWith ctx snap sc t st candidates = do
           retAdd (qcMeter ctx) ret Nothing (Just vals)
           pure tb') t rows
       let snap' = if null rows then snap else putTable t' snap
-      childCheck snap' t' allColumns rows
+      fkCheck ctx snap' (\s -> childCheck s t' allColumns rows)
       out <- retFinish m ret
       pure (out, snap')
     Just cf -> do
@@ -1872,11 +1881,11 @@ insertWith ctx snap sc t st candidates = do
       ins <- map fst <$> readIORef (upInserts up)
       upd <- map (\(v, _, _) -> v) <$> readIORef (upUpdates up)
       let snap1 = putTable t' snap
-      childCheck snap1 t' allColumns (reverse ins ++ reverse upd)
+      fkCheck ctx snap1 (\s -> childCheck s t' allColumns (reverse ins ++ reverse upd))
       pairs <- reverse <$> readIORef (upOld up)
       run <- rootRun
       snap' <- if null pairs then pure snap1 else parentUpdated ctx run snap1 (tblName t) pairs
-      flushRun ctx run snap'
+      fkCheck ctx snap' (flushRun ctx run)
       out <- retFinish m ret
       pure (out, snap')
   where
@@ -2847,7 +2856,7 @@ delete ctx snap st = do
   let t = tsTable sc
   run <- rootRun
   snap' <- deleteCore ctx run snap t (targetScan ctx t tg) ret
-  flushRun ctx run snap'
+  fkCheck ctx snap' (flushRun ctx run)
   out <- retFinish (qcMeter ctx) ret
   pure (out, snap')
 
@@ -2895,7 +2904,7 @@ update ctx snap st0 = do
   check <- newChecks ctx sc
   run <- rootRun
   snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) check ret
-  flushRun ctx run snap'
+  fkCheck ctx snap' (flushRun ctx run)
   out <- retFinish m ret
   pure (out, snap')
 
@@ -3045,7 +3054,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
       mapM_ (check . snd) pairs
       exclusionCheck ctx t' (zip (map snd pairs) order)
       let snap1 = putTable t' snap
-      childCheck snap1 t' assigned (map snd pairs)
+      fkCheck ctx snap1 (\s -> childCheck s t' assigned (map snd pairs))
       parentUpdated ctx run snap1 (tblName t) pairs
 
 -- REINDEX (indexes.md §10) ------------------------------------------------------------------------
@@ -3640,8 +3649,8 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
   exclusionCheck ctx t' (reverse placedRev)
   modifyIORef' (mAffected (qcMeter ctx)) (+ fromIntegral (length acts))
   let snap1 = putTable t' snap
-  childCheck snap1 t' [0 .. n - 1] [v | MIns v _ <- acts]
-  forM_ [(v, as) | MUpd _ _ v as _ <- acts] $ \(v, as) -> childCheck snap1 t' as [v]
+  fkCheck ctx snap1 (\s -> childCheck s t' [0 .. n - 1] [v | MIns v _ <- acts])
+  forM_ [(v, as) | MUpd _ _ v as _ <- acts] $ \(v, as) -> fkCheck ctx snap1 (\s -> childCheck s t' as [v])
   -- RETURNING projects one row per action, before the writes publish
   out <- case ret of
     Nothing -> pure (ExecResult [] [] [])
@@ -3663,7 +3672,7 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
   run <- rootRun
   snap2 <- parentDeleted ctx run snap1 tname [ov | MDel ov _ _ <- acts]
   snap3 <- parentUpdated ctx run snap2 tname [(ov, v) | MUpd ov _ v _ _ <- acts]
-  flushRun ctx run snap3
+  fkCheck ctx snap3 (flushRun ctx run)
   pure (out, if null acts then snap else snap3)
 
 -- FOREIGN KEY enforcement (constraints.md §6) -----------------------------------------------------
@@ -3673,6 +3682,13 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
 data FkRun = FkRun {frDepth :: Int, frQueue :: IORef [Deferred]}
 
 data Deferred = Deferred {dParent :: Name, dChild :: Name, dFk :: ForeignKey, dTuple :: [Value], dUpdate :: Bool}
+
+-- | A foreign-key check now, or queued for the end of a data-modifying WITH (writable-cte.md §7),
+-- where it runs against the statement's final state.
+fkCheck :: QCtx -> Snapshot -> (Snapshot -> IO ()) -> IO ()
+fkCheck ctx snap act = case qcFkDefer ctx of
+  Just ref -> modifyIORef' ref (act :)
+  Nothing -> act snap
 
 rootRun :: IO FkRun
 rootRun = FkRun 0 <$> newIORef []

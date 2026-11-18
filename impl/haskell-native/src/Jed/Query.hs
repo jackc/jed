@@ -116,6 +116,7 @@ data QCtx = QCtx
   , qcProbes :: Maybe DmlProbes -- ^ EXPLAIN ANALYZE of a DML statement: its target scan's stages
   , qcViewBodies :: [(Name, Name)] -- ^ FROM aliases of view references that received a pushed conjunct (alias, view)
   , qcInlined :: [(Name, Name)] -- ^ (alias, CTE name): FROM aliases of CTE references planned as inlined bodies (EXPLAIN `CTE Scan`)
+  , qcFkDefer :: Maybe (IORef [Snapshot -> IO ()]) -- ^ a data-modifying WITH's foreign-key checks, settled at its end (writable-cte.md §7)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -458,11 +459,13 @@ rowConstructor r vals context explicit = do
     -- an anonymous record's bare NULL field stays untyped, so it compares against any field type
     let e = if tKind (exType e0) == KUnknown then constExpr (nullOf (fromMaybe (if isNullLiteral v then tUnknown else tText) wanted)) else e0
     forM_ wanted $ \w -> unless (castAllowed (exType e) w) $ throwIO cannotCast
-    -- an explicit cast's field-by-field conversion is one cast node per non-constant field
-    -- (composite.md §8); a range already of its type is the operand unchanged (ranges.md §5)
-    let e' = case wanted of
-          Just w | explicit && not (exConstant e) && not (tKind w == KRange && exType e == w) -> (mkExpr w (\m -> operation m >> exRun e m)) {exConstant = False}
-          _ -> e
+    -- an explicit cast's field-by-field conversion is one cast node per field (composite.md §8; a
+    -- string literal reads as the field's type directly),
+    -- constant when its operand is; a range already of its type is the operand unchanged (ranges.md §5)
+    e' <- case wanted of
+      Just w | explicit && not (tKind w == KRange && exType e == w) && not (isStringLit v) ->
+        foldWith r (mkExpr w (\m -> operation m >> exRun e m >>= \v -> castValue (Just m) v w)) {exConstant = exConstant e, exNode = NAdmitted "cast" [e]}
+      _ -> pure e
     pure (e', TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
   let ty = if named then fromMaybe (tRecord []) context else tRecord (map snd parts)
       es = map fst parts
@@ -474,6 +477,13 @@ rowConstructor r vals context explicit = do
           castValue (Just m) v (fieldType f)
         pure (vRow ty vs))
       {exConstant = all exConstant es}
+
+isStringLit :: Expr -> Bool
+isStringLit e = case e of
+  Lit LString _ -> True
+  Cast x _ -> isStringLit x
+  Paren x -> isStringLit x
+  _ -> False
 
 -- | (expr).field over a composite value.
 fieldSelect :: Resolver -> Expr -> Maybe Name -> IO Expression
