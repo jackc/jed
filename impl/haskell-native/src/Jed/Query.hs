@@ -57,7 +57,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
-import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues)
+import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues, windowRows)
 import Jed.Physical
 import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
@@ -228,7 +228,8 @@ addRecursiveCte ctx cte = do
       let inSub = sum [refsInStatement name (SSelect sel {selFrom = []}) | True]
       when (inSub > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within a subquery"))
       forM_ (selFrom sel) $ \f -> checkFrom name f
-      unless (isNothing (selLimit sel) && isNothing (selOffset sel) && null (selOrder sel)) $ throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
+      -- a parenthesized recursive term's own ORDER BY / LIMIT applies per iteration; only one on
+      -- the whole UNION (an SQueryTail over the set operation) is 0A000
     _ -> pure ()
   anchor <- planStatement ctx anchorSt
   -- UNION (not ALL) dedups the working rows: each column needs an equality operator
@@ -345,9 +346,19 @@ refsInStatement name st = case st of
 
 -- | A query with ORDER BY / LIMIT / OFFSET over an arbitrary inner query (a parenthesized one).
 planTail :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
-planTail ctx inner ords lim off = do
-  p <- planStatement ctx inner
-  wrapOrderLimit ctx p ords lim off
+planTail ctx inner0 ords lim off = case strip inner0 of
+  -- a parenthesized SELECT's own ORDER BY and the outer LIMIT (or the outer ORDER BY over an
+  -- unordered SELECT) are one query's clauses: planned together (the ordered scan's top-N)
+  SSelect sel
+    | (null ords || null (selOrder sel)) && ((isNothing lim && isNothing off) || (isNothing (selLimit sel) && isNothing (selOffset sel))) ->
+        planStatement ctx (SSelect sel {selOrder = if null ords then selOrder sel else ords, selLimit = maybe (selLimit sel) Just lim, selOffset = maybe (selOffset sel) Just off})
+  inner -> do
+    p <- planStatement ctx inner
+    wrapOrderLimit ctx p ords lim off
+  where
+    strip st = case st of
+      SQueryTail i [] Nothing Nothing -> strip i
+      _ -> st
 
 -- Hooks ------------------------------------------------------------------------------------------
 
@@ -979,9 +990,50 @@ substitute table e = case lookup e table of
 
 -- | Expand `*` and `t.*` against the FROM bindings.
 expandItems :: [Binding] -> [Item] -> IO [Item]
-expandItems bs items = concat <$> mapM expand items
+expandItems = expandItemsIn []
+
+-- | `*` over a FROM list with USING/NATURAL joins (grammar.md §15): join by join, a join's merged
+-- columns lead (in USING order), then its left input's other columns, then its right's; each comma
+-- item lays out at its own position. Nothing when no join merges (binding order applies).
+starOrder :: [Binding] -> [From] -> Maybe [(Int, Bool)]
+starOrder bs froms
+  | not (any merges froms) = Nothing
+  | any null (concatMap leafSlots froms) = Nothing
+  | otherwise = Just (concatMap go froms)
+  where
+    leafSlots f = case f of
+      FJoin l r _ _ _ _ -> leafSlots l ++ leafSlots r
+      FGrouped inner Nothing _ -> leafSlots inner
+      _ -> [go f]
+    merges f = case f of
+      FJoin l r _ _ u nat -> not (null u) || nat || merges l || merges r
+      FGrouped inner _ _ -> merges inner
+      _ -> False
+    slotsOf label = [(i, False) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == label]
+    nameOf (i, _) = bName (bs !! i)
+    go f = case f of
+      FTable qn alias _ -> slotsOf (fromMaybe (last qn) alias)
+      FDerived _ (Just a) _ _ -> slotsOf a
+      FFunction fc alias _ _ _ -> slotsOf (fromMaybe (fName fc) alias)
+      FGrouped inner (Just a) _ -> slotsOf a
+      FGrouped inner Nothing _ -> go inner
+      FJoin l r kind _ using natural ->
+        let lo = go l
+            ro = go r
+            common = if natural then dedupNames [nameOf x | x <- lo, nameOf x `elem` map nameOf ro] else using
+            surviving c = case if kind == "right" then filter ((== c) . nameOf) ro else filter ((== c) . nameOf) lo of
+              (x : _) -> [(fst x, True)]
+              [] -> []
+         in concatMap surviving common ++ [x | x <- lo, nameOf x `notElem` common] ++ [x | x <- ro, nameOf x `notElem` common]
+      _ -> []
+    dedupNames = foldl (\acc n -> if n `elem` acc then acc else acc ++ [n]) []
+
+expandItemsIn :: [From] -> [Binding] -> [Item] -> IO [Item]
+expandItemsIn froms bs items = concat <$> mapM expand items
   where
     expand it = case itemExpr it of
+      Star [] | Just order <- starOrder bs froms ->
+        pure [Item (if bare then ColName [bName b] else slotRef i b) Nothing | (i, bare) <- order, let b = bs !! i]
       Star [] -> do
         when (null bs) $ throwIO (syntaxError "SELECT * with no tables specified is not valid")
         -- a USING / NATURAL merged column (one whose other copy is hidden) is referenced bare
@@ -1076,9 +1128,9 @@ planSelectIn ctx sel = do
   rel <- maybe (planFromList ctx (selFrom sel)) (\(rl, _, _, _) -> pure rl) multi
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   mapM_ (markTouched r) (IS.toList (relTouched rel))
-  items <- expandItems (relBindings rel) (selItems sel) >>= expandRows r
+  items <- expandItemsIn (selFrom sel) (relBindings rel) (selItems sel) >>= expandRows r
   forM_ (qcStars ctx) $ \ref -> do
-    expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel k <$> expandItems (relBindings rel) [it]
+    expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel k <$> expandItemsIn (selFrom sel) (relBindings rel) [it]
     modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
       aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates (windowClauseExprs sel)
@@ -1582,7 +1634,11 @@ planLeafWith :: QCtx -> From -> IO Rel
 planLeafWith ctx f = case f of
   FGrouped inner Nothing [] | isJoinFrom inner -> do
     shapeRel <- planFrom ctx f
-    p <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [inner] [] Nothing [] [] False))
+    -- every binding in slot order, hidden USING copies included, so rows match the bindings
+    let refOf b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
+        qualifiedOk = all (\b -> not (null (bQualifier b))) (relBindings shapeRel)
+        bodyItems = if qualifiedOk then [Item (refOf b) Nothing | b <- relBindings shapeRel] else [Item (Star []) Nothing]
+    p <- planStatement ctx (SSelect (Select bodyItems Nothing [] Nothing Nothing False [inner] [] Nothing [] [] False))
     pure shapeRel {relRun = plRun p, relNode = plExplain p, relTable = Nothing}
   _ -> planFrom ctx f
 
@@ -3030,7 +3086,10 @@ planValuesQuery ctx rows ords lim off = do
   (types, colls, run) <- planValuesRel ctx rows
   let names = ["column" ++ show i | i <- [1 .. length types]]
       sel = Select [Item (Star []) Nothing] Nothing ords lim off False [] [] Nothing [] [] False
-      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"] Nothing IS.empty
+      k = fromIntegral (length rows)
+      vEst = Est k k noUnits {uProduced = k}
+      vNode = ENode "Subquery *VALUES*" "-" vEst [leafNode "Values" ("rows=" ++ show k) vEst]
+      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"] (Just vNode) IS.empty
   frame <- newFrame
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   mapM_ (markTouched r) (IS.toList (relTouched rel))
@@ -3060,9 +3119,19 @@ wrapOrderLimit ctx p ords lim off
       constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
       l <- constBound constR lim
       o <- constBound constR off
+      -- EXPLAIN: a trailing ORDER BY / LIMIT sits above the set operation, unmetered (estimator.md §8.3)
+      let sortN n = if null ords then n else ENode "Sort" ("keys=" ++ show (length ords)) (enEst n) [n]
+          limitN n = case (literalInt l, literalInt o) of
+            (Nothing, Nothing) | isNothing l && isNothing o -> n
+            (li, oi) ->
+              let e = enEst n
+                  rows = windowRows (eRows e) li oi
+                  detail = unwords (["limit=" ++ show x | Just x <- [li]] ++ ["offset=" ++ show x | Just x <- [oi]])
+               in ENode "Limit" (if null detail then "-" else detail) (Est rows rows (eUnits e)) [n]
       pure
         p
-          { plRun = \m out -> do
+          { plExplain = fmap (limitN . sortN) (plExplain p)
+          , plRun = \m out -> do
               limitN <- evalBound m l maxBound "2201W"
               skipN <- evalBound m o 0 "2201X"
               rows <- collectPlan p m
@@ -3080,6 +3149,16 @@ wrapOrderLimit ctx p ords lim off
               go window
           }
 
+-- | Whether column i of a set-operation tree is an untyped NULL in every arm.
+allNullCol :: Int -> Statement -> Bool
+allNullCol i st = case st of
+  SSetOp l r _ _ -> allNullCol i l && allNullCol i r
+  SSelect sel | null (selFrom sel) || True -> case drop i (selItems sel) of
+    (it : _) -> isNullLit (itemExpr it)
+    [] -> False
+  SValues rows _ _ _ -> not (null rows) && all (\row -> case drop i row of { (e : _) -> isNullLit e; [] -> False }) rows
+  _ -> False
+
 planSetOp :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
 planSetOp ctx stmt ords lim off = do
   p <- setOp stmt
@@ -3090,9 +3169,10 @@ planSetOp ctx stmt ords lim off = do
         lp <- setOp l
         rp <- setOp r
         when (length (plTypes lp) /= length (plTypes rp)) $ throwIO (syntaxError ("each " ++ map toUpperC kind ++ " query must have the same number of columns"))
-        types <- forM (zip (plTypes lp) (plTypes rp)) $ \(a, b) -> do
+        -- an all-untyped-NULL column stays unknown (conformance.md §1); unknown literals resolve to text
+        types <- forM (zip3 [0 :: Int ..] (plTypes lp) (plTypes rp)) $ \(i, a, b) -> do
           t <- either throwIO pure (common a b)
-          pure (if tKind t == KUnknown then tText else t)
+          pure (if tKind t == KUnknown && not (allNullCol i s) then tText else t)
         colls <- forM (zip (plColls lp) (plColls rp)) $ \(a, b) -> either throwIO pure (collMerge (collAsColumn a) (collAsColumn b))
         -- every form but UNION ALL compares rows, so each column needs an equality operator
         unless (kind == "union" && al) $ forM_ types (either throwIO pure . requireComparable)
