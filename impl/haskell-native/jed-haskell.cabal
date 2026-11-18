@@ -78,6 +78,7 @@ library
         Jed.Arrays
         Jed.ForeignKey
         Jed.Gin
+        Jed.Privileges
     build-depends:
         unix,
         stm

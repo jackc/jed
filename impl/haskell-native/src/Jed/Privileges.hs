@@ -1,0 +1,189 @@
+-- | The session's privilege envelope (spec/design/session.md §5.3): a static preflight over the
+-- unresolved statement that collects every (privilege, object) the statement needs — SELECT on the
+-- relations it reads, INSERT/UPDATE/DELETE on its write target, EXECUTE on every named function it
+-- calls (including the target's column defaults, CHECKs and generation expressions it makes the
+-- engine evaluate) — and the DDL capability gate. A missing privilege is 42501.
+module Jed.Privileges
+  ( Envelope (..)
+  , preflight
+  ) where
+
+import Control.Exception (throwIO)
+import Control.Monad (forM_, unless, when)
+import Data.Char (toLower)
+import qualified Data.Map.Strict as M
+import Data.Maybe (fromMaybe, isJust)
+import Jed.Ast
+import Jed.AstUtil
+import Jed.Catalog
+import Jed.Error
+
+data Envelope = Envelope
+  { enDefault :: [String] -- ^ lowercase table privileges granted on every table
+  , enGrants :: [(String, [String])]
+  , enRevokes :: [(String, [String])]
+  , enAllowDdl :: Bool
+  }
+
+-- | Check the statement against the envelope; catalogNames are the built-in relations.
+preflight :: Envelope -> [Name] -> Snapshot -> Statement -> IO ()
+preflight env catalog snap stmt = do
+  when (isDdl stmt && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
+  forM_ (needs catalog snap stmt) $ \(op, obj) ->
+    unless (allowed env op obj) $
+      throwIO (sqlError "42501" ("permission denied for " ++ (if op == "execute" then "function " else "table ") ++ obj))
+
+allowed :: Envelope -> String -> Name -> Bool
+allowed env op obj =
+  let granted = concat [ps | (o, ps) <- enGrants env, o == obj]
+      revoked = concat [ps | (o, ps) <- enRevokes env, o == obj]
+      base = if op == "execute" then True else op `elem` enDefault env
+   in (base || op `elem` granted) && op `notElem` revoked
+
+isDdl :: Statement -> Bool
+isDdl = \case
+  SCreateTable {} -> True
+  SDropTable {} -> True
+  SCreateView {} -> True
+  SDropView {} -> True
+  SCreateSequence {} -> True
+  SAlterSequence {} -> True
+  SDropSequence {} -> True
+  SCreateType {} -> True
+  SDropType {} -> True
+  SCreateIndex {} -> True
+  SDropIndex {} -> True
+  SAlterTable {} -> True
+  SAnalyze {} -> True
+  SReindex {} -> True
+  _ -> False
+
+type Need = (String, Name)
+
+-- | Every requirement, in a deterministic walk order.
+needs :: [Name] -> Snapshot -> Statement -> [Need]
+needs catalog snap = stmtNeeds []
+  where
+    isRelation n = M.member n (snTables snap) || M.member n (snViews snap) || n `elem` catalog
+
+    stmtNeeds ctes st = case st of
+      SSelect sel -> selectNeeds ctes sel
+      SValues rows ords l o -> concatMap (exprsNeeds ctes) rows ++ concatMap (exprNeeds ctes . oExpr) ords ++ maybeNeeds ctes l ++ maybeNeeds ctes o
+      SSetOp a b _ _ -> stmtNeeds ctes a ++ stmtNeeds ctes b
+      SQueryTail b ords l o -> stmtNeeds ctes b ++ concatMap (exprNeeds ctes . oExpr) ords ++ maybeNeeds ctes l ++ maybeNeeds ctes o
+      SWith recursive cs body ->
+        let go acc [] = (acc, [])
+            go acc (c : rest) =
+              let visible = if recursive then cteName c : acc else acc
+                  (final, more) = go (cteName c : acc) rest
+               in (final, stmtNeeds visible (cteBody c) ++ more)
+            (names, bodies) = go ctes cs
+         in bodies ++ stmtNeeds names body
+      SExplain inner _ _ _ _ -> stmtNeeds ctes inner
+      SCreateTable {ctQuery = Just q} -> stmtNeeds ctes q
+      SCreateView {cvQuery = q} -> stmtNeeds ctes q
+      SInsert {} ->
+        let t = last (insTable st)
+            reads = case insConflict st of
+              Just cf | not (null (cfColumns cf)) || isJust (cfConstraint cf) -> True
+              _ -> False
+            retReads = maybe False (any (readsColumn . itemExpr) . retItems) (insReturning st)
+            upd = case insConflict st of
+              Just cf | not (cfNothing cf) -> [("update", t)]
+              _ -> []
+         in [("insert", t)] ++ upd ++ [("select", t) | reads || retReads]
+              ++ concatMap (exprsNeeds ctes) (insRows st) ++ maybe [] (stmtNeeds ctes) (insQuery st)
+              ++ maybe [] (\cf -> concatMap (exprNeeds ctes . snd) (cfAssignments cf) ++ maybeNeeds ctes (cfWhere cf)) (insConflict st)
+              ++ returningNeeds ctes (insReturning st) ++ targetNeeds t
+      SUpdate {} ->
+        let t = last (updTable st)
+            reads = maybe False readsColumn (updWhere st) || any (readsColumn . snd) (updAssignments st) || maybe False (any (readsColumn . itemExpr) . retItems) (updReturning st)
+         in [("update", t)] ++ [("select", t) | reads]
+              ++ concatMap (fromNeeds ctes) (updFrom st) ++ concatMap (exprNeeds ctes . snd) (updAssignments st) ++ maybeNeeds ctes (updWhere st)
+              ++ returningNeeds ctes (updReturning st) ++ targetNeeds t
+      SDelete {} ->
+        let t = last (delTable st)
+            reads = maybe False readsColumn (delWhere st) || maybe False (any (readsColumn . itemExpr) . retItems) (delReturning st)
+         in [("delete", t)] ++ [("select", t) | reads]
+              ++ concatMap (fromNeeds ctes) (delUsing st) ++ maybeNeeds ctes (delWhere st) ++ returningNeeds ctes (delReturning st)
+      SMerge {} ->
+        let t = last (mrgTable st)
+            kinds = [k | w <- mrgWhens st, k <- case mwAction w of "update" -> ["update"]; "delete" -> ["delete"]; "insert" -> ["insert"]; _ -> []]
+         in [(k, t) | k <- dedupe kinds] ++ [("select", t)] ++ fromNeeds ctes (mrgSource st) ++ exprNeeds ctes (mrgOn st)
+              ++ concat [maybeNeeds ctes (mwCondition w) ++ concatMap (exprNeeds ctes . snd) (mwAssignments w) | w <- mrgWhens st]
+              ++ returningNeeds ctes (mrgReturning st) ++ targetNeeds t
+      SAnalyze qn _ -> [("select", last qn) | isRelation (last qn)]
+      _ -> []
+
+    -- the catalog expressions a write makes the engine evaluate (session.md §5.3)
+    targetNeeds t = case M.lookup t (snTables snap) of
+      Nothing -> []
+      Just tb ->
+        concat [exprNeeds [] e | c <- tblColumns tb, Just (DefExpr _ e) <- [colDefault c]]
+          ++ concat [exprNeeds [] (chkExpr c) | c <- tblChecks tb]
+          ++ concat [exprNeeds [] e | c <- tblColumns tb, Just (_, e) <- [colGenerated c]]
+
+    returningNeeds ctes = maybe [] (\r -> concatMap (exprNeeds ctes . itemExpr) (retItems r))
+
+    selectNeeds ctes sel =
+      concatMap (fromNeeds ctes) (selFrom sel)
+        ++ concatMap (exprNeeds ctes . itemExpr) (selItems sel)
+        ++ maybeNeeds ctes (selWhere sel)
+        ++ concatMap (exprNeeds ctes) (selGroup sel)
+        ++ maybeNeeds ctes (selHaving sel)
+        ++ concatMap (exprNeeds ctes . oExpr) (selOrder sel)
+        ++ maybeNeeds ctes (selLimit sel)
+        ++ maybeNeeds ctes (selOffset sel)
+        ++ concatMap (exprNeeds ctes) (selDistinctOn sel)
+        ++ concat [concatMap (exprNeeds ctes) (wsPartition w) ++ concatMap (exprNeeds ctes . oExpr) (wsOrder w) | (_, w) <- selWindows sel]
+
+    fromNeeds ctes f = case f of
+      FTable qn _ _
+        | length qn == 1 && last qn `elem` ctes -> []
+        | otherwise ->
+            let n = last qn
+             in [("select", n) | isRelation n] ++ case M.lookup n (snViews snap) of
+                  Just v -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
+                  Nothing -> []
+      FJoin l r _ on _ _ -> fromNeeds ctes l ++ fromNeeds ctes r ++ maybeNeeds ctes on
+      FDerived st _ _ _ -> stmtNeeds ctes st
+      FFunction fc _ _ _ _ -> ("execute", map toLower (fName fc)) : concatMap (exprNeeds ctes) (fArgs fc)
+      FGrouped inner _ _ -> fromNeeds ctes inner
+      FJsonTable jt -> exprNeeds ctes (jtContext jt)
+
+    maybeNeeds ctes = maybe [] (exprNeeds ctes)
+    exprsNeeds ctes = concatMap (exprNeeds ctes)
+
+    exprNeeds ctes e0 = case e0 of
+      Stored _ e -> exprNeeds ctes e
+      Call f -> ("execute", fName f) : concatMap (exprNeeds ctes) (children e0)
+      WindowCall f spec _ -> ("execute", fName f) : concatMap (exprNeeds ctes) (children e0) ++ windowNeeds ctes spec
+      Subquery st -> stmtNeeds ctes st
+      Exists st -> stmtNeeds ctes st
+      In s vs (Just st) _ -> exprNeeds ctes s ++ concatMap (exprNeeds ctes) vs ++ stmtNeeds ctes st
+      Quantified _ s _ a (Just st) -> exprNeeds ctes s ++ maybeNeeds ctes a ++ stmtNeeds ctes st
+      ArrayCtor vs (Just st) -> concatMap (exprNeeds ctes) vs ++ stmtNeeds ctes st
+      _ -> concatMap (exprNeeds ctes) (children e0)
+
+    windowNeeds ctes spec = case spec of
+      Just w -> concatMap (exprNeeds ctes) (wsPartition w) ++ concatMap (exprNeeds ctes . oExpr) (wsOrder w)
+      Nothing -> []
+
+    dedupe = foldr (\x acc -> if x `elem` acc then acc else x : acc) []
+
+-- | Whether an expression reads a column of the row (a column reference, a star, or any subquery —
+-- the conservative narrowing of session.md §5.3).
+readsColumn :: Expr -> Bool
+readsColumn e0 = case e0 of
+  Stored _ e -> readsColumn e
+  ColName _ -> True
+  Star _ -> True
+  Subquery _ -> True
+  Exists _ -> True
+  In _ _ (Just _) _ -> True
+  Quantified _ _ _ _ (Just _) -> True
+  ArrayCtor _ (Just _) -> True
+  _ -> any readsColumn (children e0)
+
+_unusedPriv :: Maybe Int -> Int
+_unusedPriv = fromMaybe 0

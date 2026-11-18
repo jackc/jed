@@ -6,6 +6,7 @@ module Jed.Query
   ( Plan (..)
   , QCtx (..)
   , planStatement
+  , catalogNames
   , runPlan
   , collectPlan
   , runInits
@@ -25,7 +26,11 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
-import Data.List (elemIndex, find, findIndex, isPrefixOf, nub, sortBy)
+import Data.List (elemIndex, find, findIndex, isPrefixOf, nub, sortBy, sortOn)
+import Data.Bits ((.&.))
+import Jed.Utf8 (encode)
+import Jed.Zone (utcZone)
+import Jed.Render (renderValue)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
@@ -436,6 +441,26 @@ planFrom ctx from = case from of
         when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
         let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
         pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] (plExplain (cdPlan cte)) IS.empty)
+      _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
+            let temp = take 1 qn == ["temp"] && length qn > 1
+            rowsAct <- if temp then pure (pure []) else cat ctx
+            let label = fromMaybe name alias
+                colsDef = catalogColumns name
+                names = cols ++ drop (length cols) (map fst colsDef)
+            when (length cols > length colsDef) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+            rows0 <- rowsAct
+            let n = fromIntegral (length rows0)
+                est = Est n n noUnits {uOther = n}
+                node = leafNode ("Catalog Scan " ++ name) ("db=" ++ (if temp then "temp" else "main")) est
+                run m sink = do
+                  let go [] = pure ()
+                      go (row : rest) = do
+                        chargeN m costGeneratedRow
+                        guard m
+                        continue <- sink row
+                        when continue (go rest)
+                  go rows0
+            pure (Rel [binding [label] nm ty | (nm, (_, ty)) <- zip names colsDef] run Nothing [label] (Just node) IS.empty)
       _ -> case lookupTable (qcSnapshot ctx) name of
         Just t -> do
           recordDep ctx 0 name
@@ -1093,7 +1118,9 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
       joinChoice = fmap (\p -> pChoose p joinShape orderCols tchAll) jp
       explainNode = case joinChoice of
         Just jc -> Just (pipelineAbove (chNode jc) joinShape (chPkOrdered jc) (if chPkOrdered jc then Nothing else topKFor OrdNone joinShape) (whereContradiction wh))
-        Nothing -> fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+        Nothing -> case phys of
+          Just ph -> Just (estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo))
+          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False (topKFor OrdNone joinShape {shWhere = wh}) (whereContradiction wh)) (relNode rel)
       elided = case (joinChoice, phys) of
         (Just jc, _) -> if chPkOrdered jc then Just False else Nothing
         (_, Just ph) -> case phOrder ph of
@@ -1506,7 +1533,9 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       joinChoice = fmap (\p -> pChoose p joinShape Nothing tchAll) jp
       explainNode = case joinChoice of
         Just jc -> Just (pipelineAbove (chNode jc) joinShape False Nothing (whereContradiction wh))
-        Nothing -> fmap (\ph -> estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo)) phys
+        Nothing -> case phys of
+          Just ph -> Just (estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo))
+          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False Nothing (whereContradiction wh)) (relNode rel)
       aggSource m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
@@ -2133,3 +2162,107 @@ excluded sp p gs ge (lo, hi) =
         "group" -> filter (\q -> q < gs || q >= ge) inFrame
         "ties" -> filter (\q -> q == p || q < gs || q >= ge) inFrame
         _ -> inFrame
+
+-- Schema introspection (introspection.md §5) --------------------------------------------------------
+
+catalogNames :: [Name]
+catalogNames = ["jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics"]
+
+catalogColumns :: Name -> [(Name, SqlType)]
+catalogColumns = \case
+  "jed_tables" -> [("name", tText)]
+  "jed_columns" -> [("table_name", tText), ("name", tText), ("ordinal", tI32), ("type", tText), ("not_null", tBool), ("pk_ordinal", tI32), ("column_default", tText), ("identity_generation", tText), ("generation_expression", tText)]
+  "jed_indexes" -> [("name", tText), ("table_name", tText), ("columns", tArray tText), ("is_unique", tBool), ("method", tText), ("predicate", tText), ("descending", tArray tBool), ("nulls_first", tArray tBool)]
+  "jed_constraints" -> [("name", tText), ("table_name", tText), ("type", tText), ("columns", tArray tText), ("expression", tText), ("ref_table", tText), ("ref_columns", tArray tText), ("operators", tArray tText), ("match_type", tText)]
+  "jed_sequences" -> [("name", tText), ("start_value", tI64), ("min_value", tI64), ("max_value", tI64), ("increment_by", tI64), ("cycle", tBool), ("cache_size", tI64), ("last_value", tI64), ("owned_by_table", tText), ("owned_by_column", tText)]
+  "jed_types" -> [("name", tText), ("kind", tText)]
+  "jed_type_fields" -> [("type_name", tText), ("name", tText), ("ordinal", tI32), ("type", tText), ("not_null", tBool)]
+  "jed_views" -> [("name", tText), ("definition", tText), ("columns", tArray tText), ("check_option", tText), ("security_barrier", tBool), ("security_invoker", tBool)]
+  "jed_statistics" -> [("table_name", tText), ("column_name", tText), ("analyzed_rows", tI64), ("is_stale", tBool), ("null_count", tI64), ("distinct_count", tI64), ("sample_rows", tI64), ("average_width", tI64), ("mcv_count", tI32), ("histogram_count", tI32), ("term_count", tI32)]
+  _ -> []
+
+-- | A built-in catalog relation's row generator over the pinned snapshot, rows in the documented
+-- deterministic order.
+catalogRelation :: Name -> Maybe (QCtx -> IO (IO [[Value]]))
+catalogRelation name
+  | name `notElem` catalogNames = Nothing
+  | otherwise = Just $ \ctx -> do
+      let snap = qcSnapshot ctx
+          tables = sortOn (encode . tblName) (M.elems (snTables snap))
+          views = sortOn (encode . viewName) (M.elems (snViews snap))
+      case name of
+        "jed_tables" -> pure (pure [[vText (tblName t)] | t <- tables])
+        "jed_columns" -> do
+          viewRows <- fmap concat . forM views $ \v -> do
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v)
+            pure
+              [ [vText (viewName v), vText (vcName vc), i32 i, vText (typeName (if tKind ty == KUnknown then tText else ty)), vBool False, nullOf tI32, maybe (nullOf tText) vText (vcDefault vc), nullOf tText, nullOf tText]
+              | (i, vc, ty) <- zip3 [1 ..] (viewColumns v) (plTypes p)
+              ]
+          pure . pure $
+            [ [ vText (tblName t), vText (colName c), i32 i, vText (typeName (colType c)), vBool (colNotNull c)
+              , maybe (nullOf tI32) (\k -> i32 (k + 1)) (lookup (i - 1) (zip (tblPrimaryKey t) [0 ..]))
+              , maybe (nullOf tText) vText (colDefault c >>= defaultText)
+              , case colIdentity c of 2 -> vText "ALWAYS"; 1 -> vText "BY DEFAULT"; _ -> nullOf tText
+              , maybe (nullOf tText) (vText . fst) (colGenerated c)
+              ]
+            | t <- tables
+            , (i, c) <- zip [1 ..] (tblColumns t)
+            ] ++ viewRows
+        "jed_indexes" -> pure . pure $
+          [ [ vText (ixName ix), vText (tblName t), textArray [keyName t k | k <- ixKeys ix], vBool (ixUnique ix)
+            , vText (case ixKind ix of 1 -> "gin"; 2 -> "gist"; _ -> "btree")
+            , maybe (nullOf tText) (vText . fst) (ixPredicate ix)
+            , boolArray [ixKind ix == 0 && ikDesc k | k <- ixKeys ix], boolArray [ixKind ix == 0 && ikNullsFirst k | k <- ixKeys ix]
+            ]
+          | t <- tables
+          , ix <- tblIndexes t
+          ]
+        "jed_constraints" -> pure . pure . concat $
+          [ [ [vText (chkName c), vText (tblName t), vText "check", nullOf (tArray tText), vText (chkText c), nullOf tText, nullOf (tArray tText), nullOf (tArray tText), nullOf tText] | c <- tblChecks t ]
+              ++ [ [vText (ixName ix), vText (tblName t), vText "unique", textArray [keyName t k | k <- ixKeys ix], nullOf tText, nullOf tText, nullOf (tArray tText), nullOf (tArray tText), nullOf tText] | ix <- tblIndexes t, ixConstraint ix, ixUnique ix ]
+              ++ [ [ vText (fkName fk), vText (tblName t), vText "foreign_key", textArray [colName (tblColumns t !! o) | o <- fkLocal fk], nullOf tText, vText (fkParent fk)
+                   , textArray [maybe "?" (\pt -> colName (tblColumns pt !! o)) (lookupTable snap (fkParent fk)) | o <- fkReferenced fk], nullOf (tArray tText), vText (if fkMatchFull fk then "full" else "simple") ]
+                 | fk <- tblForeignKeys t ]
+          | t <- tables
+          ]
+        "jed_sequences" -> pure . pure $
+          [ [ vText (seqName q), i64 (seqStart q), i64 (seqMin q), i64 (seqMax q), i64 (seqIncrement q), vBool (seqCycle q), i64 (seqCache q)
+            , if seqCalled q then i64 (seqLast q) else nullOf tI64
+            , maybe (nullOf tText) (vText . fst) (seqOwner q)
+            , maybe (nullOf tText) (\(o, ci) -> maybe (nullOf tText) (\ot -> vText (colName (tblColumns ot !! ci))) (lookupTable snap o)) (seqOwner q)
+            ]
+          | q <- sortOn (encode . seqName) (M.elems (snSequences snap))
+          ]
+        "jed_types" -> pure . pure $ [[vText n, vText "composite"] | n <- sortOn encode (M.keys (snTypes snap))]
+        "jed_type_fields" -> pure . pure $
+          [ [vText n, vText (fieldName f), i32 i, vText (typeName (fieldType f)), vBool (fieldNotNull f)]
+          | (n, ty) <- sortOn (encode . fst) (M.toList (snTypes snap))
+          , (i, f) <- zip [1 ..] (tFields ty)
+          ]
+        "jed_views" -> pure . pure $
+          [ [ vText (viewName v), vText (viewDefinition v), textArray (map vcName (viewColumns v))
+            , vText (case viewCheckOption v of 1 -> "LOCAL"; 2 -> "CASCADED"; _ -> "NONE")
+            , vBool (viewFlags v .&. 1 /= 0), vBool (viewFlags v .&. 2 /= 0)
+            ]
+          | v <- views
+          ]
+        _ -> pure (pure [])
+  where
+    i32 :: Int -> Value
+    i32 = vInt tI32 . fromIntegral
+    i64 :: Integer -> Value
+    i64 = vInt tI64 . fromIntegral
+    textArray xs = vArray (tArray tText) (if null xs then arrayEmpty else SqlArr [length xs] [1] (map vText xs))
+    boolArray xs = vArray (tArray tBool) (if null xs then arrayEmpty else SqlArr [length xs] [1] (map vBool xs))
+    keyName t k = if ikColumn k >= 0 then colName (tblColumns t !! ikColumn k) else maybe "expr" fst (ikExpr k)
+
+-- | A column default's canonical SQL text (introspection.md §5): an expression's stored text, a
+-- constant as a SQL literal; NULL for DEFAULT NULL.
+defaultText :: DefaultValue -> Maybe String
+defaultText = \case
+  DefExpr txt _ -> Just txt
+  DefConst v
+    | isNull v -> Nothing
+    | isInteger (vType v) || tKind (vType v) `elem` [KDecimal, KBool] -> Just (renderValue utcZone v)
+    | otherwise -> Just ("'" ++ concatMap (\ch -> if ch == '\'' then "''" else [ch]) (renderValue utcZone v) ++ "'")

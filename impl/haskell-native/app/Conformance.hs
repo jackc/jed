@@ -123,6 +123,9 @@ runRecord h r = do
       , stZone = zone
       , stZoneName = maybe "UTC" trim (get "timezone")
       , stAllowDdl = get "allow_ddl" /= Just "off"
+      , stDefaultPrivileges = maybe ["select", "insert", "update", "delete"] privList (get "default_privileges")
+      , stGrants = maybe [] grantList (get "grant")
+      , stRevokes = maybe [] grantList (get "revoke")
       }
   let header = words (recHeader r)
       isQuery = take 1 header == ["query"]
@@ -211,3 +214,27 @@ realEqual a b = case (parseD a, parseD b) of
 
 _unused :: (Value, SqlType, Bool, String)
 _unused = (vBool True, tBool, isJust (Nothing :: Maybe Int), intercalate "" [])
+
+-- | "SELECT, INSERT" → ["select","insert"]; "NONE" → [].
+privList :: String -> [String]
+privList v = concat [if p == "all" then ["select", "insert", "update", "delete"] else [p] | p <- map (map toLowerAscii . trim) (splitOn ',' v), not (null p), p /= "none"]
+
+-- | Lines of "PRIVS ON object".
+grantList :: String -> [(String, [String])]
+grantList v =
+  [ (trim obj, privList privs)
+  | l <- lines v
+  , let ws = words l
+  , let (pre, post) = break (== "ON") ws
+  , not (null post)
+  , let privs = unwords pre
+  , let obj = unwords (drop 1 post)
+  ]
+
+splitOn :: Char -> String -> [String]
+splitOn c s = case break (== c) s of
+  (a, []) -> [a]
+  (a, _ : r) -> a : splitOn c r
+
+toLowerAscii :: Char -> Char
+toLowerAscii ch = if ch >= 'A' && ch <= 'Z' then toEnum (fromEnum ch + 32) else ch

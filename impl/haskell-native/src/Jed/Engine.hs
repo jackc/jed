@@ -29,8 +29,9 @@ import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
 import Jed.Catalog (Snapshot, emptySnapshot)
+import Jed.Privileges
 import Jed.Exec
-import Jed.Query (QCtx, baseHooks)
+import Jed.Query (QCtx, baseHooks, catalogNames)
 
 data Database = Database
   { dbEnv :: IORef Environment
@@ -73,6 +74,10 @@ runSql h sql args = do
 
 execute :: Handle -> Meter -> Statement -> [Value] -> IO ([String], [SqlType], [[Value]])
 execute h meter stmt args = do
+  st <- readIORef (sesSettings (hSession h))
+  working <- readIORef (txWorking (hTx h))
+  snap <- maybe (readIORef (dbCommitted (hDb h))) pure working
+  preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st)) catalogNames snap stmt
   r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
   pure (erNames r, erTypes r, erRows r)
 

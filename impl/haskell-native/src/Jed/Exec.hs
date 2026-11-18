@@ -406,6 +406,7 @@ validateDefault e0 = go (unwrap e0)
 dropTables :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
 dropTables snap0 names ifExists cascade = do
   let ns = nub (map last names)
+  forM_ ns $ \n -> when (n `elem` catalogNames) $ throwIO (sqlError "42809" ("cannot drop system relation \"" ++ n ++ "\""))
   forM_ ns $ \n -> case lookupTable snap0 n of
     Just _ -> pure ()
     Nothing
@@ -988,6 +989,7 @@ parseViewOptions opts = foldM step 0 (zip [0 :: Int ..] opts)
 
 dropViews :: Snapshot -> [Name] -> Bool -> Bool -> IO Snapshot
 dropViews snap names ifExists cascade = do
+  forM_ names $ \n -> when (n `elem` catalogNames) $ throwIO (sqlError "42809" ("cannot drop system relation \"" ++ n ++ "\""))
   drops0 <- fmap concat . forM names $ \n -> do
     when (M.member n (snTables snap)) $ throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a view"))
     if M.member n (snViews snap)
@@ -1001,6 +1003,7 @@ dropViews snap names ifExists cascade = do
 
 createType :: QCtx -> Snapshot -> Name -> [ColumnDef] -> IO Snapshot
 createType ctx snap name defs = do
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("type name \"" ++ name ++ "\" is reserved"))
   let builtin = either (const False) (const True) (namedType name)
   when (M.member name (snTypes snap) || builtin) $ throwIO (sqlError "42710" ("type \"" ++ name ++ "\" already exists"))
   frame <- newFrame
@@ -1049,9 +1052,11 @@ dropTypes snap0 names ifExists cascade = foldM one snap0 names
 -- DML --------------------------------------------------------------------------------------------
 
 tableOf :: Snapshot -> QName -> IO Table
-tableOf snap qn = case lookupTable snap (last qn) of
-  Just t -> pure t
-  Nothing -> throwIO (undefinedTable ("relation \"" ++ last qn ++ "\" does not exist"))
+tableOf snap qn
+  | last qn `elem` catalogNames = throwIO (sqlError "42809" ("cannot modify system relation \"" ++ last qn ++ "\""))
+  | otherwise = case lookupTable snap (last qn) of
+      Just t -> pure t
+      Nothing -> throwIO (undefinedTable ("relation \"" ++ last qn ++ "\" does not exist"))
 
 defaultExpr :: Resolver -> Column -> IO Expression
 defaultExpr r c = case colDefault c of
