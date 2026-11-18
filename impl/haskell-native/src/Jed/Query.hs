@@ -3101,6 +3101,11 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     Call f | fStar f || null (fArgs f) -> throwIO (syntaxError "syntax error at or near \")\"")
     Call f -> forM (fArgs f) $ \a -> do
       a' <- term a
+      -- an outer column belongs to the outer query level (PostgreSQL rejects it)
+      outerArg <- (do
+          e <- unmetered (qcMeter ctx) (resolve r a' Nothing)
+          pure (case exNode e of NOuter _ -> True; _ -> False)) `catch` \(_ :: SqlError) -> pure False
+      when outerArg $ throwIO (sqlError "42803" "arguments to GROUPING must be grouping expressions of the associated query level")
       maybe (throwIO (sqlError "42803" "arguments to GROUPING must be grouping expressions of the associated query level")) pure (elemIndex a' groupExprs)
     _ -> pure []
   forM_ groupExprs $ \g -> unless (null (collectAggregates g)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in GROUP BY")
@@ -3202,6 +3207,25 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         pure (ke, o)
       pure (AggSpec (fName f) arg (fDistinct f) filt t extra ords)
     _ -> throwIO (sqlError "XX000" "internal: aggregate expected")
+  -- an outer-column key read back under another spelling (`x` / `o.x`) is the same grouped key
+  let outerSlot e = case exNode e of
+        NOuter inner | NColumn j <- exNode inner -> Just j
+        _ -> Nothing
+      keyOuter = [(k, j) | (k, ke) <- zip [0 :: Int ..] keyExprs, Just j <- [outerSlot ke]]
+      colNamesIn e = case e of
+        ColName _ -> [e]
+        Subquery _ -> []
+        Exists _ -> []
+        _ -> concatMap colNamesIn (children e)
+  outerAliases <-
+    if null keyOuter
+      then pure []
+      else fmap concat . forM (nub (concatMap colNamesIn (map itemExpr items ++ maybe [] pure (selHaving sel) ++ map oExpr (selOrder sel)))) $ \c ->
+        if c `elem` groupExprs
+          then pure []
+          else (do
+              e <- unmetered (qcMeter ctx) (resolve r c Nothing)
+              pure [(c, ColName ["$group", "k" ++ show k]) | Just j <- [outerSlot e], (k, j') <- keyOuter, j' == j]) `catch` \(_ :: SqlError) -> pure []
   -- the synthetic group row: [key…, aggregate…]
   let nk = length keyExprs
       keyBindings =
@@ -3222,6 +3246,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         [(c, ColName ["$grouping", "g" ++ show i]) | (i, c) <- zip [0 :: Int ..] groupingCalls]
           ++ [(a, ColName ["$agg", "a" ++ show i]) | (i, a) <- zip [0 :: Int ..] aggList]
           ++ [(g, ColName ["$group", "k" ++ show i]) | (i, g) <- zip [0 :: Int ..] groupExprs, not (isColName g)]
+          ++ outerAliases
       isColName = isColNameE
   gframe <- newFrame
   dr0 <- newResolver (qcArgs ctx) keyBindings gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
