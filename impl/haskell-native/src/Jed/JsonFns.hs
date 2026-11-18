@@ -318,7 +318,7 @@ deleteOp j k = case vDatum k of
       JArray xs -> do
         let keys = [s | Just s <- textElems k]
         pure (JArray [x | x <- xs, case x of JString s -> s `notElem` keys; _ -> True])
-      _ -> if null (textElems k) then pure j else throwIO (sqlError "22023" "cannot delete from scalar")
+      _ -> throwIO (sqlError "22023" "cannot delete from scalar")
   _ -> pure j
 
 -- The path walk (§2.1) ------------------------------------------------------------------------------

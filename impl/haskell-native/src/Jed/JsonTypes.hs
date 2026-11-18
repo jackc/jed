@@ -3,8 +3,11 @@
 module Jed.JsonTypes
   ( Json (..)
   , jsonKindOrd
-  , JPNode (..)
   , JsonPath (..)
+  , JPBody (..)
+  , JPExpr (..)
+  , JPAcc (..)
+  , JPPred (..)
   ) where
 
 import Jed.Decimal
@@ -28,10 +31,45 @@ jsonKindOrd = \case
   JArray _ -> 4
   JObject _ -> 5
 
-data JPNode = JPNode {jpKind :: String, jpText :: String, jpArgs :: [JPNode]}
-  deriving (Eq, Show)
+-- | A compiled jsonpath (jsonpath.md §2): its mode, body, and canonical text.
+data JsonPath = JsonPath {jpStrict :: Bool, jpBody :: JPBody, jpCanonical :: String}
+  deriving (Show)
 
-data JsonPath = JsonPath {jpStrict :: Bool, jpRoot :: JPNode, jpCanonical :: String}
+data JPBody = BodyExpr JPExpr | BodyPred JPPred
+  deriving (Show)
+
+data JPExpr
+  = JPRoot
+  | JPCurrent
+  | JPLast
+  | JPVar String
+  | JPLit Json
+  | JPParen JPExpr
+  | JPBin String JPExpr JPExpr
+  | JPUn String JPExpr
+  | JPPredVal JPPred -- ^ a parenthesized predicate used as an item (its truth value)
+  | JPPath JPExpr [JPAcc]
+  deriving (Show)
+
+data JPAcc
+  = AMember String
+  | AWildMember
+  | AWildElem
+  | AAny Int Int -- ^ level bounds; -1 = last
+  | ASubs [(JPExpr, Maybe JPExpr)]
+  | AMethod String [Json]
+  | AFilter JPPred
+  deriving (Show)
+
+data JPPred
+  = POr JPPred JPPred
+  | PAnd JPPred JPPred
+  | PNot JPPred
+  | PCmp String JPExpr JPExpr
+  | PExists JPExpr
+  | PUnknown JPPred
+  | PStarts JPExpr (Either String String) -- ^ a string literal, or a variable name
+  | PLike JPExpr String String -- ^ pattern, canonical flags
   deriving (Show)
 
 instance Eq JsonPath where

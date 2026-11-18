@@ -63,6 +63,7 @@ import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
+import Jed.JsonPathEval (pathBinary, pathCall, pathSrf)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -333,7 +334,8 @@ baseHooks ctx h =
     , hkQuantArray = quantArray
     , hkQuantified = quantSubquery ctx
     , hkBinary = \r op a b -> do
-        pt <- patternBinary r op a b
+        pt0 <- pathBinary r op a b
+        pt <- maybe (patternBinary r op a b) (pure . Just) pt0
         j <- maybe (jsonBinary r op a b) (pure . Just) pt
         case j of
           Just e -> pure (Just e)
@@ -349,7 +351,8 @@ baseHooks ctx h =
             case y of
               Just e -> pure (Just e)
               Nothing -> do
-                z <- jsonCall r f
+                z0 <- pathCall r f
+                z <- maybe (jsonCall r f) (pure . Just) z0
                 case z of
                   Just e -> pure (Just e)
                   Nothing -> do
@@ -1053,13 +1056,16 @@ planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> IO (Rel, Bool)
 planSrf r fc alias cols = do
   let fname = fName fc
   before <- touched r
-  args <- case jsonSrfArg fname of
-    Just t -> mapM (\a -> resolve r a (Just t)) (fArgs fc)
-    Nothing -> mapM (\a -> resolve r a Nothing) (fArgs fc)
+  psrf <- pathSrf r fc
+  args <- case (psrf, jsonSrfArg fname) of
+    (Just (pargs, _), _) -> pure pargs
+    (_, Just t) -> mapM (\a -> resolve r a (Just t)) (fArgs fc)
+    _ -> mapM (\a -> resolve r a Nothing) (fArgs fc)
   after <- touched r
   let lateral = after /= before
   -- (output columns, whether they are declared OUT names, row generator)
   (outCols, named, gen) <- case fname of
+    _ | Just (_, g) <- psrf -> pure ([(fname, tJsonb)], False, g)
     "generate_series" -> do
       (n, t, g) <- seriesGenerator args
       pure ([(n, t)], False, \m vals emit -> g m vals (\v -> emit [v]))

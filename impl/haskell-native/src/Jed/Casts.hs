@@ -43,6 +43,7 @@ import Jed.Gen.DatetimeUnits
 import Jed.Gen.Scalars
 import Jed.JsonCore
 import Jed.JsonTypes
+import Jed.JsonPath (compileJsonPath)
 import Jed.Meter
 import Jed.Render
 import Jed.Temporal
@@ -333,7 +334,7 @@ compileJsonPathHook :: String -> Result JsonPath
 compileJsonPathHook = jsonPathCompiler
 
 jsonPathCompiler :: String -> Result JsonPath
-jsonPathCompiler _ = Left (featureNotSupported "jsonpath is not implemented yet")
+jsonPathCompiler = compileJsonPath
 
 chargeZones :: Meter -> Value -> IO ()
 chargeZones m v

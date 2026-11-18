@@ -81,6 +81,8 @@ library
         Jed.Gist
         Jed.Privileges
         Jed.JsonFns
+        Jed.JsonPath
+        Jed.JsonPathEval
         Jed.TemporalOps
         Jed.Regex
         Jed.Patterns
