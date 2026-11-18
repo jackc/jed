@@ -62,7 +62,7 @@ import Jed.Physical
 import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
-import Jed.JsonCore (parseJson)
+import Jed.JsonCore (parseJson, decodeCheck, jsonRoot)
 import Jed.JsonTypes (Json (..), JsonPath)
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
 import Jed.FormatOps (formatCall)
@@ -1759,9 +1759,19 @@ jsonSrfRows n m v emit
   | otherwise = do
       rows <- case vDatum v of
         DJsonb j -> jsonbRows j
-        DJson t -> case rawParse t of
-          Just raw -> jsonRows raw
-          Nothing -> throwIO (invalidText "invalid input syntax for type json")
+        DJson t -> do
+          -- the de-escaping forms check the whole document, after a root container of the wrong
+          -- kind (json.md §4.2); json_array_elements only lexes
+          let arrays = "array_elements" `isInfix` n
+          when (n /= "json_array_elements") $ do
+            case jsonRoot t of
+              Just '{' | arrays -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a non-array"))
+              Just '[' | not arrays -> throwIO (sqlError "22023" (if "object_keys" `isInfix` n then "cannot call " ++ n ++ " on an array" else "cannot deconstruct an array as an object"))
+              _ -> pure ()
+            either throwIO pure (decodeCheck t)
+          case rawParse t of
+            Just raw -> jsonRows raw
+            Nothing -> throwIO (invalidText "invalid input syntax for type json")
         _ -> pure []
       let go [] = pure ()
           go (row : rest) = do
@@ -4446,7 +4456,14 @@ recordSrf r fname defs args = do
             Just item -> coerceJsonItem m item t
       parsed m v = case vDatum v of
         DJsonb j -> pure j
-        DJson t -> either throwIO pure (parseJson True t)
+        DJson t -> do
+          -- a root container of the wrong kind raises first; the set form de-escapes element by
+          -- element, below (json.md §4.2)
+          case jsonRoot t of
+            Just '[' | not setOf -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-object"))
+            Just '{' | setOf -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-array"))
+            Just '[' -> pure JNull
+            _ -> either throwIO pure (parseJson True t)
         _ -> pure JNull
       emitRow m sink row = do
         guard m
@@ -4460,7 +4477,23 @@ recordSrf r fname defs args = do
           then unless setOf (() <$ emitRow m sink base)
           else do
             j <- parsed m dv
-            if setOf
+            let jsonArrayText = case vDatum dv of
+                  DJson t | jsonRoot t == Just '[' -> Just t
+                  _ -> Nothing
+            if setOf && isJust jsonArrayText
+              then case jsonArrayText >>= rawParse of
+                Just (RArr xs _) ->
+                  let go [] = pure ()
+                      go (x : rest) = do
+                        item <- case x of
+                          RArr _ _ -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-object"))
+                          _ -> either throwIO pure (parseJson True (rawText x))
+                        row <- rowFor m base item
+                        c <- emitRow m sink row
+                        when c (go rest)
+                   in go xs
+                _ -> throwIO (invalidText "invalid input syntax for type json")
+              else if setOf
               then case j of
                 JArray xs ->
                   let go [] = pure ()

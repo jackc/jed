@@ -72,6 +72,8 @@ jsonCtor r j = do
       else do
         let t = textOfV v
         j0 <- throwR (parseJson False t)
+        -- UNIQUE KEYS reads the keys, so it de-escapes the document (json.md §4.2)
+        when (jsUnique j) $ throwR (parseJson True t) >> pure ()
         when (jsUnique j && hasDuplicateKeys t) $ throwIO (sqlError "22030" "duplicate JSON object key value")
         let _ = j0
         pure (vJson t)

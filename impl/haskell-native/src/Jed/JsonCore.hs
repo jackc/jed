@@ -2,6 +2,8 @@
 module Jed.JsonCore
   ( parseJson
   , validateJson
+  , decodeCheck
+  , jsonRoot
   , canonicalJson
   , compareJson
   , jsonGet
@@ -13,6 +15,7 @@ module Jed.JsonCore
 import Data.Char (chr, digitToInt, isDigit, isHexDigit, ord)
 import Data.Int (Int64)
 import Data.List (sortBy)
+import Data.Maybe (isJust)
 import qualified Data.Map.Strict as M
 import Jed.Decimal
 import Jed.Error
@@ -31,8 +34,18 @@ parseJson decode text = do
 -- | Validation-only parse for the textual json type (numbers are not materialized).
 validateJson :: String -> Result ()
 validateJson text = do
-  (_, rest) <- node True False 0 text
+  (_, rest) <- node False False 0 text
   if null (dropWhile isWs rest) then Right () else Left invalidJson
+
+-- | De-escape the whole document (json.md §4.2): `\u0000` is 22P05, an unpaired surrogate 22P02.
+decodeCheck :: String -> Result ()
+decodeCheck text = () <$ parseJson True text
+
+-- | The document's root character (its opening bracket, or a scalar's first character).
+jsonRoot :: String -> Maybe Char
+jsonRoot text = case dropWhile isWs text of
+  (c : _) -> Just c
+  [] -> Nothing
 
 isWs :: Char -> Bool
 isWs c = c == ' ' || c == '\r' || c == '\n' || c == '\t'
@@ -122,12 +135,16 @@ str decode = go []
               'u' -> do
                 (p, r2) <- hex4 r1
                 if decode && p == 0 then Left (sqlError "22P05" "unsupported Unicode escape sequence") else pure ()
-                if decode && p >= 0xd800 && p <= 0xdbff
-                  then case r2 of
-                    ('\\' : 'u' : r3) -> do
-                      (lo, r4) <- hex4 r3
-                      if lo < 0xdc00 || lo > 0xdfff then Left invalidJson else go (chr (0x10000 + (p - 0xd800) * 0x400 + (lo - 0xdc00)) : acc) r4
-                    _ -> Left invalidJson
+                -- a surrogate pair combines; unpaired, it is 22P02 when decoding and kept when lexing
+                let lowAfter = case r2 of
+                      ('\\' : 'u' : r3) | Right (lo, r4) <- hex4 r3, lo >= 0xdc00 && lo <= 0xdfff -> Just (lo, r4)
+                      _ -> Nothing
+                if p >= 0xd800 && p <= 0xdbff && (decode || isJust lowAfter)
+                  then case lowAfter of
+                    Just (lo, r4) -> go (chr (0x10000 + (p - 0xd800) * 0x400 + (lo - 0xdc00)) : acc) r4
+                    Nothing -> case r2 of
+                      ('\\' : 'u' : r3) -> hex4 r3 >> Left invalidJson
+                      _ -> Left invalidJson
                   else
                     if decode && p >= 0xdc00 && p <= 0xdfff
                       then Left invalidJson

@@ -458,7 +458,12 @@ rawParse s = case node (dropWhile isWsC s) of
 
 -- | The json accessor overloads over the verbatim text.
 jsonTextOp :: Meter -> String -> String -> Value -> IO Value
-jsonTextOp _ op txt k = case rawParse txt of
+jsonTextOp _ op txt k
+  -- a NULL path step short-circuits before any lexing; otherwise the accessors de-escape the
+  -- whole document (json.md §4.2)
+  | op `elem` ["#>", "#>>"], DArray a <- vDatum k, any isNull (arrElems a) = pure (nullOf (if op == "#>" then tJson else tText))
+  | Left e <- decodeCheck txt = throwIO e
+  | otherwise = case rawParse txt of
   Nothing -> throwIO (invalidText "invalid input syntax for type json")
   Just root -> case op of
     "->" -> pure (maybe (nullOf tJson) (vJson . rawText) (rawStep True root k))
@@ -662,10 +667,10 @@ jsonbKeyText m v = case vDatum v of
 -- | Resolve a json/jsonb function call, or Nothing.
 jsonCall :: Resolver -> FuncCall -> IO (Maybe Expression)
 jsonCall r f = case fName f of
-  n | n `elem` ["jsonb_typeof", "json_typeof"] -> one n $ \m v -> pure $ case docOf v of
+  n | n `elem` ["jsonb_typeof", "json_typeof"] -> one n $ \m v -> pure $ case lexOf v of
         Nothing -> nullOf tText
         Just j -> vText (typeofJ j)
-  n | n `elem` ["jsonb_array_length", "json_array_length"] -> one n $ \_ v -> case docOf v of
+  n | n `elem` ["jsonb_array_length", "json_array_length"] -> one n $ \_ v -> case lexOf v of
         Just (JArray xs) -> pure (vInt tI32 (fromIntegral (length xs)))
         Just (JObject _) -> throwIO (sqlError "22023" "cannot get array length of a non-array")
         Just _ -> throwIO (sqlError "22023" "cannot get array length of a scalar")
@@ -810,6 +815,10 @@ jsonCall r f = case fName f of
       DJsonb j -> Just j
       DJson t -> either (const Nothing) Just (parseJson True t)
       _ -> Nothing
+    -- json_typeof / json_array_length only lex (json.md §4.2)
+    lexOf v = case vDatum v of
+      DJson t -> either (const Nothing) Just (parseJson False t)
+      _ -> docOf v
     typeofJ = \case
       JNull -> "null"
       JBool _ -> "boolean"
