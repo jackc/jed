@@ -2855,7 +2855,15 @@ delete ctx snap st = do
   (sc, tg, ret) <- planDelete ctx snap st
   let t = tsTable sc
   run <- rootRun
-  snap' <- deleteCore ctx run snap t (targetScan ctx t tg) ret
+  -- inside a data-modifying WITH the scan reads the pre-statement pin; the rows it matches are
+  -- removed from the working state (writable-cte.md §2, last write wins §7)
+  let pinT = if isJust (qcFkDefer ctx) then lookupTable (qcSnapshot ctx) (tblName t) else Nothing
+      source = case pinT of
+        Just pt -> \k -> targetScan ctx pt tg $ \e vals -> case treeGet (tblRows t) (eKey e) of
+          Nothing -> pure ()
+          Just we -> tableRowValues t we >>= \wvals -> k (we, vals) wvals
+        Nothing -> \k -> targetScan ctx t tg (\e vals -> k (e, vals) vals)
+  snap' <- deleteCore ctx run snap t source ret
   fkCheck ctx snap' (flushRun ctx run)
   out <- retFinish (qcMeter ctx) ret
   pure (out, snap')
@@ -2870,20 +2878,22 @@ planDelete ctx snap st = do
   pure (sc, tg, ret)
 
 -- | Remove every row the source visits, then run the parent-side referential closure.
-deleteCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> Maybe Ret -> IO Snapshot
+-- | The source yields each row as (its working entry, the values RETURNING reports) and the
+-- working values its index entries hold.
+deleteCore :: QCtx -> FkRun -> Snapshot -> Table -> (((Entry, [Value]) -> [Value] -> IO ()) -> IO ()) -> Maybe Ret -> IO Snapshot
 deleteCore ctx run snap t source ret = do
   fns <- indexKeyFns ctx t
   treeRef <- newIORef (tblRows t)
   changesRef <- newIORef []
   deletedRef <- newIORef []
-  source $ \e vals -> do
+  source $ \(e, retVals) vals -> do
     cs <- stageIndexChanges fns (Just (vals, eKey e)) Nothing
     modifyIORef' changesRef (cs :)
     modifyIORef' deletedRef (vals :)
     tr <- readIORef treeRef
     tr' <- either throwIO pure (treeRemove tr (eKey e))
     writeIORef treeRef tr'
-    retAdd (qcMeter ctx) ret (Just vals) Nothing
+    retAdd (qcMeter ctx) ret (Just retVals) Nothing
   changes <- reverse <$> readIORef changesRef
   if null changes
     then pure snap
@@ -3777,7 +3787,7 @@ runAction ctx run snap childName fk action isUpdate transitions = do
           when (tupleComplete ct && maybe False (`M.member` keyed) (tupleKey parent fk ct)) $ visit e vals
       cols = tblColumns child
   case action of
-    2 | not isUpdate -> deleteCore ctx run' snap child source Nothing
+    2 | not isUpdate -> deleteCore ctx run' snap child (\k -> source (\e vals -> k (e, vals) vals)) Nothing
     _ -> do
       frame <- newFrame
       r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just m)
