@@ -32,7 +32,7 @@ import Jed.Utf8 (encode, utf8Length)
 import Jed.Zone (utcZone)
 import Jed.Render (renderValue, renderJson, quoteJsonString)
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -120,6 +120,7 @@ data CteDef = CteDef
   , cdRows :: IORef (Maybe [[Value]])
   , cdPlan :: Plan
   , cdRefs :: Int
+  , cdMaterialized :: Bool -- ^ cte.md §3: buffered once, each reference scans the buffer
   }
 
 -- Statements -------------------------------------------------------------------------------------
@@ -132,19 +133,164 @@ planStatement ctx stmt = case stmt of
   SQueryTail inner ords lim off -> case inner of
     SSetOp {} -> planSetOp ctx inner ords lim off
     _ -> planTail ctx inner ords lim off
-  SWith _ ctes body -> do
-    ctx' <- foldM addCte ctx ctes
-    planStatement ctx' body
+  SWith recursive ctes body -> do
+    forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
+    ctx' <- foldM (\c (i, cte) -> addCte recursive c cte (sum (map (refsInStatement (cteName cte)) (map cteBody (drop (i + 1) ctes) ++ [body])))) ctx (zip [0 :: Int ..] ctes)
+    p <- planStatement ctx' body
+    -- a materialized buffer belongs to one execution of the owning query (a correlated nested
+    -- WITH runs again per outer row)
+    let buffers = [cdRows d | c <- ctes, Just d <- [M.lookup (cteName c) (qcCtes ctx')]]
+    pure p {plRun = \m sink -> mapM_ (`writeIORef` Nothing) buffers >> plRun p m sink}
   _ -> throwIO (featureNotSupported "statement cannot be used as a query")
 
-addCte :: QCtx -> Cte -> IO QCtx
-addCte ctx cte = do
-  when (M.member (cteName cte) (qcCtes ctx) && False) $ throwIO (sqlError "42712" "duplicate WITH query name")
-  p <- planStatement ctx (cteBody cte)
-  let names = if null (cteColumns cte) then plNames p else cteColumns cte ++ drop (length (cteColumns cte)) (plNames p)
-  when (length (cteColumns cte) > length (plNames p)) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length (plNames p)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+addCte :: Bool -> QCtx -> Cte -> Int -> IO QCtx
+addCte recursive ctx cte refs
+  | recursive && refsInStatement (cteName cte) (cteBody cte) > 0 = addRecursiveCte ctx cte
+  | otherwise = do
+      p <- planStatement ctx (cteBody cte)
+      let names = if null (cteColumns cte) then plNames p else cteColumns cte ++ drop (length (cteColumns cte)) (plNames p)
+      when (length (cteColumns cte) > length (plNames p)) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length (plNames p)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+      when (isJust (cteSearch cte) || isJust (cteCycle cte)) $ throwIO (syntaxError ("WITH query \"" ++ cteName cte ++ "\" is not recursive"))
+      rows <- newIORef Nothing
+      let materialized = case cteMaterialized cte of
+            Just "materialized" -> True
+            Just _ -> False
+            Nothing -> refs >= 2
+      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized) (qcCtes ctx)}
+
+-- | A recursive CTE (recursive-cte.md): anchor UNION [ALL] recursive term, materialized by the
+-- working-table fixpoint; the self-reference scans the working table.
+addRecursiveCte :: QCtx -> Cte -> IO QCtx
+addRecursiveCte ctx cte = do
+  let name = cteName cte
+      notForm = sqlError "42P19" ("recursive query \"" ++ name ++ "\" does not have the form non-recursive-term UNION [ALL] recursive-term")
+  when (isJust (cteSearch cte) || isJust (cteCycle cte)) $ throwIO (featureNotSupported "SEARCH and CYCLE are not implemented yet")
+  (anchorSt, recSt, isAll) <- case cteBody cte of
+    SSetOp l rt "union" allFlag -> pure (l, rt, allFlag)
+    SQueryTail (SSetOp {}) _ _ _ -> throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
+    _ -> throwIO notForm
+  when (refsInStatement name anchorSt > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within its non-recursive term"))
+  when (refsInStatement name recSt > 1) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear more than once"))
+  case recSt of
+    SSetOp {} -> throwIO (featureNotSupported "a set-operation recursive term is not implemented")
+    SSelect sel -> do
+      let aggs = concatMap collectAggregates (map itemExpr (selItems sel) ++ maybeToList (selHaving sel))
+      unless (null aggs && null (selGroup sel)) $ throwIO (sqlError "42P19" "aggregate functions are not allowed in a recursive query's recursive term")
+      let inSub = sum [refsInStatement name (SSelect sel {selFrom = []}) | True]
+      when (inSub > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within a subquery"))
+      forM_ (selFrom sel) $ \f -> checkFrom name f
+      unless (isNothing (selLimit sel) && isNothing (selOffset sel) && null (selOrder sel)) $ throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
+    _ -> pure ()
+  anchor <- planStatement ctx anchorSt
+  let names = if null (cteColumns cte) then plNames anchor else cteColumns cte ++ drop (length (cteColumns cte)) (plNames anchor)
+      types = plTypes anchor
+  when (length (cteColumns cte) > length names) $ throwIO (sqlError "42P10" ("WITH query \"" ++ name ++ "\" has " ++ show (length (plNames anchor)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+  working <- newIORef []
+  -- the self-reference: a materialized buffer over the current working table
+  let selfPlan = Plan names types (plColls anchor) (\m sink -> do
+        rows <- readIORef working
+        let go [] = pure ()
+            go (row : rest) = do
+              chargeN m costCteScanRow
+              c <- sink row
+              when c (go rest)
+        go rows) Nothing
+  selfRows <- newIORef Nothing
+  let selfDef = CteDef names types (plColls anchor) selfRows selfPlan 1 False
+  recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt
+  when (length (plTypes recPlan) /= length types) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
+  forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
+    let unified = either (const Nothing) Just (common at rt)
+        same = unified == Just at || (tKind rt == KUnknown)
+    unless same $ throwIO (typeMismatch ("recursive query \"" ++ name ++ "\" column " ++ show i ++ " has type " ++ typeName at ++ " in non-recursive term but type " ++ maybe (typeName rt) typeName unified ++ " overall"))
   rows <- newIORef Nothing
-  pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p 0) (qcCtes ctx)}
+  let run m sink = do
+        cached <- readIORef rows
+        result <- case cached of
+          Just rs -> pure rs
+          Nothing -> do
+            anchorRows <- collectPlan anchor m
+            let seed = if isAll then anchorRows else dedupRows [] anchorRows
+                loop acc seen work = do
+                  guard m
+                  if null work
+                    then pure (concat (reverse acc))
+                    else do
+                      writeIORef working work
+                      produced0 <- collectPlan recPlan m
+                      produced <- forM produced0 $ \row -> zipWithM (\v t -> castValue (Just m) v t) row types
+                      let fresh = if isAll then produced else dedupRows seen produced
+                      loop (fresh : acc) (if isAll then seen else seen ++ fresh) fresh
+            rs <- loop [seed] seed seed
+            writeIORef rows (Just rs)
+            pure rs
+        let go [] = pure ()
+            go (row : rest) = do
+              chargeN m costCteScanRow
+              c <- sink row
+              when c (go rest)
+        go result
+      plan = Plan names types (plColls anchor) run Nothing
+  pure ctx {qcCtes = M.insert name (CteDef names types (plColls anchor) rows plan 2 False) (qcCtes ctx)}
+  where
+    dedupRows seen = go seen []
+      where
+        go _ acc [] = reverse acc
+        go sn acc (r : rs)
+          | any (rowEqNull r) sn = go sn acc rs
+          | otherwise = go (r : sn) (r : acc) rs
+    rowEqNull a b = length a == length b && and (zipWith (\x y -> (isNull x && isNull y) || (not (isNull x) && not (isNull y) && valuesEqual x y)) a b)
+
+-- | The recursive term's FROM: the self-reference must be a direct relation, never inside a derived
+-- table or on the nullable side of an outer join (recursive-cte.md §6).
+checkFrom :: Name -> From -> IO ()
+checkFrom name f = case f of
+  FDerived b _ _ _ | refsInStatement name b > 0 -> throwIO (featureNotSupported "recursive reference in a derived table is not implemented")
+  FJoin l r kind _ _ _ -> do
+    let nullableRight = kind `elem` ["left", "full"]
+        nullableLeft = kind `elem` ["right", "full"]
+        refs side = refsInStatement name (SSelect emptySelectFrom {selFrom = [side]})
+    when ((nullableRight && refs r > 0) || (nullableLeft && refs l > 0)) $
+      throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within an outer join"))
+    checkFrom name l
+    checkFrom name r
+  FGrouped inner _ _ -> checkFrom name inner
+  _ -> pure ()
+  where
+    emptySelectFrom = Select [] Nothing [] Nothing Nothing False [] [] Nothing [] [] False
+
+-- | How many times a name appears as a FROM relation in a statement (cte.md §3's static count;
+-- an inner WITH that rebinds the name shadows it).
+refsInStatement :: Name -> Statement -> Int
+refsInStatement name st = case st of
+  SSelect sel -> sum (map fromRefs (selFrom sel)) + exprsRefs (selectExprs sel)
+  SValues rows _ _ _ -> exprsRefs (concat rows)
+  SSetOp a b _ _ -> refsInStatement name a + refsInStatement name b
+  SQueryTail b ords l o -> refsInStatement name b + exprsRefs (map oExpr ords ++ maybeToList l ++ maybeToList o)
+  SWith _ ctes body
+    | name `elem` map cteName ctes -> sum [refsInStatement name (cteBody c) | c <- takeWhile ((/= name) . cteName) ctes]
+    | otherwise -> sum (map (refsInStatement name . cteBody) ctes) + refsInStatement name body
+  SInsert {} -> maybe 0 (refsInStatement name) (insQuery st) + exprsRefs (concat (insRows st))
+  SUpdate {} -> sum (map fromRefs (updFrom st)) + exprsRefs (maybeToList (updWhere st) ++ map snd (updAssignments st))
+  SDelete {} -> sum (map fromRefs (delUsing st)) + exprsRefs (maybeToList (delWhere st))
+  _ -> 0
+  where
+    fromRefs f = case f of
+      FTable qn _ _ -> if length qn == 1 && last qn == name then 1 else 0
+      FJoin l r _ on _ _ -> fromRefs l + fromRefs r + exprsRefs (maybeToList on)
+      FDerived b _ _ _ -> refsInStatement name b
+      FFunction fc _ _ _ _ -> exprsRefs (fArgs fc)
+      FGrouped inner _ _ -> fromRefs inner
+      FJsonTable _ -> 0
+    exprsRefs = sum . map exprRefs
+    exprRefs e = case e of
+      Subquery b -> refsInStatement name b
+      Exists b -> refsInStatement name b
+      In x vs (Just b) _ -> exprRefs x + exprsRefs vs + refsInStatement name b
+      Quantified _ x _ a (Just b) -> exprRefs x + maybe 0 exprRefs a + refsInStatement name b
+      ArrayCtor vs (Just b) -> exprsRefs vs + refsInStatement name b
+      _ -> exprsRefs (children e)
+    selectExprs sel = map itemExpr (selItems sel) ++ maybeToList (selWhere sel) ++ selGroup sel ++ maybeToList (selHaving sel) ++ map oExpr (selOrder sel)
 
 -- | A query with ORDER BY / LIMIT / OFFSET over an arbitrary inner query (a parenthesized one).
 planTail :: QCtx -> Statement -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
@@ -472,6 +618,7 @@ planFrom ctx from = case from of
         when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
         let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
         pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] (plExplain (cdPlan cte)) IS.empty)
+        
       _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
             let temp = take 1 qn == ["temp"] && length qn > 1
             rowsAct <- if temp then pure (pure []) else cat ctx
@@ -534,8 +681,25 @@ planFrom ctx from = case from of
     pure rel
   FJsonTable _ -> throwIO (featureNotSupported "JSON_TABLE is not implemented yet")
 
+-- | A CTE reference: an inlined body runs in place; a materialized one runs once into its buffer and
+-- each reference charges cte_scan_row per buffered row (cost.md §3).
 runCte :: CteDef -> Meter -> ([Value] -> IO Bool) -> IO ()
-runCte cte m sink = plRun (cdPlan cte) m sink
+runCte cte m sink
+  | cdMaterialized cte = do
+      cached <- readIORef (cdRows cte)
+      rows <- case cached of
+        Just rs -> pure rs
+        Nothing -> do
+          rs <- collectPlan (cdPlan cte) m
+          writeIORef (cdRows cte) (Just rs)
+          pure rs
+      let go [] = pure ()
+          go (row : rest) = do
+            chargeN m costCteScanRow
+            c <- sink row
+            when c (go rest)
+      go rows
+  | otherwise = plRun (cdPlan cte) m sink
 
 -- | A full scan: the page block first (nodes + touched overflow pages + decompressions), then one
 -- storage_row_read per row at the top of the loop (cost.md §3).
