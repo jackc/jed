@@ -60,7 +60,7 @@ import qualified Data.ByteString as B
 import Data.IORef (IORef)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
-import Jed.Decimal (decFromInteger)
+import Jed.Decimal (Decimal (..), decFromInteger)
 import Jed.Encoding (encodeKey)
 import Jed.Compare (compareValues)
 import Jed.Expr
@@ -315,14 +315,24 @@ predSel e = case exFolded e of
       | op `elem` ["like", "ilike", "~", "~*", "similar"] -> if estIsNull x || estIsNull y then SZero else SFrac fracMatch
       | op `elem` ["not like", "not ilike", "!~", "!~*", "not similar"] -> if estIsNull x || estIsNull y then SZero else SNot (SFrac fracMatch)
     NColumn _ -> SFrac fracBoolean
-    NCall "=any" [_, arr] -> case arrayOperand arr of
+    NCall "=any" [x0, arr] -> case arrayOperand arr of
       ArrLiteral v | isNull v -> SZero
-      ArrLiteral v -> eqDisjunction [isNull x | x <- arrElems (arrOf v)]
+      -- an element no key of an integer column can equal (2.5) contributes nothing
+      ArrLiteral v -> eqDisjunction [isNull x || unmatchable (exType x0) x | x <- arrElems (arrOf v)]
       ArrCtor es | all (\x -> estLiteral x || isOuter x) es -> eqDisjunction (map estIsNull es)
       ArrUnknown -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
       _ -> SFrac fracOpaque
+    -- x <> ALL(array): a NULL array proves no row, an empty one keeps every row
+    NCall "<>all" [_, arr] -> case arrayOperand arr of
+      ArrLiteral v | isNull v -> SZero
+      ArrLiteral v | null (arrElems (arrOf v)) -> SAll
+      ArrLiteral v | any isNull (arrElems (arrOf v)) -> SZero
+      _ -> SFrac fracOpaque
     _ -> SFrac fracOpaque
   where
+    unmatchable t v = isInteger t && case vDatum v of
+      DDec (Decimal c sc) -> sc > 0 && c `mod` (10 ^ sc) /= 0
+      _ -> False
     eqDisjunction nulls = case [if n then SZero else SFrac fracEquality | n <- nulls] of
       [] -> SZero
       parts -> orSels parts
@@ -420,6 +430,11 @@ statKeyValue cs v
             KI32 -> (-2147483648, 2147483647)
             _ -> (toInteger (minBound :: Int64), toInteger (maxBound :: Int64))
        in if n < lo || n > hi then Nothing else Just (Value t (DInt (fromInteger n)))
+  -- a decimal element converts to an integer key when it is integral; otherwise no key equals it
+  | isInteger t, tKind (vType v) == KDecimal, DDec (Decimal c sc) <- vDatum v =
+      if sc <= 0
+        then statKeyValue cs (Value tI64 (DInt (fromInteger (c * 10 ^ negate sc))))
+        else if c `mod` (10 ^ sc) == 0 then statKeyValue cs (Value tI64 (DInt (fromInteger (c `div` (10 ^ sc))))) else Nothing
   | tKind t == tKind (vType v) = Just v {vType = t}
   | otherwise = Nothing
   where

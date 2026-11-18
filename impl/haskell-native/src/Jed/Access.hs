@@ -36,7 +36,7 @@ import Data.Ord (comparing)
 import Jed.Catalog
 import Jed.Compare (compareValues)
 import Jed.Casts (throwR)
-import Jed.Decimal (decFromInteger, decToIntegerExact)
+import Jed.Decimal (Decimal (..), decFromInteger, decToIntegerExact)
 import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Name)
@@ -637,6 +637,8 @@ rangeTermsSel t ts
           go (prior ++ [x]) rest (hasEq || tOp x == "=") (hasLo || tOp x `elem` [">", ">="]) (hasHi || tOp x `elem` ["<", "<="])
     outOfRange s = case literalValueOf s of
       Just v | isInteger t, isInteger (vType v), not (isNull v) -> let n = toInteger (intOf v) in n < intMin t || n > intMax t
+      -- a non-integral decimal equals no key of an integer column
+      Just v | isInteger t, not (isNull v), DDec (Decimal c sc) <- vDatum v -> sc > 0 && c `mod` (10 ^ sc) /= 0
       _ -> False
 
 foldEqPrefix :: Int -> Sel
