@@ -81,6 +81,7 @@ data Meter = Meter
   , mFrozen :: IORef Int -- ^ > 0: stage switches are ignored (a plan's repeated execution, explain.md §3)
   , mBindTrace :: IORef (Maybe [String]) -- ^ view re-validation: every column binding resolved (views.md §8)
   , mParamWidth :: IORef (M.Map Int (Int, Int)) -- ^ per integer $N: (widest context bits, bits its value needs) (api.md §5)
+  , mRefDepths :: IORef (M.Map String Int) -- ^ the statement text's deepest reference to each relation (views.md §4.1)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -105,6 +106,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef 0
     <*> newIORef 0
     <*> newIORef Nothing
+    <*> newIORef M.empty
     <*> newIORef M.empty
   where
     memoryLimitsDefault = limitsDefaultScalarBytes

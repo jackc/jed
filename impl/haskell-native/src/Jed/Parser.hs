@@ -6,6 +6,7 @@ module Jed.Parser
   , renderTokens
   , Parsed (..)
   , FromSpan (..)
+  , nestingOf
   , StarSpan (..)
   , parseSpans
   ) where
@@ -21,7 +22,7 @@ import Jed.Ast
 import Jed.Error
 import Jed.Lexer
 
-data PS = PS {psToks :: !(Array Int Token), psAt :: !Int, psDepth :: !Int, psCtes :: [Name], psSpans :: [FromSpan], psStars :: [StarSpan]}
+data PS = PS {psToks :: !(Array Int Token), psAt :: !Int, psDepth :: !Int, psMaxDepth :: !Int, psCtes :: [Name], psSpans :: [FromSpan], psStars :: [StarSpan]}
 
 -- | A `*` / `rel.*` select item's token span [from, to) within its SELECT (views.md §5).
 data StarSpan = StarSpan {ssSelect :: Select, ssItem :: Int, ssFrom :: Int, ssTo :: Int}
@@ -37,6 +38,7 @@ data FromSpan = FromSpan
   , fsList :: Maybe (Int, Int) -- ^ the alias list's '(' and ')' token indexes
   , fsListNames :: [Name]
   , fsCte :: Bool
+  , fsDepth :: Int -- ^ the nesting depth the reference is parsed at (views.md §4.1)
   }
 
 newtype P a = P {runP :: PS -> Either SqlError (a, PS)}
@@ -126,10 +128,20 @@ enter :: P ()
 enter = P $ \s ->
   if psDepth s + 1 > 256
     then Left (sqlError "54001" "statement too complex: nesting depth exceeds the maximum of 256")
-    else Right ((), s {psDepth = psDepth s + 1})
+    else Right ((), s {psDepth = psDepth s + 1, psMaxDepth = max (psDepth s + 1) (psMaxDepth s)})
 
 leave :: P ()
 leave = P $ \s -> Right ((), s {psDepth = psDepth s - 1})
+
+-- | The current nesting depth, and a set that enforces MAX_EXPR_DEPTH (cost.md §7).
+getDepth :: P Int
+getDepth = P $ \s -> Right (psDepth s, s)
+
+setDepth :: Int -> P ()
+setDepth d = P $ \s ->
+  if d > 256
+    then Left (sqlError "54001" "statement too complex: nesting depth exceeds the maximum of 256")
+    else Right ((), s {psDepth = d, psMaxDepth = max d (psMaxDepth s)})
 
 nested :: P a -> P a
 nested p = do
@@ -154,7 +166,7 @@ parseStatement :: String -> Result Statement
 parseStatement sql = do
   toks <- scan sql
   let arr = listArray (0, length toks - 1) toks
-  (st, s) <- runP top (PS arr 0 0 [] [] [])
+  (st, s) <- runP top (PS arr 0 0 0 [] [] [])
   let _ = s
   pure st
   where
@@ -169,19 +181,32 @@ parseExpression :: String -> Result Expr
 parseExpression sql = do
   toks <- scan sql
   let arr = listArray (0, length toks - 1) toks
-  (e, _) <- runP (expression 0 <* endP) (PS arr 0 0 [] [] [])
+  (e, _) <- runP (expression 0 <* endP) (PS arr 0 0 0 [] [] [])
   pure e
   where
     endP = do
       t <- peek
       unless (tKind t == TEnd) $ syntax ("syntax error at or near \"" ++ tText t ++ "\"")
 
+-- | The nesting facts of a text (views.md §4.1): the deepest level its parse reached and the depth
+-- of each relation reference (a CTE reference excluded). As a view body (@asBody@) the parse counts
+-- the body's own subquery level.
+nestingOf :: Bool -> String -> Maybe (Int, [(Name, Int)])
+nestingOf asBody sql = case scan sql of
+  Left _ -> Nothing
+  Right toks ->
+    let arr = listArray (0, length toks - 1) toks
+        p = if asBody then nested statement else statement
+     in case runP p (PS arr 0 0 0 [] [] []) of
+          Left _ -> Nothing
+          Right (_, s) -> Just (psMaxDepth s, [(last (fsName f), fsDepth f) | f <- psSpans s, not (fsCte f)])
+
 -- | Parse a stored query body and report its tokens and FROM table spans (in token order).
 parseSpans :: String -> Result (Statement, [Token], [FromSpan], [StarSpan])
 parseSpans sql = do
   toks <- scan sql
   let arr = listArray (0, length toks - 1) toks
-  (st, s) <- runP (statement <* endP) (PS arr 0 0 [] [] [])
+  (st, s) <- runP (statement <* endP) (PS arr 0 0 0 [] [] [])
   pure (st, toks, reverse (psSpans s), reverse (psStars s))
   where
     endP = do
@@ -320,18 +345,23 @@ queryStart = do
   t1 <- tokAt (n + 1)
   pure (tokIs "with" t || tokIs "select" t || (tokIs "values" t && tokIs "(" t1))
 
+-- | A query expression at the current depth (a statement's own query adds no level; a subquery,
+-- a parenthesized operand and each set-operation step do — cost.md §7).
 query :: P Statement
-query = nested $ do
+query = do
   w <- take' "with"
   if w
     then withClause
     else do
+      base <- getDepth
       first <- intersectQ
       let loop res = do
             u <- isAny ["union", "except"]
             if not u
-              then pure res
+              then setDepth base >> pure res
               else do
+                -- each chained UNION / EXCEPT is one more set-operation level
+                getDepth >>= setDepth . (+ 1)
                 k <- tText <$> advance
                 al <- take' "all"
                 unless al (() <$ take' "distinct")
@@ -383,12 +413,14 @@ foldTail result ord' lim off
 
 intersectQ :: P Statement
 intersectQ = do
+  base <- getDepth
   first <- queryOperand
   let loop res = do
         i <- take' "intersect"
         if not i
-          then pure res
+          then setDepth base >> pure res
           else do
+            getDepth >>= setDepth . (+ 1)
             al <- take' "all"
             unless al (() <$ take' "distinct")
             right <- queryOperand
@@ -401,7 +433,8 @@ queryOperand = do
   p <- take' "("
   if p
     then do
-      q <- query
+      -- each parenthesis around a query is one nesting level
+      q <- nested query
       expect ")"
       pure q
     else do
@@ -413,6 +446,10 @@ queryOperand = do
         | otherwise -> do
             t <- peek
             syntax ("syntax error at or near \"" ++ tText t ++ "\"")
+
+-- | A nested query (a scalar / EXISTS / IN subquery, a derived table, a view or CTAS body): one level.
+subquery :: P Statement
+subquery = nested readQuery
 
 readQuery :: P Statement
 readQuery = do
@@ -438,7 +475,7 @@ withClause = do
               nt <- take' "not"
               if nt then expect "materialized" >> pure (Just "not_materialized") else pure Nothing
         expect "("
-        body <- statement
+        body <- nested statement
         expect ")"
         unless (isQueryOrDml body) $ syntax "CTE requires query or data-modifying statement"
         search <- do
@@ -913,7 +950,7 @@ joined = do
   loop left
 
 source :: P From
-source = nested $ do
+source = do
   lateral <- take' "lateral"
   p <- take' "("
   if p
@@ -921,14 +958,15 @@ source = nested $ do
       sqs <- sourceQueryStart
       if sqs
         then do
-          q <- readQuery
+          q <- subquery
           expect ")"
           al <- sourceAlias
           cols <- optionalNames
           pure (FDerived q al cols lateral)
         else do
           when lateral $ syntax "LATERAL requires a query or table function"
-          inner <- joined
+          -- a parenthesized join group is one query-nesting level (grammar.md §15)
+          inner <- nested joined
           expect ")"
           case inner of
             FJoin {} -> pure ()
@@ -985,7 +1023,8 @@ source = nested $ do
               cols <- if isJust al then optionalNames else pure []
               listEnd <- getAt
               ctes <- P $ \st -> Right (psCtes st, st)
-              let sp = FromSpan tbl (nameEnd - 1) aliasEnd al (if listEnd > aliasEnd then Just (aliasEnd, listEnd - 1) else Nothing) cols (length tbl == 1 && head tbl `elem` ctes)
+              depthHere <- getDepth
+              let sp = FromSpan tbl (nameEnd - 1) aliasEnd al (if listEnd > aliasEnd then Just (aliasEnd, listEnd - 1) else Nothing) cols (length tbl == 1 && head tbl `elem` ctes) depthHere
               P $ \st -> Right ((), st {psSpans = sp : psSpans st})
               pure (FTable tbl al cols)
 
@@ -1141,7 +1180,7 @@ createView temporary replace recursive = do
         pure os
   expect "as"
   start <- getAt
-  q <- query
+  q <- nested query
   end <- getAt
   def0 <- sliceText start end
   chk <- do
@@ -1270,7 +1309,7 @@ createTable temporary = do
     then do
       qs <- queryStart
       unless qs $ syntax "expected query after AS"
-      q <- readQuery
+      q <- subquery
       w <- take' "with"
       wd <-
         if w
@@ -2108,10 +2147,31 @@ expression :: Int -> P Expr
 expression minimum' = expression' minimum' False
 
 expression' :: Int -> Bool -> P Expr
-expression' minimum' stopSimilar = nested $ do
+expression' minimum' stopSimilar = nested (exprBody minimum' stopSimilar)
+
+-- | A chain step's operand: the next precedence level down, with no nesting level of its own (the
+-- step itself took it).
+operand :: Int -> P Expr
+operand m = exprBody m False
+
+-- | Precedence climbing with cost.md §7's depth counting: each chained OR / AND / concat-family /
+-- additive / multiplicative / AT TIME ZONE / postfix step is one more level for the rest of its
+-- chain; a step at a lower precedence closes the higher levels' chains (their parse functions
+-- would have returned), and comparisons add none.
+exprBody :: Int -> Bool -> P Expr
+exprBody minimum' stopSimilar = do
+  base <- getDepth
   (left0, acc0) <- primaryA
-  let loop left compared = loopA left acc0 compared
-      loopA left accessible compared = do
+  let step p counts = do
+        let kept = [(q, c) | (q, c) <- counts, q <= p]
+            counts'
+              | p `elem` [10, 20, 37, 40, 50, 55, 80] = case lookup p kept of
+                  Just c -> (p, c + 1) : [x | x@(q, _) <- kept, q /= p]
+                  Nothing -> (p, 1) : kept
+              | otherwise = kept
+        setDepth (base + sum (map snd counts'))
+        pure counts'
+      loopA left accessible compared counts = do
         -- postfix level (80)
         postfixDone <-
           if 80 >= minimum'
@@ -2137,14 +2197,17 @@ expression' minimum' stopSimilar = nested $ do
                             else pure Nothing
             else pure Nothing
         case postfixDone of
-          Just l' -> loopA l' False compared
+          Just l' -> do
+            counts' <- step 80 counts
+            loopA l' False compared counts'
           Nothing -> do
             atz <- if 55 >= minimum' then (\a b c -> a && b && c) <$> is "at" <*> ahead 1 "time" <*> ahead 2 "zone" else pure False
             if atz
               then do
                 _ <- advance >> advance >> advance
-                z <- expression 56
-                loopA (call "timezone" [z, left]) False compared
+                counts' <- step 55 counts
+                z <- operand 56
+                loopA (call "timezone" [z, left]) False compared counts'
               else do
                 nt <- is "not"
                 nxtPred <- or <$> mapM (ahead 1) ["in", "between", "like", "ilike", "similar"]
@@ -2155,14 +2218,15 @@ expression' minimum' stopSimilar = nested $ do
                 let opText = tText op
                     prec = precedenceOf op
                 if
-                  | tokIs "similar" op && (stopSimilar || not simTo) -> pure left
-                  | prec < minimum' || prec < 0 -> pure left
+                  | tokIs "similar" op && (stopSimilar || not simTo) -> setDepth base >> pure left
+                  | prec < minimum' || prec < 0 -> setDepth base >> pure left
                   | otherwise -> do
                       when (prec == 35 && compared) $ syntax "syntax error: comparison operators do not associate"
                       setAt (a + if negated then 2 else 1)
+                      counts' <- step prec counts
                       l' <- infix' opText prec negated left
-                      loopA l' False (compared || prec == 35)
-  loop left0 False
+                      loopA l' False (compared || prec == 35) counts'
+  loopA left0 acc0 False []
 
 isField :: Expr -> Bool
 isField = \case
@@ -2214,7 +2278,7 @@ infix' op prec negated left = case op of
             if d
               then do
                 expect "from"
-                r <- expression (prec + 1)
+                r <- operand (prec + 1)
                 pure (Binary (if nt then "is not distinct from" else "is distinct from") left r)
               else do
                 tv <- isAny ["true", "false", "unknown"]
@@ -2226,9 +2290,9 @@ infix' op prec negated left = case op of
   "between" -> do
     sym <- take' "symmetric"
     unless sym (() <$ take' "asymmetric")
-    lo <- expression (prec + 1)
+    lo <- operand (prec + 1)
     expect "and"
-    hi <- expression (prec + 1)
+    hi <- operand (prec + 1)
     if sym
       then pure (Between left lo hi negated) >>= \b -> pure (call "$between_symmetric" [b])
       else pure (Between left lo hi negated)
@@ -2237,13 +2301,13 @@ infix' op prec negated left = case op of
     qs <- queryStart
     if qs
       then do
-        q <- readQuery
+        q <- subquery
         expect ")"
         pure (In left [] (Just q) negated)
       else do
         let loop n acc = do
               when (n == (1000 :: Int)) $ failP (sqlError "54001" "IN list exceeds the maximum of 1000 elements")
-              v <- expression (prec + 1)
+              v <- operand (prec + 1)
               more <- take' ","
               if more then loop (n + 1) (v : acc) else pure (reverse (v : acc))
         vs <- loop 0 []
@@ -2252,10 +2316,10 @@ infix' op prec negated left = case op of
   _
     | op `elem` ["like", "ilike", "similar"] -> do
         when (op == "similar") (expect "to")
-        pat <- expression' (prec + 1) False
+        pat <- exprBody (prec + 1) False
         esc <- do
           e <- take' "escape"
-          if e then Just <$> expression (prec + 1) else pure Nothing
+          if e then Just <$> operand (prec + 1) else pure Nothing
         if op == "similar"
           then do
             let p = call "similar_to_escape" (pat : maybe [] pure esc)
@@ -2273,15 +2337,15 @@ infix' op prec negated left = case op of
             (arr, sq) <-
               if qs
                 then do
-                  s <- readQuery
+                  s <- subquery
                   pure (Nothing, Just s)
                 else do
                   e <- expression 0
                   pure (Just e, Nothing)
             expect ")"
             pure (Quantified (normOp op) left (if qt == "some" then "any" else qt) arr sq)
-          else Binary (normOp op) left <$> expression (prec + 1)
-    | otherwise -> Binary op left <$> expression (prec + 1)
+          else Binary (normOp op) left <$> operand (prec + 1)
+    | otherwise -> Binary op left <$> operand (prec + 1)
   where
     normOp o = if o == "!=" then "<>" else o
 
@@ -2300,7 +2364,7 @@ primaryA = do
         eqs <- expressionQueryStart
         if eqs
           then do
-            q <- readQuery
+            q <- subquery
             expect ")"
             pure (Subquery q, True)
           else do
@@ -2335,13 +2399,13 @@ primaryWord t = do
   if
     | word "exists" && p1 -> do
         _ <- advance >> advance
-        q <- readQuery
+        q <- subquery
         expect ")"
         pure (Exists q)
     | word "array" && b1 -> advance >> arrayCtor
     | word "array" && p1 -> do
         _ <- advance >> advance
-        q <- readQuery
+        q <- subquery
         expect ")"
         pure (ArrayCtor [] (Just q))
     | word "row" && p1 -> do

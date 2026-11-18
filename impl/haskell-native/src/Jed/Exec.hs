@@ -87,7 +87,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -1634,12 +1634,19 @@ createView0 ctx snap st = do
       when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))
       pure snap'
 
+-- | Whether the view dependency graph reaches start again from cur: a search with one visited
+-- set for the whole walk, so each view is expanded once (a path-local set is exponential).
 viewCycle :: Snapshot -> Name -> Name -> [Name] -> Bool
-viewCycle snap start cur visited
-  | cur `elem` visited = False
-  | otherwise = case M.lookup cur (snViews snap) of
-      Nothing -> False
-      Just v -> or [d == start || viewCycle snap start d (cur : visited) | (1, d) <- viewDeps v]
+viewCycle snap start cur _ = go S.empty [cur]
+  where
+    go _ [] = False
+    go seen (n : rest)
+      | n `S.member` seen = go seen rest
+      | otherwise = case M.lookup n (snViews snap) of
+          Nothing -> go (S.insert n seen) rest
+          Just v ->
+            let ds = [d | (1, d) <- viewDeps v]
+             in start `elem` ds || go (S.insert n seen) (ds ++ rest)
 
 parseViewOptions :: [(Name, String)] -> IO Int
 parseViewOptions opts = foldM step 0 (zip [0 :: Int ..] opts)

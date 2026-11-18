@@ -70,6 +70,8 @@ runSql h sql args = do
       throwIO e
   env <- readIORef (dbEnv (hDb h))
   meter <- newMeter (sesCost (hSession h)) (stMaxCost st) (stMaxQueryMemory st) (stMaxScalarBytes st) (stZone st) env (stVariables st)
+  -- the depth of each relation reference in the text, read (lazily) at a view reference
+  writeIORef (mRefDepths meter) (maybe M.empty (M.fromListWith max . snd) (nestingOf False sql))
   let withCost act =
         act `catch` \(e :: SqlError) -> do
           c <- meterCost meter

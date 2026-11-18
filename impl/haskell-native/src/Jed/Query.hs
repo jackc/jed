@@ -35,6 +35,8 @@ import Control.Monad (foldM, forM, forM_, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
+import qualified Data.Set as S
+import qualified Data.Map.Lazy as ML
 import Data.Int (Int64)
 import Data.List (elemIndex, find, findIndex, intercalate, isPrefixOf, nub, sortBy, sortOn, zip4)
 import Data.Bits ((.&.), (.|.), xor)
@@ -59,6 +61,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues, windowRows)
 import Jed.Physical
+import Jed.Parser (nestingOf)
 import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
@@ -117,6 +120,7 @@ data QCtx = QCtx
   , qcViewBodies :: [(Name, Name)] -- ^ FROM aliases of view references that received a pushed conjunct (alias, view)
   , qcInlined :: [(Name, Name)] -- ^ (alias, CTE name): FROM aliases of CTE references planned as inlined bodies (EXPLAIN `CTE Scan`)
   , qcFkDefer :: Maybe (IORef [Snapshot -> IO ()]) -- ^ a data-modifying WITH's foreign-key checks, settled at its end (writable-cte.md §7)
+  , qcInView :: Bool -- ^ planning a view body (a reference here is not one written outside any view, views.md §4.1)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -438,6 +442,67 @@ planSearchCycle ctx cte names types mark = do
   recEs <- forM parts $ \(_, _, e) -> resolve rr e Nothing
   filt <- forM filterSyn $ \f -> resolve rr f Nothing
   pure (SearchCycle (length types) [n | (n, _, _) <- parts] addedTypes aFrame anchorEs rFrame recEs filt)
+
+-- | MAX_VIEW_EXPANSIONS (views.md §4.1, cost.md §7e): one view reference written outside any view
+-- body may expand to at most 1024 views, itself and every reference reached through it included,
+-- each counted once per reference. A structural count over the catalog (saturating past the limit).
+checkViewExpansions :: Snapshot -> Name -> IO ()
+checkViewExpansions snap name =
+  when (M.findWithDefault 1 name counts > maxViewExpansions) $
+    throwIO (sqlError "54001" ("statement too complex: view \"" ++ name ++ "\" expands to more than " ++ show maxViewExpansions ++ " views"))
+  where
+    views = snViews snap
+    -- a lazy map: each view's count is computed once, on demand, from its references' counts
+    counts = ML.map expansion views
+    expansion v =
+      let body = viewQuery v
+          candidates = S.toList (S.fromList [n | n <- relationNames body, M.member n views, isNothing (lookupTable snap n)])
+       in min (maxViewExpansions + 1) (1 + sum [toInteger (refsInStatement n body) * M.findWithDefault 1 n counts | n <- candidates])
+
+-- | The view nesting depth (views.md §4.1): a reference written at depth d plans its body at d, and
+-- `d + the body's expanded depth > MAX_EXPR_DEPTH` is 54001 — exactly when the statement with every
+-- view replaced by its parenthesized body would not parse.
+checkViewDepth :: QCtx -> Name -> IO ()
+checkViewDepth ctx name = do
+  refs <- readIORef (mRefDepths (qcMeter ctx))
+  let d = M.findWithDefault 0 name refs
+      views = snViews (qcSnapshot ctx)
+      -- per view: its body depth, or a reference's depth plus that view's expanded depth
+      expanded = ML.map (\v -> case nestingOf True (viewDefinition v) of
+        Nothing -> 0
+        Just (bodyDepth, rs) -> maximum (bodyDepth : [rd + ML.findWithDefault 0 rn expanded | (rn, rd) <- rs, M.member rn views])) views
+  when (d + ML.findWithDefault 0 name expanded > 256) $
+    throwIO (sqlError "54001" "statement too complex: nesting depth exceeds the maximum of 256")
+
+maxViewExpansions :: Integer
+maxViewExpansions = 1024
+
+-- | Every single-part relation name a statement's FROM items (at any depth) name, syntactically.
+relationNames :: Statement -> [Name]
+relationNames st = case st of
+  SSelect sel -> concatMap fromNames (selFrom sel) ++ exprNames (selectExprs sel)
+  SValues rows _ _ _ -> exprNames (concat rows)
+  SSetOp a b _ _ -> relationNames a ++ relationNames b
+  SQueryTail b ords l o -> relationNames b ++ exprNames (map oExpr ords ++ maybeToList l ++ maybeToList o)
+  SWith _ ctes body -> concatMap (relationNames . cteBody) ctes ++ relationNames body
+  _ -> []
+  where
+    fromNames f = case f of
+      FTable qn _ _ -> [last qn]
+      FJoin l r _ on _ _ -> fromNames l ++ fromNames r ++ exprNames (maybeToList on)
+      FDerived b _ _ _ -> relationNames b
+      FFunction fc _ _ _ _ -> exprNames (fArgs fc)
+      FGrouped inner _ _ -> fromNames inner
+      FJsonTable _ -> []
+    exprNames = concatMap exprName
+    exprName e = case e of
+      Subquery b -> relationNames b
+      Exists b -> relationNames b
+      In x vs (Just b) _ -> exprName x ++ exprNames vs ++ relationNames b
+      Quantified _ x _ a (Just b) -> exprName x ++ maybe [] exprName a ++ relationNames b
+      ArrayCtor vs (Just b) -> exprNames vs ++ relationNames b
+      _ -> exprNames (children e)
+    selectExprs sel = map itemExpr (selItems sel) ++ maybeToList (selWhere sel) ++ selGroup sel ++ maybeToList (selHaving sel) ++ map oExpr (selOrder sel)
 
 -- | The recursive term's FROM: the self-reference must be a direct relation, never inside a derived
 -- table or on the nullable side of an outer join (recursive-cte.md §6).
@@ -993,11 +1058,12 @@ planFrom ctx from = case from of
             throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
           Just v -> do
             recordDep ctx 1 name
+            unless (qcInView ctx) $ checkViewDepth ctx name >> checkViewExpansions (qcSnapshot ctx) name
             -- re-validation traces only the dependent's own bindings, not a referenced view's body
             let mm = qcMeter ctx
             saved <- readIORef (mBindTrace mm)
             writeIORef (mBindTrace mm) Nothing
-            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v) `finallyIO` writeIORef (mBindTrace mm) saved
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInView = True} (viewQuery v) `finallyIO` writeIORef (mBindTrace mm) saved
             let label = fromMaybe name alias
                 n = length (viewColumns v)
                 names0 = map vcName (viewColumns v)
@@ -1014,10 +1080,11 @@ planFrom ctx from = case from of
     p <- case viewBody of
       Just vname -> do
         recordDep ctx 1 vname
+        unless (qcInView ctx) $ checkViewDepth ctx vname >> checkViewExpansions (qcSnapshot ctx) vname
         let mm = qcMeter ctx
         saved <- readIORef (mBindTrace mm)
         writeIORef (mBindTrace mm) Nothing
-        planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = []} st `finallyIO` writeIORef (mBindTrace mm) saved
+        planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = [], qcInView = True} st `finallyIO` writeIORef (mBindTrace mm) saved
       Nothing -> planStatement ctx st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
