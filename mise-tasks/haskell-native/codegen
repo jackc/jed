@@ -84,6 +84,19 @@ body = header.call("Keywords", "spec/grammar/pg_keywords.toml")
 body += "-- | PostgreSQL keywords quote_ident double-quotes (every non-unreserved keyword).\nquotedKeywords :: [String]\nquotedKeywords =\n  #{list.call(keywords)}\n"
 outputs["Keywords.hs"] = body
 
+fmt = TomlRB.load_file(File.join(spec, "types/formatting.toml"))
+body = header.call("Formatting", "spec/types/formatting.toml")
+body += "-- | DCH_suff: (name, id, prefix?)\nfmtSuffixes :: [(String, String, Bool)]\nfmtSuffixes =\n  [ " +
+  fmt.fetch("suffixes").map { |x| "(#{q.call(x.fetch('name'))}, #{q.call(x.fetch('id'))}, #{x.fetch('type') == 'prefix' ? 'True' : 'False'})" }.join("\n  , ") + "\n  ]\n\n"
+body += "-- | DCH_keywords in table order: (name, id, is_digit, date_mode)\ndchKeywords :: [(String, String, Bool, String)]\ndchKeywords =\n  [ " +
+  fmt.fetch("dch").map { |x| "(#{q.call(x.fetch('name'))}, #{q.call(x.fetch('id'))}, #{x.fetch('is_digit') ? 'True' : 'False'}, #{q.call(x.fetch('date_mode'))})" }.join("\n  , ") + "\n  ]\n\n"
+body += "-- | NUM_keywords in table order: (name, id)\nnumKeywords :: [(String, String)]\nnumKeywords =\n  [ " +
+  fmt.fetch("num").map { |x| "(#{q.call(x.fetch('name'))}, #{q.call(x.fetch('id'))})" }.join("\n  , ") + "\n  ]\n"
+fmt.fetch("words").each do |k, v|
+  body += "\nword#{camel.call(k).sub(/^./, &:upcase)} :: [String]\nword#{camel.call(k).sub(/^./, &:upcase)} = #{list.call(v)}\n"
+end
+outputs["Formatting.hs"] = body
+
 stale = []
 outputs.each do |name, content|
   path = File.join(out_dir, name)

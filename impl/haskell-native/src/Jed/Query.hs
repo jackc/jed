@@ -63,6 +63,7 @@ import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
 import Jed.JsonTypes (Json (..), JsonPath)
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
+import Jed.FormatOps (formatCall)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
@@ -365,7 +366,8 @@ baseHooks ctx h =
                 case z of
                   Just e -> pure (Just e)
                   Nothing -> do
-                    w <- temporalCall r f
+                    fo <- formatCall r f
+                    w <- maybe (temporalCall r f) (pure . Just) fo
                     case w of
                       Just e -> pure (Just e)
                       Nothing -> do

@@ -6,6 +6,7 @@ module Jed.Functions
   ( scalarCall
   , normalizeNamed
   , callOrigins
+  , decPower
   ) where
 
 import Control.Exception (throwIO)
