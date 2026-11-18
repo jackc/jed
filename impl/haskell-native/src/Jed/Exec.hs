@@ -675,8 +675,14 @@ createTable ctx snap st = do
           pure t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])}) tbl1 [c | c <- ctConstraints st, conKind c == "exclude"]
       let tbl1 = tbl1x
       -- CHECK constraints
-      checks <- fmap concat . forM [c | c <- tableCons, conKind c == "check"] $ \c -> case conExpr c of
+      -- column CHECKs come first (an auto-derived name is assigned before a later explicit one)
+      let colChecks = concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c == "check"] | d <- defs]
+          checkCons = colChecks ++ [c | c <- ctConstraints st, conKind c == "check"]
+      checks <- fmap concat . forM checkCons $ \c -> case conExpr c of
         Just (Stored txt e) -> do
+          -- structural rejections before any name resolves: a subquery (0A000), a parameter (42P02)
+          when (hasSubquery e) $ throwIO (featureNotSupported "cannot use subquery in check constraint")
+          forM_ (paramsIn e) $ \i -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
           cframe <- newFrame
           cr <- newResolver [] (tableBindings tbl1 Nothing) cframe Nothing (queryHooks ctx) (Just (qcMeter ctx))
           ce <- resolve cr e (Just tBool)
@@ -909,11 +915,21 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
     alterViewColumn v a = case (aaAction a, aaName a) of
       ("set_default", Just c) -> do
         unless (c `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" does not exist"))
+        -- validated as a table column default is, against the view column's type (views.md §16)
+        forM_ (aaExpr a) $ \ex -> do
+          inits <- newIORef []
+          deps <- newIORef []
+          p <- unmetered m (planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = deps} (viewQuery v))
+          let k = length (takeWhile (/= c) (map vcName (viewColumns v)))
+          r <- plainResolver ctx
+          when (k < length (plTypes p)) $ () <$ columnDefault r ex (plTypes p !! k)
         let txt = case aaExpr a of
               Just (Stored t e) | not (isNullLit e) -> Just t
               _ -> Nothing
         pure v {viewColumns = [if vcName vc == c then vc {vcDefault = txt} else vc | vc <- viewColumns v]}
-      ("drop_default", Just c) -> pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Nothing} else vc | vc <- viewColumns v]}
+      ("drop_default", Just c) -> do
+        unless (c `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" does not exist"))
+        pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Nothing} else vc | vc <- viewColumns v]}
       ("set_option", Just n) -> do
         bits <- parseViewOptions [(n, fromMaybe "true" (aaNewName a))]
         if n == "check_option"
@@ -1582,6 +1598,22 @@ alterSequence ctx snap name ifExists newName opts = do
         sq <- sequenceDefinition (resolveType r) name (Just prev) opts
         seqInstall (qcSeq ctx) sq
         pure snap {snSequences = M.insert name sq (snSequences snap)}
+
+-- | Whether an expression holds a subquery anywhere (syntactically).
+hasSubquery :: Expr -> Bool
+hasSubquery e = case e of
+  Subquery _ -> True
+  Exists _ -> True
+  In _ _ (Just _) _ -> True
+  Quantified _ _ _ _ (Just _) -> True
+  ArrayCtor _ (Just _) -> True
+  _ -> any hasSubquery (children e)
+
+-- | The bind parameters an expression names, in order.
+paramsIn :: Expr -> [Int]
+paramsIn e = case e of
+  Param i -> [i]
+  _ -> concatMap paramsIn (children e)
 
 -- | Rewrite a stored default's sequence references: a `'old'` literal that is the first argument of
 -- nextval / currval / setval (whatever the spacing) becomes `'new'`.
