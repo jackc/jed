@@ -702,7 +702,7 @@ planFrom ctx from = case from of
             let run m sink = plRun p m (\row -> sink (take n row))
             pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
-  FDerived st alias cols _ -> do
+  FDerived st alias cols lat -> do
     p <- planStatement ctx st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
@@ -710,7 +710,7 @@ planFrom ctx from = case from of
     -- a bare VALUES body is the Values relation itself: no projection of its own (cost.md §3)
     (run, node) <- case st of
       SValues rows [] Nothing Nothing -> do
-        (_, _, r) <- planValuesRel ctx {qcOuter = Nothing} rows
+        (_, _, r) <- planValuesRel (if lat then ctx else ctx {qcOuter = Nothing}) rows
         let k = fromIntegral (length rows)
         pure (r, Just (leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})))
       _ -> pure (plRun p, plExplain p)
@@ -777,7 +777,14 @@ scanTable t m sink = do
 planJoin :: QCtx -> From -> From -> String -> Maybe Expr -> [Name] -> Bool -> IO Rel
 planJoin ctx l r kind on using natural = do
   left <- planFrom ctx l
-  right <- planFrom ctx r
+  -- a LATERAL right side sees the left side; under RIGHT / FULL that reference is 42P10
+  right <-
+    if hasLateral r
+      then do
+        lframe <- newFrame
+        lr <- newResolver (qcArgs ctx) (relBindings left) lframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        planFrom (nestedCtx ctx (if kind `elem` ["right", "full"] then lr {rForbidden = IS.fromList [0 .. length (relBindings left) - 1]} else lr)) r
+      else planFrom ctx r
   let lb = relBindings left
       rb = relBindings right
       nl = length lb
@@ -1531,6 +1538,7 @@ planMultiFrom :: QCtx -> Frame -> [From] -> [(String, Maybe Expr, [Name], Bool)]
 planMultiFrom ctx frame froms edgeSyn = do
   let planLeaf = planLeafWith ctx
   srfLateral <- newIORef IS.empty
+  lateralTouched <- newIORef IS.empty
   relsRef <- newIORef []
   let
       -- the right side of a RIGHT / FULL join sees only the comma items before that join chain; a
@@ -1545,7 +1553,7 @@ planMultiFrom ctx frame froms edgeSyn = do
         sr <- mk visible
         (rl, lat) <-
           planIt sr `catch` \(e :: SqlError) ->
-            if errCode e == "42P01" && length visible < length prior
+            if errCode e `elem` ["42P01", "42703"] && length visible < length prior
               then do
                 sr' <- mk prior
                 ok <- (Just <$> planIt sr') `catch` \(_ :: SqlError) -> pure Nothing
@@ -1554,11 +1562,21 @@ planMultiFrom ctx frame froms edgeSyn = do
                   Nothing -> throwIO e
               else throwIO e
         when lat $ modifyIORef' srfLateral (IS.insert fi)
+        -- a lateral source's reads of earlier items are touched columns of those items
+        touched sr >>= \tc -> modifyIORef' lateralTouched (IS.union tc)
         modifyIORef' relsRef (rl :)
         pure rl
   rels <- forM (zip [0 :: Int ..] froms) $ \(fi, f) -> case f of
     FFunction fc alias cols defs _ -> lateralItem fi (\sr -> planSrf sr fc alias cols defs)
     FJsonTable jt -> lateralItem fi (`planJsonTable` jt)
+    -- a LATERAL derived table (or a parenthesized join holding one) sees the FROM items before it
+    -- as an outer scope; it re-runs per left row when it reads them
+    _ | fi > 0 && (hasLateral f || implicitLateral f) -> lateralItem fi $ \sr -> do
+          corr <- newIORef False
+          let sr' = sr {rOnCorrelated = writeIORef corr True >> rOnCorrelated sr}
+          rl <- planLeafWith (nestedCtx ctx sr') f
+          c <- readIORef corr
+          pure (rl, c)
     _ -> do
       rl <- planLeaf f
       modifyIORef' relsRef (rl :)
@@ -1629,7 +1647,8 @@ planMultiFrom ctx frame froms edgeSyn = do
       ins = [li {liBindings = bs, liLateral = IS.member i lateralSet} | (i, li, bs) <- zip3 [0 ..] (map leafIn (zip rels froms)) leafBindings]
       combined = Rel allBindings (\_ _ -> pure ()) Nothing (concatMap relLabels rels) Nothing IS.empty
   ot <- readIORef onTouched
-  pure (combined {relTouched = ot}, ins, preds, edges)
+  lt <- readIORef lateralTouched
+  pure (combined {relTouched = IS.union ot lt}, ins, preds, edges)
 
 -- | Resolve ORDER BY keys: an ordinal or output label binds the projection, else an input
 -- expression (grammar.md §10).
@@ -3780,3 +3799,23 @@ recordSrf r fname defs args = do
                 () <$ emitRow m sink row
   _ <- pure width
   pure (cols, True, gen)
+
+-- | A FROM item that is, or holds inside a parenthesized join, a LATERAL derived table.
+hasLateral :: From -> Bool
+hasLateral f = case f of
+  FDerived _ _ _ lat -> lat
+  FGrouped inner _ _ -> hasLateral inner
+  FJoin l r _ _ _ _ -> hasLateral l || hasLateral r
+  _ -> False
+
+-- | A join holding an implicitly lateral source (an SRF or JSON_TABLE) on a non-leading side.
+implicitLateral :: From -> Bool
+implicitLateral f = case f of
+  FGrouped inner _ _ -> implicitLateral inner
+  FJoin l r _ _ _ _ -> implicitLateral l || isImplicit l || isImplicit r || implicitLateral r
+  _ -> False
+  where
+    isImplicit x = case x of
+      FFunction {} -> True
+      FJsonTable _ -> True
+      _ -> False
