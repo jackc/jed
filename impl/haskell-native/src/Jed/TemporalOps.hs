@@ -36,6 +36,7 @@ import qualified Data.ByteString as B
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
 import Data.IORef (atomicModifyIORef')
 import Data.Word (Word8)
+import qualified Data.Map.Strict as M
 
 intervalRange :: SqlError
 intervalRange = sqlError "22008" "interval out of range"
@@ -345,6 +346,52 @@ temporalCall r f = case fName f of
       operation m
       t <- if n == "clock_timestamp" then envClock (mEnv m) else statementTime m
       pure (Value tTimestamptz (DTs t))) {exNode = NCall n []}
+  n | n `elem` ["num_nulls", "num_nonnulls"] -> do
+    -- VARIADIC "any" (array-functions.md §12): the spread form counts its arguments, the
+    -- VARIADIC-array form its flattened elements (NULL whole array -> NULL); one operator_eval
+    let wantNull = n == "num_nulls"
+        count vs = vInt tI32 (fromIntegral (length [() | v <- vs, isNull v == wantNull]))
+    case fArgs f of
+      [Unary "variadic" a] -> do
+        x <- resolve r a Nothing
+        unless (tKind (exType x) == KArray) $ throwIO (sqlError "42804" "VARIADIC argument must be an array")
+        pure . Just $ (mkExpr tI32 $ \m -> do
+          operation m
+          v <- exRun x m
+          pure (if isNull v then nullOf tI32 else count (arrElems (arrOf v)))) {exNode = NCall n [x]}
+      [] -> throwIO (undefinedFunction ("function " ++ n ++ "() does not exist"))
+      as | any isNamed as -> throwIO (undefinedFunction ("function " ++ n ++ " does not exist for named arguments"))
+      as -> do
+        when (any isVariadicArg as) $ throwIO (syntaxError "VARIADIC argument must be last")
+        xs <- mapM (\a -> resolve r a Nothing) as
+        pure . Just $ (mkExpr tI32 $ \m -> do
+          operation m
+          vs <- mapM (\e -> exRun e m) xs
+          pure (count vs)) {exNode = NCall n xs}
+  "current_setting" -> do
+    -- session variables (session.md §6.1): a dotted, case-folded name; unset is 42704 unless
+    -- missing_ok; STABLE and null-propagating
+    args <- forM (zip [0 :: Int ..] (fArgs f)) $ \(i, a) -> resolve r a (Just (if i == 0 then tText else tBool))
+    let okKinds = case map (tKind . exType) args of
+          [k] -> k `elem` [KText, KUnknown]
+          [k, b] -> k `elem` [KText, KUnknown] && b `elem` [KBool, KUnknown]
+          _ -> False
+    unless okKinds $ throwIO (undefinedFunction ("function current_setting(" ++ joinC (map (typeName . exType) args) ++ ") does not exist"))
+    pure . Just $ (mkExpr tText $ \m -> do
+      operation m
+      vs <- mapM (\e -> exRun e m) args
+      if any isNull vs
+        then pure (nullOf tText)
+        else do
+          let name = map toLower (textOf (head vs))
+              missingOk = case vs of
+                [_, b] -> boolOf b
+                _ -> False
+          case M.lookup name (mVariables m) of
+            Just v -> pure (vText v)
+            Nothing
+              | missingOk -> pure (nullOf tText)
+              | otherwise -> throwIO (sqlError "42704" ("unrecognized configuration parameter \"" ++ textOf (head vs) ++ "\""))) {exNode = NCall "current_setting" args}
   n | n `elem` ["uuidv4", "gen_random_uuid"] -> do
     unless (null (fArgs f)) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
     pure . Just $ (mkExpr tUuid $ \m -> do
@@ -790,3 +837,13 @@ strLit e = case e of
   Stored _ x -> strLit x
   _ -> False
 
+
+isVariadicArg :: Expr -> Bool
+isVariadicArg e = case e of
+  Unary "variadic" _ -> True
+  _ -> False
+
+isNamed :: Expr -> Bool
+isNamed e = case e of
+  NamedArg _ _ -> True
+  _ -> False

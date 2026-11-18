@@ -16,12 +16,13 @@ module Jed.Arrays
   , concatArrays
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (catch, throwIO)
 import Control.Monad (forM, unless, when)
 import Data.IORef
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Ast
+import Jed.AstUtil (isAdaptable)
 import Jed.Casts
 import Jed.Compare (compareValues)
 import Jed.Error
@@ -338,6 +339,7 @@ arrayCat t a b
 -- | The array function surface (array-functions.md §3, §8.2, §15); Nothing for other names.
 arrayCall :: Resolver -> FuncCall -> IO (Maybe Expression)
 arrayCall r f
+  | name == "width_bucket", [opE, arrE] <- fArgs f = Just <$> widthBucketArray r opE arrE
   | name `elem` ["array_ndims", "cardinality", "array_dims"] = one $ \a -> do
       t <- pure (case name of "array_dims" -> tText; _ -> tI32)
       requireArray a
@@ -557,3 +559,68 @@ isDecimalDatum :: Value -> Bool
 isDecimalDatum v = case vDatum v of
   DDec _ -> True
   _ -> False
+
+-- | width_bucket(operand, thresholds) (array-functions.md §14): the count of thresholds <= operand
+-- by binary search over an assumed-sorted one-dimensional array; one operator_eval per step plus
+-- the comparison's own work.
+widthBucketArray :: Resolver -> Expr -> Expr -> IO Expression
+widthBucketArray r opE arrE = do
+  when (isNullLiteral opE && isNullLiteral arrE) $ throwIO (sqlError "42P18" "could not determine polymorphic type because input has type unknown")
+  (x, arr) <-
+    if (isNullLiteral opE || isAdaptable opE) && not (isNullLiteral arrE)
+      then do
+        a <- resolve r arrE Nothing
+        x <- resolve r opE (tElement (exType a))
+        pure (x, a)
+      else do
+        x <- resolve r opE Nothing
+        -- a bare ARRAY[…] / literal adapts to the operand's type when it can (anycompatible)
+        a <-
+          if isNullLiteral arrE || adaptableArray arrE
+            then resolve r arrE (Just (tArray (exType x))) `catch` \(_ :: SqlError) -> resolve r arrE Nothing
+            else resolve r arrE Nothing
+        pure (x, a)
+  let missing = undefinedFunction ("function width_bucket(" ++ typeName (exType x) ++ ", " ++ typeName (exType arr) ++ ") does not exist")
+  unless (tKind (exType arr) == KArray && tKind (exType x) /= KArray) $ throwIO missing
+  let et = fromMaybe tUnknown (tElement (exType arr))
+  either (const (throwIO missing)) pure (compatible (exType x) et)
+  either (const (throwIO missing)) pure (requireComparable et)
+  when (tKind et `elem` [KJson, KJsonpath]) $ throwIO missing
+  coll <- throwR (collComparison (exColl x) (exColl arr) >>= collRequire)
+  collation <- case rMeter r of
+    Just m -> throwR (envCollationM m coll)
+    Nothing -> pure Nothing
+  pure . (\e -> e {exNode = NCall "width_bucket" [x, arr]}) . mkExpr tI32 $ \m -> do
+    operation m
+    xv <- exRun x m
+    if isNull xv
+      then pure (nullOf tI32)
+      else do
+        av <- exRun arr m
+        if isNull av
+          then pure (nullOf tI32)
+          else do
+            let a = arrOf av
+            when (length (arrDims a) > 1) $ throwIO (sqlError "2202E" "thresholds must be one-dimensional array")
+            when (any isNull (arrElems a)) $ throwIO (sqlError "22004" "thresholds array must not contain NULLs")
+            let es = arrElems a
+                n = length es
+                nanOperand = case vDatum xv of
+                  DFloat d -> isNaN d
+                  _ -> False
+                cmp p q = if isDecimalDatum p || isDecimalDatum q then compareM m p q else collatedCompare m collation p q
+                search lo hi
+                  | lo >= hi = pure lo
+                  | otherwise = do
+                      let mid = (lo + hi) `div` 2
+                      operation m
+                      o <- cmp xv (es !! mid)
+                      if o == LT then search lo mid else search (mid + 1) hi
+            res <- if nanOperand then pure n else search 0 n
+            pure (vInt tI32 (fromIntegral res))
+  where
+    adaptableArray e = case e of
+      ArrayCtor _ _ -> True
+      Lit LString _ -> True
+      Param _ -> True
+      _ -> False

@@ -19,6 +19,8 @@ module Jed.Resolve
   , numericType
   , requireComparable
   , compareM
+  , collatedCompare
+  , envCollationM
   , widenFloat
   , negateBool
   , parseIntegerLiteral
@@ -197,7 +199,7 @@ constantSyntax = \case
   Binary _ a b -> constantSyntax a && constantSyntax b
   Between s l h _ -> constantSyntax s && constantSyntax l && constantSyntax h
   In s vs Nothing _ -> constantSyntax s && all constantSyntax vs
-  Call f -> all constantSyntax (fArgs f) && fName f `notElem` ["now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval"]
+  Call f -> all constantSyntax (fArgs f) && fName f `notElem` ["now", "clock_timestamp", "current_timestamp", "current_date", "localtimestamp", "uuidv4", "gen_random_uuid", "uuidv7", "nextval", "setval", "currval", "lastval", "current_setting"]
   Conditional i arms o -> maybe True constantSyntax i && all (constantSyntax . fst) arms && all (constantSyntax . snd) arms && constantSyntax o
   _ -> False
 
@@ -661,7 +663,7 @@ unary' r op v = do
                     | op == "is not false" -> vBool (isNull x || boolOf x)
                     | otherwise -> nullOf tBool
           when (op `notElem` ["not", "is null", "is unknown", "is not null", "is not unknown", "is true", "is false", "is not true", "is not false"]) $
-            throwIO (featureNotSupported ("unary operator " ++ op ++ " is not implemented"))
+            throwIO (if op == "variadic" then undefinedFunction "function does not exist for a VARIADIC argument" else featureNotSupported ("unary operator " ++ op ++ " is not implemented"))
           foldWith r e {exNode = NAdmitted (if op == "not" then "not" else if "null" `isSuffix` op then (if "not" `isPrefixOf` drop 3 op then "isnotnull" else "isnull") else "isbool") [operand]}
   where
     isSuffix a b = reverse a `isPrefixOf` reverse b

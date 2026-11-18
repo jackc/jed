@@ -66,7 +66,7 @@ import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
 import Jed.JsonPathEval (pathBinary, pathCall, pathSrf)
-import Jed.SqlJson (jsonSqlCall, ResolvedBehavior (..), resolvePassing, passingItems, resolveBehavior, applyBehavior, contextJson, isSqlJsonError, jsonColumnValue)
+import Jed.SqlJson (coerceJsonItem, jsonSqlCall, ResolvedBehavior (..), resolvePassing, passingItems, resolveBehavior, applyBehavior, contextJson, isSqlJsonError, jsonColumnValue)
 import Jed.JsonPathEval (PathRun (..), runPath, chargeCompile)
 import qualified Jed.JsonPathEval as JPE
 import Jed.Arrays
@@ -729,10 +729,10 @@ planFrom ctx from = case from of
             names = cols ++ drop (length cols) (map bName visible)
             rename = M.fromList (zip [i | (i, b) <- zip [0 :: Int ..] bs0, not (hidden b)] names)
         pure rel {relBindings = [if hidden b then b {bQualifier = ["$hidden" ++ show i]} else b {bQualifier = [a], bName = rename M.! i, bQualifiedOnly = False} | (i, b) <- zip [0 ..] bs0], relLabels = [a], relTable = Nothing}
-  FFunction fc alias cols _ _ -> do
+  FFunction fc alias cols defs _ -> do
     frame <- newFrame
     r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
-    (rel, _) <- planSrf r fc alias cols
+    (rel, _) <- planSrf r fc alias cols defs
     pure rel
   FJsonTable jt -> do
     frame <- newFrame
@@ -1081,13 +1081,21 @@ flattenFrom (f : fs) = do
 -- | A FROM-clause set-returning function (functions.md §10, grammar.md §35): a computed relation
 -- charging one generated_row per element at the source. Returns whether its arguments read a
 -- sibling column (an implicitly LATERAL call).
-planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> IO (Rel, Bool)
-planSrf r fc alias cols = do
+planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> [ColumnDef] -> IO (Rel, Bool)
+planSrf r fc alias cols defs = do
   let fname = fName fc
+      recordFn = fname `elem` ["json_to_record", "jsonb_to_record", "json_to_recordset", "jsonb_to_recordset"]
+      populateFn = fname `elem` ["json_populate_record", "jsonb_populate_record", "json_populate_recordset", "jsonb_populate_recordset"]
+  -- a column-definition list belongs only to a record-returning function, which requires one
+  -- (json-table.md §1)
+  when (not (null defs) && not recordFn && fname /= "unnest") $ throwIO (syntaxError "a column definition list is only allowed for functions returning \"record\"")
+  when (null defs && recordFn) $ throwIO (syntaxError "a column definition list is required for functions returning \"record\"")
   before <- touched r
   psrf <- pathSrf r fc
   args <- case (psrf, jsonSrfArg fname) of
     (Just (pargs, _), _) -> pure pargs
+    _ | recordFn -> mapM (\a -> resolve r a (Just (if take 5 fname == "jsonb" then tJsonb else tJson))) (fArgs fc)
+    _ | populateFn -> forM (zip [0 :: Int ..] (fArgs fc)) $ \(i, a) -> resolve r a (if i == 1 then Just (if take 5 fname == "jsonb" then tJsonb else tJson) else Nothing)
     (_, Just t) -> mapM (\a -> resolve r a (Just t)) (fArgs fc)
     _ -> mapM (\a -> resolve r a Nothing) (fArgs fc)
   after <- touched r
@@ -1098,8 +1106,58 @@ planSrf r fc alias cols = do
     "generate_series" -> do
       (n, t, g) <- seriesGenerator args
       pure ([(n, t)], False, \m vals emit -> g m vals (\v -> emit [v]))
+    "unnest" | not (null defs) -> do
+      -- unnest(record[]) with a column-definition list (composite.md §13)
+      when (length args /= 1) $ throwIO (syntaxError "a column definition list is only allowed for functions returning \"record\"")
+      let at = exType (head args)
+          et = fromMaybe tUnknown (tElement at)
+      unless (tKind at == KArray && tKind et == KRecord) $
+        throwIO (syntaxError (if tKind et == KComposite then "a column definition list is redundant for a function returning a named composite type" else "a column definition list is only allowed for functions returning \"record\""))
+      cs <- forM defs $ \d -> (,) (cdName d) <$> resolveType r (cdType d)
+      let names = map fst cs
+      forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
+      let fieldTs = map fieldType (tFields et)
+          -- integer widths interchange; a type modifier is accepted and not enforced
+          sameShape a b
+            | isInteger a || isInteger b = isInteger a && isInteger b
+            | tKind a == KArray && tKind b == KArray = case (tElement a, tElement b) of
+                (Just x, Just y) -> sameShape x y
+                _ -> False
+            | tKind a /= tKind b = False
+            | tKind a `elem` [KComposite, KRange, KRecord, KArray] = typeName a == typeName b
+            | otherwise = True
+      unless (length fieldTs == length cs && and (zipWith sameShape fieldTs (map snd cs))) $
+        throwIO (sqlError "42804" "function return row and query-specified return row do not match")
+      let conv m t v
+            | isNull v = pure (nullOf t)
+            | isInteger t = do
+                let n = toInteger (intOf v)
+                when (n < intMinOf t || n > intMaxOf t) $ throwIO (sqlError "22003" ("value out of range for type " ++ typeName t))
+                pure v {vType = t}
+            | otherwise = castValue (Just m) v t
+          intMinOf t = case tKind t of
+            KI16 -> -32768
+            KI32 -> -2147483648
+            _ -> toInteger (minBound :: Int64)
+          intMaxOf t = case tKind t of
+            KI16 -> 32767
+            KI32 -> 2147483647
+            _ -> toInteger (maxBound :: Int64)
+      pure (cs, True, \m vals emit -> do
+        let av = head vals
+        unless (isNull av) $ do
+          let go [] = pure ()
+              go (e : rest) = do
+                guard m
+                chargeN m costGeneratedRow
+                row <- if isNull e then pure [nullOf t | (_, t) <- cs] else zipWithM (\(_, t) v -> conv m t v) cs (rowOf e)
+                c <- emit row
+                when c (go rest)
+          go (elementsOf av))
     "unnest" -> do
       when (length args /= 1) $ throwIO (undefinedFunction "function unnest does not exist")
+      when (maybe False ((== KRecord) . tKind) (tElement (exType (head args)))) $
+        throwIO (syntaxError "a column definition list is required for functions returning \"record\"")
       case fArgs fc of
         [Lit LWord "null"] -> throwIO (sqlError "42P18" "could not determine polymorphic type because input has type unknown")
         _ -> pure ()
@@ -1118,6 +1176,7 @@ planSrf r fc alias cols = do
           unless (tKind (exType (head args)) == tKind want) $ throwIO (undefinedFunction ("function " ++ fname ++ "(" ++ typeName (exType (head args)) ++ ") does not exist"))
           (cs, isNamed) <- either throwIO pure (jsonSrfColumns fname)
           pure (cs, isNamed, \m vals emit -> jsonSrfRows fname m (head vals) emit)
+    _ | recordFn || populateFn -> recordSrf r fname defs args
     _ -> throwIO (featureNotSupported ("table function " ++ fname ++ " is not implemented yet"))
   when (length cols > length outCols) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
   let label = fromMaybe fname alias
@@ -1498,7 +1557,7 @@ planMultiFrom ctx frame froms edgeSyn = do
         modifyIORef' relsRef (rl :)
         pure rl
   rels <- forM (zip [0 :: Int ..] froms) $ \(fi, f) -> case f of
-    FFunction fc alias cols _ _ -> lateralItem fi (\sr -> planSrf sr fc alias cols)
+    FFunction fc alias cols defs _ -> lateralItem fi (\sr -> planSrf sr fc alias cols defs)
     FJsonTable jt -> lateralItem fi (`planJsonTable` jt)
     _ -> do
       rl <- planLeaf f
@@ -3645,3 +3704,79 @@ wrapSingle ctx fs body = case fs of
     | length qn == 1 && M.member (last qn) (qcCtes ctx) -> ENode ("CTE Scan " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
     | M.member (last qn) (snViews (qcSnapshot ctx)) -> ENode ("Subquery " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
   _ -> body
+
+-- Record-returning json functions (json-table.md §2) ---------------------------------------------
+
+-- | json[b]_to_record(set) over a column-definition list, json[b]_populate_record(set) over the
+-- composite type of a base value: members map to columns by name, coerced like JSON_VALUE; a JSON
+-- null member is NULL; a missing member is NULL (to_*) or the base field (populate_*).
+recordSrf :: Resolver -> String -> [ColumnDef] -> [Expression] -> IO ([(Name, SqlType)], Bool, Meter -> [Value] -> ([Value] -> IO Bool) -> IO ())
+recordSrf r fname defs args = do
+  let populate = "populate" `elem` [take 8 (drop 5 fname), take 8 (drop 6 fname)]
+      setOf = "set" == reverse (take 3 (reverse fname))
+      jsonb = take 5 fname == "jsonb"
+      docType = if jsonb then tJsonb else tJson
+  when (length args /= (if populate then 2 else 1)) $ throwIO (undefinedFunction ("function " ++ fname ++ " does not exist"))
+  let doc = last args
+  unless (tKind (exType doc) `elem` [tKind docType, KUnknown]) $
+    throwIO (undefinedFunction ("function " ++ fname ++ "(" ++ intercalate ", " (map (typeName . exType) args) ++ ") does not exist"))
+  cols <-
+    if populate
+      then do
+        let bt = exType (head args)
+        case tKind bt of
+          KComposite -> pure [(fieldName fl, fieldType fl) | fl <- tFields bt]
+          KRecord -> throwIO (featureNotSupported "a populate_record base of an anonymous record type is not supported")
+          _ -> throwIO (sqlError "42804" ("first argument of " ++ fname ++ " must be a row type"))
+      else do
+        cs <- forM defs $ \d -> do
+          t <- resolveType r (cdType d)
+          when (tKind t `elem` [KComposite, KArray] || tnDims (cdType d) > 0) $ throwIO (featureNotSupported "a composite/array record column is not supported yet")
+          pure (cdName d, t)
+        let names = map fst cs
+        forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
+        pure cs
+  let width = length cols
+      fnLabel = fname
+      members j = case j of
+        JObject ms -> Just ms
+        _ -> Nothing
+      rowFor m base j = case members j of
+        Nothing -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-object"))
+        Just ms -> forM (zip [0 :: Int ..] cols) $ \(i, (n, t)) ->
+          -- a json document keeps duplicate keys; the last one wins
+          case lookup n (reverse ms) of
+            Nothing -> pure (if populate then base !! i else nullOf t)
+            Just JNull -> pure (nullOf t)
+            Just item -> coerceJsonItem m item t
+      parsed m v = case vDatum v of
+        DJsonb j -> pure j
+        DJson t -> either throwIO pure (parseJson True t)
+        _ -> pure JNull
+      emitRow m sink row = do
+        guard m
+        chargeN m costGeneratedRow
+        sink row
+      gen m vals sink = do
+        let baseV = if populate then head vals else nullOf tUnknown
+            base = if populate && not (isNull baseV) then rowOf baseV else [nullOf t | (_, t) <- cols]
+            dv = last vals
+        if isNull dv
+          then unless setOf (() <$ emitRow m sink base)
+          else do
+            j <- parsed m dv
+            if setOf
+              then case j of
+                JArray xs ->
+                  let go [] = pure ()
+                      go (x : rest) = do
+                        row <- rowFor m base x
+                        c <- emitRow m sink row
+                        when c (go rest)
+                   in go xs
+                _ -> throwIO (sqlError "22023" ("cannot call " ++ fnLabel ++ " on a non-array"))
+              else do
+                row <- rowFor m base j
+                () <$ emitRow m sink row
+  _ <- pure width
+  pure (cols, True, gen)

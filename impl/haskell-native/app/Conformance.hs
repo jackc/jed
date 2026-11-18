@@ -179,7 +179,15 @@ runRecord h r = do
       st <- newIORef (fromInteger (seed `mod` (2 ^ (64 :: Int))) :: Word64)
       writeIORef (dbEnv (hDb h)) env1 {envRandom = splitmixFill st}
     Nothing -> pure ()
+  -- `# set: name=value, …` configures session variables for this record (names fold to lowercase)
+  vars0 <- stVariables <$> readIORef sref
+  case get "set" of
+    Just spec -> do
+      let pairs = [(map toLowerC (trim k), trim (drop 1 v)) | item <- splitComma spec, let (k, v) = break (== '=') item, not (null (trim k))]
+      modifyIORef' sref (\s -> s {stVariables = M.union (M.fromList pairs) (stVariables s)})
+    Nothing -> pure ()
   outcome0 <- try (runSql h (recSql r) params) :: IO (Either SqlError QueryResult)
+  modifyIORef' sref (\s -> s {stVariables = vars0})
   writeIORef (dbEnv (hDb h)) env0
   let outcome = outcome0
   case (expectedError, outcome) of
@@ -207,6 +215,7 @@ runRecord h r = do
           unless (e == a || (tags !! (i `mod` width) == 'R' && realEqual e a)) $
             failH ("cell " ++ show i ++ ": expected " ++ e ++ ", got " ++ a)
   where
+    toLowerC c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
     checkCost actual = case M.lookup "cost" (recDirectives r) of
       Just c -> case readMaybe (trim c) :: Maybe Integer of
         Just want -> unless (want == toInteger actual) $ failH ("cost: expected " ++ show want ++ ", got " ++ show actual)

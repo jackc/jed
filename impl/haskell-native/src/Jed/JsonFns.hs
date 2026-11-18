@@ -714,10 +714,10 @@ jsonCall r f = case fName f of
     case fArgs f of
       (a : _) | isStringLit a -> throwIO (featureNotSupported "input of anonymous composite types is not implemented")
       _ -> pure ()
-    args <- mapM (\(i, a) -> resolve r a (if i == (1 :: Int) then Just tBool else Nothing)) (zip [0 ..] (fArgs f))
+    args <- mapM (\(i, a) -> if i == (1 :: Int) && isStringLit a then resolve r (Cast a (TypeName "bool" (-1) (-1) 0 0)) Nothing else resolve r a (if i == (1 :: Int) then Just tBool else Nothing)) (zip [0 ..] (fArgs f))
     when (null args || length args > 2) $ throwIO (undefinedFunction "function row_to_json does not exist")
     unless (tKind (exType (head args)) `elem` [KComposite, KRecord, KUnknown]) $ throwIO (undefinedFunction ("function row_to_json(" ++ typeName (exType (head args)) ++ ") does not exist"))
-    forM_ (drop 1 args) $ \b -> unless (tKind (exType b) == KBool) $ throwIO (undefinedFunction "function row_to_json does not exist")
+    forM_ (drop 1 args) $ \b -> unless (tKind (exType b) `elem` [KBool, KUnknown]) $ throwIO (undefinedFunction "function row_to_json does not exist")
     pure . Just $ growthCall tJson args $ \m vs -> do
       let pretty = length vs > 1 && boolOf (vs !! 1)
       if pretty
