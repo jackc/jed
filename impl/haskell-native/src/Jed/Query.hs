@@ -693,7 +693,7 @@ planFrom ctx from = case from of
             pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
   FDerived st alias cols _ -> do
-    p <- planStatement ctx {qcOuter = Nothing} st
+    p <- planStatement ctx st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
@@ -1013,7 +1013,7 @@ planSelect ctx sel0 = do
     expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel0 k <$> expandItems (relBindings rel) [it]
     modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
-      aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel)
+      aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates (windowClauseExprs sel)
       hasGroupingCall e = case e of
         Call f | fName f == "grouping" -> True
         Subquery _ -> False
@@ -1029,6 +1029,7 @@ planSelect ctx sel0 = do
   lim <- constBound constR (selLimit sel)
   off <- constBound constR (selOffset sel)
   let jp = fmap (\(_, ins, preds, edges) -> prepareJoin ins preds edges frame wh) multi
+  validateWindowClause sel
   if isAgg
     then planAggregate ctx sel rel frame r items names wh jp lim off aggExprs
     else planPlain ctx sel rel frame r items names wh jp lim off
@@ -1613,8 +1614,19 @@ bareColumn e = case exNode e of
 literalInt :: Maybe Expression -> Maybe Int64
 literalInt me = me >>= literalValueOf >>= \v -> if isNull v then Nothing else Just (intOf v)
 
+-- | Every PARTITION BY / ORDER BY expression of the WINDOW clause.
+windowClauseExprs :: Select -> [Expr]
+windowClauseExprs sel = concat [wsPartition s ++ map oExpr (wsOrder s) | (_, s) <- selWindows sel]
+
+-- | Resolve every WINDOW-clause expression in the query's (grouped) context, referenced or not.
+checkWindowClauseExprs :: Select -> (Expr -> IO ()) -> IO ()
+checkWindowClauseExprs sel check = forM_ (windowClauseExprs sel) $ \e -> do
+  unless (null (collectWindowCalls e)) $ throwIO (sqlError "42P20" "window functions are not allowed in window definitions")
+  check e
+
 planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> IO Plan
 planPlain ctx sel rel frame r items names wh jp lim off = do
+  checkWindowClauseExprs sel (\e -> () <$ resolve r e Nothing)
   let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
   (pr, pf, winStage) <-
     if null winCalls
@@ -2370,7 +2382,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       maybe (throwIO (sqlError "42803" "arguments to GROUPING must be grouping expressions of the associated query level")) pure (elemIndex a' groupExprs)
     _ -> pure []
   forM_ groupExprs $ \g -> unless (null (collectAggregates g)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in GROUP BY")
-  keyExprs <- forM groupExprs $ \g -> resolve r g Nothing
+  keyExprs <- forM groupExprs $ \g -> do
+    e <- resolve r g Nothing
+    either throwIO pure (requireComparable (exType e))
+    pure e
   specs <- forM aggList $ \case
     Call f | fWithinGroup f || fName f `elem` osaNames -> do
       -- an ordered-set / hypothetical-set aggregate (aggregates.md §13, §17–§19): the WITHIN
@@ -2439,6 +2454,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
         pure e
       t <- maybe (pure tI64) (\a -> aggResultType (fName f) (exType a)) arg
+      when (fDistinct f) $ forM_ (fOrder f) $ \o ->
+        unless (oExpr o `elem` fArgs f) $ throwIO (sqlError "42P10" "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
       ords <- forM (fOrder f) $ \o -> do
         unless (null (collectAggregates (oExpr o))) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
         ke <- case oExpr o of
@@ -2508,11 +2525,14 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         pure (wr0 {rGrouped = rBindings r}, wframe, Just (specs, tbl))
   let fullSub e = substitute (maybe [] snd winStage ++ subTable) e
   projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
+  checkWindowClauseExprs sel (\e -> () <$ resolve gr (substitute subTable e) Nothing)
   having <- forM (selHaving sel) $ \h -> do
     e <- resolveFoldedPredicate gr (substitute subTable h)
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
     pure e
   orderSyntax <- orderKeyExprs pr items names (selOrder sel)
+  when (selDistinct sel && null (selDistinctOn sel)) $ forM_ orderSyntax $ \k ->
+    unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
   orderKeys <- forM orderSyntax $ \k -> resolve pr (fullSub k) Nothing
   physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
     { shWhere = wh
@@ -2789,6 +2809,8 @@ planSetOp ctx stmt ords lim off = do
           t <- either throwIO pure (common a b)
           pure (if tKind t == KUnknown then tText else t)
         colls <- forM (zip (plColls lp) (plColls rp)) $ \(a, b) -> either throwIO pure (collMerge (collAsColumn a) (collAsColumn b))
+        -- every form but UNION ALL compares rows, so each column needs an equality operator
+        unless (kind == "union" && al) $ forM_ types (either throwIO pure . requireComparable)
         let run m out = do
               ls <- collectPlan lp m >>= mapM (convert types)
               rs <- collectPlan rp m >>= mapM (convert types)
@@ -2944,6 +2966,15 @@ resolveWindow sel r call = case call of
           pure (Nothing, rt)
     pure (WinSpec name args part ords frame agg t)
   _ -> throwIO (sqlError "XX000" "internal: window call expected")
+
+-- | The whole WINDOW clause is validated, referenced or not (PostgreSQL's transformWindowDefinitions):
+-- a repeated name is 42P20, and each entry's base-window rules apply.
+validateWindowClause :: Select -> IO ()
+validateWindowClause sel = do
+  let ws = selWindows sel
+  forM_ (zip [0 :: Int ..] ws) $ \(i, (n, s)) -> do
+    when (n `elem` map fst (take i ws)) $ throwIO (sqlError "42P20" ("window \"" ++ n ++ "\" is already defined"))
+    when (isJust (wsBase s)) $ () <$ windowSpecOf sel {selWindows = take i ws} (Just s) Nothing
 
 windowSpecOf :: Select -> Maybe WindowSpec -> Maybe Name -> IO WindowSpec
 windowSpecOf sel mspec mname = case (mspec, mname) of

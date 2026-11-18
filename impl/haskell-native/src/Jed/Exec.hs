@@ -432,6 +432,8 @@ createTable ctx snap st = do
                 then pure t
                 else do
                   ords <- mapM (columnOrdinal cols') (conColumns c)
+                  forM_ [n | (i, n) <- zip [0 :: Int ..] (conColumns c), n `elem` take i (conColumns c)] $ \n ->
+                    throwIO (sqlError "42701" ("column \"" ++ n ++ "\" appears twice in unique constraint"))
                   if ords == pk || ords `elem` map ixOrdinals (tblIndexes t)
                     then pure t
                     else do
