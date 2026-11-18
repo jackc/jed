@@ -814,7 +814,9 @@ dropTables snap0 names ifExists cascade = do
   forM_ ns $ \n -> when (not cascade && any (\t -> tblName t `notElem` ns && any ((== n) . fkParent) (tblForeignKeys t)) (M.elems (snTables snap0))) $
     throwIO (sqlError "2BP01" ("cannot drop table " ++ n ++ " because other objects depend on it"))
   let snap = dropForeignKeys fkDeps snap0
-      dependents = [viewName v | v <- M.elems (snViews snap), any (\(k, d) -> k == 0 && d `elem` ns) (viewDeps v)]
+      -- a view reading a dropped table, or a sequence one of them owns, depends on it
+      ownedSeqs = [seqName q | q <- M.elems (snSequences snap0), Just (o, _) <- [seqOwner q], o `elem` ns]
+      dependents = [viewName v | v <- M.elems (snViews snap), any (\(k, d) -> (k == 0 && d `elem` ns) || (k == 2 && d `elem` ownedSeqs)) (viewDeps v) || any (`viewDefaultUses` v) ownedSeqs]
   snap' <-
     if null dependents
       then pure snap
@@ -1588,7 +1590,16 @@ alterSequence ctx snap name ifExists newName opts = do
                          in c {colDefault = Just (DefExpr txt' (either (const e) id (parseExpression txt')))}
               _ -> c
             tables = M.map (\t -> t {tblColumns = map fixCol (tblColumns t)}) (snTables snap)
-            views = M.map (\v -> v {viewColumns = [vc {vcDefault = fmap (renameSeqText name nn) (vcDefault vc)} | vc <- viewColumns v]}) (snViews snap)
+            -- a view body reading the sequence keeps reading it under its new name
+            renameIn v =
+              let def' = renameSeqText name nn (viewDefinition v)
+                  reads' = (2, name) `elem` viewDeps v
+               in v { viewColumns = [vc {vcDefault = fmap (renameSeqText name nn) (vcDefault vc)} | vc <- viewColumns v]
+                    , viewDefinition = if reads' then def' else viewDefinition v
+                    , viewQuery = if reads' then either (const (viewQuery v)) id (parseStatement def') else viewQuery v
+                    , viewDeps = [if d == (2, name) then (2, nn) else d | d <- viewDeps v]
+                    }
+            views = M.map renameIn (snViews snap)
         seqDiscard (qcSeq ctx) name
         seqInstall (qcSeq ctx) renamed
         modifyIORef' (qcSeq ctx) $ \x -> x {ssHistory = maybe (ssHistory x) (\v -> M.insert nn v (M.delete name (ssHistory x))) (M.lookup name (ssHistory x)), ssLast = if ssLast x == Just name then Just nn else ssLast x}
