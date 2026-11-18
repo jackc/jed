@@ -1174,7 +1174,8 @@ planJoin ctx l r kind on using natural = do
   right <-
     if hasLateral r
       then do
-        lr <- newResolver (qcArgs ctx) (relBindings left) lframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        lr0 <- newResolver (qcArgs ctx) (relBindings left) lframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        let lr = lr0 {rSameLevelOuter = maybe False rFromLeft (qcOuter ctx), rFromLeft = maybe False rFromLeft (qcOuter ctx)}
         planFrom (nestedCtx ctx (if kind `elem` ["right", "full"] then lr {rForbidden = IS.fromList [0 .. length (relBindings left) - 1]} else lr)) r
       else planFrom ctx r
   let lb = relBindings left
@@ -2029,8 +2030,14 @@ planMultiFrom ctx frame froms edgeSyn = do
               (kk, '@' : st) -> (kk, read st :: Int)
               (kk, _) -> (kk, 0)
             visible = if kind `elem` ["right", "full"] then take start prior else prior
-            mk bs = newResolver (qcArgs ctx) (concatMap relBindings bs) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
-        sr <- mk visible
+            mk bs = (\x -> x {rFromLeft = True}) <$> newResolver (qcArgs ctx) (concatMap relBindings bs) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        -- under RIGHT / FULL the refused relations stay in the namespace, forbidden (42P10)
+        sr <- if length visible < length prior
+          then do
+            x <- mk prior
+            let nVisible = length (concatMap relBindings visible)
+            pure x {rForbidden = IS.fromList [nVisible .. length (rBindings x) - 1]}
+          else mk visible
         (rl, lat) <-
           planIt sr `catch` \(e :: SqlError) ->
             if errCode e `elem` ["42P01", "42703"] && length visible < length prior

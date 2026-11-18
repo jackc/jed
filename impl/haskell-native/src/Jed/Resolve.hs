@@ -102,6 +102,8 @@ newResolver args bs frame outer hooks meter = do
       , rFold = fold
       , rCollFrames = frames
       , rVirtual = IM.empty
+      , rFromLeft = False
+      , rSameLevelOuter = False
       }
 
 -- | A nested scope (subquery) over the given bindings and frame.
@@ -521,6 +523,14 @@ lookup' r parts wholeRow
           case matches of
             (_ : _ : _) -> throwIO (sqlError "42702" ("column reference \"" ++ lastName ++ "\" is ambiguous"))
             [i] -> do
+              -- a group's relations and the FROM items to its left are one namespace (PostgreSQL):
+              -- a bare name in both is ambiguous, or refused when only the outer one is forbidden
+              when (null prefix && rSameLevelOuter r) $ forM_ (rOuter r) $ \o -> do
+                let others = [j | (j, b) <- zip [0 :: Int ..] (rBindings o), bName b == lastName, not (bQualifiedOnly b)]
+                unless (null others) $
+                  if all (`IS.member` rForbidden o) others && not (IS.member i (rForbidden r))
+                    then throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
+                    else throwIO (sqlError "42702" ("column reference \"" ++ lastName ++ "\" is ambiguous"))
               when (IS.member i (rForbidden r)) $ throwIO (sqlError "42P10" "invalid reference to FROM-clause entry for table")
               markTouched r i
               let b = rBindings r !! i
