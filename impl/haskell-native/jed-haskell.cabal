@@ -83,6 +83,7 @@ library
         Jed.JsonFns
         Jed.JsonPath
         Jed.JsonPathEval
+        Jed.Digest
         Jed.TemporalOps
         Jed.Regex
         Jed.Patterns
@@ -92,7 +93,9 @@ library
         Jed.ViewRewrite
     build-depends:
         unix,
-        stm
+        stm,
+        crypton ==2.2.7,
+        ram
 
 executable jed-hs
     import:           shared

@@ -30,7 +30,9 @@ import Jed.Gen.Keywords
 import Jed.Meter
 import Jed.Temporal (makeDate)
 import Jed.Types
+import Jed.Digest (md5Hex, shaDigest)
 import Jed.Utf8 (utf8Length)
+import qualified Jed.Utf8 as Utf8
 import Jed.Value
 
 -- | Literal origins distinguish untyped literal adaptation from conversion of typed values.
@@ -241,7 +243,8 @@ evaluate name a result m
       "replace" -> vText <$> textReplace (textOf first) (textOf (a !! 1)) (textOf (a !! 2)) m
       "encode" -> vText <$> throwR (encodeBinary (bytesOf first) (textOf (a !! 1)))
       "decode" -> vBytes <$> throwR (decodeBinary (textOf first) (textOf (a !! 1)))
-      _ | name == "md5" || "sha" `isPrefixOf` name -> throwIO (featureNotSupported ("function " ++ name ++ " is not implemented yet"))
+      "md5" -> pure (vText (md5Hex (if bytes then bytesOf first else Utf8.encode text)))
+      _ | Just d <- shaDigest name (bytesOf first) -> pure (vBytes d)
       "to_hex" -> pure (vText (showHex (fromIntegral (intOf first) :: Word64) ""))
       _ | name `elem` ["get_byte", "set_byte", "get_bit", "set_bit"] -> bitByte
       _ -> textKernel

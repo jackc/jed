@@ -1,3 +1,4 @@
 packages: .
--- Offline: the experiment builds from GHC boot packages until the crypto slice adds crypton.
-active-repositories: :none
+-- crypton (clause 3) comes from Hackage at a pinned index state; cabal.project.freeze pins every
+-- transitive version (spec/design/dependencies.md).
+index-state: hackage.haskell.org 2026-11-18T12:29:21Z
