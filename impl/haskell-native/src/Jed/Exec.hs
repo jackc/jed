@@ -86,7 +86,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing []
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] []
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -1181,7 +1181,8 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               else throwIO (featureNotSupported "ALTER COLUMN TYPE of a generated column is not supported yet")
           when (any (\c -> maybe False (\(_, ex) -> n `elem` columnNamesIn ex) (colGenerated c)) cols) $
             throwIO (featureNotSupported "cannot alter type of a column used by a generated column")
-          unless (null (viewsOn snap t)) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
+          colViews <- columnDependents snap t i
+          unless (null colViews) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
           r0 <- plainResolver ctx
           newT <- resolveType r0 (fromMaybe (plainType "text") (aaType a))
           -- the new type must serve every index and key the column is in
@@ -3286,8 +3287,9 @@ mergeRun explainOnly ctx0 snap st = do
           "matched" -> rBoth
           "source" -> rTgt
           _ -> rSrc
+    -- a WHEN condition keeps source order (not a filter context's cost order)
     cond <- forM (mwCondition w) $ \c -> do
-      e <- filterPredicate r c
+      e <- writtenPredicate r c
       when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHEN must be type boolean")
       pure e
     assigns <- foldM (\acc (cn, e) -> do

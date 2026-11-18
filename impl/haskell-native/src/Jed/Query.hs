@@ -114,6 +114,7 @@ data QCtx = QCtx
   , qcSeq :: IORef SeqState -- ^ statement-local sequence counters and session history
   , qcStars :: Maybe (IORef [(Select, Int, [Item])]) -- ^ CREATE VIEW's `*` expansions (views.md §5); planning without pushdown
   , qcProbes :: Maybe DmlProbes -- ^ EXPLAIN ANALYZE of a DML statement: its target scan's stages
+  , qcViewBodies :: [(Name, Name)] -- ^ FROM aliases of view references that received a pushed conjunct (alias, view)
   , qcInlined :: [(Name, Name)] -- ^ (alias, CTE name): FROM aliases of CTE references planned as inlined bodies (EXPLAIN `CTE Scan`)
   }
 
@@ -758,19 +759,32 @@ planFrom ctx from = case from of
             pure (Rel [(binding [label] nm t') {bColl = collAsColumn c, bWholeName = orig} | (nm, orig, t', c) <- zip4 names names0 (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
   FDerived st alias cols lat -> do
-    p <- planStatement ctx st
+    -- a view reference converted to take a pushed conjunct plans with the view's own scope
+    let viewBody = alias >>= \a -> lookup a (qcViewBodies ctx)
+    p <- case viewBody of
+      Just vname -> do
+        recordDep ctx 1 vname
+        let mm = qcMeter ctx
+        saved <- readIORef (mBindTrace mm)
+        writeIORef (mBindTrace mm) Nothing
+        planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = []} st `finallyIO` writeIORef (mBindTrace mm) saved
+      Nothing -> planStatement ctx st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
     -- a bare VALUES body is the Values relation itself: no projection of its own (cost.md §3)
     (run, node) <- case st of
       SValues rows [] Nothing Nothing -> do
-        (_, _, r) <- planValuesRel (if lat then ctx else ctx {qcOuter = Nothing}) rows
+        (_, _, r) <- planValuesRel ctx rows
         probe <- newProbe
         let k = fromIntegral (length rows)
         pure (staged (Just probe) r, Just ((leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})) {enProbe = Just probe}))
       _ -> pure (plRun p, plExplain p)
-    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] run Nothing (maybe [] pure alias) node IS.empty)
+    -- a converted view reference keeps the view's own column names as its whole-row fields
+    let wholeNames = case viewBody >>= \vn -> M.lookup vn (snViews (qcSnapshot ctx)) of
+          Just v -> map vcName (viewColumns v) ++ drop (length (viewColumns v)) names
+          Nothing -> names
+    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False, bWholeName = wn} | (n, wn, t, c) <- zip4 names wholeNames (plTypes p) (plColls p)] run Nothing (maybe [] pure alias) node IS.empty)
   FJoin l r kind on using natural -> planJoin ctx l r kind on using natural
   FGrouped inner alias cols -> do
     rel <- planFrom ctx inner
@@ -1133,8 +1147,8 @@ planSelect ctx sel0 = do
         FJoin l r' _ _ _ _ -> fromLeaves l ++ fromLeaves r'
         FGrouped inner _ _ -> fromLeaves inner
         other -> [other]
-  sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx (inlineCtes ctx sel0)
-  planSelectIn ctx {qcInlined = inlinedHere ++ qcInlined ctx} sel
+  (sel, viewBodies) <- if isJust (qcStars ctx) then pure (sel0, []) else pushIntoBodies ctx (inlineCtes ctx sel0)
+  planSelectIn ctx {qcInlined = inlinedHere ++ qcInlined ctx, qcViewBodies = viewBodies ++ qcViewBodies ctx} sel
 
 planSelectIn :: QCtx -> Select -> IO Plan
 planSelectIn ctx sel = do
@@ -3107,14 +3121,18 @@ planValuesRel ctx rows = do
     if isNullLit syn || (isAdaptable syn && exType e /= types !! c)
       then resolve r syn (Just (types !! c))
       else pure e
+  -- a VALUES relation materializes every row (each row's expressions and row_produced), then
+  -- delivers them until the consumer stops: a LIMIT above does not shorten it
   let run m sink = do
+        built <- forM exprs $ \es -> do
+          vals <- forM (zip [0 ..] es) $ \(c, e) -> exRun e m >>= \v -> castValue Nothing v (types !! c)
+          chargeN m costRowProduced
+          pure vals
         let go [] = pure ()
-            go (es : rest) = do
-              vals <- forM (zip [0 ..] es) $ \(c, e) -> exRun e m >>= \v -> castValue Nothing v (types !! c)
-              chargeN m costRowProduced
+            go (vals : rest) = do
               ok <- sink vals
               when ok (go rest)
-        go exprs
+        go built
   pure (types, replicate width collNone, run)
 
 planValuesQuery :: QCtx -> [[Expr]] -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
@@ -3818,9 +3836,43 @@ defaultText = \case
 
 -- | Move each pushdown-safe WHERE conjunct over pushable output columns of one derived FROM item
 -- into that item's body, which is then planned from its syntax with the extended WHERE.
-pushIntoBodies :: QCtx -> Select -> IO Select
-pushIntoBodies ctx sel = case selWhere sel of
-  Nothing -> pure sel
+pushIntoBodies :: QCtx -> Select -> IO (Select, [(Name, Name)])
+pushIntoBodies ctx sel0 = case selWhere sel0 of
+  Nothing -> pure (sel0, [])
+  Just _ -> do
+    -- a view reference takes a pushed conjunct like a derived table (planner.md §3.4): convert it,
+    -- push, and restore the references that received nothing
+    let viewOf f = case f of
+          FTable qn alias cols
+            | length qn == 1 || take 1 qn `elem` [["main"], ["temp"]]
+            , not (M.member (last qn) (qcCtes ctx))
+            , Nothing <- lookupTable (qcSnapshot ctx) (last qn)
+            , Just v <- M.lookup (last qn) (snViews (qcSnapshot ctx)) ->
+                Just (fromMaybe (last qn) alias, v, FDerived (viewQuery v) (Just (fromMaybe (last qn) alias)) (cols ++ drop (length cols) (map vcName (viewColumns v))) False)
+          _ -> Nothing
+        convert f = case f of
+          FJoin l r k on u n -> FJoin (convert l) (convert r) k on u n
+          FGrouped inner a cl -> FGrouped (convert inner) a cl
+          _ | Just (_, _, d) <- viewOf f -> d
+          other -> other
+        originals = [(lab, (vname, f)) | f <- concatMap leavesV (selFrom sel0), Just (lab, v, _) <- [viewOf f], let vname = viewName v]
+        leavesV f = case f of
+          FJoin l r _ _ _ _ -> leavesV l ++ leavesV r
+          FGrouped inner _ _ -> leavesV inner
+          other -> [other]
+        sel1 = sel0 {selFrom = map convert (selFrom sel0)}
+    (sel2, movedLabels) <- pushIntoBodies0 ctx sel1
+    let restore f = case f of
+          FJoin l r k on u n -> FJoin (restore l) (restore r) k on u n
+          FGrouped inner a cl -> FGrouped (restore inner) a cl
+          FDerived _ (Just lab) _ _ | Just (_, orig) <- lookup lab originals, lab `notElem` movedLabels -> orig
+          other -> other
+        kept = [(lab, vname) | (lab, (vname, _)) <- originals, lab `elem` movedLabels]
+    pure (sel2 {selFrom = map restore (selFrom sel2)}, kept)
+
+pushIntoBodies0 :: QCtx -> Select -> IO (Select, [Name])
+pushIntoBodies0 ctx sel = case selWhere sel of
+  Nothing -> pure (sel, [])
   Just w -> do
     let items = fromItems (selFrom sel)
         nullable = nullableItems (selFrom sel)
@@ -3835,8 +3887,8 @@ pushIntoBodies ctx sel = case selWhere sel of
           Just (f, mapping) -> pure (mv ++ [(f, c, mapping)], kp)
           Nothing -> pure (mv, kp ++ [c])) ([], []) cs
     if null moved
-      then pure sel
-      else do
+      then pure (sel, [])
+      else fmap (\x -> (x, [l | (FDerived _ (Just l) _ _, _, _) <- moved])) $ do
         let rewriteFrom f = case f of
               FDerived st alias cols lat ->
                 let mine = [(c, mp) | (f', c, mp) <- moved, sameItem f' f]
