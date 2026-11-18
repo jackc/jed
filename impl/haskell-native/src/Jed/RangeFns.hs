@@ -129,8 +129,12 @@ rangeBinary r op a b
             else arrayBinaryOn r op a b x0 y0
         else do
           -- an element operand (or untyped literal) adapts to the range's element / type
-          x <- if xr then pure x0 else if op == "<@" && yr then resolve r a (Just (elemOf (exType y0))) else resolve r a (Just (exType y0))
-          y <- if yr then pure y0 else if op == "@>" && xr then resolve r b (Just (elemOf (exType x0))) else resolve r b (Just (exType x0))
+          -- a bare string literal is `unknown`: it reads as the range itself (types.md §5)
+          let strLit e = case e of
+                Lit LString _ -> True
+                _ -> False
+          x <- if xr then pure x0 else if op == "<@" && yr && not (strLit a) then resolve r a (Just (elemOf (exType y0))) else resolve r a (Just (exType y0))
+          y <- if yr then pure y0 else if op == "@>" && xr && not (strLit b) then resolve r b (Just (elemOf (exType x0))) else resolve r b (Just (exType x0))
           let xt = exType x
               yt = exType y
               elemSide = (op == "@>" && isRange xt && not (isRange yt)) || (op == "<@" && isRange yt && not (isRange xt))

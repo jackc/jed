@@ -42,6 +42,7 @@ import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnit
 import Jed.Join (keyTuple, fnv1a, hashWidth)
 import Jed.Verbose (andChainSpell)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
+import Jed.Temporal (isClockDate, parseDate)
 import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Storage.Leaf
@@ -1805,6 +1806,13 @@ insertSource ctx t st viewDefs = do
       -- a bare string literal or parameter item of a plain select list takes its target column's
       -- type (grammar.md §24, api.md §5)
       let q = adaptInsertItems [colType (cols !! i) | i <- targets] q0
+      -- a clock-relative date special in the select list is text data, not cast syntax: it
+      -- reads through date_in without the specials and traps (date.md §6)
+      case q0 of
+        SSelect sel -> forM_ (zip (selItems sel) [colType (cols !! i) | i <- targets]) $ \(it, ct) -> case itemExpr it of
+          Lit LString s | tKind ct == KDate && isClockDate s -> throwR (parseDate s) >> pure ()
+          _ -> pure ()
+        _ -> pure ()
       p <- planStatement ctx q
       forM_ (qcProbes ctx) $ \dp -> writeIORef (dpSource dp) (plExplain p)
       when (length (plTypes p) /= length targets) $ throwIO (syntaxError "INSERT has more target columns than expressions")
@@ -2431,6 +2439,14 @@ immutableCheck r what e0 = go e0
     trimA = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
     hasOffset t = any (`elem` ("+-" :: String)) (drop 10 t) || 'Z' `elem` t || map toLowerA (trimA t) `elem` ["infinity", "-infinity"]
     go ex = do
+      -- a bare clock-relative literal beside a date operand reads as a date special (date.md §6)
+      case ex of
+        Binary _ a b -> forM_ [(a, b), (b, a)] $ \(lit, other) -> case unwrap lit of
+          Lit LString txt | clockWord txt -> do
+            t <- typeOf other
+            when (tKind t == KDate) reject
+          _ -> pure ()
+        _ -> pure ()
       case ex of
         Call f
           | fName f `elem` ["concat", "concat_ws", "format", "now", "clock_timestamp", "current_date", "current_timestamp", "localtimestamp", "transaction_timestamp", "statement_timestamp", "uuidv4", "gen_random_uuid", "uuidv7", "random", "nextval", "setval", "currval", "lastval", "current_setting", "jsonb_path_exists_tz", "jsonb_path_match_tz", "jsonb_path_query_tz", "jsonb_path_query_array_tz", "jsonb_path_query_first_tz"] -> reject

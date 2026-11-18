@@ -14,6 +14,7 @@ module Jed.Arrays
   , elementsOf
   , unnestRows
   , concatArrays
+  , isNullLiteral
   ) where
 
 import Control.Exception (catch, throwIO)
@@ -22,7 +23,7 @@ import Data.IORef
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Ast
-import Jed.AstUtil (isAdaptable)
+import Jed.AstUtil (isAdaptable, literalOf)
 import Jed.Casts
 import Jed.Compare (compareValues)
 import Jed.Error
@@ -243,15 +244,33 @@ arrayBinaryOn r op a b x0 y0 = do
         then pure Nothing
         else do
           let et = fromMaybe tUnknown (tElement (exType (if isArr x0 then x0 else y0)))
-              hint e syn = if isArr e || isNullLiteral syn then pure e else resolve r syn (Just et)
-          x <- if isArr x0 then pure x0 else hint x0 a
-          y <- if isArr y0 then pure y0 else hint y0 b
+              arrT = exType (if isArr x0 then x0 else y0)
+              -- a bare string literal is `unknown`: it reads as the array itself, never its element
+              hint e syn = case syn of
+                _ | isArr e || isNullLiteral syn -> pure e
+                Lit LString _ -> resolve r syn (Just arrT)
+                _ -> resolve r syn (Just et)
+          x1 <- if isArr x0 then pure x0 else hint x0 a
+          y1 <- if isArr y0 then pure y0 else hint y0 b
           if op == "||"
-            then Just <$> concatArrays x y (isNullLiteral a) (isNullLiteral b)
+            then Just <$> concatArrays x1 y1 (isNullLiteral a) (isNullLiteral b)
             else do
-              unless (isArr x && isArr y) $ throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+              unless (isArr x1 && isArr y1) $ throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x1) ++ " " ++ op ++ " " ++ typeName (exType y1)))
+              -- the containment operators are strict anyarray (array-functions.md §2.1); a bare
+              -- literal constructor on the right adapts to the left side's array type
+              let sameElem p q = fmap withoutModifiers (tElement (exType p)) == fmap withoutModifiers (tElement (exType q))
+                  adaptable syn = case syn of
+                    ArrayCtor es Nothing -> not (null es) && all (\e -> isAdaptable e || isNullLiteral e || isJust (literalOf e)) es
+                    _ -> False
+              (x, y) <-
+                if sameElem x1 y1
+                  then pure (x1, y1)
+                  else
+                    if adaptable b
+                      then ((,) x1 <$> resolve r b (Just (exType x1))) `catch` \(_ :: SqlError) -> pure (x1, y1)
+                      else pure (x1, y1)
               let t = exType x
-              when (tElement t /= tElement (exType y) && not (maybe False isInteger (tElement t) && maybe False isInteger (tElement (exType y)))) $
+              unless (sameElem x y) $
                 throwIO (undefinedFunction ("operator does not exist: " ++ typeName t ++ " " ++ op ++ " " ++ typeName (exType y)))
               pure . Just . (\e -> e {exNode = NCall op [x, y]}) . mkExpr tBool $ \m -> do
                 operation m
@@ -272,23 +291,26 @@ arrayBinaryOn r op a b x0 y0 = do
 concatArrays :: Expression -> Expression -> Bool -> Bool -> IO Expression
 concatArrays x y xNull yNull = do
   let isArr e = tKind (exType e) == KArray
-  let elemCompatible a b = case (tElement a, tElement b) of
-        (Just p, Just q) -> p == q || (isInteger p && isInteger q)
-        _ -> True
-  when (isArr x && isArr y && not (elemCompatible (exType x) (exType y))) $
-    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
-  when (not (isArr x) && not xNull && isArr y && Just (exType x) /= tElement (exType y) && not (maybe False (\et -> isInteger et && isInteger (exType x)) (tElement (exType y)))) $
-    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
-  when (not (isArr y) && not yNull && isArr x && Just (exType y) /= tElement (exType x) && not (maybe False (\et -> isInteger et && isInteger (exType y)) (tElement (exType x)))) $
-    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+      elemT e = if isArr e then fromMaybe tUnknown (tElement (exType e)) else exType e
+      bad = throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+  -- the element type is the operands' common type (anycompatible, array-functions.md §2.1)
+  ct <-
+    if xNull
+      then pure (elemT y)
+      else if yNull then pure (elemT x) else either (const bad) pure (common (elemT x) (elemT y))
+  when (tKind ct == KArray) bad
   (kind, t) <-
     if (isArr x || xNull) && (isArr y || yNull)
-      then pure ("cat", if isArr x then exType x else exType y)
-      else if isArr x then pure ("append", exType x) else pure ("prepend", exType y)
+      then pure ("cat", tArray ct)
+      else if isArr x then pure ("append", tArray ct) else pure ("prepend", tArray ct)
+  let conv e v
+        | isNull v = pure v
+        | isArr e = if exType e == t then pure v else castValue Nothing v t
+        | otherwise = if exType e == ct then pure v else castValue Nothing v ct
   pure . mkExpr t $ \m -> do
     operation m
-    xv <- exRun x m
-    yv <- exRun y m
+    xv <- exRun x m >>= conv x
+    yv <- exRun y m >>= conv y
     res <- case kind of
       "cat" -> arrayCat t xv yv
       "append" -> arrayAppend t xv yv
@@ -301,7 +323,10 @@ arrayAppend t a e
   | length (arrDims (arrOf a)) /= 1 = throwIO (sqlError "22000" "argument must be empty or one-dimensional array")
   | otherwise = do
       let SqlArr [d] [lb] es = arrOf a
+      -- the new subscript ub + 1 must be an i32 (22003); the grown array's lb + len must stay
+      -- within it too (54000, PostgreSQL's ArrayCheckBounds)
       when (toInteger lb + toInteger d > 2147483647) $ throwIO (sqlError "22003" "value out of range for type i32")
+      when (toInteger lb + toInteger d + 1 > 2147483647) $ throwIO (sqlError "54000" ("array upper bound is too large: " ++ show (toInteger lb + toInteger d)))
       pure (vArray t (SqlArr [d + 1] [lb] (es ++ [e {vType = elemT}])))
   where
     elemT = fromMaybe (vType e) (tElement t)
@@ -338,7 +363,7 @@ arrayCat t a b
                 if length db == length da + 1
                   then if tail db == da && tail lb == la then pure (head db + 1 : tail db, lb) else incompatible
                   else incompatible
-      when (toInteger (head lows) + toInteger (head dims) > 2147483648) $ throwIO (sqlError "54000" ("array lower bound is too large: " ++ show (head lows)))
+      when (toInteger (head lows) + toInteger (head dims) > 2147483647) $ throwIO (sqlError "54000" ("array lower bound is too large: " ++ show (head lows)))
       pure (vArray t (SqlArr dims lows (ea ++ eb)))
   where
     empty v = null (arrDims (arrOf v))
@@ -365,22 +390,22 @@ arrayCall r f
                 "array_length" -> arrDims x !! (k - 1)
                 "array_lower" -> arrLower x !! (k - 1)
                 _ -> arrLower x !! (k - 1) + arrDims x !! (k - 1) - 1)))
-  | name == "array_append" = binaryArr $ \a e t -> arrayAppend t a e
+  | name == "array_append" = binaryArr
   | name == "array_prepend" = do
       args <- argsWith
       case args of
         [e, a] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 0) (tElement (exType a))
-          pure (Just (growth2 (exType a) e' a (\x y -> arrayPrepend (exType a) x y)))
+          -- anycompatible: the common element type, as `||` (array-functions.md §2.1)
+          Just <$> concatArrays e' a False False
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "array_cat" = do
       args <- argsWith
       case args of
         [a, b] | tKind (exType a) == KArray || tKind (exType b) == KArray -> do
-          let t = if tKind (exType a) == KArray then exType a else exType b
-          when (tKind (exType a) == KArray && tKind (exType b) == KArray && tElement (exType a) /= tElement (exType b) && not (maybe False isInteger (tElement (exType a)) && maybe False isInteger (tElement (exType b)))) $
+          unless (all (\(x, syn) -> tKind (exType x) == KArray || isNullLiteral syn) (zip [a, b] (fArgs f))) $
             throwIO (undefinedFunction ("function array_cat(" ++ typeName (exType a) ++ ", " ++ typeName (exType b) ++ ") does not exist"))
-          pure (Just (growth2 t a b (arrayCat t)))
+          Just <$> concatArrays a b (isNullLiteral (fArgs f !! 0)) (isNullLiteral (fArgs f !! 1))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name `elem` ["array_remove", "array_position", "array_positions"] = do
       args <- argsWith
@@ -465,9 +490,14 @@ arrayCall r f
               scalarOutput m (fromInteger size)
               guard m
               pure (vText (intercalate sep items))
+        -- an untyped first argument cannot determine the polymorphic type (42804)
+        (a : _ : _) | tKind (exType a) == KUnknown || isBareString (head (fArgs f)) ->
+          throwIO (typeMismatch "could not determine polymorphic type because input has type unknown")
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "string_to_array" = do
       args <- forM (fArgs f) $ \a -> resolve r a (Just tText)
+      unless (all ((`elem` [KText, KUnknown]) . tKind . exType) args) $
+        throwIO (undefinedFunction ("function string_to_array(" ++ intercalate ", " (map (typeName . exType) args) ++ ") does not exist"))
       case args of
         (s : d : rest) -> pure . Just . mkExpr (tArray tText) $ \m -> do
           operation m
@@ -520,13 +550,16 @@ arrayCall r f
       x <- exRun a m
       y <- exRun b m
       k x y >>= growthCharge m (exConstant a && exConstant b)
-    binaryArr k = do
+    binaryArr = do
       args <- argsWith
       case args of
         [a, e] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 1) (tElement (exType a))
-          pure (Just (growth2 (exType a) a e' (\x y -> k x y (exType a))))
+          Just <$> concatArrays a e' False False
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+    isBareString syn = case syn of
+      Lit LString _ -> True
+      _ -> False
     adapt e syn hint = case (syn, hint) of
       (Lit _ _, Just h) -> resolve r syn (Just h)
       (Param _, Just h) -> resolve r syn (Just h)

@@ -377,7 +377,12 @@ baseHooks :: QCtx -> Hooks -> Hooks
 baseHooks ctx h =
   h
     { hkSubquery = \r syn st isExists -> subqueryExpr ctx r st isExists
-    , hkMembership = \r subj st neg -> membershipExpr ctx r subj st neg
+    , hkMembership = \r subj st neg -> case subj of
+        RowCtor _ -> rowMembership ctx r subj st neg
+        _ -> membershipExpr ctx r subj st neg
+    , hkRowComparison = \r op lhs rhs -> case rhs of
+        Subquery st -> rowComparison ctx r op lhs st
+        _ -> throwIO (featureNotSupported "row comparison is not implemented yet")
     , hkRowCtor = rowConstructor
     , hkArrayCtor = \r es mst t -> case mst of
         Nothing -> arrayCtor r es t
@@ -392,7 +397,9 @@ baseHooks ctx h =
     , hkTemporal = \op x y -> rangeArith op x y >>= maybe (temporalOp op x y) (pure . Just)
     , hkNegInterval = negInterval
     , hkQuantArray = quantArray
-    , hkQuantified = quantSubquery ctx
+    , hkQuantified = \r op lhs quant st -> case lhs of
+        RowCtor _ -> rowQuantified ctx r op lhs quant st
+        _ -> quantSubquery ctx r op lhs quant st
     , hkBinary = \r op a b -> do
         pt0 <- pathBinary r op a b
         pt <- maybe (patternBinary r op a b) (pure . Just) pt0
@@ -448,7 +455,8 @@ rowConstructor r vals context explicit = do
           Just w -> if explicit then resolve r v (Just w) else resolveAssignment r v w
         )
         `catch` \(err :: SqlError) -> if errCode err `elem` ["42804", "0A000"] then throwIO cannotCast else throwIO err
-    let e = if tKind (exType e0) == KUnknown then constExpr (nullOf (fromMaybe tText wanted)) else e0
+    -- an anonymous record's bare NULL field stays untyped, so it compares against any field type
+    let e = if tKind (exType e0) == KUnknown then constExpr (nullOf (fromMaybe (if isNullLiteral v then tUnknown else tText) wanted)) else e0
     forM_ wanted $ \w -> unless (castAllowed (exType e) w) $ throwIO cannotCast
     -- an explicit cast's field-by-field conversion is one cast node per non-constant field
     -- (composite.md §8); a range already of its type is the operand unchanged (ranges.md §5)
@@ -545,6 +553,91 @@ quantSubquery ctx r op lhs quant st = do
         operation m
         rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
         fold m rows
+
+-- Row-valued subqueries (grammar.md §26) ----------------------------------------------------------
+
+-- | Plan a row-valued body: exactly as many columns as the row constructor has fields (42601).
+rowBody :: QCtx -> Resolver -> Expr -> Statement -> IO (Plan, Bool, Expression)
+rowBody ctx r lhs st = do
+  corrRef <- newIORef False
+  let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
+      n = case lhs of
+        RowCtor vs -> length vs
+        _ -> 1
+  p <- planStatement (nestedCtx ctx r') st
+  correlated <- readIORef corrRef
+  when (length (plTypes p) < n) $ throwIO (sqlError "42601" "subquery has too few columns")
+  when (length (plTypes p) > n) $ throwIO (sqlError "42601" "subquery has too many columns")
+  x <- resolve r lhs Nothing
+  pure (p, correlated, x)
+
+-- | The body's anonymous composite type (fields f1…fN over the column types).
+bodyRecord :: Plan -> SqlType
+bodyRecord p = tRecord [TField ("f" ++ show i) t False | (i, t) <- zip [1 :: Int ..] (plTypes p)]
+
+-- | Run the body once (uncorrelated: an initplan) or per evaluation (correlated).
+rowBodyRows :: QCtx -> Plan -> Bool -> IO (Meter -> IO [[Value]])
+rowBodyRows ctx p correlated
+  | correlated = pure (\m -> collectPlan p m)
+  | otherwise = do
+      cell <- newIORef Nothing
+      registerInit ctx $ \m -> collectPlan p m >>= writeIORef cell . Just
+      pure $ \m -> do
+        runInits ctx m
+        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+
+-- | row op (SELECT …): the one body row compares under the row-constructor 3VL; zero rows is NULL.
+rowComparison :: QCtx -> Resolver -> String -> Expr -> Statement -> IO Expression
+rowComparison ctx r op0 lhs st = do
+  (p, correlated, x) <- rowBody ctx r lhs st
+  either (\_ -> throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op0 ++ " record"))) pure (compatible (exType x) (bodyRecord p))
+  rowsOf <- rowBodyRows ctx p correlated
+  let op = if op0 == "!=" then "<>" else op0
+  pure . (\e -> e {exNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [x]}) . mkExpr tBool $ \m -> do
+    operation m
+    xv <- exRun x m
+    rows <- rowsOf m
+    when correlated (charge m costOperatorEval)
+    case rows of
+      [] -> pure (nullOf tBool)
+      [row] -> if isNull xv then pure (nullOf tBool) else compositeSqlCompare m op (rowOf xv) row
+      _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
+
+-- | row [NOT] IN (SELECT …): TRUE on an equal body row, else NULL if any comparison was NULL.
+rowMembership :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
+rowMembership ctx r lhs st neg = do
+  (p, correlated, x) <- rowBody ctx r lhs st
+  either (\_ -> throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " = record"))) pure (compatible (exType x) (bodyRecord p))
+  rowsOf <- rowBodyRows ctx p correlated
+  pure . (\e -> e {exNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [x]}) . mkExpr tBool $ \m -> do
+    operation m
+    rows <- rowsOf m
+    xv <- exRun x m
+    let go matched unknown [] = pure (if matched then vBool (not neg) else if unknown then nullOf tBool else vBool neg)
+        go matched unknown (row : rest) = do
+          operation m
+          v <- if isNull xv then pure (nullOf tBool) else compositeSqlCompare m "=" (rowOf xv) row
+          if isNull v then go matched True rest else go (matched || boolOf v) unknown rest
+    go False False rows
+
+-- | row op ANY | ALL (SELECT …): the per-row comparison is the row-constructor 3VL.
+rowQuantified :: QCtx -> Resolver -> String -> Expr -> String -> Statement -> IO Expression
+rowQuantified ctx r op0 lhs quant st = do
+  (p, correlated, x) <- rowBody ctx r lhs st
+  either (\_ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op0 ++ " record"))) pure (compatible (exType x) (bodyRecord p))
+  rowsOf <- rowBodyRows ctx p correlated
+  let op = if op0 == "!=" then "<>" else op0
+      isAll = quant == "all"
+  pure . (\e -> e {exNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [x]}) . mkExpr tBool $ \m -> do
+    operation m
+    rows <- rowsOf m
+    xv <- exRun x m
+    let go unknown [] = pure (if unknown then nullOf tBool else vBool isAll)
+        go unknown (row : rest) = do
+          operation m
+          v <- if isNull xv then pure (nullOf tBool) else compositeSqlCompare m op (rowOf xv) row
+          if isNull v then go True rest else if boolOf v /= isAll then pure (vBool (boolOf v)) else go unknown rest
+    go False rows
 
 -- | A nested query's context: its resolver's outer scope is the referencing resolver.
 nestedCtx :: QCtx -> Resolver -> QCtx
@@ -3200,6 +3293,8 @@ wrapOrderLimit ctx p ords lim off
           when (n < 1 || n > toInteger (length (plNames p))) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
           pure (mkExpr (plTypes p !! (fromInteger n - 1)) (\_ -> readSlot frame (fromInteger n - 1)))
         ColName [_] -> resolve r (oExpr o) Nothing
+        -- an output column under COLLATE (PostgreSQL admits it: the collation is part of the key)
+        Collate (ColName [_]) _ -> resolve r (oExpr o) Nothing
         ColName qs -> throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last (init qs) ++ "\""))
         _ -> throwIO (featureNotSupported "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
       constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))

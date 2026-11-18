@@ -898,6 +898,12 @@ binaryWritten r op a b filterCtx = do
         else
           if op == "||"
             then do
+              -- a bare string literal beside an array is `unknown` and reads as the array (types.md §5)
+              let strLit e = case e of
+                    Lit LString _ -> True
+                    _ -> False
+              x <- if strLit a && tKind (exType y) == KArray then resolve r a (Just (exType y)) else pure x
+              y <- if strLit b && tKind (exType x) == KArray then resolve r b (Just (exType x)) else pure y
               arr <- if tKind (exType x) == KArray || tKind (exType y) == KArray then hkConcat (rHooks r) x y (isNullLit a) (isNullLit b) else pure Nothing
               maybe (concatOp x y) pure arr
             else do
