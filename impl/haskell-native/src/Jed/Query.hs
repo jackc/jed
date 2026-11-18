@@ -5,6 +5,7 @@
 module Jed.Query
   ( Plan (..)
   , QCtx (..)
+  , DmlProbes (..)
   , planStatement
   , catalogNames
   , tempDomain
@@ -58,6 +59,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues)
 import Jed.Physical
+import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
@@ -87,6 +89,7 @@ data Plan = Plan
   , plColls :: [Coll]
   , plRun :: Meter -> ([Value] -> IO Bool) -> IO ()
   , plExplain :: Maybe ENode -- ^ the selected physical plan with its estimate (explain.md)
+  , plStreaming :: Bool -- ^ the bounded pull-scan lane (explain.md §4 LANE)
   }
 
 runPlan :: Plan -> Meter -> ([Value] -> IO Bool) -> IO ()
@@ -110,7 +113,13 @@ data QCtx = QCtx
   , qcDeps :: IORef [(Int, Name)] -- ^ relations and types the plan bound (0 table, 1 view, 3 type)
   , qcSeq :: IORef SeqState -- ^ statement-local sequence counters and session history
   , qcStars :: Maybe (IORef [(Select, Int, [Item])]) -- ^ CREATE VIEW's `*` expansions (views.md §5); planning without pushdown
+  , qcProbes :: Maybe DmlProbes -- ^ EXPLAIN ANALYZE of a DML statement: its target scan's stages
+  , qcInlined :: [(Name, Name)] -- ^ (alias, CTE name): FROM aliases of CTE references planned as inlined bodies (EXPLAIN `CTE Scan`)
   }
+
+-- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
+-- its WHERE filter, and an INSERT … SELECT source plan as executed.
+data DmlProbes = DmlProbes {dpRoot :: Probe, dpScan :: Probe, dpFilter :: Probe, dpSource :: IORef (Maybe ENode)}
 
 recordDep :: QCtx -> Int -> Name -> IO ()
 recordDep ctx k n = modifyIORef' (qcDeps ctx) ((k, n) :)
@@ -157,8 +166,22 @@ planStatement ctx stmt = case stmt of
     p <- planStatement ctx' body
     -- a materialized buffer belongs to one execution of the owning query (a correlated nested
     -- WITH runs again per outer row)
-    let buffers = [cdRows d | c <- ctes, Just d <- [M.lookup (cteName c) (qcCtes ctx')]]
-    pure p {plRun = \m sink -> mapM_ (`writeIORef` Nothing) buffers >> plRun p m sink}
+    let defs = [(c, d) | c <- ctes, Just d <- [M.lookup (cteName c) (qcCtes ctx')]]
+        buffers = map (cdRows . snd) defs
+        -- EXPLAIN (explain.md §5, estimator.md §8.3): each definition in authored order, then the
+        -- primary; a materialized referenced body contributes once to the root
+        cteNode (c, d) = do
+          b <- plExplain (cdPlan d)
+          let mat = cdMaterialized d
+              be = enEst b
+          pure (ENode ("CTE " ++ cteName c) (if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))])
+        withNode = do
+          pn <- plExplain p
+          ds <- mapM cteNode defs
+          let extra = foldl addUnits noUnits [eUnits (enEst b) | (_, d) <- defs, cdMaterialized d, cdRefs d > 0, Just b <- [plExplain (cdPlan d)]]
+              pe = enEst pn
+          pure (ENode "WITH" ("ctes=" ++ show (length ctes)) (Est (eRows pe) (eLogical pe) (addUnits (eUnits pe) extra)) (ds ++ [pn]))
+    pure p {plRun = \m sink -> mapM_ (`writeIORef` Nothing) buffers >> plRun p m sink, plExplain = withNode}
   _ -> throwIO (featureNotSupported "statement cannot be used as a query")
 
 addCteFor :: Bool -> QCtx -> Cte -> Int -> IO QCtx
@@ -222,7 +245,7 @@ addRecursiveCte ctx cte = do
               chargeN m costCteScanRow
               c <- sink row
               when c (go rest)
-        go rows) Nothing
+        go rows) Nothing False
   selfRows <- newIORef Nothing
   let selfDef = CteDef names types (plColls anchor) selfRows selfPlan 1 False Nothing
   recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt
@@ -258,7 +281,7 @@ addRecursiveCte ctx cte = do
               c <- sink row
               when c (go rest)
         go result
-      plan = Plan names types (plColls anchor) run Nothing
+      plan = Plan names types (plColls anchor) run Nothing False
   pure ctx {qcCtes = M.insert name (CteDef names types (plColls anchor) rows plan 2 False Nothing) (qcCtes ctx)}
   where
     dedupRows seen = go seen []
@@ -662,7 +685,8 @@ planFrom ctx from = case from of
             names' = cols ++ drop (length cols) names
         when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
         let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
-        pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] (plExplain (cdPlan cte)) IS.empty)
+        let refNode = fmap (\b -> let r' = eRows (enEst b) in leafNode ("CTE Scan " ++ name) "-" (Est r' r' noUnits {uOther = satMul r' costCteScanRow})) (plExplain (cdPlan cte))
+        pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] refNode IS.empty)
         
       _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
             let temp = take 1 qn == ["temp"] && length qn > 1
@@ -1034,7 +1058,16 @@ evalBound m (Just e) d st = do
 planSelect :: QCtx -> Select -> IO Plan
 planSelect ctx sel0 = do
   when (any fullUsing (selFrom sel0)) $ throwIO (featureNotSupported "FULL JOIN with USING or NATURAL is not supported")
+  let inlinedHere = [(fromMaybe n alias, n) | FTable [n] alias _ <- concatMap fromLeaves (selFrom sel0), Just d <- [M.lookup n (qcCtes ctx)], isJust (cdInline d)]
+      fromLeaves f = case f of
+        FJoin l r' _ _ _ _ -> fromLeaves l ++ fromLeaves r'
+        FGrouped inner _ _ -> fromLeaves inner
+        other -> [other]
   sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx (inlineCtes ctx sel0)
+  planSelectIn ctx {qcInlined = inlinedHere ++ qcInlined ctx} sel
+
+planSelectIn :: QCtx -> Select -> IO Plan
+planSelectIn ctx sel = do
   frame <- newFrame
   multi <- case flattenFrom (selFrom sel) of
     Just (leaves, edges) | length leaves >= 2 -> Just <$> planMultiFrom ctx frame leaves edges
@@ -1044,7 +1077,7 @@ planSelect ctx sel0 = do
   mapM_ (markTouched r) (IS.toList (relTouched rel))
   items <- expandItems (relBindings rel) (selItems sel) >>= expandRows r
   forM_ (qcStars ctx) $ \ref -> do
-    expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel0 k <$> expandItems (relBindings rel) [it]
+    expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel k <$> expandItems (relBindings rel) [it]
     modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
       aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates (windowClauseExprs sel)
@@ -1062,7 +1095,10 @@ planSelect ctx sel0 = do
   constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   lim <- constBound constR (selLimit sel)
   off <- constBound constR (selOffset sel)
-  let jp = fmap (\(_, ins, preds, edges) -> prepareJoin ins preds edges frame wh) multi
+  joinProbes <- case multi of
+    Just (_, ins, _, _) -> (,) <$> mapM (const newProbe) ins <*> mapM (const newProbe) ins
+    Nothing -> pure ([], [])
+  let jp = fmap (\(_, ins, preds, edges) -> prepareJoin joinProbes ins preds edges frame wh) multi
   validateWindowClause sel
   if isAgg
     then planAggregate ctx sel rel frame r items names wh jp lim off aggExprs
@@ -1655,8 +1691,10 @@ planMultiFrom ctx frame froms edgeSyn = do
   let leafIn (rl, f) =
         let (kind, label) = case (relTable rl, f) of
               (Just (t, _), _) -> (LBase, "Scan " ++ tblName t)
-              (_, FTable qn alias _) | M.member (last qn) (qcCtes ctx) -> (LCte, "CTE Scan " ++ fromMaybe (last qn) alias)
+              (_, FTable qn _ _) | M.member (last qn) (qcCtes ctx) -> (LCte, "CTE Scan " ++ last qn)
+              (_, FTable qn _ _) | isJust (catalogRelation (last qn)), not (M.member (last qn) (snViews (qcSnapshot ctx))) -> (LCatalog, "Catalog Scan " ++ last qn)
               (_, FTable qn alias _) -> (LDerived, "Subquery " ++ fromMaybe (last qn) alias)
+              (_, FDerived _ (Just a) _ _) | Just cn <- lookup a (qcInlined ctx) -> (LDerived, "CTE Scan " ++ cn)
               (_, FDerived _ alias _ _) -> (LDerived, maybe "Subquery" ("Subquery " ++) alias)
               (_, FFunction fc alias _ _ _) -> (LSrf, "SRF " ++ fromMaybe (fName fc) alias)
               _ -> (LOther, "Subquery")
@@ -1731,6 +1769,7 @@ checkWindowClauseExprs sel check = forM_ (windowClauseExprs sel) $ \e -> do
 
 planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> IO Plan
 planPlain ctx sel rel frame r items names wh jp lim off = do
+  probes <- newPipelineProbes
   checkWindowClauseExprs sel (\e -> () <$ resolve r e Nothing)
   let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
   (pr, pf, winStage) <-
@@ -1812,7 +1851,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
       passes m = if isJust winStage then pure True else passes0 m
       passes0 m = case filterE of
         Nothing -> pure True
-        Just e -> do
+        Just e -> atStage m (Just (prFilter probes)) $ do
           v <- exRun e m
           pure (not (isNull v) && boolOf v)
       produce m out = do
@@ -1831,13 +1870,14 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
             when ok (modifyIORef' rowsRef (vals :))
             pure True
           rows <- reverse <$> readIORef rowsRef
-          ext <- computeWindows m frame specs rows
+          ext <- atStage m (Just (prWindow probes)) (computeWindows m frame specs rows)
           let go [] = pure ()
               go (x : xs) = do
                 c <- sink x
                 when c (go xs)
           go ext
-      source0 m sink = case (joinChoice, phys, relTable rel) of
+      source0 m sink = staged (Just (prFrom probes)) source1 m sink
+      source1 m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
         _ -> if reverseScan then reverseRun rel m sink else relRun rel m sink
@@ -1862,8 +1902,10 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                 if not ok
                   then pure True
                   else do
-                    pv <- mapM (\p -> exRun p m) projections
-                    mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
+                    pv <- atStage m (Just (prDistinct probes)) $ do
+                      pv <- mapM (\p -> exRun p m) projections
+                      mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
+                      pure pv
                     sn <- readIORef seen
                     if any (rowEq pv) sn
                       then pure True
@@ -1907,7 +1949,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                     source m $ \vals -> do
                       setFrame pf vals
                       ok <- passes m
-                      when ok $ do
+                      when ok $ atStage m (Just (prDistinct probes)) $ do
                         pv <- mapM (\p -> exRun p m) projections
                         mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
                         sn <- readIORef seen
@@ -1927,20 +1969,24 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                       when ok $ do
                         if distinct
                           then do
-                            pv <- mapM (\p -> exRun p m) projections
-                            ks <- mapM (\k -> exRun k m) orderKeys
-                            mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                            pv <- atStage m (Just (prDistinct probes)) (mapM (\p -> exRun p m) projections)
+                            ks <- atStage m (Just (prSort probes)) $ do
+                              ks <- mapM (\k -> exRun k m) orderKeys
+                              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                              pure ks
                             modifyIORef' acc ((ks, vals, Just pv) :)
                           else do
-                            ks <- mapM (\k -> exRun k m) orderKeys
-                            mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                            ks <- atStage m (Just (prSort probes)) $ do
+                              ks <- mapM (\k -> exRun k m) orderKeys
+                              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                              pure ks
                             modifyIORef' acc ((ks, vals, Nothing) :)
                       pure True
                     rows0 <- reverse <$> readIORef acc
-                    sorted <- sortRows m orderKeys dirs rows0
+                    sorted <- atStage m (Just (prSort probes)) (sortRows m orderKeys dirs rows0)
                     rows <-
                       if distinct
-                        then do
+                        then atStage m (Just (prDistinct probes)) $ do
                           seen <- newIORef []
                           fmap catMaybes . forM sorted $ \(ks, vals, Just pv) -> do
                             mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
@@ -1956,7 +2002,22 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                         setFrame pf vals
                         produce m out
       forM_' xs f = let go [] = pure (); go (x : rest) = do { c <- f x; when c (go rest) } in go xs
-  pure (Plan names types colls (\m out -> run m out) explainNode)
+      -- the public pull lane (Go pullStreamingScanEligible): one base table read by a full or PK
+      -- bounded scan, no join or window, and a window or computed projection that streams
+      pullAccess ph = case cBound (phCand ph) of
+        BFull -> not (cSibling (phCand ph))
+        BPk {} -> True
+        _ -> False
+      streaming = case (joinChoice, phys) of
+        (Nothing, Just ph)
+          | isNothing winStage && null (selDistinctOn sel) && not (selDistinct sel) && pullAccess ph ->
+              if null (selOrder sel)
+                then isJust lim || not (all bareColumn projections)
+                else case phOrder ph of
+                  OrdPk _ -> True
+                  _ -> False
+        _ -> False
+  pure (Plan names types colls (staged (Just (prTop probes)) run) (fmap (attachProbes probes) explainNode) streaming)
   where
     reverseRun rl m sink = do
       rows <- collectRel rl m
@@ -2415,6 +2476,7 @@ finalizeAgg spec st = case agName spec of
 
 planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
 planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
+  probes <- newPipelineProbes
   let aggList = aggExprs0
   -- one grouping term: an ordinal, an output alias, or an input expression (§15)
   let term g = case g of
@@ -2682,7 +2744,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         Nothing -> case phys of
           Just ph -> Just (estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo))
           Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False Nothing (whereContradiction wh)) (fmap (wrapSingle ctx (selFrom sel)) (relNode rel))
-      aggSource m sink = case (joinChoice, phys, relTable rel) of
+      aggSource m sink = staged (Just (prFrom probes)) aggSource0 m sink
+      aggSource0 m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
         _ -> relRun rel m sink
@@ -2699,10 +2762,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             setFrame frame vals
             ok <- case maybe wh pResidual jp of
               Nothing -> pure True
-              Just e -> do
+              Just e -> atStage m (Just (prFilter probes)) $ do
                 v <- exRun e m
                 pure (not (isNull v) && boolOf v)
-            when ok $ do
+            when ok $ atStage m (Just (prAggregate probes)) $ do
              ksAll <- mapM (\k -> exRun k m) keyExprs
              forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
               let ks = [if i `elem` members then v else nullOf (vType v) | (i, v) <- zip [0 ..] ksAll]
@@ -2762,7 +2825,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                             pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
               writeIORef groupsRef (groupStore gt found ks states1)
             pure True
-        groupRows <- fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
+        groupRows <- atStage m (Just (prAggregate probes)) $ fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
           gs0 <- IM.elems . gtRows <$> readIORef groupsRef
           let emptySet = null members
               gs = if emptySet && null gs0 then [(map (nullOf . exType) keyExprs, replicate (length specs) emptyAgg)] else gs0
@@ -2776,7 +2839,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                   finalizeOrderedSet m sp st dvs
                 else finalizeAggM m sp st
             pure (ks ++ avs ++ gvals)
-        survivors <- fmap catMaybes . forM groupRows $ \gv -> do
+        survivors <- atStage m (Just (prAggregate probes)) $ fmap catMaybes . forM groupRows $ \gv -> do
           setFrame gframe gv
           ok <- case having of
             Nothing -> pure True
@@ -2786,8 +2849,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
           pure (if ok then Just gv else Nothing)
         windowed <- case winStage of
           Nothing -> pure survivors
-          Just (wspecs, _) -> computeWindows m gframe wspecs survivors
-        kept <- fmap catMaybes . forM windowed $ \gv -> do
+          Just (wspecs, _) -> atStage m (Just (prWindow probes)) (computeWindows m gframe wspecs survivors)
+        kept <- atStage m (Just (prSort probes)) $ fmap catMaybes . forM windowed $ \gv -> do
           setFrame pframe gv
           if True
             then do
@@ -2795,7 +2858,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
               mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
               pure (Just (ks, gv, ()))
             else pure Nothing
-        sorted <- if null orderKeys then pure kept else sortRows m orderKeys (selOrder sel) kept
+        sorted <- if null orderKeys then pure kept else atStage m (Just (prSort probes)) (sortRows m orderKeys (selOrder sel) kept)
         let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
             go [] = pure ()
             go ((_, gv, _) : rest) = do
@@ -2809,7 +2872,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             -- DISTINCT over grouped rows
             seen <- newIORef []
             outRows <- newIORef []
-            forM_ sorted $ \(_, gv, _) -> do
+            forM_ sorted $ \(_, gv, _) -> atStage m (Just (prDistinct probes)) $ do
               setFrame pframe gv
               vals <- mapM (\p -> exRun p m) projections
               mapM_ (\v -> chargeN m (payload v * costHashKey)) vals
@@ -2820,7 +2883,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             mapM_ (\v -> chargeN m costRowProduced >> out v) w
           else go window
   let _ = nk
-  pure (Plan names types colls run explainNode)
+  pure (Plan names types colls (staged (Just (prTop probes)) run) (fmap (attachProbes probes) explainNode) False)
 
 -- VALUES and set operations ------------------------------------------------------------------------
 
@@ -2951,7 +3014,7 @@ planSetOp ctx stmt ords lim off = do
                     _ -> (if al then id else distinctCap) (estSel (SFrac (1, 3)) (eRows le))
                   label = toUpperC (head kind) : tail kind
               pure (ENode label (if al then "all" else "distinct") (Est rows rows (addUnits (eUnits le) (eUnits re'))) [ln, rn])
-        pure (Plan (plNames lp) types colls run node)
+        pure (Plan (plNames lp) types colls run node False)
       _ -> planStatement ctx s
     convert types row = zipWithM (\t v -> castValue Nothing v t) types row
     toUpperC c = if c >= 'a' && c <= 'z' then toEnum (fromEnum c - 32) else c
@@ -3741,9 +3804,10 @@ catchSql = catch
 -- | A single derived / view / CTE FROM item shows its body under its own node (explain.md §5).
 wrapSingle :: QCtx -> [From] -> ENode -> ENode
 wrapSingle ctx fs body = case fs of
+  [FDerived _ (Just a) _ _] | Just cn <- lookup a (qcInlined ctx) -> ENode ("CTE Scan " ++ cn) "-" (enEst body) [body]
   [FDerived _ alias _ _] -> ENode (maybe "Subquery" ("Subquery " ++) alias) "-" (enEst body) [body]
   [FTable qn alias _]
-    | length qn == 1 && M.member (last qn) (qcCtes ctx) -> ENode ("CTE Scan " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
+    | length qn == 1 && M.member (last qn) (qcCtes ctx) -> ENode ("CTE Scan " ++ last qn) "-" (enEst body) []
     | M.member (last qn) (snViews (qcSnapshot ctx)) -> ENode ("Subquery " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
   _ -> body
 
@@ -3914,3 +3978,48 @@ selectLike st = case st of
   SSelect _ -> True
   SSetOp {} -> True
   _ -> False
+
+
+-- EXPLAIN ANALYZE attribution (explain.md §3) -------------------------------------------------------
+
+-- | One SELECT pipeline's stage probes. The rendered top node takes the root probe (output
+-- projection and row_produced); a stage without a rendered node charges the root.
+data PipelineProbes = PipelineProbes
+  { prTop :: Probe
+  , prFilter :: Probe
+  , prAggregate :: Probe
+  , prWindow :: Probe
+  , prDistinct :: Probe
+  , prSort :: Probe
+  , prFrom :: Probe
+  }
+
+newPipelineProbes :: IO PipelineProbes
+newPipelineProbes = PipelineProbes <$> newProbe <*> newProbe <*> newProbe <*> newProbe <*> newProbe <*> newProbe <*> newProbe
+
+-- | Attach a pipeline's probes to its rendered nodes: the top node gets the root probe, each
+-- pipeline node its stage's, and the FROM root the source probe. A stage whose node is absent
+-- charges its nearest rendered ancestor (the pipeline nodes sum into the top at render).
+attachProbes :: PipelineProbes -> ENode -> ENode
+attachProbes pr n0 =
+  let (n1, used) = go True n0
+      stages = [prTop pr, prFilter pr, prAggregate pr, prWindow pr, prDistinct pr, prSort pr, prFrom pr]
+      orphans = [p | p <- stages, p `notElem` used]
+   in n1 {enExtra = enExtra n1 ++ orphans}
+  where
+    stage l = case l of
+      "Filter" -> Just (prFilter pr)
+      "Aggregate" -> Just (prAggregate pr)
+      "Window" -> Just (prWindow pr)
+      "Distinct" -> Just (prDistinct pr)
+      "Sort" -> Just (prSort pr)
+      "Limit" -> Just (prTop pr)
+      _ -> Nothing
+    go top n = case (stage (enLabel n), enKids n) of
+      (Just p, [k]) ->
+        let (k', used) = go False k
+            mine = if top then prTop pr else p
+         in (n {enProbe = Just mine, enKids = [k']}, mine : used)
+      _ -> case enProbe n of
+        Just _ -> (n, [])
+        Nothing -> (n {enProbe = Just (prFrom pr)}, [prFrom pr])

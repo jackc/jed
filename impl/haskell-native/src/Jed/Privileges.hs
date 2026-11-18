@@ -30,7 +30,12 @@ data Envelope = Envelope
 -- | Check the statement against the envelope; catalogNames are the built-in relations.
 preflight :: Envelope -> [Name] -> Snapshot -> Statement -> IO ()
 preflight env catalog snap stmt = do
-  let tempOnly = tempDdl snap stmt
+  let gated = case stmt of
+        SExplain inner@SCreateTable {} _ _ _ _ -> inner
+        _ -> stmt
+      tempOnly = tempDdl snap gated
+  when (isDdl gated && not tempOnly && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
+  when (isDdl gated && tempOnly && not (enAllowTempDdl env)) $ throwIO (sqlError "42501" "permission denied: temporary-table schema changes are disabled for this session")
   when (isDdl stmt && not tempOnly && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
   when (isDdl stmt && tempOnly && not (enAllowTempDdl env)) $ throwIO (sqlError "42501" "permission denied: temporary-table schema changes are disabled for this session")
   forM_ (needs catalog snap stmt) $ \(op, obj) ->

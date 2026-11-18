@@ -1,0 +1,82 @@
+-- | The EXPLAIN VERBOSE resolved-expression printer (spec/design/explain.md §5): zero-based column
+-- slots (`#0`), `outer(level,index)`, one-based parameters, lowercase operator and function names,
+-- canonical quoted constants, and full parentheses around compound operators. It prints the plan's
+-- expressions after plan-time folding: a folded subtree prints as its literal.
+module Jed.Verbose
+  ( spell
+  , spellLiteral
+  , spellCall
+  , spellBinary
+  , quoteExplain
+  , andChainSpell
+  ) where
+
+import Data.List (intercalate)
+import Jed.Expr
+import Jed.Render
+import Jed.Types
+import Jed.Value
+import Jed.Zone (utcZone)
+
+spell :: Expression -> String
+spell e = case exFolded e of
+  Just v | not (isColumnNode (exNode e)) -> spellLiteral v
+  _ -> case exSpell e of
+    Just s -> s
+    Nothing -> case exNode e of
+      NColumn i -> "#" ++ show i
+      NParam i _ -> "$" ++ show i
+      NConst -> maybe "?" spellLiteral (exFolded e)
+      NAnd a b -> spellBinary "and" a b
+      NOr a b -> spellBinary "or" a b
+      NCompare op a b -> spellBinary op a b
+      NChain xs -> andChainSpell xs
+      NAdmitted "cast" [x] -> "cast(" ++ spell x ++ " as " ++ typeName (exType e) ++ ")"
+      NAdmitted "neg" [x] -> "(-" ++ spell x ++ ")"
+      NAdmitted "not" [x] -> "(not " ++ spell x ++ ")"
+      NAdmitted "isnull" [x] -> "(" ++ spell x ++ " is null)"
+      NAdmitted "isnotnull" [x] -> "(" ++ spell x ++ " is not null)"
+      NAdmitted "distinct" [x, y] -> spellBinary "is distinct from" x y
+      NAdmitted "notdistinct" [x, y] -> spellBinary "is not distinct from" x y
+      NAdmitted "nullif" xs -> spellCall "nullif" xs
+      NAdmitted "coalesce" xs -> spellCall "coalesce" xs
+      NAdmitted "array" xs -> "array[" ++ intercalate ", " (map spell xs) ++ "]"
+      NCall n xs -> spellCall n xs
+      NOuter x -> maybe "outer" id (exSpell x)
+      NIn x _ -> spell x ++ " in (…)"
+      _ -> "<unprintable>"
+  where
+    isColumnNode n = case n of
+      NColumn _ -> True
+      _ -> False
+
+spellBinary :: String -> Expression -> Expression -> String
+spellBinary op a b = "(" ++ spell a ++ " " ++ op ++ " " ++ spell b ++ ")"
+
+spellCall :: String -> [Expression] -> String
+spellCall n xs = n ++ "(" ++ intercalate ", " (map spell xs) ++ ")"
+
+-- | A filter context's conjuncts as the left-deep AND.
+andChainSpell :: [Expression] -> String
+andChainSpell xs = case map spell xs of
+  [] -> "true"
+  (s : rest) -> foldl (\acc x -> "(" ++ acc ++ " and " ++ x ++ ")") s rest
+
+spellLiteral :: Value -> String
+spellLiteral v
+  | isNull v = "NULL"
+  | otherwise = case tKind (vType v) of
+      k | k `elem` [KI16, KI32, KI64, KDecimal, KF32, KF64] -> renderValue utcZone v
+      KBool -> if boolOf v then "true" else "false"
+      _ -> quoteExplain (renderValue utcZone v)
+
+quoteExplain :: String -> String
+quoteExplain s = "'" ++ concatMap esc s ++ "'"
+  where
+    esc c = case c of
+      '\\' -> "\\\\"
+      '\'' -> "''"
+      '\n' -> "\\n"
+      '\r' -> "\\r"
+      '\t' -> "\\t"
+      _ -> [c]

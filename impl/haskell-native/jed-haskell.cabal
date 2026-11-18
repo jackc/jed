@@ -30,6 +30,7 @@ library
     exposed-modules:
         Jed.Error
         Jed.Utf8
+        Jed.Verbose
         Jed.Lexer
         Jed.Ast
         Jed.Parser

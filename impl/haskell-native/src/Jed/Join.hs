@@ -40,7 +40,7 @@ import Jed.Types
 import Jed.Utf8 (encode)
 import Jed.Value
 
-data LeafKind = LBase | LDerived | LCte | LSrf | LOther
+data LeafKind = LBase | LDerived | LCte | LSrf | LCatalog | LOther
   deriving (Eq)
 
 -- | One FROM input in authored order.
@@ -186,8 +186,8 @@ costOrder = map snd . sortBy (comparing fst) . map (\x -> (opNodes x, x))
 
 -- Preparation ----------------------------------------------------------------------------------------
 
-prepareJoin :: [LeafIn] -> [[(Index, Maybe Expression)]] -> [EdgeIn] -> Frame -> Maybe Expression -> Prepared
-prepareJoin ins predsPer edges frame wh =
+prepareJoin :: ([Probe], [Probe]) -> [LeafIn] -> [[(Index, Maybe Expression)]] -> [EdgeIn] -> Frame -> Maybe Expression -> Prepared
+prepareJoin (leafProbes, stepProbes) ins predsPer edges frame wh =
   let offs = scanl (+) 0 (map (length . liBindings) ins)
       n = length ins
       leaves0 = [Leaf o off (length (liBindings li)) li ps [] Nothing [] | (o, li, off, ps) <- zip4' [0 ..] ins offs predsPer]
@@ -238,7 +238,7 @@ prepareJoin ins predsPer edges frame wh =
             }
         | l <- leaves0
         ]
-      env = Env leaves edges (map residualOn [0 .. length edges - 1]) residualWhere frame (sum (map lWidth leaves))
+      env = Env leaves edges (map residualOn [0 .. length edges - 1]) residualWhere frame (sum (map lWidth leaves)) leafProbes stepProbes
    in Prepared residualWhere (choose env)
 
 zip4' :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
@@ -252,6 +252,8 @@ data Env = Env
   , evResWhere :: Maybe Expression
   , evFrame :: Frame
   , evWidth :: Int
+  , evLeafProbes :: [Probe] -- ^ EXPLAIN ANALYZE: per leaf (authored order) and per join step (explain.md §3)
+  , evStepProbes :: [Probe]
   }
 
 isBaseLeaf :: Leaf -> Bool
@@ -346,11 +348,13 @@ relationNode env tch l acc est =
    in case liBase (lIn l) of
         Just t -> leafNode ("Scan " ++ tblName t) (candidateDetail (acCand acc) ++ (if touchedN > 0 then "; touched=" ++ show touchedN else "") ++ pushedNote) est
         Nothing ->
-          let detail = case lPushed l of
-                [] -> "-"
-                ps -> "filter:conjuncts=" ++ show (length ps)
-           in if liKind (lIn l) == LSrf
-                then ENode (maybe (liLabel (lIn l)) enLabel (liBody (lIn l))) detail est []
+          let detail = case (lPushed l, liKind (lIn l), liBody (lIn l)) of
+                ([], LCatalog, Just b) -> enDetail b
+                (ps, LCatalog, Just b) -> enDetail b ++ "; filter:conjuncts=" ++ show (length ps)
+                ([], _, _) -> "-"
+                (ps, _, _) -> "filter:conjuncts=" ++ show (length ps)
+           in if liKind (lIn l) == LCatalog then ENode (liLabel (lIn l)) detail est [] else if liKind (lIn l) `elem` [LSrf, LCte]
+                then ENode (if liKind (lIn l) == LSrf then maybe (liLabel (lIn l)) enLabel (liBody (lIn l)) else liLabel (lIn l)) detail est []
                 else ENode (liLabel (lIn l)) detail est (maybe [] pure (liBody (lIn l)))
   where
     _ = env
@@ -368,7 +372,7 @@ treeEstimate env tch st topN = go (length (sOrder st))
       let o = head (sOrder st)
           acc = head (sAccess st)
           e = if whereContradiction (evResWhere env) then emptyEst else relationEst env (leaves !! o) acc
-       in (e, relationNode env tch (leaves !! o) acc e)
+       in (e, withProbe (evLeafProbes env !! o) (relationNode env tch (leaves !! o) acc e))
     go k =
       let (outerE, outerN) = go (k - 1)
           innerO = sOrder st !! (k - 1)
@@ -427,15 +431,18 @@ treeEstimate env tch st topN = go (length (sOrder st))
           subs = foldl satAddE 0 (map (subqueryCost invocations) resOns)
           rootUnits = addUnits rootUnits1 noUnits {uOps = satMulE onNodes invocations, uOther = subs}
           rootE = Est delivered fullLogical rootUnits
-          innerNode = relationNode env tch innerLeaf acc innerE
+          innerNode = withProbe (evLeafProbes env !! innerO) (relationNode env tch innerLeaf acc innerE)
           label = if stAlg step == AlgHash then "Hash Join" else "Nested Loop"
           detail =
             stepKind
               ++ (if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else "")
               ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
-       in (rootE, ENode label detail rootE [outerN, innerNode])
+       in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1))})
     -- selectivity uses the residual ON (estimator.md §8.3)
     evResOnFull i = evResOn env !! i
+
+withProbe :: Probe -> ENode -> ENode
+withProbe p n = n {enProbe = Just p}
 
 ceilMulDiv :: Int64 -> Int64 -> Int64 -> Int64
 ceilMulDiv a b d
@@ -588,7 +595,7 @@ choose env sh orderKeys tch =
       -- the fixed authored-order plan
       fixedSteps =
         [ let acc = legacyAccess o
-              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && all isBaseLeaf ls then hashKeys env [0] 1 [0] else Nothing
+              hk = if n == 2 && eiKind (evEdges env !! 0) `elem` ["inner", "left"] && isJust (eiOn (evEdges env !! 0)) && not (acINL acc) && not (any (liLateral . lIn) ls) then hashKeys env [0] 1 [0] else Nothing
            in Step (if acINL acc then AlgINL else maybe AlgNested (const AlgHash) hk) [o - 1 | isJust (eiOn (evEdges env !! (o - 1)))] (fromMaybe [] hk)
         | o <- [1 .. n - 1]
         ]
@@ -723,7 +730,7 @@ assemble env p = concat [fromMaybe (map (nullOf . bType) (liBindings (lIn l))) (
 
 -- | Produce a relation's rows (after its pushed filter) for one materialization or INL call.
 produceLeaf :: Env -> Meter -> Leaf -> Access -> IO [[Value]]
-produceLeaf env m l acc = do
+produceLeaf env m l acc = atStage m (Just (evLeafProbes env !! lOrd l)) $ do
   rowsRef <- newIORef []
   let frame = evFrame env
       pushed = andChain (lPushed l)
@@ -757,6 +764,7 @@ execute env st pkOrdered zeroWindow m sink = do
       frame = evFrame env
       n = length (sOrder st)
   stopRef <- newIORef False
+  caller <- getStage m
   -- the driver
   firstRows <- produceLeaf env m (ls !! head (sOrder st)) (head (sAccess st))
   let start = [M.singleton (head (sOrder st)) r | r <- firstRows]
@@ -774,11 +782,11 @@ execute env st pkOrdered zeroWindow m sink = do
         if stop
           then pure False
           else do
-            c <- sink (assemble env p)
+            c <- atStage m caller (sink (assemble env p))
             unless c (writeIORef stopRef True)
             pure c
   let stepLoop acc [] = pure acc
-      stepLoop acc ((k, (inner, access, step)) : rest) = do
+      stepLoop acc ((k, (inner, access, step)) : rest) = atStage m (Just (evStepProbes env !! k)) $ do
         let leaf = ls !! inner
             final = k == n - 1 && pkOrdered
             ons = [c | i <- stOns step, Just c <- [evResOn env !! i]]

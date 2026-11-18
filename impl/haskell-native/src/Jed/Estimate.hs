@@ -1,3 +1,4 @@
+{-# LANGUAGE PatternSynonyms #-}
 -- | The plan-time estimator (spec/design/estimator.md): exact saturating integer arithmetic,
 -- structural selectivity programs over resolved predicates (§7), operator-node counts (§8.2) and
 -- the per-node unit vectors EXPLAIN renders (§8.3). Planning is pure: nothing here reads a leaf.
@@ -42,7 +43,7 @@ module Jed.Estimate
   , Est (..)
   , emptyEst
   , estCost
-  , ENode (..)
+  , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra)
   , leafNode
   , requiredInput
   , windowRows
@@ -56,6 +57,7 @@ module Jed.Estimate
   ) where
 
 import qualified Data.ByteString as B
+import Data.IORef (IORef)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Decimal (decFromInteger)
@@ -790,7 +792,21 @@ estCost :: Est -> Int64
 estCost = unitsCost . eUnits
 
 -- | A rendered EXPLAIN node with its estimate.
-data ENode = ENode {enLabel :: String, enDetail :: String, enEst :: Est, enKids :: [ENode]}
+data ENode = ENodeP
+  { enLabel :: String
+  , enDetail :: String
+  , enEst :: Est
+  , enKids :: [ENode]
+  , enProbe :: Maybe (IORef Int64) -- ^ EXPLAIN ANALYZE: the node's exclusive actual cost (explain.md §3)
+  , enVerbose :: Maybe String -- ^ the VERBOSE detail, when it differs (explain.md §5)
+  , enExtra :: [IORef Int64] -- ^ further probes whose work this node owns (a top node's stage)
+  }
+
+pattern ENode :: String -> String -> Est -> [ENode] -> ENode
+pattern ENode l d e k <- ENodeP l d e k _ _ _
+  where
+    ENode l d e k = ENodeP l d e k Nothing Nothing []
+{-# COMPLETE ENode #-}
 
 leafNode :: String -> String -> Est -> ENode
 leafNode l d e = ENode l d e []

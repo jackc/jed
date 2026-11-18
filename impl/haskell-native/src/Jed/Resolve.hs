@@ -423,7 +423,7 @@ lookup' r parts wholeRow
               (i : _) -> do
                 markTouched r i
                 let b = rBindings r !! i
-                pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b)))
+                pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
               [] ->
                 if null cands
                   then pure Nothing
@@ -467,7 +467,7 @@ lookup' r parts wholeRow
               let b = rBindings r !! i
               case IM.lookup i (rVirtual r) of
                 Just act -> Just <$> act
-                Nothing -> pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b)))
+                Nothing -> pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
             [] -> do
               when (any (\b -> bName b == lastName && ((null prefix && not (bQualifiedOnly b)) || (not (null prefix) && prefix == bQualifier b))) (rGrouped r)) $
                 throwIO (sqlError "42803" ("subquery uses ungrouped column \"" ++ joinDots parts ++ "\" from outer query"))

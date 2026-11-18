@@ -95,6 +95,7 @@ data Expression = Expression
   , exNode :: Node -- ^ the resolved node kind, for folding and plan inspection
   , exSyntax :: Maybe Expr -- ^ the source syntax of a filter conjunct (node counts)
   , exStats :: Maybe ColStat -- ^ a base column's ANALYZE facts, scaled to the current rows (statistics.md §5)
+  , exSpell :: Maybe String -- ^ EXPLAIN VERBOSE spelling where the node kind does not carry it (explain.md §5)
   }
 
 -- | One column's facts scaled to its table's current exact row count (statistics.md §5).
@@ -141,13 +142,13 @@ data Node
   | NChain [Expression] -- ^ a filter context's AND chain in evaluation (cost) order
 
 mkExpr :: SqlType -> (Meter -> IO Value) -> Expression
-mkExpr t f = Expression t f False collNone Nothing NLeaf Nothing Nothing
+mkExpr t f = Expression t f False collNone Nothing NLeaf Nothing Nothing Nothing
 
 mkConst :: SqlType -> (Meter -> IO Value) -> Expression
-mkConst t f = Expression t f True collNone Nothing NLeaf Nothing Nothing
+mkConst t f = Expression t f True collNone Nothing NLeaf Nothing Nothing Nothing
 
 constExpr :: Value -> Expression
-constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst Nothing Nothing
+constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst Nothing Nothing Nothing
 
 constantValue :: Expression -> Maybe Value
 constantValue = exFolded

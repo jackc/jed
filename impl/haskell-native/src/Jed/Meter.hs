@@ -26,6 +26,14 @@ module Jed.Meter
   , paramIndexCheck
   , markFreeParam
   , satMul
+  , Probe
+  , newProbe
+  , setStage
+  , getStage
+  , profiling
+  , staged
+  , atStage
+  , profiledMeter
   ) where
 
 import Control.Exception (finally, throwIO)
@@ -64,6 +72,8 @@ data Meter = Meter
   , mVariables :: M.Map String String
   , mRegexCompiles :: IORef [Int] -- ^ sites already charged their compile
   , mParamUse :: IORef (M.Map Int (Int, Int)) -- ^ per $N: (uses, context-free uses) (api.md §5)
+  , mStage :: IORef (Maybe Probe) -- ^ EXPLAIN ANALYZE: the plan node charges are attributed to (explain.md §3)
+  , mAffected :: IORef Int64 -- ^ rows a DML statement affected
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -84,6 +94,8 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> pure vars
     <*> newIORef []
     <*> newIORef M.empty
+    <*> newIORef Nothing
+    <*> newIORef 0
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 
@@ -140,6 +152,80 @@ charge m units = do
       when (lifetime && (not stmt || lifeRemaining < stmtRemaining)) (writeIORef (mCeilingHit m) 2)
     writeIORef (mAccrued m) $! satAdd acc units
     writeIORef (scLifetime (mSession m)) $! satAdd life units
+    st <- readIORef (mStage m)
+    case st of
+      Just p -> modifyIORef' p (`satAdd` units)
+      Nothing -> pure ()
+
+-- | One plan node's exclusive actual cost under EXPLAIN ANALYZE (explain.md §3): every charge made
+-- while the node is the current stage. A node's inclusive actual cost is its own plus its children's.
+type Probe = IORef Int64
+
+newProbe :: IO Probe
+newProbe = newIORef 0
+
+profiling :: Meter -> IO Bool
+profiling m = (\case Just _ -> True; Nothing -> False) <$> readIORef (mStage m)
+
+getStage :: Meter -> IO (Maybe Probe)
+getStage m = readIORef (mStage m)
+
+-- | Make a node the current stage (only while profiling).
+setStage :: Meter -> Maybe Probe -> IO ()
+setStage m p = case p of
+  Nothing -> pure ()
+  Just _ -> do
+    cur <- readIORef (mStage m)
+    case cur of
+      Just _ -> writeIORef (mStage m) p
+      Nothing -> pure ()
+
+-- | Run an action with a node as the current stage, restoring the caller's afterwards.
+atStage :: Meter -> Maybe Probe -> IO a -> IO a
+atStage m p act = case p of
+  Nothing -> act
+  Just _ -> do
+    old <- readIORef (mStage m)
+    case old of
+      Nothing -> act
+      Just _ -> do
+        writeIORef (mStage m) p
+        r <- act
+        writeIORef (mStage m) old
+        pure r
+
+-- | A row source whose own work is charged to a node: the caller's stage is restored around every
+-- row handed to the sink (the parent's work) and after the source finishes.
+staged :: Maybe Probe -> (Meter -> (a -> IO Bool) -> IO ()) -> Meter -> (a -> IO Bool) -> IO ()
+staged p src m sink = case p of
+  Nothing -> src m sink
+  Just _ -> do
+    old <- readIORef (mStage m)
+    case old of
+      Nothing -> src m sink
+      Just _ -> do
+        writeIORef (mStage m) p
+        src m (\row -> do
+          writeIORef (mStage m) old
+          r <- sink row
+          writeIORef (mStage m) p
+          pure r)
+        writeIORef (mStage m) old
+
+-- | A fresh statement meter with the same limits, session, and settings, profiling from the start
+-- (EXPLAIN ANALYZE's inner statement, explain.md §3).
+profiledMeter :: Meter -> Probe -> IO Meter
+profiledMeter m root = do
+  acc <- newIORef 0
+  hit <- newIORef 0
+  un <- newIORef 0
+  mem <- newIORef 0
+  sc <- newIORef 0
+  rx <- newIORef []
+  pu <- newIORef M.empty
+  stage <- newIORef (Just root)
+  aff <- newIORef 0
+  pure m {mAccrued = acc, mCeilingHit = hit, mUnmetered = un, mMemUsed = mem, mScalarUsed = sc, mRegexCompiles = rx, mParamUse = pu, mStage = stage, mAffected = aff}
 
 guard :: Meter -> IO ()
 guard m = do

@@ -83,7 +83,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing []
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -98,27 +98,28 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
           Nothing -> applyOnCommit snap' >>= writeIORef committed
         pure out
   where
-    run ctx base = case stmt of
+    run ctx base = runSt ctx base stmt
+    runSt ctx base st0 = case st0 of
       SWith recursive ctes primary | any (dmlBody . cteBody) ctes -> withStatement ctx base recursive ctes primary >>= stale base
-      _ | isQueryStatement stmt -> do
-        p <- planStatement ctx stmt
-        runInits ctx meter
-        rows <- collectPlan p meter
+      _ | isQueryStatement st0 -> do
+        p <- planStatement ctx st0
+        runInits ctx (qcMeter ctx)
+        rows <- collectPlan p (qcMeter ctx)
         pure (ExecResult (plNames p) (plTypes p) rows, base)
-      SExplain inner analyze verbose costs lane -> (\r -> (r, base)) <$> explain ctx inner analyze verbose costs lane
-      SCreateTable {ctQuery = Just _} -> createTableAs ctx base stmt
-      SCreateTable {} -> (,) noRows <$> createTable ctx base stmt
+      SExplain inner analyze verbose costs lane -> explain (\c -> runSt c base) ctx base inner analyze verbose costs lane
+      SCreateTable {ctQuery = Just _} -> createTableAs ctx base st0
+      SCreateTable {} -> (,) noRows <$> createTable ctx base st0
       SDropTable names ifExists cascade -> (,) noRows <$> dropTables base names ifExists cascade
-      SInsert {} -> insert ctx base stmt >>= stale base
-      SUpdate {} -> update ctx base stmt >>= stale base
-      SDelete {} -> delete ctx base stmt >>= stale base
-      SMerge {} -> merge ctx base stmt >>= stale base
+      SInsert {} -> insert ctx base st0 >>= stale base
+      SUpdate {} -> update ctx base st0 >>= stale base
+      SDelete {} -> delete ctx base st0 >>= stale base
+      SMerge {} -> merge ctx base st0 >>= stale base
       SWith recursive ctes primary -> withStatement ctx base recursive ctes primary >>= stale base
-      SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
+      SCreateIndex {} -> (,) noRows <$> createIndex ctx base st0
       SAlterTable qn ifExists actions viewOnly -> do
         checkQualifier base qn
         (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
-      SCreateView {} -> (,) noRows <$> createView ctx base stmt
+      SCreateView {} -> (,) noRows <$> createView ctx base st0
       SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
       SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
       SDropSequence names ie cascade -> (,) noRows <$> dropSequences base (map last names) ie cascade
@@ -143,16 +144,57 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
 -- order, each to completion on the working snapshot, their RETURNING rows buffered; query CTEs and
 -- the primary plan against the pre-statement snapshot (the read pin).
 withStatement :: QCtx -> Snapshot -> Bool -> [Cte] -> Statement -> IO (ExecResult, Snapshot)
-withStatement ctx0 base recursive ctes primary = do
+withStatement ctx0 base recursive ctes primary = fst <$> withStatementE Nothing ctx0 base recursive ctes primary
+
+-- | A top-level WITH with data-modifying parts. Under EXPLAIN (mode Just dry) it also renders the
+-- WITH tree (explain.md §6): each definition in authored order — a data-modifying part always
+-- materialized with its DML subtree — then the primary. A dry run plans every part without
+-- writing: a part runs unmetered on a discarded snapshot only to learn its RETURNING shape.
+withStatementE :: Maybe Bool -> QCtx -> Snapshot -> Bool -> [Cte] -> Statement -> IO ((ExecResult, Snapshot), Maybe ENode)
+withStatementE mode ctx0 base recursive ctes primary = do
   forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
-  (ctx, working) <- foldM step (ctx0, base) (zip [0 :: Int ..] ctes)
-  if isDml primary
-    then runDml ctx working primary
-    else do
-      p <- planStatement ctx primary
-      runInits ctx (qcMeter ctx)
-      rows <- collectPlan p (qcMeter ctx)
-      pure (ExecResult (plNames p) (plTypes p) rows, working)
+  seq0 <- readIORef (qcSeq ctx0)
+  (ctx, working, partsRev) <- foldM step (ctx0, base, []) (zip [0 :: Int ..] ctes)
+  let m = qcMeter ctx
+      dry = mode == Just True
+      explaining = isJust mode
+  (out, primaryNode) <-
+    if isDml primary
+      then do
+        node0 <- if explaining then Just <$> unmetered m (dmlExplain ctx {qcSnapshot = working} primary) else pure Nothing
+        if dry
+          then pure ((ExecResult [] [] [], working), node0)
+          else do
+            dp <- newDmlProbes
+            r <- atStage m (Just (dpRoot dp)) (runDml ctx {qcProbes = if explaining then Just dp else Nothing} working primary)
+            src <- readIORef (dpSource dp)
+            pure (r, fmap (\n -> (attachDml False dp src n) {enProbe = Just (dpRoot dp)}) node0)
+      else do
+        p <- planStatement ctx primary
+        if dry
+          then pure ((ExecResult (plNames p) (plTypes p) [], working), plExplain p)
+          else do
+            runInits ctx m
+            rows <- collectPlan p m
+            pure ((ExecResult (plNames p) (plTypes p) rows, working), plExplain p)
+  when dry $ writeIORef (qcSeq ctx0) seq0
+  let parts = reverse partsRev
+      defNode c = case M.lookup (cteName c) (qcCtes ctx) of
+        Just d -> do
+          b <- plExplain (cdPlan d)
+          let mat = cdMaterialized d
+              be = enEst b
+          pure (ENode ("CTE " ++ cteName c) (if mat then "materialized" else "inlined") (Est (eRows be) (eLogical be) (if mat then eUnits be else noUnits)) [b | not (cdRefs d == 1 && isJust (cdInline d))], if mat && cdRefs d > 0 then eUnits be else noUnits)
+        Nothing -> Nothing
+      partNode (c, Just dn) = Just ((ENode ("CTE " ++ cteName c) "materialized" (enEst dn) [dn]) {enProbe = Nothing}, eUnits (enEst dn))
+      partNode (c, Nothing) = defNode c
+      tree = do
+        pn <- primaryNode
+        ds <- mapM partNode parts
+        let pe = enEst pn
+            extra = foldl addUnits noUnits (map snd ds)
+        pure (ENode "WITH" ("ctes=" ++ show (length ctes)) (Est (eRows pe) (eLogical pe) (addUnits (eUnits pe) extra)) (map fst ds ++ [pn]))
+  pure (out, if explaining then tree else Nothing)
   where
     isDml = dmlBody
     runDml c w st = case st of
@@ -162,9 +204,19 @@ withStatement ctx0 base recursive ctes primary = do
       SMerge {} -> merge c w st
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     refsAfter i name = sum (map (refsInStatement name) (map cteBody (drop (i + 1) ctes) ++ [primary]))
-    step (c, w) (i, cte)
+    step (c, w, acc) (i, cte)
       | isDml (cteBody cte) = do
-          (res, w') <- runDml c w (cteBody cte)
+          let m = qcMeter c
+              explaining = isJust mode
+              dry = mode == Just True
+          node0 <- if explaining then Just <$> unmetered m (dmlExplain c {qcSnapshot = w} (cteBody cte)) else pure Nothing
+          dp <- newDmlProbes
+          (res, w') <-
+            if dry
+              then unmetered m (runDml c {qcSnapshot = w} w (cteBody cte))
+              else atStage m (Just (dpRoot dp)) (runDml c {qcProbes = if explaining then Just dp else Nothing} w (cteBody cte))
+          src <- readIORef (dpSource dp)
+          let node = fmap (\n -> (attachDml False dp src n) {enProbe = if dry then Nothing else Just (dpRoot dp)}) node0
           let hasReturning = case cteBody cte of
                 SInsert {insReturning = r} -> isJust r
                 SUpdate {updReturning = r} -> isJust r
@@ -174,15 +226,18 @@ withStatement ctx0 base recursive ctes primary = do
               names0 = if hasReturning then erNames res else []
               names = cteColumns cte ++ drop (length (cteColumns cte)) names0
           when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
-          rowsRef <- newIORef (Just (erRows res))
-          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing) (refsAfter i (cteName cte)) True Nothing
-          pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, w')
+          rowsRef <- newIORef (Just (if dry then [] else erRows res))
+          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing
+          pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, if dry then w else w', (cte, Just (fromMaybe (ENode "" "" emptyEst []) node)) : acc)
       | otherwise = do
           c' <- addCteFor recursive c cte (refsAfter i (cteName cte))
           -- a CTE a data-modifying part references is materialized, never inlined (explain.md §5)
           let dmlRefs = sum [refsInStatement (cteName cte) b | b <- map cteBody (drop (i + 1) ctes) ++ [primary], isDml b]
               c'' = if dmlRefs > 0 then c' {qcCtes = M.adjust (\d -> d {cdInline = Nothing}) (cteName cte) (qcCtes c')} else c'
-          pure (c'', w)
+          pure (c'', w, (cte, Nothing) : acc)
+
+newDmlProbes :: IO DmlProbes
+newDmlProbes = DmlProbes <$> newProbe <*> newProbe <*> newProbe <*> newIORef Nothing
 
 dmlBody :: Statement -> Bool
 dmlBody = \case
@@ -194,6 +249,7 @@ dmlBody = \case
 
 writes :: Statement -> Bool
 writes = \case
+  SExplain inner True _ _ _ -> writes inner
   SWith _ ctes primary -> any (writes . cteBody) ctes || writes primary
   SInsert {} -> True
   SUpdate {} -> True
@@ -293,39 +349,143 @@ isCtas = \case
   SCreateTable {ctQuery = Just _} -> True
   _ -> False
 
-explain :: QCtx -> Statement -> Bool -> Bool -> Bool -> Bool -> IO ExecResult
-explain ctx inner analyze verbose costs lane = do
-  when (analyze || verbose || lane) $ throwIO (featureNotSupported "EXPLAIN options are not implemented yet")
+explain :: (QCtx -> Statement -> IO (ExecResult, Snapshot)) -> QCtx -> Snapshot -> Statement -> Bool -> Bool -> Bool -> Bool -> IO (ExecResult, Snapshot)
+explain runInner ctx base inner analyze verbose costs lane = do
+  laneTag <- if lane then explainLane ctx inner else pure ""
+  (rows0, snap') <-
+    if analyze
+      then do
+        root <- newProbe
+        mi <- profiledMeter (qcMeter ctx) root
+        let ictx = ctx {qcMeter = mi}
+            direct = isQueryStatement inner && not (writableWith inner)
+        (node, r, snap1) <-
+          if writableWith inner
+            then do
+              let SWith rec' ctes body = inner
+              ((res, w), node) <- withStatementE (Just False) ictx base rec' ctes body
+              aff <- readIORef (mAffected mi)
+              w' <- markStale base w
+              pure (node, if null (erNames res) then aff else fromIntegral (length (erRows res)), w')
+          else if direct
+            then do
+              -- a read query: plan once, so the rendered nodes carry the probes execution charges
+              p <- planStatement ictx inner
+              runInits ictx mi
+              rows <- collectPlan p mi
+              pure (plExplain p, fromIntegral (length rows), base)
+            else do
+              node0 <- unmetered (qcMeter ctx) (explainNode ctx inner)
+              dp <- newDmlProbes
+              (res, snap1) <- runInner ictx {qcProbes = Just dp} inner
+              aff <- readIORef (mAffected mi)
+              src <- readIORef (dpSource dp)
+              let r = if null (erNames res) then aff else fromIntegral (length (erRows res))
+                  node = fmap (attachDml (isCtas inner) dp src) node0
+              pure (node, r, snap1)
+        c <- meterCost mi
+        body <- maybe (pure []) (flattenActual 1) node
+        let body' = case body of
+              ((d, n, _) : rest) -> (d, n, c) : rest
+              [] -> []
+            rootEst = maybe emptyEst enEst node
+            top = ENode "Analyze" ("cost=" ++ show c ++ " rows=" ++ show r) rootEst []
+        -- CREATE TABLE IF NOT EXISTS over a taken name runs nothing and renders nothing
+        pure (if isNothing node then [] else (0, top, c) : body', snap1)
+      else do
+        node <- explainNode ctx inner
+        rows <- maybe (pure []) (flattenActual 0) node
+        pure (rows, base)
+  let m = qcMeter ctx
+  out <- forM rows0 $ \(d, n, act) -> do
+    chargeN m costRowProduced
+    guard m
+    let detail = if verbose then fromMaybe (enDetail n) (enVerbose n) else enDetail n
+        base' = [vInt tI32 (fromIntegral d), vText (enLabel n), vText detail]
+        est = [vInt64 (eRows (enEst n)), vInt64 (estCost (enEst n))]
+    pure (base' ++ (if costs then est else []) ++ (if analyze then [vInt64 act] else []) ++ (if lane then [vText laneTag] else []))
+  let names = ["depth", "node", "detail"] ++ (if costs then ["est_rows", "est_cost"] else []) ++ (if analyze then ["actual_cost"] else []) ++ (if lane then ["lane"] else [])
+      types = [tI32, tText, tText] ++ (if costs then [tI64, tI64] else []) ++ (if analyze then [tI64] else []) ++ (if lane then [tText] else [])
+  pure (ExecResult names types out, snap')
+
+-- | A DML root's rendered children take the executed stages: an INSERT … SELECT's source plan as
+-- run, an UPDATE/DELETE target's Filter and Scan.
+attachDml :: Bool -> DmlProbes -> Maybe ENode -> ENode -> ENode
+attachDml ctas dp src n
+  | take 7 (enLabel n) == "Insert ", Just s <- src, [_] <- enKids n = n {enKids = [s]}
+  | ctas, Just s <- src = s
+  | any (\p -> take (length p) (enLabel n) == p) ["Update ", "Delete "] = n {enKids = map target (enKids n)}
+  | otherwise = n
+  where
+    target k
+      | enLabel k == "Filter" = k {enProbe = Just (dpFilter dp), enKids = map target (enKids k)}
+      | take 5 (enLabel k) == "Scan " = k {enProbe = Just (dpScan dp)}
+      | otherwise = k
+
+writableWith :: Statement -> Bool
+writableWith = \case
+  SWith _ ctes _ -> any (dmlBody . cteBody) ctes
+  _ -> False
+
+-- | Pre-order rows with each node's inclusive actual cost: its own probe plus its children's.
+flattenActual :: Int -> ENode -> IO [(Int, ENode, Int64)]
+flattenActual d n = do
+  kids <- mapM (flattenActual (d + 1)) (enKids n)
+  own0 <- maybe (pure 0) readIORef (enProbe n)
+  extra <- mapM readIORef (enExtra n)
+  let own = foldl satAdd own0 extra
+  let direct = [a | ((dd, _, a) : _) <- [k | k <- kids, not (null k)], dd == d + 1]
+      total = foldl satAdd own direct
+  pure ((d, n, total) : concat kids)
+
+-- | The statement-wide execution lane (explain.md §4): a write is buffered; a top-level WITH or
+-- set operation is deferred; a bounded pull scan streams; everything else is buffered.
+explainLane :: QCtx -> Statement -> IO String
+explainLane ctx inner
+  | writes inner || writableWith inner || advancesSequence inner = pure "buffered"
+  | otherwise = case inner of
+      SWith {} -> pure "deferred"
+      SSetOp {} -> pure "deferred"
+      _ | isQueryStatement inner -> do
+            p <- unmetered (qcMeter ctx) (planStatement ctx {qcArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)} inner)
+            pure (if plStreaming p then "streaming" else "buffered")
+      _ -> pure "buffered"
+
+-- | A SELECT whose list or WHERE calls nextval/setval is a public write (explain.md §4).
+advancesSequence :: Statement -> Bool
+advancesSequence = \case
+  SSelect sel -> any calls (map itemExpr (selItems sel) ++ maybe [] pure (selWhere sel))
+  _ -> False
+  where
+    calls e = case unwrap e of
+      Call f | fName f `elem` ["nextval", "setval"] -> True
+      x -> any calls (children x)
+
+-- | The plan EXPLAIN renders for an inner statement, planned without executing (explain.md §1).
+explainNode :: QCtx -> Statement -> IO (Maybe ENode)
+explainNode ctx inner = do
   -- parameters without values are planned unbound (estimator.md §6.1 probe)
   let probeArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)
       pctx = ctx {qcArgs = probeArgs}
-  node <-
-    if isCtas inner
+  if isCtas inner
+    then do
+      let SCreateTable {ctName = qn, ctQuery = Just q, ctIfNotExists = ine} = inner
+          name = last qn
+      when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
+      node <- explainNode ctx q
+      if relationTaken (qcSnapshot ctx) name
+        then if ine then pure Nothing else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+        else pure node
+    else if writableWith inner
       then do
-        let SCreateTable {ctName = qn, ctQuery = Just q, ctIfNotExists = ine} = inner
-            name = last qn
-        when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
-        p <- planStatement pctx q
-        if relationTaken (qcSnapshot ctx) name
-          then if ine then pure Nothing else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
-          else Just <$> maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+        let SWith rec' ctes body = inner
+        (_, node) <- withStatementE (Just True) pctx (qcSnapshot ctx) rec' ctes body
+        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) (pure . Just) node
     else if isQueryStatement inner
       then do
         p <- planStatement pctx inner
         Just <$> maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
       else Just <$> dmlExplain pctx inner
-  let flatten d n = (d, n) : concatMap (flatten (d + 1)) (enKids n)
-      rows = maybe [] (flatten (0 :: Int)) node
-      m = qcMeter ctx
-  out <- forM rows $ \(d, n) -> do
-    chargeN m costRowProduced
-    guard m
-    let base = [vInt tI32 (fromIntegral d), vText (enLabel n), vText (enDetail n)]
-        est = [vInt64 (eRows (enEst n)), vInt64 (estCost (enEst n))]
-    pure (base ++ (if costs then est else []))
-  let names = ["depth", "node", "detail"] ++ (if costs then ["est_rows", "est_cost"] else [])
-      types = [tI32, tText, tText] ++ (if costs then [tI64, tI64] else [])
-  pure (ExecResult names types out)
 
 -- DDL --------------------------------------------------------------------------------------------
 
@@ -345,14 +505,15 @@ createTableAs ctx snap st = do
     if writable && ctWithData st && not (relationTaken snap name)
       then do
         let SWith rec' ctes body = q
-        (res, w) <- withStatement ctx snap rec' ctes body
-        pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing, Just (erRows res, w))
+        ((res, w), node) <- withStatementE (fmap (const False) (qcProbes ctx)) ctx snap rec' ctes body
+        forM_ (qcProbes ctx) $ \dp -> writeIORef (dpSource dp) node
+        pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing False, Just (erRows res, w))
       else if writable
         then do
           -- WITH NO DATA (or a taken name): the output columns only, from a discarded unmetered run
           let SWith rec' ctes body = q
           (res, _) <- unmetered (qcMeter ctx) (withStatement ctx snap rec' ctes body)
-          pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing, Nothing)
+          pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing False, Nothing)
         else do
           inits <- newIORef []
           p0 <- planStatement ctx {qcInits = inits} q
@@ -381,7 +542,7 @@ createTableAs ctx snap st = do
       let snap1 = putTable t (maybe snap snd preRun)
       if not (ctWithData st)
         then pure (ExecResult [] [] [], snap1)
-        else case preRun of
+        else writeIORef (mAffected (qcMeter ctx)) 0 >> case preRun of
          Just (rows, _) -> do
           let ins = SInsert [name] [] [] Nothing False Nothing Nothing Nothing Nothing
           insertWith ctx {qcSnapshot = snap1} snap1 (tableScope t) t ins (\emit -> mapM_ emit rows)
@@ -1217,9 +1378,11 @@ newReturning ctx sc alias (Just ret) baseOld = do
   pending <- newIORef []
   pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r side))
 
-retAdd :: Maybe Ret -> Maybe [Value] -> Maybe [Value] -> IO ()
-retAdd Nothing _ _ = pure ()
-retAdd (Just rt) old new = modifyIORef' (rtPending rt) ((fromMaybe (rtNulls rt) old, fromMaybe (rtNulls rt) new) :)
+retAdd :: Meter -> Maybe Ret -> Maybe [Value] -> Maybe [Value] -> IO ()
+retAdd m Nothing _ _ = modifyIORef' (mAffected m) (+ 1)
+retAdd m (Just rt) old new = do
+  modifyIORef' (mAffected m) (+ 1)
+  modifyIORef' (rtPending rt) ((fromMaybe (rtNulls rt) old, fromMaybe (rtNulls rt) new) :)
 
 retFinish :: Meter -> Maybe Ret -> IO ExecResult
 retFinish _ Nothing = pure (ExecResult [] [] [])
@@ -1552,6 +1715,7 @@ insertSource ctx t st viewDefs = do
       -- type (grammar.md §24, api.md §5)
       let q = adaptInsertItems [colType (cols !! i) | i <- targets] q0
       p <- planStatement ctx q
+      forM_ (qcProbes ctx) $ \dp -> writeIORef (dpSource dp) (plExplain p)
       when (length (plTypes p) /= length targets) $ throwIO (syntaxError "INSERT has more target columns than expressions")
       sframe <- newFrame
       let bs = [binding [] ("column" ++ show i) ty | (i, ty) <- zip [0 :: Int ..] (plTypes p)]
@@ -1593,7 +1757,7 @@ insertWith ctx snap sc t st candidates = do
           (tb', key) <- insertRowK ctx fns tb vals
           check vals
           exclusionCheck ctx tb' [(vals, key)]
-          retAdd ret Nothing (Just vals)
+          retAdd (qcMeter ctx) ret Nothing (Just vals)
           pure tb') t rows
       let snap' = if null rows then snap else putTable t' snap
       childCheck snap' t' allColumns rows
@@ -1844,7 +2008,7 @@ upsertProceed ctx up ret proposed = do
         forM_ (upArbiters up) $ \ar -> do
           k <- arbiterKey t ar vals
           forM_ k $ \key -> modifyIORef' (arAffected ar) (M.insert key ())
-        retAdd ret (fmap fst oldInfo) (Just vals)
+        retAdd (qcMeter ctx) ret (fmap fst oldInfo) (Just vals)
 
 upsertFinish :: QCtx -> Upsert -> IO Table
 upsertFinish ctx up = do
@@ -2465,7 +2629,9 @@ targetPlan ctx sc alias wh = do
 targetScan :: QCtx -> Table -> Target -> (Entry -> [Value] -> IO ()) -> IO ()
 targetScan ctx t tg visit = do
   let m = qcMeter ctx
-  runInits ctx m
+      scanStage = fmap dpScan (qcProbes ctx)
+      filterStage = fmap dpFilter (qcProbes ctx)
+  atStage m filterStage (runInits ctx m)
   unless (tgContradiction tg) $ do
     -- the mutation target's costed access path (estimator.md §9.3): access work plus the WHERE per
     -- scan row, cheapest first in canonical order; its emission order is the visitation order
@@ -2473,15 +2639,16 @@ targetScan ctx t tg visit = do
     let cands = inventory 0 t preds True (const False) (tgPred tg)
         scored = [(estCost e, c) | (c, e) <- estimateCandidates t preds cands (tgPred tg) False]
         chosen = snd (foldl1 (\a b -> if fst b < fst a then b else a) scored)
-    entries <- runAccess m t chosen
+    entries <- atStage m scanStage (runAccess m t chosen)
     forM_ entries $ \e -> do
-      chargeN m costStorageRowRead
-      guard m
-      vals <- tableRowValues t e
+      vals <- atStage m scanStage $ do
+        chargeN m costStorageRowRead
+        guard m
+        tableRowValues t e
       setFrame (tgFrame tg) vals
       ok <- case tgPred tg of
         Nothing -> pure True
-        Just p -> do
+        Just p -> atStage m filterStage $ do
           v <- exRun p m
           pure (not (isNull v) && boolOf v)
       when ok (visit e vals)
@@ -2557,7 +2724,7 @@ deleteCore ctx run snap t source ret = do
     tr <- readIORef treeRef
     tr' <- either throwIO pure (treeRemove tr (eKey e))
     writeIORef treeRef tr'
-    retAdd ret (Just vals) Nothing
+    retAdd (qcMeter ctx) ret (Just vals) Nothing
   changes <- reverse <$> readIORef changesRef
   if null changes
     then pure snap
@@ -2706,7 +2873,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     row' <- planRow (Just m) pageSizeDefault key vals' (Just (eRow e)) (Just changed) (tblPrimaryKey t)
     writeIORef replRef (M.insert key (Entry key row') repl)
     modifyIORef' orderRef (key :)
-    retAdd ret (Just vals) (Just vals')
+    retAdd (qcMeter ctx) ret (Just vals) (Just vals')
   order <- reverse <$> readIORef orderRef
   repl <- readIORef replRef
   forM_ order $ \k -> do
@@ -3047,7 +3214,7 @@ mergeRun explainOnly ctx0 snap st = do
     (rtN, rtNv) <- if newVis then tsOpen sc fN (Just newA) else pure ([], IM.empty)
     let s0 = length srcBs
         -- every target-side binding is virtual over its own frame (the base row at slot 0)
-        slotted bs fr = IM.fromList [(i, pure (Expression (bType b) (\_ -> readSlot fr i) False (bColl b) Nothing (NColumn i) Nothing Nothing)) | (i, b) <- zip [0 ..] bs]
+        slotted bs fr = IM.fromList [(i, pure (Expression (bType b) (\_ -> readSlot fr i) False (bColl b) Nothing (NColumn i) Nothing Nothing Nothing)) | (i, b) <- zip [0 ..] bs]
         virtOf bs v fr = IM.union v (slotted bs fr)
         k1 = s0 + length rtT
         k2 = k1 + length rtO
@@ -3223,6 +3390,7 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
     MUpd _ _ v _ _ -> check v
     _ -> pure ()
   exclusionCheck ctx t' (reverse placedRev)
+  modifyIORef' (mAffected (qcMeter ctx)) (+ fromIntegral (length acts))
   let snap1 = putTable t' snap
   childCheck snap1 t' [0 .. n - 1] [v | MIns v _ <- acts]
   forM_ [(v, as) | MUpd _ _ v as _ <- acts] $ \(v, as) -> childCheck snap1 t' as [v]
