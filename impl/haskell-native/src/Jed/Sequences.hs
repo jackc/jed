@@ -41,10 +41,11 @@ data SeqState = SeqState
   , ssRemoved :: [Name]
   , ssHistory :: M.Map Name Int64
   , ssLast :: Maybe Name
+  , ssReadOnly :: Bool -- ^ inside a READ ONLY transaction: advancing a sequence is 25006
   }
 
 newSeqState :: SeqHistory -> SeqState
-newSeqState (h, l) = SeqState M.empty [] h l
+newSeqState (h, l) = SeqState M.empty [] h l False
 
 seqLookup :: Snapshot -> SeqState -> Name -> Maybe Sequence
 seqLookup snap st n
@@ -196,6 +197,7 @@ sequenceCall snap ref recordSeq resolveArg f
           if fn == "currval"
             then maybe (throwIO (sqlError "55000" ("currval of sequence \"" ++ n ++ "\" is not yet defined in this session"))) (pure . vInt64) (M.lookup n (ssHistory st))
             else do
+              when (ssReadOnly st) $ throwIO (sqlError "25006" ("cannot execute " ++ fn ++ "() in a read-only transaction"))
               charge m costSequenceAdvance
               guard m
               (value, called, isNext) <-

@@ -16,7 +16,7 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
-import Data.Bits ((.&.), (.|.))
+import Data.Bits (complement, (.&.), (.|.))
 import Data.List (find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
@@ -48,7 +48,7 @@ import Jed.Utf8 (encode)
 import Jed.Value
 import Jed.ViewWrite
 import Jed.ViewRewrite
-import Jed.Parser (parseStatement)
+import Jed.Parser (parseExpression, parseStatement)
 import qualified Data.IntMap.Strict as IM
 
 data ExecResult = ExecResult {erNames :: [String], erTypes :: [SqlType], erRows :: [[Value]]}
@@ -82,7 +82,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     inits <- newIORef []
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
-    seqs <- newIORef (newSeqState hist)
+    seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
     let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
@@ -115,12 +115,16 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SMerge {} -> merge ctx base stmt >>= stale base
       SWith recursive ctes primary -> withStatement ctx base recursive ctes primary >>= stale base
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
-      SAlterTable qn ifExists actions viewOnly -> (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
+      SAlterTable qn ifExists actions viewOnly -> do
+        checkQualifier base qn
+        (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
       SCreateView {} -> (,) noRows <$> createView ctx base stmt
       SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
       SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
       SDropSequence names ie cascade -> (,) noRows <$> dropSequences base (map last names) ie cascade
-      SDropView names ifExists cascade -> (,) noRows <$> dropViews base (map last names) ifExists cascade
+      SDropView names ifExists cascade -> do
+        mapM_ (checkQualifier base) names
+        (,) noRows <$> dropViews base (map last names) ifExists cascade
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists cascade -> (,) noRows <$> dropIndexes base names ifExists cascade
@@ -213,6 +217,8 @@ transaction committed tx action name ro = do
   working <- readIORef (txWorking tx)
   case action of
     "begin" -> do
+      failed0 <- readIORef (txFailed tx)
+      when (isJust working && failed0) $ throwIO (sqlError "25P02" "current transaction is aborted, commands ignored until end of transaction block")
       when (isJust working) $ throwIO (sqlError "25001" "there is already a transaction in progress")
       s <- readIORef committed
       writeIORef (txWorking tx) (Just s)
@@ -242,16 +248,23 @@ transaction committed tx action name ro = do
     "release" -> case working of
       Nothing -> throwIO (sqlError "25P01" "RELEASE SAVEPOINT can only be used in transaction blocks")
       Just _ -> do
+        failed <- readIORef (txFailed tx)
+        when failed $ throwIO (sqlError "25P02" "current transaction is aborted, commands ignored until end of transaction block")
         sps <- readIORef (txSavepoints tx)
         case lastIndex (fromMaybe "" name) sps of
-          Nothing -> throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
+          Nothing -> do
+            -- an unknown savepoint aborts the block
+            writeIORef (txFailed tx) True
+            throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
           Just i -> writeIORef (txSavepoints tx) (take i sps) >> pure noRows
     "rollback_to" -> case working of
       Nothing -> throwIO (sqlError "25P01" "ROLLBACK TO SAVEPOINT can only be used in transaction blocks")
       Just _ -> do
         sps <- readIORef (txSavepoints tx)
         case lastIndex (fromMaybe "" name) sps of
-          Nothing -> throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
+          Nothing -> do
+            writeIORef (txFailed tx) True
+            throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
           Just i -> do
             writeIORef (txSavepoints tx) (take (i + 1) sps)
             writeIORef (txWorking tx) (Just (snd (sps !! i)))
@@ -466,6 +479,7 @@ createTable ctx snap st = do
           )
           tbl0
           tableCons
+      when (isTemp && any ((== "exclude") . conKind) (ctConstraints st)) $ throwIO (featureNotSupported "EXCLUDE constraints on temporary tables are not supported")
       -- EXCLUDE constraints become their backing indexes (gist.md §7)
       tbl1x <- foldM (\t c -> do
           ix <- exclusionIndex ctx (putTable t snap) t c
@@ -615,6 +629,24 @@ alterTable ctx snap0 name ifExists actions viewOnly
         let added = [cdName d | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac]]
         forM_ [g | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac], Just g <- [cdGenerated d], any (`elem` filter (/= cdName d) added) (columnNamesIn (genExpr g))] $ \_ ->
           throwIO (featureNotSupported "a generation expression over a column added by the same statement is not supported yet")
+        -- phase 1 (PostgreSQL's ATPrepCmd): every ALTER COLUMN TYPE names an existing column and a
+        -- type its indexes can serve, before any action rewrites a row
+        forM_ (lookupTable snap0 name) $ \t0 -> do
+          forM_ (zip [0 :: Int ..] actions) $ \(k, ac) -> when (aaAction ac == "type") $ do
+            let n = fromMaybe "" (aaName ac)
+                addedBefore = [cdName d | ac' <- take k actions, aaAction ac' == "add_column", Just d <- [aaColumn ac']]
+            when (isNothing (tableColumnIndex t0 n) && n `notElem` addedBefore) $ throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ name ++ "\" does not exist"))
+          forM_ actions $ \ac -> when (aaAction ac == "type") $ do
+            let n = fromMaybe "" (aaName ac)
+            case tableColumnIndex t0 n of
+              Nothing -> pure ()
+              Just i -> do
+                r0 <- plainResolver ctx
+                newT <- resolveType r0 (fromMaybe (plainType "text") (aaType ac))
+                forM_ (tblIndexes t0) $ \ix -> when (any ((== i) . ikColumn) (ixKeys ix)) $ case ixKind ix of
+                  1 -> ginOpclass newT
+                  2 -> gistOpclass newT
+                  _ -> pure ()
         (snap', _) <- foldM (step scanned) (snap0, name) actions
         pure snap'
   where
@@ -653,11 +685,11 @@ alterTable ctx snap0 name ifExists actions viewOnly
             pure v {viewCheckOption = if bits .&. 4 /= 0 then 1 else 2}
           else do
             let bit = if n == "security_barrier" then 1 else 2
-            pure v {viewFlags = (viewFlags v .&. (3 - bit)) .|. (bits .&. bit)}
+            pure v {viewFlags = (viewFlags v .&. complement bit) .|. (bits .&. bit)}
       ("reset_option", Just n) -> pure $ case n of
         "check_option" -> v {viewCheckOption = 0}
-        "security_barrier" -> v {viewFlags = viewFlags v .&. 2}
-        "security_invoker" -> v {viewFlags = viewFlags v .&. 1}
+        "security_barrier" -> v {viewFlags = viewFlags v .&. complement 1}
+        "security_invoker" -> v {viewFlags = viewFlags v .&. complement 2}
         _ -> v
       _ -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is a view"))
     colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t c)
@@ -929,6 +961,12 @@ alterTable ctx snap0 name ifExists actions viewOnly
           unless (null (viewsOn snap t)) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
           r0 <- plainResolver ctx
           newT <- resolveType r0 (fromMaybe (plainType "text") (aaType a))
+          -- the new type must serve every index and key the column is in
+          when (i `elem` tblPrimaryKey t && not (indexable newT)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName newT ++ " is not supported"))
+          forM_ (tblIndexes t) $ \ix -> when (any ((== i) . ikColumn) (ixKeys ix)) $ case ixKind ix of
+            1 -> ginOpclass newT
+            2 -> gistOpclass newT
+            _ -> unless (indexable newT) $ throwIO (featureNotSupported ("type " ++ typeName newT ++ " is not indexable"))
           frame <- newFrame
           r <- newResolver (qcArgs ctx) (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
           conv <- case aaExpr a of
@@ -972,6 +1010,9 @@ alterTable ctx snap0 name ifExists actions viewOnly
             then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" is not an identity column"))
             else do
               let owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+              -- a view reading the owned sequence blocks dropping it (views.md §10)
+              when (or [(2, q) `elem` viewDeps v || viewDefaultUses q v | q <- owned, v <- M.elems (snViews snap)]) $
+                throwIO (sqlError "2BP01" ("cannot drop sequence " ++ head owned ++ " because other objects depend on it"))
               forM_ owned (seqDiscard (qcSeq ctx))
               pure (putTable t {tblColumns = [if j == i then col {colDefault = Nothing, colIdentity = 0} else col | (j, col) <- zip [0 ..] cols]} snap {snSequences = foldr M.delete (snSequences snap) owned}, tname)
         "set_identity" -> do
@@ -1251,9 +1292,13 @@ dropSequences snap0 names ifExists cascade = foldM one snap0 names
       Just sq -> do
         let referenced = or [sequenceReferenced n e | t <- M.elems (snTables snap), c <- tblColumns t, Just (DefExpr _ e) <- [colDefault c]]
         when (isJust (seqOwner sq) || referenced) $ throwIO (sqlError (if cascade then "0A000" else "2BP01") ("cannot drop sequence " ++ n ++ " because other objects depend on it"))
-        let users = [viewName v | v <- M.elems (snViews snap), (2, n) `elem` viewDeps v]
+        let users = [viewName v | v <- M.elems (snViews snap), (2, n) `elem` viewDeps v || viewDefaultUses n v]
         snap' <- if null users then pure snap else if cascade then dropViews snap users False True else throwIO (sqlError "2BP01" ("cannot drop sequence " ++ n ++ " because other objects depend on it"))
         pure snap' {snSequences = M.delete n (snSequences snap')}
+
+-- | Whether a view column default names the sequence (its nextval text).
+viewDefaultUses :: Name -> View -> Bool
+viewDefaultUses n v = or [maybe False (\d -> either (const False) (sequenceReferenced n) (parseExpression d)) (vcDefault c) | c <- viewColumns v]
 
 -- Views and composite types ------------------------------------------------------------------------
 
@@ -1299,11 +1344,25 @@ createView ctx snap st = do
           then do
             unless (cvReplace st) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
             prev <- maybe (throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))) pure (M.lookup name (snViews snap))
+            -- a persistent view is not replaced by a temporary one (nor the reverse): the name is taken
+            let wantTemp = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1
+            when (wantTemp && viewFlags prev .&. 4 == 0) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
             when (length names < length (viewColumns prev)) $ throwIO (sqlError "42P16" "cannot drop columns from view")
             forM_ (zip names (viewColumns prev)) $ \(n, vc) -> when (n /= vcName vc) $ throwIO (sqlError "42P16" ("cannot change name of view column \"" ++ vcName vc ++ "\" to \"" ++ n ++ "\""))
+            -- an existing column keeps its type (and typmod)
+            prevPlan <- (Just <$> unmetered (qcMeter ctx) (planStatement ctx {qcSnapshot = snap, qcCtes = M.empty, qcOuter = Nothing} (viewQuery prev))) `catch` \(_ :: SqlError) -> pure Nothing
+            forM_ prevPlan $ \pp -> forM_ (zip3 (plTypes pp) types (map vcName (viewColumns prev))) $ \(old, new, n) ->
+              when (old /= new) $ throwIO (sqlError "42P16" ("cannot change data type of view column \"" ++ n ++ "\" from " ++ typeName old ++ " to " ++ typeName new))
             pure (zipWith (\n i -> ViewColumn n (if i < length (viewColumns prev) then vcDefault (viewColumns prev !! i) else Nothing)) names [0 ..])
           else pure [ViewColumn n Nothing | n <- names]
-      let v = View name cols definition query deps checkOption (flags .&. 3)
+      -- a TEMP view, a temp.-qualified one, or one over temp relations is temporary (bit 4)
+      let tempDep = or [case d of
+                          (0, n) -> maybe False tblTemp (M.lookup n (snTables snap))
+                          (1, n) -> maybe False (\w -> viewFlags w .&. 4 /= 0) (M.lookup n (snViews snap))
+                          _ -> False
+                       | d <- deps]
+          isTempView = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1 || tempDep
+          v = View name cols definition query deps checkOption ((flags .&. 3) .|. (if isTempView then 4 else 0))
           snap' = snap {snViews = M.insert name v (snViews snap)}
       when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))
       pure snap'
@@ -2131,6 +2190,22 @@ immutableCheck r what e0 = go e0
       mapM_ go (children ex)
 
 -- Temporary tables (temp-tables.md) ----------------------------------------------------------------
+
+-- | A qualified name must name its database's object: temp.x a temp relation, main.x a persistent
+-- one, any other qualifier an attached database (none here): 42P01.
+checkQualifier :: Snapshot -> QName -> IO ()
+checkQualifier snap qn = case qn of
+  [q, n]
+    | q `notElem` ["main", "temp"] -> throwIO (undefinedTable ("database \"" ++ q ++ "\" is not attached"))
+    | otherwise ->
+        let temp = case (M.lookup n (snTables snap), M.lookup n (snViews snap)) of
+              (Just t, _) -> Just (tblTemp t)
+              (_, Just v) -> Just (viewFlags v .&. 4 /= 0)
+              _ -> Nothing
+         in case temp of
+              Just isT | isT /= (q == "temp") -> throwIO (undefinedTable ("relation \"" ++ q ++ "." ++ n ++ "\" does not exist"))
+              _ -> pure ()
+  _ -> pure ()
 
 -- | Whether CREATE makes a temporary table: TEMP, or a temp.-qualified name; a TEMP table under the
 -- main qualifier (or another database) is 42601.

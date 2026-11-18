@@ -14,7 +14,7 @@ import Control.Exception (catch, throwIO)
 import Control.Monad (forM, unless, when)
 import Data.IORef
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as M
 import Jed.Ast
 import Jed.AstUtil
@@ -60,7 +60,13 @@ runSql h sql args = do
   st <- readIORef (sesSettings (hSession h))
   when (stMaxSqlLength st > 0 && fromIntegral (utf8Length sql) > stMaxSqlLength st) $
     throwIO (sqlError "54000" "SQL text exceeds input length limit")
-  stmt <- either throwIO pure (parseStatement sql)
+  -- a parse error inside a transaction block fails the block too (transactions.md)
+  stmt <- case parseStatement sql of
+    Right x -> pure x
+    Left e -> do
+      inBlock <- isJust <$> readIORef (txWorking (hTx h))
+      when inBlock $ writeIORef (txFailed (hTx h)) True
+      throwIO e
   env <- readIORef (dbEnv (hDb h))
   meter <- newMeter (sesCost (hSession h)) (stMaxCost st) (stMaxQueryMemory st) (stMaxScalarBytes st) (stZone st) env (stVariables st)
   let withCost act =

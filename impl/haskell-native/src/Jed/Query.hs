@@ -688,6 +688,8 @@ planFrom ctx from = case from of
               bs = [b {bName = n} | (b, n) <- zip (tableBindings t (Just label)) names]
           pure (Rel bs (scanTable t) (Just (t, alias)) [label] Nothing IS.empty)
         Nothing -> case M.lookup name (snViews (qcSnapshot ctx)) of
+          Just v | length qn > 1 && (head qn == "temp") /= viewTemp (qcSnapshot ctx) v ->
+            throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
           Just v -> do
             recordDep ctx 1 name
             p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v)
@@ -2462,10 +2464,13 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
         pure e
       t <- maybe (pure tI64) (\a -> aggResultType (fName f) (exType a)) arg
+      -- DISTINCT compares the argument values, so its type needs an equality operator
+      when (fDistinct f) $ forM_ arg $ \a -> either throwIO pure (requireComparable (exType a))
       when (fDistinct f) $ forM_ (fOrder f) $ \o ->
         unless (oExpr o `elem` fArgs f) $ throwIO (sqlError "42P10" "in an aggregate with DISTINCT, ORDER BY expressions must appear in argument list")
       ords <- forM (fOrder f) $ \o -> do
         unless (null (collectAggregates (oExpr o))) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+        unless (null (collectWindowCalls (oExpr o))) $ throwIO (sqlError "42803" "aggregate function calls cannot contain window function calls")
         ke <- case oExpr o of
           Lit LInteger _ -> pure (constExpr (vInt tI64 0))
           ex -> resolve r ex Nothing
@@ -3292,7 +3297,7 @@ viewTemp :: Snapshot -> View -> Bool
 viewTemp snap v = go (5 :: Int) v
   where
     go 0 _ = False
-    go k w = or [dep k d | d <- viewDeps w]
+    go k w = viewFlags w .&. 4 /= 0 || or [dep k d | d <- viewDeps w]
     dep k (kind, n) = case kind of
       0 -> maybe False tblTemp (M.lookup n (snTables snap))
       1 -> maybe False (go (k - 1)) (M.lookup n (snViews snap))
