@@ -8,6 +8,7 @@ module Jed.Exec
   , newTxState
   ) where
 
+import Control.Applicative ((<|>))
 import Control.Exception (SomeException, catch, evaluate, throwIO)
 import System.Mem.StableName (makeStableName)
 import Jed.Statistics (collectColumn)
@@ -731,16 +732,32 @@ autoNameJoined snap table column kind = autoNameReserved snap table column kind 
 
 autoNameReserved :: Snapshot -> Name -> String -> String -> [Name] -> Name
 autoNameReserved snap table column kind reserved =
-  head [n | i <- [0 :: Int ..], let label = kind ++ (if i == 0 then "" else show i), let n = fit label table column, not (relationTaken snap n), n `notElem` reserved, n /= table]
+  head [n | i <- [0 :: Int ..], let label = kind ++ (if i == 0 then "" else show i), let n = fit label table column, not (relationTaken snap n), n `notElem` reserved, n /= table, not (constraintName && n `elem` schemaNames)]
   where
+    -- a UNIQUE / EXCLUDE / PRIMARY KEY name is its constraint's too: it avoids every constraint
+    -- name in the schema (constraints.md §6.7, PostgreSQL's ChooseRelationName(isconstraint))
+    constraintName = kind `elem` ["key", "excl", "pkey"]
+    schemaNames = schemaConstraintNames snap
     blen = B.length . encode
     fit label l r
       | blen l + blen r > 63 - blen label - 2 =
           if blen l > blen r then fit label (init l) r else fit label l (init r)
       | otherwise = l ++ "_" ++ r ++ "_" ++ label
 
+-- | PostgreSQL's makeObjectName (grammar.md §3.1): `<table>[_<col>]_<label>` within 63 bytes, the
+-- longer part shortened first, never splitting a character.
 objectName :: Name -> Maybe Name -> String -> Name
-objectName table col suffix = table ++ maybe "" ("_" ++) col ++ "_" ++ suffix
+objectName table col suffix = case col of
+  Nothing -> one table
+  Just c -> two table c
+  where
+    blen = B.length . encode
+    one l
+      | blen l > 63 - blen suffix - 1 = one (init l)
+      | otherwise = l ++ "_" ++ suffix
+    two l r
+      | blen l + blen r > 63 - blen suffix - 2 = if blen l > blen r then two (init l) r else two l (init r)
+      | otherwise = l ++ "_" ++ r ++ "_" ++ suffix
 
 -- | A column default: a literal is pre-evaluated and coerced; any other expression is kept.
 columnDefault :: Resolver -> Expr -> SqlType -> IO DefaultValue
@@ -1086,16 +1103,25 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
             then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" of relation \"" ++ tname ++ "\" already exists"))
             else do
               -- plan the new column through CREATE TABLE's column machinery on a scratch table
-              tmp <- createTable ctx (putTable t snap) (scratchCreate d {cdConstraints = [c | c <- cdConstraints d, conKind c `notElem` ["foreign_key", "check"]], cdGenerated = Nothing})
+              -- defaults resolve against the statement's state so far (an earlier action's drop is seen)
+              tmp <- createTable ctx {qcSnapshot = snap} (putTable t snap) (scratchCreate d {cdConstraints = [c | c <- cdConstraints d, conKind c `notElem` ["foreign_key", "check"]], cdGenerated = Nothing})
               let ncPlain = head (tblColumns ((snTables tmp) M.! scratchName))
               -- a generation clause is admitted against the table's existing columns (generated-columns.md §4.1)
               nc0 <- case cdGenerated d of
                 Nothing -> pure ncPlain
                 Just _ -> do
                   generatedColumn ctx tname ([colName c | c <- cols, isJust (colGenerated c)] ++ [cdName d]) (cols ++ [ncPlain]) (d, ncPlain)
-              let newSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
-                  nc = case colDefault nc0 of
-                    Just (DefExpr txt e) | not (null newSeqs) -> nc0 {colDefault = Just (DefExpr txt e)}
+              let scratchSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
+                  -- the owned sequence is named for the real table (<table>_<column>_seq), unless named
+                  explicitSeq = cdIdentity d >>= idSequenceName
+                  -- a named inline UNIQUE / EXCLUDE reserves its relation name first
+                  inlineNames = [n | c <- cdConstraints d, conKind c `elem` ["unique", "exclude"], Just n <- [conName c]]
+                  realName q = fromMaybe (autoNameReserved snap tname (cdName d) "seq" (tname : inlineNames)) (explicitSeq <|> (if take 1 (seqName q) == "$" then Nothing else Just (seqName q)))
+                  newSeqs = [q {seqName = realName q} | q <- scratchSeqs]
+              forM_ scratchSeqs $ \q -> seqDiscard (qcSeq ctx) (seqName q)
+              forM_ newSeqs $ \q -> seqInstall (qcSeq ctx) q {seqOwner = Just (tname, length cols)}
+              let nc = case (colDefault nc0, newSeqs) of
+                    (Just (DefExpr _ _), q : _) -> let (txt, e) = defaultNextval (seqName q) in nc0 {colDefault = Just (DefExpr txt e)}
                     _ -> nc0
                   ci = length cols
                   snapSeq = snap {snSequences = foldr (\q mp -> M.insert (seqName q) q {seqOwner = Just (tname, ci)} mp) (snSequences snap) newSeqs}
@@ -1218,7 +1244,16 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           -- the end state re-validates every CHECK and rebuilds the indexes over one scan
           forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= \vs -> validateRow ctx t' {tblColumns = map (\c -> c {colNotNull = False}) (tblColumns t')} vs
           unless (null (tblIndexes t')) $ () <$ scanAll t'
-          put t'
+          -- an identity column's sequence takes the new type (ALTER SEQUENCE … AS), also one this
+          -- statement added
+          seqs' <-
+            if colIdentity (cols !! i) /= 0 && isInteger newT
+              then forM [q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)] $ \q -> do
+                sq <- sequenceDefinition (resolveType r0) (seqName q) (Just q) [SeqOption "as" Nothing (Just (plainType (typeName newT)))]
+                seqInstall (qcSeq ctx) sq
+                pure sq
+              else pure []
+          pure (putTable t' snap {snSequences = foldr (\q -> M.insert (seqName q) q) (snSequences snap) seqs'}, tname)
         "add_identity" -> do
           let Just n = aaName a
               Just ident = aaIdentity a
@@ -1503,19 +1538,49 @@ alterSequence ctx snap name ifExists newName opts = do
         when (take 4 nn == "jed_") $ throwIO (sqlError "42939" ("sequence name \"" ++ nn ++ "\" is reserved"))
         when (relationTaken snap nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
         let renamed = prev {seqName = nn}
+            -- a default names its sequence by text: the reference follows the rename (PostgreSQL
+            -- stores it by OID), in table and view column defaults alike
             fixCol c = case colDefault c of
-              Just (DefExpr txt e) | sequenceReferenced name e -> let (t', e') = defaultNextval nn in c {colDefault = Just (DefExpr (if txt == fst (defaultNextval name) then t' else txt) e')}
+              Just (DefExpr txt e) | sequenceReferenced name e ->
+                let (t', e') = defaultNextval nn
+                 in if txt == fst (defaultNextval name)
+                      then c {colDefault = Just (DefExpr t' e')}
+                      else
+                        let txt' = renameSeqText name nn txt
+                         in c {colDefault = Just (DefExpr txt' (either (const e) id (parseExpression txt')))}
               _ -> c
             tables = M.map (\t -> t {tblColumns = map fixCol (tblColumns t)}) (snTables snap)
+            views = M.map (\v -> v {viewColumns = [vc {vcDefault = fmap (renameSeqText name nn) (vcDefault vc)} | vc <- viewColumns v]}) (snViews snap)
         seqDiscard (qcSeq ctx) name
         seqInstall (qcSeq ctx) renamed
         modifyIORef' (qcSeq ctx) $ \x -> x {ssHistory = maybe (ssHistory x) (\v -> M.insert nn v (M.delete name (ssHistory x))) (M.lookup name (ssHistory x)), ssLast = if ssLast x == Just name then Just nn else ssLast x}
-        pure snap {snTables = tables, snSequences = M.insert nn renamed (M.delete name (snSequences snap))}
+        pure snap {snTables = tables, snViews = views, snSequences = M.insert nn renamed (M.delete name (snSequences snap))}
       Nothing -> do
         r <- plainResolver ctx
         sq <- sequenceDefinition (resolveType r) name (Just prev) opts
         seqInstall (qcSeq ctx) sq
         pure snap {snSequences = M.insert name sq (snSequences snap)}
+
+-- | Rewrite a stored default's sequence references: a `'old'` literal that is the first argument of
+-- nextval / currval / setval (whatever the spacing) becomes `'new'`.
+renameSeqText :: Name -> Name -> String -> String
+renameSeqText old new = go []
+  where
+    lit = "'" ++ old ++ "'"
+    go acc [] = reverse acc
+    go acc str@(c : rest)
+      | take (length lit) str == lit && seqCallBefore acc = go (reverse ("'" ++ new ++ "'") ++ acc) (drop (length lit) str)
+      | otherwise = go (c : acc) rest
+    -- the reversed text before the literal ends in `<fn> (` (spaces allowed)
+    seqCallBefore acc =
+      let a1 = dropWhile (== ' ') acc
+       in case a1 of
+            ('(' : a2) ->
+              let w = reverse (takeWhile isIdentChar (dropWhile (== ' ') a2))
+               in map toLowerA w `elem` ["nextval", "currval", "setval"]
+            _ -> False
+    isIdentChar ch = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+    toLowerA ch = if ch >= 'A' && ch <= 'Z' then toEnum (fromEnum ch + 32) else ch
 
 sequenceReferenced :: Name -> Expr -> Bool
 sequenceReferenced n e = case unwrap e of

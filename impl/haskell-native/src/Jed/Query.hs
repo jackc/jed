@@ -456,7 +456,7 @@ checkViewExpansions snap name =
     counts = ML.map expansion views
     expansion v =
       let body = viewQuery v
-          candidates = S.toList (S.fromList [n | n <- relationNames body, M.member n views, isNothing (lookupTable snap n)])
+          candidates = S.toList (S.fromList [n | n <- relationNames body, n /= viewName v, M.member n views, isNothing (lookupTable snap n)])
        in min (maxViewExpansions + 1) (1 + sum [toInteger (refsInStatement n body) * M.findWithDefault 1 n counts | n <- candidates])
 
 -- | The view nesting depth (views.md §4.1): a reference written at depth d plans its body at d, and
@@ -470,7 +470,8 @@ checkViewDepth ctx name = do
       -- per view: its body depth, or a reference's depth plus that view's expanded depth
       expanded = ML.map (\v -> case nestingOf True (viewDefinition v) of
         Nothing -> 0
-        Just (bodyDepth, rs) -> maximum (bodyDepth : [rd + ML.findWithDefault 0 rn expanded | (rn, rd) <- rs, M.member rn views])) views
+        -- (a recursive view's body names itself through its CTE: not a view reference)
+        Just (bodyDepth, rs) -> maximum (bodyDepth : [rd + ML.findWithDefault 0 rn expanded | (rn, rd) <- rs, rn /= viewName v, M.member rn views])) views
   when (d + ML.findWithDefault 0 name expanded > 256) $
     throwIO (sqlError "54001" "statement too complex: nesting depth exceeds the maximum of 256")
 

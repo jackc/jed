@@ -23,7 +23,7 @@ import Data.Char (isAsciiLower, isAsciiUpper, isDigit, toLower)
 import Data.IORef
 import Data.Int (Int64)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isJust)
 import Jed.Ast
 import Jed.Catalog
 import Jed.Error
@@ -116,18 +116,22 @@ sequenceDefinition resolveT name old opts = do
     Just tn -> resolveT tn
     Nothing -> pure (maybe tI64 seqType old)
   when (not (isInteger ty)) $ throwIO invalid
-  let (low, high) = case tKind ty of
+  let bounds t = case tKind t of
         KI16 -> (-32768, 32767)
         KI32 -> (-2147483648, 2147483647)
         _ -> (toInteger (minBound :: Int64), toInteger (maxBound :: Int64))
+      (low, high) = bounds ty
+      -- AS <type>: a bound that was the old type's limit follows the new type (PostgreSQL)
+      (oldLow, oldHigh) = maybe (low, high) (bounds . seqType) old
+      retyped = isJust (opt "as") && isJust old
       increment = num "increment" (maybe 1 seqIncrement old)
   when (increment == 0) $ throwIO (sqlError "22023" "INCREMENT must not be zero")
   let minimum' = case opt "minimum" of
         Just _ -> num "minimum" (if increment > 0 then 1 else low)
-        Nothing -> maybe (if increment > 0 then 1 else low) seqMin old
+        Nothing -> maybe (if increment > 0 then 1 else low) (\o -> if retyped && seqMin o == oldLow then low else seqMin o) old
       maximum' = case opt "maximum" of
         Just _ -> num "maximum" (if increment > 0 then high else -1)
-        Nothing -> maybe (if increment > 0 then high else -1) seqMax old
+        Nothing -> maybe (if increment > 0 then high else -1) (\o -> if retyped && seqMax o == oldHigh then high else seqMax o) old
       start = num "start" (maybe (if increment > 0 then minimum' else maximum') seqStart old)
       cache = num "cache" (maybe 1 seqCache old)
       lastV = case opt "restart" of
