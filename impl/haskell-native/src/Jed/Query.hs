@@ -21,6 +21,7 @@ module Jed.Query
   , storageKey
   , resolveAssignment
   , tableRowValues
+  , defaultText
   , aggregateNames
   , collectAggregates
   , substitute
@@ -122,6 +123,7 @@ data QCtx = QCtx
   , qcInlined :: [(Name, Name)] -- ^ (alias, CTE name): FROM aliases of CTE references planned as inlined bodies (EXPLAIN `CTE Scan`)
   , qcFkDefer :: Maybe (IORef [Snapshot -> IO ()]) -- ^ a data-modifying WITH's foreign-key checks, settled at its end (writable-cte.md §7)
   , qcInView :: Bool -- ^ planning a view body (a reference here is not one written outside any view, views.md §4.1)
+  , qcCatalogBase :: Maybe Snapshot -- ^ a catalog relation's whole snapshot, when qcSnapshot is one domain (a view body plans against it)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -1026,7 +1028,7 @@ planFrom ctx from = case from of
       _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
             let temp = take 1 qn == ["temp"] && length qn > 1
             -- the qualifier picks the database: temp lists only the temp domain, main (or none) the rest
-            rowsAct <- cat ctx {qcSnapshot = (if temp then tempDomain else mainDomain) (qcSnapshot ctx)}
+            rowsAct <- cat ctx {qcSnapshot = (if temp then tempDomain else mainDomain) (qcSnapshot ctx), qcCatalogBase = Just (qcSnapshot ctx)}
             let label = fromMaybe name alias
                 colsDef = catalogColumns name
                 names = cols ++ drop (length cols) (map fst colsDef)
@@ -4127,7 +4129,7 @@ catalogRelation name
         "jed_tables" -> pure (pure [[vText (tblName t)] | t <- tables])
         "jed_columns" -> do
           viewRows <- fmap concat . forM views $ \v -> do
-            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v)
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcSnapshot = fromMaybe (qcSnapshot ctx) (qcCatalogBase ctx)} (viewQuery v)
             pure
               [ [vText (viewName v), vText (vcName vc), i32 i, vText (typeName (if tKind ty == KUnknown then tText else ty)), vBool False, nullOf tI32, maybe (nullOf tText) vText (vcDefault vc), nullOf tText, nullOf tText]
               | (i, vc, ty) <- zip3 [1 ..] (viewColumns v) (plTypes p)

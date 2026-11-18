@@ -1885,7 +1885,12 @@ createIndex unique = do
       ColName _ -> pure ()
       Call _ -> pure ()
       _ -> unless (tokIs "(" st) $ syntax "syntax error: index expression must be parenthesized"
-    txt <- sliceText start end
+    -- the parentheses around an expression key are syntax, not part of its stored text
+    toks <- mapM tokAt [start .. end - 1]
+    let depths = scanl (\d t -> if tokIs "(" t then d + 1 else if tokIs ")" t then d - 1 else d) (0 :: Int) toks
+        -- the opening parenthesis closes only at the last token: it wraps the whole key
+        wrapped = length toks >= 2 && tokIs "(" (head toks) && tokIs ")" (last toks) && all (> 0) (init (drop 1 depths))
+    txt <- if wrapped then sliceText (start + 1) (end - 1) else sliceText start end
     t <- peek
     ordWord <- isAny ["asc", "desc", "nulls"]
     opc <- if isNameTok t && not ordWord then Just <$> identifier else pure Nothing

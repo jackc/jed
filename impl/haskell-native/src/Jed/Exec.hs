@@ -12,7 +12,7 @@ import Control.Applicative ((<|>))
 import Control.Exception (SomeException, catch, evaluate, throwIO)
 import System.Mem.StableName (makeStableName)
 import Jed.Statistics (collectColumn)
-import Control.Monad (foldM, forM, forM_, unless, when)
+import Control.Monad (foldM, forM, forM_, join, unless, when)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
@@ -88,7 +88,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing
     res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
@@ -918,15 +918,20 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
       ("set_default", Just c) -> do
         unless (c `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" does not exist"))
         -- validated as a table column default is, against the view column's type (views.md §16)
-        forM_ (aaExpr a) $ \ex -> do
+        -- a constant is stored folded to its SQL literal, an expression as its canonical text
+        -- (introspection.md: the canonical column_default)
+        folded <- forM (aaExpr a) $ \ex -> do
           inits <- newIORef []
           deps <- newIORef []
           p <- unmetered m (planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = deps} (viewQuery v))
           let k = length (takeWhile (/= c) (map vcName (viewColumns v)))
           r <- plainResolver ctx
-          when (k < length (plTypes p)) $ () <$ columnDefault r ex (plTypes p !! k)
-        let txt = case aaExpr a of
-              Just (Stored t e) | not (isNullLit e) -> Just t
+          -- (folded against the column's type without its typmod: the store applies that)
+          if k < length (plTypes p) then Just <$> columnDefault r ex (withoutModifiers (plTypes p !! k)) else pure Nothing
+        let txt = case (aaExpr a, join folded) of
+              (Just (Stored _ e), _) | isNullLit e -> Nothing
+              (_, Just d@(DefConst _)) -> defaultText d
+              (Just (Stored t _), _) -> Just t
               _ -> Nothing
         pure v {viewColumns = [if vcName vc == c then vc {vcDefault = txt} else vc | vc <- viewColumns v]}
       ("drop_default", Just c) -> do
@@ -1700,6 +1705,10 @@ createView0 ctx snap st = do
   if taken && cvIfNotExists st
     then pure snap
     else do
+      -- TEMP with a non-temp qualifier is a syntax error (the CREATE TEMP TABLE precedent)
+      case cvName st of
+        [q, _] | cvTemp st && q /= "temp" -> throwIO (syntaxError ("cannot create temporary relation in non-temporary schema \"" ++ q ++ "\""))
+        _ -> pure ()
       when (writes (cvQuery st)) $ throwIO (featureNotSupported "views must not contain data-modifying statements in WITH")
       writeIORef (qcDeps ctx) []
       starLog <- newIORef []
@@ -1758,7 +1767,9 @@ createView0 ctx snap st = do
                           (1, n) -> maybe False (\w -> viewFlags w .&. 4 /= 0) (M.lookup n (snViews snap))
                           _ -> False
                        | d <- deps]
-          isTempView = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1 || tempDep
+          -- a replacement of a temporary view stays temporary
+          replacedTemp = taken && maybe False (\w -> viewFlags w .&. 4 /= 0) (M.lookup name (snViews snap))
+          isTempView = cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1 || tempDep || replacedTemp
           v = View name cols definition query deps checkOption ((flags .&. 3) .|. (if isTempView then 4 else 0))
           snap' = snap {snViews = M.insert name v (snViews snap)}
       when (viewCycle snap' name name []) $ throwIO (sqlError "42P17" ("infinite recursion detected in rules for relation \"" ++ name ++ "\""))

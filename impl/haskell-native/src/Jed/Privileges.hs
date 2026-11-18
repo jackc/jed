@@ -10,6 +10,7 @@ module Jed.Privileges
 
 import Control.Exception (throwIO)
 import Control.Monad (forM_, unless, when)
+import Data.Bits ((.&.))
 import Data.Char (toLower)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
@@ -55,13 +56,15 @@ tempDdl snap st = case st of
   SCreateTable {} -> ctTemp st || take 1 (ctName st) == ["temp"] && length (ctName st) > 1
   SDropTable names _ _ -> not (null names) && all (isTempTable . last) names
   SCreateIndex {} -> isTempTable (last (ciTable st))
-  SAlterTable qn _ _ _ -> isTempTable (last qn)
-  SCreateView {} -> cvTemp st
+  SAlterTable qn _ _ _ -> isTempTable (last qn) || isTempView (last qn)
+  SCreateView {} -> cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1
+  SDropView names _ _ -> not (null names) && all (isTempView . last) names
   SDropIndex names _ _ -> not (null names) && all (\n -> any (\t -> tblTemp t && any ((== last n) . ixName) (tblIndexes t)) (M.elems (snTables snap))) names
   SDropSequence names _ _ -> not (null names) && all (\n -> maybe False (\q -> maybe False (isTempTable . fst) (seqOwner q)) (M.lookup (last n) (snSequences snap))) names
   _ -> False
   where
     isTempTable n = maybe False tblTemp (M.lookup n (snTables snap))
+    isTempView n = not (M.member n (snTables snap)) && maybe False (\v -> viewFlags v .&. 4 /= 0) (M.lookup n (snViews snap))
 
 isDdl :: Statement -> Bool
 isDdl = \case
@@ -107,6 +110,20 @@ needs catalog snap = stmtNeeds []
       SCreateTable {ctQuery = Just q} | ctWithData st -> stmtNeeds ctes q
       SCreateTable {ctQuery = Just _} -> []
       SCreateView {cvQuery = q} -> stmtNeeds ctes q
+      SInsert {} -> let xs = insertNeeds ctes st in xs ++ invokerWrite (last (insTable st)) False xs
+      SUpdate {} -> let xs = updateNeeds ctes st in xs ++ invokerWrite (last (updTable st)) True xs
+      SDelete {} -> let xs = deleteNeeds ctes st in xs ++ invokerWrite (last (delTable st)) True xs
+      -- a view that stops being security_invoker becomes a definer view: the altering session must
+      -- pass the owner check (views.md §9)
+      SAlterTable qn _ actions _
+        | Just v <- M.lookup (last qn) (snViews snap)
+        , not (M.member (last qn) (snTables snap))
+        , invoker v
+        , any (\a -> (aaAction a == "set_option" && aaName a == Just "security_invoker" && maybe False (`elem` ["false", "off", "0", "no"]) (fmap (map toLower) (aaNewName a))) || (aaAction a == "reset_option" && aaName a == Just "security_invoker")) actions ->
+            [nd | nd@("select", _) <- stmtNeeds [] (viewQuery v)]
+      _ -> otherNeeds ctes st
+
+    insertNeeds ctes st = case st of
       SInsert {} ->
         let t = last (insTable st)
             reads = case insConflict st of
@@ -120,18 +137,24 @@ needs catalog snap = stmtNeeds []
               ++ concatMap (exprsNeeds ctes) (insRows st) ++ maybe [] (stmtNeeds ctes) (insQuery st)
               ++ maybe [] (\cf -> concatMap (exprNeeds ctes . snd) (cfAssignments cf) ++ maybeNeeds ctes (cfWhere cf)) (insConflict st)
               ++ returningNeeds ctes (insReturning st) ++ targetNeedsWith (Just (firedDefaults st t)) t ++ viewDefaultNeeds t Nothing
+      _ -> []
+    updateNeeds ctes st = case st of
       SUpdate {} ->
         let t = last (updTable st)
             reads = maybe False readsColumn (updWhere st) || any (readsColumn . snd) (updAssignments st) || maybe False (any (readsColumn . itemExpr) . retItems) (updReturning st)
          in [("update", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (updFrom st) ++ concatMap (exprNeeds ctes . snd) (updAssignments st) ++ maybeNeeds ctes (updWhere st)
               ++ returningNeeds ctes (updReturning st) ++ targetNeeds t ++ viewDefaultNeeds t (Just [c | (c, Default) <- updAssignments st])
+      _ -> []
+    deleteNeeds ctes st = case st of
       SDelete {} ->
         let t = last (delTable st)
             reads = maybe False readsColumn (delWhere st) || maybe False (any (readsColumn . itemExpr) . retItems) (delReturning st)
          in [("delete", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (delUsing st) ++ maybeNeeds ctes (delWhere st) ++ returningNeeds ctes (delReturning st)
               ++ viewNeeds t
+      _ -> []
+    otherNeeds ctes st = case st of
       SMerge {} ->
         let t = last (mrgTable st)
             kinds = [k | w <- mrgWhens st, k <- case mwAction w of "update" -> ["update"]; "delete" -> ["delete"]; "insert" -> ["insert"]; _ -> []]
@@ -182,6 +205,20 @@ needs catalog snap = stmtNeeds []
                , Right e <- [parseExpression txt]
                ]
       _ -> []
+    invoker v = viewFlags v .&. 2 /= 0
+    -- a write through a security_invoker view also needs, on its base relation, every privilege it
+    -- needs on the view, plus SELECT there when the view's WHERE is evaluated (UPDATE / DELETE)
+    invokerWrite t evaluatesWhere xs = case M.lookup t (snViews snap) of
+      Just v | not (M.member t (snTables snap)) && invoker v, Just b <- viewBase v ->
+        let ops = dedupe [op | (op, o) <- xs, o == t, op /= "execute"]
+            whereSel = [("select", b) | evaluatesWhere, viewHasWhere v]
+         in [(op, b) | op <- ops] ++ whereSel ++ maybe [] (\w -> [nd | nd <- exprNeeds [] w, fst nd /= "execute" || True]) (viewWhere v)
+      _ -> []
+    viewWhere v = case viewQuery v of
+      SSelect sel -> selWhere sel
+      SQueryTail (SSelect sel) _ _ _ -> selWhere sel
+      _ -> Nothing
+    viewHasWhere v = isJust (viewWhere v)
     viewBase v = case viewQuery v of
       SSelect sel | [FTable qn _ _] <- selFrom sel -> Just (last qn)
       SQueryTail (SSelect sel) _ _ _ | [FTable qn _ _] <- selFrom sel -> Just (last qn)
@@ -207,6 +244,9 @@ needs catalog snap = stmtNeeds []
         | otherwise ->
             let n = last qn
              in [("select", n) | isRelation n] ++ case M.lookup n (snViews snap) of
+                  -- a security_invoker view's body is checked against the reader too (views.md §9);
+                  -- a definer view's body only for its functions
+                  Just v | not (M.member n (snTables snap)) && invoker v -> stmtNeeds [] (viewQuery v)
                   Just v -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
                   Nothing -> []
       FJoin l r _ on _ _ -> fromNeeds ctes l ++ fromNeeds ctes r ++ maybeNeeds ctes on
