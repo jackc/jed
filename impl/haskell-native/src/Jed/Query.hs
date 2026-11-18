@@ -58,6 +58,7 @@ import Jed.JsonTypes (Json (..))
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
+import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -322,7 +323,7 @@ baseHooks ctx h =
     , hkAccess = arrayAccess
     , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
     , hkJsonOp = jsonResolvedOp
-    , hkTemporal = temporalOp
+    , hkTemporal = \op x y -> rangeArith op x y >>= maybe (temporalOp op x y) (pure . Just)
     , hkNegInterval = negInterval
     , hkQuantArray = quantArray
     , hkQuantified = quantSubquery ctx
@@ -332,9 +333,9 @@ baseHooks ctx h =
         case j of
           Just e -> pure (Just e)
           Nothing -> do
-            x <- arrayBinary r op a b
+            x <- rangeBinary r op a b  -- falls through to the array operators on resolved operands
             maybe (hkBinary h r op a b) (pure . Just) x
-    , hkCall = \r f -> do
+    , hkCall = \r f -> rangeCall r f >>= \rc -> if isJust rc then pure rc else do
         x <- sequenceCall (qcSnapshot ctx) (qcSeq ctx) (recordDep ctx 2) (resolve r) f
         case x of
           Just e -> pure (Just e)

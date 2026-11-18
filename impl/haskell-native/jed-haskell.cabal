@@ -84,6 +84,7 @@ library
         Jed.Regex
         Jed.Patterns
         Jed.TextBuild
+        Jed.RangeFns
     build-depends:
         unix,
         stm

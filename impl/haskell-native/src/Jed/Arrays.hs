@@ -8,6 +8,7 @@ module Jed.Arrays
   , quantFold
   , quantArray
   , arrayBinary
+  , arrayBinaryOn
   , arrayCall
   , elementsOf
   , unnestRows
@@ -202,6 +203,12 @@ arrayBinary r op a b
   | otherwise = do
       x0 <- resolve r a Nothing
       y0 <- resolve r b Nothing
+      arrayBinaryOn r op a b x0 y0
+
+-- | arrayBinary over already-resolved operands (so a caller that resolved them first does not
+-- resolve them again — nested chains would otherwise resolve exponentially).
+arrayBinaryOn :: Resolver -> String -> Expr -> Expr -> Expression -> Expression -> IO (Maybe Expression)
+arrayBinaryOn r op a b x0 y0 = do
       let isArr e = tKind (exType e) == KArray
       if not (isArr x0 || isArr y0)
         then pure Nothing
