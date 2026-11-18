@@ -30,7 +30,7 @@ import Data.Ord (comparing)
 import Data.Word (Word64)
 import Jed.Access
 import Jed.Ast (Name)
-import Jed.Casts (throwR)
+import Jed.Casts (kindId, throwR)
 import Jed.Catalog
 import Jed.Encoding (encodeKey, fixedWidth)
 import Jed.Estimate
@@ -42,6 +42,7 @@ import Jed.Physical
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Cell (rowValues)
 import Jed.Types
+import Jed.Gen.Scalars (castFacts)
 import Jed.Utf8 (encode)
 import Jed.Value
 
@@ -116,12 +117,9 @@ valueSafe e = case (exFolded e, exNode e) of
   (_, NAdmitted "cast" [x]) -> castSafe (exType x) (exType e) && valueSafe x
   _ -> False
   where
-    castSafe from to
-      | isInteger from && isInteger to = fixedWidth to >= fixedWidth from
-      | isInteger from && tKind to == KDecimal = True
-      | tKind from == KF32 && tKind to == KF64 = True
-      | tKind to == KText = tKind from `notElem` [KF32, KF64]
-      | otherwise = from == to
+    -- only a cast pair the catalog classifies traps = false (functions.md §15); an identity cast
+    -- has no row
+    castSafe from to = any (\(f, t, _, traps, _) -> not traps && f == kindId (tKind from) && t == kindId (tKind to)) castFacts
 
 pushSafe :: Expression -> Bool
 pushSafe e = case exFolded e of

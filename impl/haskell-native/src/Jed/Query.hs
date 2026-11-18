@@ -31,7 +31,7 @@ module Jed.Query
   ) where
 
 import Control.Exception (catch, throwIO)
-import Control.Monad (foldM, forM, forM_, unless, when, zipWithM, zipWithM_)
+import Control.Monad (foldM, forM, forM_, join, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
@@ -56,6 +56,7 @@ import Jed.Encoding
 import Jed.Error
 import Jed.Expr
 import Jed.Gen.Costs
+import Jed.Gen.Scalars (castFacts)
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
@@ -4267,17 +4268,47 @@ pushIntoBodies0 ctx sel = case selWhere sel of
       pure (f, labelOf f, names)
     let cs = conjuncts w
     (moved, kept) <- foldM (\(mv, kp) c -> do
-        target <- pure (pushTarget infos nullable c)
+        -- a cast over a column needs the owning derived body's column types (planned on demand)
+        target <- case pushTarget infos nullable c of
+          Just t -> pure (Just t)
+          Nothing | hasColumnCast c -> do
+            types <- fmap concat . forM items $ \f -> case f of
+              FDerived st _ cols _ -> (do
+                  cs' <- bodyColumns st
+                  let ns = cols ++ drop (length cols) (map fst cs')
+                  pure (zip ns (map snd cs'))) `catch` \(_ :: SqlError) -> pure []
+              _ -> pure []
+            let target' = pushTargetWith (`lookup` types) infos nullable c
+                -- a cast that does not preserve equality (1.5 and 1.50 render apart) stays above a
+                -- deduplicating body, which keeps only one of the equal rows
+                preserving = and [ any (\(fm, t, _, _, pe) -> pe && fm == kindId (tKind from) && t == kindId (tKind to)) castFacts
+                                 | Cast (ColName ps) tn <- castsIn c, Just from <- [lookup (last ps) types], Right to <- [namedType (tnName tn)] ]
+            pure $ case target' of
+              Just (FDerived st _ _ _, _) | not preserving && dedups st -> Nothing
+              other -> other
+          Nothing -> pure Nothing
         case target of
           Just (f, mapping) -> pure (mv ++ [(f, c, mapping)], kp)
           Nothing -> pure (mv, kp ++ [c])) ([], []) cs
     if null moved
       then pure (sel, [])
       else fmap (\x -> (x, [l | (FDerived _ (Just l) _ _, _, _) <- moved])) $ do
+        -- a set-operation body's unified and per-leaf-arm column types: a pushed reference reads a
+        -- widened arm column through the set operation's own conversion (planner.md §3.6)
+        widenings <- forM [f | (f, _, _) <- moved] $ \f -> case f of
+          FDerived st@(SSetOp {}) (Just l) _ _ -> do
+            w <- (do
+                    outP <- planStatement ctx {qcOuter = Nothing} st
+                    arms <- mapM (\a -> plTypes <$> planStatement ctx {qcOuter = Nothing} a) (leafArms st)
+                    pure (Just (plTypes outP, arms))) `catch` \(_ :: SqlError) -> pure Nothing
+            pure (l, w)
+          FDerived _ (Just l) _ _ -> pure (l, Nothing)
+          _ -> pure ("", Nothing)
         let rewriteFrom f = case f of
               FDerived st alias cols lat ->
                 let mine = [(c, mp) | (f', c, mp) <- moved, sameItem f' f]
-                 in FDerived (foldl (\b (c, mp) -> pushInto b c mp) st mine) alias cols lat
+                    widen = maybe Nothing (\l -> join (lookup l widenings)) alias
+                 in FDerived (foldl (\b (c, mp) -> fst (pushInto widen b c mp 0)) st mine) alias cols lat
               FJoin l r k on u n -> FJoin (rewriteFrom l) (rewriteFrom r) k on u n
               FGrouped inner a cl -> FGrouped (rewriteFrom inner) a cl
               other -> other
@@ -4317,8 +4348,9 @@ pushIntoBodies0 ctx sel = case selWhere sel of
     bodyColumns st = do
       p <- planStatement ctx {qcOuter = Nothing} st
       pure (zip (plNames p) (plTypes p))
-    pushTarget infos nullable c
-      | not (safeConjunct c) = Nothing
+    pushTarget infos nullable c = pushTargetWith (const Nothing) infos nullable c
+    pushTargetWith colType infos nullable c
+      | not (safeConjunctWith colType c) = Nothing
       | otherwise =
           let refs = columnRefs c
               owners = [owner infos ref | ref <- refs]
@@ -4403,29 +4435,67 @@ pushIntoBodies0 ctx sel = case selWhere sel of
             WindowCall _ Nothing (Just n) -> lookup n (selWindows s)
             _ -> Nothing
        in all (\c -> maybe False (\sp -> e `elem` wsPartition sp) (specOf c)) calls
-    pushInto st c mapping = case st of
-      SSelect s -> SSelect s {selWhere = Just (maybe (substitute' s c) (\w -> Binary "and" w (substitute' s c)) (selWhere s))}
-      SSetOp a b k al -> SSetOp (pushInto a c mapping) (pushInto b c mapping) k al
-      other -> other
+    leafArms st = case st of
+      SSetOp a b _ _ -> leafArms a ++ leafArms b
+      other -> [other]
+    -- push into each leaf arm (numbered left to right), returning the next arm number
+    pushInto widen st c mapping k = case st of
+      SSelect s -> (SSelect s {selWhere = Just (maybe (substitute' s c) (\w -> Binary "and" w (substitute' s c)) (selWhere s))}, k + 1)
+      SSetOp a b kind al ->
+        let (a', k1) = pushInto widen a c mapping k
+            (b', k2) = pushInto widen b c mapping k1
+         in (SSetOp a' b' kind al, k2)
+      other -> (other, k + 1)
       where
         substitute' s e =
           let its = fromMaybe (selItems s) (expandBodyStars s)
-           in replaceCols (\(_, nm) -> case lookup nm mapping of
-                Just j | j < length its -> Just (itemExpr (its !! j))
-                _ -> Nothing) e
+           in keepLiteralWidth (replaceCols (\(_, nm) -> case lookup nm mapping of
+                Just j | j < length its -> Just (widened j (itemExpr (its !! j)))
+                _ -> Nothing) e)
+        -- under a wider integer output an arm takes the conjunct as written: its integer literals
+        -- keep the output's width (a value beyond the arm's own range finds nothing, planner.md §3.6)
+        keepLiteralWidth e = case widen of
+          Just (outs, arms)
+            | k < length arms
+            , (ot : _) <- [o | (_, j) <- mapping, j < length outs, j < length (arms !! k), let o = outs !! j, let at = arms !! k !! j, isInteger at, isInteger o, at /= o] ->
+                mapLiterals ot e
+          _ -> e
+        mapLiterals ot e = case e of
+          Lit LInteger _ -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0)
+          Unary "-" (Lit LInteger _) -> Cast e (TypeName (typeName ot) (-1) (-1) 0 0)
+          Binary op a b -> Binary op (mapLiterals ot a) (mapLiterals ot b)
+          Unary op a -> Unary op (mapLiterals ot a)
+          Paren a -> Paren (mapLiterals ot a)
+          _ -> e
+        -- an integer arm column under a decimal output reads CAST(col AS decimal); an f32 one under
+        -- an f64 output CAST(col AS f64); every other unification is the bare column
+        widened j e = case widen of
+          Just (outs, arms)
+            | k < length arms, j < length (arms !! k), j < length outs ->
+                let at = arms !! k !! j
+                    ot = outs !! j
+                 in if (isInteger at && tKind ot == KDecimal) || (tKind at == KF32 && tKind ot == KF64)
+                      then Cast e (TypeName (typeName (withoutModifiers ot)) (-1) (-1) 0 0)
+                      else e
+          _ -> e
 
 -- | A conjunct the safe gate admits (planner.md §3.5): AND/OR/NOT over comparisons, null tests,
 -- IS [NOT] DISTINCT FROM and LIKE with a literal pattern, over bare columns, literals, parameters and
 -- literal casts.
 safeConjunct :: Expr -> Bool
-safeConjunct e = case e of
-  Paren x -> safeConjunct x
+safeConjunct = safeConjunctWith (const Nothing)
+
+-- | The gate with the conjunct's column types known: a cast over a column is admitted when the
+-- catalog classifies the pair traps = false (functions.md §15; an identity cast has no row).
+safeConjunctWith :: (Name -> Maybe SqlType) -> Expr -> Bool
+safeConjunctWith colType e = case e of
+  Paren x -> safeConjunctWith colType x
   Binary op a b
-    | op `elem` ["and", "or"] -> safeConjunct a && safeConjunct b
+    | op `elem` ["and", "or"] -> safeConjunctWith colType a && safeConjunctWith colType b
     | op `elem` ["=", "<>", "!=", "<", "<=", ">", ">=", "is distinct from", "is not distinct from"] -> value a && value b && hasCol
     | op `elem` ["like", "not like", "ilike", "not ilike"] -> value a && literalPattern b && hasCol
   Unary op x
-    | op == "not" -> safeConjunct x
+    | op == "not" -> safeConjunctWith colType x
     | op `elem` ["is null", "is not null", "is true", "is false", "is not true", "is not false", "is unknown", "is not unknown"] -> value x
   ColName _ -> True
   _ -> False
@@ -4437,12 +4507,39 @@ safeConjunct e = case e of
       Param _ -> True
       Paren y -> value y
       Cast (Lit _ _) _ -> True
+      Cast (ColName ps) tn
+        | tnDims tn == 0, Just from <- colType (last ps), Right to <- namedType (tnName tn) ->
+            any (\(f, t, _, traps, _) -> not traps && f == kindId (tKind from) && t == kindId (tKind to)) castFacts
       -- a built-in function classified traps = false over safe values (planner.md §3.5)
       Call f | fName f `elem` nonTrappingFunctions, not (fStar f), null (fOrder f), isNothing (fFilter f), not (fDistinct f) -> all value (fArgs f)
       _ -> False
     literalPattern x = case x of
       Lit LString t -> take 1 (reverse t) /= "\\"
       _ -> False
+
+-- | The column casts in a conjunct.
+castsIn :: Expr -> [Expr]
+castsIn e = case e of
+  c@(Cast (ColName _) _) -> [c]
+  Subquery _ -> []
+  Exists _ -> []
+  _ -> concatMap castsIn (children e)
+
+-- | Whether a body deduplicates rows (DISTINCT, grouping, a distinct set operation).
+dedups :: Statement -> Bool
+dedups st = case st of
+  SSelect s -> selDistinct s || not (null (selGroup s)) || selHasGroup s
+  SSetOp a b _ al -> not al || dedups a || dedups b
+  SQueryTail i _ _ _ -> dedups i
+  _ -> False
+
+-- | Whether a conjunct casts a column (the typed safe gate's case).
+hasColumnCast :: Expr -> Bool
+hasColumnCast e = case e of
+  Cast (ColName _) _ -> True
+  Subquery _ -> False
+  Exists _ -> False
+  _ -> any hasColumnCast (children e)
 
 -- | (qualifier, name) of every column reference in an expression syntax.
 columnRefs :: Expr -> [(Maybe Name, Name)]
