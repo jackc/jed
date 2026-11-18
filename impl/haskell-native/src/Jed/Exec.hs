@@ -238,7 +238,7 @@ withStatementE mode ctx0 base recursive ctes primary = do
               names = cteColumns cte ++ drop (length (cteColumns cte)) names0
           when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
           rowsRef <- newIORef (Just (if dry then [] else erRows res))
-          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing
+          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing 0
           pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, if dry then w else w', (cte, Just (fromMaybe (ENode "" "" emptyEst []) node)) : acc)
       | otherwise = do
           c' <- addCteFor recursive c cte (refsAfter i (cteName cte))

@@ -150,6 +150,7 @@ data CteDef = CteDef
   , cdRefs :: Int
   , cdMaterialized :: Bool -- ^ cte.md §3: buffered once, each reference scans the buffer
   , cdInline :: Maybe (Statement, [(Name, IORef (Maybe [[Value]]))]) -- ^ an inlinable body and the CTEs visible at its definition (planner.md §3.4)
+  , cdStarHidden :: Int -- ^ trailing columns `*` skips (recursive-cte.md §9)
   }
 
 finallyIO :: IO a -> IO () -> IO a
@@ -213,7 +214,7 @@ addCte recursive ctx cte refs
             if refs == 1 && not materialized && refsInStatement (cteName cte) (cteBody cte) == 0 && selectLike (cteBody cte)
               then Just (cteBody cte, [(n, cdRows d) | (n, d) <- M.toList (qcCtes ctx)])
               else Nothing
-      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline) (qcCtes ctx)}
+      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline 0) (qcCtes ctx)}
 
 -- | A recursive CTE (recursive-cte.md): anchor UNION [ALL] recursive term, materialized by the
 -- working-table fixpoint; the self-reference scans the working table.
@@ -221,12 +222,21 @@ addRecursiveCte :: QCtx -> Cte -> IO QCtx
 addRecursiveCte ctx cte = do
   let name = cteName cte
       notForm = sqlError "42P19" ("recursive query \"" ++ name ++ "\" does not have the form non-recursive-term UNION [ALL] recursive-term")
-  when (isJust (cteSearch cte) || isJust (cteCycle cte)) $ throwIO (featureNotSupported "SEARCH and CYCLE are not implemented yet")
+  let searchCycle = isJust (cteSearch cte) || isJust (cteCycle cte)
   (anchorSt, recSt, isAll) <- case cteBody cte of
     SSetOp l rt "union" allFlag -> pure (l, rt, allFlag)
     SQueryTail (SSetOp {}) _ _ _ -> throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
     _ -> throwIO notForm
   when (refsInStatement name anchorSt > 0) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear within its non-recursive term"))
+  -- SEARCH / CYCLE need each side of the UNION to be one SELECT (recursive-cte.md §9.3)
+  let isSetOp st = case st of
+        SSetOp {} -> True
+        SQueryTail i _ _ _ -> isSetOp i
+        _ -> False
+  when (searchCycle && isSetOp anchorSt) $ throwIO (featureNotSupported "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT")
+  when (searchCycle && isSetOp recSt) $ throwIO (syntaxError "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT")
+  -- the cycle mark constants are typed before the body is planned (PostgreSQL's order)
+  mark <- forM (cteCycle cte) $ \(_, _, v, d, _) -> cycleMark ctx v d
   when (refsInStatement name recSt > 1) $ throwIO (sqlError "42P19" ("recursive reference to query \"" ++ name ++ "\" must not appear more than once"))
   case recSt of
     SSetOp {} -> throwIO (featureNotSupported "a set-operation recursive term is not implemented")
@@ -245,9 +255,17 @@ addRecursiveCte ctx cte = do
   let names = if null (cteColumns cte) then plNames anchor else cteColumns cte ++ drop (length (cteColumns cte)) (plNames anchor)
       types = plTypes anchor
   when (length (cteColumns cte) > length names) $ throwIO (sqlError "42P10" ("WITH query \"" ++ name ++ "\" has " ++ show (length (plNames anchor)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+  -- SEARCH / CYCLE: the added columns follow the CTE's own (recursive-cte.md §9)
+  sc <- if searchCycle then Just <$> planSearchCycle ctx cte names types mark else pure Nothing
+  let addedNames = maybe [] scNames sc
+      addedTypes = maybe [] scTypes sc
+      allNames = names ++ addedNames
+      allTypes = types ++ addedTypes
+      allColls = plColls anchor ++ map (const collNone) addedTypes
+      nUser = length types
   working <- newIORef []
   -- the self-reference: a materialized buffer over the current working table
-  let selfPlan = Plan names types (plColls anchor) (\m sink -> do
+  let selfPlan = Plan allNames allTypes allColls (\m sink -> do
         rows <- readIORef working
         let go [] = pure ()
             go (row : rest) = do
@@ -256,9 +274,21 @@ addRecursiveCte ctx cte = do
               when c (go rest)
         go rows) Nothing False
   selfRows <- newIORef Nothing
-  let selfDef = CteDef names types (plColls anchor) selfRows selfPlan 1 False Nothing
-  recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt
-  when (length (plTypes recPlan) /= length types) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
+  let selfDef = CteDef allNames allTypes allColls selfRows selfPlan 1 False Nothing (length addedNames)
+      -- the recursive term carries the self-reference's added columns as hidden trailing outputs
+      recSt' = if null addedNames then recSt else withCarried recSt
+      withCarried st = case st of
+        SSelect sel -> SSelect sel {selItems = selItems sel ++ [Item (ColName [selfLabel sel, n]) Nothing | n <- addedNames]}
+        SQueryTail i o l f -> SQueryTail (withCarried i) o l f
+        _ -> st
+      selfLabel sel = head ([fromMaybe name alias | f <- selFrom sel, (qn, alias) <- tableRefs f, qn == [name]] ++ [name])
+      tableRefs f = case f of
+        FTable qn alias _ -> [(qn, alias)]
+        FJoin l r _ _ _ _ -> tableRefs l ++ tableRefs r
+        FGrouped inner _ _ -> tableRefs inner
+        _ -> []
+  recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt'
+  when (length (plTypes recPlan) /= length types + length addedNames) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
   forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
     let unified = either (const Nothing) Just (common at rt)
         same = unified == Just at || (tKind rt == KUnknown)
@@ -269,7 +299,8 @@ addRecursiveCte ctx cte = do
         result <- case cached of
           Just rs -> pure rs
           Nothing -> do
-            anchorRows <- collectPlan anchor m
+            anchorRows0 <- collectPlan anchor m
+            anchorRows <- maybe (pure anchorRows0) (\p -> augmentRows m p False anchorRows0) sc
             let seed = if isAll then anchorRows else dedupRows [] anchorRows
                 loop acc seen work = do
                   guard m
@@ -278,7 +309,8 @@ addRecursiveCte ctx cte = do
                     else do
                       writeIORef working work
                       produced0 <- collectPlan recPlan m
-                      produced <- forM produced0 $ \row -> zipWithM (\v t -> castValue (Just m) v t) row types
+                      produced1 <- forM produced0 $ \row -> (++ drop nUser row) <$> zipWithM (\v t -> castValue (Just m) v t) (take nUser row) types
+                      produced <- maybe (pure produced1) (\p -> augmentRows m p True produced1) sc
                       let fresh = if isAll then produced else dedupRows seen produced
                       loop (fresh : acc) (if isAll then seen else seen ++ fresh) fresh
             rs <- loop [seed] seed seed
@@ -290,9 +322,23 @@ addRecursiveCte ctx cte = do
               c <- sink row
               when c (go rest)
         go result
-      plan = Plan names types (plColls anchor) run Nothing False
-  pure ctx {qcCtes = M.insert name (CteDef names types (plColls anchor) rows plan 2 False Nothing) (qcCtes ctx)}
+      plan = Plan allNames allTypes allColls run Nothing False
+  pure ctx {qcCtes = M.insert name (CteDef allNames allTypes allColls rows plan 2 False Nothing 0) (qcCtes ctx)}
   where
+    -- each row is a cost-ceiling check point; CYCLE drops a row whose parent closed a cycle, then
+    -- the added columns are computed from the row's own columns (and its parent's)
+    augmentRows m p recursiveRow rows = fmap catMaybes . forM rows $ \row -> do
+      guard m
+      let (frame, exprs) = if recursiveRow then (scRecFrame p, scRecursive p) else (scAnchorFrame p, scAnchor p)
+      setFrame frame row
+      keep <- case (recursiveRow, scFilter p) of
+        (True, Just f) -> exRun f m >>= \v -> pure (not (isNull v) && boolOf v)
+        _ -> pure True
+      if not keep
+        then pure Nothing
+        else do
+          vs <- mapM (\e -> exRun e m) exprs
+          pure (Just (take (scUser p) row ++ vs))
     dedupRows seen = go seen []
       where
         go _ acc [] = reverse acc
@@ -300,6 +346,98 @@ addRecursiveCte ctx cte = do
           | any (rowEqNull r) sn = go sn acc rs
           | otherwise = go (r : sn) (r : acc) rs
     rowEqNull a b = length a == length b && and (zipWith (\x y -> (isNull x && isNull y) || (not (isNull x) && not (isNull y) && valuesEqual x y)) a b)
+
+-- | A recursive CTE's planned SEARCH / CYCLE columns (recursive-cte.md §9.2): the expressions over
+-- an anchor row (its user columns) and over a recursive-term row (its user columns, then the
+-- parent's added columns), and CYCLE's `parent.mark <> value` filter.
+data SearchCycle = SearchCycle
+  { scUser :: Int
+  , scNames :: [Name]
+  , scTypes :: [SqlType]
+  , scAnchorFrame :: Frame
+  , scAnchor :: [Expression]
+  , scRecFrame :: Frame
+  , scRecursive :: [Expression]
+  , scFilter :: Maybe Expression
+  }
+
+-- | Type the CYCLE mark constants (§9.1): a bare string takes the other constant's type, the pair
+-- takes the common type (42804), which needs equality (42883); two NULLs are text.
+cycleMark :: QCtx -> Expr -> Expr -> IO (Expr, Expr, SqlType, SqlType)
+cycleMark ctx v0 d0 = do
+  frame <- newFrame
+  r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  let typeOf e = exType <$> resolve r e Nothing
+      adapt e other = case e of
+        Lit LString _ | tKind other `notElem` [KText, KUnknown] -> Cast e (TypeName (typeName other) (-1) (-1) 0 0)
+        _ -> e
+  vt0 <- typeOf v0
+  dt0 <- typeOf d0
+  let v = adapt v0 dt0
+      d = adapt d0 vt0
+  vt <- typeOf v
+  dt <- typeOf d
+  ty <- case (tKind vt == KUnknown, tKind dt == KUnknown) of
+    (True, True) -> pure tText
+    (True, False) -> pure dt
+    (False, True) -> pure vt
+    _ -> either (\_ -> throwIO (typeMismatch ("CYCLE types " ++ typeName vt ++ " and " ++ typeName dt ++ " cannot be matched"))) pure (common vt dt)
+  either throwIO pure (requireComparable ty)
+  pure (v, d, ty, dt)
+
+planSearchCycle :: QCtx -> Cte -> [Name] -> [SqlType] -> Maybe (Expr, Expr, SqlType, SqlType) -> IO SearchCycle
+planSearchCycle ctx cte names types mark = do
+  let clauseCols what cols = forM (zip [0 :: Int ..] cols) $ \(i, c) -> do
+        at <- maybe (throwIO (syntaxError (what ++ " column \"" ++ c ++ "\" not in WITH query column list"))) pure (elemIndex c names)
+        when (c `elem` take i cols) $ throwIO (sqlError "42701" (what ++ " column \"" ++ c ++ "\" specified more than once"))
+        pure at
+  searchCols <- forM (cteSearch cte) $ \(_, by, setCol) -> do
+    cs <- clauseCols "search" by
+    when (setCol `elem` names) $ throwIO (syntaxError ("search sequence column name \"" ++ setCol ++ "\" already used in WITH query column list"))
+    pure cs
+  cycleCols <- forM (cteCycle cte) $ \(by, markCol, _, _, pathCol) -> do
+    cs <- clauseCols "cycle" by
+    forM_ [(markCol, "mark"), (pathCol, "path")] $ \(n, what) ->
+      when (n `elem` names) $ throwIO (syntaxError ("cycle " ++ what ++ " column name \"" ++ n ++ "\" already used in WITH query column list"))
+    when (markCol == pathCol) $ throwIO (syntaxError "cycle mark column name and cycle path column name are the same")
+    pure cs
+  case (cteSearch cte, cteCycle cte) of
+    (Just (_, _, setCol), Just (_, markCol, _, _, pathCol)) ->
+      forM_ [(markCol, "mark"), (pathCol, "path")] $ \(n, what) ->
+        when (setCol == n) $ throwIO (syntaxError ("search sequence column name and cycle " ++ what ++ " column name are the same"))
+    _ -> pure ()
+  let userCol i = ColName ["*" ++ show i ++ "*"]
+      addedCol k = ColName ["*added" ++ show k ++ "*"]
+      rowOf cols = RowCtor (map userCol cols)
+      arrayOf e = ArrayCtor [e] Nothing
+      searchPart = case (cteSearch cte, searchCols) of
+        (Just (breadth, _, setCol), Just cols)
+          | breadth ->
+              [(setCol, RowCtor (Lit LInteger "0" : map userCol cols), RowCtor (Binary "+" (Field (addedCol (0 :: Int)) (Just "f1")) (Lit LInteger "1") : map userCol cols))]
+          | otherwise -> [(setCol, arrayOf (rowOf cols), Binary "||" (addedCol 0) (arrayOf (rowOf cols)))]
+        _ -> []
+      markK = length searchPart
+      pathK = markK + 1
+      cyclePart = case (cteCycle cte, cycleCols, mark) of
+        (Just (_, markCol, _, _, pathCol), Just cols, Just (v, d, ty, dt)) ->
+          let anchorDef = if dt /= ty && tKind dt /= KUnknown then Cast d (TypeName (typeName ty) (-1) (-1) 0 0) else d
+              recMark = Conditional Nothing [(Quantified "=" (rowOf cols) "any" (Just (addedCol pathK)) Nothing, v)] d
+           in [(markCol, anchorDef, recMark), (pathCol, arrayOf (rowOf cols), Binary "||" (addedCol pathK) (arrayOf (rowOf cols)))]
+        _ -> []
+      parts = searchPart ++ cyclePart
+      filterSyn = case mark of
+        Just (v, _, _, _) | not (null cyclePart) -> Just (Binary "<>" (addedCol markK) v)
+        _ -> Nothing
+      userBindings = [binding [] ("*" ++ show i ++ "*") t | (i, t) <- zip [0 :: Int ..] types]
+  aFrame <- newFrame
+  ar <- newResolver (qcArgs ctx) userBindings aFrame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  anchorEs <- forM parts $ \(_, a, _) -> resolve ar a Nothing
+  let addedTypes = map exType anchorEs
+  rFrame <- newFrame
+  rr <- newResolver (qcArgs ctx) (userBindings ++ [binding [] ("*added" ++ show k ++ "*") t | (k, t) <- zip [0 :: Int ..] addedTypes]) rFrame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  recEs <- forM parts $ \(_, _, e) -> resolve rr e Nothing
+  filt <- forM filterSyn $ \f -> resolve rr f Nothing
+  pure (SearchCycle (length types) [n | (n, _, _) <- parts] addedTypes aFrame anchorEs rFrame recEs filt)
 
 -- | The recursive term's FROM: the self-reference must be a direct relation, never inside a derived
 -- table or on the nullable side of an outer join (recursive-cte.md §6).
@@ -813,7 +951,8 @@ planFrom ctx from = case from of
             names = cdNames cte ++ []
             names' = cols ++ drop (length cols) names
         when (length cols > length names) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
-        let bs = [(binding [label] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 names' (cdTypes cte) (cdColls cte)]
+        let hiddenFrom = length names' - cdStarHidden cte
+            bs = [(binding [label] n t) {bColl = collAsColumn c, bStarHidden = i >= hiddenFrom} | (i, n, t, c) <- zip4 [0 :: Int ..] names' (cdTypes cte) (cdColls cte)]
         let refNode = fmap (\b -> let r' = eRows (enEst b) in leafNode ("CTE Scan " ++ name) "-" (Est r' r' noUnits {uOther = satMul r' costCteScanRow})) (plExplain (cdPlan cte))
         pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] refNode IS.empty)
         
@@ -1147,7 +1286,7 @@ starOrder bs froms
       FJoin l r _ _ u nat -> not (null u) || nat || merges l || merges r
       FGrouped inner _ _ -> merges inner
       _ -> False
-    slotsOf label = [(i, False) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == label]
+    slotsOf label = [(i, False) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == label, not (bStarHidden b)]
     nameOf (i, _) = bName (bs !! i)
     go f = case f of
       FTable qn alias _ -> slotsOf (fromMaybe (last qn) alias)
@@ -1180,11 +1319,12 @@ expandItemsIn froms bs items = concat <$> mapM expand items
         let merged b = not (bQualifiedOnly b) && any (\x -> bQualifiedOnly x && bName x == bName b && bQualifier x /= bQualifier b && not (null (bQualifier x)) && take 1 (head (bQualifier x)) /= "$") bs
         pure [if merged b then Item (ColName [bName b]) Nothing else positional i b | (i, b) <- zip [0 ..] bs, visibleStar b]
       Star q -> do
-        let ms = [(i, b) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == last q]
-        when (null ms) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
+        let ms0 = [(i, b) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == last q]
+            ms = filter (not . bStarHidden . snd) ms0
+        when (null ms0) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
         pure [positional i b | (i, b) <- ms]
       _ -> pure [it]
-    visibleStar b = not (bQualifiedOnly b && bName b `elem` map bName [x | x <- bs, not (bQualifiedOnly x)])
+    visibleStar b = not (bStarHidden b) && not (bQualifiedOnly b && bName b `elem` map bName [x | x <- bs, not (bQualifiedOnly x)])
     slotRef _ b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
     -- a column whose qualified name is shared (an alias list `x (p, p)`) is referenced by position
     positional i b

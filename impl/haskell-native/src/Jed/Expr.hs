@@ -169,11 +169,12 @@ data Binding = Binding
   , bWholeNullable :: Bool
   , bWholeAllowed :: Bool
   , bStats :: Maybe ColStat
+  , bStarHidden :: Bool -- ^ skipped by `*` / `rel.*` (a recursive CTE's SEARCH / CYCLE columns in its own term)
   }
   deriving (Show)
 
 binding :: [Name] -> Name -> SqlType -> Binding
-binding q n t = Binding q n t False False collNone n False False True Nothing
+binding q n t = Binding q n t False False collNone n False False True Nothing False
 
 type Frame = IORef (Array Int Value)
 
