@@ -329,7 +329,7 @@ pipelineAbove fromNode sh elided topk contradiction =
           then
             let e = enEst afterSort
                 rows = windowRows (eRows e) (shLimit sh) (shOffset sh)
-                detail = unwords ([("limit=" ++) . show =<< maybe [] pure (shLimit sh)] ++ [("offset=" ++) . show =<< maybe [] pure (shOffset sh)])
+                detail = unwords (["limit=" ++ show l | Just l <- [shLimit sh]] ++ ["offset=" ++ show o | Just o <- [shOffset sh]])
              in ENode "Limit" (if null detail then "-" else detail) (Est rows rows (eUnits e)) [afterSort]
           else afterSort
       root = afterLimit

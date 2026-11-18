@@ -50,7 +50,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Payload
 import Jed.Resolve
-import Jed.Estimate (ENode (..), Est (..), Units (..), noUnits, leafNode, estCost, literalValueOf, opNodes)
+import Jed.Estimate (ENode (..), Est (..), Units (..), Sel (..), noUnits, leafNode, estCost, literalValueOf, opNodes, satAddE, satPowE, estSel, addUnits, defaultDistinctValues)
 import Jed.Physical
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
@@ -902,7 +902,7 @@ expandItems bs items = concat <$> mapM expand items
 
 -- | The empty FROM: one virtual zero-column row, no scan units.
 virtualRel :: Rel
-virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing [] Nothing IS.empty
+virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing [] (Just (leafNode "Result" "-" (Est 1 1 noUnits))) IS.empty
 
 planFromList :: QCtx -> [From] -> IO Rel
 planFromList _ [] = pure virtualRel
@@ -2202,7 +2202,23 @@ planSetOp ctx stmt ords lim off = do
                     c <- out x
                     when c (go xs)
               go result
-        pure (Plan (plNames lp) types colls run Nothing)
+        -- estimator.md §7/§8.3: UNION ALL sums; DISTINCT forms cap by the group-count rule;
+        -- INTERSECT is at most the smaller side and EXCEPT the left, at opaque selectivity
+        let node = do
+              ln <- plExplain lp
+              rn <- plExplain rp
+              let le = enEst ln
+                  re' = enEst rn
+                  sumRows = satAddE (eRows le) (eRows re')
+                  k = length types
+                  distinctCap x = min x (satPowE defaultDistinctValues k)
+                  rows = case kind of
+                    "union" -> if al then sumRows else distinctCap sumRows
+                    "intersect" -> (if al then id else distinctCap) (estSel (SFrac (1, 3)) (min (eRows le) (eRows re')))
+                    _ -> (if al then id else distinctCap) (estSel (SFrac (1, 3)) (eRows le))
+                  label = toUpperC (head kind) : tail kind
+              pure (ENode label (if al then "all" else "distinct") (Est rows rows (addUnits (eUnits le) (eUnits re'))) [ln, rn])
+        pure (Plan (plNames lp) types colls run node)
       _ -> planStatement ctx s
     convert types row = zipWithM (\t v -> castValue Nothing v t) types row
     toUpperC c = if c >= 'a' && c <= 'z' then toEnum (fromEnum c - 32) else c

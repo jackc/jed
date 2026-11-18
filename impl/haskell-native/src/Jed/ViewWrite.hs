@@ -28,6 +28,7 @@ import Control.Exception (throwIO)
 import Control.Monad (forM, forM_, unless, when)
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.List (elemIndex)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust)
@@ -74,6 +75,7 @@ data VTarget = VTarget
   , vtSetTargets :: [Int] -- ^ an ON CONFLICT DO UPDATE's SET targets as base columns
   , vtDefaults :: [(Int, (Name, Name, Maybe String))] -- ^ INSERT: base column → (view, column, default text), nearest the target first
   , vtCtx :: QCtx -- ^ the views' isolated context (§4.1)
+  , vtTouched :: IORef IS.IntSet -- ^ the base columns resolution has referenced (EXPLAIN touched=)
   }
 
 viewNames :: View -> [Name]
@@ -207,7 +209,8 @@ prepareViewWrite ctx qn kind targets setTargets = case targetView snap qn of
                          ])
                 []
                 (zip [0 ..] levels)
-    pure (Just (VTarget t levels cur setCur defaults iso))
+    touchedRef <- newIORef IS.empty
+    pure (Just (VTarget t levels cur setCur defaults iso touchedRef))
   where
     snap = qcSnapshot ctx
     isNothingM = maybe True (const False)
@@ -268,7 +271,8 @@ bodyResolver vt frame k = do
       ctx = vtCtx vt
   (bs, virt) <- levelScope vt frame (k + 1) (vlLabel lv) (renamed (levelNames vt (k + 1)) (vlAliases lv))
   r <- newResolver (qcArgs ctx) bs frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-  pure r {rVirtual = virt}
+  let observe = if k + 1 >= length (vtLevels vt) then \i -> modifyIORef' (vtTouched vt) (IS.insert i) else \_ -> pure ()
+  pure r {rVirtual = virt, rTouchObserver = observe}
 
 -- | The statement-level scope of the target view under its alias (or name), over @frame@.
 viewScope :: VTarget -> Frame -> Maybe Name -> IO ([Binding], IM.IntMap (IO Expression))

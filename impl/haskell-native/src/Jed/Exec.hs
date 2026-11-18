@@ -33,8 +33,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
-import Jed.Access (inventory, estimateCandidates, runAccess)
-import Jed.Estimate (estCost, ENode (..), Est (..))
+import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail)
+import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -258,11 +258,15 @@ transaction committed tx action name ro = do
 explain :: QCtx -> Statement -> Bool -> Bool -> Bool -> Bool -> IO ExecResult
 explain ctx inner analyze verbose costs lane = do
   when (analyze || verbose || lane) $ throwIO (featureNotSupported "EXPLAIN options are not implemented yet")
-  unless (isQueryStatement inner) $ throwIO (featureNotSupported "EXPLAIN of this statement is not implemented yet")
   -- parameters without values are planned unbound (estimator.md §6.1 probe)
   let probeArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)
-  p <- planStatement ctx {qcArgs = probeArgs} inner
-  node <- maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+      pctx = ctx {qcArgs = probeArgs}
+  node <-
+    if isQueryStatement inner
+      then do
+        p <- planStatement pctx inner
+        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+      else dmlExplain pctx inner
   let flatten d n = (d, n) : concatMap (flatten (d + 1)) (enKids n)
       rows = flatten (0 :: Int) node
       m = qcMeter ctx
@@ -1233,13 +1237,7 @@ defaultExpr r c = case colDefault c of
 
 insert :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 insert ctx snap st = do
-  let setTargets = case insConflict st of
-        Just cf | not (cfNothing cf) -> map fst (cfAssignments cf)
-        _ -> []
-      listed
-        | insDefaults st = Just []
-        | null (insColumns st) = Nothing
-        | otherwise = Just (insColumns st)
+  let (listed, setTargets) = insertTargets st
   mv <- prepareViewWrite ctx {qcSnapshot = snap} (insTable st) WInsert listed setTargets
   case mv of
     Nothing -> do
@@ -1260,6 +1258,15 @@ insert ctx snap st = do
       defs <- forM (vtDefaults vt) $ \(b, (vn, cn, txt)) -> (,) b <$> viewDefaultExpr vn cn (fromMaybe "" txt)
       candidates <- insertSource ctx t st' defs
       insertWith ctx snap (viewTScope vt) t st' candidates
+
+-- | An INSERT's target columns (Nothing: every column) and its ON CONFLICT DO UPDATE SET columns.
+insertTargets :: Statement -> (Maybe [Name], [Name])
+insertTargets st =
+  ( if insDefaults st then Just [] else if null (insColumns st) then Nothing else Just (insColumns st)
+  , case insConflict st of
+      Just cf | not (cfNothing cf) -> map fst (cfAssignments cf)
+      _ -> []
+  )
 
 insertSource :: QCtx -> Table -> Statement -> [(Int, Expr)] -> IO (([Value] -> IO ()) -> IO ())
 insertSource ctx t st viewDefs = do
@@ -1989,17 +1996,22 @@ applyIndexChanges paired t perIndex = do
 
 delete :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 delete ctx snap st = do
-  mv <- prepareViewWrite ctx {qcSnapshot = snap} (delTable st) WDelete Nothing []
-  sc <- maybe (tableScope <$> tableOf snap (delTable st)) (pure . viewTScope) mv
+  (sc, tg, ret) <- planDelete ctx snap st
   let t = tsTable sc
-  unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
-  tg <- targetPlan ctx sc (delAlias st) (delWhere st)
-  ret <- newReturning ctx sc (delAlias st) (delReturning st) True
   run <- rootRun
   snap' <- deleteCore ctx run snap t (targetScan ctx t tg) ret
   flushRun ctx run snap'
   out <- retFinish (qcMeter ctx) ret
   pure (out, snap')
+
+planDelete :: QCtx -> Snapshot -> Statement -> IO (TScope, Target, Maybe Ret)
+planDelete ctx snap st = do
+  mv <- prepareViewWrite ctx {qcSnapshot = snap} (delTable st) WDelete Nothing []
+  sc <- maybe (tableScope <$> tableOf snap (delTable st)) (pure . viewTScope) mv
+  unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
+  tg <- targetPlan ctx sc (delAlias st) (delWhere st)
+  ret <- newReturning ctx sc (delAlias st) (delReturning st) True
+  pure (sc, tg, ret)
 
 -- | Remove every row the source visits, then run the parent-side referential closure.
 deleteCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> Maybe Ret -> IO Snapshot
@@ -2030,6 +2042,18 @@ perIndex n rows = [concat [row !! i | row <- rows] | i <- [0 .. n - 1]]
 
 update :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 update ctx snap st0 = do
+  (sc, _, tg, assigns, ret) <- planUpdate ctx snap st0
+  let t = tsTable sc
+      m = qcMeter ctx
+  check <- newChecks ctx sc
+  run <- rootRun
+  snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) check ret
+  flushRun ctx run snap'
+  out <- retFinish m ret
+  pure (out, snap')
+
+planUpdate :: QCtx -> Snapshot -> Statement -> IO (TScope, Statement, Target, [(Int, Expression)], Maybe Ret)
+planUpdate ctx snap st0 = do
   mv <- prepareViewWrite ctx {qcSnapshot = snap} (updTable st0) WUpdate (Just (map fst (updAssignments st0))) []
   (sc, st) <- case mv of
     Nothing -> (\t -> (tableScope t, st0)) <$> tableOf snap (updTable st0)
@@ -2044,7 +2068,6 @@ update ctx snap st0 = do
   let t = tsTable sc
   unless (null (updFrom st)) $ throwIO (featureNotSupported "UPDATE FROM is not implemented yet")
   let cols = tblColumns t
-      m = qcMeter ctx
   tg <- targetPlan ctx sc (updAlias st) (updWhere st)
   let r = tgResolver tg
   targets <- forM (updAssignments st) $ \(n, e) -> case tableColumnIndex t n of
@@ -2059,12 +2082,62 @@ update ctx snap st0 = do
     when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
     (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
   ret <- newReturning ctx sc (updAlias st) (updReturning st) False
-  check <- newChecks ctx sc
-  run <- rootRun
-  snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) check ret
-  flushRun ctx run snap'
-  out <- retFinish m ret
-  pure (out, snap')
+  pure (sc, st, tg, assigns, ret)
+
+-- | The plain-EXPLAIN tree of a mutation (explain.md §4, estimator.md §8.4/§9.3): the DML root over
+-- the residual Filter over the target Scan the executor's selector would pick.
+mutationNode :: QCtx -> TScope -> Target -> Maybe Ret -> String -> String -> IO ENode
+mutationNode ctx sc tg ret label detail = do
+  let t = tsTable sc
+      n = length (tblColumns t)
+  preds <- resolveIndexPredicates (queryHooks ctx) t
+  let cands = inventory 0 t preds True (const False) (tgPred tg)
+      scored = estimateCandidates t preds cands (tgPred tg) False
+      (c, fe) = foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored
+      contradiction = tgContradiction tg
+  tch <- case tsView sc of
+    Just vt -> readIORef (vtTouched vt)
+    Nothing -> do
+      a <- touched (tgResolver tg)
+      b <- maybe (pure IS.empty) (touched . rtResolver) ret
+      pure (IS.union a (IS.map (`mod` max 1 n) b))
+  let k = IS.size (IS.filter (< n) tch)
+      scanE = if contradiction then emptyEst else scanEstimate t preds c
+      scan = leafNode ("Scan " ++ tblName t) (candidateDetail c ++ (if k > 0 then "; touched=" ++ show k else "")) scanE
+      top = case tgPred tg of
+        Nothing -> scan
+        Just w ->
+          let withSub x = x {eUnits = (eUnits x) {uOther = uOther (eUnits x) + subqueryCost (eRows scanE) w}}
+              e = if contradiction then Est 0 0 noUnits {uOther = subqueryCost 1 w} else withSub fe
+           in ENode "Filter" ("conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")) e [scan]
+  pure (ENode label detail (enEst top) [top])
+
+-- | The plain-EXPLAIN tree of a DML statement, planned (and validated) without running it.
+dmlExplain :: QCtx -> Statement -> IO ENode
+dmlExplain ctx st = case st of
+  SDelete {} -> do
+    (sc, tg, ret) <- planDelete ctx snap st
+    mutationNode ctx sc tg ret ("Delete " ++ tblName (tsTable sc)) "-"
+  SUpdate {} -> do
+    (sc, st', tg, _, ret) <- planUpdate ctx snap st
+    mutationNode ctx sc tg ret ("Update " ++ tblName (tsTable sc)) ("sets=" ++ show (length (updAssignments st')))
+  SInsert {} -> do
+    let (listed, setTargets) = insertTargets st
+    t <- maybe (tableOf snap (insTable st)) (pure . vtTable) =<< prepareViewWrite ctx (insTable st) WInsert listed setTargets
+    source <- case insQuery st of
+      Just q -> do
+        p <- planStatement ctx q
+        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+      Nothing -> do
+        let k = if insDefaults st then 1 else length (insRows st)
+        pure (leafNode "Values" ("rows=" ++ show k) (Est (fromIntegral k) (fromIntegral k) noUnits))
+    let detail = case insConflict st of
+          Nothing -> "-"
+          Just cf -> if cfNothing cf then "on conflict do nothing" else "on conflict do update"
+    pure (ENode ("Insert " ++ tblName t) detail (enEst source) [source])
+  _ -> throwIO (featureNotSupported "EXPLAIN of this statement is not implemented yet")
+  where
+    snap = qcSnapshot ctx
 
 -- | Rewrite every row the source visits with the computed assignments (two-phase: every new row
 -- validated and staged, then written), then settle the outgoing foreign keys of the assigned
