@@ -1192,8 +1192,11 @@ planJoin ctx l r kind on using natural = do
     when (c `notElem` map bName lb || c `notElem` map bName rb) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
   frame <- newFrame
   r0 <- newResolver (qcArgs ctx) (lb ++ rb) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
-  let usingConds = [Binary "=" (ColName [lq, c]) (ColName [rq, c]) | c <- usingCols, let lq = qualOf lb c, let rq = qualOf rb c]
-      qualOf bs c = case [b | b <- bs, bName b == c] of (b : _) -> if null (bQualifier b) then "" else last (bQualifier b); [] -> ""
+  -- each side's own column by position: an unlabeled side has no qualifier to name it by
+  let usingConds = [Binary "=" (slotOf 0 lb c) (slotOf nl rb c) | c <- usingCols]
+      slotOf base bs c = case [i | (i, b) <- zip [0 :: Int ..] bs, bName b == c] of
+        (i : _) -> ColName ["$slot", show (base + i)]
+        [] -> ColName [c]
   cond <- case (on, usingConds) of
     (Just e, _) -> Just <$> resolveFoldedPredicate r0 e
     (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
@@ -2094,10 +2097,11 @@ planMultiFrom ctx frame froms edgeSyn = do
         leftBs = concat (take (j + 1 - scope) (drop scope leafBindings))
         rightBs = relBindings (rels !! (j + 1))
         cols = if natural then [bName b | b <- rightBs, not (bQualifiedOnly b), bName b `elem` map bName leftBs] else using
-        qualOf bs c = case [b | b <- bs, bName b == c, not (bQualifiedOnly b)] ++ [b | b <- bs, bName b == c] of
-          (b : _) -> b
-          [] -> binding [] c tUnknown
-        conds = [Binary "=" (ColName (bQualifier (qualOf leftBs c) ++ [c])) (ColName (bQualifier (qualOf rightBs c) ++ [c])) | c <- cols]
+        -- each side's own column by position (an unlabeled side has no qualifier to name it by)
+        slotOf base bs c = case [i | (i, b) <- zip [0 :: Int ..] bs, bName b == c, not (bQualifiedOnly b)] ++ [i | (i, b) <- zip [0 :: Int ..] bs, bName b == c] of
+          (i : _) -> ColName ["$slot", show (base + i)]
+          [] -> ColName [c]
+        conds = [Binary "=" (slotOf (length pad) leftBs c) (slotOf (length pad + length leftBs) rightBs c) | c <- cols]
     forM_ cols $ \c -> when (c `notElem` map bName leftBs || c `notElem` map bName rightBs) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
     r0 <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
     cond <- case (on, conds) of
