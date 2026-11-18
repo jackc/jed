@@ -5,6 +5,7 @@
 -- Every path keeps the complete WHERE as its residual, so a bound only narrows the rows scanned.
 module Jed.Access
   ( AccessKind (..)
+  , partialImplied
   , Candidate (..)
   , Bound (..)
   , inventory

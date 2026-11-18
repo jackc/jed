@@ -36,7 +36,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
-import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling, cKind), AccessKind (..))
+import Jed.Gen.Scalars (scalarFacts)
+import Jed.Access (partialImplied, inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling, cKind), AccessKind (..))
 import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits, opNodes, unitsCost)
 import Jed.Join (keyTuple, fnv1a, hashWidth)
 import Jed.Verbose (andChainSpell)
@@ -1985,19 +1986,41 @@ chooseArbiters ctx sc t st cf
             Nothing -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (tableColumnIndex t n)
           let ty = colType (tblColumns t !! i)
               collOk = maybe True (\c -> c == colCollation (tblColumns t !! i) && (tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText))) coll
-              opcOk = maybe True (const True) opc
+          -- the collation must exist (C or a loaded one), then the operator class must be one of
+          -- jed's B-tree classes (42704); either decoration narrows the candidates (upsert.md §2)
+          forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
+          forM_ opc $ \o -> unless (o `elem` btreeOpclasses) $ throwIO (sqlError "42704" ("operator class \"" ++ o ++ "\" does not exist for access method \"btree\""))
+          let opcOk = maybe True (\o -> o == opclassOf ty || (o == "varchar_ops" && opclassOf ty == "text_ops")) opc
           pure (if i `elem` map fst acc then acc else acc ++ [(i, collOk && opcOk)])) [] (zip [0 :: Int ..] (cfColumns cf))
-      forM_ (cfPredicate cf) $ \p -> do
+      -- then the WHERE index_predicate: a subquery is 0A000, a column 42703, an aggregate 42803
+      -- a WHERE index_predicate through an updatable view is jed's narrowing (upsert.md §9)
+      when (isJust (tsView sc) && isJust (cfPredicate cf)) $ throwIO (featureNotSupported "ON CONFLICT … WHERE through a view is not supported")
+      resolvedWhere <- forM (cfPredicate cf) $ \p -> do
+        let subq x = case x of
+              Subquery _ -> True
+              Exists _ -> True
+              In _ _ (Just _) _ -> True
+              _ -> any subq (children x)
+            aggs x = case x of
+              Call f | fName f `elem` aggregateNames -> True
+              _ -> any aggs (children x)
+        when (subq p) $ throwIO (featureNotSupported "cannot use subquery in index predicate")
         frame <- newFrame
         r <- newResolver [] (tableBindings t (insAlias st)) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
-        _ <- resolve r p Nothing
-        pure ()
+        e <- resolve r p Nothing `catch` (\(e :: SqlError) -> if aggs p && errCode e /= "42703" then throwIO (sqlError "42803" "aggregate functions are not allowed in index predicates") else throwIO e)
+        when (aggs p) $ throwIO (sqlError "42803" "aggregate functions are not allowed in index predicates")
+        pure e
+      -- a partial unique index is inferable iff the WHERE implies its predicate (indexes.md §9.1)
+      ixPreds <- resolveIndexPredicates (queryHooks ctx) t
+      let implied ix = case (resolvedWhere, lookup (ixName ix) [(ixName i, e) | (i, e) <- ixPreds]) of
+            (Just w, Just ip) -> partialImplied (conjunctsOf w) ip
+            _ -> False
       let requested = sortOn id (map fst cols)
           decorations = all snd cols
       if decorations && requested == sortOn id (tblPrimaryKey t) && not (null requested)
         then pure [Nothing]
         else do
-          let candidatesFor partial = [ix | decorations, ix <- tblIndexes t, ixUnique ix, isJust (ixPredicate ix) == partial, all ((>= 0) . ikColumn) (ixKeys ix), sortOn id (map ikColumn (ixKeys ix)) == requested, not partial || predicateMatches (cfPredicate cf) (ixPredicate ix)]
+          let candidatesFor partial = [ix | decorations, ix <- tblIndexes t, ixUnique ix, isJust (ixPredicate ix) == partial, all ((>= 0) . ikColumn) (ixKeys ix), sortOn id (map ikColumn (ixKeys ix)) == requested, not partial || implied ix]
           case candidatesFor False ++ candidatesFor True of
             (ix : _) -> pure [Just ix]
             [] -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")
@@ -2005,6 +2028,18 @@ chooseArbiters ctx sc t st cf
     predicateMatches (Just p) (Just (_, ip)) = conjuncts (unwrap ip) `allIn` conjuncts (unwrap p)
     predicateMatches _ _ = False
     allIn xs ys = all (`elem` ys) xs
+
+-- | jed's B-tree operator classes (upsert.md §2): each scalar's default (scalars.toml), the
+-- container classes, and varchar_ops (text_ops' alias).
+btreeOpclasses :: [String]
+btreeOpclasses = [o | (_, _, _, o) <- scalarFacts, o /= ""] ++ ["array_ops", "range_ops", "record_ops", "varchar_ops"]
+
+opclassOf :: SqlType -> String
+opclassOf ty = case tKind ty of
+  KArray -> "array_ops"
+  KRange -> "range_ops"
+  KComposite -> "record_ops"
+  _ -> head ([o | (cid, _, _, o) <- scalarFacts, cid == typeName ty] ++ [""])
 
 arbiterKey :: Table -> Arbiter -> [Value] -> IO (Maybe B.ByteString)
 arbiterKey t ar vals = case arIndex ar of
