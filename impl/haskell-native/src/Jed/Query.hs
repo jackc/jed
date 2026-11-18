@@ -26,11 +26,11 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
-import Data.List (elemIndex, find, findIndex, isPrefixOf, nub, sortBy, sortOn)
+import Data.List (elemIndex, find, findIndex, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import Data.Bits ((.&.))
-import Jed.Utf8 (encode)
+import Jed.Utf8 (encode, utf8Length)
 import Jed.Zone (utcZone)
-import Jed.Render (renderValue)
+import Jed.Render (renderValue, renderJson, quoteJsonString)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
@@ -48,7 +48,10 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), noUnits, leafNode, estCost, literalValueOf, opNodes)
 import Jed.Physical
-import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp)
+import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
+import Jed.JsonCore (canonicalJson)
+import Jed.JsonCore (parseJson)
+import Jed.JsonTypes (Json (..))
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -621,7 +624,21 @@ resolveFoldedPredicate r e = do
 -- SELECT -----------------------------------------------------------------------------------------
 
 aggregateNames :: [String]
-aggregateNames = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"]
+aggregateNames = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ++ jsonAggregates
+
+-- | The JSON aggregates (json-sql-functions.md §4); the object forms take (key, value).
+jsonAggregates :: [String]
+jsonAggregates =
+  [ p ++ base ++ sfx
+  | p <- ["json", "jsonb"]
+  , (base, sfxs) <- [("_agg", ["", "_strict"]), ("_object_agg", ["", "_strict", "_unique", "_unique_strict"])]
+  , sfx <- sfxs
+  ]
+
+isObjectAgg :: String -> Bool
+isObjectAgg n = "_object_agg" `isInfixOfL` n
+  where
+    isInfixOfL a b = any (\k -> take (length a) (drop k b) == a) [0 .. length b - length a]
 
 isAggregateCall :: Expr -> Bool
 isAggregateCall (Call f) = fName f `elem` aggregateNames
@@ -793,11 +810,16 @@ planSrf :: Resolver -> FuncCall -> Maybe Name -> [Name] -> IO (Rel, Bool)
 planSrf r fc alias cols = do
   let fname = fName fc
   before <- touched r
-  args <- mapM (\a -> resolve r a Nothing) (fArgs fc)
+  args <- case jsonSrfArg fname of
+    Just t -> mapM (\a -> resolve r a (Just t)) (fArgs fc)
+    Nothing -> mapM (\a -> resolve r a Nothing) (fArgs fc)
   after <- touched r
   let lateral = after /= before
-  (colName', colType', gen) <- case fname of
-    "generate_series" -> seriesGenerator args
+  -- (output columns, whether they are declared OUT names, row generator)
+  (outCols, named, gen) <- case fname of
+    "generate_series" -> do
+      (n, t, g) <- seriesGenerator args
+      pure ([(n, t)], False, \m vals emit -> g m vals (\v -> emit [v]))
     "unnest" -> do
       when (length args /= 1) $ throwIO (undefinedFunction "function unnest does not exist")
       case fArgs fc of
@@ -805,21 +827,107 @@ planSrf r fc alias cols = do
         _ -> pure ()
       let at = exType (head args)
       unless (tKind at == KArray) $ throwIO (undefinedFunction ("function unnest(" ++ typeName at ++ ") does not exist"))
-      pure ("unnest", fromMaybe tUnknown (tElement at), \m vals emit -> unnestRows m (head vals) emit)
+      pure ([("unnest", fromMaybe tUnknown (tElement at))], False, \m vals emit -> unnestRows m (head vals) (\v -> emit [v]))
+    _ | Just _ <- jsonSrfArg fname -> do
+          when (length args /= 1) $ throwIO (undefinedFunction ("function " ++ fname ++ " does not exist"))
+          let want = fromMaybe tJsonb (jsonSrfArg fname)
+          unless (tKind (exType (head args)) == tKind want) $ throwIO (undefinedFunction ("function " ++ fname ++ "(" ++ typeName (exType (head args)) ++ ") does not exist"))
+          (cs, isNamed) <- either throwIO pure (jsonSrfColumns fname)
+          pure (cs, isNamed, \m vals emit -> jsonSrfRows fname m (head vals) emit)
     _ -> throwIO (featureNotSupported ("table function " ++ fname ++ " is not implemented yet"))
-  when (length cols > 1) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+  when (length cols > length outCols) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
   let label = fromMaybe fname alias
-      outName = case cols of
-        (c : _) -> c
-        [] -> maybe colName' id alias
-      b = (binding [label] outName colType') {bScalarFunction = True}
-      rows = estimateSeries args
+      names = case (outCols, named) of
+        ([(n, _)], False) -> [case cols of (c : _) -> c; [] -> maybe n id alias]
+        _ -> cols ++ drop (length cols) (map fst outCols)
+      bs = [(binding [label] nm t) {bScalarFunction = not named} | (nm, (_, t)) <- zip names outCols]
+      rows = if fname == "generate_series" then estimateSeries args else 1000
       est = Est rows rows noUnits {uOther = rows, uOps = sum (map opNodes args)}
       node = leafNode ("SRF " ++ fname) "-" est
       run m sink = do
         vals <- mapM (\a -> exRun a m) args
-        gen m vals (\v -> sink [v])
-  pure (Rel [b] run Nothing [label] (Just node) IS.empty, lateral)
+        gen m vals sink
+  pure (Rel bs run Nothing [label] (Just node) IS.empty, lateral)
+
+-- | The argument type of a json/jsonb set-returning function (json-sql-functions.md §3).
+jsonSrfArg :: String -> Maybe SqlType
+jsonSrfArg = \case
+  n | n `elem` ["jsonb_array_elements", "jsonb_array_elements_text", "jsonb_object_keys", "jsonb_each", "jsonb_each_text"] -> Just tJsonb
+  n | n `elem` ["json_array_elements", "json_array_elements_text", "json_object_keys", "json_each", "json_each_text"] -> Just tJson
+  _ -> Nothing
+
+jsonSrfColumns :: String -> Either SqlError ([(String, SqlType)], Bool)
+jsonSrfColumns n
+  | n == "jsonb_array_elements" = Right ([("value", tJsonb)], True)
+  | n == "json_array_elements" = Right ([("value", tJson)], True)
+  | n `elem` ["jsonb_array_elements_text", "json_array_elements_text"] = Right ([("value", tText)], True)
+  | n `elem` ["jsonb_object_keys", "json_object_keys"] = Right ([(n, tText)], False)
+  | n == "jsonb_each" = Right ([("key", tText), ("value", tJsonb)], True)
+  | n == "json_each" = Right ([("key", tText), ("value", tJson)], True)
+  | otherwise = Right ([("key", tText), ("value", tText)], True)
+
+-- | One row per element / key / member; a NULL document yields no rows; one generated_row each.
+jsonSrfRows :: String -> Meter -> Value -> ([Value] -> IO Bool) -> IO ()
+jsonSrfRows n m v emit
+  | isNull v = pure ()
+  | otherwise = do
+      rows <- case vDatum v of
+        DJsonb j -> jsonbRows j
+        DJson t -> case rawParse t of
+          Just raw -> jsonRows raw
+          Nothing -> throwIO (invalidText "invalid input syntax for type json")
+        _ -> pure []
+      let go [] = pure ()
+          go (row : rest) = do
+            guard m
+            chargeN m costGeneratedRow
+            c <- emit row
+            when c (go rest)
+      go rows
+  where
+    textual = "_text" `isSuffixOfS` n
+    isSuffixOfS a b = reverse a == take (length a) (reverse b)
+    jsonbText j = case j of
+      JNull -> pure (nullOf tText)
+      JString s -> pure (vText s)
+      other -> do
+        let t = renderJson other
+        case other of
+          JArray _ -> scalarInput m (fromIntegral (utf8Length t))
+          JObject _ -> scalarInput m (fromIntegral (utf8Length t))
+          _ -> pure ()
+        pure (vText t)
+    jsonbRows j
+      | "array_elements" `isInfix` n = case j of
+          JArray xs -> if textual then mapM (fmap pure . jsonbText) xs else pure [[vJsonb x] | x <- xs]
+          JObject _ -> throwIO (sqlError "22023" "cannot extract elements from an object")
+          _ -> throwIO (sqlError "22023" "cannot extract elements from a scalar")
+      | "object_keys" `isInfix` n = case j of
+          JObject ms -> pure [[vText k] | (k, _) <- ms]
+          JArray _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on an array"))
+          _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a scalar"))
+      | otherwise = case j of
+          JObject ms -> forM ms $ \(k, x) -> if textual then (\t -> [vText k, t]) <$> jsonbText x else pure [vText k, vJsonb x]
+          JArray _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on an array"))
+          _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a scalar"))
+    rawTextVal raw = case raw of
+      RScal JNull _ -> nullOf tText
+      RScal (JString s) _ -> vText s
+      other -> vText (rawText other)
+    jsonRows raw
+      | "array_elements" `isInfix` n = case raw of
+          RArr xs _ -> pure [[if textual then rawTextVal x else vJson (rawText x)] | x <- xs]
+          RObj _ _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a non-array"))
+          _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a scalar"))
+      | "object_keys" `isInfix` n = case raw of
+          RObj ms _ -> pure [[vText k] | (k, _) <- ms]
+          RArr _ _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on an array"))
+          _ -> throwIO (sqlError "22023" ("cannot call " ++ n ++ " on a scalar"))
+      | otherwise = case raw of
+          RObj ms _ -> pure [[vText k, if textual then rawTextVal x else vJson (rawText x)] | (k, x) <- ms]
+          RArr _ _ -> throwIO (sqlError "22023" "cannot deconstruct an array as an object")
+          _ -> throwIO (sqlError "22023" "cannot deconstruct a scalar")
+    isInfix a b = any (\k -> take (length a) (drop k b) == a) [0 .. length b - length a]
 
 -- | generate_series over the promoted integer type, or the numeric overload when any argument is
 -- decimal.
@@ -1338,13 +1446,14 @@ data AggSpec = AggSpec
   , agDistinct :: Bool
   , agFilter :: Maybe Expression
   , agType :: SqlType
-  , agExtra :: Maybe Expression -- ^ string_agg delimiter
+  , agExtra :: Maybe Expression -- ^ string_agg delimiter / an object aggregate's value
+  , agOrder :: [(Expression, Order)] -- ^ the in-aggregate ORDER BY keys (aggregates.md §22)
   }
 
-data AggState = AggState {asCount :: !Integer, asValue :: Maybe Value, asSeen :: [Value], asList :: [Value]}
+data AggState = AggState {asCount :: !Integer, asValue :: Maybe Value, asSeen :: [Value], asList :: [Value], asBuf :: [([Value], Value, Maybe Value)], asDistinct :: [Value]}
 
 emptyAgg :: AggState
-emptyAgg = AggState 0 Nothing [] []
+emptyAgg = AggState 0 Nothing [] [] [] []
 
 aggResultType :: String -> SqlType -> IO SqlType
 aggResultType name t = case name of
@@ -1364,13 +1473,17 @@ aggResultType name t = case name of
     pure (withoutModifiers t)
   _ | name `elem` ["bool_and", "bool_or", "every"] -> if tKind t == KBool then pure tBool else bad
   "string_agg" -> pure t
-  "array_agg" -> pure (tArray t)
+  "array_agg" -> pure (if tKind t == KArray then t else tArray t)
+  n | n `elem` jsonAggregates -> do
+    when (tKind t == KJson && "json_agg" `isPrefixOf` n) $ pure ()
+    pure (if take 5 n == "jsonb" then tJsonb else tJson)
   _ -> bad
   where
     bad = throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName t ++ ") does not exist"))
 
 accumulate :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> IO AggState
 accumulate m spec st v extra = case agName spec of
+  n | n `elem` jsonAggregates -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tUnknown) extra]}
   "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
   "array_agg" -> pure st {asList = asList st ++ [v]}
   _ | isNull v -> pure st
@@ -1402,13 +1515,80 @@ addValues m t acc v = case tKind t of
     let s = toInteger (intOf acc) + toInteger (intOf v)
     either throwIO pure (valueOfInteger tI64 s)
   KDecimal -> do
-    d <- either throwIO pure (decChecked (decAddUncapped (decOf acc) (decOf v)))
+    let dv = if isInteger (vType v) then decFromInteger (toInteger (intOf v)) else decOf v
+    decimalWork m "+" (decOf acc) dv
+    d <- either throwIO pure (decChecked (decAddUncapped (decOf acc) dv))
     pure (vDec d)
   KF64 -> pure (vFloat t (floatOf acc + floatOf v))
   KF32 -> pure (vFloat t (floatNarrow (floatOf acc + floatOf v)))
   _ -> pure acc
   where
     _ = m
+
+-- | An untyped literal aggregate argument reads as text (an untyped NULL stays unknown).
+textIfUnknown :: Resolver -> Expr -> Expression -> IO Expression
+textIfUnknown r syn e
+  | tKind (exType e) == KUnknown && not (isNullLit syn) = resolve r syn (Just tText)
+  | otherwise = pure e
+
+-- | Fold an ordered aggregate's buffered rows in key order, then finalize (aggregates.md §22).
+finalizeAggM :: Meter -> AggSpec -> AggState -> IO Value
+finalizeAggM m spec st0 = do
+  st <-
+    if null (agOrder spec)
+      then pure st0
+      else do
+        sorted <- sortRows m [] (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
+        foldM (\acc (_, v, x) -> accumulate m spec acc v x) st0 {asBuf = []} sorted
+  if agName spec `elem` jsonAggregates then finalizeJsonAgg m spec st else finalizeAgg spec st
+
+-- | The JSON aggregates fold their inputs in order: one generated_row per folded input, plus the
+-- timezone units of its rendering (json-sql-functions.md §4).
+finalizeJsonAgg :: Meter -> AggSpec -> AggState -> IO Value
+finalizeJsonAgg m spec st = do
+  let n = agName spec
+      jsonb = take 5 n == "jsonb"
+      strict = "_strict" `isSuffixOf'` n
+      unique = "_unique" `isInfixOf'` n
+      pairs = zip (asList st) (asSeen st)
+  if null (asList st)
+    then pure (nullOf (agType spec))
+    else
+      if isObjectAgg n
+        then do
+          let live = [(k, v) | (k, v) <- pairs, not (strict && isNull v)]
+          entries <- forM live $ \(k, v) -> do
+            chargeN m costGeneratedRow
+            guard m
+            when (isNull k) $ throwIO (if jsonb then sqlError "22023" "field name must not be null" else sqlError "22004" "null value not allowed for object key")
+            kt <- jsonbKeyText m k
+            if jsonb then (\j -> (kt, Left j)) <$> jsonbImage m v else (\t -> (kt, Right t)) <$> jsonImage m v
+          when unique $ do
+            let ks = map fst entries
+            forM_ (zip [0 :: Int ..] ks) $ \(i, k) -> when (k `elem` take i ks) $ throwIO (sqlError "22030" ("duplicate JSON object key value: \"" ++ k ++ "\""))
+          if jsonb
+            then pure (vJsonb (canonicalJson (JObject [(k, j) | (k, Left j) <- entries])))
+            else pure (vJson ("{ " ++ intercalate ", " [quoteJsonString k ++ " : " ++ t | (k, Right t) <- entries] ++ " }"))
+        else do
+          let vals = [v | v <- asList st, not (strict && isNull v)]
+          if False
+            then pure (nullOf (agType spec))
+            else
+              if jsonb
+                then do
+                  js <- forM vals $ \v -> chargeN m costGeneratedRow >> guard m >> jsonbImage m v
+                  pure (vJsonb (JArray js))
+                else do
+                  parts <- forM (zip [0 :: Int ..] vals) $ \(i, v) -> do
+                    chargeN m costGeneratedRow
+                    guard m
+                    t <- jsonImage m v
+                    let structured = not (isNull v) && (tKind (vType v) `elem` [KArray, KComposite, KRecord])
+                    pure ((if i == 0 then "" else ", ") ++ (if structured && i > 0 then "\n " else "") ++ t)
+                  pure (vJson ("[" ++ concat parts ++ "]"))
+  where
+    isSuffixOf' a b = reverse a == take (length a) (reverse b)
+    isInfixOf' a b = any (\k -> take (length a) (drop k b) == a) [0 .. length b - length a]
 
 finalizeAgg :: AggSpec -> AggState -> IO Value
 finalizeAgg spec st = case agName spec of
@@ -1424,7 +1604,17 @@ finalizeAgg spec st = case agName spec of
     if null (asList st)
       then pure (nullOf (agType spec))
       else pure (vText (concat (zipWith (\i v -> (if i == 0 then "" else textOf' (asSeen st !! i)) ++ textOf v) [0 :: Int ..] (asList st))))
-  "array_agg" -> if null (asList st) then pure (nullOf (agType spec)) else pure (vArray (agType spec) (arrayVector (asList st)))
+  "array_agg"
+    | null (asList st) -> pure (nullOf (agType spec))
+    | maybe False (\a -> tKind (exType a) == KArray) (agArg spec) -> do
+        -- array inputs stack into one more dimension (PostgreSQL's array_agg(anyarray))
+        when (any isNull (asList st)) $ throwIO (sqlError "22004" "cannot accumulate null arrays")
+        let arrs = [a | v <- asList st, DArray a <- [vDatum v]]
+            dims0 = arrDims (head arrs)
+        when (null dims0) $ throwIO (sqlError "2202E" "cannot accumulate empty arrays")
+        when (any (\a -> arrDims a /= dims0) arrs) $ throwIO (sqlError "2202E" "cannot accumulate arrays of different dimensionality")
+        pure (vArray (agType spec) (SqlArr (length arrs : dims0) (1 : arrLower (head arrs)) (concatMap arrElems arrs)))
+    | otherwise -> pure (vArray (agType spec) (arrayVector (asList st)))
   _ -> pure (fromMaybe (nullOf (agType spec)) (asValue st))
   where
     textOf' v = if isNull v then "" else textOf v
@@ -1453,13 +1643,19 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             unless (fName f == "count") $ throwIO (undefinedFunction ("function " ++ fName f ++ "(*) does not exist"))
             pure (Nothing, Nothing)
           else case fArgs f of
-            [a] | fName f /= "string_agg" -> do
-              e <- resolve r a Nothing
+            [a] | fName f /= "string_agg" && not (isObjectAgg (fName f)) -> do
+              e <- resolve r a Nothing >>= textIfUnknown r a
+              when (fName f `elem` ["json_agg", "json_agg_strict"] && fDistinct f && tKind (exType e) == KJson) $
+                throwIO (undefinedFunction "could not identify an equality operator for type json")
               pure (Just e, Nothing)
             [a, d] | fName f == "string_agg" -> do
               e <- resolve r a Nothing
               de <- resolve r d (Just (exType e))
               pure (Just e, Just de)
+            [k, v] | isObjectAgg (fName f) -> do
+              ke <- resolve r k Nothing >>= textIfUnknown r k
+              ve <- resolve r v Nothing >>= textIfUnknown r v
+              pure (Just ke, Just ve)
             [] | fName f == "count" -> throwIO (undefinedFunction "function count() does not exist")
             _ -> throwIO (undefinedFunction ("function " ++ fName f ++ " does not exist"))
       filt <- forM (fFilter f) $ \fe -> do
@@ -1467,7 +1663,14 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
         pure e
       t <- maybe (pure tI64) (\a -> aggResultType (fName f) (exType a)) arg
-      pure (AggSpec (fName f) arg (fDistinct f) filt t extra)
+      ords <- forM (fOrder f) $ \o -> do
+        unless (null (collectAggregates (oExpr o))) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+        ke <- case oExpr o of
+          Lit LInteger _ -> pure (constExpr (vInt tI64 0))
+          ex -> resolve r ex Nothing
+        when (tKind (exType ke) == KJson) $ throwIO (undefinedFunction "could not identify an ordering operator for type json")
+        pure (ke, o)
+      pure (AggSpec (fName f) arg (fDistinct f) filt t extra ords)
     _ -> throwIO (sqlError "XX000" "internal: aggregate expected")
   -- the synthetic group row: [key…, aggregate…]
   let nk = length keyExprs
@@ -1585,27 +1788,51 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                   else do
                     v <- maybe (pure (vInt tI64 1)) (\a -> exRun a m) (agArg spec)
                     extra <- mapM (\d -> exRun d m) (agExtra spec)
+                    -- a multi-argument aggregate's arguments travel as one row (aggregates.md §23)
+                    when (isJust (agExtra spec)) $ operation m
                     if agDistinct spec
                       then do
                         let p = payload v
                         when (p > 0) (chargeN m (p * costHashKey))
-                        if any (valuesEqual v) (asSeen st) || isNull v
+                        chargeN m costAggregateAccumulate
+                        let keepsNull = agName spec == "array_agg" || agName spec `elem` jsonAggregates
+                            dup = any (\w -> (isNull v && isNull w) || (not (isNull v) && not (isNull w) && valuesEqual v w)) (asList' st)
+                            asList' = map (\(_, x, _) -> x) . asBuf
+                        if dup || (isNull v && not keepsNull) || (not (null (agOrder spec)) && False)
                           then pure st
-                          else do
-                            chargeN m costAggregateAccumulate
-                            st' <- accumulate m spec st v extra
-                            pure st' {asSeen = v : asSeen st}
+                          else
+                            if null (agOrder spec)
+                              then do
+                                let seenDup = any (\w -> (isNull v && isNull w) || (not (isNull v) && not (isNull w) && valuesEqual v w)) (asDistinct st)
+                                if seenDup
+                                  then pure st
+                                  else do
+                                    st' <- accumulate m spec st v extra
+                                    pure st' {asDistinct = v : asDistinct st}
+                              else do
+                                ks <- forM (agOrder spec) $ \(ke, _) -> do
+                                  kv <- exRun ke m
+                                  chargeSortKey m ke kv
+                                  pure kv
+                                pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
                       else do
                         chargeN m costAggregateAccumulate
-                        accumulate m spec st v extra
+                        if null (agOrder spec)
+                          then accumulate m spec st v extra
+                          else do
+                            ks <- forM (agOrder spec) $ \(ke, _) -> do
+                              kv <- exRun ke m
+                              chargeSortKey m ke kv
+                              pure kv
+                            pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
               case found of
-                (_ : rest) -> writeIORef groupsRef (before ++ [(ks, states1)] ++ rest)
+                ((k0, _) : rest) -> writeIORef groupsRef (before ++ [(k0, states1)] ++ rest)
                 [] -> writeIORef groupsRef (gs ++ [(ks, states1)])
             pure True
         gs0 <- readIORef groupsRef
         let gs = if not grouped && null gs0 then [([], replicate (length specs) emptyAgg)] else gs0
         groupRows <- forM gs $ \(ks, sts) -> do
-          avs <- zipWithM finalizeAgg specs sts
+          avs <- zipWithM (finalizeAggM m) specs sts
           pure (ks ++ avs)
         survivors <- fmap catMaybes . forM groupRows $ \gv -> do
           setFrame gframe gv
@@ -1829,6 +2056,8 @@ resolveWindow sel r call = case call of
       k <- resolve r (oExpr o) Nothing
       pure (k, oDesc o, fromMaybe (oDesc o) (oNullsFirst o))
     when (isJust (fFilter f) && fName f `notElem` aggregateNames) $ throwIO (featureNotSupported "FILTER is not implemented for non-aggregate window functions")
+    when (fDistinct f) $ throwIO (featureNotSupported "DISTINCT is not implemented for window functions")
+    unless (null (fOrder f)) $ throwIO (featureNotSupported "aggregate ORDER BY is not implemented for window functions")
     frame <- forM (wsFrame spec) $ \fr -> do
       let (sk0, ek0) = (fbKind (wfStart fr), fbKind (wfEnd fr))
       when (sk0 == "unbounded_following") $ throwIO (sqlError "42P20" "frame start cannot be UNBOUNDED FOLLOWING")
@@ -1875,7 +2104,7 @@ resolveWindow sel r call = case call of
             _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
           filt <- forM (fFilter f) $ \fe -> resolve r fe (Just tBool)
           rt <- maybe (pure tI64) (\a -> aggResultType name (exType a)) arg
-          pure (Just (AggSpec name arg (fDistinct f) filt rt extra), rt)
+          pure (Just (AggSpec name arg (fDistinct f) filt rt extra []), rt)
         else do
           rt <- case name of
             _ | name `elem` ["row_number", "rank", "dense_rank", "ntile"] -> pure tI64

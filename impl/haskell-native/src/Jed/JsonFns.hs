@@ -463,7 +463,9 @@ jsonTextOp _ op txt k = case rawParse txt of
     "->" -> pure (maybe (nullOf tJson) (vJson . rawText) (rawStep True root k))
     "->>" -> pure (asText (rawStep True root k))
     "#>" -> pure (maybe (nullOf tJson) (\r -> vJson (wholeText r)) (rawPath root (pathOf k)))
-    "#>>" -> pure (asText (rawPath root (pathOf k)))
+    "#>>" -> pure $ case (rawPath root (pathOf k), pathOf k) of
+      (Just (RScal j _), []) | not (isStr j) && not (isNullJ j) -> vText (reverse (dropWhile isSpace (reverse txt)))
+      (res, _) -> asText res
     _ -> throwIO (opNotExist op tJson (vType k))
   where
     asText = \case
@@ -471,6 +473,12 @@ jsonTextOp _ op txt k = case rawParse txt of
       Just (RScal JNull _) -> nullOf tText
       Just (RScal (JString s) _) -> vText s
       Just r -> vText (rawText r)
+    isStr = \case
+      JString _ -> True
+      _ -> False
+    isNullJ = \case
+      JNull -> True
+      _ -> False
     -- an empty path returns a scalar from the start of the text (leading whitespace kept)
     wholeText r = case r of
       RScal _ _ | null (pathOf k) -> reverse (dropWhile isSpace (reverse txt))
@@ -487,21 +495,44 @@ rawStep _ r k = case (r, vDatum k) of
      in if idx >= 0 && idx < n then Just (xs !! fromInteger idx) else Nothing
   _ -> Nothing
 
+-- | The json #> walk, PostgreSQL's streaming get_worker: an object step matches every member of
+-- that name (the last match wins), and a negative index is rebased onto the length of the first
+-- array met at its depth anywhere in document order, the rebased index then applying to every later
+-- array at that depth (§1.1).
 rawPath :: Raw -> [Maybe String] -> Maybe Raw
-rawPath r [] = Just r
-rawPath _ (Nothing : _) = Nothing
-rawPath r (Just s : rest) = case r of
-  RObj ms _ ->
-    -- every duplicate is walked; the last successful match wins
-    case [x | (n, v) <- ms, n == s, Just x <- [rawPath v rest]] of
-      [] -> Nothing
-      xs -> Just (last xs)
-  RArr xs _ -> do
-    i <- stepIndex s
-    let n = toInteger (length xs)
-        idx = if i < 0 then i + n else i
-    if idx >= 0 && idx < n then rawPath (xs !! fromInteger idx) rest else Nothing
-  _ -> Nothing
+rawPath r path
+  | any isNothing path = Nothing
+  | null path = Just r
+  | otherwise =
+      let steps = [s | Just s <- path]
+          npath = length steps
+          idx0 = [maybe Nothing Just (stepIndex s) | s <- steps]
+          (matches, _) = walk steps npath r 0 True idx0
+       in if null matches then Nothing else Just (last matches)
+  where
+    walk steps npath node level ok st
+      | ok && level == npath = ([node], st)
+      | level >= npath = ([], st)
+      | otherwise = case node of
+          RArr xs _ ->
+            let n = toInteger (length xs)
+                st1 = case st !! level of
+                  Just i | i < 0 && negate i <= n -> take level st ++ [Just (i + n)] ++ drop (level + 1) st
+                  _ -> st
+                go [] acc s' = (acc, s')
+                go ((p, x) : rest) acc s' =
+                  let childOk = ok && (s' !! level) == Just p
+                      (ms, s'') = walk steps npath x (level + 1) childOk s'
+                   in go rest (acc ++ ms) s''
+             in go (zip [0 ..] xs) [] st1
+          RObj ms _ ->
+            let go [] acc s' = (acc, s')
+                go ((k, v) : rest) acc s' =
+                  let childOk = ok && k == steps !! level
+                      (found, s'') = walk steps npath v (level + 1) childOk s'
+                   in go rest (acc ++ found) s''
+             in go ms [] st
+          _ -> ([], st)
 
 -- The JSON image of a value (§2.2) ------------------------------------------------------------------
 
