@@ -1492,13 +1492,18 @@ planSelectIn ctx sel = do
     expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel k <$> expandItemsIn (selFrom sel) (relBindings rel) [it]
     modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
-      aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates (windowClauseExprs sel)
+      -- a WINDOW clause entry's aggregates are computed only when a window function uses it
+      usedWindows = usedWindowNames sel
+      usedWindowExprs = concat [wsPartition w ++ map oExpr (wsOrder w) | (n, w) <- selWindows sel, n `elem` usedWindows]
+      aggExprsAll = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates usedWindowExprs
+      aggExprs = aggExprsAll
+      anyWindowAgg = not (null (concatMap collectAggregates (windowClauseExprs sel)))
       hasGroupingCall e = case e of
         Call f | fName f == "grouping" -> True
         Subquery _ -> False
         Exists _ -> False
         _ -> any hasGroupingCall (children e)
-      isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs) || any (hasGroupingCall . itemExpr) items
+      isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs) || anyWindowAgg || any (hasGroupingCall . itemExpr) items
   forM_ (selWhere sel) $ \w -> unless (null (collectAggregates w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
   wh <- forM (selWhere sel) $ \w -> do
     e <- resolveFoldedPredicate r w
@@ -2193,12 +2198,37 @@ literalInt :: Maybe Expression -> Maybe Int64
 literalInt me = me >>= literalValueOf >>= \v -> if isNull v then Nothing else Just (intOf v)
 
 -- | Every PARTITION BY / ORDER BY expression of the WINDOW clause.
+-- | The WINDOW clause entries no window function uses: their aggregates are never computed, so
+-- they are checked with each aggregate call standing in as NULL.
+windowClauseExprsChecked :: Select -> [Expr]
+windowClauseExprsChecked sel =
+  concat [map (if n `elem` used then id else nullAggs) (wsPartition w ++ map oExpr (wsOrder w)) | (n, w) <- selWindows sel]
+  where
+    used = usedWindowNames sel
+    nullAggs e
+      | isAggregateCall e = Lit LWord "null"
+      | otherwise = case e of
+          Subquery _ -> e
+          Exists _ -> e
+          Binary op a b -> Binary op (nullAggs a) (nullAggs b)
+          Unary op a -> Unary op (nullAggs a)
+          Paren a -> Paren (nullAggs a)
+          Cast a t -> Cast (nullAggs a) t
+          Call f -> Call f {fArgs = map nullAggs (fArgs f)}
+          _ -> e
+
+-- | The named windows a window function uses, directly or as another window's base.
+usedWindowNames :: Select -> [Name]
+usedWindowNames sel = close [n | WindowCall _ spec nm <- concatMap collectWindowCalls (map itemExpr (selItems sel) ++ map oExpr (selOrder sel)), n <- maybe [] pure nm ++ maybe [] (maybe [] pure . wsBase) spec]
+  where
+    close ns = let more = [b | (n, w) <- selWindows sel, n `elem` ns, Just b <- [wsBase w], b `notElem` ns] in if null more then ns else close (ns ++ more)
+
 windowClauseExprs :: Select -> [Expr]
 windowClauseExprs sel = concat [wsPartition s ++ map oExpr (wsOrder s) | (_, s) <- selWindows sel]
 
 -- | Resolve every WINDOW-clause expression in the query's (grouped) context, referenced or not.
 checkWindowClauseExprs :: Select -> (Expr -> IO ()) -> IO ()
-checkWindowClauseExprs sel check = forM_ (windowClauseExprs sel) $ \e -> do
+checkWindowClauseExprs sel check = forM_ (windowClauseExprsChecked sel) $ \e -> do
   unless (null (collectWindowCalls e)) $ throwIO (sqlError "42P20" "window functions are not allowed in window definitions")
   check e
 
