@@ -412,7 +412,7 @@ treeEstimate env tch st topN = go (length (sOrder st))
           innerLeaf = leaves !! innerO
           innerPer = relationEst env innerLeaf acc
           bound = acINL acc
-          lateral = liLateral (lIn innerLeaf)
+          lateral = liLateral (lIn innerLeaf) && not (any (`elem` ["right", "full"]) [eiKind (evEdges env !! i) | i <- stOns step])
           fullPairs = satMulE (eRows outerE) (eRows innerPer)
           fullLogical0 = if bound then fullPairs else satMulE (eLogical outerE) (eLogical innerPer)
           ons = [c | i <- stOns step, Just c <- [evResOnFull i]]
@@ -462,7 +462,10 @@ treeEstimate env tch st topN = go (length (sOrder st))
           subs = foldl satAddE 0 (map (subqueryCost invocations) resOns)
           rootUnits = addUnits rootUnits1 noUnits {uOps = satMulE onNodes invocations, uOther = subs}
           rootE = Est delivered fullLogical rootUnits
-          innerNode = withProbe (evLeafProbes env !! innerO) (relationNode env tch innerLeaf acc innerE)
+          innerNode0 = withProbe (evLeafProbes env !! innerO) (relationNode env tch innerLeaf acc innerE)
+          -- a lateral inner re-runs per outer row: its whole subtree renders the repeated estimate
+          repeatTree x nd = nd {enEst = repeatEst x (enEst nd), enKids = map (repeatTree x) (enKids nd)}
+          innerNode = if lateral && not bound then innerNode0 {enKids = map (repeatTree outerCalls) (enKids innerNode0)} else innerNode0
           label = if stAlg step == AlgHash then "Hash Join" else "Nested Loop"
           keysNote = if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else ""
           detail = stepKind ++ keysNote ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
@@ -829,7 +832,9 @@ execute env st pkOrdered zeroWindow m sink = do
         when (final && zeroWindow) $ writeIORef stopRef True
         out <- newIORef []
         let push p = if final then emitFinal p else modifyIORef' out (p :) >> pure True
-        let perOuter = acINL access || liLateral (lIn leaf)
+        -- a RIGHT/FULL lateral inner cannot read its left side (42P10): it is constant per
+        -- evaluation of this join, materialized once
+        let perOuter = acINL access || (liLateral (lIn leaf) && outerKind `notElem` ["right", "full"])
         innerRows <- if perOuter then pure [] else produceLeaf env m leaf access
         matchedInner <- newIORef IS.empty
         hashTable <- case stAlg step of

@@ -57,7 +57,7 @@ data Phys = Phys
   , phOrder :: OrderChoice
   }
 
-data AggShape = AggShape {agGroups :: [Expression], agArgs :: [Expression], agCount :: Int, agHaving :: Maybe Expression}
+data AggShape = AggShape {agGroups :: [Expression], agArgs :: [Expression], agCount :: Int, agHaving :: Maybe Expression, agSets :: Int}
 
 -- | The logical facts the pipeline estimate needs (Go estimateSelectPlan's inputs).
 data Shape = Shape
@@ -305,15 +305,22 @@ pipelineAbove fromNode0 sh elided topk contradiction =
         Just ag ->
           let input = eRows (enEst afterFilter)
               groupsN = length (agGroups ag)
-              rows0 = if groupsN > 0 then fromMaybe (min input (satPowE defaultDistinctValues groupsN)) (statGroupRows input (agGroups ag)) else 1
+              -- grouping sets: each set contributes its own groups (Go: rows × sets; one row per set
+              -- with no keys)
+              sets = fromIntegral (agSets ag)
+              rows0
+                | groupsN > 0 = (if sets > 1 then (`satMulE` sets) else id) (fromMaybe (min input (satPowE defaultDistinctValues groupsN)) (statGroupRows input (agGroups ag)))
+                | sets > 1 = sets
+                | otherwise = 1
+              setsNote = if agSets ag > 1 then "; sets=" ++ show (agSets ag) else ""
               ops0 = satAddE (satMulE (opNodesList (agGroups ag)) input) (satMulE (opNodesList (agArgs ag)) input)
               (rows, ops) = case agHaving ag of
                 Just h -> (estSel (predSel h) rows0, satAddE ops0 (satMulE (opNodes h) rows0))
                 Nothing -> (rows0, ops0)
               subs = satAddE (subqueryCostList input (agGroups ag ++ agArgs ag)) (maybe 0 (subqueryCost rows0) (agHaving ag))
               u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satAddE subs (satMulE input (fromIntegral (agCount ag)))}
-              detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
-              verbose = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having=" ++ andChainSpell (conjunctsOf h)) (agHaving ag)
+              detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ setsNote ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
+              verbose = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ setsNote ++ maybe "" (\h -> "; having=" ++ andChainSpell (conjunctsOf h)) (agHaving ag)
            in (ENode "Aggregate" detail (Est rows rows u) [afterFilter]) {enVerbose = Just verbose}
       afterWindow = case shWindow sh of
         Nothing -> afterAgg

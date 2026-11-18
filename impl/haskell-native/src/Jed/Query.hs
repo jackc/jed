@@ -2055,7 +2055,8 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                   OrdPk _ -> True
                   _ -> False
         _ -> False
-  pure (Plan names types colls (staged (Just (prTop probes)) run) (fmap (attachProbes probes) explainNode) streaming)
+  ranOnce <- newIORef False
+  pure (Plan names types colls (firstRun ranOnce (staged (Just (prTop probes)) run)) (fmap (attachProbes probes) explainNode) streaming)
 
   where
     reverseRun rl m sink = do
@@ -2799,8 +2800,11 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     _ -> pure ()
   projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
   checkWindowClauseExprs sel (\e -> () <$ resolve gr (substitute subTable e) Nothing)
+  -- a HAVING aggregate reads its own aggregate slot (the list orders items, then HAVING)
+  let itemAggs = length (concatMap (collectAggregates . itemExpr) items)
+      havingOwn h = [(a, ColName ["$agg", "a" ++ show (itemAggs + j)]) | (j, a) <- zip [0 :: Int ..] (collectAggregates h), itemAggs + j < length aggList]
   having <- forM (selHaving sel) $ \h -> do
-    e <- resolveFoldedPredicate gr (substitute subTable h)
+    e <- resolveFoldedPredicate gr (substitute (havingOwn h ++ subTable) h)
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
     pure e
   orderSyntax <- orderKeyExprs pr items names (selOrder sel)
@@ -2814,7 +2818,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       donKeys = fmap (const (take dedupN orderKeys)) donInfo
   physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
     { shWhere = wh
-    , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
+    , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having (length setMembers))
     , shDistinct = selDistinct sel
     , shOrderCount = length aggDirs
     , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
@@ -2829,7 +2833,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   let phys = fmap (\(sh, t, preds) -> choosePhys t preds sh Nothing) physInfo
       joinShape = Shape
         { shWhere = jp >>= pResidual
-        , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
+        , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having (length setMembers))
         , shDistinct = selDistinct sel
         , shOrderCount = length aggDirs
         , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
@@ -2986,7 +2990,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             mapM_ (\v -> chargeN m costRowProduced >> out v) w
           else go window
   let _ = nk
-  pure (Plan names types colls (staged (Just (prTop probes)) run) (fmap (attachProbes probes) explainNode) False)
+  ranOnce <- newIORef False
+  pure (Plan names types colls (firstRun ranOnce (staged (Just (prTop probes)) run)) (fmap (attachProbes probes) explainNode) False)
 
 -- VALUES and set operations ------------------------------------------------------------------------
 

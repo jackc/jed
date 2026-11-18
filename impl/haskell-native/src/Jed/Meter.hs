@@ -34,6 +34,7 @@ module Jed.Meter
   , staged
   , atStage
   , profiledMeter
+  , firstRun
   ) where
 
 import Control.Exception (finally, throwIO)
@@ -74,6 +75,7 @@ data Meter = Meter
   , mParamUse :: IORef (M.Map Int (Int, Int)) -- ^ per $N: (uses, context-free uses) (api.md §5)
   , mStage :: IORef (Maybe Probe) -- ^ EXPLAIN ANALYZE: the plan node charges are attributed to (explain.md §3)
   , mAffected :: IORef Int64 -- ^ rows a DML statement affected
+  , mFrozen :: IORef Int -- ^ > 0: stage switches are ignored (a plan's repeated execution, explain.md §3)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -95,6 +97,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef []
     <*> newIORef M.empty
     <*> newIORef Nothing
+    <*> newIORef 0
     <*> newIORef 0
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
@@ -176,9 +179,10 @@ setStage m p = case p of
   Nothing -> pure ()
   Just _ -> do
     cur <- readIORef (mStage m)
+    fz <- readIORef (mFrozen m)
     case cur of
-      Just _ -> writeIORef (mStage m) p
-      Nothing -> pure ()
+      Just _ | fz == 0 -> writeIORef (mStage m) p
+      _ -> pure ()
 
 -- | Run an action with a node as the current stage, restoring the caller's afterwards.
 atStage :: Meter -> Maybe Probe -> IO a -> IO a
@@ -186,13 +190,14 @@ atStage m p act = case p of
   Nothing -> act
   Just _ -> do
     old <- readIORef (mStage m)
+    fz <- readIORef (mFrozen m)
     case old of
-      Nothing -> act
-      Just _ -> do
+      Just _ | fz == 0 -> do
         writeIORef (mStage m) p
         r <- act
         writeIORef (mStage m) old
         pure r
+      _ -> act
 
 -- | A row source whose own work is charged to a node: the caller's stage is restored around every
 -- row handed to the sink (the parent's work) and after the source finishes.
@@ -201,9 +206,9 @@ staged p src m sink = case p of
   Nothing -> src m sink
   Just _ -> do
     old <- readIORef (mStage m)
+    fz <- readIORef (mFrozen m)
     case old of
-      Nothing -> src m sink
-      Just _ -> do
+      Just _ | fz == 0 -> do
         writeIORef (mStage m) p
         src m (\row -> do
           writeIORef (mStage m) old
@@ -211,6 +216,7 @@ staged p src m sink = case p of
           writeIORef (mStage m) p
           pure r)
         writeIORef (mStage m) old
+      _ -> src m sink
 
 -- | A fresh statement meter with the same limits, session, and settings, profiling from the start
 -- (EXPLAIN ANALYZE's inner statement, explain.md §3).
@@ -225,7 +231,27 @@ profiledMeter m root = do
   pu <- newIORef M.empty
   stage <- newIORef (Just root)
   aff <- newIORef 0
-  pure m {mAccrued = acc, mCeilingHit = hit, mUnmetered = un, mMemUsed = mem, mScalarUsed = sc, mRegexCompiles = rx, mParamUse = pu, mStage = stage, mAffected = aff}
+  fz <- newIORef 0
+  pure m {mFrozen = fz, mAccrued = acc, mCeilingHit = hit, mUnmetered = un, mMemUsed = mem, mScalarUsed = sc, mRegexCompiles = rx, mParamUse = pu, mStage = stage, mAffected = aff}
+
+-- | A plan's executions after its first charge the caller's stage: the rendered nodes keep the
+-- first execution's attribution, their parent the rest (Go's first-checkpoint matching).
+firstRun :: IORef Bool -> (Meter -> (a -> IO Bool) -> IO ()) -> Meter -> (a -> IO Bool) -> IO ()
+firstRun ran src m sink = do
+  done <- readIORef ran
+  prof <- profiling m
+  if not prof
+    then src m sink
+    else
+      if not done
+        then writeIORef ran True >> src m sink
+        else do
+          modifyIORef' (mFrozen m) (+ 1)
+          src m (\row -> do
+            modifyIORef' (mFrozen m) (subtract 1)
+            r <- sink row
+            modifyIORef' (mFrozen m) (+ 1)
+            pure r) `finally` modifyIORef' (mFrozen m) (subtract 1)
 
 guard :: Meter -> IO ()
 guard m = do
