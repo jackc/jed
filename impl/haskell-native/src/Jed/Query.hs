@@ -198,6 +198,8 @@ addRecursiveCte ctx cte = do
       unless (isNothing (selLimit sel) && isNothing (selOffset sel) && null (selOrder sel)) $ throwIO (featureNotSupported "ORDER BY/LIMIT in a recursive query is not implemented")
     _ -> pure ()
   anchor <- planStatement ctx anchorSt
+  -- UNION (not ALL) dedups the working rows: each column needs an equality operator
+  unless isAll $ forM_ (plTypes anchor) (either throwIO pure . requireComparable)
   let names = if null (cteColumns cte) then plNames anchor else cteColumns cte ++ drop (length (cteColumns cte)) (plNames anchor)
       types = plTypes anchor
   when (length (cteColumns cte) > length names) $ throwIO (sqlError "42P10" ("WITH query \"" ++ name ++ "\" has " ++ show (length (plNames anchor)) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
@@ -2943,6 +2945,10 @@ resolveWindow sel r call = case call of
       when (wfMode fr == "groups" && null ords) $ throwIO (sqlError "42P20" "GROUPS mode requires an ORDER BY clause")
       when (wfMode fr == "range" && any (\(_, o, v) -> isJust v && isNothing o || isJust o) [s, e] && length ords /= 1) $
         throwIO (sqlError "42P20" "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column")
+      when (wfMode fr == "range" && any (\(_, o, v) -> isJust v || isJust o) [s, e]) $ do
+        keyTypes <- forM (wsOrder spec) $ \o -> exType <$> resolve r (oExpr o) Nothing
+        forM_ keyTypes $ \kt -> unless (isInteger kt || isFloat kt || tKind kt `elem` [KDecimal, KDate, KTimestamp, KTimestamptz, KInterval]) $
+          throwIO (featureNotSupported ("RANGE with offset PRECEDING/FOLLOWING is not supported for column type " ++ typeName kt))
       pure (wfMode fr, s, e, wfExclude fr)
     args <- forM (fArgs f) $ \a -> resolve r a Nothing
     (agg, t) <-
@@ -3098,7 +3104,7 @@ computeWindows m frame specs rows = do
               (st, done) <- readIORef stRef
               st' <- foldM foldOne st [done .. hiP - 1]
               writeIORef stRef (st', max done hiP)
-              v <- finalizeAgg agg st'
+              v <- finalizeAggM m agg st'
               modifyIORef' out (M.insert i v)
           else
             if agName agg == "count" && maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
@@ -3134,11 +3140,11 @@ computeWindows m frame specs rows = do
                           if lo == curLo && hi >= curHi
                             then foldM foldOne st0 [curHi .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
                             else foldM foldOne emptyAgg [lo .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
-                      v <- finalizeAgg agg st
+                      v <- finalizeAggM m agg st
                       modifyIORef' out (M.insert i v)
                   else forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
                     st <- foldM foldOne emptyAgg (ranges !! p)
-                    v <- finalizeAgg agg st
+                    v <- finalizeAggM m agg st
                     modifyIORef' out (M.insert i v)
     readIORef out
   forM (zip [0 :: Int ..] rows) $ \(i, row) -> do

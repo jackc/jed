@@ -476,7 +476,7 @@ numeric name a result m
   | name == "abs" && isInteger (vType first) = do
       let n = intOf first
       when (n == minBound) $ throwIO (overflow "numeric value out of range")
-      pure (vInt result (abs n))
+      throwR (valueOfInteger result (abs (toInteger n)))
   | isFloat (vType first) = do
       let x = floatOf first
       v <- case name of

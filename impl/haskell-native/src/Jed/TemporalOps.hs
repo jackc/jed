@@ -453,6 +453,10 @@ temporalCall r f = case fName f of
   n | n `elem` ["extract", "date_part"] -> do
     args <- mapM (\(i, a) -> resolve r a (if i == (0 :: Int) then Just tText else Nothing)) (zip [0 ..] (fArgs f))
     unless (length args == 2) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
+    -- date_part's value slot has several candidates (date, timestamp, timestamptz, interval) and
+    -- none is text, so an untyped literal or NULL there is ambiguous (functions.md §9.1)
+    when (n == "date_part" && (tKind (exType (args !! 1)) == KUnknown || strLit (fArgs f !! 1))) $
+      throwIO (sqlError "42725" "function date_part(unknown, unknown) is not unique")
     src0 <- if tKind (exType (args !! 1)) == KUnknown then resolve r (fArgs f !! 1) (Just tTimestamptz) else pure (args !! 1)
     let sk = tKind (exType src0)
         srcType = if n == "date_part" && sk == KDate then tTimestamp else exType src0
@@ -779,3 +783,10 @@ uuidFrom :: [Word8] -> Value
 uuidFrom b =
   let w xs = foldl (\acc x -> acc `shiftL` 8 .|. fromIntegral x) 0 xs
    in Value tUuid (DUuid (w (take 8 b)) (w (drop 8 b)))
+
+strLit :: Expr -> Bool
+strLit e = case e of
+  Lit LString _ -> True
+  Stored _ x -> strLit x
+  _ -> False
+

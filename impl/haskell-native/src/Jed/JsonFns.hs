@@ -700,8 +700,11 @@ jsonCall r f = case fName f of
     pure . Just $ growthCall (if n == "to_json" then tJson else tJsonb) [a'] $ \m [v] ->
       if n == "to_json" then vJson <$> jsonImage m v else vJsonb <$> jsonbImage m v
   "array_to_json" -> do
-    args <- mapM (\(i, a) -> resolve r a (if i == (1 :: Int) then Just tBool else Nothing)) (zip [0 ..] (fArgs f))
+    -- a string literal pretty flag reads as boolean input (22P02 when malformed)
+    args <- mapM (\(i, a) -> if i == (1 :: Int) && isStringLit a then resolve r (Cast a (TypeName "bool" (-1) (-1) 0 0)) Nothing else resolve r a (if i == (1 :: Int) then Just tBool else Nothing)) (zip [0 ..] (fArgs f))
     when (null args || length args > 2) $ throwIO (undefinedFunction "function array_to_json does not exist")
+    when (length args == 2 && tKind (exType (args !! 1)) `notElem` [KBool, KUnknown]) $
+      throwIO (undefinedFunction ("function array_to_json(" ++ typeName (exType (head args)) ++ ", " ++ typeName (exType (args !! 1)) ++ ") does not exist"))
     unless (tKind (exType (head args)) `elem` [KArray, KUnknown]) $ throwIO (undefinedFunction ("function array_to_json(" ++ typeName (exType (head args)) ++ ") does not exist"))
     pure . Just $ growthCall tJson args $ \m vs -> do
       let pretty = length vs > 1 && boolOf (vs !! 1)

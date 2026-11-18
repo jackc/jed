@@ -114,6 +114,10 @@ resolveForeignKey snap t taken schemaTaken c = do
                 ++ " are of incompatible types: " ++ typeName lt ++ " and " ++ typeName rt
             )
         )
+  -- an action may not write a generated referencing column (generated-columns.md §2)
+  when (any (\l -> isJust (colGenerated (cols !! l))) local) $ do
+    when (actionCode (conOnUpdate c) >= 2) $ throwIO (syntaxError "invalid ON UPDATE action for foreign key constraint containing generated column")
+    when (actionCode (conOnDelete c) >= 3) $ throwIO (syntaxError "invalid ON DELETE action for foreign key constraint containing generated column")
   pure
     ForeignKey
       { fkName = fkn

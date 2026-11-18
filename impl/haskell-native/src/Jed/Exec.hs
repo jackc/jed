@@ -412,8 +412,18 @@ createTable ctx snap st = do
                 ident = maybe 0 (\i -> if idAlways i then 2 else 1) (cdIdentity d)
             pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident "C" Nothing)
       snap1 <- readIORef snapRef
+      cols <- generatedColumns ctx name defs cols
       let tableCons = ctConstraints st ++ concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c `elem` ["primary_key", "unique", "check"]] | d <- defs]
           pks = [c | c <- tableCons, conKind c == "primary_key"]
+          namedCons = [(n, conKind c) | c <- ctConstraints st ++ concatMap cdConstraints defs, Just n <- [conName c]]
+          indexBacked k = k `elem` ["unique", "primary_key", "exclude"]
+      -- constraint names share one namespace per table; two index-backed ones collide as relations (42P07)
+      forM_ [n | (i, (n, k)) <- zip [0 :: Int ..] namedCons, (n', k') <- take i namedCons, n' == n, not (indexBacked k && indexBacked k')] $ \n ->
+        throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ name ++ "\" already exists"))
+      -- an index-backed constraint names a relation, so jed_ names are reserved
+      forM_ [n | (n, k) <- namedCons, indexBacked k, take 4 n == "jed_"] $ \n ->
+        throwIO (sqlError "42939" ("relation name \"" ++ n ++ "\" is reserved"))
+      let _ = ()
       when (length pks > 1) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ name ++ "\" are not allowed"))
       pk <- case pks of
         [c] -> mapM (columnOrdinal cols) (conColumns c)
@@ -590,6 +600,10 @@ alterTable ctx snap0 name ifExists actions viewOnly
       Just _ -> do
         when viewOnly $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
         scanned <- newIORef False
+        -- a generation expression over a column added by the same statement is a follow-on (§4.1)
+        let added = [cdName d | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac]]
+        forM_ [g | ac <- actions, aaAction ac == "add_column", Just d <- [aaColumn ac], Just g <- [cdGenerated d], any (`elem` filter (/= cdName d) added) (columnNamesIn (genExpr g))] $ \_ ->
+          throwIO (featureNotSupported "a generation expression over a column added by the same statement is not supported yet")
         (snap', _) <- foldM (step scanned) (snap0, name) actions
         pure snap'
   where
@@ -683,7 +697,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               re e = substitute tbl e
           snapR <- rewriteDependents snap (0, tname) (freezeColumnsIn tname i (map colName cols))
           pure . (\x -> (x, tname)) . flip putTable snapR $ t
-            { tblColumns = [if j == i then c {colName = nn} else c | (j, c) <- zip [0 ..] cols]
+            { tblColumns = [(if j == i then c {colName = nn} else c) {colGenerated = fmap (\(tx, e) -> (renameIdentText old nn tx, re e)) (colGenerated c)} | (j, c) <- zip [0 ..] cols]
             , tblChecks = [c {chkExpr = re (chkExpr c)} | c <- tblChecks t]
             , tblIndexes = [ix {ixKeys = [k {ikExpr = fmap (\(tx, e) -> (tx, re e)) (ikExpr k)} | k <- ixKeys ix], ixPredicate = fmap (\(tx, e) -> (if null (ixExclude ix) then tx else renameIdentText old nn tx, re e)) (ixPredicate ix)} | ix <- tblIndexes t]
             }
@@ -693,6 +707,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               names = map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t)
           unless (old `elem` names) $ throwIO (sqlError "42704" ("constraint \"" ++ old ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
           when (nn `elem` names) $ throwIO (sqlError "42710" ("constraint \"" ++ nn ++ "\" for relation \"" ++ tname ++ "\" already exists"))
+          when (old `elem` [ixName ix | ix <- tblIndexes t] && take 4 nn == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ nn ++ "\" is reserved"))
           when (old `elem` [ixName ix | ix <- tblIndexes t] && relationTaken snap nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
           put t
             { tblChecks = [if chkName c == old then c {chkName = nn} else c | c <- tblChecks t]
@@ -702,13 +717,20 @@ alterTable ctx snap0 name ifExists actions viewOnly
         "set_default" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
           when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" is an identity column"))
+          when (isJust (colGenerated (cols !! i))) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is a generated column"))
           r <- plainResolver ctx
           d <- columnDefault r (fromMaybe Default (aaExpr a)) (colType (cols !! i))
           put t {tblColumns = [if j == i then c {colDefault = Just d} else c | (j, c) <- zip [0 ..] cols]}
         "drop_default" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
           when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" is an identity column"))
+          when (isJust (colGenerated (cols !! i))) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is a generated column"))
           put t {tblColumns = [if j == i then c {colDefault = Nothing} else c | (j, c) <- zip [0 ..] cols]}
+        "drop_expression" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          if isJust (colGenerated (cols !! i))
+            then put t {tblColumns = [if j == i then c {colGenerated = Nothing} else c | (j, c) <- zip [0 ..] cols]}
+            else if aaIfExists a then pure (snap, tname) else throwIO (sqlError "55000" ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is not a generated column"))
         "drop_not_null" -> do
           i <- colIdx t (fromMaybe "" (aaName a))
           when (i `elem` tblPrimaryKey t) $ throwIO (sqlError "42P16" ("column \"" ++ colName (cols !! i) ++ "\" is in a primary key"))
@@ -799,9 +821,14 @@ alterTable ctx snap0 name ifExists actions viewOnly
             then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" of relation \"" ++ tname ++ "\" already exists"))
             else do
               -- plan the new column through CREATE TABLE's column machinery on a scratch table
-              tmp <- createTable ctx (putTable t snap) (scratchCreate d {cdConstraints = [c | c <- cdConstraints d, conKind c /= "foreign_key"]})
-              let nc0 = head (tblColumns ((snTables tmp) M.! scratchName))
-                  newSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
+              tmp <- createTable ctx (putTable t snap) (scratchCreate d {cdConstraints = [c | c <- cdConstraints d, conKind c `notElem` ["foreign_key", "check"]], cdGenerated = Nothing})
+              let ncPlain = head (tblColumns ((snTables tmp) M.! scratchName))
+              -- a generation clause is admitted against the table's existing columns (generated-columns.md §4.1)
+              nc0 <- case cdGenerated d of
+                Nothing -> pure ncPlain
+                Just _ -> do
+                  generatedColumn ctx tname ([colName c | c <- cols, isJust (colGenerated c)] ++ [cdName d]) (cols ++ [ncPlain]) (d, ncPlain)
+              let newSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
                   nc = case colDefault nc0 of
                     Just (DefExpr txt e) | not (null newSeqs) -> nc0 {colDefault = Just (DefExpr txt e)}
                     _ -> nc0
@@ -809,15 +836,22 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   snapSeq = snap {snSequences = foldr (\q mp -> M.insert (seqName q) q {seqOwner = Just (tname, ci)} mp) (snSequences snap) newSeqs}
               r <- plainResolver ctx
               dflt <- defaultExpr r nc
-              when (colNotNull nc && null newSeqs && isNothing (colDefault nc) && treeSize (tblRows t) > 0) $
+              genNew <- prepareGenerated ctx t {tblColumns = [c {colGenerated = Nothing} | c <- cols] ++ [nc]}
+              when (colNotNull nc && null newSeqs && isNothing (colDefault nc) && isNothing (colGenerated nc) && treeSize (tblRows t) > 0) $
                 throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
               t' <- rewriteTable t (cols ++ [nc]) (tblPrimaryKey t) (\vs -> do
-                v <- exRun dflt m
+                v <- if isJust (colGenerated nc) then last <$> genNew Nothing (vs ++ [nullOf (colType nc)]) else exRun dflt m
                 when (colNotNull nc && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
                 pure (vs ++ [v]))
               let consU = [c | c <- cdConstraints d, conKind c `elem` ["unique", "check"]]
               t2 <- foldM (\tb c -> case conKind c of
-                  "check" -> addCheck snapSeq tb c {conColumns = [cdName d]}
+                  "check" -> do
+                    tb' <- addCheck snapSeq tb c {conColumns = [cdName d]}
+                    -- the backfilled rows are validated against the new CHECK (23514)
+                    let newCheck = [ck | ck <- tblChecks tb', chkName ck `notElem` map chkName (tblChecks tb)]
+                    rows <- forM (treeEntries (tblRows tb')) (tableRowValues tb')
+                    forM_ rows $ \vs -> validateRow ctx tb' {tblChecks = newCheck, tblColumns = map (\cl -> cl {colNotNull = False}) (tblColumns tb')} vs
+                    pure tb'
                   _ -> do
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
                         ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
@@ -843,30 +877,44 @@ alterTable ctx snap0 name ifExists actions viewOnly
               when (not (null predOnly) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
               let usedByView = not (null dependents)
               when (usedByView && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
-              let keepIx ix = not (any (\k -> ikColumn k == i || maybe False (\(_, e) -> mentions n e) (ikExpr k)) (ixKeys ix)) && maybe True (\(_, e) -> not (mentions n e)) (ixPredicate ix)
-                  shift k = k {ikColumn = if ikColumn k > i then ikColumn k - 1 else ikColumn k}
-                  ixs = [ix {ixKeys = map shift (ixKeys ix)} | ix <- tblIndexes t, keepIx ix]
-                  checks = [c | c <- tblChecks t, not (mentions n (chkExpr c))]
-                  cols' = take i cols ++ drop (i + 1) cols
-                  pk' = [if o > i then o - 1 else o | o <- tblPrimaryKey t]
-                  owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
-                  seqs = M.map (\q -> case seqOwner q of Just (o, j) | o == tname && j > i -> q {seqOwner = Just (o, j - 1)}; _ -> q) (foldr M.delete (snSequences snap) owned)
-              -- an FK owned through its local columns goes with the column; one that uses the column
-              -- only on its referenced side is an external dependency (alter.md §2.9)
-              let sh o = if o > i then o - 1 else o
-                  inbound = [(c, fk) | c <- M.elems (snTables snap), fk <- tblForeignKeys c, fkParent fk == tname, i `elem` fkReferenced fk, not (tblName c == tname && i `elem` fkLocal fk)]
-              when (not (null inbound) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
-              let dropped = [(tblName c, fkName fk) | (c, fk) <- inbound]
-                  ownFks = [ fk {fkLocal = map sh (fkLocal fk), fkReferenced = if fkParent fk == tname then map sh (fkReferenced fk) else fkReferenced fk}
-                           | fk <- tblForeignKeys t, i `notElem` fkLocal fk, (tname, fkName fk) `notElem` dropped ]
-                  snapF = snap {snTables = M.map (\c -> if tblName c == tname then c else c {tblForeignKeys = [if fkParent fk == tname then fk {fkReferenced = map sh (fkReferenced fk)} else fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` dropped]}) (snTables snap)}
-              t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
-              snapV0 <- if null dependents then pure snapF else dropViews snapF dependents False True
-              snapV <- rewriteDependents snapV0 (0, tname) (dropColumnEntryIn tname i)
-              pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
+              let genDeps = [colName c | (j, c) <- zip [0 :: Int ..] cols, j /= i, Just (_, ex) <- [colGenerated c], n `elem` columnNamesIn ex]
+              when (not (null genDeps) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
+              if not (null genDeps)
+                then do
+                  -- CASCADE drops the generated columns that read it first
+                  (snapG, _) <- foldM (\acc g -> step scanned acc a {aaName = Just g}) (snap, tname) genDeps
+                  step scanned (snapG, tname) a
+                else do
+                let keepIx ix = not (any (\k -> ikColumn k == i || maybe False (\(_, e) -> mentions n e) (ikExpr k)) (ixKeys ix)) && maybe True (\(_, e) -> not (mentions n e)) (ixPredicate ix)
+                    shift k = k {ikColumn = if ikColumn k > i then ikColumn k - 1 else ikColumn k}
+                    ixs = [ix {ixKeys = map shift (ixKeys ix)} | ix <- tblIndexes t, keepIx ix]
+                    checks = [c | c <- tblChecks t, not (mentions n (chkExpr c))]
+                    cols' = take i cols ++ drop (i + 1) cols
+                    pk' = [if o > i then o - 1 else o | o <- tblPrimaryKey t]
+                    owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+                    seqs = M.map (\q -> case seqOwner q of Just (o, j) | o == tname && j > i -> q {seqOwner = Just (o, j - 1)}; _ -> q) (foldr M.delete (snSequences snap) owned)
+                -- an FK owned through its local columns goes with the column; one that uses the column
+                -- only on its referenced side is an external dependency (alter.md §2.9)
+                let sh o = if o > i then o - 1 else o
+                    inbound = [(c, fk) | c <- M.elems (snTables snap), fk <- tblForeignKeys c, fkParent fk == tname, i `elem` fkReferenced fk, not (tblName c == tname && i `elem` fkLocal fk)]
+                when (not (null inbound) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
+                let dropped = [(tblName c, fkName fk) | (c, fk) <- inbound]
+                    ownFks = [ fk {fkLocal = map sh (fkLocal fk), fkReferenced = if fkParent fk == tname then map sh (fkReferenced fk) else fkReferenced fk}
+                             | fk <- tblForeignKeys t, i `notElem` fkLocal fk, (tname, fkName fk) `notElem` dropped ]
+                    snapF = snap {snTables = M.map (\c -> if tblName c == tname then c else c {tblForeignKeys = [if fkParent fk == tname then fk {fkReferenced = map sh (fkReferenced fk)} else fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` dropped]}) (snTables snap)}
+                t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
+                snapV0 <- if null dependents then pure snapF else dropViews snapF dependents False True
+                snapV <- rewriteDependents snapV0 (0, tname) (dropColumnEntryIn tname i)
+                pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
         "type" -> do
           let Just n = aaName a
           i <- colIdx t n
+          when (isJust (colGenerated (cols !! i))) $
+            if isJust (aaExpr a)
+              then throwIO (sqlError "42611" "cannot specify USING when altering type of generated column")
+              else throwIO (featureNotSupported "ALTER COLUMN TYPE of a generated column is not supported yet")
+          when (any (\c -> maybe False (\(_, ex) -> n `elem` columnNamesIn ex) (colGenerated c)) cols) $
+            throwIO (featureNotSupported "cannot alter type of a column used by a generated column")
           unless (null (viewsOn snap t)) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
           r0 <- plainResolver ctx
           newT <- resolveType r0 (fromMaybe (plainType "text") (aaType a))
@@ -1390,6 +1438,8 @@ insertSource ctx t st viewDefs = do
   when (length (nub targets) /= length targets) $ throwIO (sqlError "42701" "column specified more than once")
   frame <- newFrame
   r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  generatedInsertCheck t st targets viewDefs
+  gen <- prepareGenerated ctx t
   let m = qcMeter ctx
       cols = tblColumns t
   case insQuery st of
@@ -1410,7 +1460,7 @@ insertSource ctx t st viewDefs = do
         runInits ctx m
         forM_ exprRows $ \es -> do
           guard m
-          mapM (\e -> exRun e m) es >>= emit
+          mapM (\e -> exRun e m) es >>= gen Nothing >>= emit
     Just q -> do
       p <- planStatement ctx q
       when (length (plTypes p) /= length targets) $ throwIO (syntaxError "INSERT has more target columns than expressions")
@@ -1427,7 +1477,7 @@ insertSource ctx t st viewDefs = do
         runInits ctx m
         runPlan p m $ \row -> do
           setFrame sframe row
-          mapM (\e -> exRun e m) projection >>= emit
+          mapM (\e -> exRun e m) projection >>= gen Nothing >>= emit
           pure True
   where
     -- an omitted or DEFAULT column: a view column default (a supplied value), else the column's own
@@ -1548,9 +1598,9 @@ newUpsert ctx sc t st cf fns check = do
           isDefault = case e of
             Default -> True
             _ -> False
-      when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ n ++ "\" can only be updated to DEFAULT"))
+      when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ n ++ "\" can only be updated to DEFAULT"))
       x <- if isDefault then defaultExpr r c else resolveAssignment r e (colType c)
-      pure (acc ++ [(i, x)])) [] (cfAssignments cf)
+      pure (if isJust (colGenerated c) then acc else acc ++ [(i, x)])) [] (cfAssignments cf)
   wh <- forM (cfWhere cf) $ \w -> do
     e <- writtenPredicate r w
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
@@ -1676,7 +1726,8 @@ upsertProceed ctx up ret proposed = do
             then pure Nothing
             else do
               news <- forM (zip (upTargets up) (upAssigns up)) $ \(i, x) -> (,) i <$> exRun x m
-              let vals = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
+              gen <- prepareGenerated ctx t
+              vals <- gen (Just (upTargets up)) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
               validateRow ctx t vals
               upCheck up vals
               modifyIORef' (upRemaining up) (\tr -> either (const tr) id (treeRemove tr (eKey e)))
@@ -1914,13 +1965,15 @@ createIndex ctx snap st = do
               pure (-1, e)
           if gin
             then do
+              when (ikdDesc kd || ikdExplicitDirection kd) $ throwIO (featureNotSupported "access method \"gin\" does not support ASC/DESC options")
+              when (isJust (ikdNullsFirst kd)) $ throwIO (featureNotSupported "access method \"gin\" does not support NULLS FIRST/LAST options")
               when (col < 0) $ throwIO (featureNotSupported "an expression key is not supported for a GIN index")
               ginOpclass (exType e)
             else if gist
             then do
               when (col < 0) $ throwIO (featureNotSupported "an expression key on a gist index is not supported yet")
               gistOpclass (exType e)
-              when (ikdDesc kd) $ throwIO (featureNotSupported "access method \"gist\" does not support ASC/DESC options")
+              when (ikdDesc kd || ikdExplicitDirection kd) $ throwIO (featureNotSupported "access method \"gist\" does not support ASC/DESC options")
               when (isJust (ikdNullsFirst kd)) $ throwIO (featureNotSupported "access method \"gist\" does not support NULLS FIRST/LAST options")
             else unless (indexable (exType e)) $ throwIO (featureNotSupported ("type " ++ typeName (exType e) ++ " is not indexable"))
           let storedExpr = case ikdExpr kd of
@@ -2052,6 +2105,118 @@ immutableCheck r what e0 = go e0
               _ -> reject
         _ -> pure ()
       mapM_ go (children ex)
+
+-- Generated columns (generated-columns.md) ---------------------------------------------------------
+
+-- | Admit each column's GENERATED ALWAYS AS (expr) STORED clause (§1, §2): STORED only, no DEFAULT,
+-- the structural pre-walk, no reference to a generated column, immutable, assignable to the column.
+generatedColumns :: QCtx -> Name -> [ColumnDef] -> [Column] -> IO [Column]
+generatedColumns ctx tname defs cols = do
+  let genNames = [cdName d | d <- defs, isJust (cdGenerated d)]
+  forM (zip defs cols) (generatedColumn ctx tname genNames cols)
+
+generatedColumn :: QCtx -> Name -> [Name] -> [Column] -> (ColumnDef, Column) -> IO Column
+generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
+    Nothing -> pure c
+    Just g -> do
+      unless (genStored g == Just True) $ throwIO (featureNotSupported "virtual generated columns are not supported")
+      when (any ((== "default") . conKind) (cdConstraints d)) $
+        throwIO (syntaxError ("both default and generation expression specified for column \"" ++ cdName d ++ "\" of table \"" ++ tname ++ "\""))
+      let (txt, ex) = case genExpr g of
+            Stored t e -> (t, e)
+            e -> ("", e)
+      generationWalk ex
+      forM_ (columnNamesIn ex) $ \n -> when (n `elem` genNames) $
+        throwIO (sqlError "42P17" ("cannot use generated column \"" ++ n ++ "\" in column generation expression"))
+      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] []
+      frame <- newFrame
+      r <- newResolver [] (tableBindings prov Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+      _ <- resolveAssignment r ex (colType c) `catch` \(e :: SqlError) ->
+        if errCode e == "42804"
+          then do
+            et <- exType <$> resolve r ex Nothing
+            throwIO (sqlError "42804" ("column \"" ++ cdName d ++ "\" is of type " ++ typeName (colType c) ++ " but default expression is of type " ++ typeName et))
+          else throwIO e
+      immutableCheck r "expression" ex `catch` \(e :: SqlError) ->
+        if errCode e == "42P17" then throwIO (sqlError "42P17" "generation expression is not immutable") else throwIO e
+      pure c {colGenerated = Just (txt, ex)}
+
+-- | The generation expression's structural pre-walk (§2 step 1).
+generationWalk :: Expr -> IO ()
+generationWalk e = do
+  case e of
+    Subquery _ -> throwIO (featureNotSupported "cannot use subquery in column generation expression")
+    Exists _ -> throwIO (featureNotSupported "cannot use subquery in column generation expression")
+    In _ _ (Just _) _ -> throwIO (featureNotSupported "cannot use subquery in column generation expression")
+    WindowCall {} -> throwIO (sqlError "42P20" "window functions are not allowed in column generation expressions")
+    Param i -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+    Call f | fName f `elem` aggregateNames -> throwIO (sqlError "42803" "aggregate functions are not allowed in column generation expressions")
+    -- a timezone-data dependency (a named zone or a nonconstant zone) is a follow-on (§2)
+    Call f | fName f == "timezone", (z : _) <- fArgs f, not (fixedZone (unwrap z)) ->
+      throwIO (featureNotSupported "a generation expression that depends on time zone data is not supported yet")
+    Call f | fName f `elem` ["generate_series", "unnest", "jsonb_array_elements", "json_array_elements", "regexp_matches", "jsonb_each", "json_each", "jsonb_object_keys", "json_object_keys"] ->
+      throwIO (featureNotSupported "set-returning functions are not allowed in column generation expressions")
+    _ -> pure ()
+  mapM_ generationWalk (children e)
+
+-- | A zone argument with no timezone-data dependency: 'UTC' or a fixed offset literal.
+fixedZone :: Expr -> Bool
+fixedZone z = case z of
+  Lit LString t -> map toUpperA t `elem` ["UTC", "Z", "GMT", "ZULU"] || startsOffset t || take 1 t `elem` ["+", "-"]
+  Cast x _ -> fixedZone (unwrap x)
+  _ -> False
+  where
+    toUpperA ch = if ch >= 'a' && ch <= 'z' then toEnum (fromEnum ch - 32) else ch
+    startsOffset t = take 3 (map toUpperA t) `elem` ["UTC"] && length t > 3
+
+-- | The bare column names an expression references.
+columnNamesIn :: Expr -> [Name]
+columnNamesIn e = case e of
+  Stored _ x -> columnNamesIn x
+  ColName ns -> [last ns]
+  Subquery _ -> []
+  Exists _ -> []
+  _ -> concatMap columnNamesIn (children e)
+
+-- | The row's generated columns, recomputed in column order (§3.1 step 2): all of them, or with
+-- `Just targets` only those whose expression references a target column (§3.2).
+prepareGenerated :: QCtx -> Table -> IO (Maybe [Int] -> [Value] -> IO [Value])
+prepareGenerated ctx t
+  | not (any (isJust . colGenerated) (tblColumns t)) = pure (\_ vals -> pure vals)
+  | otherwise = do
+      frame <- newFrame
+      r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+      gens <- forM [(i, c, ex) | (i, c) <- zip [0 :: Int ..] (tblColumns t), Just (_, ex) <- [colGenerated c]] $ \(i, c, ex) -> do
+        e <- resolveAssignment r ex (colType c)
+        let refs = [j | n <- columnNamesIn ex, Just j <- [tableColumnIndex t n]]
+        pure (i, c, e, refs)
+      let m = qcMeter ctx
+      pure $ \targets vals ->
+        foldM
+          ( \vs (i, c, e, refs) ->
+              if maybe True (any (`elem` refs)) targets
+                then do
+                  setFrame frame vs
+                  v <- exRun e m
+                  v' <- castValue (Just m) v (colType c)
+                  pure [if j == i then v' else x | (j, x) <- zip [0 ..] vs]
+                else pure vs
+          )
+          vals
+          gens
+
+-- | INSERT may give a generated column only DEFAULT (§3.1): 428C9.
+generatedInsertCheck :: Table -> Statement -> [Int] -> [(Int, Expr)] -> IO ()
+generatedInsertCheck t st targets viewDefs =
+  forM_ [(i, c) | (i, c) <- zip [0 :: Int ..] (tblColumns t), isJust (colGenerated c)] $ \(i, c) -> do
+    let pos = lookup i (zip targets [0 :: Int ..])
+        supplied = case pos of
+          Nothing -> False
+          Just k -> isJust (insQuery st) || any (\row -> case drop k row of
+            (x : _) -> unwrap x /= Default
+            [] -> False) (insRows st)
+        viaView = isJust (lookup i viewDefs) && (isNothing pos || not supplied)
+    when (supplied || viaView) $ throwIO (sqlError "428C9" ("cannot insert a non-DEFAULT value into column \"" ++ colName c ++ "\""))
 
 validateIndexExpression :: Expr -> IO ()
 validateIndexExpression e = do
@@ -2260,10 +2425,12 @@ planUpdate ctx snap st0 = do
         isDefault = case e of
           Default -> True
           _ -> False
-    when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
+    when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
     (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
+  -- SET generated = DEFAULT changes nothing on its own (§3.2)
+  let assignsKept = [(i, x) | (i, x) <- assigns, isNothing (colGenerated (cols !! i))]
   ret <- newReturning ctx sc (updAlias st) (updReturning st) False
-  pure (sc, st, tg, assigns, ret)
+  pure (sc, st, tg, assignsKept, ret)
 
 -- | The plain-EXPLAIN tree of a mutation (explain.md §4, estimator.md §8.4/§9.3): the DML root over
 -- the residual Filter over the target Scan the executor's selector would pick.
@@ -2325,10 +2492,13 @@ dmlExplain ctx st = case st of
 -- validated and staged, then written), then settle the outgoing foreign keys of the assigned
 -- columns and run the parent-side referential closure.
 updateCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> [Int] -> ([Value] -> IO [(Int, Value)]) -> ([Value] -> IO ()) -> Maybe Ret -> IO Snapshot
-updateCore ctx run snap t source assigned compute check ret = do
+updateCore ctx run snap t source assigned0 compute check ret = do
   let cols = tblColumns t
       m = qcMeter ctx
+      -- a generated column referencing a SET target is recomputed, so it changes too (§3.2)
+      assigned = assigned0 ++ [i | (i, c) <- zip [0 ..] cols, Just (_, ex) <- [colGenerated c], i `notElem` assigned0, any (\n -> maybe False (`elem` assigned0) (tableColumnIndex t n)) (columnNamesIn ex)]
   fns <- indexKeyFns ctx t
+  gen <- prepareGenerated ctx t
   let changed = [i `elem` assigned | i <- [0 .. length cols - 1]]
       pkAssigned = any (`elem` tblPrimaryKey t) assigned
   treeRef <- newIORef (tblRows t)
@@ -2339,7 +2509,7 @@ updateCore ctx run snap t source assigned compute check ret = do
   pairsRef <- newIORef []
   source $ \e vals -> do
     news <- compute vals
-    let vals' = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
+    vals' <- gen (Just assigned0) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
     key <- if null (tblPrimaryKey t) then pure (eKey e) else either throwIO pure (storageKey t vals' 0)
     validateRow ctx t vals'
     repl <- readIORef replRef
@@ -2643,9 +2813,9 @@ mergeRun explainOnly ctx0 snap st = do
             isDef = case e of
               Default -> True
               _ -> False
-        when (colIdentity c == 2 && not isDef) $ throwIO (sqlError "428C9" ("column \"" ++ cn ++ "\" can only be updated to DEFAULT"))
+        when ((colIdentity c == 2 || isJust (colGenerated c)) && not isDef) $ throwIO (sqlError "428C9" ("column \"" ++ cn ++ "\" can only be updated to DEFAULT"))
         x <- if isDef then defaultExpr r c else resolveAssignment r e (colType c)
-        pure (acc ++ [(i, x)])) [] (mwAssignments w)
+        pure (if isJust (colGenerated c) then acc else acc ++ [(i, x)])) [] (mwAssignments w)
     ins <-
       if mwAction w /= "insert"
         then pure []
@@ -2663,6 +2833,10 @@ mergeRun explainOnly ctx0 snap st = do
                       when (colIdentity c == 2 && mwOverriding w /= Just "system") $ throwIO (identityAlways c)
                       resolveAssignment rSrc e (colType c)
                 Nothing -> defaultExpr rSrc c
+          forM_ [(i, c) | (i, c) <- zip [0 :: Int ..] cols, isJust (colGenerated c)] $ \(i, c) -> case M.lookup i assigned of
+            Just Default -> pure ()
+            Just _ -> throwIO (identityAlways c)
+            Nothing -> when (isJust (lookup i viewDefs)) $ throwIO (identityAlways c)
           forM (zip [0 ..] cols) $ \(i, c) -> case M.lookup i assigned of
             Just Default -> fill c i
             Just e
@@ -2782,7 +2956,8 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
         "nothing" -> pure ()
         "insert" -> do
           setFrame fSrc srcRow
-          vals <- mapM (\e -> exRun e m) (mcInsert c)
+          gen <- prepareGenerated ctx t
+          vals <- mapM (\e -> exRun e m) (mcInsert c) >>= gen Nothing
           validateRow ctx t vals
           modifyIORef' actsRef (MIns vals srcRow :)
         kind -> do
@@ -2795,7 +2970,8 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
             else do
               setFrames
               news <- forM (mcAssigns c) $ \(i, e) -> (,) i <$> exRun e m
-              let vals = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
+              gen <- prepareGenerated ctx t
+              vals <- gen (Just (map fst (mcAssigns c))) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
               validateRow ctx t vals
               modifyIORef' actsRef (MUpd old key vals (map fst (mcAssigns c)) srcRow :)
   forM_ srcRows $ \srcRow -> do

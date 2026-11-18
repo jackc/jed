@@ -76,8 +76,11 @@ arrayCtor r elems ctx = do
       when (null elems && maybe True (const False) elemHint) $ throwIO (sqlError "42P18" "cannot determine type of empty array")
       parts <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
       let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
+      -- explicitly typed elements keep their type; the hint applies when none is typed
       et <- case (elemHint, typed) of
-        (Just h, _) -> pure h
+        (Just h, []) -> pure h
+        (Just h, x : xs) | all (\p -> not (isExplicit p)) elems -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure h) (x : xs)
+        (Just _, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
         (Nothing, []) -> pure tText
         (Nothing, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
       when (tKind et == KArray) $ throwIO (featureNotSupported "arrays of arrays are not supported")
@@ -86,6 +89,13 @@ arrayCtor r elems ctx = do
         operation m
         vs <- mapM (\p -> exRun p m >>= \v -> castValue Nothing v et) parts
         growthCharge m (all exConstant parts) (vArray t (if null vs then arrayEmpty else arrayVector vs))
+
+-- | An element written with an explicit type (a cast), which a context hint does not override.
+isExplicit :: Expr -> Bool
+isExplicit e = case e of
+  Cast _ _ -> True
+  Stored _ x -> isExplicit x
+  _ -> False
 
 -- | A growth kernel's output charge (cost.md §3): `scalar_byte × payload(result)` after
 -- construction, guarded, with no reservation; a NULL result or all-constant operands charge nothing.

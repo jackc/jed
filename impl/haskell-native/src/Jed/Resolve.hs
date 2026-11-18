@@ -373,6 +373,10 @@ parameter r i context
           if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
+        -- a text-form value binds through the context type's input function
+        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KRange] && not (isNull v0) -> castValue Nothing v0 t
+        -- an integer or decimal value binds into a float slot (float.md §4)
+        Just t | isFloat t && (isInteger (vType v0) || tKind (vType v0) == KDecimal) -> castValue Nothing v0 t
         Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)
         -- a text-form array parameter binds as the array its context expects
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
@@ -794,8 +798,12 @@ binaryWritten r op a b filterCtx = do
           then do
             x <- resolve r a Nothing
             y <- resolve r b Nothing
-            x' <- if isNullLit a then resolve r a (Just (exType y)) else pure x
-            y' <- if isNullLit b then resolve r b (Just (exType x')) else pure y
+            -- an integer parameter adopts the other side's integer type (a value outside it is 22003)
+            let numericT t = isInteger t || tKind t == KDecimal
+                textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange]
+                adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target))
+            x' <- if isNullLit a || adopt a b x (exType y) then resolve r a (Just (exType y)) else pure x
+            y' <- if isNullLit b || adopt b a y (exType x') then resolve r b (Just (exType x')) else pure y
             pure (x', y')
           else
             if isNullLit a || (isAdaptable a && not (isAdaptable b) && not (isNullLit b))
