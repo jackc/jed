@@ -1035,15 +1035,31 @@ literalInt me = me >>= literalValueOf >>= \v -> if isNull v then Nothing else Ju
 
 planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> IO Plan
 planPlain ctx sel rel frame r items names wh jp lim off = do
-  projections <- forM items $ \it -> resolveFolded r (itemExpr it) Nothing
+  let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
+  (pr, pf, winStage) <-
+    if null winCalls
+      then pure (r, frame, Nothing)
+      else do
+        specs <- mapM (resolveWindow sel r) winCalls
+        wframe <- newFrame
+        let wb = [(binding ["$win"] ("w" ++ show i) (wsType sp)) {bQualifiedOnly = True} | (i, sp) <- zip [0 :: Int ..] specs]
+            tbl = [(c, ColName ["$win", "w" ++ show i]) | (i, c) <- zip [0 :: Int ..] winCalls]
+        wr <- newResolver (qcArgs ctx) (relBindings rel ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        pure (wr, wframe, Just (specs, tbl))
+  let subW e = maybe e (\(_, tbl) -> substitute tbl e) winStage
+  projections <- forM items $ \it -> resolveFolded pr (subW (itemExpr it)) Nothing
   let distinct = selDistinct sel && null (selDistinctOn sel)
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
-  orderSyntax <- orderKeyExprs r items names (selOrder sel)
+  orderSyntax <- orderKeyExprs pr items names (selOrder sel)
   orderKeys <- forM orderSyntax $ \k -> do
-    e <- resolve r k Nothing
+    e <- resolve pr (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
     pure e
   when distinct $ forM_ orderSyntax $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+  when (isJust winStage) $ do
+    tp <- touched pr
+    mapM_ (markTouched r) [i | i <- IS.toList tp, i < length (relBindings rel)]
+  let winShape = fmap (\(specs, _) -> (concat [wsPart sp ++ map (\(e, _, _) -> e) (wsOrd sp) ++ wsArgs sp | sp <- specs], length specs)) winStage
   physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
     { shWhere = wh
     , shAgg = Nothing
@@ -1054,6 +1070,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     , shOffset = literalInt off
     , shProj = projections
     , shTouched = tch
+    , shWindow = winShape
     }
   tchAll <- touched r
   let orderCols = forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
@@ -1070,6 +1087,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         , shOffset = literalInt off
         , shProj = projections
         , shTouched = 0
+        , shWindow = winShape
         }
       joinChoice = fmap (\p -> pChoose p joinShape orderCols tchAll) jp
       explainNode = case joinChoice of
@@ -1089,7 +1107,8 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
       dirs = selOrder sel
       contradiction = whereContradiction wh
       filterE = maybe wh pResidual jp
-      passes m = case filterE of
+      passes m = if isJust winStage then pure True else passes0 m
+      passes0 m = case filterE of
         Nothing -> pure True
         Just e -> do
           v <- exRun e m
@@ -1099,8 +1118,24 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         vals <- mapM (\p -> exRun p m) projections
         out vals
       streamDistinct = distinct && not blockingSort && isJust elided
-      lazy = not blockingSort && (not distinct || streamDistinct)
-      source m sink = case (joinChoice, phys, relTable rel) of
+      lazy = not blockingSort && (not distinct || streamDistinct) && isNothing winStage
+      source m sink = case winStage of
+        Nothing -> source0 m sink
+        Just (specs, _) -> do
+          rowsRef <- newIORef []
+          source0 m $ \vals -> do
+            setFrame frame vals
+            ok <- passes0 m
+            when ok (modifyIORef' rowsRef (vals :))
+            pure True
+          rows <- reverse <$> readIORef rowsRef
+          ext <- computeWindows m frame specs rows
+          let go [] = pure ()
+              go (x : xs) = do
+                c <- sink x
+                when c (go xs)
+          go ext
+      source0 m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
         _ -> if reverseScan then reverseRun rel m sink else relRun rel m sink
@@ -1120,7 +1155,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
               skipRef <- newIORef skipN
               remRef <- newIORef limitN
               source m $ \vals -> do
-                setFrame frame vals
+                setFrame pf vals
                 ok <- passes m
                 if not ok
                   then pure True
@@ -1148,7 +1183,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                 skipRef <- newIORef skipN
                 remRef <- newIORef limitN
                 source m $ \vals -> do
-                  setFrame frame vals
+                  setFrame pf vals
                   ok <- passes m
                   if not ok
                     then pure True
@@ -1168,7 +1203,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                     seen <- newIORef []
                     kept <- newIORef []
                     source m $ \vals -> do
-                      setFrame frame vals
+                      setFrame pf vals
                       ok <- passes m
                       when ok $ do
                         pv <- mapM (\p -> exRun p m) projections
@@ -1185,7 +1220,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                     -- blocking sort: evaluate keys pre-sort, sort stably, window, project
                     acc <- newIORef []
                     source m $ \vals -> do
-                      setFrame frame vals
+                      setFrame pf vals
                       ok <- passes m
                       when ok $ do
                         if distinct
@@ -1216,7 +1251,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                     forM_' window $ \(_, vals, mpv) -> case mpv of
                       Just pv -> chargeN m costRowProduced >> out pv
                       Nothing -> do
-                        setFrame frame vals
+                        setFrame pf vals
                         produce m out
       forM_' xs f = let go [] = pure (); go (x : rest) = do { c <- f x; when c (go rest) } in go xs
   pure (Plan names types colls (\m out -> run m out) explainNode)
@@ -1416,13 +1451,31 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   gframe <- newFrame
   gr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings) gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   let gr = gr0 {rGrouped = rBindings r}
-  projections <- forM items $ \it -> resolveFolded gr (substitute subTable (itemExpr it)) Nothing
+  -- window functions over the grouped rows (window.md §2, S8)
+  let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
+      substWin w = case w of
+        WindowCall f mspec nm -> WindowCall f {fArgs = map (substitute subTable) (fArgs f)} (fmap substSpec mspec) nm
+        _ -> w
+      substSpec sp = sp {wsPartition = map (substitute subTable) (wsPartition sp), wsOrder = [o {oExpr = substitute subTable (oExpr o)} | o <- wsOrder sp]}
+      selW = sel {selWindows = [(n, substSpec sp) | (n, sp) <- selWindows sel]}
+  (pr, pframe, winStage) <-
+    if null winCalls
+      then pure (gr, gframe, Nothing)
+      else do
+        specs <- mapM (resolveWindow selW gr . substWin) winCalls
+        wframe <- newFrame
+        let wb = [(binding ["$win"] ("w" ++ show wi) (wsType sp)) {bQualifiedOnly = True} | (wi, sp) <- zip [0 :: Int ..] specs]
+            tbl = [(c, ColName ["$win", "w" ++ show wi]) | (wi, c) <- zip [0 :: Int ..] winCalls]
+        wr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        pure (wr0 {rGrouped = rBindings r}, wframe, Just (specs, tbl))
+  let fullSub e = substitute (maybe [] snd winStage ++ subTable) e
+  projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
   having <- forM (selHaving sel) $ \h -> do
     e <- resolveFoldedPredicate gr (substitute subTable h)
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of HAVING must be type boolean")
     pure e
-  orderSyntax <- orderKeyExprs gr items names (selOrder sel)
-  orderKeys <- forM orderSyntax $ \k -> resolve gr (substitute subTable k) Nothing
+  orderSyntax <- orderKeyExprs pr items names (selOrder sel)
+  orderKeys <- forM orderSyntax $ \k -> resolve pr (fullSub k) Nothing
   physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
     { shWhere = wh
     , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
@@ -1433,6 +1486,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     , shOffset = literalInt off
     , shProj = projections
     , shTouched = tch
+    , shWindow = fmap (\(sps, _) -> (concat [wsPart sp ++ map (\(e, _, _) -> e) (wsOrd sp) ++ wsArgs sp | sp <- sps], length sps)) winStage
     }
   tchAll <- touched r
   let phys = fmap (\(sh, t, preds) -> choosePhys t preds sh Nothing) physInfo
@@ -1446,6 +1500,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         , shOffset = literalInt off
         , shProj = projections
         , shTouched = 0
+        , shWindow = fmap (\(sps, _) -> (concat [wsPart sp ++ map (\(e, _, _) -> e) (wsOrd sp) ++ wsArgs sp | sp <- sps], length sps)) winStage
         }
       joinChoice = fmap (\p -> pChoose p joinShape Nothing tchAll) jp
       explainNode = case joinChoice of
@@ -1512,14 +1567,20 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         groupRows <- forM gs $ \(ks, sts) -> do
           avs <- zipWithM finalizeAgg specs sts
           pure (ks ++ avs)
-        kept <- fmap catMaybes . forM groupRows $ \gv -> do
+        survivors <- fmap catMaybes . forM groupRows $ \gv -> do
           setFrame gframe gv
           ok <- case having of
             Nothing -> pure True
             Just h -> do
               v <- exRun h m
               pure (not (isNull v) && boolOf v)
-          if ok
+          pure (if ok then Just gv else Nothing)
+        windowed <- case winStage of
+          Nothing -> pure survivors
+          Just (wspecs, _) -> computeWindows m gframe wspecs survivors
+        kept <- fmap catMaybes . forM windowed $ \gv -> do
+          setFrame pframe gv
+          if True
             then do
               ks <- mapM (\k -> exRun k m) orderKeys
               mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
@@ -1529,7 +1590,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
             go [] = pure ()
             go ((_, gv, _) : rest) = do
-              setFrame gframe gv
+              setFrame pframe gv
               chargeN m costRowProduced
               vals <- mapM (\p -> exRun p m) projections
               c <- out vals
@@ -1540,7 +1601,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             seen <- newIORef []
             outRows <- newIORef []
             forM_ sorted $ \(_, gv, _) -> do
-              setFrame gframe gv
+              setFrame pframe gv
               vals <- mapM (\p -> exRun p m) projections
               mapM_ (\v -> chargeN m (payload v * costHashKey)) vals
               sn <- readIORef seen
@@ -1683,3 +1744,373 @@ combine kind al ls rs = case (kind, al) of
     multiExcept (x : xs) ys = case break (rowEq x) ys of
       (a, _ : b) -> multiExcept xs (a ++ b)
       _ -> x : multiExcept xs ys
+
+-- Window functions (window.md) --------------------------------------------------------------------
+
+-- | One resolved window function: its kind, arguments, partition/order keys and frame.
+data WinSpec = WinSpec
+  { wsName :: String
+  , wsArgs :: [Expression]
+  , wsPart :: [Expression]
+  , wsOrd :: [(Expression, Bool, Bool)] -- ^ key, descending, nulls first
+  , wnFrame :: Maybe (String, (String, Maybe Int64, Maybe Value), (String, Maybe Int64, Maybe Value), String)
+  , wsAgg :: Maybe AggSpec
+  , wsType :: SqlType
+  }
+
+decIsNegativeV :: Value -> Bool
+decIsNegativeV v = case vDatum v of
+  DDec d -> decIsNegative d
+  DFloat x -> x < 0
+  _ -> False
+
+windowFunctions :: [String]
+windowFunctions = ["row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value", "last_value", "nth_value"]
+
+collectWindowCalls :: Expr -> [Expr]
+collectWindowCalls e = case e of
+  WindowCall {} -> [e]
+  Subquery _ -> []
+  Exists _ -> []
+  In s vs (Just _) _ -> collectWindowCalls s ++ concatMap collectWindowCalls vs
+  _ -> concatMap collectWindowCalls (children e)
+
+-- | Resolve the window calls of a plain SELECT over its input resolver.
+resolveWindow :: Select -> Resolver -> Expr -> IO WinSpec
+resolveWindow sel r call = case call of
+  WindowCall f mspec mname -> do
+    spec <- windowSpecOf sel mspec mname
+    forM_ (fArgs f) $ \a -> unless (null (collectWindowCalls a)) $ throwIO (sqlError "42P20" "window function calls cannot be nested")
+    let name = fName f
+    unless (name `elem` windowFunctions || name `elem` aggregateNames) $
+      throwIO (sqlError "42P20" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
+    part <- forM (wsPartition spec) $ \k -> resolve r k Nothing
+    ords <- forM (wsOrder spec) $ \o -> do
+      k <- resolve r (oExpr o) Nothing
+      pure (k, oDesc o, fromMaybe (oDesc o) (oNullsFirst o))
+    when (isJust (fFilter f) && fName f `notElem` aggregateNames) $ throwIO (featureNotSupported "FILTER is not implemented for non-aggregate window functions")
+    frame <- forM (wsFrame spec) $ \fr -> do
+      let (sk0, ek0) = (fbKind (wfStart fr), fbKind (wfEnd fr))
+      when (sk0 == "unbounded_following") $ throwIO (sqlError "42P20" "frame start cannot be UNBOUNDED FOLLOWING")
+      when (ek0 == "unbounded_preceding") $ throwIO (sqlError "42P20" "frame end cannot be UNBOUNDED PRECEDING")
+      when (sk0 == "current" && ek0 == "preceding") $ throwIO (sqlError "42P20" "frame starting from current row cannot have preceding rows")
+      when (sk0 == "following" && ek0 `elem` ["preceding", "current"]) $ throwIO (sqlError "42P20" "frame starting from following row cannot have preceding rows")
+      let bound b = case fbOffset b of
+            Nothing -> pure (fbKind b, Nothing, Nothing)
+            Just ex -> do
+              x <- resolve r ex Nothing
+              v <- maybe (throwIO (featureNotSupported "frame offsets must be constants")) pure (exFolded x)
+              when (isNull v) $ throwIO (sqlError "22004" "frame starting offset must not be null")
+              if isInteger (vType v)
+                then do
+                  when (intOf v < 0) $ throwIO (sqlError "22013" "frame starting offset must not be negative")
+                  pure (fbKind b, Just (intOf v), Just v)
+                else do
+                  when (wfMode fr /= "range") $ throwIO (featureNotSupported "frame offsets must be integer literals")
+                  when (decIsNegativeV v) $ throwIO (sqlError "22013" "frame starting offset must not be negative")
+                  -- a decimal offset over an integer key has no in_range support (0A000)
+                  keyTypes <- forM (wsOrder spec) $ \o -> exType <$> resolve r (oExpr o) Nothing
+                  when (any isInteger keyTypes) $ throwIO (featureNotSupported "RANGE with a non-integer offset over an integer key is not supported")
+                  pure (fbKind b, Nothing, Just v)
+      s <- bound (wfStart fr)
+      e <- bound (wfEnd fr)
+      let (sk, _, _) = s
+          (ek, _, _) = e
+      when (sk == "unbounded_following") $ throwIO (sqlError "42P20" "frame start cannot be UNBOUNDED FOLLOWING")
+      when (ek == "unbounded_preceding") $ throwIO (sqlError "42P20" "frame end cannot be UNBOUNDED PRECEDING")
+      when (sk == "current" && ek == "preceding") $ throwIO (sqlError "42P20" "frame starting from current row cannot have preceding rows")
+      when (sk == "following" && ek `elem` ["preceding", "current"]) $ throwIO (sqlError "42P20" "frame starting from following row cannot have preceding rows")
+      when (wfMode fr == "groups" && null ords) $ throwIO (sqlError "42P20" "GROUPS mode requires an ORDER BY clause")
+      when (wfMode fr == "range" && any (\(_, o, v) -> isJust v && isNothing o || isJust o) [s, e] && length ords /= 1) $
+        throwIO (sqlError "42P20" "RANGE with offset PRECEDING/FOLLOWING requires exactly one ORDER BY column")
+      pure (wfMode fr, s, e, wfExclude fr)
+    args <- forM (fArgs f) $ \a -> resolve r a Nothing
+    (agg, t) <-
+      if name `elem` aggregateNames
+        then do
+          (arg, extra) <- case (fStar f, args) of
+            (True, _) -> pure (Nothing, Nothing)
+            (_, [a]) -> pure (Just a, Nothing)
+            (_, [a, d]) -> pure (Just a, Just d)
+            _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+          filt <- forM (fFilter f) $ \fe -> resolve r fe (Just tBool)
+          rt <- maybe (pure tI64) (\a -> aggResultType name (exType a)) arg
+          pure (Just (AggSpec name arg (fDistinct f) filt rt extra), rt)
+        else do
+          rt <- case name of
+            _ | name `elem` ["row_number", "rank", "dense_rank", "ntile"] -> pure tI64
+            _ | name `elem` ["percent_rank", "cume_dist"] -> pure tF64
+            _ -> case args of
+              (a : _) -> pure (exType a)
+              [] -> throwIO (undefinedFunction ("function " ++ name ++ "() does not exist"))
+          pure (Nothing, rt)
+    pure (WinSpec name args part ords frame agg t)
+  _ -> throwIO (sqlError "XX000" "internal: window call expected")
+
+windowSpecOf :: Select -> Maybe WindowSpec -> Maybe Name -> IO WindowSpec
+windowSpecOf sel mspec mname = case (mspec, mname) of
+  (_, Just n) -> lookupNamed n
+  (Just s, Nothing) -> case wsBase s of
+    Nothing -> pure s
+    Just b -> do
+      base <- lookupNamed b
+      unless (null (wsPartition s)) $ throwIO (sqlError "42P20" ("cannot override PARTITION BY clause of window \"" ++ b ++ "\""))
+      when (not (null (wsOrder s)) && not (null (wsOrder base))) $ throwIO (sqlError "42P20" ("cannot override ORDER BY clause of window \"" ++ b ++ "\""))
+      when (isJust (wsFrame base)) $ throwIO (sqlError "42P20" ("cannot copy window \"" ++ b ++ "\" because it has a frame clause"))
+      pure base {wsOrder = if null (wsOrder s) then wsOrder base else wsOrder s, wsFrame = wsFrame s}
+  _ -> pure (WindowSpec Nothing [] [] Nothing)
+  where
+    lookupNamed n = case lookup n (selWindows sel) of
+      Just s -> case wsBase s of
+        Nothing -> pure s
+        Just b | b /= n -> windowSpecOf sel {selWindows = takeWhile ((/= n) . fst) (selWindows sel)} (Just s) Nothing
+        _ -> throwIO (sqlError "42704" ("window \"" ++ n ++ "\" does not exist"))
+      Nothing -> throwIO (sqlError "42704" ("window \"" ++ n ++ "\" does not exist"))
+
+-- | The window stage: buffer the input, partition and sort per spec (unmetered), and append each
+-- spec's per-row result (window_result per row×spec, window_frame_step per folded row).
+computeWindows :: Meter -> Frame -> [WinSpec] -> [[Value]] -> IO [[Value]]
+computeWindows m frame specs rows = do
+  let n = length rows
+  -- each spec's arguments (and FILTER), once per input row in input order
+  argVals <- forM specs $ \sp -> forM rows $ \row -> do
+    setFrame frame row
+    as <- mapM (\e -> exRun e m) (wsArgs sp)
+    fl <- case wsAgg sp >>= agFilter of
+      Just fe -> do
+        v <- exRun fe m
+        pure (not (isNull v) && boolOf v)
+      Nothing -> pure True
+    pure (as, fl)
+  -- keys per spec, charged once per row per identical-definition group
+  keyed <- forM (zip [0 :: Int ..] specs) $ \(si, sp) -> do
+    let shared = [j | (j, q) <- zip [0 ..] specs, j < si, sameDef q sp]
+    forM rows $ \row -> do
+      setFrame frame row
+      ps <- mapM (\e -> exRun e m) (wsPart sp)
+      os <- mapM (\(e, _, _) -> exRun e m) (wsOrd sp)
+      when (null shared) $ do
+        mapM_ (\v -> chargeN m (payload v * costHashKey)) ps
+        mapM_ (\((e, _, _), v) -> chargeSortKey m e v) (zip (wsOrd sp) os)
+      pure (ps, os)
+  results <- forM (zip3 specs argVals keyed) $ \(sp, avs, ks) -> do
+    out <- newIORef (M.empty :: M.Map Int Value)
+    let parts = partitionsOf [(i, fst k) | (i, k) <- zip [0 ..] ks]
+    forM_ parts $ \idxs -> do
+      let ordKey i = snd (ks !! i)
+          cmpRows a b = mconcat [orderCmp d nf x y | ((_, d, nf), x, y) <- zip3 (wsOrd sp) (ordKey a) (ordKey b)]
+          sorted = sortBy (\a b -> cmpRows a b <> compare a b) idxs
+          arr = sorted
+          len = length arr
+          peerEq a b = cmpRows a b == EQ
+          groupsL = groupPeers peerEq arr
+          groupOf = M.fromList [(i, g) | (g, grp) <- zip [0 ..] groupsL, i <- grp]
+          groupStart = scanl (+) 0 (map length groupsL)
+          posOf = M.fromList (zip arr [0 ..])
+      let pickFrame survivors f = case f survivors of
+            [q] -> castValue Nothing (head (fst (avs !! (arr !! q)))) (wsType sp)
+            _ -> pure (nullOf (wsType sp))
+      forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+        let g = groupOf M.! i
+            gs = groupStart !! g
+            ge = groupStart !! (g + 1)
+            frameRange = frameBounds sp len p gs ge g groupStart (map ordKey arr)
+            survivors = excluded sp p gs ge frameRange
+        v <- case wsName sp of
+          "row_number" -> pure (vInt tI64 (fromIntegral (p + 1)))
+          "rank" -> pure (vInt tI64 (fromIntegral (gs + 1)))
+          "dense_rank" -> pure (vInt tI64 (fromIntegral (g + 1)))
+          "percent_rank" -> pure (vFloat tF64 (if len <= 1 then 0 else fromIntegral gs / fromIntegral (len - 1)))
+          "cume_dist" -> pure (vFloat tF64 (fromIntegral ge / fromIntegral len))
+          "ntile" -> do
+            let nv = head (fst (avs !! i))
+            when (isNull nv) $ pure ()
+            let k = intOf nv
+            when (not (isNull nv) && k <= 0) $ throwIO (sqlError "22014" "argument of ntile must be greater than zero")
+            pure $ if isNull nv then nullOf tI64 else vInt tI64 (ntileOf (fromIntegral len) (fromIntegral k) (fromIntegral p))
+          nm | nm `elem` ["lag", "lead"] -> do
+            let as = fst (avs !! i)
+                off = if length as >= 2 then (if isNull (as !! 1) then Nothing else Just (fromIntegral (intOf (as !! 1)))) else Just 1
+                target = fmap (\o -> if nm == "lag" then p - o else p + o) off
+            case target of
+              Nothing -> pure (nullOf (wsType sp))
+              Just tp
+                | tp >= 0 && tp < len -> castValue Nothing (head (fst (avs !! (arr !! tp)))) (wsType sp)
+                | length as >= 3 -> castValue Nothing (as !! 2) (wsType sp)
+                | otherwise -> pure (nullOf (wsType sp))
+          "first_value" -> pickFrame survivors (\xs -> take 1 xs)
+          "last_value" -> pickFrame survivors (\xs -> take 1 (reverse xs))
+          "nth_value" -> do
+            let nv = (fst (avs !! i)) !! 1
+            when (not (isNull nv) && intOf nv < 1) $ throwIO (sqlError "22016" "argument of nth_value must be greater than zero")
+            if isNull nv then pure (nullOf (wsType sp)) else pickFrame survivors (\xs -> take 1 (drop (fromIntegral (intOf nv) - 1) xs))
+          _ -> pure (nullOf (wsType sp))
+        modifyIORef' out (M.insert i v)
+      -- aggregate windows fold over their frames
+      forM_ (wsAgg sp) $ \agg -> do
+        let expanding = case wnFrame sp of
+              Nothing -> True
+              Just (_, (sk, _, _), _, ex) -> sk == "unbounded_preceding" && ex == "none"
+            ranges = [ let g = groupOf M.! i; gs = groupStart !! g; ge = groupStart !! (g + 1) in excluded sp p gs ge (frameBounds sp len p gs ge g groupStart (map ordKey arr)) | (p, i) <- zip [0 ..] arr]
+            foldOne st q = do
+              chargeN m costWindowFrameStep
+              guard m
+              let (as, fl) = avs !! (arr !! q)
+              if not fl
+                then pure st
+                else accumulate m agg st (if null as then vBool True else head as) (if length as > 1 then Just (as !! 1) else Nothing)
+        if expanding
+          then do
+            stRef <- newIORef (emptyAgg, 0 :: Int)
+            forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+              let hiP = case ranges !! p of
+                    [] -> 0
+                    qs -> last qs + 1
+              (st, done) <- readIORef stRef
+              st' <- foldM foldOne st [done .. hiP - 1]
+              writeIORef stRef (st', max done hiP)
+              v <- finalizeAgg agg st'
+              modifyIORef' out (M.insert i v)
+          else
+            if agName agg == "count" && maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
+              then do
+                -- a moving count un-folds its left edge (window.md §6/§8)
+                stRef <- newIORef (0 :: Integer, 0 :: Int, 0 :: Int)
+                forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+                  let qs = ranges !! p
+                      (lo, hi) = case qs of
+                        [] -> let (l, _) = frameBoundsAt p in (l, l)
+                        _ -> (head qs, last qs + 1)
+                      frameBoundsAt q = let g = groupOf M.! (arr !! q); gs = groupStart !! g; ge = groupStart !! (g + 1) in frameBounds sp len q gs ge g groupStart (map ordKey arr)
+                      counted q = let (as, fl) = avs !! (arr !! q) in fl && (null as || not (isNull (head as)))
+                  (c0, curLo, curHi) <- readIORef stRef
+                  let (c1, startLo, startHi) = if lo >= curHi then (0, lo, lo) else (c0, curLo, curHi)
+                  c2 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; pure (if counted q then c - 1 else c)) c1 [startLo .. lo - 1]
+                  c3 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; pure (if counted q then c + 1 else c)) c2 [max startHi lo .. hi - 1]
+                  writeIORef stRef (c3, lo, max hi startHi)
+                  modifyIORef' out (M.insert i (vInt tI64 (fromInteger c3)))
+              else forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+                st <- foldM foldOne emptyAgg (ranges !! p)
+                v <- finalizeAgg agg st
+                modifyIORef' out (M.insert i v)
+    readIORef out
+  forM (zip [0 :: Int ..] rows) $ \(i, row) -> do
+    vs <- forM results $ \res -> do
+      chargeN m costWindowResult
+      guard m
+      pure (res M.! i)
+    pure (row ++ vs)
+  where
+    sameDef a b = and (zipWith structEqE (wsPart a) (wsPart b)) && length (wsPart a) == length (wsPart b) && length (wsOrd a) == length (wsOrd b) && and [structEqE x y && d1 == d2 && n1 == n2 | ((x, d1, n1), (y, d2, n2)) <- zip (wsOrd a) (wsOrd b)]
+    structEqE x y = case (exNode x, exNode y) of
+      (NColumn i, NColumn j) -> i == j
+      _ -> False
+    orderCmp desc nullsFirst x y
+      | isNull x && isNull y = EQ
+      | isNull x = if nullsFirst then LT else GT
+      | isNull y = if nullsFirst then GT else LT
+      | otherwise = let o = compareValues x y in if desc then invert o else o
+    invert o = case o of
+      LT -> GT
+      GT -> LT
+      EQ -> EQ
+    ntileOf len k p =
+      let base = len `div` k
+          extra = len `mod` k
+          bigSize = base + 1
+          bigRows = extra * bigSize
+       in if p < bigRows then fromIntegral (p `div` bigSize + 1) else fromIntegral (extra + (p - bigRows) `div` max 1 base + 1) :: Int64
+
+-- | Insertion-ordered partitions by value-canonical key equality.
+partitionsOf :: [(Int, [Value])] -> [[Int]]
+partitionsOf = go []
+  where
+    go acc [] = map (reverse . snd) (reverse acc)
+    go acc ((i, k) : rest) = case break (\(k', _) -> rowEq k' k) acc of
+      (before, (k', is) : after) -> go (before ++ (k', i : is) : after) rest
+      _ -> go ((k, [i]) : acc) rest
+
+groupPeers :: (Int -> Int -> Bool) -> [Int] -> [[Int]]
+groupPeers _ [] = []
+groupPeers eq (x : xs) = let (same, rest) = span (eq x) xs in (x : same) : groupPeers eq rest
+
+-- | The frame [lo, hi) of position p (window.md §6), as a position list.
+frameBounds :: WinSpec -> Int -> Int -> Int -> Int -> Int -> [Int] -> [[Value]] -> (Int, Int)
+frameBounds sp len p gs ge g groupStart keys = case wnFrame sp of
+  Nothing -> if null (wsOrd sp) then (0, len) else (0, ge)
+  Just (mode, (sk, soff, sval), (ek, eoff, eval'), _) ->
+    let nGroups = length groupStart - 1
+        groupEnd x = groupStart !! (min nGroups (max 0 x + 1))
+        groupBegin x = groupStart !! (min nGroups (max 0 x))
+        lo = case (mode, sk) of
+          (_, "unbounded_preceding") -> 0
+          ("rows", "preceding") -> p - off soff
+          ("rows", "following") -> p + off soff
+          ("rows", _) -> p
+          ("groups", "preceding") -> if g - off soff < 0 then 0 else groupBegin (g - off soff)
+          ("groups", "following") -> if g + off soff >= nGroups then len else groupBegin (g + off soff)
+          ("groups", _) -> gs
+          ("range", "current") -> gs
+          ("range", k) -> rangeEdge True k sval
+          _ -> p
+        hi = case (mode, ek) of
+          (_, "unbounded_following") -> len
+          ("rows", "preceding") -> p - off eoff + 1
+          ("rows", "following") -> p + off eoff + 1
+          ("rows", _) -> p + 1
+          ("groups", "preceding") -> if g - off eoff < 0 then 0 else groupEnd (g - off eoff)
+          ("groups", "following") -> if g + off eoff >= nGroups then len else groupEnd (g + off eoff)
+          ("groups", _) -> ge
+          ("range", "current") -> ge
+          ("range", k) -> rangeEdge False k eval'
+          _ -> p + 1
+     in (max 0 (min len lo), max 0 (min len hi))
+  where
+    off = maybe 0 fromIntegral
+    -- value offsets over the single ORDER BY key (in its sort direction)
+    rangeEdge isStart kind mv = case (wsOrd sp, mv) of
+      ([(_, desc, nullsFirst)], Just ov) ->
+        let cur = head (keys !! p)
+         in if isNull cur
+              then if isStart then gs else ge
+              else
+                let bound = shift cur ov (if (kind == "preceding") /= desc then -1 else 1)
+                    key x = head (keys !! x)
+                    -- position-space test: does row x sort before the bound?
+                    before x
+                      | isNull (key x) = nullsFirst
+                      | otherwise = let o = compareValues (key x) bound in if desc then o == GT else o == LT
+                    atOrBefore x
+                      | isNull (key x) = nullsFirst
+                      | otherwise = let o = compareValues (key x) bound in if desc then o /= LT else o /= GT
+                 in if isStart then length (takeWhile before [0 .. len - 1]) else length (takeWhile atOrBefore [0 .. len - 1])
+      _ -> if isStart then gs else ge
+    shift v ov sign = case (vDatum v, vDatum ov) of
+      (DInt a, DInt b) -> Value (vType v) (DInt (a + sign * b))
+      (DFloat a, _) -> Value (vType v) (DFloat (a + fromIntegral sign * asDouble ov))
+      _ ->
+        let a = asDec v
+            b = asDec ov
+         in vDec (if sign > 0 then decAddUncapped a b else decAddUncapped a (decNegate b))
+    asDouble x = case vDatum x of
+      DFloat f -> f
+      DInt i -> fromIntegral i
+      DDec d -> read (decRender d)
+      _ -> 0
+    asDec x = case vDatum x of
+      DInt i -> decFromInteger (toInteger i)
+      DDec d -> d
+      _ -> decFromInteger 0
+
+-- | Apply EXCLUDE to a frame, returning the surviving positions in order.
+excluded :: WinSpec -> Int -> Int -> Int -> (Int, Int) -> [Int]
+excluded sp p gs ge (lo, hi) =
+  let ex = case wnFrame sp of
+        Just (_, _, _, e) -> e
+        Nothing -> ""
+      inFrame = [lo .. hi - 1]
+   in case ex of
+        "current" -> filter (/= p) inFrame
+        "group" -> filter (\q -> q < gs || q >= ge) inFrame
+        "ties" -> filter (\q -> q == p || q < gs || q >= ge) inFrame
+        _ -> inFrame

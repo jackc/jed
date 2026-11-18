@@ -69,6 +69,7 @@ data Shape = Shape
   , shOffset :: Maybe Int64
   , shProj :: [Expression]
   , shTouched :: Int
+  , shWindow :: Maybe ([Expression], Int) -- ^ window keys and arguments, function count
   }
 
 -- | A bare-column ORDER BY key: (column ordinal, descending, effective NULLS FIRST).
@@ -301,13 +302,20 @@ pipelineAbove fromNode sh elided topk contradiction =
               u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satAddE subs (satMulE input (fromIntegral (agCount ag)))}
               detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
            in ENode "Aggregate" detail (Est rows rows u) [afterFilter]
+      afterWindow = case shWindow sh of
+        Nothing -> afterAgg
+        Just (es, nf) ->
+          let e = enEst afterAgg
+              rows = eRows e
+              u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList es) rows, uOther = satAddE (satMulE rows (fromIntegral nf)) (subqueryCostList rows es)}
+           in ENode "Window" ("funcs=" ++ show nf) e {eUnits = u} [afterAgg]
       (afterDistinct, distinctInput) =
         if shDistinct sh
           then
-            let input = eRows (enEst afterAgg)
+            let input = eRows (enEst afterWindow)
                 rows = min input (satPowE defaultDistinctValues (length (shProj sh)))
-             in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterAgg))) [afterAgg], Just input)
-          else (afterAgg, Nothing)
+             in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterWindow))) [afterWindow], Just input)
+          else (afterWindow, Nothing)
       afterSort =
         if shOrderCount sh > 0 && not elided
           then
