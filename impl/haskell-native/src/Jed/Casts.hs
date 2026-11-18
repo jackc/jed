@@ -166,6 +166,8 @@ literalValue meter text target = case tKind target of
     -- a literal folds at resolve: its session-zone read is planning work, unmetered
     u <- unmetered m (parseTimestampM (Just m) text True)
     throwR (valueOfTimestamp target u)
+  -- a jsonpath literal compiles at resolve, unmetered (jsonpath.md §7)
+  KJsonpath -> castValue Nothing (vText text) target
   _ -> castValue meter (vText text) target
 
 castPure :: Value -> SqlType -> IO Value

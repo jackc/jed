@@ -157,7 +157,7 @@ build op x y = do
     if isNull xv || isNull yv
       then pure (nullOf rt)
       else do
-        out <- evalOp m op xv yv
+        out <- evalOp (not allConst) m op xv yv
         when (growth op out && not allConst && not (isNull out)) $ scalarInput m (payload out)
         pure out
   where
@@ -165,8 +165,9 @@ build op x y = do
     containerText _ = False
 
 -- | Evaluate one operator over non-NULL operands.
-evalOp :: Meter -> String -> Value -> Value -> IO Value
-evalOp m op xv yv = case vDatum xv of
+-- | (The flag: whether a rendered container member charges its bytes — not for constant operands.)
+evalOp :: Bool -> Meter -> String -> Value -> Value -> IO Value
+evalOp chargeRender m op xv yv = case vDatum xv of
   DJson txt -> jsonTextOp m op txt yv
   DJsonb j -> case op of
     "->" -> pure (maybe (nullOf tJsonb) vJsonb (jsonbStep True j yv))
@@ -200,7 +201,7 @@ evalOp m op xv yv = case vDatum xv of
       Just other -> pure (vText (renderJson other))
     rendered meter c = do
       let t = renderJson c
-      scalarInput meter (fromIntegral (utf8Length t))
+      when chargeRender $ scalarInput meter (fromIntegral (utf8Length t))
       pure (vText t)
 
 jsonOf :: Value -> Json

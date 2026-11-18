@@ -55,6 +55,7 @@ import Jed.Functions (scalarCall, normalizeNamed, callOrigins)
 import Jed.Gen.Costs
 import Jed.JsonCore
 import Jed.Meter
+import Jed.Payload (payload)
 import Jed.Temporal (isClockDate)
 import Jed.Types
 import Jed.Value
@@ -361,7 +362,7 @@ parameter r i context
       if rExplainProbe r
         then pure (mkConst (fromMaybe tUnknown context) (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))))
         else throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
-  | tKind (vType (rArgs r !! (i - 1))) == KUnknown && isNull (rArgs r !! (i - 1)) = do
+  | tKind (vType (rArgs r !! (i - 1))) == KUnknown && isNull (rArgs r !! (i - 1)) && rExplainProbe r = do
       -- an unbound probe parameter (plain EXPLAIN without values): typed by context, value unknown
       let t = fromMaybe tUnknown context
       pure (mkConst t (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i)))) {exNode = NParam i (rArgs r !! (i - 1))}
@@ -371,6 +372,8 @@ parameter r i context
         Just t | isInteger t && isInteger (vType v0) ->
           if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
+        Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
+        Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)
         -- a text-form array parameter binds as the array its context expects
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
         _ -> pure v0
@@ -500,7 +503,7 @@ castExpr r value tn = do
     _ -> do
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
           inputContext
-            | isInteger target || isNullLit value || needsCtx = Just target
+            | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea]) = Just target
             | tKind target == KBool && isIntegerLit value = Just tI32
             | otherwise = Nothing
       operand <- resolve r value inputContext
@@ -511,7 +514,8 @@ castExpr r value tn = do
             then pure (constExpr v)
             else foldWith r (mkConst target (\m -> operation m >> pure v)) {exNode = NAdmitted "cast" [constExpr (nullOf tUnknown)]}
         else
-          if tKind target `elem` [KRange, KArray] && exType operand == target
+          -- a parameter already of the target type is a leaf: no cast node (cost.md §3)
+          if (tKind target `elem` [KRange, KArray] || (isParamSyntax value && tKind target `elem` [KText, KBytea])) && exType operand == target
             then pure operand
             else do
               let from = exType operand
@@ -536,11 +540,19 @@ castExpr r value tn = do
                               | tKind target == KText && (tKind from == KArray || isComposite from) ->
                                   scalarInput m (fromIntegral (utf8Length (renderValue (mZone m) src)))
                               | tKind target == KJson && tKind from == KJsonb -> scalarInput m (jsonRenderedBytes (jsonOf src))
+                              -- the element-wise bytea[] → text[] cast is a growth kernel (cost.md §3)
+                              | fmap tKind (tElement from) == Just KBytea && fmap tKind (tElement target) == Just KText ->
+                                  scalarInput m (payload res) >> guard m
                               | otherwise -> pure ()
                           pure res
-                  foldWith r e {exNode = if foldCastable target then NAdmitted "cast" [operand] else NLeaf}
+                  foldWith r e {exNode = if foldCastable target && not (tKind (exType operand) == KArray && tKind target == KText) then NAdmitted "cast" [operand] else NLeaf}
   where
     foldCastable t = tKind t /= KArray
+
+isParamSyntax :: Expr -> Bool
+isParamSyntax e = case e of
+  Param _ -> True
+  _ -> False
 
 arrayNeedsContext :: [Expr] -> Bool
 arrayNeedsContext vs = all (\v -> isNullLit v || case v of ArrayCtor ws Nothing -> arrayNeedsContext ws; _ -> False) vs
@@ -1050,7 +1062,8 @@ nullIf r [first, second] = do
   throwR (requireComparable (exType y))
   _ <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
   let rt = if isInteger (exType x) && tKind (exType y) == KDecimal then tDecimal else exType x
-  pure . mkExpr rt $ \m -> do
+  -- an admitted node so an index on NULLIF(…) matches it structurally (indexes.md §5.1)
+  pure . (\e -> e {exNode = NAdmitted "nullif" [x, y]}) . mkExpr rt $ \m -> do
     operation m
     xv <- exRun x m
     yv <- exRun y m

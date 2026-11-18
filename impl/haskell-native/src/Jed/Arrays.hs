@@ -5,6 +5,7 @@
 module Jed.Arrays
   ( arrayCtor
   , arrayAccess
+  , growthCharge
   , quantFold
   , quantArray
   , arrayBinary
@@ -30,7 +31,7 @@ import Jed.Meter
 import Jed.Render (renderValue)
 import Jed.Resolve
 import Jed.Utf8 (utf8Length)
-import Jed.Payload (payload)
+import Jed.Payload (payload, valueBytes)
 import Jed.Types
 import Jed.Value
 import Jed.Zone (utcZone)
@@ -84,7 +85,17 @@ arrayCtor r elems ctx = do
       foldWith r . (\x -> x {exConstant = all exConstant parts, exNode = NAdmitted "array" parts}) . mkExpr t $ \m -> do
         operation m
         vs <- mapM (\p -> exRun p m >>= \v -> castValue Nothing v et) parts
-        pure (vArray t (if null vs then arrayEmpty else arrayVector vs))
+        growthCharge m (all exConstant parts) (vArray t (if null vs then arrayEmpty else arrayVector vs))
+
+-- | A growth kernel's output charge (cost.md §3): `scalar_byte × payload(result)` after
+-- construction, guarded, with no reservation; a NULL result or all-constant operands charge nothing.
+growthCharge :: Meter -> Bool -> Value -> IO Value
+growthCharge m allConst v
+  | allConst || isNull v = pure v
+  | otherwise = do
+      scalarInput m (payload v)
+      guard m
+      pure v
 
 -- | a[i], a[i][j], a[m:n] (array.md §6).
 arrayAccess :: Resolver -> Expr -> [Subscript] -> IO Expression
@@ -260,10 +271,11 @@ concatArrays x y xNull yNull = do
     operation m
     xv <- exRun x m
     yv <- exRun y m
-    case kind of
+    res <- case kind of
       "cat" -> arrayCat t xv yv
       "append" -> arrayAppend t xv yv
       _ -> arrayPrepend t xv yv
+    growthCharge m (exConstant x && exConstant y) res
 
 arrayAppend :: SqlType -> Value -> Value -> IO Value
 arrayAppend t a e
@@ -340,7 +352,7 @@ arrayCall r f
       case args of
         [e, a] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 0) (tElement (exType a))
-          pure (Just (call2 (exType a) e' a (\x y -> arrayPrepend (exType a) x y)))
+          pure (Just (growth2 (exType a) e' a (\x y -> arrayPrepend (exType a) x y)))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "array_cat" = do
       args <- argsWith
@@ -349,7 +361,7 @@ arrayCall r f
           let t = if tKind (exType a) == KArray then exType a else exType b
           when (tKind (exType a) == KArray && tKind (exType b) == KArray && tElement (exType a) /= tElement (exType b) && not (maybe False isInteger (tElement (exType a)) && maybe False isInteger (tElement (exType b)))) $
             throwIO (undefinedFunction ("function array_cat(" ++ typeName (exType a) ++ ", " ++ typeName (exType b) ++ ") does not exist"))
-          pure (Just (call2 t a b (arrayCat t)))
+          pure (Just (growth2 t a b (arrayCat t)))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name `elem` ["array_remove", "array_position", "array_positions"] = do
       args <- argsWith
@@ -401,6 +413,13 @@ arrayCall r f
               else do
                 let x = arrOf av
                     same v = (isNull v && isNull fv) || (not (isNull v) && not (isNull fv) && compareValues v fv == EQ)
+                    new = tv {vType = fromMaybe (vType tv) (tElement (exType a))}
+                    matched = [v | v <- arrElems x, same v]
+                -- an amplifier (cost.md §3): the input scan, then the exact output size, before building
+                scalarInput m (payload av)
+                guard m
+                scalarOutput m (payload av + sum [valueBytes new - valueBytes v | v <- matched])
+                guard m
                 pure (vArray (exType a) x {arrElems = [if same v then tv {vType = vType v} else v | v <- arrElems x]})
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "array_to_string" = do
@@ -476,12 +495,18 @@ arrayCall r f
       x <- exRun a m
       y <- exRun b m
       k x y
+    -- a growth kernel (cost.md §3 "scalar_byte"): charges its result's payload unless constant
+    growth2 t a b k = mkExpr t $ \m -> do
+      operation m
+      x <- exRun a m
+      y <- exRun b m
+      k x y >>= growthCharge m (exConstant a && exConstant b)
     binaryArr k = do
       args <- argsWith
       case args of
         [a, e] | tKind (exType a) == KArray -> do
           e' <- adapt e (fArgs f !! 1) (tElement (exType a))
-          pure (Just (call2 (exType a) a e' (\x y -> k x y (exType a))))
+          pure (Just (growth2 (exType a) a e' (\x y -> k x y (exType a))))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
     adapt e syn hint = case (syn, hint) of
       (Lit _ _, Just h) -> resolve r syn (Just h)

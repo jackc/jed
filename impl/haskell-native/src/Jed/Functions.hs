@@ -156,11 +156,14 @@ scalarCall name args origins
             then e
             else
               let widen = tKind (exType e) == KF32 && tKind target == KF64
-               in (mkExpr target $ \m -> do
-                     when widen (operation m)
-                     v <- exRun e m
-                     castPure v target)
-                    {exConstant = exConstant e}
+               in case exFolded e of
+                    -- a folded constant f32 argument widens at plan time (planner.md §3.7)
+                    Just v | widen -> constExpr (if isNull v then nullOf target else vFloat target (floatOf v))
+                    _ -> (mkExpr target $ \m -> do
+                       when widen (operation m)
+                       v <- exRun e m
+                       castPure v target)
+                      {exConstant = exConstant e}
 
 valueBytes :: Value -> Int
 valueBytes v = case vDatum v of

@@ -140,21 +140,26 @@ flipOp = \case
   ">=" -> "<="
   o -> o
 
-boundTerm :: (Int -> Bool) -> Int -> SqlType -> Expression -> Maybe Term
-boundTerm sibling col t e = case exNode e of
+-- | Which operand is the key: a column (unfolded) or, for an expression key, an operand structurally
+-- equal to the index's resolved key expression (indexes.md §5.1).
+type KeyRef = Expression -> Bool
+
+colRef :: Int -> KeyRef
+colRef col x = case exNode x of
+  NColumn i -> i == col && isNothing (exFolded x)
+  _ -> False
+
+boundTerm :: (Int -> Bool) -> KeyRef -> SqlType -> Expression -> Maybe Term
+boundTerm sibling isCol t e = case exNode e of
   NCompare op x y
     | op `elem` ["=", "<", "<=", ">", ">="] ->
         if isCol x && constSource sibling t y
           then Just (Term op y)
           else if isCol y && constSource sibling t x then Just (Term (flipOp op) x) else Nothing
   _ -> Nothing
-  where
-    isCol x = case exNode x of
-      NColumn i -> i == col && isNothing (exFolded x)
-      _ -> False
 
 -- | Walk an AND tree (never an OR) for bound terms on one column.
-termsOn :: (Int -> Bool) -> Int -> SqlType -> [Expression] -> [Term]
+termsOn :: (Int -> Bool) -> KeyRef -> SqlType -> [Expression] -> [Term]
 termsOn sibling col t = concatMap go
   where
     go e = case exNode e of
@@ -166,7 +171,7 @@ keyable :: SqlType -> Bool
 keyable t = tKind t `notElem` [KArray, KRange, KComposite, KRecord, KJson, KJsonb, KJsonpath, KUnknown]
 
 -- | A maximal equality prefix plus an optional range member over key columns (cost.md §3).
-prefixBound :: (Int -> Bool) -> [Expression] -> [(Int, Member)] -> Maybe ([Member], Maybe Member)
+prefixBound :: (Int -> Bool) -> [Expression] -> [(KeyRef, Member)] -> Maybe ([Member], Maybe Member)
 prefixBound sibling cs = go []
   where
     go acc [] = finish acc Nothing
@@ -181,17 +186,21 @@ prefixBound sibling cs = go []
                 else finish acc (if null rs then Nothing else Just m {mTerms = rs})
     finish acc rng = if null acc && isNothing rng then Nothing else Just (acc, rng)
 
-pkMembers :: Int -> Table -> [(Int, Member)]
-pkMembers off t = [(off + c, Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
+pkMembers :: Int -> Table -> [(KeyRef, Member)]
+pkMembers off t = [(colRef (off + c), Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
 
-indexMembers :: Int -> Table -> Index -> Maybe [(Int, Member)]
+indexMembers :: Int -> Table -> Index -> Maybe [(KeyRef, Member)]
 indexMembers off t ix
   | ixKind ix /= 0 = Nothing
-  | otherwise = forM (ixKeys ix) $ \k ->
-      if ikColumn k < 0 then Nothing else Just (off + ikColumn k, Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+  | otherwise = forM (zip [0 ..] (ixKeys ix)) $ \(i, k) ->
+      if ikColumn k >= 0
+        then Just (colRef (off + ikColumn k), Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+        else case drop i (ixKeyExprs ix) of
+          (Just ke : _) -> Just (structEq ke, Member (maybe "?" fst (ikExpr k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+          _ -> Nothing
 
 -- | The first OR/IN conjunct reducing to a pure same-key disjunction, and its clip.
-intervalSet :: (Int -> Bool) -> [Expression] -> Int -> SqlType -> Maybe ([Spec], [Term])
+intervalSet :: (Int -> Bool) -> [Expression] -> KeyRef -> SqlType -> Maybe ([Spec], [Term])
 intervalSet sibling cs col t =
   case [(i, specs) | (i, c) <- zip [0 :: Int ..] cs, isDisjunction c, Just specs <- [reduce c]] of
     ((i, specs) : _) -> Just (specs, concat [termsOn sibling col t [c] | (j, c) <- zip [0 ..] cs, j /= i, isJust (boundTerm sibling col t c)])
@@ -208,9 +217,7 @@ intervalSet sibling cs col t =
       NInSub _ x arr | isKey x && subOk arr -> Just arr
       _ -> Nothing
     subOk arr = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
-    isKey x = case exNode x of
-      NColumn i -> i == col && isNothing (exFolded x)
-      _ -> False
+    isKey = col
     -- a constant array, an outer or sibling column, or (exact element type only) an ARRAY[…] of
     -- constant key sources
     arraySource arr = case (arrayOperand arr, exNode arr) of
@@ -250,7 +257,7 @@ intervalSet sibling cs col t =
 -- | The tuple-set member walk (cost.md §3 "Composite primary keys"): members in key order, each with
 -- its set and clip; a point member continues, the first other member with a set or clip is the final
 -- one. The flag reports that some consumed member has a set (the candidate's existence).
-walkTuple :: (Int -> Bool) -> [Expression] -> [(Int, Member)] -> ([TMember], Bool)
+walkTuple :: (Int -> Bool) -> [Expression] -> [(KeyRef, Member)] -> ([TMember], Bool)
 walkTuple sibling cs = go []
   where
     go acc [] = done acc
@@ -453,7 +460,7 @@ inventory off t ixPreds single sibling wh = case wh of
             _ -> []
           _ -> []
         pkSet = case tblPrimaryKey t of
-          [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs (off + c) (colType (tblColumns t !! c)) of
+          [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs (colRef (off + c)) (colType (tblColumns t !! c)) of
             Just (specs, clip) -> [Candidate AkPkSet "" (BPkSet (snd (head (pkMembers off t))) specs clip) (specsSibling specs clip) off]
             Nothing -> []
           _ -> []

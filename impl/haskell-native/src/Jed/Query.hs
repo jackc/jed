@@ -1799,20 +1799,30 @@ aggResultType name t = case name of
     numericT x = isInteger x || isFloat x || tKind x == KDecimal
 
 accumulate :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> IO AggState
-accumulate m spec st v extra = case agName spec of
+accumulate m spec st v extra = acc0
+  where
+    -- the first decimal fold charges the `+` formula against the zero accumulator (cost.md §3)
+    firstFold t = do
+      when (tKind t == KDecimal) $
+        decimalWork m "+" (decFromInteger 0) (if isInteger (vType v) then decFromInteger (toInteger (intOf v)) else decOf v)
+      castValue Nothing v t
+    acc0 = accumulate' m spec st v extra firstFold
+
+accumulate' :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> (SqlType -> IO Value) -> IO AggState
+accumulate' m spec st v extra firstFold = case agName spec of
   n | n `elem` jsonAggregates -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tUnknown) extra]}
   "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
   "array_agg" -> pure st {asList = asList st ++ [v]}
   _ | isNull v -> pure st
   "sum" -> do
     nv <- case asValue st of
-      Nothing -> castValue Nothing v (agType spec)
+      Nothing -> firstFold (agType spec)
       Just acc -> addValues m (agType spec) acc v
     pure st {asValue = Just nv, asCount = asCount st + 1}
   "avg" -> do
     let sumT = if isFloat (agType spec) then tF64 else if tKind (agType spec) == KInterval then tInterval else tDecimal
     nv <- case asValue st of
-      Nothing -> castValue Nothing v sumT
+      Nothing -> firstFold sumT
       Just acc -> addValues m sumT acc v
     pure st {asValue = Just nv, asCount = asCount st + 1}
   n | n `elem` ["min", "max"] -> case asValue st of
