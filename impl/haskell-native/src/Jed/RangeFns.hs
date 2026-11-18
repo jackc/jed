@@ -11,7 +11,7 @@ import Control.Exception (throwIO)
 import Control.Monad (unless, when)
 import Jed.Ast
 import Jed.AstUtil
-import Jed.Arrays (arrayBinaryOn)
+import Jed.Arrays (arrayBinaryOn, containerOperands)
 import Jed.Casts (castValue, throwR)
 import Jed.Compare
 import Jed.Error
@@ -118,8 +118,7 @@ rangeBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
 rangeBinary r op a b
   | op `notElem` ["@>", "<@", "&&", "<<", ">>", "&<", "&>", "-|-"] = pure Nothing
   | otherwise = do
-      x0 <- resolve r a Nothing
-      y0 <- resolve r b Nothing
+      (x0, y0) <- containerOperands r a b
       let xr = isRange (exType x0)
           yr = isRange (exType y0)
       if not (xr || yr)

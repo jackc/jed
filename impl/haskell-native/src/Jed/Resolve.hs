@@ -384,20 +384,68 @@ parameter' r i context typed
   | otherwise = do
       let v0 = rArgs r !! (i - 1)
       v <- case context of
+        -- an integer context records its width; a value too wide for this occurrence keeps its
+        -- own width here (a widened comparison), and the statement end checks the widest (api.md §5)
         Just t | isInteger t && isInteger (vType v0) ->
-          if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
+          if isNull v0
+            then pure (nullOf t)
+            else do
+              let n = toInteger (intOf v0)
+                  bits ty = case tKind ty of
+                    KI16 -> 16
+                    KI32 -> 32
+                    _ -> 64
+                  need
+                    | n >= -32768 && n <= 32767 = 16
+                    | n >= -2147483648 && n <= 2147483647 = 32
+                    | otherwise = 64
+              forM_ (rMeter r) $ \m -> recordParamWidth m i (bits t) need
+              case valueOfInteger t n of
+                Right v -> pure v
+                Left _ -> throwR (valueOfInteger tI64 n)
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
         Just t | tKind t == KBytea && tKind (vType v0) == KText -> castValue Nothing v0 t
         -- a text-form value binds through the context type's input function
-        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson, KRange] && not (isNull v0) -> castValue Nothing v0 t
+        Just t | tKind (vType v0) == KText && tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KJson] && not (isNull v0) -> castValue Nothing v0 t
         -- an integer or decimal value binds into a float slot (float.md §4)
         Just t | isFloat t && (isInteger (vType v0) || tKind (vType v0) == KDecimal) -> castValue Nothing v0 t
         Just t | isNull v0 && tKind (vType v0) == KUnknown -> pure (nullOf t)
         -- a text-form array parameter binds as the array its context expects
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
+        -- a value of another family for a text parameter is a binding error (api.md §5)
+        Just t | tKind t == KText && tKind (vType v0) `notElem` [KText, KUnknown] && not (isNull v0) ->
+          throwIO (typeMismatch ("parameter $" ++ show i ++ " of type " ++ typeName (vType v0) ++ " does not match type text"))
+        -- a container parameter binds the matching host value or its text form (api.md §5)
+        Just t | tKind t `elem` [KArray, KComposite, KRange] -> bindContainer t v0
         _ -> pure v0
       -- evaluation first checks that every parameter got a type (no partial work after a 42P18)
       pure (mkConst (vType v) (\m -> paramIndexCheck m i >> pure v)) {exNode = NParam i v}
+
+-- | A container parameter's value (api.md §5): a host array has each element coerced to the
+-- element type keeping its shape, a host composite must match the field count and has each field
+-- coerced, a text value reads through the type's input; anything else is 42804.
+bindContainer :: SqlType -> Value -> IO Value
+bindContainer t v
+  | isNull v = pure (nullOf t)
+  | tKind (vType v) `elem` [KText, KUnknown] = literalValue Nothing (textOf v) t
+  | otherwise = element t v
+  where
+    wrong = throwIO (typeMismatch ("parameter value of type " ++ typeName (vType v) ++ " does not match type " ++ typeName t))
+    element ty x
+      | isNull x = pure (nullOf ty)
+      | tKind ty == KArray = case vDatum x of
+          DArray a -> do
+            es <- mapM (element (fromMaybe tUnknown (tElement ty))) (arrElems a)
+            pure (vArray ty a {arrElems = es})
+          _ -> wrong
+      | tKind ty == KComposite = case vDatum x of
+          DRow fs | length fs == length (tFields ty) -> vRow ty <$> zipWithM (\f y -> element (fieldType f) y) (tFields ty) fs
+          _ -> wrong
+      | isInteger ty && isInteger (vType x) = throwR (valueOfInteger ty (toInteger (intOf x)))
+      | tKind ty == KDecimal && isInteger (vType x) = castValue Nothing x ty
+      | isFloat ty && (isInteger (vType x) || tKind (vType x) == KDecimal) = castValue Nothing x ty
+      | tKind ty == tKind (vType x) && tKind ty `notElem` [KArray, KComposite, KRange, KRecord] = castValue Nothing x ty
+      | otherwise = wrong
 
 -- | Column lookup with qualifier rules, ambiguity, LATERAL forbidding and outer correlation.
 lookupName :: Resolver -> [Name] -> IO (Maybe Expression)
@@ -531,7 +579,7 @@ castExpr r value tn = do
     _ -> do
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
           inputContext
-            | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea]) = Just target
+            | isInteger target || isNullLit value || needsCtx || (isParamSyntax value && tKind target `elem` [KText, KBytea, KArray, KRange, KComposite]) = Just target
             | tKind target == KBool && isIntegerLit value = Just tI32
             | otherwise = Nothing
       operand <- resolve r value inputContext
@@ -543,7 +591,7 @@ castExpr r value tn = do
             else foldWith r (mkConst target (\m -> operation m >> pure v)) {exNode = NAdmitted "cast" [constExpr (nullOf tUnknown)]}
         else
           -- a parameter already of the target type is a leaf: no cast node (cost.md §3)
-          if (tKind target `elem` [KRange, KArray] || (isParamSyntax value && tKind target `elem` [KText, KBytea])) && exType operand == target
+          if (tKind target `elem` [KRange, KArray] || (isParamSyntax value && tKind target `elem` [KText, KBytea, KComposite])) && exType operand == target
             then pure operand
             else do
               let from = exType operand
@@ -851,9 +899,14 @@ binaryWritten r op a b filterCtx = do
             -- an integer parameter adopts the other side's integer type (a value outside it is 22003)
             let numericT t = isInteger t || tKind t == KDecimal
                 textInput t = tKind t `elem` [KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KBool, KDecimal, KF32, KF64, KJsonb, KRange]
-                adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target))
-            x' <- if isNullLit a || adopt a b x (exType y) then resolve r a (Just (exType y)) else pure x
-            y' <- if isNullLit b || adopt b a y (exType x') then resolve r b (Just (exType x')) else pure y
+                adopt p other self target = isParam p && not (isParam other) && ((isInteger (exType self) && isInteger target) || (numericT (exType self) && isFloat target) || (tKind (exType self) == KText && textInput target) || tKind target `elem` [KArray, KComposite, KRange])
+                -- an anonymous record does not type a parameter (api.md §5)
+                untypable p other = isParam p && tKind (exType other) == KRecord
+            when (untypable a y || untypable b x) $ throwIO (sqlError "42P18" "could not determine data type of parameter")
+            -- two bare integer parameters with no anchoring type default to i64 (api.md §5)
+            let bothInt = isParam a && isParam b && isInteger (exType x) && isInteger (exType y)
+            x' <- if bothInt then resolve r a (Just tI64) else if isNullLit a || adopt a b x (exType y) then resolve r a (Just (exType y)) else pure x
+            y' <- if bothInt then resolve r b (Just tI64) else if isNullLit b || adopt b a y (exType x') then resolve r b (Just (exType x')) else pure y
             pure (x', y')
           else
             if isNullLit a || (isAdaptable a && not (isAdaptable b) && not (isNullLit b))
@@ -864,6 +917,8 @@ binaryWritten r op a b filterCtx = do
                       | isNullLit a && tKind (exType y) == KInterval && op == "*" = tDecimal
                       | op == "||" && isNullLit a && tKind (exType y) `notElem` [KArray, KJsonb, KBytea] = tText
                       | op == "||" && isStrLit a && tKind (exType y) `notElem` [KArray, KJsonb, KBytea] = tText
+                      -- `||` declares text beside a non-container operand: a parameter there is text
+                      | op == "||" && isParam a && tKind (exType y) `notElem` [KArray, KJsonb, KJson, KBytea, KRange, KComposite] = tText
                       | otherwise = exType y
                 x <- resolve r a (Just ctx)
                 pure (x, y)
@@ -875,16 +930,19 @@ binaryWritten r op a b filterCtx = do
                       | op == "||" && tKind (exType x) == KArray && isNullLit b = Nothing
                       | op == "||" && isNullLit b && tKind (exType x) `notElem` [KArray, KJsonb, KBytea] = Just tText
                       | op == "||" && isStrLit b && tKind (exType x) `notElem` [KArray, KJsonb, KBytea] = Just tText
+                      | op == "||" && isParam b && tKind (exType x) `notElem` [KArray, KJsonb, KJson, KBytea, KRange, KComposite] = Just tText
                       | op == "||" && tKind (exType x) == KArray && isAdaptable b = tElement (exType x)
                       | op == "-" && tKind (exType x) == KJsonb && isAdaptable b = if isIntegerLit b then Nothing else Just tText
                       | isNullLit b || isAdaptable b = Just (exType x)
                       | otherwise = Nothing
                 y <- resolve r b ctx
                 pure (x, y)
-      (x1, y1) <-
-        if isComposite (exType x0) && isComposite (exType y0)
-          then pure (x0, y0)
-          else pure (x0, y0)
+      -- an untyped (NULL-bound) parameter adopts the other operand's type
+      (x1, y1) <- case () of
+        _
+          | isParam a && tKind (exType x0) == KUnknown && tKind (exType y0) `notElem` [KUnknown, KRecord] -> (\x -> (x, y0)) <$> resolve r a (Just (exType y0))
+          | isParam b && tKind (exType y0) == KUnknown && tKind (exType x0) `notElem` [KUnknown, KRecord] -> (,) x0 <$> resolve r b (Just (exType x0))
+          | otherwise -> pure (x0, y0)
       (x, y) <-
         if isFloat (exType x1) && isFloat (exType y1) && exType x1 /= exType y1
           then do

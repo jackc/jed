@@ -44,6 +44,8 @@ callOrigins = map origin
     origin (Lit LDecimal _) = "decimal_literal"
     origin (Lit LString _) = "string_literal"
     origin (Lit LWord "null") = "unknown"
+    -- a bare parameter has no context of its own: it adopts its slot (functions.md §9.1)
+    origin (Param _) = "unknown"
     origin _ = "value"
 
 -- | Bind named and defaulted arguments positionally from the catalog's argument names.
@@ -116,6 +118,10 @@ scalarCall name args origins
       cands <- narrow fallback cands1 0
       when (length cands /= 1) $ throwIO (sqlError "42725" ("function " ++ name ++ " is ambiguous"))
       let (fact, targets) = head cands
+      -- a bound parameter's value must suit the family its slot adopted (api.md §5: 42804)
+      forM_ (zip3 args origins (ffFamilies fact)) $ \(a, o, fam) ->
+        when (o == "unknown" && tKind (exType a) /= KUnknown && not (bindsTo fam (exType a))) $
+          throwIO (typeMismatch ("parameter of type " ++ typeName (exType a) ++ " does not match the " ++ fam ++ " argument of " ++ name))
       if name == "substring" && length (ffFamilies fact) > 1 && ffFamilies fact !! 1 == "text"
         then pure Nothing
         else do
@@ -165,6 +171,15 @@ scalarCall name args origins
                        v <- exRun e m
                        castPure v target)
                       {exConstant = exConstant e}
+
+-- | Whether a bound value of this type binds into a slot of this family.
+bindsTo :: String -> SqlType -> Bool
+bindsTo fam t
+  | fam == "any" || family t == fam = True
+  | fam == "decimal" = isInteger t
+  | fam == "float" = isInteger t || tKind t == KDecimal
+  | tKind t == KText = fam `elem` ["bytea", "uuid", "date", "timestamp", "timestamptz", "interval", "json", "jsonb", "jsonpath"]
+  | otherwise = False
 
 valueBytes :: Value -> Int
 valueBytes v = case vDatum v of

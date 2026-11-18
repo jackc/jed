@@ -161,7 +161,12 @@ runRecord h r = do
     Nothing -> pure []
     Just p | null (trim p) -> pure []
     Just p -> do
-      res <- runSql h ("SELECT " ++ p) []
+      -- an empty host array (`ARRAY[]`) carries no element type: it binds by its context
+      let emptyArrays str = case str of
+            [] -> []
+            ('A' : 'R' : 'R' : 'A' : 'Y' : '[' : ']' : rest) -> "'{}'::text[]" ++ emptyArrays rest
+            (c : rest) -> c : emptyArrays rest
+      res <- runSql h ("SELECT " ++ emptyArrays p) []
       case qrRows res of
         [row] -> pure row
         _ -> failH "parameter expression did not produce one row"

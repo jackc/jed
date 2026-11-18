@@ -700,6 +700,10 @@ jsonCall r f = case fName f of
         _ -> pure (head vs)
   n | n `elem` ["to_json", "to_jsonb"] -> do
     when (length (fArgs f) /= 1) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
+    -- an `any` slot fixes no type: a bare parameter there stays untyped (functions.md §9.1)
+    case head (fArgs f) of
+      Param i -> forM_ (rMeter r) (`markFreeParam` i)
+      _ -> pure ()
     a <- resolve r (head (fArgs f)) Nothing
     a' <- if tKind (exType a) == KUnknown then resolve r (head (fArgs f)) (Just tText) else pure a
     pure . Just $ growthCall (if n == "to_json" then tJson else tJsonb) [a'] $ \m [v] ->

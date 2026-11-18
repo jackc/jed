@@ -25,6 +25,7 @@ module Jed.Meter
   , paramCheck
   , paramIndexCheck
   , markFreeParam
+  , recordParamWidth
   , satMul
   , Probe
   , newProbe
@@ -79,6 +80,7 @@ data Meter = Meter
   , mAffected :: IORef Int64 -- ^ rows a DML statement affected
   , mFrozen :: IORef Int -- ^ > 0: stage switches are ignored (a plan's repeated execution, explain.md §3)
   , mBindTrace :: IORef (Maybe [String]) -- ^ view re-validation: every column binding resolved (views.md §8)
+  , mParamWidth :: IORef (M.Map Int (Int, Int)) -- ^ per integer $N: (widest context bits, bits its value needs) (api.md §5)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -103,6 +105,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef 0
     <*> newIORef 0
     <*> newIORef Nothing
+    <*> newIORef M.empty
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 
@@ -127,7 +130,18 @@ paramCheck m full nargs = do
       untyped i = maybe full (\(u, f) -> u <= f) (M.lookup i use)
   case [i | i <- [1 .. mx], untyped i] of
     (i : _) -> throwIO (sqlError "42P18" ("could not determine data type of parameter $" ++ show i))
-    [] -> when (full && nargs /= mx) $ throwIO (sqlError "42601" ("bind message supplies " ++ show nargs ++ " parameters, but the statement requires " ++ show mx))
+    [] -> do
+      when (full && nargs /= mx) $ throwIO (sqlError "42601" ("bind message supplies " ++ show nargs ++ " parameters, but the statement requires " ++ show mx))
+      -- repeated integer constraints bind at their widest width: the value must fit it (22003)
+      when full $ do
+        widths <- readIORef (mParamWidth m)
+        case [w | (_, (w, need)) <- M.toList widths, need > w] of
+          (w : _) -> throwIO (sqlError "22003" ("i" ++ show w ++ " out of range"))
+          [] -> pure ()
+
+-- | An integer context of $N (api.md §5): its width, and the width the bound value needs.
+recordParamWidth :: Meter -> Int -> Int -> Int -> IO ()
+recordParamWidth m i width need = modifyIORef' (mParamWidth m) (M.insertWith (\_ (w, n) -> (max w width, n)) i (width, need))
 
 -- | A use of $N in a position that gives it no type (a bare select item, an IS NULL operand).
 markFreeParam :: Meter -> Int -> IO ()
@@ -233,10 +247,11 @@ profiledMeter m root = do
   sc <- newIORef 0
   rx <- newIORef []
   pu <- newIORef M.empty
+  pw <- newIORef M.empty
   stage <- newIORef (Just root)
   aff <- newIORef 0
   fz <- newIORef 0
-  pure m {mFrozen = fz, mAccrued = acc, mCeilingHit = hit, mUnmetered = un, mMemUsed = mem, mScalarUsed = sc, mRegexCompiles = rx, mParamUse = pu, mStage = stage, mAffected = aff}
+  pure m {mFrozen = fz, mAccrued = acc, mCeilingHit = hit, mUnmetered = un, mMemUsed = mem, mScalarUsed = sc, mRegexCompiles = rx, mParamUse = pu, mParamWidth = pw, mStage = stage, mAffected = aff}
 
 -- | A plan's executions after its first charge the caller's stage: the rendered nodes keep the
 -- first execution's attribution, their parent the rest (Go's first-checkpoint matching).

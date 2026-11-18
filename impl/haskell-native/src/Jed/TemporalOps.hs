@@ -503,7 +503,10 @@ temporalCall r f = case fName f of
     unless (length args == 2) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
     -- date_part's value slot has several candidates (date, timestamp, timestamptz, interval) and
     -- none is text, so an untyped literal or NULL there is ambiguous (functions.md §9.1)
-    when (n == "date_part" && (tKind (exType (args !! 1)) == KUnknown || strLit (fArgs f !! 1))) $
+    let bareParam e = case e of
+          Param _ -> True
+          _ -> False
+    when (n == "date_part" && (tKind (exType (args !! 1)) == KUnknown || strLit (fArgs f !! 1) || bareParam (fArgs f !! 1))) $
       throwIO (sqlError "42725" "function date_part(unknown, unknown) is not unique")
     src0 <- if tKind (exType (args !! 1)) == KUnknown then resolve r (fArgs f !! 1) (Just tTimestamptz) else pure (args !! 1)
     let sk = tKind (exType src0)

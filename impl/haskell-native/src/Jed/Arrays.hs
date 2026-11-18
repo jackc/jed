@@ -15,6 +15,7 @@ module Jed.Arrays
   , unnestRows
   , concatArrays
   , isNullLiteral
+  , containerOperands
   ) where
 
 import Control.Exception (catch, throwIO)
@@ -201,7 +202,10 @@ quantArray :: Resolver -> String -> Expr -> String -> Expr -> IO Expression
 quantArray r op lhs quant arrE = do
   when (isNullLiteral arrE) $ throwIO (sqlError "42P18" "could not determine polymorphic type because input has type unknown")
   x0 <- resolve r lhs Nothing
-  arr0 <- resolve r arrE Nothing
+  -- `x op ANY ($N)` types $N as the array of x's type (api.md §5)
+  arr0 <- case arrE of
+    Param _ | tKind (exType x0) `notElem` [KUnknown, KRecord] -> resolve r arrE (Just (tArray (exType x0)))
+    _ -> resolve r arrE Nothing
   arr <-
     if tKind (exType arr0) == KArray || tKind (exType x0) == KUnknown
       then pure arr0
@@ -231,9 +235,27 @@ arrayBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
 arrayBinary r op a b
   | op `notElem` ["@>", "<@", "&&"] = pure Nothing
   | otherwise = do
-      x0 <- resolve r a Nothing
-      y0 <- resolve r b Nothing
+      (x0, y0) <- containerOperands r a b
       arrayBinaryOn r op a b x0 y0
+
+-- | Resolve a binary operator's operands; a bare `$N` beside an array, range, or named composite
+-- takes that type (api.md §5).
+containerOperands :: Resolver -> Expr -> Expr -> IO (Expression, Expression)
+containerOperands r a b = do
+  let isP e = case e of
+        Param _ -> True
+        _ -> False
+      container e = tKind (exType e) `elem` [KArray, KRange, KComposite]
+  case (isP a, isP b) of
+    (True, False) -> do
+      y <- resolve r b Nothing
+      x <- resolve r a (if container y then Just (exType y) else Nothing)
+      pure (x, y)
+    (False, True) -> do
+      x <- resolve r a Nothing
+      y <- resolve r b (if container x then Just (exType x) else Nothing)
+      pure (x, y)
+    _ -> (,) <$> resolve r a Nothing <*> resolve r b Nothing
 
 -- | arrayBinary over already-resolved operands (so a caller that resolved them first does not
 -- resolve them again — nested chains would otherwise resolve exponentially).
