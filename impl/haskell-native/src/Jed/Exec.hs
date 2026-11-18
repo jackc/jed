@@ -1044,6 +1044,8 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               ords <- mapM (colIdx t) (conColumns c)
               let cols' = [if j `elem` ords then col {colNotNull = True} else col | (j, col) <- zip [0 ..] cols]
               t' <- rewriteTable t cols' ords (\vs -> pure vs)
+              -- the re-keyed table's indexes are rebuilt over one more scan (as ALTER COLUMN TYPE's)
+              unless (null (tblIndexes t')) $ () <$ scanAll t'
               put t'
             "foreign_key" -> do
               let taken = map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t)
@@ -1093,8 +1095,14 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                     else if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42704" ("constraint \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
         act | act `elem` ["drop_primary_key", "drop_primary_key_cascade"] -> do
           when (null (tblPrimaryKey t)) $ throwIO (sqlError "42704" ("table \"" ++ tname ++ "\" has no primary key"))
-          t' <- rewriteTable t cols [] pure
-          put t'
+          -- a foreign key that resolved to the primary key depends on it: RESTRICT or CASCADE
+          let inbound = fksOnPrimaryKey snap t
+          when (not (null inbound) && act == "drop_primary_key") $
+            throwIO (sqlError "2BP01" ("cannot drop constraint " ++ primaryKeyName tname ++ " on table " ++ tname ++ " because other objects depend on it"))
+          let snapF = snap {snTables = M.map (\c -> c {tblForeignKeys = [fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` inbound]}) (snTables snap)}
+              tF = maybe t id (M.lookup tname (snTables snapF))
+          t' <- rewriteTable tF cols [] pure
+          pure (putTable t' snapF, tname)
         "add_column" -> do
           let Just d = aaColumn a
           when (any ((== "primary_key") . conKind) (cdConstraints d) && not (null (tblPrimaryKey t)) && cdName d `notElem` map colName cols) $
@@ -1173,7 +1181,11 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
             Nothing -> if aaIfExists a then pure (snap, tname) else throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
             Just i -> do
               when (i `elem` tblPrimaryKey t) $ throwIO (featureNotSupported "dropping a primary key column is not implemented yet")
-              dependents <- columnDependents snap t i
+              dependents0 <- columnDependents snap t i
+              -- a view reading the column's owned sequence depends on the column too (views.md §6.2)
+              let ownedSeqs = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+                  seqViews = [viewName v | v <- M.elems (snViews snap), any (\q -> (2, q) `elem` viewDeps v || viewDefaultUses q v) ownedSeqs]
+                  dependents = dependents0 ++ [v | v <- seqViews, v `notElem` dependents0]
               -- a column only an exclusion's WHERE reads is a normal dependency (gist.md §7.1)
               let predOnly = [ix | ix <- tblIndexes t, not (null (ixExclude ix)), all ((/= i) . ikColumn) (ixKeys ix), maybe False (\(_, e) -> mentions n e) (ixPredicate ix)]
               when (not (null predOnly) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
@@ -1221,6 +1233,16 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           unless (null colViews) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
           r0 <- plainResolver ctx
           newT <- resolveType r0 (fromMaybe (plainType "text") (aaType a))
+          -- both sides of a foreign key must stay comparable (constraints.md §6.2 step 5)
+          let fkTypeError fk = throwIO (typeMismatch ("foreign key constraint \"" ++ fkName fk ++ "\" cannot be implemented"))
+          forM_ (tblForeignKeys t) $ \fk -> forM_ (zip (fkLocal fk) (fkReferenced fk)) $ \(l, rc) -> when (l == i) $ do
+            parentT <- if fkParent fk == tname then pure t else maybe (throwIO (undefinedTable ("relation \"" ++ fkParent fk ++ "\" does not exist"))) pure (lookupTable snap (fkParent fk))
+            let rt = if fkParent fk == tname && rc == i then newT else colType (tblColumns parentT !! rc)
+            unless (comparablePair newT rt) (fkTypeError fk)
+          forM_ [(c, fk) | c <- M.elems (snTables snap), fk <- tblForeignKeys c, fkParent fk == tname] $ \(c, fk) ->
+            forM_ (zip (fkLocal fk) (fkReferenced fk)) $ \(l, rc) -> when (rc == i && not (tblName c == tname && l == i)) $ do
+              let lt = colType (tblColumns c !! l)
+              unless (comparablePair lt newT) (fkTypeError fk)
           -- the new type must serve every index and key the column is in
           when (i `elem` tblPrimaryKey t && not (indexable newT)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName newT ++ " is not supported"))
           forM_ (tblIndexes t) $ \ix -> when (any ((== i) . ikColumn) (ixKeys ix)) $ case ixKind ix of

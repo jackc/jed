@@ -20,6 +20,7 @@ module Jed.ForeignKey
   , fksOnIndex
   , fksOnPrimaryKey
   , dropForeignKeys
+  , comparablePair
   ) where
 
 import Control.Exception (throwIO)
