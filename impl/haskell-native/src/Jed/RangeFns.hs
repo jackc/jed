@@ -20,6 +20,7 @@ import Jed.Meter
 import Jed.Resolve (resolve)
 import Jed.Types
 import Jed.Value
+import Jed.Verbose (spellBinary)
 
 isRange :: SqlType -> Bool
 isRange t = tKind t == KRange
@@ -174,7 +175,7 @@ rangeArith op x y
 setNode :: String -> Expression -> Expression -> IO Expression
 setNode op x y = do
   let rt = if isRange (exType x) then exType x else exType y
-  pure . (\e -> e {exNode = NAdmitted "arith" [x, y], exConstant = exConstant x && exConstant y}) . mkExpr rt $ \m -> do
+  pure . (\e -> e {exNode = NAdmitted "arith" [x, y], exConstant = exConstant x && exConstant y, exSpell = Just (spellBinary op x y)}) . mkExpr rt $ \m -> do
     operation m
     xv <- exRun x m
     yv <- exRun y m

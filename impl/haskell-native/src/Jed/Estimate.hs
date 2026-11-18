@@ -43,7 +43,7 @@ module Jed.Estimate
   , Est (..)
   , emptyEst
   , estCost
-  , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra)
+  , ENode (ENodeP, ENode, enLabel, enDetail, enEst, enKids, enProbe, enVerbose, enExtra, enOutput)
   , leafNode
   , requiredInput
   , windowRows
@@ -163,7 +163,7 @@ estLiteral e = case (exFolded e, exNode e) of
 literalValueOf :: Expression -> Maybe Value
 literalValueOf e = case (exFolded e, exNode e) of
   (Just v, _) -> Just v
-  (_, NParam _ v) | tKind (vType v) /= KUnknown -> Just v
+  (_, NParam _ v) | tKind (vType v) /= KUnknown || (isNull v && not (isUnboundParam v)) -> Just v
   _ -> Nothing
 
 -- | How an `= ANY` array operand reads at plan time (estimator.md §7, cost.md §3): a constant array
@@ -310,6 +310,10 @@ predSel e = case exFolded e of
     NAdmitted "isnotnull" _ -> SNot (SFrac fracNullTest)
     NAdmitted "like" _ -> SFrac fracMatch
     NAdmitted "notlike" _ -> SNot (SFrac fracMatch)
+    -- LIKE / ILIKE / regex / SIMILAR resolve as pattern calls: the `match` fact (§7)
+    NCall op [x, y]
+      | op `elem` ["like", "ilike", "~", "~*", "similar"] -> if estIsNull x || estIsNull y then SZero else SFrac fracMatch
+      | op `elem` ["not like", "not ilike", "!~", "!~*", "not similar"] -> if estIsNull x || estIsNull y then SZero else SNot (SFrac fracMatch)
     NColumn _ -> SFrac fracBoolean
     NCall "=any" [_, arr] -> case arrayOperand arr of
       ArrLiteral v | isNull v -> SZero
@@ -800,12 +804,13 @@ data ENode = ENodeP
   , enProbe :: Maybe (IORef Int64) -- ^ EXPLAIN ANALYZE: the node's exclusive actual cost (explain.md §3)
   , enVerbose :: Maybe String -- ^ the VERBOSE detail, when it differs (explain.md §5)
   , enExtra :: [IORef Int64] -- ^ further probes whose work this node owns (a top node's stage)
+  , enOutput :: Maybe String -- ^ a SELECT root's VERBOSE `output=[…]` (rendered for the outermost only)
   }
 
 pattern ENode :: String -> String -> Est -> [ENode] -> ENode
-pattern ENode l d e k <- ENodeP l d e k _ _ _
+pattern ENode l d e k <- ENodeP l d e k _ _ _ _
   where
-    ENode l d e k = ENodeP l d e k Nothing Nothing []
+    ENode l d e k = ENodeP l d e k Nothing Nothing [] Nothing
 {-# COMPLETE ENode #-}
 
 leafNode :: String -> String -> Est -> ENode

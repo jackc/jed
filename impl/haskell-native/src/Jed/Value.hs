@@ -6,6 +6,8 @@ module Jed.Value
   , SqlArr (..)
   , SqlRange (..)
   , nullOf
+  , unboundParam
+  , isUnboundParam
   , isNull
   , vBool
   , vInt
@@ -95,6 +97,14 @@ data Value = Value {vType :: SqlType, vDatum :: Datum}
 
 nullOf :: SqlType -> Value
 nullOf t = Value t DNull
+
+-- | EXPLAIN's probe padding for a parameter given no value (estimator.md §6.1): planned unbound,
+-- unlike a parameter bound to NULL.
+unboundParam :: Value
+unboundParam = nullOf tUnknown {tPrecision = -99}
+
+isUnboundParam :: Value -> Bool
+isUnboundParam v = isNull v && tKind (vType v) == KUnknown && tPrecision (vType v) == -99
 
 isNull :: Value -> Bool
 isNull v = case vDatum v of DNull -> True; _ -> False

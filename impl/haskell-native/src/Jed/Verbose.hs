@@ -41,7 +41,8 @@ spell e = case exFolded e of
       NAdmitted "nullif" xs -> spellCall "nullif" xs
       NAdmitted "coalesce" xs -> spellCall "coalesce" xs
       NAdmitted "array" xs -> "array[" ++ intercalate ", " (map spell xs) ++ "]"
-      NCall n xs -> spellCall n xs
+      NCall n [x, y] | n `elem` binaryCalls -> spellBinary n x y
+      NCall n xs -> spellCall (callName n) xs
       NOuter x -> maybe "outer" id (exSpell x)
       NIn x _ -> spell x ++ " in (…)"
       _ -> "<unprintable>"
@@ -49,6 +50,17 @@ spell e = case exFolded e of
     isColumnNode n = case n of
       NColumn _ -> True
       _ -> False
+
+-- | Operators resolved as calls, printed infix.
+binaryCalls :: [String]
+binaryCalls = ["like", "not like", "ilike", "not ilike", "~", "~*", "!~", "!~*", "similar", "not similar", "@>", "<@", "&&", "->", "->>", "#>", "#>>", "?", "?|", "?&", "@?", "@@", "-", "#-"]
+
+-- | A function's kernel name where it differs from the spelling written (substring → substr).
+callName :: String -> String
+callName n = case n of
+  "substring" -> "substr"
+  "position" -> "strpos"
+  _ -> n
 
 spellBinary :: String -> Expression -> Expression -> String
 spellBinary op a b = "(" ++ spell a ++ " " ++ op ++ " " ++ spell b ++ ")"

@@ -119,7 +119,7 @@ data QCtx = QCtx
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
 -- its WHERE filter, and an INSERT … SELECT source plan as executed.
-data DmlProbes = DmlProbes {dpRoot :: Probe, dpScan :: Probe, dpFilter :: Probe, dpSource :: IORef (Maybe ENode)}
+data DmlProbes = DmlProbes {dpRoot :: Probe, dpScan :: Probe, dpFilter :: Probe, dpFull :: Probe, dpSource :: IORef (Maybe ENode)}
 
 recordDep :: QCtx -> Int -> Name -> IO ()
 recordDep ctx k n = modifyIORef' (qcDeps ctx) ((k, n) :)
@@ -744,8 +744,9 @@ planFrom ctx from = case from of
     (run, node) <- case st of
       SValues rows [] Nothing Nothing -> do
         (_, _, r) <- planValuesRel (if lat then ctx else ctx {qcOuter = Nothing}) rows
+        probe <- newProbe
         let k = fromIntegral (length rows)
-        pure (r, Just (leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})))
+        pure (staged (Just probe) r, Just ((leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})) {enProbe = Just probe}))
       _ -> pure (plRun p, plExplain p)
     pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] run Nothing (maybe [] pure alias) node IS.empty)
   FJoin l r kind on using natural -> planJoin ctx l r kind on using natural
@@ -1770,6 +1771,7 @@ checkWindowClauseExprs sel check = forM_ (windowClauseExprs sel) $ \e -> do
 planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> IO Plan
 planPlain ctx sel rel frame r items names wh jp lim off = do
   probes <- newPipelineProbes
+  topNCap <- newIORef (maxBound :: Int64)
   checkWindowClauseExprs sel (\e -> () <$ resolve r e Nothing)
   let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
   (pr, pf, winStage) <-
@@ -1789,12 +1791,17 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
   projections <- forM items $ \it -> resolveFolded pr (subW (itemExpr it)) Nothing
   let distinct = selDistinct sel && null (selDistinctOn sel)
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
-  orderSyntax <- orderKeyExprs pr items names (selOrder sel)
-  orderKeys <- forM orderSyntax $ \k -> do
+  orderSyntax0 <- orderKeyExprs pr items names (selOrder sel)
+  orderKeys0 <- forM orderSyntax0 $ \k -> do
     e <- resolve pr (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
     pure e
-  when distinct $ forM_ orderSyntax $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+  when distinct $ forM_ orderSyntax0 $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
+  donInfo <- distinctOnPlan pr subW items names sel orderSyntax0 orderKeys0
+  let distinctOn = isJust donInfo
+      (orderSyntax, orderKeys, dirs, dedupN) = case donInfo of
+        Just (sx, ks, ds, n) -> (sx, ks, ds, n)
+        Nothing -> (orderSyntax0, orderKeys0, selOrder sel, 0)
   when (isJust winStage) $ do
     tp <- touched pr
     mapM_ (markTouched r) [i | i <- IS.toList tp, i < length (relBindings rel)]
@@ -1803,16 +1810,17 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     { shWhere = wh
     , shAgg = Nothing
     , shDistinct = distinct
-    , shOrderCount = length (selOrder sel)
+    , shOrderCount = length dirs
     , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
     , shLimit = literalInt lim
     , shOffset = literalInt off
     , shProj = projections
     , shTouched = tch
     , shWindow = winShape
+    , shDistinctOn = if distinctOn then Just (take dedupN orderKeys) else Nothing
     }
   tchAll <- touched r
-  let orderCols = forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
+  let orderCols = if distinctOn then Nothing else forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
         NColumn i | Nothing <- exFolded k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
         _ -> Nothing
       phys = fmap (\(mk, t, preds) -> let sh = mk in choosePhys t preds sh orderCols) physInfo
@@ -1820,13 +1828,14 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         { shWhere = jp >>= pResidual
         , shAgg = Nothing
         , shDistinct = distinct
-        , shOrderCount = length (selOrder sel)
+        , shOrderCount = length dirs
         , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
         , shLimit = literalInt lim
         , shOffset = literalInt off
         , shProj = projections
         , shTouched = 0
         , shWindow = winShape
+        , shDistinctOn = if distinctOn then Just (take dedupN orderKeys) else Nothing
         }
       joinChoice = fmap (\p -> pChoose p joinShape orderCols tchAll) jp
       explainNode = case joinChoice of
@@ -1840,12 +1849,11 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
           OrdPk rv -> Just rv
           OrdIndex _ -> Just False
           OrdNone -> Nothing
-        _ -> pkOrderElided rel (selOrder sel) orderSyntax
+        _ -> if distinctOn then Nothing else pkOrderElided rel (selOrder sel) orderSyntax
       reverseScan = elided == Just True
-      blockingSort = not (null (selOrder sel)) && isNothing elided
+      blockingSort = distinctOn || (not (null (selOrder sel)) && isNothing elided)
       types = map exType projections
       colls = map exColl projections
-      dirs = selOrder sel
       contradiction = whereContradiction wh
       filterE = maybe wh pResidual jp
       passes m = if isJust winStage then pure True else passes0 m
@@ -1864,11 +1872,14 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         Nothing -> source0 m sink
         Just (specs, _) -> do
           rowsRef <- newIORef []
+          countRef <- newIORef (0 :: Int64)
+          cap <- readIORef topNCap
           source0 m $ \vals -> do
             setFrame frame vals
             ok <- passes0 m
-            when ok (modifyIORef' rowsRef (vals :))
-            pure True
+            when ok (modifyIORef' rowsRef (vals :) >> modifyIORef' countRef (+ 1))
+            n <- readIORef countRef
+            pure (n < cap)
           rows <- reverse <$> readIORef rowsRef
           ext <- atStage m (Just (prWindow probes)) (computeWindows m frame specs rows)
           let go [] = pure ()
@@ -1881,9 +1892,33 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
         _ -> if reverseScan then reverseRun rel m sink else relRun rel m sink
+      -- the windowed top-N (window.md §5.2a): a backward window over the PK scan order with a
+      -- LIMIT reads only the first OFFSET+LIMIT survivors
+      windowTopN = case (joinChoice, phys, winStage, elided) of
+        (Nothing, Just ph, Just (specs, _), Just rev)
+          | not distinct && null (selDistinctOn sel) && isJust lim && all bareColumn orderKeys
+          , pullScan ph
+          , all (prefixSafe (phTable ph) rev) specs -> True
+        _ -> False
+      pullScan ph = case cBound (phCand ph) of
+        BFull -> not (cSibling (phCand ph))
+        BPk {} -> True
+        _ -> False
+      prefixSafe t rev sp =
+        let keys = [(i, d, nf) | (k, d, nf) <- wsOrd sp, NColumn i <- [exNode k], isNothing (exFolded k)]
+            bare = length keys == length (wsOrd sp) && all bareColumn (wsPart sp)
+            fullPk = length keys >= length (tblPrimaryKey t)
+            backward = case wsName sp of
+              n | n `elem` ["row_number", "rank", "dense_rank", "lag"] -> True
+              n | n `elem` ["percent_rank", "cume_dist", "ntile", "lead"] -> False
+              _ -> case wnFrame sp of
+                Nothing -> fullPk
+                Just (mode, _, (ek, _, _), _) -> ek `elem` ["preceding", "unbounded_preceding"] || (ek == "current" && (mode == "rows" || fullPk))
+         in null (wsPart sp) && bare && not (null keys) && pkOrder t keys == Just rev && backward
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
+        writeIORef topNCap (if windowTopN then (if skipN > maxBound - limitN then maxBound else skipN + limitN) else maxBound)
         if contradiction
           then pure ()
           else if limitN == 0 && lazy
@@ -1983,7 +2018,10 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                             modifyIORef' acc ((ks, vals, Nothing) :)
                       pure True
                     rows0 <- reverse <$> readIORef acc
-                    sorted <- atStage m (Just (prSort probes)) (sortRows m orderKeys dirs rows0)
+                    sorted0 <- atStage m (Just (prSort probes)) (sortRows m orderKeys dirs rows0)
+                    -- DISTINCT ON keeps each group's first sorted row (grammar.md §11.1); the
+                    -- dedup compare is unmetered
+                    let sorted = if distinctOn then dedupOn dedupN sorted0 else sorted0
                     rows <-
                       if distinct
                         then atStage m (Just (prDistinct probes)) $ do
@@ -2018,6 +2056,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                   _ -> False
         _ -> False
   pure (Plan names types colls (staged (Just (prTop probes)) run) (fmap (attachProbes probes) explainNode) streaming)
+
   where
     reverseRun rl m sink = do
       rows <- collectRel rl m
@@ -2026,6 +2065,62 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
             c <- sink x
             when c (go xs)
       go (reverse rows)
+
+-- | DISTINCT ON over sorted rows: a row survives when its first n keys differ (NULL-safe, by sort
+-- equality) from the previous survivor's.
+dedupOn :: Int -> [([Value], a, b)] -> [([Value], a, b)]
+dedupOn n = go Nothing
+  where
+    go _ [] = []
+    go prev (r@(ks, _, _) : rest) =
+      let k = take n ks
+       in case prev of
+            Just p | and (zipWith same p k) -> go prev rest
+            _ -> r : go (Just k) rest
+    same a b = (isNull a && isNull b) || (not (isNull a) && not (isNull b) && compareValues a b == EQ)
+
+-- | DISTINCT ON planning (grammar.md §11.1): the ON keys resolve like ORDER BY keys; the ORDER BY
+-- keys matching ON keys must lead; unmatched ON keys append as ASC sort keys. Returns the
+-- effective sort (syntax, keys, directions) and the dedup key count.
+distinctOnPlan :: Resolver -> (Expr -> Expr) -> [Item] -> [String] -> Select -> [Expr] -> [Expression] -> IO (Maybe ([Expr], [Expression], [Order], Int))
+distinctOnPlan r subW items names sel orderSyntax orderKeys
+  | null (selDistinctOn sel) = pure Nothing
+  | otherwise = do
+      let rename e = case errCode e of
+            "42P10" -> e {errMessage = replacePrefix "ORDER BY position" "DISTINCT ON position" (errMessage e)}
+            "42702" -> e {errMessage = replacePrefix "ORDER BY" "DISTINCT ON" (errMessage e)}
+            _ -> e
+          replacePrefix a b msg = if take (length a) msg == a then b ++ drop (length a) msg else msg
+      onSyntax <- orderKeyExprs r items names [Order e False Nothing | e <- selDistinctOn sel] `catch` (throwIO . rename)
+      onKeys <- forM onSyntax $ \k -> do
+        e <- resolve r (subW k) Nothing
+        when (tKind (exType e) `elem` [KJson, KJsonpath]) $ throwIO (undefinedFunction ("could not identify an equality operator for type " ++ typeName (exType e)))
+        either throwIO pure (requireComparable (exType e))
+        pure e
+      let ons = zip onSyntax onKeys
+          ords = zip3 orderSyntax orderKeys (selOrder sel)
+          match (sx, ex) (sy, ey) = case (exNode ex, exNode ey) of
+            (NColumn i, NColumn j) | isNothing (exFolded ex), isNothing (exFolded ey) -> i == j
+            _ -> stripParen sx == stripParen sy
+          stripParen e = case e of
+            Paren x -> stripParen x
+            _ -> e
+          matchesOn (sx, ex, _) = any (match (sx, ex)) ons
+          mustMatch = throwIO (sqlError "42P10" "SELECT DISTINCT ON expressions must match initial ORDER BY expressions")
+          -- the leading run of ORDER BY keys matching ON keys; a match after a miss is an error
+          walk [] run _ = pure run
+          walk (o : rest) run missed
+            | matchesOn o = if missed then mustMatch else walk rest (run + 1) False
+            | otherwise = walk rest run True
+      run <- walk ords 0 False
+      let missedAny = run < length ords
+          covered (sx, ex) = any (\(sy, ey, _) -> match (sx, ex) (sy, ey)) ords
+          uncovered = foldl (\acc k -> if covered k || any (match k) acc then acc else acc ++ [k]) [] ons
+      when (missedAny && not (null uncovered)) mustMatch
+      let effSyntax = orderSyntax ++ map fst uncovered
+          effKeys = orderKeys ++ map snd uncovered
+          effDirs = selOrder sel ++ [Order sx False Nothing | (sx, _) <- uncovered]
+      pure (Just (effSyntax, effKeys, effDirs, run + length uncovered))
 
 rowEq :: [Value] -> [Value] -> Bool
 rowEq a b = length a == length b && and (zipWith valuesEqual a b)
@@ -2711,18 +2806,24 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   orderSyntax <- orderKeyExprs pr items names (selOrder sel)
   when (selDistinct sel && null (selDistinctOn sel)) $ forM_ orderSyntax $ \k ->
     unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
-  orderKeys <- forM orderSyntax $ \k -> resolve pr (fullSub k) Nothing
+  orderKeys0 <- forM orderSyntax $ \k -> resolve pr (fullSub k) Nothing
+  donInfo <- distinctOnPlan pr fullSub items names sel orderSyntax orderKeys0
+  let (orderKeys, aggDirs, dedupN) = case donInfo of
+        Just (_, ks, ds, n) -> (ks, ds, n)
+        Nothing -> (orderKeys0, selOrder sel, 0)
+      donKeys = fmap (const (take dedupN orderKeys)) donInfo
   physInfo <- singlePhys ctx rel r wh lim off $ \tch -> Shape
     { shWhere = wh
     , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
     , shDistinct = selDistinct sel
-    , shOrderCount = length (selOrder sel)
+    , shOrderCount = length aggDirs
     , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
     , shLimit = literalInt lim
     , shOffset = literalInt off
     , shProj = projections
     , shTouched = tch
     , shWindow = fmap (\(sps, _) -> (concat [wsPart sp ++ map (\(e, _, _) -> e) (wsOrd sp) ++ wsArgs sp | sp <- sps], length sps)) winStage
+    , shDistinctOn = donKeys
     }
   tchAll <- touched r
   let phys = fmap (\(sh, t, preds) -> choosePhys t preds sh Nothing) physInfo
@@ -2730,13 +2831,14 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         { shWhere = jp >>= pResidual
         , shAgg = Just (AggShape keyExprs (concat [maybe [] pure (agArg sp) ++ maybe [] pure (agFilter sp) | sp <- specs]) (length specs) having)
         , shDistinct = selDistinct sel
-        , shOrderCount = length (selOrder sel)
+        , shOrderCount = length aggDirs
         , shOrderExprs = [k | k <- orderKeys, not (bareColumn k)]
         , shLimit = literalInt lim
         , shOffset = literalInt off
         , shProj = projections
         , shTouched = 0
         , shWindow = fmap (\(sps, _) -> (concat [wsPart sp ++ map (\(e, _, _) -> e) (wsOrd sp) ++ wsArgs sp | sp <- sps], length sps)) winStage
+        , shDistinctOn = donKeys
         }
       joinChoice = fmap (\p -> pChoose p joinShape Nothing tchAll) jp
       explainNode = case joinChoice of
@@ -2858,7 +2960,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
               mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
               pure (Just (ks, gv, ()))
             else pure Nothing
-        sorted <- if null orderKeys then pure kept else atStage m (Just (prSort probes)) (sortRows m orderKeys (selOrder sel) kept)
+        sorted0 <- if null orderKeys then pure kept else atStage m (Just (prSort probes)) (sortRows m orderKeys aggDirs kept)
+        let sorted = if isJust donInfo then dedupOn dedupN sorted0 else sorted0
         let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
             go [] = pure ()
             go ((_, gv, _) : rest) = do
@@ -3773,6 +3876,8 @@ safeConjunct e = case e of
       Param _ -> True
       Paren y -> value y
       Cast (Lit _ _) _ -> True
+      -- a built-in function classified traps = false over safe values (planner.md §3.5)
+      Call f | fName f `elem` nonTrappingFunctions, not (fStar f), null (fOrder f), isNothing (fFilter f), not (fDistinct f) -> all value (fArgs f)
       _ -> False
     literalPattern x = case x of
       Lit LString t -> take 1 (reverse t) /= "\\"
@@ -3796,6 +3901,7 @@ replaceCols f e = case e of
   Unary op x -> Unary op (replaceCols f x)
   Paren x -> Paren (replaceCols f x)
   Cast x t -> Cast (replaceCols f x) t
+  Call fc -> Call fc {fArgs = map (replaceCols f) (fArgs fc)}
   _ -> e
 
 catchSql :: IO a -> (SqlError -> IO a) -> IO a

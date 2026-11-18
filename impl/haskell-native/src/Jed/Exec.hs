@@ -19,7 +19,7 @@ import Data.Int (Int64)
 import Data.Bits (complement, (.&.), (.|.))
 import Data.List (find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
-import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts
@@ -36,8 +36,10 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
-import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling))
-import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits)
+import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling, cKind), AccessKind (..))
+import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits, opNodes, unitsCost)
+import Jed.Join (keyTuple, fnv1a, hashWidth)
+import Jed.Verbose (andChainSpell)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -237,7 +239,7 @@ withStatementE mode ctx0 base recursive ctes primary = do
           pure (c'', w, (cte, Nothing) : acc)
 
 newDmlProbes :: IO DmlProbes
-newDmlProbes = DmlProbes <$> newProbe <*> newProbe <*> newProbe <*> newIORef Nothing
+newDmlProbes = DmlProbes <$> newProbe <*> newProbe <*> newProbe <*> newProbe <*> newIORef Nothing
 
 dmlBody :: Statement -> Bool
 dmlBody = \case
@@ -400,7 +402,11 @@ explain runInner ctx base inner analyze verbose costs lane = do
   out <- forM rows0 $ \(d, n, act) -> do
     chargeN m costRowProduced
     guard m
-    let detail = if verbose then fromMaybe (enDetail n) (enVerbose n) else enDetail n
+    let vd = fromMaybe (enDetail n) (enVerbose n)
+        withOutput x = case enOutput n of
+          Just o -> if x == "-" then o else x ++ "; " ++ o
+          _ -> x
+        detail = if verbose then withOutput vd else enDetail n
         base' = [vInt tI32 (fromIntegral d), vText (enLabel n), vText detail]
         est = [vInt64 (eRows (enEst n)), vInt64 (estCost (enEst n))]
     pure (base' ++ (if costs then est else []) ++ (if analyze then [vInt64 act] else []) ++ (if lane then [vText laneTag] else []))
@@ -415,6 +421,13 @@ attachDml ctas dp src n
   | take 7 (enLabel n) == "Insert ", Just s <- src, [_] <- enKids n = n {enKids = [s]}
   | ctas, Just s <- src = s
   | any (\p -> take (length p) (enLabel n) == p) ["Update ", "Delete "] = n {enKids = map target (enKids n)}
+  | take 6 (enLabel n) == "Merge " = case enKids n of
+      (loop : rest) ->
+        let loop' = case enKids loop of
+              [srcK, scanK] -> loop {enProbe = Just (dpFilter dp), enKids = [fromMaybe srcK src, scanK {enProbe = Just (dpScan dp)}]}
+              _ -> loop {enProbe = Just (dpFilter dp)}
+         in n {enKids = loop' : [k {enProbe = Just (dpFull dp)} | k <- rest]}
+      [] -> n
   | otherwise = n
   where
     target k
@@ -447,7 +460,7 @@ explainLane ctx inner
       SWith {} -> pure "deferred"
       SSetOp {} -> pure "deferred"
       _ | isQueryStatement inner -> do
-            p <- unmetered (qcMeter ctx) (planStatement ctx {qcArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)} inner)
+            p <- unmetered (qcMeter ctx) (planStatement ctx {qcArgs = qcArgs ctx ++ replicate 64 unboundParam} inner)
             pure (if plStreaming p then "streaming" else "buffered")
       _ -> pure "buffered"
 
@@ -465,7 +478,7 @@ advancesSequence = \case
 explainNode :: QCtx -> Statement -> IO (Maybe ENode)
 explainNode ctx inner = do
   -- parameters without values are planned unbound (estimator.md §6.1 probe)
-  let probeArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)
+  let probeArgs = qcArgs ctx ++ replicate 64 unboundParam
       pctx = ctx {qcArgs = probeArgs}
   if isCtas inner
     then do
@@ -3249,10 +3262,59 @@ mergeRun explainOnly ctx0 snap st = do
       scored = estimateCandidates t preds cands (Just onE) False
       probe = fst (foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored)
       fullScan = head (inventory 0 t preds True (const False) Nothing)
+      -- NOT MATCHED BY SOURCE reads the rows the target shows: through a view, the §9.3 selected
+      -- scan under the view's WHERE (estimator.md §9.4)
+      (sourceScan, sourceFilterEst) = case viewTgt of
+        Nothing -> (fullScan, Nothing)
+        Just w ->
+          let vc = inventory 0 t preds True (const False) (Just w)
+              (c, fe) = foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) (estimateCandidates t preds vc (Just w) False)
+           in (c, Just (w, fe))
       bySource = any ((== "source") . mcKind) clauses
+      -- the hash form (merge.md §3): a full-scan probe, a structurally non-trapping join condition,
+      -- and target = source equalities over one keyable type, in conjunct order
+      conj = conjunctsOf onE
+      leafOk x = case (exFolded x, exNode x) of
+        (Just _, _) -> True
+        (_, NColumn _) -> True
+        _ -> False
+      leafSafe c = case exNode c of
+        NCompare op x y -> op `elem` ["=", "<>"] && leafOk x && leafOk y
+        _ -> False
+      keyOf c = case exNode c of
+        NCompare "=" x y | NColumn a <- exNode x, NColumn b <- exNode y, isNothing (exFolded x), isNothing (exFolded y), exType x == exType y, keyable (exType x) ->
+          if a < n && b >= o then Just (a, b, exType x, exStats x) else if b < n && a >= o then Just (b, a, exType x, exStats y) else Nothing
+        _ -> Nothing
+      keyable ty = tKind ty `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath] && (tKind ty `notElem` [KArray, KRange] || maybe False (\e -> tKind e `notElem` [KComposite, KRecord, KJson, KJsonb, KJsonpath, KArray]) (tElement ty))
+      hashKeys = [k | Just k <- map keyOf conj]
+      hashEligible = cKind probe == AkFull && all leafSafe conj && not (null hashKeys)
+      keyWidth (_, _, ty, stats) = let w = hashWidth ty in if fixedWidth ty > 0 && tKind ty `notElem` [KText, KBytea, KDecimal] then w else maybe w id (stats >>= stWidth)
+      probeEstOf sEst' =
+        let rs = eRows sEst'
+            repeatE e = Est (satMulE (eRows e) rs) (satMulE (eLogical e) rs) (repeatUnits rs (eUnits e))
+         in repeatE (snd (foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored))
+      -- (nested units, hash units, matched pairs) over a source estimate (estimator.md §9.4)
+      loopUnits sEst' =
+        let pEst = probeEstOf sEst'
+            fE = scanEstimate t preds fullScan
+            rs = eRows sEst'
+            mRows = eRows pEst
+            kN = fromIntegral (length hashKeys)
+            w = foldl satAddE 0 (map keyWidth hashKeys)
+            nested = addUnits (eUnits sEst') (eUnits pEst)
+            hashed = addUnits (addUnits (eUnits sEst') (eUnits fE)) noUnits {uOther = satAddE (satMulE (eRows fE) w) (satAddE (satMulE rs w) (satMulE mRows (satAddE (satMulE 4 kN) w))), uOps = satMulE (opNodes onE) mRows}
+         in (nested, hashed, mRows)
+      sourceSelect = SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [mrgSource st] [] Nothing [] [] False)
+  useHash <-
+    if hashEligible
+      then do
+        spNoCte <- unmetered m (planStatement ctx {qcCtes = M.empty} sourceSelect) `catch` (\(_ :: SqlError) -> unmetered m (planStatement ctx sourceSelect))
+        let (nu, hu, _) = loopUnits (maybe emptyEst enEst (plExplain spNoCte))
+        pure (unitsCost hu < unitsCost nu)
+      else pure False
   if explainOnly
     then do
-      sp <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [mrgSource st] [] Nothing [] [] False))
+      sp <- planStatement ctx sourceSelect
       sourceNode <- maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain sp)
       tch <- case tsView sc of
         Just vt -> readIORef (vtTouched vt)
@@ -3270,25 +3332,45 @@ mergeRun explainOnly ctx0 snap st = do
           scanRep = repeatE (scanEstimate t preds probe)
           outerDetail = unwords [if w == "join" then "outer" else w | w <- words (candidateDetail probe {cSibling = False})]
           scanNode = leafNode ("Scan " ++ tname) (outerDetail ++ touchedNote) scanRep
-          loop = ENode "Nested Loop" ("left; on:conjuncts=" ++ show (length (conjunctsOf onE))) (Est (eRows probeEst) (eLogical probeEst) (addUnits sEst' (eUnits probeEst))) [sourceNode, scanNode]
+          (_, hashU, mRows) = loopUnits sEst
+          onNote = "on:conjuncts=" ++ show (length (conjunctsOf onE))
+          onVerbose = "on=" ++ andChainSpell (conjunctsOf onE)
+          loop
+            | useHash =
+                let keysNote = "left; keys=" ++ show (length hashKeys) ++ "; "
+                 in (ENode "Hash Join" (keysNote ++ onNote) (Est mRows mRows hashU) [sourceNode, leafNode ("Scan " ++ tname) ("Full scan" ++ touchedNote) (scanEstimate t preds fullScan)]) {enVerbose = Just (keysNote ++ onVerbose)}
+            | otherwise = (ENode "Nested Loop" ("left; " ++ onNote) (Est (eRows probeEst) (eLogical probeEst) (addUnits sEst' (eUnits probeEst))) [sourceNode, scanNode]) {enVerbose = Just ("left; " ++ onVerbose)}
           sEst' = eUnits sEst
-          fullE = scanEstimate t preds fullScan
-          fullNode = leafNode ("Scan " ++ tname) ("Full scan" ++ touchedNote) fullE
+          scanE = scanEstimate t preds sourceScan
+          scanLeaf = leafNode ("Scan " ++ tname) (candidateDetail sourceScan ++ touchedNote) scanE
+          (fullE, fullNode) = case sourceFilterEst of
+            Nothing -> (scanE, scanLeaf)
+            Just (w, fe) -> (fe, ENode "Filter" ("conjuncts=" ++ show (length (conjunctsOf w))) fe [scanLeaf])
           rootRows = if bySource then satAddE rs (eRows fullE) else rs
           rootUnits = if bySource then addUnits (eUnits (enEst loop)) (eUnits fullE) else eUnits (enEst loop)
       pure (Left (ENode ("Merge " ++ tname) ("when=" ++ show (length whens)) (Est rootRows rootRows rootUnits) (loop : [fullNode | bySource])))
-    else Right <$> mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef
+    else do
+      -- under EXPLAIN ANALYZE the source runs as the rendered SELECT * plan (its probes attribute
+      -- the source's work; its root charges each source row's row_produced)
+      source <- case qcProbes ctx of
+        Just dp -> do
+          sp <- planStatement ctx sourceSelect
+          writeIORef (dpSource dp) (plExplain sp)
+          pure (\sink -> plRun sp m sink)
+        Nothing -> pure (\sink -> relRun rel m (\row -> charge m costRowProduced >> guard m >> sink row))
+      Right <$> mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef (if useHash then Just [(a, b, ty) | (a, b, ty, _) <- hashKeys] else Nothing)
 
-mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef = do
+mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef hashForm = do
   let tname = tblName t
       n = length (tblColumns t)
       snap = qcSnapshot ctx
+      loopStage = fmap dpFilter (qcProbes ctx)
+      probeStage = fmap dpScan (qcProbes ctx)
+      fullStage = fmap dpFull (qcProbes ctx)
   -- phase 1: the matching pass
   runInits ctx m
   srcRef <- newIORef []
-  relRun rel m (\row -> do
-    charge m costRowProduced
-    guard m
+  source (\row -> do
     modifyIORef' srcRef (row :)
     pure True)
   srcRows <- reverse <$> readIORef srcRef
@@ -3325,18 +3407,45 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
               vals <- gen (Just (map fst (mcAssigns c))) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
               validateRow ctx t vals
               modifyIORef' actsRef (MUpd old key vals (map fst (mcAssigns c)) srcRow :)
+  -- the hash form builds over one full target scan before the first source row (merge.md §3)
+  table <- case hashForm of
+    Nothing -> pure Nothing
+    Just keys -> do
+      entries <- atStage m probeStage (runAccess m t fullScan)
+      built <- fmap catMaybes . forM entries $ \e -> do
+        vals <- atStage m probeStage $ do
+          chargeN m costStorageRowRead
+          guard m
+          tableRowValues t e
+        k <- atStage m loopStage (keyTuple m costHashBuild [(vals !! a, ty) | (a, _, ty) <- keys])
+        pure (fmap (\bytes -> (fnv1a bytes, [(bytes, e, vals)])) k)
+      pure (Just (keys, M.fromListWith (flip (++)) built))
   forM_ srcRows $ \srcRow -> do
     guard m
     setFrame fBoth (bothRow tgtNulls srcRow)
-    entries <- runAccess m t probe
+    candidates <- case table of
+      Nothing -> do
+        entries <- atStage m probeStage (runAccess m t probe)
+        forM entries $ \e -> do
+          vals <- atStage m probeStage $ do
+            chargeN m costStorageRowRead
+            guard m
+            tableRowValues t e
+          pure (e, vals)
+      Just (keys, tbl) -> atStage m loopStage $ do
+        let both = bothRow tgtNulls srcRow
+        k <- keyTuple m costHashProbe [(both !! b, ty) | (_, b, ty) <- keys]
+        case k of
+          Nothing -> pure []
+          Just bytes -> fmap catMaybes . forM (M.findWithDefault [] (fnv1a bytes) tbl) $ \(eb, e, vals) -> do
+            guard m
+            chargeN m (costHashProbe * fromIntegral (max 1 (min (B.length eb) (B.length bytes))))
+            pure (if eb == bytes then Just (e, vals) else Nothing)
     anyMatch <- newIORef False
-    forM_ entries $ \e -> do
-      chargeN m costStorageRowRead
-      guard m
-      vals <- tableRowValues t e
+    forM_ candidates $ \(e, vals) -> do
       let frames = setFrame fBoth (bothRow vals srcRow)
       frames
-      v <- exRun onE m
+      v <- atStage m loopStage (exRun onE m)
       when (truthy v) $ do
         writeIORef anyMatch True
         modifyIORef' matchedKeys (S.insert (eKey e))
@@ -3348,11 +3457,12 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
       forM_ c $ \cl -> act cl Nothing srcRow (setFrame fSrc srcRow)
   when (any ((== "source") . mcKind) clauses) $ do
     mk <- readIORef matchedKeys
-    entries <- runAccess m t fullScan
+    entries <- atStage m fullStage (runAccess m t sourceScan)
     forM_ entries $ \e -> do
-      chargeN m costStorageRowRead
-      guard m
-      vals <- tableRowValues t e
+      vals <- atStage m fullStage $ do
+        chargeN m costStorageRowRead
+        guard m
+        tableRowValues t e
       setFrame fTgt vals
       shown <- maybe (pure True) (\w -> truthy <$> exRun w m) viewTgt
       unless (S.member (eKey e) mk || not shown) $ do

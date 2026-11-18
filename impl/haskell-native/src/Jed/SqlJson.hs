@@ -19,7 +19,7 @@ import Control.Exception (catch, throwIO)
 import Control.Monad (forM, unless, when)
 import Data.Char (toUpper)
 import Data.Int (Int64)
-import Data.List (isPrefixOf)
+import Data.List (intercalate, isPrefixOf)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Ast hiding (Item)
 import Jed.Casts (castValue, literalValue, throwR)
@@ -39,6 +39,8 @@ import Jed.Resolve (resolve, resolveType)
 import Jed.Types
 import Jed.Utf8 (decode)
 import Jed.Value
+import Jed.Verbose (quoteExplain, spell)
+import Jed.JsonPath (renderPath)
 import qualified Data.ByteString as B
 
 -- | A resolved PASSING value: how its value becomes a jsonpath item (§5.4).
@@ -138,7 +140,28 @@ queryFn r j = do
   onError <- resolveBehavior r (jsOnError j) (if kind == "json_exists" then "false" else "null") rt (jsReturning j)
   let names = map jpName (jsPassing j)
       constant = all exConstant (ctx : map bindExpr binds)
-  pure . mkExpr rt $ \m -> do
+      -- EXPLAIN VERBOSE (explain.md §5): the resolved RETURNING type, wrapper/quotes, and ON
+      -- EMPTY / ON ERROR behaviors, semantic defaults included
+      beh b = maybe (behWord (map toLowerC (rbKind b))) (\e -> "default " ++ spell e) (rbDefault b)
+      behWord k = case k of
+        "object" -> "empty object"
+        "array" -> "empty array"
+        _ -> k
+      toLowerC c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+      bindSpell b = case b of
+        _ -> spell (bindExpr b)
+      ident n = if not (null n) && all (\c -> (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') n && not (head n >= '0' && head n <= '9') then n else "\"" ++ concatMap (\c -> if c == '"' then "\"\"" else [c]) n ++ "\""
+      passingS = if null binds then "" else " passing " ++ intercalate ", " [bindSpell b ++ " as " ++ ident n | (b, n) <- zip binds names]
+      wrapperS = case jsWrapper j of
+        "unconditional" -> "with unconditional array wrapper"
+        "conditional" -> "with conditional array wrapper"
+        _ -> "without array wrapper"
+      tailS = case kind of
+        "json_exists" -> " " ++ beh onError ++ " on error"
+        "json_value" -> " returning " ++ typeName rt ++ " " ++ beh onEmpty ++ " on empty " ++ beh onError ++ " on error"
+        _ -> " returning " ++ typeName rt ++ " " ++ wrapperS ++ (if jsOmitQuotes j then " omit quotes on scalar string" else " keep quotes on scalar string") ++ " " ++ beh onEmpty ++ " on empty " ++ beh onError ++ " on error"
+      spelled = kind ++ "(" ++ spell ctx ++ ", " ++ quoteExplain (renderPath jp) ++ passingS ++ tailS ++ ")"
+  pure . (\e -> e {exSpell = Just spelled}) . mkExpr rt $ \m -> do
     operation m
     cv <- exRun ctx m
     if isNull cv
@@ -302,7 +325,8 @@ resolvePassing r ps = forM ps $ \p -> do
         _ -> Nothing
   e <- resolve r (jpValue p) hint
   let t = exType e
-      toJsonb = mkExpr tJsonb (\m -> exRun e m >>= \v -> if isNull v then pure (nullOf tJsonb) else Value tJsonb . DJsonb <$> jsonbImage m v)
+      asJsonb x = x {exSpell = Just ("cast(" ++ spell e ++ " as jsonb)")}
+      toJsonb = asJsonb (mkExpr tJsonb (\m -> exRun e m >>= \v -> if isNull v then pure (nullOf tJsonb) else Value tJsonb . DJsonb <$> jsonbImage m v))
   case jpEncoding p of
     Just enc -> do
       unless (tKind t == KBytea) $ throwIO (sqlError "42804" "JSON ENCODING clause is only allowed for bytea input type")
@@ -313,7 +337,7 @@ resolvePassing r ps = forM ps $ \p -> do
       | tKind t == KBytea && jpFormat p -> pure (BindBytea e)
       | tKind t `elem` [KUnknown, KJsonb] -> pure (BindItem e)
       | tKind t == KJson || (tKind t == KText && jpFormat p) ->
-          pure (BindJsonb (mkExpr tJsonb (\m -> exRun e m >>= \v -> if isNull v then pure (nullOf tJsonb) else castValue Nothing v tJsonb)))
+          pure (BindJsonb (asJsonb (mkExpr tJsonb (\m -> exRun e m >>= \v -> if isNull v then pure (nullOf tJsonb) else castValue Nothing v tJsonb))))
       | jpFormat p -> pure (BindJsonb toJsonb)
       | tKind t `elem` [KBool, KText, KDecimal, KF32, KF64] || isInteger t -> pure (BindItem e)
       | tKind t `elem` [KDate, KTimestamp, KTimestamptz] -> throwIO (featureNotSupported "a date/time PASSING value is not supported yet")

@@ -62,6 +62,7 @@ import Jed.Payload (payload)
 import Jed.Temporal (isClockDate)
 import Jed.Types
 import Jed.Value
+import Jed.Verbose (spell, spellBinary)
 import Jed.Collation
 import Jed.Env
 import Jed.Zone (utcZone)
@@ -927,7 +928,7 @@ binaryWritten r op a b filterCtx = do
                       operation m
                       v <- exRun e m
                       if isNull v then pure (nullOf tText) else castValue (Just m) v tText)
-                    {exConstant = exConstant e}
+                    {exConstant = exConstant e, exSpell = Just ("cast(" ++ spell e ++ " as text)")}
           eitherText = isText x0 || isText y0
       (x, y) <-
         if eitherText && not (tKind (exType x0) == KText && tKind (exType y0) == KText) && tKind (exType x0) /= KArray && tKind (exType y0) /= KArray
@@ -937,7 +938,7 @@ binaryWritten r op a b filterCtx = do
       unless (bytes || (tKind (exType x) == KText && tKind (exType y) == KText)) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
       let rt = if bytes then tBytea else tText
-      pure . mkExpr rt $ \m -> do
+      pure . (\e -> e {exSpell = Just (spellBinary "||" x y)}) . mkExpr rt $ \m -> do
         operation m
         xv <- exRun x m
         if isNull xv
@@ -986,7 +987,7 @@ binaryWritten r op a b filterCtx = do
                           "/" -> decDiv dx dy
                           _ -> decMod dx dy
                         pure (vDec d)
-      foldWith r e {exNode = NAdmitted "arith" [x, y]}
+      foldWith r e {exNode = NAdmitted "arith" [x, y], exSpell = Just (spellBinary op x y)}
 
 envCollationM :: Meter -> String -> Result (Maybe Collation)
 envCollationM _ "C" = Right Nothing
@@ -1212,7 +1213,7 @@ conditional r input arms otherwise' context = do
                 Just s -> if isNull cv || isNull s then pure False else (== EQ) <$> compareM m s cv
               if matches then exRun res m >>= \v -> castValue Nothing v selected else loop rest
         loop (zip conds results)
-  foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds results] ++ [other])}
+  foldWith r e {exNode = NAdmitted "case" (maybe [] pure inp ++ concat [[c, res] | (c, res) <- zip conds results] ++ [other]), exSpell = Just ("(case" ++ maybe "" (\i -> " " ++ spell i) inp ++ concat [" when " ++ spell c ++ " then " ++ spell res | (c, res) <- zip conds results] ++ " else " ++ spell other ++ " end)")}
   where
     go [] rt cs rs = pure (reverse cs, reverse rs, rt)
     go ((cond, res) : rest) rt cs rs = do

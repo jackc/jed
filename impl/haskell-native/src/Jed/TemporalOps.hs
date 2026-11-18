@@ -30,6 +30,7 @@ import Jed.Resolve (resolve)
 import Jed.Temporal
 import Jed.Types
 import Jed.Value
+import Jed.Verbose (spellBinary)
 import Jed.Zone
 import Jed.Env (envZone, Environment (..))
 import qualified Data.ByteString as B
@@ -277,7 +278,7 @@ temporalOp op x y
     xt = exType x
     yt = exType y
     isTemporal t = tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]
-    node rt k = pure . Just . (\e -> e {exNode = NAdmitted "arith" [x, y], exConstant = exConstant x && exConstant y}) . mkExpr rt $ \m -> do
+    node rt k = pure . Just . (\e -> e {exNode = NAdmitted "arith" [x, y], exConstant = exConstant x && exConstant y, exSpell = Just (spellBinary op x y)}) . mkExpr rt $ \m -> do
       operation m
       a <- exRun x m
       b <- exRun y m

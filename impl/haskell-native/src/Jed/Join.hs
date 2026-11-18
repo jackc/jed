@@ -10,6 +10,10 @@ module Jed.Join
   , Prepared (..)
   , Choice (..)
   , prepareJoin
+  , nonTrappingFunctions
+  , keyTuple
+  , fnv1a
+  , hashWidth
   ) where
 
 import Control.Monad (foldM, forM, forM_, unless, when)
@@ -19,6 +23,7 @@ import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Data.List (sortBy, sortOn)
+import Jed.Verbose (andChainSpell)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Ord (comparing)
@@ -130,7 +135,25 @@ pushSafe e = case exFolded e of
     NCompare op x y -> op `elem` ["=", "<>", "<", "<=", ">", ">="] && valueSafe x && valueSafe y
     NAdmitted k os | k `elem` ["isnull", "isnotnull", "distinct", "notdistinct"] -> all valueSafe os
     NColumn _ -> True
-    _ -> False
+    -- a proven LIKE (planner.md §3.5): a plan-time literal pattern that is NULL or has no unpaired
+    -- trailing escape; an unbound parameter is never proven
+    NCall op [x, p] | op `elem` ["like", "not like", "ilike", "not ilike"] -> valueSafe x && provenPattern p
+    _ -> tKind (exType e) == KBool && valueSafe e
+  where
+    provenPattern p = case (exFolded p, exNode p) of
+      (Just v, _) -> patternOk v
+      (_, NParam _ v) | not (isUnboundParam v) -> patternOk v
+      _ -> False
+    patternOk v
+      | isNull v = True
+      | otherwise = case vDatum v of
+          DText t -> pairs t
+          _ -> False
+    pairs t = case t of
+      [] -> True
+      ('\\' : _ : rest) -> pairs rest
+      ['\\'] -> False
+      (_ : rest) -> pairs rest
 
 -- | Global column slots an expression reads (Nothing when it has an outer reference or subquery).
 columnSlots :: Expression -> Maybe [Int]
@@ -345,15 +368,23 @@ relationNode env tch l acc est =
       pushedNote = case lPushed l of
         [] -> ""
         ps -> "; filter:conjuncts=" ++ show (length ps)
+      pushedVerbose = case lPushed l of
+        [] -> ""
+        ps -> "; filter=" ++ andChainSpell ps
    in case liBase (lIn l) of
-        Just t -> leafNode ("Scan " ++ tblName t) (candidateDetail (acCand acc) ++ (if touchedN > 0 then "; touched=" ++ show touchedN else "") ++ pushedNote) est
+        Just t ->
+          let base = candidateDetail (acCand acc) ++ (if touchedN > 0 then "; touched=" ++ show touchedN else "")
+           in (leafNode ("Scan " ++ tblName t) (base ++ pushedNote) est) {enVerbose = Just (base ++ pushedVerbose)}
         Nothing ->
-          let detail = case (lPushed l, liKind (lIn l), liBody (lIn l)) of
+          let detailWith f = case (lPushed l, liKind (lIn l), liBody (lIn l)) of
                 ([], LCatalog, Just b) -> enDetail b
-                (ps, LCatalog, Just b) -> enDetail b ++ "; filter:conjuncts=" ++ show (length ps)
+                (ps, LCatalog, Just b) -> enDetail b ++ "; " ++ f ps
                 ([], _, _) -> "-"
-                (ps, _, _) -> "filter:conjuncts=" ++ show (length ps)
-           in if liKind (lIn l) == LCatalog then ENode (liLabel (lIn l)) detail est [] else if liKind (lIn l) `elem` [LSrf, LCte]
+                (ps, _, _) -> f ps
+              detail = detailWith (\ps -> "filter:conjuncts=" ++ show (length ps))
+              vdetail = detailWith (\ps -> "filter=" ++ andChainSpell ps)
+              withV n = n {enVerbose = Just vdetail}
+           in withV $ if liKind (lIn l) == LCatalog then ENode (liLabel (lIn l)) detail est [] else if liKind (lIn l) `elem` [LSrf, LCte]
                 then ENode (if liKind (lIn l) == LSrf then maybe (liLabel (lIn l)) enLabel (liBody (lIn l)) else liLabel (lIn l)) detail est []
                 else ENode (liLabel (lIn l)) detail est (maybe [] pure (liBody (lIn l)))
   where
@@ -371,7 +402,7 @@ treeEstimate env tch st topN = go (length (sOrder st))
     go 1 =
       let o = head (sOrder st)
           acc = head (sAccess st)
-          e = if whereContradiction (evResWhere env) then emptyEst else relationEst env (leaves !! o) acc
+          e = relationEst env (leaves !! o) acc
        in (e, withProbe (evLeafProbes env !! o) (relationNode env tch (leaves !! o) acc e))
     go k =
       let (outerE, outerN) = go (k - 1)
@@ -433,11 +464,10 @@ treeEstimate env tch st topN = go (length (sOrder st))
           rootE = Est delivered fullLogical rootUnits
           innerNode = withProbe (evLeafProbes env !! innerO) (relationNode env tch innerLeaf acc innerE)
           label = if stAlg step == AlgHash then "Hash Join" else "Nested Loop"
-          detail =
-            stepKind
-              ++ (if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else "")
-              ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
-       in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1))})
+          keysNote = if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else ""
+          detail = stepKind ++ keysNote ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
+          vdetail = stepKind ++ keysNote ++ (if null resOns then "" else "; on=" ++ andChainSpell (concatMap conjunctsOf resOns))
+       in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1)), enVerbose = Just vdetail})
     -- selectivity uses the residual ON (estimator.md §8.3)
     evResOnFull i = evResOn env !! i
 
@@ -606,10 +636,12 @@ choose env sh orderKeys tch =
         | n >= 3 && any isIsland (segments env) = nway
         | otherwise = fixedState
       isIsland = either (const False) (const True)
+      -- a WHERE contradiction estimates every candidate at zero, so the first enumerated wins
+      contradicted = whereContradiction (evResWhere env)
       finalCost st =
         let pk = joinPkOrderedFor st
             (_, node) = treeEstimate env tch st (Just (sh, pk))
-         in (estCost (enEst (pipelineAbove node sh (pk || False) (if pk then Nothing else topKFor OrdNone sh) False)), pk)
+         in (if contradicted then 0 else estCost (enEst (pipelineAbove node sh (pk || False) (if pk then Nothing else topKFor OrdNone sh) False)), pk)
       -- §9.2: both orientations, every outer/inner access pair, hash/nested, and sibling INL
       twoRelation =
         let cands =

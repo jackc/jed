@@ -28,7 +28,8 @@ import Control.Exception (catch)
 import Control.Monad (forM)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
-import Data.List (sortBy)
+import Data.List (intercalate, sortBy)
+import Jed.Verbose (andChainSpell, spell)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import Jed.Access
@@ -70,6 +71,7 @@ data Shape = Shape
   , shProj :: [Expression]
   , shTouched :: Int
   , shWindow :: Maybe ([Expression], Int) -- ^ window keys and arguments, function count
+  , shDistinctOn :: Maybe [Expression] -- ^ a DISTINCT ON query's dedup keys (grammar.md §11.1)
   }
 
 -- | A bare-column ORDER BY key: (column ordinal, descending, effective NULLS FIRST).
@@ -184,7 +186,7 @@ topK ph sh = topKFor (phOrder ph) sh
 
 topKFor :: OrderChoice -> Shape -> Maybe Int64
 topKFor ord sh
-  | isJust (shAgg sh) || shDistinct sh || shOrderCount sh == 0 || orderElided ord = Nothing
+  | isJust (shAgg sh) || shDistinct sh || isJust (shDistinctOn sh) || shOrderCount sh == 0 || orderElided ord = Nothing
   | otherwise = case shLimit sh of
       Nothing -> Nothing
       Just 0 -> Just 0
@@ -243,7 +245,7 @@ estimatePipeline ph sh =
   let t = phTable ph
       contradiction = whereContradiction (shWhere sh)
       scan0 = if contradiction then emptyEst else scanFor ph
-      streaming = isJust (shLimit sh) && not (shDistinct sh) && (physStreaming ph sh || isIndexOrder)
+      streaming = isJust (shLimit sh) && not (shDistinct sh) && isNothing (shDistinctOn sh) && (physStreaming ph sh || isIndexOrder)
       isIndexOrder = case phOrder ph of
         OrdIndex _ -> True
         _ -> False
@@ -284,8 +286,11 @@ estimatePipeline ph sh =
 -- residual Filter, Aggregate, Distinct, Sort, Limit; the outermost node owns projection and
 -- row production (estimator.md §8.3).
 pipelineAbove :: ENode -> Shape -> Bool -> Maybe Int64 -> Bool -> ENode
-pipelineAbove fromNode sh elided topk contradiction =
-  let afterFilter = case shWhere sh of
+pipelineAbove fromNode0 sh elided topk contradiction =
+  let -- a WHERE contradiction: every relation below the Filter estimates zero (explain.md §5)
+      zeroTree n = n {enEst = emptyEst, enKids = map zeroTree (enKids n)}
+      fromNode = if contradiction then zeroTree fromNode0 else fromNode0
+      afterFilter = case shWhere sh of
         Nothing -> fromNode
         Just w ->
           let input = eRows (enEst fromNode)
@@ -293,7 +298,8 @@ pipelineAbove fromNode sh elided topk contradiction =
               rows = min logical input
               u = addUnits (eUnits (enEst fromNode)) noUnits {uOps = satMulE (opNodes w) input, uOther = subqueryCost input w}
               detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
-           in ENode "Filter" detail (Est rows logical u) [fromNode]
+              verbose = "filter=" ++ andChainSpell (conjunctsOf w) ++ (if contradiction then "; contradiction" else "")
+           in (ENode "Filter" detail (Est rows logical u) [fromNode]) {enVerbose = Just verbose}
       afterAgg = case shAgg sh of
         Nothing -> afterFilter
         Just ag ->
@@ -307,7 +313,8 @@ pipelineAbove fromNode sh elided topk contradiction =
               subs = satAddE (subqueryCostList input (agGroups ag ++ agArgs ag)) (maybe 0 (subqueryCost rows0) (agHaving ag))
               u = addUnits (eUnits (enEst afterFilter)) noUnits {uOps = ops, uOther = satAddE subs (satMulE input (fromIntegral (agCount ag)))}
               detail = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having:conjuncts=" ++ show (length (conjunctsOf h))) (agHaving ag)
-           in ENode "Aggregate" detail (Est rows rows u) [afterFilter]
+              verbose = "groups=" ++ show groupsN ++ " aggs=" ++ show (agCount ag) ++ maybe "" (\h -> "; having=" ++ andChainSpell (conjunctsOf h)) (agHaving ag)
+           in (ENode "Aggregate" detail (Est rows rows u) [afterFilter]) {enVerbose = Just verbose}
       afterWindow = case shWindow sh of
         Nothing -> afterAgg
         Just (es, nf) ->
@@ -322,14 +329,22 @@ pipelineAbove fromNode sh elided topk contradiction =
                 rows = fromMaybe (min input (satPowE defaultDistinctValues (length (shProj sh)))) (statGroupRows input (shProj sh))
              in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterWindow))) [afterWindow], Just input)
           else (afterWindow, Nothing)
-      afterSort =
+      sortOver below =
         if shOrderCount sh > 0 && not elided
           then
-            let e = enEst afterDistinct
+            let e = enEst below
                 u = addUnits (eUnits e) noUnits {uOps = satMulE (opNodesList (shOrderExprs sh)) (eRows e), uOther = subqueryCostList (eRows e) (shOrderExprs sh)}
                 detail = "keys=" ++ show (shOrderCount sh) ++ maybe "" (\k -> ", top-k=" ++ show k) topk
-             in ENode "Sort" detail e {eUnits = u} [afterDistinct]
-          else afterDistinct
+             in ENode "Sort" detail e {eUnits = u} [below]
+          else below
+      -- DISTINCT ON dedups after its sort (explain.md §4): Distinct on=N renders above the Sort
+      afterSort = case shDistinctOn sh of
+        Nothing -> sortOver afterDistinct
+        Just keys ->
+          let sorted = sortOver afterWindow
+              input = eRows (enEst sorted)
+              rows = fromMaybe (min input (satPowE defaultDistinctValues (length keys))) (statGroupRows input keys)
+           in ENode "Distinct" ("on=" ++ show (length keys)) (Est rows rows (eUnits (enEst sorted))) [sorted]
       afterLimit =
         if isJust (shLimit sh) || isJust (shOffset sh)
           then
@@ -342,7 +357,7 @@ pipelineAbove fromNode sh elided topk contradiction =
       re = enEst root
       projRows = maybe (eRows re) id distinctInput
       ru = addUnits (eUnits re) noUnits {uOps = satMulE (opNodesList (shProj sh)) projRows, uProduced = eRows re, uOther = subqueryCostList projRows (shProj sh)}
-   in root {enEst = re {eUnits = ru}}
+   in root {enEst = re {eUnits = ru}, enOutput = Just ("output=[" ++ intercalate ", " (map spell (shProj sh)) ++ "]")}
 
 -- | Charge only the streaming scan's up-front block (a LIMIT 0 window).
 physStart :: Phys -> Meter -> IO ()

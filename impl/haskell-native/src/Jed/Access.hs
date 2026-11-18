@@ -52,6 +52,7 @@ import Jed.Types
 import Jed.Utf8 (encode)
 import Jed.Value hiding (Interval)
 import Jed.Zone (utcZone)
+import Jed.Verbose (quoteExplain)
 
 -- | The canonical access-path order (estimator.toml tie_break).
 data AccessKind = AkPk | AkBtree | AkGist | AkGin | AkPkSet | AkIndexSet | AkFull
@@ -811,7 +812,7 @@ estimateCandidates t ixPreds cands wh produces =
       outRows = estSel outSel n
       tHeight = fromIntegral (treeHeight (tblRows t))
       filterNodes = maybe 0 opNodes wh
-   in [ (c, Est outRows n units)
+   in [ (c, Est (min outRows scanRows) n units)
       | (c, s) <- zip cands sels
       , let override = case cBound c of
               BGin ix arms -> ginOverride t ix arms
@@ -1381,9 +1382,14 @@ renderSource :: Expression -> String
 renderSource e = case (exFolded e, exNode e) of
   (_, NParam i _) -> "$" ++ show i
   (_, NOuter _) -> "outer"
-  (Just v, _) -> case vDatum v of
-    DText s -> "'" ++ concatMap (\ch -> if ch == '\'' then "''" else [ch]) s ++ "'"
-    _ -> renderValue utcZone v
+  -- a bound literal is a single-line token: integers, booleans, decimals, quoted text, and floats
+  -- (PostgreSQL float8out) spell; any other value (NULL included) is `<value>` (explain.md §5)
+  (Just v, _)
+    | isNull v -> "<value>"
+    | otherwise -> case vDatum v of
+        DText s -> quoteExplain s
+        _ | tKind (vType v) `elem` [KI16, KI32, KI64, KBool, KDecimal, KF32, KF64] -> renderValue utcZone v
+        _ -> "<value>"
   (_, NColumn _) -> "join"
   _ -> "<value>"
 
