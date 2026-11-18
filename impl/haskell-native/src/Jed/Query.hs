@@ -2728,6 +2728,7 @@ catalogRelation name
               ++ [ [ vText (fkName fk), vText (tblName t), vText "foreign_key", textArray [colName (tblColumns t !! o) | o <- fkLocal fk], nullOf tText, vText (fkParent fk)
                    , textArray [maybe "?" (\pt -> colName (tblColumns pt !! o)) (lookupTable snap (fkParent fk)) | o <- fkReferenced fk], nullOf (tArray tText), vText (if fkMatchFull fk then "full" else "simple") ]
                  | fk <- tblForeignKeys t ]
+              ++ [ [vText (ixName ix), vText (tblName t), vText "exclude", textArray [keyName t k | k <- ixKeys ix], maybe (nullOf tText) (vText . fst) (ixPredicate ix), nullOf tText, nullOf (tArray tText), textArray (ixExclude ix), nullOf tText] | ix <- tblIndexes t, not (null (ixExclude ix)) ]
           | t <- tables
           ]
         "jed_sequences" -> pure . pure $

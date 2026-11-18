@@ -78,6 +78,7 @@ library
         Jed.Arrays
         Jed.ForeignKey
         Jed.Gin
+        Jed.Gist
         Jed.Privileges
         Jed.JsonFns
         Jed.TemporalOps

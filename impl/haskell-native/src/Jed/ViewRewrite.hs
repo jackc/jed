@@ -8,6 +8,7 @@ module Jed.ViewRewrite
   , dropColumnEntryIn
   , rewriteDependents
   , freezeStars
+  , renameIdentText
   ) where
 
 import Control.Exception (throwIO)
@@ -138,6 +139,15 @@ freezeStars def log0 = case parseSpans def of
               ((_, b, rep) : _) -> rep ++ go b (drop (b - i - 1) ts) es
               [] -> t : go (i + 1) ts es
          in Just (renderTokens (filter (\t -> tKind t /= TEnd) out))
+
+-- | A stored expression's text with every identifier token @old@ replaced by the quoted @new@
+-- (alter.md §2.2: engine-substituted names are quoted identifiers).
+renameIdentText :: Name -> Name -> String -> String
+renameIdentText old new txt = case scan txt of
+  Left _ -> txt
+  Right toks ->
+    let one t = if tKind t `elem` [TWord, TName] && tText t == old then quoted new else t
+     in renderTokens (filter (\t -> tKind t /= TEnd) (map one toks))
 
 _unusedVR :: SqlError
 _unusedVR = sqlError "" ""

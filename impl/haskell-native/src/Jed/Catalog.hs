@@ -61,6 +61,7 @@ data Index = Index
   , ixPredicate :: Maybe (String, Expr)
   , ixKind :: Int -- ^ 0 btree, 1 gin, 2 gist
   , ixTree :: Tree
+  , ixExclude :: [String] -- ^ an exclusion constraint's per-key operators (gist.md §7); [] otherwise
   }
 
 data ForeignKey = ForeignKey

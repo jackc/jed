@@ -274,6 +274,7 @@ inlCandidates _ l sibling on whereF = case liBase (lIn l) of
           (AkPkSet, _) -> True
           (AkIndexSet, _) -> True
           (AkGin, _) -> True
+          (AkGist, _) -> True
           _ -> False
      in [c | c <- cands, keep c, inlShape c]
   where

@@ -28,6 +28,7 @@ import Jed.Error
 import Jed.Expr
 import Jed.ForeignKey
 import Jed.Gin
+import Jed.Gist
 import qualified Data.Set as S
 import Jed.Gen.Costs
 import Jed.Meter
@@ -431,11 +432,16 @@ createTable ctx snap st = do
                       let ixName' = fromMaybe (autoName (putTable t snap) name (map (colName . (cols' !!)) ords) "key") (conName c)
                       when (relationTaken (putTable t snap) ixName') $ throwIO (sqlError "42P07" ("relation \"" ++ ixName' ++ "\" already exists"))
                       let keys = [IndexKey o Nothing (types !! o) False False "C" | o <- ords]
-                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
+                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
                       pure t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
           )
           tbl0
           tableCons
+      -- EXCLUDE constraints become their backing indexes (gist.md §7)
+      tbl1x <- foldM (\t c -> do
+          ix <- exclusionIndex ctx (putTable t snap) t c
+          pure t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])}) tbl1 [c | c <- ctConstraints st, conKind c == "exclude"]
+      let tbl1 = tbl1x
       -- CHECK constraints
       checks <- fmap concat . forM [c | c <- tableCons, conKind c == "check"] $ \c -> case conExpr c of
         Just (Stored txt e) -> do
@@ -671,7 +677,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
           pure . (\x -> (x, tname)) . flip putTable snapR $ t
             { tblColumns = [if j == i then c {colName = nn} else c | (j, c) <- zip [0 ..] cols]
             , tblChecks = [c {chkExpr = re (chkExpr c)} | c <- tblChecks t]
-            , tblIndexes = [ix {ixKeys = [k {ikExpr = fmap (\(tx, e) -> (tx, re e)) (ikExpr k)} | k <- ixKeys ix], ixPredicate = fmap (\(tx, e) -> (tx, re e)) (ixPredicate ix)} | ix <- tblIndexes t]
+            , tblIndexes = [ix {ixKeys = [k {ikExpr = fmap (\(tx, e) -> (tx, re e)) (ikExpr k)} | k <- ixKeys ix], ixPredicate = fmap (\(tx, e) -> (if null (ixExclude ix) then tx else renameIdentText old nn tx, re e)) (ixPredicate ix)} | ix <- tblIndexes t]
             }
         "rename_constraint" -> do
           let Just old = aaName a
@@ -718,7 +724,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               ords <- mapM (colIdx t) (conColumns c)
               let ixn = fromMaybe (autoName snap tname (map (colName . (cols !!)) ords) "key") (conName c)
               when (relationTaken snap ixn) $ throwIO (sqlError "42P07" ("relation \"" ++ ixn ++ "\" already exists"))
-              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
+              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
               done <- readIORef scanned
               writeIORef scanned True
               ix <- buildIndexWith (not done) ctx t ix0
@@ -736,6 +742,28 @@ alterTable ctx snap0 name ifExists actions viewOnly
               rows <- validationScan t
               validateForeignKey snap t fk rows
               put t {tblForeignKeys = sortOn (encode . fkName) (tblForeignKeys t ++ [fk])}
+            "exclude" -> do
+              ix0 <- exclusionIndex ctx snap t c
+              done <- readIORef scanned
+              writeIORef scanned True
+              ix <- buildIndexWith (not done) ctx t ix0
+              -- the validating scan: each unordered pair of participating rows charges one
+              -- constraint_check (alter.md §2.6)
+              fn <- indexKeyFn ctx t ix
+              rows <- forM (treeEntries (tblRows t)) $ \e -> (,) e <$> tableRowValues t e
+              parts <- fmap concat . forM rows $ \(e, vs) -> do
+                es <- if any (\k -> isNull (vs !! ikColumn k)) (ixKeys ix) then pure [] else fn vs (eKey e)
+                pure [vs | not (null es)]
+              let go [] = pure ()
+                  go (x : xs) = do
+                    forM_ xs $ \y -> do
+                      chargeN m costConstraintCheck
+                      guard m
+                      hit <- exclusionConflict ctx t {tblIndexes = []} ix {ixTree = ixTree ix0} x [y]
+                      when hit $ throwIO (sqlError "23P01" ("could not create exclusion constraint \"" ++ ixName ix ++ "\""))
+                    go xs
+              go parts
+              put t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])}
             k -> throwIO (featureNotSupported ("ALTER TABLE ADD " ++ k ++ " is not implemented yet"))
         act | act `elem` ["drop_constraint", "drop_constraint_cascade"] -> do
           let Just n = aaName a
@@ -784,7 +812,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   "check" -> addCheck snapSeq tb c {conColumns = [cdName d]}
                   _ -> do
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
-                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
+                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
                     ix <- buildIndex ctx tb ix0
                     pure tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]}) t' consU
               t3 <- foldM (\tb c -> do
@@ -802,6 +830,9 @@ alterTable ctx snap0 name ifExists actions viewOnly
             Just i -> do
               when (i `elem` tblPrimaryKey t) $ throwIO (featureNotSupported "dropping a primary key column is not implemented yet")
               dependents <- columnDependents snap t i
+              -- a column only an exclusion's WHERE reads is a normal dependency (gist.md §7.1)
+              let predOnly = [ix | ix <- tblIndexes t, not (null (ixExclude ix)), all ((/= i) . ikColumn) (ixKeys ix), maybe False (\(_, e) -> mentions n e) (ixPredicate ix)]
+              when (not (null predOnly) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
               let usedByView = not (null dependents)
               when (usedByView && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
               let keepIx ix = not (any (\k -> ikColumn k == i || maybe False (\(_, e) -> mentions n e) (ikExpr k)) (ixKeys ix)) && maybe True (\(_, e) -> not (mentions n e)) (ixPredicate ix)
@@ -1411,7 +1442,12 @@ insertWith ctx snap sc t st candidates = do
       rowsRef <- newIORef []
       candidates (\vals -> modifyIORef' rowsRef (vals :))
       rows <- reverse <$> readIORef rowsRef
-      t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; check vals; retAdd ret Nothing (Just vals); pure tb') t rows
+      t' <- foldM (\tb vals -> do
+          (tb', key) <- insertRowK ctx fns tb vals
+          check vals
+          exclusionCheck ctx tb' [(vals, key)]
+          retAdd ret Nothing (Just vals)
+          pure tb') t rows
       let snap' = if null rows then snap else putTable t' snap
       childCheck snap' t' allColumns rows
       out <- retFinish m ret
@@ -1420,6 +1456,9 @@ insertWith ctx snap sc t st candidates = do
       up <- newUpsert ctx sc t st cf fns check
       candidates (upsertAccept ctx up ret)
       t' <- upsertFinish ctx up
+      insK <- reverse <$> readIORef (upInserts up)
+      updK <- reverse <$> readIORef (upUpdates up)
+      exclusionCheck ctx t' (insK ++ [(v, k) | (v, _, k) <- updK])
       ins <- map fst <$> readIORef (upInserts up)
       upd <- map (\(v, _, _) -> v) <$> readIORef (upUpdates up)
       let snap1 = putTable t' snap
@@ -1458,6 +1497,7 @@ data Upsert = Upsert
   , upOld :: IORef [([Value], [Value])] -- ^ (old, new) of each DO UPDATE row
   , upExFrame :: Maybe Frame -- ^ a view target's excluded frame (its excluded.c columns are virtual)
   , upCheck :: [Value] -> IO () -- ^ the check-option checks of a write through a view
+  , upExcl :: [Index] -- ^ the exclusion constraints a DO NOTHING arbitrates
   }
 
 primaryKeyName :: Name -> Name
@@ -1471,6 +1511,11 @@ newUpsert ctx sc t st cf fns check = do
       label = fromMaybe (tsName sc) (insAlias st)
       cols = tblColumns t
   arbIxs <- chooseArbiters ctx sc t st cf
+  let exclArbiters
+        | not (cfNothing cf) = []
+        | null (cfColumns cf) && isNothing (cfConstraint cf) = [ix | ix <- tblIndexes t, not (null (ixExclude ix))]
+        | Just cn <- cfConstraint cf = [ix | ix <- tblIndexes t, ixName ix == cn, not (null (ixExclude ix))]
+        | otherwise = []
   arbiters <- forM arbIxs $ \ai -> do
     fn <- forM ai $ \ix -> (,) ix <$> indexKeyFn ctx t ix
     Arbiter fn <$> newIORef M.empty
@@ -1503,7 +1548,7 @@ newUpsert ctx sc t st cf fns check = do
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
   Upsert t cf fns arbiters frame (map fst assigns) (map snd assigns) wh
-    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef [] <*> pure exFrame <*> pure check
+    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef [] <*> pure exFrame <*> pure check <*> pure exclArbiters
 
 ambiguousExcluded :: Expr -> IO ()
 ambiguousExcluded e = do
@@ -1518,6 +1563,8 @@ chooseArbiters ctx sc t st cf
       unless (cfNothing cf) $ throwIO (sqlError "42601" "ON CONFLICT DO UPDATE requires inference specification or constraint name")
       pure ([Nothing | not (null (tblPrimaryKey t))] ++ [Just ix | ix <- tblIndexes t, ixUnique ix])
   | Just cn <- cfConstraint cf, isJust (tsView sc) = throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ tsName sc ++ "\" does not exist"))
+  | Just cn <- cfConstraint cf, any (\ix -> ixName ix == cn && not (null (ixExclude ix))) (tblIndexes t) =
+      if cfNothing cf then pure [] else throwIO (sqlError "42809" "ON CONFLICT DO UPDATE not supported with exclusion constraints")
   | Just cn <- cfConstraint cf =
       if not (null (tblPrimaryKey t)) && cn == primaryKeyName (tblName t)
         then pure [Nothing]
@@ -1583,6 +1630,14 @@ upsertAccept ctx up ret proposed = do
       t = upTable up
   guard m
   validateRow ctx t proposed
+  earlier <- map fst <$> readIORef (upInserts up)
+  excluded <- or <$> mapM (\ix -> exclusionConflict ctx t ix proposed earlier) (upExcl up)
+  unless excluded $ upsertProceed ctx up ret proposed
+
+upsertProceed :: QCtx -> Upsert -> Maybe Ret -> [Value] -> IO ()
+upsertProceed ctx up ret proposed = do
+  let m = qcMeter ctx
+      t = upTable up
   let search [] affected = pure (Nothing, affected)
       search (ar : rest) affected = do
         k <- arbiterKey t ar proposed
@@ -1685,7 +1740,10 @@ identityAlways c = sqlError "428C9" ("cannot insert a non-DEFAULT value into col
 
 -- | Validate and store one row: NOT NULL, CHECK, primary-key and unique-index uniqueness.
 insertRow :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO Table
-insertRow ctx fns t vals = do
+insertRow ctx fns t vals = fst <$> insertRowK ctx fns t vals
+
+insertRowK :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO (Table, B.ByteString)
+insertRowK ctx fns t vals = do
   let m = qcMeter ctx
   guard m
   validateRow ctx t vals
@@ -1694,7 +1752,7 @@ insertRow ctx fns t vals = do
   ixs <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> indexInsert fn ix vals key
   row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
   tree' <- either throwIO pure (treePut (tblRows t) (Entry key row))
-  pure t {tblRows = tree', tblIndexes = ixs, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}
+  pure (t {tblRows = tree', tblIndexes = ixs, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}, key)
 
 validateRow :: QCtx -> Table -> [Value] -> IO ()
 validateRow ctx t vals = do
@@ -1720,6 +1778,25 @@ data IxEntry = IxEntry {ieKey :: B.ByteString, ieUnique :: Maybe B.ByteString, i
 
 indexKeyFn :: QCtx -> Table -> Index -> IO IxKeyFn
 indexKeyFn ctx t ix
+  | ixKind ix == 2 = do
+      let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
+      admits <- case ixPredicate ix of
+        Nothing -> pure (\_ -> pure True)
+        Just (_, pe) -> do
+          frame <- newFrame
+          r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
+          p <- writtenPredicate r pe
+          pure (\vals -> unmetered m (setFrame frame vals >> exRun p m >>= \v -> pure (not (isNull v) && boolOf v)))
+      pure $ \vals storage -> do
+            let vs = [vals !! ikColumn k | k <- ixKeys ix]
+            ok <- admits vals
+            if any isNull vs || not ok
+              then pure []
+              else do
+                bounds <- forM vs $ \v -> case vDatum v of
+                  DRange r -> pure (GRange r)
+                  _ -> either throwIO (\k -> pure (GScalar k k)) (encodeKey v)
+                pure [IxEntry (gistLeafEntry ops bounds storage) Nothing (B.length storage)]
   | ixKind ix == 1 =
       let multi = length (ixKeys ix) > 1
        in pure $ \vals storage ->
@@ -1799,11 +1876,14 @@ createIndex :: QCtx -> Snapshot -> Statement -> IO Snapshot
 createIndex ctx snap st = do
   let tname = last (ciTable st)
       gin = ciMethod st == "gin"
+      gist = ciMethod st == "gist"
   when (M.member tname (snViews snap)) $ throwIO (sqlError "42809" ("\"" ++ tname ++ "\" is not a table"))
   t <- tableOf snap (ciTable st)
   case ciMethod st of
     "btree" -> pure ()
-    "gist" -> throwIO (featureNotSupported "index method gist is not implemented yet")
+    "gist" -> do
+      when (ciUnique st) $ throwIO (featureNotSupported "access method gist does not support unique indexes")
+      when (length (ciKeys st) /= 1) $ throwIO (featureNotSupported "a multi-column gist index is not supported yet")
     "gin" -> pure ()
     other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
   let m = qcMeter ctx
@@ -1828,6 +1908,12 @@ createIndex ctx snap st = do
             then do
               when (col < 0) $ throwIO (featureNotSupported "an expression key is not supported for a GIN index")
               ginOpclass (exType e)
+            else if gist
+            then do
+              when (col < 0) $ throwIO (featureNotSupported "an expression key on a gist index is not supported yet")
+              gistOpclass (exType e)
+              when (ikdDesc kd) $ throwIO (featureNotSupported "access method \"gist\" does not support ASC/DESC options")
+              when (isJust (ikdNullsFirst kd)) $ throwIO (featureNotSupported "access method \"gist\" does not support NULLS FIRST/LAST options")
             else unless (indexable (exType e)) $ throwIO (featureNotSupported ("type " ++ typeName (exType e) ++ " is not indexable"))
           let storedExpr = case ikdExpr kd of
                 Stored txt ex -> Just (txt, ex)
@@ -1844,6 +1930,7 @@ createIndex ctx snap st = do
   when gin $ do
     when (ciUnique st) $ throwIO (featureNotSupported "access method gin does not support unique indexes")
     when (length keys > 32) $ throwIO (sqlError "54011" "cannot use more than 32 columns in an index")
+  when (gist && isJust (ciWhere st)) $ throwIO (featureNotSupported "a partial (WHERE) gist index is not supported yet")
   predicate <- forM (ciWhere st) $ \w -> do
     validateIndexExpression (unwrap w)
     e <- resolve r w (Just tBool)
@@ -1858,7 +1945,7 @@ createIndex ctx snap st = do
   if relationTaken snap name
     then if ciIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
-      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else 0) (emptyTree pageSizeDefault indexCodec)
+      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else if gist then 2 else 0) (emptyTree pageSizeDefault indexCodec) []
       fn <- indexKeyFn ctx t ix0
       chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
       guard m
@@ -1869,6 +1956,15 @@ createIndex ctx snap st = do
         fn vals (eKey e)
       ix <- indexBuild ix0 entries
       pure (putTable t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])} snap)
+
+-- | A GiST key column's operator class (gist.md §5/§6): range_ops, or scalar `=` over a fixed-width
+-- keyable; the variable-width keyables are deferred (0A000), anything else has none (42704).
+gistOpclass :: SqlType -> IO ()
+gistOpclass t
+  | tKind t == KRange = pure ()
+  | tKind t `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz] = pure ()
+  | tKind t `elem` [KText, KBytea, KDecimal, KInterval] = throwIO (featureNotSupported ("a gist index on type " ++ typeName t ++ " is not supported yet"))
+  | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method \"gist\""))
 
 -- | A GIN key column's operator class (gin.md §3 step 3): jsonb_ops, or array_ops over an admitted
 -- scalar element type.
@@ -2265,9 +2361,112 @@ updateCore ctx run snap t source assigned compute check ret = do
       t' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} (perIndex (length (tblIndexes t)) changes)
       pairs <- reverse <$> readIORef pairsRef
       mapM_ (check . snd) pairs
+      exclusionCheck ctx t' (zip (map snd pairs) order)
       let snap1 = putTable t' snap
       childCheck snap1 t' assigned (map snd pairs)
       parentUpdated ctx run snap1 (tblName t) pairs
+
+-- EXCLUDE (gist.md §7) ---------------------------------------------------------------------------
+
+-- | Resolve an EXCLUDE constraint into its backing index: a multi-column GiST index (range_ops `&&`
+-- and scalar `=`), or for USING btree a non-unique ordered index over all-`=` elements (§7.2).
+exclusionIndex :: QCtx -> Snapshot -> Table -> Constraint -> IO Index
+exclusionIndex ctx snap t c = do
+  let method = fromMaybe "btree" (conMethod c)
+      tname = tblName t
+  case method of
+    "gist" -> pure ()
+    "btree" -> pure ()
+    "gin" -> throwIO (featureNotSupported "access method \"gin\" does not support exclusion constraints")
+    other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
+  elems <- forM (conExclude c) $ \(e, op) -> do
+    col <- case unwrap e of
+      ColName [n] -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" named in key does not exist"))) pure (tableColumnIndex t n)
+      Paren (ColName [n]) -> maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" named in key does not exist"))) pure (tableColumnIndex t n)
+      _ -> throwIO (featureNotSupported "an expression in an exclusion constraint is not supported yet")
+    let ty = colType (tblColumns t !! col)
+    if method == "gist"
+      then case op of
+        "&&" -> unless (tKind ty == KRange) $ throwIO (sqlError "42704" ("operator &&(" ++ typeName ty ++ ", " ++ typeName ty ++ ") is not a member of operator family"))
+        "=" -> do
+          when (tKind ty == KRange) $ throwIO (sqlError "42704" ("data type " ++ typeName ty ++ " has no default operator class for access method \"gist\""))
+          gistOpclass ty
+        _ -> throwIO (featureNotSupported ("operator " ++ op ++ " is not supported in an exclusion constraint yet"))
+      else do
+        unless (indexable ty && keyable ty) $ throwIO (featureNotSupported ("type " ++ typeName ty ++ " is not indexable"))
+        unless (op == "=") $ throwIO (sqlError "42809" ("operator " ++ op ++ " is not a member of operator family"))
+    pure (col, op)
+  when (method == "gist") $ forM_ (zip [0 :: Int ..] elems) $ \(i, (col, _)) ->
+    when (col `elem` map fst (take i elems)) $ throwIO (sqlError "42701" ("column \"" ++ colName (tblColumns t !! col) ++ "\" appears twice in exclusion constraint"))
+  frame <- newFrame
+  r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
+  predicate <- forM (conExpr c) $ \w -> do
+    validateIndexExpression (unwrap w)
+    pe <- resolve r w (Just tBool)
+    when (exType pe /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
+    immutableCheck r "predicate" (unwrap w)
+    pure (case w of Stored txt ex -> (txt, ex); ex -> ("", ex))
+  let name = fromMaybe (autoNameJoined snap tname (foldr1 (\a b -> a ++ "_" ++ b) [colName (tblColumns t !! col) | (col, _) <- elems]) "excl") (conName c)
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("constraint name \"" ++ name ++ "\" is reserved"))
+  when (relationTaken snap name) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+  let keys = [IndexKey col Nothing (colType (tblColumns t !! col)) False False "C" | (col, _) <- elems]
+  pure (Index name keys False True predicate (if method == "gist" then 2 else 0) (emptyTree pageSizeDefault indexCodec) (map snd elems))
+
+-- | The end-state exclusion probe (gist.md §7): each placed row against every other participating
+-- row of the final index. A row with a NULL excluded column or outside the predicate is exempt.
+exclusionCheck :: QCtx -> Table -> [([Value], B.ByteString)] -> IO ()
+exclusionCheck ctx t placed = forM_ [ix | ix <- tblIndexes t, not (null (ixExclude ix))] $ \ix -> unless (null placed) $ do
+  fn <- indexKeyFn ctx t ix
+  let violation = sqlError "23P01" ("conflicting key value violates exclusion constraint \"" ++ ixName ix ++ "\"")
+  if ixKind ix == 2
+    then do
+      let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
+          leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
+          tree = buildGist ops leaves
+          strats = [if op == "&&" then GOverlaps else GEqual | op <- ixExclude ix]
+      forM_ placed $ \(vals, key) -> do
+        es <- fn vals key
+        forM_ (take 1 es) $ \e -> case decodeGistLeaf ops (ieKey e) of
+          Right (bounds, _) -> do
+            let qs = [case b of GRange rg -> QRange rg; GScalar lo _ -> QScalar lo | b <- bounds]
+                (hits, _, _) = searchGist tree qs strats
+            when (any (/= key) hits) $ throwIO violation
+          Left _ -> pure ()
+    else forM_ placed $ \(vals, key) -> do
+      es <- if any (\k -> isNull (vals !! ikColumn k)) (ixKeys ix) then pure [] else fn vals key
+      forM_ (take 1 es) $ \e -> do
+        let prefix = B.take (B.length (ieKey e) - ieSkey e) (ieKey e)
+            hits = treeRange (ixTree ix) (Just (prefix, True)) (fmap (\u -> (u, False)) (prefixAfter prefix))
+        when (any (\h -> B.drop (B.length prefix) (eKey h) /= key) hits) $ throwIO violation
+
+-- | Whether an exclusion constraint excludes a proposed row against the stored rows or the given
+-- earlier rows (ON CONFLICT DO NOTHING arbitration, gist.md §7).
+exclusionConflict :: QCtx -> Table -> Index -> [Value] -> [[Value]] -> IO Bool
+exclusionConflict ctx t ix vals earlier = do
+  fn <- indexKeyFn ctx t ix
+  let exempt vs = any (\k -> isNull (vs !! ikColumn k)) (ixKeys ix)
+      entryOf vs = if exempt vs then pure Nothing else fmap (\es -> case es of (e : _) -> Just e; [] -> Nothing) (fn vs B.empty)
+  me <- entryOf vals
+  case me of
+    Nothing -> pure False
+    Just e
+      | ixKind ix == 2 -> do
+          let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
+              strats = [if op == "&&" then GOverlaps else GEqual | op <- ixExclude ix]
+              queryOf bs = [case b of GRange rg -> QRange rg; GScalar lo _ -> QScalar lo | b <- bs]
+          case decodeGistLeaf ops (ieKey e) of
+            Left _ -> pure False
+            Right (bounds, _) -> do
+              let leaves = [lf | x <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey x)]]
+                  (hits, _, _) = searchGist (buildGist ops leaves) (queryOf bounds) strats
+              others <- mapM entryOf earlier
+              let pairwise = or [leafMatches ob (queryOf bounds) strats | Just oe <- others, Right (ob, _) <- [decodeGistLeaf ops (ieKey oe)]]
+              pure (not (null hits) || pairwise)
+      | otherwise -> do
+          let prefix = B.take (B.length (ieKey e) - ieSkey e) (ieKey e)
+              stored = treeRange (ixTree ix) (Just (prefix, True)) (fmap (\u -> (u, False)) (prefixAfter prefix))
+          others <- mapM entryOf earlier
+          pure (not (null stored) || or [B.take (B.length (ieKey oe) - ieSkey oe) (ieKey oe) == prefix | Just oe <- others])
 
 -- MERGE (merge.md) ---------------------------------------------------------------------------------
 
@@ -2588,17 +2787,17 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
   fns <- indexKeyFns ctx t
   let vacated = [k | a <- acts, k <- case a of MUpd _ k _ _ _ -> [k]; MDel _ k _ -> [k]; _ -> []]
   tree0 <- either throwIO pure (foldM treeRemove (tblRows t) vacated)
-  (treeF, rowIdF, changesRev) <- foldM (\(tr, rid, chs) a -> case a of
+  (treeF, rowIdF, changesRev, placedRev) <- foldM (\(tr, rid, chs, pl) a -> case a of
       MDel old k _ -> do
         cs <- stageIndexChanges fns (Just (old, k)) Nothing
-        pure (tr, rid, cs : chs)
+        pure (tr, rid, cs : chs, pl)
       MIns vals _ -> do
         key <- either throwIO pure (storageKey t vals rid)
         when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName tname ++ "\""))
         row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
         tr' <- either throwIO pure (treePut tr (Entry key row))
         cs <- stageIndexChanges fns Nothing (Just (vals, key))
-        pure (tr', if null (tblPrimaryKey t) then rid + 1 else rid, cs : chs)
+        pure (tr', if null (tblPrimaryKey t) then rid + 1 else rid, cs : chs, (vals, key) : pl)
       MUpd old ok vals assigned _ -> do
         key <- if null (tblPrimaryKey t) then pure ok else either throwIO pure (storageKey t vals 0)
         when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName tname ++ "\""))
@@ -2606,13 +2805,14 @@ mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRo
         row <- planRow (Just m) pageSizeDefault key vals Nothing (Just changed) (tblPrimaryKey t)
         tr' <- either throwIO pure (treePut tr (Entry key row))
         cs <- stageIndexChanges fns (Just (old, ok)) (Just (vals, key))
-        pure (tr', rid, cs : chs)) (tree0, tblNextRowId t, []) acts
+        pure (tr', rid, cs : chs, (vals, key) : pl)) (tree0, tblNextRowId t, [], []) acts
   t' <- applyIndexChanges False t {tblRows = treeF, tblNextRowId = rowIdF} (perIndex (length (tblIndexes t)) (reverse changesRev))
   -- a view's check option: every inserted and updated row (views.md §15.8)
   forM_ acts $ \a -> case a of
     MIns v _ -> check v
     MUpd _ _ v _ _ -> check v
     _ -> pure ()
+  exclusionCheck ctx t' (reverse placedRev)
   let snap1 = putTable t' snap
   childCheck snap1 t' [0 .. n - 1] [v | MIns v _ <- acts]
   forM_ [(v, as) | MUpd _ _ v as _ <- acts] $ \(v, as) -> childCheck snap1 t' as [v]

@@ -39,6 +39,7 @@ import Jed.Estimate
 import Jed.Ast (Name)
 import Jed.Expr hiding (cName)
 import Jed.Gin
+import Jed.Gist
 import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Render (renderValue)
@@ -78,6 +79,7 @@ data Bound
   | BPkSet Member [Spec] [Term]
   | BIndexSet Index Member [Spec] [Term]
   | BGin Index [GinArm] -- ^ an OR of arms (one arm for a single accelerable conjunct)
+  | BGist Index GStrategy SqlType Expression -- ^ the index, strategy, column type, query operand (gist.md §5/§6)
   | BFull
 
 -- | One GIN-accelerable conjunct (gin.md §6): its strategy, key position, and query operand.
@@ -268,7 +270,43 @@ inventory off t ixPreds single sibling wh = case wh of
           , partialImplied cs p
           , Just arms <- [ginBound sibling off t ix cs]
           ]
-     in sortCandidates (pk ++ btree ++ partialScans ++ gin ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
+        gist =
+          [ Candidate AkGist (ixName ix) (BGist ix strat ct q) (siblingSource q) off
+          | (ix, Nothing) <- ixPreds
+          , ixKind ix == 2
+          , null (ixExclude ix)
+          , [k] <- [ixKeys ix]
+          , ikColumn k >= 0
+          , let ct = colType (tblColumns t !! ikColumn k)
+          , Just (strat, q) <- [gistBound sibling (off + ikColumn k) ct cs]
+          ]
+     in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
+
+-- | The first AND-chain conjunct a GiST index on the column accelerates (gist.md §5/§6): range_ops
+-- `col && Q` (either side) or `col @> Q` (the column the container, Q a range); the scalar `=`
+-- opclass `col = Q`. Q is constant (or a bare earlier sibling column, §6.1).
+gistBound :: (Int -> Bool) -> Int -> SqlType -> [Expression] -> Maybe (GStrategy, Expression)
+gistBound sibling col ct cs = firstJust (map one (concatMap andLeaves cs))
+  where
+    andLeaves e = case exNode e of
+      NAnd l r -> andLeaves l ++ andLeaves r
+      NChain xs -> concatMap andLeaves xs
+      _ -> [e]
+    isCol x = case exNode x of
+      NColumn i -> i == col && isNothing (exFolded x)
+      _ -> False
+    operand q = rowIndependent q || (case exNode q of NColumn i -> sibling i && isNothing (exFolded q); _ -> False)
+    isRangeQ q = tKind (exType q) == KRange
+    one e
+      | tKind ct == KRange = case exNode e of
+          NCall "&&" [x, q] | isCol x && operand q && isRangeQ q -> Just (GOverlaps, q)
+          NCall "&&" [q, x] | isCol x && operand q && isRangeQ q -> Just (GOverlaps, q)
+          NCall "@>" [x, q] | isCol x && operand q && isRangeQ q -> Just (GContains, q)
+          _ -> Nothing
+      | otherwise = case exNode e of
+          NCompare "=" x q | isCol x && operand q -> Just (GEqual, q)
+          NCompare "=" q x | isCol x && operand q -> Just (GEqual, q)
+          _ -> Nothing
 
 -- | The GIN bound of an index (gin.md §4.4, §6, §6.3): the first key column, in key order, with an
 -- accelerable conjunct; failing any, the first with an OR whose every disjunct holds one.
@@ -417,6 +455,7 @@ candidateSel t ixPreds c = case cBound c of
   BPkSet m specs clip -> intervalSel (mType m) specs clip True
   BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSel (mType m) specs clip (ixUnique ix && length (ixKeys ix) == 1))
   BGin ix arms -> partialExtra ix 0 (orSels [SFrac fracMatching | _ <- arms])
+  BGist _ strat _ _ -> SFrac (if strat == GEqual then fracEquality else fracMatching)
   where
     prefixSel eqs rng = case rng of
       Nothing -> foldEqPrefix (length eqs)
@@ -473,7 +512,7 @@ estimateCandidates t ixPreds cands wh produces =
             (nodes, height) = case accessName of
               Just nm | Just tr <- indexTreeOf t nm -> (fromIntegral (scanPageCount tr), fromIntegral (treeHeight tr))
               _ -> (fromIntegral (scanPageCount (tblRows t)), tHeight)
-            ginEntries = if cKind c == AkGin then scanRows else 0
+            ginEntries = if cKind c == AkGin then scanRows else if cKind c == AkGist then access else 0
             access = if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
             units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries}
@@ -733,9 +772,10 @@ runAccess m t c = case cBound c of
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     indexIntervals ix ivs
-  BGin ix arms -> do
-    g <- ginGather m ix arms
-    case g of
+  BGin ix arms -> ginGather m ix arms >>= gathered
+  BGist ix strat ct q -> gistGather m t ix strat ct q >>= gathered
+  where
+    gathered g = case g of
       Nothing -> do
         block (scanPageCount tree)
         pure (treeEntries tree)
@@ -743,7 +783,6 @@ runAccess m t c = case cBound c of
         let fetches = [(pointPageCount tree k, treeGet tree k) | k <- keys]
         block (sum (map fst fetches))
         pure (catMaybes (map snd fetches))
-  where
     tree = tblRows t
     block n = do
       chargeN m (fromIntegral n * costPageRead)
@@ -784,23 +823,8 @@ streamAccess m t c rev sink = case cBound c of
             pure ()
           _ -> pure ()
   BIndexScan ix -> walkIndex m t ix sink
-  BGin ix arms -> do
-    g <- ginGather m ix arms
-    case g of
-      Nothing -> do
-        block (scanPageCount (tblRows t))
-        _ <- each (orient (treeEntries (tblRows t)))
-        pure ()
-      Just keys -> do
-        let go [] = pure ()
-            go (k : ks) = do
-              block (pointPageCount (tblRows t) k)
-              case treeGet (tblRows t) k of
-                Nothing -> go ks
-                Just row -> do
-                  continue <- sink row
-                  if continue then go ks else pure ()
-        go keys
+  BGist ix strat ct q -> gistGather m t ix strat ct q >>= streamGathered
+  BGin ix arms -> ginGather m ix arms >>= streamGathered
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     let go [] = pure ()
@@ -825,6 +849,21 @@ streamAccess m t c rev sink = case cBound c of
     _ <- each (orient es)
     pure ()
   where
+    streamGathered g = case g of
+      Nothing -> do
+        block (scanPageCount (tblRows t))
+        _ <- each (orient (treeEntries (tblRows t)))
+        pure ()
+      Just keys -> do
+        let go [] = pure ()
+            go (k : ks) = do
+              block (pointPageCount (tblRows t) k)
+              case treeGet (tblRows t) k of
+                Nothing -> go ks
+                Just row -> do
+                  continue <- sink row
+                  if continue then go ks else pure ()
+        go keys
     orient xs = if rev then reverse xs else xs
     block n = do
       chargeN m (fromIntegral n * costPageRead)
@@ -851,6 +890,7 @@ accessBlockOnly m t c = case cBound c of
   BIndex {} -> indexBlock
   BIndexScan ix -> charge' (scanPageCount (ixTree ix))
   BGin ix arms -> () <$ ginGather m ix arms
+  BGist ix strat ct q -> () <$ gistGather m t ix strat ct q
   BPkSet {} -> pure ()
   BIndexSet {} -> pure ()
   _ -> () <$ runAccess m t c
@@ -917,6 +957,7 @@ candidateDetail c = prefix ++ case cBound c of
   BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BGin ix _ -> "GIN bound: using " ++ ixName ix
+  BGist ix _ _ _ -> "GiST bound: using " ++ ixName ix
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
     joinAnd [] = ""
@@ -931,6 +972,38 @@ data GinQuery = GqEmpty | GqFull | GqTerms Mode [B.ByteString]
 
 -- | Evaluate every arm's operand and extract its terms (unmetered), then gather: Nothing is the
 -- full-scan fallback; otherwise the candidate storage keys, ascending.
+-- | A GiST-bounded scan's candidate storage keys (gist.md §5/§6), sorted; Nothing for the full-scan
+-- fallback (`col @> 'empty'`). Charges page_read per resident-tree node visited and gist_descent
+-- per interior node. A NULL (or empty-&&) query matches nothing.
+gistGather :: Meter -> Table -> Index -> GStrategy -> SqlType -> Expression -> IO (Maybe [B.ByteString])
+gistGather m _ ix strat ct q = do
+  v <- unmetered m (exRun q m)
+  let query = case (strat, vDatum v) of
+        (_, DNull) -> Left True
+        (GEqual, _) -> case elementEqual v ct >>= either (const Nothing) Just . encodeKey of
+          Just k -> Right (QScalar k)
+          Nothing -> Left True
+        (GContains, DRange r) | rgEmpty r -> Left False
+        (_, DRange r) | rgEmpty r -> Left True
+        (_, DRange r) -> Right (QRange r)
+        _ -> Left True
+  case query of
+    Left True -> pure (Just [])
+    Left False -> pure Nothing
+    Right gq -> do
+      let ops = [gistOpFor (ikType k) | k <- ixKeys ix]
+          leaves = [lf | e <- treeEntries (ixTree ix), Right lf <- [decodeGistLeaf ops (eKey e)]]
+          (keys, nodes, interior) = searchGist (buildGist ops leaves) [gq] [strat]
+      chargeN m (fromIntegral nodes * costPageRead)
+      chargeN m (fromIntegral interior * costGistDescent)
+      guard m
+      pure (Just (dedupSorted (sortBy compare keys)))
+  where
+    dedupSorted xs = case xs of
+      (a : b : rest) | a == b -> dedupSorted (b : rest)
+      (a : rest) -> a : dedupSorted rest
+      [] -> []
+
 ginGather :: Meter -> Index -> [GinArm] -> IO (Maybe [B.ByteString])
 ginGather m ix arms = do
   qs <- mapM (\a -> unmetered m (exRun (gaOperand a) m) >>= \v -> pure (armQuery a v)) arms
