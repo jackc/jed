@@ -26,6 +26,7 @@ import Jed.Compare
 import Jed.Encoding
 import Jed.Error
 import Jed.Expr
+import Jed.ForeignKey
 import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
@@ -109,7 +110,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SDropView names ifExists cascade -> (,) noRows <$> dropViews base (map last names) ifExists cascade
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
-      SDropIndex names ifExists _ -> (,) noRows <$> dropIndexes base names ifExists
+      SDropIndex names ifExists cascade -> (,) noRows <$> dropIndexes base names ifExists cascade
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
 
@@ -322,10 +323,20 @@ createTable ctx snap st = do
           )
           []
           checks
-      pure (putTable tbl1 {tblChecks = sortOn (encode . chkName) checkList} snap)
+      let tbl2 = tbl1 {tblChecks = sortOn (encode . chkName) checkList}
+          fkCons = [c {conColumns = [cdName d]} | d <- defs, c <- cdConstraints d, conKind c == "foreign_key"] ++ [c | c <- ctConstraints st, conKind c == "foreign_key"]
+      fks <- foldM (\acc c -> do
+                      let taken = map chkName checkList ++ [ixName ix | ix <- tblIndexes tbl2, ixConstraint ix] ++ map fkName acc
+                      fk <- resolveForeignKey snap tbl2 {tblForeignKeys = acc} taken (schemaConstraintNames snap) c
+                      pure (acc ++ [fk])) [] fkCons
+      pure (putTable tbl2 {tblForeignKeys = sortOn (encode . fkName) fks} snap)
   where
     ixOrdinals ix = map ikColumn (ixKeys ix)
     checkTaken s n = any (any ((== n) . chkName) . tblChecks) (M.elems (snTables s))
+
+-- | Every constraint name of the schema's tables (the derived-name walk, constraints.md §4.3).
+schemaConstraintNames :: Snapshot -> [Name]
+schemaConstraintNames s = concat [map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t) | t <- M.elems (snTables s)]
 
 keyable :: SqlType -> Bool
 keyable t = not (isFloat t) || True
@@ -391,16 +402,20 @@ validateDefault e0 = go (unwrap e0)
       mapM_ go (children e)
 
 dropTables :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
-dropTables snap names ifExists cascade = do
+dropTables snap0 names ifExists cascade = do
   let ns = nub (map last names)
-  forM_ ns $ \n -> case lookupTable snap n of
+  forM_ ns $ \n -> case lookupTable snap0 n of
     Just _ -> pure ()
     Nothing
-      | M.member n (snViews snap) || M.member n (snSequences snap) || any (any ((== n) . ixName) . tblIndexes) (M.elems (snTables snap)) ->
+      | M.member n (snViews snap0) || M.member n (snSequences snap0) || any (any ((== n) . ixName) . tblIndexes) (M.elems (snTables snap0)) ->
           throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a table"))
       | ifExists -> pure ()
       | otherwise -> throwIO (undefinedTable ("table \"" ++ n ++ "\" does not exist"))
-  let dependents = [viewName v | v <- M.elems (snViews snap), any (\(k, d) -> k == 0 && d `elem` ns) (viewDeps v)]
+  let fkDeps = [(tblName t, fkName fk) | t <- M.elems (snTables snap0), tblName t `notElem` ns, fk <- tblForeignKeys t, fkParent fk `elem` ns]
+  forM_ ns $ \n -> when (not cascade && any (\t -> tblName t `notElem` ns && any ((== n) . fkParent) (tblForeignKeys t)) (M.elems (snTables snap0))) $
+    throwIO (sqlError "2BP01" ("cannot drop table " ++ n ++ " because other objects depend on it"))
+  let snap = dropForeignKeys fkDeps snap0
+      dependents = [viewName v | v <- M.elems (snViews snap), any (\(k, d) -> k == 0 && d `elem` ns) (viewDeps v)]
   snap' <-
     if null dependents
       then pure snap
@@ -421,7 +436,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
         | otherwise -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
       Just _ -> do
         when viewOnly $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
-        (snap', _) <- foldM step (snap0, name) actions
+        scanned <- newIORef False
+        (snap', _) <- foldM (step scanned) (snap0, name) actions
         pure snap'
   where
     m = qcMeter ctx
@@ -450,7 +466,11 @@ alterTable ctx snap0 name ifExists actions viewOnly
       _ -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is a view"))
     colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t c)
     viewsOn snap t = [v | v <- M.elems (snViews snap), (0, tblName t) `elem` viewDeps v]
-    step (snap, tname) a = do
+    step scanned (snap, tname) a = do
+      let validationScan tv = do
+            done <- readIORef scanned
+            writeIORef scanned True
+            if done then forM (treeEntries (tblRows tv)) (tableRowValues tv) else scanAll tv
       t <- maybe (throwIO (undefinedTable ("relation \"" ++ tname ++ "\" does not exist"))) pure (lookupTable snap tname)
       let put t' = pure (putTable t' snap, tname)
           cols = tblColumns t
@@ -512,7 +532,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
           case conKind c of
             "check" -> do
               t' <- addCheck snap t c
-              rows <- scanAll t'
+              rows <- validationScan t'
               let newCheck = [ck | ck <- tblChecks t', chkName ck `notElem` map chkName (tblChecks t)]
               forM_ rows $ \vs -> validateRow ctx t' {tblChecks = newCheck} vs
               put t'
@@ -521,7 +541,9 @@ alterTable ctx snap0 name ifExists actions viewOnly
               let ixn = fromMaybe (autoName snap tname (map (colName . (cols !!)) ords) "key") (conName c)
               when (relationTaken snap ixn) $ throwIO (sqlError "42P07" ("relation \"" ++ ixn ++ "\" already exists"))
               let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
-              ix <- buildIndex ctx t ix0
+              done <- readIORef scanned
+              writeIORef scanned True
+              ix <- buildIndexWith (not done) ctx t ix0
               put t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
             "primary_key" -> do
               unless (null (tblPrimaryKey t)) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ tname ++ "\" are not allowed"))
@@ -529,7 +551,13 @@ alterTable ctx snap0 name ifExists actions viewOnly
               let cols' = [if j `elem` ords then col {colNotNull = True} else col | (j, col) <- zip [0 ..] cols]
               t' <- rewriteTable t cols' ords (\vs -> pure vs)
               put t'
-            "foreign_key" -> throwIO (featureNotSupported "ALTER TABLE ADD FOREIGN KEY is not implemented yet")
+            "foreign_key" -> do
+              let taken = map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t)
+                  others = schemaConstraintNames (dropTable tname snap)
+              fk <- resolveForeignKey snap t taken others c
+              rows <- validationScan t
+              validateForeignKey snap t fk rows
+              put t {tblForeignKeys = sortOn (encode . fkName) (tblForeignKeys t ++ [fk])}
             k -> throwIO (featureNotSupported ("ALTER TABLE ADD " ++ k ++ " is not implemented yet"))
         act | act `elem` ["drop_constraint", "drop_constraint_cascade"] -> do
           let Just n = aaName a
@@ -537,7 +565,12 @@ alterTable ctx snap0 name ifExists actions viewOnly
             then put t {tblChecks = filter ((/= n) . chkName) (tblChecks t)}
             else
               if n `elem` [ixName ix | ix <- tblIndexes t, ixConstraint ix]
-                then put t {tblIndexes = filter ((/= n) . ixName) (tblIndexes t), tblUnique = [u | (u, ix) <- zip (tblUnique t) (cycle [()]), True]}
+                then do
+                  let deps = fksOnIndex snap t n
+                  when (not (null deps) && act == "drop_constraint") $ throwIO (sqlError "2BP01" ("cannot drop constraint " ++ n ++ " on table " ++ tname ++ " because other objects depend on it"))
+                  let snapD = dropForeignKeys deps snap
+                      tD = (snTables snapD) M.! tname
+                  pure (putTable tD {tblIndexes = filter ((/= n) . ixName) (tblIndexes tD)} snapD, tname)
                 else
                   if n `elem` map fkName (tblForeignKeys t)
                     then put t {tblForeignKeys = filter ((/= n) . fkName) (tblForeignKeys t)}
@@ -552,7 +585,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
             then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" of relation \"" ++ tname ++ "\" already exists"))
             else do
               -- plan the new column through CREATE TABLE's column machinery on a scratch table
-              tmp <- createTable ctx (putTable t snap) (scratchCreate d)
+              tmp <- createTable ctx (putTable t snap) (scratchCreate d {cdConstraints = [c | c <- cdConstraints d, conKind c /= "foreign_key"]})
               let nc0 = head (tblColumns ((snTables tmp) M.! scratchName))
                   newSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
                   nc = case colDefault nc0 of
@@ -576,8 +609,14 @@ alterTable ctx snap0 name ifExists actions viewOnly
                         ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
                     ix <- buildIndex ctx tb ix0
                     pure tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]}) t' consU
+              t3 <- foldM (\tb c -> do
+                  let taken = map chkName (tblChecks tb) ++ [ixName ix | ix <- tblIndexes tb, ixConstraint ix] ++ map fkName (tblForeignKeys tb)
+                  fk <- resolveForeignKey snapSeq tb taken (schemaConstraintNames (dropTable tname snapSeq)) c {conColumns = [cdName d]}
+                  rows <- forM (treeEntries (tblRows tb)) (tableRowValues tb)
+                  validateForeignKey snapSeq tb fk rows
+                  pure tb {tblForeignKeys = sortOn (encode . fkName) (tblForeignKeys tb ++ [fk])}) t2 [c | c <- cdConstraints d, conKind c == "foreign_key"]
               forM_ (M.elems (M.difference (snSequences tmp) (snSequences snap))) $ \q -> seqInstall (qcSeq ctx) q {seqOwner = Just (tname, ci)}
-              pure (putTable t2 snapSeq, tname)
+              pure (putTable t3 snapSeq, tname)
         act | act `elem` ["drop_column", "drop_column_cascade"] -> do
           let Just n = aaName a
           case tableColumnIndex t n of
@@ -594,9 +633,18 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   pk' = [if o > i then o - 1 else o | o <- tblPrimaryKey t]
                   owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
                   seqs = M.map (\q -> case seqOwner q of Just (o, j) | o == tname && j > i -> q {seqOwner = Just (o, j - 1)}; _ -> q) (foldr M.delete (snSequences snap) owned)
-              t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
+              -- an FK owned through its local columns goes with the column; one that uses the column
+              -- only on its referenced side is an external dependency (alter.md §2.9)
+              let sh o = if o > i then o - 1 else o
+                  inbound = [(c, fk) | c <- M.elems (snTables snap), fk <- tblForeignKeys c, fkParent fk == tname, i `elem` fkReferenced fk, not (tblName c == tname && i `elem` fkLocal fk)]
+              when (not (null inbound) && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
+              let dropped = [(tblName c, fkName fk) | (c, fk) <- inbound]
+                  ownFks = [ fk {fkLocal = map sh (fkLocal fk), fkReferenced = if fkParent fk == tname then map sh (fkReferenced fk) else fkReferenced fk}
+                           | fk <- tblForeignKeys t, i `notElem` fkLocal fk, (tname, fkName fk) `notElem` dropped ]
+                  snapF = snap {snTables = M.map (\c -> if tblName c == tname then c else c {tblForeignKeys = [if fkParent fk == tname then fk {fkReferenced = map sh (fkReferenced fk)} else fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` dropped]}) (snTables snap)}
+              t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
               let views = if usedByView then [viewName v | v <- viewsOn snap t] else []
-              snapV <- if null views then pure snap else dropViews snap views False True
+              snapV <- if null views then pure snapF else dropViews snapF views False True
               pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
         "type" -> do
           let Just n = aaName a
@@ -705,6 +753,28 @@ alterTable ctx snap0 name ifExists actions viewOnly
       let t1 = t0 {tblRows = tree, tblNextRowId = nextId}
       ixs <- forM (tblIndexes t) $ \ix -> buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
       pure t1 {tblIndexes = ixs}
+    -- an added FK's validating scan over the existing rows (alter.md §2.6): a self-reference
+    -- searches the scanned rows, charging constraint_check per candidate tuple
+    validateForeignKey snap t fk rows = do
+      let tname = tblName t
+      parent <- if fkParent fk == tname then pure t else tableOf snap [fkParent fk]
+      forM_ rows $ \vs -> do
+        let tup = childTuple fk vs
+        when (matchFullViolated fk tup) $ throwIO (fkInsertViolation tname (fkName fk))
+        when (tupleComplete tup) $ do
+          hit <-
+            if fkParent fk == tname
+              then do
+                let want = tupleKey parent fk tup
+                    go [] = pure False
+                    go (r : rs) = do
+                      chargeN m costConstraintCheck
+                      guard m
+                      let cand = map (r !!) (fkReferenced fk)
+                      if tupleComplete cand && isJust want && tupleKey parent fk cand == want then pure True else go rs
+                go rows
+              else pure (parentHas parent fk tup)
+          unless hit $ throwIO (fkInsertViolation tname (fkName fk))
     sortRowsByKey t0 rows = if null (tblPrimaryKey t0) then rows else map snd (sortOn fst [(either (const B.empty) id (storageKey t0 vs 0), vs) | vs <- rows])
 
 -- | Build an index over a table's existing rows, in entry-key order (CREATE INDEX's build).
@@ -1055,14 +1125,26 @@ insertWith ctx snap t st candidates = do
       candidates (\vals -> modifyIORef' rowsRef (vals :))
       rows <- reverse <$> readIORef rowsRef
       t' <- foldM (\tb vals -> do tb' <- insertRow ctx fns tb vals; retAdd ret Nothing (Just vals); pure tb') t rows
+      let snap' = if null rows then snap else putTable t' snap
+      childCheck snap' t' allColumns rows
       out <- retFinish m ret
-      pure (out, if null rows then snap else putTable t' snap)
+      pure (out, snap')
     Just cf -> do
       up <- newUpsert ctx t st cf fns
       candidates (upsertAccept ctx up ret)
       t' <- upsertFinish ctx up
+      ins <- map fst <$> readIORef (upInserts up)
+      upd <- map (\(v, _, _) -> v) <$> readIORef (upUpdates up)
+      let snap1 = putTable t' snap
+      childCheck snap1 t' allColumns (reverse ins ++ reverse upd)
+      pairs <- reverse <$> readIORef (upOld up)
+      run <- rootRun
+      snap' <- if null pairs then pure snap1 else parentUpdated ctx run snap1 (tblName t) pairs
+      flushRun ctx run snap'
       out <- retFinish m ret
-      pure (out, putTable t' snap)
+      pure (out, snap')
+  where
+    allColumns = [0 .. length (tblColumns t) - 1]
 
 -- ON CONFLICT ---------------------------------------------------------------------------------------
 
@@ -1086,6 +1168,7 @@ data Upsert = Upsert
   , upUpdChanges :: IORef [[Maybe IxChange]]
   , upPaired :: IORef Bool
   , upRekeyed :: IORef Bool
+  , upOld :: IORef [([Value], [Value])] -- ^ (old, new) of each DO UPDATE row
   }
 
 primaryKeyName :: Name -> Name
@@ -1121,7 +1204,7 @@ newUpsert ctx t st cf fns = do
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
   Upsert t cf fns arbiters frame (map fst assigns) (map snd assigns) wh
-    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False
+    <$> newIORef (tblRows t) <*> newIORef (tblNextRowId t) <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef [] <*> newIORef True <*> newIORef False <*> newIORef []
 
 ambiguousExcluded :: Expr -> IO ()
 ambiguousExcluded e = do
@@ -1240,6 +1323,7 @@ upsertAccept ctx up ret proposed = do
             modifyIORef' (upAddChanges up) (cs :)
           Just (old, ok) -> do
             modifyIORef' (upUpdates up) ((vals, ok, newKey) :)
+            modifyIORef' (upOld up) ((old, vals) :)
             cs <- stageIndexChanges (upFns up) (Just (old, ok)) (Just (vals, newKey))
             modifyIORef' (upUpdChanges up) (cs :)
         forM_ (upArbiters up) $ \ar -> do
@@ -1464,8 +1548,8 @@ indexable t = case tKind t of
   KComposite -> all (indexable . fieldType) (tFields t)
   _ -> True
 
-dropIndexes :: Snapshot -> [QName] -> Bool -> IO Snapshot
-dropIndexes snap0 names ifExists = foldM one snap0 (map last names)
+dropIndexes :: Snapshot -> [QName] -> Bool -> Bool -> IO Snapshot
+dropIndexes snap0 names ifExists cascade = foldM one snap0 (map last names)
   where
     one snap n = case [t | t <- M.elems (snTables snap), any ((== n) . ixName) (tblIndexes t)] of
       [] | relationTaken snap n -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
@@ -1474,7 +1558,12 @@ dropIndexes snap0 names ifExists = foldM one snap0 (map last names)
       (t : _) -> do
         when (any (\ix -> ixName ix == n && ixConstraint ix) (tblIndexes t)) $
           throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because constraint " ++ n ++ " on table " ++ tblName t ++ " requires it"))
-        pure (putTable t {tblIndexes = filter ((/= n) . ixName) (tblIndexes t)} snap)
+        let deps = fksOnIndex snap t n
+        when (not (null deps) && not cascade) $
+          throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because other objects depend on it"))
+        let snap1 = dropForeignKeys deps snap
+        t1 <- tableOf snap1 [tblName t]
+        pure (putTable t1 {tblIndexes = filter ((/= n) . ixName) (tblIndexes t1)} snap1)
 
 -- | A DELETE/UPDATE target: resolve the WHERE predicate over the table's columns, run initplans,
 -- then stream the scan (page block first, one storage_row_read per row, then the filter) calling
@@ -1554,24 +1643,35 @@ delete ctx snap st = do
   unless (null (delUsing st)) $ throwIO (featureNotSupported "DELETE USING is not implemented yet")
   tg <- targetPlan ctx t (delAlias st) (delWhere st)
   ret <- newReturning ctx t (delAlias st) (delReturning st) True
+  run <- rootRun
+  snap' <- deleteCore ctx run snap t (targetScan ctx t tg) ret
+  flushRun ctx run snap'
+  out <- retFinish (qcMeter ctx) ret
+  pure (out, snap')
+
+-- | Remove every row the source visits, then run the parent-side referential closure.
+deleteCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> Maybe Ret -> IO Snapshot
+deleteCore ctx run snap t source ret = do
   fns <- indexKeyFns ctx t
   treeRef <- newIORef (tblRows t)
   changesRef <- newIORef []
-  targetScan ctx t tg $ \e vals -> do
+  deletedRef <- newIORef []
+  source $ \e vals -> do
     cs <- stageIndexChanges fns (Just (vals, eKey e)) Nothing
     modifyIORef' changesRef (cs :)
+    modifyIORef' deletedRef (vals :)
     tr <- readIORef treeRef
     tr' <- either throwIO pure (treeRemove tr (eKey e))
     writeIORef treeRef tr'
     retAdd ret (Just vals) Nothing
   changes <- reverse <$> readIORef changesRef
-  out <- retFinish (qcMeter ctx) ret
   if null changes
-    then pure (out, snap)
+    then pure snap
     else do
       tree <- readIORef treeRef
       t' <- applyIndexChanges False t {tblRows = tree} (perIndex (length (tblIndexes t)) changes)
-      pure (out, putTable t' snap)
+      deleted <- reverse <$> readIORef deletedRef
+      parentDeleted ctx run (putTable t' snap) (tblName t) deleted
 
 perIndex :: Int -> [[Maybe IxChange]] -> [[IxChange]]
 perIndex n rows = [[c | row <- rows, Just c <- [row !! i]] | i <- [0 .. n - 1]]
@@ -1596,16 +1696,30 @@ update ctx snap st = do
     when (colIdentity c == 2 && not isDefault) $ throwIO (sqlError "428C9" ("column \"" ++ colName c ++ "\" can only be updated to DEFAULT"))
     (,) i <$> (if isDefault then defaultExpr r c else resolveAssignment r e (colType c))
   ret <- newReturning ctx t (updAlias st) (updReturning st) False
+  run <- rootRun
+  snap' <- updateCore ctx run snap t (targetScan ctx t tg) (map fst assigns) (\_ -> forM assigns $ \(i, ex) -> (,) i <$> exRun ex m) ret
+  flushRun ctx run snap'
+  out <- retFinish m ret
+  pure (out, snap')
+
+-- | Rewrite every row the source visits with the computed assignments (two-phase: every new row
+-- validated and staged, then written), then settle the outgoing foreign keys of the assigned
+-- columns and run the parent-side referential closure.
+updateCore :: QCtx -> FkRun -> Snapshot -> Table -> ((Entry -> [Value] -> IO ()) -> IO ()) -> [Int] -> ([Value] -> IO [(Int, Value)]) -> Maybe Ret -> IO Snapshot
+updateCore ctx run snap t source assigned compute ret = do
+  let cols = tblColumns t
+      m = qcMeter ctx
   fns <- indexKeyFns ctx t
-  let changed = [i `elem` map fst assigns | i <- [0 .. length cols - 1]]
-      pkAssigned = any (`elem` tblPrimaryKey t) (map fst assigns)
+  let changed = [i `elem` assigned | i <- [0 .. length cols - 1]]
+      pkAssigned = any (`elem` tblPrimaryKey t) assigned
   treeRef <- newIORef (tblRows t)
   physRef <- newIORef (tblRows t)
   replRef <- newIORef (M.empty :: M.Map B.ByteString Entry)
   orderRef <- newIORef []
   changesRef <- newIORef []
-  targetScan ctx t tg $ \e vals -> do
-    news <- forM assigns $ \(i, ex) -> (,) i <$> exRun ex m
+  pairsRef <- newIORef []
+  source $ \e vals -> do
+    news <- compute vals
     let vals' = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
     key <- if null (tblPrimaryKey t) then pure (eKey e) else either throwIO pure (storageKey t vals' 0)
     validateRow ctx t vals'
@@ -1613,6 +1727,7 @@ update ctx snap st = do
     when (M.member key repl) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
     cs <- stageIndexChanges fns (Just (vals, eKey e)) (Just (vals', key))
     modifyIORef' changesRef (cs :)
+    modifyIORef' pairsRef ((vals, vals') :)
     modifyIORef' treeRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
     when pkAssigned $ modifyIORef' physRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
     row' <- planRow (Just m) pageSizeDefault key vals' (Just (eRow e)) (Just changed) (tblPrimaryKey t)
@@ -1632,14 +1747,133 @@ update ctx snap st = do
     writeIORef physRef ph'
   changes <- reverse <$> readIORef changesRef
   if null order
-    then do
-      out <- retFinish m ret
-      pure (out, snap)
+    then pure snap
     else do
       phys <- readIORef physRef
       t' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} (perIndex (length (tblIndexes t)) changes)
-      out <- retFinish m ret
-      pure (out, putTable t' snap)
+      pairs <- reverse <$> readIORef pairsRef
+      let snap1 = putTable t' snap
+      childCheck snap1 t' assigned (map snd pairs)
+      parentUpdated ctx run snap1 (tblName t) pairs
+
+-- FOREIGN KEY enforcement (constraints.md §6) -----------------------------------------------------
+
+-- | One statement's referential closure: the generated-action depth and the deferred NO ACTION /
+-- RESTRICT checks, settled once the outermost statement's actions have all run (§6.6).
+data FkRun = FkRun {frDepth :: Int, frQueue :: IORef [Deferred]}
+
+data Deferred = Deferred {dParent :: Name, dChild :: Name, dFk :: ForeignKey, dTuple :: [Value], dUpdate :: Bool}
+
+rootRun :: IO FkRun
+rootRun = FkRun 0 <$> newIORef []
+
+-- | The child side (§6.4): each FK in name order whose local columns the statement assigned, over
+-- every written row, against the statement's end state.
+childCheck :: Snapshot -> Table -> [Int] -> [[Value]] -> IO ()
+childCheck snap t assigned rows =
+  forM_ (tblForeignKeys t) $ \fk -> when (any (`elem` assigned) (fkLocal fk)) $ do
+    parent <- maybe (throwIO (sqlError "XX001" "foreign-key parent exists")) pure (lookupTable snap (fkParent fk))
+    forM_ rows $ \row -> do
+      let tup = childTuple fk row
+      when (matchFullViolated fk tup) $ throwIO (fkInsertViolation (tblName t) (fkName fk))
+      when (tupleComplete tup && not (parentHas parent fk tup)) $ throwIO (fkInsertViolation (tblName t) (fkName fk))
+
+-- | Settle the deferred parent-side checks, in queue order, against the closure's final state.
+flushRun :: QCtx -> FkRun -> Snapshot -> IO ()
+flushRun ctx run snap = do
+  queue <- reverse <$> readIORef (frQueue run)
+  forM_ queue $ \d -> do
+    let look n = maybe (throwIO (sqlError "XX001" "foreign-key table exists")) pure (lookupTable snap n)
+    parent <- look (dParent d)
+    child <- look (dChild d)
+    let present = dUpdate d && parentHas parent (dFk d) (dTuple d)
+    unless present $ do
+      hit <- childReferences (qcMeter ctx) child parent (dFk d) (dTuple d)
+      when hit $ throwIO (fkDeleteViolation (dParent d) (fkName (dFk d)) (dChild d))
+
+referencedTuple :: ForeignKey -> [Value] -> [Value]
+referencedTuple fk row = map (row !!) (fkReferenced fk)
+
+-- | The parent side of a DELETE (§6.5–6.6): write actions first, by child table then FK name;
+-- the NO ACTION / RESTRICT checks are queued for the end of the closure.
+parentDeleted :: QCtx -> FkRun -> Snapshot -> Name -> [[Value]] -> IO Snapshot
+parentDeleted ctx run snap0 pname rows = do
+  let refs = referencers snap0 pname
+  snap1 <- foldM (\snap (child0, fk) ->
+      if fkOnDelete fk < 2 then pure snap else do
+        let tuples = [tup | row <- rows, let tup = referencedTuple fk row, tupleComplete tup]
+        if null tuples then pure snap else runAction ctx run snap (tblName child0) fk (fkOnDelete fk) False [(tup, tup) | tup <- tuples]) snap0 refs
+  forM_ refs $ \(child, fk) -> when (fkOnDelete fk < 2) $
+    forM_ rows $ \row -> do
+      let tup = referencedTuple fk row
+      when (tupleComplete tup) $ modifyIORef' (frQueue run) (Deferred pname (tblName child) fk tup False :)
+  pure snap1
+
+-- | The parent side of an UPDATE: only tuples that changed (in the parent's key space) matter.
+parentUpdated :: QCtx -> FkRun -> Snapshot -> Name -> [([Value], [Value])] -> IO Snapshot
+parentUpdated ctx run snap0 pname pairs = do
+  let refs = referencers snap0 pname
+  parent <- maybe (throwIO (sqlError "XX001" "foreign-key parent exists")) pure (lookupTable snap0 pname)
+  let transitions fk =
+        [ (o, n)
+        | (old, new) <- pairs
+        , let o = referencedTuple fk old
+        , let n = referencedTuple fk new
+        , tupleComplete o
+        , not (tupleComplete n && tupleKey parent fk n == tupleKey parent fk o)
+        ]
+  snap1 <- foldM (\snap (child0, fk) ->
+      if fkOnUpdate fk < 2 then pure snap else do
+        let ts = transitions fk
+        if null ts then pure snap else runAction ctx run snap (tblName child0) fk (fkOnUpdate fk) True ts) snap0 refs
+  forM_ refs $ \(child, fk) -> when (fkOnUpdate fk < 2) $
+    forM_ (transitions fk) $ \(o, _) -> modifyIORef' (frQueue run) (Deferred pname (tblName child) fk o True :)
+  pure snap1
+
+-- | One generated write action over a keyed target (§6.6): the distinct old tuples (and, for
+-- ON UPDATE CASCADE, each one's new tuple), gathered through the FK's reverse path.
+runAction :: QCtx -> FkRun -> Snapshot -> Name -> ForeignKey -> Int -> Bool -> [([Value], [Value])] -> IO Snapshot
+runAction ctx run snap childName fk action isUpdate transitions = do
+  when (frDepth run >= 256) $ throwIO (sqlError "54001" "referential action depth exceeds the maximum of 256")
+  child <- maybe (throwIO (sqlError "XX001" "foreign-key child exists")) pure (lookupTable snap childName)
+  parent <- maybe (throwIO (sqlError "XX001" "foreign-key parent exists")) pure (lookupTable snap (fkParent fk))
+  let m = qcMeter ctx
+      keyed = M.fromList (reverse [(k, n) | (o, n) <- transitions, Just k <- [tupleKey parent fk o]])
+      firsts = M.elems (M.fromList (reverse [(k, o) | (o, _) <- transitions, Just k <- [tupleKey parent fk o]]))
+      run' = run {frDepth = frDepth run + 1}
+      source visit = do
+        entries <- keyedGather m child fk firsts
+        forM_ entries $ \e -> do
+          chargeN m costStorageRowRead
+          guard m
+          vals <- tableRowValues child e
+          let ct = childTuple fk vals
+          when (tupleComplete ct && maybe False (`M.member` keyed) (tupleKey parent fk ct)) $ visit e vals
+      cols = tblColumns child
+  case action of
+    2 | not isUpdate -> deleteCore ctx run' snap child source Nothing
+    _ -> do
+      frame <- newFrame
+      r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just m)
+      defaults <- if action == 4 then forM (fkLocal fk) $ \l -> (,) l <$> defaultExpr r (cols !! l) else pure []
+      -- the mapped parent value enters the child column through assignment coercion (§6.6)
+      cframe <- newFrame
+      let pTypes = [colType (tblColumns parent !! o) | o <- fkReferenced fk]
+      cr <- newResolver (qcArgs ctx) [binding [] ("fk" ++ show j) ty | (j, ty) <- zip [0 :: Int ..] pTypes] cframe Nothing (queryHooks ctx) (Just m)
+      casts <- if action == 2
+        then forM (zip3 [0 :: Int ..] (fkLocal fk) pTypes) $ \(j, l, pt) ->
+          if tKind pt == tKind (colType (cols !! l))
+            then (\e -> (l, \_ -> exRun e m)) <$> resolveAssignment cr (ColName ["fk" ++ show j]) (colType (cols !! l))
+            else pure (l, \v -> castValue (Just m) v (colType (cols !! l)))
+        else pure []
+      let compute vals = case action of
+            2 -> do
+              let newTup = fromMaybe [] (tupleKey parent fk (childTuple fk vals) >>= (`M.lookup` keyed))
+              setFrame cframe newTup
+              forM (zip casts newTup) $ \((l, f), v) -> (,) l <$> f v
+            3 -> pure [(l, nullOf (colType (cols !! l))) | l <- fkLocal fk]
+            _ -> forM defaults $ \(l, e) -> (,) l <$> exRun e m
+      updateCore ctx run' snap child source (fkLocal fk) compute Nothing
 
 _unused :: (Int64, Maybe Int)
 _unused = (0, find (const True) [])

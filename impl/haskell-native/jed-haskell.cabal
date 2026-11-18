@@ -76,6 +76,7 @@ library
         Jed.Physical
         Jed.Join
         Jed.Arrays
+        Jed.ForeignKey
     build-depends:
         unix,
         stm
