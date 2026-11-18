@@ -28,7 +28,7 @@ import Jed.Decimal (Decimal (..), decFromInteger)
 import Jed.Error
 import Jed.Expr
 import Jed.Gen.Costs
-import Jed.JsonCore (parseJson)
+import Jed.JsonCore (parseJson, checkJsonDepth)
 import Jed.JsonFns (jsonbImage)
 import Jed.JsonPathEval (Item (..), PathRun (..), chargeCompile, runPath)
 import Jed.JsonTypes
@@ -210,9 +210,9 @@ result m kind items rt wrapper onEmpty onError constant = case kind of
   _ -> do
     let wrapped = wrapper == "unconditional" || (wrapper == "conditional" && length items /= 1)
     node <- case (wrapper, items) of
-      ("unconditional", _) -> pure (Right (JArray items))
+      ("unconditional", _) -> Right (JArray items) <$ either throwIO pure (checkJsonDepth (JArray items))
       ("conditional", [x]) -> pure (Right x)
-      ("conditional", _) -> pure (Right (JArray items))
+      ("conditional", _) -> Right (JArray items) <$ either throwIO pure (checkJsonDepth (JArray items))
       (_, []) -> Left <$> applyBehavior m onEmpty "EMPTY" (sqlError "22035" "no SQL/JSON item") rt
       (_, [x]) -> pure (Right x)
       _ -> Left <$> applyBehavior m onError "ERROR" (sqlError "22034" "JSON path expression in JSON_QUERY should return singleton item without wrapper") rt

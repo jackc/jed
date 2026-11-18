@@ -9,6 +9,7 @@ module Jed.JsonCore
   , jsonGet
   , jsonIndex
   , checkJsonDepth
+  , checkValueDepth
   , jsonRenderedBytes
   ) where
 
@@ -20,6 +21,7 @@ import qualified Data.Map.Strict as M
 import Jed.Decimal
 import Jed.Error
 import Jed.JsonTypes
+import Jed.Value (Value (..), Datum (..))
 import Jed.Utf8 (utf8Length)
 
 invalidJson :: SqlError
@@ -200,6 +202,22 @@ checkJsonDepth = go 0
       JObject ms -> if d >= 256 then Left depthErr else mapM_ (go (d + 1) . snd) ms
       _ -> Right ()
     depthErr = sqlError "54001" "json nesting depth exceeds the maximum of 256"
+
+-- | A constructed json / jsonb value's nesting depth (json.md §6.4): a jsonb tree, or json text
+-- scanned bracket by bracket outside its strings.
+checkValueDepth :: Value -> Result ()
+checkValueDepth v = case vDatum v of
+  DJsonb j -> checkJsonDepth j
+  DJson t -> scan (0 :: Int) False False t
+  _ -> Right ()
+  where
+    scan _ _ _ [] = Right ()
+    scan d inStr esc (c : rest)
+      | inStr = if esc then scan d True False rest else if c == '\\' then scan d True True rest else scan d (c /= '"') False rest
+      | c == '"' = scan d True False rest
+      | c == '[' || c == '{' = if d >= 256 then Left (sqlError "54001" "json nesting depth exceeds the maximum of 256") else scan (d + 1) False False rest
+      | c == ']' || c == '}' = scan (d - 1) False False rest
+      | otherwise = scan d False False rest
 
 jsonRenderedBytes :: Json -> Int64
 jsonRenderedBytes = \case

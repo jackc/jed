@@ -14,6 +14,7 @@ module Jed.JsonPathEval
   ) where
 
 import Control.Exception (catch, throwIO)
+import Jed.JsonCore (checkJsonDepth)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Data.Char (isDigit, isSpace, toLower)
 import Data.IORef
@@ -817,6 +818,8 @@ pathCall r f
               "jsonb_path_query_first" -> pure (case items of (j : _) -> Value tJsonb (DJsonb j); [] -> nullOf tJsonb)
               _ -> do
                 let out = Value tJsonb (DJsonb (JArray items))
+                -- the array nests each item one level deeper (json.md §6.4)
+                either throwIO pure (checkJsonDepth (JArray items))
                 -- a growth kernel: its result's payload, unless every argument is constant
                 unless (all exConstant args) $ scalarInput m (payload out) >> guard m
                 pure out

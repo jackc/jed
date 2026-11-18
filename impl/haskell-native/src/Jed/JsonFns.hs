@@ -706,8 +706,10 @@ jsonCall r f = case fName f of
       _ -> pure ()
     a <- resolve r (head (fArgs f)) Nothing
     a' <- if tKind (exType a) == KUnknown then resolve r (head (fArgs f)) (Just tText) else pure a
-    pure . Just $ growthCall (if n == "to_json" then tJson else tJsonb) [a'] $ \m [v] ->
-      if n == "to_json" then vJson <$> jsonImage m v else vJsonb <$> jsonbImage m v
+    pure . Just $ growthCall (if n == "to_json" then tJson else tJsonb) [a'] $ \m [v] -> do
+      out <- if n == "to_json" then vJson <$> jsonImage m v else vJsonb <$> jsonbImage m v
+      -- an array of documents nests them one level deeper (json.md §6.4)
+      out <$ throwR (checkValueDepth out)
   "array_to_json" -> do
     -- a string literal pretty flag reads as boolean input (22P02 when malformed)
     args <- mapM (\(i, a) -> if i == (1 :: Int) && isStringLit a then resolve r (Cast a (TypeName "bool" (-1) (-1) 0 0)) Nothing else resolve r a (if i == (1 :: Int) then Just tBool else Nothing)) (zip [0 ..] (fArgs f))
@@ -718,7 +720,8 @@ jsonCall r f = case fName f of
     pure . Just $ growthCall tJson args $ \m vs -> do
       let pretty = length vs > 1 && boolOf (vs !! 1)
       txt <- jsonImage m (head vs)
-      pure (vJson (if pretty then prettyTop txt (head vs) else txt))
+      let out = vJson (if pretty then prettyTop txt (head vs) else txt)
+      out <$ throwR (checkValueDepth out)
   "row_to_json" -> do
     case fArgs f of
       (a : _) | isStringLit a -> throwIO (featureNotSupported "input of anonymous composite types is not implemented")
@@ -871,9 +874,7 @@ jsonCall r f = case fName f of
              checkDepth out
              unless allConst $ scalarInput m (payload out) >> guard m
              pure out) {exNode = NCall (fName f) args}
-    checkDepth out = case vDatum out of
-      DJsonb j -> throwR (checkJsonDepth j)
-      _ -> pure ()
+    checkDepth out = throwR (checkValueDepth out)
     objectPairs vs = case vs of
       [a] -> case vDatum a of
         DArray arr -> case arrDims arr of
@@ -988,9 +989,10 @@ prettyJson :: Json -> String
 prettyJson = go 0
   where
     pad d = replicate (4 * d) ' '
+    -- a nested empty container opens and closes on its own lines (PostgreSQL's jsonb_pretty)
     go d = \case
-      JArray [] -> "[]"
-      JObject [] -> "{}"
+      JArray [] -> if d > 0 then "[\n" ++ pad d ++ "]" else "[]"
+      JObject [] -> if d > 0 then "{\n" ++ pad d ++ "}" else "{}"
       JArray xs -> "[\n" ++ joinC ",\n" [pad (d + 1) ++ go (d + 1) x | x <- xs] ++ "\n" ++ pad d ++ "]"
       JObject ms -> "{\n" ++ joinC ",\n" [pad (d + 1) ++ quoteJsonString k ++ ": " ++ go (d + 1) v | (k, v) <- ms] ++ "\n" ++ pad d ++ "}"
       j -> renderJson j

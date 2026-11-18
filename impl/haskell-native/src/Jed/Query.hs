@@ -67,7 +67,7 @@ import Jed.Parser (nestingOf)
 import Jed.Access (Candidate (..), Bound (..))
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
-import Jed.JsonCore (parseJson, decodeCheck, jsonRoot)
+import Jed.JsonCore (parseJson, decodeCheck, jsonRoot, checkValueDepth)
 import Jed.JsonTypes (Json (..), JsonPath)
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
 import Jed.FormatOps (formatCall)
@@ -2826,7 +2826,12 @@ finalizeAggM m spec st0 = do
       else do
         sorted <- sortRows m [] (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
         foldM (\acc (_, v, x) -> accumulate m spec acc v x) st0 {asBuf = []} sorted
-  if agName spec `elem` jsonAggregates then finalizeJsonAgg m spec st else finalizeAgg spec st
+  if agName spec `elem` jsonAggregates
+    then do
+      -- the aggregate nests each input one level deeper (json.md §6.4)
+      out <- finalizeJsonAgg m spec st
+      out <$ either throwIO pure (checkValueDepth out)
+    else finalizeAgg spec st
 
 -- | An ordered-set or hypothetical-set aggregate's finalize over its buffered keys (aggregates.md
 -- §13, §17–§19); unmetered.
