@@ -53,6 +53,7 @@ import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
 import Jed.JsonTypes (Json (..))
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval)
+import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -173,7 +174,8 @@ baseHooks ctx h =
     , hkQuantArray = quantArray
     , hkQuantified = quantSubquery ctx
     , hkBinary = \r op a b -> do
-        j <- jsonBinary r op a b
+        pt <- patternBinary r op a b
+        j <- maybe (jsonBinary r op a b) (pure . Just) pt
         case j of
           Just e -> pure (Just e)
           Nothing -> do
@@ -193,7 +195,11 @@ baseHooks ctx h =
                   Just e -> pure (Just e)
                   Nothing -> do
                     w <- temporalCall r f
-                    maybe (hkCall h r f) (pure . Just) w
+                    case w of
+                      Just e -> pure (Just e)
+                      Nothing -> do
+                        pc <- patternCall r f
+                        maybe (hkCall h r f) (pure . Just) pc
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)
@@ -835,6 +841,12 @@ planSrf r fc alias cols = do
       let at = exType (head args)
       unless (tKind at == KArray) $ throwIO (undefinedFunction ("function unnest(" ++ typeName at ++ ") does not exist"))
       pure ([("unnest", fromMaybe tUnknown (tElement at))], False, \m vals emit -> unnestRows m (head vals) (\v -> emit [v]))
+    _ | fname `elem` ["regexp_matches", "regexp_split_to_table"] -> do
+          targs <- mapM (\a -> resolve r a (Just tText)) (fArgs fc)
+          (t, g) <- regexSrf fname targs
+          pure ([(fname, t)], False, \m _ emit -> do
+            vals <- mapM (\a -> exRun a m) targs
+            g m vals emit)
     _ | Just _ <- jsonSrfArg fname -> do
           when (length args /= 1) $ throwIO (undefinedFunction ("function " ++ fname ++ " does not exist"))
           let want = fromMaybe tJsonb (jsonSrfArg fname)

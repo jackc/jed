@@ -81,6 +81,8 @@ library
         Jed.Privileges
         Jed.JsonFns
         Jed.TemporalOps
+        Jed.Regex
+        Jed.Patterns
     build-depends:
         unix,
         stm
