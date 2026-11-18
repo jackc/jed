@@ -122,6 +122,12 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists cascade -> (,) noRows <$> dropIndexes base names ifExists cascade
+      SReindex target name conc -> do
+        inBlock <- isJust <$> readIORef (txWorking tx)
+        when inBlock $ do
+          when conc $ throwIO (sqlError "25001" "REINDEX CONCURRENTLY cannot run inside a transaction block")
+          when (target `elem` ["database", "system"]) $ throwIO (sqlError "25001" ("REINDEX " ++ (if target == "system" then "SYSTEM" else "DATABASE") ++ " cannot run inside a transaction block"))
+        (,) noRows <$> reindex ctx base target name conc
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
 
@@ -2365,6 +2371,45 @@ updateCore ctx run snap t source assigned compute check ret = do
       let snap1 = putTable t' snap
       childCheck snap1 t' assigned (map snd pairs)
       parentUpdated ctx run snap1 (tblName t) pairs
+
+-- REINDEX (indexes.md §10) ------------------------------------------------------------------------
+
+-- | Rebuild indexes in place: each target re-admitted and built from the current rows (its CREATE
+-- INDEX build scan charged), all before any is installed.
+reindex :: QCtx -> Snapshot -> String -> Maybe QName -> Bool -> IO Snapshot
+reindex ctx snap target name conc = case target of
+  "schema" -> throwIO (featureNotSupported "jed has no schemas; REINDEX SCHEMA is not supported")
+  "system" -> do
+    when conc $ throwIO (featureNotSupported "cannot reindex system catalogs concurrently")
+    checkDb
+    pure snap
+  "database" -> do
+    checkDb
+    foldM (\sn t -> rebuildTable sn t) snap (M.elems (snTables snap))
+  "index" -> do
+    let n = maybe "" last name
+        owners = [(t, ix) | t <- M.elems (snTables snap), ix <- tblIndexes t, ixName ix == n]
+    case owners of
+      ((t, ix) : _) -> do
+        ix' <- buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
+        pure (putTable t {tblIndexes = [if ixName i == n then ix' else i | i <- tblIndexes t]} snap)
+      []
+        | relationTaken snap n || n `elem` catalogNames -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
+        | otherwise -> throwIO (undefinedTable ("relation \"" ++ n ++ "\" does not exist"))
+  _ -> do
+    let n = maybe "" last name
+    when (n `elem` catalogNames) $ throwIO (sqlError "42809" ("cannot modify system relation \"" ++ n ++ "\""))
+    case lookupTable snap n of
+      Just t -> rebuildTable snap t
+      Nothing
+        | relationTaken snap n -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not a table or materialized view"))
+        | otherwise -> throwIO (undefinedTable ("relation \"" ++ n ++ "\" does not exist"))
+  where
+    checkDb = forM_ name $ \qn -> unless (last qn == "main") $
+      throwIO (sqlError "0A000" ("can only reindex the currently open database"))
+    rebuildTable sn t = do
+      ixs <- forM (tblIndexes t) $ \ix -> buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
+      pure (putTable t {tblIndexes = ixs} sn)
 
 -- EXCLUDE (gist.md §7) ---------------------------------------------------------------------------
 

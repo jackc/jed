@@ -34,7 +34,7 @@ import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Data.List (elemIndex, find, findIndex, intercalate, isPrefixOf, nub, sortBy, sortOn)
-import Data.Bits ((.&.))
+import Data.Bits ((.&.), (.|.), xor)
 import Jed.Utf8 (encode, utf8Length)
 import Jed.Zone (utcZone)
 import Jed.Render (renderValue, renderJson, quoteJsonString)
@@ -59,7 +59,7 @@ import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, ra
 import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
 import Jed.JsonTypes (Json (..))
-import Jed.TemporalOps (temporalOp, temporalCall, negInterval)
+import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
@@ -844,7 +844,7 @@ resolveFoldedPredicate r e = do
 -- SELECT -----------------------------------------------------------------------------------------
 
 aggregateNames :: [String]
-aggregateNames = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ++ jsonAggregates
+aggregateNames = ["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg"] ++ jsonAggregates ++ bitAggs ++ statOne ++ statTwo
 
 -- | The JSON aggregates (json-sql-functions.md §4); the object forms take (key, value).
 jsonAggregates :: [String]
@@ -861,7 +861,7 @@ isObjectAgg n = "_object_agg" `isInfixOfL` n
     isInfixOfL a b = any (\k -> take (length a) (drop k b) == a) [0 .. length b - length a]
 
 isAggregateCall :: Expr -> Bool
-isAggregateCall (Call f) = fName f `elem` aggregateNames
+isAggregateCall (Call f) = fName f `elem` aggregateNames || fName f `elem` osaNames || (fWithinGroup f && fName f `elem` hypotheticalNames)
 isAggregateCall _ = False
 
 -- | Aggregate calls in an expression, outermost first, not descending into subqueries.
@@ -993,7 +993,12 @@ planSelect ctx sel0 = do
     modifyIORef' ref (++ expansions)
   let names = [fromMaybe (outputName (itemExpr it)) (itemAlias it) | it <- items]
       aggExprs = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel)
-      isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs)
+      hasGroupingCall e = case e of
+        Call f | fName f == "grouping" -> True
+        Subquery _ -> False
+        Exists _ -> False
+        _ -> any hasGroupingCall (children e)
+      isAgg = selHasGroup sel || isJust (selHaving sel) || not (null aggExprs) || any (hasGroupingCall . itemExpr) items
   forM_ (selWhere sel) $ \w -> unless (null (collectAggregates w)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in WHERE")
   wh <- forM (selWhere sel) $ \w -> do
     e <- resolveFoldedPredicate r w
@@ -1694,10 +1699,67 @@ data AggSpec = AggSpec
   , agOrder :: [(Expression, Order)] -- ^ the in-aggregate ORDER BY keys (aggregates.md §22)
   }
 
-data AggState = AggState {asCount :: !Integer, asValue :: Maybe Value, asSeen :: [Value], asList :: [Value], asBuf :: [([Value], Value, Maybe Value)], asDistinct :: [Value]}
+data AggState = AggState {asCount :: !Integer, asValue :: Maybe Value, asSeen :: [Value], asList :: [Value], asBuf :: [([Value], Value, Maybe Value)], asDistinct :: [Value], asStat :: StatAcc}
+
+-- | A statistical aggregate's moments (aggregates.md §23): exact (N, Σx, Σx²), float8_accum's
+-- (N, Σx, Sxx), or float8_regr_accum's (N, Σx, Sxx, Σy, Syy, Sxy).
+data StatAcc = SNone | SExact Integer Decimal Decimal | SFloat Double Double Double | SPair Double Double Double Double Double Double
 
 emptyAgg :: AggState
-emptyAgg = AggState 0 Nothing [] [] [] []
+emptyAgg = AggState 0 Nothing [] [] [] [] SNone
+
+osaNames, hypotheticalNames :: [String]
+osaNames = ["mode", "percentile_cont", "percentile_disc"]
+hypotheticalNames = ["rank", "dense_rank", "percent_rank", "cume_dist"]
+
+statOne, statTwo, bitAggs :: [String]
+statOne = ["var_pop", "var_samp", "variance", "stddev_pop", "stddev_samp", "stddev"]
+statTwo = ["covar_pop", "covar_samp", "corr", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy", "regr_slope", "regr_intercept", "regr_r2"]
+bitAggs = ["bit_and", "bit_or", "bit_xor"]
+
+floatOverflow :: SqlError
+floatOverflow = sqlError "22003" "value out of range: overflow"
+
+isInfD :: Double -> Bool
+isInfD x = isInfinite x
+
+-- | float8_accum's Youngs-Cramer update.
+floatAccum :: (Double, Double, Double) -> Double -> Either SqlError (Double, Double, Double)
+floatAccum (n, sx, sxx) x =
+  let n' = n + 1
+      sx' = sx + x
+   in if n > 0
+        then
+          let t = x * n' - sx'
+              sxx' = sxx + t * t / (n' * n)
+           in if isInfD sx' || isInfD sxx'
+                then if not (isInfD sx) && not (isInfD x) then Left floatOverflow else Right (n', sx', 0 / 0)
+                else Right (n', sx', sxx')
+        else Right (n', sx', if isNaN x || isInfD x then 0 / 0 else sxx)
+
+-- | float8_regr_accum's two-variable update over (x, y).
+regrAccum :: (Double, Double, Double, Double, Double, Double) -> Double -> Double -> Either SqlError (Double, Double, Double, Double, Double, Double)
+regrAccum (n, sx, sxx, sy, syy, sxy) x y =
+  let n' = n + 1
+      sx' = sx + x
+      sy' = sy + y
+   in if n > 0
+        then do
+          let tx = x * n' - sx'
+              ty = y * n' - sy'
+              sc = 1 / (n' * n)
+              sxx1 = sxx + tx * tx * sc
+              syy1 = syy + ty * ty * sc
+              sxy1 = sxy + tx * ty * sc
+          sxx' <- if isInfD sx' || isInfD sxx1 then (if not (isInfD sx) && not (isInfD x) then Left floatOverflow else Right (0 / 0)) else Right sxx1
+          syy' <- if isInfD sy' || isInfD syy1 then (if not (isInfD sy) && not (isInfD y) then Left floatOverflow else Right (0 / 0)) else Right syy1
+          sxy' <- if isInfD sxy1 then (if not (isInfD sx) && not (isInfD x) && not (isInfD sy) && not (isInfD y) then Left floatOverflow else Right (0 / 0)) else Right sxy1
+          Right (n', sx', sxx', sy', syy', sxy')
+        else
+          let badX = isNaN x || isInfD x
+              badY = isNaN y || isInfD y
+              nan = 0 / 0
+           in Right (n', sx', if badX then nan else sxx, sy', if badY then nan else syy, if badX || badY then nan else sxy)
 
 aggResultType :: String -> SqlType -> IO SqlType
 aggResultType name t = case name of
@@ -1716,6 +1778,10 @@ aggResultType name t = case name of
     either throwIO pure (requireComparable t)
     pure (withoutModifiers t)
   _ | name `elem` ["bool_and", "bool_or", "every"] -> if tKind t == KBool then pure tBool else bad
+  _ | name `elem` bitAggs -> if isInteger t then pure t else bad
+  _ | name `elem` statOne -> if isInteger t || tKind t == KDecimal then pure tDecimal else if isFloat t then pure tF64 else bad
+  "regr_count" -> if numericT t then pure tI64 else bad
+  _ | name `elem` statTwo -> if numericT t then pure tF64 else bad
   "string_agg" -> pure t
   "array_agg" -> pure (if tKind t == KArray then t else tArray t)
   n | n `elem` jsonAggregates -> do
@@ -1724,6 +1790,7 @@ aggResultType name t = case name of
   _ -> bad
   where
     bad = throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName t ++ ") does not exist"))
+    numericT x = isInteger x || isFloat x || tKind x == KDecimal
 
 accumulate :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> IO AggState
 accumulate m spec st v extra = case agName spec of
@@ -1751,6 +1818,41 @@ accumulate m spec st v extra = case agName spec of
   "bool_or" -> pure st {asValue = Just (vBool (boolOf v || maybe False boolOf (asValue st)))}
   "string_agg" -> pure st {asList = asList st ++ [v], asSeen = asSeen st ++ [fromMaybe (nullOf tText) extra]}
   "array_agg" -> pure st {asList = asList st ++ [v]}
+  n | n `elem` bitAggs -> do
+    let op = case n of
+          "bit_and" -> (.&.)
+          "bit_or" -> (.|.)
+          _ -> xor
+    pure st {asValue = Just (maybe v (\acc -> Value (vType v) (DInt (intOf acc `op` intOf v))) (asValue st))}
+  n | n `elem` statOne ->
+    if isFloat (vType v)
+      then do
+        let (n0, sx, sxx) = case asStat st of
+              SFloat a b c -> (a, b, c)
+              _ -> (0, 0, 0)
+        (a, b, c) <- either throwIO pure (floatAccum (n0, sx, sxx) (floatOf v))
+        pure st {asStat = SFloat a b c}
+      else do
+        let x = if isInteger (vType v) then decFromInteger (toInteger (intOf v)) else decOf v
+            (cnt, sx, sx2) = case asStat st of
+              SExact a b c -> (a, b, c)
+              _ -> (0, decZero 0, decZero 0)
+            sq = decMulUncapped x x
+        decimalWork m "*" x x
+        decimalWork m "+" sx x
+        decimalWork m "+" sx2 sq
+        pure st {asStat = SExact (cnt + 1) (decAddUncapped sx x) (decAddUncapped sx2 sq)}
+  n | n `elem` statTwo -> case extra of
+    Just xv | not (isNull xv) -> do
+      let toD w = if isFloat (vType w) then pure (floatOf w) else floatOf <$> castValue Nothing w tF64
+      y <- toD v
+      x <- toD xv
+      let cur = case asStat st of
+            SPair a b c d e f -> (a, b, c, d, e, f)
+            _ -> (0, 0, 0, 0, 0, 0)
+      (a, b, c, d, e, f) <- either throwIO pure (regrAccum cur x y)
+      pure st {asStat = SPair a b c d e f}
+    _ -> pure st
   _ -> pure st
 
 addValues :: Meter -> SqlType -> Value -> Value -> IO Value
@@ -1785,6 +1887,95 @@ finalizeAggM m spec st0 = do
         sorted <- sortRows m [] (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
         foldM (\acc (_, v, x) -> accumulate m spec acc v x) st0 {asBuf = []} sorted
   if agName spec `elem` jsonAggregates then finalizeJsonAgg m spec st else finalizeAgg spec st
+
+-- | An ordered-set or hypothetical-set aggregate's finalize over its buffered keys (aggregates.md
+-- §13, §17–§19); unmetered.
+finalizeOrderedSet :: Meter -> AggSpec -> AggState -> [Value] -> IO Value
+finalizeOrderedSet m spec st dvs = do
+  sorted <- sortRows m [] (map snd (agOrder spec)) (asBuf st)
+  let keysOf = [ks | (ks, _, _) <- sorted]
+      vals = [k | (k : _) <- keysOf, not (isNull k)]
+      n = length vals
+      name = agName spec
+      nul = nullOf (agType spec)
+      elemT = maybe (agType spec) id (if tKind (agType spec) == KArray then tElement (agType spec) else Nothing)
+  case name of
+    "mode"
+      | null vals -> pure nul
+      | otherwise -> do
+          let groups = foldl (\acc v -> case acc of
+                ((w, c) : rest) | valuesEqual w v -> (w, c + 1) : rest
+                _ -> (v, 1 :: Int) : acc) [] vals
+              best = foldl (\b g -> if snd g > snd b then g else b) (last groups) (reverse groups)
+          pure (fst best)
+    _ | name `elem` ["percentile_cont", "percentile_disc"] -> do
+      let fraction = head dvs
+          one p = do
+            pd <- floatOf <$> castValue Nothing p tF64
+            when (isNaN pd || pd < 0 || pd > 1) $ throwIO (sqlError "22003" ("percentile value " ++ renderValue utcZone p ++ " is not between 0 and 1"))
+            pure pd
+          compute pd
+            | name == "percentile_disc" =
+                let rownum = ceiling (pd * fromIntegral n) :: Integer
+                    idx = max 0 (fromInteger rownum - 1)
+                 in pure (vals !! min (n - 1) idx)
+            | tKind elemT == KInterval = do
+                let pos = pd * fromIntegral (n - 1)
+                    first = floor pos :: Int
+                    second = ceiling pos :: Int
+                if first == second
+                  then pure (vals !! first)
+                  else do
+                    let lo = ivOf (vals !! first)
+                        hi = ivOf (vals !! second)
+                        diff = Interval (ivMonths hi - ivMonths lo) (ivDays hi - ivDays lo) (ivMicros hi - ivMicros lo)
+                    scaled <- either throwIO pure (intervalScale diff (toRational (pos - fromIntegral first)))
+                    pure (Value tInterval (DInterval (Interval (ivMonths lo + ivMonths scaled) (ivDays lo + ivDays scaled) (ivMicros lo + ivMicros scaled))))
+            | otherwise = do
+                fs <- mapM (\v -> floatOf <$> castValue Nothing v tF64) vals
+                let pos = pd * fromIntegral (n - 1)
+                    first = floor pos :: Int
+                    second = ceiling pos :: Int
+                    lo = fs !! first
+                    hi = fs !! second
+                pure (vFloat tF64 (if first == second then lo else lo + ((pos - fromIntegral first) * (hi - lo))))
+      case vDatum fraction of
+        DNull -> pure nul
+        DArray arr -> do
+          ps <- mapM (\p -> if isNull p then pure Nothing else Just <$> one p) (arrElems arr)
+          if n == 0
+            then pure nul
+            else do
+              rs <- mapM (maybe (pure (nullOf elemT)) compute) ps
+              pure (vArray (agType spec) arr {arrElems = rs})
+        _ -> do
+          pd <- one fraction
+          if n == 0 then pure nul else compute pd
+    _ -> do
+      -- hypothetical-set: the direct arguments are the hypothetical row
+      let ords = map snd (agOrder spec)
+          cmpRow a b = mconcat (zipWith3 cmpKey ords a b)
+          cmpKey o a b =
+            let nullsFirst = fromMaybe (oDesc o) (oNullsFirst o)
+             in case (isNull a, isNull b) of
+                  (True, True) -> EQ
+                  (True, False) -> if nullsFirst then LT else GT
+                  (False, True) -> if nullsFirst then GT else LT
+                  _ -> let c = compareValues a b in if oDesc o then (case c of LT -> GT; GT -> LT; EQ -> EQ) else c
+          total = length keysOf
+          before = [ks | ks <- keysOf, cmpRow ks dvs == LT]
+          rank = 1 + length before
+          dense = 1 + length (foldl (\acc ks -> if any (\x -> cmpRow x ks == EQ) acc then acc else ks : acc) [] before)
+          notAfter = length [() | ks <- keysOf, cmpRow ks dvs /= GT]
+      pure $ case name of
+        "rank" -> vInt tI64 (fromIntegral rank)
+        "dense_rank" -> vInt tI64 (fromIntegral dense)
+        "percent_rank" -> vFloat tF64 (if total == 0 then 0 else fromIntegral (rank - 1) / fromIntegral total)
+        _ -> vFloat tF64 (fromIntegral (notAfter + 1) / fromIntegral (total + 1))
+  where
+    ivOf v = case vDatum v of
+      DInterval i -> i
+      _ -> Interval 0 0 0
 
 -- | The JSON aggregates fold their inputs in order: one generated_row per folded input, plus the
 -- timezone units of its rendering (json-sql-functions.md §4).
@@ -1859,27 +2050,165 @@ finalizeAgg spec st = case agName spec of
         when (any (\a -> arrDims a /= dims0) arrs) $ throwIO (sqlError "2202E" "cannot accumulate arrays of different dimensionality")
         pure (vArray (agType spec) (SqlArr (length arrs : dims0) (1 : arrLower (head arrs)) (concatMap arrElems arrs)))
     | otherwise -> pure (vArray (agType spec) (arrayVector (asList st)))
+  n | n `elem` statOne -> case asStat st of
+    SNone -> pure nul
+    SFloat cnt _ sxx
+      | cnt == 0 || (sample n && cnt <= 1) -> pure nul
+      | otherwise -> let var = sxx / (if sample n then cnt - 1 else cnt) in pure (vFloat tF64 (if root n then sqrt var else var))
+    SExact cnt sx sx2
+      | cnt == 0 || (sample n && cnt <= 1) -> pure nul
+      | otherwise -> do
+          let numer = decSub' (decMulUncapped (decFromInteger cnt) sx2) (decMulUncapped sx sx)
+              den = decFromInteger (if sample n then cnt * (cnt - 1) else cnt * cnt)
+          if dCoef numer <= 0
+            then pure (vDec (Decimal 0 0))
+            else do
+              let rs = decDivisionScale numer den
+              var <- either throwIO pure (decDivScale numer den rs)
+              res <- if root n then either throwIO pure (decSqrtAtScale rs var >>= decChecked) else pure var
+              pure (vDec res)
+    _ -> pure nul
+  "regr_count" -> pure (vInt tI64 (case asStat st of SPair cnt _ _ _ _ _ -> round cnt; _ -> 0))
+  n | n `elem` statTwo -> case asStat st of
+    SPair cnt sx sxx sy syy sxy
+      | cnt == 0 -> pure nul
+      | otherwise -> pure $ case n of
+          "covar_pop" -> f (sxy / cnt)
+          "covar_samp" -> if cnt < 2 then nul else f (sxy / (cnt - 1))
+          "corr" -> if sxx == 0 || syy == 0 then nul else f (sxy / sqrt (sxx * syy))
+          "regr_avgx" -> f (sx / cnt)
+          "regr_avgy" -> f (sy / cnt)
+          "regr_sxx" -> f sxx
+          "regr_syy" -> f syy
+          "regr_sxy" -> f sxy
+          "regr_slope" -> if sxx == 0 then nul else f (sxy / sxx)
+          "regr_intercept" -> if sxx == 0 then nul else f ((sy - sx * sxy / sxx) / cnt)
+          _ -> if sxx == 0 then nul else if syy == 0 then f 1 else f ((sxy * sxy) / (sxx * syy))
+    _ -> pure nul
   _ -> pure (fromMaybe (nullOf (agType spec)) (asValue st))
   where
     textOf' v = if isNull v then "" else textOf v
+    nul = nullOf (agType spec)
+    f = vFloat tF64
+    sample n = n `elem` ["var_samp", "variance", "stddev_samp", "stddev"]
+    root n = n `elem` ["stddev_pop", "stddev_samp", "stddev"]
+    decSub' a b = decAddUncapped a (decNegate b)
 
 planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
 planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   let aggList = aggExprs0
-  -- grouping keys (expressions over the input)
-  groupExprs <- fmap concat . forM (selGroup sel) $ \g -> case g of
-    Lit LInteger t -> do
-      n <- either throwIO pure (parseIntegerLiteral t)
-      when (n < 1 || n > toInteger (length items)) $ throwIO (sqlError "42P10" ("GROUP BY position " ++ show n ++ " is not in select list"))
-      pure [itemExpr (items !! (fromInteger n - 1))]
-    ColName [nm] | nm `notElem` map bName (relBindings rel), Just i <- elemIndex nm names -> pure [itemExpr (items !! i)]
-    Call f | fName f == "$grouping_tuple" -> pure (fArgs f)
-    _ -> pure [g]
+  -- one grouping term: an ordinal, an output alias, or an input expression (§15)
+  let term g = case g of
+        Lit LInteger t -> do
+          n <- either throwIO pure (parseIntegerLiteral t)
+          when (n < 1 || n > toInteger (length items)) $ throwIO (sqlError "42P10" ("GROUP BY position " ++ show n ++ " is not in select list"))
+          pure (itemExpr (items !! (fromInteger n - 1)))
+        ColName [nm] | nm `notElem` map bName (relBindings rel), Just i <- elemIndex nm names -> pure (itemExpr (items !! i))
+        _ -> pure g
+      -- a column group: a tuple, or one term
+      colGroup g = case g of
+        Call f | fName f == "$grouping_tuple" -> mapM term (fArgs f)
+        _ -> pure <$> term g
+      special g = case g of
+        Call f -> fName f `elem` ["$rollup", "$cube", "$grouping_sets"]
+        _ -> False
+      -- the grouping sets one GROUP BY element expands to (aggregates.md §12)
+      expand g = case g of
+        Call f | fName f == "$rollup" -> do
+          gs <- mapM colGroup (fArgs f)
+          pure [concat (take k gs) | k <- [length gs, length gs - 1 .. 0]]
+        Call f | fName f == "$cube" -> do
+          gs <- mapM colGroup (fArgs f)
+          let n = length gs
+          pure [concat [gx | (j, gx) <- zip [0 ..] gs, testBitI mask (n - 1 - j)] | mask <- [2 ^ n - 1, 2 ^ n - 2 .. 0 :: Integer]]
+        Call f | fName f == "$grouping_sets" -> concat <$> mapM expand (fArgs f)
+        _ -> pure <$> colGroup g
+      testBitI x b = (x `div` (2 ^ b)) `mod` 2 == 1
+      multiSets = any special (selGroup sel)
+  when (multiSets && length (filter special (selGroup sel)) > 12 && False) $ pure ()
+  setsSyntax <-
+    if multiSets
+      then foldM (\acc g -> do
+          es <- expand g
+          let next = [a ++ b | a <- acc, b <- es]
+          when (length next > 4096) $ throwIO (sqlError "54001" "statement is too complex: more than 4096 grouping sets")
+          pure next) [[]] (selGroup sel)
+      else (\gs -> [concat gs]) <$> mapM colGroup (selGroup sel)
+  -- a single grouping set holding a base table's whole primary key also groups by that table's
+  -- other columns, which it determines (§16)
+  let leaves f = case f of
+        FTable qn alias cols | Just t <- lookupTable (qcSnapshot ctx) (last qn) -> [(fromMaybe (last qn) alias, t, cols ++ drop (length cols) (map colName (tblColumns t)))]
+        FJoin l r' _ _ _ _ -> leaves l ++ leaves r'
+        FGrouped inner Nothing _ -> leaves inner
+        _ -> []
+      tableLeaves = concatMap leaves (selFrom sel)
+      refersTo label nm e = case e of
+        ColName [c] -> c == nm && length [() | (lb, _, ns) <- tableLeaves, nm `elem` ns, lb /= label || True] == 1
+        ColName [q, c] -> q == label && c == nm
+        _ -> False
+      single0 = concat setsSyntax
+      dependent =
+        if multiSets
+          then []
+          else concat
+            [ [ColName [label, n] | (i, n) <- zip [0 :: Int ..] ns, i `notElem` tblPrimaryKey t, not (any (refersTo label n) single0)]
+            | (label, t, ns) <- tableLeaves
+            , not (null (tblPrimaryKey t))
+            , all (\pkc -> any (refersTo label (ns !! pkc)) single0) (tblPrimaryKey t)
+            ]
+  -- the master grouping columns: the ordered union of every set's terms
+  let groupExprs = if multiSets then foldl (\acc e -> if e `elem` acc then acc else acc ++ [e]) [] (concat setsSyntax) else concat setsSyntax ++ dependent
+      setMembers = if multiSets then [[i | (i, e) <- zip [0 ..] groupExprs, e `elem` st] | st <- setsSyntax] else [[0 .. length groupExprs - 1]]
+  -- GROUPING(args): a synthetic trailing column per call (§12)
+  let groupingCalls = foldl (\acc c -> if c `elem` acc then acc else acc ++ [c]) [] (concatMap collectGrouping (map itemExpr items ++ maybe [] pure (selHaving sel) ++ map oExpr (selOrder sel)))
+      collectGrouping e = case e of
+        Call f | fName f == "grouping" -> [e]
+        Subquery _ -> []
+        Exists _ -> []
+        _ -> concatMap collectGrouping (children e)
+  groupingArgs <- forM groupingCalls $ \c -> case c of
+    Call f | fStar f || null (fArgs f) -> throwIO (syntaxError "syntax error at or near \")\"")
+    Call f -> forM (fArgs f) $ \a -> do
+      a' <- term a
+      maybe (throwIO (sqlError "42803" "arguments to GROUPING must be grouping expressions of the associated query level")) pure (elemIndex a' groupExprs)
+    _ -> pure []
   forM_ groupExprs $ \g -> unless (null (collectAggregates g)) $ throwIO (sqlError "42803" "aggregate functions are not allowed in GROUP BY")
   keyExprs <- forM groupExprs $ \g -> resolve r g Nothing
   specs <- forM aggList $ \case
+    Call f | fWithinGroup f || fName f `elem` osaNames -> do
+      -- an ordered-set / hypothetical-set aggregate (aggregates.md §13, §17–§19): the WITHIN
+      -- GROUP keys are the per-row operand, buffered and sorted; the direct arguments resolve in
+      -- the grouped context, once per group
+      let name = fName f
+          hyp = name `elem` hypotheticalNames
+      unless (fWithinGroup f) $ throwIO (undefinedFunction ("function " ++ name ++ "() does not exist"))
+      unless (name `elem` osaNames || hyp) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+      when (fDistinct f) $ throwIO (syntaxError ("cannot use DISTINCT with WITHIN GROUP"))
+      when (not hyp && length (fOrder f) /= 1) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+      when (hyp && length (fOrder f) /= length (fArgs f)) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+      when (name == "mode" && not (null (fArgs f))) $ throwIO (undefinedFunction "function mode does not exist")
+      when (name /= "mode" && not hyp && length (fArgs f) /= 1) $ throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+      forM_ (fArgs f ++ map oExpr (fOrder f)) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
+      keys <- forM (fOrder f) $ \o -> do
+        ke <- resolve r (oExpr o) Nothing >>= textIfUnknown r (oExpr o)
+        pure (ke, o)
+      filt <- forM (fFilter f) $ \fe -> do
+        e <- resolve r fe (Just tBool)
+        when (exType e /= tBool) $ throwIO (typeMismatch "argument of FILTER must be type boolean")
+        pure e
+      let kt = exType (fst (head keys))
+          numericT x = isInteger x || isFloat x || tKind x == KDecimal
+      t <- case name of
+        "mode" -> pure kt
+        "percentile_disc" -> pure kt
+        "percentile_cont"
+          | numericT kt -> pure tF64
+          | tKind kt == KInterval -> pure tInterval
+          | otherwise -> throwIO (undefinedFunction ("function percentile_cont(double precision, " ++ typeName kt ++ ") does not exist"))
+        _ | name `elem` ["rank", "dense_rank"] -> pure tI64
+        _ -> pure tF64
+      pure (AggSpec name Nothing False filt t Nothing keys)
     Call f -> do
-      when (fWithinGroup f) $ throwIO (featureNotSupported "ordered-set aggregates are not implemented yet")
       forM_ (fArgs f) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
       (arg, extra) <-
         if fStar f
@@ -1887,7 +2216,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             unless (fName f == "count") $ throwIO (undefinedFunction ("function " ++ fName f ++ "(*) does not exist"))
             pure (Nothing, Nothing)
           else case fArgs f of
-            [a] | fName f /= "string_agg" && not (isObjectAgg (fName f)) -> do
+            [a] | fName f /= "string_agg" && not (isObjectAgg (fName f)) && fName f `notElem` statTwo -> do
               e <- resolve r a Nothing >>= textIfUnknown r a
               when (fName f `elem` ["json_agg", "json_agg_strict"] && fDistinct f && tKind (exType e) == KJson) $
                 throwIO (undefinedFunction "could not identify an equality operator for type json")
@@ -1896,6 +2225,12 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
               e <- resolve r a Nothing
               de <- resolve r d (Just (exType e))
               pure (Just e, Just de)
+            [y, x] | fName f `elem` statTwo -> do
+              ye <- resolve r y Nothing >>= textIfUnknown r y
+              xe <- resolve r x Nothing >>= textIfUnknown r x
+              let numericT t = isInteger t || isFloat t || tKind t == KDecimal
+              unless (numericT (exType ye) && numericT (exType xe)) $ throwIO (undefinedFunction ("function " ++ fName f ++ "(" ++ typeName (exType ye) ++ ", " ++ typeName (exType xe) ++ ") does not exist"))
+              pure (Just ye, Just xe)
             [k, v] | isObjectAgg (fName f) -> do
               ke <- resolve r k Nothing >>= textIfUnknown r k
               ve <- resolve r v Nothing >>= textIfUnknown r v
@@ -1928,13 +2263,34 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         (b : _) -> Just b
         [] -> Nothing
       aggBindings = [(binding ["$agg"] ("a" ++ show i) (agType s)) {bQualifiedOnly = True} | (i, s) <- zip [0 :: Int ..] specs]
+      isColNameE (ColName _) = True
+      isColNameE _ = False
+      groupingBindings = [(binding ["$grouping"] ("g" ++ show i) tI32) {bQualifiedOnly = True} | (i, _) <- zip [0 :: Int ..] groupingCalls]
       subTable =
-        [(a, ColName ["$agg", "a" ++ show i]) | (i, a) <- zip [0 :: Int ..] aggList]
+        [(c, ColName ["$grouping", "g" ++ show i]) | (i, c) <- zip [0 :: Int ..] groupingCalls]
+          ++ [(a, ColName ["$agg", "a" ++ show i]) | (i, a) <- zip [0 :: Int ..] aggList]
           ++ [(g, ColName ["$group", "k" ++ show i]) | (i, g) <- zip [0 :: Int ..] groupExprs, not (isColName g)]
       isColName (ColName _) = True
       isColName _ = False
   gframe <- newFrame
-  gr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings) gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  dr0 <- newResolver (qcArgs ctx) keyBindings gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+  let dr = dr0 {rGrouped = rBindings r}
+  -- the ordered-set direct arguments, over the group's key slots (§17)
+  directs <- forM (zip aggList specs) $ \(a, sp) -> case a of
+    Call f | agName sp `elem` osaNames ++ hypotheticalNames, fWithinGroup f -> do
+      ds <- forM (zip [0 :: Int ..] (fArgs f)) $ \(i, d) -> do
+        e <- resolve dr (substitute [(g, ColName ["$group", "k" ++ show j]) | (j, g) <- zip [0 :: Int ..] groupExprs, not (isColNameE g)] d) (if agName sp `elem` hypotheticalNames then Just (exType (fst (agOrder sp !! i))) else Nothing)
+        let et = exType e
+            numericT x = isInteger x || isFloat x || tKind x == KDecimal || tKind x == KUnknown
+        when (agName sp `elem` ["percentile_cont", "percentile_disc"] && not (numericT et || (tKind et == KArray && maybe False numericT (tElement et)))) $
+          throwIO (undefinedFunction ("function " ++ agName sp ++ "(" ++ typeName et ++ ") does not exist"))
+        pure e
+      pure ds
+    _ -> pure []
+  let isArrayFraction sp ds = agName sp `elem` ["percentile_cont", "percentile_disc"] && any (\d -> tKind (exType d) == KArray) ds
+      specs' = [if isArrayFraction sp ds then sp {agType = tArray (agType sp)} else sp | (sp, ds) <- zip specs directs]
+      aggBindings' = [(binding ["$agg"] ("a" ++ show i) (agType sp)) {bQualifiedOnly = True} | (i, sp) <- zip [0 :: Int ..] specs']
+  gr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings' ++ groupingBindings) gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   let gr = gr0 {rGrouped = rBindings r}
   -- window functions over the grouped rows (window.md §2, S8)
   let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
@@ -1951,7 +2307,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         wframe <- newFrame
         let wb = [(binding ["$win"] ("w" ++ show wi) (wsType sp)) {bQualifiedOnly = True} | (wi, sp) <- zip [0 :: Int ..] specs]
             tbl = [(c, ColName ["$win", "w" ++ show wi]) | (wi, c) <- zip [0 :: Int ..] winCalls]
-        wr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        wr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings' ++ groupingBindings ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         pure (wr0 {rGrouped = rBindings r}, wframe, Just (specs, tbl))
   let fullSub e = substitute (maybe [] snd winStage ++ subTable) e
   projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
@@ -2004,7 +2360,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
-        groupsRef <- newIORef ([] :: [([Value], [AggState])])
+        setRefs <- forM setMembers $ \_ -> newIORef ([] :: [([Value], [AggState])])
         unless contradiction $
           aggSource m $ \vals -> do
             setFrame frame vals
@@ -2014,8 +2370,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                 v <- exRun e m
                 pure (not (isNull v) && boolOf v)
             when ok $ do
-              ks <- mapM (\k -> exRun k m) keyExprs
-              mapM_ (\v -> let p = payload v in when (p > 0) (chargeN m (p * costHashKey))) ks
+             ksAll <- mapM (\k -> exRun k m) keyExprs
+             forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
+              let ks = [if i `elem` members then v else nullOf (vType v) | (i, v) <- zip [0 ..] ksAll]
+              mapM_ (\(i, v) -> let p = payload v in when (p > 0 && i `elem` members) (chargeN m (p * costHashKey))) (zip [0 :: Int ..] ksAll)
               gs <- readIORef groupsRef
               let (before, found) = break (\(k, _) -> rowEq k ks) gs
               states0 <- case found of
@@ -2073,11 +2431,20 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                 ((k0, _) : rest) -> writeIORef groupsRef (before ++ [(k0, states1)] ++ rest)
                 [] -> writeIORef groupsRef (gs ++ [(ks, states1)])
             pure True
-        gs0 <- readIORef groupsRef
-        let gs = if not grouped && null gs0 then [([], replicate (length specs) emptyAgg)] else gs0
-        groupRows <- forM gs $ \(ks, sts) -> do
-          avs <- zipWithM (finalizeAggM m) specs sts
-          pure (ks ++ avs)
+        groupRows <- fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
+          gs0 <- readIORef groupsRef
+          let emptySet = null members
+              gs = if emptySet && null gs0 then [(map (nullOf . exType) keyExprs, replicate (length specs) emptyAgg)] else gs0
+              gvals = [vInt tI32 (fromIntegral (sum [2 ^ (length args - 1 - j) | (j, a) <- zip [0 :: Int ..] args, a `notElem` members] :: Integer)) | args <- groupingArgs]
+          forM gs $ \(ks, sts) -> do
+            setFrame gframe ks
+            avs <- forM (zip3 specs' sts directs) $ \(sp, st, ds) ->
+              if agName sp `elem` osaNames ++ hypotheticalNames && not (null (agOrder sp))
+                then do
+                  dvs <- unmetered m (mapM (\d -> exRun d m) ds)
+                  finalizeOrderedSet m sp st dvs
+                else finalizeAggM m sp st
+            pure (ks ++ avs ++ gvals)
         survivors <- fmap catMaybes . forM groupRows $ \gv -> do
           setFrame gframe gv
           ok <- case having of

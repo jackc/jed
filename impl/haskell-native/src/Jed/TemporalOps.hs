@@ -8,6 +8,7 @@ module Jed.TemporalOps
   ( temporalOp
   , temporalCall
   , negInterval
+  , intervalScale
   ) where
 
 import Control.Exception (throwIO)
