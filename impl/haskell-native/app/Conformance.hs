@@ -19,6 +19,8 @@ import Jed.Types
 import Jed.Value
 import Jed.Zone
 import qualified Data.ByteString as B
+import Data.Bits (shiftR, xor)
+import Data.Word (Word64)
 import System.IO hiding (Handle)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -162,7 +164,23 @@ runRecord h r = do
       case qrRows res of
         [row] -> pure row
         _ -> failH "parameter expression did not produce one row"
-  outcome <- try (runSql h (recSql r) params) :: IO (Either SqlError QueryResult)
+  -- `# clock: N` fixes the statement clock; `# clock_advance: start,step` advances per read
+  env0 <- readIORef (dbEnv (hDb h))
+  case (get "clock", get "clock_advance") of
+    (Just c, _) | Just n <- readMaybe (trim c) -> writeIORef (dbEnv (hDb h)) env0 {envClock = pure n}
+    (_, Just ca) | (a, ',' : b) <- break (== ',') (trim ca), Just start <- readMaybe (trim a), Just step <- readMaybe (trim b) -> do
+      ref <- newIORef start
+      writeIORef (dbEnv (hDb h)) env0 {envClock = atomicModifyIORef' ref (\v -> (v + step, v))}
+    _ -> pure ()
+  case get "seed" >>= readMaybe . trim of
+    Just seed -> do
+      env1 <- readIORef (dbEnv (hDb h))
+      st <- newIORef (fromInteger (seed `mod` (2 ^ (64 :: Int))) :: Word64)
+      writeIORef (dbEnv (hDb h)) env1 {envRandom = splitmixFill st}
+    Nothing -> pure ()
+  outcome0 <- try (runSql h (recSql r) params) :: IO (Either SqlError QueryResult)
+  writeIORef (dbEnv (hDb h)) env0
+  let outcome = outcome0
   case (expectedError, outcome) of
     (Just code, Left e) -> do
       unless (errCode e == code) $ failH ("SQLSTATE: expected " ++ code ++ ", got " ++ errCode e ++ " (" ++ errMessage e ++ ")")
@@ -254,3 +272,17 @@ splitOn c s = case break (== c) s of
 
 toLowerAscii :: Char -> Char
 toLowerAscii ch = if ch >= 'A' && ch <= 'Z' then toEnum (fromEnum ch + 32) else ch
+
+-- | The provided deterministic source (entropy.md §2): splitmix64, filled in 8-byte big-endian
+-- chunks, a final partial chunk taking the high bytes of one more draw.
+splitmixFill :: IORef Word64 -> Int -> IO B.ByteString
+splitmixFill ref n = B.pack . take n . concat <$> mapM (const draw) [1 .. (n + 7) `div` 8]
+  where
+    draw = do
+      s0 <- readIORef ref
+      let s1 = s0 + 0x9E3779B97F4A7C15
+          x1 = (s1 `xor` (s1 `shiftR` 30)) * 0xBF58476D1CE4E5B9
+          x2 = (x1 `xor` (x1 `shiftR` 27)) * 0x94D049BB133111EB
+          x3 = x2 `xor` (x2 `shiftR` 31)
+      writeIORef ref s1
+      pure [fromIntegral (x3 `shiftR` (8 * k)) | k <- [7, 6 .. 0 :: Int]]

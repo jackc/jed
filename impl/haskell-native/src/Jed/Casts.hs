@@ -162,7 +162,8 @@ literalValue meter text target = case tKind target of
     v <- throwR (intervalConstrain target i)
     pure (Value target (DInterval v))
   KTimestamptz | Just m <- meter -> do
-    u <- parseTimestampM (Just m) text True
+    -- a literal folds at resolve: its session-zone read is planning work, unmetered
+    u <- unmetered m (parseTimestampM (Just m) text True)
     throwR (valueOfTimestamp target u)
   _ -> castValue meter (vText text) target
 

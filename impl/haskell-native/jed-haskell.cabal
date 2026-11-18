@@ -80,6 +80,7 @@ library
         Jed.Gin
         Jed.Privileges
         Jed.JsonFns
+        Jed.TemporalOps
     build-depends:
         unix,
         stm

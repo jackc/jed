@@ -52,6 +52,7 @@ import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, ra
 import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
 import Jed.JsonTypes (Json (..))
+import Jed.TemporalOps (temporalOp, temporalCall, negInterval)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -167,6 +168,8 @@ baseHooks ctx h =
     , hkAccess = arrayAccess
     , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
     , hkJsonOp = jsonResolvedOp
+    , hkTemporal = temporalOp
+    , hkNegInterval = negInterval
     , hkQuantArray = quantArray
     , hkQuantified = quantSubquery ctx
     , hkBinary = \r op a b -> do
@@ -186,7 +189,11 @@ baseHooks ctx h =
               Just e -> pure (Just e)
               Nothing -> do
                 z <- jsonCall r f
-                maybe (hkCall h r f) (pure . Just) z
+                case z of
+                  Just e -> pure (Just e)
+                  Nothing -> do
+                    w <- temporalCall r f
+                    maybe (hkCall h r f) (pure . Just) w
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)

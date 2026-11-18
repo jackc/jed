@@ -24,7 +24,7 @@ module Jed.Meter
   , satMul
   ) where
 
-import Control.Exception (throwIO)
+import Control.Exception (finally, throwIO)
 import Control.Monad (when)
 import Data.IORef
 import Data.Int (Int64)
@@ -127,9 +127,7 @@ operation m = chargeN m costOperatorEval
 unmetered :: Meter -> IO a -> IO a
 unmetered m act = do
   modifyIORef' (mUnmetered m) (+ 1)
-  r <- act
-  modifyIORef' (mUnmetered m) (subtract 1)
-  pure r
+  act `finally` modifyIORef' (mUnmetered m) (subtract 1)
 
 scalarInput :: Meter -> Int64 -> IO ()
 scalarInput m bytes = chargeN m (satMul bytes costScalarByte)
