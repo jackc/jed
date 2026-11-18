@@ -35,10 +35,11 @@ module Jed.Resolve
   ) where
 
 import Control.Exception (catch, throwIO, try)
-import Control.Monad (forM, unless, when, zipWithM)
+import Control.Monad (forM, forM_, unless, when, zipWithM)
 import Data.Bits (shiftL)
 import Data.Char (digitToInt, isDigit, isHexDigit)
 import Data.IORef
+import qualified Data.Map.Strict as MS
 import qualified Data.IntSet as IS
 import qualified Data.IntMap.Strict as IM
 import Data.Int (Int64)
@@ -359,11 +360,22 @@ dateLiteralExpr text = mkExpr tDate $ \m -> do
   castValue (Just m) (vText text) tDate
 
 parameter :: Resolver -> Int -> Maybe SqlType -> IO Expression
-parameter r i context
+parameter r i context = do
+  let typed = maybe False ((/= KUnknown) . tKind) context
+  forM_ (rMeter r) $ \m -> modifyIORef' (mParamUse m) (MS.insertWith (\_ (u, f) -> (u + 1, f)) i (1, 0))
+  parameter' r i context typed
+
+parameter' :: Resolver -> Int -> Maybe SqlType -> Bool -> IO Expression
+parameter' r i context typed
   | i > length (rArgs r) =
       if rExplainProbe r
         then pure (mkConst (fromMaybe tUnknown context) (\_ -> throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))))
-        else throwIO (sqlError "42P02" ("there is no parameter $" ++ show i))
+        else do
+          -- no value: evaluation reports 42P18 when some parameter is untyped, else the count
+          -- mismatch (42601); the statement's end check catches an unevaluated one
+          let _ = typed
+              n = length (rArgs r)
+          pure (mkConst (fromMaybe tUnknown context) (\m -> paramCheck m True n >> throwIO (sqlError "42601" ("there is no value for parameter $" ++ show i)))) {exNode = NParam i (nullOf (fromMaybe tUnknown context))}
   | tKind (vType (rArgs r !! (i - 1))) == KUnknown && isNull (rArgs r !! (i - 1)) && rExplainProbe r = do
       -- an unbound probe parameter (plain EXPLAIN without values): typed by context, value unknown
       let t = fromMaybe tUnknown context
@@ -383,7 +395,8 @@ parameter r i context
         -- a text-form array parameter binds as the array its context expects
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
         _ -> pure v0
-      pure (mkConst (vType v) (\_ -> pure v)) {exNode = NParam i v}
+      -- evaluation first checks that every parameter got a type (no partial work after a 42P18)
+      pure (mkConst (vType v) (\m -> paramTypingError m >> pure v)) {exNode = NParam i v}
 
 -- | Column lookup with qualifier rules, ambiguity, LATERAL forbidding and outer correlation.
 lookupName :: Resolver -> [Name] -> IO (Maybe Expression)
@@ -628,6 +641,10 @@ unary' r op v = do
   case fam of
     Just e -> pure e
     Nothing -> do
+      -- a bare parameter tested for NULL gets no type from the test
+      case v of
+        Param i | op `elem` ["is null", "is not null", "is unknown", "is not unknown"] -> forM_ (rMeter r) (`markFreeParam` i)
+        _ -> pure ()
       operand <- resolve r v (if op == "not" then Just tBool else Nothing)
       when (op == "not" && exType operand /= tBool) $ throwIO (typeMismatch "argument of NOT must be type boolean")
       if op == "+" || op == "-"

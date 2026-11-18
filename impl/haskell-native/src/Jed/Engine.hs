@@ -11,8 +11,9 @@ module Jed.Engine
   ) where
 
 import Control.Exception (catch, throwIO)
-import Control.Monad (forM, unless, when)
+import Control.Monad (forM, forM_, unless, when)
 import Data.IORef
+import Data.List (isInfixOf)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as M
@@ -85,7 +86,16 @@ execute h meter stmt args = do
   working <- readIORef (txWorking (hTx h))
   snap <- maybe (readIORef (dbCommitted (hDb h))) pure working
   preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st) (fromMaybe (stAllowDdl st) (stAllowTempDdl st))) catalogNames snap stmt
+  -- a view body has no parameters (42P02), checked before anything is created
+  case stmt of
+    SCreateView {} | any (`isInfixOf` show stmt) ["(Param ", "= Param ", "[Param ", ", Param "] -> throwIO (sqlError "42P02" "there is no parameter in a view definition")
+    _ -> pure ()
   r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
+  -- a parameter no use typed (or a gap) is 42P18 even when nothing evaluated it
+  case stmt of
+    SCreateView {} -> pure ()
+    SExplain {} -> pure () -- plain EXPLAIN plans without values; ANALYZE checks as it runs
+    _ -> paramCheck meter True (length args)
   pure (erNames r, erTypes r, erRows r)
 
 hooksFor :: QCtx -> Hooks

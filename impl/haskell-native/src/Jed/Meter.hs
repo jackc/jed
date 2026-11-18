@@ -21,6 +21,9 @@ module Jed.Meter
   , statementTime
   , throwSql
   , satAdd
+  , paramTypingError
+  , paramCheck
+  , markFreeParam
   , satMul
   ) where
 
@@ -59,6 +62,7 @@ data Meter = Meter
   , mUuidCounter :: IORef Int
   , mVariables :: M.Map String String
   , mRegexCompiles :: IORef [Int] -- ^ sites already charged their compile
+  , mParamUse :: IORef (M.Map Int (Int, Int)) -- ^ per $N: (uses, context-free uses) (api.md §5)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -78,8 +82,28 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef 0
     <*> pure vars
     <*> newIORef []
+    <*> newIORef M.empty
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
+
+-- | Parameter typing (api.md §5). Partial (at an evaluation): a parameter whose every use so far
+-- is context-free is 42P18. Full (the statement's end, or a missing value's evaluation): also a
+-- gap in $1..$N, then a supplied-value count that differs from N is 42601.
+paramTypingError :: Meter -> IO ()
+paramTypingError m = paramCheck m False 0
+
+paramCheck :: Meter -> Bool -> Int -> IO ()
+paramCheck m full nargs = do
+  use <- readIORef (mParamUse m)
+  let mx = maybe 0 fst (M.lookupMax use)
+      untyped i = maybe full (\(u, f) -> u <= f) (M.lookup i use)
+  case [i | i <- [1 .. mx], untyped i] of
+    (i : _) -> throwIO (sqlError "42P18" ("could not determine data type of parameter $" ++ show i))
+    [] -> when (full && nargs /= mx) $ throwIO (sqlError "42601" ("bind message supplies " ++ show nargs ++ " parameters, but the statement requires " ++ show mx))
+
+-- | A use of $N in a position that gives it no type (a bare select item, an IS NULL operand).
+markFreeParam :: Meter -> Int -> IO ()
+markFreeParam m i = modifyIORef' (mParamUse m) (M.insertWith (\_ (u, f) -> (u, f + 1)) i (0, 1))
 
 satAdd :: Int64 -> Int64 -> Int64
 satAdd a b = if a > maxBound - b then maxBound else a + b

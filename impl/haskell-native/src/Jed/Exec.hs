@@ -1544,7 +1544,10 @@ insertSource ctx t st viewDefs = do
         forM_ exprRows $ \es -> do
           guard m
           mapM (\e -> exRun e m) es >>= gen Nothing >>= emit
-    Just q -> do
+    Just q0 -> do
+      -- a bare string literal or parameter item of a plain select list takes its target column's
+      -- type (grammar.md §24, api.md §5)
+      let q = adaptInsertItems [colType (cols !! i) | i <- targets] q0
       p <- planStatement ctx q
       when (length (plTypes p) /= length targets) $ throwIO (syntaxError "INSERT has more target columns than expressions")
       sframe <- newFrame
@@ -3365,3 +3368,32 @@ runAction ctx run snap childName fk action isUpdate transitions = do
 
 _unused :: (Int64, Maybe Int)
 _unused = (0, find (const True) [])
+
+-- | INSERT … SELECT item adaptation (grammar.md §24): in a plain select list, a bare parameter is
+-- typed as its target column and a bare string literal is read by a uuid / bytea / date /
+-- timestamp(tz) / interval target's input function per row.
+adaptInsertItems :: [SqlType] -> Statement -> Statement
+adaptInsertItems targets st = case st of
+  SWith rec ctes body -> SWith rec ctes (adaptInsertItems targets body)
+  SSelect sel
+    | not (selDistinct sel) && null (selDistinctOn sel) ->
+        SSelect sel {selItems = [adapt k it t | (k, (it, t)) <- zip [1 :: Int ..] (zip (selItems sel) (map Just targets ++ repeat Nothing))]}
+      where
+        keyed k it = any (named k it) (map oExpr (selOrder sel) ++ selGroup sel)
+        named k it ex = case ex of
+          Lit LInteger n -> n == show k
+          ColName [n] -> Just n == itemAlias it
+          _ -> False
+        adapt k it mt = case (itemExpr it, mt) of
+          (Param _, Just t) | not (keyed k it) -> it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
+          (Lit LString _, Just t)
+            | not (keyed k it) && tKind t `elem` [KUuid, KBytea, KDate, KTimestamp, KTimestamptz, KInterval] ->
+                it {itemExpr = Cast (itemExpr it) (typeNameFor t)}
+          _ -> it
+  _ -> st
+
+-- | A type name that resolves back to the type (precision / typmod dropped: the store applies it).
+typeNameFor :: SqlType -> TypeName
+typeNameFor t = case (tKind t, tElement t) of
+  (KArray, Just et) -> (typeNameFor et) {tnDims = 1}
+  _ -> TypeName (typeName t) (-1) (-1) 0 0

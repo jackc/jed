@@ -1727,6 +1727,9 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         wr <- newResolver (qcArgs ctx) (relBindings rel ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         pure (wr, wframe, Just (specs, tbl))
   let subW e = maybe e (\(_, tbl) -> substitute tbl e) winStage
+  forM_ items $ \it -> case itemExpr it of
+    Param i -> markFreeParam (qcMeter ctx) i
+    _ -> pure ()
   projections <- forM items $ \it -> resolveFolded pr (subW (itemExpr it)) Nothing
   let distinct = selDistinct sel && null (selDistinctOn sel)
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
@@ -2615,6 +2618,9 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         wr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings' ++ groupingBindings ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         pure (wr0 {rGrouped = rBindings r}, wframe, Just (specs, tbl))
   let fullSub e = substitute (maybe [] snd winStage ++ subTable) e
+  forM_ items $ \it -> case itemExpr it of
+    Param i -> markFreeParam (qcMeter ctx) i
+    _ -> pure ()
   projections <- forM items $ \it -> resolveFolded pr (fullSub (itemExpr it)) Nothing
   checkWindowClauseExprs sel (\e -> () <$ resolve gr (substitute subTable e) Nothing)
   having <- forM (selHaving sel) $ \h -> do
