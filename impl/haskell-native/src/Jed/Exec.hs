@@ -101,6 +101,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SUpdate {} -> update ctx base stmt
       SDelete {} -> delete ctx base stmt
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
+      SAlterTable qn ifExists actions viewOnly -> (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
       SCreateView {} -> (,) noRows <$> createView ctx base stmt
       SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
       SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
@@ -406,6 +407,322 @@ dropTables snap names ifExists cascade = do
       else if cascade then dropViews snap dependents False True else throwIO (sqlError "2BP01" ("cannot drop table " ++ head ns ++ " because other objects depend on it"))
   let owned = [seqName q | q <- M.elems (snSequences snap'), Just (o, _) <- [seqOwner q], o `elem` ns]
   pure (foldl (flip dropTable) snap' {snSequences = foldr M.delete (snSequences snap') owned} ns)
+
+-- ALTER TABLE (alter.md) ---------------------------------------------------------------------------
+
+-- | Apply every action left to right to a working copy; publish only when all succeed.
+alterTable :: QCtx -> Snapshot -> Name -> Bool -> [AlterAction] -> Bool -> IO Snapshot
+alterTable ctx snap0 name ifExists actions viewOnly
+  | M.member name (snViews snap0) = alterViewNamed
+  | otherwise = case lookupTable snap0 name of
+      Nothing
+        | relationTaken snap0 name -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a table"))
+        | ifExists -> pure snap0
+        | otherwise -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+      Just _ -> do
+        when viewOnly $ throwIO (sqlError "42809" ("\"" ++ name ++ "\" is not a view"))
+        (snap', _) <- foldM step (snap0, name) actions
+        pure snap'
+  where
+    m = qcMeter ctx
+    alterViewNamed = case actions of
+      [a] | aaAction a == "rename_table", Just nn <- aaNewName a -> do
+        when (relationTaken snap0 nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
+        let v = (snViews snap0) M.! name
+        pure snap0 {snViews = M.insert nn v {viewName = nn} (M.delete name (snViews snap0))}
+      [a] | aaAction a == "rename_column", Just old <- aaName a, Just nn <- aaNewName a -> do
+        let v = (snViews snap0) M.! name
+        unless (old `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ old ++ "\" does not exist"))
+        when (nn `elem` map vcName (viewColumns v)) $ throwIO (sqlError "42701" ("column \"" ++ nn ++ "\" of relation \"" ++ name ++ "\" already exists"))
+        pure snap0 {snViews = M.insert name v {viewColumns = [if vcName c == old then c {vcName = nn} else c | c <- viewColumns v]} (snViews snap0)}
+      _ -> do
+        let v = (snViews snap0) M.! name
+        v' <- foldM alterViewColumn v actions
+        pure snap0 {snViews = M.insert name v' (snViews snap0)}
+    alterViewColumn v a = case (aaAction a, aaName a) of
+      ("set_default", Just c) -> do
+        unless (c `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" does not exist"))
+        let txt = case aaExpr a of
+              Just (Stored t _) -> t
+              _ -> ""
+        pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Just txt} else vc | vc <- viewColumns v]}
+      ("drop_default", Just c) -> pure v {viewColumns = [if vcName vc == c then vc {vcDefault = Nothing} else vc | vc <- viewColumns v]}
+      _ -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is a view"))
+    colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t c)
+    viewsOn snap t = [v | v <- M.elems (snViews snap), (0, tblName t) `elem` viewDeps v]
+    step (snap, tname) a = do
+      t <- maybe (throwIO (undefinedTable ("relation \"" ++ tname ++ "\" does not exist"))) pure (lookupTable snap tname)
+      let put t' = pure (putTable t' snap, tname)
+          cols = tblColumns t
+      case aaAction a of
+        "rename_table" -> do
+          let nn = fromMaybe tname (aaNewName a)
+          when (take 4 nn == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ nn ++ "\" is reserved"))
+          when (relationTaken snap nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
+          let fks = M.map (\c -> c {tblForeignKeys = [if fkParent fk == tname then fk {fkParent = nn} else fk | fk <- tblForeignKeys c]}) (snTables (dropTable tname snap))
+              seqs = M.map (\q -> case seqOwner q of Just (o, i) | o == tname -> q {seqOwner = Just (nn, i)}; _ -> q) (snSequences snap)
+              views = M.map (\v -> v {viewDeps = [if d == (0, tname) then (0, nn) else d | d <- viewDeps v]}) (snViews snap)
+          pure (putTable t {tblName = nn} snap {snTables = fks, snSequences = seqs, snViews = views}, nn)
+        "rename_column" -> do
+          let Just old = aaName a
+              Just nn = aaNewName a
+          i <- colIdx t old
+          when (nn `elem` map colName cols) $ throwIO (sqlError "42701" ("column \"" ++ nn ++ "\" of relation \"" ++ tname ++ "\" already exists"))
+          let tbl = [(ColName [old], ColName [nn]), (ColName [tname, old], ColName [tname, nn])]
+              re e = substitute tbl e
+          put t
+            { tblColumns = [if j == i then c {colName = nn} else c | (j, c) <- zip [0 ..] cols]
+            , tblChecks = [c {chkExpr = re (chkExpr c)} | c <- tblChecks t]
+            , tblIndexes = [ix {ixKeys = [k {ikExpr = fmap (\(tx, e) -> (tx, re e)) (ikExpr k)} | k <- ixKeys ix], ixPredicate = fmap (\(tx, e) -> (tx, re e)) (ixPredicate ix)} | ix <- tblIndexes t]
+            }
+        "rename_constraint" -> do
+          let Just old = aaName a
+              Just nn = aaNewName a
+              names = map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t)
+          unless (old `elem` names) $ throwIO (sqlError "42704" ("constraint \"" ++ old ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
+          when (nn `elem` names) $ throwIO (sqlError "42710" ("constraint \"" ++ nn ++ "\" for relation \"" ++ tname ++ "\" already exists"))
+          when (old `elem` [ixName ix | ix <- tblIndexes t] && relationTaken snap nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
+          put t
+            { tblChecks = [if chkName c == old then c {chkName = nn} else c | c <- tblChecks t]
+            , tblIndexes = [if ixName ix == old then ix {ixName = nn} else ix | ix <- tblIndexes t]
+            , tblForeignKeys = [if fkName fk == old then fk {fkName = nn} else fk | fk <- tblForeignKeys t]
+            }
+        "set_default" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" is an identity column"))
+          r <- plainResolver ctx
+          d <- columnDefault r (fromMaybe Default (aaExpr a)) (colType (cols !! i))
+          put t {tblColumns = [if j == i then c {colDefault = Just d} else c | (j, c) <- zip [0 ..] cols]}
+        "drop_default" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" is an identity column"))
+          put t {tblColumns = [if j == i then c {colDefault = Nothing} else c | (j, c) <- zip [0 ..] cols]}
+        "drop_not_null" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          when (i `elem` tblPrimaryKey t) $ throwIO (sqlError "42P16" ("column \"" ++ colName (cols !! i) ++ "\" is in a primary key"))
+          when (colIdentity (cols !! i) /= 0) $ throwIO (syntaxError ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" is an identity column"))
+          put t {tblColumns = [if j == i then c {colNotNull = False} else c | (j, c) <- zip [0 ..] cols]}
+        "set_not_null" -> do
+          i <- colIdx t (fromMaybe "" (aaName a))
+          rows <- scanAll t
+          when (any (\vs -> isNull (vs !! i)) rows) $ throwIO (sqlError "23502" ("column \"" ++ colName (cols !! i) ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+          put t {tblColumns = [if j == i then c {colNotNull = True} else c | (j, c) <- zip [0 ..] cols]}
+        "add_constraint" -> do
+          let Just c = aaConstraint a
+          case conKind c of
+            "check" -> do
+              t' <- addCheck snap t c
+              rows <- scanAll t'
+              let newCheck = [ck | ck <- tblChecks t', chkName ck `notElem` map chkName (tblChecks t)]
+              forM_ rows $ \vs -> validateRow ctx t' {tblChecks = newCheck} vs
+              put t'
+            "unique" -> do
+              ords <- mapM (colIdx t) (conColumns c)
+              let ixn = fromMaybe (autoName snap tname (map (colName . (cols !!)) ords) "key") (conName c)
+              when (relationTaken snap ixn) $ throwIO (sqlError "42P07" ("relation \"" ++ ixn ++ "\" already exists"))
+              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
+              ix <- buildIndex ctx t ix0
+              put t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
+            "primary_key" -> do
+              unless (null (tblPrimaryKey t)) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ tname ++ "\" are not allowed"))
+              ords <- mapM (colIdx t) (conColumns c)
+              let cols' = [if j `elem` ords then col {colNotNull = True} else col | (j, col) <- zip [0 ..] cols]
+              t' <- rewriteTable t cols' ords (\vs -> pure vs)
+              put t'
+            "foreign_key" -> throwIO (featureNotSupported "ALTER TABLE ADD FOREIGN KEY is not implemented yet")
+            k -> throwIO (featureNotSupported ("ALTER TABLE ADD " ++ k ++ " is not implemented yet"))
+        act | act `elem` ["drop_constraint", "drop_constraint_cascade"] -> do
+          let Just n = aaName a
+          if n `elem` map chkName (tblChecks t)
+            then put t {tblChecks = filter ((/= n) . chkName) (tblChecks t)}
+            else
+              if n `elem` [ixName ix | ix <- tblIndexes t, ixConstraint ix]
+                then put t {tblIndexes = filter ((/= n) . ixName) (tblIndexes t), tblUnique = [u | (u, ix) <- zip (tblUnique t) (cycle [()]), True]}
+                else
+                  if n `elem` map fkName (tblForeignKeys t)
+                    then put t {tblForeignKeys = filter ((/= n) . fkName) (tblForeignKeys t)}
+                    else if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42704" ("constraint \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
+        act | act `elem` ["drop_primary_key", "drop_primary_key_cascade"] -> do
+          when (null (tblPrimaryKey t)) $ throwIO (sqlError "42704" ("table \"" ++ tname ++ "\" has no primary key"))
+          t' <- rewriteTable t cols [] pure
+          put t'
+        "add_column" -> do
+          let Just d = aaColumn a
+          if cdName d `elem` map colName cols
+            then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" of relation \"" ++ tname ++ "\" already exists"))
+            else do
+              -- plan the new column through CREATE TABLE's column machinery on a scratch table
+              tmp <- createTable ctx (putTable t snap) (scratchCreate d)
+              let nc0 = head (tblColumns ((snTables tmp) M.! scratchName))
+                  newSeqs = [q | q <- M.elems (snSequences tmp), Just (o, _) <- [seqOwner q], o == scratchName]
+                  nc = case colDefault nc0 of
+                    Just (DefExpr txt e) | not (null newSeqs) -> nc0 {colDefault = Just (DefExpr txt e)}
+                    _ -> nc0
+                  ci = length cols
+                  snapSeq = snap {snSequences = foldr (\q mp -> M.insert (seqName q) q {seqOwner = Just (tname, ci)} mp) (snSequences snap) newSeqs}
+              r <- plainResolver ctx
+              dflt <- defaultExpr r nc
+              when (colNotNull nc && null newSeqs && isNothing (colDefault nc) && treeSize (tblRows t) > 0) $
+                throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+              t' <- rewriteTable t (cols ++ [nc]) (tblPrimaryKey t) (\vs -> do
+                v <- exRun dflt m
+                when (colNotNull nc && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
+                pure (vs ++ [v]))
+              let consU = [c | c <- cdConstraints d, conKind c `elem` ["unique", "check"]]
+              t2 <- foldM (\tb c -> case conKind c of
+                  "check" -> addCheck snapSeq tb c {conColumns = [cdName d]}
+                  _ -> do
+                    let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
+                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec)
+                    ix <- buildIndex ctx tb ix0
+                    pure tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]}) t' consU
+              forM_ (M.elems (M.difference (snSequences tmp) (snSequences snap))) $ \q -> seqInstall (qcSeq ctx) q {seqOwner = Just (tname, ci)}
+              pure (putTable t2 snapSeq, tname)
+        act | act `elem` ["drop_column", "drop_column_cascade"] -> do
+          let Just n = aaName a
+          case tableColumnIndex t n of
+            Nothing -> if aaIfExists a then pure (snap, tname) else throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" does not exist"))
+            Just i -> do
+              when (i `elem` tblPrimaryKey t) $ throwIO (featureNotSupported "dropping a primary key column is not implemented yet")
+              let usedByView = not (null (viewsOn snap t))
+              when (usedByView && act == "drop_column") $ throwIO (sqlError "2BP01" ("cannot drop column " ++ n ++ " of table " ++ tname ++ " because other objects depend on it"))
+              let keepIx ix = not (any (\k -> ikColumn k == i || maybe False (\(_, e) -> mentions n e) (ikExpr k)) (ixKeys ix)) && maybe True (\(_, e) -> not (mentions n e)) (ixPredicate ix)
+                  shift k = k {ikColumn = if ikColumn k > i then ikColumn k - 1 else ikColumn k}
+                  ixs = [ix {ixKeys = map shift (ixKeys ix)} | ix <- tblIndexes t, keepIx ix]
+                  checks = [c | c <- tblChecks t, not (mentions n (chkExpr c))]
+                  cols' = take i cols ++ drop (i + 1) cols
+                  pk' = [if o > i then o - 1 else o | o <- tblPrimaryKey t]
+                  owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+                  seqs = M.map (\q -> case seqOwner q of Just (o, j) | o == tname && j > i -> q {seqOwner = Just (o, j - 1)}; _ -> q) (foldr M.delete (snSequences snap) owned)
+              t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
+              let views = if usedByView then [viewName v | v <- viewsOn snap t] else []
+              snapV <- if null views then pure snap else dropViews snap views False True
+              pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
+        "type" -> do
+          let Just n = aaName a
+          i <- colIdx t n
+          unless (null (viewsOn snap t)) $ throwIO (featureNotSupported "cannot alter type of a column used by a view or rule")
+          r0 <- plainResolver ctx
+          newT <- resolveType r0 (fromMaybe (plainType "text") (aaType a))
+          frame <- newFrame
+          r <- newResolver (qcArgs ctx) (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just m)
+          conv <- case aaExpr a of
+            Just e -> do
+              x <- resolve r e Nothing
+              pure (\vs -> setFrame frame vs >> exRun x m >>= \v -> castValue (Just m) v newT)
+            Nothing -> do
+              unless (castAllowed (colType (cols !! i)) newT) $ throwIO (sqlError "42804" ("column \"" ++ n ++ "\" cannot be cast automatically to type " ++ typeName newT))
+              pure (\vs -> castValue (Just m) (vs !! i) newT)
+          let cols' = [if j == i then c {colType = newT} else c | (j, c) <- zip [0 ..] cols]
+              ixs = [ix {ixKeys = [if ikColumn k == i then k {ikType = newT} else k | k <- ixKeys ix]} | ix <- tblIndexes t]
+          t' <- rewriteTable t {tblIndexes = ixs} cols' (tblPrimaryKey t) (\vs -> do
+            v <- conv vs
+            pure (take i vs ++ [v] ++ drop (i + 1) vs))
+          -- the end state re-validates every CHECK and rebuilds the indexes over one scan
+          forM_ (treeEntries (tblRows t')) $ \e -> tableRowValues t' e >>= \vs -> validateRow ctx t' {tblColumns = map (\c -> c {colNotNull = False}) (tblColumns t')} vs
+          unless (null (tblIndexes t')) $ () <$ scanAll t'
+          put t'
+        "add_identity" -> do
+          let Just n = aaName a
+              Just ident = aaIdentity a
+          i <- colIdx t n
+          let c = cols !! i
+          unless (isInteger (colType c)) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
+          r <- plainResolver ctx
+          let seqN = fromMaybe (autoNameReserved snap tname n "seq" [tname]) (idSequenceName ident)
+          when (relationTaken snap seqN) $ throwIO (sqlError "42P07" ("relation \"" ++ seqN ++ "\" already exists"))
+          sq0 <- sequenceDefinition (resolveType r) seqN Nothing (idOptions ident ++ [SeqOption "as" Nothing (Just (plainType (typeName (colType c))))])
+          when (not (colNotNull c)) $ throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" must be declared NOT NULL before identity can be added"))
+          when (colIdentity c /= 0) $ throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" is already an identity column"))
+          when (isJust (colDefault c)) $ throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" already has a default value"))
+          let sq = sq0 {seqOwner = Just (tname, i)}
+              (txt, ex) = defaultNextval seqN
+          seqInstall (qcSeq ctx) sq
+          pure (putTable t {tblColumns = [if j == i then col {colDefault = Just (DefExpr txt ex), colIdentity = if idAlways ident then 2 else 1} else col | (j, col) <- zip [0 ..] cols]} snap {snSequences = M.insert seqN sq (snSequences snap)}, tname)
+        "drop_identity" -> do
+          let Just n = aaName a
+          i <- colIdx t n
+          let c = cols !! i
+          if colIdentity c == 0
+            then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" is not an identity column"))
+            else do
+              let owned = [seqName q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+              forM_ owned (seqDiscard (qcSeq ctx))
+              pure (putTable t {tblColumns = [if j == i then col {colDefault = Nothing, colIdentity = 0} else col | (j, col) <- zip [0 ..] cols]} snap {snSequences = foldr M.delete (snSequences snap) owned}, tname)
+        "set_identity" -> do
+          let Just n = aaName a
+          i <- colIdx t n
+          let c = cols !! i
+          when (colIdentity c == 0) $ throwIO (sqlError "55000" ("column \"" ++ n ++ "\" of relation \"" ++ tname ++ "\" is not an identity column"))
+          let owned = [q | q <- M.elems (snSequences snap), seqOwner q == Just (tname, i)]
+          snap1 <- case owned of
+            (q : _) | not (null (aaSeqOptions a)) -> do
+              r <- plainResolver ctx
+              q' <- sequenceDefinition (resolveType r) (seqName q) (Just q) (aaSeqOptions a)
+              seqInstall (qcSeq ctx) q'
+              pure snap {snSequences = M.insert (seqName q) q' (snSequences snap)}
+            _ -> pure snap
+          let ident' = maybe (colIdentity c) (\g -> if g then 2 else 1) (aaGenerated a)
+          pure (putTable t {tblColumns = [if j == i then col {colIdentity = ident'} else col | (j, col) <- zip [0 ..] cols]} snap1, tname)
+        k -> throwIO (featureNotSupported ("ALTER TABLE " ++ k ++ " is not implemented yet"))
+    scratchName = "$alter_scratch"
+    scratchCreate d = SCreateTable
+      { ctName = [scratchName], ctIfNotExists = False, ctTemp = False, ctColumns = [d {cdConstraints = [c | c <- cdConstraints d, conKind c `notElem` ["unique", "check", "primary_key", "foreign_key"]]}]
+      , ctConstraints = [], ctOnCommit = Nothing, ctQuery = Nothing }
+    mentions n e = any (\x -> case x of ColName ps -> last ps == n; _ -> False) (universe e)
+    universe e = e : concatMap universe (children e)
+    scanAll t = do
+      chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
+      guard m
+      forM (treeEntries (tblRows t)) $ \e -> do
+        chargeN m costStorageRowRead
+        guard m
+        tableRowValues t e
+    addCheck snap t c = case conExpr c of
+      Just (Stored txt e) -> do
+        cframe <- newFrame
+        cr <- newResolver [] (tableBindings t Nothing) cframe Nothing (queryHooks ctx) (Just m)
+        ce <- resolve cr e (Just tBool)
+        when (exType ce /= tBool) $ throwIO (typeMismatch "argument of CHECK must be type boolean")
+        let n = fromMaybe (head [cand | k <- [0 :: Int ..], let cand = objectName (tblName t) (case conColumns c of [one] -> Just one; _ -> Nothing) ("check" ++ (if k == 0 then "" else show k)), cand `notElem` map chkName (tblChecks t)]) (conName c)
+        when (n `elem` map chkName (tblChecks t)) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ tblName t ++ "\" already exists"))
+        let _ = snap
+        pure t {tblChecks = sortOn (encode . chkName) (tblChecks t ++ [Check n txt e])}
+      _ -> pure t
+    -- rebuild the table's rows under a new column list and key, then every index
+    rewriteTable t cols' pk' f = do
+      rows <- scanAll t
+      let types = map colType cols'
+          t0 = t {tblColumns = cols', tblPrimaryKey = pk', tblRows = emptyTree pageSizeDefault (tableCodec types pk'), tblNextRowId = if null pk' then 0 else tblNextRowId t}
+      newRows <- mapM f rows
+      forM_ newRows $ \vs -> forM_ (zip cols' vs) $ \(c, v) -> when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ tblName t ++ "\" contains null values"))
+      (tree, nextId) <- foldM (\(tr, rid) vs -> do
+          key <- either throwIO pure (storageKey t0 vs rid)
+          when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("could not create unique index \"" ++ primaryKeyName (tblName t) ++ "\""))
+          row <- planRow (Just m) pageSizeDefault key vs Nothing Nothing pk'
+          tr' <- either throwIO pure (treePut tr (Entry key row))
+          pure (tr', if null pk' then rid + 1 else rid)) (tblRows t0, tblNextRowId t0) (sortRowsByKey t0 newRows)
+      let t1 = t0 {tblRows = tree, tblNextRowId = nextId}
+      ixs <- forM (tblIndexes t) $ \ix -> buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
+      pure t1 {tblIndexes = ixs}
+    sortRowsByKey t0 rows = if null (tblPrimaryKey t0) then rows else map snd (sortOn fst [(either (const B.empty) id (storageKey t0 vs 0), vs) | vs <- rows])
+
+-- | Build an index over a table's existing rows, in entry-key order (CREATE INDEX's build).
+buildIndex :: QCtx -> Table -> Index -> IO Index
+buildIndex = buildIndexWith True
+
+-- | The build scan charges CREATE INDEX's page block and row reads when metered (cost.md §3).
+buildIndexWith :: Bool -> QCtx -> Table -> Index -> IO Index
+buildIndexWith metered ctx t ix0 = do
+  let m = qcMeter ctx
+  fn <- indexKeyFn ctx t ix0
+  when metered $ chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead) >> guard m
+  entries <- fmap concat . forM (treeEntries (tblRows t)) $ \e -> do
+    when metered $ chargeN m costStorageRowRead >> guard m
+    vals <- tableRowValues t e
+    maybe [] pure <$> fn vals (eKey e)
+  let _ = m
+  foldM indexPut ix0 (sortOn fst entries)
 
 -- RETURNING ---------------------------------------------------------------------------------------
 

@@ -15,6 +15,7 @@ module Jed.Query
   , resolveAssignment
   , tableRowValues
   , aggregateNames
+  , substitute
   , recordDep
   ) where
 
