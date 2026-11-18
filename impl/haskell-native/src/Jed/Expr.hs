@@ -209,6 +209,7 @@ data Hooks = Hooks
   , hkNegInterval :: Expression -> IO Expression
   , hkConcat :: Expression -> Expression -> Bool -> Bool -> IO (Maybe Expression) -- ^ array `||` over resolved operands
   , hkJsonOp :: String -> Expression -> Expression -> IO (Maybe Expression) -- ^ jsonb `-` / `||` over resolved operands
+  , hkInitMark :: IO (IO ()) -- ^ a mark whose action drops the initplans registered since (planner.md §3.7)
   }
 
 noHooks :: Hooks
@@ -232,6 +233,7 @@ noHooks =
     , hkNegInterval = \_ -> throwIO (featureNotSupported "interval negation is not implemented yet")
     , hkConcat = \_ _ _ _ -> pure Nothing
     , hkJsonOp = \_ _ _ -> pure Nothing
+    , hkInitMark = pure (pure ())
     }
 
 data Resolver = Resolver

@@ -385,6 +385,9 @@ baseHooks ctx h =
     , hkAccess = arrayAccess
     , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
     , hkJsonOp = jsonResolvedOp
+    , hkInitMark = do
+        n <- length <$> readIORef (qcInits ctx)
+        pure (modifyIORef' (qcInits ctx) (take n))
     , hkJsonSql = jsonSqlCall
     , hkTemporal = \op x y -> rangeArith op x y >>= maybe (temporalOp op x y) (pure . Just)
     , hkNegInterval = negInterval
@@ -447,7 +450,12 @@ rowConstructor r vals context explicit = do
         `catch` \(err :: SqlError) -> if errCode err `elem` ["42804", "0A000"] then throwIO cannotCast else throwIO err
     let e = if tKind (exType e0) == KUnknown then constExpr (nullOf (fromMaybe tText wanted)) else e0
     forM_ wanted $ \w -> unless (castAllowed (exType e) w) $ throwIO cannotCast
-    pure (e, TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
+    -- an explicit cast's field-by-field conversion is one cast node per non-constant field
+    -- (composite.md §8); a range already of its type is the operand unchanged (ranges.md §5)
+    let e' = case wanted of
+          Just w | explicit && not (exConstant e) && not (tKind w == KRange && exType e == w) -> (mkExpr w (\m -> operation m >> exRun e m)) {exConstant = False}
+          _ -> e
+    pure (e', TField ("f" ++ show (i + 1)) (fromMaybe (exType e) wanted) False)
   let ty = if named then fromMaybe (tRecord []) context else tRecord (map snd parts)
       es = map fst parts
   pure
@@ -977,6 +985,8 @@ collectAggregates e
       Subquery _ -> []
       Exists _ -> []
       In s vs (Just _) _ -> collectAggregates s ++ concatMap collectAggregates vs
+      -- an inline window's keys belong to the query's grouped row (window.md §5.1)
+      WindowCall _ (Just w) _ -> concatMap collectAggregates (children e ++ wsPartition w ++ map oExpr (wsOrder w))
       _ -> concatMap collectAggregates (children e)
 
 -- | Replace subtrees with synthetic column names.
@@ -2335,7 +2345,7 @@ aggResultType name t = case name of
   _ | name `elem` statOne -> if isInteger t || tKind t == KDecimal then pure tDecimal else if isFloat t then pure tF64 else bad
   "regr_count" -> if numericT t then pure tI64 else bad
   _ | name `elem` statTwo -> if numericT t then pure tF64 else bad
-  "string_agg" -> pure t
+  "string_agg" -> pure (if tKind t == KUnknown then tText else t)
   -- an untyped NULL matches both the element and the array form (array-functions.md)
   "array_agg" | tKind t == KUnknown -> throwIO (sqlError "42725" "function array_agg(unknown) is not unique")
   "array_agg" -> pure (if tKind t == KArray then t else tArray t)
@@ -2603,7 +2613,14 @@ finalizeAgg spec st = case agName spec of
   "string_agg" ->
     if null (asList st)
       then pure (nullOf (agType spec))
-      else pure (vText (concat (zipWith (\i v -> (if i == 0 then "" else textOf' (asSeen st !! i)) ++ textOf v) [0 :: Int ..] (asList st))))
+      else
+        if tKind (agType spec) == KBytea
+          then
+            let bs v = case vDatum v of
+                  DBytes b -> b
+                  _ -> B.empty
+             in pure (vBytes (B.concat (zipWith (\i v -> (if i == 0 then B.empty else bs (asSeen st !! i)) <> bs v) [0 :: Int ..] (asList st))))
+          else pure (vText (concat (zipWith (\i v -> (if i == 0 then "" else textOf' (asSeen st !! i)) ++ textOf v) [0 :: Int ..] (asList st))))
   "array_agg"
     | null (asList st) -> pure (nullOf (agType spec))
     | maybe False (\a -> tKind (exType a) == KArray) (agArg spec) -> do
@@ -2808,8 +2825,16 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                 throwIO (undefinedFunction "could not identify an equality operator for type json")
               pure (Just e, Nothing)
             [a, d] | fName f == "string_agg" -> do
-              e <- resolve r a Nothing
-              de <- resolve r d (Just (exType e))
+              e <- resolve r a Nothing >>= textIfUnknown r a
+              de <- resolve r d (Just (exType e)) >>= textIfUnknown r d
+              -- string_agg(text, text) or string_agg(bytea, bytea) (aggregates.md)
+              let fam t = case tKind t of
+                    KText -> Just KText
+                    KUnknown -> Just KText
+                    KBytea -> Just KBytea
+                    _ -> Nothing
+              when (fam (exType e) == Nothing || fam (exType e) /= fam (exType de)) $
+                throwIO (undefinedFunction ("function string_agg(" ++ typeName (exType e) ++ ", " ++ typeName (exType de) ++ ") does not exist"))
               pure (Just e, Just de)
             [y, x] | fName f `elem` statTwo -> do
               ye <- resolve r y Nothing >>= textIfUnknown r y
@@ -2969,6 +2994,9 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
         setRefs <- forM setMembers $ \_ -> newIORef emptyGroups
+        -- the row path filters every row before it folds any (cost.md §6.1): a key or operand
+        -- error never precedes a later row's filter error
+        survRef <- newIORef []
         unless contradiction $
           aggSource m $ \vals -> do
             setFrame frame vals
@@ -2977,7 +3005,12 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
               Just e -> atStage m (Just (prFilter probes)) $ do
                 v <- exRun e m
                 pure (not (isNull v) && boolOf v)
-            when ok $ atStage m (Just (prAggregate probes)) $ do
+            when ok $ modifyIORef' survRef (vals :)
+            pure True
+        survivors0 <- reverse <$> readIORef survRef
+        forM_ survivors0 $ \vals -> do
+            setFrame frame vals
+            atStage m (Just (prAggregate probes)) $ do
              ksAll <- mapM (\k -> exRun k m) keyExprs
              forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
               let ks = [if i `elem` members then v else nullOf (vType v) | (i, v) <- zip [0 ..] ksAll]
@@ -3036,7 +3069,6 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                               pure kv
                             pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
               writeIORef groupsRef (groupStore gt found ks states1)
-            pure True
         groupRows <- atStage m (Just (prAggregate probes)) $ fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
           gs0 <- IM.elems . gtRows <$> readIORef groupsRef
           let emptySet = null members
@@ -3324,10 +3356,16 @@ resolveWindow sel r call = case call of
       throwIO (featureNotSupported (name ++ " is not supported as a window function"))
     unless (name `elem` windowFunctions || name `elem` aggregateNames) $
       throwIO (sqlError "42P20" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
+    -- a window key may not reference an enclosing query's column (deferred, 0A000)
+    outerBefore <- readIORef (rOuterReference r)
+    writeIORef (rOuterReference r) False
     part <- forM (wsPartition spec) $ \k -> resolve r k Nothing
     ords <- forM (wsOrder spec) $ \o -> do
       k <- resolve r (oExpr o) Nothing
       pure (k, oDesc o, fromMaybe (oDesc o) (oNullsFirst o))
+    keyOuter <- readIORef (rOuterReference r)
+    writeIORef (rOuterReference r) (outerBefore || keyOuter)
+    when keyOuter $ throwIO (featureNotSupported "a window key may not reference an enclosing query's column")
     when (isJust (fFilter f) && fName f `notElem` aggregateNames) $ throwIO (featureNotSupported "FILTER is not implemented for non-aggregate window functions")
     when (fDistinct f) $ throwIO (featureNotSupported "DISTINCT is not implemented for window functions")
     unless (null (fOrder f)) $ throwIO (featureNotSupported "aggregate ORDER BY is not implemented for window functions")
@@ -3428,7 +3466,9 @@ computeWindows :: Meter -> Frame -> [WinSpec] -> [[Value]] -> IO [[Value]]
 computeWindows m frame specs rows = do
   let n = length rows
   -- each spec's arguments (and FILTER), once per input row in input order
-  argVals <- forM specs $ \sp -> forM rows $ \row -> do
+  -- (an aggregate window evaluates its operand and FILTER as it folds, below)
+  let rowAt = IM.fromList (zip [0 ..] rows)
+  argVals <- forM specs $ \sp -> forM rows $ \row -> if isJust (wsAgg sp) then pure ([], True) else do
     setFrame frame row
     as <- mapM (\e -> exRun e m) (wsArgs sp)
     fl <- case wsAgg sp >>= agFilter of
@@ -3503,17 +3543,39 @@ computeWindows m frame specs rows = do
         modifyIORef' out (M.insert i v)
       -- aggregate windows fold over their frames
       forM_ (wsAgg sp) $ \agg -> do
-        let expanding = case wnFrame sp of
+        -- each row's operand is evaluated once, when first folded (cached); a FILTER is evaluated
+        -- at every frame row it visits, and forces the naive re-fold on an explicit frame (window.md §8)
+        cache <- newIORef (IM.empty :: IM.IntMap [Value])
+        let unfiltered = isNothing (agFilter agg)
+            argsAt i = do
+              c <- readIORef cache
+              case IM.lookup i c of
+                Just as -> pure as
+                Nothing -> do
+                  setFrame frame (rowAt IM.! i)
+                  as <- mapM (\e -> exRun e m) (wsArgs sp)
+                  modifyIORef' cache (IM.insert i as)
+                  pure as
+            passAt i = case agFilter agg of
+              Nothing -> pure True
+              Just fe -> do
+                setFrame frame (rowAt IM.! i)
+                v <- exRun fe m
+                pure (not (isNull v) && boolOf v)
+            expanding = case wnFrame sp of
               Nothing -> True
-              Just (_, (sk, _, _), _, ex) -> sk == "unbounded_preceding" && ex == "none"
+              Just (_, (sk, _, _), _, ex) -> sk == "unbounded_preceding" && ex == "none" && unfiltered
             ranges = [ let g = groupOf M.! i; gs = groupStart !! g; ge = groupStart !! (g + 1) in excluded sp p gs ge (frameBounds sp len p gs ge g groupStart (map ordKey arr)) | (p, i) <- zip [0 ..] arr]
             foldOne st q = do
               chargeN m costWindowFrameStep
               guard m
-              let (as, fl) = avs !! (arr !! q)
+              let i = arr !! q
+              fl <- passAt i
               if not fl
                 then pure st
-                else accumulate m agg st (if null as then vBool True else head as) (if length as > 1 then Just (as !! 1) else Nothing)
+                else do
+                  as <- argsAt i
+                  accumulate m agg st (if null as then vBool True else head as) (if length as > 1 then Just (as !! 1) else Nothing)
         if expanding
           then do
             stRef <- newIORef (emptyAgg, 0 :: Int)
@@ -3527,7 +3589,7 @@ computeWindows m frame specs rows = do
               v <- finalizeAggM m agg st'
               modifyIORef' out (M.insert i v)
           else
-            if agName agg == "count" && maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
+            if agName agg == "count" && unfiltered && maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
               then do
                 -- a moving count un-folds its left edge (window.md §6/§8)
                 stRef <- newIORef (0 :: Integer, 0 :: Int, 0 :: Int)
@@ -3537,15 +3599,15 @@ computeWindows m frame specs rows = do
                         [] -> let (l, _) = frameBoundsAt p in (l, l)
                         _ -> (head qs, last qs + 1)
                       frameBoundsAt q = let g = groupOf M.! (arr !! q); gs = groupStart !! g; ge = groupStart !! (g + 1) in frameBounds sp len q gs ge g groupStart (map ordKey arr)
-                      counted q = let (as, fl) = avs !! (arr !! q) in fl && (null as || not (isNull (head as)))
+                      counted q = argsAt (arr !! q) >>= \as -> pure (null as || not (isNull (head as)))
                   (c0, curLo, curHi) <- readIORef stRef
                   let (c1, startLo, startHi) = if lo >= curHi then (0, lo, lo) else (c0, curLo, curHi)
-                  c2 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; pure (if counted q then c - 1 else c)) c1 [startLo .. lo - 1]
-                  c3 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; pure (if counted q then c + 1 else c)) c2 [max startHi lo .. hi - 1]
+                  c2 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; k <- counted q; pure (if k then c - 1 else c)) c1 [startLo .. lo - 1]
+                  c3 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; k <- counted q; pure (if k then c + 1 else c)) c2 [max startHi lo .. hi - 1]
                   writeIORef stRef (c3, lo, max hi startHi)
                   modifyIORef' out (M.insert i (vInt tI64 (fromInteger c3)))
               else
-                if maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
+                if unfiltered && maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
                   then do
                     -- carry the accumulator while the frame's left edge stays; re-fold when it advances
                     stRef <- newIORef (emptyAgg, -1 :: Int, 0 :: Int)

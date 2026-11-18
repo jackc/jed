@@ -527,7 +527,7 @@ castExpr r value tn = do
     Lit LString t | tKind target == KDate && isClockDate t -> pure (dateLiteralExpr t)
     RowCtor _ | isComposite target -> do
       v <- hkRowCtor (rHooks r) r (case value of RowCtor vs -> vs; _ -> []) (Just target) True
-      pure (mkExpr target (\m -> operation m >> exRun v m)) {exConstant = exConstant v}
+      pure v
     _ -> do
       let needsCtx = case value of ArrayCtor vs Nothing -> tKind target == KArray && arrayNeedsContext vs; _ -> False
           inputContext
@@ -730,9 +730,23 @@ binary :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
 binary r op a b filterCtx
   | filterCtx && op == "and" = do
       let terms0 = conjuncts (Binary "and" a b)
+      -- a constant left conjunct that decides the chain drops the rest, and with it the
+      -- uncorrelated subqueries it would never reach (planner.md §3.7)
+      -- 0: every conjunct so far folded TRUE; 1: one folded FALSE/NULL (the rest is dropped);
+      -- 2: a non-constant conjunct was seen (nothing after it is decided by a constant)
+      stateRef <- newIORef (0 :: Int)
       exprs0 <- forM terms0 $ \t -> do
+        st <- readIORef stateRef
+        undo <- hkInitMark (rHooks r)
         e <- filterPredicate r t
         when (exType e /= tBool) $ throwIO (typeMismatch "argument of AND must be type boolean")
+        case st of
+          1 -> undo
+          2 -> pure ()
+          _ -> case exFolded e of
+            Just v | isNull v || (tKind (vType v) == KBool && not (boolOf v)) -> writeIORef stateRef 1
+            Just v | tKind (vType v) == KBool && boolOf v -> pure ()
+            _ -> writeIORef stateRef 2
         pure e
       let foldedTrue e = case exFolded e of
             Just v -> not (isNull v) && tKind (vType v) == KBool && boolOf v
@@ -799,9 +813,17 @@ binaryWritten r op a b filterCtx = do
               left <- case a of
                 Binary "and" x y | filterCtx -> binary r "and" x y True
                 _ -> resolve r a (Just tBool)
+              undo <- hkInitMark (rHooks r)
               right <- case b of
                 Binary "and" x y | filterCtx -> binary r "and" x y True
                 _ -> resolve r b (Just tBool)
+              -- a constant left operand that decides the connective drops the right operand's
+              -- uncorrelated subqueries (planner.md §3.7)
+              case exFolded left of
+                Just x
+                  | tKind (vType x) == KBool && not (isNull x) && boolOf x == (op == "or") -> undo
+                  | op == "and" && filterCtx && isNull x -> undo
+                _ -> pure ()
               when (exType left /= tBool || exType right /= tBool) $ throwIO (typeMismatch ("argument of " ++ (if op == "and" then "AND" else "OR") ++ " must be type boolean"))
               let e = mkExpr tBool $ \m -> do
                     operation m

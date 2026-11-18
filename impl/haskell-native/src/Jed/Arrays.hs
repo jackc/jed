@@ -60,7 +60,31 @@ arrayCtor r elems ctx = do
         ArrayCtor es Nothing -> arrayCtor r es ctx
         _ -> throwIO (sqlError "XX000" "internal: nested array")
       t <- foldl (\acc s -> acc >>= \x -> either throwIO pure (common x (exType s))) (pure (exType (head subs))) (tail subs)
-      pure . (\x -> x {exConstant = all exConstant subs}) . mkExpr t $ \m -> do
+      pure (stackArrays t subs)
+    else do
+      when (null elems && maybe True (const False) elemHint) $ throwIO (sqlError "42P18" "cannot determine type of empty array")
+      parts <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
+      let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
+      -- explicitly typed elements keep their type; the hint applies when none is typed
+      et <- case (elemHint, typed) of
+        (Just h, []) -> pure h
+        (Just h, x : xs) | all (\p -> not (isExplicit p)) elems -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure h) (x : xs)
+        (Just _, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
+        (Nothing, []) -> pure tText
+        (Nothing, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
+      if tKind et == KArray
+        then pure (stackArrays et parts)
+        else do
+          let t = tArray et
+          foldWith r . (\x -> x {exConstant = all exConstant parts, exNode = NAdmitted "array" parts}) . mkExpr t $ \m -> do
+            operation m
+            vs <- mapM (\p -> exRun p m >>= \v -> castValue Nothing v et) parts
+            growthCharge m (all exConstant parts) (vArray t (if null vs then arrayEmpty else arrayVector vs))
+
+-- | Array-valued elements stack into one more dimension (array.md §4): rectangular or 2202E.
+stackArrays :: SqlType -> [Expression] -> Expression
+stackArrays t subs =
+      (\x -> x {exConstant = all exConstant subs}) . mkExpr t $ \m -> do
         operation m
         vs <- mapM (\s -> exRun s m) subs
         let arrs = map arrOf vs
@@ -73,23 +97,6 @@ arrayCtor r elems ctx = do
               throwIO (sqlError "2202E" "multidimensional arrays must have array expressions with matching dimensions")
             elemsCast <- mapM (\x -> castValue Nothing x (fromMaybe tUnknown (tElement t))) (concatMap arrElems nonEmpty)
             pure (vArray t (SqlArr (length vs : d0) (1 : map (const 1) d0) elemsCast))
-    else do
-      when (null elems && maybe True (const False) elemHint) $ throwIO (sqlError "42P18" "cannot determine type of empty array")
-      parts <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
-      let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
-      -- explicitly typed elements keep their type; the hint applies when none is typed
-      et <- case (elemHint, typed) of
-        (Just h, []) -> pure h
-        (Just h, x : xs) | all (\p -> not (isExplicit p)) elems -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure h) (x : xs)
-        (Just _, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
-        (Nothing, []) -> pure tText
-        (Nothing, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
-      when (tKind et == KArray) $ throwIO (featureNotSupported "arrays of arrays are not supported")
-      let t = tArray et
-      foldWith r . (\x -> x {exConstant = all exConstant parts, exNode = NAdmitted "array" parts}) . mkExpr t $ \m -> do
-        operation m
-        vs <- mapM (\p -> exRun p m >>= \v -> castValue Nothing v et) parts
-        growthCharge m (all exConstant parts) (vArray t (if null vs then arrayEmpty else arrayVector vs))
 
 -- | An element written with an explicit type (a cast), which a context hint does not override.
 isExplicit :: Expr -> Bool
