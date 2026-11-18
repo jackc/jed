@@ -24,12 +24,15 @@ data Envelope = Envelope
   , enGrants :: [(String, [String])]
   , enRevokes :: [(String, [String])]
   , enAllowDdl :: Bool
+  , enAllowTempDdl :: Bool -- ^ temp-table DDL (temp-tables.md §5); defaults to allow_ddl
   }
 
 -- | Check the statement against the envelope; catalogNames are the built-in relations.
 preflight :: Envelope -> [Name] -> Snapshot -> Statement -> IO ()
 preflight env catalog snap stmt = do
-  when (isDdl stmt && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
+  let tempOnly = tempDdl snap stmt
+  when (isDdl stmt && not tempOnly && not (enAllowDdl env)) $ throwIO (sqlError "42501" "permission denied: schema changes are disabled for this session")
+  when (isDdl stmt && tempOnly && not (enAllowTempDdl env)) $ throwIO (sqlError "42501" "permission denied: temporary-table schema changes are disabled for this session")
   forM_ (needs catalog snap stmt) $ \(op, obj) ->
     unless (allowed env op obj) $
       throwIO (sqlError "42501" ("permission denied for " ++ (if op == "execute" then "function " else "table ") ++ obj))
@@ -40,6 +43,20 @@ allowed env op obj =
       revoked = concat [ps | (o, ps) <- enRevokes env, o == obj]
       base = if op == "execute" then True else op `elem` enDefault env
    in (base || op `elem` granted) && op `notElem` revoked
+
+-- | DDL whose target is session-local temp state, governed by allow_temp_ddl.
+tempDdl :: Snapshot -> Statement -> Bool
+tempDdl snap st = case st of
+  SCreateTable {} -> ctTemp st || take 1 (ctName st) == ["temp"] && length (ctName st) > 1
+  SDropTable names _ _ -> not (null names) && all (isTempTable . last) names
+  SCreateIndex {} -> isTempTable (last (ciTable st))
+  SAlterTable qn _ _ _ -> isTempTable (last qn)
+  SCreateView {} -> cvTemp st
+  SDropIndex names _ _ -> not (null names) && all (\n -> any (\t -> tblTemp t && any ((== last n) . ixName) (tblIndexes t)) (M.elems (snTables snap))) names
+  SDropSequence names _ _ -> not (null names) && all (\n -> maybe False (\q -> maybe False (isTempTable . fst) (seqOwner q)) (M.lookup (last n) (snSequences snap))) names
+  _ -> False
+  where
+    isTempTable n = maybe False tblTemp (M.lookup n (snTables snap))
 
 isDdl :: Statement -> Bool
 isDdl = \case
@@ -81,7 +98,9 @@ needs catalog snap = stmtNeeds []
             (names, bodies) = go ctes cs
          in bodies ++ stmtNeeds names body
       SExplain inner _ _ _ _ -> stmtNeeds ctes inner
-      SCreateTable {ctQuery = Just q} -> stmtNeeds ctes q
+      -- WITH NO DATA never runs the query, so it needs nothing on what the query names
+      SCreateTable {ctQuery = Just q} | ctWithData st -> stmtNeeds ctes q
+      SCreateTable {ctQuery = Just _} -> []
       SCreateView {cvQuery = q} -> stmtNeeds ctes q
       SInsert {} ->
         let t = last (insTable st)

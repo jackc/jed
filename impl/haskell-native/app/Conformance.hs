@@ -141,6 +141,7 @@ runRecord h r = do
       , stZone = zone
       , stZoneName = maybe "UTC" trim (get "timezone")
       , stAllowDdl = get "allow_ddl" /= Just "off"
+      , stAllowTempDdl = fmap (\v -> trim v /= "off") (get "allow_temp_ddl")
       , stDefaultPrivileges = maybe ["select", "insert", "update", "delete"] privList (get "default_privileges")
       , stGrants = maybe [] grantList (get "grant")
       , stRevokes = maybe [] grantList (get "revoke")

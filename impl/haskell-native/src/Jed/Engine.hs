@@ -14,6 +14,7 @@ import Control.Exception (catch, throwIO)
 import Control.Monad (forM, unless, when)
 import Data.IORef
 import Data.Int (Int64)
+import Data.Maybe (fromMaybe)
 import qualified Data.Map.Strict as M
 import Jed.Ast
 import Jed.AstUtil
@@ -77,7 +78,7 @@ execute h meter stmt args = do
   st <- readIORef (sesSettings (hSession h))
   working <- readIORef (txWorking (hTx h))
   snap <- maybe (readIORef (dbCommitted (hDb h))) pure working
-  preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st)) catalogNames snap stmt
+  preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st) (fromMaybe (stAllowDdl st) (stAllowTempDdl st))) catalogNames snap stmt
   r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
   pure (erNames r, erTypes r, erRows r)
 

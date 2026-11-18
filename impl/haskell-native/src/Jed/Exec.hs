@@ -17,7 +17,7 @@ import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Data.Bits ((.&.), (.|.))
-import Data.List (find, isPrefixOf, nub, sortBy, sortOn)
+import Data.List (find, intercalate, isPrefixOf, nub, sortBy, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust, isNothing, mapMaybe)
 import Jed.Ast
@@ -95,7 +95,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         writeIORef (txSeqHistory tx) (ssHistory sq, ssLast sq)
         case working of
           Just _ -> writeIORef (txWorking tx) (Just snap')
-          Nothing -> writeIORef committed snap'
+          Nothing -> applyOnCommit snap' >>= writeIORef committed
         pure out
   where
     run ctx base = case stmt of
@@ -222,8 +222,13 @@ transaction committed tx action name ro = do
       pure noRows
     "commit" -> do
       failed <- readIORef (txFailed tx)
+      readOnly <- readIORef (txReadOnly tx)
       case working of
-        Just s | not failed -> writeIORef committed s
+        Just s | not failed -> do
+          r <- (Right <$> (if readOnly then pure s else applyOnCommit s)) `catch` \(e :: SqlError) -> pure (Left e)
+          case r of
+            Right s' -> writeIORef committed s'
+            Left e -> reset >> throwIO e
         _ -> pure ()
       reset
     "rollback" -> reset
@@ -355,7 +360,8 @@ createTableAs ctx snap st = do
         storable t
         when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
         pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
-      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty
+      isTemp <- createsTemp st
+      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st)
       let snap1 = putTable t (maybe snap snd preRun)
       if not (ctWithData st)
         then pure (ExecResult [] [] [], snap1)
@@ -377,7 +383,8 @@ createTable ctx snap st = do
     then if ctIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
       when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
-      when (isJust (ctOnCommit st) && not (ctTemp st)) $ throwIO (sqlError "42P16" "ON COMMIT can only be used on temporary tables")
+      isTemp <- createsTemp st
+      when (isJust (ctOnCommit st) && not isTemp) $ throwIO (sqlError "42P16" "ON COMMIT can only be used on temporary tables")
       when (isJust (ctQuery st)) $ throwIO (featureNotSupported "CREATE TABLE AS is not implemented yet")
       frame <- newFrame
       r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
@@ -437,7 +444,7 @@ createTable ctx snap st = do
           types = map colType cols'
       forM_ pk $ \o -> unless (keyable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
       let snap = snap1
-          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty
+          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty isTemp (onCommitCode st)
       -- UNIQUE constraints become unique indexes (constraints.md §5)
       tbl1 <-
         foldM
@@ -484,7 +491,7 @@ createTable ctx snap st = do
                 Just n -> do
                   when (any ((== n) . chkName) acc) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ name ++ "\" already exists"))
                   pure n
-                Nothing -> pure (head [cand | s <- [0 :: Int ..], let cand = objectName name ref ("check" ++ (if s == 0 then "" else show s)), not (any ((== cand) . chkName) acc), not (checkTaken snap cand)])
+                Nothing -> pure (head [cand | s <- [0 :: Int ..], let cand = objectName name ref ("check" ++ (if s == 0 then "" else show s)), not (any ((== cand) . chkName) acc), not (checkTaken ((if isTemp then tempDomain else mainDomain) snap) cand)])
               pure (acc ++ [Check n txt e])
           )
           []
@@ -771,7 +778,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               put t'
             "foreign_key" -> do
               let taken = map chkName (tblChecks t) ++ [ixName ix | ix <- tblIndexes t, ixConstraint ix] ++ map fkName (tblForeignKeys t)
-                  others = schemaConstraintNames (dropTable tname snap)
+                  others = schemaConstraintNames ((if tblTemp t then tempDomain else mainDomain) (dropTable tname snap))
               fk <- resolveForeignKey snap t taken others c
               rows <- validationScan t
               validateForeignKey snap t fk rows
@@ -1002,7 +1009,16 @@ alterTable ctx snap0 name ifExists actions viewOnly
         cr <- newResolver [] (tableBindings t Nothing) cframe Nothing (queryHooks ctx) (Just m)
         ce <- resolve cr e (Just tBool)
         when (exType ce /= tBool) $ throwIO (typeMismatch "argument of CHECK must be type boolean")
-        let n = fromMaybe (head [cand | k <- [0 :: Int ..], let cand = objectName (tblName t) (case conColumns c of [one] -> Just one; _ -> Nothing) ("check" ++ (if k == 0 then "" else show k)), cand `notElem` map chkName (tblChecks t)]) (conName c)
+        -- the derived name takes the single column the expression reads, and walks past every
+        -- constraint name in the table's schema (the temp domain or main, constraints.md §6.7)
+        touchedCols <- touched cr
+        let ref = case conColumns c of
+              [one] -> Just one
+              _ -> case IS.toList touchedCols of
+                [i] -> Just (colName (tblColumns t !! i))
+                _ -> Nothing
+            schemaSnap = (if tblTemp t then tempDomain else mainDomain) snap
+            n = fromMaybe (head [cand | k <- [0 :: Int ..], let cand = objectName (tblName t) ref ("check" ++ (if k == 0 then "" else show k)), cand `notElem` map chkName (tblChecks t), not (any (any ((== cand) . chkName) . tblChecks) (M.elems (snTables schemaSnap)))]) (conName c)
         when (n `elem` map chkName (tblChecks t)) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ tblName t ++ "\" already exists"))
         let _ = snap
         pure t {tblChecks = sortOn (encode . chkName) (tblChecks t ++ [Check n txt e])}
@@ -1388,7 +1404,11 @@ dropTypes snap0 names ifExists cascade = foldM one snap0 names
 tableOf :: Snapshot -> QName -> IO Table
 tableOf snap qn
   | last qn `elem` catalogNames = throwIO (sqlError "42809" ("cannot modify system relation \"" ++ last qn ++ "\""))
+  | length qn > 1 && head qn `notElem` ["main", "temp"] = throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
   | otherwise = case lookupTable snap (last qn) of
+      Just t
+        | (length qn > 1 && head qn == "temp" && not (tblTemp t)) || (length qn > 1 && head qn == "main" && tblTemp t) ->
+            throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
       Just t -> pure t
       Nothing -> throwIO (undefinedTable ("relation \"" ++ last qn ++ "\" does not exist"))
 
@@ -2110,6 +2130,42 @@ immutableCheck r what e0 = go e0
         _ -> pure ()
       mapM_ go (children ex)
 
+-- Temporary tables (temp-tables.md) ----------------------------------------------------------------
+
+-- | Whether CREATE makes a temporary table: TEMP, or a temp.-qualified name; a TEMP table under the
+-- main qualifier (or another database) is 42601.
+createsTemp :: Statement -> IO Bool
+createsTemp st = case ctName st of
+  [q, _] | q == "temp" -> pure True
+  [q, _] | ctTemp st -> throwIO (syntaxError ("cannot create temporary relation in non-temporary schema \"" ++ q ++ "\""))
+  _ -> pure (ctTemp st)
+
+onCommitCode :: Statement -> Int
+onCommitCode st = case ctOnCommit st of
+  Just "delete" -> 1
+  Just "drop" -> 2
+  _ -> 0
+
+-- | The ON COMMIT actions at a read-write commit (§5.1): the FK check, truncations, then drops.
+applyOnCommit :: Snapshot -> IO Snapshot
+applyOnCommit snap = do
+  let tables = M.elems (snTables snap)
+      deleteSet = sortOn encode [tblName t | t <- tables, tblOnCommit t == 1]
+      dropSet = sortOn encode [tblName t | t <- tables, tblOnCommit t == 2]
+  forM_ deleteSet $ \p ->
+    case sortOn encode [tblName c | c <- tables, tblName c `notElem` deleteSet, any ((== p) . fkParent) (tblForeignKeys c)] of
+      (_ : _) -> throwIO (featureNotSupported "unsupported ON COMMIT and foreign key combination")
+      [] -> pure ()
+  let truncate' t =
+        let rowsGone = treeSize (tblRows t) > 0
+         in t
+              { tblRows = (tblRows t) {tRoot = Nothing, tCount = 0}
+              , tblIndexes = [ix {ixTree = (ixTree ix) {tRoot = Nothing, tCount = 0}} | ix <- tblIndexes t]
+              , tblStats = if rowsGone then M.map (\f -> f {csStale = True}) (tblStats t) else tblStats t
+              }
+      snapT = snap {snTables = M.map (\t -> if tblName t `elem` deleteSet then truncate' t else t) (snTables snap)}
+  if null dropSet then pure snapT else dropTables snapT [[n] | n <- dropSet] False True
+
 -- ANALYZE (statistics.md) ---------------------------------------------------------------------------
 
 -- | `ANALYZE t [(cols)]`: collect each requested column's facts in order and replace them (§1, §4).
@@ -2175,7 +2231,7 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
       generationWalk ex
       forM_ (columnNamesIn ex) $ \n -> when (n `elem` genNames) $
         throwIO (sqlError "42P17" ("cannot use generated column \"" ++ n ++ "\" in column generation expression"))
-      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] [] M.empty
+      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] [] M.empty False 0
       frame <- newFrame
       r <- newResolver [] (tableBindings prov Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
       _ <- resolveAssignment r ex (colType c) `catch` \(e :: SqlError) ->

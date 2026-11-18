@@ -114,6 +114,9 @@ resolveForeignKey snap t taken schemaTaken c = do
                 ++ " are of incompatible types: " ++ typeName lt ++ " and " ++ typeName rt
             )
         )
+  -- a foreign key stays within its table kind (temp-tables.md §8)
+  when (tblTemp parent && not (tblTemp t)) $ throwIO (sqlError "42P16" "constraints on permanent tables may reference only permanent tables")
+  when (tblTemp t && not (tblTemp parent)) $ throwIO (sqlError "42P16" "constraints on temporary tables may reference only temporary tables")
   -- an action may not write a generated referencing column (generated-columns.md §2)
   when (any (\l -> isJust (colGenerated (cols !! l))) local) $ do
     when (actionCode (conOnUpdate c) >= 2) $ throwIO (syntaxError "invalid ON UPDATE action for foreign key constraint containing generated column")

@@ -7,6 +7,8 @@ module Jed.Query
   , QCtx (..)
   , planStatement
   , catalogNames
+  , tempDomain
+  , mainDomain
   , addCteFor
   , refsInStatement
   , CteDef (..)
@@ -655,7 +657,8 @@ planFrom ctx from = case from of
         
       _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
             let temp = take 1 qn == ["temp"] && length qn > 1
-            rowsAct <- if temp then pure (pure []) else cat ctx
+            -- the qualifier picks the database: temp lists only the temp domain, main (or none) the rest
+            rowsAct <- cat ctx {qcSnapshot = (if temp then tempDomain else mainDomain) (qcSnapshot ctx)}
             let label = fromMaybe name alias
                 colsDef = catalogColumns name
                 names = cols ++ drop (length cols) (map fst colsDef)
@@ -673,7 +676,10 @@ planFrom ctx from = case from of
                         when continue (go rest)
                   go rows0
             pure (Rel [binding [label] nm ty | (nm, (_, ty)) <- zip names colsDef] run Nothing [label] (Just node) IS.empty)
+      _ | length qn > 1 && head qn `notElem` ["main", "temp"] -> throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
       _ -> case lookupTable (qcSnapshot ctx) name of
+        Just t | (take 1 qn == ["temp"] && length qn > 1 && not (tblTemp t)) || (take 1 qn == ["main"] && length qn > 1 && tblTemp t) ->
+          throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
         Just t -> do
           recordDep ctx 0 name
           let label = fromMaybe name alias
@@ -3269,6 +3275,28 @@ excluded sp p gs ge (lo, hi) =
         _ -> inFrame
 
 -- Schema introspection (introspection.md §5) --------------------------------------------------------
+
+-- | The session-local temp domain's objects (temp-tables.md §3): temp tables, the sequences they own,
+-- and the views over them.
+tempDomain, mainDomain :: Snapshot -> Snapshot
+tempDomain snap = snap {snTables = M.filter tblTemp (snTables snap), snSequences = M.filter (seqTemp snap) (snSequences snap), snViews = M.filter (viewTemp snap) (snViews snap), snTypes = M.empty}
+mainDomain snap = snap {snTables = M.filter (not . tblTemp) (snTables snap), snSequences = M.filter (not . seqTemp snap) (snSequences snap), snViews = M.filter (not . viewTemp snap) (snViews snap)}
+
+seqTemp :: Snapshot -> Sequence -> Bool
+seqTemp snap q = case seqOwner q of
+  Just (o, _) -> maybe False tblTemp (M.lookup o (snTables snap))
+  Nothing -> False
+
+-- | A view over a temp table (or a temp view) is temporary.
+viewTemp :: Snapshot -> View -> Bool
+viewTemp snap v = go (5 :: Int) v
+  where
+    go 0 _ = False
+    go k w = or [dep k d | d <- viewDeps w]
+    dep k (kind, n) = case kind of
+      0 -> maybe False tblTemp (M.lookup n (snTables snap))
+      1 -> maybe False (go (k - 1)) (M.lookup n (snViews snap))
+      _ -> False
 
 catalogNames :: [Name]
 catalogNames = ["jed_tables", "jed_columns", "jed_indexes", "jed_constraints", "jed_sequences", "jed_types", "jed_type_fields", "jed_views", "jed_statistics"]

@@ -93,6 +93,8 @@ data Table = Table
   , tblIndexes :: [Index]
   , tblForeignKeys :: [ForeignKey]
   , tblStats :: M.Map Int ColumnStats -- ^ ANALYZE facts per column ordinal (statistics.md §2)
+  , tblTemp :: Bool -- ^ a session-local temporary table (temp-tables.md)
+  , tblOnCommit :: Int -- ^ 0 preserve rows, 1 delete rows, 2 drop (temp-tables.md §5.1)
   }
 
 -- | One column's ANALYZE facts (statistics.md §2).
