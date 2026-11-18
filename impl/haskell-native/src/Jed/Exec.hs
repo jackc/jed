@@ -2015,6 +2015,9 @@ immutableCheck r what e0 = go e0
           | fName f `elem` ["to_json", "to_jsonb", "array_to_json", "row_to_json", "json_scalar", "json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object", "to_char"] -> do
               ts <- mapM typeOf (fArgs f)
               when (any isTz ts) reject
+        JsonSql j | jsKind j == "json_scalar" -> do
+          t <- typeOf (jsContext j)
+          when (isTz t) reject
         Cast v tn -> do
           target <- typeOf ex
           case unwrap v of

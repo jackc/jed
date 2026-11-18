@@ -566,7 +566,58 @@ jsonOf v = case vDatum v of DJsonb j -> j; _ -> JNull
 -- Unary ------------------------------------------------------------------------------------------
 
 unary :: Resolver -> String -> Expr -> IO Expression
-unary r op v = do
+unary r op v
+  | "is json:" `isPrefixOf` op = isJsonPredicate r (drop 8 op) v
+  | otherwise = unary' r op v
+
+-- | `x IS [NOT] JSON [VALUE|SCALAR|ARRAY|OBJECT] [WITH UNIQUE KEYS]` (json-sql-functions.md §5.2):
+-- a text/json/jsonb operand; malformed text is false; never raises; NULL is NULL.
+isJsonPredicate :: Resolver -> String -> Expr -> IO Expression
+isJsonPredicate r spec v = do
+  let (kind, rest1) = break (== ':') spec
+      (uniqS, rest2) = break (== ':') (drop 1 rest1)
+      negated = drop 1 rest2 == "true"
+      uniq = uniqS == "true"
+  operand <- resolve r v Nothing
+  unless (tKind (exType operand) `elem` [KText, KJson, KJsonb, KUnknown]) $
+    throwIO (sqlError "42804" ("cannot use type " ++ typeName (exType operand) ++ " in IS JSON predicate"))
+  let kindOk j = case kind of
+        "scalar" -> case j of
+          JObject _ -> False
+          JArray _ -> False
+          _ -> True
+        "array" -> case j of
+          JArray _ -> True
+          _ -> False
+        "object" -> case j of
+          JObject _ -> True
+          _ -> False
+        _ -> True
+      dup j = case j of
+        JObject ms -> let ks = map fst ms in hasDup ks || any (dup . snd) ms
+        JArray xs -> any dup xs
+        _ -> False
+      hasDup ks = case ks of
+        [] -> False
+        (k : more) -> k `elem` more || hasDup more
+  pure . mkExpr tBool $ \m -> do
+    operation m
+    x <- exRun operand m
+    pure $ case vDatum x of
+      DNull -> nullOf tBool
+      DJsonb j -> vBool (kindOk j /= negated)
+      _ ->
+        let t = case vDatum x of
+              DText s -> s
+              DJson s -> s
+              _ -> ""
+            ok = case (if uniq then parseJson True t else parseJson False t) of
+              Right j -> kindOk j && not (uniq && dup j)
+              Left _ -> False
+         in vBool (ok /= negated)
+
+unary' :: Resolver -> String -> Expr -> IO Expression
+unary' r op v = do
   fam <- hkUnary (rHooks r) r op v
   case fam of
     Just e -> pure e

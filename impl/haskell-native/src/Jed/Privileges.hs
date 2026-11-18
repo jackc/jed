@@ -95,7 +95,7 @@ needs catalog snap = stmtNeeds []
          in [("insert", t)] ++ upd ++ [("select", t) | reads || retReads]
               ++ concatMap (exprsNeeds ctes) (insRows st) ++ maybe [] (stmtNeeds ctes) (insQuery st)
               ++ maybe [] (\cf -> concatMap (exprNeeds ctes . snd) (cfAssignments cf) ++ maybeNeeds ctes (cfWhere cf)) (insConflict st)
-              ++ returningNeeds ctes (insReturning st) ++ targetNeeds t ++ viewDefaultNeeds t Nothing
+              ++ returningNeeds ctes (insReturning st) ++ targetNeedsWith (Just (firedDefaults st t)) t ++ viewDefaultNeeds t Nothing
       SUpdate {} ->
         let t = last (updTable st)
             reads = maybe False readsColumn (updWhere st) || any (readsColumn . snd) (updAssignments st) || maybe False (any (readsColumn . itemExpr) . retItems) (updReturning st)
@@ -120,12 +120,26 @@ needs catalog snap = stmtNeeds []
       _ -> []
 
     -- the catalog expressions a write makes the engine evaluate (session.md §5.3)
-    targetNeeds t = case M.lookup t (snTables snap) of
+    targetNeeds = targetNeedsWith Nothing
+    -- an INSERT evaluates the defaults of the columns it omits or sets to DEFAULT
+    firedDefaults st t = case M.lookup t (snTables snap) of
+      Just tb ->
+        let allCols = map colName (tblColumns tb)
+            listed = if null (insColumns st) then allCols else insColumns st
+            explicit = [c | row <- insRows st, (c, Default) <- zip listed (map unwrap row)]
+            supplied = if isJust (insQuery st) || not (null (insRows st)) then take (maxWidth listed) listed else []
+            maxWidth l = if null (insRows st) then length l else maximum (0 : map length (insRows st))
+            conflictDefaults = case insConflict st of
+              Just cf -> [c | (c, Default) <- map (\(c0, e) -> (c0, unwrap e)) (cfAssignments cf)]
+              Nothing -> []
+         in [c | c <- allCols, c `notElem` supplied] ++ explicit ++ conflictDefaults
+      Nothing -> []
+    targetNeedsWith fired t = case M.lookup t (snTables snap) of
       Nothing -> case M.lookup t (snViews snap) of
-        Just v -> viewNeeds t ++ maybe [] targetNeeds (viewBase v)
+        Just v -> viewNeeds t ++ maybe [] (targetNeedsWith Nothing) (viewBase v)
         Nothing -> []
       Just tb ->
-        concat [exprNeeds [] e | c <- tblColumns tb, Just (DefExpr _ e) <- [colDefault c]]
+        concat [exprNeeds [] e | c <- tblColumns tb, maybe True (colName c `elem`) fired, Just (DefExpr _ e) <- [colDefault c]]
           ++ concat [exprNeeds [] (chkExpr c) | c <- tblChecks tb]
           ++ concat [exprNeeds [] e | c <- tblColumns tb, Just (_, e) <- [colGenerated c]]
 
@@ -175,7 +189,12 @@ needs catalog snap = stmtNeeds []
       FDerived st _ _ _ -> stmtNeeds ctes st
       FFunction fc _ _ _ _ -> ("execute", map toLower (fName fc)) : concatMap (exprNeeds ctes) (fArgs fc)
       FGrouped inner _ _ -> fromNeeds ctes inner
-      FJsonTable jt -> exprNeeds ctes (jtContext jt)
+      FJsonTable jt ->
+        exprNeeds ctes (jtContext jt)
+          ++ concatMap (exprNeeds ctes . jpValue) (jtPassing jt)
+          ++ concatMap colNeeds (jtColumns jt)
+        where
+          colNeeds c = concat [exprNeeds ctes x | Just b <- [jcOnEmpty c, jcOnError c], Just x <- [jbValue b]] ++ concatMap colNeeds (jcChildren c)
 
     maybeNeeds ctes = maybe [] (exprNeeds ctes)
     exprsNeeds ctes = concatMap (exprNeeds ctes)

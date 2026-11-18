@@ -84,6 +84,7 @@ library
         Jed.JsonPath
         Jed.JsonPathEval
         Jed.Digest
+        Jed.SqlJson
         Jed.TemporalOps
         Jed.Regex
         Jed.Patterns

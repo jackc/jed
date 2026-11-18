@@ -58,12 +58,15 @@ import Jed.Physical
 import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp, Raw (..), rawParse, rawText, jsonImage, jsonbImage, jsonbKeyText)
 import Jed.JsonCore (canonicalJson)
 import Jed.JsonCore (parseJson)
-import Jed.JsonTypes (Json (..))
+import Jed.JsonTypes (Json (..), JsonPath)
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval, intervalScale)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
 import Jed.JsonPathEval (pathBinary, pathCall, pathSrf)
+import Jed.SqlJson (jsonSqlCall, ResolvedBehavior (..), resolvePassing, passingItems, resolveBehavior, applyBehavior, contextJson, isSqlJsonError, jsonColumnValue)
+import Jed.JsonPathEval (PathRun (..), runPath, chargeCompile)
+import qualified Jed.JsonPathEval as JPE
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -329,6 +332,7 @@ baseHooks ctx h =
     , hkAccess = arrayAccess
     , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
     , hkJsonOp = jsonResolvedOp
+    , hkJsonSql = jsonSqlCall
     , hkTemporal = \op x y -> rangeArith op x y >>= maybe (temporalOp op x y) (pure . Just)
     , hkNegInterval = negInterval
     , hkQuantArray = quantArray
@@ -720,7 +724,11 @@ planFrom ctx from = case from of
     r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
     (rel, _) <- planSrf r fc alias cols
     pure rel
-  FJsonTable _ -> throwIO (featureNotSupported "JSON_TABLE is not implemented yet")
+  FJsonTable jt -> do
+    frame <- newFrame
+    r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+    (rel, _) <- planJsonTable r jt
+    pure rel
 
 -- | A CTE reference: an inlined body runs in place; a materialized one runs once into its buffer and
 -- each reference charges cte_scan_row per buffered row (cost.md §3).
@@ -897,6 +905,16 @@ substitute table e = case lookup e table of
     Field b n -> Field (sub b) n
     Stored t x -> Stored t (sub x)
     Quantified op s q a st -> Quantified op (sub s) q (fmap sub a) st
+    NamedArg n x -> NamedArg n (sub x)
+    Paren x -> Paren (sub x)
+    JsonSql j ->
+      JsonSql
+        j
+          { jsContext = sub (jsContext j)
+          , jsPassing = [p {jpValue = sub (jpValue p)} | p <- jsPassing j]
+          , jsOnEmpty = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnEmpty j)
+          , jsOnError = fmap (\b -> b {jbValue = fmap sub (jbValue b)}) (jsOnError j)
+          }
     _ -> e
   where
     sub = substitute table
@@ -1104,6 +1122,150 @@ planSrf r fc alias cols = do
         gen m vals sink
   pure (Rel bs run Nothing [label] (Just node) IS.empty, lateral)
 
+-- JSON_TABLE (json-table.md §3) ---------------------------------------------------------------------
+
+-- | A resolved JSON_TABLE column: its flat output index and kind.
+data JtCol
+  = JtOrd Int
+  | JtReg Int SqlType JsonPath Bool String ResolvedBehavior ResolvedBehavior -- ^ index, type, path, query?, wrapper, on empty, on error
+  | JtExists Int SqlType JsonPath String -- ^ index, type, path, ON ERROR behavior
+  | JtNested JsonPath [JtCol]
+
+-- | JSON_TABLE as an implicitly lateral FROM source: the PASSING values, then the context, the root
+-- path's row items, and the default plan's expansion (parent→child LEFT OUTER, sibling NESTED paths
+-- UNIONed); one generated_row per output row.
+planJsonTable :: Resolver -> JsonTable -> IO (Rel, Bool)
+planJsonTable r jt = do
+  before <- touched r
+  ctx <- resolve r (jtContext jt) (Just tJsonb)
+  unless (tKind (exType ctx) `elem` [KJsonb, KJson, KText, KUnknown]) $
+    throwIO (sqlError "42804" ("the context item of JSON_TABLE must be json/jsonb/text, not " ++ typeName (exType ctx)))
+  root <- compileJtPath (jtPath jt)
+  binds <- resolvePassing r (jtPassing jt)
+  outRef <- newIORef []
+  cols <- resolveJtColumns r outRef (jtColumns jt)
+  outCols <- reverse <$> readIORef outRef
+  after <- touched r
+  let lateral = after /= before
+      names = map jpName (jtPassing jt)
+      width = length outCols
+      label = fromMaybe "json_table" (jtAlias jt)
+      colNames = jtAliases jt ++ drop (length (jtAliases jt)) (map fst outCols)
+  when (length (jtAliases jt) > width) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+  let bs = [binding [label] nm t | (nm, (_, t)) <- zip colNames outCols]
+      node = leafNode ("SRF " ++ label) "-" (Est 1000 1000 noUnits {uOther = 1000, uOps = opNodes ctx})
+      run m sink = do
+        items <- passingItems m binds
+        let vars name = case [(i, v) | (i, (n, v)) <- zip [1 ..] (zip names items), n == name] of
+              ((i, v) : _) -> Just (JPE.Item v i 0)
+              [] -> Nothing
+            kv0 = length binds + 1
+        cv <- exRun ctx m
+        unless (isNull cv) $ do
+          doc <- contextJson cv
+          chargeCompile m root
+          (res, rowItems) <- runPath m root doc (PathRun False False kv0 vars)
+          case res of
+            Left er | not (isSqlJsonError er) -> throwIO er
+            Left _ -> pure ()
+            Right _ -> do
+              rows <- expandJt m vars kv0 cols rowItems
+              let go [] = pure ()
+                  go (a : rest) = do
+                    guard m
+                    chargeN m costGeneratedRow
+                    let row = [fromMaybe (nullOf t) (lookup i a) | (i, (_, t)) <- zip [0 ..] outCols]
+                    c <- sink row
+                    when c (go rest)
+              go rows
+  pure (Rel bs run Nothing [label] (Just node) IS.empty, lateral)
+
+compileJtPath :: String -> IO JsonPath
+compileJtPath src = do
+  v <- literalValue Nothing src tJsonpath
+  case vDatum v of
+    DJsonpath p -> pure p
+    _ -> throwIO (sqlError "42804" "the path of JSON_TABLE must be a constant jsonpath")
+
+resolveJtColumns :: Resolver -> IORef [(Name, SqlType)] -> [JsonTableColumn] -> IO [JtCol]
+resolveJtColumns r outRef = mapM one
+  where
+    add nm t = do
+      cur <- readIORef outRef
+      writeIORef outRef ((nm, t) : cur)
+      pure (length cur)
+    defaultPath c = "$." ++ renderJson (JString (fromMaybe "" (jcName c)))
+    one c = case jcKind c of
+      "ordinality" -> JtOrd <$> add (fromMaybe "" (jcName c)) tI32
+      "nested" -> do
+        p <- compileJtPath (fromMaybe "$" (jcPath c))
+        JtNested p <$> resolveJtColumns r outRef (jcChildren c)
+      "exists" -> do
+        t <- maybe (pure tBool) (resolveType r) (jcType c)
+        p <- compileJtPath (fromMaybe (defaultPath c) (jcPath c))
+        i <- add (fromMaybe "" (jcName c)) t
+        pure (JtExists i t p (maybe "false" jbKind (jcOnError c)))
+      _ -> do
+        when (maybe False ((> 0) . tnDims) (jcType c)) $ throwIO (featureNotSupported "an array JSON_TABLE column is not supported yet")
+        t <- maybe (pure tText) (resolveType r) (jcType c)
+        when (jcOmitQuotes c) $ throwIO (featureNotSupported "JSON_TABLE OMIT QUOTES is not supported yet")
+        let query = tKind t `elem` [KJson, KJsonb]
+        when (not query && jcWrapper c /= "without") $ throwIO (featureNotSupported "a WRAPPER on a scalar JSON_TABLE column is not supported yet")
+        p <- compileJtPath (fromMaybe (defaultPath c) (jcPath c))
+        i <- add (fromMaybe "" (jcName c)) t
+        oe <- resolveBehavior r (jcOnEmpty c) "null" t (jcType c)
+        oer <- resolveBehavior r (jcOnError c) "null" t (jcType c)
+        pure (JtReg i t p query (jcWrapper c) oe oer)
+
+-- | Expand one COLUMNS level over its row items into sparse rows (index, value).
+expandJt :: Meter -> (String -> Maybe JPE.Item) -> Int -> [JtCol] -> [Json] -> IO [[(Int, Value)]]
+expandJt m vars kv0 cols items = fmap concat . forM (zip [1 :: Int ..] items) $ \(ord, item) -> do
+  guard m
+  local <- fmap concat . forM cols $ \c -> case c of
+    JtOrd i -> pure [(i, vInt tI32 (fromIntegral ord))]
+    JtReg i t p query wrapper oe oer -> do
+      chargeCompile m p
+      (res, seqItems) <- runPath m p item (PathRun False False kv0 vars)
+      v <- case res of
+        Left er
+          | isSqlJsonError er -> applyBehavior m oer "ERROR" er t
+          | otherwise -> throwIO er
+        Right _ -> jsonColumnValue m (if query then "json_query" else "json_value") seqItems t wrapper oe oer
+      pure [(i, v)]
+    JtExists i t p onErr -> do
+      chargeCompile m p
+      (res, seqItems) <- runPath m p item (PathRun False True kv0 vars)
+      b <- case res of
+        Left er
+          | not (isSqlJsonError er) -> throwIO er
+          | onErr == "error" -> throwIO er
+          | onErr == "true" -> pure (Just True)
+          | onErr == "unknown" -> pure Nothing
+          | otherwise -> pure (Just False)
+        Right _ -> pure (Just (not (null seqItems)))
+      v <- case b of
+        Nothing -> pure (nullOf t)
+        Just x
+          | tKind t == KBool -> pure (vBool x)
+          | isInteger t -> pure (vInt t (if x then 1 else 0))
+          | otherwise -> throwIO (featureNotSupported "an EXISTS JSON_TABLE column must be boolean or integer this slice")
+      pure [(i, v)]
+    JtNested _ _ -> pure []
+  let nested = [(p, cs) | JtNested p cs <- cols]
+  nestedRows <-
+    if null nested
+      then pure [[]]
+      else do
+        union <- fmap concat . forM nested $ \(p, cs) -> do
+          chargeCompile m p
+          (res, childItems) <- runPath m p item (PathRun False False kv0 vars)
+          case res of
+            Left er | not (isSqlJsonError er) -> throwIO er
+            Left _ -> expandJt m vars kv0 cs []
+            Right _ -> expandJt m vars kv0 cs childItems
+        pure (if null union then [[]] else union)
+  pure [local ++ nr | nr <- nestedRows]
+
 -- | The argument type of a json/jsonb set-returning function (json-sql-functions.md §3).
 jsonSrfArg :: String -> Maybe SqlType
 jsonSrfArg = \case
@@ -1300,14 +1462,33 @@ planMultiFrom ctx frame froms edgeSyn = do
   let planLeaf = planLeafWith ctx
   srfLateral <- newIORef IS.empty
   relsRef <- newIORef []
+  let
+      -- the right side of a RIGHT / FULL join sees only the comma items before that join chain; a
+      -- reference to the join's own left side is 42P10 (PostgreSQL's invalid FROM-clause reference)
+      lateralItem fi planIt = do
+        prior <- reverse <$> readIORef relsRef
+        let (kind, start) = if fi == 0 then ("", 0) else let (k, _, _, _) = edgeSyn !! (fi - 1) in case break (== '@') k of
+              (kk, '@' : st) -> (kk, read st :: Int)
+              (kk, _) -> (kk, 0)
+            visible = if kind `elem` ["right", "full"] then take start prior else prior
+            mk bs = newResolver (qcArgs ctx) (concatMap relBindings bs) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
+        sr <- mk visible
+        (rl, lat) <-
+          planIt sr `catch` \(e :: SqlError) ->
+            if errCode e == "42P01" && length visible < length prior
+              then do
+                sr' <- mk prior
+                ok <- (Just <$> planIt sr') `catch` \(_ :: SqlError) -> pure Nothing
+                case ok of
+                  Just _ -> throwIO (sqlError "42P10" "invalid reference to FROM-clause entry")
+                  Nothing -> throwIO e
+              else throwIO e
+        when lat $ modifyIORef' srfLateral (IS.insert fi)
+        modifyIORef' relsRef (rl :)
+        pure rl
   rels <- forM (zip [0 :: Int ..] froms) $ \(fi, f) -> case f of
-    FFunction fc alias cols _ _ -> do
-      prior <- readIORef relsRef
-      sr <- newResolver (qcArgs ctx) (concatMap relBindings (reverse prior)) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
-      (rl, lat) <- planSrf sr fc alias cols
-      when lat $ modifyIORef' srfLateral (IS.insert fi)
-      modifyIORef' relsRef (rl :)
-      pure rl
+    FFunction fc alias cols _ _ -> lateralItem fi (\sr -> planSrf sr fc alias cols)
+    FJsonTable jt -> lateralItem fi (`planJsonTable` jt)
     _ -> do
       rl <- planLeaf f
       modifyIORef' relsRef (rl :)

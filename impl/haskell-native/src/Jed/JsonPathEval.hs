@@ -34,6 +34,7 @@ import Jed.Gen.Costs
 import Jed.JsonPath (regexModeFor)
 import Jed.JsonTypes
 import Jed.Meter
+import Jed.Payload (payload)
 import Jed.Regex (Program (..), compileRegex, foldAscii, foldPattern, searchFrom)
 import Jed.Resolve (resolve)
 import Jed.Types
@@ -414,9 +415,7 @@ evalPred env p = case p of
   PLike a pat flags -> do
     let ci = 'i' `elem` flags
     -- with q the pattern is literal, so i folds every character (escapes included)
-    let folded = if 'q' `elem` flags then map foldAscii pat else foldPattern pat
-    prog <- throwR (compileRegex (regexModeFor flags) (if ci then folded else pat))
-    chargeN (eMeter env) (fromIntegral (pSize prog) * costRegexCompile)
+    prog <- throwR (likeProgram pat flags)
     ma <- operandSeq env a
     case ma of
       Nothing -> pure TUnk
@@ -668,6 +667,45 @@ chargeCompile :: Meter -> JsonPath -> IO ()
 chargeCompile m jp = do
   chargeN m (fromIntegral (utf8Length (jpCanonical jp)) * costJsonpathCompile)
   guard m
+  -- compiling the path compiles each like_regex pattern once (jsonpath.md §4.3)
+  forM_ (likesOf jp) $ \(pat, flags) -> do
+    prog <- throwR (likeProgram pat flags)
+    chargeN m (fromIntegral (pSize prog) * costRegexCompile)
+    guard m
+
+-- | A like_regex pattern's program (the `i` fold applied; with `q` every character folds).
+likeProgram :: String -> String -> Result Program
+likeProgram pat flags =
+  let ci = 'i' `elem` flags
+      folded = if 'q' `elem` flags then map foldAscii pat else foldPattern pat
+   in compileRegex (regexModeFor flags) (if ci then folded else pat)
+
+-- | Every like_regex (pattern, flags) of a path, in source order.
+likesOf :: JsonPath -> [(String, String)]
+likesOf jp = case jpBody jp of
+  BodyExpr e -> ex e
+  BodyPred p -> pr p
+  where
+    ex e = case e of
+      JPParen x -> ex x
+      JPBin _ a b -> ex a ++ ex b
+      JPUn _ a -> ex a
+      JPPredVal p -> pr p
+      JPPath b accs -> ex b ++ concatMap acc accs
+      _ -> []
+    acc a = case a of
+      ASubs ss -> concat [ex x ++ maybe [] ex y | (x, y) <- ss]
+      AFilter p -> pr p
+      _ -> []
+    pr p = case p of
+      POr a b -> pr a ++ pr b
+      PAnd a b -> pr a ++ pr b
+      PNot a -> pr a
+      PCmp _ a b -> ex a ++ ex b
+      PExists e -> ex e
+      PUnknown a -> pr a
+      PStarts e _ -> ex e
+      PLike e pat flags -> ex e ++ [(pat, flags)]
 
 -- | Evaluate a path over a context item: the items, or the SQL/JSON error (Left) that ended it.
 runPath :: Meter -> JsonPath -> Json -> PathRun -> IO (Either SqlError [Json], [Json])
@@ -765,6 +803,9 @@ pathCall r f
             case res of
               Left er | not silent -> throwIO er
               _ -> pure ()
+            -- one operator_eval per result item (jsonpath.md §7)
+            chargeN m (fromIntegral (length items) * costOperatorEval)
+            guard m
             let failed = either (const True) (const False) res
             case fname of
               "jsonb_path_exists" -> pure (if failed && silent then nullOf tBool else vBool (not (null items)))
@@ -775,8 +816,10 @@ pathCall r f
                   | otherwise -> throwIO (sqlError "22038" "single boolean result is expected")
               "jsonb_path_query_first" -> pure (case items of (j : _) -> Value tJsonb (DJsonb j); [] -> nullOf tJsonb)
               _ -> do
-                let arr = JArray items
-                pure (Value tJsonb (DJsonb arr))
+                let out = Value tJsonb (DJsonb (JArray items))
+                -- a growth kernel: its result's payload, unless every argument is constant
+                unless (all exConstant args) $ scalarInput m (payload out) >> guard m
+                pure out
   where
     stripTz n = if "_tz" `isSuffixOfS` n then take (length n - 3) n else n
     isSuffixOfS a b = reverse a `isPrefixOf` reverse b
