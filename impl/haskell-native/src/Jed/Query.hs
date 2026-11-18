@@ -41,6 +41,7 @@ import Jed.Utf8 (encode, utf8Length)
 import Jed.Zone (utcZone)
 import Jed.Render (renderValue, renderJson, quoteJsonString)
 import qualified Data.Map.Strict as M
+import qualified Data.IntMap.Strict as IM
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe, maybeToList)
 import Jed.Ast
 import Jed.AstUtil
@@ -2679,7 +2680,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
-        setRefs <- forM setMembers $ \_ -> newIORef ([] :: [([Value], [AggState])])
+        setRefs <- forM setMembers $ \_ -> newIORef emptyGroups
         unless contradiction $
           aggSource m $ \vals -> do
             setFrame frame vals
@@ -2693,11 +2694,11 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
              forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
               let ks = [if i `elem` members then v else nullOf (vType v) | (i, v) <- zip [0 ..] ksAll]
               mapM_ (\(i, v) -> let p = payload v in when (p > 0 && i `elem` members) (chargeN m (p * costHashKey))) (zip [0 :: Int ..] ksAll)
-              gs <- readIORef groupsRef
-              let (before, found) = break (\(k, _) -> rowEq k ks) gs
+              gt <- readIORef groupsRef
+              let found = groupLookup gt ks
               states0 <- case found of
-                ((_, st) : _) -> pure st
-                [] -> pure (replicate (length specs) emptyAgg)
+                Just i | Just (_, st) <- IM.lookup i (gtRows gt) -> pure st
+                _ -> pure (replicate (length specs) emptyAgg)
               states1 <- forM (zip specs states0) $ \(spec, st) -> do
                 pass <- case agFilter spec of
                   Nothing -> pure True
@@ -2746,12 +2747,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                               chargeSortKey m ke kv
                               pure kv
                             pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
-              case found of
-                ((k0, _) : rest) -> writeIORef groupsRef (before ++ [(k0, states1)] ++ rest)
-                [] -> writeIORef groupsRef (gs ++ [(ks, states1)])
+              writeIORef groupsRef (groupStore gt found ks states1)
             pure True
         groupRows <- fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
-          gs0 <- readIORef groupsRef
+          gs0 <- IM.elems . gtRows <$> readIORef groupsRef
           let emptySet = null members
               gs = if emptySet && null gs0 then [(map (nullOf . exType) keyExprs, replicate (length specs) emptyAgg)] else gs0
               gvals = [vInt tI32 (fromIntegral (sum [2 ^ (length args - 1 - j) | (j, a) <- zip [0 :: Int ..] args, a `notElem` members] :: Integer)) | args <- groupingArgs]
@@ -3830,3 +3829,41 @@ implicitLateral f = case f of
       FFunction {} -> True
       FJsonTable _ -> True
       _ -> False
+
+-- | Grouping state (first-appearance order): groups indexed by their canonical key bytes, with a
+-- linear fallback for key values the key encoding cannot represent.
+data Groups = Groups
+  { gtIndex :: M.Map B.ByteString Int
+  , gtFallback :: [([Value], Int)]
+  , gtRows :: IM.IntMap ([Value], [AggState])
+  }
+
+emptyGroups :: Groups
+emptyGroups = Groups M.empty [] IM.empty
+
+-- | Equal under GROUP BY (valuesEqual, NULLs together) iff equal bytes; Nothing when unencodable.
+groupKeyBytes :: [Value] -> Maybe B.ByteString
+groupKeyBytes ks = B.concat <$> mapM enc ks
+  where
+    enc v
+      | isNull v = Just (B.singleton 0)
+      | otherwise = case encodeKey v of
+          Right b -> Just (B.concat [B.singleton 1, word32 (B.length b), b])
+          Left _ -> Nothing
+    word32 n = B.pack [fromIntegral (n `div` 16777216), fromIntegral (n `div` 65536 `mod` 256), fromIntegral (n `div` 256 `mod` 256), fromIntegral (n `mod` 256)]
+
+groupLookup :: Groups -> [Value] -> Maybe Int
+groupLookup gt ks = case groupKeyBytes ks of
+  Just b -> M.lookup b (gtIndex gt)
+  Nothing -> lookup True [(rowEqNulls k ks, i) | (k, i) <- gtFallback gt]
+  where
+    rowEqNulls a b = length a == length b && and (zipWith (\x y -> (isNull x && isNull y) || (not (isNull x) && not (isNull y) && valuesEqual x y)) a b)
+
+groupStore :: Groups -> Maybe Int -> [Value] -> [AggState] -> Groups
+groupStore gt found ks st = case found of
+  Just i -> gt {gtRows = IM.adjust (\(k0, _) -> (k0, st)) i (gtRows gt)}
+  Nothing ->
+    let i = IM.size (gtRows gt)
+     in case groupKeyBytes ks of
+          Just b -> gt {gtIndex = M.insert b i (gtIndex gt), gtRows = IM.insert i (ks, st) (gtRows gt)}
+          Nothing -> gt {gtFallback = gtFallback gt ++ [(ks, i)], gtRows = IM.insert i (ks, st) (gtRows gt)}
