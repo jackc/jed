@@ -438,7 +438,7 @@ createTable ctx snap st = do
                       let ixName' = fromMaybe (autoName (putTable t snap) name (map (colName . (cols' !!)) ords) "key") (conName c)
                       when (relationTaken (putTable t snap) ixName') $ throwIO (sqlError "42P07" ("relation \"" ++ ixName' ++ "\" already exists"))
                       let keys = [IndexKey o Nothing (types !! o) False False "C" | o <- ords]
-                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
+                          ix = Index ixName' keys True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
                       pure t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
           )
           tbl0
@@ -730,7 +730,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               ords <- mapM (colIdx t) (conColumns c)
               let ixn = fromMaybe (autoName snap tname (map (colName . (cols !!)) ords) "key") (conName c)
               when (relationTaken snap ixn) $ throwIO (sqlError "42P07" ("relation \"" ++ ixn ++ "\" already exists"))
-              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
+              let ix0 = Index ixn [IndexKey o Nothing (colType (cols !! o)) False False "C" | o <- ords] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
               done <- readIORef scanned
               writeIORef scanned True
               ix <- buildIndexWith (not done) ctx t ix0
@@ -818,7 +818,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   "check" -> addCheck snapSeq tb c {conColumns = [cdName d]}
                   _ -> do
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
-                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) []
+                        ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
                     ix <- buildIndex ctx tb ix0
                     pure tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]}) t' consU
               t3 <- foldM (\tb c -> do
@@ -1951,7 +1951,7 @@ createIndex ctx snap st = do
   if relationTaken snap name
     then if ciIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
-      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else if gist then 2 else 0) (emptyTree pageSizeDefault indexCodec) []
+      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else if gist then 2 else 0) (emptyTree pageSizeDefault indexCodec) [] []
       fn <- indexKeyFn ctx t ix0
       chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
       guard m
@@ -2455,7 +2455,7 @@ exclusionIndex ctx snap t c = do
   when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("constraint name \"" ++ name ++ "\" is reserved"))
   when (relationTaken snap name) $ throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
   let keys = [IndexKey col Nothing (colType (tblColumns t !! col)) False False "C" | (col, _) <- elems]
-  pure (Index name keys False True predicate (if method == "gist" then 2 else 0) (emptyTree pageSizeDefault indexCodec) (map snd elems))
+  pure (Index name keys False True predicate (if method == "gist" then 2 else 0) (emptyTree pageSizeDefault indexCodec) (map snd elems) [])
 
 -- | The end-state exclusion probe (gist.md §7): each placed row against every other participating
 -- row of the final index. A row with a NULL excluded column or outside the predicate is exempt.

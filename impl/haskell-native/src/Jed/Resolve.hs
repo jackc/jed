@@ -371,6 +371,8 @@ parameter r i context
         Just t | isInteger t && isInteger (vType v0) ->
           if isNull v0 then pure (nullOf t) else throwR (valueOfInteger t (toInteger (intOf v0)))
         Just t | tKind t == KInterval && tKind (vType v0) == KText -> castValue Nothing v0 t
+        -- a text-form array parameter binds as the array its context expects
+        Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
         _ -> pure v0
       pure (mkConst (vType v) (\_ -> pure v)) {exNode = NParam i v}
 

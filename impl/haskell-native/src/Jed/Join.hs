@@ -553,6 +553,8 @@ legacyCandidate cs =
       hasClip c = case cBound c of
         BPkSet _ _ clip -> not (null clip)
         BIndexSet _ _ _ clip -> not (null clip)
+        BPkTuple {} -> True
+        BIndexTuple {} -> True
         _ -> False
       btreeChoice = case first AkBtree of
         (b : _) -> case [s | s <- first AkIndexSet, cName s == cName b, hasClip s] of

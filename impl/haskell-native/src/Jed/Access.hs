@@ -26,18 +26,21 @@ module Jed.Access
   ) where
 
 import Control.Monad (foldM, forM)
+import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Data.List (sortBy)
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
 import Data.Ord (comparing)
 import Jed.Catalog
+import Jed.Compare (compareValues)
 import Jed.Casts (throwR)
 import Jed.Decimal (decFromInteger, decToIntegerExact)
 import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Name)
 import Jed.Expr hiding (cName)
+import qualified Jed.Expr as E
 import Jed.Gin
 import Jed.Gist
 import Jed.Gen.Costs
@@ -72,8 +75,15 @@ data Member = Member
 -- those terms clip (cost.md §3 "OR / IN-list").
 data Spec = Spec [Term] | SpecArray Expression [Term]
 
+-- | One consumed member of a tuple interval set (cost.md §3 "Composite primary keys"): its set (the
+-- first reducing OR/IN/ANY conjunct), its clip (every direct comparison on it), and whether it is a
+-- point member (a direct equality, or a set of pure equalities / arrays) rather than the final one.
+data TMember = TMember {tmMem :: Member, tmSpecs :: Maybe [Spec], tmClip :: [Term], tmPoint :: Bool}
+
 data Bound
   = BPk [Member] (Maybe Member)
+  | BPkTuple [TMember] Int Bool -- ^ consumed members, the PK's member count, every PK member fixed-width
+  | BIndexTuple Index [TMember] Bool -- ^ more than the leading member consumed; every key fixed-width
   | BIndex Index [Member] (Maybe Member)
   | BIndexScan Index -- ^ a full partial-index scan (indexes.md §9.2)
   | BPkSet Member [Spec] [Term]
@@ -201,31 +211,219 @@ intervalSet sibling cs col t =
     isKey x = case exNode x of
       NColumn i -> i == col && isNothing (exFolded x)
       _ -> False
-    arraySource arr = case (exFolded arr, exNode arr) of
-      (Just _, _) -> elemOk
-      (_, NParam _ _) -> elemOk
-      (_, NOuter _) -> elemOk
+    -- a constant array, an outer or sibling column, or (exact element type only) an ARRAY[…] of
+    -- constant key sources
+    arraySource arr = case (arrayOperand arr, exNode arr) of
+      (ArrLiteral _, _) -> elemOk
+      (ArrUnknown, _) -> elemOk
+      -- bare literals and parameters take the key's type from context, so they count as exact
+      (ArrCtor es, _) -> (exactElem || all bare es) && all (constSource sibling t) es
       (_, NColumn i) -> sibling i && elemOk
       _ -> False
       where
+        exactElem = maybe False (\et -> tKind et == tKind t) (tElement (exType arr))
+        bare x = case exNode x of
+          NParam _ _ -> True
+          NConst -> True
+          _ -> False
         elemOk = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
     reduce e = case exNode e of
       NOr l r -> (++) <$> reduce l <*> reduce r
       NIn _ comps -> concat <$> mapM reduce comps
       _ | Just arr <- anyArray e -> Just [SpecArray arr []]
+      -- a leaf is an AND of same-key comparisons and at most one `= ANY` array they clip
       _ -> do
-        ts <- leaf e
-        if null ts then Nothing else Just [Spec ts]
+        parts <- leaf e
+        let ts = [x | Left x <- parts]
+            arrs = [x | Right x <- parts]
+        case arrs of
+          [] -> if null ts then Nothing else Just [Spec ts]
+          [a1] -> Just [SpecArray a1 ts]
+          _ -> Nothing
     leaf e = case exNode e of
       NAnd l r -> (++) <$> leaf l <*> leaf r
       NChain xs -> concat <$> mapM leaf xs
-      _ -> (: []) <$> boundTerm sibling col t e
+      _ -> case boundTerm sibling col t e of
+        Just x -> Just [Left x]
+        Nothing -> (\a1 -> [Right a1]) <$> anyArray e
+
+-- | The tuple-set member walk (cost.md §3 "Composite primary keys"): members in key order, each with
+-- its set and clip; a point member continues, the first other member with a set or clip is the final
+-- one. The flag reports that some consumed member has a set (the candidate's existence).
+walkTuple :: (Int -> Bool) -> [Expression] -> [(Int, Member)] -> ([TMember], Bool)
+walkTuple sibling cs = go []
+  where
+    go acc [] = done acc
+    go acc ((col, m) : rest)
+      | not (keyable (mType m)) = done acc
+      | otherwise =
+          let t = mType m
+              (specs, clip) = case intervalSet sibling cs col t of
+                Just (sp, c) -> (Just sp, c)
+                Nothing -> (Nothing, termsOn sibling col t cs)
+              tm = TMember m specs clip False
+           in if any ((== "=") . tOp) clip || maybe False pointSpecs specs
+                then go (acc ++ [tm {tmPoint = True}]) rest
+                else done (if isJust specs || not (null clip) then acc ++ [tm] else acc)
+    done acc = (acc, any (isJust . tmSpecs) acc)
+    pointSpecs = all $ \sp -> case sp of
+      SpecArray _ _ -> True
+      Spec ts -> not (null ts) && all ((== "=") . tOp) ts
+
+maxKeySetProbes :: Int
+maxKeySetProbes = 65536
+
+tupleSibling :: [TMember] -> Bool
+tupleSibling tms = any siblingSource (concat [map tSrc (tmClip tm) ++ maybe [] specSources (tmSpecs tm) | tm <- tms])
+  where
+    specSources specs = map tSrc (concat [ts | Spec ts <- specs] ++ concat [ts | SpecArray _ ts <- specs]) ++ [a | SpecArray a _ <- specs]
 
 -- | Whether a partial index's predicate is implied by the WHERE (indexes.md §9.1): every top-level
 -- predicate conjunct appears among the WHERE's conjuncts.
 partialImplied :: [Expression] -> Maybe Expression -> Bool
 partialImplied _ Nothing = True
-partialImplied cs (Just p) = all (\x -> any (structEq x) cs) (conjunctsOf p)
+partialImplied cs (Just p) = evalState (conj cs p) proverBudget
+
+-- | The implication prover (indexes.md §9.1): conj / clause / atom, each call one step of a 10,000
+-- budget (an exhausted budget answers false), every procedure short-circuiting left to right.
+proverBudget :: Int
+proverBudget = 10000
+
+type Prove = State Int
+
+stepP :: Prove Bool
+stepP = do
+  n <- get
+  if n <= 0 then pure False else put (n - 1) >> pure True
+
+orM, andM :: Prove Bool -> Prove Bool -> Prove Bool
+orM a b = a >>= \x -> if x then pure True else b
+andM a b = a >>= \x -> if x then b else pure False
+
+anyM :: [Prove Bool] -> Prove Bool
+anyM = foldr orM (pure False)
+
+allM :: [Prove Bool] -> Prove Bool
+allM = foldr andM (pure True)
+
+-- | A predicate's AND / OR shape (IN is its OR of equalities, BETWEEN its AND).
+andParts, orParts :: Expression -> Maybe (Expression, Expression)
+andParts e = case exNode e of
+  NAnd l r -> Just (l, r)
+  NChain (x : xs@(_ : _)) -> Just (x, e {exNode = NChain xs})
+  NChain [x] -> andParts x
+  _ -> Nothing
+orParts e = case exNode e of
+  NOr l r -> Just (l, r)
+  NIn subj (c : cs@(_ : _)) -> Just (c, e {exNode = NIn subj cs})
+  NIn _ [c] -> orParts c
+  _ -> Nothing
+
+-- | A one-element IN or AND chain is its element.
+normP :: Expression -> Expression
+normP e = case exNode e of
+  NIn _ [c] -> normP c
+  NChain [c] -> normP c
+  _ -> e
+
+conj :: [Expression] -> Expression -> Prove Bool
+conj ws p0 = let p = normP p0 in stepP `andM` case andParts p of
+  Just (a, b) -> conj ws a `andM` conj ws b
+  Nothing -> anyM [clause w p | w <- ws] `orM` case orParts p of
+    Just (a, b) -> conj ws a `orM` conj ws b
+    Nothing -> pure False
+
+clause :: Expression -> Expression -> Prove Bool
+clause w0 p0 = clause' (normP w0) (normP p0)
+
+clause' :: Expression -> Expression -> Prove Bool
+clause' w p = stepP `andM` (if structEq w p then pure True else rest)
+  where
+    rest = case (andParts p, orParts w, andParts w) of
+      (Just (a, b), _, _) -> clause w a `andM` clause w b
+      (_, Just (a, b), _) -> clause a p `andM` clause b p
+      (_, _, Just (a, b)) -> clause a p `orM` clause b p
+      _ -> case anyPremise w of
+        Just (x, elems, coll) -> if null [() | Just _ <- elems] then pure False else allM [atom (x, "=", c, coll) p | Just c <- elems]
+        Nothing -> (case orParts p of
+          Just (a, b) -> clause w a `orM` clause w b
+          Nothing -> pure False) `orM` maybe (pure False) (`atom` p) (compAtom w)
+
+-- | `x = ANY(array)` over a constant array or a one-dimensional ARRAY[…] of at most 100 elements,
+-- each NULL or a prover constant: its subject, elements (Nothing = NULL) and collation.
+anyPremise :: Expression -> Maybe (Expression, [Maybe Value], Coll)
+anyPremise w = case exNode w of
+  NCall "=any" [x, arr] -> do
+    elems <- case arrayOperand arr of
+      ArrCtor es -> mapM elemOf es
+      ArrLiteral v | not (isNull v) && length (arrDims (arrOf v)) <= 1 && isNothing (paramOf arr) -> mapM (\e -> if isNull e then Just Nothing else if proverFamily e then Just (Just e) else Nothing) (arrElems (arrOf v))
+      _ -> Nothing
+    if length elems > 100 then Nothing else Just (x, elems, exColl w)
+  _ -> Nothing
+  where
+    elemOf e = case proverConst e of
+      Just v -> Just (Just v)
+      Nothing -> case exFolded e of
+        Just v | isNull v -> Just Nothing
+        _ -> Nothing
+
+paramOf :: Expression -> Maybe Int
+paramOf e = case exNode e of
+  NParam i _ -> Just i
+  _ -> Nothing
+
+-- | A prover constant: a non-NULL literal of an ordered constant family (not a cast or parameter).
+proverConst :: Expression -> Maybe Value
+proverConst e = case (exNode e, exFolded e) of
+  (NConst, Just v) | not (isNull v) && proverFamily v -> Just v
+  _ -> Nothing
+
+proverFamily :: Value -> Bool
+proverFamily v = isInteger (vType v) || tKind (vType v) `elem` [KText, KDecimal, KDate, KTimestamp, KTimestamptz, KBool, KUuid]
+
+-- | A comparison with a prover constant, normalized to `x op c` (the right side tried first).
+compAtom :: Expression -> Maybe (Expression, String, Value, Coll)
+compAtom e = case exNode e of
+  NCompare op x y
+    | op `elem` ["=", "<>", "<", "<=", ">", ">="] -> case (proverConst y, proverConst x) of
+        (Just c, _) -> Just (x, op, c, exColl e)
+        (_, Just c) -> Just (y, flipOp op, c, exColl e)
+        _ -> Nothing
+  _ -> Nothing
+
+atom :: (Expression, String, Value, Coll) -> Expression -> Prove Bool
+atom a@(x, op1, c1, coll1) p0 = let p = normP p0 in stepP `andM` case (andParts p, orParts p) of
+  (Just (l, r), _) -> atom a l `andM` atom a r
+  (_, Just (l, r)) -> atom a l `orM` atom a r
+  _ -> pure $ case exNode p of
+    NAdmitted "isnotnull" [y] -> structEq x y
+    _ -> case compAtom p of
+      Just (y, op2, c2, coll2)
+        | structEq x y && sameFamily c1 c2 && (not (ordering op1 || ordering op2) || (plain coll1 && plain coll2)) ->
+            implic op1 op2 (compareValues c1 c2)
+      _ -> False
+  where
+    ordering o = o `elem` ["<", "<=", ">", ">="]
+    plain c = maybe True (== "C") (E.cName c)
+    sameFamily u v = (isInteger (vType u) && isInteger (vType v)) || tKind (vType u) == tKind (vType v)
+
+-- | PostgreSQL's BT_implic_table: `x op1 c1` implies `x op2 c2` given c1 vs c2.
+implic :: String -> String -> Ordering -> Bool
+implic op1 op2 o = case op1 of
+  "=" -> case op2 of
+    "=" -> o == EQ
+    "<>" -> o /= EQ
+    "<" -> o == LT
+    "<=" -> o /= GT
+    ">" -> o == GT
+    ">=" -> o /= LT
+    _ -> False
+  "<" -> op2 `elem` ["<", "<=", "<>"] && o /= GT
+  "<=" -> (op2 `elem` ["<", "<>"] && o == LT) || (op2 == "<=" && o /= GT)
+  ">" -> op2 `elem` [">", ">=", "<>"] && o /= LT
+  ">=" -> (op2 `elem` [">", "<>"] && o == GT) || (op2 == ">=" && o /= LT)
+  "<>" -> op2 == "<>" && o == EQ
+  _ -> False
 
 -- | The complete candidate inventory in canonical order (planner.md §5.1). Index predicates are
 -- supplied already resolved against the table's columns.
@@ -249,18 +447,31 @@ inventory off t ixPreds single sibling wh = case wh of
           , ixKind ix == 0
           , ixName ix `notElem` map cName btree
           ]
+        pkTuple = case pkMembers off t of
+          ms@(_ : _ : _) -> case walkTuple sibling cs ms of
+            (tms, True) -> [Candidate AkPkSet "" (BPkTuple tms (length ms) (all (fixedWidthType . mType . snd) ms)) (tupleSibling tms) off]
+            _ -> []
+          _ -> []
         pkSet = case tblPrimaryKey t of
           [c] | keyable (colType (tblColumns t !! c)) -> case intervalSet sibling cs (off + c) (colType (tblColumns t !! c)) of
             Just (specs, clip) -> [Candidate AkPkSet "" (BPkSet (snd (head (pkMembers off t))) specs clip) (specsSibling specs clip) off]
             Nothing -> []
           _ -> []
-        ixSets =
-          [ Candidate AkIndexSet (ixName ix) (BIndexSet ix m specs clip) (specsSibling specs clip) off
-          | (ix, ms) <- eligible
-          , (c, m) <- take 1 ms
-          , keyable (mType m)
-          , Just (specs, clip) <- [intervalSet sibling cs c (mType m)]
-          ]
+        ixSets = [c | (ix, ms) <- eligible, Just c <- [indexSet ix ms]]
+        -- a multi-column index walks its key columns as a tuple set; consuming only the leading
+        -- column is the leading-column interval set (cost.md §3 "Multi-column secondary indexes")
+        indexSet ix ms = case walkTuple sibling cs ms of
+          ([tm], True) -> Just (Candidate AkIndexSet (ixName ix) (BIndexSet ix (tmMem tm) (fromMaybe [] (tmSpecs tm)) (tmClip tm)) (tupleSibling [tm]) off)
+          (tms, True)
+            | suffixOk tms ms -> Just (Candidate AkIndexSet (ixName ix) (BIndexTuple ix tms (all (fixedWidthType . mType . snd) ms)) (tupleSibling tms) off)
+          _ -> Nothing
+        -- every key column from the first later member that may go unconsumed or is a range must be
+        -- steppable by its self-delimiting slot rule
+        suffixOk tms ms =
+          let tpos = case [i | (i, tm) <- zip [1 ..] (drop 1 tms), isJust (tmSpecs tm) || not (tmPoint tm)] of
+                (i : _) -> i
+                [] -> length tms
+           in all (keyable . mType . snd) (drop tpos ms)
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
         specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]) ++ [a | SpecArray a _ <- specs])
         gin =
@@ -280,7 +491,7 @@ inventory off t ixPreds single sibling wh = case wh of
           , let ct = colType (tblColumns t !! ikColumn k)
           , Just (strat, q) <- [gistBound sibling (off + ikColumn k) ct cs]
           ]
-     in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
+     in sortCandidates (pk ++ btree ++ partialScans ++ gist ++ gin ++ pkSet ++ pkTuple ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
 -- | The first AND-chain conjunct a GiST index on the column accelerates (gist.md §5/§6): range_ops
 -- `col && Q` (either side) or `col @> Q` (the column the container, Q a range); the scalar `=`
@@ -421,15 +632,58 @@ orSels [] = SZero
 orSels [x] = x
 orSels xs = let (a, b) = splitAt (length xs `div` 2) xs in SOr (orSels a) (orSels b)
 
+-- | An interval set's estimator disjuncts: an array contributes one equality per estimator element.
+estimatorSpecs :: [Spec] -> [[Term]]
+estimatorSpecs = concatMap expand
+  where
+    expand sp = case sp of
+      Spec ts -> [ts]
+      SpecArray arr ts -> case literalValueOf arr of
+        Just v | isNull v -> []
+        Just v -> [Term "=" (constExpr e) : ts | e <- arrElems (arrOf v)]
+        Nothing -> replicate (fromIntegral defaultArrayElements) (Term "=" (constExpr (vBool True)) {- an unknown, non-NULL point -} : ts)
+
+isZeroSel :: Sel -> Bool
+isZeroSel s = case s of
+  SZero -> True
+  _ -> False
+
+-- | A tuple set's estimate (estimator.md §8.1): the member walk over estimated counts; zero for a
+-- structurally empty consumed member; else the AND of the members' estimates, then, for a unique key
+-- with every member consumed as a point, the OR of the K full-key equalities over it.
+tupleSel :: [TMember] -> Int -> Bool -> Sel
+tupleSel tms memberCount unique = go (zip [0 :: Int ..] tms) 1 []
+  where
+    go [] prod acc = finish prod (reverse acc)
+    go ((i, tm) : rest) prod acc
+      | memberEmpty tm = SZero
+      | i > 0 && count > 1 && prod * count > toInteger maxKeySetProbes = finish prod (reverse acc)
+      | otherwise = go rest (prod * count) (tm : acc)
+      where
+        count = memberCount' tm
+    finish prod consumed =
+      let base = foldl1 SAnd (map memberSel consumed)
+       in if unique && all tmPoint consumed && length consumed == memberCount
+            then SAnd base (orSels (replicate (fromInteger prod) SUnique))
+            else base
+    ty = mType . tmMem
+    memberCount' tm = case tmSpecs tm of
+      Nothing -> 1
+      Just specs -> toInteger (length [() | ts <- estimatorSpecs specs, not (isZeroSel (rangeTermsSel (ty tm) ts))])
+    memberEmpty tm =
+      let eqs = [tSrc x | x <- tmClip tm, tOp x == "="]
+       in eqImpossible (tmMem tm) {mEqs = eqs}
+            || (not (null (tmClip tm)) && isZeroSel (rangeTermsSel (ty tm) (tmClip tm)))
+            || memberCount' tm == 0
+    memberSel tm = case tmSpecs tm of
+      Just specs -> intervalSel (ty tm) specs (tmClip tm) False
+      Nothing
+        | tmPoint tm -> SFrac fracEquality
+        | otherwise -> rangeTermsSel (ty tm) (tmClip tm)
+
 intervalSel :: SqlType -> [Spec] -> [Term] -> Bool -> Sel
 intervalSel t specs0 clip uniquePoints =
-  let specs = concatMap expand specs0
-      expand sp = case sp of
-        Spec ts -> [ts]
-        SpecArray arr ts -> case literalValueOf arr of
-          Just v | isNull v -> []
-          Just v -> [Term "=" (constExpr e) : ts | e <- arrElems (arrOf v)]
-          Nothing -> replicate (fromIntegral defaultArrayElements) (Term "=" (constExpr (vBool True)) {- an unknown, non-NULL point -} : ts)
+  let specs = estimatorSpecs specs0
       parts =
         [ if uniquePoints && not (null ts) && all ((== "=") . tOp) ts
             then (case rangeTermsSel t ts of SZero -> SZero; _ -> SUnique)
@@ -454,6 +708,8 @@ candidateSel t ixPreds c = case cBound c of
   BIndexScan ix -> partialExtra ix 0 SAll
   BPkSet m specs clip -> intervalSel (mType m) specs clip True
   BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSel (mType m) specs clip (ixUnique ix && length (ixKeys ix) == 1))
+  BPkTuple tms n _ -> tupleSel tms n True
+  BIndexTuple ix tms _ -> partialExtra ix (length tms) (tupleSel tms (length (ixKeys ix)) (ixUnique ix))
   BGin ix arms -> partialExtra ix 0 (orSels [SFrac fracMatching | _ <- arms])
   BGist _ strat _ _ -> SFrac (if strat == GEqual then fracEquality else fracMatching)
   where
@@ -664,7 +920,12 @@ canonicalSet m mem specs clip = do
   let live = [iv | Just iv <- ivs, not (intervalEmpty iv)]
       sorted = sortBy (comparing fst) live
       fixed = not (mSlot mem) && fixedWidthType (mType mem)
-  pure (merge fixed sorted)
+  pure (mergeIntervals fixed sorted)
+
+-- | Merge sorted intervals that overlap or touch (or, over fixed-width keys, are closed and
+-- byte-adjacent).
+mergeIntervals :: Bool -> [Interval] -> [Interval]
+mergeIntervals fixed0 = merge fixed0
   where
     merge _ [] = []
     merge fixed (x : xs) = go x xs
@@ -682,6 +943,113 @@ canonicalSet m mem specs clip = do
           GT -> a
           LT -> b
           EQ -> Just (x', ix || iy)
+
+-- | A point member's sorted, de-duplicated keys (never merged), each inside the member's clip; with
+-- no set, the single point its equalities agree on.
+memberPoints :: Meter -> TMember -> IO [B.ByteString]
+memberPoints m tm = do
+  let mem = tmMem tm
+      base = baseInterval mem B.empty
+  clipIv <- applyTerms m mem B.empty (tmClip tm) base
+  case clipIv of
+    Just civ | not (intervalEmpty civ) -> case tmSpecs tm of
+      Nothing -> pure (maybe [] pure (fst civ))
+      Just specs -> do
+        ks <- forM specs $ \sp -> case sp of
+          SpecArray arr ts -> do
+            w <- if null ts then pure (Just civ) else applyTerms m mem B.empty ts civ
+            case w of
+              Just within | not (intervalEmpty within) -> do
+                av <- sourceValue m arr
+                if isNull av
+                  then pure []
+                  else do
+                    keys <- forM (arrElems (arrOf av)) (keyOf mem)
+                    pure [k | Just (KBytes k) <- keys, inside k within]
+              _ -> pure []
+          Spec ts -> do
+            iv <- applyTerms m mem B.empty ts base
+            pure $ case iv of
+              Just i | not (intervalEmpty i), Just lo <- fst i, inside lo civ -> [lo]
+              _ -> []
+        pure (dedupe (sortBy compare (concat ks)))
+    _ -> pure []
+  where
+    inside k (lo, hi) = maybe True (<= k) lo && maybe True (\(h, inc) -> k < h || (inc && k == h)) hi
+    dedupe xs = case xs of
+      (a : b : rest) | a == b -> dedupe (b : rest)
+      (a : rest) -> a : dedupe rest
+      [] -> []
+
+-- | The final member's canonical intervals: its set clipped by its clip, or its clip's interval.
+finalIntervals :: Meter -> TMember -> IO [Interval]
+finalIntervals m tm = case tmSpecs tm of
+  Just specs -> canonicalSet m (tmMem tm) specs (tmClip tm)
+  Nothing -> do
+    iv <- applyTerms m (tmMem tm) B.empty (tmClip tm) (baseInterval (tmMem tm) B.empty)
+    pure [i | Just i <- [iv], not (intervalEmpty i)]
+
+-- | Evaluate a tuple set's members in key order (cost.md §3): the point members' cartesian product
+-- as prefixes, and the final member's intervals when consumed; a later member with more than one
+-- point that would take the product over the probe cap ends the walk unconsumed. An empty member
+-- empties the set. Returns (prefixes, final intervals, members consumed, whether the final one was).
+expandTuple :: Meter -> [TMember] -> IO ([B.ByteString], [Interval], Int, Bool)
+expandTuple m = go [B.empty] 0
+  where
+    go ps consumed [] = pure (ps, [], consumed, False)
+    go ps consumed (tm : rest)
+      | tmPoint tm = do
+          pts <- memberPoints m tm
+          step (length pts) $ go [p <> k | p <- ps, k <- pts] (consumed + 1) rest
+      | otherwise = do
+          fin <- finalIntervals m tm
+          step (length fin) $ pure (ps, fin, consumed + 1, True)
+      where
+        step count next
+          | count == 0 = pure ([], [], 0, False)
+          | consumed > 0 && count > 1 && count > maxKeySetProbes `div` length ps = pure (ps, [], consumed, False)
+          | otherwise = next
+
+-- | A composite-PK tuple set's canonical storage-key intervals.
+pkTupleIntervals :: Meter -> [TMember] -> Int -> Bool -> IO [Interval]
+pkTupleIntervals m tms memberCount allFixed = do
+  (ps, fin, consumed, hasFinal) <- expandTuple m tms
+  let complete = consumed == memberCount && not hasFinal
+      succEx x = fmap (\s -> (s, False)) (successor x)
+      one p
+        | complete = [(Just p, Just (p, True))]
+        | not hasFinal = [(if B.null p then Nothing else Just p, succEx p)]
+        | otherwise =
+            [ iv
+            | (lo, hi) <- fin
+            , let lo' = case lo of
+                    Nothing -> if B.null p then Nothing else Just p
+                    Just l -> Just (p <> l)
+                  hi' = case hi of
+                    Nothing -> if B.null p then Nothing else succEx p
+                    Just (h, True) -> succEx (p <> h)
+                    Just (h, False) -> Just (p <> h, False)
+                  iv = (lo', hi')
+            , not (intervalEmpty iv)
+            ]
+  pure (mergeIntervals allFixed (sortBy (comparing fst) (concatMap one ps)))
+
+-- | A multi-column index tuple set's probes in index-key order: each prefix a proper-prefix range
+-- (an entry's key continues with the storage key) or the final member's slot intervals under it.
+indexTupleIntervals :: Meter -> [TMember] -> Bool -> IO [Interval]
+indexTupleIntervals m tms allFixed = do
+  (ps, fin, _, hasFinal) <- expandTuple m tms
+  let succEx x = fmap (\s -> (s, False)) (successor x)
+      one p
+        | not hasFinal = [(Just p, succEx p)]
+        | otherwise =
+            [ iv
+            | (lo, hi) <- fin
+            , let iv = (Just (maybe p (p <>) lo), maybe (succEx p) (\(h, inc) -> Just (p <> h, inc)) hi)
+            , not (intervalEmpty iv)
+            ]
+      out = sortBy (comparing fst) (concatMap one ps)
+  pure (if allFixed && length out > 1 then mergeIntervals True out else out)
 
 fixedWidthType :: SqlType -> Bool
 fixedWidthType t = tKind t `elem` [KI16, KI32, KI64, KF32, KF64, KBool, KDate, KTimestamp, KTimestamptz, KUuid, KInterval] && fixedWidth t >= 0
@@ -772,6 +1140,12 @@ runAccess m t c = case cBound c of
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     indexIntervals ix ivs
+  BPkTuple tms n fixed -> do
+    ivs <- pkTupleIntervals m tms n fixed
+    let parts = [(rangePageCount tree lo hi, treeRange tree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
+    block (sum (map fst parts))
+    pure (concatMap snd parts)
+  BIndexTuple ix tms fixed -> indexTupleIntervals m tms fixed >>= indexIntervals ix
   BGin ix arms -> ginGather m ix arms >>= gathered
   BGist ix strat ct q -> gistGather m t ix strat ct q >>= gathered
   where
@@ -834,21 +1208,31 @@ streamAccess m t c rev sink = case cBound c of
           more <- fetchEach ix (treeRange (ixTree ix) lo hi)
           if more then go rest else pure ()
     go ivs >> pure ()
-  BPkSet mem specs clip -> do
-    ivs <- canonicalSet m mem specs clip
-    let tree = tblRows t
-        go [] = pure ()
+  BIndexTuple ix tms fixed -> do
+    ivs <- indexTupleIntervals m tms fixed
+    let go [] = pure ()
         go (iv : rest) = do
           let (lo, hi) = boundOf iv
-          block (rangePageCount tree lo hi)
-          more <- each (orient (treeRange tree lo hi))
+          block (rangePageCount (ixTree ix) lo hi)
+          more <- fetchEach ix (treeRange (ixTree ix) lo hi)
           if more then go rest else pure ()
-    go (orient ivs)
+    go ivs >> pure ()
+  BPkTuple tms n fixed -> pkTupleIntervals m tms n fixed >>= streamPk
+  BPkSet mem specs clip -> canonicalSet m mem specs clip >>= streamPk
   _ -> do
     es <- runAccess m t c
     _ <- each (orient es)
     pure ()
   where
+    streamPk ivs = do
+      let tree = tblRows t
+          go [] = pure ()
+          go (iv : rest) = do
+            let (lo, hi) = boundOf iv
+            block (rangePageCount tree lo hi)
+            more <- each (orient (treeRange tree lo hi))
+            if more then go rest else pure ()
+      go (orient ivs)
     streamGathered g = case g of
       Nothing -> do
         block (scanPageCount (tblRows t))
@@ -893,6 +1277,8 @@ accessBlockOnly m t c = case cBound c of
   BGist ix strat ct q -> () <$ gistGather m t ix strat ct q
   BPkSet {} -> pure ()
   BIndexSet {} -> pure ()
+  BPkTuple {} -> pure ()
+  BIndexTuple {} -> pure ()
   _ -> () <$ runAccess m t c
   where
     charge' n = chargeN m (fromIntegral n * costPageRead) >> guard m
@@ -956,10 +1342,15 @@ candidateDetail c = prefix ++ case cBound c of
   BIndexScan ix -> "Index scan: using " ++ ixName ix
   BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
+  BPkTuple tms _ _ -> let specs = concatMap (fromMaybe [] . tmSpecs) tms in "PK interval set: " ++ commaJoin (map (mName . tmMem) tms) ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
+  BIndexTuple ix tms _ -> let specs = concatMap (fromMaybe [] . tmSpecs) tms in "Index interval set: using " ++ ixName ix ++ " (" ++ commaJoin (map (mName . tmMem) tms) ++ "); intervals=" ++ show (length specs) ++ arraysNote specs
   BGin ix _ -> "GIN bound: using " ++ ixName ix
   BGist ix _ _ _ -> "GiST bound: using " ++ ixName ix
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
+    commaJoin xs = case xs of
+      [] -> ""
+      _ -> foldr1 (\a b -> a ++ ", " ++ b) xs
     joinAnd [] = ""
     joinAnd xs = foldr1 (\a b -> a ++ " and " ++ b) xs
 

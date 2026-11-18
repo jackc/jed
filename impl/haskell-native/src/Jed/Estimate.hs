@@ -3,6 +3,8 @@
 -- the per-node unit vectors EXPLAIN renders (§8.3). Planning is pure: nothing here reads a leaf.
 module Jed.Estimate
   ( Sel (..)
+  , ArrOperand (..)
+  , arrayOperand
   , selAnd
   , estSel
   , scaleCeil
@@ -152,6 +154,30 @@ literalValueOf e = case (exFolded e, exNode e) of
   (_, NParam _ v) | tKind (vType v) /= KUnknown -> Just v
   _ -> Nothing
 
+-- | How an `= ANY` array operand reads at plan time (estimator.md §7, cost.md §3): a constant array
+-- (a bound parameter, an array literal, NULL), a one-dimensional ARRAY[…] constructor, a value known
+-- only at execution (a correlated outer column), or anything else (opaque).
+data ArrOperand = ArrLiteral Value | ArrCtor [Expression] | ArrUnknown | ArrOther
+
+arrayOperand :: Expression -> ArrOperand
+arrayOperand e = case (exNode e, exFolded e) of
+  (NParam _ v, _) | tKind (vType v) /= KUnknown -> ArrLiteral v
+  (NParam _ _, _) -> ArrUnknown
+  (NOuter _, _) -> ArrUnknown
+  (NAdmitted "array" es, _) | not (any (\x -> tKind (exType x) == KArray) es) -> ArrCtor es
+  (NConst, Just v) -> ArrLiteral v
+  (NAdmitted "cast" [x], Just v) | isLit x -> ArrLiteral v
+  _ -> ArrOther
+  where
+    isLit x = case exNode x of
+      NConst -> True
+      _ -> False
+
+isOuter :: Expression -> Bool
+isOuter x = case exNode x of
+  NOuter _ -> True
+  _ -> False
+
 estIsNull :: Expression -> Bool
 estIsNull e = maybe False isNull (literalValueOf e)
 
@@ -272,10 +298,12 @@ predSel e = case exFolded e of
     NAdmitted "like" _ -> SFrac fracMatch
     NAdmitted "notlike" _ -> SNot (SFrac fracMatch)
     NColumn _ -> SFrac fracBoolean
-    NCall "=any" [_, arr] -> case literalValueOf arr of
-      Just v | isNull v -> SZero
-      Just v -> eqDisjunction [isNull x | x <- arrElems (arrOf v)]
-      Nothing -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
+    NCall "=any" [_, arr] -> case arrayOperand arr of
+      ArrLiteral v | isNull v -> SZero
+      ArrLiteral v -> eqDisjunction [isNull x | x <- arrElems (arrOf v)]
+      ArrCtor es | all (\x -> estLiteral x || isOuter x) es -> eqDisjunction (map estIsNull es)
+      ArrUnknown -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
+      _ -> SFrac fracOpaque
     _ -> SFrac fracOpaque
   where
     eqDisjunction nulls = case [if n then SZero else SFrac fracEquality | n <- nulls] of
@@ -322,7 +350,11 @@ opNodes e = case exFolded e of
     NAdmitted _ os -> 1 + sum (map opNodes os)
     NCall op os@[_, arr]
       | op `elem` [o ++ q | o <- ["=", "<", ">", "<=", ">=", "<>"], q <- ["any", "all"]] ->
-          1 + sum (map opNodes os) + maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
+          -- an unfolded constant array operand (an identity cast over ARRAY[…]) is one node
+          let arrNodes = case (exFolded arr, exNode arr) of
+                (Nothing, NLeaf) | exConstant arr -> 1
+                _ -> opNodes arr
+           in 1 + opNodes (head os) + arrNodes + maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
     NCall _ os -> 1 + sum (map opNodes os)
     NSub _ _ os -> 1 + sum (map opNodes os)
     NInSub _ s _ -> 1 + opNodes s

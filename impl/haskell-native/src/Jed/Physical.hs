@@ -81,14 +81,20 @@ resolveIndexPredicates = resolveIndexPredicatesAt 0
 
 -- | Partial-index predicates over the table's columns placed at a slot offset.
 resolveIndexPredicatesAt :: Int -> Hooks -> Table -> IO [(Index, Maybe Expression)]
-resolveIndexPredicatesAt off hooks t = forM (tblIndexes t) $ \ix -> case ixPredicate ix of
-  Nothing -> pure (ix, Nothing)
-  Just (_, p) -> do
-    frame <- newFrame
-    let pad = [(binding ["$pad"] ("$" ++ show i) tUnknown) {bQualifiedOnly = True} | i <- [1 .. off]]
-    r <- newResolver [] (pad ++ tableBindings t Nothing) frame Nothing hooks Nothing
-    e <- (Just <$> resolve r p (Just tBool)) `catch` \(_ :: SqlError) -> pure Nothing
-    pure (ix, e)
+resolveIndexPredicatesAt off hooks t = forM (tblIndexes t) $ \ix0 -> do
+  frame <- newFrame
+  let pad = [(binding ["$pad"] ("$" ++ show i) tUnknown) {bQualifiedOnly = True} | i <- [1 .. off]]
+  r <- newResolver [] (pad ++ tableBindings t Nothing) frame Nothing hooks Nothing
+  -- expression keys, resolved like the predicate, so a bound can match them structurally (§5.1)
+  keyExprs <- forM (ixKeys ix0) $ \k -> case ikExpr k of
+    Just (_, ke) -> (Just <$> resolve r ke Nothing) `catch` \(_ :: SqlError) -> pure Nothing
+    Nothing -> pure Nothing
+  let ix = ix0 {ixKeyExprs = keyExprs}
+  case ixPredicate ix of
+    Nothing -> pure (ix, Nothing)
+    Just (_, p) -> do
+      e <- (Just <$> resolve r p (Just tBool)) `catch` \(_ :: SqlError) -> pure Nothing
+      pure (ix, e)
 
 -- | planner.md §3.1: a WHERE proven never TRUE from literals alone.
 whereContradiction :: Maybe Expression -> Bool

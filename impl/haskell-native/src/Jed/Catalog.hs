@@ -62,6 +62,7 @@ data Index = Index
   , ixKind :: Int -- ^ 0 btree, 1 gin, 2 gist
   , ixTree :: Tree
   , ixExclude :: [String] -- ^ an exclusion constraint's per-key operators (gist.md §7); [] otherwise
+  , ixKeyExprs :: [Maybe Expression] -- ^ planning only: each expression key resolved over the table's columns (resolveIndexPredicates); [] in the catalog
   }
 
 data ForeignKey = ForeignKey
