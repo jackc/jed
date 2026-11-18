@@ -29,7 +29,7 @@ import Control.Monad (forM)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Data.List (sortBy)
-import Data.Maybe (isJust, isNothing)
+import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import Jed.Access
 import Jed.Ast (Expr (..), Name)
@@ -299,7 +299,7 @@ pipelineAbove fromNode sh elided topk contradiction =
         Just ag ->
           let input = eRows (enEst afterFilter)
               groupsN = length (agGroups ag)
-              rows0 = if groupsN > 0 then min input (satPowE defaultDistinctValues groupsN) else 1
+              rows0 = if groupsN > 0 then fromMaybe (min input (satPowE defaultDistinctValues groupsN)) (statGroupRows input (agGroups ag)) else 1
               ops0 = satAddE (satMulE (opNodesList (agGroups ag)) input) (satMulE (opNodesList (agArgs ag)) input)
               (rows, ops) = case agHaving ag of
                 Just h -> (estSel (predSel h) rows0, satAddE ops0 (satMulE (opNodes h) rows0))
@@ -319,7 +319,7 @@ pipelineAbove fromNode sh elided topk contradiction =
         if shDistinct sh
           then
             let input = eRows (enEst afterWindow)
-                rows = min input (satPowE defaultDistinctValues (length (shProj sh)))
+                rows = fromMaybe (min input (satPowE defaultDistinctValues (length (shProj sh)))) (statGroupRows input (shProj sh))
              in (ENode "Distinct" "-" (Est rows rows (eUnits (enEst afterWindow))) [afterWindow], Just input)
           else (afterWindow, Nothing)
       afterSort =

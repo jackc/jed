@@ -21,6 +21,10 @@ module Jed.Estimate
   , fracBoolean
   , fracOpaque
   , predSel
+  , statBoundSourceSel
+  , statBoundTermsSel
+  , statSel
+  , statGroupRows
   , conjunctsOf
   , opNodes
   , opNodesList
@@ -50,7 +54,11 @@ module Jed.Estimate
   , defaultArrayElements
   ) where
 
+import qualified Data.ByteString as B
 import Data.Int (Int64)
+import Data.Maybe (fromMaybe, isJust)
+import Jed.Decimal (decFromInteger)
+import Jed.Encoding (encodeKey)
 import Jed.Compare (compareValues)
 import Jed.Expr
 import Jed.Types
@@ -280,12 +288,13 @@ predSel e = case exFolded e of
   Just v
     | isNull v -> SZero
     | tKind (vType v) == KBool -> if boolOf v then SAll else SZero
+  _ | Just st <- statLeafSel e -> st
   _ -> case exNode e of
     NAnd _ _ -> andSel
     NChain _ -> andSel
     NOr _ _ -> orSel
     NIn _ _ -> orSel
-    NAdmitted "not" [x] -> SNot (predSel x)
+    NAdmitted "not" [x] -> maybe (SNot (predSel x)) id (statNegatedSel x)
     NCompare op x y
       | estIsNull x || estIsNull y -> SZero
       | op == "=" -> SFrac fracEquality
@@ -319,10 +328,11 @@ predSel e = case exFolded e of
           let c = cs !! i
               partner = [j | j <- [i + 1 .. length cs - 1], not (used !! j), pairedRange c (cs !! j)]
            in case partner of
-                (j : _) -> foldAnd cs (setAt j used) (i + 1) (SAnd acc (SFrac fracPairedRange))
+                (j : _) -> foldAnd cs (setAt j used) (i + 1) (SAnd acc (fromMaybe (SFrac fracPairedRange) (statPairedRange c (cs !! j))))
                 [] -> foldAnd cs used (i + 1) (SAnd acc (predSel c))
     setAt j xs = take j xs ++ [True] ++ drop (j + 1) xs
-    orSel =
+    orSel = fromMaybe orSel0 (statEqDisjunction e)
+    orSel0 =
       let ds = disjunctsOf e
           keep = [d | (i, d) <- zip [0 :: Int ..] ds, not (duplicate d (take i ds))]
        in if null keep then SZero else foldl1 SOr (map predSel keep)
@@ -332,6 +342,371 @@ predSel e = case exFolded e of
     eqParts d = case comparisonParts d of
       Just (x, "=", l) -> Just (x, l)
       _ -> Nothing
+
+-- Statistics-aware leaves (statistics.md §6) -----------------------------------------------------------
+
+-- | GROUP BY / DISTINCT over bare analyzed columns: the product of each NDV (+1 with NULLs), capped.
+statGroupRows :: Int64 -> [Expression] -> Maybe Int64
+statGroupRows input es
+  | null es = Nothing
+  | otherwise = do
+      buckets <- mapM (\x -> statColumn x >>= \cs -> (\d -> d + (if stNulls cs > 0 then 1 else 0)) <$> stNdv cs) es
+      let prod = foldl (\acc b -> if b > 0 && acc > maxBound `div` b then maxBound else acc * b) 1 buckets
+      Just (min input prod)
+
+-- | rows of population as a selectivity.
+statSel :: Int64 -> Int64 -> Sel
+statSel rows pop
+  | rows <= 0 || pop <= 0 = SZero
+  | rows >= pop = SAll
+  | otherwise = SFrac (rows, pop)
+
+satAddS :: Int64 -> Int64 -> Int64
+satAddS a b = if a > maxBound - b then maxBound else a + b
+
+scaleS :: Int64 -> Int64 -> Int64 -> Int64
+scaleS n num den
+  | n <= 0 || num <= 0 || den <= 0 = 0
+  | otherwise = fromInteger (min (toInteger (maxBound :: Int64)) ((toInteger n * toInteger num + toInteger den - 1) `div` toInteger den))
+
+-- | A bare column carrying facts.
+statColumn :: Expression -> Maybe ColStat
+statColumn x = case (exNode x, exFolded x) of
+  (NColumn _, Nothing) -> exStats x
+  _ -> Nothing
+
+isParamE :: Expression -> Bool
+isParamE x = case exNode x of
+  NParam _ _ -> True
+  _ -> False
+
+-- | `column op literal` (or a parameter), normalized column-first.
+statComparison :: Expression -> Maybe (ColStat, String, Expression)
+statComparison e = case exNode e of
+  NCompare op x y
+    | op `elem` ["=", "<>", "<", "<=", ">", ">="] -> case (statColumn x, statColumn y) of
+        (Just cs, _) | constLike y -> Just (cs, op, y)
+        (_, Just cs) | constLike x -> Just (cs, rev op, x)
+        _ -> Nothing
+  _ -> Nothing
+  where
+    constLike z = isJust (literalValueOf z) || isParamE z
+    rev o = case o of
+      "<" -> ">"
+      "<=" -> ">="
+      ">" -> "<"
+      ">=" -> "<="
+      _ -> o
+
+-- | A value adapted to the column's key family, or Nothing (the fallback applies).
+statKeyValue :: ColStat -> Value -> Maybe Value
+statKeyValue cs v
+  | isNull v = Nothing
+  | tKind t == KRange = if tKind (vType v) == KRange then Just v else Nothing
+  | tKind t `elem` [KComposite, KArray, KRecord] = Nothing
+  | tKind t == KDecimal && isInteger (vType v) = Just (Value t (DDec (decFromInt (toInteger (intOf v)))))
+  | isInteger t && isInteger (vType v) =
+      let n = toInteger (intOf v)
+          (lo, hi) = case tKind t of
+            KI16 -> (-32768, 32767)
+            KI32 -> (-2147483648, 2147483647)
+            _ -> (toInteger (minBound :: Int64), toInteger (maxBound :: Int64))
+       in if n < lo || n > hi then Nothing else Just (Value t (DInt (fromInteger n)))
+  | tKind t == tKind (vType v) = Just v {vType = t}
+  | otherwise = Nothing
+  where
+    t = stType cs
+    decFromInt = decFromInteger
+
+statLiteralKey :: ColStat -> Expression -> Maybe B.ByteString
+statLiteralKey cs lit
+  | stCollated cs = Nothing
+  | otherwise = do
+      v <- literalValueOf lit
+      kv <- statKeyValue cs v
+      either (const Nothing) Just (encodeKey kv)
+
+statEqualityRows :: ColStat -> B.ByteString -> Int64
+statEqualityRows cs key = case lookup key (stMcv cs) of
+  Just r -> r
+  Nothing
+    | stComplete cs -> 0
+    | otherwise ->
+        let mcvRows = min (stNonNull cs) (foldl satAddS 0 (map snd (stMcv cs)))
+            remaining = max 1 (maybe 1 (\d -> d - fromIntegral (length (stMcv cs))) (stNdv cs))
+         in scaleS (stNonNull cs - mcvRows) 1 remaining
+
+satisfies :: Ordering -> String -> Bool
+satisfies o op = case op of
+  "=" -> o == EQ
+  "<>" -> o /= EQ
+  "<" -> o == LT
+  "<=" -> o /= GT
+  ">" -> o == GT
+  ">=" -> o /= LT
+  _ -> False
+
+-- | Histogram insertion ordinal: the first bound greater than the key (or equal, when strict).
+histOrdinal :: [B.ByteString] -> B.ByteString -> Bool -> Int
+histOrdinal hs key strictEq = length (takeWhile (\h -> not (h > key || (strictEq && h == key))) hs)
+
+statLessRows :: ColStat -> B.ByteString -> Bool -> Int64
+statLessRows cs key inclusive =
+  let op = if inclusive then "<=" else "<"
+      allMcv = min (stNonNull cs) (foldl satAddS 0 (map snd (stMcv cs)))
+      mcvRows = foldl satAddS 0 [r | (k, r) <- stMcv cs, satisfies (compare k key) op]
+      residual = stNonNull cs - allMcv
+      hs = stHist cs
+      histRows =
+        if length hs >= 2
+          then min residual (scaleS residual (fromIntegral (histOrdinal hs key (not inclusive))) (fromIntegral (length hs - 1)))
+          else scaleS residual (fst fracInequality) (snd fracInequality)
+   in min (stNonNull cs) (satAddS mcvRows histRows)
+
+statComparisonRows :: ColStat -> String -> B.ByteString -> Int64
+statComparisonRows cs op key = case op of
+  "=" -> statEqualityRows cs key
+  "<>" -> stNonNull cs - statEqualityRows cs key
+  "<" -> statLessRows cs key False
+  "<=" -> statLessRows cs key True
+  ">" -> stNonNull cs - statLessRows cs key True
+  ">=" -> stNonNull cs - statLessRows cs key False
+  _ -> 0
+
+-- | An equality estimate no non-NULL value can change (estimator.md §6.1).
+statValueBlind :: ColStat -> String -> Maybe Int64
+statValueBlind cs op
+  | op `notElem` ["=", "<>"] || not (null (stMcv cs)) || stComplete cs || stCollated cs = Nothing
+  | otherwise = do
+      d <- stNdv cs
+      let eq = scaleS (stNonNull cs) 1 (max 1 d)
+      Just (if op == "<>" then stNonNull cs - eq else eq)
+
+statLiteralRows :: ColStat -> String -> Expression -> Maybe Int64
+statLiteralRows cs op lit
+  | isParamE lit, Just r <- statValueBlind cs op = Just r
+  | Just key <- statLiteralKey cs lit = Just (statComparisonRows cs op key)
+  | not (isParamE lit) || op `notElem` ["=", "<>"] = Nothing
+  | otherwise = do
+      d <- stNdv cs
+      let eq = scaleS (stNonNull cs) 1 (max 1 d)
+      Just (if op == "<>" then stNonNull cs - eq else eq)
+
+-- | A statistics-refined leaf estimate.
+statLeafSel :: Expression -> Maybe Sel
+statLeafSel e = case exNode e of
+  -- an equality join between two relations' analyzed columns (statistics.md §6.1)
+  NCompare "=" x y
+    | Just l <- statColumn x, Just r <- statColumn y, stRel l /= stRel r, Just ln <- stNdv l, Just rn <- stNdv r ->
+        let pop = if stRows l > 0 && stRows r > maxBound `div` stRows l then maxBound else stRows l * stRows r
+            den = max 1 (max ln rn)
+            rows = fromInteger (min (toInteger pop) ((toInteger (stNonNull l) * toInteger (stNonNull r) + toInteger den - 1) `div` toInteger den))
+         in Just (statSel rows pop)
+  NAdmitted "isnull" [x] | Just cs <- statColumn x -> Just (statSel (stNulls cs) (stRows cs))
+  NAdmitted "isnotnull" [x] | Just cs <- statColumn x -> Just (statSel (stNonNull cs) (stRows cs))
+  NColumn _ | Just cs <- statColumn e, tKind (stType cs) == KBool -> do
+    key <- either (const Nothing) Just (encodeKey (vBool True))
+    Just (statSel (statEqualityRows cs key) (stRows cs))
+  NCall "=any" [x, arr] | Just cs <- statColumn x -> do
+    (rows, _) <- statArrayRows cs arr
+    Just (statSel rows (stRows cs))
+  NCall "<>all" [x, arr] | Just cs <- statColumn x -> do
+    (rows, hasNull) <- statArrayRows cs arr
+    let nullArr = case arrayOperand arr of
+          ArrLiteral v -> isNull v
+          _ -> False
+    Just (if hasNull || nullArr then statSel 0 (stRows cs) else statSel (stNonNull cs - rows) (stRows cs))
+  _ -> do
+    (cs, op, lit) <- statComparison e
+    if estIsNull lit
+      then Just SZero
+      else do
+        rows <- statLiteralRows cs op lit
+        Just (statSel rows (stRows cs))
+
+-- | `column = ANY(array)` rows over the array's estimator elements, and whether a NULL element appears.
+statArrayRows :: ColStat -> Expression -> Maybe (Int64, Bool)
+statArrayRows cs arr = do
+  elems <- case arrayOperand arr of
+    ArrLiteral v | isNull v -> Just []
+    ArrLiteral v -> Just [Just x | x <- arrElems (arrOf v)]
+    ArrCtor es -> Just [literalValueOf x | x <- es]
+    ArrUnknown -> Just (replicate (fromIntegral defaultArrayElements) Nothing)
+    ArrOther -> Nothing
+  let go [] _ rows hasNull = Just (rows, hasNull)
+      go (el : rest) seen rows hasNull = case el of
+        Just v | isNull v -> go rest seen rows True
+        Just v -> case statKeyValue cs v >>= either (const Nothing) Just . encodeKey of
+          Just key
+            | key `elem` seen -> go rest seen rows hasNull
+            | otherwise -> go rest (key : seen) (min (stNonNull cs) (satAddS rows (statEqualityRows cs key))) hasNull
+          Nothing -> go rest seen rows hasNull
+        Nothing -> do
+          d <- stNdv cs
+          go rest seen (min (stNonNull cs) (satAddS rows (scaleS (stNonNull cs) 1 (max 1 d)))) hasNull
+  go elems [] 0 False
+
+-- | An OR of equalities (or an IN list) over one column with facts.
+statEqDisjunction :: Expression -> Maybe Sel
+statEqDisjunction e = do
+  (cs, lits) <- collectEq e
+  let go [] _ matched = Just matched
+      go (l : rest) seen matched
+        | estIsNull l = go rest seen matched
+        | Just key <- statLiteralKey cs l =
+            if key `elem` seen then go rest seen matched else go rest (key : seen) (min (stNonNull cs) (satAddS matched (statEqualityRows cs key)))
+        | isParamE l = do
+            d <- stNdv cs
+            go rest seen (min (stNonNull cs) (satAddS matched (scaleS (stNonNull cs) 1 (max 1 d))))
+        | otherwise = go rest seen matched
+  matched <- go lits [] 0
+  Just (statSel matched (stRows cs))
+
+-- | The single column and literals of an OR-of-equalities / IN tree.
+collectEq :: Expression -> Maybe (ColStat, [Expression])
+collectEq e = do
+  parts <- leaves e
+  case parts of
+    [] -> Nothing
+    ((c0, _) : _) -> if all ((== c0) . fst) parts then (\cs -> (cs, map snd parts)) <$> statOf e else Nothing
+  where
+    leaves x = case exNode x of
+      NOr l r -> (++) <$> leaves l <*> leaves r
+      NIn _ cs -> concat <$> mapM leaves cs
+      _ -> case exNode x of
+        NCompare "=" a b -> case (exNode a, exNode b) of
+          (NColumn i, _) | isJust (statColumn a) && constish b -> Just [(i, b)]
+          (_, NColumn i) | isJust (statColumn b) && constish a -> Just [(i, a)]
+          _ -> Nothing
+        _ -> Nothing
+    constish z = isJust (literalValueOf z) || isParamE z
+    statOf x = case exNode x of
+      NOr l _ -> statOf l
+      NIn _ (c : _) -> statOf c
+      NCompare _ a b -> case statColumn a of
+        Just cs -> Just cs
+        Nothing -> statColumn b
+      _ -> Nothing
+
+-- | NOT over a leaf with facts (complements inside the non-NULL population).
+statNegatedSel :: Expression -> Maybe Sel
+statNegatedSel e
+  | Just (cs, lits) <- collectEq e = do
+      let hasNull = any estIsNull lits
+          go [] _ matched = Just matched
+          go (l : rest) seen matched
+            | estIsNull l = go rest seen matched
+            | Just key <- statLiteralKey cs l = if key `elem` seen then go rest seen matched else go rest (key : seen) (min (stNonNull cs) (satAddS matched (statEqualityRows cs key)))
+            | isParamE l = do
+                d <- stNdv cs
+                go rest seen (min (stNonNull cs) (satAddS matched (scaleS (stNonNull cs) 1 (max 1 d))))
+            | otherwise = go rest seen matched
+      matched <- go lits [] 0
+      Just (statSel (if hasNull then 0 else stNonNull cs - matched) (stRows cs))
+  | NAnd l r <- exNode e, Just s <- statNegatedPaired l r = Just s
+  | NChain [l, r] <- exNode e, Just s <- statNegatedPaired l r = Just s
+  | Just (cs, op, lit) <- statComparison e =
+      if estIsNull lit
+        then Just SZero
+        else do
+          rows <- statLiteralRows cs op lit
+          Just (statSel (stNonNull cs - rows) (stRows cs))
+  | NColumn _ <- exNode e, Just cs <- statColumn e, tKind (stType cs) == KBool = do
+      key <- either (const Nothing) Just (encodeKey (vBool True))
+      Just (statSel (stNonNull cs - statEqualityRows cs key) (stRows cs))
+  | otherwise = Nothing
+
+-- | A lower and an upper comparison on one column with facts: (column facts, lower, upper).
+rangePair :: Expression -> Expression -> Maybe (ColStat, (String, Expression), (String, Expression))
+rangePair a b = do
+  (ca, oa, la) <- statComparison a
+  (_, ob, lb) <- statComparison b
+  ia <- colIdx a
+  ib <- colIdx b
+  if ia /= ib
+    then Nothing
+    else do
+      let (lo, hi) = if oa `elem` [">", ">="] then ((oa, la), (ob, lb)) else ((ob, lb), (oa, la))
+      if fst lo `elem` [">", ">="] && fst hi `elem` ["<", "<="] then Just (ca, lo, hi) else Nothing
+  where
+    colIdx x = case exNode x of
+      NCompare _ p q -> case (exNode p, exNode q) of
+        (NColumn i, _) -> Just i
+        (_, NColumn i) -> Just i
+        _ -> Nothing
+      _ -> Nothing
+
+statPairedRows :: ColStat -> (String, B.ByteString) -> (String, B.ByteString) -> Int64
+statPairedRows cs (lop, lk) (uop, uk) =
+  let allMcv = min (stNonNull cs) (foldl satAddS 0 (map snd (stMcv cs)))
+      mcvRows = foldl satAddS 0 [r | (k, r) <- stMcv cs, satisfies (compare k lk) lop, satisfies (compare k uk) uop]
+      residual = stNonNull cs - allMcv
+      hs = stHist cs
+      histRows =
+        if length hs >= 2
+          then
+            let lo = histOrdinalGe hs lk (lop == ">=")
+                hi = histOrdinalGe hs uk (uop == "<")
+             in min residual (scaleS residual (fromIntegral (max 0 (hi - lo))) (fromIntegral (length hs - 1)))
+          else scaleS residual (fst fracPairedRange) (snd fracPairedRange)
+   in min (stNonNull cs) (satAddS mcvRows histRows)
+  where
+    histOrdinalGe hs key eqCounts = length (takeWhile (\h -> not (h > key || (eqCounts && h == key))) hs)
+
+statPairedRange :: Expression -> Expression -> Maybe Sel
+statPairedRange a b = do
+  (cs, (lop, ll), (uop, ul)) <- rangePair a b
+  lk <- statLiteralKey cs ll
+  uk <- statLiteralKey cs ul
+  Just (statSel (statPairedRows cs (lop, lk) (uop, uk)) (stRows cs))
+
+statNegatedPaired :: Expression -> Expression -> Maybe Sel
+statNegatedPaired a b = do
+  (cs, (lop, ll), (uop, ul)) <- rangePair a b
+  case (estIsNull ll, estIsNull ul) of
+    (True, True) -> Just SZero
+    (True, False) -> statBoundSourceSel cs (if uop == "<=" then ">" else ">=") ul
+    (False, True) -> statBoundSourceSel cs (if lop == ">=" then "<" else "<=") ll
+    _ -> do
+      lk <- statLiteralKey cs ll
+      uk <- statLiteralKey cs ul
+      let positive = statPairedRows cs (lop, lk) (uop, uk)
+      Just (statSel (stNonNull cs - positive) (stRows cs))
+
+-- | An access bound's source refined by facts (statistics.md §6; Go statisticsBoundSourceSelectivity).
+statBoundSourceSel :: ColStat -> String -> Expression -> Maybe Sel
+statBoundSourceSel cs op src
+  | estIsNull src = Just SZero
+  | isParamE src, Just r <- statValueBlind cs op = Just (statSel r (stRows cs))
+  | Just key <- statLiteralKey cs src = Just (statSel (statComparisonRows cs op key) (stRows cs))
+  | (isParamE src || isColOrOuter src) && op == "=" = do
+      d <- stNdv cs
+      Just (statSel (scaleS (stNonNull cs) 1 (max 1 d)) (stRows cs))
+  | otherwise = Nothing
+  where
+    isColOrOuter x = case exNode x of
+      NColumn _ -> True
+      NOuter _ -> True
+      _ -> False
+
+-- | Bound terms (op, source) on one column refined by facts (Go statisticsBoundTermsSelectivity).
+statBoundTermsSel :: ColStat -> [(String, Expression)] -> Maybe Sel
+statBoundTermsSel cs terms
+  | null terms = Just SAll
+  | ((_, src) : _) <- [t | t@(o, _) <- terms, o == "="] = statBoundSourceSel cs "=" src
+  | otherwise =
+      let lower = lastMay [t | t@(o, _) <- terms, o `elem` [">", ">="]]
+          upper = lastMay [t | t@(o, _) <- terms, o `elem` ["<", "<="]]
+       in case (lower, upper) of
+            (Just (lo, ls), Just (uo, us)) -> do
+              lk <- statLiteralKey cs ls
+              uk <- statLiteralKey cs us
+              Just (statSel (statPairedRows cs (lo, lk) (uo, uk)) (stRows cs))
+            (Just (o, s1), Nothing) -> statBoundSourceSel cs o s1
+            (Nothing, Just (o, s1)) -> statBoundSourceSel cs o s1
+            _ -> Nothing
+  where
+    lastMay xs = if null xs then Nothing else Just (last xs)
 
 -- | Interior resolved nodes (cost.md §3 pre-order rule); leaves and folded subtrees count zero.
 opNodes :: Expression -> Int64

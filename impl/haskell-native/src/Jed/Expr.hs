@@ -3,6 +3,7 @@
 -- the bottom of the dependency graph.
 module Jed.Expr
   ( Expression (..)
+  , ColStat (..)
   , Node (..)
   , Coll (..)
   , collNone
@@ -31,6 +32,7 @@ module Jed.Expr
 
 import Control.Exception (throwIO)
 import Data.Array
+import qualified Data.ByteString as B
 import Data.IORef
 import Data.Int (Int64)
 import qualified Data.IntSet as IS
@@ -91,7 +93,24 @@ data Expression = Expression
   , exFolded :: Maybe Value -- ^ a plan-time folded constant (planner.md §3.7)
   , exNode :: Node -- ^ the resolved node kind, for folding and plan inspection
   , exSyntax :: Maybe Expr -- ^ the source syntax of a filter conjunct (node counts)
+  , exStats :: Maybe ColStat -- ^ a base column's ANALYZE facts, scaled to the current rows (statistics.md §5)
   }
+
+-- | One column's facts scaled to its table's current exact row count (statistics.md §5).
+data ColStat = ColStat
+  { stRows :: Int64
+  , stNulls :: Int64
+  , stNonNull :: Int64
+  , stNdv :: Maybe Int64
+  , stWidth :: Maybe Int64
+  , stMcv :: [(B.ByteString, Int64)]
+  , stHist :: [B.ByteString]
+  , stComplete :: Bool
+  , stType :: SqlType
+  , stCollated :: Bool
+  , stRel :: [Name] -- ^ the owning relation's label (equality joins need two different relations)
+  }
+  deriving (Show)
 
 -- | Resolved node kinds the folding pass and planner inspect (planner.md §3.7).
 data Node
@@ -111,13 +130,13 @@ data Node
   | NChain [Expression] -- ^ a filter context's AND chain in evaluation (cost) order
 
 mkExpr :: SqlType -> (Meter -> IO Value) -> Expression
-mkExpr t f = Expression t f False collNone Nothing NLeaf Nothing
+mkExpr t f = Expression t f False collNone Nothing NLeaf Nothing Nothing
 
 mkConst :: SqlType -> (Meter -> IO Value) -> Expression
-mkConst t f = Expression t f True collNone Nothing NLeaf Nothing
+mkConst t f = Expression t f True collNone Nothing NLeaf Nothing Nothing
 
 constExpr :: Value -> Expression
-constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst Nothing
+constExpr v = Expression (vType v) (\_ -> pure v) True collNone (Just v) NConst Nothing Nothing
 
 constantValue :: Expression -> Maybe Value
 constantValue = exFolded
@@ -137,11 +156,12 @@ data Binding = Binding
   , bWholeNotNull :: Bool
   , bWholeNullable :: Bool
   , bWholeAllowed :: Bool
+  , bStats :: Maybe ColStat
   }
   deriving (Show)
 
 binding :: [Name] -> Name -> SqlType -> Binding
-binding q n t = Binding q n t False False collNone n False False True
+binding q n t = Binding q n t False False collNone n False False True Nothing
 
 type Frame = IORef (Array Int Value)
 

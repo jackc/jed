@@ -69,6 +69,7 @@ data Member = Member
   , mSlot :: Bool -- ^ an index slot (tagged, direction-aware) rather than a bare PK key
   , mEqs :: [Expression]
   , mTerms :: [Term] -- ^ range terms (for an equality member, kept only for contradictions)
+  , mCol :: Maybe Int -- ^ the table column ordinal of a column key (its ANALYZE facts)
   }
 
 -- | A disjunct of an interval set: an AND of same-key terms, or `key = ANY(array)` whose points
@@ -187,16 +188,16 @@ prefixBound sibling cs = go []
     finish acc rng = if null acc && isNothing rng then Nothing else Just (acc, rng)
 
 pkMembers :: Int -> Table -> [(KeyRef, Member)]
-pkMembers off t = [(colRef (off + c), Member (colName col) (colType col) False False False [] []) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
+pkMembers off t = [(colRef (off + c), Member (colName col) (colType col) False False False [] [] (Just c)) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
 
 indexMembers :: Int -> Table -> Index -> Maybe [(KeyRef, Member)]
 indexMembers off t ix
   | ixKind ix /= 0 = Nothing
   | otherwise = forM (zip [0 ..] (ixKeys ix)) $ \(i, k) ->
       if ikColumn k >= 0
-        then Just (colRef (off + ikColumn k), Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+        then Just (colRef (off + ikColumn k), Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] (Just (ikColumn k)))
         else case drop i (ixKeyExprs ix) of
-          (Just ke : _) -> Just (structEq ke, Member (maybe "?" fst (ikExpr k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [])
+          (Just ke : _) -> Just (structEq ke, Member (maybe "?" fst (ikExpr k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] Nothing)
           _ -> Nothing
 
 -- | The first OR/IN conjunct reducing to a pure same-key disjunction, and its clip.
@@ -659,7 +660,18 @@ isZeroSel s = case s of
 -- structurally empty consumed member; else the AND of the members' estimates, then, for a unique key
 -- with every member consumed as a point, the OR of the K full-key equalities over it.
 tupleSel :: [TMember] -> Int -> Bool -> Sel
-tupleSel tms memberCount unique = go (zip [0 :: Int ..] tms) 1 []
+tupleSel = tupleSelWith memberSelBase
+
+-- | A consumed member's structural estimate (equality / interval set / range clip).
+memberSelBase :: TMember -> Sel
+memberSelBase tm = case tmSpecs tm of
+  Just specs -> intervalSel (mType (tmMem tm)) specs (tmClip tm) False
+  Nothing
+    | tmPoint tm -> SFrac fracEquality
+    | otherwise -> rangeTermsSel (mType (tmMem tm)) (tmClip tm)
+
+tupleSelWith :: (TMember -> Sel) -> [TMember] -> Int -> Bool -> Sel
+tupleSelWith memberSel tms memberCount unique = go (zip [0 :: Int ..] tms) 1 []
   where
     go [] prod acc = finish prod (reverse acc)
     go ((i, tm) : rest) prod acc
@@ -682,11 +694,6 @@ tupleSel tms memberCount unique = go (zip [0 :: Int ..] tms) 1 []
        in eqImpossible (tmMem tm) {mEqs = eqs}
             || (not (null (tmClip tm)) && isZeroSel (rangeTermsSel (ty tm) (tmClip tm)))
             || memberCount' tm == 0
-    memberSel tm = case tmSpecs tm of
-      Just specs -> intervalSel (ty tm) specs (tmClip tm) False
-      Nothing
-        | tmPoint tm -> SFrac fracEquality
-        | otherwise -> rangeTermsSel (ty tm) (tmClip tm)
 
 intervalSel :: SqlType -> [Spec] -> [Term] -> Bool -> Sel
 intervalSel t specs0 clip uniquePoints =
@@ -713,16 +720,48 @@ candidateSel t ixPreds c = case cBound c of
     | ixUnique ix && length eqs == length (ixKeys ix) && isNothing rng -> SUnique
     | otherwise -> partialExtra ix (length eqs + maybe 0 (const 1) rng) (prefixSel eqs rng)
   BIndexScan ix -> partialExtra ix 0 SAll
-  BPkSet m specs clip -> intervalSel (mType m) specs clip True
-  BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSel (mType m) specs clip (ixUnique ix && length (ixKeys ix) == 1))
-  BPkTuple tms n _ -> tupleSel tms n True
-  BIndexTuple ix tms _ -> partialExtra ix (length tms) (tupleSel tms (length (ixKeys ix)) (ixUnique ix))
+  BPkSet m specs clip -> intervalSelS m specs clip True
+  BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSelS m specs clip (ixUnique ix && length (ixKeys ix) == 1))
+  BPkTuple tms n _ -> tupleSelWith memberSelS tms n True
+  BIndexTuple ix tms _ -> partialExtra ix (length tms) (tupleSelWith memberSelS tms (length (ixKeys ix)) (ixUnique ix))
   BGin ix arms -> partialExtra ix 0 (orSels [SFrac fracMatching | _ <- arms])
   BGist _ strat _ _ -> SFrac (if strat == GEqual then fracEquality else fracMatching)
   where
-    prefixSel eqs rng = case rng of
-      Nothing -> foldEqPrefix (length eqs)
-      Just m -> SAnd (foldEqPrefix (length eqs)) (rangeTermsSel (mType m) (mTerms m))
+    stat m = mCol m >>= columnStat t
+    -- each equality member refined by its column's facts, then the range member (statistics.md §6)
+    eqSel m = fromMaybe (SFrac fracEquality) (case (stat m, mEqs m) of
+      (Just cs, src : _) -> statBoundSourceSel cs "=" src
+      _ -> Nothing)
+    rangeSelS m = fromMaybe (rangeTermsSel (mType m) (mTerms m)) (stat m >>= \cs -> statBoundTermsSel cs [(tOp x, tSrc x) | x <- mTerms m])
+    prefixSel eqs rng =
+      let base = foldl SAnd SAll (map eqSel eqs)
+          eqPart = if any (isJust . stat) eqs then base else foldEqPrefix (length eqs)
+       in case rng of
+            Nothing -> eqPart
+            Just m -> SAnd eqPart (rangeSelS m)
+    -- the interval set refined per disjunct and clip by the member's facts
+    intervalSelS m specs clip uniquePoints = case stat m of
+      Nothing -> intervalSel (mType m) specs clip uniquePoints
+      Just cs ->
+        let parts =
+              [ case rangeTermsSel (mType m) ts of
+                  SZero -> SZero
+                  structural
+                    | uniquePoints && not (null ts) && all ((== "=") . tOp) ts -> SUnique
+                    | otherwise -> fromMaybe structural (statBoundTermsSel cs [(tOp x, tSrc x) | x <- ts])
+              | ts <- estimatorSpecs specs
+              ]
+            d = orSels parts
+         in if null clip then d else SAnd d (fromMaybe (rangeTermsSel (mType m) clip) (statBoundTermsSel cs [(tOp x, tSrc x) | x <- clip]))
+    memberSelS tm = case stat (tmMem tm) of
+      Nothing -> memberSelBase tm
+      Just cs -> case tmSpecs tm of
+        Just specs -> intervalSelS (tmMem tm) specs (tmClip tm) False
+        Nothing
+          | tmPoint tm -> fromMaybe (SFrac fracEquality) (case [x | x <- tmClip tm, tOp x == "="] of
+              (x : _) -> statBoundSourceSel cs "=" (tSrc x)
+              [] -> Nothing)
+          | otherwise -> fromMaybe (rangeTermsSel (mType (tmMem tm)) (tmClip tm)) (statBoundTermsSel cs [(tOp x, tSrc x) | x <- tmClip tm])
     -- a partial index ANDs each predicate conjunct reading no constrained key column (§7)
     partialExtra ix constrained access = case (access, lookup (ixName ix) [(ixName i, p) | (i, p) <- ixPreds]) of
       (SZero, _) -> SZero

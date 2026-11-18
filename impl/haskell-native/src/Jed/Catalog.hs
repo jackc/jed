@@ -8,6 +8,9 @@ module Jed.Catalog
   , ForeignKey (..)
   , Table (..)
   , ColumnStats (..)
+  , columnStat
+  , averageWidth
+  , scaleCeil
   , TermStats (..)
   , Sequence (..)
   , View (..)
@@ -173,6 +176,49 @@ tableBindings t alias =
       { bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone
       , bWholeName = colName c
       , bWholeNotNull = colNotNull c
+      , bStats = fmap (\st -> st {stRel = [maybe (tblName t) id alias]}) (columnStat t i)
       }
-  | c <- tblColumns t
+  | (i, c) <- zip [0 ..] (tblColumns t)
   ]
+
+-- | ceil(n × num / den), 0 when any factor is non-positive (statistics.md §5).
+scaleCeil :: Int64 -> Int64 -> Int64 -> Int64
+scaleCeil n num den
+  | n <= 0 || num <= 0 || den <= 0 = 0
+  | otherwise = fromInteger (min (toInteger (maxBound :: Int64)) ((toInteger n * toInteger num + toInteger den - 1) `div` toInteger den))
+
+averageWidth :: ColumnStats -> Maybe Int64
+averageWidth f =
+  let nn = csAnalyzed f - csNulls f
+   in if nn > 0 then Just ((csWidth f + nn - 1) `div` nn) else Nothing
+
+-- | A column's facts scaled to the table's current exact row count (statistics.md §5).
+columnStat :: Table -> Int -> Maybe ColStat
+columnStat t i = do
+  f <- M.lookup i (tblStats t)
+  let rows = fromIntegral (treeSize (tblRows t)) :: Int64
+      c = tblColumns t !! i
+  if csAnalyzed f == 0 && rows /= 0
+    then Nothing
+    else do
+      let nulls = if csAnalyzed f /= 0 then min rows (scaleCeil rows (csNulls f) (csAnalyzed f)) else 0
+          nonnull = rows - nulls
+          aNon = csAnalyzed f - csNulls f
+          ndv = fmap (\d -> if aNon == 0 then 0 else min nonnull (if toInteger d * 10 > toInteger aNon then scaleCeil nonnull d aNon else d)) (csDistinct f)
+          step (acc, remaining) (_, k, freq) = let sc = min remaining (scaleCeil rows (fromIntegral freq) (fromIntegral (csSampleRows f))) in ((k, sc) : acc, remaining - sc)
+          (mcvRev, _) = foldl step ([], nonnull) (csMcv f)
+          sampled = sum [fromIntegral fr | (_, _, fr) <- csMcv f] :: Int64
+      Just
+        ColStat
+          { stRows = rows
+          , stNulls = nulls
+          , stNonNull = nonnull
+          , stNdv = ndv
+          , stWidth = averageWidth f
+          , stMcv = reverse mcvRev
+          , stHist = map snd (csHistogram f)
+          , stComplete = not (csStale f) && fromIntegral (csSampleRows f) == csAnalyzed f && sampled == fromIntegral (csSampleNonNull f)
+          , stType = colType c
+          , stCollated = colCollation c /= "C" && collatable (colType c)
+          , stRel = [tblName t]
+          }

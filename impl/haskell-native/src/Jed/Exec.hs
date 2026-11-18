@@ -2910,7 +2910,7 @@ mergeRun explainOnly ctx0 snap st = do
     (rtN, rtNv) <- if newVis then tsOpen sc fN (Just newA) else pure ([], IM.empty)
     let s0 = length srcBs
         -- every target-side binding is virtual over its own frame (the base row at slot 0)
-        slotted bs fr = IM.fromList [(i, pure (Expression (bType b) (\_ -> readSlot fr i) False (bColl b) Nothing (NColumn i) Nothing)) | (i, b) <- zip [0 ..] bs]
+        slotted bs fr = IM.fromList [(i, pure (Expression (bType b) (\_ -> readSlot fr i) False (bColl b) Nothing (NColumn i) Nothing Nothing)) | (i, b) <- zip [0 ..] bs]
         virtOf bs v fr = IM.union v (slotted bs fr)
         k1 = s0 + length rtT
         k2 = k1 + length rtO

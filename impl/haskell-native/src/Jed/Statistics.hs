@@ -7,10 +7,6 @@ module Jed.Statistics
   , statsHash
   , distributionEligible
   , termEligible
-  , CurrentStats (..)
-  , currentStats
-  , averageWidth
-  , scaleCeil
   ) where
 
 import Control.Monad (foldM)
@@ -209,58 +205,3 @@ termFinish c =
           )
    in TermStats occ untracked (take termLimit ranked)
 
--- Current facts (§5) ------------------------------------------------------------------------------
-
--- | A fact scaled to the table's current exact row count.
-data CurrentStats = CurrentStats
-  { curRows :: Int64
-  , curNulls :: Int64
-  , curNonNull :: Int64
-  , curNdv :: Maybe Int64
-  , curWidth :: Maybe Int64
-  , curMcv :: [(B.ByteString, Int64)]
-  , curHistogram :: [B.ByteString]
-  , curCompleteMcv :: Bool
-  , curFact :: ColumnStats
-  }
-
--- | ceil(n × num / den), 0 when any factor is non-positive.
-scaleCeil :: Int64 -> Int64 -> Int64 -> Int64
-scaleCeil n num den
-  | n <= 0 || num <= 0 || den <= 0 = 0
-  | otherwise = fromInteger (min (toInteger (maxBound :: Int64)) ((toInteger n * toInteger num + toInteger den - 1) `div` toInteger den))
-
-averageWidth :: ColumnStats -> Maybe Int64
-averageWidth f =
-  let nn = csAnalyzed f - csNulls f
-   in if nn > 0 then Just ((csWidth f + nn - 1) `div` nn) else Nothing
-
-currentStats :: Int64 -> ColumnStats -> Maybe CurrentStats
-currentStats rows f
-  | csAnalyzed f == 0 && rows /= 0 = Nothing
-  | otherwise =
-      let nulls = if csAnalyzed f /= 0 then min rows (scaleCeil rows (csNulls f) (csAnalyzed f)) else 0
-          nonnull = rows - nulls
-          aNon = csAnalyzed f - csNulls f
-          ndv = fmap (\d -> if aNon == 0 then 0 else min nonnull (if toInteger d * 10 > toInteger aNon then scaleCeil nonnull d aNon else d)) (csDistinct f)
-          (mcvRev, _) =
-            foldl
-              (\(acc, remaining) (_, k, freq) -> let s = min remaining (scaleCeil rows (fromIntegral freq) (fromIntegral (csSampleRows f))) in ((k, s) : acc, remaining - s))
-              ([], nonnull)
-              (csMcv f)
-          sampled = sum [fromIntegral fr | (_, _, fr) <- csMcv f] :: Int64
-       in Just
-            CurrentStats
-              { curRows = rows
-              , curNulls = nulls
-              , curNonNull = nonnull
-              , curNdv = ndv
-              , curWidth = averageWidth f
-              , curMcv = reverse mcvRev
-              , curHistogram = map snd (csHistogram f)
-              , curCompleteMcv = not (csStale f) && fromIntegral (csSampleRows f) == csAnalyzed f && sampled == fromIntegral (csSampleNonNull f)
-              , curFact = f
-              }
-
-_unusedElem :: Value -> Maybe B.ByteString
-_unusedElem = elementTerm

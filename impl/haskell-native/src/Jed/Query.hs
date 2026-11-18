@@ -64,7 +64,6 @@ import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
 import Jed.JsonPathEval (pathBinary, pathCall, pathSrf)
-import Jed.Statistics (averageWidth)
 import Jed.SqlJson (jsonSqlCall, ResolvedBehavior (..), resolvePassing, passingItems, resolveBehavior, applyBehavior, contextJson, isSqlJsonError, jsonColumnValue)
 import Jed.JsonPathEval (PathRun (..), runPath, chargeCompile)
 import qualified Jed.JsonPathEval as JPE
