@@ -384,6 +384,8 @@ parameter' r i context typed
   | otherwise = do
       let v0 = rArgs r !! (i - 1)
       v <- case context of
+        -- EXPLAIN's probe padding stays unbound (its value unknown to the planner)
+        Just _ | isUnboundParam v0 -> pure v0
         -- an integer context records its width; a value too wide for this occurrence keeps its
         -- own width here (a widened comparison), and the statement end checks the widest (api.md §5)
         Just t | isInteger t && isInteger (vType v0) ->
@@ -419,7 +421,10 @@ parameter' r i context typed
         Just t | tKind t `elem` [KArray, KComposite, KRange] -> bindContainer t v0
         _ -> pure v0
       -- evaluation first checks that every parameter got a type (no partial work after a 42P18)
-      pure (mkConst (vType v) (\m -> paramIndexCheck m i >> pure v)) {exNode = NParam i v}
+      let ty = case context of
+            Just t | isUnboundParam v -> t
+            _ -> vType v
+      pure (mkConst ty (\m -> paramIndexCheck m i >> pure v)) {exNode = NParam i v}
 
 -- | A container parameter's value (api.md §5): a host array has each element coerced to the
 -- element type keeping its shape, a host composite must match the field count and has each field
