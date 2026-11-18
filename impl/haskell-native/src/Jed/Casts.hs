@@ -711,6 +711,9 @@ fields input qualifier = do
                 Nothing -> do
                   n <- number f
                   acc' <- accApply unit n acc
+                  -- PG reads right to left: a running total out of range at this field is 22008,
+                  -- reported before a duplicate field's 22007
+                  _ <- accFinish acc'
                   let claims0 = unitBit unit
                       claims = if unit == "second" && nonzeroFraction f then claims0 .|. unitBit "milliseconds" .|. unitBit "microseconds" else claims0
                       unit' = if unit == "hour" then "day" else unit

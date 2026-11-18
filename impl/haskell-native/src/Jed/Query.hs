@@ -1033,7 +1033,9 @@ expandItemsIn froms bs items = concat <$> mapM expand items
   where
     expand it = case itemExpr it of
       Star [] | Just order <- starOrder bs froms ->
-        pure [Item (if bare then ColName [bName b] else slotRef i b) Nothing | (i, bare) <- order, let b = bs !! i]
+        -- a merged column is referenced bare when that name is unambiguous in the scope
+        let uniqueBare n = length [x | x <- bs, bName x == n, not (bQualifiedOnly x)] == 1
+         in pure [Item (if bare && not (bQualifiedOnly b) && uniqueBare (bName b) then ColName [bName b] else slotRef i b) Nothing | (i, bare) <- order, let b = bs !! i]
       Star [] -> do
         when (null bs) $ throwIO (syntaxError "SELECT * with no tables specified is not valid")
         -- a USING / NATURAL merged column (one whose other copy is hidden) is referenced bare
@@ -1170,6 +1172,8 @@ flattenFrom (f : fs) = do
           FJoin {} | not (hasRightFull g) -> do
             (gl, ge) <- chain g
             pure (ls ++ gl, es ++ [("cross", Nothing, [], False)] ++ [(k ++ "@" ++ show (length ls), o, u, nat) | (k, o, u, nat) <- ge])
+          -- a later comma item holding a RIGHT/FULL join is that join parenthesized (grammar.md §15)
+          FJoin {} -> pure (ls ++ [FGrouped g Nothing []], es ++ [("cross", Nothing, [], False)])
           _ -> pure (ls ++ [g], es ++ [("cross", Nothing, [], False)])
     )
     (Just (l0, e0))
@@ -1296,7 +1300,7 @@ planSrf r fc alias cols defs = do
       names = case (outCols, named) of
         ([(n, _)], False) -> [case cols of (c : _) -> c; [] -> maybe n id alias]
         _ -> cols ++ drop (length cols) (map fst outCols)
-      bs = [(binding [label] nm t) {bScalarFunction = not named} | (nm, (_, t)) <- zip names outCols]
+      bs = [(binding [label] nm t) {bScalarFunction = not named || length outCols == 1} | (nm, (_, t)) <- zip names outCols]
       rows = if fname == "generate_series" then estimateSeries args else 1000
       est = Est rows rows noUnits {uOther = rows, uOps = sum (map opNodes args)}
       node = leafNode ("SRF " ++ fname) "-" est
@@ -2800,7 +2804,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             _ -> (binding ["$group"] ("k" ++ show i) (exType ke)) {bQualifiedOnly = True, bColl = exColl ke}
         | (i, g, ke) <- zip3 [0 :: Int ..] groupExprs keyExprs
         ]
-      findBinding parts = case [b | b <- rBindings r, bName b == last parts, length parts == 1 || bQualifier b == init parts || (not (null (bQualifier b)) && last (bQualifier b) == head parts)] of
+      findBinding parts = case [b | b <- rBindings r, bName b == last parts, length parts == 1 || bQualifier b == init parts || (not (null (bQualifier b)) && last (bQualifier b) == head parts)] ++ [b | b <- rBindings r, bScalarFunction b, bQualifier b == parts] of
         (b : _) -> Just b
         [] -> Nothing
       aggBindings = [(binding ["$agg"] ("a" ++ show i) (agType s)) {bQualifiedOnly = True} | (i, s) <- zip [0 :: Int ..] specs]
