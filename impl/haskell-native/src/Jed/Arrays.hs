@@ -28,6 +28,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Render (renderValue)
 import Jed.Resolve
+import Jed.Utf8 (utf8Length)
+import Jed.Payload (payload)
 import Jed.Types
 import Jed.Value
 import Jed.Zone (utcZone)
@@ -408,9 +410,16 @@ arrayCall r f
               let parts = [if isNull v then fmap textOf (nullText nv) else Just (render v) | v <- elementsOf av]
                   nullText [x] | not (isNull x) = Just x
                   nullText _ = Nothing
-                  out = intercalate (textOf dv) [p | Just p <- parts]
-              scalarOutput m (fromIntegral (length out))
-              pure (vText out)
+                  items = [p | Just p <- parts]
+                  sep = textOf dv
+                  -- an amplifier (cost.md §8.1): input scan, exact size, cap, charge, reserve, build
+                  size = sum (map (toInteger . utf8Length) items) + toInteger (max 0 (length items - 1)) * toInteger (utf8Length sep)
+              scalarInput m (payload av)
+              guard m
+              when (size > 0x3fffffff) $ throwIO (sqlError "54000" "requested length too large")
+              scalarOutput m (fromInteger size)
+              guard m
+              pure (vText (intercalate sep items))
         _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
   | name == "string_to_array" = do
       args <- forM (fArgs f) $ \a -> resolve r a (Just tText)

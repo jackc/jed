@@ -1517,6 +1517,7 @@ createIndex ctx snap st = do
             _ -> do
               validateIndexExpression syntax
               e <- resolve r syntax Nothing
+              immutableCheck r "expression" syntax
               pure (-1, e)
           if gin
             then do
@@ -1542,6 +1543,7 @@ createIndex ctx snap st = do
     validateIndexExpression (unwrap w)
     e <- resolve r w (Just tBool)
     when (exType e /= tBool) $ throwIO (typeMismatch "index predicate must be boolean")
+    immutableCheck r "predicate" (unwrap w)
     pure (case w of Stored txt ex -> (txt, ex); ex -> ("", ex))
   name <- case ciName st of
     Nothing -> pure (autoNameJoined snap tname (foldr1 (\a b -> a ++ "_" ++ b) parts) "idx")
@@ -1574,6 +1576,71 @@ ginOpclass t
   | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method gin"))
 
 -- | Index expressions and predicates admit no subqueries, aggregates or window functions.
+-- | The admission contract of index-dependencies.md: session, clock, entropy and state
+-- dependencies are 42P17 anywhere in the expression (compositional, not a prover).
+immutableCheck :: Resolver -> String -> Expr -> IO ()
+immutableCheck r what e0 = go e0
+  where
+    reject = throwIO (sqlError "42P17" ("functions in index " ++ what ++ " must be marked IMMUTABLE"))
+    typeOf x = exType <$> resolve r x Nothing
+    isTz t = tKind t == KTimestamptz || maybe False isTz (tElement t) || any (isTz . fieldType) (tFields t)
+    clockWord t = map toLowerA (trimA t) `elem` ["now", "today", "tomorrow", "yesterday"]
+    toLowerA c = if c >= 'A' && c <= 'Z' then toEnum (fromEnum c + 32) else c
+    trimA = reverse . dropWhile (== ' ') . reverse . dropWhile (== ' ')
+    hasOffset t = any (`elem` ("+-" :: String)) (drop 10 t) || 'Z' `elem` t || map toLowerA (trimA t) `elem` ["infinity", "-infinity"]
+    go ex = do
+      case ex of
+        Call f
+          | fName f `elem` ["concat", "concat_ws", "format", "now", "clock_timestamp", "current_date", "current_timestamp", "localtimestamp", "transaction_timestamp", "statement_timestamp", "uuidv4", "gen_random_uuid", "uuidv7", "random", "nextval", "setval", "currval", "lastval", "current_setting"] -> reject
+          | fName f == "age" -> do
+              ts <- mapM typeOf (fArgs f)
+              when (length ts == 1 || any isTz ts) reject
+          | fName f == "date_trunc" && length (fArgs f) == 2 -> do
+              t <- typeOf (fArgs f !! 1)
+              when (isTz t) reject
+          | fName f == "make_timestamptz" && length (fArgs f) == 6 -> reject
+          | fName f `elem` ["extract", "date_part"] && length (fArgs f) == 2 -> do
+              t <- typeOf (fArgs f !! 1)
+              let field = case unwrap (head (fArgs f)) of
+                    Lit LString x -> Just (map toLowerA x)
+                    _ -> Nothing
+              when (isTz t && field /= Just "epoch") reject
+          | fName f `elem` ["to_json", "to_jsonb", "array_to_json", "row_to_json", "json_scalar", "json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object", "to_char"] -> do
+              ts <- mapM typeOf (fArgs f)
+              when (any isTz ts) reject
+        Cast v tn -> do
+          target <- typeOf ex
+          case unwrap v of
+            Lit LString txt
+              | tKind target == KDate && clockWord txt -> reject
+              | tKind target == KTimestamptz && not (hasOffset txt) -> reject
+              | otherwise -> pure ()
+            _ -> do
+              from <- typeOf v
+              let crosses = (tKind from == KTimestamptz) /= (tKind target == KTimestamptz) && all (`elem` [KDate, KTimestamp, KTimestamptz, KText]) [tKind from, tKind target]
+              when (tKind from == KText && tKind target `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) reject
+              when (crosses && tKind from /= KText) reject
+              when (isTz from && tKind target == KText) reject
+          let _ = tn
+          pure ()
+        Binary "||" a b -> do
+          ta <- typeOf a
+          tb <- typeOf b
+          when (any isTz [ta, tb] && not (tKind ta == KArray || tKind tb == KArray)) reject
+        Binary op a b | op `elem` ["+", "-"] -> do
+          ta <- typeOf a
+          tb <- typeOf b
+          let tzSide = tKind ta == KTimestamptz || tKind tb == KTimestamptz
+              ivSide = tKind ta == KInterval || tKind tb == KInterval
+          when (tzSide && ivSide) $ do
+            let ivExpr = if tKind ta == KInterval then a else b
+            ive <- resolve r ivExpr Nothing
+            case exFolded ive of
+              Just v | DInterval iv <- vDatum v, ivMonths iv == 0 && ivDays iv == 0 -> pure ()
+              _ -> reject
+        _ -> pure ()
+      mapM_ go (children ex)
+
 validateIndexExpression :: Expr -> IO ()
 validateIndexExpression e = do
   case e of

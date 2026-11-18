@@ -316,7 +316,9 @@ patternCall r f = case fName f of
           forM_ ms $ \_ -> scalarInput m (fromIntegral (utf8Length tmpl))
           guard m
           let out = rebuild s tmpl ms 0
-          when (not (null ms)) $ scalarInput m (fromIntegral (utf8Length out)) >> guard m
+              size = toInteger (utf8Length out)
+          when (size > 0x3fffffff) $ throwIO (sqlError "54000" "requested length too large")
+          unless (null ms) $ scalarOutput m (fromInteger size) >> guard m
           let _ = allConst
           pure (vText out)
   "regexp_match" -> regexFn 2 3 (tArray tText) False $ \m p ci _ s _ -> do
@@ -481,7 +483,7 @@ patternCall r f = case fName f of
     capArray s p sl =
       let items = if pGroups p == 0 then [groupText s sl 0] else [groupText s sl k | k <- [1 .. pGroups p]]
        in Value (tArray tText) (DArray (SqlArr [length items] [1] [maybe (nullOf tText) vText x | x <- items]))
-    chargeArray m v = scalarInput m (payload v) >> guard m
+    chargeArray m v = scalarOutput m (payload v) >> guard m
     textArray pieces = Value (tArray tText) (DArray (if null pieces then SqlArr [] [] [] else SqlArr [length pieces] [1] (map vText pieces)))
 
 -- | The pieces between matches (regex.md §8c), degenerate matches ignored.
@@ -585,6 +587,7 @@ regexSrf name args = do
                       ms <- takeMatches m p a n 0 g (if g then maxBound else 1)
                       let arrs = [capArr s p sl | sl <- ms]
                       mapM_ (\v -> scalarInput m (payload v) >> guard m) arrs
+                      scalarReserve m (sum (map payload arrs))
                       pure arrs
                     else map vText <$> splitPieces m p ci s
                 let go [] = pure ()

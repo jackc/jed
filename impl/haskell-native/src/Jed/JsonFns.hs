@@ -723,6 +723,43 @@ jsonCall r f = case fName f of
             pure (quoteJsonString (fieldName fl) ++ ":" ++ img)
           pure (vJson ("{" ++ joinC ",\n " parts ++ "}"))
         else vJson <$> jsonImage m (head vs)
+  n | n `elem` ["json_build_array", "jsonb_build_array", "json_build_object", "jsonb_build_object"], [a] <- fArgs f, Unary "variadic" x <- unwrap a -> do
+    arr <- resolve r x Nothing
+    unless (tKind (exType arr) `elem` [KArray, KUnknown]) $ throwIO (typeMismatch "VARIADIC argument must be an array")
+    let isArray = n `elem` ["json_build_array", "jsonb_build_array"]
+        jsonb = take 5 n == "jsonb"
+        rt = if jsonb then tJsonb else tJson
+    pure . Just . (\e -> e {exNode = NCall n [arr]}) . mkExpr rt $ \m -> do
+      operation m
+      av <- exRun arr m
+      if isNull av
+        then pure (nullOf rt)
+        else do
+          let vs = case vDatum av of
+                DArray xs -> arrElems xs
+                _ -> []
+          chargeN m (fromIntegral (length vs) * costOperatorEval)
+          out <-
+            if isArray
+              then if jsonb then vJsonb . JArray <$> mapM (jsonbImage m) vs else (\ps -> vJson ("[" ++ joinC ", " ps ++ "]")) <$> mapM (jsonImage m) vs
+              else do
+                when (odd (length vs)) $ throwIO (sqlError "22023" "argument list must have even number of elements")
+                let pairs = pairUp vs
+                if jsonb
+                  then do
+                    ms <- forM (zip [0 :: Int ..] pairs) $ \(i, (k, v)) -> do
+                      when (isNull k) $ throwIO (sqlError "22023" ("argument " ++ show (2 * i + 1) ++ ": key must not be null"))
+                      (,) <$> jsonbKeyText m k <*> jsonbImage m v
+                    pure (vJsonb (canonicalJson (JObject ms)))
+                  else do
+                    parts <- forM pairs $ \(k, v) -> do
+                      when (isNull k) $ throwIO (sqlError "22004" "null value not allowed for object key")
+                      kt <- jsonbKeyText m k
+                      img <- jsonImage m v
+                      pure (quoteJsonString kt ++ " : " ++ img)
+                    pure (vJson ("{" ++ joinC ", " parts ++ "}"))
+          unless (exConstant arr) $ scalarInput m (payload out) >> guard m
+          pure out
   n | n `elem` ["json_build_array", "jsonb_build_array"] -> do
     args <- mapM (\a -> resolve r a Nothing >>= textUnknown a) (fArgs f)
     pure . Just $ builder (if n == "json_build_array" then tJson else tJsonb) args $ \m vs ->

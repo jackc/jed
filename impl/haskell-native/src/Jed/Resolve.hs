@@ -167,7 +167,7 @@ deriveCollationWith frame r syntax e
               then pure (exColl e)
               else do
                 cs <- forM kids $ \k0 -> do
-                  let k = case k0 of NamedArg _ v -> v; _ -> k0
+                  let k = case k0 of NamedArg _ v -> v; Unary "variadic" v -> v; _ -> k0
                   case lookup k frame of
                     Just c -> pure c
                     Nothing -> exColl <$> resolve r k Nothing
@@ -735,6 +735,8 @@ binaryWritten r op a b filterCtx = do
                 let ctx
                       | temporalStringContext a (exType y) = tInterval
                       | isNullLit a && tKind (exType y) == KInterval && op == "*" = tDecimal
+                      | op == "||" && isNullLit a && tKind (exType y) `notElem` [KArray, KJsonb, KBytea] = tText
+                      | op == "||" && isStrLit a && tKind (exType y) `notElem` [KArray, KJsonb, KBytea] = tText
                       | otherwise = exType y
                 x <- resolve r a (Just ctx)
                 pure (x, y)
@@ -744,6 +746,8 @@ binaryWritten r op a b filterCtx = do
                       | temporalStringContext b (exType x) = Just tInterval
                       | isNullLit b && tKind (exType x) == KInterval && (op == "*" || op == "/") = Just tDecimal
                       | op == "||" && tKind (exType x) == KArray && isNullLit b = Nothing
+                      | op == "||" && isNullLit b && tKind (exType x) `notElem` [KArray, KJsonb, KBytea] = Just tText
+                      | op == "||" && isStrLit b && tKind (exType x) `notElem` [KArray, KJsonb, KBytea] = Just tText
                       | op == "||" && tKind (exType x) == KArray && isAdaptable b = tElement (exType x)
                       | op == "-" && tKind (exType x) == KJsonb && isAdaptable b = if isIntegerLit b then Nothing else Just tText
                       | isNullLit b || isAdaptable b = Just (exType x)
@@ -776,6 +780,9 @@ binaryWritten r op a b filterCtx = do
                 Nothing -> arithmetic x y
     isParam (Param _) = True
     isParam _ = False
+    isStrLit e = case unwrap e of
+      Lit LString _ -> True
+      _ -> False
     temporalStringContext s sibling = op == "+" && tKind sibling `elem` [KTimestamp, KTimestamptz] && case s of Lit LString _ -> True; _ -> False
     comparison x y = do
       throwR (compatible (exType x) (exType y))
@@ -810,7 +817,26 @@ binaryWritten r op a b filterCtx = do
                           ">=" -> o /= LT
                           _ -> o /= EQ
       foldWith r e {exNode = if op `elem` ["is distinct from", "is not distinct from"] then NAdmitted (if op == "is distinct from" then "distinct" else "notdistinct") [x, y] else NCompare (if op == "!=" then "<>" else op) x y}
-    concatOp x y = do
+    concatOp x0 y0 = do
+      -- PostgreSQL's anynonarray || text / text || anynonarray: the non-text operand renders
+      -- through its ::text cast (string-functions.md §5)
+      let isText e = tKind (exType e) `elem` [KText, KUnknown]
+          textCast e
+            | tKind (exType e) == KUnknown = pure (constExpr (nullOf tText)) {exConstant = True}
+            | isText e || tKind (exType e) == KBytea && not (isText x0 || isText y0) = pure e
+            | isComposite (exType e) || tKind (exType e) == KRange = throwIO (featureNotSupported ("cannot concatenate " ++ typeName (exType e)))
+            | otherwise =
+                pure
+                  (mkExpr tText $ \m -> do
+                      operation m
+                      v <- exRun e m
+                      if isNull v then pure (nullOf tText) else castValue (Just m) v tText)
+                    {exConstant = exConstant e}
+          eitherText = isText x0 || isText y0
+      (x, y) <-
+        if eitherText && not (tKind (exType x0) == KText && tKind (exType y0) == KText) && tKind (exType x0) /= KArray && tKind (exType y0) /= KArray
+          then (,) <$> textCast x0 <*> textCast y0
+          else pure (x0, y0)
       let bytes = tKind (exType x) == KBytea && tKind (exType y) == KBytea
       unless (bytes || (tKind (exType x) == KText && tKind (exType y) == KText)) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))

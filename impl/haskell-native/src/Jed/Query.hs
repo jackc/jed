@@ -54,6 +54,7 @@ import Jed.JsonCore (parseJson)
 import Jed.JsonTypes (Json (..))
 import Jed.TemporalOps (temporalOp, temporalCall, negInterval)
 import Jed.Patterns (patternBinary, patternCall, regexSrf)
+import Jed.TextBuild (textBuildCall)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -199,7 +200,11 @@ baseHooks ctx h =
                       Just e -> pure (Just e)
                       Nothing -> do
                         pc <- patternCall r f
-                        maybe (hkCall h r f) (pure . Just) pc
+                        case pc of
+                          Just e -> pure (Just e)
+                          Nothing -> do
+                            tb <- textBuildCall r f
+                            maybe (hkCall h r f) (pure . Just) tb
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)
