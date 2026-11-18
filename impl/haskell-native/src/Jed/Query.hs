@@ -945,7 +945,8 @@ evalBound m (Just e) d st = do
       pure n
 
 planSelect :: QCtx -> Select -> IO Plan
-planSelect ctx sel = do
+planSelect ctx sel0 = do
+  sel <- pushIntoBodies ctx sel0
   frame <- newFrame
   multi <- case flattenFrom (selFrom sel) of
     Just (leaves, edges) | length leaves >= 2 -> Just <$> planMultiFrom ctx frame leaves edges
@@ -1445,7 +1446,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         Just jc -> Just (pipelineAbove (chNode jc) joinShape (chPkOrdered jc) (if chPkOrdered jc then Nothing else topKFor OrdNone joinShape) (whereContradiction wh))
         Nothing -> case phys of
           Just ph -> Just (estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo))
-          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False (topKFor OrdNone joinShape {shWhere = wh}) (whereContradiction wh)) (relNode rel)
+          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False (topKFor OrdNone joinShape {shWhere = wh}) (whereContradiction wh)) (fmap (wrapSingle ctx (selFrom sel)) (relNode rel))
       elided = case (joinChoice, phys) of
         (Just jc, _) -> if chPkOrdered jc then Just False else Nothing
         (_, Just ph) -> case phOrder ph of
@@ -1955,7 +1956,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         Just jc -> Just (pipelineAbove (chNode jc) joinShape False Nothing (whereContradiction wh))
         Nothing -> case phys of
           Just ph -> Just (estimatePipeline ph (maybe undefined (\(sh, _, _) -> sh) physInfo))
-          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False Nothing (whereContradiction wh)) (relNode rel)
+          Nothing -> fmap (\n -> pipelineAbove n joinShape {shWhere = wh} False Nothing (whereContradiction wh)) (fmap (wrapSingle ctx (selFrom sel)) (relNode rel))
       aggSource m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph False (tableRowValues t) m sink
@@ -2712,3 +2713,226 @@ defaultText = \case
     | isNull v -> Nothing
     | isInteger (vType v) || tKind (vType v) `elem` [KDecimal, KBool] -> Just (renderValue utcZone v)
     | otherwise -> Just ("'" ++ concatMap (\ch -> if ch == '\'' then "''" else [ch]) (renderValue utcZone v) ++ "'")
+
+-- Body pushdown (planner.md §3.2 body form) --------------------------------------------------------
+
+-- | Move each pushdown-safe WHERE conjunct over pushable output columns of one derived FROM item
+-- into that item's body, which is then planned from its syntax with the extended WHERE.
+pushIntoBodies :: QCtx -> Select -> IO Select
+pushIntoBodies ctx sel = case selWhere sel of
+  Nothing -> pure sel
+  Just w -> do
+    let items = fromItems (selFrom sel)
+        nullable = nullableItems (selFrom sel)
+    -- every FROM relation's label and output names (unknown names block unqualified matches)
+    infos <- forM items $ \f -> do
+      names <- outputNamesOf f
+      pure (f, labelOf f, names)
+    let cs = conjuncts w
+    (moved, kept) <- foldM (\(mv, kp) c -> do
+        target <- pure (pushTarget infos nullable c)
+        case target of
+          Just (f, mapping) -> pure (mv ++ [(f, c, mapping)], kp)
+          Nothing -> pure (mv, kp ++ [c])) ([], []) cs
+    if null moved
+      then pure sel
+      else do
+        let rewriteFrom f = case f of
+              FDerived st alias cols lat ->
+                let mine = [(c, mp) | (f', c, mp) <- moved, sameItem f' f]
+                 in FDerived (foldl (\b (c, mp) -> pushInto b c mp) st mine) alias cols lat
+              FJoin l r k on u n -> FJoin (rewriteFrom l) (rewriteFrom r) k on u n
+              FGrouped inner a cl -> FGrouped (rewriteFrom inner) a cl
+              other -> other
+        pure sel {selFrom = map rewriteFrom (selFrom sel), selWhere = if null kept then Nothing else Just (foldl1 (Binary "and") kept)}
+  where
+    fromItems = concatMap leaves
+    leaves f = case f of
+      FJoin l r _ _ _ _ -> leaves l ++ leaves r
+      FGrouped inner _ _ -> leaves inner
+      other -> [other]
+    nullableItems fs = concatMap (nullIn False) fs
+    nullIn under f = case f of
+      FJoin l r k _ _ _ ->
+        nullIn (under || k `elem` ["right", "full"]) l ++ nullIn (under || k `elem` ["left", "full"]) r
+      FGrouped inner _ _ -> nullIn under inner
+      other -> [labelOf other | under]
+    labelOf f = case f of
+      FTable qn alias _ -> Just (fromMaybe (last qn) alias)
+      FDerived _ alias _ _ -> alias
+      FFunction fc alias _ _ _ -> Just (fromMaybe (fName fc) alias)
+      _ -> Nothing
+    sameItem a b = case (a, b) of
+      (FDerived _ x _ _, FDerived _ y _ _) -> x == y
+      _ -> False
+    outputNamesOf f = case f of
+      FTable qn _ cols -> case lookupTable (qcSnapshot ctx) (last qn) of
+        Just t -> pure (Just (cols ++ drop (length cols) (map colName (tblColumns t))))
+        Nothing -> case M.lookup (last qn) (qcCtes ctx) of
+          Just d -> pure (Just (cols ++ drop (length cols) (cdNames d)))
+          Nothing -> case M.lookup (last qn) (snViews (qcSnapshot ctx)) of
+            Just v -> pure (Just (cols ++ drop (length cols) (map vcName (viewColumns v))))
+            Nothing -> pure Nothing
+      FDerived st _ cols _ -> pure (fmap (\ns -> cols ++ drop (length cols) ns) (syntaxOutputs st))
+      _ -> pure Nothing
+    bodyOutputs st = map fst <$> bodyColumns st
+    -- the body's output names with, per column, its pushable source expression per SELECT arm
+    bodyColumns st = do
+      p <- planStatement ctx {qcOuter = Nothing} st
+      pure (zip (plNames p) (plTypes p))
+    pushTarget infos nullable c
+      | not (safeConjunct c) = Nothing
+      | otherwise =
+          let refs = columnRefs c
+              owners = [owner infos ref | ref <- refs]
+           in case owners of
+                [] -> Nothing
+                (Just (f, lab) : _)
+                  | all (== Just (f, lab)) (map (fmap (\(x, y) -> (x, y))) owners) && isDerived f && lab `notElem` nullable ->
+                      fmap (\mp -> (f, mp)) (pushableMapping f [nm | (_, nm) <- refs])
+                _ -> Nothing
+    isDerived f = case f of
+      FDerived _ _ _ lat -> not lat
+      _ -> False
+    owner infos (q, nm) = case q of
+      Just qual -> case [(f, l) | (f, Just l, _) <- infos, l == qual] of
+        [(f, l)] -> Just (f, Just l)
+        _ -> Nothing
+      Nothing -> case [(f, l) | (f, l, Just ns) <- infos, nm `elem` ns] of
+        [(f, l)] | all (\(_, _, ns) -> maybe False (const True) ns) infos -> Just (f, l)
+        _ -> Nothing
+    -- output names referenced → the body's bare source column per arm
+    pushableMapping f names = case f of
+      FDerived st _ cols _ -> do
+        let outNames = cols
+        arms <- armMappings st
+        let resolveName nm = case lookup nm (zip (renamedOutputs st outNames) [0 :: Int ..]) of
+              Just j -> Just j
+              Nothing -> Nothing
+        js <- mapM resolveName names
+        mapM_ (\j -> mapM_ (\arm -> if j < length arm && isJust (arm !! j) then Just () else Nothing) arms) js
+        Just (zip names js)
+      _ -> Nothing
+    renamedOutputs st cols = cols ++ drop (length cols) (fromMaybe [] (syntaxOutputs st))
+    -- per SELECT arm, per output column, the bare pushable source (Nothing blocks the column)
+    armMappings st = case st of
+      SSelect s
+        | bodyPushable s, Just its <- expandBodyStars s -> Just [map (pushableItem s) its]
+        | otherwise -> Nothing
+      SSetOp a b _ _ -> (++) <$> armMappings a <*> armMappings b
+      _ -> Nothing
+    bodyPushable s =
+      isNothing (selLimit s) && isNothing (selOffset s) && null (selDistinctOn s)
+        && groupingOk s
+    isStar e = case e of
+      Star _ -> True
+      _ -> False
+    groupingOk s
+      | null (selGroup s) = null (concatMap (collectAggregates . itemExpr) (selItems s)) && isNothing (selHaving s) && not (selHasGroup s)
+      | otherwise = all plainKey (selGroup s)
+    plainKey g = case g of
+      Call f -> take 1 (fName f) /= "$"
+      _ -> True
+    -- a body's `*` expands to its FROM items' columns, each a bare qualified column
+    expandBodyStars s = fmap concat . forM' (selItems s) $ \it -> case itemExpr it of
+      Star [] -> concat <$> mapM starOf (leavesB (selFrom s))
+      Star q -> concat <$> mapM starOf [f | f <- leavesB (selFrom s), labelOf f == Just (last q)]
+      _ -> Just [it]
+    forM' xs g = mapM g xs
+    leavesB = concatMap leaves
+    starOf f = case (labelOf f, outputNamesPure f) of
+      (Just l, Just ns) -> Just [Item (ColName [l, n]) Nothing | n <- ns]
+      _ -> Nothing
+    outputNamesPure f = case f of
+      FTable qn _ cols -> case lookupTable (qcSnapshot ctx) (last qn) of
+        Just t -> Just (cols ++ drop (length cols) (map colName (tblColumns t)))
+        Nothing -> Nothing
+      FDerived st _ cols _ -> fmap (\ns -> cols ++ drop (length cols) ns) (syntaxOutputs st)
+      _ -> Nothing
+    syntaxOutputs st = case st of
+      SSelect s -> fmap (map (\it -> fromMaybe (outputName (itemExpr it)) (itemAlias it))) (expandBodyStars s)
+      SSetOp a _ _ _ -> syntaxOutputs a
+      _ -> Nothing
+    pushableItem s it = case itemExpr it of
+      e@(ColName _)
+        | not (null (selGroup s)) && e `notElem` selGroup s -> Nothing
+        | not (windowsPartitionBy s e) -> Nothing
+        | otherwise -> Just e
+      _ -> Nothing
+    windowsPartitionBy s e =
+      let calls = concatMap (collectWindowCalls . itemExpr) (selItems s)
+          specOf c = case c of
+            WindowCall _ (Just sp) _ -> Just sp
+            WindowCall _ Nothing (Just n) -> lookup n (selWindows s)
+            _ -> Nothing
+       in all (\c -> maybe False (\sp -> e `elem` wsPartition sp) (specOf c)) calls
+    pushInto st c mapping = case st of
+      SSelect s -> SSelect s {selWhere = Just (maybe (substitute' s c) (\w -> Binary "and" w (substitute' s c)) (selWhere s))}
+      SSetOp a b k al -> SSetOp (pushInto a c mapping) (pushInto b c mapping) k al
+      other -> other
+      where
+        substitute' s e =
+          let its = fromMaybe (selItems s) (expandBodyStars s)
+           in replaceCols (\(_, nm) -> case lookup nm mapping of
+                Just j | j < length its -> Just (itemExpr (its !! j))
+                _ -> Nothing) e
+
+-- | A conjunct the safe gate admits (planner.md §3.5): AND/OR/NOT over comparisons, null tests,
+-- IS [NOT] DISTINCT FROM and LIKE with a literal pattern, over bare columns, literals, parameters and
+-- literal casts.
+safeConjunct :: Expr -> Bool
+safeConjunct e = case e of
+  Paren x -> safeConjunct x
+  Binary op a b
+    | op `elem` ["and", "or"] -> safeConjunct a && safeConjunct b
+    | op `elem` ["=", "<>", "!=", "<", "<=", ">", ">=", "is distinct from", "is not distinct from"] -> value a && value b && hasCol
+    | op `elem` ["like", "not like", "ilike", "not ilike"] -> value a && literalPattern b && hasCol
+  Unary op x
+    | op == "not" -> safeConjunct x
+    | op `elem` ["is null", "is not null", "is true", "is false", "is not true", "is not false", "is unknown", "is not unknown"] -> value x
+  ColName _ -> True
+  _ -> False
+  where
+    hasCol = not (null (columnRefs e))
+    value x = case x of
+      ColName _ -> True
+      Lit _ _ -> True
+      Param _ -> True
+      Paren y -> value y
+      Cast (Lit _ _) _ -> True
+      _ -> False
+    literalPattern x = case x of
+      Lit LString t -> take 1 (reverse t) /= "\\"
+      _ -> False
+
+-- | (qualifier, name) of every column reference in an expression syntax.
+columnRefs :: Expr -> [(Maybe Name, Name)]
+columnRefs e = case e of
+  ColName [n] -> [(Nothing, n)]
+  ColName ps | length ps >= 2 -> [(Just (last (init ps)), last ps)]
+  Subquery _ -> [(Just "$subquery", "$")]
+  Exists _ -> [(Just "$subquery", "$")]
+  _ -> concatMap columnRefs (children e)
+
+-- | Replace column references by the given syntax.
+replaceCols :: ((Maybe Name, Name) -> Maybe Expr) -> Expr -> Expr
+replaceCols f e = case e of
+  ColName [n] -> fromMaybe e (f (Nothing, n))
+  ColName ps | length ps >= 2 -> fromMaybe e (f (Just (last (init ps)), last ps))
+  Binary op a b -> Binary op (replaceCols f a) (replaceCols f b)
+  Unary op x -> Unary op (replaceCols f x)
+  Paren x -> Paren (replaceCols f x)
+  Cast x t -> Cast (replaceCols f x) t
+  _ -> e
+
+catchSql :: IO a -> (SqlError -> IO a) -> IO a
+catchSql = catch
+
+-- | A single derived / view / CTE FROM item shows its body under its own node (explain.md §5).
+wrapSingle :: QCtx -> [From] -> ENode -> ENode
+wrapSingle ctx fs body = case fs of
+  [FDerived _ alias _ _] -> ENode (maybe "Subquery" ("Subquery " ++) alias) "-" (enEst body) [body]
+  [FTable qn alias _]
+    | length qn == 1 && M.member (last qn) (qcCtes ctx) -> ENode ("CTE Scan " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
+    | M.member (last qn) (snViews (qcSnapshot ctx)) -> ENode ("Subquery " ++ fromMaybe (last qn) alias) "-" (enEst body) [body]
+  _ -> body
