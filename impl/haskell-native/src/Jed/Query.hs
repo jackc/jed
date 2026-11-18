@@ -64,6 +64,7 @@ import Jed.Patterns (patternBinary, patternCall, regexSrf)
 import Jed.TextBuild (textBuildCall)
 import Jed.RangeFns (rangeCall, rangeBinary, rangeArith)
 import Jed.JsonPathEval (pathBinary, pathCall, pathSrf)
+import Jed.Statistics (averageWidth)
 import Jed.SqlJson (jsonSqlCall, ResolvedBehavior (..), resolvePassing, passingItems, resolveBehavior, applyBehavior, contextJson, isSqlJsonError, jsonColumnValue)
 import Jed.JsonPathEval (PathRun (..), runPath, chargeCompile)
 import qualified Jed.JsonPathEval as JPE
@@ -3352,6 +3353,23 @@ catalogRelation name
             , vBool (viewFlags v .&. 1 /= 0), vBool (viewFlags v .&. 2 /= 0)
             ]
           | v <- views
+          ]
+        "jed_statistics" -> pure . pure $
+          [ [ vText (tblName t)
+            , vText (colName (tblColumns t !! o))
+            , vInt tI64 (csAnalyzed f)
+            , vBool (csStale f)
+            , vInt tI64 (csNulls f)
+            , maybe (nullOf tI64) (vInt tI64) (csDistinct f)
+            , vInt tI64 (fromIntegral (csSampleRows f))
+            , maybe (nullOf tI64) (vInt tI64) (averageWidth f)
+            , vInt tI32 (fromIntegral (length (csMcv f)))
+            , vInt tI32 (fromIntegral (length (csHistogram f)))
+            , maybe (nullOf tI32) (vInt tI32 . fromIntegral . length . tsEntries) (csTerms f)
+            ]
+          | t <- tables
+          , (o, f) <- M.toAscList (tblStats t)
+          , o < length (tblColumns t)
           ]
         _ -> pure (pure [])
   where

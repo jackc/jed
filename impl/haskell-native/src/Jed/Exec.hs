@@ -8,7 +8,9 @@ module Jed.Exec
   , newTxState
   ) where
 
-import Control.Exception (SomeException, catch, throwIO)
+import Control.Exception (SomeException, catch, evaluate, throwIO)
+import System.Mem.StableName (makeStableName)
+import Jed.Statistics (collectColumn)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -97,7 +99,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         pure out
   where
     run ctx base = case stmt of
-      SWith recursive ctes primary | any (dmlBody . cteBody) ctes -> withStatement ctx base recursive ctes primary
+      SWith recursive ctes primary | any (dmlBody . cteBody) ctes -> withStatement ctx base recursive ctes primary >>= stale base
       _ | isQueryStatement stmt -> do
         p <- planStatement ctx stmt
         runInits ctx meter
@@ -107,11 +109,11 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SCreateTable {ctQuery = Just _} -> createTableAs ctx base stmt
       SCreateTable {} -> (,) noRows <$> createTable ctx base stmt
       SDropTable names ifExists cascade -> (,) noRows <$> dropTables base names ifExists cascade
-      SInsert {} -> insert ctx base stmt
-      SUpdate {} -> update ctx base stmt
-      SDelete {} -> delete ctx base stmt
-      SMerge {} -> merge ctx base stmt
-      SWith recursive ctes primary -> withStatement ctx base recursive ctes primary
+      SInsert {} -> insert ctx base stmt >>= stale base
+      SUpdate {} -> update ctx base stmt >>= stale base
+      SDelete {} -> delete ctx base stmt >>= stale base
+      SMerge {} -> merge ctx base stmt >>= stale base
+      SWith recursive ctes primary -> withStatement ctx base recursive ctes primary >>= stale base
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
       SAlterTable qn ifExists actions viewOnly -> (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
       SCreateView {} -> (,) noRows <$> createView ctx base stmt
@@ -122,6 +124,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
       SDropIndex names ifExists cascade -> (,) noRows <$> dropIndexes base names ifExists cascade
+      SAnalyze qn cols -> (,) noRows <$> analyzeTable ctx base qn cols
       SReindex target name conc -> do
         inBlock <- isJust <$> readIORef (txWorking tx)
         when inBlock $ do
@@ -130,6 +133,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         (,) noRows <$> reindex ctx base target name conc
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
+    stale b (res, snap') = (,) res <$> markStale b snap'
 
 -- | A WITH with data-modifying parts (writable-cte.md): data-modifying CTEs run first, in list
 -- order, each to completion on the working snapshot, their RETURNING rows buffered; query CTEs and
@@ -351,7 +355,7 @@ createTableAs ctx snap st = do
         storable t
         when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
         pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
-      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] []
+      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty
       let snap1 = putTable t (maybe snap snd preRun)
       if not (ctWithData st)
         then pure (ExecResult [] [] [], snap1)
@@ -433,7 +437,7 @@ createTable ctx snap st = do
           types = map colType cols'
       forM_ pk $ \o -> unless (keyable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
       let snap = snap1
-          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] []
+          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty
       -- UNIQUE constraints become unique indexes (constraints.md §5)
       tbl1 <-
         foldM
@@ -902,7 +906,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
                     ownFks = [ fk {fkLocal = map sh (fkLocal fk), fkReferenced = if fkParent fk == tname then map sh (fkReferenced fk) else fkReferenced fk}
                              | fk <- tblForeignKeys t, i `notElem` fkLocal fk, (tname, fkName fk) `notElem` dropped ]
                     snapF = snap {snTables = M.map (\c -> if tblName c == tname then c else c {tblForeignKeys = [if fkParent fk == tname then fk {fkReferenced = map sh (fkReferenced fk)} else fk | fk <- tblForeignKeys c, (tblName c, fkName fk) `notElem` dropped]}) (snTables snap)}
-                t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
+                t' <- rewriteTable t {tblIndexes = ixs, tblChecks = checks, tblForeignKeys = ownFks, tblStats = M.empty} cols' pk' (\vs -> pure (take i vs ++ drop (i + 1) vs))
                 snapV0 <- if null dependents then pure snapF else dropViews snapF dependents False True
                 snapV <- rewriteDependents snapV0 (0, tname) (dropColumnEntryIn tname i)
                 pure (putTable t' {tblUnique = [[if o > i then o - 1 else o | o <- u] | u <- tblUnique t, i `notElem` u]} snapV {snSequences = seqs}, tname)
@@ -929,7 +933,7 @@ alterTable ctx snap0 name ifExists actions viewOnly
               pure (\vs -> castValue (Just m) (vs !! i) newT)
           let cols' = [if j == i then c {colType = newT} else c | (j, c) <- zip [0 ..] cols]
               ixs = [ix {ixKeys = [if ikColumn k == i then k {ikType = newT} else k | k <- ixKeys ix]} | ix <- tblIndexes t]
-          t' <- rewriteTable t {tblIndexes = ixs} cols' (tblPrimaryKey t) (\vs -> do
+          t' <- rewriteTable t {tblIndexes = ixs, tblStats = M.empty} cols' (tblPrimaryKey t) (\vs -> do
             v <- conv vs
             pure (take i vs ++ [v] ++ drop (i + 1) vs))
           -- the end state re-validates every CHECK and rebuilds the indexes over one scan
@@ -2106,6 +2110,49 @@ immutableCheck r what e0 = go e0
         _ -> pure ()
       mapM_ go (children ex)
 
+-- ANALYZE (statistics.md) ---------------------------------------------------------------------------
+
+-- | `ANALYZE t [(cols)]`: collect each requested column's facts in order and replace them (§1, §4).
+analyzeTable :: QCtx -> Snapshot -> QName -> [Name] -> IO Snapshot
+analyzeTable ctx snap qn cols = do
+  let name = last qn
+  when (length qn > 1 && head qn `notElem` ["main", "temp"]) $ throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
+  when (name `elem` catalogNames) $ throwIO (sqlError "42809" ("cannot modify system relation \"" ++ name ++ "\""))
+  case lookupTable snap name of
+    Nothing
+      | M.member name (snViews snap) -> pure snap
+      | otherwise -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
+    Just t -> do
+      forM_ (zip [0 :: Int ..] cols) $ \(i, c) -> when (c `elem` take i cols) $ throwIO (sqlError "42701" ("column \"" ++ c ++ "\" of relation \"" ++ name ++ "\" appears more than once"))
+      ords <-
+        if null cols
+          then pure [0 .. length (tblColumns t) - 1]
+          else forM cols $ \c -> maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ name ++ "\" does not exist"))) pure (tableColumnIndex t c)
+      facts <- forM ords $ \o -> (,) o <$> collectColumn (qcMeter ctx) (tableRowValues t) t o
+      pure (putTable t {tblStats = M.union (M.fromList facts) (tblStats t)} snap)
+
+-- | A DML statement marks the facts of every table whose rows it changed stale (§2).
+markStale :: Snapshot -> Snapshot -> IO Snapshot
+markStale before after = do
+  tables <- forM (M.toList (snTables after)) $ \(n, t) ->
+    if M.null (tblStats t) || all csStale (M.elems (tblStats t))
+      then pure (n, t)
+      else case M.lookup n (snTables before) of
+        Just t0 -> do
+          same <- sameRows (tblRows t0) (tblRows t)
+          pure (n, if same then t else t {tblStats = M.map (\f -> f {csStale = True}) (tblStats t)})
+        Nothing -> pure (n, t)
+  pure after {snTables = M.fromList tables}
+  where
+    sameRows a b
+      | treeSize a /= treeSize b = pure False
+      | otherwise = do
+          ra <- evaluate (tRoot a)
+          rb <- evaluate (tRoot b)
+          na <- makeStableName ra
+          nb <- makeStableName rb
+          pure (na == nb)
+
 -- Generated columns (generated-columns.md) ---------------------------------------------------------
 
 -- | Admit each column's GENERATED ALWAYS AS (expr) STORED clause (§1, §2): STORED only, no DEFAULT,
@@ -2128,7 +2175,7 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
       generationWalk ex
       forM_ (columnNamesIn ex) $ \n -> when (n `elem` genNames) $
         throwIO (sqlError "42P17" ("cannot use generated column \"" ++ n ++ "\" in column generation expression"))
-      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] []
+      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] [] M.empty
       frame <- newFrame
       r <- newResolver [] (tableBindings prov Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
       _ <- resolveAssignment r ex (colType c) `catch` \(e :: SqlError) ->

@@ -7,6 +7,8 @@ module Jed.Catalog
   , Index (..)
   , ForeignKey (..)
   , Table (..)
+  , ColumnStats (..)
+  , TermStats (..)
   , Sequence (..)
   , View (..)
   , ViewColumn (..)
@@ -22,6 +24,8 @@ module Jed.Catalog
   , DefaultValue (..)
   ) where
 
+import qualified Data.ByteString as B
+import Data.Int (Int64)
 import qualified Data.Map.Strict as M
 import Jed.Ast (Expr, Name, Statement)
 import Jed.Expr
@@ -85,7 +89,25 @@ data Table = Table
   , tblChecks :: [Check]
   , tblIndexes :: [Index]
   , tblForeignKeys :: [ForeignKey]
+  , tblStats :: M.Map Int ColumnStats -- ^ ANALYZE facts per column ordinal (statistics.md §2)
   }
+
+-- | One column's ANALYZE facts (statistics.md §2).
+data ColumnStats = ColumnStats
+  { csAnalyzed :: Int64
+  , csStale :: Bool
+  , csNulls :: Int64
+  , csWidth :: Int64
+  , csDistinct :: Maybe Int64
+  , csSampleRows :: Int
+  , csSampleNonNull :: Int
+  , csMcv :: [(Value, B.ByteString, Int)] -- ^ value, comparison key, sample frequency
+  , csHistogram :: [(Value, B.ByteString)]
+  , csTerms :: Maybe TermStats
+  }
+
+-- | A term-eligible column's GIN term facts (statistics.md §4.5).
+data TermStats = TermStats {tsOccurrences :: Int64, tsUntracked :: Int64, tsEntries :: [(B.ByteString, Int64)]}
 
 data Sequence = Sequence
   { seqName :: Name
