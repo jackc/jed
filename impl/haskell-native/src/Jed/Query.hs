@@ -36,7 +36,7 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
-import Data.List (elemIndex, find, findIndex, intercalate, isPrefixOf, nub, sortBy, sortOn)
+import Data.List (elemIndex, find, findIndex, intercalate, isPrefixOf, nub, sortBy, sortOn, zip4)
 import Data.Bits ((.&.), (.|.), xor)
 import Jed.Utf8 (encode, utf8Length)
 import Jed.Zone (utcZone)
@@ -744,7 +744,8 @@ planFrom ctx from = case from of
             when (length cols > n) $ throwIO (sqlError "42P10" "view has fewer columns than aliases specified")
             -- a frozen star list: columns added to a base table later stay out of the view
             let run m sink = plRun p m (\row -> sink (take n row))
-            pure (Rel [(binding [label] nm t') {bColl = collAsColumn c} | (nm, t', c) <- zip3 names (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
+            -- a whole-row reference keeps the view's own column names as its fields
+            pure (Rel [(binding [label] nm t') {bColl = collAsColumn c, bWholeName = orig} | (nm, orig, t', c) <- zip4 names names0 (take n (plTypes p)) (plColls p)] run Nothing [label] (plExplain p) IS.empty)
           Nothing -> throwIO (undefinedTable ("relation \"" ++ name ++ "\" does not exist"))
   FDerived st alias cols lat -> do
     p <- planStatement ctx st
@@ -1040,14 +1041,18 @@ expandItemsIn froms bs items = concat <$> mapM expand items
         when (null bs) $ throwIO (syntaxError "SELECT * with no tables specified is not valid")
         -- a USING / NATURAL merged column (one whose other copy is hidden) is referenced bare
         let merged b = not (bQualifiedOnly b) && any (\x -> bQualifiedOnly x && bName x == bName b && bQualifier x /= bQualifier b && not (null (bQualifier x)) && take 1 (head (bQualifier x)) /= "$") bs
-        pure [Item (if merged b then ColName [bName b] else slotRef i b) Nothing | (i, b) <- zip [0 ..] bs, visibleStar b]
+        pure [if merged b then Item (ColName [bName b]) Nothing else positional i b | (i, b) <- zip [0 ..] bs, visibleStar b]
       Star q -> do
         let ms = [(i, b) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == last q]
         when (null ms) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
-        pure [Item (slotRef i b) Nothing | (i, b) <- ms]
+        pure [positional i b | (i, b) <- ms]
       _ -> pure [it]
     visibleStar b = not (bQualifiedOnly b && bName b `elem` map bName [x | x <- bs, not (bQualifiedOnly x)])
     slotRef _ b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
+    -- a column whose qualified name is shared (an alias list `x (p, p)`) is referenced by position
+    positional i b
+      | length [x | x <- bs, bName x == bName b, bQualifier x == bQualifier b] > 1 = Item (ColName ["$slot", show (i :: Int)]) (Just (bName b))
+      | otherwise = Item (slotRef i b) Nothing
 
 -- | Expand a composite `(expr).*` select item into one item per field (grammar.md §8).
 expandRows :: Resolver -> [Item] -> IO [Item]
@@ -2808,15 +2813,15 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
         (b : _) -> Just b
         [] -> Nothing
       aggBindings = [(binding ["$agg"] ("a" ++ show i) (agType s)) {bQualifiedOnly = True} | (i, s) <- zip [0 :: Int ..] specs]
-      isColNameE (ColName _) = True
+      -- a column-name key that binds a column (a whole-row name is an expression key)
+      isColNameE (ColName parts) = isJust (findBinding parts)
       isColNameE _ = False
       groupingBindings = [(binding ["$grouping"] ("g" ++ show i) tI32) {bQualifiedOnly = True} | (i, _) <- zip [0 :: Int ..] groupingCalls]
       subTable =
         [(c, ColName ["$grouping", "g" ++ show i]) | (i, c) <- zip [0 :: Int ..] groupingCalls]
           ++ [(a, ColName ["$agg", "a" ++ show i]) | (i, a) <- zip [0 :: Int ..] aggList]
           ++ [(g, ColName ["$group", "k" ++ show i]) | (i, g) <- zip [0 :: Int ..] groupExprs, not (isColName g)]
-      isColName (ColName _) = True
-      isColName _ = False
+      isColName = isColNameE
   gframe <- newFrame
   dr0 <- newResolver (qcArgs ctx) keyBindings gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   let dr = dr0 {rGrouped = rBindings r}

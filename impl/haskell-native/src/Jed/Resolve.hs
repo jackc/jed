@@ -409,6 +409,11 @@ lookupName r parts = do
 
 lookup' :: Resolver -> [Name] -> Bool -> IO (Maybe Expression)
 lookup' r parts wholeRow
+  -- `*` expansion's positional reference to one of several same-named columns
+  | ["$slot", k] <- parts, [(i, "")] <- reads k, i < length (rBindings r) = do
+      let b = rBindings r !! i
+      markTouched r i
+      pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
   | (length parts == 1 && (head parts `elem` rExcludedNames r || Just (head parts) == rExcludedAlias r))
       || (length parts > 1 && Just (parts !! (length parts - 2)) == rExcludedAlias r) =
       pure Nothing

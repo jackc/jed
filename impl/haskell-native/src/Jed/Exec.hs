@@ -1494,6 +1494,10 @@ createView ctx snap st = do
       starLog <- newIORef []
       p <- planStatement ctx {qcStars = Just starLog} (cvQuery st)
       deps <- nub . reverse <$> readIORef (qcDeps ctx)
+      -- duplicate output columns are 42701 before any `*` freezing
+      let names0 = [if i < length (cvColumns st) then cvColumns st !! i else plNames p !! i | i <- [0 .. length (plTypes p) - 1]]
+      when (length (cvColumns st) <= length (plTypes p)) $
+        forM_ (zip [0 :: Int ..] names0) $ \(i, n) -> when (n `elem` take i names0) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
       -- freeze `*` in the stored text, then verify the expanded body plans to the same columns (§5)
       expansions <- readIORef starLog
       (definition, query) <- case freezeStars (cvDefinition st) expansions of
@@ -2226,6 +2230,7 @@ createIndex ctx snap st = do
             ColName _ -> throwIO (syntaxError "qualified index column")
             _ -> do
               validateIndexExpression syntax
+              noWholeRow t syntax
               e <- resolve r syntax Nothing
               immutableCheck r "expression" syntax
               pure (-1, e)
@@ -2260,6 +2265,7 @@ createIndex ctx snap st = do
   when (gist && isJust (ciWhere st)) $ throwIO (featureNotSupported "a partial (WHERE) gist index is not supported yet")
   predicate <- forM (ciWhere st) $ \w -> do
     validateIndexExpression (unwrap w)
+    noWholeRow t (unwrap w)
     e <- resolve r w (Just tBool)
     when (exType e /= tBool) $ throwIO (typeMismatch "index predicate must be boolean")
     immutableCheck r "predicate" (unwrap w)
@@ -2578,6 +2584,13 @@ generatedInsertCheck t st targets viewDefs =
             [] -> False) (insRows st)
         viaView = isJust (lookup i viewDefs) && (isNothing pos || not supplied)
     when (supplied || viaView) $ throwIO (sqlError "428C9" ("cannot insert a non-DEFAULT value into column \"" ++ colName c ++ "\""))
+
+-- | A persisted index expression or predicate may not hold a whole-row reference (its
+-- dependencies are the columns it names; ADD COLUMN would change the value): 0A000.
+noWholeRow :: Table -> Expr -> IO ()
+noWholeRow t e = case unwrap e of
+  ColName [n] | n == tblName t, isNothing (tableColumnIndex t n) -> throwIO (featureNotSupported "index expressions and predicates cannot contain whole-row variables")
+  x -> mapM_ (noWholeRow t) (children x)
 
 validateIndexExpression :: Expr -> IO ()
 validateIndexExpression e = do
