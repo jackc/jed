@@ -35,6 +35,8 @@ module Jed.Meter
   , atStage
   , profiledMeter
   , firstRun
+  , traceBinding
+  , withBindTrace
   ) where
 
 import Control.Exception (finally, throwIO)
@@ -76,6 +78,7 @@ data Meter = Meter
   , mStage :: IORef (Maybe Probe) -- ^ EXPLAIN ANALYZE: the plan node charges are attributed to (explain.md §3)
   , mAffected :: IORef Int64 -- ^ rows a DML statement affected
   , mFrozen :: IORef Int -- ^ > 0: stage switches are ignored (a plan's repeated execution, explain.md §3)
+  , mBindTrace :: IORef (Maybe [String]) -- ^ view re-validation: every column binding resolved (views.md §8)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -99,6 +102,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef Nothing
     <*> newIORef 0
     <*> newIORef 0
+    <*> newIORef Nothing
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 
@@ -252,6 +256,20 @@ firstRun ran src m sink = do
             r <- sink row
             modifyIORef' (mFrozen m) (+ 1)
             pure r) `finally` modifyIORef' (mFrozen m) (subtract 1)
+
+-- | Record one name binding while a view is re-planned for re-validation.
+traceBinding :: Meter -> String -> IO ()
+traceBinding m s = modifyIORef' (mBindTrace m) (fmap (s :))
+
+-- | Run a planning action recording its name bindings in order.
+withBindTrace :: Meter -> IO a -> IO (a, [String])
+withBindTrace m act = do
+  old <- readIORef (mBindTrace m)
+  writeIORef (mBindTrace m) (Just [])
+  r <- act `finally` pure ()
+  t <- readIORef (mBindTrace m)
+  writeIORef (mBindTrace m) old
+  pure (r, maybe [] reverse t)
 
 guard :: Meter -> IO ()
 guard m = do

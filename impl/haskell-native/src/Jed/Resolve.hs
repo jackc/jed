@@ -473,7 +473,9 @@ lookup' r parts wholeRow
               let b = rBindings r !! i
               case IM.lookup i (rVirtual r) of
                 Just act -> Just <$> act
-                Nothing -> pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
+                Nothing -> do
+                  forM_ (rMeter r) $ \m -> traceBinding m ("L " ++ show (bQualifier b) ++ " " ++ bName b)
+                  pure (Just (Expression (bType b) (\_ -> readSlot (rFrame r) i) False (bColl b) Nothing (NColumn i) Nothing (bStats b) Nothing))
             [] -> do
               when (any (\b -> bName b == lastName && ((null prefix && not (bQualifiedOnly b)) || (not (null prefix) && prefix == bQualifier b))) (rGrouped r)) $
                 throwIO (sqlError "42803" ("subquery uses ungrouped column \"" ++ joinDots parts ++ "\" from outer query"))
@@ -486,6 +488,7 @@ lookup' r parts wholeRow
                       writeIORef (rOuterReference r) True
                       modifyIORef' (rOuterReads r) (+ 1)
                       rOnCorrelated outer
+                      forM_ (rMeter r) $ \m -> traceBinding m "O"
                       pure (Just e {exNode = NOuter e})
                     Nothing -> finish prefixKnown
                 _ -> finish prefixKnown

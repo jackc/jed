@@ -150,6 +150,12 @@ data CteDef = CteDef
   , cdInline :: Maybe (Statement, [(Name, IORef (Maybe [[Value]]))]) -- ^ an inlinable body and the CTEs visible at its definition (planner.md §3.4)
   }
 
+finallyIO :: IO a -> IO () -> IO a
+finallyIO act after = do
+  r <- act `catchSql` (\e -> after >> throwIO e)
+  after
+  pure r
+
 -- Statements -------------------------------------------------------------------------------------
 
 planStatement :: QCtx -> Statement -> IO Plan
@@ -736,7 +742,11 @@ planFrom ctx from = case from of
             throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
           Just v -> do
             recordDep ctx 1 name
-            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v)
+            -- re-validation traces only the dependent's own bindings, not a referenced view's body
+            let mm = qcMeter ctx
+            saved <- readIORef (mBindTrace mm)
+            writeIORef (mBindTrace mm) Nothing
+            p <- planStatement ctx {qcCtes = M.empty, qcOuter = Nothing} (viewQuery v) `finallyIO` writeIORef (mBindTrace mm) saved
             let label = fromMaybe name alias
                 n = length (viewColumns v)
                 names0 = map vcName (viewColumns v)
@@ -2638,6 +2648,19 @@ finalizeAgg spec st = case agName spec of
 planAggregate :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] -> Maybe Expression -> Maybe Prepared -> Maybe Expression -> Maybe Expression -> [Expr] -> IO Plan
 planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   probes <- newPipelineProbes
+  -- an outer-level aggregate (its arguments read enclosing columns and none of this query's own)
+  -- is 42803 (grammar.md §26)
+  when (isJust (qcOuter ctx)) $ forM_ aggExprs0 $ \a -> case a of
+    Call f -> do
+      let refs = concatMap columnRefs (fArgs f ++ maybe [] pure (fFilter f) ++ map oExpr (fOrder f))
+          bs = relBindings rel
+          local (q, n) = case q of
+            Nothing -> any (\b -> bName b == n && not (bQualifiedOnly b)) bs
+            Just qq -> any (\b -> bName b == n && not (null (bQualifier b)) && last (bQualifier b) == qq) bs
+          real = [x | x@(q, _) <- refs, q /= Just "$subquery"]
+      when (not (null real) && not (any local real) && length real == length refs) $
+        throwIO (sqlError "42803" ("aggregate function calls cannot reference only outer-level columns: " ++ fName f))
+    _ -> pure ()
   let aggList = aggExprs0
   -- one grouping term: an ordinal, an output alias, or an input expression (§15)
   let term g = case g of
@@ -2719,6 +2742,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     e <- resolve r g Nothing
     either throwIO pure (requireComparable (exType e))
     pure e
+  forM_ aggList $ \case
+    Call f | any (not . null . collectWindowCalls) (fArgs f ++ maybe [] pure (fFilter f)) ->
+      throwIO (sqlError "42803" "aggregate function calls cannot contain window function calls")
+    _ -> pure ()
   specs <- forM aggList $ \case
     Call f | fWithinGroup f || fName f `elem` osaNames -> do
       -- an ordered-set / hypothetical-set aggregate (aggregates.md §13, §17–§19): the WITHIN
@@ -3274,6 +3301,9 @@ resolveWindow sel r call = case call of
     spec <- windowSpecOf sel mspec mname
     forM_ (fArgs f) $ \a -> unless (null (collectWindowCalls a)) $ throwIO (sqlError "42P20" "window function calls cannot be nested")
     let name = fName f
+    -- an ordered-set or hypothetical-set aggregate as a window function is not supported (0A000)
+    when (fWithinGroup f || name `elem` osaNames) $
+      throwIO (featureNotSupported (name ++ " is not supported as a window function"))
     unless (name `elem` windowFunctions || name `elem` aggregateNames) $
       throwIO (sqlError "42P20" ("OVER specified, but " ++ name ++ " is not a window function nor an aggregate function"))
     part <- forM (wsPartition spec) $ \k -> resolve r k Nothing

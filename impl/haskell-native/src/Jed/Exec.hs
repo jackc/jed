@@ -792,7 +792,26 @@ dropTables snap0 names ifExists cascade = do
 
 -- | Apply every action left to right to a working copy; publish only when all succeed.
 alterTable :: QCtx -> Snapshot -> Name -> Bool -> [AlterAction] -> Bool -> IO Snapshot
-alterTable ctx snap0 name ifExists actions viewOnly
+alterTable ctx snap0 name ifExists actions viewOnly = do
+  snap1 <- alterTable0 ctx snap0 name ifExists actions viewOnly
+  -- views.md §8: a new column must not capture (or make ambiguous) a name in a dependent view's
+  -- body; each direct dependent re-plans and must bind every name as before
+  when (any ((== "add_column") . aaAction) actions && isJust (lookupTable snap0 name)) $ do
+    let m = qcMeter ctx
+        dependents = [v | v <- M.elems (snViews snap0), (0, name) `elem` viewDeps v]
+        planIn s v = do
+          inits <- newIORef []
+          deps <- newIORef []
+          unmetered m (withBindTrace m (() <$ planStatement ctx {qcSnapshot = s, qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = deps} (viewQuery v)))
+    forM_ dependents $ \v -> do
+      (_, before) <- planIn snap0 v
+      after <- (Just . snd <$> planIn snap1 v) `catch` (\(_ :: SqlError) -> pure Nothing)
+      when (after /= Just before) $
+        throwIO (featureNotSupported ("cannot alter table " ++ name ++ " because it would change the definition of view " ++ viewName v))
+  pure snap1
+
+alterTable0 :: QCtx -> Snapshot -> Name -> Bool -> [AlterAction] -> Bool -> IO Snapshot
+alterTable0 ctx snap0 name ifExists actions viewOnly
   | M.member name (snViews snap0) = alterViewNamed
   | otherwise = case lookupTable snap0 name of
       Nothing
@@ -824,7 +843,11 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   1 -> ginOpclass newT
                   2 -> gistOpclass newT
                   _ -> pure ()
-        (snap', _) <- foldM (step scanned) (snap0, name) actions
+        -- PostgreSQL's passes: a CASCADE column drop runs before an ALTER COLUMN TYPE, so a view the
+        -- drop removes no longer blocks the type change
+        let cascadeDrops = [ac | ac <- actions, aaAction ac == "drop_column_cascade"]
+            ordered = if any ((== "type") . aaAction) actions && not (null cascadeDrops) then cascadeDrops ++ [ac | ac <- actions, aaAction ac /= "drop_column_cascade"] else actions
+        (snap', _) <- foldM (step scanned) (snap0, name) ordered
         pure snap'
   where
     m = qcMeter ctx
@@ -834,7 +857,16 @@ alterTable ctx snap0 name ifExists actions viewOnly
         when (relationTaken snap0 nn) $ throwIO (sqlError "42P07" ("relation \"" ++ nn ++ "\" already exists"))
         let v = (snViews snap0) M.! name
             moved = M.map (\w -> w {viewDeps = [if d == (1, name) then (1, nn) else d | d <- viewDeps w]}) (M.insert nn v {viewName = nn} (M.delete name (snViews snap0)))
-        rewriteDependents snap0 {snViews = moved} (1, nn) (renameRelationIn name nn)
+        snapR <- rewriteDependents snap0 {snViews = moved} (1, nn) (renameRelationIn name nn)
+        -- views.md §8: each direct dependent re-plans to the same dependencies (a capture fails)
+        forM_ [w | w <- M.elems (snViews snapR), (1, nn) `elem` viewDeps w, viewName w /= nn] $ \w -> do
+          depsRef <- newIORef []
+          inits <- newIORef []
+          ok <- (True <$ unmetered m (planStatement ctx {qcSnapshot = snapR, qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = depsRef} (viewQuery w))) `catch` (\(_ :: SqlError) -> pure False)
+          ds <- readIORef depsRef
+          when (not ok || sortOn id (nub ds) /= sortOn id (nub (viewDeps w))) $
+            throwIO (featureNotSupported ("cannot alter view " ++ name ++ " because it would change the definition of view " ++ viewName w))
+        pure snapR
       [a] | aaAction a == "rename_column", Just old <- aaName a, Just nn <- aaNewName a -> do
         let v = (snViews snap0) M.! name
         unless (old `elem` map vcName (viewColumns v)) $ throwIO (undefinedColumn ("column \"" ++ old ++ "\" does not exist"))
@@ -1037,6 +1069,8 @@ alterTable ctx snap0 name ifExists actions viewOnly
           put t'
         "add_column" -> do
           let Just d = aaColumn a
+          when (any ((== "primary_key") . conKind) (cdConstraints d) && not (null (tblPrimaryKey t)) && cdName d `notElem` map colName cols) $
+            throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ tname ++ "\" are not allowed"))
           if cdName d `elem` map colName cols
             then if aaIfExists a then pure (snap, tname) else throwIO (sqlError "42701" ("column \"" ++ cdName d ++ "\" of relation \"" ++ tname ++ "\" already exists"))
             else do
@@ -1083,8 +1117,19 @@ alterTable ctx snap0 name ifExists actions viewOnly
                   rows <- forM (treeEntries (tblRows tb)) (tableRowValues tb)
                   validateForeignKey snapSeq tb fk rows
                   pure tb {tblForeignKeys = sortOn (encode . fkName) (tblForeignKeys tb ++ [fk])}) t2 [c | c <- cdConstraints d, conKind c == "foreign_key"]
-              forM_ (M.elems (M.difference (snSequences tmp) (snSequences snap))) $ \q -> seqInstall (qcSeq ctx) q {seqOwner = Just (tname, ci)}
-              pure (putTable t3 snapSeq, tname)
+              -- the owned sequence keeps the counter the backfill advanced; only its owner changes
+              forM_ (M.elems (M.difference (snSequences tmp) (snSequences snap))) $ \q -> do
+                st <- readIORef (qcSeq ctx)
+                let cur = fromMaybe q (M.lookup (seqName q) (ssChanged st))
+                seqInstall (qcSeq ctx) cur {seqOwner = Just (tname, ci)}
+              -- ADD … PRIMARY KEY re-keys the table on the new column (NOT NULL, unique)
+              t4 <-
+                if any ((== "primary_key") . conKind) (cdConstraints d)
+                  then do
+                    let cols4 = [if j == ci then col {colNotNull = True} else col | (j, col) <- zip [0 ..] (tblColumns t3)]
+                    rewriteTable t3 cols4 [ci] pure
+                  else pure t3
+              pure (putTable t4 snapSeq, tname)
         act | act `elem` ["drop_column", "drop_column_cascade"] -> do
           let Just n = aaName a
           case tableColumnIndex t n of
@@ -1313,6 +1358,7 @@ data Ret = Ret
   , rtPending :: IORef [([Value], [Value])]
   , rtResolver :: Resolver
   , rtSide :: Maybe (Frame, Frame) -- ^ a view target's old / new frames (its old./new. columns are virtual)
+  , rtInits :: Meter -> IO () -- ^ RETURNING's uncorrelated subqueries, folded after the rows are produced
   }
 
 -- | A DML target's name scope (views.md §15.2): a table's columns, or a view's columns, virtual
@@ -1351,7 +1397,10 @@ newChecks ctx sc = case tsView sc of
 
 newReturning :: QCtx -> TScope -> Maybe Name -> Maybe Returning -> Bool -> IO (Maybe Ret)
 newReturning _ _ _ Nothing _ = pure Nothing
-newReturning ctx sc alias (Just ret) baseOld = do
+newReturning ctx0 sc alias (Just ret) baseOld = do
+  -- RETURNING's initplans run when it first projects, after the statement's own rows
+  retInits <- newIORef []
+  let ctx = ctx0 {qcInits = retInits}
   let t = tsTable sc
       target = fromMaybe (tsName sc) alias
       oldA = retOld ret
@@ -1389,7 +1438,7 @@ newReturning ctx sc alias (Just ret) baseOld = do
       x <- resolve r e Nothing
       pure [(fromMaybe (outputName e) (itemAlias it), x)]
   pending <- newIORef []
-  pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r side))
+  pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r side (runInits ctx)))
 
 retAdd :: Meter -> Maybe Ret -> Maybe [Value] -> Maybe [Value] -> IO ()
 retAdd m Nothing _ _ = modifyIORef' (mAffected m) (+ 1)
@@ -1401,6 +1450,7 @@ retFinish :: Meter -> Maybe Ret -> IO ExecResult
 retFinish _ Nothing = pure (ExecResult [] [] [])
 retFinish m (Just rt) = do
   pending <- reverse <$> readIORef (rtPending rt)
+  unless (null pending) $ rtInits rt m
   rows <- forM pending $ \(old, new) -> do
     case rtSide rt of
       Nothing -> setFrame (rtFrame rt) ((if rtBaseOld rt then old else new) ++ (if rtOldVis rt then old else []) ++ (if rtNewVis rt then new else []))
@@ -1483,6 +1533,25 @@ viewDefaultUses n v = or [maybe False (\d -> either (const False) (sequenceRefer
 
 createView :: QCtx -> Snapshot -> Statement -> IO Snapshot
 createView ctx snap st = do
+  snap1 <- createView0 ctx snap st
+  -- views.md §8: a replacement must not change how a direct dependent binds its names
+  let name = last (cvName st)
+  when (cvReplace st && M.member name (snViews snap)) $ do
+    let m = qcMeter ctx
+        dependents = [v | v <- M.elems (snViews snap), (1, name) `elem` viewDeps v, viewName v /= name]
+        planIn s v = do
+          inits <- newIORef []
+          deps <- newIORef []
+          unmetered m (withBindTrace m (() <$ planStatement ctx {qcSnapshot = s, qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = deps} (viewQuery v)))
+    forM_ (sortOn viewName dependents) $ \v -> do
+      (_, before) <- planIn snap v
+      after <- (Just . snd <$> planIn snap1 v) `catch` (\(_ :: SqlError) -> pure Nothing)
+      when (after /= Just before) $
+        throwIO (featureNotSupported ("cannot replace view " ++ name ++ " because it would change the definition of view " ++ viewName v))
+  pure snap1
+
+createView0 :: QCtx -> Snapshot -> Statement -> IO Snapshot
+createView0 ctx snap st = do
   let name = last (cvName st)
   when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("view name \"" ++ name ++ "\" is reserved"))
   let taken = relationTaken snap name
@@ -1494,7 +1563,10 @@ createView ctx snap st = do
       starLog <- newIORef []
       p <- planStatement ctx {qcStars = Just starLog} (cvQuery st)
       deps <- nub . reverse <$> readIORef (qcDeps ctx)
-      -- duplicate output columns are 42701 before any `*` freezing
+      -- a CHECK OPTION over a view that is not automatically updatable is 0A000 first; then
+      -- duplicate output columns are 42701, before any `*` freezing
+      flags0 <- parseViewOptions (cvOptions st)
+      when ((cvCheckOption st /= 0 || flags0 .&. 12 /= 0) && not (autoUpdatable snap (cvQuery st))) $ throwIO (featureNotSupported "WITH CHECK OPTION is supported only on automatically updatable views")
       let names0 = [if i < length (cvColumns st) then cvColumns st !! i else plNames p !! i | i <- [0 .. length (plTypes p) - 1]]
       when (length (cvColumns st) <= length (plTypes p)) $
         forM_ (zip [0 :: Int ..] names0) $ \(i, n) -> when (n `elem` take i names0) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
