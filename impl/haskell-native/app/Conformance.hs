@@ -18,6 +18,7 @@ import Jed.Session
 import Jed.Types
 import Jed.Value
 import Jed.Zone
+import Jed.Meter (SessionCost (..))
 import qualified Data.ByteString as B
 import Data.Bits (shiftR, xor)
 import Data.Word (Word64)
@@ -146,6 +147,8 @@ runRecord h r = do
       , stGrants = maybe [] grantList (get "grant")
       , stRevokes = maybe [] grantList (get "revoke")
       }
+  -- `# lifetime_max_cost:` is sticky: it sets the session budget for the rest of the file
+  forM_ (get "lifetime_max_cost" >>= readMaybe . trim) $ \n -> writeIORef (scLifetimeMax (sesCost (hSession h))) n
   let header = words (recHeader r)
       isQuery = take 1 header == ["query"]
       tags = if isQuery && length header >= 2 then header !! 1 else ""
