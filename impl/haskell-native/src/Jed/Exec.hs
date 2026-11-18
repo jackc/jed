@@ -1944,7 +1944,7 @@ indexKeyFn ctx t ix
        in pure $ \vals storage ->
             pure
               [ IxEntry (B.append term storage) Nothing (B.length storage)
-              | term <- S.toAscList (S.fromList [tagged multi pos tm | (pos, k) <- zip [0 ..] (ixKeys ix), tm <- arrayTerms (vals !! ikColumn k)])
+              | term <- S.toAscList (S.fromList [tagged multi pos tm | (pos, k) <- zip [0 ..] (ixKeys ix), tm <- valueTerms (vals !! ikColumn k)])
               ]
   | all (isNothing . ikExpr) (ixKeys ix) && isNothing (ixPredicate ix) =
       pure $ \vals storage -> build (map ((vals !!) . ikColumn) (ixKeys ix)) storage

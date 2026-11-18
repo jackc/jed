@@ -22,7 +22,7 @@ import Jed.Catalog
 import Jed.Casts (throwR)
 import Jed.Encoding (encodeBody, encodeKey)
 import Jed.Gen.Costs
-import Jed.Gin (arrayTerms, elementTerm)
+import Jed.Gin (valueTerms, elementTerm)
 import Jed.Meter
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Tree
@@ -54,7 +54,7 @@ distributionEligible t = tKind t `notElem` [KComposite, KRecord, KArray, KJson, 
 
 -- | A column with a GIN operator class (§4.5): an array of a GIN-admissible element type.
 termEligible :: SqlType -> Bool
-termEligible t = tKind t == KArray && maybe False (\et -> tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KF32, KF64, KInterval, KText, KBytea, KDecimal]) (tElement t)
+termEligible t = tKind t == KJsonb || tKind t == KArray && maybe False (\et -> tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KF32, KF64, KInterval, KText, KBytea, KDecimal]) (tElement t)
 
 -- | One sampled row: (priority, ordinal) orders it; a retained non-NULL value carries its key.
 data Sample = Sample {smNonNull :: Bool, smOversized :: Bool, smRetained :: Maybe (Value, B.ByteString)}
@@ -88,7 +88,7 @@ collectColumn m rowValues t col = do
             let (kmv', ov) = if eligible then kmvAdd kmv (statsHash key) else (kmv, False)
             tc' <-
               if termsOn
-                then foldM (\c term -> do chargeN m (costStatisticsValue * fromIntegral (max 1 (B.length term))); pure (termAdd c term)) tc (arrayTerms v)
+                then foldM (\c term -> do chargeN m (costStatisticsValue * fromIntegral (max 1 (B.length term))); pure (termAdd c term)) tc (valueTerms v)
                 else pure tc
             let oversized = B.length body > maxValueBytes || (eligible && B.length key > maxValueBytes)
                 ret = if eligible && not oversized then Just (v, key) else Nothing

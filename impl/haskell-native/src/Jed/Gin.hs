@@ -11,6 +11,9 @@ module Jed.Gin
   , ginBuild
   , elementTerm
   , arrayTerms
+  , valueTerms
+  , jsonbTerms
+  , jsonKeyTerm
   , tagged
   , Mode (..)
   , gatherTerms
@@ -28,6 +31,7 @@ import Data.Word (Word8)
 import Jed.Encoding (encodeKey)
 import Jed.Error
 import Jed.Gen.Costs
+import Jed.JsonTypes
 import Jed.Meter
 import Jed.Storage.Leaf (Entry (..))
 import Jed.Storage.Cell (Row (..))
@@ -202,6 +206,54 @@ elementTerm v = case vDatum v of
   _ -> either (const Nothing) Just (encodeKey v)
 
 -- | The distinct non-NULL element terms of an array value, byte-ordered.
+-- | A GIN-indexed value's term set: array elements, or a jsonb document's jsonb_ops terms.
+valueTerms :: Value -> [B.ByteString]
+valueTerms v = case vDatum v of
+  DJsonb j -> jsonbTerms j
+  _ -> arrayTerms v
+
+-- | jsonb_ops terms (gin.md §2.1, §4.1): a key term per object key and per string array element
+-- (a top-level string included), a value term per other scalar; distinct, byte-ordered.
+jsonbTerms :: Json -> [B.ByteString]
+jsonbTerms j = S.toAscList (S.fromList (top j))
+  where
+    top x = case x of
+      JObject ms -> obj ms
+      JArray xs -> arr xs
+      JString str -> [jsonKeyTerm str]
+      _ -> [scalarTerm x]
+    obj ms = concat [jsonKeyTerm k : member v | (k, v) <- ms]
+    member v = case v of
+      JObject ms -> obj ms
+      JArray xs -> arr xs
+      _ -> [scalarTerm v]
+    arr xs = concatMap element xs
+    element e = case e of
+      JString str -> [jsonKeyTerm str]
+      JObject ms -> obj ms
+      JArray ys -> arr ys
+      _ -> [scalarTerm e]
+
+-- | A jsonb_ops key term (flag 0x01).
+jsonKeyTerm :: String -> B.ByteString
+jsonKeyTerm str = termWithBody 0x01 (encode str)
+
+scalarTerm :: Json -> B.ByteString
+scalarTerm x = case x of
+  JNull -> B.singleton 0x02
+  JBool b -> B.pack [0x03, if b then 1 else 0]
+  JNumber d -> termWithBody 0x04 (either (const B.empty) id (encodeKey (Value tDecimal (DDec d))))
+  JString str -> termWithBody 0x05 (encode str)
+  _ -> B.empty
+
+-- | flag ‖ text-terminated-escape body of at most 128 source bytes (0x10 marks truncation).
+termWithBody :: Word8 -> B.ByteString -> B.ByteString
+termWithBody flag src =
+  let truncated = B.length src > 128
+      body = B.take 128 src
+      escaped = B.concatMap (\w -> if w == 0 then B.pack [0, 0xFF] else B.singleton w) body
+   in B.cons (if truncated then flag .|. 0x10 else flag) (escaped `B.append` B.pack [0, 1])
+
 arrayTerms :: Value -> [B.ByteString]
 arrayTerms v = case vDatum v of
   DArray a -> S.toAscList (S.fromList [t | e <- arrElems a, Just t <- [elementTerm e]])

@@ -561,6 +561,12 @@ firstJust xs = case [x | Just x <- xs] of
 -- | A conjunct accelerable on one array key column with a constant (or bare sibling) operand.
 ginArm :: (Int -> Bool) -> Int -> Table -> Int -> IndexKey -> Expression -> Maybe GinArm
 ginArm sibling off t pos k e
+  | tKind ct == KJsonb = case exNode e of
+      -- jsonb_ops (gin.md §2.1): @> / <@ containment and the key-existence operators
+      NCall "@>" [x, q] | isCol x && operand q -> Just (GinArm "@>" pos ct q)
+      NCall "<@" [q, x] | isCol x && operand q -> Just (GinArm "@>" pos ct q)
+      NCall o [x, q] | o `elem` ["?", "?|", "?&"], isCol x && operand q -> Just (GinArm o pos ct q)
+      _ -> Nothing
   | tKind ct /= KArray = Nothing
   | otherwise = case exNode e of
       NCall "@>" [x, q] | isCol x && operand q -> arm "@>" q
@@ -1459,6 +1465,18 @@ ginGather m ix arms = do
 armQuery :: GinArm -> Value -> GinQuery
 armQuery a v
   | isNull v = GqEmpty
+  | tKind (gaElem a) == KJsonb = case (gaOp a, vDatum v) of
+      ("@>", DJsonb q) -> case jsonbTerms q of
+        [] -> GqFull
+        ts -> GqTerms ModeAll ts
+      ("?", DText key) -> GqTerms ModeAll [jsonKeyTerm key]
+      ("?|", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
+        [] -> GqEmpty
+        ts -> GqTerms ModeAny ts
+      ("?&", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
+        [] -> GqFull
+        ts -> GqTerms ModeAll ts
+      _ -> GqFull
   | otherwise = case gaOp a of
       "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [t]) (toElem v >>= elementTerm)
       "&&" -> case [t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
