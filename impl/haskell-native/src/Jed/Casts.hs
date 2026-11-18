@@ -258,7 +258,8 @@ castNonNull meter source target = case tKind target of
   _ | isFloat target -> case vDatum source of
     DFloat f -> throwR (valueOfFloat target f)
     DText t -> throwR (parseFloat t target)
-    DInt n -> throwR (valueOfFloat target (if tKind target == KF32 then floatNarrow (fromIntegral n) else fromIntegral n))
+    -- one correctly rounded conversion (i64 → f32 directly, not through f64)
+    DInt n -> throwR (valueOfFloat target (if tKind target == KF32 then float2Double (fromRational (toRational n) :: Float) else fromRational (toRational n)))
     DDec d -> throwR (parseFloat (decRender d) target)
     _ -> bad
   KBool -> case vDatum source of

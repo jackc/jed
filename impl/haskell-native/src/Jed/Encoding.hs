@@ -122,7 +122,7 @@ keyB v = case vDatum v of
   DBytes b -> Right (terminated b)
   DFloat f
     | tKind (vType v) == KF32 ->
-        let bits = toInteger (castFloatToWord32 (double2Float (canonF f)))
+        let bits = if isNaN f then 0x7FC00000 else toInteger (castFloatToWord32 (double2Float (canonF f)))
          in Right (putUnsigned (if testBit bits 31 then complement32 bits else bits `xor` 0x80000000) 4)
     | otherwise ->
         let bits = toInteger (castDoubleToWord64 (canonF f))
@@ -134,7 +134,7 @@ keyB v = case vDatum v of
     complement64 x = x `xor` 0xffffffffffffffff
     canonF f
       | f == 0 = 0
-      | isNaN f = 0 / 0
+      | isNaN f = castWord64ToDouble 0x7FF8000000000000 -- the positive quiet NaN (encoding.md §2.8)
       | otherwise = f
 
 decimalKey :: Decimal -> BB.Builder

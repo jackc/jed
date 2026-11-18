@@ -798,6 +798,8 @@ planJoin ctx l r kind on using natural = do
     if natural
       then pure [n | n <- map bName lb, n `elem` map bName rb]
       else pure using
+  -- FULL JOIN USING / NATURAL FULL JOIN needs a COALESCE merge: deferred (grammar.md)
+  when (kind == "full" && not (null usingCols)) $ throwIO (featureNotSupported "FULL JOIN with USING or NATURAL is not supported")
   forM_ usingCols $ \c -> do
     when (c `notElem` map bName lb || c `notElem` map bName rb) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
   frame <- newFrame
@@ -1025,6 +1027,7 @@ evalBound m (Just e) d st = do
 
 planSelect :: QCtx -> Select -> IO Plan
 planSelect ctx sel0 = do
+  when (any fullUsing (selFrom sel0)) $ throwIO (featureNotSupported "FULL JOIN with USING or NATURAL is not supported")
   sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx sel0
   frame <- newFrame
   multi <- case flattenFrom (selFrom sel) of
@@ -2081,6 +2084,8 @@ aggResultType name t = case name of
   "regr_count" -> if numericT t then pure tI64 else bad
   _ | name `elem` statTwo -> if numericT t then pure tF64 else bad
   "string_agg" -> pure t
+  -- an untyped NULL matches both the element and the array form (array-functions.md)
+  "array_agg" | tKind t == KUnknown -> throwIO (sqlError "42725" "function array_agg(unknown) is not unique")
   "array_agg" -> pure (if tKind t == KArray then t else tArray t)
   n | n `elem` jsonAggregates -> do
     when (tKind t == KJson && "json_agg" `isPrefixOf` n) $ pure ()
@@ -3869,3 +3874,10 @@ groupStore gt found ks st = case found of
      in case groupKeyBytes ks of
           Just b -> gt {gtIndex = M.insert b i (gtIndex gt), gtRows = IM.insert i (ks, st) (gtRows gt)}
           Nothing -> gt {gtFallback = gtFallback gt ++ [(ks, i)], gtRows = IM.insert i (ks, st) (gtRows gt)}
+
+-- | A FULL JOIN with USING or NATURAL anywhere in the FROM tree (deferred, 0A000).
+fullUsing :: From -> Bool
+fullUsing f = case f of
+  FJoin l r kind _ using natural -> (kind == "full" && (natural || not (null using))) || fullUsing l || fullUsing r
+  FGrouped inner _ _ -> fullUsing inner
+  _ -> False

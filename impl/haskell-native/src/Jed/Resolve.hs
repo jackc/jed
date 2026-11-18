@@ -337,7 +337,7 @@ literal r k text context = case k of
     case context of
       Just t | isInteger t -> constExpr <$> throwR (valueOfInteger t n)
       Just t | tKind t == KDecimal -> pure (constExpr (vDec (decFromInteger n)))
-      Just t | isFloat t -> constExpr <$> throwR (valueOfFloat t (if tKind t == KF32 then floatNarrow (fromInteger n) else fromInteger n))
+      Just t | isFloat t -> constExpr <$> throwR (valueOfFloat t (if tKind t == KF32 then realToFrac (fromRational (toRational n) :: Float) else fromRational (toRational n)))
       _ -> constExpr <$> throwR (valueOfInteger tI64 n)
   LDecimal -> do
     d <- throwR (decParse text)
@@ -955,6 +955,9 @@ binaryWritten r op a b filterCtx = do
     arithmetic x y = do
       when (any (\t -> tKind t `elem` [KDate, KTimestamp, KTimestamptz, KInterval]) [exType x, exType y]) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+      -- arithmetic over a boolean operand is a type error (42804)
+      when (any ((== KBool) . tKind) [exType x, exType y]) $
+        throwIO (typeMismatch ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       unless (isNumeric (exType x) && isNumeric (exType y)) $
         throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
       rt <- throwR (numericType (exType x) (exType y))
