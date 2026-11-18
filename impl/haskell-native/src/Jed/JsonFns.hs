@@ -681,7 +681,10 @@ jsonCall r f = case fName f of
       let out = prettyJson (jsonOf v)
       scalarInput m (payload v)
       guard m
-      scalarInput m (fromIntegral (utf8Length out))
+      -- an amplifier (indentation grows with depth): the rendering's exact size is charged and
+      -- reserved against max_scalar_bytes (54P04)
+      scalarOutput m (fromIntegral (utf8Length out))
+      guard m
       pure (vText out)
   n | n `elem` ["jsonb_strip_nulls", "json_strip_nulls"] -> do
     when (length (fArgs f) `notElem` [1, 2]) $ throwIO (undefinedFunction ("function " ++ n ++ " does not exist"))
@@ -989,10 +992,10 @@ prettyJson :: Json -> String
 prettyJson = go 0
   where
     pad d = replicate (4 * d) ' '
-    -- a nested empty container opens and closes on its own lines (PostgreSQL's jsonb_pretty)
+    -- an empty container opens and closes on its own lines (PostgreSQL's jsonb_pretty)
     go d = \case
-      JArray [] -> if d > 0 then "[\n" ++ pad d ++ "]" else "[]"
-      JObject [] -> if d > 0 then "{\n" ++ pad d ++ "}" else "{}"
+      JArray [] -> "[\n" ++ pad d ++ "]"
+      JObject [] -> "{\n" ++ pad d ++ "}"
       JArray xs -> "[\n" ++ joinC ",\n" [pad (d + 1) ++ go (d + 1) x | x <- xs] ++ "\n" ++ pad d ++ "]"
       JObject ms -> "{\n" ++ joinC ",\n" [pad (d + 1) ++ quoteJsonString k ++ ": " ++ go (d + 1) v | (k, v) <- ms] ++ "\n" ++ pad d ++ "}"
       j -> renderJson j
