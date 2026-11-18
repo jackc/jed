@@ -86,16 +86,27 @@ execute h meter stmt args = do
   working <- readIORef (txWorking (hTx h))
   snap <- maybe (readIORef (dbCommitted (hDb h))) pure working
   preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st) (fromMaybe (stAllowDdl st) (stAllowTempDdl st))) catalogNames snap stmt
-  -- a view body has no parameters (42P02), checked before anything is created
-  case stmt of
-    SCreateView {} | any (`isInfixOf` show stmt) ["(Param ", "= Param ", "[Param ", ", Param "] -> throwIO (sqlError "42P02" "there is no parameter in a view definition")
-    _ -> pure ()
+  committed0 <- readIORef (dbCommitted (hDb h))
+  seqHist0 <- readIORef (txSeqHistory (hTx h))
   r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
-  -- a parameter no use typed (or a gap) is 42P18 even when nothing evaluated it
+  -- statement-end parameter checks (api.md §5): a failure undoes the statement — the autocommit
+  -- publish, or the block's working state (and fails the block)
+  let undo e = do
+        case working of
+          Nothing -> writeIORef (dbCommitted (hDb h)) committed0
+          Just w -> writeIORef (txWorking (hTx h)) (Just w) >> writeIORef (txFailed (hTx h)) True
+        writeIORef (txSeqHistory (hTx h)) seqHist0
+        throwIO (e :: SqlError)
   case stmt of
-    SCreateView {} -> pure ()
+    -- a view body has no parameters (42P02)
+    SCreateView {} -> do
+      use <- readIORef (mParamUse meter)
+      case M.lookupMin use of
+        Just (i, _) -> undo (sqlError "42P02" ("there is no parameter $" ++ show i))
+        Nothing -> pure ()
     SExplain {} -> pure () -- plain EXPLAIN plans without values; ANALYZE checks as it runs
-    _ -> paramCheck meter True (length args)
+    STransaction {} -> pure ()
+    _ -> paramCheck meter True (length args) `catch` undo
   pure (erNames r, erTypes r, erRows r)
 
 hooksFor :: QCtx -> Hooks

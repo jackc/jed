@@ -396,7 +396,7 @@ parameter' r i context typed
         Just t | tKind t == KArray && tKind (vType v0) `elem` [KText, KUnknown] && not (isNull v0) -> castValue Nothing v0 t
         _ -> pure v0
       -- evaluation first checks that every parameter got a type (no partial work after a 42P18)
-      pure (mkConst (vType v) (\m -> paramTypingError m >> pure v)) {exNode = NParam i v}
+      pure (mkConst (vType v) (\m -> paramIndexCheck m i >> pure v)) {exNode = NParam i v}
 
 -- | Column lookup with qualifier rules, ambiguity, LATERAL forbidding and outer correlation.
 lookupName :: Resolver -> [Name] -> IO (Maybe Expression)

@@ -778,10 +778,11 @@ planJoin :: QCtx -> From -> From -> String -> Maybe Expr -> [Name] -> Bool -> IO
 planJoin ctx l r kind on using natural = do
   left <- planFrom ctx l
   -- a LATERAL right side sees the left side; under RIGHT / FULL that reference is 42P10
+  lframe <- newFrame
+  let lateralRight = hasLateral r && kind `notElem` ["right", "full"]
   right <-
     if hasLateral r
       then do
-        lframe <- newFrame
         lr <- newResolver (qcArgs ctx) (relBindings left) lframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         planFrom (nestedCtx ctx (if kind `elem` ["right", "full"] then lr {rForbidden = IS.fromList [0 .. length (relBindings left) - 1]} else lr)) r
       else planFrom ctx r
@@ -816,7 +817,10 @@ planJoin ctx l r kind on using natural = do
       run m sink = do
         -- each input materializes once (cost.md §3 JOIN: nested loop over materialized inputs)
         lrows <- collectRel left m
-        rrows <- collectRel right m
+        -- a LATERAL right side re-runs per left row with that row in its outer frame
+        rrows0 <- if lateralRight then pure [] else collectRel right m
+        let rightRows lv = if lateralRight then setFrame lframe lv >> collectRel right m else pure rrows0
+        rrows <- pure rrows0
         matchedR <- newIORef IS.empty
         stopRef <- newIORef False
         let emit vals = do
@@ -831,7 +835,8 @@ planJoin ctx l r kind on using natural = do
           stop <- readIORef stopRef
           unless stop $ do
             anyMatch <- newIORef False
-            forM_ (zip [0 :: Int ..] rrows) $ \(j, rv) -> do
+            rrowsL <- rightRows lv
+            forM_ (zip [0 :: Int ..] rrowsL) $ \(j, rv) -> do
               s <- readIORef stopRef
               unless s $ do
                 ok <- matches m (lv ++ rv)

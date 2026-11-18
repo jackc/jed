@@ -23,6 +23,7 @@ module Jed.Meter
   , satAdd
   , paramTypingError
   , paramCheck
+  , paramIndexCheck
   , markFreeParam
   , satMul
   ) where
@@ -91,6 +92,14 @@ newMeter sc limit memLimit scalarLimit zone env vars =
 -- gap in $1..$N, then a supplied-value count that differs from N is 42601.
 paramTypingError :: Meter -> IO ()
 paramTypingError m = paramCheck m False 0
+
+-- | One parameter's evaluation-time check: every use so far context-free is 42P18 (O(log n)).
+paramIndexCheck :: Meter -> Int -> IO ()
+paramIndexCheck m i = do
+  use <- readIORef (mParamUse m)
+  case M.lookup i use of
+    Just (u, f) | u <= f -> throwIO (sqlError "42P18" ("could not determine data type of parameter $" ++ show i))
+    _ -> pure ()
 
 paramCheck :: Meter -> Bool -> Int -> IO ()
 paramCheck m full nargs = do
