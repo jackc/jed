@@ -22,6 +22,9 @@ module Jed.Query
   , collectAggregates
   , substitute
   , recordDep
+  , Rel (..)
+  , planFrom
+  , expandItems
   ) where
 
 import Control.Exception (catch, throwIO)
@@ -687,15 +690,28 @@ planFrom ctx from = case from of
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
-    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] (plRun p) Nothing (maybe [] pure alias) (plExplain p) IS.empty)
+    -- a bare VALUES body is the Values relation itself: no projection of its own (cost.md §3)
+    (run, node) <- case st of
+      SValues rows [] Nothing Nothing -> do
+        (_, _, r) <- planValuesRel ctx {qcOuter = Nothing} rows
+        let k = fromIntegral (length rows)
+        pure (r, Just (leafNode "Values" ("rows=" ++ show k) (Est k k noUnits {uProduced = k})))
+      _ -> pure (plRun p, plExplain p)
+    pure (Rel [(binding q n t) {bColl = collAsColumn c, bQualifiedOnly = False} | (n, t, c) <- zip3 names (plTypes p) (plColls p)] run Nothing (maybe [] pure alias) node IS.empty)
   FJoin l r kind on using natural -> planJoin ctx l r kind on using natural
   FGrouped inner alias cols -> do
     rel <- planFrom ctx inner
     case alias of
       Nothing -> pure rel
       Just a -> do
-        let names = cols ++ drop (length cols) (map bName (relBindings rel))
-        pure rel {relBindings = [b {bQualifier = [a], bName = n} | (b, n) <- zip (relBindings rel) names], relLabels = [a], relTable = Nothing}
+        -- an aliased join is a derived table over its visible columns: a USING/NATURAL copy
+        -- hidden from bare lookup is not one of its columns
+        let bs0 = relBindings rel
+            hidden b = bQualifiedOnly b && any (\x -> not (bQualifiedOnly x) && bName x == bName b) bs0
+            visible = [b | b <- bs0, not (hidden b)]
+            names = cols ++ drop (length cols) (map bName visible)
+            rename = M.fromList (zip [i | (i, b) <- zip [0 :: Int ..] bs0, not (hidden b)] names)
+        pure rel {relBindings = [if hidden b then b {bQualifier = ["$hidden" ++ show i]} else b {bQualifier = [a], bName = rename M.! i, bQualifiedOnly = False} | (i, b) <- zip [0 ..] bs0], relLabels = [a], relTable = Nothing}
   FFunction fc alias cols _ _ -> do
     frame <- newFrame
     r <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))

@@ -33,8 +33,8 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
-import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail)
-import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf)
+import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (..))
+import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -108,6 +108,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SInsert {} -> insert ctx base stmt
       SUpdate {} -> update ctx base stmt
       SDelete {} -> delete ctx base stmt
+      SMerge {} -> merge ctx base stmt
       SWith recursive ctes primary -> withStatement ctx base recursive ctes primary
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
       SAlterTable qn ifExists actions viewOnly -> (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
@@ -137,15 +138,12 @@ withStatement ctx0 base recursive ctes primary = do
       rows <- collectPlan p (qcMeter ctx)
       pure (ExecResult (plNames p) (plTypes p) rows, working)
   where
-    isDml = \case
-      SInsert {} -> True
-      SUpdate {} -> True
-      SDelete {} -> True
-      _ -> False
+    isDml = dmlBody
     runDml c w st = case st of
       SInsert {} -> insert c w st
       SUpdate {} -> update c w st
       SDelete {} -> delete c w st
+      SMerge {} -> merge c w st
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     refsAfter i name = sum (map (refsInStatement name) (map cteBody (drop (i + 1) ctes) ++ [primary]))
     step (c, w) (i, cte)
@@ -155,6 +153,7 @@ withStatement ctx0 base recursive ctes primary = do
                 SInsert {insReturning = r} -> isJust r
                 SUpdate {updReturning = r} -> isJust r
                 SDelete {delReturning = r} -> isJust r
+                SMerge {mrgReturning = r} -> isJust r
                 _ -> False
               names0 = if hasReturning then erNames res else []
               names = cteColumns cte ++ drop (length (cteColumns cte)) names0
@@ -171,6 +170,7 @@ dmlBody = \case
   SInsert {} -> True
   SUpdate {} -> True
   SDelete {} -> True
+  SMerge {} -> True
   _ -> False
 
 writes :: Statement -> Bool
@@ -2121,6 +2121,7 @@ dmlExplain ctx st = case st of
   SUpdate {} -> do
     (sc, st', tg, _, ret) <- planUpdate ctx snap st
     mutationNode ctx sc tg ret ("Update " ++ tblName (tsTable sc)) ("sets=" ++ show (length (updAssignments st')))
+  SMerge {} -> either pure (\_ -> throwIO (sqlError "XX000" "internal: merge ran")) =<< mergeRun True ctx snap st
   SInsert {} -> do
     let (listed, setTargets) = insertTargets st
     t <- maybe (tableOf snap (insTable st)) (pure . vtTable) =<< prepareViewWrite ctx (insTable st) WInsert listed setTargets
@@ -2193,6 +2194,377 @@ updateCore ctx run snap t source assigned compute check ret = do
       let snap1 = putTable t' snap
       childCheck snap1 t' assigned (map snd pairs)
       parentUpdated ctx run snap1 (tblName t) pairs
+
+-- MERGE (merge.md) ---------------------------------------------------------------------------------
+
+-- | One phase-1 action, in action-list order.
+data MAction
+  = MIns [Value] [Value] -- ^ new row, source row
+  | MUpd [Value] B.ByteString [Value] [Int] [Value] -- ^ old row, old key, new row, assigned, source row
+  | MDel [Value] B.ByteString [Value] -- ^ old row, key, source row
+
+data MClause = MClause
+  { mcKind :: String
+  , mcCond :: Maybe Expression
+  , mcAction :: String
+  , mcAssigns :: [(Int, Expression)]
+  , mcInsert :: [Expression]
+  }
+
+merge :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
+merge ctx snap st = either (\_ -> throwIO (sqlError "XX000" "internal: merge explained")) pure =<< mergeRun False ctx snap st
+
+-- | Plan a MERGE and either run it or (explain) render its plan (explain.md §5, estimator.md §9.4).
+mergeRun :: Bool -> QCtx -> Snapshot -> Statement -> IO (Either ENode (ExecResult, Snapshot))
+mergeRun explainOnly ctx0 snap st = do
+  let ctx = ctx0 {qcSnapshot = snap}
+      m = qcMeter ctx
+      qn = mrgTable st
+      whens0 = mrgWhens st
+  when (null whens0) $ throwIO (syntaxError "syntax error at end of input")
+  -- a clause after an unconditional clause of its kind can never run
+  forM_ (zip [0 :: Int ..] whens0) $ \(i, w) ->
+    when (any (\p -> mwKind p == mwKind w && isNothing (mwCondition p)) (take i whens0)) $
+      throwIO (syntaxError "unreachable WHEN clause specified after unconditional WHEN clause")
+  -- the target: a table, or an updatable view validated clause by clause (views.md §15.8)
+  (sc, whens) <- case lookupTable snap (last qn) of
+    Just t | last qn `notElem` catalogNames -> pure (tableScope t, map (\w -> (w, [])) whens0)
+    _ | Just _ <- M.lookup (last qn) (snViews snap) -> do
+          prepared <- forM whens0 $ \w -> case mwAction w of
+            "nothing" -> pure (w, Nothing)
+            "delete" -> (,) w <$> prepareViewWrite ctx qn WDelete Nothing []
+            "update" -> (,) w <$> prepareViewWrite ctx qn WUpdate (Just (map fst (mwAssignments w))) []
+            _ -> do
+              let names = map vcName (viewColumns ((snViews snap) M.! last qn))
+                  listed
+                    | mwDefaults w = Just []
+                    | null (mwColumns w) = Just (take (length (mwValues w)) names)
+                    | otherwise = Just (mwColumns w)
+              (,) w <$> prepareViewWrite ctx qn WInsert listed []
+          base <- case [vt | (_, Just vt) <- prepared] of
+            (vt : _) -> pure vt
+            [] -> maybe (throwIO (undefinedTable ("relation \"" ++ last qn ++ "\" does not exist"))) pure =<< prepareViewWrite ctx qn WDelete Nothing []
+          let bt = vtTable base
+              colOf b = colName (tblColumns bt !! b)
+          ws <- forM prepared $ \(w, mvt) -> case (mwAction w, mvt) of
+            ("update", Just vt) -> do
+              sets <- forM (zip (mwAssignments w) (vtTargets vt)) $ \((cn, e), b) -> do
+                e' <- case e of
+                  Default -> viewSetDefault vt cn
+                  _ -> pure e
+                pure (colOf b, e')
+              pure (w {mwAssignments = sets}, [])
+            ("insert", Just vt) -> do
+              defs <- forM (vtDefaults vt) $ \(b, (vn, cn, txt)) -> (,) b <$> viewDefaultExpr vn cn (fromMaybe "" txt)
+              pure (w {mwColumns = if mwDefaults w then [] else map colOf (vtTargets vt)}, defs)
+            _ -> pure (w, [])
+          pure (viewTScope base, ws)
+    _ -> (\t -> (tableScope t, map (\w -> (w, [])) whens0)) <$> tableOf snap qn
+  let t = tsTable sc
+      tname = tblName t
+      cols = tblColumns t
+      n = length cols
+      tlabel = fromMaybe (tsName sc) (mrgAlias st)
+      srcLabel = case mrgSource st of
+        FTable q a _ -> Just (fromMaybe (last q) a)
+        FDerived _ a _ _ -> a
+        FFunction fc a _ _ _ -> Just (fromMaybe (fName fc) a)
+        FGrouped _ a _ -> a
+        _ -> Nothing
+  when (srcLabel == Just tlabel) $ throwIO (sqlError "42712" ("name \"" ++ tlabel ++ "\" specified more than once"))
+  -- the source: SELECT * FROM source_ref, buffered (§3)
+  rel <- planFrom ctx (mrgSource st)
+  -- a target labeled like one of a joined source's inner relations: a qualified reference to that
+  -- label in the MERGE's own clauses names two relations (§2)
+  when (isNothing srcLabel && tlabel `elem` relLabels rel) $ do
+    let exprs = mrgOn st : concat [maybe [] pure (mwCondition w) ++ map snd (mwAssignments w) ++ mwValues w | w <- whens0] ++ maybe [] (map itemExpr . retItems) (mrgReturning st)
+        refs e = case e of
+          ColName (q : _ : _) | q == tlabel -> True
+          Star [q] | q == tlabel -> True
+          _ -> any refs (children e)
+    when (any refs exprs) $ throwIO (sqlError "42P09" ("table reference \"" ++ tlabel ++ "\" is ambiguous"))
+  let srcBs = relBindings rel
+      srcNulls = map (nullOf . bType) srcBs
+      tgtNulls = map (nullOf . colType) cols
+  fBoth <- newFrame
+  fSrc <- newFrame
+  fTgt <- newFrame
+  (tbs, tvirt) <- tsOpen sc fBoth (Just tlabel)
+  let o = max n (length tbs)
+      pads = [binding ["$pad"] ("$pad" ++ show i) tUnknown | i <- [length tbs .. o - 1]]
+      bothRow tgt src = tgt ++ replicate (o - n) (nullOf tUnknown) ++ src
+  rBoth0 <- newResolver (qcArgs ctx) (tbs ++ pads ++ srcBs) fBoth Nothing (queryHooks ctx) (Just m)
+  let rBoth = rBoth0 {rVirtual = tvirt}
+  rSrc <- newResolver (qcArgs ctx) srcBs fSrc Nothing (queryHooks ctx) (Just m)
+  rTgt <- scopedResolver ctx sc fTgt (Just tlabel)
+  writeIORef (rFold rBoth) True
+  -- target rows are the rows a view shows: its WHERE chain leads the join condition
+  viewOn <- tsFilters sc fBoth
+  onUser <- filterPredicate rBoth (mrgOn st)
+  when (exType onUser /= tBool) $ throwIO (typeMismatch "argument of MERGE ON must be type boolean")
+  let onE = fromMaybe onUser (andChain (viewOn ++ [onUser]))
+  viewTgt <- andChain <$> tsFilters sc fTgt
+  clauses <- forM whens $ \(w, viewDefs) -> do
+    let r = case mwKind w of
+          "matched" -> rBoth
+          "source" -> rTgt
+          _ -> rSrc
+    cond <- forM (mwCondition w) $ \c -> do
+      e <- filterPredicate r c
+      when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHEN must be type boolean")
+      pure e
+    assigns <- foldM (\acc (cn, e) -> do
+        i <- maybe (throwIO (undefinedColumn ("column \"" ++ cn ++ "\" of relation \"" ++ tname ++ "\" does not exist"))) pure (tableColumnIndex t cn)
+        when (i `elem` map fst acc) $ throwIO (sqlError "42701" ("multiple assignments to same column \"" ++ cn ++ "\""))
+        let c = cols !! i
+            isDef = case e of
+              Default -> True
+              _ -> False
+        when (colIdentity c == 2 && not isDef) $ throwIO (sqlError "428C9" ("column \"" ++ cn ++ "\" can only be updated to DEFAULT"))
+        x <- if isDef then defaultExpr r c else resolveAssignment r e (colType c)
+        pure (acc ++ [(i, x)])) [] (mwAssignments w)
+    ins <-
+      if mwAction w /= "insert"
+        then pure []
+        else do
+          targets <- if null (mwColumns w) then pure [0 .. n - 1] else forM (mwColumns w) $ \cn -> maybe (throwIO (undefinedColumn ("column \"" ++ cn ++ "\" of relation \"" ++ tname ++ "\" does not exist"))) pure (tableColumnIndex t cn)
+          when (length (nub targets) /= length targets) $ throwIO (sqlError "42701" "column specified more than once")
+          unless (mwDefaults w) $ do
+            when (length (mwValues w) > length targets) $ throwIO (syntaxError "INSERT has more expressions than target columns")
+            when (length (mwValues w) < length targets && not (null (mwColumns w))) $ throwIO (syntaxError "INSERT has more target columns than expressions")
+          let assigned = M.fromList (zip targets (if mwDefaults w then [] else mwValues w))
+              fill c i = case lookup i viewDefs of
+                Just e
+                  | colIdentity c /= 0 && mwOverriding w == Just "user" -> defaultExpr rSrc c
+                  | otherwise -> do
+                      when (colIdentity c == 2 && mwOverriding w /= Just "system") $ throwIO (identityAlways c)
+                      resolveAssignment rSrc e (colType c)
+                Nothing -> defaultExpr rSrc c
+          forM (zip [0 ..] cols) $ \(i, c) -> case M.lookup i assigned of
+            Just Default -> fill c i
+            Just e
+              | colIdentity c /= 0 && mwOverriding w == Just "user" -> defaultExpr rSrc c
+              | otherwise -> do
+                  when (colIdentity c == 2 && mwOverriding w /= Just "system") $ throwIO (identityAlways c)
+                  resolveAssignment rSrc e (colType c)
+            Nothing -> fill c i
+    pure (MClause (mwKind w) cond (mwAction w) assigns ins)
+  -- RETURNING: the source relation, then the target, then old./new. (§7)
+  actionRef <- newIORef "INSERT"
+  ret <- forM (mrgReturning st) $ \rt -> do
+    let oldA = retOld rt
+        newA = retNew rt
+        taken = tlabel : maybe [] pure srcLabel
+        oldVis = oldA `notElem` taken
+        newVis = newA `notElem` taken
+    fRet <- newFrame
+    fT <- newFrame
+    fO <- newFrame
+    fN <- newFrame
+    (rtT, rtTv) <- tsOpen sc fT (Just tlabel)
+    (rtO, rtOv) <- if oldVis then tsOpen sc fO (Just oldA) else pure ([], IM.empty)
+    (rtN, rtNv) <- if newVis then tsOpen sc fN (Just newA) else pure ([], IM.empty)
+    let s0 = length srcBs
+        -- every target-side binding is virtual over its own frame (the base row at slot 0)
+        slotted bs fr = IM.fromList [(i, pure (Expression (bType b) (\_ -> readSlot fr i) False (bColl b) Nothing (NColumn i) Nothing)) | (i, b) <- zip [0 ..] bs]
+        virtOf bs v fr = IM.union v (slotted bs fr)
+        k1 = s0 + length rtT
+        k2 = k1 + length rtO
+        bs = srcBs ++ rtT ++ [b {bQualifiedOnly = True} | b <- rtO] ++ [b {bQualifiedOnly = True} | b <- rtN]
+        virt = IM.unions [IM.mapKeys (+ s0) (virtOf rtT rtTv fT), IM.mapKeys (+ k1) (virtOf rtO rtOv fO), IM.mapKeys (+ k2) (virtOf rtN rtNv fN)]
+    r0 <- newResolver (qcArgs ctx) bs fRet Nothing (queryHooks ctx) (Just m)
+    let h = rHooks r0
+        actionE = mkExpr tText (\_ -> vText <$> readIORef actionRef)
+        r = r0 {rVirtual = virt, rHooks = h {hkCall = \r' f -> if fName f == "merge_action" then pure (Just actionE) else hkCall h r' f}}
+        srcStar q = [b | b <- srcBs, not (bQualifiedOnly b), maybe True (\x -> not (null (bQualifier b)) && last (bQualifier b) == x) q]
+        refOf b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
+        tgtCols q = forM (tsColumns sc) $ \c -> (,) c <$> resolve r (ColName [q, c]) Nothing
+    parts <- fmap concat . forM (retItems rt) $ \it -> case itemExpr it of
+      Star [] -> do
+        a <- forM (srcStar Nothing) $ \b -> (,) (bName b) <$> resolve r (refOf b) Nothing
+        b <- tgtCols tlabel
+        pure (a ++ b)
+      Star q
+        | last q == tlabel || (oldVis && last q == oldA) || (newVis && last q == newA) -> tgtCols (last q)
+        | otherwise -> do
+            let bsq = srcStar (Just (last q))
+            when (null bsq) $ throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last q ++ "\""))
+            forM bsq $ \b -> (,) (bName b) <$> resolve r (refOf b) Nothing
+      e -> do
+        x <- resolve r e Nothing
+        pure [(fromMaybe (outputName e) (itemAlias it), x)]
+    pure (fRet, fT, fO, fN, parts)
+  check <- newChecks ctx sc
+  -- the target probe: the join condition with the source columns as sibling sources (§3)
+  preds <- resolveIndexPredicates (queryHooks ctx) t
+  let cands = inventory 0 t preds True (>= o) (Just onE)
+      scored = estimateCandidates t preds cands (Just onE) False
+      probe = fst (foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored)
+      fullScan = head (inventory 0 t preds True (const False) Nothing)
+      bySource = any ((== "source") . mcKind) clauses
+  if explainOnly
+    then do
+      sp <- planStatement ctx (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [mrgSource st] [] Nothing [] [] False))
+      sourceNode <- maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain sp)
+      tch <- case tsView sc of
+        Just vt -> readIORef (vtTouched vt)
+        Nothing -> do
+          a <- touched rBoth
+          b <- touched rTgt
+          rs' <- forM ret $ \_ -> pure IS.empty
+          pure (IS.unions (IS.filter (< n) a : b : maybe [] pure rs'))
+      let k = IS.size (IS.filter (< n) tch)
+          touchedNote = if k > 0 then "; touched=" ++ show k else ""
+          sEst = enEst sourceNode
+          rs = eRows sEst
+          repeatE e = Est (satMulE (eRows e) rs) (satMulE (eLogical e) rs) (repeatUnits rs (eUnits e))
+          probeEst = repeatE (snd (foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored))
+          scanRep = repeatE (scanEstimate t preds probe)
+          outerDetail = unwords [if w == "join" then "outer" else w | w <- words (candidateDetail probe {cSibling = False})]
+          scanNode = leafNode ("Scan " ++ tname) (outerDetail ++ touchedNote) scanRep
+          loop = ENode "Nested Loop" ("left; on:conjuncts=" ++ show (length (conjunctsOf onE))) (Est (eRows probeEst) (eLogical probeEst) (addUnits sEst' (eUnits probeEst))) [sourceNode, scanNode]
+          sEst' = eUnits sEst
+          fullE = scanEstimate t preds fullScan
+          fullNode = leafNode ("Scan " ++ tname) ("Full scan" ++ touchedNote) fullE
+          rootRows = if bySource then satAddE rs (eRows fullE) else rs
+          rootUnits = if bySource then addUnits (eUnits (enEst loop)) (eUnits fullE) else eUnits (enEst loop)
+      pure (Left (ENode ("Merge " ++ tname) ("when=" ++ show (length whens)) (Est rootRows rootRows rootUnits) (loop : [fullNode | bySource])))
+    else Right <$> mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef
+
+mergeExec ctx m t sc clauses ret check probe fullScan rel fBoth fSrc fTgt bothRow tgtNulls srcNulls onE viewTgt actionRef = do
+  let tname = tblName t
+      n = length (tblColumns t)
+      snap = qcSnapshot ctx
+  -- phase 1: the matching pass
+  runInits ctx m
+  srcRef <- newIORef []
+  relRun rel m (\row -> do
+    charge m costRowProduced
+    guard m
+    modifyIORef' srcRef (row :)
+    pure True)
+  srcRows <- reverse <$> readIORef srcRef
+  actsRef <- newIORef []
+  affected <- newIORef (S.empty :: S.Set B.ByteString)
+  matchedKeys <- newIORef (S.empty :: S.Set B.ByteString)
+  let truthy v = not (isNull v) && boolOf v
+      choose kind setFrames = go [c | c <- clauses, mcKind c == kind]
+        where
+          go [] = pure Nothing
+          go (c : cs) = do
+            setFrames
+            ok <- maybe (pure True) (\e -> truthy <$> exRun e m) (mcCond c)
+            if ok then pure (Just c) else go cs
+      act c tgt srcRow setFrames = case mcAction c of
+        "nothing" -> pure ()
+        "insert" -> do
+          setFrame fSrc srcRow
+          vals <- mapM (\e -> exRun e m) (mcInsert c)
+          validateRow ctx t vals
+          modifyIORef' actsRef (MIns vals srcRow :)
+        kind -> do
+          let Just (old, key) = tgt
+          aff <- readIORef affected
+          when (S.member key aff) $ throwIO (sqlError "21000" "MERGE command cannot affect row a second time")
+          modifyIORef' affected (S.insert key)
+          if kind == "delete"
+            then modifyIORef' actsRef (MDel old key srcRow :)
+            else do
+              setFrames
+              news <- forM (mcAssigns c) $ \(i, e) -> (,) i <$> exRun e m
+              let vals = [maybe v id (lookup i news) | (i, v) <- zip [0 ..] old]
+              validateRow ctx t vals
+              modifyIORef' actsRef (MUpd old key vals (map fst (mcAssigns c)) srcRow :)
+  forM_ srcRows $ \srcRow -> do
+    guard m
+    setFrame fBoth (bothRow tgtNulls srcRow)
+    entries <- runAccess m t probe
+    anyMatch <- newIORef False
+    forM_ entries $ \e -> do
+      chargeN m costStorageRowRead
+      guard m
+      vals <- tableRowValues t e
+      let frames = setFrame fBoth (bothRow vals srcRow)
+      frames
+      v <- exRun onE m
+      when (truthy v) $ do
+        writeIORef anyMatch True
+        modifyIORef' matchedKeys (S.insert (eKey e))
+        c <- choose "matched" frames
+        forM_ c $ \cl -> act cl (Just (vals, eKey e)) srcRow frames
+    am <- readIORef anyMatch
+    unless am $ do
+      c <- choose "target" (setFrame fSrc srcRow)
+      forM_ c $ \cl -> act cl Nothing srcRow (setFrame fSrc srcRow)
+  when (any ((== "source") . mcKind) clauses) $ do
+    mk <- readIORef matchedKeys
+    entries <- runAccess m t fullScan
+    forM_ entries $ \e -> do
+      chargeN m costStorageRowRead
+      guard m
+      vals <- tableRowValues t e
+      setFrame fTgt vals
+      shown <- maybe (pure True) (\w -> truthy <$> exRun w m) viewTgt
+      unless (S.member (eKey e) mk || not shown) $ do
+        let frames = setFrame fTgt vals
+        c <- choose "source" frames
+        forM_ c $ \cl -> act cl (Just (vals, eKey e)) srcNulls frames
+  acts <- reverse <$> readIORef actsRef
+  -- end-state validation and the writes (§5/§6)
+  fns <- indexKeyFns ctx t
+  let vacated = [k | a <- acts, k <- case a of MUpd _ k _ _ _ -> [k]; MDel _ k _ -> [k]; _ -> []]
+  tree0 <- either throwIO pure (foldM treeRemove (tblRows t) vacated)
+  (treeF, rowIdF, changesRev) <- foldM (\(tr, rid, chs) a -> case a of
+      MDel old k _ -> do
+        cs <- stageIndexChanges fns (Just (old, k)) Nothing
+        pure (tr, rid, cs : chs)
+      MIns vals _ -> do
+        key <- either throwIO pure (storageKey t vals rid)
+        when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName tname ++ "\""))
+        row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
+        tr' <- either throwIO pure (treePut tr (Entry key row))
+        cs <- stageIndexChanges fns Nothing (Just (vals, key))
+        pure (tr', if null (tblPrimaryKey t) then rid + 1 else rid, cs : chs)
+      MUpd old ok vals assigned _ -> do
+        key <- if null (tblPrimaryKey t) then pure ok else either throwIO pure (storageKey t vals 0)
+        when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName tname ++ "\""))
+        let changed = [i `elem` assigned | i <- [0 .. n - 1]]
+        row <- planRow (Just m) pageSizeDefault key vals Nothing (Just changed) (tblPrimaryKey t)
+        tr' <- either throwIO pure (treePut tr (Entry key row))
+        cs <- stageIndexChanges fns (Just (old, ok)) (Just (vals, key))
+        pure (tr', rid, cs : chs)) (tree0, tblNextRowId t, []) acts
+  t' <- applyIndexChanges False t {tblRows = treeF, tblNextRowId = rowIdF} (perIndex (length (tblIndexes t)) (reverse changesRev))
+  -- a view's check option: every inserted and updated row (views.md §15.8)
+  forM_ acts $ \a -> case a of
+    MIns v _ -> check v
+    MUpd _ _ v _ _ -> check v
+    _ -> pure ()
+  let snap1 = putTable t' snap
+  childCheck snap1 t' [0 .. n - 1] [v | MIns v _ <- acts]
+  forM_ [(v, as) | MUpd _ _ v as _ <- acts] $ \(v, as) -> childCheck snap1 t' as [v]
+  -- RETURNING projects one row per action, before the writes publish
+  out <- case ret of
+    Nothing -> pure (ExecResult [] [] [])
+    Just (fRet, fT, fO, fN, parts) -> do
+      rows <- forM acts $ \a -> do
+        let (action, src, tgt, old, new) = case a of
+              MIns v s -> ("INSERT", s, v, tgtNulls, v)
+              MUpd ov _ v _ s -> ("UPDATE", s, v, ov, v)
+              MDel ov _ s -> ("DELETE", s, ov, ov, tgtNulls)
+        writeIORef actionRef (action :: String)
+        setFrame fRet src
+        setFrame fT tgt
+        setFrame fO old
+        setFrame fN new
+        charge m costRowProduced
+        guard m
+        mapM (\(_, e) -> exRun e m) parts
+      pure (ExecResult (map fst parts) (map (exType . snd) parts) rows)
+  run <- rootRun
+  snap2 <- parentDeleted ctx run snap1 tname [ov | MDel ov _ _ <- acts]
+  snap3 <- parentUpdated ctx run snap2 tname [(ov, v) | MUpd ov _ v _ _ <- acts]
+  flushRun ctx run snap3
+  pure (out, if null acts then snap else snap3)
 
 -- FOREIGN KEY enforcement (constraints.md §6) -----------------------------------------------------
 

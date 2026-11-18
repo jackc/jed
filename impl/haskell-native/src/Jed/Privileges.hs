@@ -17,6 +17,7 @@ import Jed.Ast
 import Jed.AstUtil
 import Jed.Catalog
 import Jed.Error
+import Jed.Parser (parseExpression)
 
 data Envelope = Envelope
   { enDefault :: [String] -- ^ lowercase table privileges granted on every table
@@ -94,13 +95,13 @@ needs catalog snap = stmtNeeds []
          in [("insert", t)] ++ upd ++ [("select", t) | reads || retReads]
               ++ concatMap (exprsNeeds ctes) (insRows st) ++ maybe [] (stmtNeeds ctes) (insQuery st)
               ++ maybe [] (\cf -> concatMap (exprNeeds ctes . snd) (cfAssignments cf) ++ maybeNeeds ctes (cfWhere cf)) (insConflict st)
-              ++ returningNeeds ctes (insReturning st) ++ targetNeeds t
+              ++ returningNeeds ctes (insReturning st) ++ targetNeeds t ++ viewDefaultNeeds t Nothing
       SUpdate {} ->
         let t = last (updTable st)
             reads = maybe False readsColumn (updWhere st) || any (readsColumn . snd) (updAssignments st) || maybe False (any (readsColumn . itemExpr) . retItems) (updReturning st)
          in [("update", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (updFrom st) ++ concatMap (exprNeeds ctes . snd) (updAssignments st) ++ maybeNeeds ctes (updWhere st)
-              ++ returningNeeds ctes (updReturning st) ++ targetNeeds t
+              ++ returningNeeds ctes (updReturning st) ++ targetNeeds t ++ viewDefaultNeeds t (Just [c | (c, Default) <- updAssignments st])
       SDelete {} ->
         let t = last (delTable st)
             reads = maybe False readsColumn (delWhere st) || maybe False (any (readsColumn . itemExpr) . retItems) (delReturning st)
@@ -113,6 +114,8 @@ needs catalog snap = stmtNeeds []
          in [(k, t) | k <- dedupe kinds] ++ [("select", t)] ++ fromNeeds ctes (mrgSource st) ++ exprNeeds ctes (mrgOn st)
               ++ concat [maybeNeeds ctes (mwCondition w) ++ concatMap (exprNeeds ctes . snd) (mwAssignments w) | w <- mrgWhens st]
               ++ returningNeeds ctes (mrgReturning st) ++ targetNeeds t
+              ++ (if any ((== "insert") . mwAction) (mrgWhens st) then viewDefaultNeeds t Nothing else [])
+              ++ viewDefaultNeeds t (Just [c | w <- mrgWhens st, (c, Default) <- mwAssignments w])
       SAnalyze qn _ -> [("select", last qn) | isRelation (last qn)]
       _ -> []
 
@@ -129,6 +132,17 @@ needs catalog snap = stmtNeeds []
     -- a write through a view evaluates its chain's functions (views.md §15.4)
     viewNeeds t = case M.lookup t (snViews snap) of
       Just v | not (M.member t (snTables snap)) -> [nd | nd@("execute", _) <- stmtNeeds [] (viewQuery v)]
+      _ -> []
+    -- the view column defaults a write may apply (views.md §16.1): all for an INSERT, the
+    -- assigned-DEFAULT columns for an UPDATE
+    viewDefaultNeeds t which = case M.lookup t (snViews snap) of
+      Just v | not (M.member t (snTables snap)) ->
+        concat [ exprNeeds [] e
+               | vc <- viewColumns v
+               , maybe True (vcName vc `elem`) which
+               , Just txt <- [vcDefault vc]
+               , Right e <- [parseExpression txt]
+               ]
       _ -> []
     viewBase v = case viewQuery v of
       SSelect sel | [FTable qn _ _] <- selFrom sel -> Just (last qn)
