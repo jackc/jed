@@ -42,6 +42,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), noUnits, leafNode, estCost, literalValueOf, opNodes)
 import Jed.Physical
+import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
 import Jed.Storage.Cell
@@ -150,9 +151,23 @@ baseHooks ctx h =
     { hkSubquery = \r syn st isExists -> subqueryExpr ctx r st isExists
     , hkMembership = \r subj st neg -> membershipExpr ctx r subj st neg
     , hkRowCtor = rowConstructor
+    , hkArrayCtor = \r es mst t -> case mst of
+        Nothing -> arrayCtor r es t
+        Just st -> arraySubquery ctx r st
+    , hkAccess = arrayAccess
+    , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
+    , hkQuantArray = quantArray
+    , hkQuantified = quantSubquery ctx
+    , hkBinary = \r op a b -> do
+        x <- arrayBinary r op a b
+        maybe (hkBinary h r op a b) (pure . Just) x
     , hkCall = \r f -> do
         x <- sequenceCall (qcSnapshot ctx) (qcSeq ctx) (recordDep ctx 2) (resolve r) f
-        maybe (hkCall h r f) (pure . Just) x
+        case x of
+          Just e -> pure (Just e)
+          Nothing -> do
+            y <- arrayCall r f
+            maybe (hkCall h r f) (pure . Just) y
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)
@@ -205,6 +220,61 @@ fieldSelect r base name = do
               v <- exRun b m
               pure (if isNull v then nullOf ty else rowOf v !! i))
             {exConstant = exConstant b}
+
+-- | ARRAY(subquery): the single column over every row (uncorrelated: an initplan).
+arraySubquery :: QCtx -> Resolver -> Statement -> IO Expression
+arraySubquery ctx r st = do
+  corrRef <- newIORef False
+  let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
+  p <- planStatement (nestedCtx ctx r') st
+  correlated <- readIORef corrRef
+  when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
+  let t = tArray (head (plTypes p))
+      build rows = vArray t (if null rows then arrayEmpty else arrayVector (map head rows))
+  if correlated
+    then pure . mkExpr t $ \m -> do
+      rows <- collectPlan p m
+      operation m
+      pure (build rows)
+    else do
+      cell <- newIORef Nothing
+      registerInit ctx $ \m -> do
+        rows <- collectPlan p m
+        writeIORef cell (Just (build rows))
+      pure (mkConst t (\m -> do
+        runInits ctx m
+        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell))
+
+-- | x op ANY/ALL(SELECT …) (array-functions.md §11.6): the same fold over the result rows.
+quantSubquery :: QCtx -> Resolver -> String -> Expr -> String -> Statement -> IO Expression
+quantSubquery ctx r op lhs quant st = do
+  corrRef <- newIORef False
+  let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
+  p <- planStatement (nestedCtx ctx r') st
+  correlated <- readIORef corrRef
+  when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
+  x <- resolve r lhs (Just (head (plTypes p)))
+  case compatible (exType x) (head (plTypes p)) of
+    Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (head (plTypes p))))
+    Right _ -> pure ()
+  let fold m rows = do
+        xv <- exRun x m
+        quantFold m (compareM m) op (quant == "all") xv (map head rows)
+  if correlated
+    then pure . mkExpr tBool $ \m -> do
+      operation m
+      rows <- collectPlan p m
+      fold m rows
+    else do
+      cell <- newIORef Nothing
+      registerInit ctx $ \m -> do
+        rows <- collectPlan p m
+        writeIORef cell (Just rows)
+      pure . mkExpr tBool $ \m -> do
+        runInits ctx m
+        operation m
+        rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+        fold m rows
 
 -- | A nested query's context: its resolver's outer scope is the referencing resolver.
 nestedCtx :: QCtx -> Resolver -> QCtx
@@ -692,6 +762,14 @@ planSrf r fc alias cols = do
   let lateral = after /= before
   (colName', colType', gen) <- case fname of
     "generate_series" -> seriesGenerator args
+    "unnest" -> do
+      when (length args /= 1) $ throwIO (undefinedFunction "function unnest does not exist")
+      case fArgs fc of
+        [Lit LWord "null"] -> throwIO (sqlError "42P18" "could not determine polymorphic type because input has type unknown")
+        _ -> pure ()
+      let at = exType (head args)
+      unless (tKind at == KArray) $ throwIO (undefinedFunction ("function unnest(" ++ typeName at ++ ") does not exist"))
+      pure ("unnest", fromMaybe tUnknown (tElement at), \m vals emit -> unnestRows m (head vals) emit)
     _ -> throwIO (featureNotSupported ("table function " ++ fname ++ " is not implemented yet"))
   when (length cols > 1) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
   let label = fromMaybe fname alias
@@ -1221,6 +1299,7 @@ aggResultType name t = case name of
 accumulate :: Meter -> AggSpec -> AggState -> Value -> Maybe Value -> IO AggState
 accumulate m spec st v extra = case agName spec of
   "count" -> pure st {asCount = asCount st + (if isNull v then 0 else 1)}
+  "array_agg" -> pure st {asList = asList st ++ [v]}
   _ | isNull v -> pure st
   "sum" -> do
     nv <- case asValue st of

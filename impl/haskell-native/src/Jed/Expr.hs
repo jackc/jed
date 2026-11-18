@@ -173,6 +173,7 @@ data Hooks = Hooks
   , hkField :: Resolver -> Expr -> Maybe Name -> IO Expression
   , hkTemporal :: String -> Expression -> Expression -> IO (Maybe Expression)
   , hkNegInterval :: Expression -> IO Expression
+  , hkConcat :: Expression -> Expression -> Bool -> Bool -> IO (Maybe Expression) -- ^ array `||` over resolved operands
   }
 
 noHooks :: Hooks
@@ -194,6 +195,7 @@ noHooks =
     , hkField = \_ _ _ -> throwIO (featureNotSupported "field selection is not implemented yet")
     , hkTemporal = \_ _ _ -> pure Nothing
     , hkNegInterval = \_ -> throwIO (featureNotSupported "interval negation is not implemented yet")
+    , hkConcat = \_ _ _ _ -> pure Nothing
     }
 
 data Resolver = Resolver
@@ -216,4 +218,5 @@ data Resolver = Resolver
   , rTouchObserver :: Int -> IO ()
   , rExplainProbe :: Bool
   , rFold :: IORef Bool -- ^ plan-time constant folding enabled for this resolution context
+  , rCollFrames :: IORef [[(Expr, Coll)]] -- ^ collations of the children resolved under each open resolve
   }

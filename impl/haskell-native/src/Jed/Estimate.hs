@@ -272,8 +272,15 @@ predSel e = case exFolded e of
     NAdmitted "like" _ -> SFrac fracMatch
     NAdmitted "notlike" _ -> SNot (SFrac fracMatch)
     NColumn _ -> SFrac fracBoolean
+    NCall "=any" [_, arr] -> case literalValueOf arr of
+      Just v | isNull v -> SZero
+      Just v -> eqDisjunction [isNull x | x <- arrElems (arrOf v)]
+      Nothing -> eqDisjunction (replicate (fromIntegral defaultArrayElements) False)
     _ -> SFrac fracOpaque
   where
+    eqDisjunction nulls = case [if n then SZero else SFrac fracEquality | n <- nulls] of
+      [] -> SZero
+      parts -> orSels parts
     andSel =
       let cs = conjunctsOf e
        in if conjunctionContradictory cs then SZero else foldAnd cs (replicate (length cs) False) 0 SAll
@@ -313,6 +320,9 @@ opNodes e = case exFolded e of
     NIn _ cs -> fromIntegral (max 0 (length cs - 1)) + sum (map opNodes cs)
     NChain cs -> fromIntegral (max 0 (length cs - 1)) + sum (map opNodes cs)
     NAdmitted _ os -> 1 + sum (map opNodes os)
+    NCall op os@[_, arr]
+      | op `elem` [o ++ q | o <- ["=", "<", ">", "<=", ">=", "<>"], q <- ["any", "all"]] ->
+          1 + sum (map opNodes os) + maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
     NCall _ os -> 1 + sum (map opNodes os)
     NSub _ _ os -> 1 + sum (map opNodes os)
     NLeaf -> if exConstant e then 0 else 1

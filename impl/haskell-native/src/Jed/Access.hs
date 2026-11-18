@@ -65,8 +65,9 @@ data Member = Member
   , mTerms :: [Term] -- ^ range terms (for an equality member, kept only for contradictions)
   }
 
--- | A disjunct of an interval set: an AND of same-key terms.
-newtype Spec = Spec [Term]
+-- | A disjunct of an interval set: an AND of same-key terms, or `key = ANY(array)` whose points
+-- those terms clip (cost.md §3 "OR / IN-list").
+data Spec = Spec [Term] | SpecArray Expression [Term]
 
 data Bound
   = BPk [Member] (Maybe Member)
@@ -181,10 +182,26 @@ intervalSet sibling cs col t =
     isDisjunction c = case exNode c of
       NOr _ _ -> True
       NIn _ _ -> True
+      NCall "=any" _ -> True
       _ -> False
+    anyArray e = case exNode e of
+      NCall "=any" [x, arr] | isKey x && arraySource arr -> Just arr
+      _ -> Nothing
+    isKey x = case exNode x of
+      NColumn i -> i == col && isNothing (exFolded x)
+      _ -> False
+    arraySource arr = case (exFolded arr, exNode arr) of
+      (Just _, _) -> elemOk
+      (_, NParam _ _) -> elemOk
+      (_, NOuter _) -> elemOk
+      (_, NColumn i) -> sibling i && elemOk
+      _ -> False
+      where
+        elemOk = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
     reduce e = case exNode e of
       NOr l r -> (++) <$> reduce l <*> reduce r
       NIn _ comps -> concat <$> mapM reduce comps
+      _ | Just arr <- anyArray e -> Just [SpecArray arr []]
       _ -> do
         ts <- leaf e
         if null ts then Nothing else Just [Spec ts]
@@ -234,7 +251,7 @@ inventory off t ixPreds single sibling wh = case wh of
           , Just (specs, clip) <- [intervalSet sibling cs c (mType m)]
           ]
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
-        specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]))
+        specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]) ++ [a | SpecArray a _ <- specs])
      in sortCandidates (pk ++ btree ++ partialScans ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
 
 sortCandidates :: [Candidate] -> [Candidate]
@@ -291,12 +308,19 @@ orSels [x] = x
 orSels xs = let (a, b) = splitAt (length xs `div` 2) xs in SOr (orSels a) (orSels b)
 
 intervalSel :: SqlType -> [Spec] -> [Term] -> Bool -> Sel
-intervalSel t specs clip uniquePoints =
-  let parts =
+intervalSel t specs0 clip uniquePoints =
+  let specs = concatMap expand specs0
+      expand sp = case sp of
+        Spec ts -> [ts]
+        SpecArray arr ts -> case literalValueOf arr of
+          Just v | isNull v -> []
+          Just v -> [Term "=" (constExpr e) : ts | e <- arrElems (arrOf v)]
+          Nothing -> replicate (fromIntegral defaultArrayElements) (Term "=" (constExpr (vBool True)) {- an unknown, non-NULL point -} : ts)
+      parts =
         [ if uniquePoints && not (null ts) && all ((== "=") . tOp) ts
             then (case rangeTermsSel t ts of SZero -> SZero; _ -> SUnique)
             else rangeTermsSel t ts
-        | Spec ts <- specs
+        | ts <- specs
         ]
       d = orSels parts
    in if null clip then d else SAnd d (rangeTermsSel t clip)
@@ -504,11 +528,19 @@ eqPrefix m = foldM step (Just B.empty)
 -- | Canonical disjoint intervals of a set: clip each disjunct, drop empties, sort, merge.
 canonicalSet :: Meter -> Member -> [Spec] -> [Term] -> IO [Interval]
 canonicalSet m mem specs clip = do
-  ivs <- forM specs $ \(Spec ts) -> do
-    a <- applyTerms m mem B.empty ts (baseInterval mem B.empty)
-    case a of
-      Nothing -> pure Nothing
-      Just iv -> applyTerms m mem B.empty clip iv
+  let one ts = do
+        a <- applyTerms m mem B.empty ts (baseInterval mem B.empty)
+        case a of
+          Nothing -> pure Nothing
+          Just iv -> applyTerms m mem B.empty clip iv
+  ivss <- forM specs $ \sp -> case sp of
+    Spec ts -> (: []) <$> one ts
+    SpecArray arr ts -> do
+      av <- sourceValue m arr
+      if isNull av
+        then pure []
+        else forM (arrElems (arrOf av)) $ \e -> one (Term "=" (constExpr e) : ts)
+  let ivs = concat ivss
   let live = [iv | Just iv <- ivs, not (intervalEmpty iv)]
       sorted = sortBy (comparing fst) live
       fixed = not (mSlot mem) && fixedWidthType (mType mem)
@@ -761,6 +793,9 @@ renderSource e = case (exFolded e, exNode e) of
   (_, NColumn _) -> "join"
   _ -> "<value>"
 
+arraysNote :: [Spec] -> String
+arraysNote specs = let k = length [() | SpecArray _ _ <- specs] in if k > 0 then "; arrays=" ++ show k else ""
+
 memberText :: Member -> [String]
 memberText mem = [mName mem ++ " = " ++ renderSource s | s <- mEqs mem]
 
@@ -770,8 +805,8 @@ candidateDetail c = prefix ++ case cBound c of
   BPk eqs rng -> "PK bound: " ++ joinAnd (concatMap memberText eqs ++ maybe [] (\mem -> [mName mem ++ " " ++ tOp x ++ " " ++ renderSource (tSrc x) | x <- mTerms mem]) rng)
   BIndex ix _ _ -> "Index bound: using " ++ ixName ix
   BIndexScan ix -> "Index scan: using " ++ ixName ix
-  BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs)
-  BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs)
+  BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
+  BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
     joinAnd [] = ""

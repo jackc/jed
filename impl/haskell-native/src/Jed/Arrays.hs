@@ -1,0 +1,501 @@
+-- | Arrays (spec/design/array.md, array-functions.md): the ARRAY[…] constructor, subscripts and
+-- slices, quantified ANY/ALL comparisons, the `||` / `@>` / `<@` / `&&` operators and the array
+-- function surface. Every constructor/access/call node rides one operator_eval; ANY/ALL also
+-- charge one per element compared, following the IN list it generalizes (array-functions.md §11.4).
+module Jed.Arrays
+  ( arrayCtor
+  , arrayAccess
+  , quantFold
+  , quantArray
+  , arrayBinary
+  , arrayCall
+  , elementsOf
+  , unnestRows
+  , concatArrays
+  ) where
+
+import Control.Exception (throwIO)
+import Control.Monad (forM, unless, when)
+import Data.IORef
+import Data.List (intercalate)
+import Data.Maybe (fromMaybe, isJust)
+import Jed.Ast
+import Jed.Casts
+import Jed.Compare (compareValues)
+import Jed.Error
+import Jed.Expr
+import Jed.Gen.Costs
+import Jed.Meter
+import Jed.Render (renderValue)
+import Jed.Resolve
+import Jed.Types
+import Jed.Value
+import Jed.Zone (utcZone)
+
+-- | A flattened row-major element list.
+elementsOf :: Value -> [Value]
+elementsOf v = if isNull v then [] else arrElems (arrOf v)
+
+isNullLiteral :: Expr -> Bool
+isNullLiteral e = case e of
+  Lit LWord "null" -> True
+  _ -> False
+
+-- | ARRAY[e1, …] (nested brackets build a multidimensional value) or ARRAY(subquery).
+arrayCtor :: Resolver -> [Expr] -> Maybe SqlType -> IO Expression
+arrayCtor r elems ctx = do
+  let elemHint = ctx >>= \t -> if tKind t == KArray then tElement t else Nothing
+      nested = not (null elems) && all isCtor elems
+      isCtor e = case e of
+        ArrayCtor _ Nothing -> True
+        _ -> False
+  if nested
+    then do
+      subs <- forM elems $ \e -> case e of
+        ArrayCtor es Nothing -> arrayCtor r es ctx
+        _ -> throwIO (sqlError "XX000" "internal: nested array")
+      t <- foldl (\acc s -> acc >>= \x -> either throwIO pure (common x (exType s))) (pure (exType (head subs))) (tail subs)
+      pure . (\x -> x {exConstant = all exConstant subs}) . mkExpr t $ \m -> do
+        operation m
+        vs <- mapM (\s -> exRun s m) subs
+        let arrs = map arrOf vs
+            nonEmpty = [a | (v, a) <- zip vs arrs, not (isNull v), not (null (arrDims a))]
+        if null nonEmpty
+          then pure (vArray t arrayEmpty)
+          else do
+            let d0 = arrDims (head nonEmpty)
+            unless (length nonEmpty == length vs && all ((== d0) . arrDims) nonEmpty) $
+              throwIO (sqlError "2202E" "multidimensional arrays must have array expressions with matching dimensions")
+            elemsCast <- mapM (\x -> castValue Nothing x (fromMaybe tUnknown (tElement t))) (concatMap arrElems nonEmpty)
+            pure (vArray t (SqlArr (length vs : d0) (1 : map (const 1) d0) elemsCast))
+    else do
+      when (null elems && maybe True (const False) elemHint) $ throwIO (sqlError "42P18" "cannot determine type of empty array")
+      parts <- forM elems $ \e -> resolve r e (if isNullLiteral e then Nothing else elemHint)
+      let typed = [exType p | (e, p) <- zip elems parts, not (isNullLiteral e), tKind (exType p) /= KUnknown]
+      et <- case (elemHint, typed) of
+        (Just h, _) -> pure h
+        (Nothing, []) -> pure tText
+        (Nothing, x : xs) -> foldl (\acc y -> acc >>= \a -> either throwIO pure (common a y)) (pure x) xs
+      when (tKind et == KArray) $ throwIO (featureNotSupported "arrays of arrays are not supported")
+      let t = tArray et
+      foldWith r . (\x -> x {exConstant = all exConstant parts, exNode = NAdmitted "array" parts}) . mkExpr t $ \m -> do
+        operation m
+        vs <- mapM (\p -> exRun p m >>= \v -> castValue Nothing v et) parts
+        pure (vArray t (if null vs then arrayEmpty else arrayVector vs))
+
+-- | a[i], a[i][j], a[m:n] (array.md §6).
+arrayAccess :: Resolver -> Expr -> [Subscript] -> IO Expression
+arrayAccess r base subs = do
+  b <- resolve r base Nothing
+  unless (tKind (exType b) == KArray) $ throwIO (typeMismatch ("cannot subscript type " ++ typeName (exType b) ++ " because it does not support subscripting"))
+  let slice = any subSlice subs
+      et = fromMaybe tUnknown (tElement (exType b))
+      resultT = if slice then exType b else et
+  bounds <- forM subs $ \s -> do
+    lo <- mapM (\e -> resolve r e (Just tI32)) (subLo s)
+    hi <- mapM (\e -> resolve r e (Just tI32)) (subHi s)
+    forM_' (maybe [] pure lo ++ maybe [] pure hi) $ \x -> unless (isInteger (exType x) || tKind (exType x) == KUnknown) $ throwIO (typeMismatch "array subscript must have type integer")
+    pure (s, lo, hi)
+  pure . mkExpr resultT $ \m -> do
+    operation m
+    v <- exRun b m
+    specs <- forM bounds $ \(s, lo, hi) -> do
+      l <- mapM (\e -> exRun e m) lo
+      h <- mapM (\e -> exRun e m) hi
+      pure (subSlice s, l, h)
+    if isNull v || any (\(_, l, h) -> maybe False isNull l || maybe False isNull h) specs
+      then pure (nullOf resultT)
+      else do
+        let a = arrOf v
+            nd = length (arrDims a)
+        if not slice
+          then
+            if length specs /= nd || nd == 0
+              then pure (nullOf resultT)
+              else do
+                let idx = [fromIntegral (intOf (fromMaybe (vInt64 0) l)) | (_, l, _) <- specs]
+                    ok = and [i >= lb && i < lb + d | (i, lb, d) <- zip3 idx (arrLower a) (arrDims a)]
+                    offset = foldl (\acc (i, lb, d) -> acc * d + (i - lb)) 0 (zip3 idx (arrLower a) (arrDims a))
+                pure (if ok then arrElems a !! offset else nullOf resultT)
+          else
+            if nd == 0 || length specs > nd
+              then pure (vArray resultT arrayEmpty)
+              else do
+                let ranges =
+                      [ if i < length specs
+                          then
+                            let (isSlice, l, h) = specs !! i
+                                lo' = if isSlice then maybe lb (fromIntegral . intOf) l else 1
+                                hi' = if isSlice then maybe (lb + d - 1) (fromIntegral . intOf) h else maybe (lb + d - 1) (fromIntegral . intOf) l
+                             in (max lo' lb, min hi' (lb + d - 1))
+                          else (lb, lb + d - 1)
+                      | (i, lb, d) <- zip3 [0 ..] (arrLower a) (arrDims a)
+                      ]
+                if any (\(x, y) -> x > y) ranges
+                  then pure (vArray resultT arrayEmpty)
+                  else do
+                    let strides = tail (scanr (*) 1 (arrDims a))
+                        positions = sequence [[x - lb | x <- [lo' .. hi']] | ((lo', hi'), lb) <- zip ranges (arrLower a)]
+                        picked = [arrElems a !! sum (zipWith (*) p strides) | p <- positions]
+                        dims' = [y - x + 1 | (x, y) <- ranges]
+                    pure (vArray resultT (SqlArr dims' (map (const 1) dims') picked))
+  where
+    forM_' xs f = mapM_ f xs
+
+-- | The 3VL ANY/ALL fold over elements (IN's membership generalized), one operator_eval each.
+quantFold :: Meter -> (Value -> Value -> IO Ordering) -> String -> Bool -> Value -> [Value] -> IO Value
+quantFold m cmp op isAll x es = go False es
+  where
+    test o = case op of
+      "=" -> o == EQ
+      "<" -> o == LT
+      ">" -> o == GT
+      "<=" -> o /= GT
+      ">=" -> o /= LT
+      _ -> o /= EQ
+    go unknown [] = pure (if unknown then nullOf tBool else vBool isAll)
+    go unknown (e : rest) = do
+      operation m
+      if isNull x || isNull e
+        then go True rest
+        else do
+          o <- cmp x e
+          let t = test o
+          if t /= isAll then pure (vBool t) else go unknown rest
+
+-- | x op ANY/ALL(array) (array-functions.md §11).
+quantArray :: Resolver -> String -> Expr -> String -> Expr -> IO Expression
+quantArray r op lhs quant arrE = do
+  when (isNullLiteral arrE) $ throwIO (sqlError "42P18" "could not determine polymorphic type because input has type unknown")
+  x0 <- resolve r lhs Nothing
+  arr0 <- resolve r arrE Nothing
+  arr <-
+    if tKind (exType arr0) == KArray || tKind (exType x0) == KUnknown
+      then pure arr0
+      else if tKind (exType arr0) `elem` [KUnknown, KText] && isStringOrParam arrE then resolve r arrE (Just (tArray (exType x0))) else pure arr0
+  unless (tKind (exType arr) == KArray) $ throwIO (sqlError "42809" ("op ANY/ALL (array) requires array on right side"))
+  let et = fromMaybe tUnknown (tElement (exType arr))
+  x <- if tKind (exType x0) == KUnknown || literalSyntax lhs then resolve r lhs (Just et) else pure x0
+  case compatible (exType x) et of
+    Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName et))
+    Right _ -> pure ()
+  pure . (\e -> e {exNode = NCall (op ++ quant) [x, arr]}) . mkExpr tBool $ \m -> do
+    operation m
+    xv <- exRun x m
+    av <- exRun arr m
+    if isNull av then pure (nullOf tBool) else quantFold m (compareM m) op (quant == "all") xv (elementsOf av)
+  where
+    literalSyntax e = case e of
+      Lit _ _ -> True
+      _ -> False
+    isStringOrParam e = case e of
+      Lit LString _ -> True
+      Param _ -> True
+      _ -> False
+
+-- | `||`, `@>`, `<@`, `&&` over arrays; Nothing when neither operand is an array.
+arrayBinary :: Resolver -> String -> Expr -> Expr -> IO (Maybe Expression)
+arrayBinary r op a b
+  | op `notElem` ["@>", "<@", "&&"] = pure Nothing
+  | otherwise = do
+      x0 <- resolve r a Nothing
+      y0 <- resolve r b Nothing
+      let isArr e = tKind (exType e) == KArray
+      if not (isArr x0 || isArr y0)
+        then pure Nothing
+        else do
+          let et = fromMaybe tUnknown (tElement (exType (if isArr x0 then x0 else y0)))
+              hint e syn = if isArr e || isNullLiteral syn then pure e else resolve r syn (Just et)
+          x <- if isArr x0 then pure x0 else hint x0 a
+          y <- if isArr y0 then pure y0 else hint y0 b
+          if op == "||"
+            then Just <$> concatArrays x y (isNullLiteral a) (isNullLiteral b)
+            else do
+              unless (isArr x && isArr y) $ throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (exType y)))
+              let t = exType x
+              when (tElement t /= tElement (exType y) && not (maybe False isInteger (tElement t) && maybe False isInteger (tElement (exType y)))) $
+                throwIO (undefinedFunction ("operator does not exist: " ++ typeName t ++ " " ++ op ++ " " ++ typeName (exType y)))
+              pure . Just . mkExpr tBool $ \m -> do
+                operation m
+                xv <- exRun x m
+                yv <- exRun y m
+                if isNull xv || isNull yv
+                  then pure (nullOf tBool)
+                  else do
+                    let xs = elementsOf xv
+                        ys = elementsOf yv
+                        mem v vs = not (isNull v) && any (\w -> not (isNull w) && compareValues v w == EQ) vs
+                    pure . vBool $ case op of
+                      "@>" -> all (`mem` xs) ys
+                      "<@" -> all (`mem` ys) xs
+                      _ -> any (`mem` ys) xs
+
+-- | `||` dispatch over the cat / append / prepend overloads (array-functions.md §8.1).
+concatArrays :: Expression -> Expression -> Bool -> Bool -> IO Expression
+concatArrays x y xNull yNull = do
+  let isArr e = tKind (exType e) == KArray
+  let elemCompatible a b = case (tElement a, tElement b) of
+        (Just p, Just q) -> p == q || (isInteger p && isInteger q)
+        _ -> True
+  when (isArr x && isArr y && not (elemCompatible (exType x) (exType y))) $
+    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+  when (not (isArr x) && not xNull && isArr y && Just (exType x) /= tElement (exType y) && not (maybe False (\et -> isInteger et && isInteger (exType x)) (tElement (exType y)))) $
+    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+  when (not (isArr y) && not yNull && isArr x && Just (exType y) /= tElement (exType x) && not (maybe False (\et -> isInteger et && isInteger (exType y)) (tElement (exType x)))) $
+    throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " || " ++ typeName (exType y)))
+  (kind, t) <-
+    if (isArr x || xNull) && (isArr y || yNull)
+      then pure ("cat", if isArr x then exType x else exType y)
+      else if isArr x then pure ("append", exType x) else pure ("prepend", exType y)
+  pure . mkExpr t $ \m -> do
+    operation m
+    xv <- exRun x m
+    yv <- exRun y m
+    case kind of
+      "cat" -> arrayCat t xv yv
+      "append" -> arrayAppend t xv yv
+      _ -> arrayPrepend t xv yv
+
+arrayAppend :: SqlType -> Value -> Value -> IO Value
+arrayAppend t a e
+  | isNull a || null (arrDims (arrOf a)) = pure (vArray t (SqlArr [1] [1] [e {vType = elemT}]))
+  | length (arrDims (arrOf a)) /= 1 = throwIO (sqlError "22000" "argument must be empty or one-dimensional array")
+  | otherwise = do
+      let SqlArr [d] [lb] es = arrOf a
+      when (toInteger lb + toInteger d > 2147483647) $ throwIO (sqlError "22003" "value out of range for type i32")
+      pure (vArray t (SqlArr [d + 1] [lb] (es ++ [e {vType = elemT}])))
+  where
+    elemT = fromMaybe (vType e) (tElement t)
+
+arrayPrepend :: SqlType -> Value -> Value -> IO Value
+arrayPrepend t e a
+  | isNull a || null (arrDims (arrOf a)) = pure (vArray t (SqlArr [1] [1] [e {vType = elemT}]))
+  | length (arrDims (arrOf a)) /= 1 = throwIO (sqlError "22000" "argument must be empty or one-dimensional array")
+  | otherwise = do
+      let SqlArr [d] [lb] es = arrOf a
+      when (toInteger lb - 1 < -2147483648) $ throwIO (sqlError "22003" "value out of range for type i32")
+      pure (vArray t (SqlArr [d + 1] [lb] (e {vType = elemT} : es)))
+  where
+    elemT = fromMaybe (vType e) (tElement t)
+
+arrayCat :: SqlType -> Value -> Value -> IO Value
+arrayCat t a b
+  | isNull a && isNull b = pure (nullOf t)
+  | isNull a = pure (relabel t b)
+  | isNull b = pure (relabel t a)
+  | empty a = pure (relabel t b)
+  | empty b = pure (relabel t a)
+  | otherwise = do
+      let SqlArr da la ea = arrOf a
+          SqlArr db lb eb = arrOf b
+          incompatible = throwIO (sqlError "2202E" "cannot concatenate incompatible arrays")
+      (dims, lows) <-
+        if length da == length db
+          then if tail da == tail db && tail la == tail lb then pure (head da + head db : tail da, la) else incompatible
+          else
+            if length da == length db + 1
+              then if tail da == db && tail la == lb then pure (head da + 1 : tail da, la) else incompatible
+              else
+                if length db == length da + 1
+                  then if tail db == da && tail lb == la then pure (head db + 1 : tail db, lb) else incompatible
+                  else incompatible
+      when (toInteger (head lows) + toInteger (head dims) > 2147483648) $ throwIO (sqlError "54000" ("array lower bound is too large: " ++ show (head lows)))
+      pure (vArray t (SqlArr dims lows (ea ++ eb)))
+  where
+    empty v = null (arrDims (arrOf v))
+
+-- | The array function surface (array-functions.md §3, §8.2, §15); Nothing for other names.
+arrayCall :: Resolver -> FuncCall -> IO (Maybe Expression)
+arrayCall r f
+  | name `elem` ["array_ndims", "cardinality", "array_dims"] = one $ \a -> do
+      t <- pure (case name of "array_dims" -> tText; _ -> tI32)
+      requireArray a
+      pure (strict t [a] $ \[v] -> let x = arrOf v in case name of
+        "array_ndims" -> if null (arrDims x) then nullOf tI32 else vInt tI32 (fromIntegral (length (arrDims x)))
+        "cardinality" -> vInt tI32 (fromIntegral (length (arrElems x)))
+        _ -> if null (arrDims x) then nullOf tText else vText (concat ["[" ++ show lb ++ ":" ++ show (lb + d - 1) ++ "]" | (lb, d) <- zip (arrLower x) (arrDims x)]))
+  | name `elem` ["array_length", "array_lower", "array_upper"] = two $ \a d -> do
+      requireArray a
+      pure (strict tI32 [a, d] $ \[v, dv] ->
+        let x = arrOf v
+            k = fromIntegral (intOf dv)
+         in if k < 1 || k > length (arrDims x)
+              then nullOf tI32
+              else vInt tI32 (fromIntegral (case name of
+                "array_length" -> arrDims x !! (k - 1)
+                "array_lower" -> arrLower x !! (k - 1)
+                _ -> arrLower x !! (k - 1) + arrDims x !! (k - 1) - 1)))
+  | name == "array_append" = binaryArr $ \a e t -> arrayAppend t a e
+  | name == "array_prepend" = do
+      args <- argsWith
+      case args of
+        [e, a] | tKind (exType a) == KArray -> do
+          e' <- adapt e (fArgs f !! 0) (tElement (exType a))
+          pure (Just (call2 (exType a) e' a (\x y -> arrayPrepend (exType a) x y)))
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | name == "array_cat" = do
+      args <- argsWith
+      case args of
+        [a, b] | tKind (exType a) == KArray || tKind (exType b) == KArray -> do
+          let t = if tKind (exType a) == KArray then exType a else exType b
+          when (tKind (exType a) == KArray && tKind (exType b) == KArray && tElement (exType a) /= tElement (exType b) && not (maybe False isInteger (tElement (exType a)) && maybe False isInteger (tElement (exType b)))) $
+            throwIO (undefinedFunction ("function array_cat(" ++ typeName (exType a) ++ ", " ++ typeName (exType b) ++ ") does not exist"))
+          pure (Just (call2 t a b (arrayCat t)))
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | name `elem` ["array_remove", "array_position", "array_positions"] = do
+      args <- argsWith
+      case args of
+        (a : e : rest) | tKind (exType a) == KArray -> do
+          e' <- adapt e (fArgs f !! 1) (tElement (exType a))
+          let resT = case name of
+                "array_remove" -> exType a
+                "array_position" -> tI32
+                _ -> tArray tI32
+          pure . Just . mkExpr resT $ \m -> do
+            operation m
+            av <- exRun a m
+            ev <- exRun e' m
+            start <- mapM (\x -> exRun x m) rest
+            if isNull av
+              then pure (nullOf resT)
+              else do
+                let x = arrOf av
+                when (length (arrDims x) > 1) $ throwIO (featureNotSupported "searching for elements in multidimensional arrays is not supported")
+                let lb = if null (arrLower x) then 1 else head (arrLower x)
+                    same v = (isNull v && isNull ev) || (not (isNull v) && not (isNull ev) && compareValues v ev == EQ)
+                    subs = [i | (i, v) <- zip [lb ..] (arrElems x), same v]
+                case name of
+                  "array_remove" -> let kept = [v | v <- arrElems x, not (same v)] in pure (vArray resT (if null kept then arrayEmpty else SqlArr [length kept] [lb] kept))
+                  "array_position" -> do
+                    s <- case start of
+                      [sv] | isNull sv -> throwIO (sqlError "22004" "initial position must not be null")
+                      [sv] -> pure (fromIntegral (intOf sv))
+                      _ -> pure lb
+                    pure (case filter (>= s) subs of
+                      (i : _) -> vInt tI32 (fromIntegral i)
+                      [] -> nullOf tI32)
+                  _ -> pure (vArray resT (if null subs then arrayEmpty else arrayVector [vInt tI32 (fromIntegral i) | i <- subs]))
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | name == "array_replace" = do
+      args <- argsWith
+      case args of
+        [a, e1, e2] | tKind (exType a) == KArray -> do
+          f1 <- adapt e1 (fArgs f !! 1) (tElement (exType a))
+          f2 <- adapt e2 (fArgs f !! 2) (tElement (exType a))
+          pure . Just . mkExpr (exType a) $ \m -> do
+            operation m
+            av <- exRun a m
+            fv <- exRun f1 m
+            tv <- exRun f2 m
+            if isNull av
+              then pure av
+              else do
+                let x = arrOf av
+                    same v = (isNull v && isNull fv) || (not (isNull v) && not (isNull fv) && compareValues v fv == EQ)
+                pure (vArray (exType a) x {arrElems = [if same v then tv {vType = vType v} else v | v <- arrElems x]})
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | name == "array_to_string" = do
+      args <- argsWith
+      case args of
+        (a : d : rest) | tKind (exType a) == KArray -> pure . Just . mkExpr tText $ \m -> do
+          operation m
+          av <- exRun a m
+          dv <- exRun d m
+          nv <- mapM (\x -> exRun x m) rest
+          if isNull av || isNull dv
+            then pure (nullOf tText)
+            else do
+              let parts = [if isNull v then fmap textOf (nullText nv) else Just (render v) | v <- elementsOf av]
+                  nullText [x] | not (isNull x) = Just x
+                  nullText _ = Nothing
+                  out = intercalate (textOf dv) [p | Just p <- parts]
+              scalarOutput m (fromIntegral (length out))
+              pure (vText out)
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | name == "string_to_array" = do
+      args <- forM (fArgs f) $ \a -> resolve r a (Just tText)
+      case args of
+        (s : d : rest) -> pure . Just . mkExpr (tArray tText) $ \m -> do
+          operation m
+          sv <- exRun s m
+          dv <- exRun d m
+          nv <- mapM (\x -> exRun x m) rest
+          if isNull sv
+            then pure (nullOf (tArray tText))
+            else do
+              let str = textOf sv
+                  pieces
+                    | null str = []
+                    | isNull dv = map (: []) str
+                    | null (textOf dv) = [str]
+                    | otherwise = splitOn (textOf dv) str
+                  nullStr = case nv of
+                    [x] | not (isNull x) -> Just (textOf x)
+                    _ -> Nothing
+                  vals = [if Just p == nullStr then nullOf tText else vText p | p <- pieces]
+              scalarOutput m (fromIntegral (length str))
+              pure (vArray (tArray tText) (if null vals then arrayEmpty else arrayVector vals))
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+  | otherwise = pure Nothing
+  where
+    name = fName f
+    argsWith = forM (fArgs f) $ \a -> resolve r a Nothing
+    one k = do
+      args <- argsWith
+      case args of
+        [a] -> Just <$> k a
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+    two k = do
+      args <- argsWith
+      case args of
+        [a, b] -> Just <$> k a b
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+    requireArray a = unless (tKind (exType a) == KArray) $ throwIO (undefinedFunction ("function " ++ name ++ "(" ++ typeName (exType a) ++ ") does not exist"))
+    strict t es k = mkExpr t $ \m -> do
+      operation m
+      vs <- mapM (\e -> exRun e m) es
+      pure (if any isNull vs then nullOf t else k vs)
+    call2 t a b k = mkExpr t $ \m -> do
+      operation m
+      x <- exRun a m
+      y <- exRun b m
+      k x y
+    binaryArr k = do
+      args <- argsWith
+      case args of
+        [a, e] | tKind (exType a) == KArray -> do
+          e' <- adapt e (fArgs f !! 1) (tElement (exType a))
+          pure (Just (call2 (exType a) a e' (\x y -> k x y (exType a))))
+        _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
+    adapt e syn hint = case (syn, hint) of
+      (Lit _ _, Just h) -> resolve r syn (Just h)
+      (Param _, Just h) -> resolve r syn (Just h)
+      _ -> pure e
+    render v = case vDatum v of
+      DText s -> s
+      DBool b -> if b then "t" else "f"
+      _ -> renderValue utcZone v
+    splitOn sep s = go s
+      where
+        go str = case breakOn str of
+          (a, Nothing) -> [a]
+          (a, Just rest) -> a : go rest
+        breakOn str = search [] str
+        search acc rest
+          | take (length sep) rest == sep = (reverse acc, Just (drop (length sep) rest))
+          | null rest = (reverse acc, Nothing)
+          | otherwise = search (head rest : acc) (tail rest)
+
+-- | unnest(anyarray): one row per flattened element (array-functions.md §9).
+unnestRows :: Meter -> Value -> (Value -> IO Bool) -> IO ()
+unnestRows m v emit = go (elementsOf v)
+  where
+    go [] = pure ()
+    go (e : rest) = do
+      guard m
+      chargeN m costGeneratedRow
+      c <- emit e
+      when c (go rest)
+
+_unusedArrays :: (IORef Int -> IO Int, Maybe Int -> Bool)
+_unusedArrays = (readIORef, isJust)

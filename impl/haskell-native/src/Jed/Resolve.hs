@@ -72,6 +72,7 @@ newResolver args bs frame outer hooks meter = do
   orr <- newIORef 0
   oref <- newIORef False
   fold <- newIORef False
+  frames <- newIORef []
   pure
     Resolver
       { rArgs = args
@@ -93,6 +94,7 @@ newResolver args bs frame outer hooks meter = do
       , rTouchObserver = \_ -> pure ()
       , rExplainProbe = False
       , rFold = fold
+      , rCollFrames = frames
       }
 
 -- | A nested scope (subquery) over the given bindings and frame.
@@ -130,13 +132,23 @@ resolve r syntax context0 = do
         Collate _ _ -> True
         _ -> False
       context = if keepsContext then context0 else Nothing
-  e <- resolveInner r syntax context
-  -- collation derivation for collatable results
-  coll <- deriveCollation r syntax e
+  modifyIORef' (rCollFrames r) ([] :)
+  let pop = modifyIORef' (rCollFrames r) (drop 1)
+  e <- resolveInner r syntax context `catch` \(err :: SqlError) -> pop >> throwIO err
+  frame <- head <$> readIORef (rCollFrames r)
+  pop
+  -- collation derivation for collatable results, from the children just resolved
+  coll <- deriveCollationWith frame r syntax e
+  modifyIORef' (rCollFrames r) (\fs -> case fs of
+    (f : rest) -> ((syntax, coll) : f) : rest
+    [] -> [])
   pure e {exColl = coll, exConstant = exConstant e || constantSyntax syntax}
 
 deriveCollation :: Resolver -> Expr -> Expression -> IO Coll
-deriveCollation r syntax e
+deriveCollation = deriveCollationWith []
+
+deriveCollationWith :: [(Expr, Coll)] -> Resolver -> Expr -> Expression -> IO Coll
+deriveCollationWith frame r syntax e
   | not (collatable (exType e)) = pure collNone
   | otherwise = case syntax of
       ColName _ -> pure (exColl e)
@@ -154,7 +166,11 @@ deriveCollation r syntax e
             if null kids
               then pure (exColl e)
               else do
-                cs <- forM kids $ \k -> exColl <$> resolve r (case k of NamedArg _ v -> v; _ -> k) Nothing
+                cs <- forM kids $ \k0 -> do
+                  let k = case k0 of NamedArg _ v -> v; _ -> k0
+                  case lookup k frame of
+                    Just c -> pure c
+                    Nothing -> exColl <$> resolve r k Nothing
                 let castToText = case syntax of Cast _ _ -> tKind (exType e) == KText && tMaxLength (exType e) < 0; _ -> False
                 throwR $ foldl (\acc c -> acc >>= \a -> if cInheritedMissing c && not castToText then Right a else collMerge a c) (Right collNone) cs
   where
@@ -727,6 +743,8 @@ binaryWritten r op a b filterCtx = do
                 let ctx
                       | temporalStringContext b (exType x) = Just tInterval
                       | isNullLit b && tKind (exType x) == KInterval && (op == "*" || op == "/") = Just tDecimal
+                      | op == "||" && tKind (exType x) == KArray && isNullLit b = Nothing
+                      | op == "||" && tKind (exType x) == KArray && isAdaptable b = tElement (exType x)
                       | isNullLit b || isAdaptable b = Just (exType x)
                       | otherwise = Nothing
                 y <- resolve r b ctx
@@ -746,7 +764,9 @@ binaryWritten r op a b filterCtx = do
         then comparison x y
         else
           if op == "||"
-            then concatOp x y
+            then do
+              arr <- if tKind (exType x) == KArray || tKind (exType y) == KArray then hkConcat (rHooks r) x y (isNullLit a) (isNullLit b) else pure Nothing
+              maybe (concatOp x y) pure arr
             else do
               t <- hkTemporal (rHooks r) op x y
               case t of

@@ -75,6 +75,7 @@ library
         Jed.Access
         Jed.Physical
         Jed.Join
+        Jed.Arrays
     build-depends:
         unix,
         stm
