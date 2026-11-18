@@ -189,10 +189,13 @@ intervalSet sibling cs col t =
       NOr _ _ -> True
       NIn _ _ -> True
       NCall "=any" _ -> True
+      NInSub {} -> True
       _ -> False
     anyArray e = case exNode e of
       NCall "=any" [x, arr] | isKey x && arraySource arr -> Just arr
+      NInSub _ x arr | isKey x && subOk arr -> Just arr
       _ -> Nothing
+    subOk arr = maybe False (\et -> tKind et == tKind t || (isInteger et && isInteger t) || (isInteger et && tKind t == KDecimal) || (tKind et == KDecimal && isInteger t)) (tElement (exType arr))
     isKey x = case exNode x of
       NColumn i -> i == col && isNothing (exFolded x)
       _ -> False

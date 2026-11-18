@@ -140,6 +140,7 @@ columnSlots e = case exFolded e of
     NColumn i -> Just [i]
     NOuter _ -> Nothing
     NSub {} -> Nothing
+    NInSub {} -> Nothing
     NParam _ _ -> Just []
     NConst -> Just []
     NCompare _ x y -> (++) <$> columnSlots x <*> columnSlots y

@@ -1224,6 +1224,7 @@ foldExpression e = do
     NParam _ _ -> pure x
     NCall _ _ -> pure x
     NSub {} -> pure x
+    NInSub {} -> pure x
     NOuter _ -> pure x
     NIn _ _ -> pure x
     NChain _ -> pure x

@@ -92,6 +92,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         pure out
   where
     run ctx base = case stmt of
+      SWith recursive ctes primary | any (dmlBody . cteBody) ctes -> withStatement ctx base recursive ctes primary
       _ | isQueryStatement stmt -> do
         p <- planStatement ctx stmt
         runInits ctx meter
@@ -103,6 +104,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       SInsert {} -> insert ctx base stmt
       SUpdate {} -> update ctx base stmt
       SDelete {} -> delete ctx base stmt
+      SWith recursive ctes primary -> withStatement ctx base recursive ctes primary
       SCreateIndex {} -> (,) noRows <$> createIndex ctx base stmt
       SAlterTable qn ifExists actions viewOnly -> (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
       SCreateView {} -> (,) noRows <$> createView ctx base stmt
@@ -116,8 +118,60 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
 
+-- | A WITH with data-modifying parts (writable-cte.md): data-modifying CTEs run first, in list
+-- order, each to completion on the working snapshot, their RETURNING rows buffered; query CTEs and
+-- the primary plan against the pre-statement snapshot (the read pin).
+withStatement :: QCtx -> Snapshot -> Bool -> [Cte] -> Statement -> IO (ExecResult, Snapshot)
+withStatement ctx0 base recursive ctes primary = do
+  forM_ (zip [0 :: Int ..] ctes) $ \(i, c) -> when (cteName c `elem` map cteName (take i ctes)) $ throwIO (sqlError "42712" ("WITH query name \"" ++ cteName c ++ "\" specified more than once"))
+  (ctx, working) <- foldM step (ctx0, base) (zip [0 :: Int ..] ctes)
+  if isDml primary
+    then runDml ctx working primary
+    else do
+      p <- planStatement ctx primary
+      runInits ctx (qcMeter ctx)
+      rows <- collectPlan p (qcMeter ctx)
+      pure (ExecResult (plNames p) (plTypes p) rows, working)
+  where
+    isDml = \case
+      SInsert {} -> True
+      SUpdate {} -> True
+      SDelete {} -> True
+      _ -> False
+    runDml c w st = case st of
+      SInsert {} -> insert c w st
+      SUpdate {} -> update c w st
+      SDelete {} -> delete c w st
+      _ -> throwIO (featureNotSupported "statement is not implemented yet")
+    refsAfter i name = sum (map (refsInStatement name) (map cteBody (drop (i + 1) ctes) ++ [primary]))
+    step (c, w) (i, cte)
+      | isDml (cteBody cte) = do
+          (res, w') <- runDml c w (cteBody cte)
+          let hasReturning = case cteBody cte of
+                SInsert {insReturning = r} -> isJust r
+                SUpdate {updReturning = r} -> isJust r
+                SDelete {delReturning = r} -> isJust r
+                _ -> False
+              names0 = if hasReturning then erNames res else []
+              names = cteColumns cte ++ drop (length (cteColumns cte)) names0
+          when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
+          rowsRef <- newIORef (Just (erRows res))
+          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing) (refsAfter i (cteName cte)) True
+          pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, w')
+      | otherwise = do
+          c' <- addCteFor recursive c cte (refsAfter i (cteName cte))
+          pure (c', w)
+
+dmlBody :: Statement -> Bool
+dmlBody = \case
+  SInsert {} -> True
+  SUpdate {} -> True
+  SDelete {} -> True
+  _ -> False
+
 writes :: Statement -> Bool
 writes = \case
+  SWith _ ctes primary -> any (writes . cteBody) ctes || writes primary
   SInsert {} -> True
   SUpdate {} -> True
   SDelete {} -> True

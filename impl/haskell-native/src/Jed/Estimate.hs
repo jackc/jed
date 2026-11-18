@@ -325,6 +325,7 @@ opNodes e = case exFolded e of
           1 + sum (map opNodes os) + maybe 0 (\v -> if isNull v then 0 else fromIntegral (length (arrElems (arrOf v)))) (literalValueOf arr)
     NCall _ os -> 1 + sum (map opNodes os)
     NSub _ _ os -> 1 + sum (map opNodes os)
+    NInSub _ s _ -> 1 + opNodes s
     NLeaf -> if exConstant e then 0 else 1
 
 -- | Hidden expression subplans attributed at the invoking node: once when uncorrelated, once per
@@ -332,6 +333,7 @@ opNodes e = case exFolded e of
 subqueryCost :: Int64 -> Expression -> Int64
 subqueryCost inv e = case exNode e of
   NSub corr c os -> foldl satAddE (satMulE c (if corr then inv else 1)) (map (subqueryCost inv) os)
+  NInSub c s _ -> satAddE c (subqueryCost inv s)
   NCompare _ x y -> satAddE (subqueryCost inv x) (subqueryCost inv y)
   NAnd l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)
   NOr l r -> satAddE (subqueryCost inv l) (subqueryCost inv r)

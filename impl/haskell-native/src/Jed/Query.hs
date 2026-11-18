@@ -7,6 +7,9 @@ module Jed.Query
   , QCtx (..)
   , planStatement
   , catalogNames
+  , addCteFor
+  , refsInStatement
+  , CteDef (..)
   , runPlan
   , collectPlan
   , runInits
@@ -142,6 +145,9 @@ planStatement ctx stmt = case stmt of
     let buffers = [cdRows d | c <- ctes, Just d <- [M.lookup (cteName c) (qcCtes ctx')]]
     pure p {plRun = \m sink -> mapM_ (`writeIORef` Nothing) buffers >> plRun p m sink}
   _ -> throwIO (featureNotSupported "statement cannot be used as a query")
+
+addCteFor :: Bool -> QCtx -> Cte -> Int -> IO QCtx
+addCteFor = addCte
 
 addCte :: Bool -> QCtx -> Cte -> Int -> IO QCtx
 addCte recursive ctx cte refs
@@ -453,7 +459,13 @@ quantSubquery ctx r op lhs quant st = do
       registerInit ctx $ \m -> do
         rows <- collectPlan p m
         writeIORef cell (Just rows)
-      pure . mkExpr tBool $ \m -> do
+      let valuesArr = mkExpr (tArray (head (plTypes p))) $ \m -> do
+            runInits ctx m
+            rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+            pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
+          planCost = maybe 0 (estCost . enEst) (plExplain p)
+          node = if op == "=" && quant == "any" then NInSub planCost x valuesArr else NSub False planCost [x]
+      pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
         runInits ctx m
         operation m
         rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
@@ -531,7 +543,13 @@ membershipExpr ctx r subj st neg = do
       registerInit ctx $ \m -> do
         rows <- collectPlan p m
         writeIORef cell (Just rows)
-      pure . (\e -> e {exNode = subNode}) . mkExpr tBool $ \m -> do
+      -- the folded values as an array: an IN (SELECT …) bound is a point per value (cost.md §3)
+      let valuesArr = mkExpr (tArray (head (plTypes p))) $ \m -> do
+            runInits ctx m
+            rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+            pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
+          node = if neg then subNode else NInSub (maybe 0 (estCost . enEst) (plExplain p)) s valuesArr
+      pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
         runInits ctx m
         rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
         member m rows
@@ -611,6 +629,7 @@ planFrom ctx from = case from of
   FTable qn alias cols -> do
     let name = last qn
     case M.lookup name (qcCtes ctx) of
+      Just cte | length qn == 1, null (cdNames cte) -> throwIO (featureNotSupported ("WITH query \"" ++ name ++ "\" does not have a RETURNING clause"))
       Just cte | length qn == 1 -> do
         let label = fromMaybe name alias
             names = cdNames cte ++ []
