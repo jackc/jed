@@ -916,6 +916,18 @@ expandItems bs items = concat <$> mapM expand items
     visibleStar b = not (bQualifiedOnly b && bName b `elem` map bName [x | x <- bs, not (bQualifiedOnly x)])
     slotRef _ b = if null (bQualifier b) then ColName [bName b] else ColName [last (bQualifier b), bName b]
 
+-- | Expand a composite `(expr).*` select item into one item per field (grammar.md §8).
+expandRows :: Resolver -> [Item] -> IO [Item]
+expandRows r = fmap concat . mapM one
+  where
+    one it = case itemExpr it of
+      Field base Nothing -> do
+        b <- unmetered' (resolve r base Nothing)
+        unless (tKind (exType b) `elem` [KComposite, KRecord]) $ throwIO (sqlError "42809" "column notation .* applied to a type that is not a composite type")
+        pure [Item (Field base (Just (fieldName f))) Nothing | f <- tFields (exType b)]
+      _ -> pure [it]
+    unmetered' act = maybe act (\m -> unmetered m act) (rMeter r)
+
 -- | The empty FROM: one virtual zero-column row, no scan units.
 virtualRel :: Rel
 virtualRel = Rel [] (\_ sink -> () <$ sink []) Nothing [] (Just (leafNode "Result" "-" (Est 1 1 noUnits))) IS.empty
@@ -975,7 +987,7 @@ planSelect ctx sel0 = do
   rel <- maybe (planFromList ctx (selFrom sel)) (\(rl, _, _, _) -> pure rl) multi
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   mapM_ (markTouched r) (IS.toList (relTouched rel))
-  items <- expandItems (relBindings rel) (selItems sel)
+  items <- expandItems (relBindings rel) (selItems sel) >>= expandRows r
   forM_ (qcStars ctx) $ \ref -> do
     expansions <- forM [(k, it) | (k, it@(Item (Star _) _)) <- zip [0 :: Int ..] (selItems sel)] $ \(k, it) -> (,,) sel0 k <$> expandItems (relBindings rel) [it]
     modifyIORef' ref (++ expansions)
@@ -2125,7 +2137,11 @@ planValuesRel ctx rows = do
     Default -> throwIO (syntaxError "DEFAULT is not allowed in this context")
     _ -> resolve r e Nothing
   types0 <- forM [0 .. width - 1] $ \c -> either throwIO pure (foldl (\acc row -> acc >>= \t -> common t (exType (row !! c))) (Right tUnknown) exprs0)
-  let types = [if tKind t == KUnknown then tText else t | t <- types0]
+  -- a column keeps the typmod every row has, else none (create-table-as.md §2)
+  let modOf t = (tPrecision t, tScale t, tMaxLength t)
+      agreed c t = all (\row -> modOf (exType (row !! c)) == modOf t) exprs0
+      stripMod t = t {tPrecision = -1, tScale = -1, tMaxLength = -1}
+      types = [if tKind t == KUnknown then tText else if agreed c t then t else stripMod t | (c, t) <- zip [0 ..] types0]
   exprs <- forM (zip rows exprs0) $ \(row, es) -> forM (zip3 [0 ..] row es) $ \(c, syn, e) ->
     if isNullLit syn || (isAdaptable syn && exType e /= types !! c)
       then resolve r syn (Just (types !! c))
@@ -2170,6 +2186,7 @@ wrapOrderLimit ctx p ords lim off
           when (n < 1 || n > toInteger (length (plNames p))) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
           pure (mkExpr (plTypes p !! (fromInteger n - 1)) (\_ -> readSlot frame (fromInteger n - 1)))
         ColName [_] -> resolve r (oExpr o) Nothing
+        ColName qs -> throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last (init qs) ++ "\""))
         _ -> throwIO (featureNotSupported "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
       constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
       l <- constBound constR lim

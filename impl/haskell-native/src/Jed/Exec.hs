@@ -33,7 +33,7 @@ import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
 import Jed.Resolve
-import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (..))
+import Jed.Access (inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling))
 import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Sequences
@@ -103,6 +103,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         rows <- collectPlan p meter
         pure (ExecResult (plNames p) (plTypes p) rows, base)
       SExplain inner analyze verbose costs lane -> (\r -> (r, base)) <$> explain ctx inner analyze verbose costs lane
+      SCreateTable {ctQuery = Just _} -> createTableAs ctx base stmt
       SCreateTable {} -> (,) noRows <$> createTable ctx base stmt
       SDropTable names ifExists cascade -> (,) noRows <$> dropTables base names ifExists cascade
       SInsert {} -> insert ctx base stmt
@@ -255,6 +256,11 @@ transaction committed tx action name ro = do
 
 -- EXPLAIN (explain.md) ------------------------------------------------------------------------------
 
+isCtas :: Statement -> Bool
+isCtas = \case
+  SCreateTable {ctQuery = Just _} -> True
+  _ -> False
+
 explain :: QCtx -> Statement -> Bool -> Bool -> Bool -> Bool -> IO ExecResult
 explain ctx inner analyze verbose costs lane = do
   when (analyze || verbose || lane) $ throwIO (featureNotSupported "EXPLAIN options are not implemented yet")
@@ -262,13 +268,22 @@ explain ctx inner analyze verbose costs lane = do
   let probeArgs = qcArgs ctx ++ replicate 64 (nullOf tUnknown)
       pctx = ctx {qcArgs = probeArgs}
   node <-
-    if isQueryStatement inner
+    if isCtas inner
+      then do
+        let SCreateTable {ctName = qn, ctQuery = Just q, ctIfNotExists = ine} = inner
+            name = last qn
+        when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
+        p <- planStatement pctx q
+        if relationTaken (qcSnapshot ctx) name
+          then if ine then pure Nothing else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+          else Just <$> maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+    else if isQueryStatement inner
       then do
         p <- planStatement pctx inner
-        maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
-      else dmlExplain pctx inner
+        Just <$> maybe (throwIO (featureNotSupported "EXPLAIN of this plan shape is not implemented yet")) pure (plExplain p)
+      else Just <$> dmlExplain pctx inner
   let flatten d n = (d, n) : concatMap (flatten (d + 1)) (enKids n)
-      rows = flatten (0 :: Int) node
+      rows = maybe [] (flatten (0 :: Int)) node
       m = qcMeter ctx
   out <- forM rows $ \(d, n) -> do
     chargeN m costRowProduced
@@ -281,6 +296,65 @@ explain ctx inner analyze verbose costs lane = do
   pure (ExecResult names types out)
 
 -- DDL --------------------------------------------------------------------------------------------
+
+-- | CREATE TABLE … AS / SELECT … INTO (create-table-as.md §3): the query's output columns, then the
+-- rows of the INSERT … SELECT that fills it.
+createTableAs :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
+createTableAs ctx snap st = do
+  let name = last (ctName st)
+      Just q = ctQuery st
+  when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
+  let writable = case q of
+        SWith _ ctes _ -> any (dmlBody . cteBody) ctes
+        _ -> False
+  -- 3. the query's analysis (its errors come before the name check); a data-modifying WITH is the
+  -- statement's writable WITH (§1), run here with its body as the primary
+  (p, preRun) <-
+    if writable && ctWithData st && not (relationTaken snap name)
+      then do
+        let SWith rec' ctes body = q
+        (res, w) <- withStatement ctx snap rec' ctes body
+        pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing, Just (erRows res, w))
+      else if writable
+        then do
+          -- WITH NO DATA (or a taken name): the output columns only, from a discarded unmetered run
+          let SWith rec' ctes body = q
+          (res, _) <- unmetered (qcMeter ctx) (withStatement ctx snap rec' ctes body)
+          pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing, Nothing)
+        else do
+          inits <- newIORef []
+          p0 <- planStatement ctx {qcInits = inits} q
+          pure (p0, Nothing)
+  if relationTaken snap name
+    then if ctIfNotExists st then pure (ExecResult [] [] [], snap) else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
+    else do
+      -- 5. the columns
+      forM_ (zip (plNames p) (plColls p)) $ \(n, c) -> when (cConflict c) $ throwIO (sqlError "42P22" ("no collation was derived for column \"" ++ n ++ "\" with collatable type text"))
+      when (length (ctColumnNames st) > length (plNames p)) $ throwIO (syntaxError "too many column names were specified")
+      when (isJust (ctOnCommit st) && not (ctTemp st)) $ throwIO (sqlError "42P16" "ON COMMIT can only be used on temporary tables")
+      let names = ctColumnNames st ++ drop (length (ctColumnNames st)) (plNames p)
+      forM_ (zip [0 :: Int ..] names) $ \(i, n) -> when (n `elem` take i names) $ throwIO (sqlError "42701" ("column \"" ++ n ++ "\" specified more than once"))
+      cols <- forM (zip3 names (plTypes p) (plColls p)) $ \(n, t0, c) -> do
+        -- an array keeps no element typmod (§5)
+        let strip e = e {tPrecision = -1, tScale = -1, tMaxLength = -1}
+            t1 = if tKind t0 == KArray then t0 {tElement = fmap strip (tElement t0)} else t0
+            t = if tKind t1 == KUnknown then tText else t1
+        when (tKind t == KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record"))
+        when (tKind t == KArray && fmap tKind (tElement t) == Just KRecord) $ throwIO (sqlError "42P16" ("column \"" ++ n ++ "\" has pseudo-type record[]"))
+        storable t
+        when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
+        pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
+      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] []
+      let snap1 = putTable t (maybe snap snd preRun)
+      if not (ctWithData st)
+        then pure (ExecResult [] [] [], snap1)
+        else case preRun of
+         Just (rows, _) -> do
+          let ins = SInsert [name] [] [] Nothing False Nothing Nothing Nothing Nothing
+          insertWith ctx {qcSnapshot = snap1} snap1 (tableScope t) t ins (\emit -> mapM_ emit rows)
+         Nothing -> do
+          (_, snap2) <- insert ctx {qcSnapshot = snap1} snap1 (SInsert [name] [] [] (Just q) False Nothing Nothing Nothing Nothing)
+          pure (ExecResult [] [] [], snap2)
 
 storable :: SqlType -> IO ()
 storable t = when (tKind t `elem` [KUnknown, KRecord]) $ throwIO (featureNotSupported ("type " ++ typeName t ++ " is not storable"))
