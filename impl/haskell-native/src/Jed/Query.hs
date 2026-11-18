@@ -4296,7 +4296,7 @@ pushIntoBodies0 ctx sel = case selWhere sel of
         -- a set-operation body's unified and per-leaf-arm column types: a pushed reference reads a
         -- widened arm column through the set operation's own conversion (planner.md §3.6)
         widenings <- forM [f | (f, _, _) <- moved] $ \f -> case f of
-          FDerived st@(SSetOp {}) (Just l) _ _ -> do
+          FDerived st (Just l) _ _ | isSetBody st -> do
             w <- (do
                     outP <- planStatement ctx {qcOuter = Nothing} st
                     arms <- mapM (\a -> plTypes <$> planStatement ctx {qcOuter = Nothing} a) (leafArms st)
@@ -4389,6 +4389,8 @@ pushIntoBodies0 ctx sel = case selWhere sel of
         | bodyPushable s, Just its <- expandBodyStars s -> Just [map (pushableItem s) its]
         | otherwise -> Nothing
       SSetOp a b _ _ -> (++) <$> armMappings a <*> armMappings b
+      -- an ORDER BY without LIMIT / OFFSET over a set operation does not block it
+      SQueryTail i _ Nothing Nothing -> armMappings i
       _ -> Nothing
     bodyPushable s =
       isNothing (selLimit s) && isNothing (selOffset s) && null (selDistinctOn s)
@@ -4421,13 +4423,23 @@ pushIntoBodies0 ctx sel = case selWhere sel of
     syntaxOutputs st = case st of
       SSelect s -> fmap (map (\it -> fromMaybe (outputName (itemExpr it)) (itemAlias it))) (expandBodyStars s)
       SSetOp a _ _ _ -> syntaxOutputs a
+      SQueryTail i _ _ _ -> syntaxOutputs i
       _ -> Nothing
     pushableItem s it = case itemExpr it of
       e@(ColName _)
-        | not (null (selGroup s)) && e `notElem` selGroup s -> Nothing
+        | not (null (selGroup s)) && e `notElem` selGroup s && not (pkDependent s e) -> Nothing
         | not (windowsPartitionBy s e) -> Nothing
         | otherwise -> Just e
       _ -> Nothing
+    -- a column of a table whose whole primary key is grouped is a grouping column too (functional
+    -- dependency, grammar.md §11)
+    pkDependent s e = case (selFrom s, e) of
+      ([FTable qn alias _], ColName ps) | Just t <- lookupTable (qcSnapshot ctx) (last qn), not (null (tblPrimaryKey t)) ->
+        let label = fromMaybe (last qn) alias
+            grouped = [n | ColName gs <- selGroup s, let n = last gs, length gs == 1 || init gs == [label]]
+            pkNames = [colName (tblColumns t !! o) | o <- tblPrimaryKey t]
+         in (length ps == 1 || init ps == [label]) && all (`elem` grouped) pkNames && last ps `elem` map colName (tblColumns t)
+      _ -> False
     windowsPartitionBy s e =
       let calls = concatMap (collectWindowCalls . itemExpr) (selItems s)
           specOf c = case c of
@@ -4435,8 +4447,13 @@ pushIntoBodies0 ctx sel = case selWhere sel of
             WindowCall _ Nothing (Just n) -> lookup n (selWindows s)
             _ -> Nothing
        in all (\c -> maybe False (\sp -> e `elem` wsPartition sp) (specOf c)) calls
+    isSetBody st = case st of
+      SSetOp {} -> True
+      SQueryTail i _ Nothing Nothing -> isSetBody i
+      _ -> False
     leafArms st = case st of
       SSetOp a b _ _ -> leafArms a ++ leafArms b
+      SQueryTail i _ Nothing Nothing -> leafArms i
       other -> [other]
     -- push into each leaf arm (numbered left to right), returning the next arm number
     pushInto widen st c mapping k = case st of
@@ -4445,6 +4462,9 @@ pushIntoBodies0 ctx sel = case selWhere sel of
         let (a', k1) = pushInto widen a c mapping k
             (b', k2) = pushInto widen b c mapping k1
          in (SSetOp a' b' kind al, k2)
+      SQueryTail i o Nothing Nothing ->
+        let (i', k1) = pushInto widen i c mapping k
+         in (SQueryTail i' o Nothing Nothing, k1)
       other -> (other, k + 1)
       where
         substitute' s e =
