@@ -223,4 +223,5 @@ columnStat t i = do
           , stType = colType c
           , stCollated = colCollation c /= "C" && collatable (colType c)
           , stRel = [tblName t]
+          , stTerms = fmap (\ts -> TermFacts (csAnalyzed f) (tsOccurrences ts) (tsUntracked ts) (tsEntries ts) (csStale f)) (csTerms f)
           }

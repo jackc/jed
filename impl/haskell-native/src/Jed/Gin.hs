@@ -18,11 +18,26 @@ module Jed.Gin
   , Mode (..)
   , gatherTerms
   , gatherUnion
+  , GinTree (..)
+  , treeFromTerms
+  , mapTreeTerms
+  , gatherTree
+  , jsonPathTree
+  , GinQuery (..)
+  , ginQuery
+  , queryTree
+  , elementEqual
+  , ginTermEstimate
+  , ginTermTotal
   ) where
 
 import Control.Exception (throwIO)
 import Control.Monad (foldM, forM_, when)
 import Data.Bits (shiftL, shiftR, (.&.), (.|.))
+import Data.Int (Int64)
+import Data.Maybe (isNothing)
+import Jed.Decimal (decFromInteger, decToIntegerExact)
+import Jed.Expr (ColStat (..), TermFacts (..))
 import qualified Data.ByteString as B
 import Data.List (sortBy)
 import Data.Ord (comparing)
@@ -297,10 +312,166 @@ gatherTerms m tr mode terms0 = case (mode, distinct) of
   where
     distinct = S.toAscList (S.fromList terms0)
 
+-- Query trees (gin.md §2.2) ----------------------------------------------------------------------
+
+-- | A normalized GIN query tree: a term, or an AND (True) / OR (False) node holding its distinct
+-- leaf terms in byte order and its non-leaf children in extraction order.
+data GinTree = GTerm B.ByteString | GNode Bool [B.ByteString] [GinTree]
+  deriving (Eq, Show)
+
+-- | Nested nodes of one kind splice into their parent; a lone leaf or lone child is the node.
+normalizeTree :: Bool -> [GinTree] -> GinTree
+normalizeTree isAnd nodes =
+  let parts = map split nodes
+      leaves = S.toAscList (S.fromList (concatMap fst parts))
+      rest = concatMap snd parts
+   in case (leaves, rest) of
+        ([t], []) -> GTerm t
+        ([], [c]) -> c
+        _ -> GNode isAnd leaves rest
+  where
+    split n = case n of
+      GTerm t -> ([t], [])
+      GNode k ls cs | k == isAnd -> (ls, cs)
+      _ -> ([], [n])
+
+-- | A strategy's flat term set: mode ALL an AND of terms, mode ANY an OR.
+treeFromTerms :: Mode -> [B.ByteString] -> GinTree
+treeFromTerms md ts = normalizeTree (md == ModeAll) (map GTerm ts)
+
+mapTreeTerms :: (B.ByteString -> B.ByteString) -> GinTree -> GinTree
+mapTreeTerms f t = case t of
+  GTerm x -> GTerm (f x)
+  GNode k ls cs -> GNode k (map f ls) (map (mapTreeTerms f) cs)
+
+-- | The candidates of a tree (gin.md §2.2 "Evaluation"): an OR unions its leaves' lists then its
+-- children's candidates; an AND skip-scans its leaves (or starts from its first child) and
+-- intersects each following child in order, stopping once nothing survives.
+gatherTree :: Meter -> Tree -> GinTree -> IO [B.ByteString]
+gatherTree m tr t = case t of
+  GTerm x -> readWhole m tr x
+  GNode False ls cs -> do
+    a <- gatherTerms m tr ModeAny ls
+    bs <- mapM (gatherTree m tr) cs
+    pure (S.toAscList (S.fromList (concat (a : bs))))
+  GNode True ls cs -> do
+    (start, more) <- case (ls, cs) of
+      ([], c : cs') -> (\x -> (x, cs')) <$> gatherTree m tr c
+      _ -> (\x -> (x, cs)) <$> gatherTerms m tr ModeAll ls
+    foldM
+      ( \cands c ->
+          if null cands
+            then pure []
+            else do
+              ks <- gatherTree m tr c
+              let set = S.fromList ks
+              pure [k | k <- cands, S.member k set]
+      )
+      start
+      more
+
+-- jsonpath extraction (gin.md §2.2, PostgreSQL's extract_jsp_query) ------------------------------
+
+data PathItem = PiKey B.ByteString | PiAnyKey | PiAnyArray | PiIndexArray | PiAny
+
+-- | An extracted node before normalization.
+data JNode = JTerm B.ByteString | JAnd [JNode] | JOr [JNode]
+
+toTree :: JNode -> GinTree
+toTree n = case n of
+  JTerm x -> GTerm x
+  JAnd cs -> normalizeTree True (map toTree cs)
+  JOr cs -> normalizeTree False (map toTree cs)
+
+-- | The jsonb_ops tree of a jsonpath under @? (True) or @@; Nothing is the full-scan fallback.
+jsonPathTree :: Bool -> JsonPath -> Maybe GinTree
+jsonPathTree exists jp = toTree <$> case (exists, jpBody jp) of
+  (True, BodyExpr e) -> pathExpr lax [] e Nothing
+  (False, BodyPred p) -> boolExpr lax [] p False
+  _ -> Nothing
+  where
+    lax = not (jpStrict jp)
+
+-- | PostgreSQL's extract_jsp_bool_expr, with gin.md §9's sound De Morgan rule under `!`.
+boolExpr :: Bool -> [PathItem] -> JPPred -> Bool -> Maybe JNode
+boolExpr lax path p neg = case p of
+  PAnd a b -> both (not neg) a b
+  POr a b -> both neg a b
+  PNot a -> boolExpr lax path a (not neg)
+  PExists e
+    | neg -> Nothing
+    | otherwise -> pathExpr lax path e Nothing
+  PCmp "==" a b
+    | neg -> Nothing
+    | Just sc <- scalarOf a -> pathExpr lax path b (Just sc)
+    | Just sc <- scalarOf b -> pathExpr lax path a (Just sc)
+  _ -> Nothing
+  where
+    both isAnd a b =
+      let l = boolExpr lax path a neg
+          r = boolExpr lax path b neg
+       in case (l, r) of
+            (Just x, Just y) -> Just (if isAnd then JAnd [x, y] else JOr [x, y])
+            (Just x, Nothing) | isAnd -> Just x
+            (Nothing, Just y) | isAnd -> Just y
+            _ -> Nothing
+    scalarOf e = case e of
+      JPLit j -> Just j
+      _ -> Nothing
+
+pathExpr :: Bool -> [PathItem] -> JPExpr -> Maybe Json -> Maybe JNode
+pathExpr lax outer e scalar = case pathNodes lax outer e scalar of
+  [] -> Nothing
+  [n] -> Just n
+  ns -> Just (JAnd ns)
+
+-- | Walk the accessors, extracting each filter; an accessor the opclass cannot follow ends the walk
+-- with the filter nodes so far. A complete walk with a scalar adds a key term per `.key` (last
+-- first) and the scalar's term.
+pathNodes :: Bool -> [PathItem] -> JPExpr -> Maybe Json -> [JNode]
+pathNodes lax outer expr scalar = case expr of
+  JPParen x -> pathNodes lax outer x scalar
+  JPRoot -> go [] [] []
+  JPCurrent -> go outer [] []
+  JPPath JPRoot accs -> go [] [] accs
+  JPPath JPCurrent accs -> go outer [] accs
+  _ -> []
+  where
+    go path nodes accs = case accs of
+      [] -> finish path (reverse nodes)
+      a : rest -> case a of
+        AFilter p -> go path (maybe nodes (: nodes) (boolExpr lax path p False)) rest
+        AMember k -> go (path ++ [PiKey (jsonKeyTerm k)]) nodes rest
+        AWildMember -> go (path ++ [PiAnyKey]) nodes rest
+        AWildElem -> go (path ++ [PiAnyArray]) nodes rest
+        ASubs _ -> go (path ++ [PiIndexArray]) nodes rest
+        AAny _ _ -> go (path ++ [PiAny]) nodes rest
+        _ -> reverse nodes
+    finish path nodes = case scalar of
+      Nothing -> nodes
+      Just sc ->
+        let keys = [JTerm k | PiKey k <- reverse path]
+            lastItem = if null path then Nothing else Just (last path)
+            (either', asKey) = case sc of
+              JString _
+                | lax || null path -> (True, False)
+                | otherwise -> case lastItem of
+                    Just PiAnyArray -> (False, True)
+                    Just PiIndexArray -> (False, True)
+                    Just PiAny -> (True, False)
+                    _ -> (False, False)
+              _ -> (False, False)
+            scalarNode = case sc of
+              JString str
+                | either' -> JOr [JTerm (jsonKeyTerm str), JTerm (scalarTerm sc)]
+                | asKey -> JTerm (jsonKeyTerm str)
+              _ -> JTerm (scalarTerm sc)
+         in nodes ++ keys ++ [scalarNode]
+
 -- | The union of several arms' candidates (an OR of GIN arms, §6.3), each gathered in order.
-gatherUnion :: Meter -> Tree -> [(Mode, [B.ByteString])] -> IO [B.ByteString]
+gatherUnion :: Meter -> Tree -> [GinTree] -> IO [B.ByteString]
 gatherUnion m tr arms = do
-  lists <- mapM (\(md, ts) -> gatherTerms m tr md ts) arms
+  lists <- mapM (gatherTree m tr) arms
   pure (S.toAscList (S.fromList (concat lists)))
 
 data Probe = Probe {pTerm :: B.ByteString, pSpan :: Int, pPeek :: Maybe [Entry]}
@@ -353,3 +524,126 @@ probeTerm m tr height term = go []
 
 _unusedGin :: (Value -> SqlType, [Int])
 _unusedGin = (vType, [])
+
+-- Query extraction (gin.md §6 step 1) -------------------------------------------------------------
+
+data GinQuery = GqEmpty | GqFull | GqTerms Mode [B.ByteString] | GqTree GinTree
+
+queryTree :: GinQuery -> Maybe GinTree
+queryTree q = case q of
+  GqTerms md ts -> Just (treeFromTerms md ts)
+  GqTree t -> Just t
+  _ -> Nothing
+
+-- | The query of one strategy (gin.md §2, §2.1, §2.2, §6 step 1): the operator, the element type
+-- (the column type for jsonb_ops), and the operand's value.
+ginQuery :: String -> SqlType -> Value -> GinQuery
+ginQuery op et v
+  | isNull v = GqEmpty
+  | tKind et == KJsonb = case (op, vDatum v) of
+      ("@>", DJsonb q) -> case jsonbTerms q of
+        [] -> GqFull
+        ts -> GqTerms ModeAll ts
+      ("?", DText key) -> GqTerms ModeAll [jsonKeyTerm key]
+      ("?|", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
+        [] -> GqEmpty
+        ts -> GqTerms ModeAny ts
+      (o, DJsonpath p) | o `elem` ["@?", "@@"] -> maybe GqFull GqTree (jsonPathTree (o == "@?") p)
+      ("?&", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
+        [] -> GqFull
+        ts -> GqTerms ModeAll ts
+      _ -> GqFull
+  | otherwise = case op of
+      "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [t]) (toElem v >>= elementTerm)
+      "&&" -> case [t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
+        [] -> GqEmpty
+        ts -> GqTerms ModeAny ts
+      "@>"
+        | any isNull elems -> GqEmpty
+        | otherwise -> terms
+      _ -> terms
+  where
+    elems = case vDatum v of
+      DArray arr -> arrElems arr
+      _ -> []
+    nonNull = filter (not . isNull) elems
+    converted = map toElem nonNull
+    terms
+      | any isNothing converted = GqEmpty
+      | null nonNull = GqFull
+      | otherwise = GqTerms ModeAll [t | Just e <- converted, Just t <- [elementTerm e]]
+    toElem x = elementEqual x et
+
+-- | A value's exact equal in the element type (gin.md §2 float/numeric terms).
+elementEqual :: Value -> SqlType -> Maybe Value
+elementEqual v ty = case vDatum v of
+  DNull -> Nothing
+  DInt i
+    | isInteger ty -> if toInteger i >= ginIntMin ty && toInteger i <= ginIntMax ty then Just (Value ty (DInt i)) else Nothing
+    | tKind ty == KDecimal -> Just (Value ty (DDec (decFromInteger (toInteger i))))
+  DDec d
+    | isInteger ty -> case decToIntegerExact d of
+        Right n | n >= ginIntMin ty && n <= ginIntMax ty -> Just (Value ty (DInt (fromInteger n)))
+        _ -> Nothing
+  DFloat f
+    | tKind ty == KF32 ->
+        let n = realToFrac (realToFrac f :: Float) :: Double
+         in if n == f || isNaN f then Just (Value ty (DFloat n)) else Nothing
+    | tKind ty == KF64 -> Just (Value ty (DFloat f))
+  _ -> Just v {vType = ty}
+
+ginIntMin, ginIntMax :: SqlType -> Integer
+ginIntMin t = case tKind t of
+  KI16 -> -32768
+  KI32 -> -2147483648
+  _ -> toInteger (minBound :: Int64)
+ginIntMax t = case tKind t of
+  KI16 -> 32767
+  KI32 -> 2147483647
+  _ -> toInteger (maxBound :: Int64)
+
+-- Term-statistics estimate (statistics.md §6.1) ------------------------------------------------
+
+-- | ceil(n × num / den), 0 when any factor is non-positive.
+scaleC :: Int64 -> Int64 -> Int64 -> Int64
+scaleC n num den
+  | n <= 0 || num <= 0 || den <= 0 = 0
+  | otherwise = fromInteger (min (toInteger (maxBound :: Int64)) ((toInteger n * toInteger num + toInteger den - 1) `div` toInteger den))
+
+satAdd64 :: Int64 -> Int64 -> Int64
+satAdd64 a b = if a > maxBound - b then maxBound else a + b
+
+-- | A column's estimated total term occurrences at its current row count.
+ginTermTotal :: ColStat -> Maybe Int64
+ginTermTotal cs = (\tf -> scaleC (stRows cs) (tfOccurrences tf) (tfAnalyzed tf)) <$> stTerms cs
+
+-- | A GIN query's (rows, gin_entry) estimate from the column's term facts; Nothing when the column
+-- has none or the query is the full-scan fallback.
+ginTermEstimate :: ColStat -> GinQuery -> Maybe (Int64, Int64)
+ginTermEstimate cs q = do
+  tf <- stTerms cs
+  let n = stRows cs
+      nonnull = stNonNull cs
+      termRows t
+        | nonnull == 0 = 0
+        | Just c <- lookup t (tfEntries tf) = min (scaleC n c (tfAnalyzed tf)) nonnull
+        | tfUntracked tf == 0 && not (tfStale tf) = 0
+        | otherwise =
+            let half = tfUntracked tf `div` 2 + tfUntracked tf `mod` 2
+             in max 1 (min (scaleC n half (tfAnalyzed tf)) nonnull)
+      est t = case t of
+        GTerm x -> let r = termRows x in (r, r)
+        GNode False ls cs' ->
+          let parts = [(termRows x, termRows x) | x <- ls] ++ map est cs'
+           in (min nonnull (foldl satAdd64 0 (map fst parts)), foldl satAdd64 0 (map snd parts))
+        GNode True ls cs' ->
+          let priced = sortBy (\(r1, t1) (r2, t2) -> compare r1 r2 <> compare t1 t2) [(termRows x, x) | x <- ls]
+              (start, rest) = case (priced, cs') of
+                ((r1, _) : more, _) -> (foldl (\(rows, ent) (r, _) -> (scaleC rows r n, satAdd64 ent rows)) (r1, r1) more, cs')
+                ([], c : more) -> (est c, more)
+                ([], []) -> ((0, 0), [])
+           in foldl (\(rows, ent) c -> let (r, e) = est c in (scaleC rows r n, satAdd64 ent e)) start rest
+  case q of
+    GqEmpty -> Just (0, 0)
+    GqFull -> Nothing
+    _ -> est <$> queryTree q

@@ -565,7 +565,7 @@ ginArm sibling off t pos k e
       -- jsonb_ops (gin.md §2.1): @> / <@ containment and the key-existence operators
       NCall "@>" [x, q] | isCol x && operand q -> Just (GinArm "@>" pos ct q)
       NCall "<@" [q, x] | isCol x && operand q -> Just (GinArm "@>" pos ct q)
-      NCall o [x, q] | o `elem` ["?", "?|", "?&"], isCol x && operand q -> Just (GinArm o pos ct q)
+      NCall o [x, q] | o `elem` ["?", "?|", "?&", "@?", "@@"], isCol x && operand q -> Just (GinArm o pos ct q)
       _ -> Nothing
   | tKind ct /= KArray = Nothing
   | otherwise = case exNode e of
@@ -813,15 +813,22 @@ estimateCandidates t ixPreds cands wh produces =
       filterNodes = maybe 0 opNodes wh
    in [ (c, Est outRows n units)
       | (c, s) <- zip cands sels
-      , let scanRows = estSel s n
+      , let override = case cBound c of
+              BGin ix arms -> ginOverride t ix arms
+              _ -> Nothing
+            scanRows = maybe (estSel s n) (\(r, _, _) -> r) override
             accessName = case cBound c of
               BGin ix _ -> Just (ixName ix)
               _ -> candidateIndexName c
             (nodes, height) = case accessName of
               Just nm | Just tr <- indexTreeOf t nm -> (fromIntegral (scanPageCount tr), fromIntegral (treeHeight tr))
               _ -> (fromIntegral (scanPageCount (tblRows t)), tHeight)
-            ginEntries = if cKind c == AkGin then scanRows else if cKind c == AkGist then access else 0
-            access = if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
+            ginEntries = case override of
+              Just (_, e, _) -> e
+              Nothing -> if cKind c == AkGin then scanRows else if cKind c == AkGist then access else 0
+            access = case override of
+              Just (_, _, p) -> p
+              Nothing -> if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
             units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries}
       ]
@@ -1411,8 +1418,6 @@ _unusedA = (fromMaybe 0, mapMaybe id)
 
 -- GIN execution (gin.md §6) -------------------------------------------------------------------------
 
-data GinQuery = GqEmpty | GqFull | GqTerms Mode [B.ByteString]
-
 -- | Evaluate every arm's operand and extract its terms (unmetered), then gather: Nothing is the
 -- full-scan fallback; otherwise the candidate storage keys, ascending.
 -- | A GiST-bounded scan's candidate storage keys (gist.md §5/§6), sorted; Nothing for the full-scan
@@ -1453,65 +1458,42 @@ ginGather m ix arms = do
   if any (\q -> case q of GqFull -> True; _ -> False) qs
     then pure Nothing
     else do
-      let live = [(md, map (tagged multi (gaPos a)) ts) | (a, GqTerms md ts) <- zip arms qs]
+      let live = [mapTreeTerms (tagged multi (gaPos a)) tr | (a, q) <- zip arms qs, Just tr <- [queryTree q]]
       case live of
         [] -> pure (Just [])
-        [(md, ts)] -> Just <$> gatherTerms m (ixTree ix) md ts
+        [tr] -> Just <$> gatherTree m (ixTree ix) tr
         _ -> Just <$> gatherUnion m (ixTree ix) live
   where
     multi = length (ixKeys ix) > 1
 
--- | The array_ops query terms of one arm (gin.md §2, §6 step 1).
 armQuery :: GinArm -> Value -> GinQuery
-armQuery a v
-  | isNull v = GqEmpty
-  | tKind (gaElem a) == KJsonb = case (gaOp a, vDatum v) of
-      ("@>", DJsonb q) -> case jsonbTerms q of
-        [] -> GqFull
-        ts -> GqTerms ModeAll ts
-      ("?", DText key) -> GqTerms ModeAll [jsonKeyTerm key]
-      ("?|", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
-        [] -> GqEmpty
-        ts -> GqTerms ModeAny ts
-      ("?&", DArray arr) -> case [jsonKeyTerm key | x <- arrElems arr, DText key <- [vDatum x]] of
-        [] -> GqFull
-        ts -> GqTerms ModeAll ts
-      _ -> GqFull
-  | otherwise = case gaOp a of
-      "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [t]) (toElem v >>= elementTerm)
-      "&&" -> case [t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
-        [] -> GqEmpty
-        ts -> GqTerms ModeAny ts
-      "@>"
-        | any isNull elems -> GqEmpty
-        | otherwise -> terms
-      _ -> terms
-  where
-    elems = case vDatum v of
-      DArray arr -> arrElems arr
-      _ -> []
-    nonNull = filter (not . isNull) elems
-    converted = map toElem nonNull
-    terms
-      | any isNothing converted = GqEmpty
-      | null nonNull = GqFull
-      | otherwise = GqTerms ModeAll [t | Just e <- converted, Just t <- [elementTerm e]]
-    toElem x = elementEqual x (gaElem a)
+armQuery a = ginQuery (gaOp a) (gaElem a)
 
--- | A value's exact equal in the element type (gin.md §2 float/numeric terms).
-elementEqual :: Value -> SqlType -> Maybe Value
-elementEqual v ty = case vDatum v of
-  DNull -> Nothing
-  DInt i
-    | isInteger ty -> if toInteger i >= intMin ty && toInteger i <= intMax ty then Just (Value ty (DInt i)) else Nothing
-    | tKind ty == KDecimal -> Just (Value ty (DDec (decFromInteger (toInteger i))))
-  DDec d
-    | isInteger ty -> case decToIntegerExact d of
-        Right n | n >= intMin ty && n <= intMax ty -> Just (Value ty (DInt (fromInteger n)))
-        _ -> Nothing
-  DFloat f
-    | tKind ty == KF32 ->
-        let n = realToFrac (realToFrac f :: Float) :: Double
-         in if n == f || isNaN f then Just (Value ty (DFloat n)) else Nothing
-    | tKind ty == KF64 -> Just (Value ty (DFloat f))
-  _ -> Just v {vType = ty}
+-- | A GIN candidate priced from its column's term facts (statistics.md §6.1): scan rows, gin_entry,
+-- and index pages; an OR of arms sums its arms (rows capped at the non-NULL rows), and any arm
+-- without a term estimate keeps the structural default. A multi-column index's total entries sum
+-- every key column's.
+ginOverride :: Table -> Index -> [GinArm] -> Maybe (Int64, Int64, Int64)
+ginOverride t ix arms = do
+  ests <- mapM armEst arms
+  (cs0, _) <- case ests of
+    (x : _) -> Just x
+    [] -> Nothing
+  let rows0 = foldl satAddE 0 [r | (_, (r, _)) <- ests]
+      entries = foldl satAddE 0 [e | (_, (_, e)) <- ests]
+      rows = if length ests > 1 then min (stNonNull cs0) rows0 else rows0
+      keyCols = [ikColumn k | k <- ixKeys ix, ikColumn k >= 0]
+      total
+        | length (ixKeys ix) > 1 = foldl satAddE 0 [tot | col <- keyCols, Just cs <- [columnStat t col], Just tot <- [ginTermTotal cs]]
+        | otherwise = fromMaybe 0 (ginTermTotal cs0)
+      nodes = fromIntegral (scanPageCount (ixTree ix))
+      height = fromIntegral (treeHeight (ixTree ix))
+      pages = if entries == 0 || nodes == 0 then 0 else max height (min nodes (Jed.Catalog.scaleCeil nodes entries (max 1 total)))
+  pure (rows, entries, pages)
+  where
+    armEst a = do
+      let k = ixKeys ix !! gaPos a
+      cs <- columnStat t (ikColumn k)
+      v <- ginOperandValue (gaOperand a)
+      est <- ginTermEstimate cs (ginQuery (gaOp a) (gaElem a) v)
+      pure (cs, est)

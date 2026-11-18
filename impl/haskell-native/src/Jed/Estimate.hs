@@ -5,6 +5,7 @@ module Jed.Estimate
   ( Sel (..)
   , ArrOperand (..)
   , arrayOperand
+  , ginOperandValue
   , selAnd
   , estSel
   , scaleCeil
@@ -61,6 +62,7 @@ import Jed.Decimal (decFromInteger)
 import Jed.Encoding (encodeKey)
 import Jed.Compare (compareValues)
 import Jed.Expr
+import Jed.Gin (ginQuery, ginTermEstimate)
 import Jed.Types
 import Jed.Value
 
@@ -494,6 +496,7 @@ statLiteralRows cs op lit
 
 -- | A statistics-refined leaf estimate.
 statLeafSel :: Expression -> Maybe Sel
+statLeafSel e | Just s <- ginLeafSel e = Just s
 statLeafSel e = case exNode e of
   -- an equality join between two relations' analyzed columns (statistics.md §6.1)
   NCompare "=" x y
@@ -568,7 +571,7 @@ collectEq e = do
   parts <- leaves e
   case parts of
     [] -> Nothing
-    ((c0, _) : _) -> if all ((== c0) . fst) parts then (\cs -> (cs, map snd parts)) <$> statOf e else Nothing
+    ((c0, _) : _) -> if all ((== c0) . fst) parts then (\cs -> (cs, map snd parts)) <$> (statOf e >>= eligible) else Nothing
   where
     leaves x = case exNode x of
       NOr l r -> (++) <$> leaves l <*> leaves r
@@ -580,6 +583,8 @@ collectEq e = do
           _ -> Nothing
         _ -> Nothing
     constish z = isJust (literalValueOf z) || isParamE z
+    -- MCV / NDV facts exist only for distribution-eligible types (statistics.md §4.1)
+    eligible cs = if tKind (stType cs) `elem` [KComposite, KRecord, KArray, KJson, KJsonb, KJsonpath] then Nothing else Just cs
     statOf x = case exNode x of
       NOr l _ -> statOf l
       NIn _ (c : _) -> statOf c
@@ -823,3 +828,39 @@ clampPages rows nodes height
 
 _unusedE :: Sel -> Sel
 _unusedE = orSels . pure
+
+-- | A GIN-served leaf over a column with term facts and a plan-time operand (statistics.md §6.1);
+-- array `=` keeps its structural equality estimate.
+ginLeafSel :: Expression -> Maybe Sel
+ginLeafSel e = do
+  (op, x, q) <- case exNode e of
+    NCall "<@" [q, x] -> Just ("@>", x, q)
+    NCall "&&" [x, q] | isCol x -> Just ("&&", x, q)
+    NCall "&&" [q, x] -> Just ("&&", x, q)
+    NCall "=any" [c, x] -> Just ("=any", x, c)
+    NCall o [x, q] | o `elem` ["@>", "?", "?|", "?&", "@?", "@@"] -> Just (o, x, q)
+    _ -> Nothing
+  cs <- statColumn x
+  _ <- stTerms cs
+  let ct = stType cs
+      jsonb = tKind ct == KJsonb
+  if not jsonb && (op `elem` ["?", "?|", "?&", "@?", "@@"] || tKind ct /= KArray) then Nothing else Just ()
+  if jsonb && op `elem` ["&&", "=any"] then Nothing else Just ()
+  v <- ginOperandValue q
+  let et = if jsonb then ct else fromMaybe tUnknown (tElement ct)
+  (rows, _) <- ginTermEstimate cs (ginQuery op et v)
+  pure (statSel rows (stRows cs))
+  where
+    isCol x = case exNode x of
+      NColumn _ -> isJust (exStats x)
+      _ -> False
+
+-- | A GIN query operand's plan-time value: a literal, a bound parameter, or a one-dimensional
+-- ARRAY[…] of them.
+ginOperandValue :: Expression -> Maybe Value
+ginOperandValue q = case arrayOperand q of
+  ArrLiteral v -> Just v
+  ArrCtor es -> do
+    vals <- mapM literalValueOf es
+    Just (vArray (exType q) (SqlArr [length vals] [1] vals))
+  _ -> literalValueOf q

@@ -4,6 +4,7 @@
 module Jed.Expr
   ( Expression (..)
   , ColStat (..)
+  , TermFacts (..)
   , Node (..)
   , Coll (..)
   , collNone
@@ -109,6 +110,16 @@ data ColStat = ColStat
   , stType :: SqlType
   , stCollated :: Bool
   , stRel :: [Name] -- ^ the owning relation's label (equality joins need two different relations)
+  , stTerms :: Maybe TermFacts -- ^ a term-eligible column's GIN term facts (statistics.md §4.5)
+  }
+  deriving (Show)
+
+data TermFacts = TermFacts
+  { tfAnalyzed :: Int64
+  , tfOccurrences :: Int64
+  , tfUntracked :: Int64
+  , tfEntries :: [(B.ByteString, Int64)]
+  , tfStale :: Bool
   }
   deriving (Show)
 

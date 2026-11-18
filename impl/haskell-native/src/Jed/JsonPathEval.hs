@@ -848,6 +848,9 @@ pathBinary r op a b
                   _ -> JNull
             chargeCompile m jp
             (res, items) <- runPath m jp ctx (PathRun True (op == "@?") 1 (const Nothing))
+            -- one operator_eval per produced item, like the jsonb_path_* kernels
+            chargeN m (costOperatorEval * fromIntegral (length items))
+            guard m
             let failed = either (const True) (const False) res
             pure $
               if op == "@?"
