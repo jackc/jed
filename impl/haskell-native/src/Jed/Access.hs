@@ -22,6 +22,7 @@ module Jed.Access
   , fullCandidate
   , accessProvesEmpty
   , siblingSource
+  , GinArm (..)
   ) where
 
 import Control.Monad (foldM, forM)
@@ -37,6 +38,7 @@ import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Name)
 import Jed.Expr hiding (cName)
+import Jed.Gin
 import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Render (renderValue)
@@ -75,7 +77,11 @@ data Bound
   | BIndexScan Index -- ^ a full partial-index scan (indexes.md §9.2)
   | BPkSet Member [Spec] [Term]
   | BIndexSet Index Member [Spec] [Term]
+  | BGin Index [GinArm] -- ^ an OR of arms (one arm for a single accelerable conjunct)
   | BFull
+
+-- | One GIN-accelerable conjunct (gin.md §6): its strategy, key position, and query operand.
+data GinArm = GinArm {gaOp :: String, gaPos :: Int, gaElem :: SqlType, gaOperand :: Expression}
 
 data Candidate = Candidate {cKind :: AccessKind, cName :: Name, cBound :: Bound, cSibling :: Bool, cOffset :: Int}
 
@@ -252,7 +258,74 @@ inventory off t ixPreds single sibling wh = case wh of
           ]
         usesSibling eqs rng = sib (concatMap mEqs eqs) || maybe False (sib . map tSrc . mTerms) rng
         specsSibling specs clip = sib (map tSrc (clip ++ concat [ts | Spec ts <- specs]) ++ [a | SpecArray a _ <- specs])
-     in sortCandidates (pk ++ btree ++ partialScans ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
+        gin =
+          [ Candidate AkGin (ixName ix) (BGin ix arms) (any (siblingSource . gaOperand) arms) off
+          | (ix, p) <- ixPreds
+          , ixKind ix == 1
+          , partialImplied cs p
+          , Just arms <- [ginBound sibling off t ix cs]
+          ]
+     in sortCandidates (pk ++ btree ++ partialScans ++ gin ++ pkSet ++ ixSets) ++ [fullCandidate {cOffset = off}]
+
+-- | The GIN bound of an index (gin.md §4.4, §6, §6.3): the first key column, in key order, with an
+-- accelerable conjunct; failing any, the first with an OR whose every disjunct holds one.
+ginBound :: (Int -> Bool) -> Int -> Table -> Index -> [Expression] -> Maybe [GinArm]
+ginBound sibling off t ix cs =
+  case [a | (pos, k) <- keys, Just a <- [firstJust (map (ginArm sibling off t pos k) flat)]] of
+    (a : _) -> Just [a]
+    [] -> case [arms | (pos, k) <- keys, Just arms <- [firstJust [disjunction pos k c | c <- flat, isOr c]]] of
+      (arms : _) -> Just arms
+      [] -> Nothing
+  where
+    keys = zip [0 ..] (ixKeys ix)
+    flat = concatMap andLeaves cs
+    andLeaves e = case exNode e of
+      NAnd l r -> andLeaves l ++ andLeaves r
+      NChain xs -> concatMap andLeaves xs
+      _ -> [e]
+    isOr e = case exNode e of
+      NOr _ _ -> True
+      NIn _ _ -> True
+      _ -> False
+    orLeaves e = case exNode e of
+      NOr l r -> orLeaves l ++ orLeaves r
+      NIn _ comps -> comps
+      _ -> [e]
+    disjunction pos k c = mapM (\d -> firstJust (map (ginArm sibling off t pos k) (andLeaves d))) (orLeaves c)
+
+firstJust :: [Maybe a] -> Maybe a
+firstJust xs = case [x | Just x <- xs] of
+  (x : _) -> Just x
+  [] -> Nothing
+
+-- | A conjunct accelerable on one array key column with a constant (or bare sibling) operand.
+ginArm :: (Int -> Bool) -> Int -> Table -> Int -> IndexKey -> Expression -> Maybe GinArm
+ginArm sibling off t pos k e
+  | tKind ct /= KArray = Nothing
+  | otherwise = case exNode e of
+      NCall "@>" [x, q] | isCol x && operand q -> arm "@>" q
+      NCall "&&" [x, q] | isCol x && operand q -> arm "&&" q
+      NCall "=any" [c, x] | isCol x && operand c -> arm "=any" c
+      NCompare "=" x q | isCol x && operand q && tKind (exType q) == KArray -> arm "=" q
+      NCompare "=" q x | isCol x && operand q && tKind (exType q) == KArray -> arm "=" q
+      _ -> Nothing
+  where
+    ct = colType (tblColumns t !! ikColumn k)
+    et = maybe tUnknown id (tElement ct)
+    arm op q = Just (GinArm op pos et q)
+    isCol x = case exNode x of
+      NColumn i -> i == off + ikColumn k && isNothing (exFolded x)
+      _ -> False
+    operand q = rowIndependent q || (case exNode q of NColumn i -> sibling i && isNothing (exFolded q); _ -> False)
+
+-- | Built only from literals and parameters (gin.md §6 "constant").
+rowIndependent :: Expression -> Bool
+rowIndependent q = isJust (exFolded q) || exConstant q || case exNode q of
+  NParam _ _ -> True
+  NConst -> True
+  NAdmitted _ xs -> all rowIndependent xs
+  NCall _ xs@(_ : _) -> all rowIndependent xs
+  _ -> False
 
 sortCandidates :: [Candidate] -> [Candidate]
 sortCandidates = sortBy (comparing (\c -> (cKind c, encode (cName c))))
@@ -340,6 +413,7 @@ candidateSel t ixPreds c = case cBound c of
   BIndexScan ix -> partialExtra ix 0 SAll
   BPkSet m specs clip -> intervalSel (mType m) specs clip True
   BIndexSet ix m specs clip -> partialExtra ix 1 (intervalSel (mType m) specs clip (ixUnique ix && length (ixKeys ix) == 1))
+  BGin ix arms -> partialExtra ix 0 (orSels [SFrac fracMatching | _ <- arms])
   where
     prefixSel eqs rng = case rng of
       Nothing -> foldEqPrefix (length eqs)
@@ -390,12 +464,16 @@ estimateCandidates t ixPreds cands wh produces =
    in [ (c, Est outRows n units)
       | (c, s) <- zip cands sels
       , let scanRows = estSel s n
-            (nodes, height) = case candidateIndexName c of
+            accessName = case cBound c of
+              BGin ix _ -> Just (ixName ix)
+              _ -> candidateIndexName c
+            (nodes, height) = case accessName of
               Just nm | Just tr <- indexTreeOf t nm -> (fromIntegral (scanPageCount tr), fromIntegral (treeHeight tr))
               _ -> (fromIntegral (scanPageCount (tblRows t)), tHeight)
+            ginEntries = if cKind c == AkGin then scanRows else 0
             access = if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
-            units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0}
+            units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries}
       ]
 
 -- | The selected scan's own node estimate: access work and row reads only; rows are scan rows,
@@ -652,6 +730,16 @@ runAccess m t c = case cBound c of
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     indexIntervals ix ivs
+  BGin ix arms -> do
+    g <- ginGather m ix arms
+    case g of
+      Nothing -> do
+        block (scanPageCount tree)
+        pure (treeEntries tree)
+      Just keys -> do
+        let fetches = [(pointPageCount tree k, treeGet tree k) | k <- keys]
+        block (sum (map fst fetches))
+        pure (catMaybes (map snd fetches))
   where
     tree = tblRows t
     block n = do
@@ -693,6 +781,23 @@ streamAccess m t c rev sink = case cBound c of
             pure ()
           _ -> pure ()
   BIndexScan ix -> walkIndex m t ix sink
+  BGin ix arms -> do
+    g <- ginGather m ix arms
+    case g of
+      Nothing -> do
+        block (scanPageCount (tblRows t))
+        _ <- each (orient (treeEntries (tblRows t)))
+        pure ()
+      Just keys -> do
+        let go [] = pure ()
+            go (k : ks) = do
+              block (pointPageCount (tblRows t) k)
+              case treeGet (tblRows t) k of
+                Nothing -> go ks
+                Just row -> do
+                  continue <- sink row
+                  if continue then go ks else pure ()
+        go keys
   BIndexSet ix mem specs clip -> do
     ivs <- canonicalSet m mem specs clip
     let go [] = pure ()
@@ -742,6 +847,7 @@ accessBlockOnly :: Meter -> Table -> Candidate -> IO ()
 accessBlockOnly m t c = case cBound c of
   BIndex {} -> indexBlock
   BIndexScan ix -> charge' (scanPageCount (ixTree ix))
+  BGin ix arms -> () <$ ginGather m ix arms
   BPkSet {} -> pure ()
   BIndexSet {} -> pure ()
   _ -> () <$ runAccess m t c
@@ -807,6 +913,7 @@ candidateDetail c = prefix ++ case cBound c of
   BIndexScan ix -> "Index scan: using " ++ ixName ix
   BPkSet mem specs _ -> "PK interval set: " ++ mName mem ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
   BIndexSet ix _ specs _ -> "Index interval set: using " ++ ixName ix ++ "; intervals=" ++ show (length specs) ++ arraysNote specs
+  BGin ix _ -> "GIN bound: using " ++ ixName ix
   where
     prefix = if cSibling c then "Index-nested-loop " else ""
     joinAnd [] = ""
@@ -814,3 +921,66 @@ candidateDetail c = prefix ++ case cBound c of
 
 _unusedA :: (Maybe Int -> Int, [Maybe Int] -> [Int])
 _unusedA = (fromMaybe 0, mapMaybe id)
+
+-- GIN execution (gin.md §6) -------------------------------------------------------------------------
+
+data GinQuery = GqEmpty | GqFull | GqTerms Mode [B.ByteString]
+
+-- | Evaluate every arm's operand and extract its terms (unmetered), then gather: Nothing is the
+-- full-scan fallback; otherwise the candidate storage keys, ascending.
+ginGather :: Meter -> Index -> [GinArm] -> IO (Maybe [B.ByteString])
+ginGather m ix arms = do
+  qs <- mapM (\a -> unmetered m (exRun (gaOperand a) m) >>= \v -> pure (armQuery a v)) arms
+  if any (\q -> case q of GqFull -> True; _ -> False) qs
+    then pure Nothing
+    else do
+      let live = [(md, map (tagged multi (gaPos a)) ts) | (a, GqTerms md ts) <- zip arms qs]
+      case live of
+        [] -> pure (Just [])
+        [(md, ts)] -> Just <$> gatherTerms m (ixTree ix) md ts
+        _ -> Just <$> gatherUnion m (ixTree ix) live
+  where
+    multi = length (ixKeys ix) > 1
+
+-- | The array_ops query terms of one arm (gin.md §2, §6 step 1).
+armQuery :: GinArm -> Value -> GinQuery
+armQuery a v
+  | isNull v = GqEmpty
+  | otherwise = case gaOp a of
+      "=any" -> maybe GqEmpty (\t -> GqTerms ModeAll [t]) (toElem v >>= elementTerm)
+      "&&" -> case [t | e <- elems, not (isNull e), Just t <- [toElem e >>= elementTerm]] of
+        [] -> GqEmpty
+        ts -> GqTerms ModeAny ts
+      "@>"
+        | any isNull elems -> GqEmpty
+        | otherwise -> terms
+      _ -> terms
+  where
+    elems = case vDatum v of
+      DArray arr -> arrElems arr
+      _ -> []
+    nonNull = filter (not . isNull) elems
+    converted = map toElem nonNull
+    terms
+      | any isNothing converted = GqEmpty
+      | null nonNull = GqFull
+      | otherwise = GqTerms ModeAll [t | Just e <- converted, Just t <- [elementTerm e]]
+    toElem x = elementEqual x (gaElem a)
+
+-- | A value's exact equal in the element type (gin.md §2 float/numeric terms).
+elementEqual :: Value -> SqlType -> Maybe Value
+elementEqual v ty = case vDatum v of
+  DNull -> Nothing
+  DInt i
+    | isInteger ty -> if toInteger i >= intMin ty && toInteger i <= intMax ty then Just (Value ty (DInt i)) else Nothing
+    | tKind ty == KDecimal -> Just (Value ty (DDec (decFromInteger (toInteger i))))
+  DDec d
+    | isInteger ty -> case decToIntegerExact d of
+        Right n | n >= intMin ty && n <= intMax ty -> Just (Value ty (DInt (fromInteger n)))
+        _ -> Nothing
+  DFloat f
+    | tKind ty == KF32 ->
+        let n = realToFrac (realToFrac f :: Float) :: Double
+         in if n == f || isNaN f then Just (Value ty (DFloat n)) else Nothing
+    | tKind ty == KF64 -> Just (Value ty (DFloat f))
+  _ -> Just v {vType = ty}

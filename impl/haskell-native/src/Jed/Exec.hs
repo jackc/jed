@@ -27,6 +27,8 @@ import Jed.Encoding
 import Jed.Error
 import Jed.Expr
 import Jed.ForeignKey
+import Jed.Gin
+import qualified Data.Set as S
 import Jed.Gen.Costs
 import Jed.Meter
 import Jed.Query
@@ -790,9 +792,9 @@ buildIndexWith metered ctx t ix0 = do
   entries <- fmap concat . forM (treeEntries (tblRows t)) $ \e -> do
     when metered $ chargeN m costStorageRowRead >> guard m
     vals <- tableRowValues t e
-    maybe [] pure <$> fn vals (eKey e)
+    fn vals (eKey e)
   let _ = m
-  foldM indexPut ix0 (sortOn fst entries)
+  indexBuild ix0 entries
 
 -- RETURNING ---------------------------------------------------------------------------------------
 
@@ -1164,8 +1166,8 @@ data Upsert = Upsert
   , upRowId :: IORef Integer
   , upInserts :: IORef [([Value], B.ByteString)]
   , upUpdates :: IORef [([Value], B.ByteString, B.ByteString)]
-  , upAddChanges :: IORef [[Maybe IxChange]]
-  , upUpdChanges :: IORef [[Maybe IxChange]]
+  , upAddChanges :: IORef [[[IxChange]]]
+  , upUpdChanges :: IORef [[[IxChange]]]
   , upPaired :: IORef Bool
   , upRekeyed :: IORef Bool
   , upOld :: IORef [([Value], [Value])] -- ^ (old, new) of each DO UPDATE row
@@ -1254,7 +1256,7 @@ chooseArbiters ctx t st cf
 arbiterKey :: Table -> Arbiter -> [Value] -> IO (Maybe B.ByteString)
 arbiterKey t ar vals = case arIndex ar of
   Nothing -> Just <$> either throwIO pure (storageKey t vals 0)
-  Just (_, fn) -> fmap (>>= snd) (fn vals B.empty)
+  Just (_, fn) -> fmap (\es -> case es of (x : _) -> ieUnique x; [] -> Nothing) (fn vals B.empty)
 
 arbiterExisting :: Upsert -> Arbiter -> Maybe B.ByteString -> IO (Maybe Entry)
 arbiterExisting _ _ Nothing = pure Nothing
@@ -1355,16 +1357,16 @@ upsertFinish ctx up = do
       adds <- perIndex (length (tblIndexes t)) . reverse <$> readIORef (upAddChanges up)
       upds <- perIndex (length (tblIndexes t)) . reverse <$> readIORef (upUpdChanges up)
       ixs <- forM (zip3 (tblIndexes t) adds upds) $ \(ix, add, upd) -> do
-        let putAll tr cs = foldM (\x (IxChange _ n _) -> maybe (Right x) (\k -> treePut x (Entry k (Row []))) n) tr cs
-            pairedOn tr = foldM (\x (IxChange o n _) -> do
-                                    x1 <- maybe (Right x) (treeRemove x) o
-                                    maybe (Right x1) (\k -> treePut x1 (Entry k (Row []))) n) tr upd
+        let putAll tr cs = foldM (\x (IxChange _ n) -> maybe (Right x) (entryPut ix x) n) tr cs
+            pairedOn tr = foldM (\x (IxChange o n) -> do
+                                    x1 <- maybe (Right x) (entryDel ix x) o
+                                    maybe (Right x1) (entryPut ix x1) n) tr upd
         if paired && not (ixUnique ix)
           then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn)
           else do
-            removed <- either throwIO pure (foldM (\x (IxChange o _ _) -> maybe (Right x) (treeRemove x) o) (ixTree ix) upd)
-            v1 <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) ix {ixTree = removed} add
-            v2 <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) v1 upd
+            removed <- either throwIO pure (foldM (\x (IxChange o _) -> maybe (Right x) (entryDel ix x) o) (ixTree ix) upd)
+            v1 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) ix {ixTree = removed} add
+            v2 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) v1 upd
             if paired then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn) else pure v2
       pure t {tblRows = phys, tblNextRowId = rowId, tblIndexes = ixs}
 
@@ -1400,10 +1402,21 @@ validateRow ctx t vals = do
 -- | An index entry builder: the entry key (ordered slots, then the storage key) and, for a unique
 -- index whose key holds no NULL, the slot prefix that must not repeat. Nothing for a row a
 -- partial index's predicate excludes. Key evaluation is unmetered (Java Indexes.Evaluator).
-type IxKeyFn = [Value] -> B.ByteString -> IO (Maybe (B.ByteString, Maybe B.ByteString))
+type IxKeyFn = [Value] -> B.ByteString -> IO [IxEntry]
+
+-- | One logical index entry: its key (ordered slots or a GIN term, then the storage key), the
+-- unique prefix that must not repeat, and the storage key's length (a GIN entry's split point).
+data IxEntry = IxEntry {ieKey :: B.ByteString, ieUnique :: Maybe B.ByteString, ieSkey :: Int}
 
 indexKeyFn :: QCtx -> Table -> Index -> IO IxKeyFn
 indexKeyFn ctx t ix
+  | ixKind ix == 1 =
+      let multi = length (ixKeys ix) > 1
+       in pure $ \vals storage ->
+            pure
+              [ IxEntry (B.append term storage) Nothing (B.length storage)
+              | term <- S.toAscList (S.fromList [tagged multi pos tm | (pos, k) <- zip [0 ..] (ixKeys ix), tm <- arrayTerms (vals !! ikColumn k)])
+              ]
   | all (isNothing . ikExpr) (ixKeys ix) && isNothing (ixPredicate ix) =
       pure $ \vals storage -> build (map ((vals !!) . ikColumn) (ixKeys ix)) storage
   | otherwise = do
@@ -1419,7 +1432,7 @@ indexKeyFn ctx t ix
             v <- exRun p m
             pure (not (isNull v) && boolOf v)
         if not ok
-          then pure Nothing
+          then pure []
           else do
             vs <- mapM (\e -> exRun e m) keys
             build vs storage
@@ -1429,7 +1442,7 @@ indexKeyFn ctx t ix
     build vs storage = do
       slots <- forM (zip vs (ixKeys ix)) $ \(v, k) -> either throwIO pure (encodeOrderedSlot v (ikDesc k) (ikNullsFirst k))
       let prefix = B.concat slots
-      pure (Just (prefix `B.append` storage, if ixUnique ix && not (any isNull vs) then Just prefix else Nothing))
+      pure [IxEntry (prefix `B.append` storage) (if ixUnique ix && not (any isNull vs) then Just prefix else Nothing) (B.length storage)]
 
 indexKeyFns :: QCtx -> Table -> IO [IxKeyFn]
 indexKeyFns ctx t = mapM (indexKeyFn ctx t) (tblIndexes t)
@@ -1440,34 +1453,48 @@ prefixAfter p = case B.findIndexEnd (/= 255) p of
   Nothing -> Nothing
   Just i -> Just (B.snoc (B.take i p) (B.index p i + 1))
 
-indexPut :: Index -> (B.ByteString, Maybe B.ByteString) -> IO Index
-indexPut ix (key, unique) = do
-  forM_ unique $ \prefix -> do
+indexPut :: Index -> IxEntry -> IO Index
+indexPut ix e = do
+  forM_ (ieUnique e) $ \prefix -> do
     let clash = treeRange (ixTree ix) (Just (prefix, True)) (fmap (\u -> (u, False)) (prefixAfter prefix))
     unless (null clash) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ ixName ix ++ "\""))
-  tree' <- either throwIO pure (treePut (ixTree ix) (Entry key (Row [])))
+  tree' <- either throwIO pure (entryPut ix (ixTree ix) e)
   pure ix {ixTree = tree'}
 
-indexInsert :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
-indexInsert fn ix vals storage = fn vals storage >>= maybe (pure ix) (indexPut ix)
+-- | Physical entry edits: an ordered index stores each entry as its own record; a GIN entry
+-- term ‖ storage key joins its term's posting runs (gin.md §4.5).
+entryPut :: Index -> Tree -> IxEntry -> Either SqlError Tree
+entryPut ix tr e
+  | ixKind ix == 1 = let (term, sk) = B.splitAt (B.length (ieKey e) - ieSkey e) (ieKey e) in ginInsert tr term sk
+  | otherwise = treePut tr (Entry (ieKey e) (Row []))
 
-indexRemove :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
-indexRemove fn ix vals storage =
-  fn vals storage >>= \case
-    Nothing -> pure ix
-    Just (key, _) -> do
-      tree' <- either throwIO pure (treeRemove (ixTree ix) key)
-      pure ix {ixTree = tree'}
+entryDel :: Index -> Tree -> IxEntry -> Either SqlError Tree
+entryDel ix tr e
+  | ixKind ix == 1 = let (term, sk) = B.splitAt (B.length (ieKey e) - ieSkey e) (ieKey e) in ginRemove tr term sk
+  | otherwise = treeRemove tr (ieKey e)
+
+-- | Build an index from its complete entry list: ordered entries inserted in key order, GIN
+-- postings packed greedily into runs.
+indexBuild :: Index -> [IxEntry] -> IO Index
+indexBuild ix0 entries
+  | ixKind ix0 == 1 = do
+      tr <- either throwIO pure (ginBuild (ixTree ix0) [B.splitAt (B.length (ieKey e) - ieSkey e) (ieKey e) | e <- entries])
+      pure ix0 {ixTree = tr}
+  | otherwise = foldM indexPut ix0 (sortOn ieKey entries)
+
+indexInsert :: IxKeyFn -> Index -> [Value] -> B.ByteString -> IO Index
+indexInsert fn ix vals storage = fn vals storage >>= foldM indexPut ix
 
 createIndex :: QCtx -> Snapshot -> Statement -> IO Snapshot
 createIndex ctx snap st = do
   let tname = last (ciTable st)
+      gin = ciMethod st == "gin"
   when (M.member tname (snViews snap)) $ throwIO (sqlError "42809" ("\"" ++ tname ++ "\" is not a table"))
   t <- tableOf snap (ciTable st)
   case ciMethod st of
     "btree" -> pure ()
     "gist" -> throwIO (featureNotSupported "index method gist is not implemented yet")
-    "gin" -> throwIO (featureNotSupported "index method gin is not implemented yet")
+    "gin" -> pure ()
     other -> throwIO (sqlError "42704" ("access method \"" ++ other ++ "\" does not exist"))
   let m = qcMeter ctx
   frame <- newFrame
@@ -1486,7 +1513,11 @@ createIndex ctx snap st = do
               validateIndexExpression syntax
               e <- resolve r syntax Nothing
               pure (-1, e)
-          unless (indexable (exType e)) $ throwIO (featureNotSupported ("type " ++ typeName (exType e) ++ " is not indexable"))
+          if gin
+            then do
+              when (col < 0) $ throwIO (featureNotSupported "an expression key is not supported for a GIN index")
+              ginOpclass (exType e)
+            else unless (indexable (exType e)) $ throwIO (featureNotSupported ("type " ++ typeName (exType e) ++ " is not indexable"))
           let storedExpr = case ikdExpr kd of
                 Stored txt ex -> Just (txt, ex)
                 ex -> Just ("", ex)
@@ -1499,6 +1530,9 @@ createIndex ctx snap st = do
       )
       ([], [])
       (ciKeys st)
+  when gin $ do
+    when (ciUnique st) $ throwIO (featureNotSupported "access method gin does not support unique indexes")
+    when (length keys > 32) $ throwIO (sqlError "54011" "cannot use more than 32 columns in an index")
   predicate <- forM (ciWhere st) $ \w -> do
     validateIndexExpression (unwrap w)
     e <- resolve r w (Just tBool)
@@ -1512,7 +1546,7 @@ createIndex ctx snap st = do
   if relationTaken snap name
     then if ciIfNotExists st then pure snap else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
-      let ix0 = Index name keys (ciUnique st) False predicate 0 (emptyTree pageSizeDefault indexCodec)
+      let ix0 = Index name keys (ciUnique st) False predicate (if gin then 1 else 0) (emptyTree pageSizeDefault indexCodec)
       fn <- indexKeyFn ctx t ix0
       chargeN m (fromIntegral (scanPageCount (tblRows t)) * costPageRead)
       guard m
@@ -1520,9 +1554,19 @@ createIndex ctx snap st = do
         chargeN m costStorageRowRead
         guard m
         vals <- tableRowValues t e
-        maybe [] pure <$> fn vals (eKey e)
-      ix <- foldM indexPut ix0 (sortOn fst entries)
+        fn vals (eKey e)
+      ix <- indexBuild ix0 entries
       pure (putTable t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])} snap)
+
+-- | A GIN key column's operator class (gin.md §3 step 3): jsonb_ops, or array_ops over an admitted
+-- scalar element type.
+ginOpclass :: SqlType -> IO ()
+ginOpclass t
+  | tKind t == KJsonb = pure ()
+  | tKind t == KArray = case tElement t of
+      Just et | tKind et `elem` [KI16, KI32, KI64, KBool, KUuid, KDate, KTimestamp, KTimestamptz, KF32, KF64, KInterval, KText, KBytea, KDecimal] -> pure ()
+      _ -> throwIO (featureNotSupported ("GIN index on " ++ typeName t ++ " is not supported"))
+  | otherwise = throwIO (sqlError "42704" ("data type " ++ typeName t ++ " has no default operator class for access method gin"))
 
 -- | Index expressions and predicates admit no subqueries, aggregates or window functions.
 validateIndexExpression :: Expr -> IO ()
@@ -1608,16 +1652,24 @@ targetScan ctx t tg visit = do
       when ok (visit e vals)
 
 -- | One staged index edit: the old entry to remove, the new entry to add, and its unique prefix.
-data IxChange = IxChange (Maybe B.ByteString) (Maybe B.ByteString) (Maybe B.ByteString)
+data IxChange = IxChange (Maybe IxEntry) (Maybe IxEntry)
 
-stageIndexChanges :: [IxKeyFn] -> Maybe ([Value], B.ByteString) -> Maybe ([Value], B.ByteString) -> IO [Maybe IxChange]
+stageIndexChanges :: [IxKeyFn] -> Maybe ([Value], B.ByteString) -> Maybe ([Value], B.ByteString) -> IO [[IxChange]]
 stageIndexChanges fns old new = forM fns $ \fn -> do
-  o <- maybe (pure Nothing) (\(vs, k) -> fn vs k) old
-  n <- maybe (pure Nothing) (\(vs, k) -> fn vs k) new
-  pure $ case (o, n) of
-    (Nothing, Nothing) -> Nothing
-    (Just (a, _), Just (b, _)) | a == b -> Nothing
-    _ -> Just (IxChange (fmap fst o) (fmap fst n) (n >>= snd))
+  o <- maybe (pure []) (\(vs, k) -> fn vs k) old
+  n <- maybe (pure []) (\(vs, k) -> fn vs k) new
+  let ok = map ieKey o
+      nk = map ieKey n
+  pure $
+    if ok == nk
+      then []
+      else case (o, n) of
+        _ | length o <= 1 && length n <= 1 -> [IxChange (safeHead o) (safeHead n)]
+        _ -> [IxChange (Just x) Nothing | x <- o, ieKey x `notElem` nk] ++ [IxChange Nothing (Just y) | y <- n, ieKey y `notElem` ok]
+  where
+    safeHead xs = case xs of
+      (x : _) -> Just x
+      [] -> Nothing
 
 -- | Apply staged edits in the statement's canonical order (Java IndexMutation.apply): paired
 -- non-unique updates edit in row order; otherwise every removal precedes every insertion, which
@@ -1626,14 +1678,14 @@ applyIndexChanges :: Bool -> Table -> [[IxChange]] -> IO Table
 applyIndexChanges paired t perIndex = do
   ixs <- forM (zip (tblIndexes t) perIndex) $ \(ix, changes) -> do
     let tree0 = ixTree ix
-        pairedTree = foldM (\tr (IxChange o n _) -> do
-                                tr1 <- maybe (Right tr) (treeRemove tr) o
-                                maybe (Right tr1) (\k -> treePut tr1 (Entry k (Row []))) n) tree0 changes
+        pairedTree = foldM (\tr (IxChange o n) -> do
+                                tr1 <- maybe (Right tr) (entryDel ix tr) o
+                                maybe (Right tr1) (entryPut ix tr1) n) tree0 changes
     if paired && not (ixUnique ix)
       then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree
       else do
-        removed <- either throwIO pure (foldM (\tr (IxChange o _ _) -> maybe (Right tr) (treeRemove tr) o) tree0 changes)
-        validated <- foldM (\ix' (IxChange _ n p) -> maybe (pure ix') (\k -> indexPut ix' (k, p)) n) ix {ixTree = removed} changes
+        removed <- either throwIO pure (foldM (\tr (IxChange o _) -> maybe (Right tr) (entryDel ix tr) o) tree0 changes)
+        validated <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) ix {ixTree = removed} changes
         if paired then either throwIO (\tr -> pure ix {ixTree = tr}) pairedTree else pure validated
   pure t {tblIndexes = ixs}
 
@@ -1673,8 +1725,8 @@ deleteCore ctx run snap t source ret = do
       deleted <- reverse <$> readIORef deletedRef
       parentDeleted ctx run (putTable t' snap) (tblName t) deleted
 
-perIndex :: Int -> [[Maybe IxChange]] -> [[IxChange]]
-perIndex n rows = [[c | row <- rows, Just c <- [row !! i]] | i <- [0 .. n - 1]]
+perIndex :: Int -> [[[IxChange]]] -> [[IxChange]]
+perIndex n rows = [concat [row !! i | row <- rows] | i <- [0 .. n - 1]]
 
 update :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 update ctx snap st = do

@@ -105,7 +105,7 @@ compareValuesM m a b = case (vDatum a, vDatum b) of
   (DDec _, _) -> decCmp
   (_, DDec _) -> decCmp
   (DRow xs, DRow ys) -> rowCmp xs ys
-  (DArray x, DArray y) -> arrCmp x y
+  (DArray _, DArray _) -> pure (compareValues a b) -- element comparisons inside an array are unmetered
   _ -> pure (compareValues a b)
   where
     decCmp = do

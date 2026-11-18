@@ -183,7 +183,7 @@ quantArray r op lhs quant arrE = do
     operation m
     xv <- exRun x m
     av <- exRun arr m
-    if isNull av then pure (nullOf tBool) else quantFold m (compareM m) op (quant == "all") xv (elementsOf av)
+    if isNull av then pure (nullOf tBool) else quantFold m (\a b -> if isDecimalDatum a || isDecimalDatum b then compareM m a b else pure (compareValues a b)) op (quant == "all") xv (elementsOf av)
   where
     literalSyntax e = case e of
       Lit _ _ -> True
@@ -215,7 +215,7 @@ arrayBinary r op a b
               let t = exType x
               when (tElement t /= tElement (exType y) && not (maybe False isInteger (tElement t) && maybe False isInteger (tElement (exType y)))) $
                 throwIO (undefinedFunction ("operator does not exist: " ++ typeName t ++ " " ++ op ++ " " ++ typeName (exType y)))
-              pure . Just . mkExpr tBool $ \m -> do
+              pure . Just . (\e -> e {exNode = NCall op [x, y]}) . mkExpr tBool $ \m -> do
                 operation m
                 xv <- exRun x m
                 yv <- exRun y m
@@ -499,3 +499,10 @@ unnestRows m v emit = go (elementsOf v)
 
 _unusedArrays :: (IORef Int -> IO Int, Maybe Int -> Bool)
 _unusedArrays = (readIORef, isJust)
+
+-- | A quantified array comparison charges decimal_work per decimal element compare but no
+-- varlen_compare (the text/bytea scan unit is the binary comparison node's alone).
+isDecimalDatum :: Value -> Bool
+isDecimalDatum v = case vDatum v of
+  DDec _ -> True
+  _ -> False
