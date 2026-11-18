@@ -137,6 +137,7 @@ runRecord h r = do
       { stMaxCost = num "max_cost" 0
       , stMaxScalarBytes = num "max_scalar_bytes" 0
       , stMaxQueryMemory = num "max_query_memory_bytes" 0
+      , stMaxTempStorage = num "max_temp_storage_bytes" 0
       , stWorkMem = num "work_mem" 268435456
       , stMaxSqlLength = num "max_sql_length" 1048576
       , stZone = zone

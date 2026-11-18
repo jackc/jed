@@ -30,7 +30,8 @@ import Jed.Session
 import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
-import Jed.Catalog (Snapshot, emptySnapshot)
+import Jed.Catalog
+import Jed.Storage.Tree (scanPageCount)
 import Jed.Privileges
 import Jed.Exec
 import Jed.Query (QCtx, baseHooks, catalogNames)
@@ -109,6 +110,21 @@ execute h meter stmt args = do
     SExplain {} -> pure () -- plain EXPLAIN plans without values; ANALYZE checks as it runs
     STransaction {} -> pure ()
     _ -> paramCheck meter True (length args) `catch` undo
+  -- max_temp_storage_bytes (temp-tables.md §7): after a statement that writes a temp table, the
+  -- temp domain's page bytes may not exceed the ceiling (54P03, the statement undone)
+  when (stMaxTempStorage st > 0) $ do
+    after <- readIORef (txWorking (hTx h)) >>= maybe (readIORef (dbCommitted (hDb h))) pure
+    let tempBytes s = sum [ toInteger (scanPageCount (tblRows t) + sum (map (scanPageCount . ixTree) (tblIndexes t))) * toInteger pageSizeDefault
+                          | t <- M.elems (snTables s), tblTemp t ]
+        isTemp n = maybe False tblTemp (M.lookup n (snTables snap))
+        writesTemp = case stmt of
+          SInsert {} -> isTemp (last (insTable stmt))
+          SUpdate {} -> isTemp (last (updTable stmt))
+          SDelete {} -> isTemp (last (delTable stmt))
+          SMerge {} -> isTemp (last (mrgTable stmt))
+          _ -> tempBytes after /= tempBytes snap
+    when (writesTemp && tempBytes after > toInteger (stMaxTempStorage st)) $
+      undo (sqlError "54P03" "temporary storage limit exceeded")
   pure (erNames r, erTypes r, erRows r)
 
 hooksFor :: QCtx -> Hooks

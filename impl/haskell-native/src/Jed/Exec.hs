@@ -4,6 +4,7 @@
 module Jed.Exec
   ( executeStatement
   , ExecResult (..)
+  , pageSizeDefault
   , TxState (..)
   , newTxState
   ) where
