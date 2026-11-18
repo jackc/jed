@@ -25,11 +25,12 @@ import Data.Int (Int64)
 import Data.List (sortBy, sortOn)
 import Jed.Verbose (andChainSpell)
 import qualified Data.Map.Strict as M
-import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, mapMaybe)
+import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (comparing)
 import Data.Word (Word64)
 import Jed.Access
 import Jed.Ast (Name)
+import qualified Jed.Ast as A
 import Jed.Casts (kindId, throwR)
 import Jed.Catalog
 import Jed.Encoding (encodeKey, fixedWidth)
@@ -280,6 +281,18 @@ data Env = Env
 isBaseLeaf :: Leaf -> Bool
 isBaseLeaf l = liKind (lIn l) == LBase && not (liLateral (lIn l))
 
+-- | A partial-index predicate no all-NULL row satisfies: a conjunction of comparisons, LIKE and
+-- IS NOT NULL tests (an IS NULL, OR, or IS [NOT] DISTINCT FROM may hold for a NULL-extended row).
+nullRejectingPredicate :: A.Expr -> Bool
+nullRejectingPredicate e = case e of
+  A.Paren x -> nullRejectingPredicate x
+  A.Stored _ x -> nullRejectingPredicate x
+  A.Binary "and" a b -> nullRejectingPredicate a || nullRejectingPredicate b
+  A.Binary op _ _ -> op `elem` ["=", "<>", "!=", "<", "<=", ">", ">=", "like", "ilike", "not like", "not ilike"]
+  A.Unary "is not null" _ -> True
+  A.In _ _ Nothing False -> True
+  _ -> False
+
 -- INL inventory (cost.md §3 "JOIN"; Go inventoryINLCandidates) -----------------------------------
 
 -- | Sibling-dependent access paths of an inner base relation, bound by columns of the physical left.
@@ -287,9 +300,11 @@ inlCandidates :: Env -> Leaf -> (Int -> Bool) -> Maybe Expression -> Maybe Expre
 inlCandidates _ l sibling on whereF = case liBase (lIn l) of
   Nothing -> []
   Just t ->
-    let pred' = case catMaybes [on, whereF] of
+    let -- an ON conjunct also pushed into the leaf appears once
+        dedupConj = foldr (\c acc -> if isJust (exSyntax c) && any (\d -> exSyntax d == exSyntax c) acc then acc else c : acc) []
+        pred' = case catMaybes [on, whereF] of
           [] -> Nothing
-          xs -> Just ((constExpr (vBool True)) {exNode = NChain (concatMap conjunctsOf xs), exFolded = Nothing})
+          xs -> Just ((constExpr (vBool True)) {exNode = NChain (reverse (dedupConj (reverse (concatMap conjunctsOf xs)))), exFolded = Nothing})
         cands = inventory (lOff l) t (lPreds l) False sibling pred'
         keep c = cSibling c && case (cKind c, cBound c) of
           (AkPk, _) -> True
@@ -544,6 +559,14 @@ evResWhereFull :: Env -> Maybe Expression
 evResWhereFull env = case [c | l <- evLeaves env, c <- lPushed l] of
   _ -> evWhereAll env
 
+-- | The WHERE an inner leaf's partial-index implication reads: the residual WHERE plus the
+-- conjuncts pushed into that leaf's scan.
+leafWhere :: Leaf -> Maybe Expression -> Maybe Expression
+leafWhere l w = case catMaybes [w, lAccessPred l] of
+  [] -> Nothing
+  [x] -> Just x
+  xs -> Just ((constExpr (vBool True)) {exNode = NChain (concatMap conjunctsOf xs), exFolded = Nothing})
+
 evWhereAll :: Env -> Maybe Expression
 evWhereAll = evResWhere
 
@@ -616,7 +639,20 @@ choose env sh orderKeys tch =
             inlRule
               | o > 0 && isBaseLeaf l && eiKind (evEdges env !! (o - 1)) `elem` ["inner", "cross", "left"] =
                   let sib i = i < lOff l
-                   in case inlCandidates env l sib (eiOn (evEdges env !! (o - 1))) (evWhereAll env) of
+                      onE = eiOn (evEdges env !! (o - 1))
+                      cands = inlCandidates env l sib onE (leafWhere l (evWhereAll env))
+                      -- a LEFT JOIN's inner may use a partial index the WHERE implies only when its
+                      -- predicate is NULL-rejecting: a NULL-extended row satisfies `tag IS NULL`, so
+                      -- probing that index would drop real matches (indexes.md §9.3)
+                      onOnly = [cName c | c <- inlCandidates env l sib onE Nothing]
+                      partialOf c = case liBase (lIn l) of
+                        Just t | Just nm <- candidateIndexName c -> listToMaybe [p | ix <- tblIndexes t, ixName ix == nm, Just (_, p) <- [ixPredicate ix]]
+                        _ -> Nothing
+                      leftOk c = case partialOf c of
+                        Nothing -> True
+                        Just p -> cName c `elem` onOnly || nullRejectingPredicate p
+                      usable = if eiKind (evEdges env !! (o - 1)) == "left" then filter leftOk cands else cands
+                   in case usable of
                         (c : _) -> Just c
                         [] -> Nothing
               | otherwise = Nothing
@@ -659,7 +695,7 @@ choose env sh orderKeys tch =
                     , (alg, ks) <- maybe [] (\k -> [(AlgHash, k)]) hk ++ [(AlgNested, [])]
                     ]
                       ++ [ State [o, i] [Access oc False (-1), Access ic True 0] [Step AlgINL onsI []] emptyEst False
-                         | ic <- inlCandidates env (ls !! i) sib (eiOn (evEdges env !! 0)) (evWhereAll env)
+                         | ic <- inlCandidates env (ls !! i) sib (eiOn (evEdges env !! 0)) (leafWhere (ls !! i) (evWhereAll env))
                          ]
                 ]
          in pickMin cands
