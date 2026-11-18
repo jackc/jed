@@ -745,6 +745,7 @@ binaryWritten r op a b filterCtx = do
                       | isNullLit b && tKind (exType x) == KInterval && (op == "*" || op == "/") = Just tDecimal
                       | op == "||" && tKind (exType x) == KArray && isNullLit b = Nothing
                       | op == "||" && tKind (exType x) == KArray && isAdaptable b = tElement (exType x)
+                      | op == "-" && tKind (exType x) == KJsonb && isAdaptable b = if isIntegerLit b then Nothing else Just tText
                       | isNullLit b || isAdaptable b = Just (exType x)
                       | otherwise = Nothing
                 y <- resolve r b ctx
@@ -760,7 +761,8 @@ binaryWritten r op a b filterCtx = do
             y' <- if tKind (exType y1) == KF32 then widenFloat r y1 else pure y1
             pure (x', y')
           else pure (x1, y1)
-      if isCompare
+      jsonE <- if op `elem` ["-", "||"] && any (\t -> tKind t `elem` [KJson, KJsonb]) [exType x, exType y] then hkJsonOp (rHooks r) op x y else pure Nothing
+      if isJust jsonE then pure (fromMaybe x jsonE) else if isCompare
         then comparison x y
         else
           if op == "||"

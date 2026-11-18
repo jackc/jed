@@ -18,6 +18,7 @@ import Jed.Session
 import Jed.Types
 import Jed.Value
 import Jed.Zone
+import qualified Data.ByteString as B
 import System.IO hiding (Handle)
 import System.Timeout (timeout)
 import Text.Read (readMaybe)
@@ -96,8 +97,23 @@ runFile verbose file = do
   where
     oneLine = map (\c -> if c == '\n' then ' ' else c)
 
+-- | The file's environment: a `# load-timezone:` file carries jed's pinned JTZ bundle
+-- (spec/tz/fixtures/tzdata.jtz, timezones.md §11), found by walking up to the spec/ root.
 buildEnvironment :: FilePath -> [(String, String)] -> IO Environment
-buildEnvironment _ _ = pure emptyEnvironment
+buildEnvironment file fds
+  | any ((== "load-timezone") . fst) fds = do
+      root <- specRoot file
+      bytes <- B.readFile (root ++ "/spec/tz/fixtures/tzdata.jtz")
+      tz <- either throwIO pure (loadTzData bytes)
+      pure emptyEnvironment {envTimeZones = [tz]}
+  | otherwise = pure emptyEnvironment
+  where
+    specRoot f = pure (go "" f)
+    go acc rest
+      | "spec/conformance/" `isPrefixOf` rest = if null acc then "." else reverse (drop 1 acc)
+      | otherwise = case rest of
+          [] -> "."
+          (c : cs) -> go (c : acc) cs
 
 failH :: String -> IO a
 failH = ioError . userError

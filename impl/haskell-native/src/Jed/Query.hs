@@ -48,6 +48,7 @@ import Jed.Payload
 import Jed.Resolve
 import Jed.Estimate (ENode (..), Est (..), Units (..), noUnits, leafNode, estCost, literalValueOf, opNodes)
 import Jed.Physical
+import Jed.JsonFns (jsonBinary, jsonCall, jsonResolvedOp)
 import Jed.Arrays
 import Jed.Join
 import Jed.Sequences
@@ -162,18 +163,27 @@ baseHooks ctx h =
         Just st -> arraySubquery ctx r st
     , hkAccess = arrayAccess
     , hkConcat = \x y xn yn -> Just <$> concatArrays x y xn yn
+    , hkJsonOp = jsonResolvedOp
     , hkQuantArray = quantArray
     , hkQuantified = quantSubquery ctx
     , hkBinary = \r op a b -> do
-        x <- arrayBinary r op a b
-        maybe (hkBinary h r op a b) (pure . Just) x
+        j <- jsonBinary r op a b
+        case j of
+          Just e -> pure (Just e)
+          Nothing -> do
+            x <- arrayBinary r op a b
+            maybe (hkBinary h r op a b) (pure . Just) x
     , hkCall = \r f -> do
         x <- sequenceCall (qcSnapshot ctx) (qcSeq ctx) (recordDep ctx 2) (resolve r) f
         case x of
           Just e -> pure (Just e)
           Nothing -> do
             y <- arrayCall r f
-            maybe (hkCall h r f) (pure . Just) y
+            case y of
+              Just e -> pure (Just e)
+              Nothing -> do
+                z <- jsonCall r f
+                maybe (hkCall h r f) (pure . Just) z
     , hkField = fieldSelect
     , hkNamedType = \n -> case M.lookup n (snTypes (qcSnapshot ctx)) of
         Just t -> recordDep ctx 3 n >> pure (Just t)

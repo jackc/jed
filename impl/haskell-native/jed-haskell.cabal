@@ -79,6 +79,7 @@ library
         Jed.ForeignKey
         Jed.Gin
         Jed.Privileges
+        Jed.JsonFns
     build-depends:
         unix,
         stm

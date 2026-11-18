@@ -174,6 +174,7 @@ data Hooks = Hooks
   , hkTemporal :: String -> Expression -> Expression -> IO (Maybe Expression)
   , hkNegInterval :: Expression -> IO Expression
   , hkConcat :: Expression -> Expression -> Bool -> Bool -> IO (Maybe Expression) -- ^ array `||` over resolved operands
+  , hkJsonOp :: String -> Expression -> Expression -> IO (Maybe Expression) -- ^ jsonb `-` / `||` over resolved operands
   }
 
 noHooks :: Hooks
@@ -196,6 +197,7 @@ noHooks =
     , hkTemporal = \_ _ _ -> pure Nothing
     , hkNegInterval = \_ -> throwIO (featureNotSupported "interval negation is not implemented yet")
     , hkConcat = \_ _ _ _ -> pure Nothing
+    , hkJsonOp = \_ _ _ -> pure Nothing
     }
 
 data Resolver = Resolver
