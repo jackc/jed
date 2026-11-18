@@ -4224,8 +4224,8 @@ defaultText = \case
 -- into that item's body, which is then planned from its syntax with the extended WHERE.
 pushIntoBodies :: QCtx -> Select -> IO (Select, [(Name, Name)])
 pushIntoBodies ctx sel0 = case selWhere sel0 of
-  Nothing -> pure (sel0, [])
-  Just _ -> do
+  Nothing | not (any hasOn (selFrom sel0)) -> pure (sel0, [])
+  _ -> do
     -- a view reference takes a pushed conjunct like a derived table (planner.md §3.4): convert it,
     -- push, and restore the references that received nothing
     let viewOf f = case f of
@@ -4247,14 +4247,98 @@ pushIntoBodies ctx sel0 = case selWhere sel0 of
           FGrouped inner _ _ -> leavesV inner
           other -> [other]
         sel1 = sel0 {selFrom = map convert (selFrom sel0)}
-    (sel2, movedLabels) <- pushIntoBodies0 ctx sel1
-    let restore f = case f of
+    (sel2w, movedW) <- pushIntoBodies0 ctx sel1
+    (sel2, movedO) <- pushOnIntoBodies ctx sel2w
+    let movedLabels = movedW ++ movedO
+        restore f = case f of
           FJoin l r k on u n -> FJoin (restore l) (restore r) k on u n
           FGrouped inner a cl -> FGrouped (restore inner) a cl
           FDerived _ (Just lab) _ _ | Just (_, orig) <- lookup lab originals, lab `notElem` movedLabels -> orig
           other -> other
         kept = [(lab, vname) | (lab, (vname, _)) <- originals, lab `elem` movedLabels]
     pure (sel2 {selFrom = map restore (selFrom sel2)}, kept)
+
+hasOn :: From -> Bool
+hasOn f = case f of
+  FJoin l r _ on _ _ -> isJust on || hasOn l || hasOn r
+  FGrouped inner _ _ -> hasOn inner
+  _ -> False
+
+-- | ON conjuncts move into a derived body like WHERE conjuncts (planner.md §3.2): an inner join's
+-- conjunct over one side's derived item, a LEFT JOIN's over its right side, a RIGHT JOIN's over
+-- its left. Each is pushed by the WHERE machinery over that item alone, once ownership is settled
+-- against every FROM item.
+pushOnIntoBodies :: QCtx -> Select -> IO (Select, [Name])
+pushOnIntoBodies ctx sel = do
+  let leaves f = case f of
+        FJoin l r _ _ _ _ -> leaves l ++ leaves r
+        FGrouped inner _ _ -> leaves inner
+        other -> [other]
+      allItems = concatMap leaves (selFrom sel)
+      labelOf f = case f of
+        FTable qn alias _ -> Just (fromMaybe (last qn) alias)
+        FDerived _ alias _ _ -> alias
+        FFunction fc alias _ _ _ -> Just (fromMaybe (fName fc) alias)
+        _ -> Nothing
+  movedRef <- newIORef []
+  let ownerOf c = do
+        let refs = columnRefs c
+            labs = [l | Just l <- map labelOf allItems]
+        quals <- forM refs $ \(q, nm) -> case q of
+          Just l -> pure (if l `elem` labs then Just l else Nothing)
+          Nothing -> do
+            owners <- fmap concat . forM allItems $ \f -> case f of
+              FDerived st _ cols _ -> do
+                ns <- (Just . (\p -> cols ++ drop (length cols) (plNames p)) <$> planStatement ctx {qcOuter = Nothing} st) `catch` \(_ :: SqlError) -> pure Nothing
+                pure [l | Just l <- [labelOf f], maybe True (nm `elem`) ns]
+              FTable qn _ cols -> pure [l | Just l <- [labelOf f], maybe True (\t -> nm `elem` (cols ++ drop (length cols) (map colName (tblColumns t)))) (lookupTable (qcSnapshot ctx) (last qn))]
+              _ -> pure [l | Just l <- [labelOf f]]
+            pure (case owners of
+              [l] -> Just l
+              _ -> Nothing)
+        pure $ case quals of
+          (Just l : rest) | not (null refs) && all (== Just l) rest -> Just l
+          _ -> Nothing
+      pushOne side c = do
+        owner <- ownerOf c
+        case owner of
+          Nothing -> pure Nothing
+          Just l -> case [f | f@(FDerived _ (Just l') _ False) <- side, l' == l] of
+            [d] -> do
+              (s', moved) <- pushIntoBodies0 ctx (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [] [] Nothing [] [] False) {selFrom = [d], selWhere = Just c}
+              case (selFrom s', moved, selWhere s') of
+                ([d'], [_], Nothing) -> pure (Just (l, d'))
+                _ -> pure Nothing
+            _ -> pure Nothing
+      replaceItem l d' f = case f of
+        FDerived _ (Just l') _ _ | l' == l -> d'
+        FJoin a b k on u n -> FJoin (replaceItem l d' a) (replaceItem l d' b) k on u n
+        FGrouped inner a cl -> FGrouped (replaceItem l d' inner) a cl
+        other -> other
+      go f = case f of
+        FJoin l r kind (Just on) u n | null u && not n && kind /= "full" -> do
+          l1 <- go l
+          r1 <- go r
+          let allowed = case kind of
+                "left" -> concatMap leaves [r1]
+                "right" -> concatMap leaves [l1]
+                _ -> concatMap leaves [l1, r1]
+          (kept, joinedRev) <- foldM (\(kp, cur) c -> do
+              res <- pushOne (concatMap leaves [cur]) c
+              case res of
+                Just (lab, d') | lab `elem` [x | Just x <- map labelOf allowed] -> do
+                  modifyIORef' movedRef (lab :)
+                  pure (kp, replaceItem lab d' cur)
+                _ -> pure (kp ++ [c], cur)) ([], FJoin l1 r1 kind (Just on) u n) (conjuncts on)
+          case joinedRev of
+            FJoin l2 r2 _ _ _ _ -> pure (FJoin l2 r2 kind (Just (if null kept then Lit LWord "true" else foldl1 (Binary "and") kept)) u n)
+            other -> pure other
+        FJoin l r kind on u n -> (\a b -> FJoin a b kind on u n) <$> go l <*> go r
+        FGrouped inner a cl -> (\x -> FGrouped x a cl) <$> go inner
+        other -> pure other
+  froms <- mapM go (selFrom sel)
+  moved <- readIORef movedRef
+  pure (sel {selFrom = froms}, nub moved)
 
 pushIntoBodies0 :: QCtx -> Select -> IO (Select, [Name])
 pushIntoBodies0 ctx sel = case selWhere sel of
@@ -4514,6 +4598,8 @@ safeConjunctWith colType e = case e of
     | op `elem` ["and", "or"] -> safeConjunctWith colType a && safeConjunctWith colType b
     | op `elem` ["=", "<>", "!=", "<", "<=", ">", ">=", "is distinct from", "is not distinct from"] -> value a && value b && hasCol
     | op `elem` ["like", "not like", "ilike", "not ilike"] -> value a && literalPattern b && hasCol
+  -- an IN list over values is the OR chain of its comparisons
+  In x vs Nothing _ -> value x && all value vs && hasCol
   Unary op x
     | op == "not" -> safeConjunctWith colType x
     | op `elem` ["is null", "is not null", "is true", "is false", "is not true", "is not false", "is unknown", "is not unknown"] -> value x
@@ -4580,6 +4666,7 @@ replaceCols f e = case e of
   Paren x -> Paren (replaceCols f x)
   Cast x t -> Cast (replaceCols f x) t
   Call fc -> Call fc {fArgs = map (replaceCols f) (fArgs fc)}
+  In x vs Nothing neg -> In (replaceCols f x) (map (replaceCols f) vs) Nothing neg
   _ -> e
 
 catchSql :: IO a -> (SqlError -> IO a) -> IO a

@@ -25,17 +25,19 @@ main = do
     ("parse-corpus" : files) -> parseCorpus files
     ("conformance" : "-v" : files) -> runFiles True files >>= \ok -> if ok then pure () else exitFailure
     ("conformance" : files) -> runFiles False files >>= \ok -> if ok then pure () else exitFailure
-    ("query" : sql : _) -> do
+    ("query" : sqls@(_ : _)) -> do
+      -- each statement runs in turn in one session; every result is printed
       db <- newMemoryDatabase emptyEnvironment
       h <- newSession db
-      r <- try (runSql h sql [])
-      case r of
-        Left (e :: SqlError) -> putStrLn ("ERROR " ++ errCode e ++ ": " ++ errMessage e ++ " (cost " ++ show (errCost e) ++ ")")
-        Right res -> do
-          putStrLn ("names: " ++ show (qrNames res))
-          putStrLn ("types: " ++ show (map resultTypeName (qrTypes res)))
-          mapM_ (putStrLn . unwords . map (renderValue utcZone)) (qrRows res)
-          putStrLn ("cost: " ++ show (qrCost res))
+      forM_ sqls $ \sql -> do
+        r <- try (runSql h sql [])
+        case r of
+          Left (e :: SqlError) -> putStrLn ("ERROR " ++ errCode e ++ ": " ++ errMessage e ++ " (cost " ++ show (errCost e) ++ ")")
+          Right res -> do
+            putStrLn ("names: " ++ show (qrNames res))
+            putStrLn ("types: " ++ show (map resultTypeName (qrTypes res)))
+            mapM_ (putStrLn . unwords . map (renderValue utcZone)) (qrRows res)
+            putStrLn ("cost: " ++ show (qrCost res))
     ("parse" : sql : _) -> print (parseStatement sql)
     _ -> hPutStrLn stderr "usage: jed-hs parse-corpus FILES | parse SQL" >> exitFailure
 
