@@ -1989,10 +1989,28 @@ computeWindows m frame specs rows = do
                   c3 <- foldM (\c q -> do chargeN m costWindowFrameStep; guard m; pure (if counted q then c + 1 else c)) c2 [max startHi lo .. hi - 1]
                   writeIORef stRef (c3, lo, max hi startHi)
                   modifyIORef' out (M.insert i (vInt tI64 (fromInteger c3)))
-              else forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
-                st <- foldM foldOne emptyAgg (ranges !! p)
-                v <- finalizeAgg agg st
-                modifyIORef' out (M.insert i v)
+              else
+                if maybe False (\(_, _, _, ex) -> ex == "none") (wnFrame sp)
+                  then do
+                    -- carry the accumulator while the frame's left edge stays; re-fold when it advances
+                    stRef <- newIORef (emptyAgg, -1 :: Int, 0 :: Int)
+                    forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+                      let qs = ranges !! p
+                      (st0, curLo, curHi) <- readIORef stRef
+                      st <- case qs of
+                        [] -> pure emptyAgg
+                        _ -> do
+                          let lo = head qs
+                              hi = last qs + 1
+                          if lo == curLo && hi >= curHi
+                            then foldM foldOne st0 [curHi .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
+                            else foldM foldOne emptyAgg [lo .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
+                      v <- finalizeAgg agg st
+                      modifyIORef' out (M.insert i v)
+                  else forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
+                    st <- foldM foldOne emptyAgg (ranges !! p)
+                    v <- finalizeAgg agg st
+                    modifyIORef' out (M.insert i v)
     readIORef out
   forM (zip [0 :: Int ..] rows) $ \(i, row) -> do
     vs <- forM results $ \res -> do
