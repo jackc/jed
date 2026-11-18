@@ -14,6 +14,7 @@ import Control.Monad (forM, forM_, unless, when)
 import Data.Bits (shiftL, shiftR, testBit, (.&.), (.|.))
 import Data.Array (Array, listArray, (!))
 import qualified Data.ByteString as B
+import qualified Data.Map.Strict as M
 import qualified Data.ByteString.Builder as BB
 import qualified Data.ByteString.Lazy as BL
 import Data.List (sort)
@@ -256,20 +257,18 @@ variableRegion t cells sizing =
 
 -- | Kind 2 entries in first-use order; only NULLs and inline-plain (0x05) spans share.
 dictionary :: [Maybe B.ByteString] -> Maybe ([B.ByteString], [Int])
-dictionary cells = go cells [] []
+dictionary cells = go cells M.empty [] 0 []
   where
-    go [] dict codes = Just (reverse dict, reverse codes)
-    go (c : cs) dict codes =
+    -- seen: shareable entries by bytes; dict / codes accumulate reversed; n = entries so far
+    go [] _ dict _ codes = Just (reverse dict, reverse codes)
+    go (c : cs) seen dict n codes =
       let cell = fromMaybe B.empty c
           shareable = B.null cell || B.head cell == 5
-          dictL = reverse dict
-          found = if shareable then lookupIdx cell dictL 0 else Nothing
-       in case found of
-            Just i -> go cs dict (i : codes)
-            Nothing ->
-              if length dict == 256 then Nothing else go cs (cell : dict) (length dict : codes)
-    lookupIdx _ [] _ = Nothing
-    lookupIdx x (d : ds) i = if d == x then Just i else lookupIdx x ds (i + 1)
+       in case (if shareable then M.lookup cell seen else Nothing) of
+            Just i -> go cs seen dict n (i : codes)
+            Nothing
+              | n == 256 -> Nothing
+              | otherwise -> go cs (if shareable then M.insert cell n seen else seen) (cell : dict) (n + 1) (n : codes)
 
 packedArrays :: SqlType -> [Maybe B.ByteString] -> Bool -> Maybe (Int, B.ByteString)
 packedArrays element cells sizing = do

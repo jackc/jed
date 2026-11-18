@@ -59,7 +59,9 @@ putSigned :: Integer -> Int -> BB.Builder
 putSigned v w = putUnsigned ((v + 2 ^ (8 * w - 1)) `mod` 2 ^ (8 * w)) w
 
 beUnsigned :: B.ByteString -> Integer
-beUnsigned = B.foldl' (\a b -> a * 256 + fromIntegral b) 0
+beUnsigned bs
+  | B.length bs <= 8 = toInteger (B.foldl' (\a b -> a `shiftL` 8 .|. fromIntegral b) (0 :: Word64) bs)
+  | otherwise = B.foldl' (\a b -> a * 256 + fromIntegral b) 0 bs
 
 beSigned :: B.ByteString -> Integer
 beSigned b = beUnsigned b - 2 ^ (8 * B.length b - 1)
