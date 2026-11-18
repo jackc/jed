@@ -175,11 +175,14 @@ withStatement ctx0 base recursive ctes primary = do
               names = cteColumns cte ++ drop (length (cteColumns cte)) names0
           when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
           rowsRef <- newIORef (Just (erRows res))
-          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing) (refsAfter i (cteName cte)) True
+          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing) (refsAfter i (cteName cte)) True Nothing
           pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, w')
       | otherwise = do
           c' <- addCteFor recursive c cte (refsAfter i (cteName cte))
-          pure (c', w)
+          -- a CTE a data-modifying part references is materialized, never inlined (explain.md §5)
+          let dmlRefs = sum [refsInStatement (cteName cte) b | b <- map cteBody (drop (i + 1) ctes) ++ [primary], isDml b]
+              c'' = if dmlRefs > 0 then c' {qcCtes = M.adjust (\d -> d {cdInline = Nothing}) (cteName cte) (qcCtes c')} else c'
+          pure (c'', w)
 
 dmlBody :: Statement -> Bool
 dmlBody = \case

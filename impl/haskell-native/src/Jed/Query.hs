@@ -138,6 +138,7 @@ data CteDef = CteDef
   , cdPlan :: Plan
   , cdRefs :: Int
   , cdMaterialized :: Bool -- ^ cte.md §3: buffered once, each reference scans the buffer
+  , cdInline :: Maybe (Statement, [(Name, IORef (Maybe [[Value]]))]) -- ^ an inlinable body and the CTEs visible at its definition (planner.md §3.4)
   }
 
 -- Statements -------------------------------------------------------------------------------------
@@ -176,7 +177,12 @@ addCte recursive ctx cte refs
             Just "materialized" -> True
             Just _ -> False
             Nothing -> refs >= 2
-      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized) (qcCtes ctx)}
+      -- named once, not MATERIALIZED, non-recursive: planned at its reference like a derived table
+      let inline =
+            if refs == 1 && not materialized && refsInStatement (cteName cte) (cteBody cte) == 0 && selectLike (cteBody cte)
+              then Just (cteBody cte, [(n, cdRows d) | (n, d) <- M.toList (qcCtes ctx)])
+              else Nothing
+      pure ctx {qcCtes = M.insert (cteName cte) (CteDef names (plTypes p) (plColls p) rows p refs materialized inline) (qcCtes ctx)}
 
 -- | A recursive CTE (recursive-cte.md): anchor UNION [ALL] recursive term, materialized by the
 -- working-table fixpoint; the self-reference scans the working table.
@@ -218,7 +224,7 @@ addRecursiveCte ctx cte = do
               when c (go rest)
         go rows) Nothing
   selfRows <- newIORef Nothing
-  let selfDef = CteDef names types (plColls anchor) selfRows selfPlan 1 False
+  let selfDef = CteDef names types (plColls anchor) selfRows selfPlan 1 False Nothing
   recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt
   when (length (plTypes recPlan) /= length types) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
   forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
@@ -253,7 +259,7 @@ addRecursiveCte ctx cte = do
               when c (go rest)
         go result
       plan = Plan names types (plColls anchor) run Nothing
-  pure ctx {qcCtes = M.insert name (CteDef names types (plColls anchor) rows plan 2 False) (qcCtes ctx)}
+  pure ctx {qcCtes = M.insert name (CteDef names types (plColls anchor) rows plan 2 False Nothing) (qcCtes ctx)}
   where
     dedupRows seen = go seen []
       where
@@ -1028,7 +1034,7 @@ evalBound m (Just e) d st = do
 planSelect :: QCtx -> Select -> IO Plan
 planSelect ctx sel0 = do
   when (any fullUsing (selFrom sel0)) $ throwIO (featureNotSupported "FULL JOIN with USING or NATURAL is not supported")
-  sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx sel0
+  sel <- if isJust (qcStars ctx) then pure sel0 else pushIntoBodies ctx (inlineCtes ctx sel0)
   frame <- newFrame
   multi <- case flattenFrom (selFrom sel) of
     Just (leaves, edges) | length leaves >= 2 -> Just <$> planMultiFrom ctx frame leaves edges
@@ -3880,4 +3886,31 @@ fullUsing :: From -> Bool
 fullUsing f = case f of
   FJoin l r kind _ using natural -> (kind == "full" && (natural || not (null using))) || fullUsing l || fullUsing r
   FGrouped inner _ _ -> fullUsing inner
+  _ -> False
+
+-- | Rewrite each reference to an inlinable CTE into the equivalent derived table (planner.md §3.4),
+-- so body pushdown reaches it. Only when every CTE name the body uses still means what it meant at
+-- the definition.
+inlineCtes :: QCtx -> Select -> Select
+inlineCtes ctx sel = sel {selFrom = map go (selFrom sel)}
+  where
+    go f = case f of
+      FTable [n] alias cols
+        | Just d <- M.lookup n (qcCtes ctx)
+        , Just (body, scope) <- cdInline d
+        , all (sameScope scope body) (M.keys (qcCtes ctx)) ->
+            FDerived body (Just (fromMaybe n alias)) (cols ++ drop (length cols) (cdNames d)) False
+      FJoin l r k on u nat -> FJoin (go l) (go r) k on u nat
+      FGrouped inner a c -> FGrouped (go inner) a c
+      other -> other
+    sameScope scope body name
+      | refsInStatement name body == 0 = True
+      | otherwise = case (lookup name scope, M.lookup name (qcCtes ctx)) of
+          (Just a, Just d) -> a == cdRows d
+          _ -> False
+
+selectLike :: Statement -> Bool
+selectLike st = case st of
+  SSelect _ -> True
+  SSetOp {} -> True
   _ -> False
