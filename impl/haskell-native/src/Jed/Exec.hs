@@ -282,7 +282,8 @@ withStatementE mode ctx0 base recursive ctes primary = do
               names = cteColumns cte ++ drop (length (cteColumns cte)) names0
           when (length (cteColumns cte) > length names0 && hasReturning) $ throwIO (sqlError "42P10" ("WITH query \"" ++ cteName cte ++ "\" has " ++ show (length names0) ++ " columns available but " ++ show (length (cteColumns cte)) ++ " columns specified"))
           rowsRef <- newIORef (Just (if dry then [] else erRows res))
-          let def = CteDef names (erTypes res) (map (const collNone) (erTypes res)) rowsRef (Plan names (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing 0
+          let colls = returningColls w (cteBody cte) (length (erTypes res))
+              def = CteDef names (erTypes res) colls rowsRef (Plan names (erTypes res) colls (\_ _ -> pure ()) node False) (refsAfter i (cteName cte)) True Nothing 0
           pure (c {qcCtes = M.insert (cteName cte) def (qcCtes c)}, if dry then w else w', (cte, Just (fromMaybe (ENode "" "" emptyEst []) node)) : acc)
       | otherwise = do
           c' <- addCteFor recursive c cte (refsAfter i (cteName cte))
@@ -1832,6 +1833,10 @@ createView0 ctx snap st = do
             prevPlan <- (Just <$> unmetered (qcMeter ctx) (planStatement ctx {qcSnapshot = snap, qcCtes = M.empty, qcOuter = Nothing} (viewQuery prev))) `catch` \(_ :: SqlError) -> pure Nothing
             forM_ prevPlan $ \pp -> forM_ (zip3 (plTypes pp) types (map vcName (viewColumns prev))) $ \(old, new, n) ->
               when (old /= new) $ throwIO (sqlError "42P16" ("cannot change data type of view column \"" ++ n ++ "\" from " ++ typeName old ++ " to " ++ typeName new))
+            -- and its collation
+            forM_ prevPlan $ \pp -> forM_ (zip3 (plColls pp) (plColls p) (map vcName (viewColumns prev))) $ \(old, new, n) -> do
+              let nameOf c = fromMaybe "C" (Jed.Expr.cName (collAsColumn c))
+              when (nameOf old /= nameOf new) $ throwIO (sqlError "42P16" ("cannot change collation of view column \"" ++ n ++ "\" from \"" ++ nameOf old ++ "\" to \"" ++ nameOf new ++ "\""))
             pure (zipWith (\n i -> ViewColumn n (if i < length (viewColumns prev) then vcDefault (viewColumns prev !! i) else Nothing)) names [0 ..])
           else pure [ViewColumn n Nothing | n <- names]
       -- a TEMP view, a temp.-qualified one, or one over temp relations is temporary (bit 4)
@@ -2219,9 +2224,13 @@ chooseArbiters ctx sc t st cf
   | otherwise = do
       -- through a view, every name is a view column (42703) before any leads to an expression (42P10)
       viewIdx <- forM (tsView sc) $ \vt -> do
-        pos <- forM (cfColumns cf) $ \(n, _, _, ordered) -> do
+        pos <- forM (cfColumns cf) $ \(n, coll, opc, ordered) -> do
           when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
-          maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (lookup n (zip (tsColumns sc) [0 ..]))
+          k <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" does not exist"))) pure (lookup n (zip (tsColumns sc) [0 ..]))
+          -- a decoration's name is checked before the column is mapped (42704 before 42P10)
+          forM_ coll $ \c -> either throwIO (\_ -> pure ()) (envCollationM (qcMeter ctx) c)
+          forM_ opc $ \o -> unless (o `elem` btreeOpclasses) $ throwIO (sqlError "42704" ("operator class \"" ++ o ++ "\" does not exist for access method \"btree\""))
+          pure k
         forM pos $ \k -> either (\_ -> throwIO (sqlError "42P10" "there is no unique or exclusion constraint matching the ON CONFLICT specification")) pure (follow (vtLevels vt) 0 k)
       cols <- foldM (\acc (k, (n, coll, opc, ordered)) -> do
           when ordered $ throwIO (sqlError "42P10" "ordering is not allowed in ON CONFLICT")
@@ -2283,7 +2292,7 @@ opclassOf ty = case tKind ty of
   KArray -> "array_ops"
   KRange -> "range_ops"
   KComposite -> "record_ops"
-  _ -> head ([o | (cid, _, _, o) <- scalarFacts, cid == typeName ty] ++ [""])
+  _ -> head ([o | (cid, _, _, o) <- scalarFacts, cid == typeName (withoutModifiers ty)] ++ [""])
 
 arbiterKey :: Table -> Arbiter -> [Value] -> IO (Maybe B.ByteString)
 arbiterKey t ar vals = case arIndex ar of
@@ -2740,6 +2749,27 @@ immutableCheck r what e0 = go e0
       mapM_ go (children ex)
 
 -- Attached databases (attached-databases.md) ------------------------------------------------------
+
+-- | A RETURNING list's column collations (collation.md §1): a target column keeps its own, a
+-- COLLATE its explicit one; anything else none. Falls back to none when the shape is unclear.
+returningColls :: Snapshot -> Statement -> Int -> [Coll]
+returningColls snap st n =
+  let (qn, ret) = case st of
+        SInsert {} -> (insTable st, insReturning st)
+        SUpdate {} -> (updTable st, updReturning st)
+        SDelete {} -> (delTable st, delReturning st)
+        SMerge {} -> (mrgTable st, mrgReturning st)
+        _ -> ([], Nothing)
+      key = maybe (last qn) (`attachKey` last qn) (attachedOf snap qn)
+      cols = maybe [] tblColumns (if null qn then Nothing else lookupTable snap key)
+      colColl c = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone
+      itemColls it = case itemExpr it of
+        Star _ -> map colColl cols
+        ColName ps -> [maybe collNone colColl (lookup (last ps) [(colName c, c) | c <- cols])]
+        Collate _ c -> [collImplicit (Just c)]
+        _ -> [collNone]
+      out = maybe [] (concatMap itemColls . retItems) ret
+   in if length out == n then out else replicate n collNone
 
 -- | The attached database a qualified name names; an unknown qualifier is 42P01.
 attachedOf :: Snapshot -> QName -> Maybe Name

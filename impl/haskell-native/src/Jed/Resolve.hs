@@ -182,7 +182,10 @@ deriveCollationWith frame r syntax e
                     Just c -> pure c
                     Nothing -> exColl <$> resolve r k Nothing
                 let castToText = case syntax of Cast _ _ -> tKind (exType e) == KText && tMaxLength (exType e) < 0; _ -> False
-                throwR $ foldl (\acc c -> acc >>= \a -> if cInheritedMissing c && not castToText then Right a else collMerge a c) (Right collNone) cs
+                -- a plain ::text cast passes its operand's collation through unchanged (a conflict a
+                -- set operation passed on stays one)
+                if castToText then pure (head cs) else
+                  throwR $ foldl (\acc c -> acc >>= \a -> if cInheritedMissing c then Right a else collMerge a c) (Right collNone) cs
   where
     isConcat (Binary "||" _ _) = True
     isConcat _ = False

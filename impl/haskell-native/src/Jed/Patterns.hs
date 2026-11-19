@@ -19,6 +19,8 @@ import Data.IORef
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.Maybe (fromMaybe, isJust, isNothing)
+import Data.Char (toLower)
+import Jed.Env (Environment (..))
 import Jed.Ast
 import Jed.AstUtil
 import Jed.Casts (throwR)
@@ -217,7 +219,10 @@ patternBinary r op a b
               else do
                 let s = textOf sv
                     p = textOf pv
-                res <- if ci then likeMatch (foldText s) (foldText p) else likeMatch s p
+                -- with a Unicode bundle loaded (its casing section), ILIKE folds by the simple
+                -- lowercase mapping; without one, ASCII only (collation.md §16)
+                let fold = if null (envCollations (mEnv m)) then foldText else map toLower
+                res <- if ci then likeMatch (fold s) (fold p) else likeMatch s p
                 pure (vBool (res /= negated))
         else do
           let ci = op `elem` ["~*", "!~*"]

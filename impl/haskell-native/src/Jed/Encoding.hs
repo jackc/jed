@@ -93,6 +93,7 @@ terminated bs = B.foldr (\b acc -> if b == 0 then BB.word8 0 <> BB.word8 255 <> 
 collateKey :: String -> Value -> Result Value
 collateKey coll v = case (vDatum v, collatorFor coll) of
   (DText s, Just key) -> (\k -> v {vDatum = DRawKey k}) <$> key s
+  (DArray a, Just _) -> (\es -> v {vDatum = DArray a {arrElems = es}}) <$> mapM (\e -> if isNull e then Right e else collateKey coll e) (arrElems a)
   _ -> Right v
 
 -- | The bare order-preserving key of a non-NULL value (23502 for NULL).

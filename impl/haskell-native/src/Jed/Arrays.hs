@@ -216,11 +216,20 @@ quantArray r op lhs quant arrE = do
   case compatible (exType x) et of
     Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName et))
     Right _ -> pure ()
+  -- an ordering quantifier compares under the left operand and the array's collation
+  coll <- throwR (collComparison (exColl x) (exColl arr) >>= collRequire)
+  collation <- case rMeter r of
+    Just m | op `notElem` ["=", "<>", "!="] -> throwR (envCollationM m coll)
+    _ -> pure Nothing
   pure . (\e -> e {exNode = NCall (op ++ quant) [x, arr]}) . mkExpr tBool $ \m -> do
     operation m
     xv <- exRun x m
     av <- exRun arr m
-    if isNull av then pure (nullOf tBool) else quantFold m (\a b -> if isDecimalDatum a || isDecimalDatum b then compareM m a b else pure (compareValues a b)) op (quant == "all") xv (elementsOf av)
+    let cmp a b
+          | isDecimalDatum a || isDecimalDatum b = compareM m a b
+          | Just _ <- collation = collatedCompare m collation a b
+          | otherwise = pure (compareValues a b)
+    if isNull av then pure (nullOf tBool) else quantFold m cmp op (quant == "all") xv (elementsOf av)
   where
     literalSyntax e = case e of
       Lit _ _ -> True
@@ -294,6 +303,8 @@ arrayBinaryOn r op a b x0 y0 = do
               let t = exType x
               unless (sameElem x y) $
                 throwIO (undefinedFunction ("operator does not exist: " ++ typeName t ++ " " ++ op ++ " " ++ typeName (exType y)))
+              -- containment compares elements: the operands' collations must combine (42P22)
+              _ <- throwR (collComparison (exColl x) (exColl y) >>= collRequire)
               pure . Just . (\e -> e {exNode = NCall op [x, y]}) . mkExpr tBool $ \m -> do
                 operation m
                 xv <- exRun x m

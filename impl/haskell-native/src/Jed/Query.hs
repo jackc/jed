@@ -300,6 +300,13 @@ addRecursiveCte ctx cte = do
         _ -> []
   recPlan <- planStatement ctx {qcCtes = M.insert name selfDef {cdMaterialized = False} (qcCtes ctx)} recSt'
   when (length (plTypes recPlan) /= length types + length addedNames) $ throwIO (sqlError "42601" "each UNION query must have the same number of columns")
+  -- the recursive term may not change the non-recursive term's collation (42P21)
+  forM_ (zip3 types (plColls anchor) (plColls recPlan)) $ \(at, ac, rc) -> when (collatable at) $ do
+    let merged = collMerge ac rc
+        nameOf c = fromMaybe "C" (Jed.Expr.cName c)
+    case merged of
+      Right m | not (cConflict m) && nameOf m == nameOf ac -> pure ()
+      _ -> throwIO (sqlError "42P21" ("recursive query \"" ++ name ++ "\" column has a collation in the non-recursive term that the recursive term changes"))
   forM_ (zip3 [1 :: Int ..] types (plTypes recPlan)) $ \(i, at, rt) -> do
     let unified = either (const Nothing) Just (common at rt)
         same = unified == Just at || (tKind rt == KUnknown)
@@ -312,6 +319,10 @@ addRecursiveCte ctx cte = do
           Nothing -> do
             anchorRows0 <- collectPlan anchor m
             anchorRows <- maybe (pure anchorRows0) (\p -> augmentRows m p False anchorRows0) sc
+            -- UNION checks every row each step produces: hash_key per key byte (cost.md §3)
+            let chargeKeys rs = unless isAll $ forM_ rs $ \row -> forM_ (take nUser row) $ \v ->
+                  let p = payload v in when (p > 0) (chargeN m (p * costHashKey))
+            chargeKeys anchorRows
             let seed = if isAll then anchorRows else dedupRows [] anchorRows
                 loop acc seen work = do
                   guard m
@@ -322,6 +333,7 @@ addRecursiveCte ctx cte = do
                       produced0 <- collectPlan recPlan m
                       produced1 <- forM produced0 $ \row -> (++ drop nUser row) <$> zipWithM (\v t -> castValue (Just m) v t) (take nUser row) types
                       produced <- maybe (pure produced1) (\p -> augmentRows m p True produced1) sc
+                      chargeKeys produced
                       let fresh = if isAll then produced else dedupRows seen produced
                       loop (fresh : acc) (if isAll then seen else seen ++ fresh) fresh
             rs <- loop [seed] seed seed
@@ -764,9 +776,12 @@ quantSubquery ctx r op lhs quant st = do
   case compatible (exType x) (head (plTypes p)) of
     Left _ -> throwIO (undefinedFunction ("operator does not exist: " ++ typeName (exType x) ++ " " ++ op ++ " " ++ typeName (head (plTypes p))))
     Right _ -> pure ()
+  -- an ordering quantifier compares under the left operand and subquery column's collation
+  coll <- throwR (collComparison (exColl x) (collAsColumn (if null (plColls p) then collNone else head (plColls p))) >>= collRequire)
+  collation <- throwR (envCollationM (qcMeter ctx) coll)
   let fold m rows = do
         xv <- exRun x m
-        quantFold m (compareM m) op (quant == "all") xv (map head rows)
+        quantFold m (if op `elem` ["=", "<>", "!="] then compareM m else collatedCompare m collation) op (quant == "all") xv (map head rows)
   if correlated
     then pure . (\e -> if perRowOnly && op == "=" && quant == "any" then e {exNode = NInSub (maybe 0 (estCost . enEst) (plExplain p)) x (unfoldedArray (tArray (head (plTypes p))))} else e) . mkExpr tBool $ \m -> do
       operation m
@@ -931,6 +946,8 @@ membershipExpr ctx r subj st neg = do
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
   either throwIO pure (compatible (exType s) (head (plTypes p)))
+  -- IN compares under the subject and subquery column's collation: a conflict is 42P22
+  _ <- throwR (collComparison (exColl s) (collAsColumn (if null (plColls p) then collNone else head (plColls p))) >>= collRequire)
   let member m rows = do
         unless correlated (operation m)
         sv <- exRun s m
@@ -1754,7 +1771,9 @@ planSrf r fc alias cols defs = do
       names = case (outCols, named) of
         ([(n, _)], False) -> [case cols of (c : _) -> c; [] -> maybe n id alias]
         _ -> cols ++ drop (length cols) (map fst outCols)
-      bs = [(binding [label] nm t) {bScalarFunction = not named || length outCols == 1} | (nm, (_, t)) <- zip names outCols]
+      -- unnest's elements keep the array's collation (collation.md §1)
+      srfColl = if fname == "unnest" && length args == 1 then collAsColumn (exColl (head args)) else collNone
+      bs = [(binding [label] nm t) {bScalarFunction = not named || length outCols == 1, bColl = if collatable t then srfColl else collNone} | (nm, (_, t)) <- zip names outCols]
       rows = if fname == "generate_series" then estimateSeries args else 1000
   -- a plain EXPLAIN sees a regexp SRF's arguments as one call node (its operator_eval); planned
   -- for execution (ANALYZE) they are folded (FINDINGS.md)
@@ -2348,7 +2367,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
       else do
         specs <- mapM (resolveWindow sel r) winCalls
         wframe <- newFrame
-        let wb = [(binding ["$win"] ("w" ++ show i) (wsType sp)) {bQualifiedOnly = True} | (i, sp) <- zip [0 :: Int ..] specs]
+        let wb = [(binding ["$win"] ("w" ++ show i) (wsType sp)) {bQualifiedOnly = True, bColl = winColl sp} | (i, sp) <- zip [0 :: Int ..] specs]
             tbl = [(c, ColName ["$win", "w" ++ show i]) | (i, c) <- zip [0 :: Int ..] winCalls]
         wr <- newResolver (qcArgs ctx) (relBindings rel ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         pure (wr, wframe, Just (specs, tbl))
@@ -2358,7 +2377,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     _ -> pure ()
   projections <- forM items $ \it -> resolveFolded pr (subW (itemExpr it)) Nothing
   let distinct = selDistinct sel && null (selDistinctOn sel)
-  when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
+  when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p)) >> sortTarget p
   orderSyntax0 <- orderKeyExprs pr items names (selOrder sel)
   orderKeys0 <- forM orderSyntax0 $ \k -> do
     -- a subquery in an expression key re-runs per sorted row: ORDER BY keys are not an initplan
@@ -2366,6 +2385,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     let pr' = if k `elem` map itemExpr items then pr else pr {rPerRowSubqueries = True}
     e <- resolve pr' (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
+    sortTarget e
     pure e
   when distinct $ forM_ orderSyntax0 $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
   donInfo <- distinctOnPlan pr subW items names sel orderSyntax0 orderKeys0
@@ -2720,6 +2740,14 @@ chargeSortKey m e v
       DText t -> fromIntegral (length t)
       DArray a -> sum [codepointsOf y | y <- arrElems a, not (isNull y)]
       _ -> 0
+
+-- | A sort or grouping target needs one collation (collation.md §1): an implicit conflict is 42P21
+-- at plan time; a conflict a set operation's column passed on is 42P22.
+sortTarget :: Expression -> IO ()
+sortTarget e = when (cConflict (exColl e) && collatable (exType e)) $
+  if cInheritedMissing (exColl e)
+    then throwIO (sqlError "42P22" "could not determine which collation to use for string comparison")
+    else throwIO (sqlError "42P21" "collation mismatch between implicit collations")
 
 -- | The non-C collation a sort key expression orders by (collation.md §7).
 keyCollation :: Meter -> Expression -> IO (Maybe JC.Collation)
@@ -3299,6 +3327,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   keyExprs <- forM groupExprs $ \g -> do
     e <- resolve r g Nothing
     either throwIO pure (requireComparable (exType e))
+    sortTarget e
     pure e
   forM_ aggList $ \case
     Call f | any (not . null . collectWindowCalls) (fArgs f ++ maybe [] pure (fFilter f)) ->
@@ -3321,6 +3350,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       forM_ (fArgs f ++ map oExpr (fOrder f)) $ \a -> unless (null (collectAggregates a)) $ throwIO (sqlError "42803" "aggregate function calls cannot be nested")
       keys <- forM (fOrder f) $ \o -> do
         ke <- resolve r (oExpr o) Nothing >>= textIfUnknown r (oExpr o)
+        sortTarget ke
         pure (ke, o)
       filt <- forM (fFilter f) $ \fe -> do
         e <- resolve r fe (Just tBool)
@@ -3392,6 +3422,8 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
           ex -> resolve r ex Nothing
         when (tKind (exType ke) == KJson) $ throwIO (undefinedFunction "could not identify an ordering operator for type json")
         pure (ke, o)
+      -- min/max compare under the argument's collation: a conflicted one is 42P22 (collation.md §1)
+      when (fName f `elem` ["min", "max"]) $ forM_ arg $ \a -> throwR (collRequire (exColl a))
       pure (AggSpec (fName f) arg (fDistinct f) filt t extra ords)
     _ -> throwIO (sqlError "XX000" "internal: aggregate expected")
   -- an outer-column key read back under another spelling (`x` / `o.x`) is the same grouped key
@@ -3475,7 +3507,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       else do
         specs <- mapM (resolveWindow selW gr . substWin) winCalls
         wframe <- newFrame
-        let wb = [(binding ["$win"] ("w" ++ show wi) (wsType sp)) {bQualifiedOnly = True} | (wi, sp) <- zip [0 :: Int ..] specs]
+        let wb = [(binding ["$win"] ("w" ++ show wi) (wsType sp)) {bQualifiedOnly = True, bColl = winColl sp} | (wi, sp) <- zip [0 :: Int ..] specs]
             tbl = [(c, ColName ["$win", "w" ++ show wi]) | (wi, c) <- zip [0 :: Int ..] winCalls]
         wr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings' ++ groupingBindings ++ wb) wframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
         pure (wr0 {rGrouped = rBindings r}, wframe, Just (specs, tbl))
@@ -3495,7 +3527,10 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
   orderSyntax <- orderKeyExprs pr items names (selOrder sel)
   when (selDistinct sel && null (selDistinctOn sel)) $ forM_ orderSyntax $ \k ->
     unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
-  orderKeys0 <- forM orderSyntax $ \k -> resolve pr (fullSub k) Nothing
+  orderKeys0 <- forM orderSyntax $ \k -> do
+    e <- resolve pr (fullSub k) Nothing
+    sortTarget e
+    pure e
   donInfo <- distinctOnPlan pr fullSub items names sel orderSyntax orderKeys0
   let (orderKeys, aggDirs, dedupN) = case donInfo of
         Just (_, ks, ds, n) -> (ks, ds, n)
@@ -3720,7 +3755,14 @@ planValuesRel ctx rows = do
               ok <- sink vals
               when ok (go rest)
         go built
-  pure (types, replicate width collNone, run)
+  -- a column takes its rows' common collation, like UNION ALL: disagreeing implicit ones leave it
+  -- with none (collation.md §1)
+  colls <- forM [0 .. width - 1] $ \c -> do
+    let merged = foldl (\acc row -> acc >>= \a -> collMerge a (exColl (row !! c))) (Right collNone) exprs0
+    case merged of
+      Right m -> pure (if cConflict m then collAsColumn m else m)
+      Left e -> throwIO e
+  pure (types, colls, run)
 
 planValuesQuery :: QCtx -> [[Expr]] -> [Order] -> Maybe Expr -> Maybe Expr -> IO Plan
 planValuesQuery ctx rows ords lim off = do
@@ -3730,7 +3772,7 @@ planValuesQuery ctx rows ords lim off = do
       k = fromIntegral (length rows)
       vEst = Est k k noUnits {uProduced = k}
       vNode = ENode "Subquery *VALUES*" "-" vEst [leafNode "Values" ("rows=" ++ show k) vEst]
-      rel = Rel [(binding ["*VALUES*"] n t) | (n, t) <- zip names types] run Nothing ["*VALUES*"] (Just vNode) IS.empty
+      rel = Rel [(binding ["*VALUES*"] n t) {bColl = c} | (n, t, c) <- zip3 names types colls] run Nothing ["*VALUES*"] (Just vNode) IS.empty
   frame <- newFrame
   r <- newResolver (qcArgs ctx) (relBindings rel) frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   mapM_ (markTouched r) (IS.toList (relTouched rel))
@@ -3748,17 +3790,19 @@ wrapOrderLimit ctx p ords lim off
   | otherwise = do
       frame <- newFrame
       let bs = [(binding [] n t) {bColl = collAsColumn c} | (n, t, c) <- zip3 (plNames p) (plTypes p) (plColls p)]
+          exColl' i = if i < length (plColls p) then collAsColumn (plColls p !! i) else collNone
       r <- newResolver (qcArgs ctx) bs frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
       keys <- forM ords $ \o -> case oExpr o of
         Lit LInteger t -> do
           n <- either throwIO pure (parseIntegerLiteral t)
           when (n < 1 || n > toInteger (length (plNames p))) $ throwIO (sqlError "42P10" ("ORDER BY position " ++ show n ++ " is not in select list"))
-          pure (mkExpr (plTypes p !! (fromInteger n - 1)) (\_ -> readSlot frame (fromInteger n - 1)))
+          pure ((mkExpr (plTypes p !! (fromInteger n - 1)) (\_ -> readSlot frame (fromInteger n - 1))) {exColl = exColl' (fromInteger n - 1)})
         ColName [_] -> resolve r (oExpr o) Nothing
         -- an output column under COLLATE (PostgreSQL admits it: the collation is part of the key)
         Collate (ColName [_]) _ -> resolve r (oExpr o) Nothing
         ColName qs -> throwIO (undefinedTable ("missing FROM-clause entry for table \"" ++ last (init qs) ++ "\""))
         _ -> throwIO (featureNotSupported "invalid UNION/INTERSECT/EXCEPT ORDER BY clause")
+      mapM_ sortTarget keys
       constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
       l <- constBound constR lim
       o <- constBound constR off
@@ -3816,7 +3860,13 @@ planSetOp ctx stmt ords lim off = do
         types <- forM (zip3 [0 :: Int ..] (plTypes lp) (plTypes rp)) $ \(i, a, b) -> do
           t <- either throwIO pure (common a b)
           pure (if tKind t == KUnknown && not (allNullCol i s) then tText else t)
-        colls <- forM (zip (plColls lp) (plColls rp)) $ \(a, b) -> either throwIO pure (collMerge (collAsColumn a) (collAsColumn b))
+        -- an explicit COLLATE in an arm wins over an implicit one; two different implicit ones
+        -- conflict, an error at once for every form that compares rows (collation.md §1)
+        colls <- forM (zip3 (plColls lp) (plColls rp) types) $ \(a, b, t) -> do
+          c <- either throwIO pure (collMerge a b)
+          when (cConflict c && collatable t && not (kind == "union" && al)) $
+            throwIO (sqlError "42P21" "collation mismatch between implicit collations")
+          pure (if cConflict c then collAsColumn c else c)
         -- every form but UNION ALL compares rows, so each column needs an equality operator
         unless (kind == "union" && al) $ forM_ types (either throwIO pure . requireComparable)
         let run m out = do
@@ -3874,6 +3924,14 @@ combine kind al ls rs = case (kind, al) of
 -- Window functions (window.md) --------------------------------------------------------------------
 
 -- | One resolved window function: its kind, arguments, partition/order keys and frame.
+-- | A window result's collation: the value-returning functions carry their argument's (collation.md §1).
+winColl :: WinSpec -> Coll
+winColl sp
+  | wsName sp `elem` ["lag", "lead", "first_value", "last_value", "nth_value", "min", "max"] = case wsArgs sp of
+      (a : _) -> collAsColumn (exColl a)
+      [] -> collNone
+  | otherwise = collNone
+
 data WinSpec = WinSpec
   { wsName :: String
   , wsArgs :: [Expression]
@@ -3976,6 +4034,7 @@ resolveWindow sel r call = case call of
             _ -> throwIO (undefinedFunction ("function " ++ name ++ " does not exist"))
           filt <- forM (fFilter f) $ \fe -> resolve r fe (Just tBool)
           rt <- maybe (pure tI64) (\a -> aggResultType name (exType a)) arg
+          when (name `elem` ["min", "max"]) $ forM_ arg $ \a -> throwR (collRequire (exColl a))
           pure (Just (AggSpec name arg (fDistinct f) filt rt extra []), rt)
         else do
           rt <- case name of
@@ -3985,6 +4044,8 @@ resolveWindow sel r call = case call of
               (a : _) -> pure (exType a)
               [] -> throwIO (undefinedFunction ("function " ++ name ++ "() does not exist"))
           pure (Nothing, rt)
+    mapM_ sortTarget part
+    mapM_ (\(e, _, _) -> sortTarget e) ords
     pure (WinSpec name args part ords frame agg t)
   _ -> throwIO (sqlError "XX000" "internal: window call expected")
 
@@ -4631,7 +4692,14 @@ pushIntoBodies0 ctx sel = case selWhere sel of
               Just (FDerived st _ _ _, _) | not preserving && dedups st -> Nothing
               other -> other
           Nothing -> pure Nothing
-        case target of
+        -- a set operation whose arms disagree on a column's collation hands that column on with
+        -- none: a conjunct compares it differently inside an arm, so it stays above (collation.md §1)
+        target2 <- case target of
+          Just (FDerived st _ _ _, _) | isSetBody st -> do
+            conflicted <- (any cConflict . plColls <$> planStatement ctx {qcOuter = Nothing} st) `catch` \(_ :: SqlError) -> pure False
+            pure (if conflicted then Nothing else target)
+          _ -> pure target
+        case target2 of
           Just (f, mapping) -> pure (mv ++ [(f, c, mapping)], kp)
           Nothing -> pure (mv, kp ++ [c])) ([], []) cs
     if null moved
