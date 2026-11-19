@@ -1508,6 +1508,8 @@ exprNodesE e syntax = case exFolded e of
 
 exprNodes :: Expr -> Int64
 exprNodes = \case
+  -- a constant subtree folds at plan time, so it counts no node (planner.md §3.7)
+  e | foldsToConstant e -> 0
   Lit _ _ -> 0
   ColName _ -> 0
   Param _ -> 0
@@ -1519,6 +1521,17 @@ exprNodes = \case
   In s vs Nothing neg -> fromIntegral (max 0 (length vs - 1)) + fromIntegral (length vs) * (1 + exprNodes s) + (if neg then 1 else 0) + sum (map exprNodes vs)
   Between s lo hi neg -> 3 + (if neg then 1 else 0) + 2 * exprNodes s + exprNodes lo + exprNodes hi
   e -> 1 + sum (map exprNodes (children e))
+
+-- | Syntax that the plan-time fold reduces to a constant: literals under signs, arithmetic, casts,
+-- parentheses and ARRAY[…] constructors.
+foldsToConstant :: Expr -> Bool
+foldsToConstant = \case
+  Lit _ _ -> True
+  Unary op x -> op `elem` ["-", "+"] && foldsToConstant x
+  Binary op a b -> op `elem` ["+", "-", "*", "/"] && foldsToConstant a && foldsToConstant b
+  Paren x -> foldsToConstant x
+  ArrayCtor es Nothing -> all foldsToConstant es
+  _ -> False
 
 exprCorrelated :: Resolver -> Expr -> IO Bool
 exprCorrelated _ e = pure (go e)
