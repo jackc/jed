@@ -15,6 +15,16 @@ module Jed.Meter
   , scalarOutput
   , scalarReserve
   , memReserve
+  , memActive
+  , MeterMark
+  , meterMark
+  , meterRewind
+  , hasCeiling
+  , openPending
+  , syncPending
+  , pendingFits
+  , admitBytes
+  , releaseBytes
   , memRelease
   , memTryReserve
   , meterCost
@@ -49,6 +59,9 @@ import Jed.Env
 import Jed.Error
 import Jed.Gen.Costs
 import Jed.Zone
+import System.Environment (lookupEnv)
+import System.IO (hPutStrLn, stderr)
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | Session-lifetime accounting shared by every statement on one session.
 data SessionCost = SessionCost
@@ -82,6 +95,7 @@ data Meter = Meter
   , mBindTrace :: IORef (Maybe [String]) -- ^ view re-validation: every column binding resolved (views.md §8)
   , mParamWidth :: IORef (M.Map Int (Int, Int)) -- ^ per integer $N: (widest context bits, bits its value needs) (api.md §5)
   , mRefDepths :: IORef (M.Map String Int) -- ^ the statement text's deepest reference to each relation (views.md §4.1)
+  , mPendingHeld :: IORef Int64 -- ^ the transaction's pending write bytes the account holds (memory.md §7.3)
   }
 
 newMeter :: SessionCost -> Int64 -> Int64 -> Int64 -> Zone -> Environment -> M.Map String String -> IO Meter
@@ -108,6 +122,7 @@ newMeter sc limit memLimit scalarLimit zone env vars =
     <*> newIORef Nothing
     <*> newIORef M.empty
     <*> newIORef M.empty
+    <*> newIORef 0
   where
     memoryLimitsDefault = limitsDefaultScalarBytes
 
@@ -320,6 +335,76 @@ scalarReserve m bytes = do
   used <- readIORef (mScalarUsed m)
   when (bytes > mScalarLimit m - used) $ throwSql (sqlError "54P04" "scalar memory limit reached")
   writeIORef (mScalarUsed m) (used + bytes)
+
+-- | Whether the statement has a finite query-memory budget (memory.md §2): with none, no size is
+-- ever computed.
+memActive :: Meter -> Bool
+memActive m = mMemLimit m > 0
+
+{-# NOINLINE traceMemOn #-}
+traceMemOn :: Bool
+traceMemOn = unsafePerformIO (maybe False (const True) <$> lookupEnv "JED_TRACE_MEM")
+
+-- | Reserve live query memory: 54P05 when it would pass the limit, after the cost guard (cost wins).
+admitBytes :: Meter -> String -> Int64 -> IO ()
+admitBytes m label bytes = when (memActive m) $ do
+  used <- readIORef (mMemUsed m)
+  when traceMemOn $ hPutStrLn stderr ("MEM + " ++ show bytes ++ " -> " ++ show (used + bytes) ++ "  " ++ label)
+  if bytes > mMemLimit m - used
+    then guard m >> throwSql (sqlError "54P05" ("query memory exceeded the limit of " ++ show (mMemLimit m) ++ " bytes"))
+    else writeIORef (mMemUsed m) (used + bytes)
+
+-- | Return live query memory; never errors, never below zero.
+releaseBytes :: Meter -> String -> Int64 -> IO ()
+releaseBytes m label bytes = when (memActive m) $ do
+  used <- readIORef (mMemUsed m)
+  when traceMemOn $ hPutStrLn stderr ("MEM - " ++ show bytes ++ " -> " ++ show (max 0 (used - bytes)) ++ "  " ++ label)
+  writeIORef (mMemUsed m) (max 0 (used - bytes))
+
+-- | What a discarded lane attempt restores (cost.md §6.1 step 1): accrued cost, the ceiling mark,
+-- the session cumulative total, the scalar allowance, and the query-memory balance.
+data MeterMark = MeterMark !Int64 !Int !Int64 !Int64 !Int64
+
+meterMark :: Meter -> IO MeterMark
+meterMark m =
+  MeterMark <$> readIORef (mAccrued m) <*> readIORef (mCeilingHit m) <*> readIORef (scLifetime (mSession m))
+    <*> readIORef (mScalarUsed m) <*> readIORef (mMemUsed m)
+
+meterRewind :: Meter -> MeterMark -> IO ()
+meterRewind m (MeterMark a h l s q) = do
+  writeIORef (mAccrued m) a
+  writeIORef (mCeilingHit m) h
+  writeIORef (scLifetime (mSession m)) l
+  writeIORef (mScalarUsed m) s
+  when traceMemOn $ hPutStrLn stderr ("MEM = " ++ show q ++ "  attempt rewind")
+  writeIORef (mMemUsed m) q
+
+-- | The statement's account opens holding the transaction's pending bytes (memory.md §7.3).
+openPending :: Meter -> Int64 -> IO ()
+openPending m pending = when (memActive m) $ do
+  modifyIORef' (mMemUsed m) (+ pending)
+  writeIORef (mPendingHeld m) pending
+  when traceMemOn $ hPutStrLn stderr ("MEM + " ++ show pending ++ " -> " ++ show pending ++ "  pending (open)")
+
+-- | After a write phase: bring the held pending bytes to the transaction's current ones — growth is
+-- reserved (54P05, cost first), a shrink returned.
+syncPending :: Meter -> Int64 -> IO ()
+syncPending m pending = when (memActive m) $ do
+  held <- readIORef (mPendingHeld m)
+  if pending > held then admitBytes m "pending writes" (pending - held) else releaseBytes m "pending writes" (held - pending)
+  writeIORef (mPendingHeld m) pending
+
+-- | After a successful statement: the pending bytes alone must fit the budget (cost first).
+pendingFits :: Meter -> Int64 -> IO ()
+pendingFits m pending = when (memActive m && pending > mMemLimit m) $ do
+  guard m
+  throwSql (sqlError "54P05" ("query memory exceeded the limit of " ++ show (mMemLimit m) ++ " bytes"))
+
+-- | A statement cost ceiling or a session lifetime budget is armed.
+hasCeiling :: Meter -> IO Bool
+hasCeiling m = do
+  lifeMax <- readIORef (scLifetimeMax (mSession m))
+  pure (mLimit m > 0 || lifeMax > 0)
 
 memTryReserve :: Meter -> Int64 -> IO Bool
 memTryReserve m bytes = do

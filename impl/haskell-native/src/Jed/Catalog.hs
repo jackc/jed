@@ -32,6 +32,11 @@ module Jed.Catalog
   , tableColumnIndex
   , relationTaken
   , putTable
+  , stageRecord
+  , unstageRecord
+  , snapshotPending
+  , publishStaging
+  , forgetStagedKeys
   , dropTable
   , lookupTable
   , tableBindings
@@ -106,6 +111,8 @@ data Table = Table
   , tblStats :: M.Map Int ColumnStats -- ^ ANALYZE facts per column ordinal (statistics.md §2)
   , tblTemp :: Bool -- ^ a session-local temporary table (temp-tables.md)
   , tblOnCommit :: Int -- ^ 0 preserve rows, 1 delete rows, 2 drop (temp-tables.md §5.1)
+  , tblStaged :: !Int64 -- ^ net stored bytes of the versions written since publication (memory.md §7.1)
+  , tblStagedKeys :: M.Map (String, B.ByteString) Int64 -- ^ under a budget: each staged version's bytes, by tree ("" rows, else index name) and key
   }
 
 -- | One column's ANALYZE facts (statistics.md §2).
@@ -224,6 +231,39 @@ relationTaken s n =
 
 putTable :: Table -> Snapshot -> Snapshot
 putTable t s = s {snTables = M.insert (tblName t) t (snTables s)}
+
+-- Pending writes (memory.md §7) ----------------------------------------------------------------
+
+-- | A record version written into one of the table's trees: its stored bytes join the pending set;
+-- under a budget ('net') they replace the staged version the key held.
+stageRecord :: Bool -> String -> B.ByteString -> Int64 -> Table -> Table
+stageRecord net tree key stored t
+  | tblTemp t = t
+  | not net = t {tblStaged = tblStaged t + stored}
+  | otherwise =
+      let old = M.findWithDefault 0 (tree, key) (tblStagedKeys t)
+       in t {tblStaged = tblStaged t + stored - old, tblStagedKeys = M.insert (tree, key) stored (tblStagedKeys t)}
+
+-- | A record removed: the staged version it held, if any, is returned.
+unstageRecord :: String -> B.ByteString -> Table -> Table
+unstageRecord tree key t = case M.lookup (tree, key) (tblStagedKeys t) of
+  Just old -> t {tblStaged = tblStaged t - old, tblStagedKeys = M.delete (tree, key) (tblStagedKeys t)}
+  Nothing -> t
+
+-- | The transaction's pending bytes: every non-temporary store's staged balance, the main
+-- database's and each attachment's.
+snapshotPending :: Snapshot -> Int64
+snapshotPending s = sum [tblStaged t | t <- M.elems (snTables s), not (tblTemp t)]
+
+-- | A commit publishes the working state: nothing is staged any more.
+publishStaging :: Snapshot -> Snapshot
+publishStaging s = s {snTables = M.map clear (snTables s)}
+  where
+    clear t = if tblStaged t == 0 && M.null (tblStagedKeys t) then t else t {tblStaged = 0, tblStagedKeys = M.empty}
+
+-- | A savepoint frame shares the staged versions: keep the balance, forget the per-key record.
+forgetStagedKeys :: Snapshot -> Snapshot
+forgetStagedKeys s = s {snTables = M.map (\t -> if M.null (tblStagedKeys t) then t else t {tblStagedKeys = M.empty}) (snTables s)}
 
 dropTable :: Name -> Snapshot -> Snapshot
 dropTable n s = s {snTables = M.delete n (snTables s)}

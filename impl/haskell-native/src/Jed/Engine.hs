@@ -89,7 +89,8 @@ readCommitted :: Database -> IO Snapshot
 readCommitted db = readIORef (dbCommitted db)
 
 writeCommitted :: Database -> Snapshot -> IO ()
-writeCommitted db = writeIORef (dbCommitted db)
+-- loading committed state starts with zero pending bytes (memory.md §7.2)
+writeCommitted db = writeIORef (dbCommitted db) . publishStaging
 
 -- | Attach a fresh, empty in-memory database under `name` (attached-databases.md §4): taken
 -- verbatim; `main` / `temp` and an attached name are 42710.

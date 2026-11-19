@@ -15,6 +15,8 @@ module Jed.Query
   , CteDef (..)
   , runPlan
   , collectPlan
+  , collectTop
+  , releaseRows
   , runInits
   , queryHooks
   , baseHooks
@@ -102,11 +104,28 @@ data Plan = Plan
 runPlan :: Plan -> Meter -> ([Value] -> IO Bool) -> IO ()
 runPlan = plRun
 
+-- | Run a nested plan to completion, admitting each row it drains (memory.md §5.1 "Results": the
+-- materialized emission drive). The caller owns the rows' charge and releases it ('releaseRows').
 collectPlan :: Plan -> Meter -> IO [[Value]]
 collectPlan p m = do
   ref <- newIORef []
+  plRun p m (\row -> do
+    when (memActive m) $ admitBytes m "drained row" (rowBytes row)
+    modifyIORef' ref (row :)
+    pure True)
+  reverse <$> readIORef ref
+
+-- | Run the statement's own plan: its rows go to the host's cursor, which holds them (a lazy drive
+-- reserves nothing for the rows it hands out, memory.md §5.4).
+collectTop :: Plan -> Meter -> IO [[Value]]
+collectTop p m = do
+  ref <- newIORef []
   plRun p m (\row -> modifyIORef' ref (row :) >> pure True)
   reverse <$> readIORef ref
+
+-- | Release a drained buffer's charge.
+releaseRows :: Meter -> String -> [[Value]] -> IO ()
+releaseRows m label rows = when (memActive m) $ releaseBytes m label (sum (map rowBytes rows))
 
 -- | Planning context shared by a statement's nested queries.
 data QCtx = QCtx
@@ -325,7 +344,13 @@ addRecursiveCte ctx cte = do
                   let p = payload v in when (p > 0) (chargeN m (p * costHashKey))
             chargeKeys anchorRows
             let seed = if isAll then anchorRows else dedupRows [] anchorRows
-                loop acc seen work = do
+                -- query memory (memory.md §5.1/§5.3): each kept row is copied into the result; the
+                -- drained rows are the working table, released when the next one replaces it
+                keep rs = when (memActive m) $ admitBytes m "recursive result copy" (sum (map rowBytes rs))
+                dropWork rs = releaseRows m "recursive working table" rs
+            keep seed
+            when (memActive m && not isAll) $ admitBytes m "recursive dedup entries" (sum (map entryBytes seed))
+            let loop acc seen work = do
                   guard m
                   if null work
                     then pure (concat (reverse acc))
@@ -336,8 +361,14 @@ addRecursiveCte ctx cte = do
                       produced <- maybe (pure produced1) (\p -> augmentRows m p True produced1) sc
                       chargeKeys produced
                       let fresh = if isAll then produced else dedupRows seen produced
+                      when (memActive m && not isAll) $ admitBytes m "recursive dedup entries" (sum (map entryBytes fresh))
+                      keep fresh
+                      -- the duplicates the dedup drops are discarded
+                      when (memActive m && not isAll) $ releaseBytes m "recursive duplicates" (sum (map rowBytes produced) - sum (map rowBytes fresh))
+                      dropWork work
                       loop (fresh : acc) (if isAll then seen else seen ++ fresh) fresh
             rs <- loop [seed] seed seed
+            when (memActive m && not isAll) $ releaseBytes m "recursive dedup entries" (sum (map entryBytes rs))
             writeIORef rows (Just rs)
             pure rs
         let go [] = pure ()
@@ -752,6 +783,8 @@ arraySubquery ctx r st = do
     then pure . mkExpr t $ \m -> do
       rows <- collectPlan p m
       operation m
+      -- a correlated subquery's result is released once used (memory.md §5.3)
+      releaseRows m "subquery result" rows
       pure (build rows)
     else do
       cell <- newIORef Nothing
@@ -787,7 +820,9 @@ quantSubquery ctx r op lhs quant st = do
     then pure . (\e -> if perRowOnly && op == "=" && quant == "any" then e {exNode = NInSub (maybe 0 (estCost . enEst) (plExplain p)) x (unfoldedArray (tArray (head (plTypes p))))} else e) . mkExpr tBool $ \m -> do
       operation m
       rows <- collectPlan p m
-      fold m rows
+      r <- fold m rows
+      releaseRows m "subquery result" rows
+      pure r
     else do
       cell <- newIORef Nothing
       registerInit ctx $ \m -> do
@@ -798,7 +833,7 @@ quantSubquery ctx r op lhs quant st = do
             rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
             pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
           planCost = maybe 0 (estCost . enEst) (plExplain p)
-          node = if op == "=" && quant == "any" then NInSub planCost x valuesArr else NSub False planCost [x]
+          node = if op == "=" && quant == "any" then NInSub planCost x valuesArr else NSub False planCost [x, constExpr (nullOf (head (plTypes p)))]
       pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
         runInits ctx m
         operation m
@@ -922,6 +957,7 @@ subqueryExpr ctx r st isExists = do
     then pure . (\e -> e {exColl = coll, exNode = subNode}) . mkExpr t $ \m -> do
       rows <- collectPlan p m
       v <- consume rows
+      releaseRows m "subquery result" rows
       charge m costOperatorEval
       pure v
     else do
@@ -962,7 +998,9 @@ membershipExpr ctx r subj st neg = do
                   o <- compareM m sv v
                   go (matched || o == EQ) unknown rest
         go False False rows
-  let subNode = NSub trulyCorrelated (maybe 0 (estCost . enEst) (plExplain p)) [s]
+  -- the trailing typed NULL marks the subquery's element type (no nodes, no cost) for the lane's
+  -- safe-to-discard check (cost.md §6.1)
+  let subNode = NSub trulyCorrelated (maybe 0 (estCost . enEst) (plExplain p)) [s, constExpr (nullOf (head (plTypes p)))]
       -- a per-row IN keeps the folded form's shape: its set has no values when the scan opens, so
       -- the disjunct widens to every key (cost.md §3)
       node
@@ -972,7 +1010,9 @@ membershipExpr ctx r subj st neg = do
     then pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
       operation m
       rows <- collectPlan p m
-      member m rows
+      r <- member m rows
+      releaseRows m "subquery result" rows
+      pure r
     else do
       cell <- newIORef Nothing
       registerInit ctx $ \m -> do
@@ -2368,6 +2408,8 @@ planPlain :: QCtx -> Select -> Rel -> Frame -> Resolver -> [Item] -> [String] ->
 planPlain ctx sel rel frame r items names wh jp lim off = do
   probes <- newPipelineProbes
   topNCap <- newIORef (maxBound :: Int64)
+  curRelRow <- newIORef (0 :: Int64)
+  relHeldRef <- newIORef (0 :: Int64)
   checkWindowClauseExprs sel (\e -> () <$ resolve r e Nothing)
   let winCalls = concatMap (collectWindowCalls . itemExpr) items ++ concatMap (collectWindowCalls . oExpr) (selOrder sel)
   (pr, pf, winStage) <-
@@ -2468,7 +2510,12 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
         Nothing -> pure True
         Just e -> atStage m (Just (prFilter probes)) $ do
           v <- exRun e m
-          pure (not (isNull v) && boolOf v)
+          let ok = not (isNull v) && boolOf v
+          -- a WHERE reject is released when it is discarded (memory.md §5.3)
+          unless ok $ do
+            b <- readIORef curRelRow
+            when (b > 0) $ releaseBytes m "where reject" b >> modifyIORef' relHeldRef (subtract b)
+          pure ok
       produce m out = do
         chargeN m costRowProduced
         vals <- mapM (\p -> exRun p m) projections
@@ -2494,7 +2541,45 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                 c <- sink x
                 when c (go xs)
           go ext
-      source0 m sink = staged (Just (prFrom probes)) source1 m sink
+      source0 m sink = staged (Just (prFrom probes)) sourceM m sink
+      -- query memory (memory.md §5.4): the lane Go would take decides what the scan holds
+      relMask = [IS.member i tchAll | i <- [0 .. length (relBindings rel) - 1]]
+      singleBase = isNothing joinChoice && isJust (relTable rel)
+      boundFullOrPk = case phys of
+        Just ph -> case cBound (phCand ph) of
+          BFull -> not (cSibling (phCand ph))
+          BPk {} -> True
+          _ -> False
+        Nothing -> True
+      allBare = not (null projections) && all bareColumn projections
+      noOrderLimit = null (selOrder sel) && isNothing lim && isNothing off
+      laneColumnar = singleBase && not distinct && null (selDistinctOn sel) && isNothing winStage && noOrderLimit && boundFullOrPk && allBare
+      laneStreaming = singleBase && isNothing winStage && not distinct && null (selDistinctOn sel) && (if null (selOrder sel) then isJust lim || not allBare else isJust elided)
+      -- the streaming external sort (Go execStreamingSort): one base table, an ORDER BY of columns
+      -- the scan does not satisfy, nothing blocking besides the sort
+      laneSort = singleBase && boundFullOrPk && not (null (selOrder sel)) && isNothing elided && all bareColumn orderKeys && not distinct && null (selDistinctOn sel) && isNothing winStage
+      laneEager = isNothing joinChoice && not laneColumnar && not laneStreaming && not laneSort
+      sourceM m sink
+        | memActive m && laneEager = do
+            -- the eager lane materializes its relation first (memory.md §5.1): a base table's row
+            -- under its touched mask; a produced relation arrives as its projected rows and is
+            -- re-measured under the mask
+            rowsRef <- newIORef []
+            source1 m (\vals -> do
+              admitBytes m "relation row" (if isJust (relTable rel) then rowBytesMasked relMask vals else rowBytes vals)
+              modifyIORef' rowsRef (vals :)
+              pure True)
+            rows <- reverse <$> readIORef rowsRef
+            unless (isJust (relTable rel)) $ releaseBytes m "relation re-measure" (sum [rowBytes v - rowBytesMasked relMask v | v <- rows])
+            let go [] = pure ()
+                go (x : xs) = do
+                  writeIORef curRelRow (rowBytesMasked relMask x)
+                  c <- sink x
+                  when c (go xs)
+            go rows
+            writeIORef curRelRow 0
+            modifyIORef' relHeldRef (+ sum (map (rowBytesMasked relMask) rows))
+        | otherwise = source1 m sink
       source1 m sink = case (joinChoice, phys, relTable rel) of
         (Just jc, _, _) -> chRun jc m sink
         (_, Just ph, Just (t, _)) -> physSource ph lazy (tableRowValues t) m sink
@@ -2588,6 +2673,7 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                     -- eager DISTINCT: project every filtered row, dedup, then window
                     seen <- newIORef []
                     kept <- newIORef []
+                    seenHeld <- newIORef 0
                     source m $ \vals -> do
                       setFrame pf vals
                       ok <- passes m
@@ -2596,15 +2682,53 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                         mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
                         sn <- readIORef seen
                         unless (any (rowEq pv) sn) $ do
+                          distinctKeep m seenHeld pv
                           writeIORef seen (pv : sn)
                           modifyIORef' kept (pv :)
                       pure True
                     rows <- reverse <$> readIORef kept
-                    let window = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
-                    forM_' window $ \pv -> chargeN m costRowProduced >> out pv
+                    distinctDone m seenHeld
+                    emitIdentity m out rows
                   else do
                     -- blocking sort: evaluate keys pre-sort, sort stably, window, project
                     acc <- newIORef []
+                    -- query memory: the streaming sort's survivors are sort state (a top-k heap keeps
+                    -- only what it retains, memory.md §6.4); the eager sort appends each ORDER BY
+                    -- expression value to its buffered row (§5.1)
+                    collatedSort <- any isJust <$> mapM (keyCollation m) orderKeys
+                    let mem = memActive m
+                        k = if skipN > maxBound - limitN then maxBound else skipN + limitN
+                        topK = isJust lim && not distinct && not distinctOn
+                        heapLane = mem && laneSort && topK && not collatedSort
+                        survBytes ks vals
+                          | laneSort = rowBytesMasked relMask vals
+                          | otherwise = rowBytesMasked relMask vals + appendedOrder ks
+                    heapRef <- newIORef ([] :: [([Value], Int64)])
+                    let offer ks vals
+                          | k == 0 = pure ()
+                          | otherwise = do
+                              h <- readIORef heapRef
+                              let b = rowBytesMasked relMask vals
+                              if fromIntegral (length h) < k
+                                then admitBytes m "top-k row" b >> writeIORef heapRef (h ++ [(ks, b)])
+                                else do
+                                  -- the worst retained row: the greatest key, the latest among equals
+                                  let wi = foldl (\bi i -> if sortKeyCmp dirs (fst (h !! i)) (fst (h !! bi)) /= LT then i else bi) 0 [1 .. length h - 1]
+                                      (wk, wb) = h !! wi
+                                  when (sortKeyCmp dirs ks wk == LT) $ do
+                                    admitBytes m "top-k row" b
+                                    releaseBytes m "top-k evicted" wb
+                                    writeIORef heapRef (take wi h ++ drop (wi + 1) h ++ [(ks, b)])
+                        survivor ks vals
+                          | not mem = pure ()
+                          | heapLane = offer ks vals
+                          | laneSort = do
+                              admitBytes m "sort row" (rowBytesMasked relMask vals)
+                              modifyIORef' relHeldRef (+ rowBytesMasked relMask vals)
+                          | laneEager = do
+                              admitBytes m "order value" (appendedOrder ks)
+                              modifyIORef' relHeldRef (+ appendedOrder ks)
+                          | otherwise = pure ()
                     source m $ \vals -> do
                       setFrame pf vals
                       ok <- passes m
@@ -2613,40 +2737,82 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                           then do
                             pv <- atStage m (Just (prDistinct probes)) (mapM (\p -> exRun p m) projections)
                             ks <- atStage m (Just (prSort probes)) $ do
-                              ks <- mapM (\k -> exRun k m) orderKeys
-                              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                              ks <- mapM (\k' -> exRun k' m) orderKeys
+                              mapM_ (\(k', e) -> chargeSortKey m e k') (zip ks orderKeys)
                               pure ks
+                            survivor ks vals
                             modifyIORef' acc ((ks, vals, Just pv) :)
                           else do
                             ks <- atStage m (Just (prSort probes)) $ do
-                              ks <- mapM (\k -> exRun k m) orderKeys
-                              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+                              ks <- mapM (\k' -> exRun k' m) orderKeys
+                              mapM_ (\(k', e) -> chargeSortKey m e k') (zip ks orderKeys)
                               pure ks
+                            survivor ks vals
                             modifyIORef' acc ((ks, vals, Nothing) :)
                       pure True
                     rows0 <- reverse <$> readIORef acc
-                    sorted0 <- atStage m (Just (prSort probes)) (sortRows m orderKeys dirs rows0)
+                    -- a collated sort decorates its rows while it sorts; a collated top-k selection
+                    -- decorates only the rows its heap retains (memory.md §6.8)
+                    let collatedTopK = mem && topK && collatedSort && (laneSort || laneEager)
+                    sorted0 <- atStage m (Just (prSort probes)) ((if collatedTopK then sortRows else sortRowsMem) m orderKeys dirs rows0)
+                    when heapLane $ readIORef heapRef >>= \h -> modifyIORef' relHeldRef (+ sum (map snd h))
+                    -- a top-k selection over a buffer releases it and re-reserves the rows it keeps
+                    when (mem && topK && ((laneSort && collatedSort) || laneEager)) $ do
+                      let keptRows = take (fromIntegral (min k (fromIntegral (length sorted0)))) sorted0
+                          all' = sum [survBytes ks v | (ks, v, _) <- sorted0]
+                          keptB = sum [survBytes ks v | (ks, v, _) <- keptRows]
+                      releaseBytes m "top-k input" all'
+                      when collatedTopK $ topKDecorations m orderKeys dirs k rows0
+                      admitBytes m "top-k kept" keptB
+                      modifyIORef' relHeldRef (\x -> x - all' + keptB)
                     -- DISTINCT ON keeps each group's first sorted row (grammar.md §11.1); the
                     -- dedup compare is unmetered
                     let sorted = if distinctOn then dedupOn dedupN sorted0 else sorted0
-                    rows <-
-                      if distinct
-                        then atStage m (Just (prDistinct probes)) $ do
+                    when (mem && laneEager && distinctOn) $ do
+                      let dropped = sum [survBytes ks v | (ks, v, _) <- sorted0] - sum [survBytes ks v | (ks, v, _) <- sorted]
+                      releaseBytes m "distinct on drop" dropped
+                      modifyIORef' relHeldRef (subtract dropped)
+                    if distinct
+                      then do
+                        seenHeld <- newIORef 0
+                        rows <- atStage m (Just (prDistinct probes)) $ do
                           seen <- newIORef []
-                          fmap catMaybes . forM sorted $ \(ks, vals, Just pv) -> do
+                          fmap catMaybes . forM sorted $ \(_, _, Just pv) -> do
                             mapM_ (\v -> chargeN m (payload v * costHashKey)) pv
                             sn <- readIORef seen
                             if any (rowEq pv) sn
                               then pure Nothing
-                              else writeIORef seen (pv : sn) >> pure (Just (ks, vals, Just pv))
-                        else pure sorted
-                    let window = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
-                    forM_' window $ \(_, vals, mpv) -> case mpv of
-                      Just pv -> chargeN m costRowProduced >> out pv
-                      Nothing -> do
-                        setFrame pf vals
-                        produce m out
+                              else do
+                                distinctKeep m seenHeld pv
+                                writeIORef seen (pv : sn) >> pure (Just pv)
+                        distinctDone m seenHeld
+                        emitIdentity m out rows
+                      else do
+                        let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
+                        forM_' window $ \(_, vals, _) -> do
+                          setFrame pf vals
+                          produce m out
       forM_' xs f = let go [] = pure (); go (x : rest) = do { c <- f x; when c (go rest) } in go xs
+      -- a DISTINCT pass's first occurrence: its dedup entry, then its row (memory.md §6.2, §5.1)
+      distinctKeep m seenHeld pv = when (memActive m) $ do
+        admitBytes m "distinct entry" (entryBytes pv)
+        modifyIORef' seenHeld (+ entryBytes pv)
+        admitBytes m "distinct row" (rowBytes pv)
+      -- the pass completes: its entries and its input (the post-WHERE rows) are released
+      distinctDone m seenHeld = when (memActive m) $ do
+        readIORef seenHeld >>= releaseBytes m "distinct entries"
+        readIORef relHeldRef >>= releaseBytes m "post-WHERE rows"
+        writeIORef relHeldRef 0
+      -- an identity emission: rows outside the window are discarded; each kept row leaves as it is
+      -- yielded (memory.md §5.3)
+      emitIdentity m out rows = do
+        limitN <- evalBound m lim maxBound "2201W"
+        skipN <- evalBound m off 0 "2201X"
+        let start = fromIntegral (min (fromIntegral skipN) (fromIntegral (length rows) :: Integer))
+            window = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop start rows)
+        releaseRows m "distinct outside window" (take start rows ++ drop (start + length window) rows)
+        forM_' window $ \pv -> chargeN m costRowProduced >> releaseRows m "distinct row yielded" [pv] >> out pv
+      appendedOrder ks = sum [valueBytes kv | (kv, e) <- zip ks orderKeys, not (bareColumn e)]
       -- the public pull lane (Go pullStreamingScanEligible): one base table read by a full or PK
       -- bounded scan, no join or window, and a window or computed projection that streams
       pullAccess ph = case cBound (phCand ph) of
@@ -2663,7 +2829,28 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
                   _ -> False
         _ -> False
   ranOnce <- newIORef False
-  pure (Plan names types colls (firstRun ranOnce (staged (Just (prTop probes)) run)) (fmap (attachProbes probes) explainNode) streaming)
+  let runMem m out
+        | not (memActive m) = run m out
+        | laneColumnar = do
+            -- the columnar projection lane: the gathered lanes (the surviving records' projected
+            -- values) are reserved once the gather completes, released when emission completes
+            buf <- newIORef []
+            run m (\row -> modifyIORef' buf (row :) >> pure True)
+            rows <- reverse <$> readIORef buf
+            let gathered = sum (map keyBytes rows)
+            admitBytes m "columnar lanes" gathered
+            let go [] = pure ()
+                go (x : xs) = do
+                  c <- out x
+                  when c (go xs)
+            go rows
+            releaseBytes m "columnar lanes" gathered
+        | otherwise = do
+            writeIORef relHeldRef 0
+            run m out
+            -- the relation buffer is released after the last output row
+            readIORef relHeldRef >>= releaseBytes m "relation buffer"
+  pure (Plan names types colls (firstRun ranOnce (staged (Just (prTop probes)) runMem)) (fmap (attachProbes probes) explainNode) streaming)
 
   where
     reverseRun rl m sink = do
@@ -2777,6 +2964,64 @@ decorateKey c v = case (vDatum v, JC.colSortKey c) of
 
 -- | Stable sort by keys with per-key direction and NULL placement (NULLs last ascending); a
 -- collated key sorts by its sort key (decorated once per row).
+-- | An eager collated sort (memory.md §6.8): each row's collated keys are reserved as its sort
+-- keys are built, all released once the rows are sorted.
+sortRowsMem :: Meter -> [Expression] -> [Order] -> [([Value], a, b)] -> IO [([Value], a, b)]
+sortRowsMem m keys ords rows = do
+  colls <- mapM (keyCollation m) keys
+  if not (memActive m) || all isNothing colls
+    then sortRows m keys ords rows
+    else do
+      bytes <- forM rows $ \(ks, _, _) -> do
+        b <- decorationBytes colls ks
+        admitBytes m "collation decoration" b
+        pure b
+      r <- sortRows m keys ords rows
+      releaseBytes m "collation decorations" (sum bytes)
+      pure r
+
+-- | sort_key_bytes: VALUE plus the key's length per non-NULL collated key.
+decorationBytes :: [Maybe JC.Collation] -> [Value] -> IO Int64
+decorationBytes colls ks = fmap sum . forM (zip ks (colls ++ repeat Nothing)) $ \(k, c) -> case c of
+  Just cc | not (isNull k) -> valueBytes <$> decorateKey cc k
+  _ -> pure 0
+
+-- | A collated top-k heap's decorations (memory.md §6.8): a retained row reserves its sort keys, an
+-- evicted row's are released after its replacement's, the rest once the heap is sorted.
+topKDecorations :: Meter -> [Expression] -> [Order] -> Int64 -> [([Value], a, b)] -> IO ()
+topKDecorations m keys ords k rows = when (k > 0) $ do
+  colls <- mapM (keyCollation m) keys
+  heap <- newIORef ([] :: [([Value], Int64)])
+  forM_ rows $ \(ks, _, _) -> do
+    dk <- forM (zip ks (colls ++ repeat Nothing)) $ \(v, c) -> maybe (pure v) (\cc -> if isNull v then pure v else decorateKey cc v) c
+    b <- decorationBytes colls ks
+    h <- readIORef heap
+    if fromIntegral (length h) < k
+      then admitBytes m "top-k decoration" b >> writeIORef heap (h ++ [(dk, b)])
+      else do
+        let wi = foldl (\bi i -> if sortKeyCmp ords (fst (h !! i)) (fst (h !! bi)) /= LT then i else bi) 0 [1 .. length h - 1]
+            (wk, wb) = h !! wi
+        when (sortKeyCmp ords dk wk == LT) $ do
+          admitBytes m "top-k decoration" b
+          releaseBytes m "top-k evicted decoration" wb
+          writeIORef heap (take wi h ++ drop (wi + 1) h ++ [(dk, b)])
+  readIORef heap >>= releaseBytes m "top-k decorations" . sum . map snd
+
+-- | The ORDER BY comparison over evaluated keys (direction and NULL placement per key).
+sortKeyCmp :: [Order] -> [Value] -> [Value] -> Ordering
+sortKeyCmp ords ka kb = mconcat (zipWith3 one ords ka kb)
+  where
+    one o a b =
+      let nullsFirst = fromMaybe (oDesc o) (oNullsFirst o)
+       in case (isNull a, isNull b) of
+            (True, True) -> EQ
+            (True, False) -> if nullsFirst then LT else GT
+            (False, True) -> if nullsFirst then GT else LT
+            _ -> let c = compareValues a b in if oDesc o then invert c else c
+    invert LT = GT
+    invert GT = LT
+    invert EQ = EQ
+
 sortRows :: Meter -> [Expression] -> [Order] -> [([Value], a, b)] -> IO [([Value], a, b)]
 sortRows m keys ords rows0 = do
   colls <- mapM (keyCollation m) keys
@@ -3588,33 +3833,162 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
       colls = map exColl projections
       grouped = selHasGroup sel
       contradiction = whereContradiction wh
+      -- query memory (memory.md §5.4): which lane a grouped statement takes decides what it holds.
+      -- The columnar aggregate lane: one base table under a full or PK bound, one grouping set that
+      -- is whole-table or a single integer key, and count/sum/avg/min/max over a column or an
+      -- allowlisted expression; anything else takes the eager row path.
+      maskRow vals = [IS.member i tchAll | i <- [0 .. length vals - 1]]
+      laneBound = case phys of
+        Just ph -> case cBound (phCand ph) of
+          BFull -> not (cSibling (phCand ph))
+          BPk {} -> True
+          _ -> False
+        Nothing -> True
+      laneSpecOk sp = not (agDistinct sp) && isNothing (agFilter sp) && null (agOrder sp) && isNothing (agExtra sp) && case (agName sp, agArg sp) of
+        ("count", Nothing) -> True
+        (n, Just a)
+          | n `elem` ["count", "min", "max"] -> bareColumn a || discardSafe a
+          | n `elem` ["sum", "avg"] -> (isInteger (exType a) || isFloat (exType a) || tKind (exType a) == KDecimal) && (bareColumn a || discardSafe a)
+        _ -> False
+      laneKeyOk = case keyExprs of
+        [] -> True
+        [k] -> isInteger (exType k) && (bareColumn k || discardSafe k)
+        _ -> False
+      laneShape = isNothing joinChoice && isJust (relTable rel) && laneBound && length setMembers == 1 && null groupingArgs && laneKeyOk
+        && not (selDistinct sel) && null (selDistinctOn sel) && isNothing winStage && not (null specs) && all laneSpecOk specs && not contradiction
+      -- a lane run that evaluates an expression per survivor is always an attempt (cost.md §6.1)
+      laneExprOps = any (maybe False (not . bareColumn) . agArg) specs || any (not . bareColumn) keyExprs
+      laneSafe = maybe True discardSafe wh && maybe True discardSafe having && all discardSafe orderKeys
+      appended ks = sum [valueBytes k | (k, e) <- zip ks orderKeys, not (bareColumn e)]
+      heldBytes (ks, gv, _) = rowBytes gv + appended ks
       run m out = do
         limitN <- evalBound m lim maxBound "2201W"
         skipN <- evalBound m off 0 "2201X"
+        prof <- profiling m
+        ceilingArmed <- hasCeiling m
+        let lane = memActive m && laneShape && not prof
+        sorted <-
+          if lane && not laneExprOps && not ceilingArmed
+            then blocking m True
+            else
+              if lane && laneSafe
+                then do
+                  passes <- (True <$ guard m) `catch` sqlFalse
+                  if not passes
+                    then blocking m False
+                    else do
+                      mk <- meterMark m
+                      r <- (Right <$> (blocking m True <* guard m)) `catch` (pure . Left)
+                      case r of
+                        Right x -> pure x
+                        Left e
+                          | errCode e == "57014" -> throwIO e
+                          | otherwise -> meterRewind m mk >> blocking m False
+                else blocking m False
+        let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
+            go [] = pure ()
+            go ((_, gv, _) : rest) = do
+              setFrame pframe gv
+              chargeN m costRowProduced
+              vals <- mapM (\p -> exRun p m) projections
+              c <- out vals
+              when c (go rest)
+        if selDistinct sel
+          then do
+            -- DISTINCT over grouped rows: each first occurrence adds a dedup entry and its row
+            seen <- newIORef []
+            outRows <- newIORef []
+            seenHeld <- newIORef 0
+            forM_ sorted $ \(_, gv, _) -> atStage m (Just (prDistinct probes)) $ do
+              setFrame pframe gv
+              vals <- mapM (\p -> exRun p m) projections
+              mapM_ (\v -> chargeN m (payload v * costHashKey)) vals
+              sn <- readIORef seen
+              unless (any (rowEq vals) sn) $ do
+                when (memActive m) $ do
+                  admitBytes m "distinct entry" (entryBytes vals)
+                  modifyIORef' seenHeld (+ entryBytes vals)
+                  admitBytes m "distinct row" (rowBytes vals)
+                writeIORef seen (vals : sn) >> modifyIORef' outRows (vals :)
+            readIORef seenHeld >>= releaseBytes m "distinct entries"
+            releaseBytes m "group rows" (sum (map heldBytes sorted))
+            rows <- reverse <$> readIORef outRows
+            let start = fromIntegral (min (fromIntegral skipN) (fromIntegral (length rows) :: Integer))
+                w = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop start rows)
+            -- the rows outside the window are discarded; each kept row leaves as it is yielded
+            releaseRows m "distinct outside window" (take start rows ++ drop (start + length w) rows)
+            let emit [] = pure ()
+                emit (v : rest) = do
+                  chargeN m costRowProduced
+                  releaseRows m "distinct row yielded" [v]
+                  c <- out v
+                  when c (emit rest)
+            emit w
+          else do
+            go window
+            -- the projecting drive consumed the group rows (memory.md §5.3)
+            releaseBytes m "group rows" (sum (map heldBytes sorted))
+      blocking m laneMode = do
+        let mem = memActive m
+            eager = mem && not laneMode
+            isBase = isNothing joinChoice && isJust (relTable rel)
+            isJoin = isJust joinChoice
         setRefs <- forM setMembers $ \_ -> newIORef emptyGroups
-        -- the row path filters every row before it folds any (cost.md §6.1): a key or operand
-        -- error never precedes a later row's filter error
-        survRef <- newIORef []
+        -- the row path materializes its relation, then filters every row before it folds any
+        -- (cost.md §6.1): a key or operand error never precedes a later row's filter error
+        allRef <- newIORef []
         unless contradiction $
           aggSource m $ \vals -> do
-            setFrame frame vals
-            ok <- case maybe wh pResidual jp of
-              Nothing -> pure True
-              Just e -> atStage m (Just (prFilter probes)) $ do
-                v <- exRun e m
-                pure (not (isNull v) && boolOf v)
-            when ok $ modifyIORef' survRef (vals :)
+            when (eager && not isJoin) $ admitBytes m "relation row" (if isBase then rowBytesMasked (maskRow vals) vals else rowBytes vals)
+            modifyIORef' allRef (vals :)
             pure True
+        allRows <- reverse <$> readIORef allRef
+        when eager $
+          if isJoin
+            then admitBytes m "join output" (sum [rowBytesMasked (maskRow v) v | v <- allRows])
+            else unless isBase $ releaseBytes m "relation re-measure" (sum [rowBytes v - rowBytesMasked (maskRow v) v | v <- allRows])
+        survRef <- newIORef []
+        forM_ allRows $ \vals -> do
+          setFrame frame vals
+          ok <- case maybe wh pResidual jp of
+            Nothing -> pure True
+            Just e -> atStage m (Just (prFilter probes)) $ do
+              v <- exRun e m
+              pure (not (isNull v) && boolOf v)
+          if ok
+            then modifyIORef' survRef (vals :)
+            else when eager $ releaseBytes m "where reject" (rowBytesMasked (maskRow vals) vals)
         survivors0 <- reverse <$> readIORef survRef
-        forM_ survivors0 $ \vals -> do
+        -- the grouping keys, once per survivor; an expression key's value is appended to its row
+        keyed <- forM survivors0 $ \vals -> do
+          setFrame frame vals
+          ks <- atStage m (Just (prAggregate probes)) $ mapM (\k -> exRun k m) keyExprs
+          when eager $ forM_ (zip keyExprs ks) $ \(k, v) -> unless (bareColumn k) $ admitBytes m "group key value" (valueBytes v)
+          pure (vals, ks)
+        let keyHeld = sum [valueBytes v | (_, ks) <- keyed, (k, v) <- zip keyExprs ks, not (bareColumn k)]
+        laneEntries <- newIORef 0
+        groupRowsRef <- newIORef []
+        forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
+          -- each group's operator state: its entry plus what its accumulators retain (§6.2/§6.3)
+          chargesRef <- newIORef (IM.empty :: IM.IntMap Int64)
+          let emptySet = null members
+              addCharge gi b = modifyIORef' chargesRef (IM.insertWith (+) gi b)
+          when (mem && emptySet) $ do
+            admitBytes m "group entry" (entryBytes [])
+            if laneMode then modifyIORef' laneEntries (+ entryBytes []) else addCharge 0 (entryBytes [])
+          forM_ keyed $ \(vals, ksAll) -> do
             setFrame frame vals
             atStage m (Just (prAggregate probes)) $ do
-             ksAll <- mapM (\k -> exRun k m) keyExprs
-             forM_ (zip setMembers setRefs) $ \(members, groupsRef) -> do
               let ks = [if i `elem` members then v else nullOf (vType v) | (i, v) <- zip [0 ..] ksAll]
               mapM_ (\(i, v) -> let p = payload v in when (p > 0 && i `elem` members) (chargeN m (p * costHashKey))) (zip [0 :: Int ..] ksAll)
               gt <- readIORef groupsRef
               let found = groupLookup gt ks
+                  gi = fromMaybe (IM.size (gtRows gt)) found
+                  retain b = when (eager && b > 0) $ admitBytes m "retained input" b >> addCharge gi b
+              when (mem && isNothing found && not emptySet) $ do
+                let b = entryBytes (map (ksAll !!) members)
+                admitBytes m "group entry" b
+                if laneMode then modifyIORef' laneEntries (+ b) else addCharge gi b
               states0 <- case found of
                 Just i | Just (_, st) <- IM.lookup i (gtRows gt) -> pure st
                 _ -> pure (replicate (length specs) emptyAgg)
@@ -3638,7 +4012,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                         chargeN m costAggregateAccumulate
                         -- every passing input evaluates and charges its ORDER BY keys, before the
                         -- DISTINCT check (cost.md §3 "sort_key / hash_key")
-                        ks <- forM (agOrder spec) $ \(ke, _) -> do
+                        ks' <- forM (agOrder spec) $ \(ke, _) -> do
                           kv <- exRun ke m
                           chargeSortKey m ke kv
                           pure kv
@@ -3654,34 +4028,76 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                                 if seenDup
                                   then pure st
                                   else do
+                                    retain (entryBytes [v])
                                     st' <- accumulate m spec st v extra
+                                    retain (retainedBytes spec v extra)
                                     pure st' {asDistinct = v : asDistinct st}
-                              else pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
+                              else do
+                                retain (entryBytes [v])
+                                ksM <- retainedKeys m spec ks'
+                                retain (rowBytes (ksM ++ [v]))
+                                pure st {asBuf = asBuf st ++ [(ks', v, extra)]}
                       else do
                         chargeN m costAggregateAccumulate
                         if null (agOrder spec)
-                          then accumulate m spec st v extra
+                          then do
+                            st' <- accumulate m spec st v extra
+                            retain (retainedBytes spec v extra)
+                            pure st'
                           else do
-                            ks <- forM (agOrder spec) $ \(ke, _) -> do
+                            ks' <- forM (agOrder spec) $ \(ke, _) -> do
                               kv <- exRun ke m
                               chargeSortKey m ke kv
                               pure kv
-                            pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
+                            ksM <- retainedKeys m spec ks'
+                            retain $ case () of
+                              _ | agName spec `elem` osaNames -> case ks' of
+                                    (k : _) | not (isNull k) -> valueBytes k
+                                    _ -> 0
+                                | agName spec `elem` hypotheticalNames -> rowBytes ksM
+                                | otherwise -> rowBytes (ksM ++ [v])
+                            pure st {asBuf = asBuf st ++ [(ks', v, extra)]}
               writeIORef groupsRef (groupStore gt found ks states1)
-        groupRows <- atStage m (Just (prAggregate probes)) $ fmap concat . forM (zip setMembers setRefs) $ \(members, groupsRef) -> do
-          gs0 <- IM.elems . gtRows <$> readIORef groupsRef
-          let emptySet = null members
-              gs = if emptySet && null gs0 then [(map (nullOf . exType) keyExprs, replicate (length specs) emptyAgg)] else gs0
+          gs0 <- IM.toList . gtRows <$> readIORef groupsRef
+          let gs = if emptySet && null gs0 then [(0, (map (nullOf . exType) keyExprs, replicate (length specs) emptyAgg))] else gs0
               gvals = [vInt tI32 (fromIntegral (sum [2 ^ (length args - 1 - j) | (j, a) <- zip [0 :: Int ..] args, a `notElem` members] :: Integer)) | args <- groupingArgs]
-          forM gs $ \(ks, sts) -> do
+          rows <- atStage m (Just (prAggregate probes)) $ forM gs $ \(gi, (ks, sts)) -> do
             setFrame gframe ks
             avs <- forM (zip3 specs' sts directs) $ \(sp, st, ds) ->
               if agName sp `elem` osaNames ++ hypotheticalNames && not (null (agOrder sp))
                 then do
                   dvs <- unmetered m (mapM (\d -> exRun d m) ds)
-                  finalizeOrderedSet m sp st dvs
-                else finalizeAggM m sp st
-            pure (ks ++ avs ++ gvals)
+                  -- a collated WITHIN GROUP finalize sort decorates each retained input (§6.8)
+                  dec <- if not (eager && agName sp `elem` ["mode", "percentile_disc"]) then pure 0 else do
+                    colls <- mapM (keyCollation m . fst) (agOrder sp)
+                    fmap sum . forM (asBuf st) $ \(ks', _, _) -> do
+                      b <- decorationBytes colls (take 1 ks')
+                      admitBytes m "ordered-set decoration" b
+                      pure b
+                  r <- finalizeOrderedSet m sp st dvs
+                  releaseBytes m "ordered-set decorations" dec
+                  pure r
+                else do
+                  -- an in-aggregate ORDER BY folds its buffer in key order: the plan's own retention
+                  when (eager && not (null (agOrder sp))) $ do
+                    let b = sum [retainedBytes sp v x | (_, v, x) <- asBuf st]
+                    when (b > 0) $ admitBytes m "ordered fold retained" b >> modifyIORef' chargesRef (IM.insertWith (+) gi b)
+                  finalizeAggM m sp st
+            let gv = ks ++ avs ++ gvals
+            -- the finalized group's operator state gives way to its row (memory.md §6.2)
+            when eager $ do
+              c <- IM.findWithDefault 0 gi <$> readIORef chargesRef
+              releaseBytes m "group state" c
+              admitBytes m "group row" (rowBytes gv)
+            pure gv
+          modifyIORef' groupRowsRef (++ rows)
+        groupRows <- readIORef groupRowsRef
+        -- a vectorized table finalizes every group before admitting any group row
+        when (mem && laneMode) $ do
+          readIORef laneEntries >>= releaseBytes m "lane group entries"
+          forM_ groupRows $ \gv -> admitBytes m "group row" (rowBytes gv)
+        -- aggregation consumed the post-WHERE rows (memory.md §5.3)
+        when eager $ releaseBytes m "post-WHERE rows" (sum [rowBytesMasked (maskRow v) v | v <- survivors0] + keyHeld)
         survivors <- atStage m (Just (prAggregate probes)) $ fmap catMaybes . forM groupRows $ \gv -> do
           setFrame gframe gv
           ok <- case having of
@@ -3689,43 +4105,25 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
             Just h -> do
               v <- exRun h m
               pure (not (isNull v) && boolOf v)
+          unless ok $ releaseBytes m "having reject" (rowBytes gv)
           pure (if ok then Just gv else Nothing)
         windowed <- case winStage of
           Nothing -> pure survivors
           Just (wspecs, _) -> atStage m (Just (prWindow probes)) (computeWindows m gframe wspecs survivors)
-        kept <- atStage m (Just (prSort probes)) $ fmap catMaybes . forM windowed $ \gv -> do
+        kept <- atStage m (Just (prSort probes)) $ forM windowed $ \gv -> do
           setFrame pframe gv
-          if True
-            then do
-              ks <- mapM (\k -> exRun k m) orderKeys
-              mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
-              pure (Just (ks, gv, ()))
-            else pure Nothing
-        sorted0 <- if null orderKeys then pure kept else atStage m (Just (prSort probes)) (sortRows m orderKeys aggDirs kept)
-        let sorted = if isJust donInfo then dedupOn dedupN sorted0 else sorted0
-        let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
-            go [] = pure ()
-            go ((_, gv, _) : rest) = do
-              setFrame pframe gv
-              chargeN m costRowProduced
-              vals <- mapM (\p -> exRun p m) projections
-              c <- out vals
-              when c (go rest)
-        if selDistinct sel
+          ks <- mapM (\k -> exRun k m) orderKeys
+          mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks orderKeys)
+          -- each ORDER BY expression value is appended to its group row (memory.md §5.1)
+          admitBytes m "order value" (appended ks)
+          pure (ks, gv, ())
+        sorted0 <- if null orderKeys then pure kept else atStage m (Just (prSort probes)) (sortRowsMem m orderKeys aggDirs kept)
+        if isJust donInfo
           then do
-            -- DISTINCT over grouped rows
-            seen <- newIORef []
-            outRows <- newIORef []
-            forM_ sorted $ \(_, gv, _) -> atStage m (Just (prDistinct probes)) $ do
-              setFrame pframe gv
-              vals <- mapM (\p -> exRun p m) projections
-              mapM_ (\v -> chargeN m (payload v * costHashKey)) vals
-              sn <- readIORef seen
-              unless (any (rowEq vals) sn) $ writeIORef seen (vals : sn) >> modifyIORef' outRows (vals :)
-            rows <- reverse <$> readIORef outRows
-            let w = take (fromIntegral (min limitN (fromIntegral (length rows)))) (drop (fromIntegral skipN) rows)
-            mapM_ (\v -> chargeN m costRowProduced >> out v) w
-          else go window
+            let sorted1 = dedupOn dedupN sorted0
+            releaseBytes m "distinct on drop" (sum (map heldBytes sorted0) - sum (map heldBytes sorted1))
+            pure sorted1
+          else pure sorted0
   let _ = nk
   ranOnce <- newIORef False
   pure (Plan names types colls (firstRun ranOnce (staged (Just (prTop probes)) run)) (fmap (attachProbes probes) explainNode) False)
@@ -3836,12 +4234,16 @@ wrapOrderLimit ctx p ords lim off
                 ks <- mapM (\k -> exRun k m) keys
                 mapM_ (\(k, e) -> chargeSortKey m e k) (zip ks keys)
                 pure (ks, row, ())
-              sorted <- if null keys then pure keyed else sortRows m keys ords keyed
-              let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
+              sorted <- if null keys then pure keyed else sortRowsMem m keys ords keyed
+              let start = fromIntegral (min (fromIntegral skipN) (fromIntegral (length sorted) :: Integer))
+                  window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop start sorted)
                   go [] = pure ()
                   go ((_, row, _) : rest) = do
+                    -- a buffered result row leaves as it is yielded (memory.md §5.3)
+                    releaseRows m "set-op row yielded" [row]
                     c <- out row
                     when c (go rest)
+              releaseRows m "set-op outside window" [r | (_, r, _) <- take start sorted ++ drop (start + length window) sorted]
               go window
           }
 
@@ -3883,7 +4285,18 @@ planSetOp ctx stmt ords lim off = do
               rs <- collectPlan rp m >>= mapM (convert types)
               unless (kind == "union" && al) $ mapM_ (\row -> mapM_ (\v -> let pl = payload v in when (pl > 0) (chargeN m (pl * costHashKey))) row) (ls ++ rs)
               let result = combine kind al ls rs
-                  go [] = pure ()
+              -- the combine's dedup entries (memory.md §6.2): an INTERSECT / EXCEPT first builds the
+              -- right arm's set (one entry per distinct row), then a distinct form one per kept row;
+              -- the arms and the entries are released when the combine completes
+              when (memActive m) $ do
+                let distinctRows = foldl (\acc x -> if any (rowEq x) acc then acc else acc ++ [x]) []
+                    rightSet = if kind `elem` ["intersect", "except"] then sum (map entryBytes (distinctRows rs)) else 0
+                    keptSet = if al then 0 else sum (map entryBytes result)
+                admitBytes m "setop right set" rightSet
+                admitBytes m "setop kept entries" keptSet
+                releaseBytes m "setop entries" (rightSet + keptSet)
+                releaseRows m "setop arms" (ls ++ rs)
+              let go [] = pure ()
                   go (x : xs) = do
                     c <- out x
                     when c (go xs)
@@ -4119,6 +4532,22 @@ computeWindows m frame specs rows = do
         c <- keyCollation m e
         maybe (pure v) (\cc -> if isNull v then pure v else decorateKey cc v) c
       pure (ps, os')
+  -- the partition tables (memory.md §6.2): one entry per partition of each shared partition/sort
+  -- group, released when the window stage completes
+  partHeld <- if not (memActive m) then pure 0 else do
+    let owners = [(sp, ks) | (si, (sp, ks)) <- zip [0 :: Int ..] (zip specs keyed), null [j | (j, q) <- zip [0 ..] specs, j < si, sameDef q sp]]
+        partKeys ks = map (fst . snd) (foldl (\acc (i, k) -> if any (\(_, (k', _)) -> length k' == length k && and (zipWith rowEqV k' k)) acc then acc else acc ++ [(i, (k, ()))]) [] (zip [0 :: Int ..] (map fst ks)))
+        rowEqV a b = (isNull a && isNull b) || (not (isNull a) && not (isNull b) && compareValues a b == EQ)
+    fmap sum . forM owners $ \(sp, ks) -> do
+      let bytes = sum [entryBytes k | k <- partKeys ks]
+      admitBytes m "window partition entries" bytes
+      -- a collated window order's decorations (its keys are already sort keys here, §6.8)
+      colls <- mapM (\(e, _, _) -> keyCollation m e) (wsOrd sp)
+      decs <- forM ks $ \(_, os') -> do
+        let b = sum [valueBytes v | (v, c) <- zip os' colls, isJust c, not (isNull v)]
+        admitBytes m "window decoration" b
+        pure b
+      pure (bytes + sum decs)
   results <- forM (zip3 specs argVals keyed) $ \(sp, avs, ks) -> do
     out <- newIORef (M.empty :: M.Map Int Value)
     let parts = partitionsOf [(i, fst k) | (i, k) <- zip [0 ..] ks]
@@ -4136,6 +4565,13 @@ computeWindows m frame specs rows = do
       let pickFrame survivors f = case f survivors of
             [q] -> castValue Nothing (head (fst (avs !! (arr !! q)))) (wsType sp)
             _ -> pure (nullOf (wsType sp))
+          -- the value functions evaluate their operand for every row of the partition: its operand
+          -- cache, released once the partition's results are computed (memory.md §6.8)
+          valueCache = sum [valueBytes v | wsName sp `elem` ["lag", "lead", "first_value", "last_value", "nth_value"], i <- arr, (v : _) <- [fst (avs !! i)]]
+      forM_ arr $ \i -> when (wsName sp `elem` ["lag", "lead", "first_value", "last_value", "nth_value"]) $
+        case fst (avs !! i) of
+          (v : _) -> admitBytes m "window operand cache" (valueBytes v)
+          _ -> pure ()
       forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
         let g = groupOf M.! i
             gs = groupStart !! g
@@ -4172,12 +4608,18 @@ computeWindows m frame specs rows = do
             if isNull nv then pure (nullOf (wsType sp)) else pickFrame survivors (\xs -> take 1 (drop (fromIntegral (intOf nv) - 1) xs))
           _ -> pure (nullOf (wsType sp))
         modifyIORef' out (M.insert i v)
+      releaseBytes m "window operand cache" valueCache
       -- aggregate windows fold over their frames
       forM_ (wsAgg sp) $ \agg -> do
         -- each row's operand is evaluated once, when first folded (cached); a FILTER is evaluated
         -- at every frame row it visits, and forces the naive re-fold on an explicit frame (window.md §8)
         cache <- newIORef (IM.empty :: IM.IntMap [Value])
+        -- query memory (§6.3, §6.8): an explicit frame's operand cache, and what the accumulator
+        -- retains, released when it is discarded
+        cacheHeld <- newIORef (0 :: Int64)
+        accHeld <- newIORef (0 :: Int64)
         let unfiltered = isNothing (agFilter agg)
+            dropAcc = readIORef accHeld >>= releaseBytes m "window accumulator" >> writeIORef accHeld 0
             argsAt i = do
               c <- readIORef cache
               case IM.lookup i c of
@@ -4186,6 +4628,9 @@ computeWindows m frame specs rows = do
                   setFrame frame (rowAt IM.! i)
                   as <- mapM (\e -> exRun e m) (wsArgs sp)
                   modifyIORef' cache (IM.insert i as)
+                  when (isJust (wnFrame sp)) $ case as of
+                    (v : _) -> admitBytes m "window operand cache" (valueBytes v) >> modifyIORef' cacheHeld (+ valueBytes v)
+                    _ -> pure ()
                   pure as
             passAt i = case agFilter agg of
               Nothing -> pure True
@@ -4206,7 +4651,12 @@ computeWindows m frame specs rows = do
                 then pure st
                 else do
                   as <- argsAt i
-                  accumulate m agg st (if null as then vBool True else head as) (if length as > 1 then Just (as !! 1) else Nothing)
+                  let v = if null as then vBool True else head as
+                      x = if length as > 1 then Just (as !! 1) else Nothing
+                  st' <- accumulate m agg st v x
+                  let b = retainedBytes agg v x
+                  when (b > 0) $ admitBytes m "window accumulator" b >> modifyIORef' accHeld (+ b)
+                  pure st'
         if expanding
           then do
             stRef <- newIORef (emptyAgg, 0 :: Int)
@@ -4252,20 +4702,30 @@ computeWindows m frame specs rows = do
                               hi = last qs + 1
                           if lo == curLo && hi >= curHi
                             then foldM foldOne st0 [curHi .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
-                            else foldM foldOne emptyAgg [lo .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
+                            else dropAcc >> foldM foldOne emptyAgg [lo .. hi - 1] >>= \x -> writeIORef stRef (x, lo, hi) >> pure x
                       v <- finalizeAggM m agg st
                       modifyIORef' out (M.insert i v)
                   else forM_ (zip [0 :: Int ..] arr) $ \(p, i) -> do
                     st <- foldM foldOne emptyAgg (ranges !! p)
                     v <- finalizeAggM m agg st
+                    -- a re-folded frame's accumulator is discarded after its row's result
+                    dropAcc
                     modifyIORef' out (M.insert i v)
+        -- the partition's pass ends: its accumulator, then its operand cache
+        dropAcc
+        readIORef cacheHeld >>= releaseBytes m "window operand cache"
     readIORef out
-  forM (zip [0 :: Int ..] rows) $ \(i, row) -> do
+  ext <- forM (zip [0 :: Int ..] rows) $ \(i, row) -> do
     vs <- forM results $ \res -> do
       chargeN m costWindowResult
       guard m
-      pure (res M.! i)
+      let v = res M.! i
+      -- each result appended to its buffered row (memory.md §5.1)
+      when (memActive m) $ admitBytes m "window result" (valueBytes v)
+      pure v
     pure (row ++ vs)
+  releaseBytes m "window partition entries" partHeld
+  pure ext
   where
     sameDef a b = and (zipWith structEqE (wsPart a) (wsPart b)) && length (wsPart a) == length (wsPart b) && length (wsOrd a) == length (wsOrd b) && and [structEqE x y && d1 == d2 && n1 == n2 | ((x, d1, n1), (y, d2, n2)) <- zip (wsOrd a) (wsOrd b)]
     structEqE x y = case (exNode x, exNode y) of
@@ -5254,3 +5714,65 @@ attachProbes pr n0 =
       _ -> case enProbe n of
         Just _ -> (n, [])
         Nothing -> (n {enProbe = Just (prFrom pr)}, [prFrom pr])
+
+-- Query memory: aggregate state (memory.md §6.3) and the lane's safe-to-discard allowlist ---------
+
+-- | What one fold retains beyond its group's entry (memory.md §6.3).
+retainedBytes :: AggSpec -> Value -> Maybe Value -> Int64
+retainedBytes spec v extra = case agName spec of
+  n
+    | n `elem` ["json_agg", "jsonb_agg"] -> valueBytes v
+    | n `elem` ["json_agg_strict", "jsonb_agg_strict"] -> if isNull v then 0 else valueBytes v
+    | n `elem` jsonAggregates -> keyBytes [v, fromMaybe (nullOf tUnknown) extra]
+  "array_agg" -> valueBytes v
+  "string_agg" -> if isNull v then 0 else keyBytes [v, fromMaybe (nullOf tText) extra]
+  _ -> 0
+
+-- | An in-aggregate ORDER BY tuple's keys as retained: a collated text key as its sort key.
+retainedKeys :: Meter -> AggSpec -> [Value] -> IO [Value]
+retainedKeys m spec ks = forM (zip (map fst (agOrder spec)) ks) $ \(e, k) -> do
+  c <- keyCollation m e
+  case c of
+    Just cc | not (isNull k) -> decorateKey cc k
+    _ -> pure k
+
+sqlFalse :: SqlError -> IO Bool
+sqlFalse _ = pure False
+
+-- | Whether evaluating an expression leaves nothing behind, so a lane attempt that evaluated it can
+-- be discarded and the row path run instead (cost.md §6.1 "Eligibility").
+discardSafe :: Expression -> Bool
+discardSafe e
+  | isJust (exFolded e) = scalarType (exType e)
+  | otherwise = case exNode e of
+      NConst -> scalarType (exType e)
+      NColumn _ -> True
+      NParam _ _ -> True
+      NAdmitted l xs -> l `elem` safeAdmitted && scalarType (exType e) && all discardSafe xs
+      NAnd x y -> discardSafe x && discardSafe y
+      NOr x y -> discardSafe x && discardSafe y
+      NCompare _ x y -> discardSafe x && discardSafe y
+      NIn x cs -> discardSafe x && all discardSafe cs
+      -- a folded membership list is safe unless it could be the subject's key point source (an
+      -- exact-type or integer-promoted list carries that bookkeeping)
+      NInSub _ x arr -> discardSafe x && case tElement (exType arr) of
+        Just et -> not (samePointType et (exType x))
+        Nothing -> False
+      -- an uncorrelated scalar or EXISTS subquery is an initplan: the lane sees only its value; a
+      -- folded membership list is safe unless it could be the subject's key point source
+      NSub False _ [] -> scalarType (exType e)
+      NSub False _ [x, mk] | NConst <- exNode mk -> discardSafe x && not (samePointType (exType mk) (exType x))
+      NSub {} -> False
+      NChain xs -> all discardSafe xs
+      NCall f xs ->
+        f `notElem` unsafeCalls
+          && (f `elem` ["like", "not like", "ilike", "not ilike"] || all (\c -> c == '_' || c `elem` ['a' .. 'z'] || c `elem` ['0' .. '9']) f)
+          && not ("regexp" `isPrefixOf` f)
+          && scalarType (exType e)
+          && all (\x -> scalarType (exType x) && discardSafe x) xs
+      _ -> False
+  where
+    safeAdmitted = ["cast", "neg", "not", "arith", "isnull", "isnotnull", "distinct", "notdistinct", "case", "coalesce", "greatest", "nullif", "like", "notlike"]
+    unsafeCalls = ["uuidv4", "gen_random_uuid", "uuidv7", "clock_timestamp", "nextval", "currval", "setval", "lastval", "similar", "not similar", "substring", "regexp_replace", "regexp_match", "regexp_matches", "regexp_split_to_array", "regexp_split_to_table", "regexp_count", "regexp_instr", "regexp_like", "regexp_substr"]
+    samePointType et st = tKind et == tKind st || (isInteger et && isInteger st)
+    scalarType t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval, KUnknown]

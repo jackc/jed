@@ -4,6 +4,9 @@ module Jed.Payload
   ( payload
   , valueBytes
   , rowBytes
+  , rowBytesMasked
+  , keyBytes
+  , entryBytes
   ) where
 
 import qualified Data.ByteString as B
@@ -46,3 +49,15 @@ jsonMemory j = memoryValue + case j of
 
 _unused :: SqlType
 _unused = tText
+
+-- | A pre-projection row under the plan's touched mask (memory.md §3): an untouched slot is a bare
+-- VALUE (and is never decoded to measure it).
+rowBytesMasked :: [Bool] -> [Value] -> Int64
+rowBytesMasked mask vs = memoryRow + sum [if t then valueBytes v else memoryValue | (t, v) <- zip (mask ++ repeat True) vs]
+
+keyBytes :: [Value] -> Int64
+keyBytes = sum . map valueBytes
+
+-- | One hash / dedup / group entry (memory.md §6.1).
+entryBytes :: [Value] -> Int64
+entryBytes vs = memoryEntry + keyBytes vs

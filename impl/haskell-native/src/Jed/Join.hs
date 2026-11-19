@@ -23,6 +23,7 @@ import qualified Data.ByteString as B
 import Data.IORef
 import qualified Data.IntSet as IS
 import Data.Int (Int64)
+import Jed.Payload (entryBytes, rowBytesMasked)
 import Data.List (sortBy, sortOn)
 import Jed.Verbose (andChainSpell)
 import qualified Data.Map.Strict as M
@@ -265,7 +266,7 @@ prepareJoin (leafProbes, stepProbes) ins predsPer edges frame wh =
             }
         | l <- leaves0
         ]
-      env = Env leaves edges (map residualOn [0 .. length edges - 1]) residualWhere frame (sum (map lWidth leaves)) leafProbes stepProbes
+      env = Env leaves edges (map residualOn [0 .. length edges - 1]) residualWhere frame (sum (map lWidth leaves)) IS.empty leafProbes stepProbes
    in Prepared residualWhere (choose env)
 
 zip4' :: [a] -> [b] -> [c] -> [d] -> [(a, b, c, d)]
@@ -279,6 +280,7 @@ data Env = Env
   , evResWhere :: Maybe Expression
   , evFrame :: Frame
   , evWidth :: Int
+  , evTouched :: IS.IntSet -- ^ the plan's touched columns: the query-memory row mask (memory.md §3)
   , evLeafProbes :: [Probe] -- ^ EXPLAIN ANALYZE: per leaf (authored order) and per join step (explain.md §3)
   , evStepProbes :: [Probe]
   }
@@ -799,7 +801,7 @@ choose env sh orderKeys tch =
       pkOrdered = joinPkOrderedFor chosen
       (_, rootNode) = treeEstimate env tch chosen (Just (sh, pkOrdered))
       node = if pkOrdered then rootNode {enDetail = enDetail rootNode ++ "; ordered: join pk ordered"} else rootNode
-   in Choice node pkOrdered (execute env chosen pkOrdered False) (\m -> execute env chosen pkOrdered True m (\_ -> pure False))
+   in Choice node pkOrdered (execute env {evTouched = tch} chosen pkOrdered False) (\m -> execute env {evTouched = tch} chosen pkOrdered True m (\_ -> pure False))
 
 -- Execution -------------------------------------------------------------------------------------------
 
@@ -838,6 +840,14 @@ decodeRow t e = do
   vs <- either (\err -> ioError (userError (show err))) pure (rowValues (eRow e))
   pure [v {vType = colType c} | (c, v) <- zip (tblColumns t) vs]
 
+-- | Query-memory measures of the join's buffers (memory.md §3, §5.1): a relation row under its
+-- relation's touched mask, a combined row under the whole plan's.
+relBytes :: Env -> Leaf -> [Value] -> Int64
+relBytes env l = rowBytesMasked [IS.member (lOff l + i) (evTouched env) | i <- [0 .. lWidth l - 1]]
+
+combinedBytes :: Env -> [Value] -> Int64
+combinedBytes env = rowBytesMasked [IS.member i (evTouched env) | i <- [0 .. evWidth env - 1]]
+
 execute :: Env -> State -> Bool -> Bool -> Meter -> ([Value] -> IO Bool) -> IO ()
 execute env st pkOrdered zeroWindow m sink = do
   let ls = evLeaves env
@@ -847,6 +857,10 @@ execute env st pkOrdered zeroWindow m sink = do
   caller <- getStage m
   -- the driver
   firstRows <- produceLeaf env m (ls !! head (sOrder st)) (head (sAccess st))
+  let mem = memActive m
+      driverLeaf = ls !! head (sOrder st)
+  when mem $ forM_ firstRows $ \r -> admitBytes m "join driver row" (relBytes env driverLeaf r)
+  relHeld <- newIORef (if mem then sum (map (relBytes env driverLeaf) firstRows) else 0)
   let start = [M.singleton (head (sOrder st)) r | r <- firstRows]
       onPass ons p = case ons of
         [] -> pure True
@@ -876,15 +890,29 @@ execute env st pkOrdered zeroWindow m sink = do
               [] -> "inner"
         when (final && zeroWindow) $ writeIORef stopRef True
         out <- newIORef []
-        let push p = if final then emitFinal p else modifyIORef' out (p :) >> pure True
+        let push p = if final then emitFinal p else do
+              when mem $ admitBytes m "join combined row" (combinedBytes env (assemble env p))
+              modifyIORef' out (p :)
+              pure True
         -- a RIGHT/FULL lateral inner cannot read its left side (42P10): it is constant per
         -- evaluation of this join, materialized once
         let perOuter = acINL access || (liLateral (lIn leaf) && outerKind `notElem` ["right", "full"])
         innerRows <- if perOuter then pure [] else produceLeaf env m leaf access
+        when (mem && not perOuter) $ forM_ innerRows $ \r -> do
+          admitBytes m "join relation row" (relBytes env leaf r)
+          modifyIORef' relHeld (+ relBytes env leaf r)
         matchedInner <- newIORef IS.empty
         hashTable <- case stAlg step of
           AlgHash -> Just <$> buildHash m (stKeys step) env inner innerRows
           _ -> pure Nothing
+        -- the build table's entries (memory.md §6.2): one per build row with a non-NULL key
+        hashHeld <- case (mem, stAlg step) of
+          (True, AlgHash) -> do
+            let l = ls !! inner
+                bytes = sum [entryBytes ks | r <- innerRows, let ks = [r !! (right - lOff l) | (_, right, _) <- stKeys step], not (any isNull ks)]
+            admitBytes m "hash build entries" bytes
+            pure bytes
+          _ -> pure 0
         let loopOuter [] = pure ()
             loopOuter (p : ps) = do
               stop <- readIORef stopRef
@@ -894,6 +922,7 @@ execute env st pkOrdered zeroWindow m sink = do
                     then do
                       setFrame frame (assemble env p)
                       rs <- produceLeaf env m leaf access
+                      when mem $ forM_ rs $ \r -> admitBytes m "per-outer relation row" (relBytes env leaf r)
                       pure (zip [0 ..] rs)
                     else case hashTable of
                       Just ht -> probeHash m (stKeys step) env p ht
@@ -914,14 +943,23 @@ execute env st pkOrdered zeroWindow m sink = do
                 _ <- loopInner candidates
                 am <- readIORef anyMatch
                 when (not am && outerKind `elem` ["left", "full"]) $ () <$ push p
+                -- a per-outer re-materialization is released after its left row (memory.md §5.3)
+                when (mem && perOuter) $ releaseBytes m "per-outer relation rows" (sum [relBytes env leaf r | (_, r) <- candidates])
                 loopOuter ps
         loopOuter acc
         when (outerKind `elem` ["right", "full"]) $ do
           ms <- readIORef matchedInner
           forM_ (zip [0 :: Int ..] innerRows) $ \(j, r) -> unless (IS.member j ms) $ () <$ push (M.singleton inner r)
         rows <- reverse <$> readIORef out
+        -- the step's input (an earlier step's combined rows) and its build table, once its output
+        -- is built
+        when mem $ do
+          when (k > 1) $ releaseBytes m "join step input" (sum (map (combinedBytes env . assemble env) acc))
+          releaseBytes m "hash build entries" hashHeld
         stepLoop rows rest
   final <- stepLoop start (zip [1 ..] (zip3 (tail (sOrder st)) (tail (sAccess st)) (sSteps st)))
+  -- every materialized relation is released after the join phase; the output buffer once emitted
+  when mem $ readIORef relHeld >>= releaseBytes m "join relations"
   if n == 1 || not pkOrdered
     then do
       let go [] = pure ()
@@ -929,6 +967,7 @@ execute env st pkOrdered zeroWindow m sink = do
             c <- sink (assemble env p)
             when c (go ps)
       go final
+      when (mem && n > 1) $ releaseBytes m "join output" (sum (map (combinedBytes env . assemble env) final))
     else pure ()
 
 -- Hash join (cost.md §3 "Deterministic in-memory hash JOIN") -----------------------------------------

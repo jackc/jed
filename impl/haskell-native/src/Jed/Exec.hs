@@ -47,6 +47,7 @@ import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Temporal (isClockDate, parseDate)
 import Jed.Sequences
 import Jed.Storage.Cell
+import Jed.Payload (rowBytes)
 import Jed.Storage.Leaf
 import Jed.Storage.Tree
 import Jed.Types
@@ -91,7 +92,10 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
     let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False
-    res <- (Right <$> run ctx base) `catch` \(e :: SqlError) -> pure (Left e)
+    -- the statement's account opens holding the transaction's pending writes; after it succeeds
+    -- they alone must fit the budget (memory.md §7.3)
+    openPending meter (snapshotPending base)
+    res <- (Right <$> (run ctx base >>= \r@(_, sn) -> pendingFits meter (snapshotPending sn) >> pure r)) `catch` \(e :: SqlError) -> pure (Left e)
     case res of
       Left e -> do
         when (isJust working) $ writeIORef (txFailed tx) True
@@ -102,7 +106,7 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         writeIORef (txSeqHistory tx) (ssHistory sq, ssLast sq)
         case working of
           Just _ -> writeIORef (txWorking tx) (Just snap')
-          Nothing -> applyOnCommit snap' >>= writeIORef committed
+          Nothing -> applyOnCommit (publishStaging snap') >>= writeIORef committed
         pure out
   where
     run ctx base = runSt ctx base stmt
@@ -111,7 +115,8 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
       _ | isQueryStatement st0 -> do
         p <- planStatement ctx st0
         runInits ctx (qcMeter ctx)
-        rows <- collectPlan p (qcMeter ctx)
+        -- a WITH's result is drained before the cursor reads it (memory.md §5.1)
+        rows <- (case st0 of SWith {} -> collectPlan; _ -> collectTop) p (qcMeter ctx)
         pure (ExecResult (plNames p) (plTypes p) rows, base)
       SExplain inner analyze verbose costs lane -> explain (\c -> runSt c base) ctx base inner analyze verbose costs lane
       SCreateTable {ctQuery = Just _} -> createTableAs ctx base st0
@@ -227,7 +232,7 @@ withStatementE mode ctx0 base recursive ctes primary = do
           then pure ((ExecResult (plNames p) (plTypes p) [], working), plExplain p)
           else do
             runInits ctx m
-            rows <- collectPlan p m
+            rows <- collectTop p m
             pure ((ExecResult (plNames p) (plTypes p) rows, working), plExplain p)
   when dry $ writeIORef (qcSeq ctx0) seq0
   when (ownsDefer && not dry) $ do
@@ -348,7 +353,7 @@ transaction committed tx action name ro = do
       readOnly <- readIORef (txReadOnly tx)
       case working of
         Just s | not failed -> do
-          r <- (Right <$> (if readOnly then pure s else applyOnCommit s)) `catch` \(e :: SqlError) -> pure (Left e)
+          r <- (Right <$> (if readOnly then pure (publishStaging s) else applyOnCommit (publishStaging s))) `catch` \(e :: SqlError) -> pure (Left e)
           case r of
             Right s' -> writeIORef committed s'
             Left e -> reset >> throwIO e
@@ -360,7 +365,10 @@ transaction committed tx action name ro = do
       Just s -> do
         failed <- readIORef (txFailed tx)
         when failed $ throwIO (sqlError "25P02" "current transaction is aborted, commands ignored until end of transaction block")
-        modifyIORef' (txSavepoints tx) (++ [(fromMaybe "" name, s)])
+        -- the frame shares the versions staged so far: a later rewrite cannot return them (§7.2)
+        let s' = forgetStagedKeys s
+        writeIORef (txWorking tx) (Just s')
+        modifyIORef' (txSavepoints tx) (++ [(fromMaybe "" name, s')])
         h <- readIORef (txSeqHistory tx)
         modifyIORef' (txSavepointSeqs tx) (++ [h])
         pure noRows
@@ -437,6 +445,8 @@ explain runInner ctx base inner analyze verbose costs lane = do
               p <- planStatement ictx inner
               runInits ictx mi
               rows <- collectPlan p mi
+              -- EXPLAIN ANALYZE releases the analyzed result after counting it (memory.md §5.3)
+              releaseRows mi "analyzed result" rows
               pure (plExplain p, fromIntegral (length rows), base)
             else do
               node0 <- unmetered (qcMeter ctx) (explainNode ctx inner)
@@ -462,8 +472,8 @@ explain runInner ctx base inner analyze verbose costs lane = do
         pure (rows, base)
   let m = qcMeter ctx
   out <- forM rows0 $ \(d, n, act) -> do
-    chargeN m costRowProduced
-    guard m
+    -- the per-row charge is unguarded: a budget that is never exceeded adds no guard (memory.md §2)
+    charge m costRowProduced
     let vd = fromMaybe (enDetail n) (enVerbose n)
         withOutput x = case enOutput n of
           Just o -> if x == "-" then o else x ++ "; " ++ o
@@ -471,7 +481,10 @@ explain runInner ctx base inner analyze verbose costs lane = do
         detail = if verbose then withOutput vd else enDetail n
         base' = [vInt tI32 (fromIntegral d), vText (enLabel n), vText detail]
         est = [vInt64 (eRows (enEst n)), vInt64 (estCost (enEst n))]
-    pure (base' ++ (if costs then est else []) ++ (if analyze then [vInt64 act] else []) ++ (if lane then [vText laneTag] else []))
+    let row = base' ++ (if costs then est else []) ++ (if analyze then [vInt64 act] else []) ++ (if lane then [vText laneTag] else [])
+    -- each EXPLAIN output row is a buffered result row (memory.md §5.1)
+    when (memActive m) $ admitBytes m "explain row" (rowBytes row)
+    pure row
   let names = ["depth", "node", "detail"] ++ (if costs then ["est_rows", "est_cost"] else []) ++ (if analyze then ["actual_cost"] else []) ++ (if lane then ["lane"] else [])
       types = [tI32, tText, tText] ++ (if costs then [tI64, tI64] else []) ++ (if analyze then [tI64] else []) ++ (if lane then [tText] else [])
   pure (ExecResult names types out, snap')
@@ -624,7 +637,7 @@ createTableAs ctx snap st = do
         when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
         pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
       isTemp <- createsTemp st
-      let t = Table key cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st)
+      let t = Table key cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st) 0 M.empty
       let snap1 = putTable t (maybe snap snd preRun)
       if not (ctWithData st)
         then pure (ExecResult [] [] [], snap1)
@@ -720,7 +733,7 @@ createTable ctx snap st = do
           types = map colType cols'
       forM_ pk $ \o -> unless (keyable (types !! o)) $ throwIO (featureNotSupported ("primary key of type " ++ typeName (types !! o) ++ " is not supported"))
       let snap = snap1
-          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty isTemp (onCommitCode st)
+          tbl0 = Table name cols' pk [] (emptyTree pageSizeDefault (tableCodec types pk)) 0 [] [] [] M.empty isTemp (onCommitCode st) 0 M.empty
       -- UNIQUE constraints become unique indexes (constraints.md §5)
       tbl1 <-
         foldM
@@ -1146,7 +1159,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
               done <- readIORef scanned
               writeIORef scanned True
               ix <- buildIndexWith (not done) ctx t ix0
-              put t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]}
+              put (stageBuiltIndex (qcMeter ctx) ix t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix]), tblUnique = tblUnique t ++ [ords]})
             "primary_key" -> do
               unless (null (tblPrimaryKey t)) $ throwIO (sqlError "42P16" ("multiple primary keys for table \"" ++ tname ++ "\" are not allowed"))
               ords <- mapM (colIdx t) (conColumns c)
@@ -1183,7 +1196,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                       when hit $ throwIO (sqlError "23P01" ("could not create exclusion constraint \"" ++ ixName ix ++ "\""))
                     go xs
               go parts
-              put t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])}
+              put (stageBuiltIndex (qcMeter ctx) ix t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])})
             k -> throwIO (featureNotSupported ("ALTER TABLE ADD " ++ k ++ " is not implemented yet"))
         act | act `elem` ["drop_constraint", "drop_constraint_cascade"] -> do
           let Just n = aaName a
@@ -1263,7 +1276,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                     let ixn = fromMaybe (autoName snapSeq tname [cdName d] "key") (conName c)
                         ix0 = Index ixn [IndexKey ci Nothing (colType nc) False False "C"] True True Nothing 0 (emptyTree pageSizeDefault indexCodec) [] []
                     ix <- buildIndex ctx tb ix0
-                    pure tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]}) t' consU
+                    pure (stageBuiltIndex (qcMeter ctx) ix tb {tblIndexes = sortOn (encode . ixName) (tblIndexes tb ++ [ix]), tblUnique = tblUnique tb ++ [[ci]]})) t' consU
               t3 <- foldM (\tb c -> do
                   let taken = map chkName (tblChecks tb) ++ [ixName ix | ix <- tblIndexes tb, ixConstraint ix] ++ map fkName (tblForeignKeys tb)
                   fk <- resolveForeignKey snapSeq tb taken (schemaConstraintNames (dropTable tname snapSeq)) c {conColumns = [cdName d]}
@@ -1476,12 +1489,15 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           row <- planRow (Just m) pageSizeDefault key vs Nothing Nothing pk'
           tr' <- either throwIO pure (treePut tr (Entry key row))
           pure (tr', if null pk' then rid + 1 else rid)) (tblRows t0, tblNextRowId t0) (sortRowsByKey t0 newRows)
-      let t1 = t0 {tblRows = tree, tblNextRowId = nextId}
+      -- a rewrite replaces the store whole: its staged versions go with it, and every record of the
+      -- new one is staged (memory.md §7.1)
+      let t1 = (t0 {tblRows = tree, tblNextRowId = nextId, tblStaged = 0, tblStagedKeys = M.empty})
+          t1s = foldl (\x (Entry k row) -> stageRecord (memActive m) "" k (recordStored pk' k row) x) t1 (treeEntries tree)
       -- an index whose stored definition did not parse is kept as it is (adding a column leaves
       -- its entries valid, unparsable-definitions.md §3.4)
       let unparsed = map fst (unparsedIndexes t)
       ixs <- forM (tblIndexes t) $ \ix -> if ixName ix `elem` unparsed then pure ix else buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
-      pure t1 {tblIndexes = ixs}
+      pure (foldl (\x ix -> stageBuiltIndex m ix x) t1s {tblIndexes = ixs} [ix | ix <- ixs, ixName ix `notElem` unparsed])
     -- an added FK's validating scan over the existing rows (alter.md §2.6): a self-reference
     -- searches the scanned rows, charging constraint_check per candidate tuple
     validateForeignKey snap t fk rows = do
@@ -1640,7 +1656,10 @@ retFinish m (Just rt) = do
         setFrame fn new
     charge m costRowProduced
     guard m
-    mapM (\e -> exRun e m) (rtExprs rt)
+    vs <- mapM (\e -> exRun e m) (rtExprs rt)
+    -- each RETURNING row is a buffered result row (memory.md §5.1)
+    when (memActive m) $ admitBytes m "returning row" (rowBytes vs)
+    pure vs
   pure (ExecResult (rtNames rt) (map exType (rtExprs rt)) rows)
 
 -- Sequences ---------------------------------------------------------------------------------------
@@ -2084,6 +2103,8 @@ insertSource ctx t st viewDefs = do
       pure $ \emit -> do
         runInits ctx m
         runPlan p m $ \row -> do
+          -- the source rows stay charged until the statement ends (memory.md §5.3)
+          when (memActive m) $ admitBytes m "insert source row" (rowBytes row)
           setFrame sframe row
           mapM (\e -> exRun e m) projection >>= gen Nothing >>= emit
           pure True
@@ -2115,6 +2136,7 @@ insertWith ctx snap sc t st candidates = do
           retAdd (qcMeter ctx) ret Nothing (Just vals)
           pure tb') t rows
       let snap' = if null rows then snap else putTable t' snap
+      syncWrites m snap'
       fkCheck ctx snap' (\s -> childCheck s t' allColumns rows)
       out <- retFinish m ret
       pure (out, snap')
@@ -2128,6 +2150,7 @@ insertWith ctx snap sc t st candidates = do
       ins <- map fst <$> readIORef (upInserts up)
       upd <- map (\(v, _, _) -> v) <$> readIORef (upUpdates up)
       let snap1 = putTable t' snap
+      syncWrites m snap1
       fkCheck ctx snap1 (\s -> childCheck s t' allColumns (reverse ins ++ reverse upd))
       pairs <- reverse <$> readIORef (upOld up)
       run <- rootRun
@@ -2416,12 +2439,15 @@ upsertFinish ctx up = do
       remaining <- readIORef (upRemaining up)
       phys0 <- if rekeyed then either throwIO pure (foldM (\tr (_, ok, _) -> treeRemove tr ok) (tblRows t) updates) else pure (tblRows t)
       let staged = [(v, k) | (v, k) <- inserts] ++ [(v, k) | (v, _, k) <- updates]
+      putsRef <- newIORef []
       (_, phys) <- foldM (\(tr, ph) (vals, key) -> do
           when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ primaryKeyName (tblName t) ++ "\""))
           row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
           tr' <- either throwIO pure (treePut tr (Entry key row))
           ph' <- either throwIO pure (treePut ph (Entry key row))
+          modifyIORef' putsRef (Entry key row :)
           pure (tr', ph')) (remaining, phys0) staged
+      puts <- reverse <$> readIORef putsRef
       rowId <- readIORef (upRowId up)
       paired <- readIORef (upPaired up)
       adds <- perIndex (length (tblIndexes t)) . reverse <$> readIORef (upAddChanges up)
@@ -2438,10 +2464,52 @@ upsertFinish ctx up = do
             v1 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) ix {ixTree = removed} add
             v2 <- foldM (\ix' (IxChange _ n) -> maybe (pure ix') (indexPut ix') n) v1 upd
             if paired then either throwIO (\tr -> pure ix {ixTree = tr}) (putAll (ixTree ix) add >>= pairedOn) else pure v2
-      pure t {tblRows = phys, tblNextRowId = rowId, tblIndexes = ixs}
+      pure (stageWrites m t [ok | (_, ok, _) <- updates] puts (zipWith (++) adds upds) t {tblRows = phys, tblNextRowId = rowId, tblIndexes = ixs})
 
 identityAlways :: Column -> SqlError
 identityAlways c = sqlError "428C9" ("cannot insert a non-DEFAULT value into column \"" ++ colName c ++ "\"")
+
+-- Pending writes (memory.md §7) ----------------------------------------------------------------
+
+-- | Stage one write phase's record versions into the table's pending balance: the removed row keys
+-- return their staged versions, each written row and index entry adds its stored bytes. A GIN
+-- index stores posting runs, so its staged records are the runs the phase replaced.
+stageWrites :: Meter -> Table -> [B.ByteString] -> [Entry] -> [[IxChange]] -> Table -> Table
+stageWrites m old removed puts perIx t0 =
+  let net = memActive m
+      t1 = foldl (\t k -> unstageRecord "" k t) t0 removed
+      t2 = foldl (\t (Entry k row) -> stageRecord net "" k (recordStored (tblPrimaryKey t) k row) t) t1 puts
+      ixPut ix t e = stageRecord net (ixName ix) (ieKey e) (fromIntegral (B.length (ieKey e))) t
+      one t (ix, cs)
+        | ixKind ix == 1 = case [o | o <- tblIndexes old, ixName o == ixName ix] of
+            (o : _) -> ginDiff net ix (ixTree o) t
+            [] -> t
+        | otherwise = foldl (\x (IxChange o n) -> let x1 = maybe x (\e -> unstageRecord (ixName ix) (ieKey e) x) o in maybe x1 (ixPut ix x1) n) t cs
+   in foldl one t2 (zip (tblIndexes t2) (perIx ++ repeat []))
+
+-- | A GIN index's staged runs: the records it holds now that it did not before are staged; those it
+-- no longer holds return theirs.
+ginDiff :: Bool -> Index -> Tree -> Table -> Table
+ginDiff net ix before t =
+  let oldKeys = M.fromList [(eKey e, ()) | e <- treeEntries before]
+      cur = maybe (ixTree ix) ixTree (lookupIx t)
+      newKeys = M.fromList [(eKey e, ()) | e <- treeEntries cur]
+      t1 = foldl (\x k -> unstageRecord (ixName ix) k x) t (M.keys (M.difference oldKeys newKeys))
+   in foldl (\x k -> stageRecord net (ixName ix) k (fromIntegral (B.length k)) x) t1 (M.keys (M.difference newKeys oldKeys))
+  where
+    lookupIx tb = case [i | i <- tblIndexes tb, ixName i == ixName ix] of
+      (i : _) -> Just i
+      [] -> Nothing
+
+-- | A store built whole (an index build, a table rewrite) stages every record it holds.
+stageBuiltIndex :: Meter -> Index -> Table -> Table
+stageBuiltIndex m ix t =
+  let t1 = t {tblStagedKeys = M.filterWithKey (\(n, _) _ -> n /= ixName ix) (tblStagedKeys t)}
+   in foldl (\x e -> stageRecord (memActive m) (ixName ix) (eKey e) (fromIntegral (B.length (eKey e))) x) t1 (treeEntries (ixTree ix))
+
+-- | The within-statement pending-write check after a write phase (memory.md §7.3).
+syncWrites :: Meter -> Snapshot -> IO ()
+syncWrites m sn = syncPending m (snapshotPending sn)
 
 -- | Validate and store one row: NOT NULL, CHECK, primary-key and unique-index uniqueness.
 insertRow :: QCtx -> [IxKeyFn] -> Table -> [Value] -> IO Table
@@ -2454,10 +2522,14 @@ insertRowK ctx fns t vals = do
   validateRow ctx t vals
   key <- either throwIO pure (storageKey t vals (tblNextRowId t))
   when (isJust (treeGet (tblRows t) key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ displayName (tblName t) ++ "_pkey\""))
-  ixs <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> indexInsert fn ix vals key
+  ixsE <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> do
+    es <- fn vals key
+    ix' <- foldM indexPut ix es
+    pure (ix', es)
   row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
   tree' <- either throwIO pure (treePut (tblRows t) (Entry key row))
-  pure (t {tblRows = tree', tblIndexes = ixs, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}, key)
+  let t' = t {tblRows = tree', tblIndexes = map fst ixsE, tblNextRowId = if null (tblPrimaryKey t) then tblNextRowId t + 1 else tblNextRowId t}
+  pure (stageWrites m t [] [Entry key row] [[IxChange Nothing (Just e) | e <- es] | (_, es) <- ixsE] t', key)
 
 validateRow :: QCtx -> Table -> [Value] -> IO ()
 validateRow ctx t vals = do
@@ -2666,7 +2738,7 @@ createIndex ctx snap st = do
         vals <- tableRowValues t e
         fn vals (eKey e)
       ix <- indexBuild ix0 entries
-      pure (putTable t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])} snap)
+      pure (putTable (stageBuiltIndex (qcMeter ctx) ix t {tblIndexes = sortOn (encode . ixName) (tblIndexes t ++ [ix])}) snap)
 
 -- | A GiST key column's operator class (gist.md §5/§6): range_ops, or scalar `=` over a fixed-width
 -- keyable; the variable-width keyables are deferred (0A000), anything else has none (42704).
@@ -2952,7 +3024,7 @@ generatedColumn ctx tname genNames cols (d, c) = case cdGenerated d of
       generationWalk ex
       forM_ (columnNamesIn ex) $ \n -> when (n `elem` genNames) $
         throwIO (sqlError "42P17" ("cannot use generated column \"" ++ n ++ "\" in column generation expression"))
-      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] [] M.empty False 0
+      let prov = Table tname cols [] [] (emptyTree pageSizeDefault indexCodec) 0 [] [] [] M.empty False 0 0 M.empty
       frame <- newFrame
       r <- newResolver [] (tableBindings prov Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
       _ <- resolveAssignment r ex (colType c) `catch` \(e :: SqlError) ->
@@ -3210,10 +3282,12 @@ deleteCore ctx run snap t source ret = do
   treeRef <- newIORef (tblRows t)
   changesRef <- newIORef []
   deletedRef <- newIORef []
+  deletedKeysRef <- newIORef []
   source $ \(e, retVals) vals -> do
     cs <- stageIndexChanges fns (Just (vals, eKey e)) Nothing
     modifyIORef' changesRef (cs :)
     modifyIORef' deletedRef (vals :)
+    modifyIORef' deletedKeysRef (eKey e :)
     tr <- readIORef treeRef
     tr' <- either throwIO pure (treeRemove tr (eKey e))
     writeIORef treeRef tr'
@@ -3223,8 +3297,12 @@ deleteCore ctx run snap t source ret = do
     then pure snap
     else do
       tree <- readIORef treeRef
-      t' <- applyIndexChanges False t {tblRows = tree} (perIndex (length (tblIndexes t)) changes)
+      let perIx = perIndex (length (tblIndexes t)) changes
+      t0' <- applyIndexChanges False t {tblRows = tree} perIx
       deleted <- reverse <$> readIORef deletedRef
+      keys <- reverse <$> readIORef deletedKeysRef
+      let t' = stageWrites (qcMeter ctx) t keys [] perIx t0'
+      syncWrites (qcMeter ctx) (putTable t' snap)
       parentDeleted ctx run (putTable t' snap) (tblName t) deleted
 
 perIndex :: Int -> [[[IxChange]]] -> [[IxChange]]
@@ -3351,6 +3429,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
   orderRef <- newIORef []
   changesRef <- newIORef []
   pairsRef <- newIORef []
+  oldKeysRef <- newIORef []
   source $ \e vals -> do
     news <- compute vals
     vals' <- gen (Just assigned0) [maybe v id (lookup i news) | (i, v) <- zip [0 ..] vals]
@@ -3363,6 +3442,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     modifyIORef' pairsRef ((vals, vals') :)
     modifyIORef' treeRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
     when pkAssigned $ modifyIORef' physRef (\tr -> either (const tr) id (treeRemove tr (eKey e)))
+    modifyIORef' oldKeysRef (eKey e :)
     row' <- planRow (Just m) pageSizeDefault key vals' (Just (eRow e)) (Just changed) (tblPrimaryKey t)
     writeIORef replRef (M.insert key (Entry key row') repl)
     modifyIORef' orderRef (key :)
@@ -3383,7 +3463,11 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     then pure snap
     else do
       phys <- readIORef physRef
-      t' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} (perIndex (length (tblIndexes t)) changes)
+      let perIx = perIndex (length (tblIndexes t)) changes
+      t0' <- applyIndexChanges (not pkAssigned) t {tblRows = phys} perIx
+      oldKeys <- reverse <$> readIORef oldKeysRef
+      let t' = stageWrites m t oldKeys [repl M.! k | k <- order] perIx t0'
+      syncWrites m (putTable t' snap)
       pairs <- reverse <$> readIORef pairsRef
       mapM_ (check . snd) pairs
       exclusionCheck ctx t' (zip (map snd pairs) order)
@@ -3412,7 +3496,7 @@ reindex ctx snap target name conc = case target of
       ((t, _) : _) | Just [q, _] <- name, tblTemp t /= (q == "temp") -> throwIO (undefinedTable ("relation \"" ++ q ++ "." ++ n ++ "\" does not exist"))
       ((t, ix) : _) -> do
         ix' <- buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
-        pure (putTable t {tblIndexes = [if ixName i == n then ix' else i | i <- tblIndexes t]} snap)
+        pure (putTable (stageBuiltIndex (qcMeter ctx) ix' t {tblIndexes = [if ixName i == n then ix' else i | i <- tblIndexes t]}) snap)
       []
         | relationTaken snap n || n `elem` catalogNames -> throwIO (sqlError "42809" ("\"" ++ n ++ "\" is not an index"))
         | otherwise -> throwIO (undefinedTable ("relation \"" ++ n ++ "\" does not exist"))
@@ -3429,7 +3513,7 @@ reindex ctx snap target name conc = case target of
       throwIO (sqlError "0A000" ("can only reindex the currently open database"))
     rebuildTable sn t = do
       ixs <- forM (tblIndexes t) $ \ix -> buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
-      pure (putTable t {tblIndexes = ixs} sn)
+      pure (putTable (foldl (\x ix -> stageBuiltIndex (qcMeter ctx) ix x) t {tblIndexes = ixs} ixs) sn)
 
 -- EXCLUDE (gist.md §7) ---------------------------------------------------------------------------
 
@@ -3975,7 +4059,10 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
         tr' <- either throwIO pure (treePut tr (Entry key row))
         cs <- stageIndexChanges fns (Just (old, ok)) (Just (vals, key))
         pure (tr', rid, cs : chs, (vals, key) : pl)) (tree0, tblNextRowId t, [], []) acts
-  t' <- applyIndexChanges False t {tblRows = treeF, tblNextRowId = rowIdF} (perIndex (length (tblIndexes t)) (reverse changesRev))
+  let perIxM = perIndex (length (tblIndexes t)) (reverse changesRev)
+  t0' <- applyIndexChanges False t {tblRows = treeF, tblNextRowId = rowIdF} perIxM
+  let t' = stageWrites m t vacated [e | (_, key) <- reverse placedRev, Just e <- [treeGet treeF key]] perIxM t0'
+  syncWrites m (putTable t' snap)
   -- a view's check option: every inserted and updated row (views.md §15.8)
   forM_ acts $ \a -> case a of
     MIns v _ -> check v
@@ -4002,7 +4089,9 @@ mergeExec ctx m t sc clauses ret check probe fullScan sourceScan source fBoth fS
         setFrame fN new
         charge m costRowProduced
         guard m
-        mapM (\(_, e) -> exRun e m) parts
+        vs <- mapM (\(_, e) -> exRun e m) parts
+        when (memActive m) $ admitBytes m "returning row" (rowBytes vs)
+        pure vs
       pure (ExecResult (map fst parts) (map (exType . snd) parts) rows)
   run <- rootRun
   snap2 <- parentDeleted ctx run snap1 tname [ov | MDel ov _ _ <- acts]

@@ -14,6 +14,7 @@ module Jed.Storage.Cell
   , cellExternal
   , cellCompressed
   , planRow
+  , recordStored
   , rowValues
   , shortText
   , slabsAt
@@ -246,6 +247,14 @@ planRow meter pageSize key vals previous changed primaryKey = do
     compress cell block =
       let b = maybe (lz4Compress (cStored cell)) id block
        in cell {cTag = 3, cStored = b, cStoredLen = B.length b}
+
+-- | A record's stored bytes (memory.md §7.1): its on-disk record size (format.md "Record") plus
+-- each out-of-line value's chain payload.
+recordStored :: [Int] -> B.ByteString -> Row -> Int64
+recordStored pk key (Row cells) =
+  fromIntegral (B.length key)
+    + sum [if el then 0 else cellWeight c | (c, el) <- zip cells (elidedColumns (map cType cells) pk)]
+    + sum [fromIntegral (cStoredLen c) | c <- cells, cellExternal c]
 
 -- | The leading run of key-derivable primary-key members (format.md "Elided key columns").
 elidedColumns :: [SqlType] -> [Int] -> [Bool]
