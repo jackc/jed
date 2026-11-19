@@ -39,7 +39,7 @@ import Jed.Casts (throwR)
 import Jed.Decimal (Decimal (..), decFromInteger, decToIntegerExact)
 import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
-import Jed.Ast (Name)
+import Jed.Ast (Expr (..), LitKind (..), Name)
 import Jed.Expr hiding (cName)
 import qualified Jed.Expr as E
 import Jed.Gin
@@ -115,6 +115,8 @@ candidateIndexName c = if cKind c `elem` [AkBtree, AkIndexSet] then Just (cName 
 -- index-nested-loop inner) a sibling relation's column.
 constSource :: (Int -> Bool) -> SqlType -> Expression -> Bool
 constSource sibling t e = case (exFolded e, exNode e) of
+  -- a literal's own type decides (an integer literal against a decimal key is a promoted
+  -- comparison: it does not bound, cost.md §3)
   (Just v, _) -> isNull v || familyMatch (vType v)
   (_, NParam _ _) -> True
   (_, NOuter x) -> promoted (exType x)
@@ -155,11 +157,22 @@ colRef col x = case exNode x of
 boundTerm :: (Int -> Bool) -> KeyRef -> SqlType -> Expression -> Maybe Term
 boundTerm sibling isCol t e = case exNode e of
   NCompare op x y
-    | op `elem` ["=", "<", "<=", ">", ">="] ->
+    | op `elem` ["=", "<", "<=", ">", ">="] && not promotedLiteral ->
         if isCol x && constSource sibling t y
           then Just (Term op y)
           else if isCol y && constSource sibling t x then Just (Term (flipOp op) x) else Nothing
   _ -> Nothing
+  where
+    -- an integer literal against a non-integer key is a promoted comparison: no bound (cost.md §3)
+    promotedLiteral = not (isInteger t) && case exSyntax e of
+      Just (Binary _ a b) -> integerLiteral a || integerLiteral b
+      _ -> False
+    integerLiteral sx = case sx of
+      Lit LInteger _ -> True
+      Unary "-" x -> integerLiteral x
+      Unary "+" x -> integerLiteral x
+      Paren x -> integerLiteral x
+      _ -> False
 
 -- | Walk an AND tree (never an OR) for bound terms on one column.
 termsOn :: (Int -> Bool) -> KeyRef -> SqlType -> [Expression] -> [Term]
@@ -974,6 +987,7 @@ canonicalSet m mem specs clip = do
           Just iv -> applyTerms m mem B.empty clip iv
   ivss <- forM specs $ \sp -> case sp of
     Spec ts -> (: []) <$> one ts
+    SpecArray arr ts | NCall "$unfolded" [] <- exNode arr -> (: []) <$> one ts
     SpecArray arr ts -> do
       av <- sourceValue m arr
       if isNull av

@@ -124,6 +124,7 @@ data QCtx = QCtx
   , qcFkDefer :: Maybe (IORef [Snapshot -> IO ()]) -- ^ a data-modifying WITH's foreign-key checks, settled at its end (writable-cte.md §7)
   , qcInView :: Bool -- ^ planning a view body (a reference here is not one written outside any view, views.md §4.1)
   , qcCatalogBase :: Maybe Snapshot -- ^ a catalog relation's whole snapshot, when qcSnapshot is one domain (a view body plans against it)
+  , qcPerRowSubqueries :: Bool -- ^ planning a derived-table body: its uncorrelated subqueries run with the body, per row, not folded first (cost.md §3)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -714,13 +715,21 @@ fieldSelect r base name = do
               pure (if isNull v then nullOf ty else rowOf v !! i))
             {exConstant = exConstant b}
 
+-- | The value list of an uncorrelated membership subquery that has not folded: a scan reading it
+-- widens the disjunct to every key ('Jed.Access.canonicalSet').
+unfoldedArray :: SqlType -> Expression
+unfoldedArray t = (mkExpr t (\_ -> pure (nullOf t))) {exNode = NCall "$unfolded" []}
+
 -- | ARRAY(subquery): the single column over every row (uncorrelated: an initplan).
 arraySubquery :: QCtx -> Resolver -> Statement -> IO Expression
 arraySubquery ctx r st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
+  trulyCorrelated <- readIORef corrRef
+  -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
+  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+      correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = tArray (head (plTypes p))
       build rows = vArray t (if null rows then arrayEmpty else arrayVector (map head rows))
@@ -744,7 +753,10 @@ quantSubquery ctx r op lhs quant st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
+  trulyCorrelated <- readIORef corrRef
+  -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
+  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+      correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs (Just (head (plTypes p)))
   case compatible (exType x) (head (plTypes p)) of
@@ -754,7 +766,7 @@ quantSubquery ctx r op lhs quant st = do
         xv <- exRun x m
         quantFold m (compareM m) op (quant == "all") xv (map head rows)
   if correlated
-    then pure . mkExpr tBool $ \m -> do
+    then pure . (\e -> if perRowOnly && op == "=" && quant == "any" then e {exNode = NInSub (maybe 0 (estCost . enEst) (plExplain p)) x (unfoldedArray (tArray (head (plTypes p))))} else e) . mkExpr tBool $ \m -> do
       operation m
       rows <- collectPlan p m
       fold m rows
@@ -786,7 +798,10 @@ rowBody ctx r lhs st = do
         RowCtor vs -> length vs
         _ -> 1
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
+  trulyCorrelated <- readIORef corrRef
+  -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
+  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+      correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) < n) $ throwIO (sqlError "42601" "subquery has too few columns")
   when (length (plTypes p) > n) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs Nothing
@@ -871,7 +886,10 @@ subqueryExpr ctx r st isExists = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
+  trulyCorrelated <- readIORef corrRef
+  -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
+  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+      correlated = trulyCorrelated || perRowOnly
   unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = if isExists then tBool else head (plTypes p)
       coll = if isExists || null (plColls p) then collNone else collAsColumn (head (plColls p))
@@ -881,7 +899,7 @@ subqueryExpr ctx r st isExists = do
             [] -> pure (nullOf t)
             [row] -> pure (head row)
             _ -> throwIO (sqlError "21000" "more than one row returned by a subquery used as an expression")
-  let subNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) []
+  let subNode = NSub trulyCorrelated (maybe 0 (estCost . enEst) (plExplain p)) []
   if correlated
     then pure . (\e -> e {exColl = coll, exNode = subNode}) . mkExpr t $ \m -> do
       rows <- collectPlan p m
@@ -904,7 +922,10 @@ membershipExpr ctx r subj st neg = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
+  trulyCorrelated <- readIORef corrRef
+  -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
+  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+      correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
   either throwIO pure (compatible (exType s) (head (plTypes p)))
@@ -921,9 +942,14 @@ membershipExpr ctx r subj st neg = do
                   o <- compareM m sv v
                   go (matched || o == EQ) unknown rest
         go False False rows
-  let subNode = NSub correlated (maybe 0 (estCost . enEst) (plExplain p)) [s]
+  let subNode = NSub trulyCorrelated (maybe 0 (estCost . enEst) (plExplain p)) [s]
+      -- a per-row IN keeps the folded form's shape: its set has no values when the scan opens, so
+      -- the disjunct widens to every key (cost.md §3)
+      node
+        | perRowOnly && not neg = NInSub (maybe 0 (estCost . enEst) (plExplain p)) s (unfoldedArray (tArray (head (plTypes p))))
+        | otherwise = subNode
   if correlated
-    then pure . (\e -> e {exNode = subNode}) . mkExpr tBool $ \m -> do
+    then pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
       operation m
       rows <- collectPlan p m
       member m rows
@@ -1093,7 +1119,7 @@ planFrom ctx from = case from of
         saved <- readIORef (mBindTrace mm)
         writeIORef (mBindTrace mm) Nothing
         planStatement ctx {qcCtes = M.empty, qcOuter = Nothing, qcViewBodies = [], qcInView = True} st `finallyIO` writeIORef (mBindTrace mm) saved
-      Nothing -> planStatement ctx st
+      Nothing -> planStatement ctx {qcPerRowSubqueries = True} st
     when (length cols > length (plNames p)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
     let names = cols ++ drop (length cols) (plNames p)
         q = maybe [] pure alias
