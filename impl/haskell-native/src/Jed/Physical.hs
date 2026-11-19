@@ -237,7 +237,7 @@ scanFor ph =
 -- | A base relation's Scan node for a selected candidate (no streaming cap).
 scanNodeFor :: Table -> [(Index, Maybe Expression)] -> Candidate -> Int -> String -> Est -> ENode
 scanNodeFor t _ c tch extra est =
-  leafNode ("Scan " ++ tblName t) (candidateDetail c ++ (if tch > 0 then "; touched=" ++ show tch else "") ++ extra) est
+  leafNode ("Scan " ++ displayName (tblName t)) (candidateDetail c ++ (if tch > 0 then "; touched=" ++ show tch else "") ++ extra) est
 
 -- | The complete pipeline estimate, rendered as EXPLAIN nodes (estimator.md §8.3).
 estimatePipeline :: Phys -> Shape -> ENode
@@ -279,7 +279,7 @@ estimatePipeline ph sh =
         OrdIndex ix -> "; ordered: index order: " ++ ixName ix
         OrdNone -> ""
       scanDetail = candidateDetail (phCand ph) ++ (if shTouched sh > 0 then "; touched=" ++ show (shTouched sh) else "") ++ orderNote
-      scanNode = leafNode ("Scan " ++ tblName t) scanDetail scan
+      scanNode = leafNode ("Scan " ++ displayName (tblName t)) scanDetail scan
    in pipelineAbove scanNode sh (orderElided (phOrder ph)) (topKFor (phOrder ph) sh) contradiction
 
 -- | The SELECT pipeline above a FROM tree's root node, in executor order (Go estimateSelectPlan):

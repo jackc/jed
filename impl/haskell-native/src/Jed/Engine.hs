@@ -5,6 +5,7 @@ module Jed.Engine
   ( Database (..)
   , QueryResult (..)
   , newMemoryDatabase
+  , attachMemory
   , newSession
   , runSql
   , Handle (..)
@@ -52,6 +53,15 @@ data QueryResult = QueryResult
 
 newMemoryDatabase :: Environment -> IO Database
 newMemoryDatabase env = Database <$> newIORef env <*> newIORef emptySnapshot
+
+-- | Attach a fresh, empty in-memory database under `name` (attached-databases.md §4): taken
+-- verbatim; `main` / `temp` and an attached name are 42710.
+attachMemory :: Database -> String -> IO ()
+attachMemory db name = do
+  snap <- readIORef (dbCommitted db)
+  when (name `elem` ["main", "temp"] || name `elem` snAttached snap) $
+    throwIO (sqlError "42710" ("database \"" ++ name ++ "\" is already attached"))
+  writeIORef (dbCommitted db) snap {snAttached = snAttached snap ++ [name]}
 
 newSession :: Database -> IO Handle
 newSession db = Handle db <$> newSessionState <*> newTxState

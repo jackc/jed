@@ -134,6 +134,7 @@ notUpdatable k v = sqlError "55000" ("cannot " ++ verb k ++ " view \"" ++ v ++ "
 -- reports that).
 targetView :: Snapshot -> QName -> Maybe View
 targetView snap qn
+  | length qn > 1 && head qn `notElem` ["main", "temp"] = Nothing -- an attached database holds no views
   | isJust (lookupTable snap (last qn)) = Nothing
   | otherwise = M.lookup (last qn) (snViews snap)
 

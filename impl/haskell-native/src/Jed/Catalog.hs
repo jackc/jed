@@ -17,6 +17,13 @@ module Jed.Catalog
   , ViewColumn (..)
   , Snapshot (..)
   , emptySnapshot
+  , attachKey
+  , splitAttachKey
+  , isAttachedKey
+  , displayName
+  , projectDb
+  , injectDb
+  , implicitTables
   , tableTypes
   , tableColumnIndex
   , relationTaken
@@ -145,10 +152,57 @@ data Snapshot = Snapshot
   , snTypes :: M.Map Name SqlType
   , snViews :: M.Map Name View
   , snSequences :: M.Map Name Sequence
+  , snAttached :: [Name] -- ^ host-attached in-memory databases (attached-databases.md §2), by name
   }
 
 emptySnapshot :: Snapshot
-emptySnapshot = Snapshot M.empty M.empty M.empty M.empty
+emptySnapshot = Snapshot M.empty M.empty M.empty M.empty []
+
+-- Attached databases (attached-databases.md) ------------------------------------------------------
+--
+-- An attachment's tables live in the one flat catalog under an internal key `db <US> name` (a byte
+-- no identifier holds unquoted), so lookups, writes and transactions carry them unchanged. Anything
+-- that works within one database's namespace runs on 'projectDb' (the attachment as an ordinary
+-- bare-named snapshot) and stores the result back with 'injectDb'.
+
+attachSep :: Char
+attachSep = '\x1F'
+
+attachKey :: Name -> Name -> Name
+attachKey db n = db ++ [attachSep] ++ n
+
+splitAttachKey :: Name -> Maybe (Name, Name)
+splitAttachKey k = case break (== attachSep) k of
+  (db, _ : n) -> Just (db, n)
+  _ -> Nothing
+
+isAttachedKey :: Name -> Bool
+isAttachedKey = (attachSep `elem`)
+
+-- | A table name as users see it (an attachment's table without its database).
+displayName :: Name -> Name
+displayName k = maybe k snd (splitAttachKey k)
+
+-- | The implicit (main + temp) tables only.
+implicitTables :: Snapshot -> M.Map Name Table
+implicitTables s = M.filterWithKey (\k _ -> not (isAttachedKey k)) (snTables s)
+
+-- | One attachment as a standalone snapshot with bare names.
+projectDb :: Name -> Snapshot -> Snapshot
+projectDb db s =
+  s
+    { snTables = M.fromList [(n, t {tblName = n}) | (k, t) <- M.toList (snTables s), Just (d, n) <- [splitAttachKey k], d == db]
+    , snViews = M.empty
+    , snSequences = M.empty
+    , snTypes = M.empty
+    }
+
+-- | Store a projected attachment back: its tables replace the attachment's, keyed.
+injectDb :: Name -> Snapshot -> Snapshot -> Snapshot
+injectDb db sub s =
+  let others = M.filterWithKey (\k _ -> maybe True ((/= db) . fst) (splitAttachKey k)) (snTables s)
+      mine = M.fromList [(attachKey db n, t {tblName = attachKey db n}) | (n, t) <- M.toList (snTables sub), not (isAttachedKey n)]
+   in s {snTables = M.union others mine}
 
 tableTypes :: Table -> [SqlType]
 tableTypes = map colType . tblColumns
@@ -161,7 +215,7 @@ relationTaken s n =
   M.member n (snTables s)
     || M.member n (snViews s)
     || M.member n (snSequences s)
-    || any (\t -> any (\i -> ixName i == n) (tblIndexes t)) (M.elems (snTables s))
+    || any (\t -> any (\i -> ixName i == n) (tblIndexes t)) (M.elems (implicitTables s))
 
 putTable :: Table -> Snapshot -> Snapshot
 putTable t s = s {snTables = M.insert (tblName t) t (snTables s)}
@@ -174,11 +228,11 @@ lookupTable s n = M.lookup n (snTables s)
 
 tableBindings :: Table -> Maybe Name -> [Binding]
 tableBindings t alias =
-  [ (binding [maybe (tblName t) id alias] (colName c) (colType c))
+  [ (binding [maybe (displayName (tblName t)) id alias] (colName c) (colType c))
       { bColl = if collatable (colType c) then collImplicit (Just (colCollation c)) else collNone
       , bWholeName = colName c
       , bWholeNotNull = colNotNull c
-      , bStats = fmap (\st -> st {stRel = [maybe (tblName t) id alias]}) (columnStat t i)
+      , bStats = fmap (\st -> st {stRel = [maybe (displayName (tblName t)) id alias]}) (columnStat t i)
       }
   | (i, c) <- zip [0 ..] (tblColumns t)
   ]

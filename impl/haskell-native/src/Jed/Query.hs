@@ -1055,10 +1055,17 @@ planFrom ctx from = case from of
         let refNode = fmap (\b -> let r' = eRows (enEst b) in leafNode ("CTE Scan " ++ name) "-" (Est r' r' noUnits {uOther = satMul r' costCteScanRow})) (plExplain (cdPlan cte))
         pure (Rel bs (\m sink -> runCte cte m sink) Nothing [label] refNode IS.empty)
         
-      _ | Just cat <- catalogRelation name, length qn == 1 || take 1 qn `elem` [["main"], ["temp"]] -> do
+      _ | [db, _] <- qn, db `notElem` ["main", "temp"], db `notElem` snAttached (qcSnapshot ctx) -> throwIO (undefinedTable ("database \"" ++ db ++ "\" is not attached"))
+      _ | Just cat <- catalogRelation name -> do
             let temp = take 1 qn == ["temp"] && length qn > 1
+                attached = case qn of
+                  [db, _] | db `notElem` ["main", "temp"] -> Just db
+                  _ -> Nothing
+                domain = case attached of
+                  Just db -> projectDb db (qcSnapshot ctx)
+                  Nothing -> (if temp then tempDomain else mainDomain) (qcSnapshot ctx)
             -- the qualifier picks the database: temp lists only the temp domain, main (or none) the rest
-            rowsAct <- cat ctx {qcSnapshot = (if temp then tempDomain else mainDomain) (qcSnapshot ctx), qcCatalogBase = Just (qcSnapshot ctx)}
+            rowsAct <- cat ctx {qcSnapshot = domain, qcCatalogBase = Just (qcSnapshot ctx)}
             let label = fromMaybe name alias
                 colsDef = catalogColumns name
                 names = cols ++ drop (length cols) (map fst colsDef)
@@ -1066,7 +1073,7 @@ planFrom ctx from = case from of
             rows0 <- rowsAct
             let n = fromIntegral (length rows0)
                 est = Est n n noUnits {uOther = n}
-                node = leafNode ("Catalog Scan " ++ name) ("db=" ++ (if temp then "temp" else "main")) est
+                node = leafNode ("Catalog Scan " ++ name) ("db=" ++ fromMaybe (if temp then "temp" else "main") attached) est
                 run m sink = do
                   let go [] = pure ()
                       go (row : rest) = do
@@ -1076,7 +1083,15 @@ planFrom ctx from = case from of
                         when continue (go rest)
                   go rows0
             pure (Rel [binding [label] nm ty | (nm, (_, ty)) <- zip names colsDef] run Nothing [label] (Just node) IS.empty)
-      _ | length qn > 1 && head qn `notElem` ["main", "temp"] -> throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
+      -- a table of an attached database, reached only by its qualifier (attached-databases.md §3)
+      _ | [db, _] <- qn, db `notElem` ["main", "temp"] -> case lookupTable (qcSnapshot ctx) (attachKey db name) of
+          Just t -> do
+            let label = fromMaybe name alias
+            when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
+            let names = cols ++ drop (length cols) (map colName (tblColumns t))
+                bs = [b {bName = n} | (b, n) <- zip (tableBindings t (Just label)) names]
+            pure (Rel bs (scanTable t) (Just (t, alias)) [label] Nothing IS.empty)
+          Nothing -> throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
       _ -> case lookupTable (qcSnapshot ctx) name of
         Just t | (take 1 qn == ["temp"] && length qn > 1 && not (tblTemp t)) || (take 1 qn == ["main"] && length qn > 1 && tblTemp t) ->
           throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
@@ -2217,7 +2232,7 @@ planMultiFrom ctx frame froms edgeSyn = do
     Nothing -> pure []
   let leafIn (rl, f) =
         let (kind, label) = case (relTable rl, f) of
-              (Just (t, _), _) -> (LBase, "Scan " ++ tblName t)
+              (Just (t, _), _) -> (LBase, "Scan " ++ displayName (tblName t))
               (_, FTable qn _ _) | M.member (last qn) (qcCtes ctx) -> (LCte, "CTE Scan " ++ last qn)
               (_, FTable qn _ _) | isJust (catalogRelation (last qn)), not (M.member (last qn) (snViews (qcSnapshot ctx))) -> (LCatalog, "Catalog Scan " ++ last qn)
               (_, FTable qn alias _) -> (LDerived, "Subquery " ++ fromMaybe (last qn) alias)
@@ -4243,8 +4258,8 @@ excluded sp p gs ge (lo, hi) =
 -- | The session-local temp domain's objects (temp-tables.md §3): temp tables, the sequences they own,
 -- and the views over them.
 tempDomain, mainDomain :: Snapshot -> Snapshot
-tempDomain snap = snap {snTables = M.filter tblTemp (snTables snap), snSequences = M.filter (seqTemp snap) (snSequences snap), snViews = M.filter (viewTemp snap) (snViews snap), snTypes = M.empty}
-mainDomain snap = snap {snTables = M.filter (not . tblTemp) (snTables snap), snSequences = M.filter (not . seqTemp snap) (snSequences snap), snViews = M.filter (not . viewTemp snap) (snViews snap)}
+tempDomain snap = snap {snTables = M.filter tblTemp (implicitTables snap), snSequences = M.filter (seqTemp snap) (snSequences snap), snViews = M.filter (viewTemp snap) (snViews snap), snTypes = M.empty}
+mainDomain snap = snap {snTables = M.filter (not . tblTemp) (implicitTables snap), snSequences = M.filter (not . seqTemp snap) (snSequences snap), snViews = M.filter (not . viewTemp snap) (snViews snap)}
 
 seqTemp :: Snapshot -> Sequence -> Bool
 seqTemp snap q = case seqOwner q of

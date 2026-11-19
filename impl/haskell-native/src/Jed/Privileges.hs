@@ -41,7 +41,7 @@ preflight env catalog snap stmt = do
   when (isDdl stmt && tempOnly && not (enAllowTempDdl env)) $ throwIO (sqlError "42501" "permission denied: temporary-table schema changes are disabled for this session")
   forM_ (needs catalog snap stmt) $ \(op, obj) ->
     unless (allowed env op obj) $
-      throwIO (sqlError "42501" ("permission denied for " ++ (if op == "execute" then "function " else "table ") ++ obj))
+      throwIO (sqlError "42501" ("permission denied for " ++ (if op == "execute" then "function " else "table ") ++ displayName obj))
 
 allowed :: Envelope -> String -> Name -> Bool
 allowed env op obj =
@@ -54,15 +54,19 @@ allowed env op obj =
 tempDdl :: Snapshot -> Statement -> Bool
 tempDdl snap st = case st of
   SCreateTable {} -> ctTemp st || take 1 (ctName st) == ["temp"] && length (ctName st) > 1
-  SDropTable names _ _ -> not (null names) && all (isTempTable . last) names
-  SCreateIndex {} -> isTempTable (last (ciTable st))
-  SAlterTable qn _ _ _ -> isTempTable (last qn) || isTempView (last qn)
+  SDropTable names _ _ -> not (null names) && all tempTarget names
+  SCreateIndex {} -> tempTarget (ciTable st)
+  SAlterTable qn _ _ _ -> tempTarget qn || (length qn == 1 && isTempView (last qn))
   SCreateView {} -> cvTemp st || take 1 (cvName st) == ["temp"] && length (cvName st) > 1
   SDropView names _ _ -> not (null names) && all (isTempView . last) names
   SDropIndex names _ _ -> not (null names) && all (\n -> any (\t -> tblTemp t && any ((== last n) . ixName) (tblIndexes t)) (M.elems (snTables snap))) names
   SDropSequence names _ _ -> not (null names) && all (\n -> maybe False (\q -> maybe False (isTempTable . fst) (seqOwner q)) (M.lookup (last n) (snSequences snap))) names
   _ -> False
   where
+    -- the qualifier decides: temp.x is temp DDL, main.x and an attachment's table are not
+    tempTarget qn = case qn of
+      [q, _] -> q == "temp"
+      _ -> isTempTable (last qn)
     isTempTable n = maybe False tblTemp (M.lookup n (snTables snap))
     isTempView n = not (M.member n (snTables snap)) && maybe False (\v -> viewFlags v .&. 4 /= 0) (M.lookup n (snViews snap))
 
@@ -110,9 +114,9 @@ needs catalog snap = stmtNeeds []
       SCreateTable {ctQuery = Just q} | ctWithData st -> stmtNeeds ctes q
       SCreateTable {ctQuery = Just _} -> []
       SCreateView {cvQuery = q} -> stmtNeeds ctes q
-      SInsert {} -> let xs = insertNeeds ctes st in xs ++ invokerWrite (last (insTable st)) False xs
-      SUpdate {} -> let xs = updateNeeds ctes st in xs ++ invokerWrite (last (updTable st)) True xs
-      SDelete {} -> let xs = deleteNeeds ctes st in xs ++ invokerWrite (last (delTable st)) True xs
+      SInsert {} -> let xs = insertNeeds ctes st in xs ++ invokerWrite (relKey (insTable st)) False xs
+      SUpdate {} -> let xs = updateNeeds ctes st in xs ++ invokerWrite (relKey (updTable st)) True xs
+      SDelete {} -> let xs = deleteNeeds ctes st in xs ++ invokerWrite (relKey (delTable st)) True xs
       -- a view that stops being security_invoker becomes a definer view: the altering session must
       -- pass the owner check (views.md §9)
       SAlterTable qn _ actions _
@@ -125,7 +129,7 @@ needs catalog snap = stmtNeeds []
 
     insertNeeds ctes st = case st of
       SInsert {} ->
-        let t = last (insTable st)
+        let t = relKey (insTable st)
             reads = case insConflict st of
               Just cf | not (null (cfColumns cf)) || isJust (cfConstraint cf) -> True
               _ -> False
@@ -140,7 +144,7 @@ needs catalog snap = stmtNeeds []
       _ -> []
     updateNeeds ctes st = case st of
       SUpdate {} ->
-        let t = last (updTable st)
+        let t = relKey (updTable st)
             reads = maybe False readsColumn (updWhere st) || any (readsColumn . snd) (updAssignments st) || maybe False (any (readsColumn . itemExpr) . retItems) (updReturning st)
          in [("update", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (updFrom st) ++ concatMap (exprNeeds ctes . snd) (updAssignments st) ++ maybeNeeds ctes (updWhere st)
@@ -148,7 +152,7 @@ needs catalog snap = stmtNeeds []
       _ -> []
     deleteNeeds ctes st = case st of
       SDelete {} ->
-        let t = last (delTable st)
+        let t = relKey (delTable st)
             reads = maybe False readsColumn (delWhere st) || maybe False (any (readsColumn . itemExpr) . retItems) (delReturning st)
          in [("delete", t)] ++ [("select", t) | reads]
               ++ concatMap (fromNeeds ctes) (delUsing st) ++ maybeNeeds ctes (delWhere st) ++ returningNeeds ctes (delReturning st)
@@ -156,7 +160,7 @@ needs catalog snap = stmtNeeds []
       _ -> []
     otherNeeds ctes st = case st of
       SMerge {} ->
-        let t = last (mrgTable st)
+        let t = relKey (mrgTable st)
             kinds = [k | w <- mrgWhens st, k <- case mwAction w of "update" -> ["update"]; "delete" -> ["delete"]; "insert" -> ["insert"]; _ -> []]
          in [(k, t) | k <- dedupe kinds] ++ [("select", t)] ++ fromNeeds ctes (mrgSource st) ++ exprNeeds ctes (mrgOn st)
               ++ concat [maybeNeeds ctes (mwCondition w) ++ concatMap (exprNeeds ctes . snd) (mwAssignments w) | w <- mrgWhens st]
@@ -164,6 +168,13 @@ needs catalog snap = stmtNeeds []
               ++ (if any ((== "insert") . mwAction) (mrgWhens st) then viewDefaultNeeds t Nothing else [])
               ++ viewDefaultNeeds t (Just [c | w <- mrgWhens st, (c, Default) <- mwAssignments w])
       SAnalyze qn _ -> [("select", last qn) | isRelation (last qn)]
+      -- REINDEX TABLE / INDEX reads the target table
+      SReindex "table" (Just qn) _ -> [("select", relKey qn) | isRelation (relKey qn)]
+      SReindex "index" (Just qn) _ ->
+        let owner = case qn of
+              [db, n] | db `notElem` ["main", "temp"] -> [tblName t | (k, t) <- M.toList (snTables snap), take (length db + 1) k == attachKey db "", any ((== n) . ixName) (tblIndexes t)]
+              _ -> [tblName t | t <- M.elems (implicitTables snap), any ((== last qn) . ixName) (tblIndexes t)]
+         in [("select", o) | o <- take 1 owner]
       _ -> []
 
     -- the catalog expressions a write makes the engine evaluate (session.md §5.3)
@@ -241,6 +252,8 @@ needs catalog snap = stmtNeeds []
     fromNeeds ctes f = case f of
       FTable qn _ _
         | length qn == 1 && last qn `elem` ctes -> []
+        -- an attached database's table: a relation under its key, never a view
+        | [db, n0] <- qn, db `notElem` ["main", "temp"] -> [("select", attachKey db n0) | isRelation (attachKey db n0)]
         | otherwise ->
             let n = last qn
              in [("select", n) | isRelation n] ++ case M.lookup n (snViews snap) of
@@ -260,6 +273,9 @@ needs catalog snap = stmtNeeds []
         where
           colNeeds c = concat [exprNeeds ctes x | Just b <- [jcOnEmpty c, jcOnError c], Just x <- [jbValue b]] ++ concatMap colNeeds (jcChildren c)
 
+    relKey qn = case qn of
+      [db, n0] | db `notElem` ["main", "temp"] -> attachKey db n0
+      _ -> last qn
     maybeNeeds ctes = maybe [] (exprNeeds ctes)
     exprsNeeds ctes = concatMap (exprNeeds ctes)
 

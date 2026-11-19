@@ -65,11 +65,12 @@ data TxState = TxState
   , txReadOnly :: IORef Bool
   , txFailed :: IORef Bool
   , txSavepoints :: IORef [(Name, Snapshot)]
+  , txSavepointSeqs :: IORef [SeqHistory] -- ^ the currval/lastval history at each savepoint (transactions.md §11)
   , txSeqHistory :: IORef SeqHistory -- ^ the session's currval/lastval history
   }
 
 newTxState :: IO TxState
-newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef (M.empty, Nothing)
+newTxState = TxState <$> newIORef Nothing <*> newIORef False <*> newIORef False <*> newIORef [] <*> newIORef [] <*> newIORef (M.empty, Nothing)
 
 pageSizeDefault :: Int
 pageSizeDefault = 8192
@@ -114,18 +115,40 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         pure (ExecResult (plNames p) (plTypes p) rows, base)
       SExplain inner analyze verbose costs lane -> explain (\c -> runSt c base) ctx base inner analyze verbose costs lane
       SCreateTable {ctQuery = Just _} -> createTableAs ctx base st0
-      SCreateTable {} -> (,) noRows <$> createTable ctx base st0
-      SDropTable names ifExists cascade -> (,) noRows <$> dropTables base names ifExists cascade
+      SCreateTable {} -> scoped ctx (ctName st0) $ \c sn qn -> do
+        forM_ (attachedOf base (ctName st0)) $ \_ -> do
+          when (ctTemp st0) $ throwIO (syntaxError "cannot create temporary relation in non-temporary database")
+          unless (relationTaken sn (last qn) && ctIfNotExists st0) $ attachmentTableNarrowings base st0
+        createTable c sn st0 {ctName = qn}
+      SDropTable names ifExists cascade -> foldScoped ctx names $ \sn qns -> dropTables sn qns ifExists cascade
       SInsert {} -> insert ctx base st0 >>= stale base
       SUpdate {} -> update ctx base st0 >>= stale base
       SDelete {} -> delete ctx base st0 >>= stale base
       SMerge {} -> merge ctx base st0 >>= stale base
       SWith recursive ctes primary -> withStatement ctx base recursive ctes primary >>= stale base
-      SCreateIndex {} -> (,) noRows <$> createIndex ctx base st0
-      SAlterTable qn ifExists actions viewOnly -> do
-        checkQualifier base qn
-        (,) noRows <$> alterTable ctx base (last qn) ifExists actions viewOnly
-      SCreateView {} -> (,) noRows <$> createView ctx base st0
+      SCreateIndex {} -> scoped ctx (ciTable st0) $ \c sn qn -> do
+        forM_ (attachedOf base (ciTable st0)) $ \_ -> when (ciMethod st0 /= "btree") $
+          throwIO (featureNotSupported ("access method " ++ ciMethod st0 ++ " is not supported on an attached database's table"))
+        createIndex c sn st0 {ciTable = qn}
+      SAlterTable qn0 ifExists actions viewOnly -> do
+       let addsKind k = any (\a -> aaAction a == "add_constraint" && fmap conKind (aaConstraint a) == Just k) actions
+           targetTemp = case qn0 of
+             [q, _] -> q == "temp"
+             _ -> maybe False tblTemp (lookupTable base (last qn0))
+       when (targetTemp && addsKind "exclude") $ throwIO (featureNotSupported "EXCLUDE constraints on temporary tables are not supported")
+       forM_ (attachedOf base qn0) $ \_ -> do
+         let no what = throwIO (featureNotSupported (what ++ " is not supported on an attached database's table"))
+         when (addsKind "foreign_key") $ no "FOREIGN KEY"
+         when (addsKind "exclude") $ no "EXCLUDE"
+         forM_ [d | a <- actions, aaAction a == "add_column", Just d <- [aaColumn a]] $ \d ->
+           attachmentTableNarrowings base (SCreateTable [] False False [d] [] Nothing [] Nothing True)
+       scoped ctx qn0 $ \c sn qn -> do
+        checkQualifier sn qn
+        alterTable c sn (last qn) ifExists actions viewOnly
+      SCreateView {cvName = qn} | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a view in an attached database is not supported")
+      SCreateView {} -> scoped ctx [] $ \c sn _ -> createView c sn st0
+      SCreateSequence qn _ _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a sequence in an attached database is not supported")
+      SCreateType qn _ | Just _ <- attachedOf base qn -> throwIO (featureNotSupported "a type in an attached database is not supported")
       SCreateSequence qn ine opts -> (,) noRows <$> createSequence ctx base (last qn) ine opts
       SAlterSequence qn ie newName opts -> (,) noRows <$> alterSequence ctx base (last qn) ie newName opts
       SDropSequence names ie cascade -> (,) noRows <$> dropSequences base (map last names) ie cascade
@@ -134,17 +157,36 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         (,) noRows <$> dropViews base (map last names) ifExists cascade
       SCreateType qn fields -> (,) noRows <$> createType ctx base (last qn) fields
       SDropType names ifExists cascade -> (,) noRows <$> dropTypes base (map last names) ifExists cascade
-      SDropIndex names ifExists cascade -> (,) noRows <$> dropIndexes base names ifExists cascade
-      SAnalyze qn cols -> (,) noRows <$> analyzeTable ctx base qn cols
+      SDropIndex names ifExists cascade -> foldScoped ctx names $ \sn qns -> dropIndexes sn qns ifExists cascade
+      SAnalyze qn0 cols -> scoped ctx qn0 $ \c sn qn -> analyzeTable c sn qn cols
       SReindex target name conc -> do
         inBlock <- isJust <$> readIORef (txWorking tx)
         when inBlock $ do
           when conc $ throwIO (sqlError "25001" "REINDEX CONCURRENTLY cannot run inside a transaction block")
           when (target `elem` ["database", "system"]) $ throwIO (sqlError "25001" ("REINDEX " ++ (if target == "system" then "SYSTEM" else "DATABASE") ++ " cannot run inside a transaction block"))
-        (,) noRows <$> reindex ctx base target name conc
+        case (target, name) of
+          ("database", Just [db]) | Just _ <- attachedOf base [db, ""] -> scoped ctx [db, ""] $ \c sn _ -> reindex c sn target Nothing conc
+          ("database", _) -> scoped ctx [] $ \c sn _ -> reindex c sn target name conc
+          (_, Just qn0) | target `elem` ["table", "index"] -> scoped ctx qn0 $ \c sn qn -> do
+            when (target == "table") $ checkQualifier sn qn
+            reindex c sn target (Just qn) conc
+          _ -> (,) noRows <$> reindex ctx base target name conc
       _ -> throwIO (featureNotSupported "statement is not implemented yet")
     noRows = ExecResult [] [] []
     stale b (res, snap') = (,) res <$> markStale b snap'
+    -- a statement within one database's namespace (attached-databases.md §3): an attachment's
+    -- object runs on that attachment alone (its qualifier dropped), anything else on the implicit
+    -- databases with every attachment out of sight
+    scoped c0 qn act = do
+      sn' <- inScope (qcSnapshot c0) qn (\sn q -> act c0 {qcSnapshot = sn} sn q)
+      pure (noRows, sn')
+    foldScoped c0 names act = do
+      let base0 = qcSnapshot c0
+          groups = foldr (\qn acc -> case acc of
+            ((k, qs) : rest) | k == attachedOf base0 qn -> (k, qn : qs) : rest
+            _ -> (attachedOf base0 qn, [qn]) : acc) [] names
+      sn' <- foldM (\sn (_, qns) -> inScope sn (head qns) (\sn1 _ -> act sn1 (map (scopeName sn) qns))) base0 groups
+      pure (noRows, sn')
 
 -- | A WITH with data-modifying parts (writable-cte.md): data-modifying CTEs run first, in list
 -- order, each to completion on the working snapshot, their RETURNING rows buffered; query CTEs and
@@ -281,6 +323,7 @@ writes = \case
   SCreateType {} -> True
   SDropType {} -> True
   SAnalyze {} -> True
+  SReindex {} -> True
   SWith _ _ b -> writes b
   _ -> False
 
@@ -297,6 +340,7 @@ transaction committed tx action name ro = do
       writeIORef (txReadOnly tx) ro
       writeIORef (txFailed tx) False
       writeIORef (txSavepoints tx) []
+      writeIORef (txSavepointSeqs tx) []
       pure noRows
     "commit" -> do
       failed <- readIORef (txFailed tx)
@@ -316,6 +360,8 @@ transaction committed tx action name ro = do
         failed <- readIORef (txFailed tx)
         when failed $ throwIO (sqlError "25P02" "current transaction is aborted, commands ignored until end of transaction block")
         modifyIORef' (txSavepoints tx) (++ [(fromMaybe "" name, s)])
+        h <- readIORef (txSeqHistory tx)
+        modifyIORef' (txSavepointSeqs tx) (++ [h])
         pure noRows
     "release" -> case working of
       Nothing -> throwIO (sqlError "25P01" "RELEASE SAVEPOINT can only be used in transaction blocks")
@@ -328,7 +374,7 @@ transaction committed tx action name ro = do
             -- an unknown savepoint aborts the block
             writeIORef (txFailed tx) True
             throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
-          Just i -> writeIORef (txSavepoints tx) (take i sps) >> pure noRows
+          Just i -> writeIORef (txSavepoints tx) (take i sps) >> modifyIORef' (txSavepointSeqs tx) (take i) >> pure noRows
     "rollback_to" -> case working of
       Nothing -> throwIO (sqlError "25P01" "ROLLBACK TO SAVEPOINT can only be used in transaction blocks")
       Just _ -> do
@@ -339,6 +385,9 @@ transaction committed tx action name ro = do
             throwIO (sqlError "3B001" ("savepoint \"" ++ fromMaybe "" name ++ "\" does not exist"))
           Just i -> do
             writeIORef (txSavepoints tx) (take (i + 1) sps)
+            hs <- readIORef (txSavepointSeqs tx)
+            when (i < length hs) $ writeIORef (txSeqHistory tx) (hs !! i)
+            writeIORef (txSavepointSeqs tx) (take (i + 1) hs)
             writeIORef (txWorking tx) (Just (snd (sps !! i)))
             writeIORef (txFailed tx) False
             pure noRows
@@ -350,6 +399,7 @@ transaction committed tx action name ro = do
       writeIORef (txReadOnly tx) False
       writeIORef (txFailed tx) False
       writeIORef (txSavepoints tx) []
+      writeIORef (txSavepointSeqs tx) []
       pure noRows
     lastIndex n sps = case [i | (i, (m, _)) <- zip [0 ..] sps, m == n] of
       [] -> Nothing
@@ -519,6 +569,15 @@ createTableAs :: QCtx -> Snapshot -> Statement -> IO (ExecResult, Snapshot)
 createTableAs ctx snap st = do
   let name = last (ctName st)
       Just q = ctQuery st
+  -- a target in an attached database: named in its own namespace, stored under its key
+  case ctName st of
+    [db, _] | db `notElem` ["main", "temp"], db `notElem` snAttached snap -> throwIO (undefinedTable ("database \"" ++ db ++ "\" is not attached"))
+    _ -> pure ()
+  let attached = attachedOf snap (ctName st)
+      nameSnap = maybe snap (`projectDb` snap) attached
+      key = maybe name (`attachKey` name) attached
+      target = ctName st
+  when (isJust attached && ctTemp st) $ throwIO (syntaxError "cannot create temporary relation in non-temporary database")
   when (take 4 name == "jed_") $ throwIO (sqlError "42939" ("relation name \"" ++ name ++ "\" is reserved"))
   let writable = case q of
         SWith _ ctes _ -> any (dmlBody . cteBody) ctes
@@ -526,7 +585,7 @@ createTableAs ctx snap st = do
   -- 3. the query's analysis (its errors come before the name check); a data-modifying WITH is the
   -- statement's writable WITH (§1), run here with its body as the primary
   (p, preRun) <-
-    if writable && ctWithData st && not (relationTaken snap name)
+    if writable && ctWithData st && not (relationTaken nameSnap name)
       then do
         let SWith rec' ctes body = q
         ((res, w), node) <- withStatementE (fmap (const False) (qcProbes ctx)) ctx snap rec' ctes body
@@ -544,7 +603,7 @@ createTableAs ctx snap st = do
           inits <- newIORef []
           p0 <- planStatement ctx {qcInits = inits} q
           pure (p0, Nothing)
-  if relationTaken snap name
+  if relationTaken nameSnap name
     then if ctIfNotExists st then pure (ExecResult [] [] [], snap) else throwIO (sqlError "42P07" ("relation \"" ++ name ++ "\" already exists"))
     else do
       -- 5. the columns
@@ -564,16 +623,16 @@ createTableAs ctx snap st = do
         when (tKind t == KJsonpath || (tKind t == KArray && fmap tKind (tElement t) `elem` [Just KArray, Just KRange])) $ throwIO (featureNotSupported ("column type " ++ typeName t ++ " is not supported"))
         pure (Column n t False Nothing 0 (fromMaybe "C" (cName c)) Nothing)
       isTemp <- createsTemp st
-      let t = Table name cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st)
+      let t = Table key cols [] [] (emptyTree pageSizeDefault (tableCodec (map colType cols) [])) 0 [] [] [] M.empty isTemp (onCommitCode st)
       let snap1 = putTable t (maybe snap snd preRun)
       if not (ctWithData st)
         then pure (ExecResult [] [] [], snap1)
         else writeIORef (mAffected (qcMeter ctx)) 0 >> case preRun of
          Just (rows, _) -> do
-          let ins = SInsert [name] [] [] Nothing False Nothing Nothing Nothing Nothing
+          let ins = SInsert target [] [] Nothing False Nothing Nothing Nothing Nothing
           insertWith ctx {qcSnapshot = snap1} snap1 (tableScope t) t ins (\emit -> mapM_ emit rows)
          Nothing -> do
-          (_, snap2) <- insert ctx {qcSnapshot = snap1} snap1 (SInsert [name] [] [] (Just q) False Nothing Nothing Nothing Nothing)
+          (_, snap2) <- insert ctx {qcSnapshot = snap1} snap1 (SInsert target [] [] (Just q) False Nothing Nothing Nothing Nothing)
           pure (ExecResult [] [] [], snap2)
 
 storable :: SqlType -> IO ()
@@ -953,7 +1012,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         "security_invoker" -> v {viewFlags = viewFlags v .&. complement 2}
         _ -> v
       _ -> throwIO (sqlError "42809" ("\"" ++ name ++ "\" is a view"))
-    colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t c)
+    colIdx t c = maybe (throwIO (undefinedColumn ("column \"" ++ c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" does not exist"))) pure (tableColumnIndex t c)
     viewsOn snap t = [v | v <- M.elems (snViews snap), (0, tblName t) `elem` viewDeps v]
     -- the views that reference column i of t (views.md §6): those whose body, with the column gone
     -- (and its alias-list entries removed), no longer plans to the same output columns
@@ -1375,7 +1434,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                 _ -> Nothing
             schemaSnap = (if tblTemp t then tempDomain else mainDomain) snap
             n = fromMaybe (head [cand | k <- [0 :: Int ..], let cand = objectName (tblName t) ref ("check" ++ (if k == 0 then "" else show k)), cand `notElem` map chkName (tblChecks t), not (any (any ((== cand) . chkName) . tblChecks) (M.elems (snTables schemaSnap)))]) (conName c)
-        when (n `elem` map chkName (tblChecks t)) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ tblName t ++ "\" already exists"))
+        when (n `elem` map chkName (tblChecks t)) $ throwIO (sqlError "42710" ("constraint \"" ++ n ++ "\" for relation \"" ++ displayName (tblName t) ++ "\" already exists"))
         let _ = snap
         pure t {tblChecks = sortOn (encode . chkName) (tblChecks t ++ [Check n txt e])}
       _ -> pure t
@@ -1385,7 +1444,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
       let types = map colType cols'
           t0 = t {tblColumns = cols', tblPrimaryKey = pk', tblRows = emptyTree pageSizeDefault (tableCodec types pk'), tblNextRowId = if null pk' then 0 else tblNextRowId t}
       newRows <- mapM f rows
-      forM_ newRows $ \vs -> forM_ (zip cols' vs) $ \(c, v) -> when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ tblName t ++ "\" contains null values"))
+      forM_ newRows $ \vs -> forM_ (zip cols' vs) $ \(c, v) -> when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" contains null values"))
       (tree, nextId) <- foldM (\(tr, rid) vs -> do
           key <- either throwIO pure (storageKey t0 vs rid)
           when (isJust (treeGet tr key)) $ throwIO (sqlError "23505" ("could not create unique index \"" ++ primaryKeyName (tblName t) ++ "\""))
@@ -1466,7 +1525,7 @@ data TScope = TScope
   }
 
 tableScope :: Table -> TScope
-tableScope t = TScope t (tblName t) (map colName (tblColumns t)) (\_ a -> pure (tableBindings t a, IM.empty)) (\_ -> pure []) Nothing
+tableScope t = TScope t (displayName (tblName t)) (map colName (tblColumns t)) (\_ a -> pure (tableBindings t a, IM.empty)) (\_ -> pure []) Nothing
 
 viewTScope :: VTarget -> TScope
 viewTScope vt =
@@ -1879,6 +1938,9 @@ dropTypes snap0 names ifExists cascade = foldM one snap0 names
 tableOf :: Snapshot -> QName -> IO Table
 tableOf snap qn
   | last qn `elem` catalogNames = throwIO (sqlError "42809" ("cannot modify system relation \"" ++ last qn ++ "\""))
+  | Just db <- attachedOf snap qn = case lookupTable snap (attachKey db (last qn)) of
+      Just t -> pure t
+      Nothing -> throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
   | length qn > 1 && head qn `notElem` ["main", "temp"] = throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
   | otherwise = case lookupTable snap (last qn) of
       Just t
@@ -1902,6 +1964,8 @@ insert ctx snap st = do
   case mv of
     Nothing -> do
       t <- tableOf snap (insTable st)
+      when (isAttachedKey (tblName t) && isJust (insConflict st)) $
+        throwIO (featureNotSupported "ON CONFLICT is not supported on an attached database's table")
       candidates <- insertSource ctx t st []
       insertWith ctx snap (tableScope t) t st candidates
     Just vt -> do
@@ -1933,7 +1997,7 @@ insertSource ctx t st viewDefs = do
   when (insDefaults st && (not (null (insColumns st)) || isJust (insOverriding st))) $ throwIO (syntaxError "DEFAULT VALUES cannot have a column list")
   targets <- if null (insColumns st) then pure [0 .. length (tblColumns t) - 1] else forM (insColumns st) $ \n -> case tableColumnIndex t n of
     Just i -> pure i
-    Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))
+    Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" does not exist"))
   when (length (nub targets) /= length targets) $ throwIO (sqlError "42701" "column specified more than once")
   frame <- newFrame
   r <- newResolver (qcArgs ctx) [] frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
@@ -2102,7 +2166,7 @@ newUpsert ctx sc t st cf fns check = do
   let r = r0 {rVirtual = IM.union virt0 (IM.mapKeys (+ length bs0) exVirt)}
   when (label == "excluded") $ mapM_ ambiguousExcluded (map snd (cfAssignments cf) ++ maybe [] pure (cfWhere cf))
   assigns <- foldM (\acc (n, e) -> do
-      i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))) pure (tableColumnIndex t n)
+      i <- maybe (throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" does not exist"))) pure (tableColumnIndex t n)
       when (i `elem` map fst acc) $ throwIO (syntaxError ("multiple assignments to same column \"" ++ n ++ "\""))
       let c = cols !! i
           isDefault = case e of
@@ -2138,7 +2202,7 @@ chooseArbiters ctx sc t st cf
         then pure [Nothing]
         else case [ix | ix <- tblIndexes t, ixUnique ix, ixConstraint ix, ixName ix == cn] of
           (ix : _) -> pure [Just ix]
-          [] -> throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ tblName t ++ "\" does not exist"))
+          [] -> throwIO (sqlError "42704" ("constraint \"" ++ cn ++ "\" for table \"" ++ displayName (tblName t) ++ "\" does not exist"))
   | otherwise = do
       -- through a view, every name is a view column (42703) before any leads to an expression (42P10)
       viewIdx <- forM (tsView sc) $ \vt -> do
@@ -2351,7 +2415,7 @@ insertRowK ctx fns t vals = do
   guard m
   validateRow ctx t vals
   key <- either throwIO pure (storageKey t vals (tblNextRowId t))
-  when (isJust (treeGet (tblRows t) key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
+  when (isJust (treeGet (tblRows t) key)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ displayName (tblName t) ++ "_pkey\""))
   ixs <- forM (zip fns (tblIndexes t)) $ \(fn, ix) -> indexInsert fn ix vals key
   row <- planRow (Just m) pageSizeDefault key vals Nothing Nothing (tblPrimaryKey t)
   tree' <- either throwIO pure (treePut (tblRows t) (Entry key row))
@@ -2360,7 +2424,7 @@ insertRowK ctx fns t vals = do
 validateRow :: QCtx -> Table -> [Value] -> IO ()
 validateRow ctx t vals = do
   forM_ (zip (tblColumns t) vals) $ \(c, v) ->
-    when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("null value in column \"" ++ colName c ++ "\" of relation \"" ++ tblName t ++ "\" violates not-null constraint"))
+    when (colNotNull c && isNull v) $ throwIO (sqlError "23502" ("null value in column \"" ++ colName c ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" violates not-null constraint"))
   unless (null (tblChecks t)) $ do
     frame <- newFrame
     r <- newResolver [] (tableBindings t Nothing) frame Nothing (queryHooks ctx) (Just (qcMeter ctx))
@@ -2368,7 +2432,7 @@ validateRow ctx t vals = do
     forM_ (tblChecks t) $ \c -> do
       e <- resolve r (chkExpr c) (Just tBool)
       v <- exRun e (qcMeter ctx)
-      when (not (isNull v) && not (boolOf v)) $ throwIO (sqlError "23514" ("new row for relation \"" ++ tblName t ++ "\" violates check constraint \"" ++ chkName c ++ "\""))
+      when (not (isNull v) && not (boolOf v)) $ throwIO (sqlError "23514" ("new row for relation \"" ++ displayName (tblName t) ++ "\" violates check constraint \"" ++ chkName c ++ "\""))
 
 -- | An index entry builder: the entry key (ordered slots, then the storage key) and, for a unique
 -- index whose key holds no NULL, the slot prefix that must not repeat. Nothing for a row a
@@ -2660,6 +2724,46 @@ immutableCheck r what e0 = go e0
         _ -> pure ()
       mapM_ go (children ex)
 
+-- Attached databases (attached-databases.md) ------------------------------------------------------
+
+-- | The attached database a qualified name names; an unknown qualifier is 42P01.
+attachedOf :: Snapshot -> QName -> Maybe Name
+attachedOf snap qn = case qn of
+  [db, _] | db `notElem` ["main", "temp"], db `elem` snAttached snap -> Just db
+  _ -> Nothing
+
+-- | A name as its own database sees it.
+scopeName :: Snapshot -> QName -> QName
+scopeName snap qn = maybe qn (const [last qn]) (attachedOf snap qn)
+
+-- | Run a single-database action: on the projected attachment, or on the implicit databases.
+inScope :: Snapshot -> QName -> (Snapshot -> QName -> IO Snapshot) -> IO Snapshot
+inScope snap qn act = case qn of
+  [db, _] | db `notElem` ["main", "temp"], db `notElem` snAttached snap -> throwIO (undefinedTable ("database \"" ++ db ++ "\" is not attached"))
+  _ -> case attachedOf snap qn of
+    Just db -> do
+      sub <- act (projectDb db snap) [last qn]
+      pure (injectDb db sub snap)
+    Nothing -> do
+      let attachedTables = M.filterWithKey (\k _ -> isAttachedKey k) (snTables snap)
+      sub <- act snap {snTables = implicitTables snap} qn
+      pure sub {snTables = M.union (snTables sub) attachedTables}
+
+-- | The v1 narrowings of a table in an attached database (attached-databases.md §11): 0A000.
+attachmentTableNarrowings :: Snapshot -> Statement -> IO ()
+attachmentTableNarrowings snap st = do
+  let no what = throwIO (featureNotSupported (what ++ " is not supported on an attached database's table"))
+      defs = ctColumns st
+      cons = ctConstraints st ++ concatMap cdConstraints defs
+  forM_ defs $ \d -> do
+    when (tnName (cdType d) `elem` ["serial", "bigserial", "smallserial", "serial2", "serial4", "serial8"]) $ no "a serial column"
+    when (isJust (cdIdentity d)) $ no "an identity column"
+    when (isJust (cdCollation d)) $ no "COLLATE"
+    when (M.member (tnName (cdType d)) (snTypes snap)) $ no "a composite-typed column"
+  forM_ cons $ \c -> do
+    when (conKind c == "foreign_key") $ no "FOREIGN KEY"
+    when (conKind c == "exclude") $ no "EXCLUDE"
+
 -- Temporary tables (temp-tables.md) ----------------------------------------------------------------
 
 -- | A qualified name must name its database's object: temp.x a temp relation, main.x a persistent
@@ -2906,7 +3010,7 @@ dropIndexes snap0 names ifExists cascade = foldM one snap0 (map last names)
          | otherwise -> throwIO (sqlError "42704" ("index \"" ++ n ++ "\" does not exist"))
       (t : _) -> do
         when (any (\ix -> ixName ix == n && ixConstraint ix) (tblIndexes t)) $
-          throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because constraint " ++ n ++ " on table " ++ tblName t ++ " requires it"))
+          throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because constraint " ++ n ++ " on table " ++ displayName (tblName t) ++ " requires it"))
         let deps = fksOnIndex snap t n
         when (not (null deps) && not cascade) $
           throwIO (sqlError "2BP01" ("cannot drop index " ++ n ++ " because other objects depend on it"))
@@ -3087,7 +3191,7 @@ planUpdate ctx snap st0 = do
   let r = tgResolver tg
   targets <- forM (updAssignments st) $ \(n, e) -> case tableColumnIndex t n of
     Just i -> pure (i, e)
-    Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ tblName t ++ "\" does not exist"))
+    Nothing -> throwIO (undefinedColumn ("column \"" ++ n ++ "\" of relation \"" ++ displayName (tblName t) ++ "\" does not exist"))
   forM_ (zip [0 :: Int ..] targets) $ \(k, (i, _)) -> when (i `elem` map fst (take k targets)) $ throwIO (sqlError "42701" ("multiple assignments to same column \"" ++ colName (cols !! i) ++ "\""))
   assigns <- forM targets $ \(i, e) -> do
     let c = cols !! i
@@ -3120,7 +3224,7 @@ mutationNode ctx sc tg ret label detail = do
       pure (IS.union a (IS.map (`mod` max 1 n) b))
   let k = IS.size (IS.filter (< n) tch)
       scanE = if contradiction then emptyEst else scanEstimate t preds c
-      scan = leafNode ("Scan " ++ tblName t) (candidateDetail c ++ (if k > 0 then "; touched=" ++ show k else "")) scanE
+      scan = leafNode ("Scan " ++ displayName (tblName t)) (candidateDetail c ++ (if k > 0 then "; touched=" ++ show k else "")) scanE
       top = case tgPred tg of
         Nothing -> scan
         Just w ->
@@ -3182,7 +3286,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
     key <- if null (tblPrimaryKey t) then pure (eKey e) else either throwIO pure (storageKey t vals' 0)
     validateRow ctx t vals'
     repl <- readIORef replRef
-    when (M.member key repl) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
+    when (M.member key repl) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ displayName (tblName t) ++ "_pkey\""))
     cs <- stageIndexChanges fns (Just (vals, eKey e)) (Just (vals', key))
     modifyIORef' changesRef (cs :)
     modifyIORef' pairsRef ((vals, vals') :)
@@ -3197,7 +3301,7 @@ updateCore ctx run snap t source assigned0 compute check ret = do
   forM_ order $ \k -> do
     let entry = repl M.! k
     tr <- readIORef treeRef
-    when (isJust (treeGet tr k)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ tblName t ++ "_pkey\""))
+    when (isJust (treeGet tr k)) $ throwIO (sqlError "23505" ("duplicate key value violates unique constraint \"" ++ displayName (tblName t) ++ "_pkey\""))
     tr' <- either throwIO pure (treePut tr entry)
     writeIORef treeRef tr'
     ph <- readIORef physRef
@@ -3234,6 +3338,7 @@ reindex ctx snap target name conc = case target of
     let n = maybe "" last name
         owners = [(t, ix) | t <- M.elems (snTables snap), ix <- tblIndexes t, ixName ix == n]
     case owners of
+      ((t, _) : _) | Just [q, _] <- name, tblTemp t /= (q == "temp") -> throwIO (undefinedTable ("relation \"" ++ q ++ "." ++ n ++ "\" does not exist"))
       ((t, ix) : _) -> do
         ix' <- buildIndex ctx t ix {ixTree = emptyTree pageSizeDefault indexCodec}
         pure (putTable t {tblIndexes = [if ixName i == n then ix' else i | i <- tblIndexes t]} snap)
@@ -3637,18 +3742,18 @@ mergeRun explainOnly ctx0 snap st = do
           probeEst = repeatE (snd (foldl1 (\a b -> if estCost (snd b) < estCost (snd a) then b else a) scored))
           scanRep = repeatE (scanEstimate t preds probe)
           outerDetail = unwords [if w == "join" then "outer" else w | w <- words (candidateDetail probe {cSibling = False})]
-          scanNode = leafNode ("Scan " ++ tname) (outerDetail ++ touchedNote) scanRep
+          scanNode = leafNode ("Scan " ++ displayName tname) (outerDetail ++ touchedNote) scanRep
           (_, hashU, mRows) = loopUnits sEst
           onNote = "on:conjuncts=" ++ show (length (conjunctsOf onE))
           onVerbose = "on=" ++ andChainSpell (conjunctsOf onE)
           loop
             | useHash =
                 let keysNote = "left; keys=" ++ show (length hashKeys) ++ "; "
-                 in (ENode "Hash Join" (keysNote ++ onNote) (Est mRows mRows hashU) [sourceNode, leafNode ("Scan " ++ tname) ("Full scan" ++ touchedNote) (scanEstimate t preds fullScan)]) {enVerbose = Just (keysNote ++ onVerbose)}
+                 in (ENode "Hash Join" (keysNote ++ onNote) (Est mRows mRows hashU) [sourceNode, leafNode ("Scan " ++ displayName tname) ("Full scan" ++ touchedNote) (scanEstimate t preds fullScan)]) {enVerbose = Just (keysNote ++ onVerbose)}
             | otherwise = (ENode "Nested Loop" ("left; " ++ onNote) (Est (eRows probeEst) (eLogical probeEst) (addUnits sEst' (eUnits probeEst))) [sourceNode, scanNode]) {enVerbose = Just ("left; " ++ onVerbose)}
           sEst' = eUnits sEst
           scanE = scanEstimate t preds sourceScan
-          scanLeaf = leafNode ("Scan " ++ tname) (candidateDetail sourceScan ++ touchedNote) scanE
+          scanLeaf = leafNode ("Scan " ++ displayName tname) (candidateDetail sourceScan ++ touchedNote) scanE
           (fullE, fullNode) = case sourceFilterEst of
             Nothing -> (scanE, scanLeaf)
             Just (w, fe) -> (fe, ENode "Filter" ("conjuncts=" ++ show (length (conjunctsOf w))) fe [scanLeaf])

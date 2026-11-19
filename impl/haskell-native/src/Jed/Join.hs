@@ -398,7 +398,7 @@ relationNode env tch l acc est =
    in case liBase (lIn l) of
         Just t ->
           let base = candidateDetail (acCand acc) ++ (if touchedN > 0 then "; touched=" ++ show touchedN else "")
-           in (leafNode ("Scan " ++ tblName t) (base ++ pushedNote) est) {enVerbose = Just (base ++ pushedVerbose)}
+           in (leafNode ("Scan " ++ displayName (tblName t)) (base ++ pushedNote) est) {enVerbose = Just (base ++ pushedVerbose)}
         Nothing ->
           let detailWith f = case (lPushed l, liKind (lIn l), liBody (lIn l)) of
                 ([], LCatalog, Just b) -> enDetail b

@@ -73,13 +73,15 @@ runFile verbose file = do
         putStrLn ("FAIL " ++ file ++ ": " ++ e)
         pure (FileResult 0 1 False False)
       Right recs -> do
-        if any (\(k, _) -> k `elem` ["fixture", "attach", "load-collation"]) fds
+        if any (\(k, _) -> k `elem` ["fixture", "load-collation"]) fds
           then do
             putStrLn ("FAIL " ++ file ++ ": unsupported file directive")
             pure (FileResult 0 (length recs) False False)
           else do
             env <- buildEnvironment file fds
             db <- newMemoryDatabase env
+            -- `# attach: name` attaches a fresh, empty read-write in-memory database (attached-databases.md §4)
+            forM_ [trim v | (k, v) <- fds, k == "attach"] (attachMemory db)
             h <- newSession db
             clockRef <- newIORef Nothing
             failures <- newIORef (0 :: Int)

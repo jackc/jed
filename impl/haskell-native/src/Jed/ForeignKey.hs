@@ -71,8 +71,13 @@ resolveForeignKey snap t taken schemaTaken c = do
     when (n `elem` take i (conColumns c)) $ throwIO (sqlError "42701" ("column " ++ quoted n ++ " appears twice in foreign key constraint"))
   pname <- case conReference c of
     Just qn
+      | length qn > 1 && head qn `notElem` ["main", "temp"] && head qn `notElem` snAttached snap ->
+          throwIO (undefinedTable ("database \"" ++ head qn ++ "\" is not attached"))
       | length qn > 1 && head qn `notElem` ["main", "temp"] ->
           throwIO (featureNotSupported "a foreign key may not reference a table in another database")
+      -- main.x names a persistent table, temp.x a temporary one
+      | [q, n] <- qn, Just p <- lookupTable snap n, tblTemp p /= (q == "temp") ->
+          throwIO (undefinedTable ("relation \"" ++ q ++ "." ++ n ++ "\" does not exist"))
       | otherwise -> pure (last qn)
     Nothing -> throwIO (sqlError "XX000" "foreign key without a referenced table")
   parent <-
