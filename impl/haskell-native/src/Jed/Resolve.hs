@@ -103,6 +103,7 @@ newResolver args bs frame outer hooks meter = do
       , rCollFrames = frames
       , rVirtual = IM.empty
       , rFromLeft = False
+      , rPerRowSubqueries = False
       , rSameLevelOuter = False
       }
 

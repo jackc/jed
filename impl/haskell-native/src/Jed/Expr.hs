@@ -260,5 +260,6 @@ data Resolver = Resolver
   , rCollFrames :: IORef [[(Expr, Coll)]] -- ^ collations of the children resolved under each open resolve
   , rVirtual :: IM.IntMap (IO Expression) -- ^ bindings that resolve to an expression (a write through a view, views.md §15.2)
   , rFromLeft :: Bool -- ^ the FROM items to a LATERAL item's left (one FROM namespace with a group's own relations)
+  , rPerRowSubqueries :: Bool -- ^ an uncorrelated subquery here re-runs per row instead of folding (a SELECT's ORDER BY keys)
   , rSameLevelOuter :: Bool -- ^ the outer resolver is the same FROM namespace: a bare name in both is ambiguous
   }

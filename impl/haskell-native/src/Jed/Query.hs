@@ -720,7 +720,7 @@ arraySubquery ctx r st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- readIORef corrRef
+  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = tArray (head (plTypes p))
       build rows = vArray t (if null rows then arrayEmpty else arrayVector (map head rows))
@@ -744,7 +744,7 @@ quantSubquery ctx r op lhs quant st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- readIORef corrRef
+  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs (Just (head (plTypes p)))
   case compatible (exType x) (head (plTypes p)) of
@@ -786,7 +786,7 @@ rowBody ctx r lhs st = do
         RowCtor vs -> length vs
         _ -> 1
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- readIORef corrRef
+  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
   when (length (plTypes p) < n) $ throwIO (sqlError "42601" "subquery has too few columns")
   when (length (plTypes p) > n) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs Nothing
@@ -871,7 +871,7 @@ subqueryExpr ctx r st isExists = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- readIORef corrRef
+  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
   unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = if isExists then tBool else head (plTypes p)
       coll = if isExists || null (plColls p) then collNone else collAsColumn (head (plColls p))
@@ -904,7 +904,7 @@ membershipExpr ctx r subj st neg = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
   p <- planStatement (nestedCtx ctx r') st
-  correlated <- readIORef corrRef
+  correlated <- (|| rPerRowSubqueries r) <$> readIORef corrRef
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
   either throwIO pure (compatible (exType s) (head (plTypes p)))
@@ -1538,7 +1538,13 @@ planSelectIn ctx sel = do
       -- a WINDOW clause entry's aggregates are computed only when a window function uses it
       usedWindows = usedWindowNames sel
       usedWindowExprs = concat [wsPartition w ++ map oExpr (wsOrder w) | (n, w) <- selWindows sel, n `elem` usedWindows]
-      aggExprsAll = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . oExpr) (selOrder sel) ++ concatMap collectAggregates usedWindowExprs
+      aggExprsAll = concatMap (collectAggregates . itemExpr) items ++ maybe [] collectAggregates (selHaving sel) ++ concatMap (collectAggregates . orderTarget) (selOrder sel) ++ concatMap collectAggregates usedWindowExprs
+      -- an ORDER BY ordinal or output name collects its item's aggregates again, as a key written
+      -- out in full does (each is its own aggregate)
+      orderTarget o = case oExpr o of
+        Lit LInteger t | Right n <- parseIntegerLiteral t, n >= 1, n <= toInteger (length items) -> itemExpr (items !! (fromInteger n - 1))
+        ColName [nm] | [i] <- [i | (i, n) <- zip [0 :: Int ..] names, n == nm] -> itemExpr (items !! i)
+        e -> e
       aggExprs = aggExprsAll
       anyWindowAgg = not (null (concatMap collectAggregates (windowClauseExprs sel)))
       hasGroupingCall e = case e of
@@ -2308,7 +2314,10 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p))
   orderSyntax0 <- orderKeyExprs pr items names (selOrder sel)
   orderKeys0 <- forM orderSyntax0 $ \k -> do
-    e <- resolve pr (subW k) Nothing
+    -- a subquery in an expression key re-runs per sorted row: ORDER BY keys are not an initplan
+    -- fold site (FINDINGS.md)
+    let pr' = if k `elem` map itemExpr items then pr else pr {rPerRowSubqueries = True}
+    e <- resolve pr' (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
     pure e
   when distinct $ forM_ orderSyntax0 $ \k -> unless (k `elem` map itemExpr items) $ throwIO (sqlError "42P10" "for SELECT DISTINCT, ORDER BY expressions must appear in select list")
@@ -3484,10 +3493,16 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                         let p = payload v
                         when (p > 0) (chargeN m (p * costHashKey))
                         chargeN m costAggregateAccumulate
+                        -- every passing input evaluates and charges its ORDER BY keys, before the
+                        -- DISTINCT check (cost.md §3 "sort_key / hash_key")
+                        ks <- forM (agOrder spec) $ \(ke, _) -> do
+                          kv <- exRun ke m
+                          chargeSortKey m ke kv
+                          pure kv
                         let keepsNull = agName spec == "array_agg" || agName spec `elem` jsonAggregates
                             dup = any (\w -> (isNull v && isNull w) || (not (isNull v) && not (isNull w) && valuesEqual v w)) (asList' st)
                             asList' = map (\(_, x, _) -> x) . asBuf
-                        if dup || (isNull v && not keepsNull) || (not (null (agOrder spec)) && False)
+                        if dup || (isNull v && not keepsNull)
                           then pure st
                           else
                             if null (agOrder spec)
@@ -3498,12 +3513,7 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                                   else do
                                     st' <- accumulate m spec st v extra
                                     pure st' {asDistinct = v : asDistinct st}
-                              else do
-                                ks <- forM (agOrder spec) $ \(ke, _) -> do
-                                  kv <- exRun ke m
-                                  chargeSortKey m ke kv
-                                  pure kv
-                                pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
+                              else pure st {asBuf = asBuf st ++ [(ks, v, extra)]}
                       else do
                         chargeN m costAggregateAccumulate
                         if null (agOrder spec)
