@@ -153,10 +153,11 @@ data Snapshot = Snapshot
   , snViews :: M.Map Name View
   , snSequences :: M.Map Name Sequence
   , snAttached :: [Name] -- ^ host-attached in-memory databases (attached-databases.md §2), by name
+  , snSkewed :: [Name] -- ^ tables whose collated keys were built under another collation version (collation.md §12)
   }
 
 emptySnapshot :: Snapshot
-emptySnapshot = Snapshot M.empty M.empty M.empty M.empty []
+emptySnapshot = Snapshot M.empty M.empty M.empty M.empty [] []
 
 -- Attached databases (attached-databases.md) ------------------------------------------------------
 --

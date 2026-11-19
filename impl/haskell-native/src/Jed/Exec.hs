@@ -1964,6 +1964,8 @@ tableOf snap qn
       Just t
         | (length qn > 1 && head qn == "temp" && not (tblTemp t)) || (length qn > 1 && head qn == "main" && tblTemp t) ->
             throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
+      -- a version-skewed table's keys are of another collation version: no write (collation.md §12)
+      Just t | tblName t `elem` snSkewed snap -> throwIO (sqlError "XX002" ("table \"" ++ tblName t ++ "\" has collated keys of another collation version; run the collation upgrade"))
       Just t -> pure t
       Nothing -> throwIO (undefinedTable ("relation \"" ++ last qn ++ "\" does not exist"))
 

@@ -45,6 +45,8 @@ library
         Jed.Render
         Jed.Collation
         Jed.Uca
+        Jed.FileImage
+        Jed.ImageLoad
         Jed.Env
         Jed.Meter
         Jed.Gen.Costs

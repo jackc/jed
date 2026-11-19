@@ -6,14 +6,19 @@ module Jed.Engine
   , QueryResult (..)
   , newMemoryDatabase
   , attachMemory
+  , readCommitted
+  , writeCommitted
+  , noteCountSkew
+  , upgradeCollations
   , newSession
   , runSql
   , Handle (..)
   ) where
 
-import Control.Exception (catch, throwIO)
+import Control.Exception (catch, evaluate, throwIO)
 import Control.Monad (forM, forM_, unless, when)
 import Data.IORef
+import qualified Data.ByteString as B
 import Data.List (isInfixOf)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
@@ -33,7 +38,7 @@ import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
 import Jed.Catalog
-import Jed.Storage.Tree (scanPageCount)
+import Jed.Storage.Tree (scanPageCount, treeEntries)
 import Jed.Privileges
 import Jed.Exec
 import Jed.Query (QCtx, baseHooks, catalogNames)
@@ -41,6 +46,7 @@ import Jed.Query (QCtx, baseHooks, catalogNames)
 data Database = Database
   { dbEnv :: IORef Environment
   , dbCommitted :: IORef Snapshot
+  , dbCountSkew :: IORef (M.Map String Integer) -- ^ a loaded image's persisted row count minus its tree's, per table (storage.md §7)
   }
 
 data Handle = Handle {hDb :: Database, hSession :: Session, hTx :: TxState}
@@ -56,7 +62,34 @@ newMemoryDatabase :: Environment -> IO Database
 newMemoryDatabase env = do
   -- the key encoder reads a collated column's sort-key function by name
   mapM_ (registerCollation . snd) (envCollations env)
-  Database <$> newIORef env <*> newIORef emptySnapshot
+  Database <$> newIORef env <*> newIORef emptySnapshot <*> newIORef M.empty
+
+-- | Decode a value fully (a lazily read stored value's error surfaces here).
+forceValue :: Value -> IO ()
+forceValue v = do
+  d <- evaluate (vDatum v)
+  case d of
+    DText t -> () <$ evaluate (length t)
+    DJson t -> () <$ evaluate (length t)
+    DBytes b -> () <$ evaluate (B.length b)
+    DArray a -> mapM_ forceValue (arrElems a)
+    DRow fs -> mapM_ forceValue fs
+    _ -> pure ()
+
+-- | The COLLATION UPGRADE migration (collation.md §12): rebuild every version-skewed table's collated
+-- keys under the loaded version and re-pin it. This core keys a loaded image's indexes under the
+-- loaded collation already, so clearing the skew is the whole migration.
+upgradeCollations :: Database -> IO ()
+upgradeCollations db = modifyIORef' (dbCommitted db) (\s -> s {snSkewed = []})
+
+noteCountSkew :: Database -> String -> Integer -> IO ()
+noteCountSkew db n k = when (k /= 0) $ modifyIORef' (dbCountSkew db) (M.insert n k)
+
+readCommitted :: Database -> IO Snapshot
+readCommitted db = readIORef (dbCommitted db)
+
+writeCommitted :: Database -> Snapshot -> IO ()
+writeCommitted db = writeIORef (dbCommitted db)
 
 -- | Attach a fresh, empty in-memory database under `name` (attached-databases.md §4): taken
 -- verbatim; `main` / `temp` and an attached name are 42710.
@@ -94,6 +127,8 @@ runSql h sql args = do
   withCost $ do
     guard meter
     (names, types, rows) <- execute h meter stmt args
+    -- every returned value is decoded here, so a lazily read corrupt value fails this statement
+    mapM_ (mapM_ forceValue) rows
     c <- meterCost meter
     pure (QueryResult names types rows c)
 
@@ -124,6 +159,14 @@ execute h meter stmt args = do
     SExplain {} -> pure () -- plain EXPLAIN plans without values; ANALYZE checks as it runs
     STransaction {} -> pure ()
     _ -> paramCheck meter True (length args) `catch` undo
+  -- a write that empties a table whose persisted row count disagreed with its tree cannot commit
+  -- that count: XX001, the statement undone (storage.md §7)
+  skews <- readIORef (dbCountSkew (hDb h))
+  unless (M.null skews) $ do
+    after <- readIORef (txWorking (hTx h)) >>= maybe (readIORef (dbCommitted (hDb h))) pure
+    forM_ (M.toList skews) $ \(n, k) -> case lookupTable after n of
+      Just t | k /= 0 && null (treeEntries (tblRows t)) -> undo (sqlError "XX001" ("table \"" ++ n ++ "\" has a persisted row count its tree does not hold"))
+      _ -> pure ()
   -- max_temp_storage_bytes (temp-tables.md §7): after a statement that writes a temp table, the
   -- temp domain's page bytes may not exceed the ceiling (54P03, the statement undone)
   when (stMaxTempStorage st > 0) $ do

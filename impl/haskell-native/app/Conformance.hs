@@ -19,6 +19,7 @@ import Jed.Types
 import Jed.Value
 import Jed.Zone
 import Jed.Uca
+import Jed.ImageLoad (openImage)
 import System.IO.Unsafe (unsafePerformIO)
 import Jed.Meter (SessionCost (..))
 import qualified Data.ByteString as B
@@ -75,13 +76,39 @@ runFile verbose file = do
         putStrLn ("FAIL " ++ file ++ ": " ++ e)
         pure (FileResult 0 1 False False)
       Right recs -> do
-        if any (\(k, _) -> k `elem` ["fixture"]) fds
-          then do
-            putStrLn ("FAIL " ++ file ++ ": unsupported file directive")
-            pure (FileResult 0 (length recs) False False)
-          else do
-            env <- buildEnvironment file fds
-            db <- newMemoryDatabase env
+        do
+            env0 <- buildEnvironment file fds
+            -- a `# fixture:` image runs with jed's production bundle loaded (conformance.md §1)
+            let fixture = [words (trim v) | (k, v) <- fds, k == "fixture"]
+            env <-
+              if null fixture || any ((== "unicode") . fst) (envCollations env0)
+                then pure env0
+                else do
+                  root <- specRootOf file
+                  table <- compiledFor root ["collation/17.0.0/root.allkeys"]
+                  pure env0 {envCollations = ("unicode", ucaCollation "unicode" table) : envCollations env0}
+            opened <- case fixture of
+              ((path : rest) : _) -> do
+                root <- specRootOf file
+                bytes <- B.readFile (root ++ "/spec/" ++ path)
+                r <- try (openImage env bytes) :: IO (Either SqlError Database)
+                pure (Just (r, case rest of ["error", code] -> Just code; _ -> Nothing))
+              _ -> pure Nothing
+            case opened of
+              Just (Left e, Just code) | errCode e == code -> do
+                putStrLn ("PASS " ++ file ++ ": open failed with " ++ code)
+                pure (FileResult (length recs) (length recs) True False)
+              Just (Left e, _) -> do
+                putStrLn ("FAIL " ++ file ++ ": fixture open: " ++ show e)
+                pure (FileResult 0 (max 1 (length recs)) False False)
+              Just (Right _, Just code) -> do
+                putStrLn ("FAIL " ++ file ++ ": fixture opened, expected " ++ code)
+                pure (FileResult 0 (max 1 (length recs)) False False)
+              _ -> runOn file verbose fds env (case opened of Just (Right d, _) -> Just d; _ -> Nothing) recs
+
+runOn :: FilePath -> Bool -> [(String, String)] -> Environment -> Maybe Database -> [Record] -> IO FileResult
+runOn file verbose fds env mdb recs = do
+            db <- maybe (newMemoryDatabase env) pure mdb
             -- `# attach: name` attaches a fresh, empty read-write in-memory database (attached-databases.md §4)
             forM_ [trim v | (k, v) <- fds, k == "attach"] (attachMemory db)
             h <- newSession db
@@ -135,6 +162,15 @@ buildEnvironment file fds = do
           [] -> "."
           (c : cs) -> go (c : acc) cs
 
+specRootOf :: FilePath -> IO FilePath
+specRootOf f = pure (go "" f)
+  where
+    go acc rest
+      | "spec/conformance/" `isPrefixOf` rest = if null acc then "." else reverse (drop 1 acc)
+      | otherwise = case rest of
+          [] -> "."
+          (c : cs) -> go (c : acc) cs
+
 -- | Compiled collation tables, by definition file list (the root is ~40k lines: compile once).
 {-# NOINLINE collationCache #-}
 collationCache :: IORef (M.Map [String] UcaTable)
@@ -156,6 +192,8 @@ failH = ioError . userError
 
 runRecord :: Handle -> Record -> IO ()
 runRecord h r = do
+  -- `# upgrade-collations:` runs the COLLATION UPGRADE migration when it is read (conformance.md §1)
+  when (M.member "upgrade-collations" (recDirectives r)) $ upgradeCollations (hDb h)
   let ds = recDirectives r
       get k = M.lookup k ds
       num k d = fromMaybe d (get k >>= readMaybe . trim)

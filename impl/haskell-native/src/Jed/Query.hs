@@ -31,7 +31,7 @@ module Jed.Query
   , expandItems
   ) where
 
-import Control.Exception (catch, throwIO)
+import Control.Exception (catch, throw, throwIO)
 import Control.Monad (foldM, forM, forM_, join, unless, when, zipWithM, zipWithM_)
 import qualified Data.ByteString as B
 import Data.IORef
@@ -997,9 +997,13 @@ storageKey t vals rowid
   | otherwise = B.concat <$> mapM (\o -> collateKey (colCollation (tblColumns t !! o)) (vals !! o) >>= encodeKey) (tblPrimaryKey t)
 
 tableRowValues :: Table -> Entry -> IO [Value]
-tableRowValues t e = do
-  vs <- either throwIO pure (rowValues (eRow e))
-  pure [relabelTo (colType c) v | (c, v) <- zip (tblColumns t) vs]
+tableRowValues t e =
+  -- each value decodes when read (a column a statement never reads is never decoded, so a corrupt
+  -- stored value is XX001 only when touched — storage.md §6)
+  if any ((== -1) . cFirstPage) (rowCells (eRow e))
+    -- a loaded image's leaf that did not decode (Jed.ImageLoad): reading it is XX001
+    then throwIO (sqlError "XX001" "a B-tree leaf does not match its table's layout")
+    else pure [relabelTo (colType c) (either throw id (cellValue cell)) | (c, cell) <- zip (tblColumns t) (rowCells (eRow e))]
   where
     relabelTo ty v = v {vType = ty}
 
@@ -1114,8 +1118,10 @@ planFrom ctx from = case from of
       _ -> case lookupTable (qcSnapshot ctx) name of
         Just t | (take 1 qn == ["temp"] && length qn > 1 && not (tblTemp t)) || (take 1 qn == ["main"] && length qn > 1 && tblTemp t) ->
           throwIO (undefinedTable ("relation \"" ++ intercalate "." qn ++ "\" does not exist"))
-        Just t -> do
+        Just t0 -> do
           recordDep ctx 0 name
+          -- a version-skewed table's indexes are never seeked (collation.md §12)
+          let t = if name `elem` snSkewed (qcSnapshot ctx) then t0 {tblIndexes = []} else t0
           let label = fromMaybe name alias
           when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
           let names = cols ++ drop (length cols) (map colName (tblColumns t))

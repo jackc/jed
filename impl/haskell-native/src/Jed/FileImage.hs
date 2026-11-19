@@ -1,0 +1,699 @@
+-- | Reading an on-disk database image (spec/fileformat/format.md, format_version 55): meta-slot
+-- selection with commit-manifest and remap-list validation (design/validated-cow.md), the catalog
+-- chain, and the B+tree walk. Every structural failure is XX001. The engine materializes the
+-- decoded catalog itself ('Jed.Engine.openImage').
+module Jed.FileImage
+  ( Image (..)
+  , Meta (..)
+  , CatEntry (..)
+  , TypeDesc (..)
+  , CatColumn (..)
+  , CatCheck (..)
+  , CatIndex (..)
+  , CatFk (..)
+  , CatExcl (..)
+  , CatTable (..)
+  , CatSeq (..)
+  , CatCollation (..)
+  , CatView (..)
+  , readImage
+  , treeLeaves
+  , overflowBytes
+  , pageAt
+  ) where
+
+import Control.Monad (forM, forM_, unless, when)
+import Data.Bits (shiftL, (.&.), (.|.))
+import qualified Data.ByteString as B
+import Data.List (sortOn)
+import qualified Data.Map.Strict as M
+import Data.Maybe (isJust)
+import qualified Data.Set as S
+import Data.Word (Word32)
+import Jed.Crc32
+import Jed.Encoding (corrupt)
+import Jed.Error
+import Jed.Utf8 (decode)
+
+data Meta = Meta
+  { mtSlot :: !Int
+  , mtTxid :: !Integer
+  , mtRoot :: !Int
+  , mtPageCount :: !Int
+  , mtFreeHead :: !Int
+  , mtEntries :: !Int
+  , mtMHead :: !Int
+  , mtMPages :: !Int
+  , mtMCrc :: !Integer
+  , mtLive :: !Int
+  , mtInline :: [(Int, Word32)]
+  , mtRemap :: [(Int, Int, Int)]
+  }
+
+data Image = Image
+  { imBytes :: B.ByteString
+  , imPageSize :: !Int
+  , imMeta :: Meta
+  , imRemap :: M.Map (Int, Int) Int
+  , imEntries :: [CatEntry]
+  }
+
+-- | A column / field type as stored: a scalar code with its typmods, a composite by name, an array
+-- of an element descriptor, or a range of a scalar element code.
+data TypeDesc
+  = TScalar Int Int Int Int Int Int -- ^ code, precision, scale, varchar max, ts precision (or interval fields), interval precision
+  | TComposite String
+  | TArray TypeDesc
+  | TRange Int
+  deriving (Eq, Show)
+
+data CatColumn = CatColumn
+  { ccName :: String
+  , ccType :: TypeDesc
+  , ccFlags :: Int
+  , ccDefaultValue :: Maybe B.ByteString -- ^ value-codec bytes of a constant default
+  , ccDefaultExpr :: Maybe String -- ^ an expression default, or the generation expression (bit7)
+  , ccCollation :: Maybe String
+  }
+
+data CatCheck = CatCheck {chName :: String, chText :: String}
+
+data CatIndex = CatIndex
+  { ciName :: String
+  , ciKeys :: [Either String Int] -- ^ an expression text or a column ordinal
+  , ciFlags :: Int
+  , ciKind :: Int
+  , ciRoot :: Int
+  , ciPredicate :: Maybe String
+  , ciKeyOptions :: [Int]
+  }
+
+data CatFk = CatFk {fkcName :: String, fkcLocal :: [Int], fkcParent :: String, fkcRef :: [Int], fkcActions :: Int}
+
+data CatExcl = CatExcl {exName :: String, exIndex :: String, exElems :: [(Int, Int)]}
+
+data CatTable = CatTable
+  { ctbName :: String
+  , ctbColumns :: [CatColumn]
+  , ctbPk :: [Int]
+  , ctbChecks :: [CatCheck]
+  , ctbIndexes :: [CatIndex]
+  , ctbFks :: [CatFk]
+  , ctbExcls :: [CatExcl]
+  , ctbRoot :: Int
+  , ctbRowCount :: Integer
+  }
+
+data CatSeq = CatSeq
+  { csName :: String
+  , csIncrement, csMin, csMax, csStart, csCache, csLast :: Integer
+  , csFlags :: Int
+  , csOwner :: Maybe (String, Int)
+  }
+
+data CatCollation = CatCollation {ccoName :: String, ccoDefault :: Bool, ccoUnicode :: String, ccoCldr :: String}
+
+data CatView = CatView
+  { cvwName :: String
+  , cvwColumns :: [(String, Maybe String)]
+  , cvwDef :: String
+  , cvwDeps :: [(Int, String, [String])]
+  , cvwCheckOption :: Int
+  , cvwFlags :: Int
+  }
+
+data CatEntry
+  = ETable CatTable
+  | EType String [(String, TypeDesc, Bool)]
+  | ESeq CatSeq
+  | ECollation CatCollation
+  | EStats
+  | EView CatView
+
+-- Bytes ------------------------------------------------------------------------------------------
+
+u16At, u32At :: B.ByteString -> Int -> Int
+u16At b i = fromIntegral (B.index b i) `shiftL` 8 .|. fromIntegral (B.index b (i + 1))
+u32At b i = u16At b i `shiftL` 16 .|. u16At b (i + 2)
+
+u64At :: B.ByteString -> Int -> Integer
+u64At b i = toInteger (u32At b i) * 4294967296 + toInteger (u32At b (i + 4))
+
+slice :: Int -> Int -> B.ByteString -> B.ByteString
+slice off n = B.take n . B.drop off
+
+allZero :: B.ByteString -> Bool
+allZero = B.all (== 0)
+
+bad :: String -> Result a
+bad = Left . corrupt
+
+-- | Page `i` of the image, its body-page CRC checked.
+pageAt :: Image -> Int -> Result B.ByteString
+pageAt im i = rawPage (imBytes im) (imPageSize im) (mtPageCount (imMeta im)) i
+
+rawPage :: B.ByteString -> Int -> Int -> Int -> Result B.ByteString
+rawPage bytes ps count i
+  | i < 2 || i >= count = bad "page index out of range"
+  | B.length bytes < (i + 1) * ps = bad "page beyond end of file"
+  | otherwise = do
+      let p = slice (i * ps) ps bytes
+      unless (pageCrcOk p) $ bad "page checksum mismatch"
+      Right p
+
+pageCrcOk :: B.ByteString -> Bool
+pageCrcOk p = crc32Update (crc32 (B.take 12 p)) (B.drop 16 p) == fromIntegral (u32At p 12)
+
+-- Meta -------------------------------------------------------------------------------------------
+
+validSize :: Int -> Bool
+validSize s = s `elem` [2 ^ k | k <- [8 .. 16 :: Int]]
+
+-- | The structural checks of one meta slot (no page beyond the meta is read).
+metaSlot :: B.ByteString -> Int -> Int -> Result Meta
+metaSlot bytes ps slot = do
+  when (B.length bytes < (slot + 1) * ps) $ bad "short meta"
+  let m = slice (slot * ps) ps bytes
+  unless (B.take 4 m == B.pack [0x4A, 0x45, 0x44, 0x42]) $ bad "bad magic"
+  unless (u16At m 4 == 55) $ bad "unsupported format version"
+  unless (u16At m 6 == 0) $ bad "reserved meta field"
+  unless (u32At m 8 == ps) $ bad "page size mismatch"
+  unless (crc32Update (crc32 (B.take 32 m)) (B.drop 36 m) == fromIntegral (u32At m 32)) $ bad "meta checksum mismatch"
+  let txid = u64At m 12
+      root = u32At m 20
+      count = u32At m 24
+      free = u32At m 28
+      mhead = u32At m 36
+      entries = u32At m 40
+      mpages = u32At m 44
+      mcrc = u64At m 48
+      live = u32At m 56
+      nremap = u32At m 60
+      lo = 64
+      hi = ps
+      cap = ((hi - lo) `div` 3) `div` 10
+      regionStart = hi - 10 * cap
+      inlineCap = (hi - lo - 10 * cap) `div` 8
+      nInline = min entries inlineCap
+  when (count < 3 || toInteger count * toInteger ps > toInteger (B.length bytes)) $ bad "page count out of range"
+  when (root < 2 || root >= count) $ bad "root out of range"
+  when (free /= 0 && (free < 2 || free >= count)) $ bad "free-list head out of range"
+  when (live > count - 2) $ bad "live page count out of range"
+  when (nremap > cap) $ bad "remap list too long"
+  -- the manifest descriptor
+  when (entries == 0 && (mhead /= 0 || mpages /= 0 || mcrc /= 0)) $ bad "bootstrap manifest fields"
+  when (entries > 0 && entries <= inlineCap && (mhead /= 0 || mpages /= 0 || mcrc /= 0)) $ bad "inline manifest fields"
+  when (entries > inlineCap && (mhead == 0 || mpages == 0)) $ bad "manifest overflow fields"
+  when (mcrc >= 4294967296) $ bad "manifest digest high bytes"
+  let inl = [(u32At m (lo + 8 * k), fromIntegral (u32At m (lo + 8 * k + 4))) | k <- [0 .. nInline - 1]]
+  unless (allZero (slice (lo + 8 * nInline) (regionStart - lo - 8 * nInline) m)) $ bad "inline manifest padding"
+  let remaps = [(u32At m (regionStart + 10 * k), u16At m (regionStart + 10 * k + 4), u32At m (regionStart + 10 * k + 6)) | k <- [0 .. nremap - 1]]
+  unless (allZero (B.drop (regionStart + 10 * nremap) m)) $ bad "remap padding"
+  forM_ (zip remaps (drop 1 remaps)) $ \((p1, s1, _), (p2, s2, _)) -> unless ((p1, s1) < (p2, s2)) $ bad "remap order"
+  forM_ remaps $ \(p, _, q) -> when (p < 2 || p >= count || q < 2 || q >= count || p == q) $ bad "remap bounds"
+  when (S.size (S.fromList [q | (_, _, q) <- remaps]) /= length remaps) $ bad "remap duplicate"
+  Right (Meta slot txid root count free entries mhead mpages mcrc live inl remaps)
+
+-- | Manifest validation (format.md "Commit manifest"): every listed page reached storage intact.
+manifestOk :: B.ByteString -> Int -> Meta -> Maybe Integer -> Result ()
+manifestOk bytes ps mt floorTx = do
+  let count = mtPageCount mt
+      page i = rawPage bytes ps count i
+  chain <-
+    if mtEntries mt <= length (mtInline mt)
+      then Right []
+      else do
+        let perPage = (ps - 32) `div` 8
+            go i ord seen acc
+              | i == 0 = Right (reverse acc)
+              | S.member i seen || ord >= mtMPages mt = bad "manifest chain cycle"
+              | otherwise = do
+                  p <- page i
+                  unless (B.index p 0 == 8 && B.index p 1 == 0) $ bad "manifest page type"
+                  unless (toInteger (u16At p 2) == mtTxid mt `mod` 65536) $ bad "manifest page stamp"
+                  unless (u64At p 16 == mtTxid mt && u32At p 24 == ord && u32At p 28 == 0) $ bad "manifest page header"
+                  let n = u32At p 4
+                  when (n > perPage) $ bad "manifest page entries"
+                  unless (allZero (B.drop (32 + 8 * n) p)) $ bad "manifest page padding"
+                  go (u32At p 8) (ord + 1) (S.insert i seen) ((i, p, [(u32At p (32 + 8 * k), fromIntegral (u32At p (36 + 8 * k))) | k <- [0 .. n - 1]]) : acc)
+        c <- go (mtMHead mt) 0 S.empty []
+        unless (length c == mtMPages mt) $ bad "manifest page count"
+        let digest = foldl (\acc (i, p, _) -> crc32Update (crc32Update acc (B.pack [fromIntegral (i `div` 16777216), fromIntegral (i `div` 65536 `mod` 256), fromIntegral (i `div` 256 `mod` 256), fromIntegral (i `mod` 256)])) p) 0 c
+        unless (toInteger digest == mtMCrc mt) $ bad "manifest digest"
+        Right c
+  let entries = mtInline mt ++ concat [es | (_, _, es) <- chain]
+      chainIds = S.fromList [i | (i, _, _) <- chain]
+  -- the root is a catalog page, never one of this commit's manifest pages
+  when (S.member (mtRoot mt) chainIds || (mtFreeHead mt /= 0 && S.member (mtFreeHead mt) chainIds)) $ bad "root is a manifest page"
+  rootPage <- page (mtRoot mt)
+  unless (B.index rootPage 0 == 1) $ bad "root is not a catalog page"
+  unless (length entries == mtEntries mt) $ bad "manifest entry count"
+  forM_ (zip entries (drop 1 entries)) $ \((a, _), (b, _)) -> unless (a < b) $ bad "manifest order"
+  when (mtFreeHead mt /= 0 && mtEntries mt > 0 && mtFreeHead mt `notElem` map fst entries) $ bad "manifest omits the free-list head"
+  forM_ entries $ \(i, c) -> do
+    when (S.member i chainIds) $ bad "manifest lists its own page"
+    p <- page i
+    let ty = B.index p 0
+    unless (ty >= 1 && ty <= 7) $ bad "manifest page type"
+    unless (fromIntegral (u32At p 12) == c) $ bad "manifest page checksum"
+    forM_ floorTx $ \fl -> do
+      let window = mtTxid mt - fl
+          stamp = toInteger (u16At p 2)
+          d = (stamp - fl) `mod` 65536
+      when (window < 65536 && (d < 1 || d > window)) $ bad "manifest page stamp"
+  Right ()
+
+-- | Open an image: the newest fully validated meta slot (ties prefer slot 0), then its catalog.
+readImage :: B.ByteString -> Result Image
+readImage bytes = do
+  when (B.length bytes < 512) $ bad "file too small"
+  let sizeOf off = if B.length bytes >= off + 12 then u32At bytes (off + 8) else 0
+      ps0 = sizeOf 0
+      candidatesPs = [s | s <- [ps0 | validSize ps0] ++ [s | s <- [2 ^ k | k <- [8 .. 16 :: Int]], s /= ps0], sizeOf s == s]
+  ps <- case candidatesPs of
+    (s : _) -> Right s
+    [] -> bad "no valid page size"
+  let structural = [(s, metaSlot bytes ps s) | s <- [0, 1]]
+      txOf s = case lookup s structural of
+        Just (Right m) -> Just (mtTxid m)
+        _ -> Nothing
+      full (s, Right m) = do
+        let other = 1 - s
+            floorTx = case txOf other of
+              Just t | t < mtTxid m -> Just t
+              _ -> Nothing
+        manifestOk bytes ps m floorTx
+        Right m
+      full (_, Left e) = Left e
+      valid = [m | Right m <- map full structural]
+  mt <- case sortOn (\m -> (negate (mtTxid m), mtSlot m)) valid of
+    (m : _) -> Right m
+    [] -> case map full structural of
+      (Left e : _) -> Left e
+      _ -> bad "no valid meta slot"
+  let im0 = Image bytes ps mt (M.fromList [((p, s), q) | (p, s, q) <- mtRemap mt]) []
+  es <- catalog im0
+  Right im0 {imEntries = es}
+
+-- Catalog ----------------------------------------------------------------------------------------
+
+-- | The catalog chain's entries (format.md "Catalog"), continued entries reassembled.
+catalog :: Image -> Result [CatEntry]
+catalog im = do
+  blobs <- walk (mtRoot (imMeta im)) S.empty []
+  mapM decodeEntry blobs
+  where
+    c = imPageSize im - 16
+    walk 0 _ acc = Right (reverse acc)
+    walk i seen acc = do
+      when (S.member i seen) $ bad "catalog chain cycle"
+      p <- pageAt im i
+      unless (B.index p 0 == 1) $ bad "catalog page type"
+      let flags = fromIntegral (B.index p 1) :: Int
+          n = u32At p 4
+          body = B.drop 16 p
+      when (flags .&. 0xFE /= 0) $ bad "catalog page flags"
+      if flags .&. 1 /= 0
+        then do
+          when (n /= 1) $ bad "continued catalog page count"
+          (blob, next, seen') <- continued (u32At p 8) (S.insert i seen) body
+          walk next seen' (blob : acc)
+        else do
+          es <- splitEntries n body
+          walk (u32At p 8) (S.insert i seen) (reverse es ++ acc)
+    continued 0 _ _ = bad "continued catalog run ends the chain"
+    continued i seen acc = do
+      when (S.member i seen) $ bad "catalog chain cycle"
+      p <- pageAt im i
+      unless (B.index p 0 == 1) $ bad "catalog continuation type"
+      when (u32At p 4 /= 0) $ bad "catalog continuation count"
+      let flags = fromIntegral (B.index p 1) :: Int
+          acc' = acc <> B.drop 16 p
+      when (flags .&. 0xFE /= 0) $ bad "catalog page flags"
+      if flags .&. 1 /= 0 then continued (u32At p 8) (S.insert i seen) acc' else Right (acc', u32At p 8, S.insert i seen)
+    -- entries packed back to back; each is measured by decoding it
+    splitEntries n body = go n body []
+      where
+        go 0 _ acc = Right (reverse acc)
+        go k b acc = do
+          len <- entryLength b
+          go (k - (1 :: Int)) (B.drop len b) (B.take len b : acc)
+    _ = c
+
+-- A tiny cursor over an entry's bytes.
+newtype P a = P {runP :: B.ByteString -> Int -> Result (a, Int)}
+
+instance Functor P where
+  fmap f (P g) = P (\b i -> (\(a, j) -> (f a, j)) <$> g b i)
+
+instance Applicative P where
+  pure a = P (\_ i -> Right (a, i))
+  P f <*> P g = P (\b i -> do
+    (h, j) <- f b i
+    (a, k) <- g b j
+    Right (h a, k))
+
+instance Monad P where
+  P g >>= k = P (\b i -> do
+    (a, j) <- g b i
+    runP (k a) b j)
+
+need :: Int -> P ()
+need n = P (\b i -> if i + n > B.length b then bad "truncated catalog entry" else Right ((), i))
+
+p8, p16, p32 :: P Int
+p8 = need 1 >> P (\b i -> Right (fromIntegral (B.index b i), i + 1))
+p16 = need 2 >> P (\b i -> Right (u16At b i, i + 2))
+p32 = need 4 >> P (\b i -> Right (u32At b i, i + 4))
+
+p64 :: P Integer
+p64 = need 8 >> P (\b i -> Right (u64At b i, i + 8))
+
+pI64 :: P Integer
+pI64 = (\u -> if u >= 2 ^ (63 :: Int) then u - 2 ^ (64 :: Int) else u) <$> p64
+
+pBytes :: Int -> P B.ByteString
+pBytes n = need n >> P (\b i -> Right (slice i n b, i + n))
+
+pStr :: P String
+pStr = p16 >>= fmap decode . pBytes
+
+pStr32 :: P String
+pStr32 = p32 >>= fmap decode . pBytes
+
+pFail :: String -> P a
+pFail s = P (\_ _ -> bad s)
+
+pPos :: P Int
+pPos = P (\_ i -> Right (i, i))
+
+entryLength :: B.ByteString -> Result Int
+entryLength b = snd <$> runP entryP b 0
+
+decodeEntry :: B.ByteString -> Result CatEntry
+decodeEntry b = do
+  (e, n) <- runP entryP b 0
+  unless (n == B.length b) $ bad "catalog entry length"
+  Right e
+
+entryP :: P CatEntry
+entryP = do
+  kind <- p8
+  case kind of
+    0 -> ETable <$> tableP
+    1 -> do
+      name <- pStr
+      n <- p16
+      when (n < 1) $ pFail "empty composite type"
+      fs <- forM [1 .. n] $ \_ -> do
+        fname <- pStr
+        code <- p8
+        td0 <- typeTail code
+        fl <- p8
+        when (fl .&. 0xFE /= 0) $ pFail "composite field flags"
+        td <- typmods td0
+        pure (fname, td, fl .&. 1 /= 0)
+      pure (EType name fs)
+    2 -> do
+      name <- pStr
+      inc <- pI64
+      mn <- pI64
+      mx <- pI64
+      st <- pI64
+      ca <- pI64
+      lst <- pI64
+      fl <- p8
+      when (fl .&. 0xF8 /= 0) $ pFail "sequence flags"
+      owner <- if fl .&. 4 /= 0 then (\t o -> Just (t, o)) <$> pStr <*> p16 else pure Nothing
+      pure (ESeq (CatSeq name inc mn mx st ca lst fl owner))
+    3 -> do
+      fl <- p8
+      when (fl .&. 0xFE /= 0) $ pFail "collation flags"
+      name <- pStr
+      uv <- pStr
+      cv <- pStr
+      _ <- pStr
+      pure (ECollation (CatCollation name (fl .&. 1 /= 0) uv cv))
+    4 -> statsP >> pure EStats
+    5 -> EView <$> viewP
+    _ -> pFail "unknown catalog entry kind"
+
+-- | A type code's descriptor tail (a composite name, an array element, a range element).
+typeTail :: Int -> P TypeDesc
+typeTail code = case code of
+  14 -> TComposite <$> pStr
+  15 -> do
+    ec <- p8
+    when (ec == 15 || ec == 0 || ec > 19) $ pFail "array element type"
+    TArray <$> (if ec == 14 then TComposite <$> pStr else pure (TScalar ec 0 0 0 0 0))
+  17 -> do
+    ec <- p8
+    unless (ec `elem` [2, 3, 6, 9, 10, 16]) $ pFail "range element type"
+    pure (TRange ec)
+  _ | code >= 1 && code <= 19 -> pure (TScalar code 0 0 0 0 0)
+  _ -> pFail "unknown type code"
+
+-- | A scalar's typmod fields (format.md "Each catalog entry").
+typmods :: TypeDesc -> P TypeDesc
+typmods td = case td of
+  TScalar 6 _ _ _ _ _ -> (\p s -> TScalar 6 p s 0 0 0) <$> p16 <*> p16
+  TScalar 4 _ _ _ _ _ -> (\v -> TScalar 4 0 0 v 0 0) <$> p32
+  TScalar c _ _ _ _ _ | c `elem` [9, 10] -> (\tp -> TScalar c 0 0 0 tp 0) <$> p8
+  TScalar 11 _ _ _ _ _ -> do
+    f <- p8
+    pr <- p8
+    when (f > 13) $ pFail "interval qualifier"
+    pure (TScalar 11 0 0 0 f pr)
+  _ -> pure td
+
+tableP :: P CatTable
+tableP = do
+  name <- pStr
+  ncol <- p16
+  cols <- forM [1 .. ncol] $ \_ -> do
+    cname <- pStr
+    code <- p8
+    fl <- p8
+    when (fl .&. 1 /= 0) $ pFail "reserved column flag"
+    when (fl .&. 4 /= 0 && fl .&. 8 /= 0) $ pFail "constant and expression default"
+    when (fl .&. 0x20 /= 0 && fl .&. 0x10 == 0) $ pFail "identity_always without identity"
+    when (fl .&. 0x10 /= 0 && (fl .&. 0x0A /= 0x0A)) $ pFail "identity flags"
+    when (fl .&. 0x80 /= 0 && (fl .&. 0x08 == 0 || fl .&. 0x14 /= 0)) $ pFail "generated column flags"
+    td0 <- typeTail code
+    td <- typmods td0
+    case td of
+      TComposite _ -> when (fl .&. complementBits [1, 3, 7] /= 0) $ pFail "composite column flags"
+      TArray _ -> when (fl .&. 0x34 /= 0) $ pFail "array column flags"
+      TRange _ -> when (fl .&. 0x74 /= 0) $ pFail "range column flags"
+      _ -> pure ()
+    when (fl .&. 0x40 /= 0 && not (collatableDesc td)) $ pFail "collation on a non-text column"
+    dv <- if fl .&. 4 /= 0 then Just <$> valueBytes td else pure Nothing
+    de <- if fl .&. 8 /= 0 then Just <$> pStr else pure Nothing
+    coll <- if fl .&. 0x40 /= 0 then Just <$> pStr else pure Nothing
+    pure (CatColumn cname td fl dv de coll)
+  npk <- p16
+  pk <- forM [1 .. npk] (const p16)
+  when (any (>= ncol) pk || length pk /= S.size (S.fromList pk)) $ pFail "primary key ordinal"
+  nch <- p16
+  checks <- forM [1 .. nch] $ \_ -> do
+    n <- pStr
+    t <- pStr
+    fl <- p8
+    when (fl .&. 0xFE /= 0) $ pFail "check flags"
+    when (fl .&. 1 /= 0) hostDeps
+    pure (CatCheck n t)
+  nix <- p16
+  ixs <- forM [1 .. nix] $ \_ -> do
+    n <- pStr
+    nk <- p16
+    when (nk < 1) $ pFail "index without keys"
+    keys <- forM [1 .. nk] $ \_ -> do
+      k <- p16
+      if k == 0xFFFF then Left <$> pStr else do
+        when (k >= ncol) $ pFail "index key ordinal"
+        pure (Right k)
+    fl <- p8
+    when (fl .&. 0xC0 /= 0) $ pFail "index flags"
+    kind <- p8
+    when (kind > 2) $ pFail "index kind"
+    root <- p32
+    pr <- if fl .&. 2 /= 0 then Just <$> pStr else pure Nothing
+    when (fl .&. 4 /= 0) hostDeps
+    when (fl .&. 8 /= 0) $ do
+      _ <- p8
+      nz <- p16
+      forM_ [1 .. nz] $ \_ -> pStr >> pStr >> p32
+    opts <- if fl .&. 16 /= 0 then forM [1 .. nk] (const p8) else pure []
+    pure (CatIndex n keys fl kind root pr opts)
+  nfk <- p16
+  fks <- forM [1 .. nfk] $ \_ -> do
+    n <- pStr
+    nl <- p16
+    when (nl < 1) $ pFail "foreign key without columns"
+    loc <- forM [1 .. nl] (const p16)
+    when (any (>= ncol) loc) $ pFail "foreign key ordinal"
+    parent <- pStr
+    nr <- p16
+    when (nr /= nl) $ pFail "foreign key arity"
+    ref <- forM [1 .. nr] (const p16)
+    acts <- p8
+    when (acts .&. 0x80 /= 0 || acts .&. 7 > 4 || (acts `div` 8) .&. 7 > 4) $ pFail "foreign key actions"
+    pure (CatFk n loc parent ref acts)
+  nex <- p16
+  exs <- forM [1 .. nex] $ \_ -> do
+    n <- pStr
+    ix <- pStr
+    ne <- p16
+    when (ne < 1) $ pFail "exclusion without elements"
+    els <- forM [1 .. ne] $ \_ -> do
+      o <- p16
+      op <- p8
+      when (o >= ncol || op > 1) $ pFail "exclusion element"
+      pure (o, op)
+    pure (CatExcl n ix els)
+  root <- p32
+  rows <- pI64
+  when (rows < 0) $ pFail "negative row count"
+  when ((root == 0) /= (rows == 0)) $ pFail "row count without a tree"
+  pure (CatTable name cols pk checks ixs fks exs root rows)
+  where
+    complementBits bs = 0xFF - sum [2 ^ b | b <- bs :: [Int]]
+    hostDeps = do
+      n <- p16
+      when (n == 0) $ pFail "empty host dependency list"
+      forM_ [1 .. n] $ \_ -> do
+        _ <- pStr
+        na <- p16
+        _ <- pBytes na
+        _ <- p8
+        _ <- pStr
+        p32
+
+collatableDesc :: TypeDesc -> Bool
+collatableDesc td = case td of
+  TScalar 4 _ _ _ _ _ -> True
+  TArray (TScalar 4 _ _ _ _ _) -> True
+  _ -> False
+
+-- | The value-codec bytes of a constant default: a presence tag, then the type's body. Only the
+-- length is needed here; the engine decodes it under the column's resolved type.
+valueBytes :: TypeDesc -> P B.ByteString
+valueBytes td = do
+  start <- pPos
+  tag <- p8
+  case tag of
+    1 -> pure ()
+    0 -> bodyLen td
+    _ -> pFail "default presence tag"
+  end <- pPos
+  P (\b i -> Right (slice start (end - start) b, i))
+  where
+    bodyLen d = case d of
+      TScalar c _ _ _ _ _
+        | c `elem` [1] -> () <$ pBytes 2
+        | c `elem` [2, 13, 16] -> () <$ pBytes 4
+        | c `elem` [3, 9, 10, 12] -> () <$ pBytes 8
+        | c == 5 -> () <$ pBytes 1
+        | c `elem` [8, 11] -> () <$ pBytes 16
+        | c `elem` [4, 7, 18, 20] -> p16 >>= \n -> () <$ pBytes n
+        | c == 6 -> do
+            _ <- p8
+            _ <- p16
+            n <- p16
+            () <$ pBytes (2 * n)
+      _ -> pFail "a constant default of this type is not supported"
+
+statsP :: P ()
+statsP = do
+  k <- p8
+  _ <- pStr
+  _ <- p16
+  case k of
+    0 -> do
+      fl <- p8
+      forM_ [1 .. 4 :: Int] (const p64)
+      _ <- p32
+      _ <- p32
+      _ <- p16
+      _ <- p16
+      when (fl .&. 4 /= 0) (p64 >> p64 >> () <$ p16)
+    1 -> p16 >> p32 >> p16 >>= \n -> () <$ pBytes n
+    2 -> p16 >> p16 >>= \n -> () <$ pBytes n
+    3 -> p16 >> p64 >> p16 >>= \n -> () <$ pBytes n
+    _ -> pFail "statistics kind"
+
+viewP :: P CatView
+viewP = do
+  name <- pStr
+  n <- p16
+  cols <- forM [1 .. n] $ \_ -> do
+    c <- pStr
+    fl <- p8
+    when (fl .&. 0xFE /= 0) $ pFail "view column flags"
+    d <- if fl .&. 1 /= 0 then Just <$> pStr32 else pure Nothing
+    pure (c, d)
+  def <- pStr32
+  nd <- p16
+  deps <- forM [1 .. nd] $ \_ -> do
+    k <- p8
+    when (k > 3) $ pFail "view dependency kind"
+    dn <- pStr
+    nc <- p16
+    cs <- forM [1 .. nc] (const pStr)
+    pure (k, dn, cs)
+  co <- p8
+  when (co > 2) $ pFail "view check option"
+  vf <- p8
+  when (vf .&. 0xFC /= 0) $ pFail "view flags"
+  pure (CatView name cols def deps co vf)
+
+-- B+trees ----------------------------------------------------------------------------------------
+
+-- | Every leaf page of the tree rooted at `root`, in key order: (page, payload, item count, the
+-- separator key that bounds it below). An interior's pointers resolve through the remap list; a page
+-- reached twice is XX001.
+treeLeaves :: Image -> Int -> Result [(Int, B.ByteString, Int, Maybe B.ByteString)]
+treeLeaves im root = snd <$> go root Nothing S.empty
+  where
+    go i lower seen = do
+      when (S.member i seen) $ bad "B-tree cycle"
+      p <- pageAt im i
+      let n = u32At p 4
+          seen' = S.insert i seen
+      case B.index p 0 of
+        2 -> do
+          when (n < 1) $ bad "empty leaf"
+          Right (seen', [(i, B.drop 16 p, n, lower)])
+        3 -> do
+          let ptr k = M.findWithDefault (u32At p (16 + 4 * k)) (i, k) (imRemap im)
+              dirAt = 16 + 4 * (n + 1)
+              blobAt = dirAt + 4 * n
+          when (blobAt > B.length p) $ bad "interior directory past page"
+          let ends = [u32At p (dirAt + 4 * k) | k <- [0 .. n - 1]]
+              starts = 0 : ends
+          when (any (\e -> blobAt + e > B.length p) ends || or (zipWith (>) starts ends)) $ bad "interior separator directory"
+          let sepAt k = slice (blobAt + starts !! k) (ends !! k - starts !! k) p
+          when (any (\((pa, sl), _) -> pa == i && sl > n) (M.toList (imRemap im))) $ bad "remap slot past interior"
+          foldl (\acc k -> do
+              (s, ls) <- acc
+              (s', ls') <- go (ptr k) (if k == 0 then lower else Just (sepAt (k - 1))) s
+              Right (s', ls ++ ls')) (Right (seen', [])) [0 .. n]
+        _ -> bad "B-tree page type"
+
+-- | An overflow chain's stored bytes (format.md "Large values"); a page reached twice is XX001.
+overflowBytes :: Image -> Int -> Int -> Result B.ByteString
+overflowBytes im first len = go first len S.empty []
+  where
+    go _ 0 _ acc = Right (B.concat (reverse acc))
+    go 0 _ _ _ = bad "overflow chain ends early"
+    go i remaining seen acc = do
+      when (S.member i seen) $ bad "overflow chain cycle"
+      p <- pageAt im i
+      unless (B.index p 0 == 4) $ bad "overflow page type"
+      let n = u32At p 4
+          take' = min n remaining
+      when (n > imPageSize im - 16 || n == 0) $ bad "overflow page count"
+      go (u32At p 8) (remaining - take') (S.insert i seen) (B.take take' (B.drop 16 p) : acc)
+
+_unused :: Bool
+_unused = isJust (Nothing :: Maybe ())
