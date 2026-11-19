@@ -197,7 +197,8 @@ planStatement ctx stmt = case stmt of
           let extra = foldl addUnits noUnits [eUnits (enEst b) | (_, d) <- defs, cdMaterialized d, cdRefs d > 0, Just b <- [plExplain (cdPlan d)]]
               pe = enEst pn
           pure (ENode "WITH" ("ctes=" ++ show (length ctes)) (Est (eRows pe) (eLogical pe) (addUnits (eUnits pe) extra)) (ds ++ [pn]))
-    pure p {plRun = \m sink -> mapM_ (`writeIORef` Nothing) buffers >> plRun p m sink, plExplain = withNode}
+    -- cleared after the run, not before: an initplan reading the buffer runs ahead of the primary
+    pure p {plRun = \m sink -> plRun p m sink `finallyIO` mapM_ (`writeIORef` Nothing) buffers, plExplain = withNode}
   _ -> throwIO (featureNotSupported "statement cannot be used as a query")
 
 addCteFor :: Bool -> QCtx -> Cte -> Int -> IO QCtx
@@ -534,8 +535,11 @@ refsInStatement name st = case st of
   SValues rows _ _ _ -> exprsRefs (concat rows)
   SSetOp a b _ _ -> refsInStatement name a + refsInStatement name b
   SQueryTail b ords l o -> refsInStatement name b + exprsRefs (map oExpr ords ++ maybeToList l ++ maybeToList o)
-  SWith _ ctes body
-    | name `elem` map cteName ctes -> sum [refsInStatement name (cteBody c) | c <- takeWhile ((/= name) . cteName) ctes]
+  SWith rec ctes body
+    -- a shadowing definition's own non-recursive body still reads the outer name
+    | name `elem` map cteName ctes ->
+        let (before, shadow) = break ((== name) . cteName) ctes
+         in sum [refsInStatement name (cteBody c) | c <- before ++ [c | not rec, c <- take 1 shadow]]
     | otherwise -> sum (map (refsInStatement name . cteBody) ctes) + refsInStatement name body
   SInsert {} -> maybe 0 (refsInStatement name) (insQuery st) + exprsRefs (concat (insRows st))
   SUpdate {} -> sum (map fromRefs (updFrom st)) + exprsRefs (maybeToList (updWhere st) ++ map snd (updAssignments st))
@@ -1198,7 +1202,7 @@ planJoin ctx l r kind on using natural = do
       slotOf base bs c = case [i | (i, b) <- zip [0 :: Int ..] bs, bName b == c] of
         (i : _) -> ColName ["$slot", show (base + i)]
         [] -> ColName [c]
-  cond <- case (on, usingConds) of
+  cond <- case (fmap stripMovedOn on, usingConds) of
     (Just e, _) -> Just <$> resolveFoldedPredicate r0 e
     (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
     _ -> pure Nothing
@@ -1251,8 +1255,9 @@ planJoin ctx l r kind on using natural = do
       nullable bs = [b {bWholeNullable = True} | b <- bs]
       lb' = if kind `elem` ["right", "full"] then nullable lb else lb
       rb' = if kind `elem` ["left", "full"] then nullable rb else rb
-      -- USING columns merge: hide the right side's copies from bare lookup
-      rbHidden = [if bName b `elem` usingCols then b {bQualifiedOnly = True} else b | b <- rb']
+      -- USING columns merge: hide the non-merged side's copies from bare lookup (a RIGHT join's
+      -- merge is its right side)
+      rbHidden = [if bName b `elem` usingCols && kind /= "right" then b {bQualifiedOnly = True} else b | b <- rb']
       lbHidden = [if bName b `elem` usingCols && kind == "right" then b {bQualifiedOnly = True} else b | b <- lb']
   let _ = (nl, nr)
   pure (Rel (lbHidden ++ rbHidden) run Nothing (relLabels left ++ relLabels right) Nothing IS.empty)
@@ -1350,34 +1355,60 @@ expandItems = expandItemsIn []
 starOrder :: [Binding] -> [From] -> Maybe [(Int, Bool)]
 starOrder bs froms
   | not (any merges froms) = Nothing
-  | any null (concatMap leafSlots froms) = Nothing
-  | otherwise = Just (concatMap go froms)
+  | any null leafSlotList = Nothing
+  | otherwise = Just (snd (goList 0 froms))
   where
-    leafSlots f = case f of
-      FJoin l r _ _ _ _ -> leafSlots l ++ leafSlots r
-      FGrouped inner Nothing _ -> leafSlots inner
-      _ -> [go f]
+    leavesOf f = case f of
+      FJoin l r _ _ _ _ -> leavesOf l ++ leavesOf r
+      FGrouped inner Nothing _ -> leavesOf inner
+      _ -> [f]
+    -- each leaf's slots in FROM order; an unlabeled leaf's are the unqualified bindings after the
+    -- previous leaf's (by position)
+    leafSlotList =
+      let step (cursor, acc) f = case labeledSlots f of
+            Just ss -> (if null ss then cursor else maximum (map fst ss) + 1, acc ++ [ss])
+            Nothing ->
+              let width = case f of
+                    FDerived st cols' _ _ | Just w <- stWidth st -> const w cols'
+                    _ -> length bs
+                  stWidth st = case st of
+                    SSelect sl | not (any isStar (selItems sl)) -> Just (length (selItems sl))
+                    SSetOp a _ _ _ -> stWidth a
+                    SQueryTail i _ _ _ -> stWidth i
+                    SValues (r : _) _ _ _ -> Just (length r)
+                    _ -> Nothing
+                  isStar it = case itemExpr it of
+                    Star _ -> True
+                    _ -> False
+                  run = take width (takeWhile (\(_, b) -> null (bQualifier b)) (drop cursor (zip [0 ..] bs)))
+               in (cursor + length run, acc ++ [[(i, False) | (i, b) <- run, not (bStarHidden b)]])
+       in snd (foldl step (0 :: Int, []) (concatMap leavesOf froms))
+    labeledSlots f = case f of
+      FTable qn alias _ -> Just (slotsOf (fromMaybe (last qn) alias))
+      FDerived _ (Just a) _ _ -> Just (slotsOf a)
+      FFunction fc alias _ _ _ -> Just (slotsOf (fromMaybe (fName fc) alias))
+      FGrouped _ (Just a) _ -> Just (slotsOf a)
+      FDerived _ Nothing _ _ -> Nothing
+      _ -> Just []
     merges f = case f of
       FJoin l r _ _ u nat -> not (null u) || nat || merges l || merges r
       FGrouped inner _ _ -> merges inner
       _ -> False
     slotsOf label = [(i, False) | (i, b) <- zip [0 ..] bs, not (null (bQualifier b)), last (bQualifier b) == label, not (bStarHidden b)]
     nameOf (i, _) = bName (bs !! i)
-    go f = case f of
-      FTable qn alias _ -> slotsOf (fromMaybe (last qn) alias)
-      FDerived _ (Just a) _ _ -> slotsOf a
-      FFunction fc alias _ _ _ -> slotsOf (fromMaybe (fName fc) alias)
-      FGrouped inner (Just a) _ -> slotsOf a
-      FGrouped inner Nothing _ -> go inner
+    goList k fs = foldl (\(k', acc) f -> let (k'', xs) = go k' f in (k'', acc ++ xs)) (k, []) fs
+    -- k: the ordinal of the next leaf
+    go k f = case f of
+      FGrouped inner Nothing _ -> go k inner
       FJoin l r kind _ using natural ->
-        let lo = go l
-            ro = go r
+        let (k1, lo) = go k l
+            (k2, ro) = go k1 r
             common = if natural then dedupNames [nameOf x | x <- lo, nameOf x `elem` map nameOf ro] else using
             surviving c = case if kind == "right" then filter ((== c) . nameOf) ro else filter ((== c) . nameOf) lo of
               (x : _) -> [(fst x, True)]
               [] -> []
-         in concatMap surviving common ++ [x | x <- lo, nameOf x `notElem` common] ++ [x | x <- ro, nameOf x `notElem` common]
-      _ -> []
+         in (k2, concatMap surviving common ++ [x | x <- lo, nameOf x `notElem` common] ++ [x | x <- ro, nameOf x `notElem` common])
+      _ -> (k + 1, if k < length leafSlotList then leafSlotList !! k else [])
     dedupNames = foldl (\acc n -> if n `elem` acc then acc else acc ++ [n]) []
 
 expandItemsIn :: [From] -> [Binding] -> [Item] -> IO [Item]
@@ -1475,8 +1506,20 @@ planSelect ctx sel0 = do
         FJoin l r' _ _ _ _ -> fromLeaves l ++ fromLeaves r'
         FGrouped inner _ _ -> fromLeaves inner
         other -> [other]
-  (sel, viewBodies) <- if isJust (qcStars ctx) then pure (sel0, []) else pushIntoBodies ctx (inlineCtes ctx sel0)
+  (sel, viewBodies) <- if isJust (qcStars ctx) then pure (sel0, []) else pushIntoBodies ctx (inlineCtes ctx (aliasedGroupsAsDerived sel0))
   planSelectIn ctx {qcInlined = inlinedHere ++ qcInlined ctx, qcViewBodies = viewBodies ++ qcViewBodies ctx} sel
+
+-- | An aliased parenthesized join is the derived table `(SELECT * FROM <join>) AS alias` (grammar.md
+-- §15): it plans, estimates and takes pushed conjuncts like one.
+aliasedGroupsAsDerived :: Select -> Select
+aliasedGroupsAsDerived sel = sel {selFrom = map go (selFrom sel)}
+  where
+    go f = case f of
+      FGrouped inner (Just a) cols | not (hasLateral inner) ->
+        FDerived (SSelect (Select [Item (Star []) Nothing] Nothing [] Nothing Nothing False [] [] Nothing [] [] False) {selFrom = [go inner]}) (Just a) cols False
+      FGrouped inner a cols -> FGrouped (go inner) a cols
+      FJoin l r k on u n -> FJoin (go l) (go r) k on u n
+      other -> other
 
 planSelectIn :: QCtx -> Select -> IO Plan
 planSelectIn ctx sel = do
@@ -2116,14 +2159,22 @@ planMultiFrom ctx frame froms edgeSyn = do
         conds = [Binary "=" (slotOf (length pad) leftBs c) (slotOf (length pad + length leftBs) rightBs c) | c <- cols]
     forM_ cols $ \c -> when (c `notElem` map bName leftBs || c `notElem` map bName rightBs) $ throwIO (undefinedColumn ("column \"" ++ c ++ "\" specified in USING clause does not exist"))
     r0 <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
-    cond <- case (on, conds) of
+    let movedOf e = case e of
+          Binary "and" a b -> movedOf a ++ movedOf b
+          Stored mk x | mk == movedOnMarker -> [x]
+          _ -> []
+        moved = maybe [] movedOf on
+    -- the conjuncts moved into a body keep the hash-join gate's view of the authored ON
+    rMoved <- newResolver (qcArgs ctx) prefixBindings frame (qcOuter ctx) (queryHooks ctx) Nothing
+    movedSafe <- fmap and . forM moved $ \x -> (hashSafeConjunct <$> resolveFoldedPredicate rMoved x) `catch` \(_ :: SqlError) -> pure False
+    cond <- case (fmap stripMovedOn on, conds) of
       (Just e, _) -> Just <$> resolveFoldedPredicate r0 e
       (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
       _ -> pure Nothing
     forM_ cond $ \c -> when (exType c /= tBool) $ throwIO (typeMismatch "argument of JOIN/ON must be type boolean")
     tc <- touched r0
     modifyIORef' onTouched (IS.union tc)
-    pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond)
+    pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond (not movedSafe))
   let offs = scanl (+) 0 (map length leafBindings)
   preds <- forM (zip rels offs) $ \(rl, off) -> case relTable rl of
     Just (t, _) -> resolveIndexPredicatesAt off (queryHooks ctx) t
@@ -4401,10 +4452,18 @@ pushOnIntoBodies ctx sel = do
               case res of
                 Just (lab, d') | lab `elem` [x | Just x <- map labelOf allowed] -> do
                   modifyIORef' movedRef (lab :)
-                  pure (kp, replaceItem lab d' cur)
-                _ -> pure (kp ++ [c], cur)) ([], FJoin l1 r1 kind (Just on) u n) (conjuncts on)
+                  pure (kp ++ [Left c], replaceItem lab d' cur)
+                _ -> pure (kp ++ [Right c], cur)) ([], FJoin l1 r1 kind (Just on) u n) (conjuncts on)
+          -- a moved conjunct stays in the ON as a marker the planner skips: the hash-join gate
+          -- still reads the authored ON (planner.md §4 rule 3)
+          let kept' = [either (Stored movedOnMarker) id c | c <- kept]
+              residual = [c | Right c <- kept]
+              onExpr = case (residual, [c | Left c <- kept]) of
+                ([], []) -> Lit LWord "true"
+                ([], _) -> foldl1 (Binary "and") (Lit LWord "true" : kept')
+                _ -> foldl1 (Binary "and") kept'
           case joinedRev of
-            FJoin l2 r2 _ _ _ _ -> pure (FJoin l2 r2 kind (Just (if null kept then Lit LWord "true" else foldl1 (Binary "and") kept)) u n)
+            FJoin l2 r2 _ _ _ _ -> pure (FJoin l2 r2 kind (Just onExpr) u n)
             other -> pure other
         FJoin l r kind on u n -> (\a b -> FJoin a b kind on u n) <$> go l <*> go r
         FGrouped inner a cl -> (\x -> FGrouped x a cl) <$> go inner
@@ -4412,6 +4471,21 @@ pushOnIntoBodies ctx sel = do
   froms <- mapM go (selFrom sel)
   moved <- readIORef movedRef
   pure (sel {selFrom = froms}, nub moved)
+
+-- | Wraps an ON conjunct already moved into a derived body (see 'pushOnIntoBodies').
+movedOnMarker :: String
+movedOnMarker = "$movedOn"
+
+stripMovedOn :: Expr -> Expr
+stripMovedOn e0 = fromMaybe (Lit LWord "true") (go e0)
+  where
+    go e = case e of
+      Binary "and" a b -> case (go a, go b) of
+        (Nothing, y) -> y
+        (x, Nothing) -> x
+        (Just x, Just y) -> Just (Binary "and" x y)
+      Stored mk _ | mk == movedOnMarker -> Nothing
+      _ -> Just e
 
 pushIntoBodies0 :: QCtx -> Select -> IO (Select, [Name])
 pushIntoBodies0 ctx sel = case selWhere sel of

@@ -7,6 +7,7 @@ module Jed.Join
   ( LeafIn (..)
   , LeafKind (..)
   , EdgeIn (..)
+  , hashSafeConjunct
   , Prepared (..)
   , Choice (..)
   , prepareJoin
@@ -62,7 +63,11 @@ data LeafIn = LeafIn
   }
 
 -- | The join introducing leaf k+1: its kind and complete resolved ON.
-data EdgeIn = EdgeIn {eiKind :: String, eiOn :: Maybe Expression}
+data EdgeIn = EdgeIn
+  { eiKind :: String
+  , eiOn :: Maybe Expression
+  , eiHashBlocked :: Bool -- ^ an ON conjunct moved into a derived body is not hash-safe
+  }
 
 data Leaf = Leaf
   { lOrd :: Int
@@ -321,23 +326,29 @@ inlCandidates _ l sibling on whereF = case liBase (lIn l) of
       AkBtree -> True
       _ -> True
 
+-- | A non-trapping leaf equality/inequality the hash join tolerates beside its keys.
+hashSafeConjunct :: Expression -> Bool
+hashSafeConjunct c = case exNode c of
+  NCompare op x y -> op `elem` ["=", "<>"] && safeLeaf x && safeLeaf y
+  _ -> False
+  where
+    safeLeaf x = case (exFolded x, exNode x) of
+      (Just _, _) -> True
+      (_, NColumn _) -> True
+      _ -> False
+
 -- | Hash keys for appending `inner` after the physical left `outers` over the given ON edges.
 hashKeys :: Env -> [Int] -> Int -> [Int] -> Maybe [(Int, Int, SqlType)]
 hashKeys env outers inner onIdx
   | null onIdx = Nothing
   | any (\k -> isNothing (eiOn (evEdges env !! k))) onIdx = Nothing
+  | any (\k -> eiHashBlocked (evEdges env !! k)) onIdx = Nothing
   | otherwise =
       let conj = concat [conjunctsOf c | k <- onIdx, Just c <- [eiOn (evEdges env !! k)]]
           leaves = evLeaves env
           inRange o i = let l = leaves !! o in i >= lOff l && i < lOff l + lWidth l
           isOuter i = any (`inRange` i) outers
-          safeLeaf x = case (exFolded x, exNode x) of
-            (Just _, _) -> True
-            (_, NColumn _) -> True
-            _ -> False
-          leafSafe c = case exNode c of
-            NCompare op x y -> op `elem` ["=", "<>"] && safeLeaf x && safeLeaf y
-            _ -> False
+          leafSafe = hashSafeConjunct
           keyOf c = case exNode c of
             NCompare "=" x y | NColumn a <- exNode x, NColumn b <- exNode y, isNothing (exFolded x), isNothing (exFolded y) ->
               let (lft, rgt) = if inRange inner a && isOuter b then (b, a) else (a, b)
