@@ -1739,7 +1739,11 @@ planSrf r fc alias cols defs = do
         _ -> cols ++ drop (length cols) (map fst outCols)
       bs = [(binding [label] nm t) {bScalarFunction = not named || length outCols == 1} | (nm, (_, t)) <- zip names outCols]
       rows = if fname == "generate_series" then estimateSeries args else 1000
-      est = Est rows rows noUnits {uOther = rows, uOps = sum (map opNodes args)}
+  -- a plain EXPLAIN sees a regexp SRF's arguments as one call node (its operator_eval); planned
+  -- for execution (ANALYZE) they are folded (FINDINGS.md)
+  profiled <- maybe (pure False) (fmap isJust . readIORef . mStage) (rMeter r)
+  let regexCall = if fname `elem` ["regexp_matches", "regexp_split_to_table"] && not profiled then 1 else 0
+      est = Est rows rows noUnits {uOther = rows, uOps = regexCall + sum (map opNodes args)}
       node = leafNode ("SRF " ++ fname) "-" est
       run m sink = do
         vals <- mapM (\a -> exRun a m) args
