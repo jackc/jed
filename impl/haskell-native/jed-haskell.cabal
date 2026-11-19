@@ -71,6 +71,7 @@ library
         Jed.Storage.Tree
         Jed.Catalog
         Jed.Payload
+        Jed.Pages
         Jed.Query
         Jed.Exec
         Jed.Functions

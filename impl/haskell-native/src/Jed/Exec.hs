@@ -48,6 +48,7 @@ import Jed.Temporal (isClockDate, parseDate)
 import Jed.Sequences
 import Jed.Storage.Cell
 import Jed.Payload (rowBytes)
+import Jed.Pages (PageModel, commitPages)
 import Jed.Storage.Leaf
 import Jed.Storage.Tree
 import Jed.Types
@@ -77,9 +78,9 @@ pageSizeDefault :: Int
 pageSizeDefault = 8192
 
 -- | Execute one statement against the committed snapshot reference and the session transaction.
-executeStatement :: IORef Snapshot -> TxState -> (QCtx -> Hooks) -> Meter -> Statement -> [Value] -> IO ExecResult
-executeStatement committed tx hooksFor meter stmt args = case stmt of
-  STransaction action name ro -> transaction committed tx action name ro
+executeStatement :: PageModel -> IORef Snapshot -> TxState -> (QCtx -> Hooks) -> Meter -> Statement -> [Value] -> IO ExecResult
+executeStatement pages committed tx hooksFor meter stmt args = case stmt of
+  STransaction action name ro -> transaction pages committed tx action name ro
   _ -> do
     working <- readIORef (txWorking tx)
     failed <- readIORef (txFailed tx)
@@ -106,7 +107,10 @@ executeStatement committed tx hooksFor meter stmt args = case stmt of
         writeIORef (txSeqHistory tx) (ssHistory sq, ssLast sq)
         case working of
           Just _ -> writeIORef (txWorking tx) (Just snap')
-          Nothing -> applyOnCommit (publishStaging snap') >>= writeIORef committed
+          Nothing -> do
+            -- the autocommit's pages are admitted against max_storage_bytes first (memory.md §8.3)
+            commitPages pages base snap'
+            applyOnCommit (publishStaging snap') >>= writeIORef committed
         pure out
   where
     run ctx base = runSt ctx base stmt
@@ -333,8 +337,8 @@ writes = \case
   SWith _ _ b -> writes b
   _ -> False
 
-transaction :: IORef Snapshot -> TxState -> String -> Maybe Name -> Bool -> IO ExecResult
-transaction committed tx action name ro = do
+transaction :: PageModel -> IORef Snapshot -> TxState -> String -> Maybe Name -> Bool -> IO ExecResult
+transaction pages committed tx action name ro = do
   working <- readIORef (txWorking tx)
   case action of
     "begin" -> do
@@ -353,7 +357,8 @@ transaction committed tx action name ro = do
       readOnly <- readIORef (txReadOnly tx)
       case working of
         Just s | not failed -> do
-          r <- (Right <$> (if readOnly then pure (publishStaging s) else applyOnCommit (publishStaging s))) `catch` \(e :: SqlError) -> pure (Left e)
+          prev <- readIORef committed
+          r <- (Right <$> (if readOnly then pure (publishStaging s) else commitPages pages prev s >> applyOnCommit (publishStaging s))) `catch` \(e :: SqlError) -> pure (Left e)
           case r of
             Right s' -> writeIORef committed s'
             Left e -> reset >> throwIO e

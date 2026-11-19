@@ -259,6 +259,12 @@ runRecord h r = do
       st <- newIORef (fromInteger (seed `mod` (2 ^ (64 :: Int))) :: Word64)
       writeIORef (dbEnv (hDb h)) env1 {envRandom = splitmixFill st}
     Nothing -> pure ()
+  -- `# max_storage_bytes: N [database]` sets a database's limit on the handle from here on
+  -- (memory.md §8.1); one line per database
+  forM_ (maybe [] lines (get "max_storage_bytes")) $ \line -> case words line of
+    [n] | Just v <- readMaybe n -> setMaxStorageBytes (hDb h) "main" v
+    [n, db] | Just v <- readMaybe n -> setMaxStorageBytes (hDb h) db v
+    _ -> failH ("bad max_storage_bytes directive: " ++ line)
   -- `# set: name=value, …` configures session variables for this record (names fold to lowercase)
   vars0 <- stVariables <$> readIORef sref
   case get "set" of

@@ -20,6 +20,7 @@ module Jed.Gist
   , tupleUnion
   , leafMatches
   , gistFanout
+  , gistNodeCount
   ) where
 
 import qualified Data.ByteString as B
@@ -189,3 +190,10 @@ searchGist (GTree root) qs ss = go root
       GInner cs ->
         let parts = [go c | (u, c) <- cs, and (zipWith3 descendComp u qs ss)]
          in (concat [k | (k, _, _) <- parts], 1 + sum [a | (_, a, _) <- parts], 1 + sum [b | (_, _, b) <- parts])
+
+-- | The R-tree's node count: the pages a commit writes for it (memory.md §8.2).
+gistNodeCount :: GTree -> Int
+gistNodeCount (GTree n) = go n
+  where
+    go (GLeaf _) = 1
+    go (GInner cs) = 1 + sum (map (go . snd) cs)

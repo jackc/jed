@@ -8,6 +8,7 @@ module Jed.Engine
   , attachMemory
   , readCommitted
   , writeCommitted
+  , setMaxStorageBytes
   , noteCountSkew
   , upgradeCollations
   , newSession
@@ -38,6 +39,7 @@ import Jed.Types
 import Jed.Utf8 (utf8Length)
 import Jed.Value
 import Jed.Catalog
+import Jed.Pages (PageModel, newPageModel, setStorageLimit)
 import Jed.Storage.Tree (scanPageCount, treeEntries)
 import Jed.Privileges
 import Jed.Exec
@@ -47,6 +49,7 @@ data Database = Database
   { dbEnv :: IORef Environment
   , dbCommitted :: IORef Snapshot
   , dbCountSkew :: IORef (M.Map String Integer) -- ^ a loaded image's persisted row count minus its tree's, per table (storage.md §7)
+  , dbPages :: PageModel -- ^ each in-memory domain's committed page accounting (memory.md §8)
   }
 
 data Handle = Handle {hDb :: Database, hSession :: Session, hTx :: TxState}
@@ -62,7 +65,7 @@ newMemoryDatabase :: Environment -> IO Database
 newMemoryDatabase env = do
   -- the key encoder reads a collated column's sort-key function by name
   mapM_ (registerCollation . snd) (envCollations env)
-  Database <$> newIORef env <*> newIORef emptySnapshot <*> newIORef M.empty
+  Database <$> newIORef env <*> newIORef emptySnapshot <*> newIORef M.empty <*> newPageModel
 
 -- | Decode a value fully (a lazily read stored value's error surfaces here).
 forceValue :: Value -> IO ()
@@ -100,6 +103,10 @@ attachMemory db name = do
   when (name `elem` ["main", "temp"] || name `elem` snAttached snap) $
     throwIO (sqlError "42710" ("database \"" ++ name ++ "\" is already attached"))
   writeIORef (dbCommitted db) snap {snAttached = snAttached snap ++ [name]}
+
+-- | `max_storage_bytes` of database name (`main` or an in-memory attachment; memory.md §8.1).
+setMaxStorageBytes :: Database -> String -> Int64 -> IO ()
+setMaxStorageBytes db = setStorageLimit (dbPages db)
 
 newSession :: Database -> IO Handle
 newSession db = Handle db <$> newSessionState <*> newTxState
@@ -141,7 +148,7 @@ execute h meter stmt args = do
   preflight (Envelope (stDefaultPrivileges st) (stGrants st) (stRevokes st) (stAllowDdl st) (fromMaybe (stAllowDdl st) (stAllowTempDdl st))) catalogNames snap stmt
   committed0 <- readIORef (dbCommitted (hDb h))
   seqHist0 <- readIORef (txSeqHistory (hTx h))
-  r <- executeStatement (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
+  r <- executeStatement (dbPages (hDb h)) (dbCommitted (hDb h)) (hTx h) hooksFor meter stmt args
   -- statement-end parameter checks (api.md §5): a failure undoes the statement — the autocommit
   -- publish, or the block's working state (and fails the block)
   let undo e = do
