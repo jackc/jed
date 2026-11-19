@@ -281,6 +281,7 @@ resolveInner r syntax context = case syntax of
       Nothing -> pure ()
     pure val {exColl = collExplicit name}
   Stored _ e -> resolve r e context
+  Unparsed d -> throwIO (unparsedError d)
   Paren e -> resolve r e context
   Subquery q -> hkSubquery (rHooks r) r syntax q False
   Exists q -> hkSubquery (rHooks r) r syntax q True

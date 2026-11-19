@@ -13,6 +13,7 @@ module Jed.Error
   , undefinedObject
   , featureNotSupported
   , invalidText
+  , unparsedError
   , Result
   ) where
 
@@ -48,3 +49,7 @@ invalidText = sqlError "22P02"
 
 divisionByZero :: SqlError
 divisionByZero = sqlError "22012" "division by zero"
+
+-- | XX003 unparsable_stored_definition (unparsable-definitions.md §5): `detail` names the object.
+unparsedError :: String -> SqlError
+unparsedError detail = sqlError "XX003" ("stored definition does not parse in this version of jed: " ++ detail)

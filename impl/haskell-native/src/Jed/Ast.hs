@@ -48,6 +48,7 @@ data Expr
   | NamedArg Name Expr
   | Paren Expr -- ^ a parenthesized expression (field-access base)
   | Stored String Expr -- ^ expression with its canonical source text (defaults, checks, keys)
+  | Unparsed String -- ^ a stored definition this version cannot parse: using it is XX003, naming the object (unparsable-definitions.md)
   | JsonSql JsonSqlCall
   deriving (Eq, Show)
 
@@ -346,6 +347,7 @@ data Statement
       , ciWhere :: Maybe Expr
       }
   | SDropIndex [QName] Bool Bool
+  | SUnparsed String -- ^ a stored view definition this version cannot parse (unparsable-definitions.md §3.1)
   | SAlterTable QName Bool [AlterAction] Bool -- ^ viewOnly
   deriving (Eq, Show)
 

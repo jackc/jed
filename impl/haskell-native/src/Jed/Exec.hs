@@ -903,6 +903,17 @@ dropTables snap0 names ifExists cascade = do
 -- | Apply every action left to right to a working copy; publish only when all succeed.
 alterTable :: QCtx -> Snapshot -> Name -> Bool -> [AlterAction] -> Bool -> IO Snapshot
 alterTable ctx snap0 name ifExists actions viewOnly = do
+  -- a statement that needs an unparsed stored definition is XX003 (unparsable-definitions.md §3)
+  forM_ (lookupTable snap0 name) $ \t -> do
+    let firstOf ds = forM_ (take 1 ds) (throwIO . unparsedError)
+        texts = unparsedChecks t ++ map snd (unparsedIndexes t) ++ [d | c <- tblColumns t, Just d <- [unparsedDefault c]]
+    -- every action re-plans the views that read the table
+    firstOf [d | v <- M.elems (snViews snap0), (0, name) `elem` viewDeps v, Just d <- [viewUnparsed snap0 v]]
+    forM_ actions $ \a -> case aaAction a of
+      act | act `elem` ["rename_table", "rename_column"] -> firstOf texts
+      act | act `elem` ["drop_column", "drop_column_cascade"] -> firstOf (unparsedChecks t ++ map snd (unparsedIndexes t))
+      "type" -> firstOf (unparsedChecks t ++ map snd (unparsedIndexes t) ++ [d | c <- tblColumns t, Just n <- [aaName a], colName c == n, Just d <- [unparsedDefault c]])
+      _ -> pure ()
   snap1 <- alterTable0 ctx snap0 name ifExists actions viewOnly
   -- views.md §8: a new column must not capture (or make ambiguous) a name in a dependent view's
   -- body; each direct dependent re-plans and must bind every name as before
@@ -972,7 +983,7 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
         forM_ [w | w <- M.elems (snViews snapR), (1, nn) `elem` viewDeps w, viewName w /= nn] $ \w -> do
           depsRef <- newIORef []
           inits <- newIORef []
-          ok <- (True <$ unmetered m (planStatement ctx {qcSnapshot = snapR, qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = depsRef} (viewQuery w))) `catch` (\(_ :: SqlError) -> pure False)
+          ok <- (True <$ unmetered m (planStatement ctx {qcSnapshot = snapR, qcCtes = M.empty, qcOuter = Nothing, qcInits = inits, qcDeps = depsRef} (viewQuery w))) `catch` (\(e :: SqlError) -> if errCode e == "XX003" then throwIO e else pure False)
           ds <- readIORef depsRef
           when (not ok || sortOn id (nub ds) /= sortOn id (nub (viewDeps w))) $
             throwIO (featureNotSupported ("cannot alter view " ++ name ++ " because it would change the definition of view " ++ viewName w))
@@ -1466,7 +1477,10 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
           tr' <- either throwIO pure (treePut tr (Entry key row))
           pure (tr', if null pk' then rid + 1 else rid)) (tblRows t0, tblNextRowId t0) (sortRowsByKey t0 newRows)
       let t1 = t0 {tblRows = tree, tblNextRowId = nextId}
-      ixs <- forM (tblIndexes t) $ \ix -> buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
+      -- an index whose stored definition did not parse is kept as it is (adding a column leaves
+      -- its entries valid, unparsable-definitions.md §3.4)
+      let unparsed = map fst (unparsedIndexes t)
+      ixs <- forM (tblIndexes t) $ \ix -> if ixName ix `elem` unparsed then pure ix else buildIndexWith False ctx t1 ix {ixTree = emptyTree pageSizeDefault indexCodec}
       pure t1 {tblIndexes = ixs}
     -- an added FK's validating scan over the existing rows (alter.md §2.6): a self-reference
     -- searches the scanned rows, charging constraint_check per candidate tuple
@@ -2772,6 +2786,16 @@ returningColls snap st n =
         _ -> [collNone]
       out = maybe [] (concatMap itemColls . retItems) ret
    in if length out == n then out else replicate n collNone
+
+-- | Why a view cannot be planned: it, or a view it reads, did not parse.
+viewUnparsed :: Snapshot -> View -> Maybe String
+viewUnparsed snap = go []
+  where
+    go seen v = case viewQuery v of
+      SUnparsed d -> Just d
+      _ -> case [d | (1, n) <- viewDeps v, n `notElem` seen, Just w <- [M.lookup n (snViews snap)], Just d <- [go (n : seen) w]] of
+        (d : _) -> Just d
+        [] -> Nothing
 
 -- | The attached database a qualified name names; an unknown qualifier is 42P01.
 attachedOf :: Snapshot -> QName -> Maybe Name

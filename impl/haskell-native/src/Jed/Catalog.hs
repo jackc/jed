@@ -24,6 +24,10 @@ module Jed.Catalog
   , projectDb
   , injectDb
   , implicitTables
+  , unparsedOf
+  , unparsedChecks
+  , unparsedIndexes
+  , unparsedDefault
   , tableTypes
   , tableColumnIndex
   , relationTaken
@@ -37,7 +41,7 @@ module Jed.Catalog
 import qualified Data.ByteString as B
 import Data.Int (Int64)
 import qualified Data.Map.Strict as M
-import Jed.Ast (Expr, Name, Statement)
+import Jed.Ast (Expr (..), Name, Statement)
 import Jed.Expr
 import Jed.Storage.Tree
 import Jed.Types
@@ -280,3 +284,32 @@ columnStat t i = do
           , stRel = [tblName t]
           , stTerms = fmap (\ts -> TermFacts (csAnalyzed f) (tsOccurrences ts) (tsUntracked ts) (tsEntries ts) (csStale f)) (csTerms f)
           }
+
+-- Unparsed stored definitions (unparsable-definitions.md) -----------------------------------------
+
+-- | The object an expression stands in for when its stored text did not parse.
+unparsedOf :: Expr -> Maybe String
+unparsedOf e = case e of
+  Unparsed d -> Just d
+  Stored _ x -> unparsedOf x
+  _ -> Nothing
+
+unparsedChecks :: Table -> [String]
+unparsedChecks t = [d | c <- tblChecks t, Just d <- [unparsedOf (chkExpr c)]]
+
+-- | Each unparsed index (an expression key or predicate that did not parse), with its detail.
+unparsedIndexes :: Table -> [(Name, String)]
+unparsedIndexes t =
+  [ (ixName ix, d)
+  | ix <- tblIndexes t
+  , Just d <- [firstJust ([unparsedOf e | k <- ixKeys ix, Just (_, e) <- [ikExpr k]] ++ [unparsedOf e | Just (_, e) <- [ixPredicate ix]])]
+  ]
+  where
+    firstJust xs = case [x | Just x <- xs] of
+      (x : _) -> Just x
+      [] -> Nothing
+
+unparsedDefault :: Column -> Maybe String
+unparsedDefault c = case colDefault c of
+  Just (DefExpr _ e) -> unparsedOf e
+  _ -> Nothing

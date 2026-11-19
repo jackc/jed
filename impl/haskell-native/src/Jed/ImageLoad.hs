@@ -11,7 +11,7 @@ import Control.Exception (catch, evaluate, throw, throwIO, try)
 import Control.Monad (foldM, forM, forM_, unless, when)
 import qualified Data.ByteString as B
 import Data.Bits ((.&.))
-import Data.List (intercalate)
+import Data.List (intercalate, sortOn)
 import qualified Data.Map.Strict as M
 import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Set as S
@@ -22,9 +22,11 @@ import Jed.Env
 import Jed.Error
 import Jed.FileImage
 import Jed.Storage.Cell (Cell (..), Row (..))
-import Jed.Storage.Leaf (Entry (..), decodeLeaf, tableCodec)
+import Jed.Storage.Leaf (Entry (..), decodeLeaf, indexCodec, tableCodec)
 import Jed.Storage.Tree (emptyTree, treePut)
 import Jed.Types
+import Jed.Ast (Expr (Unparsed), Statement (SUnparsed))
+import Jed.Parser (parseExpression, parseStatement)
 import Jed.Value
 
 -- | Open the image bytes as a fresh in-memory database over `env`.
@@ -62,14 +64,32 @@ openImage env bytes = do
   -- indexes, unique and exclusion constraints, then foreign keys
   forM_ tables $ \t -> do
     let excluded = S.fromList (map exIndex (ctbExcls t))
-    forM_ [ix | ix <- ctbIndexes t, not (S.member (ciName ix) excluded)] $ \ix -> run (indexSql t ix)
-    forM_ (ctbExcls t) $ \ex -> run (exclusionSql t ex [ix | ix <- ctbIndexes t, ciName ix == exIndex ex])
+    forM_ [ix | ix <- ctbIndexes t, not (S.member (ciName ix) excluded), indexParses ix] $ \ix -> run (indexSql t ix)
+    forM_ (ctbExcls t) $ \ex -> do
+      let backing = [ix | ix <- ctbIndexes t, ciName ix == exIndex ex]
+      when (all indexParses backing) $ run (exclusionSql t ex backing)
+    -- an index whose key expression or predicate does not parse is kept as stored: never seeked,
+    -- never maintained (its tree is empty), and every use of it is XX003
+    forM_ [ix | ix <- ctbIndexes t, not (indexParses ix)] $ \ix -> addUnparsedIndex db t ix [ex | ex <- ctbExcls t, exIndex ex == ciName ix]
   forM_ tables $ \t -> forM_ (ctbFks t) $ \fk -> run (fkSql t fk tables)
   -- views, dependencies first
-  vorder <- either throwIO pure (topo [(cvwName v, [d | (1, d, _) <- cvwDeps v]) | v <- views])
-  forM_ vorder $ \n -> forM_ [v | v <- views, cvwName v == n] $ \v ->
-    run ("CREATE VIEW " ++ qi n ++ " (" ++ intercalate ", " (map (qi . fst) (cvwColumns v)) ++ ") AS " ++ cvwDef v
-         ++ (case cvwCheckOption v of 1 -> " WITH LOCAL CHECK OPTION"; 2 -> " WITH CASCADED CHECK OPTION"; _ -> ""))
+  -- views are parsed but not planned at open (views.md §3); one whose text does not parse is kept
+  -- unparsed. Their dependency lists are checked from the stored bytes.
+  _ <- either throwIO pure (topo [(cvwName v, [d | (1, d, _) <- cvwDeps v]) | v <- views])
+  snapV <- readCommitted db
+  forM_ views $ \v -> forM_ (cvwDeps v) $ \(k, d, cs) -> do
+    let ok = case k of
+          0 -> maybe False (\tb -> all (`elem` map colName (tblColumns tb)) cs) (lookupTable snapV d)
+          1 -> any ((== d) . cvwName) views
+          2 -> M.member d (snSequences snapV)
+          _ -> M.member d (snTypes snapV)
+    unless ok $ throwIO (corrupt ("view " ++ cvwName v ++ " depends on a missing " ++ d))
+    when (k == 1 && d == cvwName v) $ throwIO (corrupt "a view depends on itself")
+  let viewRecord v =
+        View (cvwName v) [ViewColumn c dflt | (c, dflt) <- cvwColumns v] (cvwDef v)
+          (either (const (SUnparsed ("view \"" ++ cvwName v ++ "\""))) id (parseStatement (cvwDef v)))
+          [(k, d) | (k, d, _) <- cvwDeps v] (cvwCheckOption v) (cvwFlags v)
+  writeCommitted db snapV {snViews = foldl (\m v -> M.insert (cvwName v) (viewRecord v) m) (snViews snapV) views}
   -- the persisted sequence state and constant defaults
   snap0 <- readIORef' db
   snap1 <- foldM (patchTable) snap0 tables
@@ -87,16 +107,43 @@ openImage env bytes = do
     patchTable snap t = case lookupTable snap (ctbName t) of
       Nothing -> pure snap
       Just tb -> do
-        cols <- forM (zip (tblColumns tb) (ctbColumns t)) $ \(col, cc) -> case ccDefaultValue cc of
-          Just bs -> do
+        cols <- forM (zip (tblColumns tb) (ctbColumns t)) $ \(col, cc) -> case (ccDefaultValue cc, ccDefaultExpr cc) of
+          (Just bs, _) -> do
             v <- either throwIO pure (runReader (decodeValue (colType col)) bs)
             pure col {colDefault = Just (DefConst v)}
-          Nothing -> pure col
-        pure (putTable tb {tblColumns = cols} snap)
+          (_, Just e) | ccFlags cc .&. 0x90 == 0, not (parses e) ->
+            pure col {colDefault = Just (DefExpr e (Unparsed ("default of column \"" ++ ccName cc ++ "\" of table \"" ++ ctbName t ++ "\"")))}
+          _ -> pure col
+        let unparsedChecks' = [Check (chName c) (chText c) (Unparsed ("check constraint \"" ++ chName c ++ "\" of table \"" ++ ctbName t ++ "\"")) | c <- ctbChecks t, not (parses (chText c))]
+            checks = sortOn chkName (tblChecks tb ++ unparsedChecks')
+        pure (putTable tb {tblColumns = cols, tblChecks = checks} snap)
 
 -- | The Unicode version of the bundled collations (spec/collation/17.0.0).
 loadedUnicodeVersion :: String
 loadedUnicodeVersion = "17.0.0"
+
+parses :: String -> Bool
+parses txt = either (const False) (const True) (parseExpression txt)
+
+indexParses :: CatIndex -> Bool
+indexParses ix = all parses ([e | Left e <- ciKeys ix] ++ maybe [] pure (ciPredicate ix))
+
+-- | An index kept with its stored text (unparsable-definitions.md §3.4): its tree stays empty.
+addUnparsedIndex :: Database -> CatTable -> CatIndex -> [CatExcl] -> IO ()
+addUnparsedIndex db t ix excls = do
+  snap <- readCommitted db
+  tb <- maybe (throwIO (corrupt ("table " ++ ctbName t ++ " missing"))) pure (lookupTable snap (ctbName t))
+  let detail = "index \"" ++ ciName ix ++ "\" of table \"" ++ ctbName t ++ "\""
+      expr txt = either (const (Unparsed detail)) id (parseExpression txt)
+      key (k, o) = case k of
+        Right c -> let col = tblColumns tb !! c in IndexKey c Nothing (colType col) (o .&. 1 /= 0) (o .&. 2 /= 0) (colCollation col)
+        Left txt -> IndexKey (-1) (Just (txt, expr txt)) tText (o .&. 1 /= 0) (o .&. 2 /= 0) "C"
+      ops = case excls of
+        (ex : _) -> [if op == 0 then "&&" else "=" | (_, op) <- exElems ex]
+        [] -> []
+      index = Index (ciName ix) (map key (zip (ciKeys ix) (ciKeyOptions ix ++ repeat 0))) (ciFlags ix .&. 1 /= 0) (ciFlags ix .&. 0x20 /= 0 || not (null excls))
+        (fmap (\p -> (p, expr p)) (ciPredicate ix)) (ciKind ix) (emptyTree 8192 indexCodec) ops []
+  writeCommitted db (putTable tb {tblIndexes = sortOn ixName (tblIndexes tb ++ [index])} snap)
 
 readIORef' :: Database -> IO Snapshot
 readIORef' db = readCommitted db
@@ -162,10 +209,10 @@ createTableSql t =
           ++ case (ccFlags c .&. 0x80 /= 0, ccFlags c .&. 0x10 /= 0, ccDefaultExpr c) of
             (True, _, Just e) -> " GENERATED ALWAYS AS (" ++ e ++ ") STORED"
             (_, True, _) -> if ccFlags c .&. 0x20 /= 0 then " GENERATED ALWAYS AS IDENTITY" else " GENERATED BY DEFAULT AS IDENTITY"
-            (_, _, Just e) -> " DEFAULT " ++ e
+            (_, _, Just e) | parses e -> " DEFAULT " ++ e
             _ -> ""
       pk = [" PRIMARY KEY (" ++ intercalate ", " [qi (ccName (ctbColumns t !! o)) | o <- ctbPk t] ++ ")" | not (null (ctbPk t))]
-      checks = ["CONSTRAINT " ++ qi (chName c) ++ " CHECK (" ++ chText c ++ ")" | c <- ctbChecks t]
+      checks = ["CONSTRAINT " ++ qi (chName c) ++ " CHECK (" ++ chText c ++ ")" | c <- ctbChecks t, parses (chText c)]
    in "CREATE TABLE " ++ qi (ctbName t) ++ " (" ++ intercalate ", " (map col (ctbColumns t) ++ map (drop 1) pk ++ checks) ++ ")"
 
 keySql :: CatTable -> CatIndex -> [String]

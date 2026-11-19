@@ -173,6 +173,7 @@ finallyIO act after = do
 
 planStatement :: QCtx -> Statement -> IO Plan
 planStatement ctx stmt = case stmt of
+  SUnparsed d -> throwIO (unparsedError d)
   SSelect sel -> planSelect ctx sel
   SValues rows ords lim off -> planValuesQuery ctx rows ords lim off
   SSetOp {} -> planSetOp ctx stmt [] Nothing Nothing
@@ -1121,7 +1122,9 @@ planFrom ctx from = case from of
         Just t0 -> do
           recordDep ctx 0 name
           -- a version-skewed table's indexes are never seeked (collation.md §12)
-          let t = if name `elem` snSkewed (qcSnapshot ctx) then t0 {tblIndexes = []} else t0
+          -- nor is an index whose stored definition did not parse (unparsable-definitions.md §3.4)
+          let t1 = t0 {tblIndexes = [ix | ix <- tblIndexes t0, ixName ix `notElem` map fst (unparsedIndexes t0)]}
+              t = if name `elem` snSkewed (qcSnapshot ctx) then t1 {tblIndexes = []} else t1
           let label = fromMaybe name alias
           when (length cols > length (tblColumns t)) $ throwIO (sqlError "42P10" "table has fewer columns than aliases specified")
           let names = cols ++ drop (length cols) (map colName (tblColumns t))

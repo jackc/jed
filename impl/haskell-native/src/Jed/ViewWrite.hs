@@ -145,6 +145,10 @@ prepareViewWrite :: QCtx -> QName -> WKind -> Maybe [Name] -> [Name] -> IO (Mayb
 prepareViewWrite ctx qn kind targets setTargets = case targetView snap qn of
   Nothing -> pure Nothing
   Just top -> do
+    -- an unparsed view cannot be written through (unparsable-definitions.md §3.1)
+    case viewQuery top of
+      SUnparsed d -> throwIO (unparsedError d)
+      _ -> pure ()
     let checkCols = kind /= WDelete
     -- 2. updatable for the statement's kind
     when (isNothingM (shapeOf snap checkCols (viewQuery top))) $ throwIO (notUpdatable kind (viewName top))
