@@ -1413,7 +1413,9 @@ collatedCompare m Nothing a b = compareM m a b
 collatedCompare m (Just c) a b = case (vDatum a, vDatum b, colSortKey c) of
   (DText x, DText y, Just key) -> do
     chargeN m (fromIntegral (length x + length y) * costCollate)
-    pure (compare (key x) (key y))
+    kx <- throwR (key x)
+    ky <- throwR (key y)
+    pure (compare kx ky)
   (DArray x, DArray y, Just _) -> do
     let go [] _ = pure EQ
         go _ [] = pure EQ

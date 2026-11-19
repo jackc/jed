@@ -57,6 +57,8 @@ import Jed.Encoding
 import Jed.Error
 import Jed.Expr
 import Jed.Gen.Costs
+import Jed.Env (envCollation)
+import qualified Jed.Collation as JC
 import Jed.Gen.Scalars (castFacts)
 import Jed.Meter
 import Jed.Payload
@@ -975,7 +977,7 @@ membershipExpr ctx r subj st neg = do
 storageKey :: Table -> [Value] -> Integer -> Result B.ByteString
 storageKey t vals rowid
   | null (tblPrimaryKey t) = Right (B.pack [fromIntegral (((rowid + 2 ^ (63 :: Int)) `div` (256 ^ i)) `mod` 256) | i <- [7, 6 .. 0 :: Int]])
-  | otherwise = B.concat <$> mapM (\o -> encodeKey (vals !! o)) (tblPrimaryKey t)
+  | otherwise = B.concat <$> mapM (\o -> collateKey (colCollation (tblColumns t !! o)) (vals !! o) >>= encodeKey) (tblPrimaryKey t)
 
 tableRowValues :: Table -> Entry -> IO [Value]
 tableRowValues t e = do
@@ -2390,8 +2392,15 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
     }
   tchAll <- touched r
   let orderCols = if distinctOn then Nothing else forM (zip orderKeys (selOrder sel)) $ \(k, o) -> case exNode k of
-        NColumn i | Nothing <- exFolded k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
+        NColumn i | Nothing <- exFolded k, storedOrder i k -> Just (i, oDesc o, maybe (oDesc o) id (oNullsFirst o))
         _ -> Nothing
+      -- a key under another collation than its column's does not follow the stored key order
+      storedOrder i k =
+        let colColl = case drop i (relBindings rel) of
+              (b : _) -> fromMaybe "C" (Jed.Expr.cName (bColl b))
+              [] -> "C"
+         in fromMaybe "C" (Jed.Expr.cName (exColl k)) == colColl || not (collatableType (exType k))
+      collatableType ty = tKind ty == KText || (tKind ty == KArray && fmap tKind (tElement ty) == Just KText)
       phys = fmap (\(mk, t, preds) -> let sh = mk in choosePhys t preds sh orderCols) physInfo
       joinShape = Shape
         { shWhere = jp >>= pResidual
@@ -2699,14 +2708,48 @@ chargeSortKey :: Meter -> Expression -> Value -> IO ()
 chargeSortKey m e v
   | isNull v = pure ()
   | otherwise = do
-      let p = payload v
-      when (p > 0) $ chargeN m (p * costSortKey)
+      coll <- keyCollation m e
+      case coll of
+        -- a collated key charges collate per code point instead of sort_key (cost.md §3)
+        Just _ -> chargeN m (codepointsOf v * costCollate)
+        Nothing -> do
+          let p = payload v
+          when (p > 0) $ chargeN m (p * costSortKey)
   where
-    _ = e
+    codepointsOf x = case vDatum x of
+      DText t -> fromIntegral (length t)
+      DArray a -> sum [codepointsOf y | y <- arrElems a, not (isNull y)]
+      _ -> 0
 
--- | Stable sort by keys with per-key direction and NULL placement (NULLs last ascending).
+-- | The non-C collation a sort key expression orders by (collation.md §7).
+keyCollation :: Meter -> Expression -> IO (Maybe JC.Collation)
+keyCollation m e = case Jed.Expr.cName (exColl e) of
+  Just n | n /= "C", collatableKey (exType e) -> Just <$> throwR (envCollation (mEnv m) n)
+  _ -> pure Nothing
+  where
+    collatableKey t = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+
+-- | A collated key value as its UCA sort key (bytes), element-wise for an array.
+decorateKey :: JC.Collation -> Value -> IO Value
+decorateKey c v = case (vDatum v, JC.colSortKey c) of
+  (DText t, Just key) -> vBytes <$> throwR (key t)
+  (DArray a, Just _) -> do
+    es <- mapM (\x -> if isNull x then pure (nullOf tBytea) else decorateKey c x) (arrElems a)
+    pure (Value (tArray tBytea) (DArray a {arrElems = es}))
+  _ -> pure v
+
+-- | Stable sort by keys with per-key direction and NULL placement (NULLs last ascending); a
+-- collated key sorts by its sort key (decorated once per row).
 sortRows :: Meter -> [Expression] -> [Order] -> [([Value], a, b)] -> IO [([Value], a, b)]
-sortRows _ _ ords rows = pure (sortBy cmp rows)
+sortRows m keys ords rows0 = do
+  colls <- mapM (keyCollation m) keys
+  if all isNothing colls
+    then pure (sortBy cmp rows0)
+    else do
+      decorated <- forM rows0 $ \r@(ks, _, _) -> do
+        ks' <- forM (zip ks (colls ++ repeat Nothing)) $ \(k, c) -> maybe (pure k) (\cc -> if isNull k then pure k else decorateKey cc k) c
+        pure (ks', r)
+      pure (map snd (sortBy (\(a, _) (b, _) -> cmp (a, (), ()) (b, (), ())) decorated))
   where
     cmp (ka, _, _) (kb, _, _) = mconcat (zipWith3 one ords ka kb)
     one o a b =
@@ -2857,7 +2900,11 @@ accumulate' m spec st v extra firstFold = case agName spec of
   n | n `elem` ["min", "max"] -> case asValue st of
     Nothing -> pure st {asValue = Just v}
     Just acc -> do
-      o <- compareM m v acc
+      -- under the argument's collation, unmetered (collation.md §1)
+      coll <- maybe (pure Nothing) (keyCollation m) (agArg spec)
+      o <- case coll of
+        Just c -> compareValues <$> decorateKey c v <*> decorateKey c acc
+        Nothing -> compareM m v acc
       pure st {asValue = Just (if (n == "min" && o == LT) || (n == "max" && o == GT) then v else acc)}
   n | n `elem` ["bool_and", "every"] -> pure st {asValue = Just (vBool (boolOf v && maybe True boolOf (asValue st)))}
   "bool_or" -> pure st {asValue = Just (vBool (boolOf v || maybe False boolOf (asValue st)))}
@@ -2929,7 +2976,7 @@ finalizeAggM m spec st0 = do
     if null (agOrder spec)
       then pure st0
       else do
-        sorted <- sortRows m [] (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
+        sorted <- sortRows m (map fst (agOrder spec)) (map snd (agOrder spec)) [(ks, v, x) | (ks, v, x) <- asBuf st0]
         foldM (\acc (_, v, x) -> accumulate m spec acc v x) st0 {asBuf = []} sorted
   if agName spec `elem` jsonAggregates
     then do
@@ -2942,7 +2989,7 @@ finalizeAggM m spec st0 = do
 -- §13, §17–§19); unmetered.
 finalizeOrderedSet :: Meter -> AggSpec -> AggState -> [Value] -> IO Value
 finalizeOrderedSet m spec st dvs = do
-  sorted <- sortRows m [] (map snd (agOrder spec)) (asBuf st)
+  sorted <- sortRows m (map fst (agOrder spec)) (map snd (agOrder spec)) (asBuf st)
   let keysOf = [ks | (ks, _, _) <- sorted]
       vals = [k | (k : _) <- keysOf, not (isNull k)]
       n = length vals
@@ -3405,7 +3452,14 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
     _ -> pure []
   let isArrayFraction sp ds = agName sp `elem` ["percentile_cont", "percentile_disc"] && any (\d -> tKind (exType d) == KArray) ds
       specs' = [if isArrayFraction sp ds then sp {agType = tArray (agType sp)} else sp | (sp, ds) <- zip specs directs]
-      aggBindings' = [(binding ["$agg"] ("a" ++ show i) (agType sp)) {bQualifiedOnly = True} | (i, sp) <- zip [0 :: Int ..] specs']
+      -- min/max and mode/percentile_disc carry their value argument's collation (collation.md §1)
+      aggColl sp
+        | agName sp `elem` ["min", "max"] = maybe collNone (collAsColumn . exColl) (agArg sp)
+        | agName sp `elem` ["mode", "percentile_disc"] = case agOrder sp of
+            ((e, _) : _) -> collAsColumn (exColl e)
+            [] -> collNone
+        | otherwise = collNone
+      aggBindings' = [(binding ["$agg"] ("a" ++ show i) (agType sp)) {bQualifiedOnly = True, bColl = aggColl sp} | (i, sp) <- zip [0 :: Int ..] specs']
   gr0 <- newResolver (qcArgs ctx) (keyBindings ++ aggBindings' ++ groupingBindings) gframe (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   let gr = gr0 {rGrouped = rBindings r}
   -- window functions over the grouped rows (window.md §2, S8)
@@ -3990,7 +4044,11 @@ computeWindows m frame specs rows = do
       when (null shared) $ do
         mapM_ (\v -> chargeN m (payload v * costHashKey)) ps
         mapM_ (\((e, _, _), v) -> chargeSortKey m e v) (zip (wsOrd sp) os)
-      pure (ps, os)
+      -- a collated ORDER BY key orders by its sort key
+      os' <- forM (zip (wsOrd sp) os) $ \((e, _, _), v) -> do
+        c <- keyCollation m e
+        maybe (pure v) (\cc -> if isNull v then pure v else decorateKey cc v) c
+      pure (ps, os')
   results <- forM (zip3 specs argVals keyed) $ \(sp, avs, ks) -> do
     out <- newIORef (M.empty :: M.Map Int Value)
     let parts = partitionsOf [(i, fst k) | (i, k) <- zip [0 ..] ks]

@@ -635,6 +635,18 @@ createTableAs ctx snap st = do
           (_, snap2) <- insert ctx {qcSnapshot = snap1} snap1 (SInsert target [] [] (Just q) False Nothing Nothing Nothing Nothing)
           pure (ExecResult [] [] [], snap2)
 
+-- | A column's frozen collation (collation.md §1/§5): only text (or text[]) takes one (42804), and it
+-- must be loaded (42704).
+columnCollation :: QCtx -> Name -> SqlType -> Maybe Name -> IO String
+columnCollation ctx n t mc = case mc of
+  Nothing -> pure "C"
+  Just c -> do
+    let collatableT = tKind t == KText || (tKind t == KArray && fmap tKind (tElement t) == Just KText)
+    unless collatableT $ throwIO (sqlError "42804" ("collations are not supported by type " ++ typeName t))
+    _ <- either throwIO pure (envCollationM (qcMeter ctx) c)
+    let _ = n
+    pure (if c == "default" then "C" else c)
+
 storable :: SqlType -> IO ()
 storable t = when (tKind t `elem` [KUnknown, KRecord]) $ throwIO (featureNotSupported ("type " ++ typeName t ++ " is not storable"))
 
@@ -658,6 +670,7 @@ createTable ctx snap st = do
         serial <- serialType (cdType d)
         t <- maybe (resolveType r (cdType d)) pure serial
         storable t
+        coll <- columnCollation ctx (cdName d) t (cdCollation d)
         let cons = cdConstraints d
             notNull0 = any ((== "not_null") . conKind) cons || any ((== "primary_key") . conKind) cons
             defaults = [e | c <- cons, conKind c == "default", Just e <- [conExpr c]]
@@ -667,7 +680,7 @@ createTable ctx snap st = do
             dflt <- case defaults of
               [e] -> Just <$> columnDefault r e t
               _ -> pure Nothing
-            pure (Column (cdName d) t notNull0 dflt 0 "C" Nothing)
+            pure (Column (cdName d) t notNull0 dflt 0 coll Nothing)
           _ -> do
             when (not (null defaults) || (isJust serial && isJust (cdIdentity d))) $ throwIO (syntaxError ("multiple default values specified for column \"" ++ cdName d ++ "\" of table \"" ++ name ++ "\""))
             unless (isInteger t) $ throwIO (sqlError "22023" "identity column type must be smallint, integer, or bigint")
@@ -683,7 +696,7 @@ createTable ctx snap st = do
             seqInstall (qcSeq ctx) sq
             let (txt, ex) = defaultNextval seqN
                 ident = maybe 0 (\i -> if idAlways i then 2 else 1) (cdIdentity d)
-            pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident "C" Nothing)
+            pure (Column (cdName d) t True (Just (DefExpr txt ex)) ident coll Nothing)
       snap1 <- readIORef snapRef
       cols <- generatedColumns ctx name defs cols
       let tableCons = ctConstraints st ++ concat [[c {conColumns = [cdName d]} | c <- cdConstraints d, conKind c `elem` ["primary_key", "unique", "check"]] | d <- defs]
@@ -2493,8 +2506,10 @@ indexKeyFn ctx t ix
   where
     m = qcMeter ctx
     keySyntax k = maybe (ColName [colName (tblColumns t !! ikColumn k)]) snd (ikExpr k)
+    -- a collated column key stores its sort key (encoding.md §2.12)
+    keyColl k v = if ikColumn k >= 0 then collateKey (colCollation (tblColumns t !! ikColumn k)) v else Right v
     build vs storage = do
-      slots <- forM (zip vs (ixKeys ix)) $ \(v, k) -> either throwIO pure (encodeOrderedSlot v (ikDesc k) (ikNullsFirst k))
+      slots <- forM (zip vs (ixKeys ix)) $ \(v, k) -> either throwIO pure (keyColl k v >>= \v' -> encodeOrderedSlot v' (ikDesc k) (ikNullsFirst k))
       let prefix = B.concat slots
       pure [IxEntry (prefix `B.append` storage) (if ixUnique ix && not (any isNull vs) then Just prefix else Nothing) (B.length storage)]
 

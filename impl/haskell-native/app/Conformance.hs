@@ -18,6 +18,8 @@ import Jed.Session
 import Jed.Types
 import Jed.Value
 import Jed.Zone
+import Jed.Uca
+import System.IO.Unsafe (unsafePerformIO)
 import Jed.Meter (SessionCost (..))
 import qualified Data.ByteString as B
 import Data.Bits (shiftR, xor)
@@ -73,7 +75,7 @@ runFile verbose file = do
         putStrLn ("FAIL " ++ file ++ ": " ++ e)
         pure (FileResult 0 1 False False)
       Right recs -> do
-        if any (\(k, _) -> k `elem` ["fixture", "load-collation"]) fds
+        if any (\(k, _) -> k `elem` ["fixture"]) fds
           then do
             putStrLn ("FAIL " ++ file ++ ": unsupported file directive")
             pure (FileResult 0 (length recs) False False)
@@ -105,20 +107,49 @@ runFile verbose file = do
 -- | The file's environment: a `# load-timezone:` file carries jed's pinned JTZ bundle
 -- (spec/tz/fixtures/tzdata.jtz, timezones.md §11), found by walking up to the spec/ root.
 buildEnvironment :: FilePath -> [(String, String)] -> IO Environment
-buildEnvironment file fds
-  | any ((== "load-timezone") . fst) fds = do
-      root <- specRoot file
-      bytes <- B.readFile (root ++ "/spec/tz/fixtures/tzdata.jtz")
-      tz <- either throwIO pure (loadTzData bytes)
-      pure emptyEnvironment {envTimeZones = [tz]}
-  | otherwise = pure emptyEnvironment
+buildEnvironment file fds = do
+  root <- specRoot file
+  tzs <-
+    if any ((== "load-timezone") . fst) fds
+      then do
+        bytes <- B.readFile (root ++ "/spec/tz/fixtures/tzdata.jtz")
+        tz <- either throwIO pure (loadTzData bytes)
+        pure [tz]
+      else pure []
+  -- `# load-collation: name = def[, def…]`: compile the definition files (spec-relative), joined by
+  -- newlines, into the named collation (spec/collation/README.md §1)
+  colls <- forM [v | (k, v) <- fds, k == "load-collation"] $ \v -> do
+    let (name, rest) = break (== '=') v
+        files = map trim (splitComma (drop 1 rest))
+    table <- compiledFor root files
+    pure (trim name, ucaCollation (trim name) table)
+  pure emptyEnvironment {envTimeZones = tzs, envCollations = colls}
   where
+    splitComma t = case break (== ',') t of
+      (a, _ : more) -> a : splitComma more
+      (a, []) -> [a]
     specRoot f = pure (go "" f)
     go acc rest
       | "spec/conformance/" `isPrefixOf` rest = if null acc then "." else reverse (drop 1 acc)
       | otherwise = case rest of
           [] -> "."
           (c : cs) -> go (c : acc) cs
+
+-- | Compiled collation tables, by definition file list (the root is ~40k lines: compile once).
+{-# NOINLINE collationCache #-}
+collationCache :: IORef (M.Map [String] UcaTable)
+collationCache = unsafePerformIO (newIORef M.empty)
+
+compiledFor :: FilePath -> [String] -> IO UcaTable
+compiledFor root files = do
+  cache <- readIORef collationCache
+  case M.lookup files cache of
+    Just t -> pure t
+    Nothing -> do
+      defs <- mapM (\f -> readUtf8 (root ++ "/spec/" ++ f)) files
+      t <- either throwIO pure (compileCollation (intercalate "\n" defs))
+      modifyIORef' collationCache (M.insert files t)
+      pure t
 
 failH :: String -> IO a
 failH = ioError . userError

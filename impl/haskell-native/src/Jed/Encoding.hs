@@ -2,6 +2,7 @@
 -- (spec/fileformat/format.md "Value codec"). Both are byte contracts shared by every core.
 module Jed.Encoding
   ( encodeKey
+  , collateKey
   , encodeKeySlot
   , encodeOrderedSlot
   , encodeValue
@@ -37,6 +38,7 @@ import Data.Char (digitToInt)
 import Data.Int (Int64)
 import Data.Word (Word32, Word64, Word8)
 import GHC.Float (castDoubleToWord64, castFloatToWord32, castWord32ToFloat, castWord64ToDouble, double2Float, float2Double)
+import Jed.Collation (collatorFor)
 import Jed.Compare (rangeCreate)
 import Jed.Decimal
 import Jed.Error
@@ -86,6 +88,13 @@ fixedWidth t = case tKind t of
 terminated :: B.ByteString -> BB.Builder
 terminated bs = B.foldr (\b acc -> if b == 0 then BB.word8 0 <> BB.word8 255 <> acc else BB.word8 b <> acc) mempty bs <> BB.word8 0 <> BB.word8 1
 
+-- | A key value under its column's collation: a non-C collated text becomes its UCA sort key
+-- (encoding.md §2.12); anything else is unchanged.
+collateKey :: String -> Value -> Result Value
+collateKey coll v = case (vDatum v, collatorFor coll) of
+  (DText s, Just key) -> (\k -> v {vDatum = DRawKey k}) <$> key s
+  _ -> Right v
+
 -- | The bare order-preserving key of a non-NULL value (23502 for NULL).
 encodeKey :: Value -> Result B.ByteString
 encodeKey v = build <$> keyB v
@@ -119,6 +128,7 @@ keyB v = case vDatum v of
   DTs u -> Right (putSigned (toInteger u) 8)
   DInterval i -> Right (putSigned (intervalSpan i) 16)
   DText s -> Right (terminated (encode s))
+  DRawKey b -> Right (BB.byteString b)
   DBytes b -> Right (terminated b)
   DFloat f
     | tKind (vType v) == KF32 ->

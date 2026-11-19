@@ -20,6 +20,7 @@ import Data.Maybe (fromMaybe, isJust)
 import qualified Data.Map.Strict as M
 import Jed.Ast
 import Jed.AstUtil
+import Jed.Collation (registerCollation)
 import Jed.Env
 import Jed.Error
 import Jed.Expr
@@ -52,7 +53,10 @@ data QueryResult = QueryResult
   }
 
 newMemoryDatabase :: Environment -> IO Database
-newMemoryDatabase env = Database <$> newIORef env <*> newIORef emptySnapshot
+newMemoryDatabase env = do
+  -- the key encoder reads a collated column's sort-key function by name
+  mapM_ (registerCollation . snd) (envCollations env)
+  Database <$> newIORef env <*> newIORef emptySnapshot
 
 -- | Attach a fresh, empty in-memory database under `name` (attached-databases.md §4): taken
 -- verbatim; `main` / `temp` and an attached name are 42710.

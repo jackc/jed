@@ -37,10 +37,11 @@ import Jed.Catalog
 import Jed.Compare (compareValues)
 import Jed.Casts (throwR)
 import Jed.Decimal (Decimal (..), decFromInteger, decToIntegerExact)
-import Jed.Encoding (encodeKey, encodeOrderedSlot, fixedWidth)
+import Jed.Encoding (collateKey, encodeKey, encodeOrderedSlot, fixedWidth)
 import Jed.Estimate
 import Jed.Ast (Expr (..), LitKind (..), Name)
 import Jed.Expr hiding (cName)
+import qualified Jed.Expr as JE
 import qualified Jed.Expr as E
 import Jed.Gin
 import Jed.Gist
@@ -72,6 +73,7 @@ data Member = Member
   , mEqs :: [Expression]
   , mTerms :: [Term] -- ^ range terms (for an equality member, kept only for contradictions)
   , mCol :: Maybe Int -- ^ the table column ordinal of a column key (its ANALYZE facts)
+  , mColl :: String -- ^ the key column's collation: a collated key's probes are sort keys
   }
 
 -- | A disjunct of an interval set: an AND of same-key terms, or `key = ANY(array)` whose points
@@ -157,12 +159,20 @@ colRef col x = case exNode x of
 boundTerm :: (Int -> Bool) -> KeyRef -> SqlType -> Expression -> Maybe Term
 boundTerm sibling isCol t e = case exNode e of
   NCompare op x y
-    | op `elem` ["=", "<", "<=", ">", ">="] && not promotedLiteral ->
+    | op `elem` ["=", "<", "<=", ">", ">="] && not promotedLiteral && not collationMismatch ->
         if isCol x && constSource sibling t y
           then Just (Term op y)
           else if isCol y && constSource sibling t x then Just (Term (flipOp op) x) else Nothing
   _ -> Nothing
   where
+    -- a comparison under another collation than the key column's orders differently from the
+    -- stored keys: no bound (collation.md §8)
+    collationMismatch = case exNode e of
+      NCompare _ x y ->
+        let colColl z = fromMaybe "C" (JE.cName (exColl z))
+            explicitOther a b = cStrength (exColl b) >= 2 && colColl b /= colColl a
+         in (isCol x && explicitOther x y) || (isCol y && explicitOther y x)
+      _ -> False
     -- an integer literal against a non-integer key is a promoted comparison: no bound (cost.md §3)
     promotedLiteral = not (isInteger t) && case exSyntax e of
       Just (Binary _ a b) -> integerLiteral a || integerLiteral b
@@ -203,16 +213,16 @@ prefixBound sibling cs = go []
     finish acc rng = if null acc && isNothing rng then Nothing else Just (acc, rng)
 
 pkMembers :: Int -> Table -> [(KeyRef, Member)]
-pkMembers off t = [(colRef (off + c), Member (colName col) (colType col) False False False [] [] (Just c)) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
+pkMembers off t = [(colRef (off + c), Member (colName col) (colType col) False False False [] [] (Just c) (colCollation col)) | c <- tblPrimaryKey t, let col = tblColumns t !! c]
 
 indexMembers :: Int -> Table -> Index -> Maybe [(KeyRef, Member)]
 indexMembers off t ix
   | ixKind ix /= 0 = Nothing
   | otherwise = forM (zip [0 ..] (ixKeys ix)) $ \(i, k) ->
       if ikColumn k >= 0
-        then Just (colRef (off + ikColumn k), Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] (Just (ikColumn k)))
+        then Just (colRef (off + ikColumn k), Member (colName (tblColumns t !! ikColumn k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] (Just (ikColumn k)) (colCollation (tblColumns t !! ikColumn k)))
         else case drop i (ixKeyExprs ix) of
-          (Just ke : _) -> Just (structEq ke, Member (maybe "?" fst (ikExpr k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] Nothing)
+          (Just ke : _) -> Just (structEq ke, Member (maybe "?" fst (ikExpr k)) (ikType k) (ikDesc k) (ikNullsFirst k) True [] [] Nothing "C")
           _ -> Nothing
 
 -- | The first OR/IN conjunct reducing to a pure same-key disjunction, and its clip.
@@ -889,7 +899,8 @@ keyOf m v
   | tKind (mType m) == tKind (vType v) = enc v {vType = mType m}
   | otherwise = pure Nothing
   where
-    enc x = do
+    enc x0 = do
+      x <- throwR (collateKey (mColl m) x0)
       bytes <- throwR (if mSlot m then encodeOrderedSlot x (mDesc m) (mNullsFirst m) else encodeKey x)
       pure (Just (KBytes bytes))
 

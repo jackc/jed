@@ -90,6 +90,7 @@ data Datum
   | DArray SqlArr
   | DRange SqlRange
   | DRow [Value]
+  | DRawKey !B.ByteString -- ^ a key component already in key form (a collated text's sort key)
   deriving (Show)
 
 data Value = Value {vType :: SqlType, vDatum :: Datum}
