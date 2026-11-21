@@ -1891,6 +1891,15 @@ export class ParamTypes {
   // inputs make a persisted expression nonimmutable (42P17). This is separate from plan
   // cacheability: ordinary queries can evaluate these operations afresh on every execution.
   nonimmutable = false;
+  // attemptUnsafe is set when a node is resolved whose evaluation leaves something a discarded lane
+  // attempt cannot take back (cost.md §6.1): a volatile built-in (entropy, the per-call clock, the
+  // sequence functions), a host function, or a precompiled regex (its one-shot compile charge).
+  // planSubquery scopes it per subquery so an uncorrelated one knows whether a discarded attempt
+  // may simply forget it ran (grammar.md §26).
+  attemptUnsafe = false;
+  // lastSubqueryAttemptSafe is planSubquery's verdict for the subquery it just planned: true when
+  // nothing in it set attemptUnsafe. Read by the caller as it builds the "subquery" node.
+  lastSubqueryAttemptSafe = false;
   indexContext = false;
   timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
   noteIndexZone(node: RExpr, env: Environment): void {
@@ -3544,14 +3553,21 @@ export function renderRExpr(e: RExpr): string {
       return `width_bucket(${renderRExpr(e.operand)}, ${renderRExpr(e.thresholds)})`;
     case "inValues":
       return `${renderRExpr(e.lhs)} ${e.negated ? "not " : ""}in (${e.list.map(renderExplainValue).join(", ")})`;
-    case "subquery": {
-      if (e.subKind === "scalar") return "scalar(<subquery>)";
-      if (e.subKind === "exists") return `${e.negated ? "not " : ""}exists(<subquery>)`;
-      if (e.subKind === "in")
-        return `${renderRExpr(e.lhs!)} ${e.negated ? "not " : ""}in (<subquery>)`;
-      return `${renderRExpr(e.lhs!)} ${explainOp(e.op!)} ${e.all ? "all" : "any"}(<subquery>)`;
-    }
+    case "subquery":
+      return renderSubquery(e, e.lhs);
+    case "initPlan":
+      return renderSubquery(e.slot, e.lhs);
   }
+}
+
+function renderSubquery(
+  s: { subKind: string; negated: boolean; op?: BinaryOp; all?: boolean },
+  lhs: RExpr | null,
+): string {
+  if (s.subKind === "scalar") return "scalar(<subquery>)";
+  if (s.subKind === "exists") return `${s.negated ? "not " : ""}exists(<subquery>)`;
+  if (s.subKind === "in") return `${renderRExpr(lhs!)} ${s.negated ? "not " : ""}in (<subquery>)`;
+  return `${renderRExpr(lhs!)} ${explainOp(s.op!)} ${s.all ? "all" : "any"}(<subquery>)`;
 }
 
 function renderExplainJsonSql(e: Extract<RExpr, { kind: "jsonSqlFn" }>): string {

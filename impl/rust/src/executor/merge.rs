@@ -870,9 +870,9 @@ impl Engine {
         let mut meter = self.session.new_meter();
         let contradiction = where_contradicts(Some(&plan.probe));
         self.fold_uncorrelated_in_plan(&mut plan.source, &bound, ctx, &mut meter.accrued)?;
-        self.fold_uncorrelated_in_rexpr(&mut plan.on, &bound, ctx, &mut meter.accrued)?;
+        self.fold_uncorrelated_in_filter(&mut plan.on, &bound, ctx, &mut meter.accrued)?;
         if let Some(f) = &mut plan.target_filter {
-            self.fold_uncorrelated_in_rexpr(f, &bound, ctx, &mut meter.accrued)?;
+            self.fold_uncorrelated_in_filter(f, &bound, ctx, &mut meter.accrued)?;
         }
         for c in &mut plan.clauses {
             if let Some(cond) = &mut c.condition {

@@ -3893,7 +3893,7 @@ impl Engine {
         // as SELECT's plan-time proof and DML EXPLAIN do: a folded subquery value never feeds it.
         let contradiction = where_contradicts(filter.as_ref());
         if let Some(f) = &mut filter {
-            self.fold_uncorrelated_in_rexpr(f, &bound, ctx, &mut meter.accrued)?;
+            self.fold_uncorrelated_in_filter(f, &bound, ctx, &mut meter.accrued)?;
         }
         if let Some((nodes, _, _)) = &mut ret {
             for node in nodes {
@@ -4354,7 +4354,7 @@ impl Engine {
             self.fold_uncorrelated_in_rexpr(&mut plan.source, &bound, ctx, &mut meter.accrued)?;
         }
         if let Some(f) = &mut filter {
-            self.fold_uncorrelated_in_rexpr(f, &bound, ctx, &mut meter.accrued)?;
+            self.fold_uncorrelated_in_filter(f, &bound, ctx, &mut meter.accrued)?;
         }
         if let Some((nodes, _, _)) = &mut ret {
             for node in nodes {

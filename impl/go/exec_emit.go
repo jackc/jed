@@ -500,13 +500,17 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	// (memory.md §5.4).
 	if lane && !db.laneTools().ceilingOff && meter.Guard() == nil && laneDiscardSafe(plan) {
 		mark := meter.mark()
+		db.beginAttemptInits()
 		em, err := db.execVectorizedAgg(plan, outer, params, ctes, rng, meter)
 		// Cancellation is best effort and reported at once, as on every path.
 		if e, ok := err.(*EngineError); ok && e.State == QueryCanceled {
+			db.endAttemptInits(false)
 			return emitter{}, err
 		}
+		accepted := err == nil && meter.Guard() == nil
+		db.endAttemptInits(accepted)
 		db.laneTools().attempts++
-		if err == nil && meter.Guard() == nil {
+		if accepted {
 			return em, nil
 		}
 		db.laneTools().fallbacks++
@@ -543,12 +547,15 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 	if fast && !meter.canBatchCosts() && db.explainActual == nil && db.vectorizedProjectEligible(plan) &&
 		!db.laneTools().ceilingOff && meter.Guard() == nil && discardSafe(plan.filter) {
 		mark := meter.mark()
+		db.beginAttemptInits()
 		em, ok, err := db.projectColumnar(plan, env, meter)
 		// Cancellation is best effort and reported at once, as on every path.
 		if e, isEngine := err.(*EngineError); isEngine && e.State == QueryCanceled {
+			db.endAttemptInits(false)
 			return emitter{}, err
 		}
 		accepted := err == nil && ok && meter.Guard() == nil
+		db.endAttemptInits(accepted)
 		if err != nil || ok { // a declined gather (no error, not ok) is no attempt
 			db.laneTools().attempts++
 			if !accepted {
@@ -1543,11 +1550,138 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 //
 // After the whole statement tree is planned + the parameters bound, this bottom-up pass walks
 // every reSubquery node in the plan tree: it first folds within the node's own sub-plan, then —
-// if the subquery references NO enclosing scope (a global constant, PG's "initplan") — executes
-// it ONCE and replaces it with a constant (scalar -> its value; EXISTS -> a boolean; IN -> an
-// reInValues over the result column), accruing the subquery's cost once (preserving the committed
-// once-only cost — cost.md §3). A CORRELATED subquery is left in place; the evaluator re-executes
-// it per outer row. So after this pass the only surviving reSubquery nodes are correlated.
+// if the subquery references NO enclosing scope (a global constant, PG's "initplan") — turns it
+// into an reInitPlan whose shared slot runs it at most once, on its first use (forceInitPlan),
+// charging its cost once to the meter that reaches it (cost.md §3). A WHERE / join ON filter's
+// key-bound sources run now instead (foldUncorrelatedInFilter). A CORRELATED subquery is left in
+// place; the evaluator re-executes it per outer row.
+
+// forceInitPlan runs an uncorrelated subquery on its first use and keeps its result (grammar.md §26,
+// cost.md §3 "Subqueries"): its cost is charged to m here, once; every later use reads the result.
+func (db *engine) forceInitPlan(e *rExpr, params []Value, ctes cteCtx, m *costMeter) error {
+	cost, err := db.runInitPlan(e, params, ctes)
+	if err != nil {
+		return err
+	}
+	m.chargeNested(cost)
+	return nil
+}
+
+// runInitPlan runs e's subquery unless it already ran, returning the cost this call incurred (0 when
+// it had already run).
+func (db *engine) runInitPlan(e *rExpr, params []Value, ctes cteCtx) (int64, error) {
+	slot := e.init
+	if slot.ran {
+		return 0, nil
+	}
+	r, err := db.execHiddenQueryPlan(e.subPlan, nil, params, ctes)
+	if err != nil {
+		return 0, err
+	}
+	values := func() []Value {
+		out := make([]Value, len(r.rows))
+		for i, row := range r.rows {
+			out[i] = subqueryRowValue(row, e.rowValued)
+		}
+		return out
+	}
+	switch e.subKind {
+	case sqScalar:
+		if len(r.rows) > 1 {
+			return 0, newError(CardinalityViolation, "more than one row returned by a subquery used as an expression")
+		}
+		val := NullValue()
+		if len(r.rows) == 1 {
+			val = subqueryRowValue(r.rows[0], e.rowValued)
+		}
+		slot.scalar = valueToRExpr(val)
+	case sqExists:
+		slot.exists = (len(r.rows) > 0) != e.negated
+	case sqQuantified:
+		slot.values = values()
+		slot.array = ArrayValue(slot.values)
+	default: // sqIn
+		slot.values = values()
+	}
+	slot.ran = true
+	// An open lane attempt forgets this run if it is discarded (cost.md §6.1).
+	if n := len(db.attemptInits); n > 0 {
+		db.attemptInits[n-1] = append(db.attemptInits[n-1], slot)
+	}
+	return r.cost, nil
+}
+
+// beginAttemptInits opens a lane attempt's record of the uncorrelated subqueries it runs.
+func (db *engine) beginAttemptInits() {
+	db.attemptInits = append(db.attemptInits, nil)
+}
+
+// endAttemptInits closes the innermost attempt's record: a discarded attempt clears every result it
+// produced, an accepted one passes them to the enclosing attempt (whose own discard must clear them
+// too).
+func (db *engine) endAttemptInits(accepted bool) {
+	n := len(db.attemptInits)
+	if n == 0 {
+		return
+	}
+	ran := db.attemptInits[n-1]
+	db.attemptInits = db.attemptInits[:n-1]
+	if !accepted {
+		for _, slot := range ran {
+			slot.reset()
+		}
+	} else if n > 1 {
+		db.attemptInits[n-2] = append(db.attemptInits[n-2], ran...)
+	}
+}
+
+// boundCapableInit reports whether an uncorrelated membership subquery's values can be a key's points
+// (cost.md §3 "OR / IN-list"): a non-negated, non-row-valued IN or `= ANY` with point-capable values
+// over a bare column.
+func boundCapableInit(e *rExpr) bool {
+	if e.kind != reInitPlan || !(e.elemExact || e.elemPromoted) || e.negated || e.rowValued {
+		return false
+	}
+	if e.lhs == nil || e.lhs.kind != reColumn {
+		return false
+	}
+	return e.subKind == sqIn || (e.subKind == sqQuantified && e.op == opEq && !e.quantAll)
+}
+
+// runBoundCapableInits runs, now, the uncorrelated subqueries a filter could take a key bound from
+// (grammar.md §26): `col IN (SELECT …)` and `col = ANY (SELECT …)` over a bare column with
+// point-capable values, reached from the filter root through AND / OR alone. A bound reads their
+// values when its scan starts, and a mutation chooses its access path from them, so they run when the
+// block is set up, in filter order; every other uncorrelated subquery waits for its first use.
+func (db *engine) runBoundCapableInits(filter *rExpr, bound []Value, ctes cteCtx, cost *int64) error {
+	// An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the native
+	// stack (cost.md §7f); pushing the right side first keeps left-to-right order.
+	stack := []*rExpr{filter}
+	for len(stack) > 0 {
+		e := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		switch {
+		case e.kind == reAnd || e.kind == reOr:
+			stack = append(stack, e.rhs, e.lhs)
+		case boundCapableInit(e):
+			c, err := db.runInitPlan(e, bound, ctes)
+			if err != nil {
+				return err
+			}
+			*cost += c
+		}
+	}
+	return nil
+}
+
+// foldUncorrelatedInFilter marks a WHERE / ON filter's uncorrelated subqueries and runs the
+// bound-capable ones now.
+func (db *engine) foldUncorrelatedInFilter(filter *rExpr, bound []Value, ctes cteCtx, cost *int64) error {
+	if err := db.foldUncorrelatedInRExpr(filter, bound, ctes, cost); err != nil {
+		return err
+	}
+	return db.runBoundCapableInits(filter, bound, ctes, cost)
+}
 
 func (db *engine) foldUncorrelatedInPlan(plan *queryPlan, bound []Value, ctes cteCtx, cost *int64) error {
 	frame := 1
@@ -1598,14 +1732,14 @@ func (db *engine) foldUncorrelatedInSelect(sp *selectPlan, bound []Value, ctes c
 func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes cteCtx, cost *int64, frame int) error {
 	for k := range sp.joins {
 		if sp.joins[k].on != nil {
-			if err := db.foldUncorrelatedInRExpr(sp.joins[k].on, bound, ctes, cost); err != nil {
+			if err := db.foldUncorrelatedInFilter(sp.joins[k].on, bound, ctes, cost); err != nil {
 				return err
 			}
 		}
 	}
 	if sp.filter != nil {
 		before := *cost
-		if err := db.foldUncorrelatedInRExpr(sp.filter, bound, ctes, cost); err != nil {
+		if err := db.foldUncorrelatedInFilter(sp.filter, bound, ctes, cost); err != nil {
 			return err
 		}
 		db.explainActual.recordFolded(frame, "Filter", *cost-before)
@@ -1703,8 +1837,8 @@ func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes
 	return nil
 }
 
-// foldUncorrelatedInRExpr folds this node if it is an uncorrelated reSubquery, else recurses into
-// its children. A reSubquery is mutated IN PLACE (*e = ...) so every pointer to it sees the fold.
+// foldUncorrelatedInRExpr marks this node if it is an uncorrelated reSubquery, else recurses into
+// its children. A reSubquery is mutated IN PLACE so every pointer to it sees the mark.
 func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, cost *int64) error {
 	if e.kind == reSubquery {
 		// Bottom-up: fold within this subquery's own sub-plan (and its IN lhs) first, so a
@@ -1727,41 +1861,14 @@ func (db *engine) foldUncorrelatedInRExpr(e *rExpr, bound []Value, ctes cteCtx, 
 		if queryPlanReferencesOuter(e.subPlan, 0) {
 			return nil // correlated — re-executed per outer row at eval
 		}
-		// Uncorrelated: execute ONCE and fold to a constant / reInValues.
-		r, err := db.execHiddenQueryPlan(e.subPlan, nil, bound, ctes)
-		if err != nil {
-			return err
-		}
-		*cost += r.cost
-		switch e.subKind {
-		case sqScalar:
-			if len(r.rows) > 1 {
-				return newError(CardinalityViolation, "more than one row returned by a subquery used as an expression")
-			}
-			val := NullValue()
-			if len(r.rows) == 1 {
-				val = subqueryRowValue(r.rows[0], e.rowValued)
-			}
-			*e = *valueToRExpr(val)
-		case sqExists:
-			*e = rExpr{kind: reConstBool, cBool: (len(r.rows) > 0) != e.negated}
-		case sqQuantified:
-			// An uncorrelated quantified subquery folds to a constant-array reQuantified
-			// (array-functions.md §11.6): its single column becomes a 1-D array and the node reuses
-			// the array form's 3VL fold — no per-row re-execution.
-			elems := make([]Value, len(r.rows))
-			for i, row := range r.rows {
-				elems[i] = subqueryRowValue(row, e.rowValued)
-			}
-			arr := &rExpr{kind: reConstArray, cArray: oneDimArray(elems)}
-			*e = rExpr{kind: reQuantified, op: e.op, quantAll: e.quantAll, lhs: e.lhs, rhs: arr, rowWise: e.rowValued, collation: e.collation, elemExact: e.elemExact, elemPromoted: e.elemPromoted}
-		default: // sqIn
-			list := make([]Value, len(r.rows))
-			for i, row := range r.rows {
-				list[i] = subqueryRowValue(row, e.rowValued)
-			}
-			*e = rExpr{kind: reInValues, lhs: e.lhs, list: list, negated: e.negated, elemExact: e.elemExact, elemPromoted: e.elemPromoted}
-		}
+		// Uncorrelated: it becomes an reInitPlan whose shared slot runs it on first use (grammar.md
+		// §26). Mutated in place, so a bound planned over this node reads the slot when its scan starts.
+		e.kind = reInitPlan
+		e.init = &initPlan{}
+		return nil
+	}
+	if e.kind == reInitPlan {
+		// Marked by an earlier pass over the same plan; it keeps its slot.
 		return nil
 	}
 	// Recurse into the children of every other node (a subquery may nest anywhere). The fields
@@ -1982,6 +2089,9 @@ func rexprReferencesOuter(e *rExpr, depth int) bool {
 		return queryPlanReferencesOuter(e.subPlan, depth+1)
 	case reInValues:
 		return rexprReferencesOuter(e.lhs, depth)
+	case reInitPlan:
+		// An uncorrelated subquery references nothing outside itself; only its IN lhs can.
+		return e.lhs != nil && rexprReferencesOuter(e.lhs, depth)
 	}
 	if e.operand != nil && rexprReferencesOuter(e.operand, depth) {
 		return true
@@ -2038,7 +2148,7 @@ func collectTouched(e *rExpr, depth int, touched []bool) {
 			touched[e.index] = true
 		}
 		return
-	case reSubquery:
+	case reSubquery, reInitPlan:
 		collectTouched(e.lhs, depth, touched)
 		collectTouchedPlan(e.subPlan, depth+1, touched)
 		return
@@ -2401,7 +2511,7 @@ func rebasePlaceholderCols(e *rExpr, from, target int) {
 		return
 	case reOuterColumn:
 		return
-	case reSubquery:
+	case reSubquery, reInitPlan:
 		rebasePlaceholderCols(e.lhs, from, target) // current row space only; not subPlan
 		return
 	case reInValues:
@@ -2936,7 +3046,7 @@ func markNestedReads(sp *selectPlan, key []bool) {
 		if e == nil {
 			return
 		}
-		if e.kind == reSubquery {
+		if e.kind == reSubquery || e.kind == reInitPlan {
 			walk(e.lhs)
 			collectTouchedPlan(e.subPlan, 1, key)
 			return

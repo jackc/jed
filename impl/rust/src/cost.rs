@@ -523,6 +523,19 @@ impl Meter {
         }
     }
 
+    /// Add a nested execution's cost to this statement (cost.md §3 "Subqueries"): the nested run
+    /// already counted it toward the session's cumulative gauge and checked the lifetime budget, so
+    /// only the statement total, and its ceiling, take it here.
+    pub(crate) fn charge_nested(&mut self, units: i64) {
+        if self.ceiling_hit == CeilingHit::None
+            && self.limit > 0
+            && units >= self.limit - self.accrued
+        {
+            self.ceiling_hit = CeilingHit::Statement;
+        }
+        self.accrued = self.accrued.saturating_add(units);
+    }
+
     /// Take back `units` a lane charged for work the row path would not yet have done when it
     /// raised the same error (cost.md §6.2): the statement and session totals both give them up.
     /// Only for an unmetered statement, where no ceiling has been crossed.

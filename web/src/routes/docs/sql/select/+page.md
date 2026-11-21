@@ -649,6 +649,12 @@ subquery's single column, with the same three-valued fold (and no row-count limi
 
 <LiveSql demo="quantifiedSubquery" {seed} query={quantifiedSubquery} rows={4} />
 
+An **uncorrelated** subquery, one that references nothing from the outer query, runs at most once
+per statement: the first time a row's evaluation needs its value, as in PostgreSQL. A subquery no
+row reaches never runs, so it raises no error and adds no cost. That covers one behind a `CASE`
+branch no row takes, one skipped by `AND`, `OR` or `COALESCE`, and one over an empty table. A
+**correlated** subquery runs again for each outer row that reaches it.
+
 ## Row comparisons and row-valued subqueries
 
 A parenthesized list of two or more expressions — `(a, b)`, the same value as `ROW(a, b)` — is a

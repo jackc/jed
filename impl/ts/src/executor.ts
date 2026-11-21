@@ -6,6 +6,7 @@ import {
   runSync,
   COOPERATE,
   shouldCooperate,
+  currentAttemptFrames,
   type Steps,
   type StepIterator,
 } from "./execution.ts";
@@ -5091,6 +5092,7 @@ export class Engine {
         return;
       }
       case "inValues":
+      case "initPlan":
         add(expr.lhs);
         return;
       case "quantified":
@@ -16626,7 +16628,7 @@ export class Engine {
     const contradiction = whereContradicts(filter);
     if (filter !== null) {
       const cost = { value: 0n };
-      filter = yield* this.foldUncorrelatedInRExprSteps(filter, bound, ctx, cost);
+      filter = yield* this.foldUncorrelatedInFilterSteps(filter, bound, ctx, cost);
       meter.charge(cost.value);
     }
     // Uncorrelated subqueries in the RETURNING list fold once (cost.md §3), reading the
@@ -17069,7 +17071,7 @@ export class Engine {
       p.source = yield* this.foldUncorrelatedInRExprSteps(p.source, bound, ctx, foldCost);
     }
     if (filter !== null)
-      filter = yield* this.foldUncorrelatedInRExprSteps(filter, bound, ctx, foldCost);
+      filter = yield* this.foldUncorrelatedInFilterSteps(filter, bound, ctx, foldCost);
     if (ret !== null) {
       const folded: RExpr[] = [];
       for (const node of ret.nodes) {
@@ -18065,9 +18067,9 @@ export class Engine {
     const contradiction = whereContradicts(plan.probe);
     const foldCost = { value: 0n };
     yield* this.foldUncorrelatedInPlanSteps(plan.source, bound, ctx, foldCost);
-    plan.on = yield* this.foldUncorrelatedInRExprSteps(plan.on, bound, ctx, foldCost);
+    plan.on = yield* this.foldUncorrelatedInFilterSteps(plan.on, bound, ctx, foldCost);
     if (plan.targetFilter !== null)
-      plan.targetFilter = yield* this.foldUncorrelatedInRExprSteps(
+      plan.targetFilter = yield* this.foldUncorrelatedInFilterSteps(
         plan.targetFilter,
         bound,
         ctx,
@@ -29365,6 +29367,7 @@ export class Engine {
     ) {
       const mark = meter.mark();
       let accepted: Emitter | null = null;
+      beginAttemptInits();
       try {
         const attempt = yield* this.execVectorizedAggSteps(plan, env, meter, params);
         if (guardPasses(meter)) accepted = attempt;
@@ -29373,8 +29376,12 @@ export class Engine {
       } catch (error) {
         // Cancellation is best effort and reported at once, as on every path; a failure that is not
         // a SQL error is an engine fault, never an outcome to replace.
-        if (!(error instanceof EngineError) || error.state === "query_canceled") throw error;
+        if (!(error instanceof EngineError) || error.state === "query_canceled") {
+          endAttemptInits(false);
+          throw error;
+        }
       }
+      endAttemptInits(accepted !== null);
       laneCeiling.attempts++;
       if (accepted !== null) return accepted;
       laneCeiling.fallbacks++;
@@ -29483,6 +29490,7 @@ export class Engine {
       const mark = meter.mark();
       let accepted: Emitter | null = null;
       let declined = false;
+      beginAttemptInits();
       try {
         const attempt = yield* this.projectColumnarSteps(plan, env, meter, params);
         if (attempt === null) declined = true;
@@ -29492,8 +29500,12 @@ export class Engine {
       } catch (error) {
         // Cancellation is best effort and reported at once, as on every path; a failure that is not
         // a SQL error is an engine fault, never an outcome to replace.
-        if (!(error instanceof EngineError) || error.state === "query_canceled") throw error;
+        if (!(error instanceof EngineError) || error.state === "query_canceled") {
+          endAttemptInits(false);
+          throw error;
+        }
       }
+      endAttemptInits(accepted !== null);
       if (!declined) {
         laneCeiling.attempts++;
         if (accepted === null) laneCeiling.fallbacks++;
@@ -30200,6 +30212,109 @@ export class Engine {
     return { rows, start, end, mode: "project" };
   }
 
+  // forceInitPlanSteps runs an uncorrelated subquery on its first use and keeps its result
+  // (grammar.md §26, cost.md §3 "Subqueries"): its cost is charged to `m` here, once; every later
+  // use reads the result. Not private: the evaluator reaches it through env.exec.
+  *forceInitPlanSteps(
+    slot: InitPlanSlot,
+    params: Value[],
+    ctes: CteCtx,
+    m: Meter,
+  ): Steps<InitResult> {
+    const { result, cost } = yield* this.runInitPlanSteps(slot, params, ctes);
+    m.chargeNested(cost);
+    return result;
+  }
+
+  // runInitPlanSteps runs `slot`'s subquery unless it already ran, returning its result and the cost
+  // this call incurred (0 when it had already run).
+  private *runInitPlanSteps(
+    slot: InitPlanSlot,
+    params: Value[],
+    ctes: CteCtx,
+  ): Steps<{ result: InitResult; cost: bigint }> {
+    if (slot.result !== null) return { result: slot.result, cost: 0n };
+    const r = yield* this.execHiddenQueryPlanSteps(slot.plan, [], params, ctes);
+    const values = (): Value[] => r.rows.map((row) => subqueryRowValue(row, slot.rowValued));
+    let result: InitResult;
+    if (slot.subKind === "scalar") {
+      if (r.rows.length > 1) {
+        throw engineError(
+          "cardinality_violation",
+          "more than one row returned by a subquery used as an expression",
+        );
+      }
+      result = {
+        kind: "scalar",
+        node: valueToRExpr(
+          r.rows.length === 1 ? subqueryRowValue(r.rows[0]!, slot.rowValued) : nullValue(),
+        ),
+      };
+    } else if (slot.subKind === "exists") {
+      result = { kind: "exists", value: r.rows.length > 0 !== slot.negated };
+    } else if (slot.subKind === "in") {
+      const list = values();
+      // A bound planned over this subquery reads its points from the shared cell.
+      if (slot.points !== undefined && slot.points.values === null) slot.points.values = list;
+      result = { kind: "list", list };
+    } else {
+      // A quantified subquery's single column becomes one 1-D array (array-functions.md §11.6).
+      const elements = values();
+      if (slot.points !== undefined && slot.points.values === null) slot.points.values = elements;
+      result = { kind: "array", value: arrayValue(elements) };
+    }
+    slot.result = result;
+    // An open lane attempt forgets this run if it is discarded (cost.md §6.1).
+    const frames = currentAttemptFrames();
+    const top = frames[frames.length - 1];
+    if (top !== undefined) top.push(slot);
+    return { result, cost: r.cost };
+  }
+
+  // runBoundCapableInitsSteps runs, now, the uncorrelated subqueries a filter could take a key bound
+  // from (grammar.md §26): `col IN (SELECT …)` and `col = ANY (SELECT …)` over a bare column with
+  // point-capable values, reached from the filter root through AND / OR alone. A bound reads their
+  // values when its scan starts, and a mutation chooses its access path from them, so they run when
+  // the block is set up, in filter order; every other uncorrelated subquery waits for its first use.
+  private *runBoundCapableInitsSteps(
+    filter: RExpr,
+    bound: Value[],
+    ctes: CteCtx,
+    cost: { value: bigint },
+  ): Steps<void> {
+    // An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the native
+    // stack (cost.md §7f); pushing the right side first keeps left-to-right order.
+    const stack: RExpr[] = [filter];
+    while (stack.length > 0) {
+      if (shouldCooperate()) yield COOPERATE;
+      const e = stack.pop()!;
+      if (e.kind === "and" || e.kind === "or") {
+        stack.push(e.rhs);
+        stack.push(e.lhs);
+      } else if (
+        e.kind === "initPlan" &&
+        e.lhs !== null &&
+        e.lhs.kind === "column" &&
+        boundCapable(e.slot)
+      ) {
+        cost.value += (yield* this.runInitPlanSteps(e.slot, bound, ctes)).cost;
+      }
+    }
+  }
+
+  // foldUncorrelatedInFilterSteps marks a WHERE / ON filter's uncorrelated subqueries and runs the
+  // bound-capable ones now.
+  private *foldUncorrelatedInFilterSteps(
+    filter: RExpr,
+    bound: Value[],
+    ctes: CteCtx,
+    cost: { value: bigint },
+  ): Steps<RExpr> {
+    const folded = yield* this.foldUncorrelatedInRExprSteps(filter, bound, ctes, cost);
+    yield* this.runBoundCapableInitsSteps(folded, bound, ctes, cost);
+    return folded;
+  }
+
   // ---- Uncorrelated subquery folding (spec/design/grammar.md §26) ----------------------
   //
   // After the whole statement tree is planned + the parameters bound, this bottom-up pass walks
@@ -30322,11 +30437,11 @@ export class Engine {
   ): Steps<void> {
     for (const j of sp.joins) {
       if (shouldCooperate()) yield COOPERATE;
-      if (j.on !== null) j.on = yield* this.foldUncorrelatedInRExprSteps(j.on, bound, ctes, cost);
+      if (j.on !== null) j.on = yield* this.foldUncorrelatedInFilterSteps(j.on, bound, ctes, cost);
     }
     if (sp.filter !== null) {
       const before = cost.value;
-      sp.filter = yield* this.foldUncorrelatedInRExprSteps(sp.filter, bound, ctes, cost);
+      sp.filter = yield* this.foldUncorrelatedInFilterSteps(sp.filter, bound, ctes, cost);
       this.recordExplainActualFolded(frame, "Filter", cost.value - before);
     }
     // The fold replaces a folded conjunct node (Go overwrites it in place), so the pushdown's
@@ -30418,48 +30533,20 @@ export class Engine {
           if (this.explainActualProfile != null) this.explainActualFoldSuppress--;
         }
         if (queryPlanReferencesOuter(e.plan, 0)) return e; // correlated — re-run per outer row
-        // Uncorrelated: execute ONCE and fold to a constant / inValues.
-        const r = yield* this.execHiddenQueryPlanSteps(e.plan, [], bound, ctes);
-        cost.value += r.cost;
-        if (e.subKind === "scalar") {
-          if (r.rows.length > 1) {
-            throw engineError(
-              "cardinality_violation",
-              "more than one row returned by a subquery used as an expression",
-            );
-          }
-          return valueToRExpr(
-            r.rows.length === 1 ? subqueryRowValue(r.rows[0]!, e.rowValued) : nullValue(),
-          );
-        }
-        if (e.subKind === "exists") {
-          return { kind: "constBool", value: r.rows.length > 0 !== e.negated };
-        }
-        if (e.subKind === "quantified") {
-          // An uncorrelated quantified subquery folds to a constant-array `quantified`
-          // (array-functions.md §11.6): its single column becomes a 1-D array and the node reuses
-          // the array form's 3VL fold — no per-row re-execution.
-          const elements = r.rows.map((row) => subqueryRowValue(row, e.rowValued));
-          // A bound planned over this subquery reads its points from the shared cell.
-          if (e.points !== undefined) e.points.values = elements;
-          return {
-            kind: "quantified",
-            op: e.op!,
-            all: e.all!,
-            lhs: e.lhs!,
-            array: valueToRExpr(arrayValue(elements)),
-            rowWise: e.rowValued,
-            collation: e.collation ?? null,
-            elemExact: e.points?.elemExact === true,
-            elemPromoted: e.points?.elemPromoted === true,
-          };
-        }
-        // in
-        const list = r.rows.map((row) => subqueryRowValue(row, e.rowValued));
-        if (e.points !== undefined) e.points.values = list;
-        return e.points !== undefined
-          ? { kind: "inValues", lhs: e.lhs!, list, negated: e.negated, points: e.points }
-          : { kind: "inValues", lhs: e.lhs!, list, negated: e.negated };
+        // Uncorrelated: move it into a shared slot that runs on first use (grammar.md §26).
+        const slot: InitPlanSlot = {
+          plan: e.plan,
+          subKind: e.subKind,
+          negated: e.negated,
+          rowValued: e.rowValued,
+          attemptSafe: e.attemptSafe === true,
+          result: null,
+        };
+        if (e.op !== undefined) slot.op = e.op;
+        if (e.all !== undefined) slot.all = e.all;
+        if (e.collation !== undefined) slot.collation = e.collation;
+        if (e.points !== undefined) slot.points = e.points;
+        return { kind: "initPlan", slot, lhs: e.lhs };
       }
       case "cast":
       case "arrayCast":
@@ -30599,6 +30686,9 @@ export class Engine {
       }
       case "inValues":
         e.lhs = yield* this.foldUncorrelatedInRExprSteps(e.lhs, bound, ctes, cost);
+        return e;
+      // An initPlan was marked by an earlier pass over the same plan; it keeps its slot.
+      case "initPlan":
         return e;
       case "quantified":
         e.lhs = yield* this.foldUncorrelatedInRExprSteps(e.lhs, bound, ctes, cost);
@@ -32291,15 +32381,23 @@ function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): 
     if (current === null || key === null) return null;
     return statisticsSelectivity(statisticsEqualityRows(current, key), current.rows);
   }
-  if (expr.kind === "inValues") {
-    const column = statisticsColumn(expr.lhs, rel);
+  // An uncorrelated IN subquery that already ran (a key-bound source, grammar.md §26) reads as the
+  // folded list it stands for.
+  const inList =
+    expr.kind === "inValues"
+      ? { lhs: expr.lhs, list: expr.list, negated: expr.negated }
+      : expr.kind === "initPlan" && expr.lhs !== null && initInList(expr.slot) !== null
+        ? { lhs: expr.lhs, list: initInList(expr.slot)!, negated: expr.slot.negated }
+        : null;
+  if (inList !== null) {
+    const column = statisticsColumn(inList.lhs, rel);
     if (column === null) return null;
     const current = currentColumnStatistics(engine, rel, column);
     if (current === null) return null;
     const seen = new Set<string>();
     let rows = 0n;
     let hasNull = false;
-    for (const value of expr.list) {
+    for (const value of inList.list) {
       if (value.kind === "null") {
         hasNull = true;
         continue;
@@ -32312,7 +32410,7 @@ function statisticsLeafSelectivity(expr: RExpr, rel: ScopeRel, engine: Engine): 
         if (rows > current.nonnullRows) rows = current.nonnullRows;
       }
     }
-    if (expr.negated) rows = hasNull ? 0n : current.nonnullRows - rows;
+    if (inList.negated) rows = hasNull ? 0n : current.nonnullRows - rows;
     return statisticsSelectivity(rows, current.rows);
   }
   if (estimatorAnyArray(expr) && (expr.elemExact === true || expr.elemPromoted === true)) {
@@ -32716,6 +32814,15 @@ function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
       if (expr.list.some((v) => v.kind === "null")) return { kind: "zero" };
       return notSelectivity(estimatorEqualityDisjunction(elems));
     }
+    // A bound-capable `x IN (SELECT ...)` that already ran reads as the folded list would.
+    case "initPlan": {
+      const list = initInList(expr.slot);
+      if (list === null) return selectivityClass(ACCESS_UNSUPPORTED);
+      const elems = list.map((v) => valueToRExpr(v));
+      if (!expr.slot.negated) return estimatorEqualityDisjunction(elems);
+      if (list.some((v) => v.kind === "null")) return { kind: "zero" };
+      return notSelectivity(estimatorEqualityDisjunction(elems));
+    }
     default:
       return selectivityClass(ACCESS_UNSUPPORTED);
   }
@@ -33096,6 +33203,9 @@ function estimatorArrayElements(array: RExpr): RExpr[] {
   if (array.kind === "array" && !array.nested) return array.elements;
   // A folded IN list point source: its values.
   if (array.kind === "inValues") return array.list.map((v) => valueToRExpr(v));
+  // An uncorrelated membership subquery that already ran: its values, as the folded list's.
+  if (array.kind === "initPlan" && array.slot.points?.values != null)
+    return array.slot.points.values.map((v) => valueToRExpr(v));
   const c = estimatorValue(array);
   if (c !== null) {
     if (c.kind === "constNull") return [];
@@ -33631,6 +33741,13 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "subquery":
       children = sum(expr.lhs);
       break;
+    // An IN subquery that already ran counts as its folded list (one per value).
+    case "initPlan": {
+      const list = initInList(expr.slot);
+      children =
+        list === null ? sum(expr.lhs) : saturatingEstimateAdd(sum(expr.lhs), BigInt(list.length));
+      break;
+    }
     // A folded IN list charges one operator_eval per value, and a quantified comparison one per
     // element it compares (cost.md §3); the estimator counts them when the elements are known.
     case "inValues":
@@ -33758,6 +33875,7 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     children.filter((child): child is RExpr => child !== null);
   switch (expr.kind) {
     case "subquery":
+    case "initPlan":
       return present(expr.lhs);
     case "inValues":
       return [expr.lhs];
@@ -34352,7 +34470,11 @@ function keySetUsesSibling(
 // `= ANY` array, or a membership subquery (or its folded IN list).
 function intervalSetConjunctKind(e: RExpr): boolean {
   return (
-    e.kind === "or" || e.kind === "quantified" || e.kind === "subquery" || e.kind === "inValues"
+    e.kind === "or" ||
+    e.kind === "quantified" ||
+    e.kind === "subquery" ||
+    e.kind === "initPlan" ||
+    e.kind === "inValues"
   );
 }
 
@@ -34361,7 +34483,9 @@ function specsHaveSubquery(specs: IntervalSpec[]): boolean {
   return specs.some(
     (spec) =>
       spec.array !== undefined &&
-      (spec.array.kind === "subquery" || spec.array.kind === "inValues"),
+      (spec.array.kind === "subquery" ||
+        spec.array.kind === "initPlan" ||
+        spec.array.kind === "inValues"),
   );
 }
 
@@ -34379,6 +34503,25 @@ function isSubqueryPointSource(e: RExpr, keyIdx: number, colColl: string | null)
       e.lhs.index === keyIdx &&
       colColl === null
     );
+  }
+  // The same subquery after the uncorrelated pass (a mutation plans its bound after it).
+  if (e.kind === "initPlan") {
+    const s = e.slot;
+    if (
+      s.points === undefined ||
+      s.rowValued ||
+      s.negated ||
+      e.lhs === null ||
+      e.lhs.kind !== "column" ||
+      e.lhs.index !== keyIdx
+    )
+      return false;
+    if (s.subKind === "in") return colColl === null;
+    if (s.subKind === "quantified") {
+      const cmpColl = s.collation != null ? s.collation.name : null;
+      return s.op === "eq" && s.all === false && cmpColl === colColl;
+    }
+    return false;
   }
   if (
     e.kind !== "subquery" ||
@@ -34506,6 +34649,10 @@ function arrayPointKeys(
     return values === null ? null : valuePointKeys(keyType, values, coll);
   }
   if (src.kind === "inValues") return valuePointKeys(keyType, src.list, coll);
+  if (src.kind === "initPlan") {
+    const values = src.slot.points?.values ?? null;
+    return values === null ? null : valuePointKeys(keyType, values, coll);
+  }
   if (src.kind === "array") {
     for (const elem of src.elements) {
       const encoded = encodeBoundKey(keyType, elem, params, outer, coll, left);
@@ -35457,6 +35604,10 @@ export function rexprIsConstant(e: RExpr): boolean {
       return e.args.every(rexprIsConstant);
     case "inValues":
       return rexprIsConstant(e.lhs);
+    // An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
+    // quantified one is constant when its left operand is.
+    case "initPlan":
+      return e.lhs === null || rexprIsConstant(e.lhs);
     case "quantified":
       return rexprIsConstant(e.lhs) && rexprIsConstant(e.array);
     case "widthBucketArray":
@@ -38739,6 +38890,9 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
       );
     case "inValues":
       return rexprReferencesOuter(e.lhs, depth);
+    // An uncorrelated subquery references nothing outside itself; only its IN lhs can.
+    case "initPlan":
+      return e.lhs !== null && rexprReferencesOuter(e.lhs, depth);
     case "quantified":
       return rexprReferencesOuter(e.lhs, depth) || rexprReferencesOuter(e.array, depth);
     case "widthBucketArray":
@@ -38980,6 +39134,11 @@ function markNestedReads(plan: SelectPlan, key: boolean[]): void {
     if (e.kind === "subquery") {
       walk(e.lhs);
       collectTouchedPlan(e.plan, 1, key);
+      return;
+    }
+    if (e.kind === "initPlan") {
+      walk(e.lhs);
+      collectTouchedPlan(e.slot.plan, 1, key);
       return;
     }
     for (const c of estimatorExpressionChildren(e)) walk(c);
@@ -39310,6 +39469,7 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
       for (const a of e.args) collectHostFuncNodes(a, out);
       return;
     case "subquery":
+    case "initPlan":
       if (e.lhs !== null) collectHostFuncNodes(e.lhs, out);
       return;
     case "inValues":
@@ -39591,6 +39751,10 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "subquery":
       if (e.lhs !== null) collectTouched(e.lhs, depth, touched);
       collectTouchedPlan(e.plan, depth + 1, touched);
+      return;
+    case "initPlan":
+      if (e.lhs !== null) collectTouched(e.lhs, depth, touched);
+      collectTouchedPlan(e.slot.plan, depth + 1, touched);
       return;
     case "inValues":
       collectTouched(e.lhs, depth, touched);
@@ -40047,6 +40211,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "outerColumn":
       return;
     case "subquery":
+    case "initPlan":
       if (e.lhs !== null) rebasePlaceholderCols(e.lhs, from, target); // current row space only; not the plan
       return;
     case "inValues":
@@ -40446,6 +40611,34 @@ export type RSubscript =
 // values; an interval-set bound planned before the fold reads them through this shared cell.
 export type FoldedPoints = { values: Value[] | null; elemExact: boolean; elemPromoted: boolean };
 
+// InitPlanSlot is an uncorrelated subquery awaiting its first use (grammar.md §26, cost.md §3
+// "Subqueries"): it runs at most once per statement, the first time an evaluation reaches its
+// "initPlan" node (or, for a key-bound source, when its query block is set up), and `result` keeps
+// what it produced. A discarded lane attempt clears `result` again (cost.md §6.1).
+export type InitPlanSlot = {
+  plan: QueryPlan;
+  subKind: SubqueryKind;
+  negated: boolean;
+  rowValued: boolean;
+  op?: BinaryOp;
+  all?: boolean;
+  collation?: Collation | null;
+  points?: FoldedPoints;
+  // Nothing in the body leaves an effect a discarded lane attempt cannot take back.
+  attemptSafe: boolean;
+  result: InitResult | null;
+};
+
+// InitResult is what an InitPlanSlot produced, in the form each later evaluation reads: a scalar's
+// value as a constant node (a composite is a ROW node, which charges its operator_eval per
+// evaluation), EXISTS with its NOT applied, an IN subquery's values, or a quantified one's values
+// as one 1-D array.
+export type InitResult =
+  | { kind: "scalar"; node: RExpr }
+  | { kind: "exists"; value: boolean }
+  | { kind: "list"; list: Value[] }
+  | { kind: "array"; value: Value };
+
 export type RExpr =
   | { kind: "column"; index: number }
   // A bind parameter, by 0-based index into the bound-values array passed to evalExpr. Its
@@ -40813,8 +41006,8 @@ export type RExpr =
   // A correlated column reference (spec/design/grammar.md §26): column `index` of the enclosing
   // row `level` hops out (1 = immediate parent). A leaf — reads from the outer-row environment.
   | { kind: "outerColumn"; level: number; index: number }
-  // A CORRELATED subquery, re-executed once per outer row at eval (uncorrelated ones are folded to
-  // a constant / inValues before exec). `lhs`/`negated` apply to the IN form.
+  // A CORRELATED subquery, re-executed once per outer row at eval (uncorrelated ones become
+  // "initPlan" nodes before exec). `lhs`/`negated` apply to the IN form.
   | {
       kind: "subquery";
       plan: QueryPlan;
@@ -40835,7 +41028,16 @@ export type RExpr =
       // For a point-capable "in" / `= ANY` membership subquery: the cell the fold fills with its
       // value list, shared with any interval-set bound planned over it (cost.md §3 "OR / IN-list").
       points?: FoldedPoints;
+      // Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
+      // volatile built-in, host function or precompiled regex): ParamTypes.attemptUnsafe. Absent
+      // reads as false.
+      attemptSafe?: boolean;
     }
+  // An UNCORRELATED subquery (grammar.md §26) after the uncorrelated pass: its shared `slot` runs
+  // once, on first use, and every evaluation reads the slot's result. A scalar / EXISTS one is then
+  // a leaf; an IN / quantified one charges as the folded inValues / constant-array quantified it
+  // replaces. `lhs` is the IN / quantified left operand.
+  | { kind: "initPlan"; slot: InitPlanSlot; lhs: RExpr | null }
   // A folded uncorrelated `IN (subquery)`: the subquery ran once yielding `list`; per row it tests
   // `lhs` for three-valued membership (empty → negated; a NULL with no positive match → NULL).
   | { kind: "inValues"; lhs: RExpr; list: Value[]; negated: boolean; points?: FoldedPoints }
@@ -47733,6 +47935,7 @@ function regexFuncNode(
     ) {
       similar = compileSimilarMatcher(rargs[1].value, rargs[2].value);
       params.uncacheable = true;
+      params.attemptUnsafe = true;
     }
     return {
       node: { kind: "regexFunc", func, args: rargs, program: null, similar, compileCharged: false },
@@ -47748,7 +47951,10 @@ function regexFuncNode(
   }
   // A precompiled program carries the one-shot compileCharged cost flag mutated on first eval, so a
   // reused plan would under-charge the 2nd+ execute — never cache such a plan.
-  if (program !== null) params.uncacheable = true;
+  if (program !== null) {
+    params.uncacheable = true;
+    params.attemptUnsafe = true;
+  }
   let type: ResolvedType;
   if (func === "replace" || func === "substr" || func === "substring") type = { kind: "text" };
   else if (func === "match" || func === "split_to_array" || func === "split_to_table")
@@ -47958,7 +48164,10 @@ export function resolveMakeTimestamp(
   if (isTz) {
     if (rargs.length === 7) params.noteIndexZone(rargs[6]!, scope.catalog.environment);
     else params.nonimmutable = true;
-  } else params.nonimmutable ||= desc.volatility !== "immutable";
+  } else {
+    params.nonimmutable ||= desc.volatility !== "immutable";
+    params.attemptUnsafe ||= desc.volatility === "volatile";
+  }
   if (name === "make_date") return scalarFuncNode("make_date", rargs, "date", undefined);
   return isTz
     ? scalarFuncNode("make_timestamptz", rargs, "timestamptz", undefined)
@@ -48016,7 +48225,10 @@ export function resolveScalarFunc(
     // promotion. A built-in overload (above) always wins; a host function is reached only when no
     // built-in matches. `id` indexes the frozen registry; the kernel is reached by id at eval.
     const host = resolveHostScalar(scope, e.name, rargs, tys);
-    if (host) return host;
+    if (host) {
+      params.attemptUnsafe = true;
+      return host;
+    }
     // No signature matches as written: the cheapest implicit argument coercions select among the
     // built-in and host overloads (arg-coercion.md §4) — sqrt(2) takes sqrt(decimal), sin(1)
     // sin(float), a host f(i64) an i32 argument.
@@ -48103,6 +48315,7 @@ export function resolveScalarFunc(
     rargs[0]?.kind === "constText" &&
     rargs[0].value.toLowerCase() === "epoch";
   params.nonimmutable ||= desc.volatility !== "immutable" && !epoch;
+  params.attemptUnsafe ||= desc.volatility === "volatile";
   const result = scalarResultType(desc.result, tys);
   // A float function that computes at f64 takes its f32 arguments through the implicit f32 → f64
   // cast (float.md §2, cost.md "Mixed-width floats"); abs keeps its operand's width.
@@ -48299,6 +48512,7 @@ function resolveCoercedCall(
   }
   if (chosen.builtin !== null) return { desc: chosen.builtin };
   const id = chosen.host!;
+  params.attemptUnsafe = true;
   const result = registry!.functionAt(id).result;
   return {
     node: { kind: "hostFunc", id, name, args: rargs, result },
@@ -48431,6 +48645,7 @@ export function resolveVariadicFunc(
   // Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
   // as in PostgreSQL — index-dependencies.md).
   params.nonimmutable ||= desc.volatility !== "immutable";
+  params.attemptUnsafe ||= desc.volatility === "volatile";
   if (jsonBuild !== null) {
     // A timestamptz argument renders in the session zone (json-sql-functions.md §2.2).
     params.nonimmutable ||= rtypes.some(containsTimestamptz);
@@ -49364,6 +49579,60 @@ function accVariableBytes(a: Acc): number {
 // state. Anything else — a regex (its compile is charged once per node), a host function,
 // JSON/array/range operators — is not safe, and such a statement keeps the row path wherever the
 // lane would be an attempt.
+// The attempt frames hold the uncorrelated subqueries each open lane attempt ran, innermost attempt
+// last (grammar.md §26, cost.md §6.1). A discarded attempt clears their results, so the row path that
+// replaces it runs each one afresh at its own first use; an accepted one hands them to its enclosing
+// attempt.
+// The stack is the running continuation's own (currentAttemptFrames, execution.ts), so interleaved
+// asynchronous statements never share it.
+// beginAttemptInits opens a lane attempt's record of the uncorrelated subqueries it runs.
+function beginAttemptInits(): void {
+  currentAttemptFrames().push([]);
+}
+
+// endAttemptInits closes the innermost attempt's record: a discarded attempt clears every result it
+// produced, an accepted one passes them to the enclosing attempt (whose own discard must clear them
+// too).
+function endAttemptInits(accepted: boolean): void {
+  const frames = currentAttemptFrames();
+  const ran = frames.pop() ?? [];
+  if (!accepted) {
+    for (const slot of ran) slot.result = null;
+  } else {
+    const parent = frames[frames.length - 1];
+    if (parent !== undefined) parent.push(...ran);
+  }
+}
+
+// boundCapable reports whether an uncorrelated membership subquery's values can be a key's points
+// (cost.md §3 "OR / IN-list"): a non-negated, non-row-valued IN or `= ANY` with point-capable values.
+function boundCapable(slot: InitPlanSlot): boolean {
+  return (
+    slot.points !== undefined &&
+    !slot.negated &&
+    !slot.rowValued &&
+    (slot.subKind === "in" ||
+      (slot.subKind === "quantified" && slot.op === "eq" && slot.all === false))
+  );
+}
+
+// initInList is the value list of an uncorrelated IN or `= ANY` subquery that has already run, else
+// null (an estimate reads it exactly as it read the folded inValues list).
+export function initInList(slot: InitPlanSlot): Value[] | null {
+  const r = slot.result;
+  if (r === null) return null;
+  if (slot.subKind === "in" && r.kind === "list") return r.list;
+  if (
+    slot.subKind === "quantified" &&
+    slot.op === "eq" &&
+    slot.all === false &&
+    r.kind === "array" &&
+    r.value.kind === "array"
+  )
+    return r.value.elements;
+  return null;
+}
+
 export function discardSafe(e: RExpr): boolean {
   switch (e.kind) {
     case "column":
@@ -49407,6 +49676,16 @@ export function discardSafe(e: RExpr): boolean {
     // list resolves to comparisons.)
     case "inValues":
       return e.points === undefined && discardSafe(e.lhs);
+    // An uncorrelated subquery not yet run, as its folded form would be: a discarded attempt forgets
+    // that it ran (endAttemptInits), which is safe only when running it left no effect.
+    case "initPlan": {
+      const slot = e.slot;
+      if (!slot.attemptSafe) return false;
+      if (slot.subKind === "scalar" || slot.subKind === "exists") return true;
+      if (slot.subKind === "in")
+        return slot.points === undefined && e.lhs !== null && discardSafe(e.lhs);
+      return false;
+    }
     // A built-in call, unless the catalog marks it volatile: entropy, the per-call clock, the
     // sequence functions (VOLATILE_SCALAR_FUNCS). now() and the other statement-clock reads are
     // stable: the clock is resolved once per statement and survives a discarded attempt.

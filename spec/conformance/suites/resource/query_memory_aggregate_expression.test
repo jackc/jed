@@ -34,8 +34,9 @@ SELECT sum(1 / (id - 1)) FROM lane_expr WHERE CASE WHEN id = 2 THEN 2147483647 +
 statement error 22012
 SELECT sum(1 / (id - 1)) FROM lane_expr
 
-# Initplan operands become constants before lane admission. The retained scalar
-# and two group states fit, while eager input materialization does not.
+# An initplan operand is safe to discard, so the lane may run it on first use (its
+# discarded attempt forgets it, cost.md §6.1). The retained scalar and two group
+# states fit, while eager input materialization does not.
 # max_query_memory_bytes: 256
 query IR rowsort
 SELECT g, sum(id::f64 + (SELECT 0::f64)) FROM lane_expr GROUP BY g
@@ -45,7 +46,7 @@ SELECT g, sum(id::f64 + (SELECT 0::f64)) FROM lane_expr GROUP BY g
 1
 9
 
-# Folded mixed-float membership values have no point-list bookkeeping and are
+# Mixed-float membership values have no point-list bookkeeping and are
 # discard-safe. Exact-type membership points must retain the eager path.
 # max_query_memory_bytes: 256
 query IR rowsort

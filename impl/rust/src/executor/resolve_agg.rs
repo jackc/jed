@@ -186,7 +186,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
                 *i = target + (*i - from);
             }
         }
-        RExpr::Subquery { lhs, .. } => {
+        RExpr::Subquery { lhs, .. } | RExpr::InitPlan { lhs, .. } => {
             if let Some(l) = lhs {
                 rebase_placeholder_cols(l, from, target);
             }

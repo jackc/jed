@@ -1333,7 +1333,7 @@ pub(crate) enum RExpr {
     },
     /// A subquery resolved once against the scope chain (spec/design/grammar.md §26). After the
     /// `fold_uncorrelated` pass only CORRELATED subqueries survive as this node (uncorrelated
-    /// ones are folded to a constant / `InValues`). At eval the inner `plan` is re-executed
+    /// ones become `InitPlan` nodes, or `InValues` where an earlier fold already ran them). At eval the inner `plan` is re-executed
     /// against the pushed outer-row environment, once per outer row that reaches this node.
     /// (The element/scalar static type was settled at resolve — the value alone suffices here.)
     Subquery {
@@ -1350,6 +1350,18 @@ pub(crate) enum RExpr {
         /// For a point-capable `In` / `= ANY` membership subquery: the cell the fold fills with its
         /// value list, shared with any interval-set bound planned over it (cost.md §3 "OR / IN-list").
         points: Option<std::sync::Arc<FoldedPoints>>,
+        /// Nothing in the body leaves an effect a discarded lane attempt cannot take back (no
+        /// volatile built-in, host function or precompiled regex): `ParamTypes::attempt_unsafe`.
+        attempt_safe: bool,
+    },
+    /// An **uncorrelated** subquery (spec/design/grammar.md §26) after the uncorrelated pass: its
+    /// shared `slot` runs once, on first use, and every evaluation reads the slot's result. A scalar
+    /// or EXISTS one is then a leaf (it charges only its one execution); an `IN` / quantified one
+    /// charges as the folded `InValues` / constant-array `Quantified` it replaces.
+    InitPlan {
+        slot: std::sync::Arc<InitPlan>,
+        /// For `In` / quantified: the outer value tested for membership.
+        lhs: Option<Box<RExpr>>,
     },
     /// A folded **uncorrelated** `IN (subquery)` (spec/design/grammar.md §26): the subquery ran
     /// once (at the fold pass) yielding the constant `list`; per row it tests `lhs` for 3-valued

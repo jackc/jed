@@ -1422,19 +1422,19 @@ A `VALUES` slot may hold any expression: `INSERT INTO t VALUES (1 + 1, upper('x'
   row by row, left to right, before `RETURNING` and `ON CONFLICT` (PostgreSQL's analysis order), so
   every resolution error precedes the `428C9` GENERATED ALWAYS gate — an expression is an explicit
   value there, like a literal.
-- **Evaluation.** Uncorrelated subqueries fold **once**, after parameters bind and before any row is
-  materialized (cost.md §3); they read the pre-statement snapshot, like an `INSERT ... SELECT`
+- **Evaluation.** Uncorrelated subqueries run at most **once**, on first use, after parameters bind
+  and before any row is written (cost.md §3); they read the pre-statement snapshot, like an `INSERT ... SELECT`
   source. Each expression slot then evaluates **per row** during phase one — rows in `VALUES` order,
   slots in column declaration order, interleaved with `DEFAULT`-keyword expression defaults — so a
   volatile call (`nextval`, `uuidv4()`) advances per row and every evaluation error (`22012`, `21000`)
-  aborts before any write. `RETURNING` subqueries fold only after every row materializes, so a
-  VALUES error precedes theirs (PostgreSQL's order). The value is then store-coerced like any other (`22003`, `22001`, `23502`,
+  aborts before any write. `RETURNING` subqueries are first used only after every row
+  materializes, so a VALUES error precedes theirs (PostgreSQL's order). The value is then store-coerced like any other (`22003`, `22001`, `23502`,
   CHECK `23514`).
 - **Cost and privileges.** An expression slot accrues its evaluated tree (`operator_eval` per node
   plus its functions' own units) per row; literal slots stay free. The statement needs `SELECT` on
   any table a slot's subquery reads and `EXECUTE` on the functions it calls, in addition to
   `INSERT` (session.md §5.3). A prepared `INSERT … VALUES` with expression slots caches its resolved
-  plan like a literal-only one unless a slot holds a subquery (which folds per execution).
+  plan like a literal-only one unless a slot holds a subquery (which runs per execution).
 
 ## 17. Function-call syntax, aggregate and scalar functions
 
@@ -2247,8 +2247,8 @@ available wherever an expression resolves against a relation: a `SELECT`, and a 
 and `UPDATE t SET c = (SELECT … WHERE … = t.k)` both work). The mutation stays two-phase /
 all-or-nothing (§6): every subquery reads the **pre-statement snapshot** (`DELETE` collects its
 keys before removing; `UPDATE` validates all rows before writing). An `INSERT ... VALUES` slot
-admits a subquery too (§16): with no outer row it is always uncorrelated, folds once against the
-pre-statement snapshot, and runs before any row is written — as `INSERT ... SELECT` (§24) does for
+admits a subquery too (§16): with no outer row it is always uncorrelated, runs at most once, on
+first use, against the pre-statement snapshot, and runs before any row is written — as `INSERT ... SELECT` (§24) does for
 subqueries inside its source query.
 
 - **Scalar subquery** — `( query_expr )` in expression position, anywhere a `primary` is
@@ -2275,13 +2275,22 @@ own FROM, then each enclosing query's FROM outward), so structural and type erro
 at plan time **whether or not the outer query produces any rows** (matching PostgreSQL, which
 resolves a subquery during planning). What happens next depends on correlation:
 
-- An **uncorrelated** subquery's result does **not** depend on any outer row, so the engine
-  **executes it once** and folds it into a constant the ordinary evaluator already handles
-  (PostgreSQL's "initplan"). This keeps the per-row evaluator unchanged for the common case
-  and the cost (below) trivially once-only.
+- An **uncorrelated** subquery's result does **not** depend on any outer row, so it runs **at
+  most once per statement, on its first use** (PostgreSQL's "initplan"): the first time an
+  evaluation reaches its node, after which every evaluation reads the kept result. One that no row
+  reaches never runs, so it raises nothing and costs nothing — `CASE WHEN false-for-every-row THEN
+  (SELECT 1/0) END`, a projection over an empty table, the operand `AND`/`OR`/`COALESCE` skip.
+  **Decision**, matching PostgreSQL. The one exception is a key-bound source: an uncorrelated
+  `col IN (SELECT …)` or `col = ANY (SELECT …)` over a bare column whose values could be the
+  column's key points, reached from a `WHERE` or `ON` root through `AND` / `OR` alone, runs when
+  its query block is set up, before its scans open, because a key bound may read its values and
+  a mutation chooses its access path from them ([cost.md](cost.md) §3 "Subqueries").
+  *PG divergence:* PostgreSQL evaluates an initplan that its plan uses as an index-scan key when
+  the scan opens, before any row, so `WHERE pk = (SELECT 1/0)` over an empty table raises there;
+  jed takes no key bound from a scalar subquery and raises only when a row reaches it
+  (`subquery/initplan_first_use.test`, override ledger).
 - A **correlated** subquery is **re-executed per outer row** that reaches its node, reading the
-  enclosing-row values its plan references. The two agree with PostgreSQL because a single
-  uncorrelated execution and per-row correlated execution are exactly what PG does.
+  enclosing-row values its plan references, as in PostgreSQL.
 
 The fold/validation rules (column count, cardinality, the typed empty NULL, IN three-valued
 membership, EXISTS ignoring the select list) are identical for both — they constrain the

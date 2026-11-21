@@ -593,17 +593,22 @@ impl Engine {
             && plan.order_exprs.iter().all(discard_safe)
         {
             let mark = meter.mark();
+            begin_attempt_inits();
             let attempt = self.exec_vectorized_agg(plan, &env, meter);
             let accepted = match attempt {
                 Ok(em) if meter.guard().is_ok() => Some(em),
                 // Cancellation is best effort and reported at once, as on every path.
-                Err(e) if e.state == SqlState::QueryCanceled => return Err(e),
+                Err(e) if e.state == SqlState::QueryCanceled => {
+                    end_attempt_inits(false);
+                    return Err(e);
+                }
                 // Dropped here, before the rewind, so the attempt's own releases run first.
                 other => {
                     drop(other);
                     None
                 }
             };
+            end_attempt_inits(accepted.is_some());
             let (attempts, fallbacks) = LANE_CEILING_ATTEMPTS.get();
             LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks + accepted.is_none() as u64));
             if let Some(em) = accepted {
@@ -727,16 +732,21 @@ impl Engine {
             && plan.filter.get().is_none_or(discard_safe)
         {
             let mark = meter.mark();
+            begin_attempt_inits();
             let attempt = self.project_columnar(plan, &env, params, outer, meter);
             let declined = matches!(attempt, Ok(None));
             let accepted = match attempt {
                 Ok(Some(em)) if meter.guard().is_ok() => Some(em),
-                Err(e) if e.state == SqlState::QueryCanceled => return Err(e),
+                Err(e) if e.state == SqlState::QueryCanceled => {
+                    end_attempt_inits(false);
+                    return Err(e);
+                }
                 other => {
                     drop(other);
                     None
                 }
             };
+            end_attempt_inits(accepted.is_some());
             if !declined {
                 let (attempts, fallbacks) = LANE_CEILING_ATTEMPTS.get();
                 LANE_CEILING_ATTEMPTS.set((attempts + 1, fallbacks + accepted.is_none() as u64));
@@ -1507,6 +1517,130 @@ impl Engine {
         })
     }
 
+    /// Run an uncorrelated subquery on its first use and keep its result (grammar.md §26, cost.md §3
+    /// "Subqueries"): its cost is charged to `m` here, once; every later use reads the result.
+    pub(crate) fn force_init_plan(
+        &self,
+        slot: &std::sync::Arc<InitPlan>,
+        params: &[Value],
+        ctes: CteCtx,
+        m: &mut Meter,
+    ) -> Result<std::rc::Rc<InitResult>> {
+        let (result, cost) = self.run_init_plan(slot, params, ctes)?;
+        m.charge_nested(cost);
+        Ok(result)
+    }
+
+    /// Run `slot`'s subquery unless it already ran, returning its result and the cost this call
+    /// incurred (0 when it had already run).
+    fn run_init_plan(
+        &self,
+        slot: &std::sync::Arc<InitPlan>,
+        params: &[Value],
+        ctes: CteCtx,
+    ) -> Result<(std::rc::Rc<InitResult>, i64)> {
+        if let Some(r) = slot.result.borrow().as_ref() {
+            return Ok((std::rc::Rc::clone(r), 0));
+        }
+        let r = self.exec_hidden_query_plan(&slot.plan, &[], params, ctes)?;
+        let cost = r.cost;
+        let values = || -> Vec<Value> {
+            r.rows
+                .iter()
+                .map(|row| subquery_row_value(row.clone(), slot.row_valued))
+                .collect()
+        };
+        let result = match slot.kind {
+            SubqueryKind::Scalar => {
+                if r.rows.len() > 1 {
+                    return Err(EngineError::new(
+                        SqlState::CardinalityViolation,
+                        "more than one row returned by a subquery used as an expression",
+                    ));
+                }
+                let value = values().into_iter().next().unwrap_or(Value::Null);
+                InitResult::Scalar(value_to_rexpr(&value))
+            }
+            SubqueryKind::Exists => InitResult::Exists(!r.rows.is_empty() != slot.negated),
+            SubqueryKind::In => {
+                let list = values();
+                if let Some(p) = &slot.points {
+                    let _ = p.values.set(list.clone());
+                }
+                InitResult::List(list)
+            }
+            SubqueryKind::Quantified { .. } => {
+                let elements = values();
+                if let Some(p) = &slot.points {
+                    let _ = p.values.set(elements.clone());
+                }
+                InitResult::Array(Value::Array(if elements.is_empty() {
+                    ArrayVal::empty()
+                } else {
+                    ArrayVal {
+                        dims: vec![elements.len()],
+                        lbounds: vec![1],
+                        elements,
+                    }
+                }))
+            }
+        };
+        let result = std::rc::Rc::new(result);
+        *slot.result.borrow_mut() = Some(std::rc::Rc::clone(&result));
+        // An open lane attempt forgets this run if it is discarded (cost.md §6.1).
+        ATTEMPT_INITS.with(|a| {
+            if let Some(top) = a.borrow_mut().last_mut() {
+                top.push(std::sync::Arc::clone(slot));
+            }
+        });
+        Ok((result, cost))
+    }
+
+    /// Run, now, the uncorrelated subqueries a filter could take a key bound from (grammar.md §26):
+    /// `col IN (SELECT …)` and `col = ANY (SELECT …)` over a bare column with point-capable values,
+    /// reached from the filter root through AND / OR alone. A bound reads their values when its scan
+    /// starts, and a mutation chooses its access path from them, so they run when the block is set up,
+    /// in filter order; every other uncorrelated subquery waits for its first use.
+    pub(crate) fn run_bound_capable_inits(
+        &self,
+        filter: &RExpr,
+        bound: &[Value],
+        ctes: CteCtx,
+        cost: &mut i64,
+    ) -> Result<()> {
+        // An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the
+        // native stack (cost.md §7f); pushing the right side first keeps left-to-right order.
+        let mut stack: Vec<&RExpr> = vec![filter];
+        while let Some(e) = stack.pop() {
+            match e {
+                RExpr::And(l, r) | RExpr::Or(l, r) => {
+                    stack.push(r);
+                    stack.push(l);
+                }
+                RExpr::InitPlan {
+                    slot,
+                    lhs: Some(lhs),
+                } if bound_capable(slot) && matches!(**lhs, RExpr::Column(_)) => {
+                    *cost += self.run_init_plan(slot, bound, ctes)?.1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Mark a WHERE / ON filter's uncorrelated subqueries and run the bound-capable ones now.
+    pub(crate) fn fold_uncorrelated_in_filter(
+        &self,
+        filter: &mut RExpr,
+        bound: &[Value],
+        ctes: CteCtx,
+        cost: &mut i64,
+    ) -> Result<()> {
+        self.fold_uncorrelated_in_rexpr(filter, bound, ctes, cost)?;
+        self.run_bound_capable_inits(filter, bound, ctes, cost)
+    }
+
     // ---- Uncorrelated subquery folding (spec/design/grammar.md §26) ----------------------
     //
     // After the whole statement tree is planned + the parameters bound, this bottom-up pass
@@ -1595,12 +1729,12 @@ impl Engine {
     ) -> Result<()> {
         for j in &mut sp.joins {
             if let Some(on) = &mut j.on {
-                self.fold_uncorrelated_in_rexpr(on, bound, ctes, cost)?;
+                self.fold_uncorrelated_in_filter(on, bound, ctes, cost)?;
             }
         }
         if let Some(f) = sp.filter.get_mut() {
             let before = *cost;
-            self.fold_uncorrelated_in_rexpr(f, bound, ctes, cost)?;
+            self.fold_uncorrelated_in_filter(f, bound, ctes, cost)?;
             if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
                 profile.record_folded(frame, "Filter", *cost - before);
             }
@@ -1693,8 +1827,8 @@ impl Engine {
                     return Ok(());
                 }
             }
-            // Uncorrelated: execute ONCE and fold to a constant / InValues. Take ownership so the
-            // sub-plan can be moved/run without aliasing the node we are about to overwrite.
+            // Uncorrelated: move it into a shared slot that runs on first use (grammar.md §26). Take
+            // ownership so the sub-plan moves without aliasing the node we are about to overwrite.
             let taken = std::mem::replace(e, RExpr::ConstNull);
             let RExpr::Subquery {
                 plan,
@@ -1703,79 +1837,21 @@ impl Engine {
                 negated,
                 row_valued,
                 points,
+                attempt_safe,
             } = taken
             else {
                 unreachable!("guarded by matches! above")
             };
-            let r = self.exec_hidden_query_plan(&plan, &[], bound, ctes)?;
-            *cost += r.cost;
-            *e = match kind {
-                SubqueryKind::Scalar => {
-                    if r.rows.len() > 1 {
-                        return Err(EngineError::new(
-                            SqlState::CardinalityViolation,
-                            "more than one row returned by a subquery used as an expression",
-                        ));
-                    }
-                    let value = r
-                        .rows
-                        .into_iter()
-                        .next()
-                        .map(|row| subquery_row_value(row, row_valued))
-                        .unwrap_or(Value::Null);
-                    value_to_rexpr(&value)
-                }
-                SubqueryKind::Exists => RExpr::ConstBool(!r.rows.is_empty() != negated),
-                SubqueryKind::In => {
-                    let list: Vec<Value> = r
-                        .rows
-                        .into_iter()
-                        .map(|row| subquery_row_value(row, row_valued))
-                        .collect();
-                    // A bound planned over this subquery reads its points from the shared cell.
-                    if let Some(p) = &points {
-                        let _ = p.values.set(list.clone());
-                    }
-                    RExpr::InValues {
-                        lhs: lhs.expect("an IN subquery carries its resolved lhs"),
-                        list,
-                        negated,
-                        points,
-                    }
-                }
-                // An uncorrelated quantified subquery folds to a constant-array `Quantified`
-                // (array-functions.md §11.6): its single column becomes a 1-D array and the node
-                // reuses the array form's 3VL fold — no per-row re-execution.
-                SubqueryKind::Quantified { op, all, collation } => {
-                    let elements: Vec<Value> = r
-                        .rows
-                        .into_iter()
-                        .map(|row| subquery_row_value(row, row_valued))
-                        .collect();
-                    if let Some(p) = &points {
-                        let _ = p.values.set(elements.clone());
-                    }
-                    let arr = if elements.is_empty() {
-                        ArrayVal::empty()
-                    } else {
-                        ArrayVal {
-                            dims: vec![elements.len()],
-                            lbounds: vec![1],
-                            elements,
-                        }
-                    };
-                    RExpr::Quantified {
-                        op,
-                        all,
-                        lhs: lhs.expect("a quantified subquery carries its resolved lhs"),
-                        array: Box::new(RExpr::ConstArray(Box::new(arr))),
-                        row_wise: row_valued,
-                        elem_exact: points.as_ref().is_some_and(|p| p.elem_exact),
-                        elem_promoted: points.as_ref().is_some_and(|p| p.elem_promoted),
-                        collation,
-                    }
-                }
-            };
+            let slot = std::sync::Arc::new(InitPlan {
+                plan,
+                kind,
+                negated,
+                row_valued,
+                points: points.clone(),
+                attempt_safe,
+                result: std::cell::RefCell::new(None),
+            });
+            *e = RExpr::InitPlan { slot, lhs };
             return Ok(());
         }
         match e {
@@ -1959,8 +2035,10 @@ impl Engine {
                 self.fold_uncorrelated_in_rexpr(lhs, bound, ctes, cost)?;
                 self.fold_uncorrelated_in_rexpr(array, bound, ctes, cost)
             }
-            // Leaves and the (already-handled) Subquery: nothing to recurse into.
+            // Leaves and the (already-handled) Subquery: nothing to recurse into. An InitPlan was
+            // marked by an earlier pass over the same plan; it keeps its slot.
             RExpr::Subquery { .. }
+            | RExpr::InitPlan { .. }
             | RExpr::Column(_)
             | RExpr::OuterColumn { .. }
             | RExpr::Param(_)
@@ -2420,4 +2498,21 @@ impl FkKeyedTarget {
         };
         Ok(self.keys.get(probe.bytes()).copied())
     }
+}
+
+/// Whether an uncorrelated membership subquery's values can be a key's points (cost.md §3 "OR /
+/// IN-list"): a non-negated, non-row-valued `IN` or `= ANY` with point-capable values.
+fn bound_capable(slot: &InitPlan) -> bool {
+    slot.points.is_some()
+        && !slot.negated
+        && !slot.row_valued
+        && matches!(
+            slot.kind,
+            SubqueryKind::In
+                | SubqueryKind::Quantified {
+                    op: CmpOp::Eq,
+                    all: false,
+                    ..
+                }
+        )
 }

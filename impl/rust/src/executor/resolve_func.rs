@@ -562,6 +562,7 @@ pub(crate) fn regex_func_node(
     // a reused plan would under-charge the 2nd+ execute — never cache such a plan.
     if program.is_some() || similar.is_some() {
         params.uncacheable = true;
+        params.attempt_unsafe = true;
     }
     let result = match func {
         RegexFunc::Replace
@@ -913,6 +914,7 @@ pub(crate) fn resolve_make_timestamp(
         }
     } else {
         params.nonimmutable |= desc.volatility != "immutable";
+        params.attempt_unsafe |= desc.volatility == "volatile";
     }
     let (func, result) = if name == "make_date" {
         (ScalarFunc::MakeDate, ScalarType::Date)
@@ -995,6 +997,7 @@ pub(crate) fn resolve_scalar_func(
     // Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
     // promotion. `id` indexes the frozen registry; the kernel is reached by id at eval.
     if let Some((id, result)) = resolve_host_scalar(scope, name, &tys) {
+        params.attempt_unsafe = true;
         return Ok((
             RExpr::HostFunc {
                 id,
@@ -1246,6 +1249,7 @@ fn resolve_coerced_call(
             .map(Some);
     }
     let id = chosen.host.expect("a host candidate");
+    params.attempt_unsafe = true;
     let result = registry.function(id).result;
     Ok(Some((
         RExpr::HostFunc {
@@ -1314,6 +1318,7 @@ fn adopt_scalar_overload(
     let epoch = name == "date_part"
         && matches!(rargs.first(), Some(RExpr::ConstText(f)) if f.eq_ignore_ascii_case("epoch"));
     params.nonimmutable |= desc.volatility != "immutable" && !epoch;
+    params.attempt_unsafe |= desc.volatility == "volatile";
     let result = scalar_result_type(desc.result, &tys);
     let mut func = scalar_func_id(name);
     // PostgreSQL's to_char has int4 and int8 overloads (a smallint widens to int4); they differ
@@ -1477,6 +1482,7 @@ pub(crate) fn resolve_variadic_func(
     // Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
     // as in PostgreSQL — index-dependencies.md).
     params.nonimmutable |= desc.volatility != "immutable";
+    params.attempt_unsafe |= desc.volatility == "volatile";
     // The json/jsonb builders share the spread/array-form validation above but their own eval node
     // and a json/jsonb result; the count functions (num_nulls/num_nonnulls) keep RExpr::Variadic.
     if let Some((kind, json)) = json_build_classify(name) {
@@ -2035,6 +2041,15 @@ pub(crate) struct ParamTypes {
     /// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
     /// cacheability: ordinary queries can evaluate these operations afresh on every execution.
     pub(crate) nonimmutable: bool,
+    /// Set when a node is resolved whose evaluation leaves something a discarded lane attempt
+    /// cannot take back (cost.md §6.1): a volatile built-in (entropy, the per-call clock, the
+    /// sequence functions), a host function, or a precompiled regex (its one-shot compile charge).
+    /// `plan_subquery` scopes it per subquery so an uncorrelated one knows whether a discarded
+    /// attempt may simply forget it ran (grammar.md §26).
+    pub(crate) attempt_unsafe: bool,
+    /// `plan_subquery`'s verdict for the subquery it just planned: true when nothing in it set
+    /// `attempt_unsafe`. Read by the caller as it builds the `Subquery` node.
+    pub(crate) last_subquery_attempt_safe: bool,
     pub(crate) index_context: bool,
     pub(crate) timezone_deps: TimeZoneDeps,
 }
@@ -3326,6 +3341,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::Subquery {
             kind, lhs, negated, ..
         } => explain_subquery(kind.clone(), lhs.as_deref(), *negated),
+        RExpr::InitPlan { slot, lhs } => {
+            explain_subquery(slot.kind.clone(), lhs.as_deref(), slot.negated)
+        }
     }
 }
 
@@ -4869,10 +4887,13 @@ pub(crate) fn plan_subquery(
     // The inner query sees whether THIS level evaluates its row grouped (`Scope::grouped_keys`): a
     // collecting context plans the subquery over the group row, any other over the input row.
     let saved = scope.grouped_keys.replace(grouped_keys_of(agg));
+    let outer_unsafe = std::mem::take(&mut params.attempt_unsafe);
     let plan = scope
         .catalog
         .plan_query(inner, Some(scope), scope.ctes, params);
     scope.grouped_keys.replace(saved);
+    params.last_subquery_attempt_safe = !params.attempt_unsafe;
+    params.attempt_unsafe |= outer_unsafe;
     plan
 }
 
@@ -5805,6 +5826,7 @@ fn resolve_node(
                     negated: false,
                     row_valued: false,
                     points: None,
+                    attempt_safe: params.last_subquery_attempt_safe,
                 },
                 out_type,
             ))
@@ -5821,6 +5843,7 @@ fn resolve_node(
                     negated: false,
                     row_valued: false,
                     points: None,
+                    attempt_safe: params.last_subquery_attempt_safe,
                 },
                 ResolvedType::Bool,
             ))
@@ -5852,6 +5875,7 @@ fn resolve_node(
                     negated: *negated,
                     row_valued,
                     points,
+                    attempt_safe: params.last_subquery_attempt_safe,
                 },
                 ResolvedType::Bool,
             ))
@@ -6855,6 +6879,7 @@ fn resolve_node(
                     negated: false,
                     row_valued,
                     points,
+                    attempt_safe: params.last_subquery_attempt_safe,
                 },
                 ResolvedType::Bool,
             ))
@@ -7007,6 +7032,7 @@ fn resolve_node(
             // eval, so a reused plan would under-charge the 2nd+ execute — never cache such a plan.
             if program.is_some() {
                 params.uncacheable = true;
+                params.attempt_unsafe = true;
             }
             Ok((
                 RExpr::Regex {

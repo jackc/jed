@@ -1207,6 +1207,7 @@ func regexFuncNode(s *scope, rfn regexFunc, flagsIdx int, rargs []*rExpr, params
 				return nil, resolvedType{}, err
 			}
 			params.uncacheable = true
+			params.attemptUnsafe = true
 		}
 		return &rExpr{kind: reRegexFunc, rxFunc: rfn, sargs: rargs, rxSimilarMatcher: sm}, resolvedType{kind: rtText}, nil
 	}
@@ -1243,6 +1244,7 @@ func regexFuncNode(s *scope, rfn regexFunc, flagsIdx int, rargs []*rExpr, params
 	// on first eval, so a reused plan would under-charge the 2nd+ execute — never cache such a plan.
 	if prog != nil {
 		params.uncacheable = true
+		params.attemptUnsafe = true
 	}
 	return &rExpr{kind: reRegexFunc, rxFunc: rfn, sargs: rargs, rxProgram: prog}, result, nil
 }
@@ -2155,6 +2157,7 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	attemptSafe := params.lastSubqueryAttemptSafe
 	if err := classifyComparable(lt, elem); err != nil {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s %s %s", rtName(lt), binaryOpSymbol(q.Op), rtName(elem)))
@@ -2166,7 +2169,7 @@ func resolveQuantifiedSubquery(s *scope, q *quantifiedSubqueryExpr, ag *aggCtx, 
 		return nil, resolvedType{}, err
 	}
 	exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-	return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted}, resolvedType{kind: rtBool}, nil
+	return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqQuantified, op: q.Op, quantAll: q.All, lhs: rlhs, rowValued: rowValued, collation: coll, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}, resolvedType{kind: rtBool}, nil
 }
 
 // subqueryElemPoints is a membership subquery's elemExact/elemPromoted flags (cost.md §3 "OR /
@@ -4024,6 +4027,7 @@ func resolveMakeTimestamp(s *scope, name string, fc *funcCallExpr, ag *aggCtx, p
 		}
 	} else {
 		params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
+		params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
 	}
 	sf, result := sfMakeTimestamp, scalarTimestamp
 	if isTz {
@@ -4097,6 +4101,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	// Host-registered scalar function (extensibility.md §4.2): exact scalar signature, no implicit
 	// promotion. index holds the frozen-registry id; cText carries the name for EXPLAIN.
 	if id, result, ok := resolveHostScalar(s, name, tys); ok {
+		params.attemptUnsafe = true
 		return &rExpr{kind: reHostFunc, index: id, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), nil
 	}
 	// No signature matches as written: the cheapest implicit argument coercions select among the
@@ -4373,6 +4378,7 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
 		return r, t, true, err
 	}
+	params.attemptUnsafe = true
 	result := reg.function(chosen.host).result
 	return &rExpr{kind: reHostFunc, index: chosen.host, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), true, nil
 }
@@ -4428,6 +4434,7 @@ func adoptScalarOverload(s *scope, fc *funcCallExpr, desc *operatorDesc, rargs [
 	}
 	epoch := name == "date_part" && len(rargs) > 0 && rargs[0].kind == reConstText && strings.EqualFold(rargs[0].cText, "epoch")
 	params.nonimmutable = params.nonimmutable || (desc.Volatility != "immutable" && !epoch)
+	params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
 	fn := scalarFuncID(name, tys)
 	result := scalarResultType(desc.Result, tys)
 	// A float function that computes at f64 takes its f32 arguments through the implicit f32 → f64
@@ -4565,6 +4572,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 	// Catalog volatility is persisted-index admission data (concat / concat_ws / format are STABLE,
 	// as in PostgreSQL — index-dependencies.md).
 	params.nonimmutable = params.nonimmutable || desc.Volatility != "immutable"
+	params.attemptUnsafe = params.attemptUnsafe || desc.Volatility == "volatile"
 	// The json/jsonb builders share the spread/array-form validation above but their own eval node
 	// and a json/jsonb result; the count functions (num_nulls/num_nonnulls) keep reVariadic.
 	if kind, isJSON, ok := jsonBuildClassify(name); ok {

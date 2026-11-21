@@ -45,7 +45,7 @@ pub(crate) fn fold_constants(engine: &Engine, e: &mut RExpr) {
 /// planning; only its IN operand is walked here.
 fn fold_children(engine: &Engine, e: &mut RExpr) {
     match e {
-        RExpr::Subquery { lhs, .. } => {
+        RExpr::Subquery { lhs, .. } | RExpr::InitPlan { lhs, .. } => {
             if let Some(l) = lhs {
                 fold_constants(engine, l);
             }

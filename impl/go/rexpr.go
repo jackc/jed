@@ -575,8 +575,8 @@ const (
 	// reOuterColumn is a correlated column reference (spec/design/grammar.md §26): the column
 	// `index` of the enclosing row `level` hops out (1 = immediate parent). A leaf.
 	reOuterColumn
-	// reSubquery is a CORRELATED subquery, re-executed per outer row at eval (uncorrelated ones
-	// are folded to a constant / reInValues before exec).
+	// reSubquery is a CORRELATED subquery, re-executed per outer row at eval (the uncorrelated pass
+	// turns an uncorrelated one into an reInitPlan before exec).
 	reSubquery
 	// reInValues is a folded uncorrelated `IN (subquery)`: the subquery ran once yielding `list`;
 	// per row it tests `lhs` for three-valued membership.
@@ -641,6 +641,13 @@ const (
 	// form; `lhs` is the jsonb document, `rhs` the key/index/key-array/path. Result jsonb; strict; a
 	// delete from a scalar (or an integer index into an object) is `22023`.
 	reJsonDelete
+	// reInitPlan is an UNCORRELATED subquery after the uncorrelated pass (spec/design/grammar.md
+	// §26): it keeps the reSubquery's fields (subPlan, subKind, lhs, negated, rowValued, op,
+	// quantAll, collation, elemExact, elemPromoted) and its shared `init` slot runs the body once, on
+	// first use; every evaluation reads the slot's result. A scalar or EXISTS one is then a leaf (it
+	// charges only its one execution); an IN / quantified one charges as the folded reInValues /
+	// constant-array reQuantified it stands for.
+	reInitPlan
 )
 
 // jsonGetOp selects which jsonb accessor operator an reJsonGet node applies
@@ -685,7 +692,7 @@ const (
 	// sqQuantified is `lhs op ANY/ALL(SELECT …)` (array-functions.md §11.6): the node carries the
 	// comparison `op` and `quantAll`, and the body's single column folds through quantifiedMembership
 	// exactly like the array form. Survives as an reSubquery node only when CORRELATED; an
-	// uncorrelated one is folded to a constant-array reQuantified.
+	// uncorrelated one becomes an reInitPlan.
 	sqQuantified
 )
 
@@ -1338,6 +1345,48 @@ type rExpr struct {
 	// is a row constructor, so each body row packages its N columns as one anonymous composite value
 	// instead of yielding its single column. Never set for sqExists.
 	rowValued bool
+	// reSubquery / reInitPlan: nothing in the body leaves an effect a discarded lane attempt cannot
+	// take back — no volatile built-in, host function or precompiled regex (paramTypes.attemptUnsafe;
+	// cost.md §6.1).
+	attemptSafe bool
+	// reInitPlan: the shared slot that runs the subquery on first use and keeps its result.
+	init *initPlan
+}
+
+// initPlan is an uncorrelated subquery's once-per-statement state (grammar.md §26, cost.md §3
+// "Subqueries"): it runs the first time an evaluation reaches its reInitPlan node, or when its query
+// block is set up for a key-bound source, and keeps what it produced. A discarded lane attempt clears
+// it again (engine.attemptInits).
+type initPlan struct {
+	ran bool
+	// scalar is a scalar subquery's value as a constant node (a composite is a ROW node, which charges
+	// its operator_eval per evaluation like any row constructor).
+	scalar *rExpr
+	// exists is an EXISTS result with its NOT applied.
+	exists bool
+	// values is an IN subquery's list, or a quantified one's elements.
+	values []Value
+	// array is a quantified subquery's elements as one 1-D array.
+	array Value
+}
+
+// reset forgets what the slot produced, so its next use runs the subquery afresh.
+func (p *initPlan) reset() {
+	*p = initPlan{}
+}
+
+// initInList is the value list of an uncorrelated IN or `= ANY` subquery that has already run (the
+// `= ANY` one's array elements), else nil, false: an estimate reads it exactly as it read the folded
+// reInValues list.
+func (e *rExpr) initInList() ([]Value, bool) {
+	if e.kind != reInitPlan || e.init == nil || !e.init.ran {
+		return nil, false
+	}
+	anyEq := e.subKind == sqQuantified && e.op == opEq && !e.quantAll
+	if e.subKind != sqIn && !anyEq {
+		return nil, false
+	}
+	return e.init.values, true
 }
 
 // rSubscript is one resolved subscript spec in a reSubscript (spec/design/array.md §6): an index

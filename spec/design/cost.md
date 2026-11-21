@@ -162,8 +162,8 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   sorts a filter's top-level conjuncts by estimated cost, and so does jed's
   ([planner.md](planner.md) §3.0), so the guard idiom also holds written the other way round
   (`WHERE 10 / d > 1 AND d <> 0`). Every other `AND`/`OR` evaluates left to right as written. An
-  **uncorrelated** subquery operand is still folded once at plan setup (§"Subqueries"
-  below) whether or not a row reaches it, exactly as inside a `CASE` arm.
+  **uncorrelated** subquery operand the short-circuit skips is not run either: it runs on its first
+  use (§"Subqueries" below), so one no row reaches never runs, exactly as inside a `CASE` arm.
 - **A filter's top-level `AND` chain also stops at NULL.** A **filter context** is a predicate whose
   value is used only to keep a row when it is TRUE: a `WHERE` (of a `SELECT`, `UPDATE`, or `DELETE`,
   at any nesting depth, and a view's `WHERE` read or written through — views.md §15), a join's `ON`,
@@ -246,7 +246,7 @@ exactly the property cost requires.
   "bounded scan / index-nested-loop" rule below) or a **correlated `LATERAL`** item, which is
   re-materialized **per outer row** and charges its (bounded) node count each time, like a
   correlated subquery. A **set operation** charges each operand's scans (`lhs + rhs`). An
-  **uncorrelated** subquery (folded once) charges its tree once; a **correlated** subquery
+  **uncorrelated** subquery (run once, on first use) charges its tree once; a **correlated** subquery
   re-scans its inner table **per outer row**, charging that node count each time — identical to
   how those forms already compose `storage_row_read`.
 - **Logical, not physical.** `page_read` counts the tree's structural node count — a *logical*
@@ -1789,7 +1789,7 @@ output rows. `UNION ALL` (no dedup) costs the **same** 12 here. Over a `text` co
 would add each of the 5 rows' payloads and `UNION ALL` would not. The cross-core contract is
 identical: the sum of two independently-deterministic operand costs and a per-row key measure.
 
-### Subqueries — initplan once, correlated per outer row
+### Subqueries — initplan once on first use, correlated per outer row
 
 A subquery ([grammar.md](grammar.md) §26) — scalar `(SELECT …)`, `x IN (SELECT …)`, or
 `EXISTS (SELECT …)` — composes its operand query's cost into the enclosing query with **no new
@@ -1797,16 +1797,19 @@ cost unit**. The subquery runs through the ordinary query path, so it **already*
 own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT` does; the
 folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slice. How many times that operand cost lands depends on correlation:
 
-- **Uncorrelated** (an "initplan") — executed **exactly once**, at plan setup, and folded into a
-  constant, at every position except those listed under "Where an uncorrelated subquery is not
-  folded" below. Its cost is added **once**, and the folded constant is a **leaf** (charges no
-  `operator_eval` when the outer row evaluates), so a scalar subquery referenced once in `WHERE`
-  adds its operand cost once, not once per outer row:
+- **Uncorrelated** (an "initplan") — executed **at most once**, on its **first use** (grammar.md
+  §26, a decision), at every position except those listed under "Where an uncorrelated subquery is
+  not folded" below. Its cost is added **once**, at that first use, and the node is then a **leaf**
+  (charges no `operator_eval` when an outer row evaluates it); an `IN` / quantified one charges as
+  the folded value-list membership it stands for, one `operator_eval` plus one per element
+  compared. A subquery no evaluation reaches costs nothing:
 
-  > `cost(query with uncorrelated s) = cost(query) + cost(s)`
+  > `cost(query with uncorrelated s) = cost(query) + cost(s)` if any evaluation reaches `s`,
+  > else `cost(query)`
 
-  A globally-uncorrelated subquery is folded once **even when it is nested inside a correlated
-  one** (its value never changes), so it too is counted once.
+  A globally-uncorrelated subquery runs once **even when it is nested inside a correlated one**
+  (its value never changes), so it too is counted once. The nested run counts its own cost toward
+  the session's cumulative gauge (session.md §5.4); the statement adds it to its own total once.
 
   The fold reaches **every expression the query evaluates**: join `ON`, `WHERE`, `HAVING`, the
   select list, a `GROUP BY` key, an `ORDER BY` key, a window `PARTITION BY` / `ORDER BY` key, a
@@ -1840,19 +1843,30 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
 Both are fully deterministic and identical across cores: the same `(query, database)` always
 visits the same outer rows in the same order and runs the subquery the same number of times.
 
-**Where an uncorrelated subquery folds.** In a `SELECT`: its `WHERE`, its join `ON` conditions,
+**Where an uncorrelated subquery runs once.** In a `SELECT`: its `WHERE`, its join `ON` conditions,
 `HAVING`, the select list, aggregate arguments and in-aggregate `ORDER BY` keys, the arguments of a
 set-returning function in `FROM`, `VALUES` rows, each set-operation arm, and the body of another
-subquery (which folds before the enclosing one runs). The DML positions are below. A subquery that
-plan-time constant folding removes ([planner.md](planner.md) §3.7 — `WHERE false AND …`) never runs.
+subquery. The DML positions are below. A subquery that plan-time constant folding removes
+([planner.md](planner.md) §3.7 — `WHERE false AND …`) never runs.
 
-**Fold order. Pin (artifact).** The folds run before the statement produces its first row, in this
-order: for each `SELECT`, the join `ON` conditions in join order, then `WHERE` (its conjuncts in
-their cost order, [planner.md](planner.md) §3.0), `HAVING`, aggregate arguments and their `ORDER BY`
-keys, the select list, and the set-returning-function arguments; within one expression left to right;
-a subquery nested in another's body first. The order decides which error a statement with two
-failing subqueries raises and where a ceiling abort falls. It follows the first implementation's
-walk, not the clause order a reader would expect (`FROM`, then `WHERE`, and so on).
+**When it runs. Decision.** At its first use: when an evaluation first reaches it, in the
+evaluator's own order (operands left to right, the sanctioned short-circuits of §3 skipping what
+they skip), so the first failing subquery evaluation reaches is the one whose error the statement
+raises. An `IN` / quantified subquery runs before its left operand is evaluated, as PostgreSQL's
+hashed subplan builds its table first.
+
+**Key-bound sources run when the block is set up. Pin.** An uncorrelated `col IN (SELECT …)` or
+`col = ANY (SELECT …)` over a bare column, not negated, not row-valued, whose values are
+point-capable for that column (the condition of [memory.md](memory.md) §5.4 *Folded membership
+lists*), and reached from the root of a `WHERE` or join `ON` through `AND` / `OR` alone, runs when its
+query block is set up — before the block's scans open, in `ON`-then-`WHERE` order, left to right —
+whether or not a row reaches it. A key bound reads its values when its scan starts (§ "Bounded scan
+/ OR / IN-list"), and an `UPDATE` / `DELETE` / `MERGE` chooses its target's access path from them
+(estimator.md §9.3). The positions are structural, so the rule does not depend on which plan wins.
+A better rule would run such a subquery only when a chosen bound reads it. A mutation's estimate
+reads a run `IN` / `= ANY` source as its value list. Every other uncorrelated subquery has not run
+when the access path is chosen, so the estimate treats it as an unknown value, as a `SELECT`'s
+does (planned before any subquery runs).
 
 **Where an uncorrelated subquery is not folded. Pin (artifact).** In these positions an uncorrelated
 subquery runs each time its node is evaluated, charging one `operator_eval` plus its full cost each
@@ -1882,17 +1896,18 @@ unmetered, each per-row comparison is still one `operator_eval`, and the left-ha
 
 The same accounting applies when the enclosing statement is a **`DELETE` / `UPDATE`** (a
 subquery in its `WHERE`, or an `UPDATE` assignment RHS — grammar.md §26): an uncorrelated
-subquery folds once (operand cost added once, before the scan), and a correlated one re-runs
+subquery runs at most once, on first use (a key-bound source in the `WHERE` before the target's
+access path is chosen), and a correlated one re-runs
 per **scanned** row that reaches its node, adding `operator_eval + cost(s | r)` each time —
 identical to the `SELECT` case, since both mutations drive the same per-row evaluator. The
 phase-2 writes evaluate nothing and stay unmetered (below).
 
 An **`INSERT … VALUES` expression slot** (grammar.md §16) has no outer row, so every subquery in
-it is uncorrelated: each folds **once**, after parameters bind and before any row materializes,
-in row-major value-position order. The slot's remaining tree then charges its `operator_eval`s
+it is uncorrelated: each runs at most **once**, on its first use as the rows materialize (rows in
+`VALUES` order, slots in column order), and before any row is written. The slot's remaining tree then charges its `operator_eval`s
 (and its functions' own units) **per row**, under a ceiling guard before each slot — the
-expression-default rule (constraints.md §2). Only after every row materializes do the `RETURNING`
-sublinks fold (then `ON CONFLICT`'s), so a VALUES evaluation error or ceiling abort precedes them,
+expression-default rule (constraints.md §2). Only after every row materializes are the `RETURNING`
+sublinks first used (then `ON CONFLICT`'s), so a VALUES evaluation error or ceiling abort precedes them,
 as in PostgreSQL. Literal,
 `$N`, `DEFAULT`-constant, and literal-field `ROW(…)`/`ARRAY[…]` slots stay free, so
 `VALUES (2, 10 + 1), (3, 10 + 2)` costs **2**.
@@ -1920,8 +1935,8 @@ A DML statement's `RETURNING` clause ([grammar.md](grammar.md) §32) is metered 
   - an `INSERT`'s `RETURNING` reads no stored row at all (the new side is the statement's
     own candidates, the old side the constant NULL row), so it never adds scan units; an
     `INSERT ... SELECT`'s source charges through its own query path as before.
-- **Subqueries in the list** follow the subsection above: uncorrelated folds once (cost
-  added once, evaluated against the pre-statement snapshot — grammar.md §32), correlated
+- **Subqueries in the list** follow the subsection above: uncorrelated runs once, on first use
+  (cost added once, evaluated against the pre-statement snapshot — grammar.md §32), correlated
   re-runs per **returned** row (`operator_eval + cost(s | r)` each).
 - **Ordering / the ceiling**: projections evaluate after the statement's validation
   completes and **before any write**, charging per returned row in scan order with the
@@ -2188,7 +2203,9 @@ contain:
   admission already reads ([index-dependencies.md](index-dependencies.md)). Entropy and the clock live
   in the environment and cannot be rewound; a stable call (`now()`, a session setting) is fine,
   because the statement clock is resolved once and kept;
-- no subquery (its result cache and nested meter would have to be rewound too).
+- no correlated subquery, and no uncorrelated one whose body could leave such an effect (below).
+  An uncorrelated subquery the attempt runs is forgotten if the attempt is discarded, so the row
+  path that replaces it runs it again at its own first use, with the same cost and result.
 
 Everything else the attempt touches is restored in step 4 or is unobservable (page cache, read-ahead,
 scratch files).
@@ -2209,8 +2226,10 @@ and identical in every core. An expression is safe to discard exactly when it is
   discarded attempt;
 - the datetime nodes: `EXTRACT`, `date_trunc`, `AT TIME ZONE`, a datetime-family conversion, and a
   clock-relative date literal (`'today'`); and `upper` / `lower`;
-- `[NOT] IN` over an uncorrelated subquery that the planner folded to a value list before
-  execution, unless that list is also a key's point source (cost.md §3 "OR / IN-list"; the exact rule is
+- an uncorrelated scalar or `EXISTS` subquery, and `[NOT] IN` over an uncorrelated subquery with
+  an allowlisted left operand, when the body resolved no volatile call, host function, or
+  precompiled regex (a regex charges its compile once per node). The `IN` form is excluded when its
+  values are also a key's point source (cost.md §3 "OR / IN-list"; the exact rule is
   [memory.md](memory.md) §5.4 *Folded membership lists*). A literal
   `IN` list resolves to comparisons and is covered by them.
 

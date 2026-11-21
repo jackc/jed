@@ -142,6 +142,16 @@ func (m *costMeter) rewind(mk meterMark) {
 	}
 }
 
+// chargeNested adds a nested execution's cost to this statement (cost.md §3 "Subqueries"): the
+// nested run already counted it toward the session's cumulative gauge and checked the lifetime
+// budget, so only the statement total, and its ceiling, take it here.
+func (m *costMeter) chargeNested(units int64) {
+	if m.ceilingHit == 0 && m.Limit > 0 && units >= m.Limit-m.Accrued {
+		m.ceilingHit = 1
+	}
+	m.Accrued = saturatingCostAdd(m.Accrued, units)
+}
+
 // refund takes back units a lane charged for work the row path would not yet have done when it
 // raised the same error (cost.md §6.2): the statement and session totals both give them up. Only
 // for an unmetered statement, where no ceiling has been crossed.

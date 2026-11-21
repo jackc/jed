@@ -3,6 +3,7 @@ import { float32FromText } from "./float_input.ts";
 import { evalSubscriptSteps } from "./eval_ops.ts";
 import type {
   EvalEnv,
+  InitResult,
   JsonDefaults,
   JsonGetOp,
   RExpr,
@@ -787,6 +788,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return evalSubqueryNodeSteps(e, row, env, m);
     case "inValues":
       return evalInValuesNodeSteps(e, row, env, m);
+    case "initPlan":
+      return evalInitPlanNode(e, row, env, m);
     case "quantified":
       return evalQuantifiedNodeSteps(e, row, env, m);
     case "widthBucketArray":
@@ -3421,6 +3424,80 @@ function* evalSubqueryNodeSteps(e: Of<"subquery">, row: Row, env: EvalEnv, m: Me
   }
   m.releaseQuery(held);
   return out;
+}
+
+// An uncorrelated subquery (grammar.md §26): run it on its first use, then evaluate as the folded
+// form — a constant, or the inValues / constant-array quantified membership. The run happens before
+// the IN / quantified left operand is evaluated. Once it has run, the node evaluates without
+// suspending (unless its operand does).
+function evalInitPlanNode(e: Of<"initPlan">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
+  const done = e.slot.result;
+  if (done === null) return evalInitPlanNodeSteps(e, row, env, m);
+  m.chargeNested(0n);
+  return applyInitResult(e, done, row, env, m);
+}
+
+function* evalInitPlanNodeSteps(e: Of<"initPlan">, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
+  const res = yield* env.exec.forceInitPlanSteps(e.slot, env.params, env.ctes, m);
+  const v = applyInitResult(e, res, row, env, m);
+  return isPendingEval(v) ? yield* v : v;
+}
+
+function applyInitResult(
+  e: Of<"initPlan">,
+  res: InitResult,
+  row: Row,
+  env: EvalEnv,
+  m: Meter,
+): EvalResult<Value> {
+  switch (res.kind) {
+    case "scalar":
+      return evalExprMaybeSteps(res.node, row, env, m);
+    case "exists":
+      return { kind: "bool", value: res.value };
+    case "list": {
+      m.charge(COSTS.operatorEval);
+      const lv = evalExprMaybeSteps(e.lhs!, row, env, m);
+      if (isPendingEval(lv)) return resumeInitList(e, res.list, lv, m);
+      return inMembership(lv, res.list, e.slot.negated, m);
+    }
+    case "array": {
+      m.charge(COSTS.operatorEval);
+      const lv = evalExprMaybeSteps(e.lhs!, row, env, m);
+      if (isPendingEval(lv)) return resumeInitArray(e, res.value, lv, m);
+      const s = e.slot;
+      return quantifiedMembership(
+        s.op!,
+        s.all!,
+        s.rowValued,
+        lv,
+        res.value,
+        s.collation ?? null,
+        m,
+      );
+    }
+  }
+}
+
+function* resumeInitList(
+  e: Of<"initPlan">,
+  list: Value[],
+  pending: Steps<Value>,
+  m: Meter,
+): Steps<Value> {
+  const lv = yield* pending;
+  return inMembership(lv, list, e.slot.negated, m);
+}
+
+function* resumeInitArray(
+  e: Of<"initPlan">,
+  av: Value,
+  pending: Steps<Value>,
+  m: Meter,
+): Steps<Value> {
+  const lv = yield* pending;
+  const s = e.slot;
+  return quantifiedMembership(s.op!, s.all!, s.rowValued, lv, av, s.collation ?? null, m);
 }
 
 function* evalInValuesNodeSteps(e: Of<"inValues">, row: Row, env: EvalEnv, m: Meter): Steps<Value> {

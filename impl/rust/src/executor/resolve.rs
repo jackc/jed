@@ -337,6 +337,7 @@ fn resolve_comparison(
                 negated: false,
                 row_valued: true,
                 points: None,
+                attempt_safe: params.last_subquery_attempt_safe,
             };
             Ok((rl, lt, rr, rt))
         })?,

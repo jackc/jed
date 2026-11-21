@@ -4166,7 +4166,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 	// SELECT's plan-time proof and DML EXPLAIN do: a folded subquery value never feeds it.
 	contradiction := whereContradicts(filter)
 	if filter != nil {
-		if err := db.foldUncorrelatedInRExpr(filter, bound, ctx, &meter.Accrued); err != nil {
+		if err := db.foldUncorrelatedInFilter(filter, bound, ctx, &meter.Accrued); err != nil {
 			return outcome{}, err
 		}
 	}
@@ -4595,7 +4595,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		}
 	}
 	if filter != nil {
-		if err := db.foldUncorrelatedInRExpr(filter, bound, ctx, &meter.Accrued); err != nil {
+		if err := db.foldUncorrelatedInFilter(filter, bound, ctx, &meter.Accrued); err != nil {
 			return outcome{}, err
 		}
 	}

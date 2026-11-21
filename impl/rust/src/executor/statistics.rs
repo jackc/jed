@@ -1054,16 +1054,32 @@ pub(crate) fn statistics_leaf_selectivity(
             current.rows,
         ));
     }
-    if let RExpr::InValues {
-        lhs, list, negated, ..
-    } = expr
-    {
+    // An uncorrelated `IN` subquery that already ran (a key-bound source, grammar.md §26) reads as
+    // the folded list it stands for.
+    let init_list = match expr {
+        RExpr::InitPlan {
+            slot,
+            lhs: Some(lhs),
+        } => init_in_list(slot).map(|list| (&**lhs, list, slot.negated)),
+        _ => None,
+    };
+    let in_list = match expr {
+        RExpr::InValues {
+            lhs, list, negated, ..
+        } => Some((
+            &**lhs,
+            std::borrow::Cow::Borrowed(list.as_slice()),
+            *negated,
+        )),
+        _ => init_list.map(|(l, list, n)| (l, std::borrow::Cow::Owned(list), n)),
+    };
+    if let Some((lhs, list, negated)) = in_list {
         let column = statistics_column(lhs, rel)?;
         let current = current_column_statistics(rel, column, catalog)?;
         let mut seen = HashSet::new();
         let mut rows = 0i64;
         let mut has_null = false;
-        for value in list {
+        for value in list.iter() {
             if matches!(value, Value::Null) {
                 has_null = true;
                 continue;
@@ -1076,7 +1092,7 @@ pub(crate) fn statistics_leaf_selectivity(
                     .min(current.nonnull_rows);
             }
         }
-        if *negated {
+        if negated {
             rows = if has_null {
                 0
             } else {

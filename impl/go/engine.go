@@ -38,6 +38,11 @@ type engine struct {
 	// explainActual is non-nil only while EXPLAIN ANALYZE executes its inner statement. Execution
 	// records exact operator sub-meter snapshots here; ordinary statements pay only this nil check.
 	explainActual *actualCostProfile
+	// attemptInits is the uncorrelated subqueries each open lane attempt ran, innermost attempt last
+	// (grammar.md §26, cost.md §6.1). A discarded attempt clears their results, so the row path that
+	// replaces it runs each one afresh at its own first use; an accepted one hands them to its
+	// enclosing attempt.
+	attemptInits [][]*initPlan
 	// session is the DEFAULT SESSION (spec/design/session.md §2.1): the per-connection state this
 	// handle runs statements through — the open transaction (the Idle/Open/Failed machine, §2.2),
 	// the relocated settings (maxCost/maxSQLLength/workMem), the handle's Environment, and the

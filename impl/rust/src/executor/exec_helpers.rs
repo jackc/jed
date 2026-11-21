@@ -1105,6 +1105,10 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
                 || query_plan_references_outer(plan, depth + 1)
         }
         RExpr::InValues { lhs, .. } => rexpr_references_outer(lhs, depth),
+        // An uncorrelated subquery references nothing outside itself; only its IN lhs can.
+        RExpr::InitPlan { lhs, .. } => lhs
+            .as_ref()
+            .is_some_and(|l| rexpr_references_outer(l, depth)),
         RExpr::Quantified { lhs, array, .. }
         | RExpr::WidthBucketArray {
             operand: lhs,
@@ -1287,6 +1291,12 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             collect_touched_plan(plan, depth + 1, touched);
         }
         RExpr::InValues { lhs, .. } => collect_touched_mode(lhs, depth, touched, direct),
+        RExpr::InitPlan { slot, lhs } => {
+            if let Some(l) = lhs {
+                collect_touched_mode(l, depth, touched, direct);
+            }
+            collect_touched_plan(&slot.plan, depth + 1, touched);
+        }
         RExpr::Quantified { lhs, array, .. }
         | RExpr::WidthBucketArray {
             operand: lhs,

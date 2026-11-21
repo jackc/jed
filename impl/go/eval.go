@@ -4615,6 +4615,33 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			m.releaseQuery(held)
 			return v, ierr
 		}
+	case reInitPlan:
+		// An uncorrelated subquery (grammar.md §26): run it on first use, then evaluate as the folded
+		// form — a constant, or the reInValues / constant-array reQuantified membership. It runs
+		// before an IN / quantified left operand is evaluated.
+		if err := env.exec.forceInitPlan(e, env.params, env.ctes, m); err != nil {
+			return Value{}, err
+		}
+		switch e.subKind {
+		case sqScalar:
+			return e.init.scalar.eval(row, env, m)
+		case sqExists:
+			return BoolValue(e.init.exists), nil
+		case sqQuantified:
+			m.Charge(costs.OperatorEval)
+			lv, err := e.lhs.eval(row, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			return quantifiedMembership(e.op, e.quantAll, e.rowValued, lv, e.init.array, e.collation, m)
+		default: // sqIn
+			m.Charge(costs.OperatorEval)
+			lv, err := e.lhs.eval(row, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			return inMembership(lv, e.init.values, e.negated, m)
+		}
 	case reInValues:
 		// A folded uncorrelated `IN (subquery)` — the list is constant; test membership per row.
 		m.Charge(costs.OperatorEval)

@@ -42,6 +42,7 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
   const f = (x: RExpr): RExpr => foldConstants(x, env);
   switch (e.kind) {
     case "subquery":
+    case "initPlan":
       if (e.lhs !== null) e.lhs = f(e.lhs);
       return;
     case "cast":

@@ -1638,7 +1638,7 @@ func renderRExpr(e *rExpr) string {
 		return binary("||")
 	case reJsonDelete:
 		return binary(explainJSONDelete(e.delKind))
-	case reSubquery:
+	case reSubquery, reInitPlan:
 		return explainSubquery(e)
 	case reInValues:
 		vals := make([]string, len(e.list))

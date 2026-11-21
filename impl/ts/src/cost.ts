@@ -372,6 +372,15 @@ export class Meter {
       this.lifetime.total = saturatingCostAdd(this.lifetime.total, units);
   }
 
+  // chargeNested adds a nested execution's cost to this statement (cost.md §3 "Subqueries"): the
+  // nested run already counted it toward the session's cumulative gauge and checked the lifetime
+  // budget, so only the statement total, and its ceiling, take it here.
+  chargeNested(units: bigint): void {
+    if (this.ceilingHit === 0 && this.limit > 0n && units >= this.limit - this.accrued)
+      this.ceilingHit = 1;
+    this.accrued = saturatingCostAdd(this.accrued, units);
+  }
+
   // mark records what a discarded lane attempt must give back (cost.md §6.1): the accrued cost, the
   // session cumulative total, the first-ceiling-crossed mark, the scalar-byte allowance, and the
   // query-memory balance (with the tooling peak).

@@ -759,6 +759,35 @@ pub(crate) struct FoldedPoints {
     pub(crate) elem_promoted: bool,
 }
 
+/// An uncorrelated subquery awaiting its first use (grammar.md §26, cost.md §3 "Subqueries"): it
+/// runs at most once per statement, the first time an evaluation reaches its `RExpr::InitPlan`
+/// node or a scan whose key bound reads its values starts, and `result` keeps what it produced.
+pub(crate) struct InitPlan {
+    pub(crate) plan: Box<QueryPlan>,
+    pub(crate) kind: SubqueryKind,
+    pub(crate) negated: bool,
+    pub(crate) row_valued: bool,
+    pub(crate) points: Option<std::sync::Arc<FoldedPoints>>,
+    /// The subquery has no effect a discarded lane attempt cannot take back, so an attempt may
+    /// run it and, if discarded, forget the result (cost.md §6.1).
+    pub(crate) attempt_safe: bool,
+    /// What the subquery produced, once it ran. A discarded attempt clears it again.
+    pub(crate) result: std::cell::RefCell<Option<std::rc::Rc<InitResult>>>,
+}
+
+/// What an `InitPlan` produced, in the form each later evaluation reads.
+pub(crate) enum InitResult {
+    /// A scalar subquery's value as a constant node (a composite is a ROW node, which charges
+    /// its `operator_eval` per evaluation like any row constructor).
+    Scalar(RExpr),
+    /// EXISTS (with its `NOT` applied).
+    Exists(bool),
+    /// An `IN` subquery's values.
+    List(Vec<Value>),
+    /// A quantified subquery's values as one array.
+    Array(Value),
+}
+
 /// The array operand of a `key = ANY(array)` interval-set disjunct (cost.md §3 "OR / IN-list") —
 /// constant for the whole scan and readable without evaluation — in the owned form the plan keeps
 /// (the `BoundSrc` precedent).

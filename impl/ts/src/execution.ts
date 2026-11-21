@@ -62,7 +62,19 @@ type ExecutionContext = {
   remaining: number;
   quantum: number;
   planning: PlanningFrames;
+  attempts: AttemptFrames;
 };
+
+// AttemptFrames is the record of the uncorrelated subqueries ("initplans") each open lane attempt ran,
+// innermost attempt last (grammar.md §26, cost.md §6.1); a discarded attempt clears their results.
+// Like the planning frames, each asynchronous continuation reinstalls its own stack on every resume,
+// so a suspended statement's attempt never records (or clears) another statement's subqueries.
+export type AttemptFrames = { result: unknown }[][];
+let attemptFrames: AttemptFrames = [];
+
+export function currentAttemptFrames(): AttemptFrames {
+  return attemptFrames;
+}
 let activeContext: ExecutionContext | undefined;
 const DEFAULT_QUANTUM = 256;
 
@@ -107,11 +119,14 @@ function scoped<T>(
   operation: () => T,
 ): T {
   const previous = activeContext;
+  const previousAttempts = attemptFrames;
   activeContext = context;
+  attemptFrames = context.attempts;
   try {
     return withPlanningScope(context.planning, () => withCancellationScope(check, operation));
   } finally {
     activeContext = previous;
+    attemptFrames = previousAttempts;
   }
 }
 
@@ -235,6 +250,7 @@ export async function runAsync<T>(
     remaining: quantum,
     quantum,
     planning: currentPlanningFrames().slice(),
+    attempts: [],
   };
   const poll = options.poll ?? currentCancellationCheck();
   const check = options.check ?? poll;

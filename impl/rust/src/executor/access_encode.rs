@@ -928,6 +928,21 @@ pub(crate) fn estimator_predicate_selectivity(
             }
             estimator_equality_disjunction(&elems).not()
         }
+        // A bound-capable `x IN (SELECT ...)` that already ran reads as the folded list would.
+        RExpr::InitPlan { slot, .. } if init_in_list(slot).is_some() => {
+            let list = init_in_list(slot).expect("checked");
+            let elems: Vec<EstimatorValue<'_>> = list
+                .iter()
+                .map(|v| EstimatorValue::Bound(value_to_rexpr(v)))
+                .collect();
+            if !slot.negated {
+                estimator_equality_disjunction(&elems)
+            } else if list.iter().any(|v| matches!(v, Value::Null)) {
+                Selectivity::Zero
+            } else {
+                estimator_equality_disjunction(&elems).not()
+            }
+        }
         // A folded `x [NOT] IN (SELECT ...)` reads its value list as `= ANY` / `<> ALL` over the
         // same elements.
         RExpr::InValues { list, negated, .. } => {
@@ -2154,7 +2169,14 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstRange(_)
         | RExpr::DateClock { .. }
         | RExpr::ConstNull => return 0,
-        RExpr::Subquery { lhs, .. } => estimator_operator_nodes(lhs.as_deref()),
+        // An `IN` subquery that already ran counts as its folded list (one per value).
+        RExpr::InitPlan { slot, lhs } if init_in_list(slot).is_some() => sat_add(
+            estimator_operator_nodes(lhs.as_deref()),
+            init_in_list(slot).map_or(0, |l| l.len() as i64),
+        ),
+        RExpr::Subquery { lhs, .. } | RExpr::InitPlan { lhs, .. } => {
+            estimator_operator_nodes(lhs.as_deref())
+        }
         // A folded IN list charges one operator_eval per value, and a quantified comparison one per
         // element it compares (cost.md §3); the estimator counts them when the elements are known.
         RExpr::InValues { lhs, list, .. } => {
@@ -2311,7 +2333,9 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
 /// find hidden scalar subplans without teaching the estimator a second expression layout.
 pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
     match expr {
-        RExpr::Subquery { lhs, .. } => lhs.iter().map(Box::as_ref).collect(),
+        RExpr::Subquery { lhs, .. } | RExpr::InitPlan { lhs, .. } => {
+            lhs.iter().map(Box::as_ref).collect()
+        }
         RExpr::InValues { lhs, .. } => vec![lhs],
         RExpr::Quantified { lhs, array, .. }
         | RExpr::WidthBucketArray {
@@ -3014,6 +3038,7 @@ fn detect_interval_set_conjuncts(
             RExpr::Or(_, _)
                 | RExpr::Quantified { .. }
                 | RExpr::Subquery { .. }
+                | RExpr::InitPlan { .. }
                 | RExpr::InValues { .. }
         ) {
             continue;
@@ -3124,6 +3149,7 @@ fn walk_tuple_members(
                 RExpr::Or(_, _)
                     | RExpr::Quantified { .. }
                     | RExpr::Subquery { .. }
+                    | RExpr::InitPlan { .. }
                     | RExpr::InValues { .. }
             ) {
                 continue;
@@ -3303,6 +3329,7 @@ fn subquery_point_source(
             negated: false,
             row_valued: false,
             points: Some(points),
+            ..
         } if is_column(lhs, key_idx) && !query_plan_references_outer(plan, 0) => {
             let ok = match kind {
                 SubqueryKind::In => col_coll.is_none(),
@@ -3314,6 +3341,31 @@ fn subquery_point_source(
                 _ => false,
             };
             ok.then(|| ArrayPointSource::Folded(points.clone()))
+        }
+        // The same subquery after the uncorrelated pass (a mutation plans its bound after it).
+        RExpr::InitPlan {
+            slot,
+            lhs: Some(lhs),
+        } if is_column(lhs, key_idx)
+            && !slot.negated
+            && !slot.row_valued
+            && slot.points.is_some() =>
+        {
+            let ok = match &slot.kind {
+                SubqueryKind::In => col_coll.is_none(),
+                SubqueryKind::Quantified {
+                    op: CmpOp::Eq,
+                    all: false,
+                    collation,
+                } => collation.as_ref().map(|c| c.name.as_str()) == col_coll,
+                _ => false,
+            };
+            // A bound-capable subquery already ran (`run_bound_capable_inits`), so its values are a
+            // literal list here, as the folded `InValues` was.
+            ok.then(|| match slot.points.as_ref().and_then(|p| p.values.get()) {
+                Some(values) => ArrayPointSource::List(values.clone()),
+                None => ArrayPointSource::Folded(slot.points.clone().expect("checked")),
+            })
         }
         _ => None,
     }
@@ -4529,6 +4581,9 @@ pub(crate) fn is_column(e: &RExpr, col_global: usize) -> bool {
 pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
     match e {
         RExpr::Column(_) | RExpr::OuterColumn { .. } | RExpr::Subquery { .. } => false,
+        // An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
+        // quantified one is constant when its left operand is.
+        RExpr::InitPlan { lhs, .. } => lhs.as_deref().is_none_or(rexpr_is_constant),
         // A DateClock is row-independent but EXECUTION-scoped (the statement clock + session
         // zone) — conservatively not a "constant", so no plan-time consumer ever evaluates it
         // without a live statement environment (date.md §6).
@@ -7473,6 +7528,27 @@ pub(crate) fn vectorized_spec_eligible(spec: &AggSpec) -> bool {
 /// sequence, host code or a subquery, or keeps per-node state. Anything else — a regex (its compile
 /// is charged once per node), a host function, JSON/array/range operators — is not safe, and such a
 /// statement keeps the row path wherever the lane would be an attempt.
+/// Open a lane attempt's record of the uncorrelated subqueries it runs (`ATTEMPT_INITS`).
+pub(crate) fn begin_attempt_inits() {
+    ATTEMPT_INITS.with(|a| a.borrow_mut().push(Vec::new()));
+}
+
+/// Close the innermost attempt's record: a discarded attempt clears every result it produced, an
+/// accepted one passes them to the enclosing attempt (whose own discard must clear them too).
+pub(crate) fn end_attempt_inits(accepted: bool) {
+    ATTEMPT_INITS.with(|a| {
+        let mut stack = a.borrow_mut();
+        let ran = stack.pop().unwrap_or_default();
+        if !accepted {
+            for slot in &ran {
+                *slot.result.borrow_mut() = None;
+            }
+        } else if let Some(parent) = stack.last_mut() {
+            parent.extend(ran);
+        }
+    });
+}
+
 pub(crate) fn discard_safe(e: &RExpr) -> bool {
     match e {
         RExpr::Column(_)
@@ -7522,6 +7598,18 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         // the list is also a key's point source, whose bound is planned around the fold. (A literal
         // `IN` list resolves to comparisons.)
         RExpr::InValues { lhs, points, .. } => points.is_none() && discard_safe(lhs),
+        // An uncorrelated subquery not yet run, as its folded form would be: a discarded attempt
+        // forgets that it ran (`ATTEMPT_INITS`), which is safe only when running it left no effect.
+        RExpr::InitPlan { slot, lhs } => {
+            slot.attempt_safe
+                && match slot.kind {
+                    SubqueryKind::Scalar | SubqueryKind::Exists => true,
+                    SubqueryKind::In => {
+                        slot.points.is_none() && lhs.as_deref().is_some_and(discard_safe)
+                    }
+                    SubqueryKind::Quantified { .. } => false,
+                }
+        }
         _ => false,
     }
 }
@@ -7562,6 +7650,11 @@ thread_local! {
     /// Tooling: turns the lane's attempt under a cost ceiling off on this thread, so a test can
     /// compare it against the row path alone.
     pub static LANE_CEILING_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The uncorrelated subqueries each open lane attempt ran, innermost attempt last (grammar.md
+    /// §26, cost.md §6.1). A discarded attempt clears their results, so the row path that replaces it
+    /// runs each one afresh at its own first use; an accepted one hands them to its enclosing attempt.
+    pub(crate) static ATTEMPT_INITS: std::cell::RefCell<Vec<Vec<std::sync::Arc<InitPlan>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The bare-column ordinal an eligible aggregate reads (its operand `RExpr::Column(idx)`), or `None`
@@ -7867,5 +7960,24 @@ mod key_slot_ordered_vector_tests {
             }
         }
         assert!(checked > 200, "only {checked} slots checked");
+    }
+}
+
+/// The value list of an uncorrelated `IN` or `= ANY` subquery that has already run (a key-bound
+/// source, grammar.md §26), else `None`. An estimate reads it as it read the folded list: an
+/// `= ANY` is the same equality disjunction as an `IN`.
+pub(crate) fn init_in_list(slot: &InitPlan) -> Option<Vec<Value>> {
+    let any_eq = matches!(
+        slot.kind,
+        SubqueryKind::Quantified {
+            op: CmpOp::Eq,
+            all: false,
+            ..
+        }
+    );
+    match slot.result.borrow().as_deref() {
+        Some(InitResult::List(list)) if matches!(slot.kind, SubqueryKind::In) => Some(list.clone()),
+        Some(InitResult::Array(Value::Array(arr))) if any_eq => Some(arr.elements.clone()),
+        _ => None,
     }
 }

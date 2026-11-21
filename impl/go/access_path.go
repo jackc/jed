@@ -961,7 +961,7 @@ func detectIntervalSetConjuncts(conjuncts []*rExpr, keyIdx int, keyType scalarTy
 	}
 	found := -1
 	for i, e := range conjuncts {
-		if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInValues {
+		if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
 			continue
 		}
 		if reduced, ok := reduceIntervalUnion(e, keyIdx, keyType, colColl, siblings); ok {
@@ -1054,7 +1054,7 @@ func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int,
 		var specs []intervalSpec
 		found := -1
 		for i, e := range conjuncts {
-			if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInValues {
+			if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
 				continue
 			}
 			if reduced, ok := reduceIntervalUnion(e, keyIdx, ty, colColl, siblings); ok {
@@ -1159,7 +1159,7 @@ func reduceIntervalUnion(e *rExpr, keyIdx int, keyType scalarType, colColl strin
 // exactly the key's type, or a promoted type whose values convert exactly to the key (elemPromoted);
 // a promoted array must be readable as a value, since its elements convert through pointValue.
 func asArrayPointSpec(e *rExpr, keyIdx int, keyType scalarType, colColl string, siblings columnRanges) (intervalSpec, bool) {
-	if (e.kind == reSubquery || e.kind == reInValues) && isSubqueryPointSource(e, keyIdx, colColl) {
+	if (e.kind == reSubquery || e.kind == reInitPlan || e.kind == reInValues) && isSubqueryPointSource(e, keyIdx, colColl) {
 		return intervalSpec{array: e}, true
 	}
 	if e.kind != reQuantified || e.op != opEq || e.quantAll || e.rowWise || !(e.elemExact || e.elemPromoted) || !isColumn(e.lhs, keyIdx) {
@@ -1178,7 +1178,7 @@ func asArrayPointSpec(e *rExpr, keyIdx int, keyType scalarType, colColl string, 
 // specsHaveSubquery reports a membership-subquery point source among an interval set's disjuncts.
 func specsHaveSubquery(specs []intervalSpec) bool {
 	for _, spec := range specs {
-		if spec.array != nil && (spec.array.kind == reSubquery || spec.array.kind == reInValues) {
+		if spec.array != nil && (spec.array.kind == reSubquery || spec.array.kind == reInitPlan || spec.array.kind == reInValues) {
 			return true
 		}
 	}
@@ -1197,7 +1197,9 @@ func isSubqueryPointSource(e *rExpr, keyIdx int, colColl string) bool {
 	if e.kind == reInValues {
 		return !e.negated && colColl == ""
 	}
-	if queryPlanReferencesOuter(e.subPlan, 0) {
+	// The same subquery after the uncorrelated pass (a mutation plans its bound after it) is
+	// uncorrelated by construction.
+	if e.kind != reInitPlan && queryPlanReferencesOuter(e.subPlan, 0) {
 		return false
 	}
 	switch e.subKind {
@@ -1285,6 +1287,13 @@ func arrayPointKeys(keyType scalarType, src *rExpr, params []Value, outer []stor
 		return arrayPointKeys(keyType, src.rhs, params, outer, coll, left)
 	case reInValues:
 		return valuePointKeys(keyType, src.list, coll), true
+	case reInitPlan:
+		// A bound-capable subquery ran when its block was set up (runBoundCapableInits); one not yet
+		// run has no value list, and the caller widens to every key.
+		if !src.init.ran {
+			return nil, false
+		}
+		return valuePointKeys(keyType, src.init.values, coll), true
 	}
 	if src.kind == reArray {
 		for _, elem := range src.sargs {
@@ -2008,6 +2017,10 @@ func rexprIsConstant(e *rExpr) bool {
 	switch e.kind {
 	case reColumn, reOuterColumn, reSubquery:
 		return false
+	case reInitPlan:
+		// An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
+		// quantified one is constant when its left operand is.
+		return e.lhs == nil || rexprIsConstant(e.lhs)
 	case reDateClock:
 		// Row-independent but EXECUTION-scoped (the statement clock + session zone) —
 		// conservatively not a "constant", so no plan-time consumer ever evaluates it without a

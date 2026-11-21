@@ -40,7 +40,7 @@ SELECT arr[ni][1 / z] FROM t WHERE id = 1
 statement error 22012
 SELECT arr[ni:1 / z] FROM t WHERE id = 1
 
-query T
+query T nosort
 SELECT na[1 / z] FROM t WHERE id = 1
 ----
 NULL
@@ -57,7 +57,7 @@ SELECT lpad(NULL::text, 1 / z) FROM t WHERE id = 1
 
 # --- without an error the result is still NULL -------------------------------------------------
 
-query TTI
+query TTI nosort
 SELECT n || s, lpad(n, 2), width_bucket(ni, ARRAY[1, 2]) FROM t WHERE id = 1
 ----
 NULL
@@ -69,13 +69,13 @@ NULL
 # NULL-first call, as it would to a non-NULL one. Stopping at the NULL made both cost 5.
 
 # cost: 5
-query T
+query T nosort
 SELECT lpad(n, 2) FROM t WHERE id = 1
 ----
 NULL
 
 # cost: 6
-query T
+query T nosort
 SELECT lpad(n, length(s)) FROM t WHERE id = 1
 ----
 NULL

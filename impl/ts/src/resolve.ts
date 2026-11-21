@@ -651,12 +651,19 @@ export function planSubquery(
   // collecting context plans the subquery over the group row, any other over the input row.
   const savedKeys = scope.groupKeys;
   scope.groupKeys = ag.collecting ? ag.groupKeys : null;
+  // attemptUnsafe is scoped per subquery, so an uncorrelated one knows whether a discarded lane
+  // attempt may simply forget it ran (grammar.md §26, cost.md §6.1).
+  const outerUnsafe = params.attemptUnsafe;
+  params.attemptUnsafe = false;
   try {
     // The subquery inherits the enclosing scope's CTE bindings directly (cte.md §2) — visible at
     // any nesting depth without counting as a correlation level.
-    return scope.catalog.planQuery(inner, scope, scope.ctes, params);
+    const plan = scope.catalog.planQuery(inner, scope, scope.ctes, params);
+    params.lastSubqueryAttemptSafe = !params.attemptUnsafe;
+    return plan;
   } finally {
     scope.groupKeys = savedKeys;
+    params.attemptUnsafe ||= outerUnsafe;
   }
 }
 
@@ -1662,6 +1669,7 @@ function resolveScalarSubqueryExpr(
     node: {
       kind: "subquery",
       plan,
+      attemptSafe: params.lastSubqueryAttemptSafe,
       subKind: "scalar",
       lhs: null,
       negated: false,
@@ -1684,6 +1692,7 @@ function resolveExistsExpr(
     node: {
       kind: "subquery",
       plan,
+      attemptSafe: params.lastSubqueryAttemptSafe,
       subKind: "exists",
       lhs: null,
       negated: false,
@@ -1714,6 +1723,7 @@ function resolveInSubqueryExpr(
     node: {
       kind: "subquery",
       plan,
+      attemptSafe: params.lastSubqueryAttemptSafe,
       subKind: "in",
       lhs,
       negated: e.negated,
@@ -1750,6 +1760,7 @@ function resolveQuantifiedSubqueryExpr(
     node: {
       kind: "subquery",
       plan,
+      attemptSafe: params.lastSubqueryAttemptSafe,
       subKind: "quantified",
       lhs,
       negated: false,
@@ -2715,7 +2726,10 @@ function resolveRegexExpr(
   }
   // A precompiled program carries the one-shot compileCharged cost flag mutated on first eval, so
   // a reused plan would under-charge the 2nd+ execute — never cache such a plan.
-  if (program !== null) params.uncacheable = true;
+  if (program !== null) {
+    params.uncacheable = true;
+    params.attemptUnsafe = true;
+  }
   return {
     node: {
       kind: "regex",
@@ -3623,6 +3637,7 @@ export function resolveBinary(
         const rr: RExpr = {
           kind: "subquery",
           plan: r.plan,
+          attemptSafe: params.lastSubqueryAttemptSafe,
           subKind: "scalar",
           lhs: null,
           negated: false,

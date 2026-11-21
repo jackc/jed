@@ -417,12 +417,20 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 		// `x = ANY(array)` is the OR of `x = element` over its elements (estimator.md §7); a NULL
 		// element contributes zero true rows.
 		return equalityDisjunction(estimatorArrayElements(expr.rhs))
-	case reInValues:
+	case reInValues, reInitPlan:
 		// A folded `x [NOT] IN (SELECT ...)` reads its value list as `= ANY` / `<> ALL` over the
-		// same elements (estimator.md §7).
-		elems := make([]*rExpr, len(expr.list))
+		// same elements (estimator.md §7); so does a bound-capable one that already ran.
+		list := expr.list
+		if expr.kind == reInitPlan {
+			l, ok := expr.initInList()
+			if !ok {
+				return estimatorSelectivityClass(accessUnsupported)
+			}
+			list = l
+		}
+		elems := make([]*rExpr, len(list))
 		hasNull := false
-		for i, v := range expr.list {
+		for i, v := range list {
 			elems[i] = valueToRExpr(v)
 			hasNull = hasNull || v.kind == ValNull
 		}
@@ -850,6 +858,13 @@ func estimatorArrayElements(array *rExpr) []*rExpr {
 		// A folded `IN (SELECT …)` point source: its value list.
 		elems := make([]*rExpr, len(array.list))
 		for i, v := range array.list {
+			elems[i] = valueToRExpr(v)
+		}
+		return elems
+	case array.kind == reInitPlan && array.init != nil && array.init.ran:
+		// A membership-subquery point source that already ran (runBoundCapableInits): its values.
+		elems := make([]*rExpr, len(array.init.values))
+		for i, v := range array.init.values {
 			elems[i] = valueToRExpr(v)
 		}
 		return elems
@@ -1421,6 +1436,11 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 		}
 	case reInValues:
 		total = satEstimateAdd(total, int64(len(expr.list)))
+	case reInitPlan:
+		// An IN subquery that already ran counts as its folded list (one per value).
+		if l, ok := expr.initInList(); ok {
+			total = satEstimateAdd(total, int64(len(l)))
+		}
 	}
 	if (expr.kind == reAnd || expr.kind == reOr) && expr.lhs.kind == expr.kind {
 		// A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is summed along its

@@ -971,8 +971,17 @@ type paramTypes struct {
 	// inputs make a persisted expression nonimmutable (42P17). This is separate from plan
 	// cacheability: ordinary queries can evaluate these operations afresh on every execution.
 	nonimmutable bool
-	indexContext bool
-	timezoneDeps timeZoneDeps
+	// attemptUnsafe is set when a node is resolved whose evaluation leaves something a discarded lane
+	// attempt cannot take back (cost.md §6.1): a volatile built-in (entropy, the per-call clock, the
+	// sequence functions), a host function, or a precompiled regex (its one-shot compile charge).
+	// planSubquery scopes it per subquery so an uncorrelated one knows whether a discarded attempt may
+	// simply forget it ran (grammar.md §26).
+	attemptUnsafe bool
+	// lastSubqueryAttemptSafe is planSubquery's verdict for the subquery it just planned: true when
+	// nothing in it set attemptUnsafe. Read by the caller as it builds the reSubquery node.
+	lastSubqueryAttemptSafe bool
+	indexContext            bool
+	timezoneDeps            timeZoneDeps
 	// frame, when set, also receives every type noted here (the EXPLAIN typing pass, plan_params.go).
 	frame *planFrame
 }
@@ -1840,9 +1849,14 @@ func planSubquery(s *scope, inner queryExpr, ag *aggCtx, params *paramTypes) (qu
 		s.groupKeys = ag.groupKeys
 	}
 	defer func() { s.grouped, s.groupKeys = savedGrouped, savedKeys }()
+	outerUnsafe := params.attemptUnsafe
+	params.attemptUnsafe = false
 	// A subquery inherits the enclosing scope's CTE bindings directly (cte.md §2): a CTE is
 	// visible inside a nested subquery without counting as a correlation level.
-	return s.catalog.planQuery(inner, s, s.ctes, params)
+	plan, err := s.catalog.planQuery(inner, s, s.ctes, params)
+	params.lastSubqueryAttemptSafe = !params.attemptUnsafe
+	params.attemptUnsafe = params.attemptUnsafe || outerUnsafe
+	return plan, err
 }
 
 // planRowSubquery plans a ROW-VALUED subquery (grammar.md §26) whose left operand is a row
@@ -2819,7 +2833,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		outType := plan.columnTypes()[0]
 		noteSubqueryDeriv(s, e.Subquery, plan.columnDerivs()[0], plan.columnTypmods()[0])
-		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar}, outType, nil
+		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, attemptSafe: params.lastSubqueryAttemptSafe}, outType, nil
 	case exprExists:
 		// EXISTS ignores the select list entirely; the result is boolean, never NULL. A NOT
 		// EXISTS parses as the unary NOT wrapping this, so negated here is always false.
@@ -2827,7 +2841,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
-		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqExists}, resolvedType{kind: rtBool}, nil
+		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqExists, attemptSafe: params.lastSubqueryAttemptSafe}, resolvedType{kind: rtBool}, nil
 	case exprInSubquery:
 		// The LHS is an OUTER expression (resolved in the current scope / agg context); the
 		// subquery yields the single membership column. The test is `lhs = element`, so the pair
@@ -2842,6 +2856,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		attemptSafe := params.lastSubqueryAttemptSafe
 		if err := classifyComparable(lt, elem); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -2851,7 +2866,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		exact, promoted := subqueryElemPoints(lt, elem, rowValued)
-		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted}, resolvedType{kind: rtBool}, nil
+		return &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqIn, lhs: rlhs, negated: is.Negated, rowValued: rowValued, elemExact: exact, elemPromoted: promoted, attemptSafe: attemptSafe}, resolvedType{kind: rtBool}, nil
 	case exprCollate:
 		// `expr COLLATE "name"` (spec/design/collation.md §1) — a postfix collation operator. Resolve
 		// the inner expression, require a collatable (text / text[]) type (42804, PG-matching), and validate
@@ -3622,6 +3637,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// mutated on first eval — a reused plan would under-charge the 2nd+ execute, so never cache it.
 		if prog != nil {
 			params.uncacheable = true
+			params.attemptUnsafe = true
 		}
 		return &rExpr{kind: reRegex, lhs: rl, rhs: rr, negated: e.Regex.Negated, insensitive: e.Regex.Insensitive, rxSimilar: e.Regex.Similar, rxProgram: prog},
 			resolvedType{kind: rtBool}, nil
@@ -4706,7 +4722,7 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 			if perr != nil {
 				return nil, resolvedType{}, perr
 			}
-			rr = &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, rowValued: true}
+			rr = &rExpr{kind: reSubquery, subPlan: &plan, subKind: sqScalar, rowValued: true, attemptSafe: params.lastSubqueryAttemptSafe}
 			rt = ty
 		} else {
 			rl, lt, rr, rt, err = resolveOperandPair(s, b.Lhs, b.Rhs, ag, params)

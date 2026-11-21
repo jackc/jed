@@ -1416,6 +1416,19 @@ func discardSafe(e *rExpr) bool {
 		// A list whose values are key points of the left operand carries its subquery's bookkeeping
 		// (the Rust core's FoldedPoints); any other folded list is plain values.
 		return !e.elemExact && !e.elemPromoted && discardSafe(e.lhs)
+	case reInitPlan:
+		// An uncorrelated subquery not yet run, as its folded form would be: a discarded attempt
+		// forgets that it ran (engine.attemptInits), which is safe only when running it left no effect.
+		if !e.attemptSafe {
+			return false
+		}
+		switch e.subKind {
+		case sqScalar, sqExists:
+			return true
+		case sqIn:
+			return !e.elemExact && !e.elemPromoted && e.lhs != nil && discardSafe(e.lhs)
+		}
+		return false
 	default:
 		return false
 	}

@@ -696,11 +696,11 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 	if err := db.foldUncorrelatedInPlan(&plan.source, bound, ctx, &meter.Accrued); err != nil {
 		return outcome{}, err
 	}
-	if err := db.foldUncorrelatedInRExpr(plan.on, bound, ctx, &meter.Accrued); err != nil {
+	if err := db.foldUncorrelatedInFilter(plan.on, bound, ctx, &meter.Accrued); err != nil {
 		return outcome{}, err
 	}
 	if plan.targetFilter != nil {
-		if err := db.foldUncorrelatedInRExpr(plan.targetFilter, bound, ctx, &meter.Accrued); err != nil {
+		if err := db.foldUncorrelatedInFilter(plan.targetFilter, bound, ctx, &meter.Accrued); err != nil {
 			return outcome{}, err
 		}
 	}

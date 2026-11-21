@@ -26,7 +26,7 @@ func foldConstants(s *scope, e *rExpr) *rExpr {
 // foldNode folds e's children first (bottom-up), then e itself.
 func foldNode(db *engine, e *rExpr) {
 	switch e.kind {
-	case reSubquery:
+	case reSubquery, reInitPlan:
 		// A subquery body is resolved — and folded — by its own planning; its IN operand is not.
 		if e.lhs != nil {
 			foldNode(db, e.lhs)

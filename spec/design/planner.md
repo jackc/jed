@@ -39,9 +39,10 @@ Entry points (each core spells the same decomposition in its own convention):
 
 Two stages that look planner-shaped deliberately are **not** in the planner:
 
-- **`foldUncorrelatedInPlan` is not a rewrite rule.** It *executes* uncorrelated subqueries
-  once and folds their results in as constants — execution needs bound parameters, so it
-  runs **after** bind, between the planner and the executor. A stage-2 rewrite rule is a
+- **`foldUncorrelatedInPlan` is not a rewrite rule.** It marks each uncorrelated subquery to
+  run once, on first use, and runs the key-bound sources among them ([cost.md](cost.md) §3
+  "Subqueries") — execution needs bound parameters, so it runs **after** bind, between the
+  planner and the executor. A stage-2 rewrite rule is a
   pure plan→plan transform; it sees a parameter's value only as a custom plan's literal
   ([estimator.md](estimator.md) §6.1), never by executing anything.
 - **Exec-time lane selection is not physical selection** (§6). The executor's dispatch
@@ -193,8 +194,8 @@ cost.md §3.
 generated row, no `cte_scan_row`, no derived or inlined-CTE body, and no FROM-less virtual row. Nothing
 is charged for them. Everything above the FROM runs over the empty input exactly as it would over an
 empty table: an ungrouped aggregate produces its one row (its `row_produced`), HAVING is evaluated
-once on it, GROUP BY/window/DISTINCT/ORDER BY produce nothing. Uncorrelated expression subqueries are
-still folded once before execution, as for any query. Each set-operation arm and each subquery is its
+once on it, GROUP BY/window/DISTINCT/ORDER BY produce nothing. Uncorrelated expression subqueries run on
+first use, as for any query, so only those the empty input's evaluation reaches run. Each set-operation arm and each subquery is its
 own SELECT and is judged independently. The streaming pull lane keeps its lane and simply produces
 nothing.
 

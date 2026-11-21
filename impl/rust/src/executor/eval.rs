@@ -3579,6 +3579,42 @@ impl RExpr {
                 out
             }),
             // A folded uncorrelated `IN (subquery)` — the list is constant; test membership per row.
+            // An uncorrelated subquery (grammar.md §26): run it on first use, then evaluate as the
+            // folded form — a constant, or the `InValues` / constant-array `Quantified` membership.
+            RExpr::InitPlan { slot, lhs } => outline(|| {
+                let res = env.exec.force_init_plan(slot, env.params, env.ctes, m)?;
+                match &*res {
+                    InitResult::Scalar(c) => c.eval(row, env, m),
+                    InitResult::Exists(b) => Ok(Value::Bool(*b)),
+                    InitResult::List(list) => {
+                        m.charge(COSTS.operator_eval);
+                        let lv = lhs
+                            .as_ref()
+                            .expect("an IN subquery carries its resolved lhs")
+                            .eval(row, env, m)?;
+                        in_membership(&lv, list, slot.negated, m)
+                    }
+                    InitResult::Array(av) => {
+                        let SubqueryKind::Quantified { op, all, collation } = &slot.kind else {
+                            unreachable!("an array result is a quantified subquery")
+                        };
+                        m.charge(COSTS.operator_eval);
+                        let lv = lhs
+                            .as_ref()
+                            .expect("a quantified subquery carries its resolved lhs")
+                            .eval(row, env, m)?;
+                        quantified_membership(
+                            *op,
+                            *all,
+                            slot.row_valued,
+                            &lv,
+                            av,
+                            collation.as_deref(),
+                            m,
+                        )
+                    }
+                }
+            }),
             RExpr::InValues {
                 lhs, list, negated, ..
             } => outline(|| {

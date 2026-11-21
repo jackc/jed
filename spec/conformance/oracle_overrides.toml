@@ -2227,3 +2227,11 @@ reason = "jed evaluates every operand of a strict operator, so 1 / z raises 2201
 file = "expr/strict_call_evaluates_all_arguments.test"
 sql = "SELECT lpad(NULL::text, 1 / z) FROM t WHERE id = 1"
 reason = "jed evaluates every argument of a strict function, so 1 / z raises 22012 (functions.md §3, cost.md §3). PostgreSQL's planner folds a strict call with a constant NULL argument to NULL without evaluating the rest."
+
+# --- subquery/initplan_first_use.test: an uncorrelated subquery runs on its first use (grammar.md
+# §26, a decision). PostgreSQL agrees except where its plan evaluates the initplan as an index-scan
+# key, which happens when the scan opens, before any row: whether it raises depends on its plan.
+[[override]]
+file = "subquery/initplan_first_use.test"
+sql = "SELECT id FROM e WHERE id = (SELECT 1 / z FROM t)"
+reason = "jed takes no key bound from a scalar subquery, so it runs only when a row reaches the WHERE; e is empty, so no row does and nothing is raised (grammar.md §26). PostgreSQL plans id = (SELECT …) as an index-scan key on e's primary key and evaluates it as the scan opens, raising 22012 over the empty table."

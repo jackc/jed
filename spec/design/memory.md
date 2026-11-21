@@ -370,8 +370,8 @@ contract, because it decides what a statement reserves:
   reservations; a rejected one returns them all before the row path makes its own. An
   attempt also requires its `WHERE`, `HAVING`, and `ORDER BY` expressions to be on the
   allowlist; a statement that is not keeps the row path.
-- *Folded membership lists.* **Pin (artifact).** The allowlist excludes a folded
-  `[NOT] IN (SELECT …)` list "that is also a key's point source". That holds exactly
+- *Folded membership lists.* **Pin (artifact).** The allowlist excludes an uncorrelated
+  `[NOT] IN (SELECT …)` whose list "is also a key's point source". That holds exactly
   when the subquery yields one column, the left operand is not a row, and the resolved
   types of the left operand and of that column are both scalars that are either the
   same type or both in the integer and decimal family without both being `decimal`
