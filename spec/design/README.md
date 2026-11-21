@@ -135,6 +135,9 @@ Each doc explains *why* a decision was made and points at the **data** that enco
   six-slice ladder (S0 `row_number` → ranking → offset → aggregate-windows → frames → named windows).
 - [pager.md](pager.md) — the per-core buffer pool / demand paging (P6.4): a bounded page cache
   with eviction above the block seam, the `cache_bytes` budget, and logical-cost invisibility.
+- [catalog-tree.md](catalog-tree.md) — proposal: store the catalog as a copy-on-write tree keyed by
+  entry instead of one chain rewritten whole, with the measurements and the Go prototype
+  (`JED_CATALOG_TREE=1`); not ratified, no format change yet.
 - [spill.md](spill.md) — streaming + spill-to-disk operators: the `ORDER BY` external merge sort
   bounded by `work_mem`; grace-hash spill for the landed in-memory hash join, spilling hash
   aggregate, and spilling DISTINCT are follow-ons.

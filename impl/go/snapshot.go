@@ -98,6 +98,12 @@ type snapshot struct {
 	// Main, temp, and attached domains of one handle share it. Carried through clone(); NEVER
 	// serialized.
 	env *Environment
+	// PROTOTYPE (catalog_tree.go): what this snapshot's catalog tree holds. Carried through clone();
+	// replaced by the commit that edits the tree.
+	catSync *catSync
+	// catMustWrite is set around a relaxed commit's plan: the plan must write at least one page
+	// (validated-cow.md §4), so one that would write none rewrites a catalog tree leaf. Never cloned.
+	catMustWrite bool
 }
 
 // Non-zero-sized opaque equality tokens. Go permits distinct pointers to zero-sized variables to
@@ -175,21 +181,15 @@ func (s *snapshot) clone() *snapshot {
 	}
 	statistics := make(map[string]map[int]*columnStatistics, len(s.statistics))
 	for table, columns := range s.statistics {
+		// A fact is never mutated in place (markStatisticsStale replaces it), so the clone shares
+		// it: copying every MCV and histogram value here cost each write O(statistics).
 		copyColumns := make(map[int]*columnStatistics, len(columns))
 		for column, statistics := range columns {
-			copyStatistics := *statistics
-			copyStatistics.MCV = append([]statisticsMCV(nil), statistics.MCV...)
-			copyStatistics.Histogram = append([]statisticsValue(nil), statistics.Histogram...)
-			if statistics.Terms != nil {
-				terms := *statistics.Terms
-				terms.Entries = append([]termStatisticsEntry(nil), statistics.Terms.Entries...)
-				copyStatistics.Terms = &terms
-			}
-			copyColumns[column] = &copyStatistics
+			copyColumns[column] = statistics
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned
@@ -268,8 +268,12 @@ func (s *snapshot) statisticsSorted() []sortedColumnStatistics {
 
 func (s *snapshot) markStatisticsStale(table string) {
 	s.dataGen++
-	for _, statistics := range s.statistics[table] {
-		statistics.Stale = true
+	for column, statistics := range s.statistics[table] {
+		if !statistics.Stale {
+			stale := *statistics
+			stale.Stale = true
+			s.statistics[table][column] = &stale
+		}
 	}
 }
 
@@ -1299,8 +1303,10 @@ func (s *snapshot) hasIndexStore(nameKey string) bool {
 // the session temp snapshot. Iteration order does not matter (it is a sum).
 func (s *snapshot) storageBytes() uint64 {
 	var total uint64
-	for _, st := range s.stores {
-		total += st.storedBytes()
+	for name, st := range s.stores {
+		if name != catStoreKey {
+			total += st.storedBytes()
+		}
 	}
 	for _, st := range s.indexStores {
 		total += st.storedBytes()

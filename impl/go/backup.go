@@ -176,7 +176,7 @@ func (c *sharedCore) backupPages(paging *sharedPaging, mt meta) ([]uint32, error
 	pcap := paging.cap()
 	first := pcap.firstBody()
 	seen := map[uint32]bool{}
-	for p := (pageRef{page: mt.rootPage, tag: mt.rootTag}); p.page != 0; {
+	for p := (pageRef{page: mt.rootPage, tag: mt.rootTag}); p.page != 0 && !catTreeOn(); { // catalog_tree.go: the tree is one of snap.stores
 		if seen[p.page] || p.page < first || p.page >= mt.pageCount {
 			return nil, newError(DataCorrupted, "invalid catalog chain")
 		}

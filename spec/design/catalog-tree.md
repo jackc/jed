@@ -1,0 +1,319 @@
+# Catalog as a copy-on-write tree (proposal)
+
+**Status: proposal with a Go prototype, 2026-11-21.** [format.md](../fileformat/format.md) *Catalog*
+remains the byte contract. §2 is measured on the Go core at format v55. §9 is the prototype
+(`JED_CATALOG_TREE=1`, Go only) and what it measured: it confirms §5's byte prediction to within one
+interior page and removes the encoding cost. §7 lists the decisions that still need ratifying; the
+prototype answers two of them.
+
+## 1. The problem
+
+The catalog is one chain of `page_type 1` pages holding every catalog object, emitted in a fixed
+order and rewritten whole whenever any byte of it changes (format.md *Catalog*, *Deferral*). Three
+kinds of fact share it, and they change at very different rates:
+
+| fact | changes when |
+|---|---|
+| definitions: tables, columns, constraints, index definitions, types, views, collations | DDL |
+| statistics: per column a summary, up to 100 MCV items, up to 101 histogram bounds | `ANALYZE`, and the first DML after it (the `stale` bit) |
+| state: `root_data_page`, `row_count`, `index_root_page`, a sequence's `last_value` / `is_called` | ordinary DML |
+
+So a commit that changes one table's state rewrites every definition and every statistic in the
+database. Four ordinary commits change state:
+
+1. an `INSERT` or `DELETE`: `row_count` moves;
+2. any write to a tree whose root is a leaf, which is every table that fits one page: the root moves;
+3. a root split or collapse, and any commit that writes a root interior fresh (a fold, a separator
+   change, the migration page);
+4. `nextval`: the counter is in the sequence entry.
+
+Only an `UPDATE` that reaches its leaf under a retained root interior leaves the catalog's bytes
+alone. That commit still **encodes** the whole catalog, because the keep rule compares the new
+chain's bytes with the committed chain's (`incrementalImageDeferred`, `impl/go/format.go`).
+
+## 2. Measurements
+
+`TestCatalogCostExperiment` (`impl/go/zz_catalog_cost_test.go`; `JED_FORMAT_EXP=1`). A file
+database at 8 KiB pages, `skip_fsync`, 200 single-row commits per lane, one run, Apple M3 Max. The
+written table is `big` (100,000 rows, interior root) or `small` (200 rows, one leaf). The schema
+then gains 40 other tables of 8 columns and 2,000 rows each, and they are analyzed. Pages are
+counted by type at the block store.
+
+| schema | lane | µs / commit | KiB written | catalog pages |
+|---|---|---:|---:|---:|
+| 3 objects (1-page catalog) | `UPDATE big` | 320 | 29 | 0.34 |
+| | `UPDATE small` | 40 | 32 | 1 |
+| | `INSERT INTO big` | 129 | 32 | 1 |
+| | `nextval` | 23 | 24 | 1 |
+| + 40 tables, not analyzed (1 page) | `UPDATE big` | 129 | 24 | 0 |
+| | `UPDATE small` | 84 | 32 | 1 |
+| | `INSERT INTO big` | 189 | 32 | 1 |
+| | `nextval` | 63 | 24 | 1 |
+| + 40 tables, analyzed (137 pages) | `UPDATE big` | 3,447 | 24 | 0 |
+| | `UPDATE small` | 3,777 | 1,120 | 137 |
+| | `INSERT INTO big` | 3,865 | 1,120 | 137 |
+| | `nextval` | 4,124 | 1,112 | 137 |
+
+Two costs, both linear in the catalog's size:
+
+- **Bytes.** With 1.07 MiB of statistics in the catalog, three of the four lanes write 1.1 MiB per
+  single-row commit, 35 to 46 times what they wrote before `ANALYZE`.
+- **Time, even when nothing is written.** `UPDATE big` keeps the chain and writes the same 24 KiB
+  as before, yet takes 3.4 ms against 0.13 ms: the commit encodes 137 pages to learn they did not
+  change.
+
+The first lane runs right after the bulk load; its 0.34 catalog pages and 320 µs were not
+investigated.
+
+Every lane also writes one free-list page per commit, holding the previous commit's orphans
+([incremental-reclaim.md](incremental-reclaim.md) §3.8). That is a separate cost and outside this
+proposal.
+
+## 3. Proposal
+
+**Store the catalog as a copy-on-write B+tree of entries, and split each table's mutable state from
+its definition.** A commit then writes the catalog leaves whose entries changed and nothing else.
+
+### 3.1 The tree
+
+The catalog becomes a built-in table with a fixed, unstored schema, `(key bytea PRIMARY KEY, body
+bytea)`, stored exactly as a user table of that shape: the leaf, interior and overflow page
+formats, the split and merge contract, per-page checksums, and in an encrypted file the bound
+pointers, all as they are today. The meta's `root_page` names the tree's root node (`page_type` 2
+or 3) instead of a chain head. `page_type 1` and the v48 `continued` flag retire: an entry too
+large for a leaf record is an ordinary external value on an overflow chain
+([large-values.md](large-values.md)).
+
+Nothing above the storage layer changes. The catalog is still loaded whole at open into the same
+in-memory maps, and it is not visible to SQL. This is a change of container, not a system-catalog
+feature.
+
+### 3.2 Entries and keys
+
+A key is `group u8 ‖ name ‖ suffix`, compared as bytes. The body of each entry is today's entry
+minus the fields its key now carries.
+
+| group | key after the group byte | body |
+|---|---|---|
+| 1 composite type | name | as today |
+| 2 sequence | name | as today, `last_value` and `is_called` included |
+| 3 collation reference | name | as today |
+| 4 table definition | table name | today's table entry without `root_data_page`, `row_count` and each `index_root_page` |
+| 5 table state | table name | `root_data_page`, `row_count`, then one `index_root_page` per index in the definition's index order (each pointer with its tag in an encrypted file) |
+| 6 statistics | table name, `column_ordinal`, `stats_kind`, `item_ordinal` | as today |
+| 7 view | name | as today |
+
+The group byte comes first so that all state entries are adjacent. A state entry is 12 bytes, 4 more
+per index, plus its name, so one 8 KiB leaf holds the state of a few hundred tables, and a commit that touches
+several tables usually dirties one catalog leaf. A sequence stays one entry: it is small, and its
+definition almost never changes.
+
+The statistics `stale` bit stays in the summary entry. It flips once per `ANALYZE` per column, on
+the first DML that follows, and rewrites only the leaves holding that table's summaries.
+
+### 3.3 The commit rule
+
+After the table and index trees are allocated (their roots are then known), the commit:
+
+1. computes the entries of the new snapshot that may differ from the committed snapshot's;
+2. deletes each committed key the new snapshot lacks, and puts each entry whose **body bytes
+   differ** from the committed entry's, in ascending key order;
+3. serializes the catalog tree's dirty nodes like any other tree's, after every table and index
+   tree, and writes the new root to the meta.
+
+Step 2 is the normative rule: which entries are written is a pure function of the two snapshots, so
+every core produces the same tree. Step 1 is machinery. A core may track dirty objects, compare
+in-memory identity, or encode everything, provided it never puts an entry whose bytes are
+unchanged. Dirty tracking is what removes the encoding cost of §2; the working snapshot already
+knows which tables a statement wrote and whether DDL or `ANALYZE` ran.
+
+The catalog-keep rule and the per-process `cat` state (format.md *Deferral*) are deleted. A process
+that loads a generation no longer rewrites the catalog on its next commit, because the committed
+entries are whatever the tree holds.
+
+### 3.4 What else moves
+
+- **Deferral.** The remap list's scope gains the catalog tree's interiors, so a state change writes
+  one catalog leaf and no interior. "A tree root that moves rewrites the catalog chain" becomes "a
+  tree root that moves puts its table's state entry".
+- **Reclamation and `live_pages`.** The catalog tree is one more tree in the orphan walk and the
+  live-page delta. The writer no longer carries the previous chain's page ids
+  ([incremental-reclaim.md](incremental-reclaim.md) §3.1 item 2).
+- **Open.** The loader walks the tree instead of a chain and reads the same bytes. Entry order
+  within a group is still ascending name order, so the load passes keep their shape.
+- **Empty database.** `root_page = 0`, as `root_data_page = 0` for an empty table; the image is the
+  two meta pages. Today it carries one empty catalog page.
+- **Page service.** The delta check that requires the catalog root in every manifest
+  ([../pageservice/README.md](../pageservice/README.md) §3.5) is dropped, as the manifest rule
+  already was for owners in v53.
+- **Integrity check, backup, the Ruby reference, every golden.** All walk or write the chain today.
+
+## 4. Alternatives considered
+
+- **Split the chain in three (definitions, statistics, state), each kept when unchanged.** The
+  smallest change, and it removes the 137-page rewrite. State is still one chain rewritten whole,
+  so the cost stays linear in the number of tables, and state records must pair with definitions by
+  position or carry names. It also leaves three keep rules and three sets of carried page ids where
+  the tree has none.
+- **Record state changes in the meta page and fold them into the catalog occasionally**, as the
+  remap list does for interior pointers. It would take the catalog out of most commits entirely,
+  but the meta's manifest area is already shared between the manifest and the remap list, and its
+  inline capacity is the relaxed batch cap. Worth revisiting if a catalog leaf per commit proves to
+  matter; it composes with the tree.
+- **SQL-visible system tables**, as PostgreSQL has. A different and much larger feature: typed
+  catalog rows, planner bootstrap, and a catalog that DML can reach. Not proposed.
+
+Prior art for the proposed shape: LMDB keeps each named database's root and entry counts as a small
+record in its main tree, and SQLite's schema, statistics and sequence tables are ordinary B-trees.
+
+## 5. Expected effect
+
+Predictions for §2's analyzed schema, to be checked by a prototype against the same test:
+
+| lane | catalog pages today | predicted |
+|---|---:|---:|
+| `UPDATE big` | 0 (but 137 encoded) | 0, nothing encoded |
+| `UPDATE small` | 137 | 1 |
+| `INSERT INTO big` | 137 | 1 |
+| `nextval` | 137 | 1 |
+
+§9.2 has the measured figures: the three rewriting lanes write 2 catalog pages, not 1, because the
+prototype does not defer the catalog tree's root interior.
+
+A small schema is unchanged: one catalog page per state-changing commit, as now. Commit time
+should return to the not-analyzed figures. `ANALYZE` of one table writes that table's statistics
+leaves instead of the whole catalog; DDL writes the leaves its entries fall in.
+
+## 6. Costs and risks
+
+- **A format break** touching every fixture, all three cores, the Ruby reference, the integrity
+  checker, backup and the page-service delta check.
+- **Bootstrap.** The tree code must run before any catalog is loaded, on a hard-coded schema with
+  no collation, no statistics and no trained symbol table.
+- **Compression.** A body past the record target is compressed and externalized by the ordinary
+  planner, so large definitions are stored LZ4-compressed. That is deterministic and already
+  byte-pinned, but it is new for catalog bytes.
+- **Tree shape is history-dependent.** Two files with equal catalogs may differ in catalog page
+  layout after different DDL histories, as tables already do. Compaction rewrites the tree packed.
+- **Open still reads the whole catalog.** Loading statistics lazily becomes possible with keyed
+  entries; it is not part of this proposal.
+
+## 7. Decisions needed
+
+1. **The split of state from definition** (§3.2). Without it a hot `INSERT` rewrites the table's
+   whole definition entry, and its overflow chain when the definition is large. Recommended.
+2. **The container**: a two-column table tree, as proposed, or a key-only index tree with the body
+   appended to the key. The table tree gives large entries overflow chains for free; the index
+   tree has a smaller leaf format but caps an entry at one page.
+3. **The relaxed-batch rule "a commit with no dirty tree node rewrites the catalog"** (format.md
+   *Deferral*). It is still reachable: the simulator produced it twice (§9.3). The prototype rewrites
+   the leaf holding the tree's first entry, which needs a normative form.
+4. **The empty catalog.** The prototype uses `root_page = 0`, and that is the one case rule 3 cannot
+   serve: a relaxed commit of a domain whose catalog is empty has no page to write (§9.3). Keeping one
+   empty leaf as the root of an empty catalog removes the case, keeps the meta's root bound, and keeps
+   an empty database at three pages. Recommended over `root_page = 0`.
+
+## 8. Sequencing
+
+Each step is testable on its own:
+
+1. A Go prototype behind an environment switch, reading and writing the tree, measured with §2's
+   test and run through the simulator sweep. Ratify or drop on its numbers.
+2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
+   the regenerated fixtures.
+3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
+   mixed-core process corpus.
+4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
+   leaves ([simulation-testing.md](simulation-testing.md)).
+
+## 9. The Go prototype (2026-11-21)
+
+`impl/go/catalog_tree.go`, on with `JED_CATALOG_TREE=1`. It shares `format_version` with the chain
+layout, so a file written with the switch on opens only with it on. With the switch off the core is
+unchanged, apart from §9.4.
+
+### 9.1 What it does
+
+- The tree is one more store of the snapshot, under a key no table can take, with one `bytea` value
+  column. The snapshot's clone, publish, residency flip, reachability walk, orphan walk and page
+  unassignment already iterate the stores, so they cover it with no change.
+- A body is the chain layout's entry, kind byte included. A table definition carries zero roots and
+  a zero row count; the state entry holds the real ones. This is not §3.2's byte layout (which drops
+  the fields); it measures the same thing and keeps the existing decoders.
+- The commit follows §3.3. Change detection is by identity: catalog objects are never mutated in
+  place, so the commit compares the snapshot's object pointers with the ones the tree was last brought
+  to, encodes only the objects that differ, and diffs those against the tree. State bodies are
+  encoded for every table and compared with the previous bodies. `JED_CATALOG_TREE_VERIFY=1` re-checks
+  every commit against a full encoding and panics on a missed entry.
+- Open reads the tree, hands its entries to the existing entry loop as one run, and takes each
+  table's roots and row count from its state entry.
+- The from-scratch image, the integrity check and backup's walk handle the tree.
+
+### 9.2 Measurements
+
+§2's test, same machine, one run per layout, chain and tree back to back:
+
+| schema | lane | chain µs | tree µs | chain KiB | tree KiB |
+|---|---|---:|---:|---:|---:|
+| 3 objects | `UPDATE big` | 332 | 371 | 29 | 26.5 |
+| | `UPDATE small` | 44 | 50 | 32 | 32 |
+| | `INSERT INTO big` | 136 | 129 | 32 | 32 |
+| | `nextval` | 25 | 34 | 24 | 24 |
+| + 40 tables, not analyzed | `UPDATE big` | 164 | 124 | 24 | 24 |
+| | `UPDATE small` | 97 | 104 | 32 | 32 |
+| | `INSERT INTO big` | 219 | 208 | 32 | 32 |
+| | `nextval` | 68 | 92 | 24 | 24 |
+| + 40 tables, analyzed | `UPDATE big` | 3,740 | 133 | 24 | 24 |
+| | `UPDATE small` | 4,554 | 153 | 1,120 | 40 |
+| | `INSERT INTO big` | 4,532 | 186 | 1,120 | 40 |
+| | `nextval` | 4,501 | 138 | 1,112 | 32 |
+
+- With statistics in the catalog, a single-row commit is 24 to 33 times faster and the three
+  rewriting lanes write 28 to 35 times fewer bytes.
+- Those lanes write two catalog pages: the leaf and the tree's root interior (§9.5).
+- A small schema is at parity in bytes and within the run-to-run noise in time, except `nextval`,
+  which is 9 to 24 µs slower. The orphan walk reads the replaced catalog leaf, because its column
+  can hold overflow pointers.
+- The analyzed catalog is 186 tree nodes against 137 chain pages: the leaves are about three
+  quarters full where the chain is packed.
+
+### 9.3 What was run
+
+- **The Go suite, switch off:** 1,103 tests, one failure, `TestPageServiceEndpointPath`, which also
+  fails on the unmodified tree on this machine (a socket path length).
+- **The Go suite, switch and verify on:** it runs to the end with no missed-entry panic; 32 tests
+  fail. 21 read or compare fixtures in the chain layout (the goldens, the integrity fixtures, the
+  Ruby-written histories). 6 expect one catalog page in an empty database or craft a meta around it;
+  not every one was traced to that cause. 2 expect no leaf in the pool after open, and the catalog's
+  leaves are now there. 1 expects the finding kind `catalog_page_corrupt` where the tree walk reports
+  `page_corrupt`. 1 is the trailing-truncation gap below. 1 is the socket-path test.
+- **The simulator, Go core:** `sim:sweep 1..20 all go`, 440 traces. Switch off, all pass. Switch and
+  verify on, 400 pass. 39 fail at the `replay` step of the two encryption profiles, in the harness's
+  page classifier, which follows the catalog as a chain. 1 fails the durability oracle
+  (`service-attachments-5`): a relaxed commit of a domain with an empty catalog writes no page
+  (§7 decisions 3 and 4). An earlier run failed `relaxed-16` the same way with a non-empty catalog,
+  which the leaf rewrite fixed.
+- **Not run:** Rust, TypeScript, the Ruby image checker, the conformance corpus outside the Go
+  suite, the page-service process corpus, the race detector, `mise run ci`.
+
+### 9.4 A cost outside the catalog's encoding
+
+`snapshot.clone` copied every MCV and histogram value of every analyzed column, for each writing
+statement. The prototype needs statistics shared between snapshots to compare them by identity, so
+`clone` now shares each fact and `markStatisticsStale` replaces a fact instead of setting its flag.
+This change is not behind the switch. It changes no result and no stored byte, and the Rust and
+TypeScript cores were not checked for the same copy.
+
+### 9.5 Gaps
+
+- **The catalog tree's interiors are never deferred.** `planDeferral` runs before the commit edits
+  the tree, and the edits depend on roots that allocation assigns later. A full design plans the
+  catalog's changed keys before allocation and fills the bodies in after.
+- **The migration rule does not move a catalog tree page**, so one at the top of the file blocks
+  trailing truncation (`TestTrailingTruncationWaitsForTheFlushUnderSynchronousOff`).
+- **The empty catalog** under a relaxed batch (§7 decision 4).
+- **The page-service delta check** still requires the catalog root in every manifest, and the
+  simulator's encrypted `replay` classifier still expects a chain.
+- **State is encoded for every table on every commit**: cheap per table, but linear in the table
+  count. A dirty set on the working snapshot would remove it.
+

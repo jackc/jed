@@ -965,6 +965,39 @@ func (s *snapshot) writeImage(pageSize uint32, txid uint64, codec *pageCodec, si
 		}
 		symRefs[ti] = symChainRef{first: first, length: uint32(len(payload))}
 	}
+	if catTreeOn() {
+		// PROTOTYPE (catalog_tree.go): the image's catalog tree is the snapshot's, brought to the
+		// image's roots. The snapshot's own tree is left alone: this edits a clone.
+		store := newTableStore(pcap, catColTypes)
+		sync := (*catSync)(nil)
+		if have := s.stores[catStoreKey]; have != nil {
+			store, sync = have.clone(), s.catSync
+		}
+		if _, err := s.syncCatalog(store, sync, keys, rootDataPage, indexRoots, symRefs, pcap); err != nil {
+			return 0, err
+		}
+		var root pageRef
+		if r := store.treeRoot(); r != nil {
+			rp, np, err := serializeNode(r, store, nextIndex, body)
+			if err != nil {
+				return 0, err
+			}
+			root, nextIndex = rp, np
+		}
+		meta := metaPage(pcap, pageSize, txid, root, nextIndex, pageRef{}, nextIndex-pcap.firstBody())
+		for slot := uint32(0); slot < 2; slot++ {
+			m := append([]byte(nil), meta...)
+			if codec != nil {
+				if err := codec.sealMeta(slot, m, nil); err != nil {
+					return 0, err
+				}
+			}
+			if err := sink(slot, m); err != nil {
+				return 0, err
+			}
+		}
+		return nextIndex, nil
+	}
 	catEntries, err := s.catalogEntries(keys, rootDataPage, indexRoots, symRefs, pcap)
 	if err != nil {
 		return 0, err
@@ -1391,6 +1424,46 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 				st.symChain, st.symChainLen = first, uint32(len(payload))
 			}
 		}
+	}
+	if catTreeOn() {
+		// PROTOTYPE (catalog_tree.go): edit the catalog tree and write its dirty nodes like any tree's.
+		store := s.catStore(pcap)
+		sync, err := s.syncCatalog(store, s.catSync, keys, rootDataPage, indexRoots, s.symRefs(keys), pcap)
+		if err != nil {
+			return incrementalWrite{}, err
+		}
+		if s.catMustWrite && len(pages) == 0 && dirtyNodes(store.treeRoot()) == 0 {
+			// A relaxed commit writes at least one page: rewrite the leaf holding the first entry.
+			// An empty catalog tree has no page to write; that case is open (catalog-tree.md §7).
+			if err := catTouch(store); err != nil {
+				return incrementalWrite{}, err
+			}
+		}
+		var root pageRef
+		if r := store.treeRoot(); r != nil {
+			if root, err = serializeDirty(r, catColTypes, 0, store.memo, seal, alloc, &pages, kept, shared, paging, d); err != nil {
+				return incrementalWrite{}, err
+			}
+		}
+		sync.root = root.page // the tree's content is named by the page its root was just written to
+		s.catSync = sync
+		if alloc.exhausted {
+			return incrementalWrite{}, newError(ProgramLimitExceeded, "database page limit exceeded")
+		}
+		w := incrementalWrite{
+			pages:         pages,
+			root:          root,
+			pageCount:     alloc.next,
+			freeRemaining: append(alloc.skipped, alloc.free[alloc.cursor:]...),
+			kept:          kept,
+			sharedChains:  shared,
+			gistPages:     gistPages,
+			gistIDs:       gistIDs,
+		}
+		if d != nil {
+			w.retained, w.remap, w.retainedIDs = d.retained, d.remap, d.retainedIDs
+		}
+		return w, nil
 	}
 	catEntries, err := s.catalogEntries(keys, rootDataPage, indexRoots, s.symRefs(keys), pcap)
 	if err != nil {
@@ -1838,68 +1911,95 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	// Index stores are keyed by index name alone, so a name repeated across tables would make two
 	// tables share one index tree.
 	indexNames := map[string]bool{}
-	for catPage.page != 0 {
-		if catSeen[catPage.page] {
-			return nil, newError(DataCorrupted, "catalog chain revisits a page")
-		}
-		catSeen[catPage.page] = true
-		block, err := paging.readBody(catPage)
+	// PROTOTYPE (catalog_tree.go): a catalog tree is read whole and handed to the entry loop below as
+	// one run of entries; each table's roots and row count come from its state entry.
+	var treeCat *catLoaded
+	if catTreeOn() {
+		loaded, err := loadCatalogTree(paging, catPage, remap)
 		if err != nil {
 			return nil, err
 		}
-		pg, err := parsePage(block)
-		if err != nil {
-			return nil, err
-		}
-		if pg.pageType != pageCatalog || pg.flags&^1 != 0 {
-			return nil, newError(DataCorrupted, "expected a catalog page")
-		}
-		live.catalog++
-		// A catalog entry longer than a page continues on the following chain pages (v48): header
-		// byte 1 bit0 continued on every page of the run but the last.
-		next, payload, err := chainContent(pg, pcap)
-		if err != nil {
-			return nil, err
-		}
-		if pg.flags&1 != 0 {
-			if pg.itemCount != 1 {
-				return nil, newError(DataCorrupted, "a continued catalog page holds other entries")
+		treeCat = loaded
+	}
+	treeDone := false
+	for {
+		var chunk []byte
+		var chunkItems uint32
+		var chunkNext pageRef
+		if treeCat != nil {
+			if treeDone {
+				break
 			}
-			buf := append([]byte(nil), payload...)
-			for {
-				if next.page == 0 {
-					return nil, newError(DataCorrupted, "a continued catalog entry ends the chain")
-				}
-				if catSeen[next.page] {
-					return nil, newError(DataCorrupted, "catalog chain revisits a page")
-				}
-				catSeen[next.page] = true
-				block, err := paging.readBody(next)
-				if err != nil {
-					return nil, err
-				}
-				cont, err := parsePage(block)
-				if err != nil {
-					return nil, err
-				}
-				if cont.pageType != pageCatalog || cont.itemCount != 0 || cont.flags&^1 != 0 {
-					return nil, newError(DataCorrupted, "bad catalog continuation page")
-				}
-				live.catalog++
-				after, more, err := chainContent(cont, pcap)
-				if err != nil {
-					return nil, err
-				}
-				buf = append(buf, more...)
-				next = after
-				if cont.flags&1 == 0 {
-					break
-				}
+			treeDone = true
+			chunk, chunkItems = treeCat.payload, treeCat.items
+		} else {
+			if catPage.page == 0 {
+				break
 			}
-			payload = buf
+			if catSeen[catPage.page] {
+				return nil, newError(DataCorrupted, "catalog chain revisits a page")
+			}
+			catSeen[catPage.page] = true
+			block, err := paging.readBody(catPage)
+			if err != nil {
+				return nil, err
+			}
+			pg, err := parsePage(block)
+			if err != nil {
+				return nil, err
+			}
+			if pg.pageType != pageCatalog || pg.flags&^1 != 0 {
+				return nil, newError(DataCorrupted, "expected a catalog page")
+			}
+			live.catalog++
+			// A catalog entry longer than a page continues on the following chain pages (v48): header
+			// byte 1 bit0 continued on every page of the run but the last.
+			next, payload, err := chainContent(pg, pcap)
+			if err != nil {
+				return nil, err
+			}
+			if pg.flags&1 != 0 {
+				if pg.itemCount != 1 {
+					return nil, newError(DataCorrupted, "a continued catalog page holds other entries")
+				}
+				buf := append([]byte(nil), payload...)
+				for {
+					if next.page == 0 {
+						return nil, newError(DataCorrupted, "a continued catalog entry ends the chain")
+					}
+					if catSeen[next.page] {
+						return nil, newError(DataCorrupted, "catalog chain revisits a page")
+					}
+					catSeen[next.page] = true
+					block, err := paging.readBody(next)
+					if err != nil {
+						return nil, err
+					}
+					cont, err := parsePage(block)
+					if err != nil {
+						return nil, err
+					}
+					if cont.pageType != pageCatalog || cont.itemCount != 0 || cont.flags&^1 != 0 {
+						return nil, newError(DataCorrupted, "bad catalog continuation page")
+					}
+					live.catalog++
+					after, more, err := chainContent(cont, pcap)
+					if err != nil {
+						return nil, err
+					}
+					buf = append(buf, more...)
+					next = after
+					if cont.flags&1 == 0 {
+						break
+					}
+				}
+				payload = buf
+			}
+			chunk, chunkItems, chunkNext = payload, pg.itemCount, next
 		}
+		payload := chunk
 		pos := 0
-		for i := uint32(0); i < pg.itemCount; i++ {
+		for i := uint32(0); i < chunkItems; i++ {
 			// Each catalog entry is kind-tagged (v9): 1 = a composite-type entry (registered now;
 			// its nested refs are validated after the full walk), 0 = a table entry.
 			kind, err := readU8(payload, &pos)
@@ -1960,6 +2060,16 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 			table, tableRoot, indexRoots, err := decodeTableEntry(payload, &pos, &rowCount, pcap)
 			if err != nil {
 				return nil, err
+			}
+			if treeCat != nil {
+				st, ok := treeCat.state[string(catKey(catGroupState, table.Name))]
+				if !ok || len(st.indexRoots) != len(indexRoots) {
+					return nil, newError(DataCorrupted, "table "+table.Name+" has no matching state entry")
+				}
+				if err := checkTableRowCount(st.root.page, st.rowCount); err != nil {
+					return nil, err
+				}
+				tableRoot, indexRoots, rowCount = st.root, st.indexRoots, st.rowCount
 			}
 			// Every record stores at least one byte in some leaf — a key-directory entry, or a
 			// nonempty stored key in a fixed-key tree (format.md "Leaf node") — so no table holds
@@ -2079,7 +2189,13 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 				snap.putIndexStore(idx.Name, istore)
 			}
 		}
-		catPage = next
+		if pos != len(payload) && treeCat != nil {
+			return nil, newError(DataCorrupted, "trailing bytes in the catalog tree's entries")
+		}
+		catPage = chunkNext
+	}
+	if treeCat != nil && len(treeCat.state) != len(snap.tables) {
+		return nil, newError(DataCorrupted, "a table state entry names no table")
 	}
 	for groupKey, counts := range statisticsExpected {
 		separator := strings.LastIndexByte(groupKey, 0)
@@ -2116,6 +2232,9 @@ func loadEngineSharedPagingAt(paging *sharedPaging, env *Environment, at loadAt)
 	// Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
 	if err := snap.rebuildGistTrees(); err != nil {
 		return nil, err
+	}
+	if treeCat != nil {
+		snap.adoptCatalogTree(treeCat)
 	}
 	db := newEngineIn(env)
 	db.pageSize = uint32(pageSize)
@@ -2300,7 +2419,7 @@ func (s *snapshot) reachablePages(paging *sharedPaging, catRoot pageRef) (map[ui
 	reached := make(map[uint32]bool)
 	// The catalog chain (rewritten to fresh pages every commit; its predecessor pages are the bulk of
 	// what compaction reclaims).
-	for p := catRoot; p.page != 0; {
+	for p := catRoot; p.page != 0 && !catTreeOn(); { // catalog_tree.go: the tree is one of s.stores
 		if reached[p.page] {
 			return nil, newError(DataCorrupted, "catalog chain revisits a page")
 		}
@@ -4837,6 +4956,16 @@ func installViews(snap *snapshot, views []*viewDef) error {
 func statisticsCatalogEntries(s *snapshot) [][]byte {
 	var entries [][]byte
 	for _, item := range s.statisticsSorted() {
+		entries = append(entries, statisticsColumnEntries(s, item)...)
+	}
+	return entries
+}
+
+// statisticsColumnEntries is one column's statistics entries: its summary, then its MCV, histogram
+// and term items.
+func statisticsColumnEntries(s *snapshot, item sortedColumnStatistics) [][]byte {
+	var entries [][]byte
+	{
 		table := s.tables[item.table]
 		statistics := item.statistics
 		summary := []byte{4, 0}
@@ -5847,7 +5976,9 @@ func parseMeta(m []byte) (meta, bool) {
 	first := pcap.firstBody()
 	pageCount := binary.BigEndian.Uint32(m[24:28])
 	root := binary.BigEndian.Uint32(m[20:24])
-	if pageCount <= first || root < first || root >= pageCount {
+	// PROTOTYPE (catalog_tree.go): an empty catalog tree has root 0 and the image may be the metas alone.
+	emptyTree := catTreeOn() && root == 0 && pageCount >= first
+	if !emptyTree && (pageCount <= first || root < first || root >= pageCount) {
 		return meta{}, false
 	}
 	head := binary.BigEndian.Uint32(m[36:40])

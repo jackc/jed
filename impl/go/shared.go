@@ -796,7 +796,10 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 		} else {
 			snap.unstale(st.paging.remap.parents()) // fold: the published list is empty
 		}
+		// PROTOTYPE (catalog_tree.go): the rule above for a catalog tree, which no commit rewrites whole.
+		snap.catMustWrite = catTreeOn() && st.relaxedFile()
 		write, err := snap.incrementalImageDeferred(st.pageSize, st.pageCount, st.freePages, canReuse, allowed, st.paging, d, prevCat)
+		snap.catMustWrite = false
 		if err != nil {
 			return err
 		}

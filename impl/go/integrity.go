@@ -573,6 +573,9 @@ type integrityCatalogPage struct {
 // compares the chain with the encoding of the snapshot's catalog. The check continues from the
 // snapshot's catalog either way.
 func (k *integrityChecker) checkCatalog() error {
+	if catTreeOn() {
+		return k.checkCatalogTree()
+	}
 	var stored []integrityCatalogPage
 	corrupt := func(page uint32, detail string) error {
 		k.damaged = true
