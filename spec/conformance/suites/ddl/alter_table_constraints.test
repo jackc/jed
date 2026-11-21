@@ -200,3 +200,33 @@ INSERT INTO alter_parent VALUES (5, 500, '[20,21)')
 
 statement error 42710
 ALTER TABLE alter_parent ADD CONSTRAINT code_too_large CHECK (code < 1000)
+
+# One validating scan per statement (alter.md §2.6): the scan (1 page + 3 rows = 4) is charged
+# once however many constraints are added; each CHECK adds its own evaluation (3 rows × 1 = 3), and
+# the UNIQUE build adds nothing. A statement that also rewrites the table (ADD COLUMN) validates the
+# rewritten rows with no second scan.
+statement ok
+CREATE TABLE alter_one_scan (id i32 PRIMARY KEY, x i32, y i32)
+
+statement ok
+INSERT INTO alter_one_scan VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3)
+
+# cost: 7
+statement ok
+ALTER TABLE alter_one_scan ADD CONSTRAINT one_scan_c1 CHECK (x > 0)
+
+# cost: 10
+statement ok
+ALTER TABLE alter_one_scan ADD CONSTRAINT one_scan_c2 CHECK (x > 0), ADD CONSTRAINT one_scan_c3 CHECK (y > 0)
+
+# cost: 10
+statement ok
+ALTER TABLE alter_one_scan ADD CONSTRAINT one_scan_c4 CHECK (x > 0), ADD CONSTRAINT one_scan_c5 CHECK (y > 0), ADD CONSTRAINT one_scan_u1 UNIQUE (x)
+
+# cost: 4
+statement ok
+ALTER TABLE alter_one_scan ADD CONSTRAINT one_scan_u2 UNIQUE (y)
+
+# cost: 7
+statement ok
+ALTER TABLE alter_one_scan ADD COLUMN w i32, ADD CONSTRAINT one_scan_c6 CHECK (y > 0)

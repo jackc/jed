@@ -676,9 +676,10 @@ a MATCH FULL FK has rejected a partly-NULL tuple.
 
 ### 6.4 Enforcement — the child side (INSERT / UPDATE of the referencing table)
 
-Inside the existing two-phase / all-or-nothing pass (grammar.md §12), **per candidate row**, after
-the row's own constraints (NOT NULL `23502`, CHECK `23514`, the PK/UNIQUE duplicate checks `23505` —
-FK fires **last**, PG's order), each FK on the table is checked **in name order**:
+Inside the existing two-phase / all-or-nothing pass (grammar.md §12), once **every** candidate row
+has passed its own constraints (NOT NULL `23502`, CHECK `23514`, the PK/UNIQUE duplicate checks
+`23505`, exclusion `23P01` — FK fires **last**, PG's order; §7 step 6), each candidate row is checked
+against each FK on the table:
 
 - build the probe tuple from the candidate row's FK-column values; if any is NULL, **skip**
   (§6.3) — unless the FK is `MATCH FULL` and the tuple is only partly NULL, which is `23503`;
@@ -696,6 +697,15 @@ values in the parent's PK key order — §6.8 — and `parentStore.get(key)`), o
 range probe** when they are a UNIQUE index (build the index prefix in index-key order and probe the
 parent's index store, [indexes.md §8](indexes.md)). The batch end-state is consulted by scanning the
 statement's already-prepared candidate rows for a matching referenced tuple.
+
+**Pin (artifact).** When several (row, FK) pairs fail, the one reported (its `ConstraintName`,
+[error-fields.md](error-fields.md)) is the first in **FK-major** order: FKs in ascending name byte
+order, and within one FK the candidate rows in candidate order. So if row 1 fails only `fk_b` and
+row 2 fails only `fk_a`, jed reports `fk_a`. The SQLSTATE is `23503` either way. PostgreSQL queues
+its RI triggers per row, so it is row-major and reports `fk_b` there (probed, PG 18). jed's order
+came from the first core's loop structure; row-major (PG's) is the less accidental choice. The same
+order applies to UPDATE, MERGE and `ON CONFLICT DO UPDATE`, and to the queue a data-modifying
+`WITH` settles (each sub-statement enqueues in this order).
 
 **UPDATE (child side).** An FK is re-checked on a row **only when the statement assigns one of its
 local columns** (otherwise the value is unchanged and still valid — the same skip the index
@@ -874,6 +884,10 @@ and compression work **does** accrue to the originating statement's cost and to 
   values, or otherwise keeps every referenced tuple present in the end state, succeeds where PG's
   per-row check fails on the transient — the two-phase / all-or-nothing model (CLAUDE.md §11
   step 6), the same divergence `UNIQUE` carries ([indexes.md §7](indexes.md)).
+- **Which failing FK is reported.** With several child-side failures jed reports the first in
+  FK-major order and PostgreSQL the first in row-major order (§6.4, a pin marked artifact). Only
+  `ConstraintName` and the message differ, never the SQLSTATE. The corpus cannot express this, so
+  no oracle override records it.
 - **NO ACTION equals RESTRICT.** PostgreSQL can defer `NO ACTION` while `RESTRICT` is immediate;
   jed has no deferred-constraint machinery, so both inspect the statement's final action closure
   (§6.6). Both use the same `23503` violation in jed; PostgreSQL 18 uses `23001` for a

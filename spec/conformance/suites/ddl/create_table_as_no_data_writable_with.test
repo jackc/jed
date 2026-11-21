@@ -1,0 +1,41 @@
+# CREATE TABLE … AS WITH <data-modifying CTE> … WITH NO DATA (spec/design/create-table-as.md §3): the
+# columns come from the query's analysis (here a RETURNING list), but no part of the query runs. A
+# sequence the CTE would advance keeps its value, the target of the CTE stays empty, and a runtime
+# error the CTE would raise never fires. Oracle-checked against PostgreSQL 18.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table_as, ddl.create_table_as_writable_with, ddl.create_table, ddl.primary_key, ddl.sequence, func.sequence, dml.insert, dml.returning, query.select, query.cte, query.cte_data_modifying, query.aggregates, expr.arithmetic, types.i64
+
+statement ok
+CREATE SEQUENCE nd_seq
+
+statement ok
+CREATE TABLE nd_target (id i64 PRIMARY KEY)
+
+# The RETURNING list types the columns: id and id * 2 are both i64.
+statement ok
+CREATE TABLE nd AS WITH i AS (INSERT INTO nd_target VALUES (nextval('nd_seq')) RETURNING id, id * 2 AS dbl) SELECT id, dbl FROM i WITH NO DATA
+
+# types: i64, i64
+query II nosort
+SELECT id, dbl FROM nd
+----
+
+# nextval never ran: the sequence still hands out its first value.
+query I nosort
+SELECT nextval('nd_seq')
+----
+1
+
+query I nosort
+SELECT count(*) FROM nd_target
+----
+0
+
+# A division by zero in the CTE never fires, because the CTE never runs.
+statement ok
+CREATE TABLE nd_err AS WITH i AS (INSERT INTO nd_target VALUES (1 / 0) RETURNING id) SELECT id FROM i WITH NO DATA
+
+query I nosort
+SELECT count(*) FROM nd_err
+----
+0

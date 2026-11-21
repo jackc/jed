@@ -293,7 +293,14 @@ writer's pending catalog under the single-writer staging model (CLAUDE.md §3) �
   an anonymous record that is not a constructor (a derived column, a subquery), a different named
   composite, and a composite → scalar cast are **`42846`** cannot_coerce, as in PostgreSQL (jed's
   `42804` convention for an unconvertible scalar pair, types.md §9, does not extend to composite
-  casts). Each cast node is one `operator_eval`; `composite → text` is a growth kernel charged
+  casts). Each cast node is one `operator_eval`. A `ROW(e1, …, en)::t` cast costs exactly what
+  `ROW(e1::T1, …, en::Tn)` costs, `Ti` the i-th field's declared type: the `ROW` node's one
+  `operator_eval` (the `::t` adds none), plus each field cast charging what it charges written out.
+  So a field cast the resolver elides (a `text`, array, or range value already of the field's type,
+  a bare `NULL`, a string literal) charges nothing, an integer field's cast charges one even from its
+  own width (as `i32col::i32` does), and a cast of a literal is a leaf where plan-time constant
+  folding applies ([planner.md](planner.md) §3.7: the select list, but not a table function's
+  arguments). `composite → text` is a growth kernel charged
   for its output and one `timezone` unit per rendered instant, like `array → text` (cost.md §8.1).
 
 ## 9. Cost

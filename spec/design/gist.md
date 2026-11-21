@@ -103,8 +103,9 @@ TS.
     split at the **median** (first ⌈n/2⌉ ‖ the rest); recompute each half's `union`. A deterministic
     median split — *not* PG's quadratic heuristic. Fan-out balance is a cost concern, never a
     correctness one (§9).
-  - **node entry order** on disk is `range_total_cmp` order (ties by storage-key for leaves / child
-    page for interiors), so a node's bytes are a pure function of its entry *set*.
+  - **node entry order** on disk is `range_total_cmp` order (ties by storage-key for leaves / the
+    subtree's smallest storage key for interiors, §4.1), so a node's bytes are a pure function of its
+    entry *set*.
 - **Cross-core byte-identity then holds by construction.** Every core replays the **identical
   mutation sequence** (the corpus / a program issues the same statements in the same order), and
   each tree operation is a pure function of `(current tree, the entry)`, so all three cores walk
@@ -177,15 +178,32 @@ column's catalog type.
   row). Ordered by `(range_total_cmp(bound), skey)`.
 - **Interior node (`page_type 6`)** — *N* entries, each
   `bound_len u16 ‖ bound (bound_len B) ‖ child_page u32`, where `bound = encode_range_body(elem,
-  subtree_union)`. Ordered by `(range_total_cmp(bound), child_page)`. Unlike a B-tree interior (N+1
+  subtree_union)`. Ordered by `range_total_cmp(bound)`, ties by the smallest storage key in the
+  child's subtree (the canonical build's order, below). Unlike a B-tree interior (N+1
   children separated by N keys), a GiST interior carries **N bounds for N children** — this count
   difference is exactly why GiST needs its own page types, not a reuse of `3`.
 
-**Fan-out & split.** A node holds at most `GIST_FANOUT` entries (a pinned spec constant); inserting
+**Fan-out & split.** A node holds at most `GIST_FANOUT` = **4** entries; inserting
 an (N+1)-th triggers a `picksplit` (§3) and propagates upward, growing a new root when the old root
 splits. Every GX1 element bound is fixed-width or small, so a node always fits its page and the byte
 budget never binds before the fan-out; a bound that would exceed the page payload is `XX001`
 (unreachable at GX1's element set).
+
+**The canonical build (persisted pin, [spec-tiers.md](spec-tiers.md) §4).** Every tree jed builds —
+the persisted tree at commit and the resident tree the planner descends — is the one obtained by
+starting from an empty root leaf and inserting the index's leaf entries **one at a time**, in
+ascending (bound total order, storage key) order, where the bound total order compares a
+multi-column bound component by component (`range_total_cmp` for a range component, raw key bytes
+for a scalar `=` component, §6). Each insert descends by §3's `penalty` (the child whose union merged
+with the entry has the smallest encoded bound bytes, ties to the lower slot), appends at the leaf,
+re-sorts the node, recomputes the chosen child's union, and splits any node that now holds more than
+`GIST_FANOUT` entries at the median (the first ⌈n/2⌉ stay, the rest move to a new right sibling).
+After each insert a node's entries are in bound total order, leaf ties broken by storage key and
+interior ties by the **smallest storage key in the child's subtree**. This fixes the tree's shape,
+so it fixes the bytes of its pages and the `page_read` / `gist_descent` a GiST scan charges. The
+fan-out and the build are pins whose value is arbitrary: a larger fan-out or a bulk-loading build
+would serve as well, but a change to either moves the file's bytes and so follows the format-change
+rule.
 
 **Serialization order (page allocation).** The tree serializes in a canonical **post-order** walk —
 each node's children in entry order before the node itself, the root last — so page numbers are a
@@ -235,7 +253,10 @@ consumes the complete candidate set before sorting. See [cost.md §3](cost.md).
 **GX1 acceleration scope.** GX1 accelerates **`&&` (overlaps) and `@>` (contains)** — the two whose
 conservative descend predicate is exactly `range_overlaps(node_union, query)` (a matching row must
 overlap the query, and every row lies in its subtree's union, so a non-overlapping union holds no
-match — pruning is sound). This mirrors GIN shipping `@>`/`&&` first. The remaining operators stay
+match — pruning is sound). This mirrors GIN shipping `@>`/`&&` first. Only the **range-operand**
+`@>` is accelerated, and only with the indexed column on the left (`col @> Q`, `Q` a constant
+range); the element overload `col @> e` (`e` of the range's element type) and `Q @> col` stay full
+scans, although the table above lists the element as a sound descend. The remaining operators stay
 **full-scan** this slice and are follow-ons (§11): `<<`/`>>`/`&<`/`&>`/`-|-` need bespoke
 positional descend predicates; `<@` and `=` interact with **empty-range rows** (`empty <@ Q` and
 `empty = empty` match, but an empty bound is absorbed by `range_merge` and so is invisible to the

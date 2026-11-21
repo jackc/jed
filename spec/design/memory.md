@@ -286,6 +286,12 @@ them:
   releases each working table when the next iteration replaces it, and the copy
   of the earlier buffers at the end. `EXPLAIN ANALYZE` releases the analyzed
   statement's result after counting it.
+- **Recursive `UNION` dedup drops.** A `UNION` (distinct) recursive CTE takes the
+  anchor's rows, and then each iteration's term rows, one at a time in the order
+  the term produced them. A row equal to one already in the CTE's result is
+  released at once, before the next row is taken. A kept row reserves its dedup
+  entry (§6.2) and then its result copy, and stays charged as the next working
+  table. `UNION ALL` drops nothing here.
 - **Operator-state hand-off**: rows a materialized relation transfers into a
   bounded spill spool are released as they enter it (spools are Q2 state).
 - **Cursor yield**: a buffered result row leaving the engine through a cursor
@@ -364,6 +370,19 @@ contract, because it decides what a statement reserves:
   reservations; a rejected one returns them all before the row path makes its own. An
   attempt also requires its `WHERE`, `HAVING`, and `ORDER BY` expressions to be on the
   allowlist; a statement that is not keeps the row path.
+- *Folded membership lists.* **Pin (artifact).** The allowlist excludes a folded
+  `[NOT] IN (SELECT …)` list "that is also a key's point source". That holds exactly
+  when the subquery yields one column, the left operand is not a row, and the resolved
+  types of the left operand and of that column are both scalars that are either the
+  same type or both in the integer and decimal family without both being `decimal`
+  (`int4` against `int8`, `int8` against `decimal`). It depends on those two types
+  alone, not on whether the left operand is a key column, whether an index exists, or
+  whether any plan reads the list as points. A `NULL`-typed side, an array, composite
+  or range type, and a row comparison never qualify. Such a statement keeps the row
+  path wherever its lane run would be an attempt. The exclusion follows from how the
+  first cores share one folded list between the filter and an interval-set bound; the
+  list's values are the same either way, so the less accidental rule would treat
+  every folded list as plain values.
 - The **columnar projection lane** (§6.5) runs under a cost ceiling by the same
   attempt rule; with no ceiling it runs as before.
 
@@ -430,7 +449,7 @@ it is folded:
 | `json_object_agg`, `jsonb_object_agg` (and `_unique`, `_strict`) | `value_bytes(key) + value_bytes(value)` |
 | `mode`, `percentile_disc`, `percentile_cont` (non-NULL inputs) | `value_bytes(argument)` |
 | `rank`, `dense_rank`, `percent_rank`, `cume_dist` (hypothetical-set) | `row_bytes(WITHIN GROUP key tuple)` |
-| any aggregate with an in-aggregate `ORDER BY` ([aggregates.md](aggregates.md) §22) | `row_bytes([sort key…, argument])` per passing row (a collated text key as its sort-key `bytea`), then — at finalize, folding in key order — the plan's own per-input charge above |
+| any aggregate with an in-aggregate `ORDER BY` ([aggregates.md](aggregates.md) §22) | `row_bytes([sort key…, argument])` per passing row (a collated `text` or `text[]` key as its sort-key `bytea`, §6.8), then — at finalize, folding in key order — the plan's own per-input charge above |
 | any `DISTINCT` aggregate's value set | `entry_bytes([argument])` per newly seen value (non-NULL, except for the JSON array aggregates and `array_agg`, which keep one NULL) |
 
 A grouped accumulator's charge belongs to its group and is released with it
@@ -640,7 +659,11 @@ sort_key_bytes(keys) = Σ (VALUE + length(k)) over the non-NULL collated keys k
 ```
 
 A sort key is measured as the `bytea` value it is (§3); a NULL key (a NULL collated slot) holds no
-key and counts nothing. The bounded-spill lane's own collated sorts already carry their keys inside
+key and counts nothing. A collated `text` key is its UCA sort key ([collation.md](collation.md) §8).
+A collated `text[]` key is likewise one `bytea`: the collated array key of
+[encoding.md](encoding.md) §2.14, whose elements are their sort keys under that encoding's element
+framing. It is not measured as an array of per-element keys, so it counts one `VALUE` header
+however many elements it has. The bounded-spill lane's own collated sorts already carry their keys inside
 spool and sorter elements (§6.6), as do in-aggregate `ORDER BY` tuples (§6.3), so they add nothing
 here.
 
@@ -832,13 +855,77 @@ keeps `page_count` between `live` and roughly `2 × live`. So a limit of B bytes
 reliably holds about B/2 bytes of live pages and may hold up to B. Hosts size the
 limit with this in mind, and the public docs must say so.
 
+### 8.2.1 The page counts a commit plans
+
+**Pin.** For an in-memory domain, every `54P06` point and every gauge reading
+depend on three counts and on how many pages each commit takes: the high-water
+`page_count`, the free-list length `F`, and `L`, the live count the last rebuild
+found. Page ids are not observable here. A core may assign them however it likes,
+or keep no pages at all, as long as it computes these counts exactly. The file form
+(§8.7) has its own measure, and its ids and bytes are pinned by
+[format.md](../fileformat/format.md).
+
+**The empty image.** `create` leaves `page_count = 3`: two meta slots and a
+one-page catalog chain. `F = 0`, and there is no last commit, so the last commit's
+catalog count is 0 and a forced compaction has nothing to reclaim. Until the first
+rebuild, the trigger below is the `compact_min_pages` floor alone.
+
+**What a commit takes.** Only a domain the transaction changed commits
+([transactions.md](transactions.md) §2.1). An unchanged domain takes no page and is
+not checked. A changed domain's commit takes `W` pages:
+
+- every node of its table B+trees and its B-tree and GIN index trees that the
+  transaction built by copy-on-write: format.md *Allocation & incremental commit*'s
+  dirty pages, which are the path of every record write and every node a split or
+  merge produced. A node the new tree shares unchanged with the last committed tree
+  takes nothing. Which nodes exist is fixed by format.md *Fan-out*;
+- for each such leaf, one fresh overflow chain of `⌈stored_len / C⌉` pages per
+  out-of-line value it stores fresh. A kept chain takes nothing (format.md *Large
+  values*);
+- every GiST R-tree of the domain, whole, changed or not ([gist.md](gist.md) §4.1);
+- the catalog chain, whole: as many pages as format.md *Catalog* packs the domain's
+  entries into. A core that never encodes the catalog must still count those pages.
+
+That is all. An in-memory commit defers no interior and always rewrites the catalog
+(format.md *Deferral* applies only to files). It writes no free-list or manifest
+page, and it never lowers the high-water (format.md *Trailing truncation*).
+
+**Allocation.** When reuse is allowed, the commit takes `t = min(W, F)` pages from
+the free list and the rest past the high-water. So `page_count' = page_count + W − t`
+and `F' = F − t`. Reuse is allowed when no live reader pins a version older than the
+free list's generation (format.md *The watermark*), where the generation is the
+version of the last rebuild (creation before any rebuild). Otherwise
+`page_count' = page_count + W` and `F` is unchanged. An in-memory commit lists no
+orphans: its free list changes only when a rebuild replaces it.
+
+**Rebuilds.** A rebuild sets `F = page_count − 2 − R` and `L = R`, where `R` counts
+the body pages the version holds: the pages reachable from its catalog root (the
+catalog chain, every tree node, every live overflow chain) plus the pages its commit
+wrote, which adds the GiST trees. It leaves `page_count` alone and sets the
+generation to that version. Two rebuilds exist:
+
+- **Periodic.** After a commit adopts its plan, and only when no live reader pins an
+  older version, rebuild from the new version once
+  `page_count − F > compact_min_pages` and `page_count − F > compact_growth × L`
+  (§8.4).
+- **Forced** (§8.3 step 2). Rebuild from the last committed version. It is skipped
+  before the first commit and while an older version is pinned. It takes effect
+  only when the new `F` is larger than the old. Then the commit re-plans with reuse
+  allowed.
+
+**Host compaction** ([api.md](api.md) §2.6) restarts the counts from its
+from-scratch image: `page_count = 2 + live pages` and `F = 0`. The last-commit record
+is cleared, as before the first commit. **Pin (artifact):** `L` becomes
+`page_count`, meta slots included, unlike a rebuild's `L`. It is the estimate a load
+takes from `page_count − F`.
+
 ### 8.3 Admission
 
 > **Status: implemented (Q4a).** The repair exemption, the watermark rule, and the
 > multi-root precheck below were refined while building it.
 
 The check runs **once per commit** of an in-memory domain, after the commit has
-planned its page allocation (dirty pages packed, ids assigned from the free list
+planned its page allocation (§8.2.1: the pages it takes, from the free list
 first, then the high-water mark) and **before any page is written to the store or
 the root is published**. The predicted post-commit `page_count` gives the exact
 new `storage_bytes`, with no one-commit lag. A plan is admitted when any of these
@@ -910,9 +997,9 @@ by a statement that has otherwise succeeded.
 `54P06` sits inside the contract, like `54P03` and unlike cache residency. Its trip
 point is a pure function of the sequence of operations, because each input is:
 
-- **Page allocation.** The copy-on-write commit serializer is deterministic, and
-  so is the order it reuses free-list pages in. In-memory stores already share the
-  file serializer.
+- **Page allocation.** How many pages each commit takes, and how many come from
+  the free list, is the pin of §8.2.1. A core that writes pages meets it by running
+  format.md's commit without deferral, as the first cores' in-memory stores do.
 - **The compaction schedule.** The `16`-page floor, the in-memory `2 × live` trigger
   (measured on the pages off the free list), and the file commit's leak trigger (`live / 16`; a file
   commit lists its own orphans, format.md *Reclamation*) are shared data: `[reclamation]` in

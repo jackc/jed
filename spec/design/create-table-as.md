@@ -149,7 +149,11 @@ In PostgreSQL's order (parse analysis, then `CreateTableAsRelExists`, then `into
    §2–§6): every part reads the pre-statement snapshot — which holds the new, still-empty table — so
    the body sees a data-modifying CTE's `RETURNING` rows but not its writes; each data-modifying CTE
    runs exactly once, in list order, referenced or not; and the cost is that statement's. `WITH NO
-   DATA` and an `IF NOT EXISTS` skip run no part of the query, so nothing is written.
+   DATA` and an `IF NOT EXISTS` skip run no part of the query, so nothing is written. The columns
+   still come from step 3's analysis, which types a data-modifying CTE's `RETURNING` list without
+   running the CTE. No sequence advances (`nextval` in the CTE is never called), and a runtime error
+   the CTE would raise (`1 / 0` → `22012`) never fires, as in PostgreSQL
+   (`ddl/create_table_as_no_data_writable_with.test`).
 
 The created columns' types equal the query's by construction, so the fill relies on `INSERT …
 SELECT` accepting a source column of exactly a container column's type: an array, range, or

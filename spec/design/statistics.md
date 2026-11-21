@@ -354,6 +354,12 @@ fallback remains authoritative.
 - Bare boolean uses its TRUE MCV when present, otherwise NDV average; pattern/regex and opaque
   predicates retain shared defaults.
 
+Every rule above except `IS NULL` / `IS NOT NULL` reads MCV, NDV, or histogram facts, which only a
+distribution-eligible column has (§4.1). Over any other column — an array, `jsonb`, or composite —
+an equality, `IN`, `OR` of equalities, inequality, or their complement keeps the structural rule of
+[estimator.md §7](estimator.md) even when the column has fresh facts; only its NULL facts and, for a term-eligible column, the GIN
+rules of §6.1 apply.
+
 AND still folds source order; OR remains the deterministic disjoint-union upper bound. Statistics
 replace individual leaf estimates and exact NULL complements but do not introduce multi-column
 correlation or OR-overlap models.
@@ -391,8 +397,13 @@ only its GIN candidate uses the terms (below). Then:
 
 The predicate's logical selectivity is `rows / N`. A GIN candidate over the same column uses `rows`
 as its scan rows, `entries` as its `gin_entry` estimate, and
-`clamp(scale_ceil(index_nodes, entries / total_entries), index_height, index_nodes)` index pages
-(zero when `entries` is zero), in place of the access-method default. An unbound parameter or a sibling-column
+`clamp(scale_ceil(index_nodes, entries / max(1, T)), index_height, index_nodes)` index pages
+(zero when `entries` is zero), in place of the access-method default. `T` is the bound column's
+`total_entries` for a single-column index; a multi-column index's entries span every key column
+([gin.md §4.4](gin.md)), so its `T` is the saturating sum of each key column's `total_entries`, a key
+column without term facts contributing zero. A disjunctive bound ([gin.md §6.3](gin.md)) sums its
+arms' `rows` and `entries` (rows capped at `current_nonnull`) and keeps the structural default when
+any arm has no term estimate. An unbound parameter or a sibling-column
 operand keeps the structural `matching` default; a bound parameter is a literal in its custom plan
 ([estimator.md §6.1](estimator.md)).
 

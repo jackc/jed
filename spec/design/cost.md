@@ -23,6 +23,11 @@ stack — a hazard the cost ceiling structurally cannot catch (it strikes before
 
 ## 1. Why cost is a shared contract, not an implementation detail
 
+> **Tiers** ([spec-tiers.md](spec-tiers.md)). This section and §6–§7g are decisions: that cost is
+> metered, deterministic, identical across cores, and enforced by the ceiling. The accrual rules of
+> §3 and the unit weights are compatibility pins: change them whenever a better accounting exists,
+> in every core at once. Paragraphs labelled **Decision.** or **Pin (artifact).** override that.
+
 Because there is no reference implementation (CLAUDE.md §2), the only thing that says two
 cores agree is that they produce identical results on the same shared tests. Cost is no
 different: the cost of a given `(query, database state)` is **fully deterministic** and
@@ -444,6 +449,14 @@ an equality ends the prefix: its range may bind, but a later member cannot (no s
   per-outer-row index-nested-loop rule below). For a composite key, these tests apply member by
   member in key order; a correlated or sibling source may participate in any consumed leading
   member.
+
+  **Pin (artifact).** Against a `decimal` key an integer literal is a promoted source and never
+  bounds: `b = 7`, `b > 495`, `b = 7 OR b = 0`, `b IN (7, 0)`, and `b = 7::i32` all scan the whole
+  key range, with the comparison as the residual filter. The same values written as decimals do
+  bound (`b = 7.0`, `b > 495.0`, `b = 7::decimal`), and so does `b = ANY(ARRAY[7, 0])`, whose
+  promoted elements convert exactly to the key's type (§ "Bounded scan / OR / IN-list"). Against an
+  `f64` key an integer literal takes the key's type and bounds. The less accidental behavior is to
+  convert an integer literal exactly to a `decimal` key, as the `= ANY` path already does.
 - **`page_read` = the nodes the bound's key range intersects.** A scan visits the root, then
   descends only into a child subtree whose separator span can overlap the range — so a **point
   lookup** (`pk = c`) charges the root→leaf path (the tree height), and a **range** charges the
@@ -549,8 +562,9 @@ point-set/range intersection).
   membership subquery is a source too — `key IN (SELECT …)` or `key = ANY(SELECT …)` whose single
   column is of the key's type or a promoted integer/decimal one (an `IN`, which compares by byte
   identity, only on a key with no collation): the fold runs it once before the scan opens, and its
-  value list is the array. A subquery the scan reads before its fold (one inside a derived-table
-  body, which runs with that body) has no values yet, so its disjunct widens to every key; NOT IN and
+  value list is the array. One inside a derived-table, view, or CTE body is not folded (§ "Subqueries
+  — Where an uncorrelated subquery is not folded", a pin marked artifact), so it has no values when
+  the scan opens and its disjunct widens to every key; NOT IN and
   a correlated subquery do not bound. A mutation plans over its already-folded `IN` list. At
   execution, the disjunct contributes **one point per element**, over all of a multidimensional array's elements in
   storage order; a NULL element, an element no key can equal, and a NULL or empty array contribute
@@ -870,9 +884,15 @@ cross-core-identical metering point:
   block: its value is **materialized once per pre-sort row** (every post-`WHERE` row in a plain
   query, every group row in an aggregate query — *before* `LIMIT`, since the sort needs them all),
   so it charges an `operator_eval` per expression node per row exactly like a projection or filter
-  expression. The sort *comparisons* over the materialized values stay unmetered. A bare-column /
-  ordinal key materializes nothing; like every key, it is charged by size as the sort receives it
-  (§ "`sort_key` / `hash_key`" below).
+  expression. The sort *comparisons* over the materialized values stay unmetered. A bare-column key,
+  or an ordinal or output name that names a bare-column item, materializes nothing; like every key,
+  it is charged by size as the sort receives it (§ "`sort_key` / `hash_key`" below). **Pin
+  (artifact).** An ordinal or output name that names an *expression* item (`SELECT a + 1 … ORDER BY
+  2`, `… AS k ORDER BY k`) is materialized exactly as if the expression were written as the key: its
+  `operator_eval`s are charged per pre-sort row on top of the projection's, an uncorrelated subquery
+  in it runs per row (§ "Subqueries"), and an aggregate item is collected a second time
+  ([aggregates.md](aggregates.md) §8). Reading the item's projected value would be the less
+  accidental behavior.
 
 ### `varlen_compare` — a text / bytea comparison's length-scaled byte scan
 
@@ -908,6 +928,15 @@ metering point, like `collate`):
   collation). The two units partition the surface.
 - A **NULL** operand, or a non-`text`/`bytea` pair (integers, decimals — `decimal_work` handles those),
   charges no `varlen_compare`.
+- **Comparisons inside one node.** A comparison of two arrays, two composites, or a containment
+  operator (`@>`, `<@`, `&&`) is one node over non-text operands: its element and field comparisons
+  charge neither `varlen_compare` nor `decimal_work`. **Pin (artifact).** The per-element walk of
+  `= ANY` / `= ALL` (over an array or a subquery) and of `IN (subquery)`, correlated or folded,
+  charges one `operator_eval` per element compared plus `decimal_work` for a decimal pair
+  ([array-functions.md](array-functions.md) §11.4), but **no** `varlen_compare` for a text or bytea
+  pair. A literal `IN (list)` desugars to `=` nodes (grammar.md §20), so it charges both. Charging
+  `varlen_compare` on every element comparison, as an explicit `=` does, would be the less
+  accidental behavior.
 - A **sort's comparisons** charge no `varlen_compare`: the unit lives at the expression-evaluation
   site, and a sort instead charges each row's keys once by size (`sort_key`, the subsection below). Pinned cross-core by `spec/conformance/suites/expr/varlen_compare.test`
   (and the join `# cost:` baselines in `joins/inner.test` / `joins/left.test`), with the ceiling-abort
@@ -1767,7 +1796,8 @@ own `storage_row_read` / `operator_eval` / `row_produced` exactly as any `SELECT
 folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slice. How many times that operand cost lands depends on correlation:
 
 - **Uncorrelated** (an "initplan") — executed **exactly once**, at plan setup, and folded into a
-  constant. Its cost is added **once**, and the folded constant is a **leaf** (charges no
+  constant, at every position except those listed under "Where an uncorrelated subquery is not
+  folded" below. Its cost is added **once**, and the folded constant is a **leaf** (charges no
   `operator_eval` when the outer row evaluates), so a scalar subquery referenced once in `WHERE`
   adds its operand cost once, not once per outer row:
 
@@ -1807,6 +1837,40 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
 
 Both are fully deterministic and identical across cores: the same `(query, database)` always
 visits the same outer rows in the same order and runs the subquery the same number of times.
+
+**Where an uncorrelated subquery folds.** In a `SELECT`: its `WHERE`, its join `ON` conditions,
+`HAVING`, the select list, aggregate arguments and in-aggregate `ORDER BY` keys, the arguments of a
+set-returning function in `FROM`, `VALUES` rows, each set-operation arm, and the body of another
+subquery (which folds before the enclosing one runs). The DML positions are below. A subquery that
+plan-time constant folding removes ([planner.md](planner.md) §3.7 — `WHERE false AND …`) never runs.
+
+**Fold order. Pin (artifact).** The folds run before the statement produces its first row, in this
+order: for each `SELECT`, the join `ON` conditions in join order, then `WHERE` (its conjuncts in
+their cost order, [planner.md](planner.md) §3.0), `HAVING`, aggregate arguments and their `ORDER BY`
+keys, the select list, and the set-returning-function arguments; within one expression left to right;
+a subquery nested in another's body first. The order decides which error a statement with two
+failing subqueries raises and where a ceiling abort falls. It follows the first implementation's
+walk, not the clause order a reader would expect (`FROM`, then `WHERE`, and so on).
+
+**Where an uncorrelated subquery is not folded. Pin (artifact).** In these positions an uncorrelated
+subquery runs each time its node is evaluated, charging one `operator_eval` plus its full cost each
+time, exactly as a correlated one does (the second formula, with every `cost(s | r)` equal):
+
+- a key of the query's own `ORDER BY`, `GROUP BY`, or `DISTINCT ON`. That includes an `ORDER BY`
+  ordinal or output name that names an expression item, which evaluates the item again as the key
+  (the `ORDER BY` expression-key rule, § "`collate`" above), while the item's own evaluation in the
+  select list folds;
+- an aggregate's `FILTER (WHERE …)`, and a window function's arguments, `FILTER`, and `PARTITION BY`
+  / `ORDER BY` keys;
+- anywhere in the body of a derived table, a `LATERAL` subquery, a view reference, a CTE (inlined or
+  `MATERIALIZED`), or a nested `WITH`. Such a subquery runs with that body, once for each body row
+  that reaches it, each time the body runs. An uncorrelated `IN` / `= ANY` subquery there still
+  serves as a key source for the body's scan, but has no values when the scan opens, so its disjunct
+  widens to every key (§ "Bounded scan / OR / IN-list").
+
+The less accidental behavior is to fold every globally uncorrelated subquery once, wherever it
+appears. `subquery/values_order_by.test` (a derived body's `ORDER BY`) and
+`query/subquery_point_set.test` (a derived body's `IN`) pin the current behavior.
 
 A **row-valued** subquery (grammar.md §26 "Row-valued subqueries" — a row constructor on the left)
 costs exactly as its single-column form: packaging each body row into an anonymous composite is
@@ -2144,7 +2208,8 @@ and identical in every core. An expression is safe to discard exactly when it is
 - the datetime nodes: `EXTRACT`, `date_trunc`, `AT TIME ZONE`, a datetime-family conversion, and a
   clock-relative date literal (`'today'`); and `upper` / `lower`;
 - `[NOT] IN` over an uncorrelated subquery that the planner folded to a value list before
-  execution, unless that list is also a key's point source (cost.md §3 "OR / IN-list"). A literal
+  execution, unless that list is also a key's point source (cost.md §3 "OR / IN-list"; the exact rule is
+  [memory.md](memory.md) §5.4 *Folded membership lists*). A literal
   `IN` list resolves to comparisons and is covered by them.
 
 Outside it: a regex match or regex function (its compile is charged once per node, so a second

@@ -5,6 +5,16 @@ existing cores agree on behavior the spec does not pin. Per the charter
 (`spec/design/haskell-native-experiment.md`), the Haskell core copies what the other cores do so the
 corpus stays green; each entry here waits for a maintainer decision.
 
+**Triage (2026-11-21).** Every entry was checked against the Rust, Go and TypeScript cores and
+settled under [spec-tiers.md](../../spec/design/spec-tiers.md) in the same change that added it: stated as a
+compatibility pin (most of them, many marked artifact), confirmed as already specified, or left
+unspecified. Entries 2, 3 (eager initplans), 9, 18(c) and 19 exposed behavior in all three cores
+that differs from PostgreSQL or from the spec, and wait for a maintainer decision. The spec now
+says something different from what this core does on 37 and 38, where no extra node is counted
+and the conjunct node count is taken after folding, and on 46–48 and 50, where the point-source
+rule, per-row release of dropped rows, one `bytea` per array key and the real catalog packing
+count all apply. The corpus does not yet catch those differences.
+
 | # | area | finding | Haskell core does |
 |---|---|---|---|
 | 1 | cost.md §3 operand order | Operands are pinned as eager (both sides of a binary operator evaluate before the operator), so a lazy evaluator cannot skip work the meter would have charged. Confirmed, no gap. | Evaluates eagerly in the metered path. |

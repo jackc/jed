@@ -75,11 +75,36 @@ one level deeper. `C` is the inner statement's exact meter total. `R` is returne
 rows for DML without `RETURNING`. The wrapper repeats the planned root estimate when COSTS is on and
 has `actual_cost = C`.
 
-Every plan row also has an inclusive `actual_cost`. The execution profiler records leaf scan
-sub-meter deltas and inclusive checkpoints after joins, residual filters, aggregation/HAVING,
-windows, sort-key evaluation, DISTINCT, emission/projection, and DML target filtering. Parent
-checkpoints include their executed children; a SELECT root is sampled after output projection and
-`row_produced` charges. Metadata-shaped trees use execution semantics: an unexecuted definition
+Every plan row also has an inclusive `actual_cost`: the charges the node owns plus those of every
+node rendered below it. Each meter charge is owned by exactly one node, the one whose stage incurs
+it: a scan its access work and row reads (and a scan-pushed filter, §5); a join its ON evaluation and
+its hash build and probe; `Filter` its residual; `Aggregate` grouping, accumulation and HAVING;
+`Window`, `Sort` (its key evaluation) and `Distinct` their own stages; a DML node its assignments,
+constraint work and `RETURNING`, its target WHERE belonging to the `Filter` below it. Which node
+owns a charge is a pin ([spec-tiers.md](spec-tiers.md) §3); the corpus asserts it row by row. Points
+that are easy to get wrong:
+
+- a SELECT's output projection and every `row_produced` it emits belong to its topmost rendered
+  node (the SELECT root), whatever that node is;
+- a MERGE source's per-row `row_produced` belongs to the source's root (`Subquery s`), not to the
+  matching loop that pulls it (the loop's inclusive cost still contains it);
+- a DML node that is a data-modifying CTE's body owns its own `RETURNING`; the `CTE Scan` that reads
+  the CTE owns the reading query's `row_produced`.
+
+(Informative: one way is to record each leaf scan's sub-meter delta and an inclusive checkpoint after
+each of the stages above, matched to the rendered rows; another is to attribute each charge to the
+current stage's node as it happens and sum at render. Both comply.)
+
+**Pin (artifact): repeated executions.** When a plan body runs more than once within one execution
+of its parent — a LATERAL right side once per left row, a correlated parenthesized-join group once
+per outer row (`joins/parenthesized_lateral_plan.test`) — the nodes inside the body report the cost
+of its **first** execution only, and the work of every later execution is charged to the body's
+wrapper node (the `Subquery` that renders it), whose inclusive cost therefore covers every execution.
+This applies recursively to a re-run body nested in another. It records how the first profiler
+matched checkpoints, not a choice; the less accidental behavior is for every node to report the sum
+over all its executions (PostgreSQL instead reports a per-loop average and a `loops` count).
+
+Metadata-shaped trees use execution semantics: an unexecuted definition
 contributes no work, materialized work is charged once, and an inlined definition wrapper contributes
 no separate work; its definition subtree and reference checkpoint expose the execution work. No
 wall-clock, allocation, or host iteration value enters attribution. Query-plan frames are structural
@@ -168,6 +193,9 @@ Attributes are separated by `; `. A node with no attributes is `-`.
 - Sort details are `keys=N` and optionally `top-k=K`. Limit details are `limit=N` / `offset=N`; a
   parameter count shows its bound value (the custom plan's count), and a NULL count has no Limit node.
   Aggregate, Window, Values, set-op, CTE, and DML counts retain their established compact grammar.
+  An Aggregate's is `groups=K aggs=M`, `K` the master grouping columns and `M` the aggregate calls,
+  followed by `; sets=S` when the query has more than one grouping set ([aggregates.md](aggregates.md)
+  §12, duplicates counted) and then the HAVING attribute.
 - Without VERBOSE, residual filters, HAVING, and join predicates retain compact `conjuncts=N`
   counts for compatibility.
 - With VERBOSE, those counts become `filter=<expr>`, `having=<expr>`, or `on=<expr>`; the outermost

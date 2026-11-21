@@ -2189,3 +2189,27 @@ reason = "jed: the dedicated div/gcd/lcm resolvers admit NULL without overload a
 file = "expr/numeric_resolver_coercion.test"
 sql = "SELECT gcd(12::i16, 18::i32), lcm(4::i16, 6::i32), gcd(12::i16, NULL)"
 reason = "jed: gcd/lcm promote integer operands by width, and a bare NULL adopts the concrete sibling's width; the third result is NULL of type i16. PostgreSQL reports 42725 for gcd(smallint, unknown) instead of applying this dedicated integer-promotion rule. Verified by all three supported cores."
+
+# --- expr/array_containment_literal_side.test: a bare ARRAY[…] operand of @> / <@ / && adapts only
+# when it is the RIGHT operand (array-functions.md §10.2, a pin marked artifact). jed types ARRAY[1]
+# i64[] and takes the element hint from the left operand; PostgreSQL types it int4[] and adapts
+# nothing, so the two engines disagree in both directions.
+[[override]]
+file = "expr/array_containment_literal_side.test"
+sql = "SELECT ss @> ARRAY[1], ss <@ ARRAY[1,2,3], ss && ARRAY[2] FROM lit_side"
+reason = "jed: the right-hand bare ARRAY[…] adapts to the left i16[] column's element type (array-functions.md §10.2). PostgreSQL types the literal int4[] and has no smallint[] @> integer[] operator (42883)."
+
+[[override]]
+file = "expr/array_containment_literal_side.test"
+sql = "SELECT ARRAY[1] <@ xs FROM lit_side"
+reason = "jed: a left-hand bare ARRAY[1] is i64[] and supplies the element hint itself, so it meets the i32[] column as i64[] against i32[] (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
+
+[[override]]
+file = "expr/array_containment_literal_side.test"
+sql = "SELECT ARRAY[1,2,3] @> xs FROM lit_side"
+reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the right i32[] operand (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
+
+[[override]]
+file = "expr/array_containment_literal_side.test"
+sql = "SELECT ARRAY[2] && xs FROM lit_side"
+reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the right i32[] operand (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."

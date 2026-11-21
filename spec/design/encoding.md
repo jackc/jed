@@ -522,9 +522,11 @@ one routine drives ordering everywhere.
 - **Self-delimiting + total + reversible — for free.** The sort key **appends the original string's
   `C`-key** (the §2.4 `text-terminated-escape`) as its identical level. That trailer does three jobs
   at once: it is the **identical-level tie-break** (totality — so a deterministic collation's
-  equality is byte-identity, [collation.md §6/§7](collation.md)); it makes the key **self-delimiting**
-  (it ends in the §2.4 terminator `0x00 0x01`, so the key composes in a composite key / index suffix
-  exactly like a plain text key); and it makes the original **recoverable from the key** — required
+  equality is byte-identity, [collation.md §6/§7](collation.md)); it makes the set of keys
+  **prefix-free** (no key is a proper prefix of another: the level runs are aligned `u16` units
+  closed by `0x0000`, and the trailer ends in the §2.4 terminator `0x00 0x01`), so the key composes
+  in a composite key, an index suffix or an array element (§2.14) exactly like a plain text key,
+  though it cannot be split by a byte scan; and it makes the original **recoverable from the key** — required
   for a `PRIMARY KEY`. The level separators are `0x0000` and every emitted weight is `≥ 0x0001`, so a
   level that is a prefix of another's sorts first (the `"a" < "ab"` behaviour at every level,
   [../collation/README.md §4](../collation/README.md)).
@@ -647,8 +649,17 @@ shape suffix:
    self-delimiting (fixed-width or `0x00`-terminated), so the next marker (or the terminator) follows
    unambiguously under `memcmp`. A **collated** `text[]` column (a non-`C` column collation,
    [collation.md §1](collation.md)) encodes each present text element as its `text-collated-sortkey`
-   (§2.12) instead — also self-delimiting (it ends with the element's §2.4 C-key), so the array
-   orders by its elements' collation order and the rest of the layout is unchanged. The element is a **key-encodable scalar**; a **composite** element
+   (§2.12) instead: `0x01 ‖ sort_key(e)`, where `sort_key` is the full key of
+   [../collation/README.md §4](../collation/README.md), identical level included. The rest of the
+   layout is unchanged. A sort key cannot be split by scanning bytes, since a `0x0001` weight is
+   the bytes `00 01`, the same as the C-key terminator. It does not need to be: the set of sort
+   keys is **prefix-free**, and that is what `memcmp` composition requires. The weight levels are
+   whole `u16` units read from the key's start. Every weight is `≥ 0x0001` and each level ends at
+   the first `0x0000` unit, so two keys that agree up to the end of one agree on all three level
+   runs. Their C-key trailers then start at the same offset, and a C-key is self-delimiting (§2.4).
+   So when two elements differ, their keys differ at a byte inside both, and the array orders by
+   its elements' collation order whatever follows each element. (`collation/array_key_element_boundaries.test`
+   checks this against the in-memory comparator, with arrays whose element boundaries differ.) The element is a **key-encodable scalar**; a **composite** element
    makes the whole array `0A000` at the DDL gate, never reaching this rule — this is the lone
    deferred key case even though the bare `composite` container is itself now keyable (§2.15): the
    array element key path admits only scalars, so an `array`-of-`composite` key is a follow-on. A

@@ -593,6 +593,9 @@ precedent):
   evaluated once and cached — never raising either and never changing the result. Charged at the
   identical per-fold/un-fold point in every core, so the count stays cross-core identical (§8/§13)
   and a `max_cost` ceiling still aborts an untrusted running-window query deterministically (`54P01`).
+- **`FILTER`** on a window aggregate changes which fold runs and how often the filter is
+  evaluated: with a frame clause it forces the naive per-row re-fold ([aggregates.md](aggregates.md)
+  §20, a pin marked artifact).
 - **Reused unchanged**: `storage_row_read` per scanned input row; the window arguments' `operator_eval`s
   per input row; `row_produced` per emitted row; the projection's `operator_eval`s per emitted row.
 - **Window-key materialization** (S11, §5.1): a **compound** `PARTITION BY`/`ORDER BY` key

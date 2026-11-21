@@ -749,6 +749,14 @@ propagates. Only SQL/JSON navigation errors make a comparison unknown (§4.2).
 An existence test in lax mode stops at the first item (§5), so the steps it never runs charge
 nothing.
 
+**Per-item `operator_eval`. Pin (artifact).** On top of these units, an evaluation by `@?`, `@@`,
+`jsonb_path_exists`, `jsonb_path_match`, `jsonb_path_query_array`, `jsonb_path_query_first`,
+`JSON_EXISTS`, `JSON_VALUE`, or `JSON_QUERY` charges one `operator_eval` per item in the sequence
+the path produces, after the call's own `operator_eval`. A lax existence test stops at its first
+item, so it charges at most one. The set-returning `jsonb_path_query` charges `generated_row` per
+item instead (§5.2). This is the pre-§7 fan-out charge, kept; rule 2 already charges each emitted
+item, so dropping it would be the less accidental behavior.
+
 Results are not charged here. The query functions copy their result items out of the
 document: `jsonb_path_query` rows charge `generated_row` (§5.2), `jsonb_path_query_array` and a
 wrapped `JSON_QUERY` charge their built array as growth kernels (cost.md §8.1), and the other

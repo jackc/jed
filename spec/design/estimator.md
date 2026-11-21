@@ -417,6 +417,12 @@ the plan contract; the chosen plan still returns identical rows.
 - Aggregate without GROUP BY: exactly one row, including empty input.
 - GROUP BY with `K` key expressions: `min(input_rows, sat_pow(default_distinct_values, K))`; an
   empty input yields zero groups.
+- GROUP BY with `S > 1` grouping sets ([aggregates.md](aggregates.md) §12): `K` is the number of
+  master grouping columns (the ordered union of every set's keys), the group count above (or its
+  §11 statistics form) is computed over them once and multiplied by `S` with `sat_mul`; with no
+  master column (`GROUPING SETS ((), ())`) the estimate is `S`. Duplicate sets count separately.
+  Every set is estimated as if it grouped all `K` keys: a coarse upper bound kept for agreement,
+  where a per-set sum would be more accurate.
 - DISTINCT over `K` projected expressions: the same group-count rule, capped by input rows.
 - DISTINCT ON with `K` dedup keys: the same group-count rule over the keys, capped by input rows.
   When every key is a bare input column of a non-grouped query, the statistics rule for simple
@@ -588,7 +594,13 @@ The following attribution rules close the remaining current-plan shapes:
   scans, SRFs, CTE references, derived bodies — at zero rows, zero logical rows, and zero units, and a
   FROM-less `Result` at zero rows; the pipeline above estimates normally over that empty input. An
   UPDATE/DELETE contradiction estimates its target scan the same way, so its Filter adds only its
-  uncorrelated subqueries;
+  uncorrelated subqueries. **Pin (artifact).** Candidate selection (§9) compares these zeroed
+  estimates too, so every access and join candidate ties at zero cost and §9's structural order
+  alone picks the rendered plan: the first source orientation, the lowest-rank access per relation,
+  and index nested loop before hash before nested loop (`a JOIN b ON a.k = b.k WHERE b.w = 1 AND
+  b.w = 2` renders an index nested loop when `b.k` is indexed and a hash join otherwise). The plan
+  is never executed, so the choice only shapes EXPLAIN; selecting it as though the contradiction were
+  absent would be the less accidental behavior;
 - a nested-loop join adds both input scans once and ON work over its saturated candidate pairs; an
   index-nested-loop repeats the selected inner access work by outer rows; a hash join adds its fixed
   build/probe work and ON recheck work over estimated bucket candidates;

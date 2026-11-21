@@ -274,7 +274,8 @@ STABLE for every argument. Its `JSON_SCALAR` is checked per argument type instea
 `DateStyle` there. jed's ISO form follows no setting, so jed admits them.
 
 **Cost.** Each function charges one `operator_eval` for the call; a builder also charges one
-`operator_eval` per argument value. Then each finite `timestamptz` rendered charges one `timezone`
+`operator_eval` per argument value, and `json_object` / `jsonb_object` one per key/value pair (from
+the one-array or the two-array form). Then each finite `timestamptz` rendered charges one `timezone`
 unit, charged and guarded before rendering, as for the array → text cast ([timezones.md](timezones.md)
 §9.5). An aggregate charges the `timezone` units of each input (key and value) as it folds it, with its
 `generated_row`. The functions and builders are growth kernels ([cost.md](cost.md) §8.1): they charge

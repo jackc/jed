@@ -25,6 +25,10 @@ Each doc explains *why* a decision was made and points at the **data** that enco
   structured-error matching, the tier + capability-flag system, and determinism rules.
 - [dependencies.md](dependencies.md) — the ledger of approved third-party dependencies: exact
   pins, approval dates, the CLAUDE.md §14 clause each rests on, and their scope.
+- [spec-tiers.md](spec-tiers.md) — how to read every other doc: **decisions** (what jed means;
+  change with a reason) vs **compatibility pins** (fixed only so cores agree; change freely in all
+  cores at once) vs **unspecified** (no observable depends on it), the default tier by subject, the
+  paragraph labels, persisted pins, and what hosts may rely on across versions.
 - [determinism.md](determinism.md) — the determinism contract decomposed into four
   guarantees, the taxonomy of sanctioned relaxations (underspecified order, boundary inputs,
   approximate/float, identity, plan/parallelism), the clock/entropy seams, the

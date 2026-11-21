@@ -582,6 +582,17 @@ hand-written `resolve_containment` (the AF4 analogue of `resolve_concat`):
    (`5 @> ARRAY[1]`) or an **element-type mismatch** (`i32[] @> text[]`) matches no overload and is
    **`42883`** — exactly PostgreSQL (*"operator does not exist: integer[] @> text[]"*).
 
+**Pin (artifact).** The adaptation is one-sided. The hint comes from the **left** operand whenever
+it is an array, and a bare `ARRAY[…]` is itself an array (of `i64` elements, for integer literals).
+So over an `i32[]` column `xs`, `xs @> ARRAY[1]`, `xs <@ ARRAY[1,2]` and `xs && ARRAY[1]` resolve
+(the literal becomes `i32[]`), while `ARRAY[1] <@ xs`, `ARRAY[1] @> xs` and `ARRAY[1] && xs` are
+**`42883`** (`i64[]` against `i32[]`). PostgreSQL types the literal `int4[]`, so it accepts all six
+over an `int4[]` column. Over a column whose element type is not `int4` (`int2[]`, `int8[]`) it
+rejects both orders with `42883`, where jed accepts the right-hand literal. Both differences come
+from the hint order, not from a choice. The less accidental rule would also adapt a bare left
+constructor when the right operand is a typed array, so that `ARRAY[1] <@ xs` resolves too.
+`expr/array_containment_literal_side.test` pins the current behavior.
+
 The result is **`boolean`** independent of the bound `ELEM`, so — unlike the builders (§5 #6) — an
 all-untyped-`NULL` pair (`NULL @> NULL`) is **not** `42P18`: the result type is determinable, and the
 operator evaluates to NULL at runtime (a degenerate case, out of the oracle corpus).

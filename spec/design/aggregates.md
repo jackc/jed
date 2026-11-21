@@ -187,6 +187,13 @@ Aggregation adds one cost unit, `aggregate_accumulate` (weight 1,
   charges no argument eval.
 - **`aggregate_accumulate`** — charged once per `(input row × aggregate)` folded into a
   group. A query with `M` aggregates over `N` post-`WHERE` rows accrues `N × M`.
+- **Each written aggregate call is its own aggregate. Pin (artifact).** Identical calls are not
+  shared: `SELECT count(*), count(*)` counts `M = 2`, and so does a `count(*)` in the select list
+  beside the same call in `HAVING` or `ORDER BY`, or an `ORDER BY` ordinal or output name that names
+  an aggregate item (`ORDER BY 2`, `ORDER BY c`), which collects that aggregate again
+  ([cost.md](cost.md) §3, the `ORDER BY` expression-key rule). Each one charges its argument's
+  `operator_eval`s and its `aggregate_accumulate` per row. PostgreSQL shares the state of identical
+  calls; one accumulation per distinct call would be the less accidental behavior.
 - **`row_produced`** — per **emitted group row** (one, for whole-table aggregation; one per
   surviving group with `GROUP BY`). Projection `operator_eval`s of the output expressions
   are charged **per emitted group row** (the synthetic row, §9).
@@ -654,12 +661,20 @@ frame with no passing row yields `COUNT` `0` and `SUM`/`AVG`/`MIN`/`MAX` `NULL` 
 `ROWS`/`RANGE`/`GROUPS` frames, `EXCLUDE`, and `PARTITION BY`. **`FILTER` on a non-aggregate window
 function stays `0A000`** ("FILTER is not implemented for non-aggregate window functions" — PG's own).
 
-**Cost / implementation.** A `FILTER` **disables the sliding-frame optimization** ([window.md](window.md)
-§5.2) — a filtered-out row cannot be cleanly un-folded — so a filtered window aggregate always
-**re-folds** each frame (the default-frame running pass keeps its peer-snapshot, simply skipping a
-non-passing row; an explicit frame takes the naive per-row re-fold path, the same one `EXCLUDE` uses).
-`window_frame_step` is charged per **visited** frame row and the filter's own `operator_eval`s per
-row; only a passing row folds. Deterministic and cross-core identical. New capability
+**Cost. Pin (artifact).** A `FILTER` changes the frame fold ([window.md](window.md) §8) by whether the
+window has a frame clause:
+- **No frame clause** (the default frame, or `OVER ()`): the fold and its `window_frame_step`s are
+  those of the unfiltered aggregate, and the filter is evaluated once per input row.
+- **Any frame clause**, even one that spells out the default: each row's frame is re-folded from
+  scratch (the naive path `EXCLUDE` uses), so `window_frame_step` is charged per frame row visited
+  (the sum of the frame sizes), passing or not, and the filter is evaluated, charging its own
+  `operator_eval`s, at every frame row visited.
+
+In both, the aggregate's argument is evaluated at most once per input row, and only for a row that
+passes the filter; only a passing row folds. Deterministic and cross-core identical. The less
+accidental behavior is to evaluate the filter once per input row with the argument and keep the
+sliding fold for an explicit frame, skipping the rows that fail (a row that never folded needs no
+un-fold). New capability
 `query.window_aggregate_filter`.
 
 ## 21. `GROUPING SETS` combined with window functions

@@ -185,6 +185,16 @@ partial constraint's predicate admits — [gist.md §7.1](gist.md)) charges
 `constraint_check` and guards immediately, bounding the otherwise quadratic validation work
 deterministically ([cost.md](cost.md) §3).
 
+**Pin.** The validation reads the existing rows **once per statement**, however many constraints
+the action list adds. The scan's block (`page_read` × the table's nodes plus its decompress slabs,
+over every column) and one `storage_row_read` per row are charged once. On top of that, each added
+`CHECK` charges its own evaluation per row. So a table whose one-`CHECK` validation costs `scan + c`
+costs `scan + c1 + c2` with two `CHECK`s, not `2 × scan + c1 + c2`. When the same statement
+rewrites the table (an `ADD COLUMN`, §3.1), validation reads the rewritten rows
+and charges no scan of its own; the rewrite's charges stand. Building a new `UNIQUE` or `EXCLUDE`
+backing index from those rows is unmetered, beyond the `constraint_check` units above.
+`ddl/alter_table_constraints.test` pins both cases.
+
 The standing CREATE TABLE scope narrowings also apply here: adding a `FOREIGN KEY` or `EXCLUDE`
 constraint to a session-local temporary table or an attached-database table is `0A000`. The scope
 gate runs before resolving the constraint so an unsupported catalog cannot be partially constructed.

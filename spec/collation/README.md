@@ -99,6 +99,34 @@ A locale diff over the root, in the CLDR LDML `<rules>` syntax. jed parses this 
   - `=` — **identical** (same weight, distinguished only at the identical level).
 - The compiler applies the rules over the root to produce a **fully merged** compiled table (root
   + tailoring resolved into final weights); a tailored table carries no separate diff at runtime.
+- **The weight allocator** (a persisted pin, [../design/spec-tiers.md §4](../design/spec-tiers.md):
+  the weights it picks are compiled into every tailored table, so changing it changes the
+  collation's version). Rule lines apply in definition order and relations left to right. The
+  anchor must be a code point whose mapping is exactly one collation element (else `42601`); that
+  element is the running element `cur`. Each relation computes one new element `n` from `cur` and
+  the table as it stands at that moment. That table is every mapping so far: root lines, earlier
+  relations, and the target's own previous mapping, which is replaced only after `n` is chosen.
+  Every element of every mapping counts, including those of expansions and contractions. The target
+  code point is then mapped to the single element `n` (replacing any earlier mapping), and `n`
+  becomes `cur`:
+  - `<` — `succ` is the smallest L1 weight in the table greater than `cur.l1`.
+    `n = (fresh(cur.l1, succ, 0x0200), 0x0020, 0x0002)`.
+  - `<<` — `succ` is the smallest L2 weight greater than `cur.l2` among elements whose L1 equals
+    `cur.l1`. `n = (cur.l1, fresh(cur.l2, succ, 0x0020), 0x0002)`.
+  - `<<<` — `succ` is the smallest L3 weight greater than `cur.l3` among elements whose L1 and L2
+    equal `cur`'s. `n = (cur.l1, cur.l2, fresh(cur.l3, succ, 0x0006))`.
+  - `=` — `n = cur`, flags included.
+
+  `fresh(lo, succ, gap)` is `lo + ⌊(succ − lo) / 2⌋` when `succ` exists. If `succ − lo < 2` the
+  space is exhausted and compilation fails with `0A000`. With no `succ` it is `lo + gap`, and
+  `0A000` if that exceeds `0xFFFF`. A new element from `<`, `<<` or `<<<` has flags `0`
+  (non-variable). For example, over the vendored root `&N<ñ<<<Ñ` gives ñ the L1 midway between N's
+  and the next higher primary, with L2 `0x0020` and L3 `0x0002`. No other element has that fresh
+  L1, so Ñ has no `succ` and takes ñ's L1 and L2 with L3 `0x0008`. The `dev-nordic` compiler
+  vector (§7) pins the same arithmetic: `&z < ä <<< Ä` over `dev-root`, whose next primary above z's
+  `0x1E0B` is `0x4000`, gives ä `(0x2F05, 0x0020, 0x0002)` and Ä `(0x2F05, 0x0020, 0x0008)`. This allocator is the dev one. An ICU-faithful allocator, with dense insertion and no
+  exhaustion error, would replace it under a new collation version
+  ([../design/collation.md §14](../design/collation.md)).
 - Deferred LDML features (each a later follow-on): `[before N]`, `&[last regular]`-style logical
   resets, multi-character contractions in rules, `[reorder]`, and the settings block
   (`[strength], [alternate], …`). The first slice supports reset + the four relation strengths
