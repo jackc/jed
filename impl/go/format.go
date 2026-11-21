@@ -5976,9 +5976,7 @@ func parseMeta(m []byte) (meta, bool) {
 	first := pcap.firstBody()
 	pageCount := binary.BigEndian.Uint32(m[24:28])
 	root := binary.BigEndian.Uint32(m[20:24])
-	// PROTOTYPE (catalog_tree.go): an empty catalog tree has root 0 and the image may be the metas alone.
-	emptyTree := catTreeOn() && root == 0 && pageCount >= first
-	if !emptyTree && (pageCount <= first || root < first || root >= pageCount) {
+	if pageCount <= first || root < first || root >= pageCount {
 		return meta{}, false
 	}
 	head := binary.BigEndian.Uint32(m[36:40])

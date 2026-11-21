@@ -37,6 +37,10 @@ const catStoreKey = "\x00catalog"
 var catColTypes = []colType{scalarColType(scalarBytea)}
 
 const (
+	// catGroupDatabase is the group of the database entry: one entry, key the group byte alone, body
+	// empty. It is always present, so the tree is never empty and its root is always a page
+	// (catalog-tree.md §7 decision 4).
+	catGroupDatabase  byte = 0
 	catGroupType      byte = 1
 	catGroupSequence  byte = 2
 	catGroupCollation byte = 3
@@ -191,7 +195,7 @@ func (s *snapshot) catStats(table string, column int) []catEntry {
 
 // catAllEntries is every entry of the snapshot's catalog, in key order.
 func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs []symChainRef, pcap pageCap) ([]catEntry, error) {
-	var out []catEntry
+	out := []catEntry{{key: []byte{catGroupDatabase}, body: []byte{}}}
 	for _, ct := range s.compositeTypesSorted() {
 		out = append(out, catEntry{key: catKey(catGroupType, ct.Name), body: append([]byte{1}, compositeTypeEntryBytes(ct)...)})
 	}
@@ -505,27 +509,13 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 	return out, nil
 }
 
-// catTouch rewrites the tree's first entry with the bytes it holds, dirtying its leaf and the path
-// to it.
+// catTouch puts the database entry with the body it already holds, dirtying its leaf and the path
+// to it (catalog-tree.md §7 decision 3). No entry is deleted, so the tree keeps its shape.
 func catTouch(store *tableStore) error {
-	var first *catEntry
-	err := store.ScanRange(unboundedBound(), func(key []byte, row storedRow) (bool, error) {
-		full, err := store.resolveAll(row)
-		if err != nil {
-			return false, err
-		}
-		first = &catEntry{key: append([]byte(nil), key...), body: []byte(full[0].str())}
-		return false, nil
-	})
-	if err != nil || first == nil {
-		return err
-	}
-	if _, err := store.rows.Delete(first.key, store.cap, store.writeShape(), store.leafSrc()); err != nil {
-		return err
-	}
-	row := storedRow{ByteaValue(first.body)}
-	weight, _ := store.weight(first.key, row)
-	_, err = store.rows.Put(first.key, row, weight, store.cap, store.writeShape(), store.leafSrc())
+	key := []byte{catGroupDatabase}
+	row := storedRow{ByteaValue([]byte{})}
+	weight, _ := store.weight(key, row)
+	_, err := store.rows.Put(key, row, weight, store.cap, store.writeShape(), store.leafSrc())
 	return err
 }
 
@@ -545,9 +535,6 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 	store := newTableStore(pcap, catColTypes)
 	store.attachPaging(paging)
 	out := &catLoaded{store: store, state: map[string]catTableState{}, bodies: map[string]string{}}
-	if root.page == 0 {
-		return out, nil
-	}
 	skeleton, err := readSkeleton(paging, root, catColTypes, remap)
 	if err != nil {
 		return nil, err
@@ -557,9 +544,17 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 	if err != nil {
 		return nil, err
 	}
+	database := false
 	for _, e := range entries {
 		if len(e.key) == 0 {
 			return nil, newError(DataCorrupted, "empty catalog tree key")
+		}
+		if e.key[0] == catGroupDatabase {
+			if len(e.key) != 1 || len(e.body) != 0 {
+				return nil, newError(DataCorrupted, "malformed catalog database entry")
+			}
+			database = true
+			continue
 		}
 		if e.key[0] == catGroupState {
 			st, err := decodeCatState(e.body, pcap)
@@ -572,6 +567,9 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 		}
 		out.payload = append(out.payload, e.body...)
 		out.items++
+	}
+	if !database {
+		return nil, newError(DataCorrupted, "the catalog tree has no database entry")
 	}
 	return out, nil
 }

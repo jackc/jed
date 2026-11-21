@@ -1,10 +1,10 @@
 # Catalog as a copy-on-write tree (proposal)
 
-**Status: proposal with a Go prototype, 2026-11-21.** [format.md](../fileformat/format.md) *Catalog*
-remains the byte contract. §2 is measured on the Go core at format v55. §9 is the prototype
-(`JED_CATALOG_TREE=1`, Go only) and what it measured: it confirms §5's byte prediction to within one
-interior page and removes the encoding cost. §7 lists the decisions that still need ratifying; the
-prototype answers two of them.
+**Status: proposal with a Go prototype, its design decisions taken 2026-11-21.**
+[format.md](../fileformat/format.md) *Catalog* remains the byte contract until the format bump of §8
+step 2. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
+only) and what it measured: it confirms §5's byte prediction to within one interior page and removes
+the encoding cost. §7 records the four decisions and why; §3 is written to them.
 
 ## 1. The problem
 
@@ -76,10 +76,13 @@ its definition.** A commit then writes the catalog leaves whose entries changed 
 
 ### 3.1 The tree
 
-The catalog becomes a built-in table with a fixed, unstored schema, `(key bytea PRIMARY KEY, body
-bytea)`, stored exactly as a user table of that shape: the leaf, interior and overflow page
-formats, the split and merge contract, per-page checksums, and in an encrypted file the bound
-pointers, all as they are today. The meta's `root_page` names the tree's root node (`page_type` 2
+The catalog becomes a built-in table tree with a fixed, unstored shape: the record key is the
+entry's key of §3.2, used as it is (it is already self-delimiting and ordered, so it is not wrapped
+in a `bytea` key encoding), and the record has one value column, `body bytea NOT NULL`. It is stored
+exactly as a user table of that shape (§7 decision 2): the leaf, interior and overflow page
+formats, the split and merge contract, the compression and externalization planner, per-page
+checksums, and in an encrypted file the bound pointers, all as they are today. It has no trained
+symbol table and no collation. The meta's `root_page` names the tree's root node (`page_type` 2
 or 3) instead of a chain head. `page_type 1` and the v48 `continued` flag retire: an entry too
 large for a leaf record is an ordinary external value on an overflow chain
 ([large-values.md](large-values.md)).
@@ -95,6 +98,7 @@ minus the fields its key now carries.
 
 | group | key after the group byte | body |
 |---|---|---|
+| 0 database | nothing | empty |
 | 1 composite type | name | as today |
 | 2 sequence | name | as today, `last_value` and `is_called` included |
 | 3 collation reference | name | as today |
@@ -102,6 +106,17 @@ minus the fields its key now carries.
 | 5 table state | table name | `root_data_page`, `row_count`, then one `index_root_page` per index in the definition's index order (each pointer with its tag in an encrypted file) |
 | 6 statistics | table name, `column_ordinal`, `stats_kind`, `item_ordinal` | as today |
 | 7 view | name | as today |
+
+**The database entry** (§7 decision 4) is always present, from the image `create` writes onward. Its
+key is the single byte `00` and its body is empty; a missing database entry, a second key in group
+0, or a non-empty body is `XX001`. It describes no object. It is there so that the catalog tree
+always has an entry: the tree is never empty, its root is always a page, the meta's `root_page`
+keeps its bound (`first_body ≤ root_page < page_count`), and no leaf is ever empty, the catalog's
+root included. A later format version may give it a body.
+
+**Definition and state pair exactly** (§7 decision 1). Every group-4 entry has one group-5 entry
+with the same name and the reverse, and the state entry holds exactly as many index roots as the
+definition has indexes. Anything else is `XX001` at open.
 
 The group byte comes first so that all state entries are adjacent. A state entry is 12 bytes, 4 more
 per index, plus its name, so one 8 KiB leaf holds the state of a few hundred tables, and a commit that touches
@@ -124,8 +139,16 @@ After the table and index trees are allocated (their roots are then known), the 
 Step 2 is the normative rule: which entries are written is a pure function of the two snapshots, so
 every core produces the same tree. Step 1 is machinery. A core may track dirty objects, compare
 in-memory identity, or encode everything, provided it never puts an entry whose bytes are
-unchanged. Dirty tracking is what removes the encoding cost of §2; the working snapshot already
+unchanged, with the one exception below. Dirty tracking is what removes the encoding cost of §2; the working snapshot already
 knows which tables a statement wrote and whether DDL or `ANALYZE` ran.
+
+**The relaxed-batch put** (§7 decision 3). Under `synchronous = off` a batch is open while its
+pending set is non-empty, so a relaxed commit must write at least one page
+([deferred-interior.md](deferred-interior.md) §9.4). A relaxed commit in which no tree has a dirty
+node after step 2, the catalog tree included, puts the database entry with its unchanged body. That
+is an ordinary put: it copies the path to the tree's leftmost leaf and nothing else, so it deletes
+nothing, moves no entry between leaves, and the leaf is written with the bytes it had. It replaces
+"a commit with no dirty tree node rewrites the catalog" (format.md *Deferral*).
 
 The catalog-keep rule and the per-process `cat` state (format.md *Deferral*) are deleted. A process
 that loads a generation no longer rewrites the catalog on its next commit, because the committed
@@ -141,8 +164,8 @@ entries are whatever the tree holds.
   ([incremental-reclaim.md](incremental-reclaim.md) §3.1 item 2).
 - **Open.** The loader walks the tree instead of a chain and reads the same bytes. Entry order
   within a group is still ascending name order, so the load passes keep their shape.
-- **Empty database.** `root_page = 0`, as `root_data_page = 0` for an empty table; the image is the
-  two meta pages. Today it carries one empty catalog page.
+- **Empty database.** Three pages, as today: the two meta pages and one catalog leaf holding the
+  database entry, where today there is one empty catalog page.
 - **Page service.** The delta check that requires the catalog root in every manifest
   ([../pageservice/README.md](../pageservice/README.md) §3.5) is dropped, as the manifest rule
   already was for owners in v53.
@@ -198,20 +221,44 @@ leaves instead of the whole catalog; DDL writes the leaves its entries fall in.
 - **Open still reads the whole catalog.** Loading statistics lazily becomes possible with keyed
   entries; it is not part of this proposal.
 
-## 7. Decisions needed
+## 7. Decisions (2026-11-21)
 
-1. **The split of state from definition** (§3.2). Without it a hot `INSERT` rewrites the table's
-   whole definition entry, and its overflow chain when the definition is large. Recommended.
-2. **The container**: a two-column table tree, as proposed, or a key-only index tree with the body
-   appended to the key. The table tree gives large entries overflow chains for free; the index
-   tree has a smaller leaf format but caps an entry at one page.
-3. **The relaxed-batch rule "a commit with no dirty tree node rewrites the catalog"** (format.md
-   *Deferral*). It is still reachable: the simulator produced it twice (§9.3). The prototype rewrites
-   the leaf holding the tree's first entry, which needs a normative form.
-4. **The empty catalog.** The prototype uses `root_page = 0`, and that is the one case rule 3 cannot
-   serve: a relaxed commit of a domain whose catalog is empty has no page to write (§9.3). Keeping one
-   empty leaf as the root of an empty catalog removes the case, keeps the meta's root bound, and keeps
-   an empty database at three pages. Recommended over `root_page = 0`.
+Four questions were open when the prototype was written. They are decided as follows; §3 is written
+to these decisions.
+
+1. **Table state is split from the table definition.** A table has a group-4 definition entry and a
+   group-5 state entry (§3.2). Without the split a hot `INSERT` rewrites the table's whole
+   definition, and its overflow chain when the definition is large; with it the prototype's
+   state-changing lanes write one catalog leaf (§9.2). The cost is a pairing rule checked at open.
+   A sequence is not split: its entry is small and `nextval` already measures the same as an
+   `UPDATE` (§9.2). The statistics `stale` bit stays in the summary entry.
+2. **The container is a table tree with one value column, not a key-only index tree.** A key-only
+   tree needs every entry to fit a node, and an entry that fits a leaf can still fail when it is
+   copied up as a separator (format.md *Record*). Catalog entries already exceed a page: that is why
+   v48 added the `continued` flag. An index tree would bring back the `0A000` that v48 removed or
+   need a continuation scheme of its own; the table tree gives large bodies the ordinary overflow
+   chain. Two costs are accepted. Large bodies are LZ4-compressed by the ordinary planner, which is
+   already byte-pinned. And because the body column can hold overflow pointers, the orphan walk
+   reads each replaced catalog leaf, as it does for any table with a `text` column (the 9 to 24 µs
+   on `nextval` in §9.2).
+3. **The relaxed-batch rule stays, as a put of the database entry** (§3.3). The rule is still needed:
+   a commit can reach a domain it changed nothing in, and such a commit has no dirty page; the
+   simulator reached it twice (§9.3). Making a no-change commit write nothing
+   would remove the rule, but that changes the batch protocol of
+   [validated-cow.md](validated-cow.md) §4 and the page service, and is not part of this proposal.
+   Writing the root fresh was the alternative; it needs a way to write a clean node, which the Go
+   core's tree does not have, and an exception to the retention rule for an interior root. A put
+   needs neither. The prototype
+   first deleted and re-put the tree's first entry, which can merge and re-split leaves; the rule is
+   a put alone for that reason.
+4. **The catalog is never empty: it always holds the database entry** (§3.2). `root_page = 0` was
+   rejected: it weakens the meta's root bound, and it is the one case decision 3 cannot serve, since
+   a relaxed commit of a domain with an empty catalog has no page to write (the simulator's
+   `service-attachments-5`). An empty leaf as the root, this document's earlier recommendation, was
+   rejected on reading format.md *Fan-out*: "no committed leaf is empty" is an invariant of the
+   split and merge contract, and an exception for one root would touch the insert, delete,
+   root-collapse, serialize and load paths of every core. The database entry needs no tree change.
+   With it the prototype passes that trace and five tests that failed before (§9.3).
 
 ## 8. Sequencing
 
@@ -230,14 +277,16 @@ Each step is testable on its own:
 
 `impl/go/catalog_tree.go`, on with `JED_CATALOG_TREE=1`. It shares `format_version` with the chain
 layout, so a file written with the switch on opens only with it on. With the switch off the core is
-unchanged, apart from §9.4.
+unchanged, apart from §9.4. After §7 was decided the prototype was brought to decisions 3 and 4 (the
+database entry, and its put on a relaxed commit that would write nothing); §9.3 gives both runs.
 
 ### 9.1 What it does
 
 - The tree is one more store of the snapshot, under a key no table can take, with one `bytea` value
   column. The snapshot's clone, publish, residency flip, reachability walk, orphan walk and page
   unassignment already iterate the stores, so they cover it with no change.
-- A body is the chain layout's entry, kind byte included. A table definition carries zero roots and
+- The database entry is as §3.2 has it.
+- Every other body is the chain layout's entry, kind byte included. A table definition carries zero roots and
   a zero row count; the state entry holds the real ones. This is not §3.2's byte layout (which drops
   the fields); it measures the same thing and keeps the existing decoders.
 - The commit follows §3.3. Change detection is by identity: catalog objects are never mutated in
@@ -281,18 +330,21 @@ unchanged, apart from §9.4.
 
 - **The Go suite, switch off:** 1,103 tests, one failure, `TestPageServiceEndpointPath`, which also
   fails on the unmodified tree on this machine (a socket path length).
-- **The Go suite, switch and verify on:** it runs to the end with no missed-entry panic; 32 tests
+- **The Go suite, switch and verify on:** it runs to the end with no missed-entry panic; 27 tests
   fail. 21 read or compare fixtures in the chain layout (the goldens, the integrity fixtures, the
-  Ruby-written histories). 6 expect one catalog page in an empty database or craft a meta around it;
-  not every one was traced to that cause. 2 expect no leaf in the pool after open, and the catalog's
-  leaves are now there. 1 expects the finding kind `catalog_page_corrupt` where the tree walk reports
-  `page_corrupt`. 1 is the trailing-truncation gap below. 1 is the socket-path test.
+  Ruby-written histories). 2 expect no leaf in the pool after open, and the catalog's leaves are now
+  there. 1 expects the finding kind `catalog_page_corrupt` where the tree walk reports
+  `page_corrupt`. 1 is the trailing-truncation gap below. 1 is the socket-path test. 1
+  (`TestStorageLimitOptionsAndGauge`) was not traced. Before the database entry, with
+  `root_page = 0` for an empty catalog, 32 failed: the same 27 and five that build or expect an empty
+  database's catalog page.
 - **The simulator, Go core:** `sim:sweep 1..20 all go`, 440 traces. Switch off, all pass. Switch and
-  verify on, 400 pass. 39 fail at the `replay` step of the two encryption profiles, in the harness's
-  page classifier, which follows the catalog as a chain. 1 fails the durability oracle
-  (`service-attachments-5`): a relaxed commit of a domain with an empty catalog writes no page
-  (§7 decisions 3 and 4). An earlier run failed `relaxed-16` the same way with a non-empty catalog,
-  which the leaf rewrite fixed.
+  verify on, 400 pass and 40 fail, every one at the `replay` step of the encryption profiles, in the
+  harness's page classifier, which follows the catalog as a chain. No oracle fails. Before the
+  database entry 39 failed there and `service-attachments-5` failed the durability oracle: a relaxed
+  commit of a domain with an empty catalog wrote no page. That trace now passes; `encryption-3`
+  joined the classifier failures because its empty catalog now has a page to classify. An earlier
+  run failed `relaxed-16` the same way with a non-empty catalog, which the rule of decision 3 fixed.
 - **Not run:** Rust, TypeScript, the Ruby image checker, the conformance corpus outside the Go
   suite, the page-service process corpus, the race detector, `mise run ci`.
 
@@ -311,7 +363,6 @@ TypeScript cores were not checked for the same copy.
   catalog's changed keys before allocation and fills the bodies in after.
 - **The migration rule does not move a catalog tree page**, so one at the top of the file blocks
   trailing truncation (`TestTrailingTruncationWaitsForTheFlushUnderSynchronousOff`).
-- **The empty catalog** under a relaxed batch (§7 decision 4).
 - **The page-service delta check** still requires the catalog root in every manifest, and the
   simulator's encrypted `replay` classifier still expects a chain.
 - **State is encoded for every table on every commit**: cheap per table, but linear in the table
