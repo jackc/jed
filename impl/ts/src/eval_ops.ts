@@ -611,36 +611,49 @@ export function* evalSubscriptSteps(
   if (base.kind !== "array") throw typeError("internal: subscript on a non-array value");
   if (e.isSlice) {
     // Per-dimension (lower, upper); a scalar index i becomes 1:i (PG), an omitted bound defers to
-    // the array's own bound (null lo/hi). A NULL bound → NULL.
+    // the array's own bound (null lo/hi). Every bound is evaluated, then a NULL one → NULL (as PG;
+    // a NULL array alone skips them).
     const los: (bigint | null)[] = [];
     const his: (bigint | null)[] = [];
+    let anyNull = false;
     for (const s of e.subscripts) {
       if (!s.isSlice) {
         const v = yield* evalExprSteps(s.index, row, env, m);
-        if (v.kind === "null") return nullValue();
+        if (v.kind === "null") {
+          anyNull = true;
+          continue;
+        }
         if (v.kind !== "int") throw typeError("internal: non-integer array subscript");
         los.push(1n); // scalar i → 1:i
         his.push(v.int);
       } else {
         const lo = yield* evalOptBoundSteps(s.lower, row, env, m);
-        if (lo === "null") return nullValue();
         const hi = yield* evalOptBoundSteps(s.upper, row, env, m);
-        if (hi === "null") return nullValue();
+        if (lo === "null" || hi === "null") {
+          anyNull = true;
+          continue;
+        }
         los.push(lo);
         his.push(hi);
       }
     }
+    if (anyNull) return nullValue();
     return arrayGetSlice(base, los, his);
   }
-  // Element access: every spec is an index.
+  // Element access: every spec is an index, each evaluated before a NULL one yields NULL.
   const idxs: bigint[] = [];
+  let anyNull = false;
   for (const s of e.subscripts) {
     if (s.isSlice) throw typeError("internal: slice spec in element access");
     const v = yield* evalExprSteps(s.index, row, env, m);
-    if (v.kind === "null") return nullValue();
+    if (v.kind === "null") {
+      anyNull = true;
+      continue;
+    }
     if (v.kind !== "int") throw typeError("internal: non-integer array subscript");
     idxs.push(v.int);
   }
+  if (anyNull) return nullValue();
   return arrayGetElement(base, idxs);
 }
 

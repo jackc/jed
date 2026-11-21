@@ -675,54 +675,54 @@ func evalSubscript(e *rExpr, row storedRow, env *evalEnv, m *costMeter) (Value, 
 	a := base.arrayVal()
 	if e.isSlice {
 		// Per-dimension (lower, upper); a scalar index i becomes 1:i (PG), an omitted bound defers
-		// to the array's own bound. A NULL bound → NULL. A nil lo/hi means "defer to the array bound".
+		// to the array's own bound. Every bound is evaluated, then a NULL one → NULL (as PG; a NULL
+		// array alone skips them). A nil lo/hi means "defer to the array bound".
 		los := make([]*int64, len(e.subs))
 		his := make([]*int64, len(e.subs))
+		anyNull := false
 		for i, sp := range e.subs {
 			if !sp.isSlice {
 				v, err := sp.index.eval(row, env, m)
 				if err != nil {
 					return Value{}, err
 				}
-				if v.kind == ValNull {
-					return NullValue(), nil
-				}
+				anyNull = anyNull || v.kind == ValNull
 				one := int64(1)
 				iv := v.num
 				los[i] = &one // scalar i → 1:i
 				his[i] = &iv
 			} else {
-				lo, isNull, err := evalOptBound(sp.lower, row, env, m)
+				lo, loNull, err := evalOptBound(sp.lower, row, env, m)
 				if err != nil {
 					return Value{}, err
 				}
-				if isNull {
-					return NullValue(), nil
-				}
-				hi, isNull, err := evalOptBound(sp.upper, row, env, m)
+				hi, hiNull, err := evalOptBound(sp.upper, row, env, m)
 				if err != nil {
 					return Value{}, err
 				}
-				if isNull {
-					return NullValue(), nil
-				}
+				anyNull = anyNull || loNull || hiNull
 				los[i] = lo
 				his[i] = hi
 			}
 		}
+		if anyNull {
+			return NullValue(), nil
+		}
 		return arrayGetSlice(a, los, his), nil
 	}
-	// Element access: every spec is an index.
+	// Element access: every spec is an index, each evaluated before a NULL one yields NULL.
 	idxs := make([]int64, len(e.subs))
+	anyNull := false
 	for i, sp := range e.subs {
 		v, err := sp.index.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
 		}
-		if v.kind == ValNull {
-			return NullValue(), nil
-		}
+		anyNull = anyNull || v.kind == ValNull
 		idxs[i] = v.num
+	}
+	if anyNull {
+		return NullValue(), nil
 	}
 	return arrayGetElement(a, idxs), nil
 }
@@ -2310,19 +2310,25 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return BoolValue(matched != e.negated), nil
 	case reRegexFunc:
 		m.Charge(costs.OperatorEval)
-		// STRICT: evaluate the args; any NULL short-circuits to NULL (regex.md §8). The SIMILAR
-		// substring short-circuits only on a NULL constant and otherwise evaluates every argument
-		// first, so a NULL subject does not hide a bad escape (regex.md §8f.3).
+		// STRICT: evaluate every arg, then any NULL yields NULL (regex.md §8). The SIMILAR substring
+		// yields NULL early only for a NULL constant and otherwise runs its checks first, so a NULL
+		// subject does not hide a bad escape (regex.md §8f.3).
 		vals := make([]Value, len(e.sargs))
+		nullOut := false
 		for i, a := range e.sargs {
 			v, err := a.eval(row, env, m)
 			if err != nil {
 				return Value{}, err
 			}
-			if v.kind == ValNull && (e.rxFunc != rxSimilarSubstring || a.kind == reConstNull) {
-				return NullValue(), nil
+			if e.rxFunc == rxSimilarSubstring {
+				nullOut = nullOut || a.kind == reConstNull
+			} else {
+				nullOut = nullOut || v.kind == ValNull
 			}
 			vals[i] = v
+		}
+		if nullOut {
+			return NullValue(), nil
 		}
 		if e.rxFunc == rxSimilarSubstring {
 			return similarSubstring(e, vals, m)
@@ -2895,18 +2901,20 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// replay skips it.
 		out, ok, err := env.hostBatch.take(e)
 		if !ok {
-			// STRICT: a NULL argument short-circuits to NULL before the kernel runs (§4.2), so the
-			// kernel never sees a NULL — exactly like the built-in scalar-function arm.
+			// STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
+			// (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
 			hvals := make([]Value, 0, len(e.sargs))
+			anyNull := false
 			for _, a := range e.sargs {
 				v, err := a.eval(row, env, m)
 				if err != nil {
 					return Value{}, err
 				}
-				if v.kind == ValNull {
-					return NullValue(), nil // NULL propagates
-				}
+				anyNull = anyNull || v.kind == ValNull
 				hvals = append(hvals, v)
+			}
+			if anyNull {
+				return NullValue(), nil // NULL propagates
 			}
 			out, err = hf.callOne(hvals)
 		}
@@ -2934,7 +2942,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// One operator_eval per call (the uniform weight); arguments charge their own.
 		m.Charge(costs.OperatorEval)
 		// quote_nullable is the one NON-STRICT scalar function: a NULL argument yields the text
-		// 'NULL', not a propagated NULL, so it runs before the strict short-circuit loop below
+		// 'NULL', not a propagated NULL, so it runs before the strict NULL check below
 		// (string-functions.md §3).
 		if e.sfunc == sfQuoteNullable {
 			v, err := e.sargs[0].eval(row, env, m)
@@ -2948,16 +2956,20 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// A growth kernel: quoting doubles every quote (cost.md §8.1).
 			return growthResult(m, e.sargs, out)
 		}
+		// STRICT, but every argument is evaluated first, left to right: a NULL argument never skips
+		// a later one's charges or errors (functions.md §3, cost.md §3).
 		vals := make([]Value, 0, len(e.sargs))
+		anyNull := false
 		for _, a := range e.sargs {
 			v, err := a.eval(row, env, m)
 			if err != nil {
 				return Value{}, err
 			}
-			if v.kind == ValNull {
-				return NullValue(), nil // NULL propagates
-			}
+			anyNull = anyNull || v.kind == ValNull
 			vals = append(vals, v)
+		}
+		if anyNull {
+			return NullValue(), nil // NULL propagates
 		}
 		switch e.sfunc {
 		case sfAbs:
@@ -4181,18 +4193,25 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	case reJsonObject:
 		// json_object / jsonb_object (json-sql-functions.md §2): build an object from text array(s).
 		m.Charge(costs.OperatorEval)
-		// STRICT: a NULL whole-array argument → SQL NULL.
+		// STRICT: a NULL whole-array argument → SQL NULL, once every argument is evaluated
+		// (functions.md §3: a strict call evaluates all its arguments).
 		arrays := make([][]*string, 0, len(e.sargs))
 		vals := make([]Value, 0, len(e.sargs))
 		dims := make([]int, 0, len(e.sargs)) // each argument's dimensionality (ndim)
+		args := make([]Value, 0, len(e.sargs))
+		anyNull := false
 		for _, a := range e.sargs {
 			v, err := a.eval(row, env, m)
 			if err != nil {
 				return Value{}, err
 			}
-			if v.IsNull() {
-				return NullValue(), nil
-			}
+			anyNull = anyNull || v.IsNull()
+			args = append(args, v)
+		}
+		if anyNull {
+			return NullValue(), nil
+		}
+		for _, v := range args {
 			arrays = append(arrays, valueToOptTextArray(v))
 			vals = append(vals, v)
 			dims = append(dims, len(v.arrayVal().Dims))
@@ -4619,20 +4638,17 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return quantifiedMembership(e.op, e.quantAll, e.rowWise, lv, av, e.collation, m)
 	case reWidthBucketArray:
 		// width_bucket(operand, thresholds) (array-functions.md §14): strict like a scalar function —
-		// a NULL operand short-circuits before the thresholds are evaluated.
+		// both operands are evaluated, then either one NULL yields NULL.
 		m.Charge(costs.OperatorEval)
 		ov, err := e.lhs.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
 		}
-		if ov.kind == ValNull {
-			return NullValue(), nil
-		}
 		tv, err := e.rhs.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
 		}
-		if tv.kind == ValNull {
+		if ov.kind == ValNull || tv.kind == ValNull {
 			return NullValue(), nil
 		}
 		return widthBucketArray(ov, tv, e.collation, m)

@@ -112,6 +112,20 @@ the `null` field:
   circuiting the two NULL cases (both-NULL → "same", one-NULL → "distinct") and otherwise
   deferring to three-valued `=`, which is definite when neither side is NULL.
 
+**Decision — a strict call evaluates every argument.** A `propagates` operator or strict function
+evaluates all of its arguments, left to right, and only then yields NULL if any of them is NULL. A
+NULL argument never skips a later one, so the later argument's errors are raised and its cost is
+charged ([cost.md](cost.md) §3): `lpad(n, 1 / z)` with `n` NULL and `z` zero is `22012`, the same
+as with the arguments swapped. This matches PostgreSQL whenever the NULL comes from a row. It covers
+built-in and host scalar functions ([extensibility.md](extensibility.md) §4.2), `width_bucket`, the
+regex functions and array subscripts ([array.md](array.md) §6). The only skipping forms are the ones
+[cost.md](cost.md) §3 sanctions (`AND`/`OR`, `CASE`, `COALESCE`), plus a NULL array base, which skips
+its subscripts as in PostgreSQL. The non-strict functions (`none`) see every argument anyway.
+
+*PG divergence:* PostgreSQL's planner folds a strict call with a constant NULL argument to NULL
+without evaluating the other arguments, so `NULL::i32 + 1 / z` is NULL there and `22012` in jed.
+jed has no such fold (`expr/strict_call_evaluates_all_arguments.test`, override ledger).
+
 ## 4. Operand resolution by reference, not duplication
 
 A single comparison operator accepts many operand pairs: `i16 = i64`, `i32 < i16`,

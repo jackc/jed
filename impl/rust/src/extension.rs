@@ -13,8 +13,8 @@
 //     function makes the dependent index unusable (skipped for reads, refused for writes), never a
 //     silent stale-key read. A function that is only ever used in ad-hoc queries needs neither
 //     `component_id` nor a bumped version.
-//   * STRICT — a NULL argument short-circuits to a NULL result before the kernel runs (§4.2); the
-//     kernel never sees a NULL. Non-strict host functions are a follow-on.
+//   * STRICT — a NULL argument yields NULL without running the kernel, after every argument is
+//     evaluated (§4.2); the kernel never sees a NULL. Non-strict host functions are a follow-on.
 //   * EXACT scalar signatures — `(name, [ScalarType]) → ScalarType`. Overload resolution matches the
 //     resolved argument scalar types exactly; no implicit promotion (a promotion/family-pattern
 //     signature is a follow-on). A built-in overload always wins over a host one (§4.2).

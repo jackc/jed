@@ -308,7 +308,9 @@ slice the whole access is a **slice** (result = the array type); otherwise it is
   fewer or more subscripts yield NULL (`a[i]` on a 2-D value is NULL; `a[i][j]` reads the element).
 - **Out-of-bounds or NULL subscript → NULL, never an error** (PG; a documented divergence from the
   SQL standard, which mandates a data exception — §10.4). `a[100]` is NULL; `a[NULL]` is NULL. A
-  subscript of a NULL array is NULL. The result type is the element type.
+  subscript of a NULL array is NULL. The result type is the element type. Every subscript is
+  evaluated before a NULL one yields NULL, so `a[NULL][1 / 0]` is `22012`; only a NULL array skips its
+  subscripts (both as PostgreSQL; [functions.md](functions.md) §3).
 - **Subscripting a non-array base is `42804`** (`cannot subscript a non-array`), at resolve time.
 - **Slices `a[m:n]`** return a sub-array, **renumbered to lower bound 1 on every dimension** (PG
   `array_get_slice`). The requested range is clamped to each dimension's `[lb,ub]`; an empty (or

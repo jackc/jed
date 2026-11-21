@@ -997,9 +997,9 @@ resolves to a dedicated `WidthBucketArray` node carrying the comparison collatio
 
 ### 14.1 Semantics — ported from `width_bucket_array`
 
-1. **Strict.** A NULL operand or a NULL array yields NULL. Like every jed scalar function, the
-   operand is evaluated first and a NULL short-circuits before the thresholds are evaluated (so a NULL
-   operand never reaches the element checks below).
+1. **Strict.** A NULL operand or a NULL array yields NULL. Like every jed scalar function, both are
+   evaluated first, operand then thresholds ([functions.md](functions.md) §3), and if either is NULL
+   the result is NULL before the element checks below.
 2. **Shape and NULL checks, in PG's order, before any search.** A multidimensional thresholds array is
    **`2202E`** (*"thresholds must be one-dimensional array"*); then a NULL element is **`22004`**
    (*"thresholds array must not contain NULLs"*). The empty array (`ndim 0`) is fine and yields `0`.

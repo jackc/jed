@@ -2213,3 +2213,17 @@ reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the ri
 file = "expr/array_containment_literal_side.test"
 sql = "SELECT ARRAY[2] && xs FROM lit_side"
 reason = "jed: a left-hand bare ARRAY[…] is i64[] and is not adapted to the right i32[] operand (42883; array-functions.md §10.2, a pin marked artifact). PostgreSQL types the literal int4[], matching the int4[] column."
+
+# --- expr/strict_call_evaluates_all_arguments.test: a strict call evaluates every argument before a
+# NULL one yields NULL (functions.md §3, a decision). PostgreSQL agrees when the NULL comes from a
+# row; when it is a constant, PG's planner folds the whole call to NULL (eval_const_expressions) and
+# never evaluates the other arguments. jed has no such fold, so a later argument's error still raises.
+[[override]]
+file = "expr/strict_call_evaluates_all_arguments.test"
+sql = "SELECT NULL::i32 + 1 / z FROM t WHERE id = 1"
+reason = "jed evaluates every operand of a strict operator, so 1 / z raises 22012 (functions.md §3, cost.md §3). PostgreSQL's planner folds a strict call with a constant NULL argument to NULL without evaluating the rest."
+
+[[override]]
+file = "expr/strict_call_evaluates_all_arguments.test"
+sql = "SELECT lpad(NULL::text, 1 / z) FROM t WHERE id = 1"
+reason = "jed evaluates every argument of a strict function, so 1 / z raises 22012 (functions.md §3, cost.md §3). PostgreSQL's planner folds a strict call with a constant NULL argument to NULL without evaluating the rest."

@@ -572,12 +572,16 @@ function collectOperands(
   strict: boolean,
 ): EvalResult<Value[] | null> {
   const values: Value[] = [];
-  const pending = appendOperands(args, row, env, m, strict, values);
-  return pending === null
-    ? null
-    : pending === undefined
-      ? values
-      : resumeOperands(args, row, env, m, strict, values, pending);
+  const pending = appendOperands(args, row, env, m, values);
+  return pending === undefined
+    ? strictResult(values, strict)
+    : resumeOperands(args, row, env, m, strict, values, pending);
+}
+
+// A strict call evaluates every operand, left to right, and only then yields NULL for a NULL one:
+// a NULL argument never skips a later one's charges or errors (functions.md §3, cost.md §3).
+function strictResult(values: Value[], strict: boolean): Value[] | null {
+  return strict && values.some((v) => v.kind === "null") ? null : values;
 }
 
 // The filled prefix is also the next argument index. This one loop continues after every
@@ -587,13 +591,11 @@ function appendOperands(
   row: Row,
   env: EvalEnv,
   m: Meter,
-  strict: boolean,
   values: Value[],
-): Steps<Value> | null | undefined {
+): Steps<Value> | undefined {
   while (values.length < args.length) {
     const value = evalExprMaybeSteps(args[values.length]!, row, env, m);
     if (isPendingEval(value)) return value;
-    if (strict && value.kind === "null") return null;
     values.push(value);
   }
 }
@@ -608,12 +610,9 @@ function* resumeOperands(
   pending: Steps<Value>,
 ): Steps<Value[] | null> {
   for (;;) {
-    const value = yield* pending;
-    if (strict && value.kind === "null") return null;
-    values.push(value);
-    const next = appendOperands(args, row, env, m, strict, values);
-    if (next === null) return null;
-    if (next === undefined) return values;
+    values.push(yield* pending);
+    const next = appendOperands(args, row, env, m, values);
+    if (next === undefined) return strictResult(values, strict);
     pending = next;
   }
 }
@@ -1652,16 +1651,16 @@ function* evalRegexFuncNodeSteps(
   m: Meter,
 ): Steps<Value> {
   m.charge(COSTS.operatorEval);
-  // STRICT: evaluate the args; any NULL short-circuits to NULL (regex.md §8). The SIMILAR substring
-  // short-circuits only on a NULL constant and otherwise evaluates every argument first, so a NULL
+  // STRICT: evaluate every arg, then any NULL yields NULL (regex.md §8). The SIMILAR substring
+  // yields NULL early only for a NULL constant and otherwise runs its checks first, so a NULL
   // subject does not hide a bad escape (regex.md §8f.3).
   const vals: Value[] = [];
-  for (const a of e.args) {
-    const v = yield* evalExprSteps(a, row, env, m);
-    if (v.kind === "null" && (e.func !== "similar_substring" || a.kind === "constNull"))
-      return nullValue();
-    vals.push(v);
-  }
+  for (const a of e.args) vals.push(yield* evalExprSteps(a, row, env, m));
+  const nullOut =
+    e.func === "similar_substring"
+      ? e.args.some((a) => a.kind === "constNull")
+      : vals.some((v) => v.kind === "null");
+  if (nullOut) return nullValue();
   if (e.func === "similar_substring") return similarSubstring(e, vals, m);
   const text = (v: Value): string => {
     if (v.kind !== "text") throw new Error("unreachable: resolver requires text regexp_* operands");
@@ -2067,14 +2066,11 @@ function* evalHostFuncNodeSteps(e: Of<"hostFunc">, row: Row, env: EvalEnv, m: Me
   const outcome = env.hostBatch?.take(e);
   let out: Value;
   if (outcome === undefined) {
-    // STRICT: a NULL argument short-circuits to NULL before the kernel runs (§4.2), so the
-    // kernel never sees a NULL — exactly like the built-in scalar-function arm.
+    // STRICT: every argument is evaluated, then a NULL one yields NULL before the kernel runs
+    // (§4.2), so the kernel never sees a NULL — exactly like the built-in scalar-function arm.
     const hvals: Value[] = [];
-    for (const a of e.args) {
-      const v = yield* evalExprSteps(a, row, env, m);
-      if (v.kind === "null") return nullValue(); // NULL propagates
-      hvals.push(v);
-    }
+    for (const a of e.args) hvals.push(yield* evalExprSteps(a, row, env, m));
+    if (hvals.some((v) => v.kind === "null")) return nullValue(); // NULL propagates
     out = hf.callOne(hvals);
   } else if ("error" in outcome) throw outcome.error;
   else out = outcome.value;
@@ -2108,7 +2104,7 @@ function evalScalarFuncNode(
 
 function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Meter): Value {
   // quote_nullable is the one NON-STRICT scalar function: a NULL argument yields the text
-  // 'NULL', not a propagated NULL, so it runs before the strict short-circuit loop below
+  // 'NULL', not a propagated NULL, so it runs before the strict NULL check below
   // (string-functions.md §3).
   if (e.func === "quote_nullable") {
     const v = vals[0]!;
@@ -3190,12 +3186,14 @@ function* evalJsonObjectFromArraysNodeSteps(
 ): Steps<Value> {
   // json_object / jsonb_object (json-sql-functions.md §2): build an object from text array(s).
   m.charge(COSTS.operatorEval);
-  // STRICT: a NULL whole-array argument → SQL NULL.
+  // STRICT: a NULL whole-array argument → SQL NULL, once every argument is evaluated
+  // (functions.md §3: a strict call evaluates all its arguments).
+  const vals: Value[] = [];
+  for (const a of e.args) vals.push(yield* evalExprSteps(a, row, env, m));
+  if (vals.some((v) => v.kind === "null")) return nullValue();
   const arrays: (string | null)[][] = [];
   const dims: number[][] = []; // each argument's shape — the pairing rules depend on it (below)
-  for (const a of e.args) {
-    const v = yield* evalExprSteps(a, row, env, m);
-    if (v.kind === "null") return nullValue();
+  for (const v of vals) {
     if (v.kind === "array") dims.push(v.dims);
     arrays.push(valueToOptTextArray(v));
   }
@@ -3453,12 +3451,11 @@ function* evalWidthBucketArrayNodeSteps(
   m: Meter,
 ): Steps<Value> {
   // width_bucket(operand, thresholds) (array-functions.md §14): strict like a scalar function —
-  // a NULL operand short-circuits before the thresholds are evaluated.
+  // both operands are evaluated, then either one NULL yields NULL.
   m.charge(COSTS.operatorEval);
   const ov = yield* evalExprSteps(e.operand, row, env, m);
-  if (ov.kind === "null") return nullValue();
   const tv = yield* evalExprSteps(e.thresholds, row, env, m);
-  if (tv.kind === "null") return nullValue();
+  if (ov.kind === "null" || tv.kind === "null") return nullValue();
   return widthBucketArray(ov, tv, e.collation, m);
 }
 

@@ -181,7 +181,7 @@ test("pending binary right retains an earlier host result across success and fai
   }
 });
 
-test("strict scalar arguments stop after a pending NULL before evaluating later effects", async () => {
+test("strict scalar arguments after a pending NULL are still evaluated (functions.md §3)", async () => {
   const { env, events, deferred } = fixture();
   const expr: RExpr = {
     kind: "scalarFunc",
@@ -190,7 +190,7 @@ test("strict scalar arguments stop after a pending NULL before evaluating later 
     args: [{ kind: "constText", value: "abc" }, deferred("null", { kind: "null" }), host],
   };
   assert.deepEqual(await runAsync(evalExprSteps(expr, [], env, new Meter())), { kind: "null" });
-  assert.deepEqual(events, ["null"]);
+  assert.deepEqual(events, ["null", "host"]);
 });
 
 test("pending boolean and filter left sides preserve distinct NULL short-circuit rules", async () => {

@@ -584,39 +584,55 @@ pub(crate) fn eval_subscript(
     };
     if is_slice {
         // Per-dimension (lower, upper); a scalar index `i` becomes `1:i` (PG), an omitted bound
-        // defers to the array's own bound. A NULL bound → NULL.
+        // defers to the array's own bound. Every bound is evaluated, then a NULL one → NULL (as
+        // PG; a NULL array alone skips them).
         let mut bounds = Vec::with_capacity(subscripts.len());
+        let mut any_null = false;
         for s in subscripts {
             let b = match s {
                 RSubscript::Index(e) => match e.eval(row, env, m)? {
                     Value::Int(i) => (Some(1i64), Some(i)),
-                    Value::Null => return Ok(Value::Null),
+                    Value::Null => {
+                        any_null = true;
+                        (None, None)
+                    }
                     other => unreachable!("non-int array subscript: {other:?}"),
                 },
                 RSubscript::Slice { lower, upper } => {
                     let lo = eval_opt_bound(lower, row, env, m)?;
                     let hi = eval_opt_bound(upper, row, env, m)?;
                     match (lo, hi) {
-                        (Bound::Null, _) | (_, Bound::Null) => return Ok(Value::Null),
+                        (Bound::Null, _) | (_, Bound::Null) => {
+                            any_null = true;
+                            (None, None)
+                        }
                         (lo, hi) => (lo.value(), hi.value()),
                     }
                 }
             };
             bounds.push(b);
         }
+        if any_null {
+            return Ok(Value::Null);
+        }
         Ok(array_get_slice(&a, &bounds))
     } else {
-        // Element access: every spec is an index (a slice would have set `is_slice`).
+        // Element access: every spec is an index (a slice would have set `is_slice`), each
+        // evaluated before a NULL one yields NULL.
         let mut idxs = Vec::with_capacity(subscripts.len());
+        let mut any_null = false;
         for s in subscripts {
             let RSubscript::Index(e) = s else {
                 unreachable!("non-index subscript in element access")
             };
             match e.eval(row, env, m)? {
                 Value::Int(i) => idxs.push(i),
-                Value::Null => return Ok(Value::Null),
+                Value::Null => any_null = true,
                 other => unreachable!("non-int array subscript: {other:?}"),
             }
+        }
+        if any_null {
+            return Ok(Value::Null);
         }
         Ok(array_get_element(&a, &idxs))
     }

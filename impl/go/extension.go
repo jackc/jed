@@ -12,8 +12,8 @@ import "fmt"
 //   - Functions only (no host types, no format bump).
 //   - Ephemeral — reachable from ad-hoc queries while registered; NOT persisted (no DDL, no stored
 //     index expression). The catalog-bound, versioned form is step 4.
-//   - Strict — a NULL argument short-circuits to NULL before the kernel runs; the kernel never sees
-//     a NULL.
+//   - Strict — a NULL argument yields NULL without running the kernel (every argument is still
+//     evaluated first); the kernel never sees a NULL.
 //   - Exact scalar signatures — (name, []scalarType) → scalarType, matched by equality (no implicit
 //     promotion). A built-in overload always wins over a host one (§4.2).
 //   - Batched kernels (§4.2.1) — every host function runs through ONE column-in → column-out batch

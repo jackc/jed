@@ -138,7 +138,9 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   comparison or arithmetic node (no cast, nothing charged); a promoted *column* source of a key bound
   is converted to the key's type as § "Bounded scan / index-nested-loop" states.
 - **Eager operands, except the sanctioned short-circuits.** Both operands of every other binary
-  node (`compare`, `arith`, `distinct`, …) are **always** evaluated. A core **must not introduce**
+  node (`compare`, `arith`, `distinct`, …) are **always** evaluated, and so is every argument of a
+  function call: a strict call evaluates all its arguments before a NULL one makes the result NULL
+  (a decision, [functions.md](functions.md) §3). A core **must not introduce**
   a short-circuit anywhere this section does not sanction one: skipping an operand in one core
   would drop that core's operand evals and diverge the count. The sanctioned forms are `AND`/`OR`,
   `CASE`, and `COALESCE` (below); each fixes *which* operands run by a left-to-right rule that every

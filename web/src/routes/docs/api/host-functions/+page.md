@@ -101,8 +101,9 @@ type, a kernel, and three declarations:
 
 Two behaviors are guaranteed and free:
 
-- **Strict.** A NULL argument short-circuits to a NULL result **before the kernel runs** — the kernel
-  never sees a NULL, so it can read its arguments as concrete typed values.
+- **Strict.** A NULL argument makes the result NULL **without running the kernel** — the kernel
+  never sees a NULL, so it can read its arguments as concrete typed values. Every argument is still
+  evaluated first, as in PostgreSQL, so an error in a later argument is raised.
 - **Result-type checked.** A kernel that returns a value not matching its declared result type is
   caught (`22000`), so a misbehaving host function cannot leak a wrong-typed value into jed's strict
   type system. An integer result must also fit its declared width: a function declared to return

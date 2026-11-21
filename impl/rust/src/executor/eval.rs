@@ -930,15 +930,19 @@ impl RExpr {
             // json_object / jsonb_object (json-sql-functions.md §2): build an object from text array(s).
             RExpr::JsonObjectFromArrays { json, args } => outline(|| {
                 m.charge(COSTS.operator_eval);
-                // STRICT: a NULL whole-array argument → SQL NULL.
+                // STRICT: a NULL whole-array argument → SQL NULL, once every argument is evaluated
+                // (functions.md §3: a strict call evaluates all its arguments).
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(a.eval(row, env, m)?);
+                }
+                if vals.iter().any(|v| matches!(v, Value::Null)) {
+                    return Ok(Value::Null);
+                }
                 let mut arrays = Vec::with_capacity(args.len());
                 // Each argument's shape: (ndim, dims) — the pairing rules depend on it (below).
                 let mut dims: Vec<Vec<usize>> = Vec::with_capacity(args.len());
-                for a in args {
-                    let v = a.eval(row, env, m)?;
-                    if matches!(v, Value::Null) {
-                        return Ok(Value::Null);
-                    }
+                for v in vals {
                     if let Value::Array(arr) = &v {
                         dims.push(arr.dims.clone());
                     }
@@ -1405,18 +1409,20 @@ impl RExpr {
                 compile_charged,
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
-                // STRICT: evaluate the args; any NULL short-circuits to NULL (regex.md §8). The
-                // SIMILAR substring short-circuits only on a NULL constant and otherwise evaluates every
-                // argument first, so a NULL subject does not hide a bad escape (regex.md §8f.3).
+                // STRICT: evaluate every arg, then any NULL yields NULL (regex.md §8). The SIMILAR
+                // substring yields NULL early only for a NULL constant and otherwise runs its checks
+                // first, so a NULL subject does not hide a bad escape (regex.md §8f.3).
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    let v = a.eval(row, env, m)?;
-                    if matches!(v, Value::Null)
-                        && (*func != RegexFunc::SimilarSubstring || matches!(a, RExpr::ConstNull))
-                    {
-                        return Ok(Value::Null);
-                    }
-                    vals.push(v);
+                    vals.push(a.eval(row, env, m)?);
+                }
+                let null_out = if *func == RegexFunc::SimilarSubstring {
+                    args.iter().any(|a| matches!(a, RExpr::ConstNull))
+                } else {
+                    vals.iter().any(|v| matches!(v, Value::Null))
+                };
+                if null_out {
+                    return Ok(Value::Null);
                 }
                 if *func == RegexFunc::SimilarSubstring {
                     return similar_substring(&vals, similar.as_deref(), compile_charged, m);
@@ -2026,16 +2032,15 @@ impl RExpr {
                 let out = match env.host_batch.and_then(|b| b.take(self)) {
                     Some(outcome) => outcome?,
                     None => {
-                        // STRICT: a NULL argument short-circuits to NULL before the kernel runs
-                        // (§4.2), so the kernel never sees a NULL — exactly like the built-in
-                        // scalar-function arm.
+                        // STRICT: every argument is evaluated, then a NULL one yields NULL before
+                        // the kernel runs (§4.2), so the kernel never sees a NULL — exactly like the
+                        // built-in scalar-function arm.
                         let mut vals = Vec::with_capacity(args.len());
                         for a in args {
-                            let v = a.eval(row, env, m)?;
-                            if matches!(v, Value::Null) {
-                                return Ok(Value::Null); // NULL propagates
-                            }
-                            vals.push(v);
+                            vals.push(a.eval(row, env, m)?);
+                        }
+                        if vals.iter().any(|v| matches!(v, Value::Null)) {
+                            return Ok(Value::Null); // NULL propagates
                         }
                         hf.call_one(vals)?
                     }
@@ -2069,7 +2074,7 @@ impl RExpr {
                 m.charge(COSTS.operator_eval);
                 // quote_nullable is the one NON-STRICT scalar function (null = "none"): a NULL
                 // argument yields the text 'NULL', not a propagated NULL, so it must run before
-                // the strict short-circuit loop below (string-functions.md §3).
+                // the strict NULL check below (string-functions.md §3).
                 if matches!(func, ScalarFunc::QuoteNullable) {
                     let out = Value::Text(match args[0].eval(row, env, m)? {
                         Value::Null => "NULL".to_string(),
@@ -2082,13 +2087,14 @@ impl RExpr {
                     }
                     return Ok(out);
                 }
+                // STRICT, but every argument is evaluated first, left to right: a NULL argument
+                // never skips a later one's charges or errors (functions.md §3, cost.md §3).
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
-                    let v = a.eval(row, env, m)?;
-                    if matches!(v, Value::Null) {
-                        return Ok(Value::Null); // NULL propagates
-                    }
-                    vals.push(v);
+                    vals.push(a.eval(row, env, m)?);
+                }
+                if vals.iter().any(|v| matches!(v, Value::Null)) {
+                    return Ok(Value::Null); // NULL propagates
                 }
                 match func {
                     ScalarFunc::Abs => match &vals[0] {
@@ -3211,7 +3217,7 @@ impl RExpr {
                         Ok(out)
                     }
                     // quote_nullable is handled by the non-strict pre-check above (it returns before
-                    // the strict short-circuit loop), so it never reaches this match.
+                    // the strict NULL check), so it never reaches this match.
                     ScalarFunc::QuoteNullable => {
                         unreachable!("quote_nullable is handled by the non-strict pre-check")
                     }
@@ -3597,7 +3603,7 @@ impl RExpr {
                 quantified_membership(*op, *all, *row_wise, &lv, &av, collation.as_deref(), m)
             }),
             // `width_bucket(operand, thresholds)` (array-functions.md §14): strict like a scalar
-            // function — a NULL operand short-circuits before `thresholds` is evaluated.
+            // function — both operands are evaluated, then either one NULL yields NULL.
             RExpr::WidthBucketArray {
                 operand,
                 thresholds,
@@ -3605,11 +3611,8 @@ impl RExpr {
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 let ov = operand.eval(row, env, m)?;
-                if matches!(ov, Value::Null) {
-                    return Ok(Value::Null);
-                }
                 let tv = thresholds.eval(row, env, m)?;
-                if matches!(tv, Value::Null) {
+                if matches!(ov, Value::Null) || matches!(tv, Value::Null) {
                     return Ok(Value::Null);
                 }
                 width_bucket_array(&ov, &tv, collation.as_deref(), m)

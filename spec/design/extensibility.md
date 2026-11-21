@@ -349,7 +349,7 @@ only whether the executor prefetches does (rule 1 below).
 
 **The call.** `args` is **column-major**: `args[j][i]` is argument `j` of row `i`; every column has
 the same length `n ≥ 1`, and no value is NULL (the function is strict — a row with any NULL argument
-yields NULL and is never sent to the kernel). The kernel **appends** one result per row, in row order,
+yields NULL, after all its arguments are evaluated, and is never sent to the kernel). The kernel **appends** one result per row, in row order,
 to an output column it is handed. It returns success, or an error; **on error, the number of results
 it appended is the index of the failing row** — rows before it succeeded, and their results stand.
 This prefix rule is what keeps error ordering identical to scalar evaluation without a per-row result
@@ -377,7 +377,7 @@ wrong kind, `22003` integer out of the declared width — §4.2, as for a single
 **How the engine calls it — speculative batch, scalar replay.** Batching must not move the cost
 abort row, the error row, or any result (§4.2: "error ordering must be identical to scalar"). So the
 observable evaluation **stays the row-at-a-time evaluation**, unchanged: for every row, the call node
-charges the declared cost, guards, evaluates its arguments, short-circuits a NULL, and type-checks the
+charges the declared cost, guards, evaluates every argument, yields NULL for a NULL one, and type-checks the
 result, at exactly the points it always did. What changes is only *where the result comes from*.
 Before an evaluation site evaluates an expression over a row of a chunk it holds, it **prefetches**:
 for each eligible call node not yet covered at that row, it gathers the argument columns of the chunk
