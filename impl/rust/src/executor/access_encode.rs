@@ -4537,6 +4537,10 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         // volatile, and this slice folds none, so it must not be treated as a literal for
         // estimator selectivity nor as a one-time constant operand for a GiST/GIN index match.
         RExpr::HostFunc { .. } => false,
+        // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
+        // value per evaluation, so it is never a one-time constant: an index operand built from it
+        // would be evaluated once for the gather and again per row by the residual (gin.md §6).
+        RExpr::ScalarFunc { func, .. } if VOLATILE_SCALAR_FUNCS.contains(func) => false,
         RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)

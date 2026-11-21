@@ -35379,6 +35379,16 @@ export function rexprIsConstant(e: RExpr): boolean {
       return e.elements.every(rexprIsConstant);
     case "field":
       return rexprIsConstant(e.base);
+    case "subscript":
+      return (
+        rexprIsConstant(e.base) &&
+        e.subscripts.every((s) =>
+          s.isSlice
+            ? (s.lower === null || rexprIsConstant(s.lower)) &&
+              (s.upper === null || rexprIsConstant(s.upper))
+            : rexprIsConstant(s.index),
+        )
+      );
     case "cast":
     case "arrayCast":
     case "compositeCast":
@@ -35422,10 +35432,15 @@ export function rexprIsConstant(e: RExpr): boolean {
         e.arms.every((a) => rexprIsConstant(a.cond) && rexprIsConstant(a.result)) &&
         rexprIsConstant(e.els)
       );
+    case "scalarFunc":
+      // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
+      // value per evaluation, so it is never a one-time constant: an index operand built from it
+      // would be evaluated once for the gather and again per row by the residual (gin.md §6).
+      if (VOLATILE_SCALAR_FUNCS.has(e.func)) return false;
+      return e.args.every(rexprIsConstant);
     case "greatestLeast":
     case "nullIf":
     case "coalesce":
-    case "scalarFunc":
     case "arrayFunc":
     case "regexFunc":
     case "rangeFunc":
@@ -35447,7 +35462,7 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "widthBucketArray":
       return rexprIsConstant(e.operand) && rexprIsConstant(e.thresholds);
     default:
-      // Every leaf constant (constInt/constArray/param/…) is constant; a subscript / any other node
+      // Every leaf constant (constInt/constArray/param/…) is constant; any other node
       // is treated conservatively as non-constant (no GIN accel; the residual filter still applies).
       return e.kind === "param" || e.kind.startsWith("const");
   }

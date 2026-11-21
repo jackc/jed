@@ -556,10 +556,17 @@ relation scanned by a **`SELECT`, `UPDATE`, or `DELETE`**, if the `WHERE` AND-ch
 (exact array equality) where `col` is a GIN-indexed array column — or `col @> Q` / `Q <@ col` /
 `col ? k` / `col ?| K` / `col ?& K` / `col @? P` / `col @@ P` where `col` is a GIN-indexed `jsonb`
 column (§2.1, §2.2) — and **the
-query operand is a constant** — row-independent, built only from literals and `$N` parameters
-(`Q` an array literal, an `ARRAY[…]` constructor such as `ARRAY['a', $1]`, or a literal/`$N`-param
-`jsonb`; `c`/`k` a literal/`$N`-param scalar or key; `K` a literal or `ARRAY[…]`-constructed
-`text[]`) — the plan bounds the scan through the GIN index. A bare `$N` cannot be a whole array
+query operand is a constant** — the plan bounds the scan through the GIN index. A constant is
+built from literals and `$N` parameters by operators, casts, constructors, subscripts and built-in
+function calls (`Q` an array literal, `ARRAY['a', $1]`, `ARRAY[abs(-1)]`, `(ARRAY[1, 2])[1:1]`, or a
+literal/`$N`-param `jsonb`; `c`/`k` a scalar or key; `K` a `text[]`). It contains no column, outer
+column, subquery, statement-clock read, host function ([extensibility.md](extensibility.md) §4.2),
+or call to a built-in the catalog marks `volatile` (`nextval`, `uuidv4`, `clock_timestamp`, …).
+**Decision.** A volatile call is excluded because the bound evaluates its operand once while the
+residual filter evaluates it per row: the two would disagree, and the result and the sequence or
+entropy draws would depend on whether an index exists. With a volatile operand the predicate is a
+filter over the full scan, evaluated per row as PostgreSQL does (`query/index_volatile_operand.test`).
+B-tree bounds already take no such operand. A bare `$N` cannot be a whole array
 operand (`col @> $1`, `col ?| $1`): a bind parameter of array type is the container-parameter
 narrowing ([array.md](array.md) §4, [api.md](api.md) §5), so such a query fails before planning. **`UPDATE`/`DELETE` apply the identical bound to their target-row scan** (the gather +
 residual filter that finds the rows to rewrite/remove), so the same conjunct that bounds a

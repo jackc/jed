@@ -255,7 +255,7 @@ conservative descend predicate is exactly `range_overlaps(node_union, query)` (a
 overlap the query, and every row lies in its subtree's union, so a non-overlapping union holds no
 match — pruning is sound). This mirrors GIN shipping `@>`/`&&` first. Only the **range-operand**
 `@>` is accelerated, and only with the indexed column on the left (`col @> Q`, `Q` a constant
-range); the element overload `col @> e` (`e` of the range's element type) and `Q @> col` stay full
+range, constant as defined in [gin.md](gin.md) §6, so never one containing a volatile call); the element overload `col @> e` (`e` of the range's element type) and `Q @> col` stay full
 scans, although the table above lists the element as a sound descend. The remaining operators stay
 **full-scan** this slice and are follow-ons (§11): `<<`/`>>`/`&<`/`&>`/`-|-` need bespoke
 positional descend predicates; `<@` and `=` interact with **empty-range rows** (`empty <@ Q` and

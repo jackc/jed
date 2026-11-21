@@ -2018,6 +2018,13 @@ func rexprIsConstant(e *rExpr) bool {
 		// volatile, and this slice folds none, so it must not be treated as a literal for estimator
 		// selectivity nor as a one-time constant operand for a GiST/GIN index match.
 		return false
+	case reScalarFunc:
+		// A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
+		// value per evaluation, so it is never a one-time constant: an index operand built from it
+		// would be evaluated once for the gather and again per row by the residual (gin.md §6).
+		if slices.Contains(volatileScalarFuncs, e.sfunc) {
+			return false
+		}
 	}
 	if e.operand != nil && !rexprIsConstant(e.operand) {
 		return false
