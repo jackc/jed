@@ -137,8 +137,7 @@ Each doc explains *why* a decision was made and points at the **data** that enco
   with eviction above the block seam, the `cache_bytes` budget, and logical-cost invisibility.
 - [catalog-tree.md](catalog-tree.md) — proposal: store the catalog as a copy-on-write tree keyed by
   entry instead of one chain rewritten whole, with the measurements and the Go prototype
-  (§9); now format v56, landed in the Go and Rust cores, the Ruby reference and the goldens, with
-  TypeScript still to do.
+  (§9); now format v56, landed in all three cores, the Ruby reference and the goldens.
 - [spill.md](spill.md) — streaming + spill-to-disk operators: the `ORDER BY` external merge sort
   bounded by `work_mem`; grace-hash spill for the landed in-memory hash join, spilling hash
   aggregate, and spilling DISTINCT are follow-ons.

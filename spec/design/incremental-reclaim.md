@@ -8,7 +8,7 @@ free list holds more entries, and every older binary reads it (it only stops lis
 changed is the content of each commit's free list, which is part of the cross-core byte contract, so
 the three cores adopted it together.
 
-**Format v56** ([catalog-tree.md](catalog-tree.md); landed in the Go and Rust cores, not yet in TypeScript) makes the catalog
+**Format v56** ([catalog-tree.md](catalog-tree.md)) makes the catalog
 a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
 catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries page
 ids for the GiST and manifest pages only.

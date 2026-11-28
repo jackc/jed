@@ -478,13 +478,23 @@ test("damage after open is reported by the live-only kinds", () => {
   const kinds = (db: Database): string[] =>
     db.integrityCheck("main", { maxFindings: 0 }).findings.map((f) => f.kind);
 
-  // A padding byte of the catalog page, its CRC resealed: the chain is not the snapshot's encoding,
-  // and the commit manifest that listed the page no longer matches it.
+  // A byte inside the last entry of the catalog tree's root, its CRC resealed: the stored entries are
+  // not the snapshot's encoding, and the commit manifest that listed the page no longer matches it.
   const a = join(scratch, "live_catalog.jed");
   let db = populated(a);
   try {
     const { root } = metaOf(a, ps);
-    damage(a, ps, root, (p) => (p[ps - 1] = 0x5a), true);
+    damage(
+      a,
+      ps,
+      root,
+      (p) => {
+        let last = ps - 1;
+        while (p[last] === 0) last--;
+        p[last]! ^= 0x01;
+      },
+      true,
+    );
     const got = kinds(db);
     assert.ok(got.includes("catalog_mismatch"), got.join());
     assert.ok(got.includes("manifest_page_mismatch"), got.join());

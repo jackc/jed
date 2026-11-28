@@ -10,6 +10,7 @@
 import { NO_TAG } from "./cap.ts";
 import { engineError } from "./errors.ts";
 import { type Child, newFreshInterior, originOf, type PNode, residentRef } from "./pmap.ts";
+import { CAT_STORE_KEY } from "./catalog_tree.ts";
 import type { Snapshot } from "./snapshot.ts";
 
 export type PageRef = { page: number; tag: Uint8Array };
@@ -172,10 +173,6 @@ export class RemapState {
   }
 }
 
-// CatState is the committed catalog chain, kept so a commit whose catalog bytes are unchanged does not
-// rewrite it (§9.1 scope).
-export type CatState = { payloads: Uint8Array[]; root: PageRef };
-
 // DeferPlan is one commit's deferral decision, taken before allocation (§9.4): the entry set minus
 // every retired parent, the interiors that keep their page, and the migration page.
 export type DeferPlan = {
@@ -183,6 +180,11 @@ export type DeferPlan = {
   retain: Set<number>;
   migrate: number;
   capacity: number;
+  // The catalog tree is planned after the other trees are allocated (planCatalog; format.md
+  // *Deferral* steps 5 to 7). catPrev is the committed catalog tree's root and e0Parents the
+  // committed list's parents, for its drop rule.
+  catPrev: PNode | null;
+  e0Parents: Set<number>;
 };
 
 // DeferPass is one serialization pass's working copy of a plan. A TS pass may be undone and repeated
@@ -191,19 +193,50 @@ export type DeferPlan = {
 export type DeferPass = {
   remap: RemapState;
   retain: Set<number>;
+  migrate: number;
   capacity: number;
   retained: number;
   retainedIds: number[];
+  catPrev: PNode | null;
+  e0Parents: Set<number>;
 };
 
 export function beginPass(plan: DeferPlan): DeferPass {
   return {
     remap: plan.remap.clone(),
-    retain: plan.retain,
+    retain: new Set(plan.retain), // planCatalog adds the catalog's retained interiors to the pass
+    migrate: plan.migrate,
     capacity: plan.capacity,
     retained: 0,
     retainedIds: [],
+    catPrev: plan.catPrev,
+    e0Parents: plan.e0Parents,
   };
+}
+
+// planCatalog is deferral for the catalog tree (deferred-interior.md §9.4, catalog-tree.md §3.4). The
+// commit edits the catalog tree after the other trees are allocated, since a state entry holds their
+// roots, so it is planned then, by the same rules: a dirty catalog interior keeps its page under the
+// retention rule, and an entry of the committed list whose catalog parent the commit retires is
+// dropped. If the catalog's entries would take the list past its capacity, the catalog tree retains
+// nothing in this commit: its dirty interiors are written fresh, and the other trees keep their plan.
+export function planCatalog(pass: DeferPass, root: PNode | null): void {
+  const kept = new Set<number>();
+  const retain = new Set<number>();
+  const adds: [number, number][] = [];
+  if (root !== null) planNode(root, pass.migrate, kept, retain, adds);
+  const reached = new Set<number>();
+  if (pass.e0Parents.size > 0) visitRetired(pass.catPrev, kept, pass.e0Parents, reached);
+  const e = pass.remap.clone();
+  for (const p of reached) if (!retain.has(p)) e.dropParent(p);
+  let size = e.size;
+  for (const [p, s] of adds) if (!e.has(p, s)) size++;
+  if (size > pass.capacity) {
+    for (const p of reached) pass.remap.dropParent(p);
+    return;
+  }
+  pass.remap = e;
+  for (const p of retain) pass.retain.add(p);
 }
 
 // migrateHint is §9.6: the top page of the file when it is not free and some lower page is free.
@@ -298,14 +331,24 @@ export function planDeferral(
     if (prev === null) return null; // without the committed snapshot the drop rule cannot run: fold
     const parents = e0.parents();
     const reached = new Set<number>();
-    for (const st of prev.stores.values()) visitRetired(st.treeRoot(), kept, parents, reached);
+    for (const [key, st] of prev.stores) {
+      if (key === CAT_STORE_KEY) continue; // planCatalog runs the drop rule for the catalog tree
+      visitRetired(st.treeRoot(), kept, parents, reached);
+    }
     for (const st of prev.indexStores.values()) visitRetired(st.treeRoot(), kept, parents, reached);
     for (const p of reached) if (!retain.has(p)) e.dropParent(p);
   }
   let size = e.size;
   for (const [p, s] of adds) if (!e.has(p, s)) size++;
   if (size > cap) return null;
-  return { remap: e, retain, migrate, capacity: cap };
+  return {
+    remap: e,
+    retain,
+    migrate,
+    capacity: cap,
+    catPrev: prev?.stores.get(CAT_STORE_KEY)?.treeRoot() ?? null,
+    e0Parents: prev === null ? new Set() : e0.parents(),
+  };
 }
 
 // unstale is a copy of n's subtree in which every stale interior -- one whose page keys an entry in
@@ -335,16 +378,6 @@ export function foldSnapshot(snap: Snapshot, parents: Set<number>): void {
   const fold = (root: PNode | null): PNode | null => unstale(root, parents);
   for (const st of snap.stores.values()) st.unstale(fold);
   for (const st of snap.indexStores.values()) st.unstale(fold);
-}
-
-// hasDirtyNode reports whether any store -- a GiST leaf-key store included, whose nodes are never
-// persisted -- has a dirty tree root: the Go core's dirtyNodeCount() !== 0.
-export function hasDirtyNode(snap: Snapshot): boolean {
-  for (const st of [...snap.stores.values(), ...snap.indexStores.values()]) {
-    const r = st.treeRoot();
-    if (r !== null && r.page === 0) return true;
-  }
-  return false;
 }
 
 export { originOf };

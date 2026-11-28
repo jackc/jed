@@ -28,11 +28,10 @@ export type FreeGen = { txid: bigint; pages: number[] };
 // rebuilt at open from what the load reads anyway, and its loss (a role change, a foreign commit) only
 // leaks pages until the leak-triggered rebuild.
 export type IncrState = {
-  // known is whether catalog, gist and manifest name the committed state's catalog chain, GiST R-tree
-  // pages and manifest-overflow pages. A page client's commit leaves them unknown (the owner did not
-  // plan it); the next owner commit then leaks them.
+  // known is whether gist and manifest name the committed state's GiST R-tree pages and
+  // manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's commit
+  // leaves them unknown (the owner did not plan it); the next owner commit then leaks them.
   known: boolean;
-  catalog: number[];
   gist: number[];
   manifest: number[];
   // manifestCount is how many manifest-overflow pages the committed meta names (known or not).
@@ -58,7 +57,6 @@ export type IncrPlan = { listed: number[]; due: boolean };
 export function newIncrState(): IncrState {
   return {
     known: false,
-    catalog: [],
     gist: [],
     manifest: [],
     manifestCount: 0,
@@ -70,12 +68,11 @@ export function newIncrState(): IncrState {
   };
 }
 
-// freshImageIncr is the state of a just-created file: every body page of a fresh image is a catalog
-// page, which the first commit orphans.
-export function freshImageIncr(firstBody: number, pageCount: number): IncrState {
+// freshImageIncr is the state of a just-created file: its image holds no GiST or manifest-overflow
+// page.
+export function freshImageIncr(): IncrState {
   const inc = newIncrState();
   inc.known = true;
-  for (let p = firstBody; p < pageCount; p++) inc.catalog.push(p);
   return inc;
 }
 
@@ -164,9 +161,6 @@ export function incrOrphans(
   const inc = db.incr!;
   let all = inc.tree.slice();
   if (inc.known) {
-    // The previous catalog chain is orphaned whole unless this commit kept it unrewritten
-    // (deferred-interior.md §9.1).
-    if (!write.catalogKept) all.push(...inc.catalog);
     all.push(...inc.gist, ...inc.manifest);
   }
   all.push(...db.freeChain);
@@ -220,7 +214,6 @@ export function incrAfter(
     inc.held = pending.length === 0 ? [] : mergeSorted(inc.held, held);
   }
   if (plan.newPageCount < db.pageCount) inc.gens = trimGens(inc.gens, plan.newPageCount);
-  if (!write.catalogKept) inc.catalog = write.catalogIds;
   inc.gist = write.gistIds;
   inc.manifest = plan.manifestIds.slice();
   inc.manifestCount = inc.manifest.length;
@@ -241,7 +234,6 @@ export function incrForeign(db: Engine, free: number[], manifestPages: number): 
   }
   inc.gens = gens;
   inc.known = false;
-  inc.catalog = [];
   inc.gist = [];
   inc.manifest = [];
   inc.manifestCount = manifestPages;

@@ -195,6 +195,13 @@ function copyInterior(
   return out;
 }
 
+// copyWithChildren is a dirty interior copy of from with these children and from's separators,
+// inheriting its origin: the copy the catalog tree's migration makes of each ancestor of the node it
+// moves (catalog_tree.ts catMigrateSteps). It has no owner, so a later edit copies it again.
+export function copyWithChildren(from: PNode, children: Child[]): PNode {
+  return copyInterior(from, from.keys, children, true);
+}
+
 // NO_ROW stands in vals for a row a lazy leaf still reads from its page.
 const NO_ROW: Row = Object.freeze([]) as unknown as Row;
 

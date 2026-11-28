@@ -86,6 +86,10 @@ type psClient struct {
 	heldMax   atomic.Uint64
 	writeTxid atomic.Uint64
 	readTxid  atomic.Uint64
+	// revoked is set when a read_pages naming the write pin reported that the owner revoked the
+	// write transaction (README.md §3.5). The report clears the revocation at the owner, so the
+	// transaction is over here too: no abort and no commit frame may follow it.
+	revoked atomic.Bool
 	// reserved counts begin_read pins whose local reader has not registered yet; releasePin keeps a
 	// reserved version's pin (README.md §6.3). Guarded by core.liveMu.
 	reserved map[uint64]int
@@ -384,14 +388,20 @@ func (cl *psClient) readPages(indices []uint32) ([][]byte, error) {
 	for start := 0; start < len(indices); start += limit {
 		chunk := indices[start:min(start+limit, len(indices))]
 		psReadPagesSent.Add(1)
+		var named uint64
 		reply, err := cl.roundTripWith(func() (psMessage, error) {
 			txid := cl.readTxid.Load()
 			if txid == 0 {
 				return nil, newError(ObjectNotInPrerequisiteState, "a page client read a page outside any transaction")
 			}
+			named = txid
 			return psReadPages{txid: txid, indices: chunk}, nil
 		})
 		if err != nil {
+			var ee *EngineError
+			if errors.As(err, &ee) && ee.State == IdleInTransactionSessionTimeout {
+				cl.writeRevoked(named)
+			}
 			return nil, err
 		}
 		pages, ok := reply.(psPages)
@@ -779,6 +789,7 @@ func (c *sharedCore) clientBeginWrite(r *serviceRole, timeoutMs uint64) error {
 		return newError(DataCorrupted, "the owner sent an invalid meta page")
 	}
 	cl.gateHeld, cl.reuseGrant = true, wb.reuseGrant
+	cl.revoked.Store(false)
 	c.storage.setServiceBatch(wb.pending, wb.reuse)
 	cl.sendMu.Lock()
 	cl.writeTxid.Store(wb.txid)
@@ -815,7 +826,24 @@ func (c *sharedCore) clientEndWrite(cl *psClient) {
 	}
 	c.storage.setServiceBatch(nil, nil)
 	cl.gateHeld = false
+	if cl.revoked.Swap(false) {
+		return // the owner ended the transaction and said so: an abort would name none
+	}
 	cl.abortWrite()
+}
+
+// writeRevoked records that a read_pages naming txid reported the owner's revocation of the write
+// transaction (README.md §3.5): if txid is the write pin, the transaction is over, and its pin leaves
+// readTxid.
+func (cl *psClient) writeRevoked(txid uint64) {
+	cl.sendMu.Lock()
+	defer cl.sendMu.Unlock()
+	if txid == 0 || cl.writeTxid.Load() != txid {
+		return
+	}
+	cl.writeTxid.Store(0)
+	cl.updateReadTxidLocked()
+	cl.revoked.Store(true)
 }
 
 // setServiceBatch records the owner's batch a relaxed write_begun named (README.md §3.5), or clears it
@@ -863,6 +891,10 @@ func (e *psCommitLost) Error() string { return e.err.Error() }
 // body pages in ascending index order in frame-sized chunks, then commit_end, and waits for the owner.
 // A connection lost after commit_end was sent leaves the outcome unknown; resolveCommit asks.
 func (cl *psClient) commit(meta []byte, pages map[uint32][]byte) error {
+	if cl.revoked.Load() {
+		// A page read reported the revocation (writeRevoked): the owner holds no write transaction.
+		return &psCommitNotCommitted{newError(IdleInTransactionSessionTimeout, "the owner revoked the write transaction: idle in transaction")}
+	}
 	m, ok := parseMeta(meta)
 	if !ok {
 		return &psCommitNotCommitted{newError(DataCorrupted, "a page-client commit built an invalid meta page")}

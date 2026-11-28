@@ -15,6 +15,7 @@ import {
 } from "../commit_manifest.ts";
 import type { Engine, Snapshot } from "../executor.ts";
 import { NO_TAG } from "../cap.ts";
+import { CAT_STORE_KEY } from "../catalog_tree.ts";
 import type { Credential } from "../crypto.ts";
 import { Environment } from "../environment.ts";
 import { engineError } from "../errors.ts";
@@ -236,7 +237,8 @@ export function pointerKinds(
       tag = link.nextTag;
     }
   };
-  chain(mt.rootPage, mt.rootTag, "catalog", "catalog_next");
+  // The catalog tree's root is the page the meta names, so it is `catalog` (below, with the other
+  // stores); its other nodes are `child`, and no page is `catalog_next`.
   chain(mt.freeListHead, mt.freeListTag, "free", "free_next");
   // Manifest-overflow pages are plaintext; the meta's tag binds them through its associated data.
   for (let id = mt.overflowHead, n = 0; id !== 0 && n < mt.overflowCount; n++) {
@@ -252,9 +254,9 @@ export function pointerKinds(
   };
   const snap = e.committed;
   const fetch = (p: number, tag: Uint8Array): Uint8Array => paging.readBody(p, tag);
-  for (const st of snap.stores.values()) {
+  for (const [key, st] of snap.stores) {
     const root = st.treeRoot();
-    if (root !== null) walk(root, "root");
+    if (root !== null) walk(root, key === CAT_STORE_KEY ? "catalog" : "root");
     for (const en of st.entriesInKeyOrder()) {
       for (const v of en.row) {
         const ext = externalRef(v);

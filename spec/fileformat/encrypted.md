@@ -11,12 +11,9 @@ An encrypted file is the same page-structured copy-on-write B+tree as a plaintex
 byte rule of format.md applies unchanged; a reader that predates this variant rejects a nonzero
 `suite` as a nonzero reserved field (`XX001`), so no version bump was needed.
 
-> **v56 is specified here ahead of its implementation**, as in format.md (see the note under its
-> *Version scope*). v56 makes the catalog a B+tree: its pages are leaves and interiors, so the
-> catalog chain's rules below are gone, and a table's root pointers and their tags move from its
-> catalog entry to its **table state entry**. [verify.rb](verify.rb) and the `encrypted_*.jed`
-> goldens and the Go and Rust cores are at v56; the TypeScript core is still at v55. Remove this
-> note when v56 has landed in it.
+> **v56** makes the catalog a B+tree: its pages are leaves and interiors, so the catalog chain's
+> rules are gone, and a table's root pointers and their tags move from its catalog entry to its
+> **table state entry**.
 
 ## 1. Constants and the suite
 

@@ -1,14 +1,13 @@
 # Catalog as a copy-on-write tree (format v56)
 
-**Status: format v56, landed in the Go and Rust cores, the Ruby reference and the goldens
-(2026-11-28); TypeScript still to do.** Its design decisions were taken 2026-11-21 (§7) and the
-specification's layout choices reviewed 2026-11-28 (§12).
+**Status: format v56, landed in all three cores, the Ruby reference and the goldens (2026-11-28).**
+Its design decisions were taken 2026-11-21 (§7) and the specification's layout choices reviewed
+2026-11-28 (§12).
 [format.md](../fileformat/format.md) holds the byte specification (§11), and the Ruby reference and
-the goldens are at v56 (§11.5). v56 is the only format of the Go core (§11.7) and of the Rust core
-(§13): each agrees with the goldens byte for byte, they agree with each other, and the Ruby
-reference reads what they write. Running the two against each other found two rules a page client
-needs (§13.1, §13.2). The TypeScript core is still v55, so its golden and fixture tests fail on this
-branch and it does not read the other cores' files; format.md carries a note saying so. §2 is measured on the Go core at format v55. §9 is the
+the goldens are at v56 (§11.5). v56 is the only format of the Go core (§11.7), the Rust core (§13)
+and the TypeScript core (§14): each agrees with the goldens byte for byte, they agree with each
+other, and the Ruby reference reads what they write. Running the cores against each other found
+three rules a page client needs (§13.1, §13.2, §14.1). §2 is measured on the Go core at format v55. §9 is the
 prototype this began as (a switch, `JED_CATALOG_TREE=1`, since removed) and what it measured: it confirms §5's byte prediction to within one interior page and removes
 the encoding cost. §7 records the four decisions and why; §3 is written to them. The prototype's
 first gaps are closed (§9.5), which put three more rules in §3.4; §10 is their review.
@@ -316,8 +315,8 @@ Each step is testable on its own:
    chain (§11.3), and the Ruby reference and the goldens (§11.5).** Still to do in this step: the
    corpus entry for the stricter repair exemption, which needs a core that implements it.
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
-   mixed-core process corpus. **Go (§11.7) and Rust (§13) are done: v56 is their only format, and
-   the mixed-core corpora pass for the two.** TypeScript is left.
+   mixed-core process corpus. **Done: Go (§11.7), Rust (§13) and TypeScript (§14). v56 is the
+   only format of each, and the mixed-core corpora pass for every pairing.**
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
    leaves ([simulation-testing.md](simulation-testing.md)).
 
@@ -942,10 +941,75 @@ Both cores, after the two rules of §13.1 and §13.2 went into both:
 The five tests of `impl/go/catalog_tree_test.go` are ported (`catalog_tree_tests.rs`, and the two
 unit tests in `catalog_tree.rs`).
 
-**Not done.** TypeScript (§8 step 3): until it lands the differential set is split, the pairings
-with Node cannot pass, and `mise run ci` is red. The frozen experiment cores were not touched. The
-corpus entry for the stricter repair exemption (§10.3) is still to write. The simulator's generator
+**Not done.** TypeScript (§8 step 3; it landed the same day, §14): until it lands the differential
+set is split, the pairings with Node cannot pass, and `mise run ci` is red. The frozen experiment
+cores were not touched. The corpus entry for the stricter repair exemption (§10.3) is still to
+write. The simulator's generator
 does not yet issue a commit that changes no page through a page client (§8 step 4), which is how
 §13.1 escaped it; the corpus run through a client covers the case. The Rust core checks that a
 client's delta lists the free-list head and the Go core does not (README §3.5 requires it); that
 difference is older than v56 and was left alone.
+
+## 14. The TypeScript core (2026-11-28)
+
+v56 is the TypeScript core's only format. `impl/ts/src/catalog_tree.ts` mirrors the Go core's
+`catalog_tree.go`, including how it finds the changed entries (catalog objects are compared by
+identity; a statistics fact is shared across clones and replaced, never mutated). The chain's
+encoder, layout, loader, integrity check, catalog keep and bookkeeping are removed as in §11.7.
+
+**Where TypeScript differs inside.** None of it reaches the file.
+
+- *The edit runs inside a serialization pass that may repeat.* TypeScript serializes a commit in a
+  synchronous pass, and over an asynchronous storage stack it undoes and repeats the pass for an
+  overflow chain or a page seal it must await ([ts-runtime.md](ts-runtime.md) §11.1). The catalog
+  edit is the one part of the pass that reads storage, so it is a continuation inside it. A repeated
+  pass finds the tree already edited and puts nothing; the migration step and the must-write put
+  find their work done too. Two things follow. The fact that an edit grew the catalog is recorded
+  when the edit is made, since a pass that stops later would lose it. And the catalog's retention
+  is planned on each pass's own copy of the deferral plan.
+- *The integrity check* takes each GiST index's root from the snapshot, which records it at load
+  and at every commit, where Go and Rust take it from the stored state entry. A fresh open gives the
+  same root either way, so the shared fixtures' reports agree.
+
+### 14.1 A revocation told by a page read ends the write transaction
+
+With Node as the owner and Go or Rust as its client, `service_idle_timeout.process.toml` failed:
+the client's commit of a revoked write transaction broke the connection instead of failing
+`25P03`. A commit now reads the catalog pages it edits. The owner answers a `read_pages` that names
+a revoked write pin with `25P03`, and that answer clears the revocation
+([../pageservice/README.md](../pageservice/README.md) §3.5). The client then sent `abort` for a
+transaction the owner no longer held, which is a protocol violation. All three clients did this,
+and could have at v55 with any page read inside a revoked write transaction; v56 made the commit
+itself such a read. Whether the read happens depends on what the owner told the client to drop from
+its cache, which is why only one owner showed it.
+
+**Rule.** A client told of the revocation by a `read_pages` naming its write pin treats the write
+transaction as ended. It sends no `abort` and no commit frame for it, and its commit fails `25P03`
+(README §3.5).
+
+### 14.2 Verification
+
+All three cores, after §14.1 went into each client:
+
+| check | result |
+|---|---|
+| TypeScript suite | 1,332 pass, none fail |
+| TypeScript golden, encrypted-golden (synchronous and asynchronous image paths) and integrity-fixture tests | every v56 fixture written and read byte for byte |
+| TypeScript conformance corpus, and the disk pass again with the sync self-check | memory 775 of 775 files, disk 688 of 688 |
+| Go suite; Rust suite | Go: the socket-path test that fails on this machine without the change; Rust: 1,181 pass |
+| simulator, `sim.rb sweep --seeds 1..20 --profile all --cores go,rust,ts --check-images` | 440 traces pass and agree across the three cores; the Ruby reference decoded all 17,390 crash and backup images |
+| corpus through a page client: Rust client of Go, Go client of Node, TypeScript client of Rust | 688 of 688; 687 of 688 (`expr/float_underflow.test`, which fails on the Go core on this machine without the change); 688 of 688 |
+| real-process corpus, every Rust, Go and Node pairing | all 279 scenario pairings pass |
+| `tsc`, the browser type checks, `biome lint`, the format gate for TypeScript and Rust, `mise run verify` | clean |
+
+The five tests of `impl/go/catalog_tree_test.go` are ported (`tests/catalog_tree.test.ts`). The
+storage-limit one builds its long view from eight literals, not four hundred: the TypeScript
+planner's selectivity estimate is exponential in the length of an `IN` list (22 items take half a
+second, 27 take sixteen), which is unrelated to the catalog and is not fixed here.
+
+**Not done.** `mise run ci` was not run as a whole, nor the browser end-to-end suites
+(`e2e:ts`, `e2e:web`). The frozen experiment cores were not touched and still read v55. The corpus
+entry for the stricter repair exemption (§10.3) is still to write, and the simulator's generator
+does not yet issue the commits that found §13.1 and §14.1 (§8 step 4). The format gate also flags
+`impl/go/streaming_test.go`, which this work did not touch.
+

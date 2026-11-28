@@ -261,8 +261,8 @@ sits so the options stay open (CLAUDE.md §9).
   forest (both rewritten whole; from v56 the catalog is a tree and only the GiST forest is) and the
   previous B-tree pages outside the subtrees the two snapshots share, with each orphaned leaf's overflow pages counted from its external pointers' lengths —
   except the chains a rewritten record kept ([large-values.md](large-values.md) §15).
-- **The catalog as a B+tree** — **`format_version` 56: landed in the Go and Rust cores, the Ruby
-  reference and the goldens (2026-11-28); TypeScript still to do**
+- **The catalog as a B+tree** — **`format_version` 56: landed in all three cores, the Ruby
+  reference and the goldens (2026-11-28)**
   ([catalog-tree.md](catalog-tree.md); bytes in [../fileformat/format.md](../fileformat/format.md)
   *Catalog*). Through v55 the catalog is one chain of pages, rewritten whole by every commit that
   changes a byte of it: a moved root, a row count, a sequence's counter. With statistics in it that is

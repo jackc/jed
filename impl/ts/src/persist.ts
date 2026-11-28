@@ -40,7 +40,6 @@ import {
   capacity as remapCapacity,
   deferOn as remapDeferOn,
   foldSnapshot,
-  hasDirtyNode,
   migrateHint,
   planDeferral,
   RemapState,
@@ -48,7 +47,7 @@ import {
 import { wallClock } from "./seam.ts";
 import type { SpillSink } from "./spill.ts";
 import {
-  catalogPageCount,
+  type CatPlan,
   type DeferInput,
   type FreeListPlan,
   incrementalImage,
@@ -79,8 +78,6 @@ export type StorageBudget = {
   lastCatRoot: number;
   // The pages the last commit wrote.
   lastWritten: number[];
-  // How many catalog pages the last commit wrote (the catalog is rewritten whole every commit).
-  lastCatalogPages: number;
 };
 
 // BudgetCtx is the budget context of one domain's commit (memory.md §8.3, §8.7): its name (for the 54P06
@@ -108,8 +105,8 @@ export function storageBytes(db: Engine): bigint {
 // form of max_storage_bytes (memory.md §8.7) before any page is written. The measure is the live
 // pages — reachable from the new catalog root — times the page size, so free pages never count. A
 // commit is admitted when the domain is unlimited, when it does not grow the live count, when it
-// fits, or under the repair exemption (it stages no record version and rewrites no more catalog
-// pages than the last commit). There is no forced compaction: reclaiming dead pages cannot lower
+// fits, or under the repair exemption (it stages no record version and adds no catalog entry and
+// lengthens none). There is no forced compaction: reclaiming dead pages cannot lower
 // the measure. prev is the committed snapshot the domain's live count describes; a null budget (a
 // bare engine's commit) only computes the count.
 function* admitFileSteps(
@@ -133,7 +130,7 @@ function* admitFileSteps(
     limit <= 0n ||
     live.live <= db.live.live ||
     BigInt(live.live) * BigInt(db.pageSize) <= limit ||
-    (!budget.stagesRows && write.catalogPages <= db.live.catalog)
+    (!budget.stagesRows && !write.catGrew)
   ) {
     return live;
   }
@@ -147,7 +144,6 @@ function* admitFileSteps(
 function recordBudget(db: Engine, staged: StagedCommit): void {
   db.storageBudget.lastCatRoot = staged.rootPage;
   db.storageBudget.lastWritten = staged.written.slice();
-  db.storageBudget.lastCatalogPages = staged.catalogPages;
 }
 
 // StagedCommit is an in-memory commit whose pages are written into its block store but whose page
@@ -167,8 +163,6 @@ export interface StagedCommit {
   freeRemaining: number[];
   // written is the pages the commit wrote (unioned into the compaction's live set; the budget record).
   written: number[];
-  // catalogPages is how many of them are catalog pages (the budget's repair exemption, memory.md §8.3).
-  catalogPages: number;
 }
 
 // stagedFromWrite summarizes a written incremental plan as a StagedCommit.
@@ -180,7 +174,6 @@ function stagedFromWrite(name: string, write: IncrementalWrite): StagedCommit {
     pageCount: write.pageCount,
     freeRemaining: write.freeRemaining,
     written: write.pages.map((pg) => pg.index),
-    catalogPages: catalogPageCount(write.pages),
   };
 }
 
@@ -229,9 +222,10 @@ function fits(db: Engine, write: IncrementalWrite): boolean {
 
 // admitRepair is the repair exemption (memory.md §8.3): copy-on-write needs fresh pages before the ones
 // a delete frees are dead, so a commit that stages no record version and does not grow the catalog —
-// pure deletes and drops — is admitted over the limit; anything else fails 54P06.
+// pure deletes and drops — is admitted over the limit; anything else fails 54P06. "Does not grow the
+// catalog" is that the commit adds no catalog entry and lengthens none (catGrew).
 function admitRepair(db: Engine, write: IncrementalWrite, budget: BudgetCtx): IncrementalWrite {
-  if (!budget.stagesRows && catalogPageCount(write.pages) <= db.storageBudget.lastCatalogPages) {
+  if (!budget.stagesRows && !write.catGrew) {
     return write;
   }
   throw engineError(
@@ -422,19 +416,18 @@ function* persistBodySteps(
       migrateHint(db.freePages, db.pageCount),
       remapCapacity(db.pageSize, paging.codec() !== null),
     );
-    if (plan === null) {
-      foldSnapshot(snap, committed.parents());
-    } else {
-      let prevCat = paging.cat();
-      // The catalog chain blocks truncation too: rewrite it low (§9.6).
-      if (prevCat !== null && plan.migrate !== 0 && prevCat.root.page === plan.migrate)
-        prevCat = null;
-      // A relaxed batch is open while its pending set is non-empty, so a relaxed commit must write at
-      // least one page: with no dirty tree node, rewrite the catalog.
-      if (relaxedFile(db) && !hasDirtyNode(snap)) prevCat = null;
-      defer = { plan, prevCat };
-    }
+    if (plan === null) foldSnapshot(snap, committed.parents());
+    else defer = { plan };
   }
+  // The catalog steps of the plan (format.md *Catalog*, *Commit* step 2; *Deferral* step 5). A relaxed
+  // batch is open while its pending set is non-empty, so a relaxed commit must write at least one
+  // page, and so must a page client's, whose delta lists at least one (spec/pageservice/README.md
+  // §3.5); and a catalog tree node at the migration page is moved.
+  const durable = db.paging !== null && db.persistHook !== null;
+  const cat: CatPlan = {
+    mustWrite: relaxedFile(db) || (durable && db.paging!.trustsMeta()),
+    migrate: durable ? migrateHint(db.freePages, db.pageCount) : 0,
+  };
   const write =
     db.paging !== null && db.persistHook === null
       ? planInMemory(db, snap, canReuse, budget)
@@ -447,6 +440,7 @@ function* persistBodySteps(
           canReuse,
           allowed,
           defer,
+          cat,
         );
   if (deferring && write.remap === null) write.remap = new RemapState(); // a fold publishes an empty list
   if (db.paging === null) return write; // a bare engine with no byte store: nothing to write
@@ -477,6 +471,7 @@ function* persistBodySteps(
       );
     }
   } else commitInMemory(db, snap, write, reclaim);
+  snap.catGrew = false; // the commit is done; the fact was its plan's
   return write;
 }
 
@@ -809,12 +804,17 @@ function* commitFileSteps(
   db.pageCount = plan.newPageCount;
   db.freePages = plan.persisted;
   db.freeChain = plan.pages.map((pg) => pg.index);
+  if (paging.trustsMeta() && db.freeChain.length === 0) {
+    // A lone free page is not worth a chain and stays in memory (serializeFreeList). A page client
+    // may not keep it: its owner reads the free list from the file and would not grant the page
+    // (spec/pageservice/README.md §6.4). It is unlisted until the owner's next rebuild.
+    db.freePages = [];
+  }
   db.liveAtCompaction = plan.newLive;
   db.freeGenTxid = plan.newGen;
   db.live = live;
-  // Deferral (deferred-interior.md §9): the list and catalog chain this commit published.
+  // Deferral (deferred-interior.md §9): the list this commit published.
   paging.setRemap(write.remap ?? new RemapState());
-  paging.setCat(write.cat);
   if (incr !== null && db.incr!.unknownBefore) {
     // A commit after a foreign one could not orphan that commit's wholesale pages: they stay
     // unlisted until a rebuild.
@@ -964,6 +964,7 @@ export function stageInMemory(
     paging.invalidate(pg.index);
   }
   // No meta write, no sync: never reopened, no durability barrier.
+  snap.catGrew = false; // the commit is planned and written; the fact was its plan's
   snap.demoteCleanLeaves();
   return stagedFromWrite(name, write);
 }

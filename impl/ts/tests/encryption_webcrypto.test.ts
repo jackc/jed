@@ -161,8 +161,10 @@ function goldens(): { name: string; sql: string[] }[] {
     index.push(`INSERT INTO t VALUES (${a}, ${a * 3}, i32range(${a}, ${a + 5}))`);
   }
   const catalog: string[] = [];
-  for (let i = 0; i < 30; i++) {
-    catalog.push(`CREATE TABLE t${String(i).padStart(2, "0")} (id i32 PRIMARY KEY, a text, b i64)`);
+  // Format v56: 96 tables with distinct definitions, so the catalog tree has an interior root.
+  for (let i = 0; i < 96; i++) {
+    const n = String(i).padStart(2, "0");
+    catalog.push(`CREATE TABLE t${n} (id i32 PRIMARY KEY, a text, b${n} i64)`);
   }
   return [
     { name: "encrypted_empty_db.jed", sql: [] },

@@ -24,14 +24,6 @@ A fourth independent encoder/decoder (the Ruby reference in
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
 
-> **v56 has not landed in every core.** This file, [encrypted.md](encrypted.md), the Ruby reference
-> ([verify.rb](verify.rb)), the goldens in [fixtures/](fixtures/) and the **Go and Rust** cores are
-> at v56 (since 2026-11-28; [../design/catalog-tree.md](../design/catalog-tree.md) §11.7, §13). The
-> **TypeScript** core still implements v55, whose byte contract is these two files as they stood
-> before v56 was written, so its golden and fixture tests fail against these goldens, and it does
-> not read the other cores' files, until it implements v56. catalog-tree.md §8 lists what is left.
-> Remove this note when it is done.
-
 `format_version` **56** — **the catalog is a B+tree**
 ([../design/catalog-tree.md](../design/catalog-tree.md)). The chain of `page_type 1` pages is replaced
 by one more copy-on-write tree, of the table-tree page formats, whose records are the catalog's

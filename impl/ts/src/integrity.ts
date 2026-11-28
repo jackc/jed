@@ -63,7 +63,14 @@ import {
   uniqueProbeBound,
 } from "./executor.ts";
 import {
-  catalogImagePages,
+  CAT_COL_TYPES,
+  CAT_GROUP_STATE,
+  type CatEntry,
+  catDiff,
+  decodeCatState,
+} from "./catalog_tree.ts";
+import {
+  catalogImageEntries,
   chainPayload,
   decodeLeafValueSteps,
   encodeValue,
@@ -71,7 +78,6 @@ import {
   type LeafView,
   leafValueTag,
   PAGE_FREELIST,
-  PAGE_TYPE_CATALOG,
   PAGE_TYPE_INTERIOR,
   PAGE_TYPE_LEAF,
   type PageFetch,
@@ -222,6 +228,9 @@ class Checker {
   private rows = 0;
   private freeChainPages = 0;
   private damaged = false;
+  // catalogWalk is set while the catalog tree is walked: its damaged pages are reported as catalog
+  // pages, of no object.
+  private catalogWalk = false;
   private reached: Uint8Array = new Uint8Array(0);
   private reachedCount = 0;
   // ginPostings counts a GIN tree's postings during its walk (§3.2).
@@ -272,6 +281,11 @@ class Checker {
     if (this.max !== 0 && this.findings.length === this.max) {
       this.truncated = true;
       throw new Truncated();
+    }
+    // The catalog tree is no object, and its damaged pages are catalog pages (§3.1).
+    if (this.catalogWalk) {
+      object = null;
+      if (kind === "page_corrupt") kind = "catalog_page_corrupt";
     }
     this.findings.push({
       kind,
@@ -558,73 +572,77 @@ class Checker {
     return deps;
   }
 
-  // catalog re-reads the stored catalog chain, reaching its pages first, and compares it with the
-  // encoding of the snapshot's catalog (§3.1). The walk then continues from the snapshot's catalog.
+  // catalog checks the generation's catalog (§3.1): it walks the catalog tree, reaching its pages
+  // first (§3.2), and compares the stored entries with the encoding of the snapshot's catalog. The
+  // walk then continues from the snapshot's catalog.
   private *catalog(gen: Generation): Steps<void> {
-    const stored: { page: number; itemCount: number; continued: boolean; content: Uint8Array }[] =
-      [];
-    let page = gen.rootPage;
-    let tag = gen.rootTag;
-    while (page !== 0) {
-      if (!this.inRange(page) || this.isReached(page)) {
-        this.damaged = true;
-        this.add("catalog_page_corrupt", null, page, null, `catalog chain names page ${page}`);
-        return;
-      }
-      this.mark(page);
-      let content: { next: number; nextTag: Uint8Array; content: Uint8Array };
-      let pg: ReturnType<typeof parsePage>;
+    const stored: CatEntry[] = [];
+    if (gen.rootPage !== 0) {
+      let rowFailed = false;
+      let malformed = false;
+      const rows = this.rows;
+      let readable: boolean;
+      this.catalogWalk = true;
       try {
-        pg = yield* this.readPage(page, tag);
-        if (pg.pageType !== PAGE_TYPE_CATALOG || (pg.flags & ~1) !== 0)
-          throw engineError("data_corrupted", "expected a catalog page");
-        content = chainPayload(pg, this.tagLen);
-      } catch (e) {
-        if (fatal(e)) throw e;
+        readable = yield* this.btree(
+          "",
+          { page: gen.rootPage, tag: gen.rootTag },
+          CAT_COL_TYPES,
+          function* (this: Checker, page: number, leaf: LeafView, i: number): Steps<void> {
+            const row = yield* this.values("", CAT_COL_TYPES, () => "body", page, leaf, i);
+            const v = row?.[0];
+            if (row === null) rowFailed = true;
+            else if (v === undefined || v.kind !== "bytea") malformed = true;
+            else stored.push({ key: leaf.keys[i]!.slice(), body: v.bytes });
+          }.bind(this),
+        );
+      } finally {
+        this.catalogWalk = false;
+      }
+      this.rows = rows; // catalog entries are not table rows
+      if (!readable || rowFailed) {
         this.damaged = true;
-        this.add("catalog_page_corrupt", null, page, null, message(e));
         return;
       }
-      stored.push({
-        page,
-        itemCount: pg.itemCount,
-        continued: (pg.flags & 1) !== 0,
-        content: content.content,
-      });
-      page = content.next;
-      tag = content.nextTag;
+      if (malformed) {
+        this.damaged = true;
+        this.add(
+          "catalog_page_corrupt",
+          null,
+          gen.rootPage,
+          null,
+          "a catalog tree entry is not a byte string",
+        );
+        return;
+      }
     }
-    let expected: ReturnType<typeof catalogImagePages>;
+    for (const e of stored) {
+      if (e.key[0] !== CAT_GROUP_STATE) continue;
+      try {
+        decodeCatState(e.body!, this.tagLen);
+      } catch (err) {
+        if (fatal(err)) throw err;
+        this.damaged = true;
+        this.add("catalog_page_corrupt", null, gen.rootPage, null, message(err));
+        return;
+      }
+    }
+    let expected: CatEntry[];
     try {
-      expected = catalogImagePages(this.target.snap, this.cap);
+      expected = catalogImageEntries(this.target.snap, this.cap);
     } catch (e) {
       if (fatal(e)) throw e;
       this.add("catalog_mismatch", null, gen.rootPage, null, message(e));
       return;
     }
-    for (let i = 0; i < Math.max(stored.length, expected.length); i++) {
-      const s = stored[i];
-      const want = expected[i];
-      if (s === undefined) {
-        const last = stored[stored.length - 1]?.page ?? gen.rootPage;
-        this.add("catalog_mismatch", null, last, null, "the stored catalog chain ends early");
-        return;
-      }
-      if (
-        want === undefined ||
-        s.itemCount !== want.itemCount ||
-        s.continued !== want.continued ||
-        !paddedEqual(s.content, want.payload)
-      ) {
-        this.add(
-          "catalog_mismatch",
-          null,
-          s.page,
-          null,
-          "the stored catalog page is not the encoding of the snapshot's catalog",
-        );
-        return;
-      }
+    if (catDiff(stored, expected).ops.length !== 0) {
+      this.add(
+        "catalog_mismatch",
+        null,
+        gen.rootPage,
+        null,
+        "the stored catalog tree is not the encoding of the catalog",
+      );
     }
   }
 
@@ -920,41 +938,11 @@ class Checker {
     leaf: LeafView,
     i: number,
   ): Steps<boolean> {
-    this.rows++;
-    yield* this.poll();
-    const key = leaf.keys[i]!;
-    const row: Row = new Array(colTypes.length);
-    const paging = this.paging;
-    const self = this;
-    const fetch: PageFetch = function* (p, t) {
-      if (!self.inRange(p)) throw new Reach("page_out_of_range", p);
-      if (self.isReached(p)) throw new Reach("page_reached_twice", p);
-      self.mark(p);
-      yield* self.poll();
-      return yield* paging.readBodySteps(p, t);
-    };
     const columns = this.target.snap.tables.get(table)!.columns;
-    for (let c = 0; c < colTypes.length; c++) {
-      const tag = leafValueTag(leaf, colTypes, i, c);
-      try {
-        row[c] = yield* decodeLeafValueSteps(leaf, colTypes, i, c, fetch, this.tagLen);
-      } catch (e) {
-        const column = `column ${columns[c]?.name ?? c}`;
-        if (e instanceof Reach) {
-          this.add(e.kind, table, e.page, key, `${column}: page ${e.page}`);
-          return false;
-        }
-        if (fatal(e)) throw e;
-        this.add(
-          isExternalTag(tag) ? "overflow_chain_corrupt" : "value_undecodable",
-          table,
-          page,
-          key,
-          `${column}: ${message(e)}`,
-        );
-        return false;
-      }
-    }
+    const column = (c: number): string => `${columns[c]?.name ?? c}`;
+    const row = yield* this.values(table, colTypes, column, page, leaf, i);
+    if (row === null) return false;
+    const key = leaf.keys[i]!;
     if (pk.length > 0) {
       let want: Uint8Array | null;
       try {
@@ -974,6 +962,54 @@ class Checker {
       }
     }
     return true;
+  }
+
+  // values decodes every value of record i of a leaf of object's tree, following its overflow chains
+  // and reaching their pages; column names a column for a finding. null when a value finding stopped
+  // the record.
+  private *values(
+    object: string,
+    colTypes: ColType[],
+    column: (c: number) => string,
+    page: number,
+    leaf: LeafView,
+    i: number,
+  ): Steps<Row | null> {
+    this.rows++;
+    yield* this.poll();
+    const key = leaf.keys[i]!;
+    const row: Row = new Array(colTypes.length);
+    const paging = this.paging;
+    const self = this;
+    const fetch: PageFetch = function* (p, t) {
+      if (!self.inRange(p)) throw new Reach("page_out_of_range", p);
+      if (self.isReached(p)) throw new Reach("page_reached_twice", p);
+      self.mark(p);
+      yield* self.poll();
+      return yield* paging.readBodySteps(p, t);
+    };
+    for (let c = 0; c < colTypes.length; c++) {
+      const tag = leafValueTag(leaf, colTypes, i, c);
+      try {
+        row[c] = yield* decodeLeafValueSteps(leaf, colTypes, i, c, fetch, this.tagLen);
+      } catch (e) {
+        const name = `column ${column(c)}`;
+        if (e instanceof Reach) {
+          this.add(e.kind, object, e.page, key, `${name}: page ${e.page}`);
+          return null;
+        }
+        if (fatal(e)) throw e;
+        this.add(
+          isExternalTag(tag) ? "overflow_chain_corrupt" : "value_undecodable",
+          object,
+          page,
+          key,
+          `${name}: ${message(e)}`,
+        );
+        return null;
+      }
+    }
+    return row;
   }
 
   // btree walks one B+tree depth-first in child order (format.md *Interior node*): page reach and
@@ -1865,14 +1901,6 @@ function evalFatal(e: unknown): boolean {
   if (!(e instanceof EngineError)) return true;
   const code = e.code();
   return code === "57014" || code.startsWith("58") || code.startsWith("08");
-}
-
-// paddedEqual reports whether stored (a page's content, zero-padded to the page) holds exactly want.
-function paddedEqual(stored: Uint8Array, want: Uint8Array): boolean {
-  if (stored.length < want.length) return false;
-  for (let i = 0; i < want.length; i++) if (stored[i] !== want[i]) return false;
-  for (let i = want.length; i < stored.length; i++) if (stored[i] !== 0) return false;
-  return true;
 }
 
 // integrityCheckSteps runs the check over target (spec/design/integrity-check.md §3–§5). The caller

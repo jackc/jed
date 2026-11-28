@@ -62,6 +62,7 @@ import {
   setSpillDirForTest,
   SUPPORTED_CAPABILITIES,
   tempSpills,
+  catTreeVerify,
   verifyLivePages,
   wallClock,
 } from "../tooling.ts";
@@ -1758,6 +1759,8 @@ async function main(): Promise<number> {
   // The disk pass recounts every commit's live pages by reachability (memory.md §8.7), so the whole
   // corpus checks the incremental count the file-backed storage limit relies on.
   verifyLivePages.enabled = disk;
+  // JED_CATALOG_TREE_VERIFY=1 re-checks every catalog tree sync (as the Go and Rust cores do).
+  catTreeVerify.enabled = (process.env.JED_CATALOG_TREE_VERIFY ?? "") !== "";
 
   const suites = suitesDir();
   const files = readdirSync(suites, { recursive: true })

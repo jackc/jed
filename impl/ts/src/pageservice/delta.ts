@@ -126,7 +126,6 @@ export class Delta {
     }
     const protectedPages = d.protectedPages;
     let last = 1;
-    let rootSeen = false;
     let freeHeadSeen = m.freeListHead === 0;
     let listed = 0;
     let carried = 0;
@@ -147,7 +146,6 @@ export class Delta {
           }
           last = index;
           protectedPages.add(index);
-          rootSeen ||= index === m.rootPage;
           freeHeadSeen ||= index === m.freeListHead;
           listed++;
           carried++;
@@ -159,7 +157,6 @@ export class Delta {
         last = index;
         d.expected.set(index, entryDigest(entries, e));
         protectedPages.add(index);
-        rootSeen ||= index === m.rootPage;
         freeHeadSeen ||= index === m.freeListHead;
         listed++;
       }
@@ -202,8 +199,12 @@ export class Delta {
     if (id !== 0 || chain !== m.chainChecksum) {
       throw failure("the manifest chain does not match the meta");
     }
-    if (listed !== m.dirtyCount || !rootSeen || !freeHeadSeen) {
-      throw failure("the manifest does not cover the catalog root and free-list head");
+    // The catalog root need not be listed: a commit that changes no catalog entry does not write it
+    // (spec/pageservice/README.md §3.5, format v56).
+    if (listed !== m.dirtyCount || !freeHeadSeen) {
+      throw failure(
+        "the manifest does not cover the dirty pages the meta counts and the free-list head",
+      );
     }
     if (carried !== (pending?.size ?? 0)) {
       throw failure("the manifest does not list the owner's pending pages");

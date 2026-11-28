@@ -9,7 +9,8 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { Engine, Environment, execute } from "../src/tooling.ts";
-import { crc32Ieee, loadEngine, toImage } from "../src/format.ts";
+import { catStatsBody } from "../src/catalog_tree.ts";
+import { crc32Ieee, loadEngine, statisticsColumnEntries, toImage } from "../src/format.ts";
 import { scalarT } from "../src/types.ts";
 import { boolValue, intValue, type Value } from "../src/value.ts";
 import { specPath } from "./tomlmini.ts";
@@ -1758,15 +1759,21 @@ test("fixed-width decimal goldens load and re-serialize byte-identically", () =>
 
 test("statistics semantic corruption is rejected", () => {
   const image = fixture("statistics_table.jed");
-  // kind=4, summary=0, name="fresh", column=0, flags=distribution. Refresh the catalog page CRC so
-  // the reserved flag reaches the statistics decoder instead of failing at the checksum guard.
-  const pattern = Uint8Array.of(4, 0, 0, 5, 102, 114, 101, 115, 104, 0, 0, 2);
+  // The fresh table's column-0 summary: its key carries its kind, table and column, and its body
+  // leads with the flags byte (distribution alone), then the four i64 counts. The body is found as
+  // this core encodes it. Refresh the page CRC so the reserved flag reaches the statistics decoder
+  // instead of failing at the checksum guard.
+  const snap = loadEngine(image.slice(), GOLDEN_ENV).committed;
+  const summary = statisticsColumnEntries(snap, "fresh", 0, snap.columnStatistics("fresh", 0)!)[0]!;
+  const body = catStatsBody(summary);
+  assert.equal(body[0], 2, "the summary's flags byte is distribution alone");
+  const pattern = body.subarray(0, 1 + 32);
   const matches: number[] = [];
   for (let i = 0; i <= image.length - pattern.length; i++) {
     if (pattern.every((byte, j) => image[i + j] === byte)) matches.push(i);
   }
   assert.equal(matches.length, 1, "locate one statistics summary");
-  const flags = matches[0]! + pattern.length - 1;
+  const flags = matches[0]!;
   image[flags] = 0x80;
   const pageStart = Math.floor(flags / GOLDEN_PAGE_SIZE) * GOLDEN_PAGE_SIZE;
   const covered = new Uint8Array(GOLDEN_PAGE_SIZE - 4);

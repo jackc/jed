@@ -241,7 +241,11 @@ is discarded. It is a protocol violation without a write transaction (unless rev
 idle-in-transaction timeout (page-service.md §11.1) is revoked: the delta is discarded and the write
 pin and the gate are released. Its next write-path request reports `25P03` (non-fatal): `commit_end`
 (any `commit_begin` and `commit_pages` before it are discarded), `begin_write`, or a `read_pages` naming
-the revoked write pin's `txid`. An `abort` clears the revocation silently.
+the revoked write pin's `txid`. An `abort` clears the revocation silently. The report clears it too,
+so a client that is told of the revocation by a `read_pages` treats its write transaction as ended:
+it sends no `abort` and no commit frame for it, which would name no write transaction (a protocol
+violation), and fails the transaction's commit with `25P03` itself. From format v56 a commit reads
+the catalog pages it edits, so a client's commit can be the first request to learn of a revocation.
 
 **`commit_status`** resolves a commit whose acknowledgement was lost (page-service.md §8.4). The owner
 first waits for any commit past its point of no return to be published, then answers from its

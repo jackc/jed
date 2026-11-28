@@ -84,11 +84,32 @@ import {
   validateCommitMetaSteps,
   writeManifestMeta,
 } from "./commit_manifest.ts";
-import { beginPass, type CatState, type DeferPass, type DeferPlan, RemapState } from "./remap.ts";
+import {
+  adoptCatalogTree,
+  CAT_COL_TYPES,
+  type CatEntry,
+  catAllEntries,
+  catMigrateSteps,
+  catMigrateTarget,
+  catStateBody,
+  catStore,
+  catTouchSteps,
+  loadCatalogTreeSteps,
+  syncCatalogSteps,
+} from "./catalog_tree.ts";
+import { beginPass, type DeferPass, type DeferPlan, planCatalog, RemapState } from "./remap.ts";
 
 // DeferInput is a commit's deferral, decided before allocation (remap.ts planDeferral): the plan and
 // the committed catalog chain it may keep (deferred-interior.md §9).
-export type DeferInput = { plan: DeferPlan; prevCat: CatState | null };
+export type DeferInput = { plan: DeferPlan };
+
+// CatPlan is the catalog steps of an incremental commit's plan (format.md *Catalog*, *Commit* step 2;
+// *Deferral* step 5). mustWrite: the plan must write at least one page (a relaxed commit,
+// validated-cow.md §4, or a page client's, spec/pageservice/README.md §3.5), so one that would write
+// none rewrites a catalog tree leaf. migrate: the page that blocks trailing truncation (migrateHint),
+// which the plan moves when it is a node of the catalog tree (0: none).
+export type CatPlan = { mustWrite: boolean; migrate: number };
+const NO_CAT_PLAN: CatPlan = { mustWrite: false, migrate: 0 };
 import {
   type KeyOrder,
   decodeInt,
@@ -226,10 +247,10 @@ import {
   STATISTICS_TERM_ENTRIES,
 } from "./estimator_constants.ts";
 
-export const FORMAT_VERSION = 55; // 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store up to 16 values whole as exceptions (region kind 6: null bitmap, base, offset width, exception count E, E exception rows u16 ascending, E exception bodies, N offsets with the exceptions' zero), taking the layout of least size when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9); 53 = narrow commit manifests, the page stamp and deferred interior pages (spec/design/manifest-crc32.md, spec/design/deferred-interior.md §9): a manifest entry is page_index u32 ‖ crc32 u32 (a plaintext page's own header checksum, an encrypted page's CRC-32 of its ciphertext) and the chain digest at meta offset 48 is a CRC-32; page header offset 2 is the low 16 bits of the writing commit's txid, checked against the commit window during manifest validation; meta offset 60 counts a (parent, slot) remap list in the manifest area's last third, which lets a commit keep an interior whose only change is a child's page, and its catalog chain; 52 = the compact leaf (spec/design/leaf-structural.md; format.md "Leaf node" / "Fan-out"): a B+tree leaf payload leads with a leaf flags byte (bit0 fixed_key, bit1 key_prefix) and every leaf directory entry is a u16; a fixed-key table tree stores a u16 key length and no key directory; a leaf stores its keys' shared prefix once when that saves bytes; the leading run of key-derivable primary-key columns has no region and no weight (rebuilt from the keys); an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, with no u16 length; and a column region may be base plus offsets (kind 1: integer-like fixed-width columns), a dictionary (kind 2: text / bytea / json) or bit-packed (kind 4: i16[] / i32[] / i64[]), each exactly when that is smaller — so a leaf's payload is Σ record_size + leafOverhead − savings, which the split and merge rules measure; interior, catalog, overflow, free-list, manifest and GiST pages, every key encoding and the single-value codec are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (ColType.fixedDec; spec/design/decimal.md §6a); the catalog is unchanged. 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view follow-ons (spec/design/views.md §6/§16, format.md *Catalog*): each view output column gains a flags byte (bit0 has_default) followed, when set, by the default's canonical text (u32 len + UTF-8); dep_kind gains 2 = sequence and 3 = type, the dependency list sorted by (name bytes, kind code); a trailing view flags byte (bit0 security_barrier, bit1 security_invoker); a catalog entry longer than a page starts a fresh catalog page and spans consecutive chain pages (the first item_count 1, the rest 0, header byte 1 bit0 continued on every page of the run but the last); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys: the per-index index_flags byte gains bit4 has_key_options, and — only when set — one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the encoding.md §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45 (spec/design/indexes.md §11); 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit (and the v31/v32 dependency lists after it) is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a version-44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods: a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot (spec/design/timestamp.md §8, interval.md §6.1); no other byte layout change; 42 = GIN term statistics: a statistics summary's flags byte gains bit2 term_eligible (set exactly for a jsonb column or an array of a GIN element type), followed — only when set — after histogram_count by term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16, and stats_kind 3 term items (ordinal u16 ‖ rows i64 ‖ term_len u16 ‖ term bytes) follow the histogram items (spec/design/statistics.md §4.5/§7); no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED — spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit descriptors; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1, delivery step 4): the per-index index_flags byte gains bit2 has_host_deps, and — only when set — after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order. An index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0); on-disk format version (27 = partial-index predicates — spec/design/indexes.md §9: the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the *Check-expression text* form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys — spec/design/indexes.md §1/§6: a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel (never a valid ordinal, col_count ≤ 65535) + a u16 length + the expression's canonical UTF-8 text (the *Check-expression text* form, re-parsed on load — XX001 on failure, like a stored CHECK; a GIN/GiST index with a non-column key is data_corrupted). Only the index-list changes; a plain column index is byte-identical to v6, so a file with no expression index moves to v26 only by its version byte + meta CRC. 25 = on-disk free-list persistence — spec/fileformat/format.md; storage.md §6: meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape — spec/design/bplus-reshape.md, spec/fileformat/format.md "The per-table data B+tree": records live ONLY in leaves; an INTERIOR page (page_type 3) is a record-free routing skeleton — N+1 child pointers (u32 BE) ‖ an N-entry END-OFFSET separator directory (u32 BE) ‖ the separator key blob. A separator is a COPY of a boundary key (a leaf split copies the right half's first key up; an interior split pushes its median separator up; leaf merges remove the parent separator, interior merges pull it down — the regenerated "Fan-out" byte contract). The LEAF column regions gain a leading flags byte (reserved 0 — the dictionary door) and split by column CLASS: a FIXED-WIDTH column region is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH region is an N-entry end-offset value directory + the v23 tagged codec bytes with NULL a ZERO-LENGTH SPAN — the presence tag 0x01 never appears inside a v24 leaf (the single-value codec elsewhere — catalog defaults, overflow content, composite/array element bodies — is byte-unchanged). Directories throughout drop the redundant leading zero (N end offsets, not N+1 prefix sums). record_size is restated as key_len + Σ value_size (fixed → width, NULL variable → 0; the v23 phantom 2+ is dropped); RECORD_MAX keeps its value (C − max(12, 12+16K))/2, re-derived leaf-only. 23 = PAX leaf layout — a B-tree LEAF page stored its records COLUMN-MAJOR (key directory ‖ key blob ‖ column directory ‖ per column a value directory + tagged bodies, NULL = a 0x01 byte); interior pages stayed row-major and carried full records. 22 = varchar(n) length limits — spec/design/types.md §15: a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints — spec/design/gist.md §7/§8, GX3: a per-table exclusion list after the foreign-key list, each entry the constraint name + its backing GiST index name + a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes — spec/design/gist.md GX1: a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encodeRangeBody(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encodeRangeBody(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index moves to v20 only by its version byte. 19 = storable json/jsonb columns — spec/design/json.md, slice J1/J1b: a column type can be json (type_code 18) or jsonb (type_code 19), plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + unsigned LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicodeVersion + cldrVersion + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: a column type can be a range — type_code 17 + an inline element-type descriptor, one scalar code, spec/design/ranges.md §3 — and a range value is a flags byte (EMPTY/LB_INF/UB_INF/LB_INC/UB_INC) followed by the present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: a kind-2 catalog entry — name + six big-endian i64 fields + a flags byte — emitted after composite-type (kind 1) entries and before table (kind 0) entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4; 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
+export const FORMAT_VERSION = 56; // 56 = the catalog is a copy-on-write B+tree of entries rooted at the meta's root_page (spec/fileformat/format.md *Catalog*; spec/design/catalog-tree.md): page_type 1 and the continued page flag are retired, a table's roots and row count move to a table state entry, and a set page_flags bit is corruption on every page type; 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store up to 16 values whole as exceptions (region kind 6: null bitmap, base, offset width, exception count E, E exception rows u16 ascending, E exception bodies, N offsets with the exceptions' zero), taking the layout of least size when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9); 53 = narrow commit manifests, the page stamp and deferred interior pages (spec/design/manifest-crc32.md, spec/design/deferred-interior.md §9): a manifest entry is page_index u32 ‖ crc32 u32 (a plaintext page's own header checksum, an encrypted page's CRC-32 of its ciphertext) and the chain digest at meta offset 48 is a CRC-32; page header offset 2 is the low 16 bits of the writing commit's txid, checked against the commit window during manifest validation; meta offset 60 counts a (parent, slot) remap list in the manifest area's last third, which lets a commit keep an interior whose only change is a child's page, and its catalog chain; 52 = the compact leaf (spec/design/leaf-structural.md; format.md "Leaf node" / "Fan-out"): a B+tree leaf payload leads with a leaf flags byte (bit0 fixed_key, bit1 key_prefix) and every leaf directory entry is a u16; a fixed-key table tree stores a u16 key length and no key directory; a leaf stores its keys' shared prefix once when that saves bytes; the leading run of key-derivable primary-key columns has no region and no weight (rebuilt from the keys); an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, with no u16 length; and a column region may be base plus offsets (kind 1: integer-like fixed-width columns), a dictionary (kind 2: text / bytea / json) or bit-packed (kind 4: i16[] / i32[] / i64[]), each exactly when that is smaller — so a leaf's payload is Σ record_size + leafOverhead − savings, which the split and merge rules measure; interior, catalog, overflow, free-list, manifest and GiST pages, every key encoding and the single-value codec are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (ColType.fixedDec; spec/design/decimal.md §6a); the catalog is unchanged. 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view follow-ons (spec/design/views.md §6/§16, format.md *Catalog*): each view output column gains a flags byte (bit0 has_default) followed, when set, by the default's canonical text (u32 len + UTF-8); dep_kind gains 2 = sequence and 3 = type, the dependency list sorted by (name bytes, kind code); a trailing view flags byte (bit0 security_barrier, bit1 security_invoker); a catalog entry longer than a page starts a fresh catalog page and spans consecutive chain pages (the first item_count 1, the rest 0, header byte 1 bit0 continued on every page of the run but the last); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys: the per-index index_flags byte gains bit4 has_key_options, and — only when set — one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the encoding.md §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45 (spec/design/indexes.md §11); 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit (and the v31/v32 dependency lists after it) is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a version-44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods: a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot (spec/design/timestamp.md §8, interval.md §6.1); no other byte layout change; 42 = GIN term statistics: a statistics summary's flags byte gains bit2 term_eligible (set exactly for a jsonb column or an array of a GIN element type), followed — only when set — after histogram_count by term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16, and stats_kind 3 term items (ordinal u16 ‖ rows i64 ‖ term_len u16 ‖ term bytes) follow the histogram items (spec/design/statistics.md §4.5/§7); no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED — spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit descriptors; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1, delivery step 4): the per-index index_flags byte gains bit2 has_host_deps, and — only when set — after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order. An index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0); on-disk format version (27 = partial-index predicates — spec/design/indexes.md §9: the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the *Check-expression text* form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys — spec/design/indexes.md §1/§6: a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel (never a valid ordinal, col_count ≤ 65535) + a u16 length + the expression's canonical UTF-8 text (the *Check-expression text* form, re-parsed on load — XX001 on failure, like a stored CHECK; a GIN/GiST index with a non-column key is data_corrupted). Only the index-list changes; a plain column index is byte-identical to v6, so a file with no expression index moves to v26 only by its version byte + meta CRC. 25 = on-disk free-list persistence — spec/fileformat/format.md; storage.md §6: meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape — spec/design/bplus-reshape.md, spec/fileformat/format.md "The per-table data B+tree": records live ONLY in leaves; an INTERIOR page (page_type 3) is a record-free routing skeleton — N+1 child pointers (u32 BE) ‖ an N-entry END-OFFSET separator directory (u32 BE) ‖ the separator key blob. A separator is a COPY of a boundary key (a leaf split copies the right half's first key up; an interior split pushes its median separator up; leaf merges remove the parent separator, interior merges pull it down — the regenerated "Fan-out" byte contract). The LEAF column regions gain a leading flags byte (reserved 0 — the dictionary door) and split by column CLASS: a FIXED-WIDTH column region is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH region is an N-entry end-offset value directory + the v23 tagged codec bytes with NULL a ZERO-LENGTH SPAN — the presence tag 0x01 never appears inside a v24 leaf (the single-value codec elsewhere — catalog defaults, overflow content, composite/array element bodies — is byte-unchanged). Directories throughout drop the redundant leading zero (N end offsets, not N+1 prefix sums). record_size is restated as key_len + Σ value_size (fixed → width, NULL variable → 0; the v23 phantom 2+ is dropped); RECORD_MAX keeps its value (C − max(12, 12+16K))/2, re-derived leaf-only. 23 = PAX leaf layout — a B-tree LEAF page stored its records COLUMN-MAJOR (key directory ‖ key blob ‖ column directory ‖ per column a value directory + tagged bodies, NULL = a 0x01 byte); interior pages stayed row-major and carried full records. 22 = varchar(n) length limits — spec/design/types.md §15: a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints — spec/design/gist.md §7/§8, GX3: a per-table exclusion list after the foreign-key list, each entry the constraint name + its backing GiST index name + a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes — spec/design/gist.md GX1: a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encodeRangeBody(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encodeRangeBody(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index moves to v20 only by its version byte. 19 = storable json/jsonb columns — spec/design/json.md, slice J1/J1b: a column type can be json (type_code 18) or jsonb (type_code 19), plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + unsigned LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicodeVersion + cldrVersion + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: a column type can be a range — type_code 17 + an inline element-type descriptor, one scalar code, spec/design/ranges.md §3 — and a range value is a flags byte (EMPTY/LB_INF/UB_INF/LB_INC/UB_INC) followed by the present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: a kind-2 catalog entry — name + six big-endian i64 fields + a flags byte — emitted after composite-type (kind 1) entries and before table (kind 0) entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4; 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
 export const PAGE_HEADER = 16; // bytes of the catalog/B-tree/overflow page header (v7: 12-byte v6 header + a 4-byte per-page crc32 at offset 12)
 const RECORD_MAX_RESERVE = 12; // bytes reserved inside RECORD_MAX beyond the per-column term — independent of PAGE_HEADER (format.md "Why the record cap"). Historically the two-key interior node's 3 child pointers (4·3); since v24 the value is kept as the K=0 floor of the leaf-only re-derivation (a two-record index leaf is exactly 2·(C−12)/2 + 4·2 + 4 = C).
-const PAGE_CATALOG = 1; // page_type for a catalog page
+// page_type 1 was the catalog chain's page through v55; v56 retires it (the catalog is a tree).
 const PAGE_LEAF = 2; // page_type for a B-tree leaf node
 const PAGE_INTERIOR = 3; // page_type for a B-tree interior node
 const PAGE_OVERFLOW = 4; // page_type for an out-of-line value slab (large-values.md §12)
@@ -1195,8 +1216,7 @@ export class Sealer {
       }
       return { bytes: p, tag: NO_TAG };
     }
-    const chain =
-      pageType === PAGE_CATALOG || pageType === PAGE_OVERFLOW || pageType === PAGE_FREELIST;
+    const chain = pageType === PAGE_OVERFLOW || pageType === PAGE_FREELIST;
     const lead = chain ? this.cap.tag : 0;
     if (lead + payload.length > this.cap.c) {
       throw engineError("data_corrupted", "page payload overflows its page");
@@ -1264,7 +1284,7 @@ function chainContent(
 
 // readPointer reads a pointer in tagLen's layout at cur: the u32 index, then the tag when bound. A
 // pointer to no page carries a zero tag.
-function readPointer(
+export function readPointer(
   buf: Uint8Array,
   cur: Cursor,
   tagLen: number,
@@ -4396,12 +4416,6 @@ function statisticsDistributionEligible(type: Type): boolean {
   );
 }
 
-// viewCatalogEntries is the view catalog entries (entry_kind = 5, v38), emitted last in ascending
-// name byte order (format.md *View entry*).
-function viewCatalogEntries(snap: Snapshot): Uint8Array[] {
-  return snap.viewsSorted().map((v) => concat([Uint8Array.of(5), viewEntryBytes(v)]));
-}
-
 // viewEntryBytes serializes a view catalog entry's BODY (after its entry_kind = 5 byte) — format.md
 // *View entry*: the name; the output columns, each its name, a flags byte (bit0 has_default, v48),
 // and the default's text when set; the definition (u32 length); the dependency list (in (name, kind)
@@ -4603,85 +4617,85 @@ function installViews(snap: Snapshot, views: ViewDef[]): void {
   for (const v of views) snap.putView(v);
 }
 
-// P9 kind-4 catalog entries in canonical (table, column, subkind, ordinal) order.
-function statisticsCatalogEntries(snap: Snapshot): Uint8Array[] {
+// statisticsColumnEntries is one column's statistics entries in the chain layout (kind 4, stats_kind,
+// table, column, an item's ordinal, then the fields): its summary, then its MCV, histogram and term
+// items. The catalog tree's key carries the leading fields (catalog_tree.ts catStatsKey).
+export function statisticsColumnEntries(
+  snap: Snapshot,
+  tableKey: string,
+  column: number,
+  statistics: ColumnStatistics,
+): Uint8Array[] {
   const entries: Uint8Array[] = [];
-  const tableKeys = [...snap.statistics.keys()].sort(compareTextC);
-  for (const tableKey of tableKeys) {
-    const table = snap.tables.get(tableKey)!;
-    const columns = snap.statistics.get(tableKey)!;
-    for (const column of [...columns.keys()].sort((a, b) => a - b)) {
-      const statistics = columns.get(column)!;
-      const summary = new ByteWriter();
-      summary.u8(4);
-      summary.u8(0);
-      wstr(summary, table.name);
-      summary.u16(column);
-      summary.u8(
-        (statistics.stale ? 1 : 0) |
-          (statistics.distinctCount !== null ? 2 : 0) |
-          (statistics.terms !== null ? 4 : 0),
-      );
-      summary.i64(statistics.analyzedRows);
-      summary.i64(statistics.nullCount);
-      summary.i64(statistics.widthSum);
-      summary.i64(statistics.distinctCount ?? 0n);
-      summary.u32(statistics.sampleRows);
-      summary.u32(statistics.sampleNonNullRows);
-      summary.u16(statistics.mcv.length);
-      summary.u16(statistics.histogram.length);
-      if (statistics.terms !== null) {
-        summary.i64(statistics.terms.occurrences);
-        summary.i64(statistics.terms.untrackedRows);
-        summary.u16(statistics.terms.entries.length);
-      }
-      entries.push(summary.toBytes());
+  const table = snap.tables.get(tableKey)!;
+  const summary = new ByteWriter();
+  summary.u8(4);
+  summary.u8(0);
+  wstr(summary, table.name);
+  summary.u16(column);
+  summary.u8(
+    (statistics.stale ? 1 : 0) |
+      (statistics.distinctCount !== null ? 2 : 0) |
+      (statistics.terms !== null ? 4 : 0),
+  );
+  summary.i64(statistics.analyzedRows);
+  summary.i64(statistics.nullCount);
+  summary.i64(statistics.widthSum);
+  summary.i64(statistics.distinctCount ?? 0n);
+  summary.u32(statistics.sampleRows);
+  summary.u32(statistics.sampleNonNullRows);
+  summary.u16(statistics.mcv.length);
+  summary.u16(statistics.histogram.length);
+  if (statistics.terms !== null) {
+    summary.i64(statistics.terms.occurrences);
+    summary.i64(statistics.terms.untrackedRows);
+    summary.u16(statistics.terms.entries.length);
+  }
+  entries.push(summary.toBytes());
 
-      // A statistics value is a single-value context: the self-describing codec, never a leaf slot.
-      const colType = singleValueColType(snap.stores.get(tableKey)!.columnTypes()[column]!);
-      for (let ordinal = 0; ordinal < statistics.mcv.length; ordinal++) {
-        const mcv = statistics.mcv[ordinal]!;
-        const entry = new ByteWriter();
-        entry.u8(4);
-        entry.u8(1);
-        wstr(entry, table.name);
-        entry.u16(column);
-        entry.u16(ordinal);
-        entry.u32(mcv.frequency);
-        const encoded = encodeValue(colType, mcv.value.value);
-        entry.u16(encoded.length);
-        entry.bytes(encoded);
-        entries.push(entry.toBytes());
-      }
-      for (let ordinal = 0; ordinal < statistics.histogram.length; ordinal++) {
-        const bound = statistics.histogram[ordinal]!;
-        const entry = new ByteWriter();
-        entry.u8(4);
-        entry.u8(2);
-        wstr(entry, table.name);
-        entry.u16(column);
-        entry.u16(ordinal);
-        const encoded = encodeValue(colType, bound.value);
-        entry.u16(encoded.length);
-        entry.bytes(encoded);
-        entries.push(entry.toBytes());
-      }
-      // v42 GIN term items (statistics.md §4.5/§7).
-      const termEntries = statistics.terms?.entries ?? [];
-      for (let ordinal = 0; ordinal < termEntries.length; ordinal++) {
-        const [term, rows] = termEntries[ordinal]!;
-        const entry = new ByteWriter();
-        entry.u8(4);
-        entry.u8(3);
-        wstr(entry, table.name);
-        entry.u16(column);
-        entry.u16(ordinal);
-        entry.i64(rows);
-        entry.u16(term.length);
-        entry.bytes(term);
-        entries.push(entry.toBytes());
-      }
-    }
+  // A statistics value is a single-value context: the self-describing codec, never a leaf slot.
+  const colType = singleValueColType(snap.stores.get(tableKey)!.columnTypes()[column]!);
+  for (let ordinal = 0; ordinal < statistics.mcv.length; ordinal++) {
+    const mcv = statistics.mcv[ordinal]!;
+    const entry = new ByteWriter();
+    entry.u8(4);
+    entry.u8(1);
+    wstr(entry, table.name);
+    entry.u16(column);
+    entry.u16(ordinal);
+    entry.u32(mcv.frequency);
+    const encoded = encodeValue(colType, mcv.value.value);
+    entry.u16(encoded.length);
+    entry.bytes(encoded);
+    entries.push(entry.toBytes());
+  }
+  for (let ordinal = 0; ordinal < statistics.histogram.length; ordinal++) {
+    const bound = statistics.histogram[ordinal]!;
+    const entry = new ByteWriter();
+    entry.u8(4);
+    entry.u8(2);
+    wstr(entry, table.name);
+    entry.u16(column);
+    entry.u16(ordinal);
+    const encoded = encodeValue(colType, bound.value);
+    entry.u16(encoded.length);
+    entry.bytes(encoded);
+    entries.push(entry.toBytes());
+  }
+  // v42 GIN term items (statistics.md §4.5/§7).
+  const termEntries = statistics.terms?.entries ?? [];
+  for (let ordinal = 0; ordinal < termEntries.length; ordinal++) {
+    const [term, rows] = termEntries[ordinal]!;
+    const entry = new ByteWriter();
+    entry.u8(4);
+    entry.u8(3);
+    wstr(entry, table.name);
+    entry.u16(column);
+    entry.u16(ordinal);
+    entry.i64(rows);
+    entry.u16(term.length);
+    entry.bytes(term);
+    entries.push(entry.toBytes());
   }
   return entries;
 }
@@ -4906,10 +4920,10 @@ function decodeStatisticsEntry(
   throw engineError("data_corrupted", "unknown statistics entry subkind");
 }
 
-// checkTableRowCount rejects a row count that disagrees with its tree before tableEntryBytes asserts
-// it. The engine maintains the count exactly, so a disagreement here means the count restored from
+// checkTableRowCount rejects a row count that disagrees with its tree before a table state entry is
+// written or trusted. The engine maintains the count exactly, so a disagreement here means the count restored from
 // the catalog did not match the leaves it described: a corrupt or misdirected page (storage.md §7).
-function checkTableRowCount(rootDataPage: number, rowCount: bigint): void {
+export function checkTableRowCount(rootDataPage: number, rowCount: bigint): void {
   if (rowCount < 0n || (rootDataPage === 0) !== (rowCount === 0n))
     throw engineError("data_corrupted", "table row count disagrees with its tree");
 }
@@ -4920,22 +4934,11 @@ export type TreeRef = { page: number; tag: Uint8Array };
 
 const NO_TREE: TreeRef = { page: 0, tag: NO_TAG };
 
-// tableEntryBytes builds one table's catalog entry (format.md). indexRoots is each
-// index's tree root, parallel to table.indexes; each root pointer is in cap's layout.
-function tableEntryBytes(
-  table: Table,
-  root: TreeRef,
-  indexRoots: TreeRef[],
-  rowCount: bigint,
-  cap: Cap,
-): Uint8Array {
-  const rootDataPage = root.page;
-  if (rowCount < 0n || rowCount > 9223372036854775807n) {
-    throw new Error("table row count must fit a nonnegative i64");
-  }
-  if ((rootDataPage === 0) !== (rowCount === 0n)) {
-    throw new Error("table root and row count must agree");
-  }
+// tableEntryBytes builds one table's definition: its name (u16 length, then the bytes), then the body
+// of its table definition entry (format.md *Table definition entry*), whose key carries the name. The
+// table's roots and row count are not here: they are its table state entry's (catalog_tree.ts
+// catStateBody).
+export function tableEntryBytes(table: Table): Uint8Array {
   const w = new ByteWriter();
   const nameB = UTF8.encode(table.name);
   w.u16(nameB.length);
@@ -5127,8 +5130,7 @@ function tableEntryBytes(
 
     // v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
     w.u8(idx.kind === "gist" ? 2 : idx.kind === "gin" ? 1 : 0);
-    writePointer(w, indexRoots[k]!.page, indexRoots[k]!.tag, cap);
-    // v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_root_page.
+    // v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_kind.
     if (idx.predicate) wstr(w, idx.predicate.exprText);
     // v31: the host-function dependency list (extensibility.md §8.1), after the predicate — only when
     // bit2 is set. Already sorted by (name, arg-type codes) at CREATE INDEX (a stable order, §8).
@@ -5185,8 +5187,6 @@ function tableEntryBytes(
       w.u8(el.op === "equal" ? 1 : 0);
     }
   }
-  writePointer(w, root.page, root.tag, cap);
-  w.i64(rowCount);
   return w.toBytes();
 }
 
@@ -5213,7 +5213,7 @@ function fkActionFromCode(c: number): FkAction {
 // entry_kind = 1 byte): name, field count, then per field — name, type code, [type name when code
 // 14 (nested composite), the element descriptor when code 15 (array) or 17 (range)], flags (bit0
 // not_null), [decimal typmod when code 6] (spec/fileformat/format.md *Composite-type entry*).
-function compositeTypeEntryBytes(ct: CompositeType): Uint8Array {
+export function compositeTypeEntryBytes(ct: CompositeType): Uint8Array {
   const w = new ByteWriter();
   const nameB = UTF8.encode(ct.name);
   w.u16(nameB.length);
@@ -5315,7 +5315,7 @@ function decodeCompositeTypeEntry(buf: Uint8Array, cur: Cursor): CompositeType {
 // sequenceEntryBytes serializes a sequence catalog entry's BODY (after its entry_kind = 2 byte):
 // name, then the six fixed i64 fields (big-endian two's-complement, no sign-flip) and a flags byte
 // — spec/fileformat/format.md *Sequence entry*. Fixed-width, every field present (no presence tags).
-function sequenceEntryBytes(s: SequenceDef): Uint8Array {
+export function sequenceEntryBytes(s: SequenceDef): Uint8Array {
   const w = new ByteWriter();
   const nameB = UTF8.encode(s.name);
   w.u16(nameB.length);
@@ -5389,7 +5389,7 @@ function wstr(w: ByteWriter, s: string): void {
 // v18): a flags byte (bit0 is_default), then metadata ONLY — name + unicodeVersion + cldrVersion +
 // description, each u16-len + UTF-8. NO table: it is vendored into the binary and resolved by name on
 // open (spec/design/collation.md §2/§5/§9).
-function collationEntryBytes(c: Collation, isDefault: boolean): Uint8Array {
+export function collationEntryBytes(c: Collation, isDefault: boolean): Uint8Array {
   const w = new ByteWriter();
   w.u8(isDefault ? 0b1 : 0);
   wstr(w, c.name);
@@ -5605,22 +5605,20 @@ export function writeImage(
     }
   }
 
-  // The catalog chain follows the data; its head is the relocatable root_page.
-  const catEntries = catalogEntries(snap, keys, rootDataPage, indexRoots, cap);
-  const catLayout = catalogLayout(catEntries, capChain(cap));
-  const catRoot = nextIndex;
-  const pageCount = catRoot + catLayout.length;
-
-  // Catalog chain, consecutive pages, sealed last page first (encrypted.md §7).
-  let next = 0;
-  let nextTag = NO_TAG;
-  for (let gi = catLayout.length - 1; gi >= 0; gi--) {
-    const index = catRoot + gi;
-    const { bytes, tag } = catalogPage(seal, index, catLayout[gi]!, next, nextTag);
-    sink(index, bytes);
-    next = index;
-    nextTag = tag;
+  // The catalog tree follows the data; its root is the relocatable root_page (format.md *Catalog*).
+  // A from-scratch image does not carry the snapshot's catalog tree over. It builds one by putting
+  // every entry, in ascending key order, into an empty tree, so the image's catalog pages are a
+  // function of the catalog alone.
+  const cstore = new TableStore(cap, CAT_COL_TYPES);
+  runSync(syncCatalogSteps(snap, cstore, null, keys, rootDataPage, indexRoots, cap));
+  let catRoot = NO_TREE;
+  const croot = cstore.treeRoot();
+  if (croot !== null) {
+    const r = serializeNode(croot, cstore, seal, nextIndex, sink);
+    catRoot = r.ref;
+    nextIndex = r.next;
   }
+  const pageCount = nextIndex;
 
   // Meta last: both slots hold the current meta (a fresh from-scratch image has no distinct prior
   // version; slot alternation is the live incremental-commit path — format.md). A from-scratch image
@@ -5628,12 +5626,12 @@ export function writeImage(
   const meta = metaPage(
     pageSize,
     txid,
-    catRoot,
+    catRoot.page,
     pageCount,
     0,
     pageCount - capFirstBody(cap),
     undefined,
-    codec !== null ? { root: nextTag, freeList: NO_TAG } : undefined,
+    codec !== null ? { root: catRoot.tag, freeList: NO_TAG } : undefined,
   );
   for (const slot of [0, 1]) {
     const m = meta.slice();
@@ -5641,69 +5639,6 @@ export function writeImage(
     sink(slot, m);
   }
   return pageCount;
-}
-
-// catalogEntries is the catalog chain's entries, kind-tagged in stream order (format.md *Catalog*):
-// composite types (kind 1, name order), sequences (kind 2, name order — v12), collation references
-// (kind 3, v18), tables (kind 0, each tree root in cap's pointer layout), statistics, views.
-function catalogEntries(
-  snap: Snapshot,
-  keys: string[],
-  rootDataPage: TreeRef[],
-  indexRoots: TreeRef[][],
-  cap: Cap,
-): Uint8Array[] {
-  const catEntries: Uint8Array[] = [];
-  for (const ct of snap.compositeTypesSorted()) {
-    catEntries.push(concat([Uint8Array.of(1), compositeTypeEntryBytes(ct)]));
-  }
-  for (const s of snap.sequencesSorted()) {
-    catEntries.push(concat([Uint8Array.of(2), sequenceEntryBytes(s)]));
-  }
-  // Collation reference entries (kind 3, v18) — after sequences, before tables, so a collated table
-  // entry is read after the entry it references. Reference-only: emit one metadata entry per
-  // collation the SCHEMA references (columns + default), not an imported set
-  // (spec/design/collation.md §2/§5).
-  for (const c of snap.referencedCollations()) {
-    catEntries.push(
-      concat([Uint8Array.of(3), collationEntryBytes(c, snap.defaultCollation === c.name)]),
-    );
-  }
-  for (let ti = 0; ti < keys.length; ti++) {
-    const t = snap.tables.get(keys[ti]!)!;
-    const rowCount = snap.stores.get(keys[ti]!)!.count();
-    if (rowCount === null) throw new Error("table stores always carry an exact row count");
-    checkTableRowCount(rootDataPage[ti]!.page, rowCount);
-    catEntries.push(
-      concat([
-        Uint8Array.of(0),
-        tableEntryBytes(t, rootDataPage[ti]!, indexRoots[ti]!, rowCount, cap),
-      ]),
-    );
-  }
-  catEntries.push(...statisticsCatalogEntries(snap));
-  catEntries.push(...viewCatalogEntries(snap));
-  return catEntries;
-}
-
-// catalogPage builds one catalog chain page: header byte 1 bit0 continued (v48), its successor
-// (index and, encrypted, tag).
-function catalogPage(
-  seal: Sealer,
-  index: number,
-  cp: CatalogPage,
-  next: number,
-  nextTag: Uint8Array,
-): { bytes: Uint8Array; tag: Uint8Array } {
-  return seal.page(
-    index,
-    PAGE_CATALOG,
-    cp.continued ? 1 : 0,
-    cp.itemCount,
-    next,
-    nextTag,
-    cp.payload,
-  );
 }
 
 // gistColOpclasses are the per-column opclasses of a GiST index (spec/design/gist.md §5/§6/§7): one
@@ -5836,7 +5771,7 @@ function serializeNode(
 export type IncrementalWrite = {
   pages: { index: number; bytes: Uint8Array }[];
   rootPage: number;
-  // rootTag is the new catalog head's tag in an encrypted file (NO_TAG in plaintext).
+  // rootTag is the catalog tree root's tag in an encrypted file (NO_TAG in plaintext).
   rootTag: Uint8Array;
   pageCount: number;
   // freeRemaining is the free-list entries this commit did not consume by its tree/catalog pages — all
@@ -5853,37 +5788,33 @@ export type IncrementalWrite = {
   // §15): the chain is shared with the previous snapshot, so the live-page delta does not count it as
   // orphaned with the leaf that held it before.
   sharedChains: Set<number>;
-  // catalogPages and gistPages are how many of pages are catalog pages and GiST R-tree pages. Both are
-  // rewritten whole every commit.
-  catalogPages: number;
+  // gistPages is how many of pages are GiST R-tree pages, which are rewritten whole every commit.
   gistPages: number;
-  // catalogIds and gistIds are the catalog and GiST R-tree pages written, which the next commit orphans
-  // whole (incremental-reclaim.md §3.1).
-  catalogIds: number[];
+  // gistIds is the GiST R-tree pages written, which the next commit orphans whole
+  // (incremental-reclaim.md §3.1).
   gistIds: number[];
-  // Deferral (deferred-interior.md §9): pages that kept their place though the live-page delta counts
-  // them as replaced -- retained interiors and a kept catalog chain -- and the retained interiors'
-  // pages, which the orphan walk reaches but which stay live. remap is the list this commit publishes
-  // (null: the layout is off), cat the catalog chain it leaves committed, and catalogKept says that
-  // chain is the previous commit's, unrewritten.
+  // catGrew says the commit adds a catalog entry or lengthens one: the catalog clause of the storage
+  // limit's repair exemption (memory.md §8.3).
+  catGrew: boolean;
+  // Deferral (deferred-interior.md §9): the retained interiors -- pages that kept their place though
+  // the live-page delta counts them as replaced -- and their pages, which the orphan walk reaches
+  // but which stay live. remap is the list this commit publishes (null: the layout is off).
   retained: number;
   retainedIds: number[];
   remap: RemapState | null;
-  cat: CatState | null;
-  catalogKept: boolean;
 };
 
 // LiveCount is the live-page accounting of one committed file state (spec/design/memory.md §8.7):
-// live is the number of pages reachable from the catalog root — the catalog chain, every B-tree and
-// GiST node, and every live overflow page; never the meta slots, free-list pages, or manifest pages.
-// catalog and gist are the parts of live that every commit rewrites whole, so the next commit orphans
-// them all. live is persisted at meta offset 56 (v34); the other two are recounted on open.
-export type LiveCount = { live: number; catalog: number; gist: number };
+// live is the number of pages reachable from the catalog root — every B-tree node (the catalog tree's
+// among them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
+// manifest pages. gist is the part of live that every commit rewrites whole, so the next commit
+// orphans it all. live is persisted at meta offset 56 (v34); gist is recounted on open.
+export type LiveCount = { live: number; gist: number };
 
 // liveAfter is the accounting after write replaces prev (the committed snapshot count describes):
-// every written page is reachable from the new root, and the orphans are prev's whole catalog chain,
-// its whole GiST forest, and each B-tree node outside the shared subtrees together with its leaf's
-// overflow pages. A count that would go negative (or past u32) means the persisted count was wrong:
+// every written page is reachable from the new root, and the orphans are prev's whole GiST forest and
+// each B-tree node outside the shared subtrees (the catalog tree's among them) together with its
+// leaf's overflow pages. A count that would go negative (or past u32) means the persisted count was wrong:
 // XX001.
 export function liveAfter(
   count: LiveCount,
@@ -5909,12 +5840,11 @@ export function* liveAfterSteps(
     paging,
     paging.cap(),
   );
-  const live =
-    count.live + write.pages.length + write.retained - count.catalog - count.gist - orphaned;
+  const live = count.live + write.pages.length + write.retained - count.gist - orphaned;
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
-  return { live, catalog: write.catalogPages, gist: write.gistPages };
+  return { live, gist: write.gistPages };
 }
 
 // liveAfterIdsSteps is liveAfterSteps that also returns the orphaned B-tree and overflow page ids, which
@@ -5927,12 +5857,11 @@ export function* liveAfterIdsSteps(
 ): Steps<{ live: LiveCount; ids: number[] }> {
   const ids: number[] = [];
   yield* orphanedTreePageIdsSteps(prev, write.kept, write.sharedChains, paging, paging.cap(), ids);
-  const live =
-    count.live + write.pages.length + write.retained - count.catalog - count.gist - ids.length;
+  const live = count.live + write.pages.length + write.retained - count.gist - ids.length;
   if (live < 0 || live > 0xffff_ffff) {
     throw engineError("data_corrupted", "live page count out of range");
   }
-  return { live: { live, catalog: write.catalogPages, gist: write.gistPages }, ids };
+  return { live: { live, gist: write.gistPages }, ids };
 }
 
 // orphanedTreePageIdsSteps is orphanedTreePages listing the pages into out instead of counting them.
@@ -6136,7 +6065,7 @@ export function* verifyLiveCountSteps(
 // allocation is deterministic and the bytes stay cross-core identical. Reusing a free page is
 // torn-write-safe: it left the free-list only here, becoming part of the new committed version, so it
 // is reachable from no fallback snapshot.
-class PageAlloc {
+export class PageAlloc {
   private free: number[];
   cursor = 0;
   next: number;
@@ -6171,6 +6100,17 @@ class PageAlloc {
     return this.next++;
   }
 
+  // peek is the page take would return next, consuming nothing.
+  peek(): number {
+    if (this.reuse) {
+      for (let i = this.cursor; i < this.free.length; i++) {
+        const p = this.free[i]!;
+        if (this.allowed === null || this.allowed.has(p)) return p;
+      }
+    }
+    return this.next;
+  }
+
   // remaining is the free list this commit did not consume: the skipped pages, then the rest (both
   // ascending, every skipped page below the rest).
   remaining(): number[] {
@@ -6178,13 +6118,13 @@ class PageAlloc {
   }
 }
 
-// incrementalImage assembles the dirty body pages + freshly-rewritten catalog for an incremental
-// commit, appending page allocation from startPage (the on-disk high-water) — the write path's
-// counterpart to the whole-image toImage (spec/fileformat/format.md, *Allocation & incremental
-// commit*). Only dirty nodes are emitted (clean subtrees keep their pages — the incremental win); the
-// catalog chain is always rewritten (it carries each table's possibly-moved root). The dirty nodes'
-// set-once page ids are assigned here. The page size was validated at file creation, so no size check
-// is repeated.
+// incrementalImage assembles the dirty body pages for an incremental commit, appending page
+// allocation from startPage (the on-disk high-water) — the write path's counterpart to the
+// whole-image toImage (spec/fileformat/format.md, *Allocation & incremental commit*). Only dirty nodes
+// are emitted (clean subtrees keep their pages — the incremental win); the catalog tree is edited for
+// the entries that changed (a moved root is its table's state entry) and its dirty nodes are written
+// like any tree's. The dirty nodes' set-once page ids are assigned here. The page size was validated
+// at file creation, so no size check is repeated.
 export function incrementalImage(
   snap: Snapshot,
   pageSize: number,
@@ -6195,11 +6135,42 @@ export function incrementalImage(
   allowed: Set<number> | null = null,
   chains: Map<number, Uint8Array> | null = null,
   defer: DeferInput | null = null,
+  cat: CatPlan = NO_CAT_PLAN,
 ): IncrementalWrite {
+  return runSync(
+    incrementalPassSteps(
+      snap,
+      pageSize,
+      startPage,
+      free,
+      paging,
+      reuse,
+      allowed,
+      chains,
+      defer,
+      cat,
+    ),
+  );
+}
+
+// incrementalPassSteps is one serialization pass. The tables' and indexes' part is synchronous; the
+// catalog tree's edit reads the catalog leaves it touches, which an asynchronous storage stack awaits.
+function* incrementalPassSteps(
+  snap: Snapshot,
+  pageSize: number,
+  startPage: number,
+  free: number[],
+  paging: SharedPaging | null,
+  reuse: boolean,
+  allowed: Set<number> | null,
+  chains: Map<number, Uint8Array> | null,
+  defer: DeferInput | null,
+  cat: CatPlan,
+): Steps<IncrementalWrite> {
   const pages: { index: number; bytes: Uint8Array }[] = [];
   const retained: number[] = [];
   try {
-    return serializeIncremental(
+    return yield* serializeIncrementalSteps(
       snap,
       pageSize,
       startPage,
@@ -6211,6 +6182,7 @@ export function incrementalImage(
       pages,
       defer,
       retained,
+      cat,
     );
   } catch (e) {
     // A pass stopped for a missing chain is retried: undo its page assignments, a retained interior's
@@ -6223,7 +6195,9 @@ export function incrementalImage(
 // incrementalImageSteps is incrementalImage on the write side of ts-runtime.md §11.1. Over a
 // synchronous storage stack it is incrementalImage. Over an asynchronous one serialization stays
 // synchronous and reads deferred chains from a commit-local cache; each missing chain is awaited whole,
-// then the pure, unmetered pass runs again (no SQL, entropy, cost, or staged write repeats).
+// then the pure, unmetered pass runs again (no SQL, entropy, cost, or staged write repeats). The
+// catalog tree's edit awaits the catalog leaves it reads inside the pass, and is not repeated by a
+// later pass: the edited tree already holds the catalog, so that pass finds nothing to put.
 // serializationRetries counts serialization passes repeated for a missing chain (incrementalImageSteps)
 // — test tooling, like persist.ts tempSpills, so a workload meant to exercise the chain cache cannot
 // pass without doing so.
@@ -6238,9 +6212,21 @@ export function* incrementalImageSteps(
   reuse = true,
   allowed: Set<number> | null = null,
   defer: DeferInput | null = null,
+  cat: CatPlan = NO_CAT_PLAN,
 ): Steps<IncrementalWrite> {
   if (paging === null || !paging.writeSideAsync())
-    return incrementalImage(snap, pageSize, startPage, free, paging, reuse, allowed, null, defer);
+    return incrementalImage(
+      snap,
+      pageSize,
+      startPage,
+      free,
+      paging,
+      reuse,
+      allowed,
+      null,
+      defer,
+      cat,
+    );
   const chains = new Map<number, Uint8Array>();
   const awaited = new Set<number>();
   // An asynchronous codec seals through a session: a pass that left seals to await is undone and
@@ -6252,7 +6238,7 @@ export function* incrementalImageSteps(
       session?.beginPass();
       let write: IncrementalWrite;
       try {
-        write = incrementalImage(
+        write = yield* incrementalPassSteps(
           snap,
           pageSize,
           startPage,
@@ -6262,6 +6248,7 @@ export function* incrementalImageSteps(
           allowed,
           chains,
           defer,
+          cat,
         );
       } catch (e) {
         if (!(e instanceof ChainMiss)) throw e;
@@ -6292,7 +6279,7 @@ export function* incrementalImageSteps(
   }
 }
 
-function serializeIncremental(
+function* serializeIncrementalSteps(
   snap: Snapshot,
   pageSize: number,
   startPage: number,
@@ -6304,7 +6291,8 @@ function serializeIncremental(
   pages: { index: number; bytes: Uint8Array }[],
   defer: DeferInput | null,
   retainedOut: number[],
-): IncrementalWrite {
+  cat: CatPlan,
+): Steps<IncrementalWrite> {
   const ps = pageSize;
   // Each pass starts from the plan: a pass that is undone and repeated must not keep the entries or
   // retained pages an earlier one recorded.
@@ -6413,80 +6401,63 @@ function serializeIncremental(
     }
   }
 
-  // The catalog chain is rewritten to fresh pages every commit (table roots move). Allocate its page
-  // indices up front — they may be reused free pages, hence not contiguous — so each page can point at
-  // the next (`pack` always returns ≥ 1 group, so catPages is non-empty). Entries are kind-tagged
-  // (v9/v12) — spec/fileformat/format.md. The chain is sealed last page first, so each page binds its
-  // successor's tag (encrypted.md §7).
-  const catEntries = catalogEntries(snap, keys, rootDataPage, indexRoots, cap);
-  const catLayout = catalogLayout(catEntries, capChain(cap));
-  const payloads = catLayout.map((cp) => cp.payload);
-  const deferred = {
-    retained: pass?.retained ?? 0,
-    retainedIds: pass?.retainedIds ?? [],
-    remap: pass?.remap ?? null,
-  };
-  const prevCat = defer?.prevCat ?? null;
-  if (
-    prevCat !== null &&
-    prevCat.payloads.length === payloads.length &&
-    prevCat.payloads.every((p, i) => bytesEqual(p, payloads[i]!))
-  ) {
-    // The catalog chain is byte-identical (no root moved, no count changed): keep it
-    // (deferred-interior.md §9.1).
-    return {
+  // The catalog tree (format.md *Catalog*, *Commit*): edit it now that the other trees' roots are
+  // known, then write its dirty nodes like any tree's.
+  const store = catStore(snap, cap);
+  const sync = yield* syncCatalogSteps(
+    snap,
+    store,
+    snap.catSync,
+    keys,
+    rootDataPage,
+    indexRoots,
+    cap,
+  );
+  // Recorded before anything can stop the pass: a repeated pass finds the tree edited and sees no
+  // growth.
+  snap.catGrew = snap.catGrew || sync.grew;
+  if (cat.mustWrite && pages.length === 0 && (store.treeRoot()?.page ?? 0) !== 0) {
+    // A commit that must write a page and has none puts the database entry (catalog-tree.md §3.3).
+    yield* catTouchSteps(store);
+  }
+  yield* catMigrateSteps(store, catMigrateTarget(cat.migrate, alloc));
+  if (pass !== null) planCatalog(pass, store.treeRoot());
+  let root = NO_TREE;
+  const croot = store.treeRoot();
+  if (croot !== null) {
+    root = serializeDirty(
+      croot,
+      CAT_COL_TYPES,
+      0,
+      store.writerCompressMemo(),
+      seal,
+      alloc,
       pages,
-      rootPage: prevCat.root.page,
-      rootTag: prevCat.root.tag,
-      pageCount: alloc.next,
-      freeRemaining: alloc.remaining(),
       kept,
-      sharedChains: shared,
-      catalogPages: prevCat.payloads.length,
-      gistPages,
-      catalogIds: [],
-      gistIds,
-      retained: deferred.retained + prevCat.payloads.length,
-      retainedIds: deferred.retainedIds,
-      remap: deferred.remap,
-      cat: prevCat,
-      catalogKept: true,
-    };
+      shared,
+      paging,
+      chains,
+      pass,
+    );
   }
-  const catPages = catLayout.map(() => alloc.take());
-  let next = 0;
-  let nextTag = NO_TAG;
-  for (let gi = catLayout.length - 1; gi >= 0; gi--) {
-    const { bytes, tag } = catalogPage(seal, catPages[gi]!, catLayout[gi]!, next, nextTag);
-    pages.push({ index: catPages[gi]!, bytes });
-    next = catPages[gi]!;
-    nextTag = tag;
-  }
-
+  store.dropCompressMemo();
+  sync.root = root.page; // the tree's content is named by the page its root was just written to
+  snap.catSync = sync;
   return {
     pages,
-    rootPage: next,
-    rootTag: nextTag,
+    rootPage: root.page,
+    rootTag: root.tag,
     pageCount: alloc.next,
     freeRemaining: alloc.remaining(),
     kept,
     sharedChains: shared,
-    catalogPages: catPages.length,
     gistPages,
-    catalogIds: catPages.slice(),
     gistIds,
-    retained: deferred.retained,
-    retainedIds: deferred.retainedIds,
-    remap: deferred.remap,
-    cat: { payloads, root: { page: next, tag: nextTag } },
-    catalogKept: false,
+    catGrew: snap.catGrew,
+    retained: pass?.retained ?? 0,
+    retainedIds: pass?.retainedIds ?? [],
+    remap: pass?.remap ?? null,
   };
-}
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
 }
 
 // serializeDirty assigns a page to one dirty node (and its dirty descendants) post-order, appending
@@ -6893,24 +6864,13 @@ export function reachablePages(
 export function* reachablePagesSteps(
   snap: Snapshot,
   paging: SharedPaging,
-  catRoot: number,
-  catTag: Uint8Array = NO_TAG,
+  _catRoot: number,
+  _catTag: Uint8Array = NO_TAG,
 ): Steps<Set<number>> {
   const reached = new Set<number>();
   const tagLen = paging.cap().tag;
-  // The catalog chain (rewritten to fresh pages every commit; its predecessor pages are the bulk of
-  // what compaction reclaims).
-  let tag = catTag;
-  for (let p = catRoot; p !== 0; ) {
-    if (reached.has(p)) throw engineError("data_corrupted", "catalog chain revisits a page");
-    reached.add(p);
-    const pg = parsePage(yield* paging.readBodyPageSteps(p, tag));
-    if (pg.pageType !== PAGE_CATALOG)
-      throw engineError("data_corrupted", "expected a catalog page");
-    const link = chainContent(pg, tagLen);
-    p = link.next;
-    tag = link.nextTag;
-  }
+  // The catalog tree is one of snap.stores, so the walk below covers its nodes and its entries'
+  // overflow chains.
   // Table data trees + their live overflow chains.
   for (const st of snap.stores.values()) {
     const root = st.treeRoot();
@@ -7002,14 +6962,6 @@ function* prefetchTreeSteps(
   remap.resolve(pageIdx, cps); // Deferral (deferred-interior.md §9.3)
   for (const cp of cps)
     yield* prefetchTreeSteps(read, cp.page, cp.tag, tagLen, seen, depth + 1, remap);
-}
-
-// catalogPageCount is how many of pages are catalog pages (memory.md §8.3's repair exemption compares
-// a commit's rewritten catalog with the last one's).
-export function catalogPageCount(pages: { index: number; bytes: Uint8Array }[]): number {
-  let n = 0;
-  for (const pg of pages) if (pg.bytes[0] === PAGE_CATALOG) n++;
-  return n;
 }
 
 // unassignPages undoes incrementalImage's page assignment for a plan that will not be written, so the
@@ -7520,14 +7472,10 @@ function* loadAtMetaSteps(
   const cap = paging.cap();
 
   // Deferral (deferred-interior.md §9): the loaded generation's remap list redirects child pointers as
-  // the skeleton is read. A selected generation becomes the committed one, and the kept catalog chain
-  // is forgotten -- another process may have rewritten it. A load at a given meta (a backup's walk,
-  // adopt null) reads through that meta's list and leaves the committed state alone.
+  // the skeleton is read. A selected generation becomes the committed one. A load at a given meta (a
+  // backup's walk, adopt null) reads through that meta's list and leaves the committed state alone.
   const remap = mt.remap;
-  if (adopt !== null) {
-    paging.setRemap(remap);
-    paging.setCat(null);
-  }
+  if (adopt !== null) paging.setRemap(remap);
   const snap = new Snapshot(environment, mt.txid);
   // Bound before any store is registered, so every store takes this file's capacities (Snapshot
   // capFor); stores created in a LATER session bind this same pager at creation.
@@ -7536,11 +7484,8 @@ function* loadAtMetaSteps(
   const loadedViews: ViewDef[] = [];
   // v25: the free-list is read from the persisted chain (below), not reconstructed by a reachability
   // walk — so the catalog + skeleton load no longer tracks a reached set. The live-page count comes
-  // from the meta (v34); its catalog and GiST parts are counted as the load reads them (memory.md §8.7).
-  const live: LiveCount = { live: mt.livePages, catalog: 0, gist: 0 };
-  let catPage = mt.rootPage;
-  let catTag = mt.rootTag;
-  const catSeen = new Set<number>();
+  // from the meta (v34); its GiST part is counted as the load reads it (memory.md §8.7).
+  const live: LiveCount = { live: mt.livePages, gist: 0 };
   // The GiST R-tree pages the load reads (incr_reclaim.ts: the next commit orphans them whole).
   const loadedGist: number[] = [];
   // typesChecked records that every composite type registered so far has passed
@@ -7549,172 +7494,156 @@ function* loadAtMetaSteps(
   let typesChecked = true;
   // Index stores are keyed by index name alone, so a name may appear once across all tables.
   const indexNames = new Set<string>();
-  while (catPage !== 0) {
-    if (catSeen.has(catPage)) throw engineError("data_corrupted", "catalog chain revisits a page");
-    catSeen.add(catPage);
-    const pg = parsePage(yield* paging.readBodyPageSteps(catPage, catTag));
-    if (pg.pageType !== PAGE_CATALOG || (pg.flags & ~1) !== 0)
-      throw engineError("data_corrupted", "expected a catalog page");
-    live.catalog++;
-    // A catalog entry longer than a page continues on the following chain pages (v48): header byte
-    // 1 bit0 continued on every page of the run but the last.
-    const head = chainContent(pg, cap.tag);
-    let next = head.next;
-    let nextTag = head.nextTag;
-    let payload = head.content;
-    if ((pg.flags & 1) !== 0) {
-      if (pg.itemCount !== 1) {
-        throw engineError("data_corrupted", "a continued catalog page holds other entries");
-      }
-      const parts: Uint8Array[] = [head.content];
-      for (;;) {
-        if (next === 0) {
-          throw engineError("data_corrupted", "a continued catalog entry ends the chain");
-        }
-        if (catSeen.has(next)) throw engineError("data_corrupted", "catalog chain revisits a page");
-        catSeen.add(next);
-        const cont = parsePage(yield* paging.readBodyPageSteps(next, nextTag));
-        if (cont.pageType !== PAGE_CATALOG || cont.itemCount !== 0 || (cont.flags & ~1) !== 0) {
-          throw engineError("data_corrupted", "bad catalog continuation page");
-        }
-        live.catalog++;
-        const more = chainContent(cont, cap.tag);
-        parts.push(more.content);
-        next = more.next;
-        nextTag = more.nextTag;
-        if ((cont.flags & 1) === 0) break;
-      }
-      payload = concat(parts);
+  // The catalog tree is read whole and handed to the entry loop below as one run of entries, each
+  // body given back the fields its key carries (loadCatalogTreeSteps); a table's roots and row count
+  // come from its state entry.
+  const treeCat = yield* loadCatalogTreeSteps(
+    paging,
+    { page: mt.rootPage, tag: mt.rootTag },
+    remap,
+  );
+  const payload = treeCat.payload;
+  const cur = { pos: 0 };
+  for (let i = 0; i < treeCat.items; i++) {
+    // Each body is consumed whole by its entry's decoder (format.md *Catalog*).
+    if (i > 0 && cur.pos !== treeCat.ends[i - 1])
+      throw engineError(
+        "data_corrupted",
+        "a catalog entry's body is not the length its fields give",
+      );
+    // Each catalog entry is kind-tagged (v9/v12): 1 = a composite-type entry (registered now; its
+    // nested refs are validated after the full walk), 2 = a sequence entry (v12; self-contained,
+    // registered directly — no two-pass), 0 = a table entry.
+    const kind = readU8(payload, cur);
+    if (kind === 1) {
+      snap.putType(decodeCompositeTypeEntry(payload, cur));
+      typesChecked = false;
+      continue;
     }
-    const cur = { pos: 0 };
-    for (let i = 0; i < pg.itemCount; i++) {
-      // Each catalog entry is kind-tagged (v9/v12): 1 = a composite-type entry (registered now; its
-      // nested refs are validated after the full walk), 2 = a sequence entry (v12; self-contained,
-      // registered directly — no two-pass), 0 = a table entry.
-      const kind = readU8(payload, cur);
-      if (kind === 1) {
-        snap.putType(decodeCompositeTypeEntry(payload, cur));
-        typesChecked = false;
-        continue;
-      }
-      if (kind === 2) {
-        snap.putSequence(decodeSequenceEntry(payload, cur));
-        continue;
-      }
-      if (kind === 3) {
-        // A collation snapshot (v17): the baked .coll artifact + an is_default flag
-        // (spec/design/collation.md §5); the default restores the per-database default.
-        const { coll, isDefault } = decodeCollationEntry(payload, cur, environment);
-        if (isDefault) snap.defaultCollation = coll.name;
-        snap.collations.set(coll.name, coll);
-        continue;
-      }
-      if (kind === 4) {
-        decodeStatisticsEntry(payload, cur, snap, statisticsExpected);
-        continue;
-      }
-      if (kind === 5) {
-        // A view entry (v38): parsed now, validated once every table and view is registered (its
-        // dependencies may name later entries).
-        loadedViews.push(decodeViewEntry(payload, cur));
-        continue;
-      }
-      if (kind !== 0) throw engineError("data_corrupted", "unknown catalog entry kind");
-      const { table, root, rowCount, indexRoots } = decodeTableEntry(payload, cur, cap.tag);
-      // Every record stores at least one byte in some leaf — a key-directory entry, or a nonempty
-      // stored key in a fixed-key tree (format.md "Leaf node") — so no table holds more rows than
-      // the file has room for. Checking keeps a corrupt count from sizing work later.
-      if (rowCount > BigInt(mt.pageCount) * BigInt(cap.c))
-        throw engineError("data_corrupted", "table row count exceeds the file");
-      if (!typesChecked) {
-        snap.validateCompositeTypes();
-        typesChecked = true;
-      }
-      for (const c of table.columns) {
-        const r = compositeRefName(c.type);
-        if (r !== null && snap.compositeType(r) === undefined)
-          throw engineError(
-            "data_corrupted",
-            "table " + table.name + " references unknown type " + r,
-          );
-      }
-      if (snap.tables.has(table.name))
-        throw engineError("data_corrupted", "duplicate table name " + table.name);
-      for (const idx of table.indexes) {
-        if (indexNames.has(idx.name))
-          throw engineError("data_corrupted", "duplicate index name " + idx.name);
-        indexNames.add(idx.name);
-      }
-      const hasPK = pkIndices(table).length > 0;
-      snap.putTable(table, pageSize);
-      const store = snap.stores.get(table.name)!;
-      store.attachPaging(paging);
-      // The store resolved each column's ColType from the (types-first) catalog at putTable
-      // (spec/design/composite.md §3).
-      const colTypes = store.columnTypes();
-      if (root.page !== 0) {
-        // Reads only the interior spine — leaves stay OnDisk; the exact row count was restored from
-        // the v28 catalog entry (spec/design/storage.md §6).
-        store.setSkeleton(yield* readSkeletonSteps(paging, root, colTypes, remap), rowCount);
-        if (!hasPK) {
-          // No-PK rowid reconstruction faults the leaves to find the largest key; only for keyless
-          // tables (most have a PK), and bounded by the pool. root !== 0 ⇒ the table is non-empty.
-          // A synchronous storage stack keeps the inline fault path (ts-runtime.md §11.4).
-          const entries = paging.writeSideAsync()
-            ? yield* store.entriesInKeyOrderSteps()
-            : store.entriesInKeyOrder();
-          if (entries.length === 0)
-            throw engineError("data_corrupted", "non-empty table tree holds no rows");
-          // A rowid key is exactly an encoded i64, and the next rowid must still be one.
-          const last = entries[entries.length - 1]!.key;
-          const rowid = last.length === 8 ? decodeInt("i64", last) : null;
-          if (rowid === null || rowid >= 0x7fff_ffff_ffff_ffffn)
-            throw engineError("data_corrupted", "table rowid key out of range");
-          store.bumpRowidTo(rowid + 1n);
-        }
-      }
-      // The table's index trees (v5): zero-column demand-paged stores of entry keys
-      // (spec/design/indexes.md §3); no spillable columns, so no overflow collection is
-      // ever needed.
-      for (let k = 0; k < table.indexes.length; k++) {
-        const istore = new TableStore(cap, []);
-        const iroot = indexRoots[k]!;
-        if (iroot.page !== 0 && table.indexes[k]!.kind === "gist") {
-          // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the whole R-tree, recover
-          // its leaf keys into a fully-resident leaf store (registered without a pager).
-          const out: Uint8Array[] = [];
-          yield* readGistLeafKeysSteps(
-            function* (p, t) {
-              live.gist++;
-              loadedGist.push(p);
-              at.gist?.(p);
-              const pg2 = parsePage(yield* paging.readBodyPageSteps(p, t));
-              return { pageType: pg2.pageType, itemCount: pg2.itemCount, payload: pg2.payload };
-            },
-            iroot.page,
-            out,
-            new Set<number>(),
-            1,
-            iroot.tag,
-            cap.tag,
-          );
-          for (const key of out) istore.insert(key, []);
-          // These keys reconstruct committed state; opening a file stages no writes.
-          istore.clearStaged();
-          snap.indexStores.set(table.indexes[k]!.name, istore);
-          snap.gistRoots.set(table.indexes[k]!.name, iroot);
-          continue;
-        }
-        istore.attachPaging(paging);
-        if (iroot.page !== 0) {
-          istore.setSkeleton(yield* readSkeletonSteps(paging, iroot, [], remap), null);
-        }
-        snap.putIndexStore(table.indexes[k]!.name, istore);
+    if (kind === 2) {
+      snap.putSequence(decodeSequenceEntry(payload, cur));
+      continue;
+    }
+    if (kind === 3) {
+      // A collation snapshot (v17): the baked .coll artifact + an is_default flag
+      // (spec/design/collation.md §5); the default restores the per-database default.
+      const { coll, isDefault } = decodeCollationEntry(payload, cur, environment);
+      if (isDefault) snap.defaultCollation = coll.name;
+      snap.collations.set(coll.name, coll);
+      continue;
+    }
+    if (kind === 4) {
+      decodeStatisticsEntry(payload, cur, snap, statisticsExpected);
+      continue;
+    }
+    if (kind === 5) {
+      // A view entry (v38): parsed now, validated once every table and view is registered (its
+      // dependencies may name later entries).
+      loadedViews.push(decodeViewEntry(payload, cur));
+      continue;
+    }
+    if (kind !== 0) throw engineError("data_corrupted", "unknown catalog entry kind");
+    const table = decodeTableEntry(payload, cur);
+    // The table's roots and row count are its state entry's (format.md *Table state entry*).
+    const st = treeCat.state.get(table.name);
+    if (st === undefined || st.indexRoots.length !== table.indexes.length)
+      throw engineError("data_corrupted", "table " + table.name + " has no matching state entry");
+    const { root, rowCount, indexRoots } = st;
+    // Every record stores at least one byte in some leaf — a key-directory entry, or a nonempty
+    // stored key in a fixed-key tree (format.md "Leaf node") — so no table holds more rows than
+    // the file has room for. Checking keeps a corrupt count from sizing work later.
+    if (rowCount > BigInt(mt.pageCount) * BigInt(cap.c))
+      throw engineError("data_corrupted", "table row count exceeds the file");
+    if (!typesChecked) {
+      snap.validateCompositeTypes();
+      typesChecked = true;
+    }
+    for (const c of table.columns) {
+      const r = compositeRefName(c.type);
+      if (r !== null && snap.compositeType(r) === undefined)
+        throw engineError(
+          "data_corrupted",
+          "table " + table.name + " references unknown type " + r,
+        );
+    }
+    if (snap.tables.has(table.name))
+      throw engineError("data_corrupted", "duplicate table name " + table.name);
+    for (const idx of table.indexes) {
+      if (indexNames.has(idx.name))
+        throw engineError("data_corrupted", "duplicate index name " + idx.name);
+      indexNames.add(idx.name);
+    }
+    const hasPK = pkIndices(table).length > 0;
+    snap.putTable(table, pageSize);
+    const store = snap.stores.get(table.name)!;
+    store.attachPaging(paging);
+    // The store resolved each column's ColType from the (types-first) catalog at putTable
+    // (spec/design/composite.md §3).
+    const colTypes = store.columnTypes();
+    if (root.page !== 0) {
+      // Reads only the interior spine — leaves stay OnDisk; the exact row count was restored from
+      // the v28 catalog entry (spec/design/storage.md §6).
+      store.setSkeleton(yield* readSkeletonSteps(paging, root, colTypes, remap), rowCount);
+      if (!hasPK) {
+        // No-PK rowid reconstruction faults the leaves to find the largest key; only for keyless
+        // tables (most have a PK), and bounded by the pool. root !== 0 ⇒ the table is non-empty.
+        // A synchronous storage stack keeps the inline fault path (ts-runtime.md §11.4).
+        const entries = paging.writeSideAsync()
+          ? yield* store.entriesInKeyOrderSteps()
+          : store.entriesInKeyOrder();
+        if (entries.length === 0)
+          throw engineError("data_corrupted", "non-empty table tree holds no rows");
+        // A rowid key is exactly an encoded i64, and the next rowid must still be one.
+        const last = entries[entries.length - 1]!.key;
+        const rowid = last.length === 8 ? decodeInt("i64", last) : null;
+        if (rowid === null || rowid >= 0x7fff_ffff_ffff_ffffn)
+          throw engineError("data_corrupted", "table rowid key out of range");
+        store.bumpRowidTo(rowid + 1n);
       }
     }
-    catPage = next;
-    catTag = nextTag;
+    // The table's index trees (v5): zero-column demand-paged stores of entry keys
+    // (spec/design/indexes.md §3); no spillable columns, so no overflow collection is
+    // ever needed.
+    for (let k = 0; k < table.indexes.length; k++) {
+      const istore = new TableStore(cap, []);
+      const iroot = indexRoots[k]!;
+      if (iroot.page !== 0 && table.indexes[k]!.kind === "gist") {
+        // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the whole R-tree, recover
+        // its leaf keys into a fully-resident leaf store (registered without a pager).
+        const out: Uint8Array[] = [];
+        yield* readGistLeafKeysSteps(
+          function* (p, t) {
+            live.gist++;
+            loadedGist.push(p);
+            at.gist?.(p);
+            const pg2 = parsePage(yield* paging.readBodyPageSteps(p, t));
+            return { pageType: pg2.pageType, itemCount: pg2.itemCount, payload: pg2.payload };
+          },
+          iroot.page,
+          out,
+          new Set<number>(),
+          1,
+          iroot.tag,
+          cap.tag,
+        );
+        for (const key of out) istore.insert(key, []);
+        // These keys reconstruct committed state; opening a file stages no writes.
+        istore.clearStaged();
+        snap.indexStores.set(table.indexes[k]!.name, istore);
+        snap.gistRoots.set(table.indexes[k]!.name, iroot);
+        continue;
+      }
+      istore.attachPaging(paging);
+      if (iroot.page !== 0) {
+        istore.setSkeleton(yield* readSkeletonSteps(paging, iroot, [], remap), null);
+      }
+      snap.putIndexStore(table.indexes[k]!.name, istore);
+    }
   }
+  if (cur.pos !== payload.length)
+    throw engineError("data_corrupted", "trailing bytes in the catalog tree's entries");
+  if (treeCat.state.size !== snap.tables.size)
+    throw engineError("data_corrupted", "a table state entry names no table");
 
   for (const [groupKey, counts] of statisticsExpected) {
     const separator = groupKey.lastIndexOf("\0");
@@ -7739,6 +7668,7 @@ function* loadAtMetaSteps(
   installViews(snap, loadedViews);
   // Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
   snap.rebuildGistTrees();
+  adoptCatalogTree(snap, treeCat);
 
   const db = new Engine(environment);
   db.pageSize = pageSize;
@@ -7767,12 +7697,11 @@ function* loadAtMetaSteps(
   db.live = live;
   if (adopt !== null) {
     // The committed state's wholesale pages, which the next commit orphans (incr_reclaim.ts): the
-    // catalog chain and GiST pages just read, and the meta's manifest-overflow chain.
+    // GiST pages just read, and the meta's manifest-overflow chain.
     const inc = newIncrState();
     inc.known = true;
     inc.gist = loadedGist;
     inc.manifestCount = mt.overflowCount;
-    inc.catalog = [...catSeen].sort((a, b) => a - b);
     let id = mt.overflowHead;
     for (let i = 0; i < mt.overflowCount; i++) {
       const block = yield* paging.readPageSteps(id);
@@ -7945,7 +7874,7 @@ export const MAX_TREE_DEPTH = 256;
 // §6). A table whose root is itself a single leaf has no
 // interior parent to hold an OnDisk reference, so the root leaf is faulted resident
 // (spec/design/pager.md §1/§4).
-function* readSkeletonSteps(
+export function* readSkeletonSteps(
   paging: SharedPaging,
   root: TreeRef,
   colTypes: ColType[],
@@ -8141,49 +8070,7 @@ function checkCatalogTextLengths(snap: Snapshot): void {
   }
 }
 
-// CatalogPage is one page of the catalog chain (format.md *Catalog*, v48): its entry count, whether
-// its last entry continues on the next page (header byte 1, bit0 continued), and its payload.
-type CatalogPage = { itemCount: number; continued: boolean; payload: Uint8Array };
-
-// catalogLayout lays the catalog entries out on pages of capacity cap (format.md *Catalog*, v48):
-// entries are packed greedily, each wholly on one page; an entry longer than cap starts a fresh page
-// and spans as many pages as it needs — the first holds the entry's first cap bytes with
-// itemCount = 1, each later one the next bytes with itemCount = 0, and every page but the last has
-// continued set. The entry after it starts a fresh page.
-export function catalogLayout(entries: Uint8Array[], cap: number): CatalogPage[] {
-  const out: CatalogPage[] = [];
-  let curCount = 0;
-  let curParts: Uint8Array[] = [];
-  let curLen = 0;
-  const flush = () => {
-    out.push({ itemCount: curCount, continued: false, payload: concat(curParts) });
-    curCount = 0;
-    curParts = [];
-    curLen = 0;
-  };
-  for (const e of entries) {
-    if (e.length > cap) {
-      if (curCount > 0) flush();
-      const chunks = Math.ceil(e.length / cap);
-      for (let i = 0; i < chunks; i++) {
-        out.push({
-          itemCount: i === 0 ? 1 : 0,
-          continued: i + 1 < chunks,
-          payload: e.subarray(i * cap, Math.min(e.length, (i + 1) * cap)),
-        });
-      }
-      continue;
-    }
-    if (curCount > 0 && curLen + e.length > cap) flush();
-    curCount++;
-    curParts.push(e);
-    curLen += e.length;
-  }
-  if (curCount > 0 || out.length === 0) flush();
-  return out;
-}
-
-// makePage is a catalog/B-tree page's full pageSize bytes (header + payload, zero-padded). toImage
+// makePage is a body page's full pageSize bytes (header + payload, zero-padded). toImage
 // copies it into the image; an incremental commit pwrites it directly (file.ts). Single-sources the
 // page byte layout.
 // Exported for the lazy-record white-box test (lazy_inline_values.test.ts); the barrel is unaffected.
@@ -8208,7 +8095,7 @@ export function makePage(
 }
 
 // Page is a parsed page: header fields + a borrowed payload slice.
-// flags is header byte 1: on a catalog page, bit0 continued (v48); 0 elsewhere.
+// flags is header byte 1: 0 on every page (v56; parsePage rejects anything else).
 type Page = {
   pageType: number;
   flags: number;
@@ -8227,6 +8114,8 @@ export function parsePage(block: Uint8Array): Page {
   if (pageCrc(block) !== dv.getUint32(12, false)) {
     throw engineError("data_corrupted", "page checksum mismatch (corrupted page)");
   }
+  // page_flags is reserved on every page type (format.md *Page header*, v56).
+  if (block[1] !== 0) throw engineError("data_corrupted", "reserved page flags set");
   return {
     pageType: block[0]!,
     flags: block[1]!,
@@ -9399,7 +9288,7 @@ function leafHeldBytes(payload: Uint8Array, d: PaxDirs): number {
   return held;
 }
 
-type Cursor = { pos: number };
+export type Cursor = { pos: number };
 
 // pushGeneratedText writes a container column's generation-expression text (v55, flags bit7):
 // u16 length + UTF-8.
@@ -9432,14 +9321,10 @@ function containerGeneratedFlag(flags: number): boolean {
   return g;
 }
 
-// decodeTableEntry decodes one catalog table entry: the Table (its pk list, checks, and
-// index definitions included), its root_data_page, and each index's root page (parallel
-// to table.indexes).
-function decodeTableEntry(
-  buf: Uint8Array,
-  cur: Cursor,
-  tagLen: number,
-): { table: Table; root: TreeRef; rowCount: bigint; indexRoots: TreeRef[] } {
+// decodeTableEntry decodes one table definition as tableEntryBytes writes it: the name, then the
+// definition entry's body, giving the Table with its pk list, checks and index definitions. The roots
+// and the row count come from the table's state entry (catalog_tree.ts decodeCatState).
+function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
   const name = readString(buf, cur);
   const colCount = readU16(buf, cur);
   const columns: Column[] = [];
@@ -9663,7 +9548,6 @@ function decodeTableEntry(
   // are legal (indexes.md §1).
   const indexCount = readU16(buf, cur);
   const indexes: IndexDef[] = [];
-  const indexRoots: TreeRef[] = [];
   for (let i = 0; i < indexCount; i++) {
     const iname = readString(buf, cur);
     const kc = readU16(buf, cur);
@@ -9707,8 +9591,7 @@ function decodeTableEntry(
     if (hasPredicate && ikind === 1) {
       throw engineError("data_corrupted", "a gin index cannot be partial");
     }
-    indexRoots.push(readPointer(buf, cur, tagLen));
-    // v27: the partial-index predicate canonical text follows index_root_page (bit1 set) — re-parse
+    // v27: the partial-index predicate canonical text follows index_kind (bit1 set) — re-parse
     // it; text this binary cannot parse is kept, unparsed (unparsable-definitions.md).
     let predicate: { exprText: string; expr: Expr; unparsed?: true } | undefined;
     if (hasPredicate) {
@@ -9843,18 +9726,7 @@ function decodeTableEntry(
     }
     exclusions.push({ name: ename, index: iname, elements });
   }
-  const root = readPointer(buf, cur, tagLen);
-  const rowCount = readI64(buf, cur);
-  if (rowCount < 0n) throw engineError("data_corrupted", "negative table row count");
-  if ((root.page === 0) !== (rowCount === 0n)) {
-    throw engineError("data_corrupted", "table root and row count disagree");
-  }
-  return {
-    table: { name, columns, pk, checks, indexes, fks, exclusions },
-    root,
-    rowCount,
-    indexRoots,
-  };
+  return { name, columns, pk, checks, indexes, fks, exclusions };
 }
 
 // readValueLazy reads one value lazily (spec/design/large-values.md §14): inline-plain and NULL
@@ -10575,7 +10447,7 @@ function readU32(buf: Uint8Array, cur: Cursor): number {
 
 // readI64 reads an 8-byte big-endian two's-complement i64 (the interval-micros / sequence-field
 // encoding). Big-endian via DataView.
-function readI64(buf: Uint8Array, cur: Cursor): bigint {
+export function readI64(buf: Uint8Array, cur: Cursor): bigint {
   const b = take(buf, cur, 8);
   return new DataView(b.buffer, b.byteOffset, b.byteLength).getBigInt64(0, false);
 }
@@ -10645,7 +10517,6 @@ function readHostDeps(buf: Uint8Array, cur: Cursor): HostFuncDep[] {
 // The check walks the stored bytes itself, page by page, so it reuses the node codecs below without
 // the resident-tree machinery: each reader throws data_corrupted (XX001) on bytes it cannot decode.
 
-export const PAGE_TYPE_CATALOG = PAGE_CATALOG;
 export const PAGE_TYPE_LEAF = PAGE_LEAF;
 export const PAGE_TYPE_INTERIOR = PAGE_INTERIOR;
 
@@ -10728,26 +10599,46 @@ export function chainPayload(
   return chainContent(pg, tagLen);
 }
 
-// CatalogImagePage is one page of the catalog chain a snapshot encodes to.
-export type CatalogImagePage = CatalogPage;
+// adoptImageCatalogSteps installs, in the snapshot create goes on running with, the catalog tree of
+// the from-scratch image create just wrote (meta is that image's meta page): one leaf holding the
+// database entry. The first commit then edits that tree, and the leaf it replaces is found by the
+// orphan walk like any tree's node (format.md *Catalog*, *Commit*).
+export function* adoptImageCatalogSteps(
+  snap: Snapshot,
+  paging: SharedPaging,
+  meta: Uint8Array,
+): Steps<void> {
+  const mt = parseCommitMeta(meta, paging.pageSize(), 0xffff_ffff);
+  if (mt === null) throw engineError("data_corrupted", "the image create wrote has no valid meta");
+  adoptCatalogTree(
+    snap,
+    yield* loadCatalogTreeSteps(paging, { page: mt.rootPage, tag: mt.rootTag }, new RemapState()),
+  );
+}
 
-// catalogImagePages is the catalog chain snap encodes to (format.md *Catalog*) with its trees at the
-// pages the snapshot's committed stores name: each table and B-tree index store's root, and each GiST
-// index's root as the snapshot recorded it (Snapshot.gistRoots). It is the chain the commit that
-// published snap wrote, so the integrity check compares the stored chain against it.
-export function catalogImagePages(snap: Snapshot, cap: Cap): CatalogImagePage[] {
+// catalogImageEntries is the entries snap's catalog encodes to (format.md *Catalog*), in key order,
+// with its trees at the pages the snapshot's committed stores name: each table and B-tree index
+// store's root, and each GiST index's root as the snapshot recorded it (Snapshot.gistRoots). They are
+// the entries the commit that published snap left in the catalog tree, so the integrity check
+// compares the stored entries against them.
+export function catalogImageEntries(snap: Snapshot, cap: Cap): CatEntry[] {
   const keys = [...snap.tables.keys()].sort(compareTextC);
   const ref = (n: PNode | null): TreeRef =>
     n === null || n.page === 0 ? NO_TREE : { page: n.page, tag: n.tag ?? NO_TAG };
-  const rootDataPage = keys.map((k) => ref(snap.stores.get(k)!.treeRoot()));
-  const indexRoots = keys.map((k) =>
-    snap.tables
+  const state = new Map<string, Uint8Array>();
+  for (const k of keys) {
+    const store = snap.stores.get(k)!;
+    const rowCount = store.count() ?? 0n;
+    const root = ref(store.treeRoot());
+    checkTableRowCount(root.page, rowCount);
+    const indexRoots = snap.tables
       .get(k)!
       .indexes.map((idx) =>
         idx.kind === "gist"
           ? (snap.gistRoots.get(idx.name) ?? NO_TREE)
           : ref(snap.indexStore(idx.name).treeRoot()),
-      ),
-  );
-  return catalogLayout(catalogEntries(snap, keys, rootDataPage, indexRoots, cap), capChain(cap));
+      );
+    state.set(k, catStateBody({ root, rowCount, indexRoots }, cap));
+  }
+  return catAllEntries(snap, keys, state);
 }

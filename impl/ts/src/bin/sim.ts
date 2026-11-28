@@ -22,6 +22,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import process from "node:process";
 
+import { catTreeVerify } from "../catalog_tree.ts";
 import { resultJson, runTrace } from "../sim/runner.ts";
 import { compareUtf8 } from "../sim/util.ts";
 
@@ -48,6 +49,8 @@ const out = process.env.JED_SIM_OUT || mkdtempSync(join(tmpdir(), "jed-sim-"));
 mkdirSync(out, { recursive: true });
 const resultsPath = process.env.JED_SIM_RESULTS || join(out, "ts.results.jsonl");
 const writeImages = (process.env.JED_SIM_IMAGES ?? "") !== "";
+// JED_CATALOG_TREE_VERIFY=1 re-checks every catalog tree sync (as the Go and Rust cores do).
+catTreeVerify.enabled = (process.env.JED_CATALOG_TREE_VERIFY ?? "") !== "";
 
 let failed = false;
 for (const path of tracePaths(input)) {

@@ -638,6 +638,15 @@ again. The retry repeats only this commit's pure serialization — no SQL, entro
 host-function call or staged write — so it is not replay in the sense of §7. Each retry adds a
 distinct chain, so passes are bounded by such chains. The cache lives only for the commit.
 
+From format v56 a pass has one part that does read storage: the catalog tree's edit
+([catalog-tree.md](catalog-tree.md) §14). It runs after the tables and indexes are serialized, since
+a table's state entry holds their roots, and it reads the catalog leaves it compares and changes.
+That part is a continuation inside the pass: an asynchronous write side awaits those reads, and a
+synchronous one drains them inline. A repeated pass does not repeat the edit. The first pass left
+the catalog tree holding the snapshot's catalog, so the next one compares, finds nothing to put, and
+serializes the tree's dirty nodes; the fact that the edit grew the catalog is recorded when the edit
+is made, not when the pass ends.
+
 These remain synchronous and are not required by the browser storage stack:
 
 - In-memory and temporary domains (a `MemoryBlockStore`, never encoded, no barrier) and the

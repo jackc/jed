@@ -372,6 +372,24 @@ export class TableStore {
     return removed;
   }
 
+  // putUnstagedSteps puts row at key without staging it: an edit of the catalog tree, which a commit
+  // makes while it plans and which is no transaction's pending write (catalog_tree.ts).
+  *putUnstagedSteps(key: Uint8Array, row: Row): Steps<void> {
+    const [weight] = this.weight(key, row);
+    yield* this.rows.putSteps(key, row, weight, this.cap, this.writeShape(), this.leafSrc());
+  }
+
+  // deleteUnstagedSteps deletes key without touching the staged bytes (putUnstagedSteps).
+  *deleteUnstagedSteps(key: Uint8Array): Steps<void> {
+    yield* this.rows.deleteSteps(key, this.cap, this.writeShape(), this.leafSrc());
+  }
+
+  // replaceTreeRoot replaces the tree's root with a node holding the same entries (the catalog
+  // tree's migration copies a path of interiors). The row count is unchanged.
+  replaceTreeRoot(root: PNode): void {
+    this.rows.replaceRoot(root);
+  }
+
   // get looks up a row by its exact encoded key. May fault the holding leaf through the buffer pool.
   get(key: Uint8Array): Row | undefined {
     return this.rows.get(key, this.leafSrc());

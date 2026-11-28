@@ -304,17 +304,17 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   - [ ] _follow-on:_ a deferral planner in the Ruby reference, so it writes deferred histories from SQL
     rather than by hand. _(size: M)_
 
-- [ ] **Catalog as a copy-on-write tree (format v56; TypeScript to do)** — through v55
+- [ ] **Catalog as a copy-on-write tree (format v56; landed, two follow-ons left)** — through v55
   the catalog was a chain rewritten whole by every commit that moved a root or a row count, and
   encoded whole by every commit: a single-row commit cost ~4 ms and 1.1 MiB once 40 analyzed tables
   put 137 pages of statistics in it. v56 stores it as a tree of entries, and the same commit is
   ~0.13 ms and 32 KiB. Landed 2026-11-28 in format.md and encrypted.md, the design docs, the Ruby
-  reference, the goldens, and the Go and Rust cores, whose only format it now is (§11.7, §13): both
+  reference, the goldens, and all three cores, whose only format it now is (§11.7, §13, §14): they
   agree with the goldens and with each other byte for byte, the Ruby reference reads what they
-  write, and the mixed-core corpora pass for the two. Pairing them added two rules for a page
-  client (§13.1, §13.2). **TypeScript is still v55, so its golden and fixture tests fail, it does
-  not read the other cores' files, and `mise run ci` is red on this branch until it lands.** Next:
-  TypeScript (§8 step 3), then the corpus entry for the stricter repair exemption (§10.3). →
+  write, and the mixed-core corpora pass for every pairing. Pairing the cores added three rules for
+  a page client (§13.1, §13.2, §14.1). Left: the corpus entry for the stricter repair exemption
+  (§10.3), and growing the simulator's generator with catalog-splitting DDL histories and with
+  no-op and revoked commits through a page client (§8 step 4). →
   [catalog-tree.md](spec/design/catalog-tree.md) _(size: L)_
 
 - [ ] **Upgrade path for older files + an on-disk stability commitment (a 1.0 blocker)** — a reader

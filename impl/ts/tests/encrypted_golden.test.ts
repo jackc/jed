@@ -124,9 +124,12 @@ test("encrypted_index_table", () => {
 });
 
 test("encrypted_catalog", () => {
+  // Format v56: 96 tables, the third column named after its table so that no two definitions are
+  // equal and the catalog tree has an interior root (spec/fileformat/format.md *Fixtures*).
   const sql: string[] = [];
-  for (let i = 0; i < 30; i++) {
-    sql.push(`CREATE TABLE t${String(i).padStart(2, "0")} (id i32 PRIMARY KEY, a text, b i64)`);
+  for (let i = 0; i < 96; i++) {
+    const n = String(i).padStart(2, "0");
+    sql.push(`CREATE TABLE t${n} (id i32 PRIMARY KEY, a text, b${n} i64)`);
   }
   check("encrypted_catalog.jed", sql, "SELECT count(*) FROM t29");
 });

@@ -1,7 +1,7 @@
 // Backup (spec/design/page-service.md §9; spec/pageservice/README.md §6.6): a consistent copy of the
 // main database's committed snapshot, written to a new file, in one of two forms.
 //
-//   - Page-identical: every page reachable from the snapshot (the catalog chain, every table and index
+//   - Page-identical: every page reachable from the snapshot (the catalog tree, every table and index
 //     B+tree, every GiST R-tree, every live overflow chain) and its free-list chain, each copied at its
 //     own index; every other index below the snapshot's page count is zero; both meta slots carry the
 //     snapshot's bootstrap meta (zero manifest fields). The copy keeps the page numbering and txid.
@@ -146,7 +146,7 @@ function backupMeta(paging: SharedPaging, v: bigint): CommitMeta | null {
 }
 
 // backupPages is the page-identical backup's page set (page-service.md §9), ascending: the pages
-// reachable from mt's root — the catalog chain, every table and index B+tree node, every GiST R-tree
+// reachable from mt's root — the catalog tree's nodes, every table and index B+tree node, every GiST R-tree
 // page, every live overflow chain page — and mt's free-list chain. The reachable count must equal the
 // meta's live page count (format.md *Live page count*); a mismatch is corruption.
 export function backupPages(c: BackupCore, paging: SharedPaging, mt: CommitMeta): number[] {
@@ -162,18 +162,8 @@ export function backupPages(c: BackupCore, paging: SharedPaging, mt: CommitMeta)
   // encrypted file is authenticated on the way.
   const cap = paging.cap();
   const first = capFirstBody(cap);
-  const seen = new Set<number>();
-  let tag = mt.rootTag;
-  for (let p = mt.rootPage; p !== 0; ) {
-    if (seen.has(p) || p < first || p >= mt.pageCount) {
-      throw engineError("data_corrupted", "invalid catalog chain");
-    }
-    seen.add(p);
-    reached.add(p);
-    const step = chainStep(read(p, tag), cap);
-    p = step.next;
-    tag = step.nextTag;
-  }
+  // The catalog tree is one of snap.stores: its nodes and its entries' overflow chains are walked
+  // below.
   const names = [...snap.stores.keys()].sort(compareTextC);
   for (const name of names) {
     const store = snap.stores.get(name)!;
@@ -200,7 +190,7 @@ export function backupPages(c: BackupCore, paging: SharedPaging, mt: CommitMeta)
       "the pages reachable from the snapshot do not match its live page count",
     );
   }
-  tag = mt.freeListTag;
+  let tag = mt.freeListTag;
   for (let p = mt.freeListHead; p !== 0; ) {
     if (reached.has(p) || p < first || p >= mt.pageCount) {
       throw engineError("data_corrupted", "invalid free-list chain");

@@ -609,6 +609,17 @@ impl PsConnection {
         }
     }
 
+    /// A `read_pages` naming `txid` reported that the owner revoked the write transaction
+    /// (README.md §3.5). The report clears the revocation at the owner, so if `txid` is the write
+    /// pin the transaction is over here too: no `abort` and no commit frame may follow it.
+    fn write_revoked(&self, txid: u64) {
+        let _outbox = self.outbox.lock().expect("page-service send lock poisoned");
+        if txid != 0 && self.write_txid.load(Ordering::Acquire) == txid {
+            self.write_txid.store(0, Ordering::Release);
+            self.gate_held.store(false, Ordering::Release);
+        }
+    }
+
     /// Clear the write pin's part in `read_pages` and send `abort`, both under the send lock, so
     /// no later `read_pages` names the released version.
     fn abort_write(&self) {
@@ -660,6 +671,7 @@ impl PsConnection {
         for chunk in indices.chunks(limit) {
             #[cfg(test)]
             READ_PAGES_SENT.with(|sent| sent.set(sent.get() + 1));
+            let named = std::cell::Cell::new(0u64);
             let reply = self.round_trip(|| {
                 let txid = self
                     .held_max
@@ -671,11 +683,19 @@ impl PsConnection {
                         "a page client read a page outside any transaction",
                     ));
                 }
+                named.set(txid);
                 Ok(Message::ReadPages(ReadPages {
                     txid,
                     indices: chunk.to_vec(),
                 }))
-            })?;
+            });
+            let reply = match reply {
+                Err(e) if e.state == SqlState::IdleInTransactionSessionTimeout => {
+                    self.write_revoked(named.get());
+                    return Err(e);
+                }
+                other => other?,
+            };
             match reply {
                 Message::Pages(reply) if reply.pages.len() == chunk.len() => {
                     pages.extend(reply.pages)
@@ -725,6 +745,14 @@ impl PsConnection {
     /// re-election resolves it.
     fn commit(&self, meta: Vec<u8>, mut pages: BTreeMap<u32, Vec<u8>>) -> Result<()> {
         self.uncommitted.store(false, Ordering::Release);
+        if !self.gate_held.load(Ordering::Acquire) {
+            // A page read reported the revocation (`write_revoked`): the owner holds no write
+            // transaction.
+            return Err(self.not_committed(EngineError::new(
+                SqlState::IdleInTransactionSessionTimeout,
+                "the owner revoked the write transaction: idle in transaction",
+            )));
+        }
         let Some(m) = crate::format::meta_fields(&meta) else {
             return Err(self.not_committed(EngineError::new(
                 SqlState::DataCorrupted,

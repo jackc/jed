@@ -28,7 +28,12 @@ import { Engine, DEFAULT_PAGE_SIZE } from "./executor.ts";
 import { Environment } from "./environment.ts";
 import { engineError } from "./errors.ts";
 import { runAsync, runSync, type Steps } from "./execution.ts";
-import { loadEnginePagedSteps, toImageSteps, unlockPagerSteps } from "./format.ts";
+import {
+  adoptImageCatalogSteps,
+  loadEnginePagedSteps,
+  toImageSteps,
+  unlockPagerSteps,
+} from "./format.ts";
 import { capFirstBody, capOf } from "./cap.ts";
 import { freshImageIncr } from "./incr_reclaim.ts";
 import {
@@ -145,12 +150,11 @@ export function* createOpfsWithHandleSteps(
   store.writeAt(0, bytes);
   store.sync();
   db.pageCount = Math.floor(bytes.length / db.pageSize);
-  // The image is of an empty database: every body page is live, and every one is a catalog page
-  // (spec/design/memory.md §8.7).
+  // The image is of an empty database: every body page is live (the catalog tree's one leaf;
+  // spec/design/memory.md §8.7).
   const first = capFirstBody(capOf(db.pageSize, codec !== null));
-  const body = db.pageCount - first;
-  db.live = { live: body, catalog: body, gist: 0 };
-  db.incr = freshImageIncr(first, db.pageCount);
+  db.live = { live: db.pageCount - first, gist: 0 };
+  db.incr = freshImageIncr();
   // Adopt the just-written handle as the open pager + buffer pool, so later commits write through the
   // seam without re-acquiring (spec/design/pager.md). Pager.fromStore reads the page size from the meta
   // header just written.
@@ -161,6 +165,8 @@ export function* createOpfsWithHandleSteps(
   db.paging.setFloorSlot(Number(db.committed.txid & 1n), db.committed.txid);
   setDurability(db, opfsDurability(opts));
   db.committed.storePaging = db.paging;
+  // The image's catalog tree is the database's from here on (format.ts adoptImageCatalogSteps).
+  yield* adoptImageCatalogSteps(db.committed, db.paging, bytes.subarray(0, db.pageSize));
   db.rewriter = journal === null ? null : opfsRewriter(handle, journal);
   return db;
 }

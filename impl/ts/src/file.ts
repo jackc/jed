@@ -41,6 +41,7 @@ import {
 } from "./crypto.ts";
 import {
   adoptHeldCodecSteps,
+  adoptImageCatalogSteps,
   heldKeyStaleSteps,
   loadEnginePagedSteps,
   toImage,
@@ -210,7 +211,8 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
   db.committed.txid = 1n; // the initial empty image is committed as txid 1
   db.persistHook = persistImpl; // publish each later commit incrementally (transactions.md §4.1/§9)
   const noSync = opts.noSync ?? false;
-  writeFullImage(files, db, noSync, codec); // lay down the from-scratch image; later commits are incremental
+  // Lay down the from-scratch image; later commits are incremental.
+  const meta = writeFullImage(files, db, noSync, codec);
   // Adopt the just-written file as the open pager + buffer pool, so later commits write through the
   // seam without re-opening (spec/design/pager.md). Tables built in this session bind this pager at
   // creation (Snapshot.storePaging), so their committed leaves demote at each commit and fault back
@@ -227,6 +229,13 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
   // Both slots carry the bootstrap txid, so the floor slot is txid & 1 (format.md, *Slot alternation*).
   db.paging.setFloorSlot(Number(db.committed.txid & 1n), db.committed.txid);
   db.committed.storePaging = db.paging;
+  // The image's catalog tree is the database's from here on (format.ts adoptImageCatalogSteps).
+  try {
+    runSync(adoptImageCatalogSteps(db.committed, db.paging, meta));
+  } catch (e) {
+    db.paging.close();
+    throw e;
+  }
   // Scratch is independent of the persistence path: a read-only database directory must still be
   // able to serve a bounded ORDER BY (spill.md §4, api.md §2.1). An encrypted database never spills
   // plaintext: its scratch files are sealed (encrypted.md §11).
@@ -237,23 +246,24 @@ export function createVia(files: FileHost, path: string, opts: DatabaseOptions =
 // writeFullImage lays down the whole from-scratch image of the committed snapshot (the all-dirty
 // special case — spec/fileformat/format.md) durably via temp-file + rename, and records the on-disk
 // page high-water. Used by create to establish a fresh file with both meta slots seeded; every later
-// commit is incremental (persistImpl).
+// commit is incremental (persistImpl). It returns the image's meta page, from which create reads the
+// catalog tree's root.
 function writeFullImage(
   files: FileHost,
   db: Engine,
   noSync: boolean,
   codec: PageCodec | null,
-): void {
-  if (db.path === null) return;
+): Uint8Array {
   const bytes = toImage(db.committed, db.pageSize, db.committed.txid, codec);
+  if (db.path === null) return bytes.subarray(0, db.pageSize);
   writeAtomic(files, db.path, bytes, noSync);
   db.pageCount = Math.floor(bytes.length / db.pageSize);
-  // The image is of an empty database: every body page is live, and every one is a catalog page
-  // (spec/design/memory.md §8.7).
+  // The image is of an empty database: every body page is live (the catalog tree's one leaf;
+  // spec/design/memory.md §8.7).
   const first = capFirstBody(capOf(db.pageSize, codec !== null));
-  const body = db.pageCount - first;
-  db.live = { live: body, catalog: body, gist: 0 };
-  db.incr = freshImageIncr(first, db.pageCount);
+  db.live = { live: db.pageCount - first, gist: 0 };
+  db.incr = freshImageIncr();
+  return bytes.subarray(0, db.pageSize);
 }
 
 // OpenOptions are open-time settings for a file-backed database (spec/design/api.md §2.1). Unlike

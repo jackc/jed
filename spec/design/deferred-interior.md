@@ -7,7 +7,7 @@ against each other and the answer is that they are one change: both rewrite the 
 area, and the narrower manifest entry that change brings buys back almost exactly what this one's
 remap region spends (§9.2).
 
-**Format v56** ([catalog-tree.md](catalog-tree.md); landed in the Go and Rust cores, not yet in TypeScript) makes the catalog
+**Format v56** ([catalog-tree.md](catalog-tree.md)) makes the catalog
 a B+tree, and its interiors join this list. §10 says what that changes in §9: the scope, a second
 planning pass for the catalog tree, the end of catalog keep, the relaxed-batch rule, and the
 migration page. §§1–9 below are the record of v53 and describe the catalog as the chain it was.
@@ -916,8 +916,7 @@ Bytes written per commit were not re-measured.
 
 [catalog-tree.md](catalog-tree.md) makes the catalog a copy-on-write B+tree of entries.
 [format.md](../fileformat/format.md) *Deferral*, steps 5–7, is the contract; this section says what
-that changes in §9. The Go and Rust cores implement it; the TypeScript core still implements §9 as
-written.
+that changes in §9. All three cores implement it.
 
 - **Scope (§9.1).** The catalog tree's interiors are in the list's scope. A tree root that moves no
   longer rewrites a chain: it changes its table's state entry, which is a put into one catalog leaf,

@@ -41,6 +41,7 @@ import type { FkDependent } from "./executor.ts";
 import type { Type } from "./types.ts";
 import { storeColType } from "./catalog.ts";
 import type { PrivilegeSet } from "./privileges.ts";
+import { CAT_STORE_KEY, type CatSync } from "./catalog_tree.ts";
 import { markKeyColumns, tableKeyLen, type TreeRef } from "./format.ts";
 import type { ColumnStatistics } from "./statistics.ts";
 export class Snapshot {
@@ -121,6 +122,14 @@ export class Snapshot {
   // Carried through clone() so a tx's working snapshot creates stores against the same domain page
   // space. NEVER serialized.
   storePaging: SharedPaging | null = null;
+  // catSync is what this snapshot's catalog tree holds (catalog_tree.ts): the catalog objects it was
+  // last brought to. Carried through clone(); replaced by the commit that edits the tree.
+  catSync: CatSync | null = null;
+  // catGrew says a plan of this snapshot's commit added a catalog entry or lengthened one. It is kept
+  // across plans and serialization passes: a commit planned a second time (memory.md §8.3's forced
+  // compaction, or a pass repeated for an awaited chain or seal) finds the catalog tree already
+  // edited, and its second sync sees no growth. clone does not carry it.
+  catGrew = false;
   // environment is the Environment of the database handle this snapshot belongs to
   // (spec/design/environment.md §3): the loaded collations a referenced name resolves against.
   // Carried through clone() like storePaging; NEVER serialized.
@@ -172,25 +181,12 @@ export class Snapshot {
     c.estimatorIdentity = this.estimatorIdentity;
     c.estimatorBaseRevision = this.estimatorBaseRevision;
     c.estimatorRevisions = new Map(this.estimatorRevisions);
+    // A fact is never mutated in place (markStatisticsStale replaces it), so the clone shares it:
+    // the catalog tree's sync finds a changed column by identity (catalog_tree.ts).
     c.statistics = new Map(
-      [...this.statistics].map(([table, columns]) => [
-        table,
-        new Map(
-          [...columns].map(([column, statistics]) => [
-            column,
-            {
-              ...statistics,
-              mcv: statistics.mcv.slice(),
-              histogram: statistics.histogram.slice(),
-              terms:
-                statistics.terms === null
-                  ? null
-                  : { ...statistics.terms, entries: statistics.terms.entries.slice() },
-            },
-          ]),
-        ),
-      ]),
+      [...this.statistics].map(([table, columns]) => [table, new Map(columns)]),
     );
+    c.catSync = this.catSync;
     // The temp domain's paging is shared by reference (one pool per domain), like a store's paging.
     c.storePaging = this.storePaging;
     return c;
@@ -267,7 +263,9 @@ export class Snapshot {
     this.dataGen++;
     const columns = this.statistics.get(table);
     if (columns === undefined) return;
-    for (const statistics of columns.values()) statistics.stale = true;
+    for (const [column, statistics] of columns) {
+      if (!statistics.stale) columns.set(column, { ...statistics, stale: true });
+    }
   }
 
   clearStatistics(table: string): void {
@@ -1023,7 +1021,8 @@ export class Snapshot {
   // the session temp snapshot. Iteration order does not matter (it is a sum).
   storageBytes(): number {
     let total = 0;
-    for (const st of this.stores.values()) total += st.storedBytes();
+    // The catalog tree is a store too, and is not a table's bytes.
+    for (const [name, st] of this.stores) if (name !== CAT_STORE_KEY) total += st.storedBytes();
     for (const st of this.indexStores.values()) total += st.storedBytes();
     return total;
   }

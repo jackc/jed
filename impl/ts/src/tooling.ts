@@ -41,6 +41,8 @@ export { verifyLivePages } from "./format.ts";
 // The insecure seeded key-entropy source (spec/fileformat/encrypted.md §8), for in-repo tools that
 // compare encrypted files byte for byte across cores. Never an embedding API.
 export { insecureSeededKeyEntropy } from "./environment.ts";
+// Check every incremental sync of the catalog tree against a full encoding (catalog_tree.ts).
+export { catTreeVerify } from "./catalog_tree.ts";
 // Session-local temp domains spilled to a scratch file (spec/design/temp-tables.md §6).
 export { tempSpills } from "./persist.ts";
 export {

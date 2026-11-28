@@ -597,7 +597,24 @@ export class PageClient implements PageClientHandle {
     for (let start = 0; start < indices.length; start += limit) {
       const chunk = indices.slice(start, start + limit);
       readPagesSent++;
-      const reply = this.roundTrip({ kind: "read_pages", txid: newest, indices: chunk });
+      let reply: PsMessage;
+      try {
+        reply = this.roundTrip({ kind: "read_pages", txid: newest, indices: chunk });
+      } catch (e) {
+        if (
+          e instanceof EngineError &&
+          e.code() === "25P03" &&
+          this.gateHeld &&
+          newest === this.writeTxid
+        ) {
+          // The owner revoked the write transaction and this read reported it (README.md §3.5). The
+          // report clears the revocation at the owner, so the transaction is over here too: no
+          // abort and no commit frame may follow it.
+          this.gateHeld = false;
+          this.writeTxid = 0n;
+        }
+        throw e;
+      }
       if (reply.kind !== "pages" || reply.pages.length !== chunk.length) {
         this.breakWith(engineError("protocol_violation", "unexpected reply to read_pages"));
         throw this.broken!;
@@ -616,6 +633,15 @@ export class PageClient implements PageClientHandle {
   // body pages in ascending index order in frame-sized chunks, then commit_end, and waits for the owner.
   // A connection lost after commit_end was written leaves the outcome unknown; resolveCommit asks.
   commit(meta: Uint8Array, pages: Map<number, Uint8Array>): void {
+    if (!this.gateHeld) {
+      // A page read reported the revocation (readPages): the owner holds no write transaction.
+      throw new NotCommitted(
+        engineError(
+          "idle_in_transaction_session_timeout",
+          "the owner revoked the write transaction: idle in transaction",
+        ),
+      );
+    }
     const ps = this.pageSize;
     const m = parseCommitMeta(meta, ps, 0xffff_ffff);
     if (m === null) {
