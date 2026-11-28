@@ -107,6 +107,10 @@ type snapshot struct {
 	// catMigrate is set around a commit's plan: the page that blocks trailing truncation (migrateHint),
 	// which the plan moves when it is a node of the catalog tree (catalog_tree.go; 0: none).
 	catMigrate uint32
+	// catGrew says a plan of this snapshot's commit added a catalog entry or lengthened one. It is
+	// kept across plans: a commit planned a second time (memory.md §8.3's forced compaction) finds the
+	// catalog tree already edited, and its second sync sees no growth. clone does not carry it.
+	catGrew bool
 }
 
 // Non-zero-sized opaque equality tokens. Go permits distinct pointers to zero-sized variables to

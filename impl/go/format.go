@@ -1440,7 +1440,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 				return incrementalWrite{}, err
 			}
 		}
-		if err := catMigrate(store, s.catMigrate); err != nil {
+		if err := catMigrate(store, catMigrateTarget(s.catMigrate, alloc)); err != nil {
 			return incrementalWrite{}, err
 		}
 		if d != nil {
@@ -1454,6 +1454,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 		}
 		sync.root = root.page // the tree's content is named by the page its root was just written to
 		s.catSync = sync
+		s.catGrew = s.catGrew || sync.grew
 		if alloc.exhausted {
 			return incrementalWrite{}, newError(ProgramLimitExceeded, "database page limit exceeded")
 		}
@@ -1466,7 +1467,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 			sharedChains:  shared,
 			gistPages:     gistPages,
 			gistIDs:       gistIDs,
-			catGrew:       sync.grew,
+			catGrew:       s.catGrew,
 		}
 		if d != nil {
 			w.retained, w.remap, w.retainedIDs = d.retained, d.remap, d.retainedIDs

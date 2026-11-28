@@ -822,13 +822,18 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 			// A synchronous commit's own barrier ends the batch it began in (rule 3).
 			st.afterTimedCommit(!pending, st.relaxedFile() && !capReached, now)
 		}
+		snap.catGrew = false // PROTOTYPE (catalog_tree.go): the commit is done; the fact was its plan's
 		return nil
 	}
 	write, err := st.planInMemory(snap, canReuse, budget)
 	if err != nil {
 		return err
 	}
-	return st.commitInMemory(snap, write, canReclaim)
+	if err := st.commitInMemory(snap, write, canReclaim); err != nil {
+		return err
+	}
+	snap.catGrew = false // PROTOTYPE (catalog_tree.go): as above
+	return nil
 }
 
 // commitFile writes body pages before planning reclamation so the reachability

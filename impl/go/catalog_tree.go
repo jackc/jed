@@ -672,6 +672,30 @@ func (d *deferCtx) planCatalog(root *pnode) {
 	}
 }
 
+// catMigrateTarget is the page catMigrate should move: m when the next page the allocator would hand
+// out is below it, else 0. The migration page is defined against the committed free list, but a commit
+// may be barred from reusing it (a reader pins an older version, or a relaxed batch allows only its
+// floor's free pages); the node would then land at the top of the file and be moved again by every
+// commit. It consumes nothing.
+func catMigrateTarget(m uint32, alloc *pageAlloc) uint32 {
+	if m == 0 {
+		return 0
+	}
+	next := alloc.next
+	if alloc.reuse {
+		for _, p := range alloc.free[alloc.cursor:] {
+			if alloc.allowed == nil || alloc.allowed[p] {
+				next = p
+				break
+			}
+		}
+	}
+	if next < m {
+		return m
+	}
+	return 0
+}
+
 // catMigrate makes the commit write the catalog tree node at page m fresh (m is the migration page,
 // the top page of the file when it blocks trailing truncation; 0: none). The catalog tree is the
 // last thing every commit allocates, so its pages land at the top of the file, and a commit that

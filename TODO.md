@@ -307,10 +307,11 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
 - [ ] **Catalog as a copy-on-write tree (proposal, design decided)** — the catalog chain is
   rewritten whole by every commit that moves a root or a row count, and encoded whole by every
   commit: a single-row commit costs ~4 ms and 1.1 MiB once 40 analyzed tables put 137 pages of
-  statistics in it. A Go prototype (`JED_CATALOG_TREE=1`) brings that to ~0.15 ms and 40 KiB. Its
-  four design decisions are taken (§7) and the prototype's gaps are closed (§9.5: the simulator
-  passes with it on); review the three rules §3.4 gained, then land as a format bump in all three
-  cores (§8). → [catalog-tree.md](spec/design/catalog-tree.md) _(size: L)_
+  statistics in it. A Go prototype (`JED_CATALOG_TREE=1`) brings that to ~0.13 ms and 32 KiB. Its
+  four design decisions are taken (§7), the prototype's gaps are closed (§9.5: the simulator passes
+  with it on) and the three rules that added are reviewed and settled (§10).
+  Next: land as a format bump in all three cores (§8). →
+  [catalog-tree.md](spec/design/catalog-tree.md) _(size: L)_
 
 - [ ] **Upgrade path for older files + an on-disk stability commitment (a 1.0 blocker)** — a reader
   accepts only the current `format_version` ([format.md](spec/fileformat/format.md)), so every bump

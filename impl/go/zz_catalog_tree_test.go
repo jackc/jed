@@ -157,3 +157,111 @@ func TestCatalogTreeDefersAndMigrates(t *testing.T) {
 		t.Fatalf("after reopen: got %s, want %s", got, want)
 	}
 }
+
+// The storage limit's repair exemption (memory.md §8.3) must not admit a commit that grows the
+// catalog, and a commit keeps that fact when forced compaction makes it plan a second time: the second
+// plan finds the catalog tree already edited.
+func TestCatalogTreeGrowthSurvivesReplan(t *testing.T) {
+	if !catTreeOn() {
+		t.Skip("JED_CATALOG_TREE is off")
+	}
+	db := memDB()
+	s := mustSession(db, SessionOptions{})
+	defer s.Close()
+	storageExec(t, s, "CREATE TABLE t (id i32 PRIMARY KEY, v text)")
+	storageExec(t, s, storageBatch(0, 200))
+	// The update leaves its old path dead until a compaction lists it.
+	storageExec(t, s, "UPDATE t SET v = v || 'y' WHERE id < 20")
+	if err := db.setMaxStorageBytesRaw("main", mustStorageBytes(t, db, "main")); err != nil {
+		t.Fatal(err)
+	}
+	// A view whose definition needs more pages than the compaction frees. It stages no row.
+	var in []string
+	x := uint64(88172645463325252)
+	for i := 0; i < 400; i++ {
+		var lit strings.Builder
+		for j := 0; j < 32; j++ {
+			x ^= x << 13
+			x ^= x >> 7
+			x ^= x << 17
+			fmt.Fprintf(&lit, "%016x", x)
+		}
+		in = append(in, "'"+lit.String()+"'")
+	}
+	before := mustStorageBytes(t, db, "main")
+	if code := storageExecCode(s, "CREATE VIEW wide AS SELECT id FROM t WHERE v IN ("+strings.Join(in, ", ")+")"); code != "54P06" {
+		t.Fatalf("a view that grows the catalog past the limit: want 54P06, got %q (storage %d -> %d)", code, before, mustStorageBytes(t, db, "main"))
+	}
+}
+
+// A catalog page at the migration page is moved only when the commit's next page is lower: with reuse
+// held back, or every free page outside the pending batch's allowance, the move would land it at the
+// top of the file again.
+func TestCatalogMigrateTargetNeedsALowerPage(t *testing.T) {
+	const m = 9
+	for _, c := range []struct {
+		name  string
+		alloc pageAlloc
+		want  uint32
+	}{
+		{"a free page below", pageAlloc{free: []uint32{3, 5}, next: 10, reuse: true}, m},
+		{"reuse held back", pageAlloc{free: []uint32{3, 5}, next: 10, reuse: false}, 0},
+		{"no free page allowed", pageAlloc{free: []uint32{3, 5}, next: 10, reuse: true, allowed: map[uint32]bool{}}, 0},
+		{"one allowed, after a skipped one", pageAlloc{free: []uint32{3, 5}, next: 10, reuse: true, allowed: map[uint32]bool{5: true}}, m},
+		{"the free pages already taken", pageAlloc{free: []uint32{3, 5}, cursor: 2, next: 10, reuse: true}, 0},
+		{"no migration page", pageAlloc{free: []uint32{3}, next: 10, reuse: true}, 0},
+	} {
+		in := uint32(m)
+		if c.name == "no migration page" {
+			in = 0
+		}
+		a := c.alloc
+		if got := catMigrateTarget(in, &a); got != c.want {
+			t.Errorf("%s: got %d, want %d", c.name, got, c.want)
+		}
+		if a.cursor != c.alloc.cursor || a.next != c.alloc.next || len(a.skipped) != 0 {
+			t.Errorf("%s: the check consumed a page", c.name)
+		}
+	}
+}
+
+// planCatalog on a catalog root interior (persisted at page 10) under which one leaf moved. With
+// room in the list the root keeps its page and takes an entry; with none the catalog retains nothing
+// and the entries its old root keyed are dropped, while another tree's entry is left alone.
+func TestPlanCatalogRetainsOrFallsBack(t *testing.T) {
+	prevRoot := &pnode{keys: [][]byte{{5}}, children: []childRef{onDiskRef(plainRef(20)), onDiskRef(plainRef(21))}, page: 10}
+	dirtyLeaf := &pnode{keys: [][]byte{{1}}, vals: []storedRow{{ByteaValue(nil)}}, weights: []uint32{1}, origin: plainRef(20)}
+	newRoot := func() *pnode {
+		return &pnode{keys: [][]byte{{5}}, children: []childRef{residentRef(dirtyLeaf), onDiskRef(plainRef(21))}, origin: plainRef(10), sameKeys: true}
+	}
+	ctx := func(capacity int) *deferCtx {
+		e := newRemapState()
+		e.set(10, 1, plainRef(21)) // the committed list: slot 1 of the old root moved earlier
+		e.set(77, 0, plainRef(78)) // another tree's entry
+		return &deferCtx{remap: e, retain: map[uint32]bool{}, capacity: capacity, catPrev: prevRoot, e0Parents: e.parents()}
+	}
+
+	d := ctx(3)
+	d.planCatalog(newRoot())
+	if !d.retain[10] || d.remap.len() != 2 || !d.remap.has(remapKey{10, 1}) {
+		t.Fatalf("with room: retain %v, list %v", d.retain, d.remap.sorted())
+	}
+
+	d = ctx(2) // (10,1) and (77,0) fill it; the new (10,0) does not fit
+	d.planCatalog(newRoot())
+	if len(d.retain) != 0 {
+		t.Fatalf("without room the catalog retains nothing: %v", d.retain)
+	}
+	if d.remap.len() != 1 || !d.remap.has(remapKey{77, 0}) {
+		t.Fatalf("without room the old root's entries go and the other tree's stays: %v", d.remap.sorted())
+	}
+
+	// A root written fresh for another reason (its separators changed) retires the old root too.
+	d = ctx(3)
+	fresh := newRoot()
+	fresh.sameKeys = false
+	d.planCatalog(fresh)
+	if len(d.retain) != 0 || d.remap.len() != 1 || !d.remap.has(remapKey{77, 0}) {
+		t.Fatalf("a root written fresh: retain %v, list %v", d.retain, d.remap.sorted())
+	}
+}

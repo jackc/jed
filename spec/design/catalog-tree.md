@@ -5,7 +5,7 @@
 step 2. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
 only) and what it measured: it confirms §5's byte prediction to within one interior page and removes
 the encoding cost. §7 records the four decisions and why; §3 is written to them. The prototype's
-first gaps are closed (§9.5), which put three more rules in §3.4 that still need review.
+first gaps are closed (§9.5), which put three more rules in §3.4; §10 is their review.
 
 ## 1. The problem
 
@@ -166,20 +166,29 @@ entries are whatever the tree holds.
   of §3.3 has run, the catalog tree's dirty interiors take the same retention rule, and the entries
   of each catalog parent the commit retires are dropped. If the catalog's new entries would take
   the list past `cap`, the catalog tree retains nothing in that commit (its dirty interiors are
-  written fresh, their entries dropped) and the other trees keep their plan. The commit does not
-  fold for the catalog's sake. A fold decided in the first step covers the catalog tree's stale
-  interiors as it covers any tree's.
-- **Trailing truncation.** The catalog tree is the last thing every commit allocates, so its pages
-  land at the top of the file, and unlike the chain it is not rewritten by the next commit. When
-  the migration page `M` is a node of the catalog tree that the commit would not otherwise write,
-  the commit writes that node fresh; an interior written this way is not retained. This is the one
-  case where `M` moves a node the commit was not going to serialize
-  ([deferred-interior.md](deferred-interior.md) §9.6). It costs one page per commit and only while
-  a catalog page is what blocks the file.
+  written fresh, their entries dropped) and the other trees keep their plan. The catalog's new
+  entries never fold a commit. Its entries from earlier commits share the list and are counted in
+  the first step's fold test like any tree's; a fold decided there covers the catalog tree's stale
+  interiors as it covers any tree's, and clears them.
+- **Trailing truncation.** The catalog tree is the last tree every commit allocates, so its pages
+  land near the top of the file, and a commit that changes no entry leaves them there. Today a kept
+  catalog chain is rewritten when its root is the migration page `M`
+  ([deferred-interior.md](deferred-interior.md) §9.6); the tree's form of that rule is: when `M` is
+  a node of the catalog tree that the commit would not otherwise write, and the next page the
+  allocator would hand out (after the other trees are allocated) is below `M`, the commit writes
+  that node fresh; an interior written this way is not retained. The second condition matters
+  because `M` is defined against the committed free list, and a commit may be barred from reusing
+  it (a reader pins an older version, or a relaxed batch allows only its floor's free pages): the
+  node would land at the top again. The rule costs one page per commit and only while a catalog
+  node is what blocks the file. It does not move an overflow page of a catalog body, as nothing
+  moves an overflow page of a table.
 - **The storage limit's repair exemption** ([memory.md](memory.md) §8.3, §8.7) admits a commit over
   the limit when it stages no record version and "does not grow the catalog", measured today in
   catalog pages written. For the tree it is: the commit's catalog edits add no entry and lengthen no
-  body. That is a function of the two catalogs, as §3.3's rule is.
+  body. That is a function of the two catalogs, as §3.3's rule is, and it holds for the commit, not
+  for one plan of it: a commit planned twice (§8.3's forced compaction) is judged by its edits
+  against the committed catalog. It is stricter than the page count it replaces, which admits a
+  definition that grows inside the catalog's last page.
 - **Reclamation and `live_pages`.** The catalog tree is one more tree in the orphan walk and the
   live-page delta. The writer no longer carries the previous chain's page ids
   ([incremental-reclaim.md](incremental-reclaim.md) §3.1 item 2).
@@ -290,7 +299,8 @@ Each step is testable on its own:
 1. A Go prototype behind an environment switch, reading and writing the tree, measured with §2's
    test and run through the simulator sweep. Ratify or drop on its numbers.
 2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
-   the regenerated fixtures.
+   the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
+   and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
    mixed-core process corpus.
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
@@ -403,9 +413,13 @@ All with the Go core. "Verify" is `JED_CATALOG_TREE_VERIFY=1`.
   after a drop, and a clean integrity check and reopen.
 - **The race detector** ran over that test and the truncation, storage-limit, page-service and
   relaxed-durability tests, switch and verify on, with no report.
-- **Not run:** Rust, TypeScript, the Ruby image checker, the conformance corpus outside the Go
-  suite, the mixed-core page-service process corpus, the race detector over the whole suite,
-  `mise run ci`.
+- **The conformance corpus** (`cmd/conformance`, 2026-11-28, after §10's fixes), switch and verify
+  on: memory mode 749 of 775 files pass, disk mode 683 of 688. Every failure but one opens a fixture
+  file in the chain layout (25 in memory mode, 4 in disk mode). The other,
+  `expr/float_underflow.test`, also fails with the switch off on this machine, where it is the only
+  failure. Both storage-limit files pass.
+- **Not run:** Rust, TypeScript, the Ruby image checker, the mixed-core page-service process
+  corpus, the race detector over the whole suite, `mise run ci`.
 
 ### 9.4 A cost outside the catalog's encoding
 
@@ -420,9 +434,8 @@ TypeScript cores were not checked for the same copy.
 The first prototype had four, now closed:
 
 - ~~**The catalog tree's interiors are never deferred.**~~ Closed by planning the catalog tree in a
-  second step (§3.4 *Deferral*). The earlier idea, planning the catalog's changed keys before
-  allocation and filling the bodies in after, was dropped: which roots move depends on the fold
-  test, and the fold test would then depend on the catalog's entries.
+  second step (§3.4 *Deferral*), not by the earlier idea of planning the catalog's changed keys
+  before allocation and filling the bodies in after (§10.1 compares them).
 - ~~**The migration rule does not move a catalog tree page.**~~ Closed (§3.4 *Trailing
   truncation*).
 - ~~**The page-service delta check** requires the catalog root in every manifest, and the
@@ -437,8 +450,92 @@ What is left is the format work of §8, not prototype work:
 - **The bodies are not §3.2's layout** (§9.1). Writing that layout is the byte specification of §8
   step 2.
 - **The chain-layout fixtures**: 21 Go tests wait on regenerated goldens and the Ruby reference.
-- **Three rules this prototype had to choose** are in §3.4 and need the same review as §7's
-  decisions before they are specified: the catalog tree's second planning step and its
-  retain-nothing fallback, the catalog node at `M` being written though the commit did not touch
-  it, and the tree form of the repair exemption.
+- **Three rules this prototype had to choose** are in §3.4: the catalog tree's second planning
+  step and its retain-nothing fallback, the catalog node at `M` being written though the commit did
+  not touch it, and the tree form of the repair exemption. §10 reviews them.
 - **Rust and TypeScript**, and everything listed as not run in §9.3.
+
+## 10. Review of §3.4's three rules (2026-11-28)
+
+The three rules came out of closing the prototype's gaps and were written by the same hand as the
+code. This is a second pass over each: what it was checked against, what was wrong, and what is
+still a choice. The review found two defects, both fixed, and one statement in this document that
+was wrong. Its two choices, in §10.1 and §10.3, are decided.
+
+### 10.1 The catalog tree's second planning step
+
+**Keep.** Checked: the retention rule and the drop rule are the ones every tree uses, run over one
+more tree; the fallback cannot leave the list over `cap`, because the list was within `cap` after
+the first step and the fallback only removes entries; a fold in the first step reaches the catalog's
+stale interiors; and open needs nothing from the catalog to resolve the catalog's own interiors,
+since the list is in the meta. `TestPlanCatalogRetainsOrFallsBack` covers the fallback, which no
+other run reached, and `TestCatalogTreeDefersAndMigrates` a catalog of several levels.
+
+- **A wrong reason, corrected.** §9.5 said planning the catalog before allocation was dropped
+  because the fold test would depend on the catalog's entries while the catalog's changed keys
+  depend on the fold test. That dependency is harmless: under a fold nothing is retained, so the
+  catalog's entries stop mattering. Planning in one step is workable. The real differences are
+  that it must put state bodies before the roots they hold are known and fill them in afterwards,
+  and that a commit touching many catalog leaves could then fold every tree in the database. The
+  second step keeps a catalog overflow inside the catalog. That is why it is preferred.
+- **A statement tightened.** "The commit does not fold for the catalog's sake" was true only of
+  the catalog's new entries. Its earlier entries sit in the same list and count in the first
+  step's test. The list holds 270 entries at 8 KiB pages and 103 in an encrypted file; §2's catalog
+  has about 184 leaves, so in the worst case, every leaf moved once since the last fold, the
+  catalog fills most of a plaintext list and all of an encrypted one. The next fold clears them,
+  so the cost is one early fold per pass over the catalog's leaves, not a standing one. Ordinary
+  commits touch the one or two leaves that hold table state.
+- **Decided (2026-11-28): the catalog's interiors are deferred.** The alternative was one line,
+  "the catalog tree's interiors are never retained", and no second step. It costs one more page on
+  each state-changing commit of a catalog with more than one leaf: 40 KiB against 32, and 32 against
+  24, in §9.2. A catalog of one leaf, which is most small schemas, sees no difference either way.
+  Deferral is kept for the reason tables have it, at the price of the second planning step in
+  every core.
+
+### 10.2 The catalog node at the migration page
+
+**Keep, with a condition added.** The rule first looked like a new kind of exception. It is not:
+the chain already rewrites a kept catalog when its root is `M`, and this is the same rule for a
+tree. §3.4 now says so.
+
+- **Defect, fixed.** `M` is chosen against the committed free list, but a commit cannot always
+  reuse it. With reuse held back the moved node is allocated at the high-water, becomes the top page
+  again, and would be moved by every commit. The rule now also requires that the allocator's next
+  page be below `M`. Two attempts to reproduce the repeated move in a test did not reach it (in
+  both the catalog was never the top page), so the condition is defensive: it is
+  what `M`'s own definition, "some lower page is free to land on", means for the pages this commit
+  may use. `TestCatalogMigrateTargetNeedsALowerPage` tests the condition directly.
+- **A cost.** Finding whether `M` is a catalog node walks the catalog tree's interiors, on every
+  commit for which `M` is not 0, and that is most commits of a file with any free page. It is one
+  comparison per catalog leaf and is inside §9.2's times. A core may keep the catalog's page set
+  instead; the rule does not say how to find the node.
+- **A limit.** An overflow page of a catalog body at the top of the file is not moved. Neither is
+  an overflow page of a table.
+- The deferral rule it extends has the same exposure for an interior the commit dirties: it refuses
+  to retain the node at `M` whether or not a lower page can be reused. That is outside this
+  proposal.
+
+### 10.3 The repair exemption
+
+**Keep.** [memory.md](memory.md) §8.3 gives the catalog clause's purpose: it "keeps empty-object DDL
+(`CREATE TABLE` with no rows) from growing the database through the exemption". "Adds no entry and
+lengthens no body" is that purpose stated on entries. Deletes, drops, a row count, a moved root and
+the statistics `stale` bit all leave every body the same length or remove it.
+
+- **Defect, fixed.** The prototype took "the catalog grew" from the plan's own sync. A commit that
+  does not fit is planned a second time after a forced compaction, and the second plan finds the
+  catalog tree already edited, so it saw no growth and the exemption admitted the commit.
+  `TestCatalogTreeGrowthSurvivesReplan` shows it: a view whose definition needs more pages than the
+  compaction frees took an in-memory database from 278,528 bytes, its limit, to 450,560. The fact
+  is now kept for the commit (§3.4).
+- **Decided (2026-11-28): the stricter rule is accepted.** The page count is coarse: a
+  `CREATE TABLE` or an added column whose entry fits in the slack of the catalog's last page
+  rewrites no more pages than the commit before, and is admitted over the limit today. The tree's
+  rule refuses it. That is closer to the stated purpose, and both storage-limit corpus files pass
+  unchanged. It is a change in which statements fail `54P06` at the limit, so the format change
+  rewrites the catalog clause of [memory.md](memory.md) §8.3 and §8.7 and adds a corpus entry that
+  pins it (§8 step 2).
+- **Not exact about pages.** An edit that adds nothing and lengthens nothing cannot split a node.
+  A large body replaced by one of equal length that compresses worse can still take more overflow
+  pages. The rule is about entries, and that case is left to the limit's ordinary overshoot.
+
