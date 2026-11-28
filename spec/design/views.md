@@ -116,8 +116,8 @@ ALTER VIEW [IF EXISTS] [main. | temp.]name action [, …]
    exists. Under `OR REPLACE`, a name taken by a view continues at §1.2 step 9, and a name taken by
    any other relation is **`42809`** (*"t" is not a view*).
 9. The catalog entry is written, in the main database or the session's temporary domain (§10).
-   An entry longer than a catalog page spans consecutive catalog pages (format.md *Catalog*, v48);
-   there is no length limit.
+   An entry longer than a catalog page spans consecutive catalog pages (format.md *Catalog*, v48;
+   from v56 its body goes to an overflow chain, like any large value); there is no length limit.
 
 ### 1.2 `CREATE OR REPLACE VIEW` (PG-matched)
 
@@ -199,7 +199,7 @@ any column, value, or `RETURNING` check (§15.3).
 ## 3. Persistence (`format_version` 38, check option 39, v48)
 
 A view is a catalog entry with `entry_kind = 5` ([../fileformat/format.md](../fileformat/format.md)
-*View entry*). It records:
+*View entry*; from v56, group `7` of the catalog tree, its name in the entry's key). It records:
 
 - the view **name**;
 - the **output column names**, in order: the column list applied over the body's output names,
@@ -212,7 +212,8 @@ A view is a catalog entry with `entry_kind = 5` ([../fileformat/format.md](../fi
 - the **options** `security_barrier` and `security_invoker` (§16.2, v48).
 
 The dependency list also names the sequences and composite types the body uses (§6, v48). An entry
-longer than one catalog page spans consecutive catalog pages (format.md *Catalog*, v48). A
+longer than one catalog page spans consecutive catalog pages (format.md *Catalog*, v48; from v56 its
+body goes to an overflow chain). A
 temporary view's entry lives in the session's temporary domain, which is never written to the file
 (temp-tables.md §2).
 

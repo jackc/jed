@@ -7,6 +7,11 @@ against each other and the answer is that they are one change: both rewrite the 
 area, and the narrower manifest entry that change brings buys back almost exactly what this one's
 remap region spends (§9.2).
 
+**Format v56** ([catalog-tree.md](catalog-tree.md); specified, not yet implemented) makes the catalog
+a B+tree, and its interiors join this list. §10 says what that changes in §9: the scope, a second
+planning pass for the catalog tree, the end of catalog keep, the relaxed-batch rule, and the
+migration page. §§1–9 below are the record of v53 and describe the catalog as the chain it was.
+
 **The byte specification is now [format.md](../fileformat/format.md)** (*Remap list*, *Deferral*).
 §9 is the design record it was written from — ratified 2026-11-13, answering §7's questions 1 and 5,
 and *not* the Go prototype's layout of §3: it keys an entry by the parent page and child slot rather
@@ -446,7 +451,7 @@ entry, which is an independent lookup, not a chain.
 **Scope.** Interior pages of a table B+tree and of a B-tree or GIN index (`page_type 3`) only.
 Not catalog pages: a tree root that moves rewrites the catalog chain, as today, and a chain whose
 bytes are unchanged is not rewritten (which is why a non-indexed single-row update writes no catalog
-page, §8.2). Not GiST pages: an R-tree is rewritten whole by every commit that touches it
+page, §8.2). (From v56 the catalog is a tree and its interiors are in scope, §10.) Not GiST pages: an R-tree is rewritten whole by every commit that touches it
 ([incremental-reclaim.md](incremental-reclaim.md) §3). Not leaves — a leaf has no child pointers.
 
 ### 9.2 Bytes
@@ -580,7 +585,8 @@ write order, the manifest, the meta and the barrier are unchanged
 
 **Relaxed batches.** Under `synchronous = off` a batch is open while its pending set is non-empty, so
 a relaxed commit must write at least one page: a commit with no dirty tree node rewrites the catalog
-chain instead of keeping it (§6; without the rule the simulator's durability oracle fails).
+chain instead of keeping it (§6; without the rule the simulator's durability oracle fails). (From
+v56 it puts the catalog's database entry instead, §10.)
 
 **Live pages.** The count rule (format.md *Live page count*) is unchanged, but the delta counts a
 retained interior and a kept catalog chain as replaced, so the commit adds them back.
@@ -629,7 +635,8 @@ that rewrites it lands it on a low free page and the top drains on its own.
 
 So a commit names `M`, the top page of the file when it is not free (which is to say, when it is
 what blocks the run) and some lower page is free to land on, and refuses to retain the node whose
-page that is (§9.4 step 2c); the catalog chain is likewise rewritten when its root is `M`. The node
+page that is (§9.4 step 2c); the catalog chain is likewise rewritten when its root is `M` (from v56,
+a catalog tree node at `M` is written fresh, under one more condition, §10). The node
 is written fresh onto the lowest free page, its parent takes an entry, and the next commit's run
 reaches past it.
 
@@ -904,3 +911,42 @@ faster in every core, by a fifth to nearly half for the single-row UPDATE. The d
 dominated by the barrier (≈1.5–2 ms), and two base rounds of one lane differ by up to 20% (Rust
 `update_commit_durable`: 1,769 vs 1,466), so their deltas, including Rust's +9%, are within noise.
 Bytes written per commit were not re-measured.
+
+## 10. Format v56: the catalog tree joins the list (specified 2026-11-28)
+
+[catalog-tree.md](catalog-tree.md) makes the catalog a copy-on-write B+tree of entries.
+[format.md](../fileformat/format.md) *Deferral*, steps 5–7, is the contract; this section says what
+that changes in §9. It is specified ahead of the cores, which still implement §9 as written.
+
+- **Scope (§9.1).** The catalog tree's interiors are in the list's scope. A tree root that moves no
+  longer rewrites a chain: it changes its table's state entry, which is a put into one catalog leaf,
+  and with a retained catalog interior above that leaf the commit writes the leaf alone. The list is
+  in the meta, so reading the catalog tree's own interiors needs nothing from the catalog.
+- **Planning (§9.4).** The decision is no longer taken wholly before allocation. Steps 1–4 run over
+  the table and index trees as before. The catalog tree is planned in a second pass, after those
+  trees are allocated, because a state entry holds the roots allocation assigns. The second pass
+  uses the same retention rule and the same drop rule. If the catalog's new entries would take the
+  list past `cap`, the catalog tree retains nothing in that commit: its dirty interiors are written
+  fresh, and the commit does not fold. The catalog's entries from earlier commits sit in the same
+  list and count in the first pass's fold test; a fold clears them.
+- **Catalog keep is gone.** A commit that changes no catalog entry has no dirty catalog node, so
+  there is nothing to keep or to compare. The writer no longer remembers the committed chain, and a
+  process that loads a generation does not rewrite the catalog on its next commit (§9.9's rule for a
+  page client's reload goes with it).
+- **Relaxed batches (§9.4).** The rule stays in another form: a relaxed commit with no tree page to
+  write puts the catalog's database entry with its unchanged body, which writes one catalog leaf.
+- **Trailing truncation (§9.6).** The chain's rule becomes: a node of the catalog tree at `M` that
+  the commit would not otherwise write is written fresh, provided the allocator's next page is below
+  `M`. This is the one case where `M` moves a node the commit was not going to serialize, so §9.6's
+  fourth property no longer holds without exception. The condition is there because `M` is chosen
+  against the committed free list, which a commit may be barred from reusing; without it the node
+  could land at the top of the file again on every commit. Step 2c has the same exposure for an
+  interior the commit dirties (it refuses retention whether or not a lower page can be reused), and
+  v56 leaves that as it is.
+- **Reclamation (§9.5).** The rule is unchanged. A catalog parent the commit retires is found by the
+  same walk, in the second pass, and its entries leave the list in that commit.
+- **The page service.** The delta check's requirement that the catalog root be listed (§9.10's last
+  item) is dropped: a client commit that changes no entry does not write the root.
+
+The measurements and the review of these rules are in [catalog-tree.md](catalog-tree.md) §9 and §10.
+

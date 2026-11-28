@@ -820,7 +820,11 @@ holds, tried in this order:
    fail.
 3. **The repair exemption:** the commit holds no staged record version (§7.1 — pure
    `DELETE`s and drops, and rows the transaction wrote and deleted again; `UPDATE`,
-   upserts, and FK actions that write rows all stage) and rewrites no more catalog pages than the last commit did. Copy-on-write
+   upserts, and FK actions that write rows all stage) and rewrites no more catalog pages than the last commit did
+   (**from format v56**, [catalog-tree.md](catalog-tree.md) §10.3: and its catalog edits add no entry
+   and lengthen no body. The catalog is then a tree that no commit rewrites whole, so a count of
+   catalog pages written says nothing. The new clause is stricter: the old one admitted a definition
+   that grew inside the catalog's last page). Copy-on-write
    needs fresh pages for a delete's new path *before* the old path is dead, so
    without this rule a database at its limit could never delete its way back. The
    catalog clause keeps empty-object DDL (`CREATE TABLE` with no rows) from growing
@@ -946,7 +950,8 @@ storage_bytes(file) = live_pages × page_size
 ```
 
 `live_pages` counts the pages reachable from the committed catalog root: the
-catalog chain, every node of every table B+tree and B-tree/GIN index tree, every
+catalog's pages (a chain through v55; from v56 the nodes of the catalog tree and the
+overflow pages of its entries), every node of every table B+tree and B-tree/GIN index tree, every
 GiST R-tree page, and every overflow page of a live externalized value. It never
 counts the meta slots, free-list pages, commit-manifest pages, or dead pages. It is
 a function of the committed trees alone, so it does not depend on free-list reuse,
@@ -984,7 +989,10 @@ Each term is exact:
 - **`catalog`, `gist`**: the catalog chain and every GiST R-tree are rewritten whole
   by every commit ([gist.md](gist.md) §4.1(b)), so the previous ones are orphaned
   whole. Their sizes are remembered from the last commit, or counted at open while
-  the loader reads the catalog chain and eagerly walks each GiST tree.
+  the loader reads the catalog chain and eagerly walks each GiST tree. **From format
+  v56** the catalog is a B+tree: `catalog(before)` leaves the formula, the catalog
+  tree's dirty nodes are in `written` and the nodes they replace in `orphaned`, like
+  any tree's, and nothing is remembered or counted at open for it.
 - **`orphaned`**: the previous snapshot's B-tree pages that the new one no longer
   references, plus the overflow pages their leaves own. While serializing, the
   commit records `kept`: every clean node and `OnDisk` leaf the dirty region points
@@ -1012,7 +1020,8 @@ is admitted when any of these holds:
    admits commits that only rewrite or shrink), or
    `live(after) × page_size ≤ max_storage_bytes`.
 2. **The repair exemption** of §8.3: the commit stages no record version and
-   rewrites no more catalog pages than the last commit did.
+   rewrites no more catalog pages than the last commit did (from format v56: and its catalog edits
+   add no entry and lengthen no body).
 
 There is no forced compaction: reclaiming dead pages cannot lower the measure, and
 a delete lowers it at once. Failure is §8.3's: `54P06`, nothing written, the

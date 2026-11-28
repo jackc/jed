@@ -201,10 +201,13 @@ non-empty `pending`; otherwise the committed free list under a grant, and none w
   the meta's manifest chain (its head, length, per-page header and ordinal, and chain CRC, as recovery
   checks them, format.md); the listed indices are strictly ascending, and include every `pending` page with its
   `pending` digest, and every other listed index is legal; every manifest page index is legal and
-  not listed; and the listed pages include the catalog root and the free-list head.
+  not listed; and the listed pages include the catalog root and the free-list head. **From format
+  v56** the catalog root need not be listed: the catalog is a tree, and a commit that changes no
+  catalog entry does not write its root ([../design/catalog-tree.md](../design/catalog-tree.md)
+  §3.4). The free-list head must still be.
   The manifest pages are then written.
 - **Check B, for each `commit_pages` page, before it is written:** its index is listed, not a `pending` page, and not yet
-  received, its page type is a body type (1–7), its CRC-32 is valid, and its manifest identity
+  received, its page type is a body type (1–7; from format v56 2–7, type 1 being retired), its CRC-32 is valid, and its manifest identity
   (format.md *Commit manifest*) matches the manifest.
 - **Check C, at `commit_end`:** every listed page that is not a `pending` page arrived.
 
@@ -480,7 +483,8 @@ attachment runs this election on its own file (§6.6).
   backstop threshold (format.md *Reclamation*: dead pages no free list holds, which a client commit's
   orphans are, past `compact_min_pages` and `live_pages / leak_den`; or the reclamation state
   unknown), or a free trailing run, and no pin is older than the next `txid`, runs a **maintenance commit** (page-service.md §6): the unchanged snapshot committed at the
-  next `txid` with in-commit reclamation — it rewrites the catalog chain and the free list. An owner
+  next `txid` with in-commit reclamation — it rewrites the catalog chain and the free list (from
+  format v56 the free list only: an unchanged catalog tree writes no page). An owner
   whose service runs off its engine thread (TS) hands the held gate to the engine thread, which adopts
   the catalog and runs the maintenance commit at its next event-loop turn, transaction begin, or gate
   wait, then releases the gate; until then client writers wait for the gate.
@@ -669,7 +673,8 @@ under the page service, from its file; a client through the owner).
    - **Compacted:** the from-scratch image (format.md) of the pinned snapshot at `txid = v + 1`.
    - **Page-identical** (a file database only; an in-memory one is `0A000`): load the catalog and the
      interior skeleton at the pinned meta, as an adoption does, noting every GiST R-tree page the load
-     reads. The **backup set** is the catalog chain from the meta's root, every node of every table and
+     reads. The **backup set** is the catalog chain from the meta's root (from format v56: every node
+     of the catalog tree from the meta's root, and every overflow page its leaves reference), every node of every table and
      B-tree/GIN index tree, every overflow page a leaf of a table with spillable columns references,
      and those GiST pages; its size must equal the meta's live count (`XX001`). Add the free-list chain
      from the meta's head (`page_type 7` pages; `XX001` otherwise). Copy each page of the set, in

@@ -208,8 +208,8 @@ sits so the options stay open (CLAUDE.md §9).
 ## 6. Open / deferred
 
 - **On-disk byte format** — ✅ **authored** in [../fileformat/format.md](../fileformat/format.md):
-  magic/version, double-buffered meta with a checksum, the relocatable catalog chain, the
-  **per-table page-backed B-tree** (interior + leaf nodes), the size-driven split/merge byte
+  magic/version, double-buffered meta with a checksum, the relocatable catalog (a page chain through
+  v55; a B+tree from v56, below), the **per-table page-backed B-tree** (interior + leaf nodes), the size-driven split/merge byte
   contract, record layout, value codec, byte-exact fixtures, and the cross-core golden
   round-trip (CLAUDE.md §8). This doc fixes the *model*; that fixes the *bytes*. **`format_version`
   2** (page-backed; the step-5b whole-image v1 is a clean break, not read).
@@ -227,7 +227,8 @@ sits so the options stay open (CLAUDE.md §9).
   full leaf pass for spillable overflow chains is gone). Persistence is paired with **continuous within-session
   reclamation** for the file/in-memory main domain: a file commit **lists the pages it orphans in
   its own free list** (the live-delta walk's tree nodes and overflow chains plus the previous catalog
-  chain, GiST, free-list and manifest pages), reusable from the next commit, so the file stays at its
+  chain, GiST, free-list and manifest pages; from v56 the catalog is one of the walked trees and has
+  no chain), reusable from the next commit, so the file stays at its
   live pages plus the last commit's writes and the O(live) reachability walk runs only as a backstop
   for leaks (format.md *Reclamation*, [incremental-reclaim.md](incremental-reclaim.md)); an in-memory
   store rebuilds periodically once the pages off its free list pass ~2× the live count at the last
@@ -257,9 +258,19 @@ sits so the options stay open (CLAUDE.md §9).
   reachable from the catalog root, so the file-backed `max_storage_bytes` limit
   ([memory.md](memory.md) §8.7) never walks the file at open. Each commit derives the new count from
   the previous one: it adds every page it writes, and subtracts the previous catalog chain and GiST
-  forest (both rewritten whole) and the previous B-tree pages outside the subtrees the two snapshots
-  share, with each orphaned leaf's overflow pages counted from its external pointers' lengths —
+  forest (both rewritten whole; from v56 the catalog is a tree and only the GiST forest is) and the
+  previous B-tree pages outside the subtrees the two snapshots share, with each orphaned leaf's overflow pages counted from its external pointers' lengths —
   except the chains a rewritten record kept ([large-values.md](large-values.md) §15).
+- **The catalog as a B+tree** — **specified as `format_version` 56, not yet implemented**
+  ([catalog-tree.md](catalog-tree.md); bytes in [../fileformat/format.md](../fileformat/format.md)
+  *Catalog*). Through v55 the catalog is one chain of pages, rewritten whole by every commit that
+  changes a byte of it: a moved root, a row count, a sequence's counter. With statistics in it that is
+  about a megabyte for a single-row commit. v56 stores the catalog as one more copy-on-write tree of
+  entries keyed by kind and name, with each table's mutable state (its roots and row count) in an
+  entry apart from its definition, so a commit writes the catalog leaves whose entries changed and
+  no others. Nothing above the storage layer changes: the catalog is still loaded whole at open and
+  is not visible to SQL. A Go prototype measures it; the status notes above describe the chain,
+  which is what the cores implement.
 - **Multi-process file locking** — ✅ **landed ([locking.md](locking.md),
   [page-service.md](page-service.md)).** A stable `<path>.lock/` bundle (`protocol-v2`, carrying the
   `presence` and `arrival` OS locks) elects one owner, the `presence EX` holder, which alone reads and
@@ -351,7 +362,8 @@ sits so the options stay open (CLAUDE.md §9).
   reaches the decoders, so every decoder treats its input as untrusted (CLAUDE.md §13): any
   inconsistency is `XX001`, never a panic, an unbounded loop or recursion, an allocation sized by
   a stored count, or an index past a slice. Concretely, in every core: page-to-page walks (B-tree
-  and GiST trees, the catalog chain, overflow chains) reject a page reached twice; recursive tree
+  and GiST trees, the catalog's chain through v55 and its tree from v56, overflow chains) reject a
+  page reached twice; recursive tree
   walks stop at depth 256 (far beyond any real tree, but within every core's native stack); B-tree
   leaves must sit at one depth; an item count must fit its page before it sizes anything; a stored
   length or count only hints a preallocation up to a fixed cap (decoding grows past it as bytes

@@ -490,7 +490,8 @@ table.** Two pieces, both small:
   (always-present, since a non-`C` default must be a referenced collation) entry is the clean home —
   no meta-layout change.
 - **A referenced collation is a kind-tagged catalog entry** (`entry_kind` 3, after `0` table, `1`
-  composite type, `2` sequence — [format.md](../fileformat/format.md)), emitted *composite types →
+  composite type, `2` sequence — [format.md](../fileformat/format.md); from v56 group `3` of the
+  catalog tree, whose key order keeps collations before table definitions), emitted *composite types →
   sequences → collations → tables* so a table/index entry that references one is read after it. The
   entry holds **only metadata** — no table:
   - the **name** (`"en-US"`),

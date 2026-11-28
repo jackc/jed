@@ -118,7 +118,10 @@ sequence↔table collisions; a sequence↔index collision rides the same name se
 ## 3. Catalog & on-disk format (`format_version` 12, owner added in `14`, identity bits in `15`)
 
 Sequences extend the v9 **kind-tagged** catalog (today `0` = table, `1` = composite-type) with a
-third kind. The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/format.md)):
+third kind. The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/format.md);
+from format v56 a sequence is one entry of the catalog tree, group `2`, its name in the entry's key,
+and a `nextval` puts that one entry instead of rewriting the catalog —
+[catalog-tree.md](catalog-tree.md)):
 
 - **`entry_kind = 2`** is a sequence entry. Emission order across the catalog is **composite-type
   entries (kind 1) first, then sequence entries (kind 2), then table entries (kind 0)**, each group in

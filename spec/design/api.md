@@ -705,7 +705,8 @@ not copied. A host with larger databases raises those limits; a chunked transfer
 The on-disk model is the **page-backed copy-on-write B-tree** with **incremental commit**
 ([../fileformat/format.md](../fileformat/format.md), [storage.md](storage.md) §4): a commit
 writes only the **dirty pages** a mutation introduced — the copy-on-write path from the changed
-leaves up to the root, plus the small rewritten catalog chain — and publishes the new root by
+leaves up to the root, plus the catalog pages the change touched (the whole chain through v55; from
+v56 the dirty nodes of the catalog tree, [catalog-tree.md](catalog-tree.md)) — and publishes the new root by
 writing the **alternate meta slot** (`txid & 1`). The whole-image serializer survives only as
 `create`'s initial from-scratch write and the golden generator; it is no longer the commit path.
 

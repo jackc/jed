@@ -610,7 +610,8 @@ is the next free**). Built-in types stay compiled-in and keep their codes. The a
   `17` range, `18`/`19` json/jsonb, `20` jsonpath are also taken.) A column of a host scalar type
   stores `type_code = 21` + a reference (a per-database `DatabaseTypeId`) into the persisted host-type
   catalog. Composite columns keep `type_code = 14`; the persisted-catalog machinery composite already
-  established (`entry_kind`-tagged catalog entries, [../fileformat/format.md](../fileformat/format.md))
+  established (`entry_kind`-tagged catalog entries; from v56 a group of the catalog tree's keys,
+  [../fileformat/format.md](../fileformat/format.md))
   is the template.
 - **The persisted host-type catalog** records, per host/composite type: its **name**, a **kind**
   (`composite` | `host-scalar`), the **component identity** (§7), and — for composites — the **ordered

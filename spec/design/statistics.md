@@ -407,7 +407,10 @@ expression keeps `default_distinct_values`. Multi-column dependency statistics a
 ## 7. Persistence — format version 29 (GIN terms: v42)
 
 Persistent statistics are ordinary kind-tagged catalog entries after the table-entry group. A
-single catalog entry must still fit one page. `entry_kind = 4` has a `stats_kind` subtag:
+single catalog entry must still fit one page. `entry_kind = 4` has a `stats_kind` subtag. (Format
+v56, [catalog-tree.md](catalog-tree.md): they are group `6` of the catalog tree, keyed by table name,
+column ordinal, `stats_kind` and item ordinal, which the body then omits; a commit that changes one
+column's statistics writes the leaves holding them, not the catalog.)
 
 - `0` summary: table name, column ordinal, flags (`stale`, distribution eligibility), analyzed/null/
   width/NDV counts, sample counts, and declared MCV/histogram entry counts;

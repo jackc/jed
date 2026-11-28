@@ -108,7 +108,9 @@ unreachable for it. (Rust `Type::Record`; Go a `Record *[]recordField` discrimin
 
 Composite types are **database-level objects**, not per-table, so the catalog — today a chain of
 **table** entries — becomes a chain of **kind-tagged** entries. The on-disk shape (full byte
-layout in [../fileformat/format.md](../fileformat/format.md)):
+layout in [../fileformat/format.md](../fileformat/format.md); from format v56 the kind byte is the
+group byte of the entry's key in the catalog tree, `1` for a composite type, and the name is in the
+key — [catalog-tree.md](catalog-tree.md)):
 
 - **Every catalog entry gains a leading `entry_kind u8`**: `0` = a table entry (the v8 shape,
   unchanged after the tag byte), `1` = a composite-type entry. Composite-type entries are emitted

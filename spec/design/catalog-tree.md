@@ -305,9 +305,9 @@ Each step is testable on its own:
 2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
    the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
    and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
-   **Done 2026-11-28: format.md (§11) and encrypted.md (§11.4).** Still to do in this step: the
-   design docs that describe the chain (§11.3); the Ruby reference and the goldens; the corpus
-   entry.
+   **Done 2026-11-28: format.md (§11), encrypted.md (§11.4) and the design docs that described
+   the chain (§11.3).** Still to do in this step: the Ruby reference and the goldens (with
+   format.md's *Fixtures* table); the corpus entry.
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
    mixed-core process corpus.
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
@@ -591,18 +591,43 @@ specification in bytes, not in which pages a commit writes:
 Its keys, groups, the database entry, the commit steps and their order, the catalog steps of
 *Deferral*, and (since §12.5) the rebuilt catalog tree of a from-scratch image are v56's.
 
-### 11.3 What still describes the chain
+### 11.3 The design docs that described the chain (updated 2026-11-28)
 
-Not updated with format.md, and part of §8 step 2:
+A search found the chain described in about twenty documents, not the five first listed here. They
+are updated in one of two ways. A statement of current behavior now gives both, "through v55 … from
+v56 …", because the cores still implement v55. A dated record (a version's status note, a
+prototype's log, a list of slices) is left as it was written.
 
-- [storage.md](storage.md) and CLAUDE.md §9's pointers, which format.md's header asks to be kept in
-  step;
-- [deferred-interior.md](deferred-interior.md) §9.4–§9.6 (the scope of the list, catalog keep, the
-  relaxed-batch rule, the migration page) and [incremental-reclaim.md](incremental-reclaim.md) §3.1
-  (the carried chain page ids);
-- [memory.md](memory.md) §8.3 and §8.7 (the repair exemption's catalog clause, §10.3);
-- [../pageservice/README.md](../pageservice/README.md) §3.5 (the root-listed check);
-- format.md's own *Fixtures* table, which still describes the v55 goldens and says so.
+- **Rules restated.** [deferred-interior.md](deferred-interior.md) gains §10, saying what v56 changes
+  in its §9: the scope, the second planning pass, the end of catalog keep, the relaxed-batch rule and
+  the migration page; its §§1–9 stay the record of v53. [memory.md](memory.md) §8.3 and §8.7 carry
+  the repair exemption's new catalog clause (§10.3), and its live-page delta loses the `catalog`
+  term. [incremental-reclaim.md](incremental-reclaim.md) no longer carries or subtracts a chain.
+  [../pageservice/README.md](../pageservice/README.md) drops the requirement that a delta list the
+  catalog root, narrows a body page type to 2–7, and gives the page-identical backup set as the
+  catalog tree and the overflow pages its leaves reference.
+- **Descriptions.** [storage.md](storage.md) gains a status entry for the catalog tree and v56
+  clauses on reclamation, the live count and the decoders' walks.
+  [page-service.md](page-service.md) and [transactions.md](transactions.md): the maintenance commit
+  writes the free list and no catalog page; the backup walk. [integrity-check.md](integrity-check.md):
+  what the catalog check compares. [simulation-testing.md](simulation-testing.md): the replay kinds
+  (`catalog` is the tree's root, `catalog_next` has no page, `root` is named by a table's state
+  entry). Also [api.md](api.md), [replication.md](replication.md),
+  [manifest-crc32.md](manifest-crc32.md), [ts-runtime.md](ts-runtime.md) and
+  [temp-tables.md](temp-tables.md).
+- **Entry layouts.** [views.md](views.md), [statistics.md](statistics.md),
+  [sequences.md](sequences.md), [composite.md](composite.md), [collation.md](collation.md) and
+  [extensibility.md](extensibility.md) describe their catalog entries by `entry_kind`; each now
+  names its group in the catalog tree.
+- **Left as written:** storage.md's and transactions.md's notes on format v2 and v7, the prototype
+  and measurement sections of deferred-interior.md and incremental-reclaim.md, and views.md's list
+  of slices. The frozen experiment cores' documents were not touched (CLAUDE.md §2).
+- **Still to do:** format.md's own *Fixtures* table, which describes the v55 goldens and says so,
+  goes with the goldens.
+
+One thing was tested while writing these: a page-identical backup of a file whose catalog tree has
+several levels and an entry on an overflow chain. The copy opens, passes the integrity check and
+reads the long view (`TestCatalogTreeDefersAndMigrates`).
 
 ### 11.4 encrypted.md (2026-11-28)
 

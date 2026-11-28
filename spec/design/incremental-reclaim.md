@@ -8,6 +8,11 @@ free list holds more entries, and every older binary reads it (it only stops lis
 changed is the content of each commit's free list, which is part of the cross-core byte contract, so
 the three cores adopted it together.
 
+**Format v56** ([catalog-tree.md](catalog-tree.md), specified, not yet implemented) makes the catalog
+a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
+catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries page
+ids for the GiST and manifest pages only.
+
 ## 1. The problem
 
 Between reclamation rebuilds a commit's orphans are listed nowhere. They wait for the periodic
@@ -48,7 +53,8 @@ Commit `N`'s **orphan set** is every page reachable from `N−1`'s meta that `N`
 
 1. the B-tree nodes and overflow chains of §2 (the live-delta walk, listing ids);
 2. `N−1`'s catalog chain, unless `N` kept it byte-identical (only Go's deferred-interior prototype
-   does, and it turns this rule off);
+   does, and it turns this rule off). From v56 there is no chain: the catalog tree's orphaned nodes
+   and overflow chains are part of item 1;
 3. `N−1`'s GiST R-tree pages (rewritten whole by every commit, gist.md §4.1);
 4. `N−1`'s free-list chain pages;
 5. `N−1`'s manifest-overflow pages ([validated-cow.md](validated-cow.md) §2).

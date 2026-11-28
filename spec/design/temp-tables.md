@@ -303,13 +303,14 @@ pages past the high-water, so a failure anywhere in between — a scratch-file I
 persist — leaves the temp store matching its still-committed root and commits nothing.
 
 **Within-session compaction** is the prerequisite the flip needed. A `MemoryBlockStore` commits
-copy-on-write, so every commit orphans its root→leaf path + the rewritten catalog; page reclamation
+copy-on-write, so every commit orphans its root→leaf path + the rewritten catalog (from format v56,
+the catalog pages it changed); page reclamation
 was previously *reconstruct-on-open only*, and a temp store is **never reopened** — so without
 compaction it would leak a page per commit, breaking the storage ceiling the §13 untrusted-SQL
 guarantee rests on. A reclaim domain (`reclaim_within_session`, set only by temp domains) instead
 rebuilds its free-list from the **live reachable set** at commit (`maybe_compact`, reusing the same
-reachability walk the open-time free-list reconstruction runs — the catalog chain + the in-memory tree
-node pages + spillable-leaf overflow). It is **periodic** (walks only once the pages off the free list
+reachability walk the open-time free-list reconstruction runs — the catalog's pages (a chain through
+v55, a tree from v56) + the in-memory tree node pages + spillable-leaf overflow). It is **periodic** (walks only once the pages off the free list
 pass ~2× the live count at the last compaction, so `page_count` stays within ~2× live and the walk is
 amortized O(height)/commit — the trigger of [../fileformat/format.md](../fileformat/format.md)
 *Reclamation*) and **watermark-gated** (deferred while any older version is pinned — a

@@ -87,7 +87,8 @@ writer needs no per-type case. The stamp is checked **only** during manifest val
 ordinary page read is validated by its CRC-32, as today. That scoping is what keeps the stamp
 compatible with every rule that lets a page survive a commit unwritten: a retained interior under
 [deferred-interior.md](deferred-interior.md) §9.4, a shared overflow chain under
-[large-values.md](large-values.md) §15, and a kept catalog chain all keep an older stamp, and none
+[large-values.md](large-values.md) §15, and a kept catalog chain (from v56, any catalog tree node a
+commit does not write) all keep an older stamp, and none
 of them is written or listed, so none is ever checked against a window it would fail.
 
 Neither checksum is authentication. In an encrypted file the page's 128-bit AEAD tag already

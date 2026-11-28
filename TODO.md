@@ -311,8 +311,9 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   four design decisions are taken (§7), the prototype's gaps are closed (§9.5: the simulator passes
   with it on) and the three rules that added are reviewed and settled (§10).
   format.md specifies it as v56 (§11; its layout choices reviewed, §12), ahead of the code, and
-  encrypted.md is brought to v56 with it. Next: the rest of §8 step 2 (the design docs that still
-  describe the chain, the Ruby reference, the goldens), then the three cores. →
+  encrypted.md and the design docs that described the chain are brought to v56 with it. Next: the
+  rest of §8 step 2 (the Ruby reference, the goldens, a corpus entry for the stricter repair
+  exemption), then the three cores. →
   [catalog-tree.md](spec/design/catalog-tree.md) _(size: L)_
 
 - [ ] **Upgrade path for older files + an on-disk stability commitment (a 1.0 blocker)** — a reader

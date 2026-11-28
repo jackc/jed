@@ -36,8 +36,9 @@ they are what the engine hands you at every commit.
 ## 2. The change record is already produced at commit
 
 Every commit produces a **self-contained physical delta** (storage.md §4): the copy-on-write
-path the mutation touched (root→leaf of each modified table's B-tree) plus the rewritten
-catalog chain, written to fresh appended or free-list slots, followed by the atomic meta-slot
+path the mutation touched (root→leaf of each modified table's B-tree) plus the catalog pages it
+changed (the whole chain through v55; from v56 the dirty nodes of the catalog tree,
+[catalog-tree.md](catalog-tree.md)), written to fresh appended or free-list slots, followed by the atomic meta-slot
 write that publishes the new root. Capture that set and you have a complete description of how
 to transform snapshot *N* into snapshot *N+1*:
 
@@ -150,7 +151,7 @@ Block-shipping has one real cost, to record plainly:
 
 - **Write/replication amplification.** A one-byte change dirties the whole leaf page it lives in
   (default 8 KiB), plus the copy-on-write interior path root→leaf, plus the rewritten catalog
-  chain. Block-shipping replicates *all* of those pages, not the one changed value. A logical
+  chain (from v56, usually one catalog leaf or none). Block-shipping replicates *all* of those pages, not the one changed value. A logical
   changeset (`UPDATE t SET x = … WHERE pk = …`) would be far smaller on the wire. For the
   primary replication use case of an embedded engine — a warm standby / read replica / backup
   **mirror** that is byte-identical to the primary — this amplification is an acceptable,

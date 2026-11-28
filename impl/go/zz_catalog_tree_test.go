@@ -156,6 +156,26 @@ func TestCatalogTreeDefersAndMigrates(t *testing.T) {
 	if cut := func(v string) string { return v[:strings.LastIndex(v, " ")] }; cut(got) != cut(want) {
 		t.Fatalf("after reopen: got %s, want %s", got, want)
 	}
+
+	// A page-identical backup copies the catalog tree's nodes and the overflow chain of the long
+	// view's body with everything else (spec/pageservice/README.md §6.6).
+	dest := filepath.Join(t.TempDir(), "catalog-tree-backup.jed")
+	if err := backupForTesting(db, dest, true); err != nil {
+		t.Fatalf("page-identical backup: %v", err)
+	}
+	cp, err := Open(dest, OpenOptions{SkipFsync: true})
+	if err != nil {
+		t.Fatalf("open the backup: %v", err)
+	}
+	defer cp.Close()
+	catTreeClean(t, cp, "the backup")
+	cs := mustSession(cp, SessionOptions{})
+	defer cs.Close()
+	if o, err := queryOutcome(cs, "SELECT count(*) FROM longv", nil); err != nil {
+		t.Fatalf("the backup's long view: %v", err)
+	} else if len(o.Rows) != 1 {
+		t.Fatalf("the backup's long view returned %d rows", len(o.Rows))
+	}
 }
 
 // The storage limit's repair exemption (memory.md §8.3) must not admit a commit that grows the

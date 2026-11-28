@@ -334,7 +334,9 @@ carry everything required.
   identical in every core) but must be modeled by simulation testing (§15). Letting clients rebuild
   too was rejected at ratification: a remote client would fetch the whole database to walk it.
 - **The maintenance commit is a new commit kind.** It changes no table, yet it writes pages (the
-  rebuilt free list, and the catalog chain, which every commit's manifest must name — format.md), issues
+  rebuilt free list, and the catalog chain, which every commit's manifest must name — format.md; from
+  format v56 the catalog is a tree, an unchanged catalog writes no page, and the free list is what it
+  writes), issues
   a barrier, and advances `txid`. [transactions.md](transactions.md) §2.1 (no mutation,
   no barrier, no `txid` advance) needs an explicit carve-out for it, and it is a distinct delta kind
   in the replication log (§10) and in simulation histories (§15).
@@ -505,7 +507,8 @@ stream transport (Rust, phase 5) a backup through `Database::open_remote` produc
 byte-identical to the local handle's, whether `jed pages` relays or owns (`tests/remote_stream.rs`).
 
 - **Page-identical** (the `pg_basebackup` analogue). The backup walks the pinned snapshot with its own
-  engine and copies every page reachable from it — the catalog chain, every table and index B+tree,
+  engine and copies every page reachable from it — the catalog (its chain through format v55; from
+  v56 its tree and the overflow chains of its entries), every table and index B+tree,
   every GiST R-tree, every live overflow chain — plus its free-list chain, each at its own index,
   reading them with batched `read_pages`. The writer zero-fills every other index below the
   snapshot's page count (its dead pages and its last commit's manifest pages) and writes **bootstrap
@@ -559,7 +562,9 @@ through its pager. Common rules ([spec/pageservice/README.md](../pageservice/REA
   the file while the backup reads.
 - An overflow chain kept on rewrite (large-values.md §15) is referenced by exactly one record of the
   snapshot, so the walk reaches it once and counts it as the live count does. The walk reads the
-  catalog chain whole, so a catalog entry that spans several pages (format v48) is covered, and a GIN
+  catalog chain whole, so a catalog entry that spans several pages (format v48) is covered (from v56
+  the catalog is a tree with one spillable column, so its leaves' overflow chains are walked as a
+  table's are), and a GIN
   index's posting runs (format v47) are records of its entry B+tree, so its tree walk covers them.
 - A backup copies the main database only, also when main has file attachments under the page
   service. It is a host act: not metered, not reachable from SQL.

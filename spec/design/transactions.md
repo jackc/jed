@@ -119,7 +119,8 @@ recovered-generation stabilization; the next actual write still performs all req
 client never rebuilds the free list, so after a client commit crosses the reclamation threshold the
 owner commits the unchanged snapshot at the next `txid` with in-commit reclamation. It mutates no
 table, sequence, statistic, or catalog fact, yet it writes pages (the catalog chain, which every
-commit's manifest must name, and the rebuilt free list), issues the durability barrier, and advances
+commit's manifest must name, and the rebuilt free list; from format v56 the free list alone, since an
+unchanged catalog tree writes no page), issues the durability barrier, and advances
 main's `txid`. It is not a transaction and no session observes it except as a newer version.
 
 Detection must not scan rows, fault pages, or serialize an image for comparison. The current cores
@@ -299,7 +300,8 @@ The same model, programmatically (idiomatic per core — [api.md](api.md) §6):
 `CREATE TABLE` / `DROP TABLE` stage into `working` like any mutation and roll back with it
 (PostgreSQL behavior). The atomic unit a commit publishes is **catalog + every table's rows +
 the rowid counters** as one swappable `Snapshot` — which is also why Phase 6's incremental
-commit must copy-on-write the catalog page chain, not only data pages.
+commit must copy-on-write the catalog page chain, not only data pages (a chain through format v55;
+from v56 the catalog is itself a copy-on-write tree, [catalog-tree.md](catalog-tree.md)).
 
 ## 5. Isolation & visibility
 

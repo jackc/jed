@@ -124,7 +124,10 @@ the generation that snapshot reads:
 - **Catalog.** Every catalog page verifies (checksum or tag) and decodes, and re-encoding the
   snapshot's catalog reproduces the stored chain byte for byte. The check then continues from the
   snapshot's catalog (the handle's loaded form), so a damaged catalog page is reported without hiding
-  every table behind it.
+  every table behind it. From format v56 ([catalog-tree.md](catalog-tree.md)) the catalog is a
+  B+tree: every node of it verifies, every entry decodes, and the stored entries equal the encoding
+  of the snapshot's catalog entry for entry (`catalog_mismatch` otherwise). A damaged node of it is
+  `catalog_page_corrupt`, as a damaged chain page is, not `page_corrupt`.
 - **Sequences.** Each sequence's current value lies within its bounds ([sequences.md](sequences.md)).
 
 ### 3.2 Trees and pages (both levels)

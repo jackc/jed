@@ -506,12 +506,12 @@ committed generation:
 
 | Kind | The pointer | | Kind | The pointer |
 |---|---|---|---|---|
-| `catalog` | meta → catalog chain head | | `child` | B-tree interior → child |
-| `catalog_next` | catalog page → next | | `gist_child` | GiST interior → child |
+| `catalog` | meta → catalog chain head (format v56: → the catalog tree's root) | | `child` | B-tree interior → child (v56: the catalog tree's too) |
+| `catalog_next` | catalog page → next (v55 only: v56 has no such page, and the step finds no candidate) | | `gist_child` | GiST interior → child |
 | `free` | meta → free-list head | | `overflow` | leaf `0x02` value → chain head |
 | `free_next` | free-list page → next | | `overflow_lz4` | leaf `0x04` value → chain head |
 | `manifest` | meta → manifest-overflow page (through the meta tag's AD) | | `overflow_next` | overflow page → next |
-| `root` | catalog entry → table or index tree root | | | |
+| `root` | catalog entry → table or index tree root (v56: the table's state entry) | | | |
 
 The candidates are the pages of that kind whose archive holds a version other than the current bytes;
 lanes 15 and 16 pick the page and the version, the versions taken in byte order. With none, or with main plaintext, the step is skipped.
@@ -630,7 +630,7 @@ defaults, which `mixed.toml` restates):
 | `reuse-under-pins` | Readers held across many small commits, so reclamation and reuse run around pinned snapshots |
 | `large-values` | Overflow chains, LZ4-compressed records, `UPDATE`s that grow and shrink values, and `update_narrow` `UPDATE`s that assign only a fixed-width column, so the rewrite keeps every chain (large-values.md §15); half the traces relaxed |
 | `big-commits` | Transactions dirtying hundreds of pages: manifest overflow, free-list/manifest planning retries |
-| `ddl-churn` | `CREATE`/`DROP`/`ALTER` of tables and indexes, `REINDEX`, sequences, catalog-chain growth |
+| `ddl-churn` | `CREATE`/`DROP`/`ALTER` of tables and indexes, `REINDEX`, sequences, catalog growth |
 | `crash-storm` | Repeated process and power crashes |
 | `stabilization` | Process crashes that leave complete unsynced generations, then a faulted next commit |
 | `resource` | Tiny caches, spill, storage and query-memory limits, `read_error`, `enospc` |

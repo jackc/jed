@@ -620,7 +620,7 @@ synchronous API and conformance harness, and by `runAsync` in the execution work
 |---|---|
 | Commit (main domain, durable file attachment) | stabilization barrier, growth (`setSize`), each body/free-list/manifest/meta page write and its encoding, the final barrier, reads of the just-written catalog and of orphaned leaves for the live-page delta |
 | Relaxed batches (`synchronous = off`) | the cap flush after a commit, and the flush in an async database close |
-| Open/recovery | page-size header, both meta slots, manifest overflow chain and every listed dependency, catalog chain, interior skeletons, eager GiST R-trees, the free-list chain, keyless rowid reconstruction |
+| Open/recovery | page-size header, both meta slots, manifest overflow chain and every listed dependency, the catalog (its chain through v55, its tree from v56), interior skeletons, eager GiST R-trees, the free-list chain, keyless rowid reconstruction |
 | Maintenance | the in-commit free-list rebuild (reachability walk, including overflow chains), trailing truncation after the barrier, the live-count verification walk |
 | Commit serialization | deferred overflow chains a rewritten record must re-read (see below) |
 | Post-commit residency flip | the re-fault of a root leaf whose rewritten rows moved to fresh overflow chains |
@@ -705,7 +705,7 @@ the commit's manifest), so the async path adds only bounded physical buffers:
 - **Validation window.** Recovery may read up to 16 listed dependencies ahead of the one it is
   checking. Results and errors are consumed in manifest order, so a read failure past the first
   invalid entry is never reported and selection is identical to the sequential algorithm.
-- **Walks.** The catalog chain, skeletons, GiST trees, overflow chains and free-list chain are read
+- **Walks.** The catalog (a chain through v55, a tree from v56), skeletons, GiST trees, overflow chains and free-list chain are read
   one page at a time; each page is awaited before the next pointer is followed.
 - **Chain cache.** Only during one commit's serialization, bounded by the stored length of the
   chains it actually re-reads (§11.1).
