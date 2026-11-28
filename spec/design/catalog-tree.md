@@ -305,8 +305,9 @@ Each step is testable on its own:
 2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
    the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
    and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
-   **Done 2026-11-28: format.md (§11).** Still to do in this step: encrypted.md; the design docs
-   that describe the chain (§11.3); the Ruby reference and the goldens; the corpus entry.
+   **Done 2026-11-28: format.md (§11) and encrypted.md (§11.4).** Still to do in this step: the
+   design docs that describe the chain (§11.3); the Ruby reference and the goldens; the corpus
+   entry.
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
    mixed-core process corpus.
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
@@ -594,10 +595,6 @@ Its keys, groups, the database entry, the commit steps and their order, the cata
 
 Not updated with format.md, and part of §8 step 2:
 
-- [encrypted.md](../fileformat/encrypted.md): the `catalog` and `catalog_next` pointer kinds, the
-  meta's `root_tag`, a catalog page's capacity, the sealing order ("the catalog chain, last page
-  first"), and the tags after a table entry's `root_data_page` and `index_root_page`, which now
-  follow the state entry's pointers;
 - [storage.md](storage.md) and CLAUDE.md §9's pointers, which format.md's header asks to be kept in
   step;
 - [deferred-interior.md](deferred-interior.md) §9.4–§9.6 (the scope of the list, catalog keep, the
@@ -606,6 +603,29 @@ Not updated with format.md, and part of §8 step 2:
 - [memory.md](memory.md) §8.3 and §8.7 (the repair exemption's catalog clause, §10.3);
 - [../pageservice/README.md](../pageservice/README.md) §3.5 (the root-listed check);
 - format.md's own *Fixtures* table, which still describes the v55 goldens and says so.
+
+### 11.4 encrypted.md (2026-11-28)
+
+[encrypted.md](../fileformat/encrypted.md) is brought to v56. An encrypted file needed little: the
+associated data of a page seal is its index and the suite, not the kind of pointer that names it, so
+a catalog tree's nodes seal as any tree's. What changed:
+
+- **Bound pointers.** The tags that followed a table entry's `root_data_page` and `index_root_page`
+  follow the table state entry's pointers: a state body is 28 bytes and 20 more per index. No other
+  catalog body holds a pointer. The meta's `root_tag` is the tag of the catalog tree's root node and
+  is never zero.
+- **Chain pages.** The catalog is no longer one: its capacity rule (`C − 16` bytes of entries a
+  page) and the rule for an entry spanning pages are gone.
+- **Seal order**, which is also the order nonces are drawn, so it fixes bytes: the catalog tree is
+  sealed after every table and index tree, in post-order like them, a leaf's fresh overflow chains
+  before the leaf. The order is forced: a state entry carries the tags of its table's roots, so the
+  roots are sealed first.
+- **Rekey** needs no catalog rule (§12.5).
+
+[encryption.md](encryption.md) had three sentences naming the catalog chain (the seal order, the
+list of sealed page kinds, pointer binding); they are updated with it. The simulator's `catalog`
+and `catalog_next` replay kinds are harness terms, not bytes: the prototype's classifier already
+calls the tree's root `catalog` and has no `catalog_next` page (§9.5).
 
 ## 12. Review of §11.1's seven choices (2026-11-28)
 
@@ -666,6 +686,10 @@ checked without its definition.
   wrote.
 - **Not chosen:** rebuilding table trees the same way. A fixture lists a table's rows in insertion
   order, so its tree is already reproducible; the catalog's history is DDL, which no fixture lists.
+- **Precedent, found later.** A rekey already builds every table and index tree of its result by
+  "inserting its records in ascending key order into an empty tree"
+  ([encrypted.md](../fileformat/encrypted.md) §12). The catalog tree of a from-scratch image is
+  built by the same rule, so a rekey needs no catalog rule of its own.
 
 ### 12.6 The relaxed-batch put is conditioned on tree pages
 

@@ -138,8 +138,9 @@ seeded source is repository tooling and no embedding API installs it (encrypted.
 independent streams: one per database (pages, meta, key block) and one per handle (scratch), so
 per-core scratch framing cannot desynchronize page salts under the fixed source. A commit draws one nonce per page as it seals it, after every
 check that can refuse the commit, in the **seal order** of encrypted.md §7 (per table post-order with
-a leaf's fresh chains before the leaf, index trees, the catalog chain, then the free-list chain —
-every chain last page first — then the meta); images draw in stream order after the DEK, KDF salt
+a leaf's fresh chains before the leaf, index trees, the catalog tree in the same post-order (v56;
+through v55 the catalog chain), then the free-list chain — every chain last page first — then the
+meta); images draw in stream order after the DEK, KDF salt
 and wrap nonce. In simulation each
 process opening's streams are seeded from the trace seed, its process id, and how many openings came
 before it, so an owner and its clients, and one process before and after a crash, never share a stream
@@ -160,8 +161,8 @@ what its suite needs (40 bytes under XAES: 24-byte nonce + 16-byte tag). It is s
 never a setting. Record caps, split points and chunk sizes follow `C` as today.
 
 **Body pages (Decided).** Every page but the meta slots, the key block (pages 2–3) and
-manifest-overflow pages — catalog,
-B-tree and GiST nodes, overflow, free-list — is encrypted whole, header included (a plaintext
+manifest-overflow pages — B-tree and GiST nodes (the catalog tree's among them, v56), overflow,
+free-list — is encrypted whole, header included (a plaintext
 `page_type` or `next_page` would leak the tree's shape). Associated data: page index and the
 suite/variant identifier. The 16-byte header keeps its shape with the CRC field zero — the tag
 supersedes it, and recovery's manifest check becomes digest-only — so `C` is as stated above.
@@ -171,8 +172,9 @@ interior fan-out, a corner not worth designing for.
 
 **Pointer binding (Decided).** Every pointer carries the full 16-byte tag of the page it names:
 meta to catalog root and free-list head (and, through its tag's associated data, the whole manifest
-chain — encrypted.md §6); catalog to its next page and every
-root; interior to children; leaf to overflow heads; chain pages to successors. This is the
+chain — encrypted.md §6); a table's catalog state entry to its roots (v56; through v55 its catalog
+entry, and each catalog chain page to the next); interior to children; leaf to overflow heads; chain
+pages to successors. This is the
 ZFS block-pointer construction. It detects **replay** — an older genuine page copied over the
 current one from a backup, a crash remnant or a freed page — which per-page AEAD alone accepts
 and which would otherwise serve stale rows or walk unrelated subtrees. Consequences: a commit

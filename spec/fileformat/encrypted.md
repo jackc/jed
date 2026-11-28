@@ -11,6 +11,12 @@ An encrypted file is the same page-structured copy-on-write B+tree as a plaintex
 byte rule of format.md applies unchanged; a reader that predates this variant rejects a nonzero
 `suite` as a nonzero reserved field (`XX001`), so no version bump was needed.
 
+> **v56 is specified here ahead of its implementation**, as in format.md (see the note under its
+> *Version scope*). v56 makes the catalog a B+tree: its pages are leaves and interiors, so the
+> catalog chain's rules below are gone, and a table's root pointers and their tags move from its
+> catalog entry to its **table state entry**. The cores, [verify.rb](verify.rb) and the
+> `encrypted_*.jed` goldens are still at v55. Remove this note when v56 has landed.
+
 ## 1. Constants and the suite
 
 | name | value | meaning |
@@ -40,12 +46,12 @@ Where each pointer lives:
 | page / entry | plaintext layout | encrypted layout |
 |---|---|---|
 | meta | `root_page` (20), `free_list_head` (28) | unchanged, plus `root_tag` at 64 and `free_list_tag` at 80 (§6) |
-| table catalog entry | `root_data_page u32`, `index_root_page u32` | each followed by its 16-byte tag |
+| table state entry (catalog group `5`, v56) | `root_data_page u32`, each `index_root_page u32` | each followed by its 16-byte tag |
 | interior node (`page_type 3`) | `N+1` × `u32` children | `N+1` × bound pointer (20 bytes each) |
 | GiST interior (`page_type 6`) | entry `… ‖ child_page u32` | entry `… ‖ child_page u32 ‖ tag` |
 | leaf external value (`0x02`) | `0x02 ‖ first u32 ‖ len u32` (9 bytes) | `0x02 ‖ first u32 ‖ len u32 ‖ tag` (25) |
 | leaf external value (`0x04`) | `0x04 ‖ first u32 ‖ stored_len u32 ‖ raw_len u32` (13) | `… ‖ tag` (29) |
-| chain pages: catalog `1`, overflow `4`, free-list `7` | `next_page` in the header | `next_page` in the header, its tag the first 16 payload bytes |
+| chain pages: overflow `4`, free-list `7` | `next_page` in the header | `next_page` in the header, its tag the first 16 payload bytes |
 
 Consequences, each a pure function of the variant:
 
@@ -59,8 +65,15 @@ Consequences, each a pure function of the variant:
   difference as a different page size.
 - **Chain pages** hold `C − 16` bytes of content after the successor tag: an overflow page carries a
   slab of up to `C − 16` bytes (`item_count` = its slab length), a free-list page `(C − 16) / 4`
-  entries, a catalog page `C − 16` bytes of entries. An over-long catalog entry spans
-  `ceil(len / (C − 16))` pages. The last page of a chain carries a zero tag.
+  entries. The last page of a chain carries a zero tag.
+- **The catalog tree** (v56, format.md *Catalog*) has no rule of its own here. Its interiors carry
+  bound pointers and its leaves hold the entries' bodies under the record disposition above, like any
+  table tree's; a body too large for a record goes to an overflow chain. Through v55 the catalog was
+  a chain of `page_type 1` pages, each holding `C − 16` bytes of entries.
+- **A table state entry's body** is `root_data_page ‖ tag ‖ row_count ‖ (index_root_page ‖ tag) ×
+  index_count`: 28 bytes, and 20 more per index. A body of any other length is `XX001`, as the
+  plaintext rule (`12 + 4 × index_count`) says of its own. No other catalog body holds a pointer, so
+  no other body differs from its plaintext form.
 - **GiST** nodes fit `C`; an interior entry is 16 bytes longer.
 
 ## 3. Cryptographic constructions
@@ -106,9 +119,9 @@ page_size)`) zeroed.
 
 ## 4. Body pages
 
-Every page but the meta slots, the key block and manifest-overflow pages — catalog, leaf, interior,
-overflow, GiST leaf and interior, free-list — is sealed whole. Its **plaintext** is the first
-`page_size − R` bytes of the page as format.md lays it out with payload capacity `C`: the 16-byte
+Every page but the meta slots, the key block and manifest-overflow pages — leaf, interior (the
+catalog tree's among them), overflow, GiST leaf and interior, free-list — is sealed whole. Its
+**plaintext** is the first `page_size − R` bytes of the page as format.md lays it out with payload capacity `C`: the 16-byte
 header with its `crc32` field **zero** (the tag supersedes it), the payload, zero fill. The stored page
 is:
 
@@ -197,7 +210,7 @@ The plaintext meta layout of format.md, with:
 |---|---|---|
 | 6 | 1 | `suite` (u8) — `0` plaintext, `1` this variant; any other value `XX001` |
 | 7 | 1 | `reserved_bytes` (u8) — `0` when `suite = 0`, `40` when `suite = 1`; anything else `XX001` |
-| 64 | 16 | `root_tag` — the tag of the catalog chain's head page |
+| 64 | 16 | `root_tag` — the tag of the catalog tree's root node (v56; through v55, of the catalog chain's head page). Never zero: `root_page` is never 0 |
 | 80 | 16 | `free_list_tag` — the tag of the free-list head page, zero when `free_list_head = 0` |
 | 96 | variable | the inline manifest, `I = floor((page_size − 96 − 40 − 26·cap) / 8)` entries (v53, format.md *Commit manifest*), then zero up to the remap region, whose entries carry the tag of the page they name (format.md *Remap list*) |
 | `page_size − 40` | 24 | `nonce` |
@@ -230,7 +243,12 @@ they draw nonces (§8):
    in its own post-order), each in **post-order**. At a leaf, first every **freshly written** overflow
    chain of its records, in (record, column) order, each chain **last page first**; then the leaf.
    An incremental commit seals only dirty nodes; a kept chain is not resealed.
-2. The catalog chain, **last page first**.
+2. The catalog tree, in post-order, exactly as step 1 seals a tree: at a leaf, first every freshly
+   written overflow chain of its entries' bodies, each chain last page first, then the leaf. An
+   incremental commit seals only the catalog tree's dirty nodes, and often has none (format.md
+   *Catalog*, *Commit*). The catalog comes after every table and index tree because a table state entry carries
+   the tags of its table's roots, so those roots are sealed before the catalog leaf that names them.
+   (Through v55: the catalog chain, last page first.)
 3. The free-list chain, **last page first** (incremental commits only).
 4. The meta slot(s): an incremental commit's one slot; a from-scratch image's slot 0, then slot 1.
 
@@ -331,7 +349,10 @@ compaction (api.md §2.6) with three differences:
    inline, compressed or in an overflow chain — is re-planned at the target capacity); a GiST tree is
    rebuilt from its leaf keys as always. Catalog entries, row counts, rowid counters, statistics and
    every other catalog object are kept. The image is then the ordinary from-scratch image of that
-   snapshot at `txid + 1`, sealed as §7 says.
+   snapshot at `txid + 1`, sealed as §7 says. Its catalog tree needs no rule here: every from-scratch
+   image builds its catalog tree by putting the entries in ascending key order into an empty tree
+   (format.md *Catalog*), at the target's `C`, with the state entries' pointers at the target's
+   width.
 2. **Draws.** An encrypted target draws, from the database's key-entropy stream (a new stream for a
    plaintext source, the open database's own for an encrypted one), the new 32-byte DEK, `kdf_salt`
    and `wrap_nonce` (a new key block at `generation = 1`), then the image's nonces in seal order. The

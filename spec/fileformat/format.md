@@ -24,9 +24,9 @@ A fourth independent encoder/decoder (the Ruby reference in
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
 
-> **v56 is specified here ahead of its implementation.** The three cores, the Ruby reference
-> ([verify.rb](verify.rb)), [encrypted.md](encrypted.md) and the goldens in [fixtures/](fixtures/)
-> are still at v55, whose byte contract is this file as it stood before v56 was written.
+> **v56 is specified here, and in [encrypted.md](encrypted.md), ahead of its implementation.** The
+> three cores, the Ruby reference ([verify.rb](verify.rb)) and the goldens in [fixtures/](fixtures/)
+> are still at v55, whose byte contract is these two files as they stood before v56 was written.
 > [../design/catalog-tree.md](../design/catalog-tree.md) §8 lists what lands v56. Remove this note
 > when it has.
 
