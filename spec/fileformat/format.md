@@ -17,12 +17,32 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 55)
+## Version scope (`format_version` 56)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+> **v56 is specified here ahead of its implementation.** The three cores, the Ruby reference
+> ([verify.rb](verify.rb)), [encrypted.md](encrypted.md) and the goldens in [fixtures/](fixtures/)
+> are still at v55, whose byte contract is this file as it stood before v56 was written.
+> [../design/catalog-tree.md](../design/catalog-tree.md) §8 lists what lands v56. Remove this note
+> when it has.
+
+`format_version` **56** — **the catalog is a B+tree**
+([../design/catalog-tree.md](../design/catalog-tree.md)). The chain of `page_type 1` pages is replaced
+by one more copy-on-write tree, of the table-tree page formats, whose records are the catalog's
+entries keyed by kind and name (*Catalog* below). The meta's `root_page` names that tree's root node.
+`page_type 1` and the v48 `continued` page flag retire. An entry's body is its v55 entry without the
+fields its key now carries, and a table's mutable state (`root_data_page`, `row_count` and every
+`index_root_page`) moves out of its entry into a **table state entry** of its own. One **database
+entry** is always present, so the tree is never empty. A commit puts only the entries whose bytes
+changed and writes only the catalog nodes those puts dirty, and the catalog tree's interiors join the
+remap list's scope (*Deferral*). A commit that changes no entry writes no catalog page, so the
+catalog-keep rule of v53 and the writer's memory of the committed chain are gone. Every file changes:
+the catalog's pages, and with them page allocation, `live_pages` and the meta. Readers accept only
+the exact current version.
 
 `format_version` **55** — **stored generated columns**
 ([../design/generated-columns.md](../design/generated-columns.md) §6). The per-column catalog entry's
@@ -679,7 +699,7 @@ its synthetic rowid is reconstructed as `max key + 1`, which still faults its le
   an end-of-chain `next_page`). Pages 0 and 1 are the meta slots, so 0 is an unambiguous
   sentinel — no real body page ever lives at index 0 or 1.
 - **Page roles are not positional** (unlike v1). Page 0/1 are the meta slots; every other
-  page is a body page (a catalog-chain page or a B-tree node) whose role is discovered only
+  page is a body page (a B-tree node of the catalog or of a table or index, or a chain page) whose role is discovered only
   by following pointers from the meta — never by its index. On-disk, body pages appear in
   **allocation order** (see *Allocation & incremental commit* below).
 
@@ -741,7 +761,7 @@ keyDir(N)             = 2      for a fixed-key tree
 |---|---|
 | 0 | meta slot 0 |
 | 1 | meta slot 1 |
-| ≥ 2 | body pages: catalog-chain pages and per-table B-tree nodes, allocated dynamically |
+| ≥ 2 | body pages: the nodes of the catalog tree and of each table and index tree, and their chain pages, allocated dynamically |
 
 ## Meta page (pages 0 and 1)
 
@@ -751,11 +771,11 @@ Two slots for torn-write-safe publication, with dirty-page validation since v33
 | offset | size | field |
 |---|---|---|
 | 0  | 4 | `magic` = `4A 45 44 42` (ASCII `JEDB`, for the engine `jed`) |
-| 4  | 2 | `format_version` (u16) — current = **`53`** |
+| 4  | 2 | `format_version` (u16) — current = **`56`** |
 | 6  | 2 | reserved (0) |
 | 8  | 4 | `page_size` (u32) |
 | 12 | 8 | `txid` (u64) — commit counter; the highest valid slot wins on open |
-| 20 | 4 | `root_page` (u32) — the **catalog chain head** (relocatable; ≥ 2) |
+| 20 | 4 | `root_page` (u32) — the **root node of the catalog tree** (*Catalog*; relocatable; a body page, so ≥ 2 and never 0) |
 | 24 | 4 | `page_count` (u32) — committed logical high-water; physical preallocation may extend beyond it |
 | 28 | 4 | `free_list_head` (u32) — **new in v25**: the first free-list page (`page_type 7`), or `0` for an empty free-list. A non-zero head must satisfy `2 ≤ head < page_count` (else `XX001`). Replaces the v24 reserved-zero field; a reader loads the free-list from this chain instead of reconstructing it (*Reclamation* below) |
 | 32 | 4 | `crc32` (u32) — CRC-32/IEEE of `[0, 32)` concatenated with `[36, page_size)` |
@@ -779,10 +799,10 @@ acceleration as long as they produce byte-identical results. Feeding multiple sp
 equivalent to checksumming their concatenation; raw versus finalized internal register state is
 implementation machinery.
 
-**`root_page` is relocatable.** In v1 the catalog root was fixed at page 2; in v2 the catalog
-chain is rewritten to fresh pages on every commit (it carries each table's B-tree root, which
-moves under copy-on-write — see below), so `root_page` is wherever the latest catalog head
-landed. A reader **must** follow `root_page`; it may not assume `2`.
+**`root_page` is relocatable.** It names the root node of the catalog tree (`page_type` 2 or 3;
+through v55 the head of the catalog chain), which moves whenever a commit writes that node fresh. A
+reader **must** follow `root_page`; it may not assume `2`. The catalog tree always has a root
+(*Catalog*: the database entry), so a `root_page` of 0 is never valid.
 
 **Slot alternation (writing).** A commit writes its meta to the slot that does **not** hold the
 **newest durable meta** (the *floor*, [../design/validated-cow.md](../design/validated-cow.md) §4).
@@ -816,10 +836,10 @@ storage; it is not a semantic validation of the entire database.
 
 ### Live page count (v34)
 
-`live_pages` is the size of the set of pages a reader reaches from `root_page`: each catalog-chain
-page, each node page of every table B+tree and every B-tree, GIN, or GiST index, and each overflow
-page of a value an in-tree record externalizes. Meta slots, free-list pages (`page_type 7`),
-manifest pages (`page_type 8`), and dead pages are not counted. A from-scratch image writes
+`live_pages` is the size of the set of pages a reader reaches from `root_page`: each node page of
+the catalog tree, of every table B+tree and of every B-tree, GIN, or GiST index, and each overflow
+page of a value an in-tree record externalizes (a catalog entry's body included). Meta slots,
+free-list pages (`page_type 7`), manifest pages (`page_type 8`), and dead pages are not counted. A from-scratch image writes
 `page_count − 2`, since every body page is live. An incremental commit writes the count it derives
 from the previous one ([../design/memory.md §8.7](../design/memory.md)), so open never walks the
 file to learn it. A reader bounds the field but cannot cheaply verify it; the Ruby reference checks
@@ -831,9 +851,9 @@ never reopened, carries `0`.
 An entry is `page_index u32` followed by `crc32 u32` (8 bytes; through v52 a 12-byte entry with a
 CRC-64). Entries are globally strictly increasing by page index, unique, and within
 `[first_body, page_count)`. A nonempty manifest includes any nonzero free-list head; it need **not**
-include the catalog root, because a commit may keep an unchanged catalog chain (*Deferral* below).
-Referenced pages must have type 1–7 and a valid ordinary page CRC-32; a manifest page cannot be a
-dirty-body entry.
+include the catalog root, because a commit that changes no catalog entry writes no catalog page
+(*Catalog*). Referenced pages must have type 2–7 and a valid ordinary page CRC-32; a manifest page
+cannot be a dirty-body entry.
 
 - **Plaintext page:** the entry's `crc32` is the page's own header `crc32` field. The writer copies it;
   a reader checks the page against its own checksum, as for any read, and additionally requires the
@@ -854,8 +874,9 @@ When the other slot is not older (torn, or the candidate is itself the fallback)
 2¹⁶ or more, every stamp passes and the CRC-32 is the only check. A stale page left by a lost write
 carries the stamp of the commit that really wrote it, so it fails outright unless it is exactly
 65,536·k commits old. An encrypted page's stamp is sealed and is not checked here. The stamp is
-checked **only** in manifest validation, never on an ordinary page read: a retained interior, a kept
-catalog chain, and a shared overflow chain keep the older stamp of the commit that wrote them.
+checked **only** in manifest validation, never on an ordinary page read: a retained interior, a
+catalog node no later commit wrote, and a shared overflow chain keep the older stamp of the commit
+that wrote them.
 
 CRC-32/IEEE is the meta checksum's routine (*Checksum* above). Neither checksum is authentication.
 
@@ -934,9 +955,10 @@ page does. The list is applied everywhere an interior's pointers are read from d
 skeleton, a demand-paged interior read, the integrity check, the free-list rebuild's walk, and a
 backup's walk.
 
-**Scope.** Interior pages of a table B+tree and of a B-tree or GIN index only: not catalog pages (a
-tree root that moves rewrites the catalog chain), not GiST pages (an R-tree is rewritten whole by
-every commit that touches it), not leaves.
+**Scope.** Interior pages of the catalog tree (v56), of a table B+tree and of a B-tree or GIN index
+only: not GiST pages (an R-tree is rewritten whole by every commit that touches it), not leaves. A
+tree root that moves is recorded by a put of its table's state entry (*Table state entry*). The list
+is in the meta, so resolving the catalog tree's own interiors needs nothing from the catalog.
 
 Allocation is specified in [validated-cow.md §2](../design/validated-cow.md#2-reuse-proof-and-deterministic-allocation):
 reserve manifest pages from safe free pages before high-water, replan free-list pages with those
@@ -945,20 +967,20 @@ free list excludes all pages this commit writes (body, free-list, and manifest).
 even for newly written pages no longer reachable from the live root. Recovery stabilization and
 poisoned-handle behavior are part of the durable protocol, not additional on-disk fields.
 
-## Page header (catalog and B-tree pages, 16 bytes — v7)
+## Page header (body pages, 16 bytes — v7)
 
 | offset | size | field |
 |---|---|---|
-| 0 | 1 | `page_type` (u8) — `1` = catalog, `2` = B-tree **leaf**, `3` = B-tree **interior**, `4` = overflow; `5` = GiST **leaf**, `6` = GiST **interior**; `7` = **free-list**; `8` = **commit manifest overflow** (v33, above) |
-| 1 | 1 | `page_flags` (u8) — on a catalog page (v48), bit0 `continued`: the page's last entry continues on the next chain page (*Catalog*); bits 1–7 reserved, `0`. `0` on every other page type |
+| 0 | 1 | `page_type` (u8) — `1` = **retired** (v56; through v55 a catalog chain page, now `XX001`), `2` = B-tree **leaf**, `3` = B-tree **interior**, `4` = overflow; `5` = GiST **leaf**, `6` = GiST **interior**; `7` = **free-list**; `8` = **commit manifest overflow** (v33, above) |
+| 1 | 1 | `page_flags` (u8) — `0` on every page; a set bit is `XX001`. (v48–v55: bit0 `continued` on a catalog chain page whose entry ran on to the next) |
 | 2 | 2 | `stamp` (u16) — **new in v53**: the low 16 bits of the `txid` of the commit that wrote the page (reserved zero through v52). Checked only in manifest validation (*Commit manifest*); a page an ordinary read reaches is checked by its CRC-32 alone |
-| 4 | 4 | `item_count` (u32) — entries (catalog) / keys `N` (B-tree node) on this page |
-| 8 | 4 | `next_page` (u32) — catalog / overflow / free-list / manifest: next page of the chain, or 0. B-tree nodes write `0` here. |
+| 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (free-list, manifest) on this page |
+| 8 | 4 | `next_page` (u32) — overflow / free-list / manifest: next page of the chain, or 0. B-tree nodes write `0` here. |
 | 12 | 4 | `crc32` (u32) — **new in v7**: CRC-32/IEEE over the page bytes *excluding this field* — i.e. `[0, 12)` then `[16, page_size)`, covering the header, the payload, and the zero-fill tail |
 
 The payload follows at offset **16** and is zero-filled to `page_size`.
 
-**Per-page checksum (v7).** Every body page (catalog `1`, leaf `2`, interior `3`, overflow
+**Per-page checksum (v7).** Every body page (leaf `2`, interior `3`, overflow
 `4`, free-list `7`) carries a `crc32` over all its own bytes except the 4-byte field itself. It uses
 the **same CRC-32/IEEE** routine and polynomial as the meta slot (below). A reader computes the
 checksum the instant it parses a page and rejects a mismatch as `data_corrupted` (`XX001`).
@@ -970,58 +992,122 @@ the deterministic `page_read` cost, like the buffer pool — [../design/cost.md]
 CLAUDE.md §13). The zero-fill tail is covered too: a committed page's tail is always zero, so
 the CRC is a deterministic function of the page's logical content (a §8 byte contract).
 
-## Catalog (relocatable page chain rooted at `root_page`)
+## Catalog (a B+tree rooted at `root_page`, v56)
 
-The catalog is a chain of `page_type = 1` pages, **rewritten to fresh pages on every commit**
-(transactions.md §4.5 requires the catalog be copied-on-write too, because each table's
-B-tree root moves). Its **encoding is byte-identical to v1**; only its location is dynamic
-(`root_page`) and `root_data_page` now points at a **B-tree root node** instead of a record
-chain head.
+The catalog is one more copy-on-write B+tree
+([../design/catalog-tree.md](../design/catalog-tree.md)). Its records are the catalog's **entries**:
+one or more per catalog object, plus the database entry below. Its root node is the page the meta's
+`root_page` names. Through v55 the catalog was a chain of `page_type 1` pages, rewritten whole by
+every commit that changed a byte of it.
 
-**Each catalog entry is kind-tagged (v9, extended v12/v18/v29/v38):** a leading `entry_kind` u8 — `0` = a
-table entry, `1` = a composite-type entry ([../design/composite.md §3](../design/composite.md)), `2` =
-a sequence entry ([../design/sequences.md §3](../design/sequences.md)), `3` = a collation reference entry
-([../design/collation.md §5](../design/collation.md)), `4` = a column-statistics entry
-([../design/statistics.md §7](../design/statistics.md)), `5` = a view entry
-([../design/views.md §3](../design/views.md)). Entries are emitted in kind order
-**composite-type (1), then sequence (2), then collation (3), table (0), then statistics (4), then
-view (5)**, each object group in ascending
-name byte order (v37: every group, collations included, sorts by its exact name). Each page's `item_count` is the number of entries (of any kind) it holds;
-entries are packed greedily into the chain, kind-tagged in stream order, exactly as table entries
-were through v8, each wholly on one page (the `RECORD_MAX = C/2` cap is a B-tree-record rule and does
-**not** apply to catalog entries). **An entry longer than `C` (v48)** — through v47 `0A000` — starts a
-fresh page (the page before it closes, even if it has room) and spans `ceil(len / C)` consecutive chain
-pages: the first holds the entry's first `C` bytes with `item_count = 1`, each later one the next `C`
-bytes (the last the remainder, zero-filled) with `item_count = 0`, and every page of the run but the
-last sets `page_flags` bit0 `continued`. The entry after it starts a fresh page. A reader that meets a
-`continued` page concatenates its payload with those of the following chain pages through the first
-unflagged one and decodes the one entry from the result. A `continued` page with `item_count ≠ 1`, a
-continuation page with `item_count ≠ 0` or of another type, a run that ends the chain, or a set
-reserved flag bit is `XX001`. Every page of the run is a catalog page: it is rewritten with the chain at
-each commit, counted in `live_pages`, and walked by reclamation like any other. The fields inside an
-entry keep their lengths: an expression text stored with a `u16` length (a column `DEFAULT`, a `CHECK`,
-an expression index key, a partial-index predicate) longer than 65535 bytes is `0A000` at commit,
-before any page is written. Each group
-is emitted in **ascending byte order of the name** (the engine stores each object set in a map
-keyed by the exact name; sorting by that key removes any iteration-order leak — CLAUDE.md §8;
-names are unique, so there are no ties).
+**The tree.** Its pages are table-tree pages (*The per-table data B+tree* below): `page_type 2`
+leaves and `page_type 3` interiors under the split and merge contract of *Fan-out*, with a value past
+the record target compressed and externalized by the ordinary planner (*Large values*). Its shape is
+fixed by the format and stored nowhere:
 
-**Load is two-pass (v9):** the reader walks the whole chain collecting every composite-type entry
-into a name→definition map, validates that every composite **referenced** by a column or a field
-exists and that the reference graph is **acyclic** (a dangling or cyclic reference is `XX001`),
-then builds the tables — resolving each composite column's type name against the map. Because of
-nested composites a single pass cannot guarantee a referenced type is already read (name order
-does not imply dependency order), hence the two passes. **Sequence entries (v12)** are
-self-contained — referenced by nothing at load — so a sequence entry is registered directly into
-the catalog's sequence set as the chain is walked, with no second pass.
+- a record's **key** is the entry's key (*Keys* below), used as the storage key as it is. It is not
+  derived from a column, no column is elided, and the tree is never `fixed_key`;
+- a record has **one value column**, `body`, of type `bytea` and never NULL (`K = 1`): the entry's
+  body.
 
-Each **table entry** (after its `entry_kind = 0`; v5 adds the primary-key ordinal list after the
-columns and the index list after the checks, and retires column-flag bit0):
+No symbol table and no collation applies to it. Every rule below on a body's fields is about the
+body's bytes, whatever form the leaf stores them in (inline, compressed, or on an overflow chain).
+
+**Keys.** A key is `group u8 ‖ name_key ‖ suffix`, compared as bytes:
+
+| group | entry | `name_key` | `suffix` | body |
+|---|---|---|---|---|
+| `0` | database | none | none | empty |
+| `1` | composite type | the type's name | none | *Composite-type entry* |
+| `2` | sequence | the sequence's name | none | *Sequence entry* |
+| `3` | collation reference | the collation's name | none | *Collation reference entry* |
+| `4` | table definition | the table's name | none | *Table definition entry* |
+| `5` | table state | the table's name | none | *Table state entry* |
+| `6` | column statistics | the table's name | `column_ordinal u16 ‖ stats_kind u8 ‖ item_ordinal u16` | *Column-statistics entries* |
+| `7` | view | the view's name | none | *View entry* |
+
+`name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
+([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
+terminator `00 01` follows. It is self-delimiting and orders names by their bytes, a name before
+every name it is a prefix of. The database entry's key is the single byte `00`. Suffix fields are
+big-endian. A reader recovers an entry's name from its key, and **no body repeats a field its key
+carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
+the suffix fields). The name keeps its original case, as it did in the entry.
+
+A key whose group is above `7`, whose `name_key` is malformed or unterminated, that has bytes after
+the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
+name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
+group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
+`MAX_IDENTIFIER_LENGTH`), so a key is short beside a page of any size; one too long for a node would
+be `0A000` by the tree's ordinary rule.
+
+Key order is the catalog's order: the database entry, then composite types, sequences, collation
+references, table definitions, table states, statistics, and views, each group in ascending byte
+order of the name (statistics by table name, then `column_ordinal`, `stats_kind`, `item_ordinal`).
+Apart from the table states, this is the order the chain emitted through v55, so a collated table's
+definition is still read after the collation entry it references.
+
+**The database entry** is always present, from the image `create` writes onward. It describes no
+object. It is there so that the catalog tree always has a record: the tree is never empty, its root
+is always a page, `root_page` is never 0, and the rule that no committed leaf is empty (*Fan-out*)
+holds for the catalog's root too. A catalog with no database entry, or whose database entry has a
+non-empty body, is `XX001`. A later version may give it a body.
+
+**Commit.** After a commit has allocated every table and index tree, so that their roots are known,
+it edits the catalog tree it inherited from the committed generation:
+
+1. it **deletes** each committed key the new catalog lacks, and **puts** each entry of the new
+   catalog that is new or whose **body bytes differ** from the committed entry's. The deletes and
+   puts are applied together in ascending key order;
+2. under `synchronous = off`, if after step 1 the commit has no tree page to write (no dirty B-tree
+   node, the catalog tree's included, and no GiST page), it puts the database entry with its
+   unchanged body. A relaxed batch is open while its pending set is non-empty
+   ([../design/validated-cow.md](../design/validated-cow.md) §4), so a relaxed commit must write a
+   page. This is the only put of an entry whose bytes are unchanged, and being a put alone it moves
+   no entry between leaves;
+3. it writes the tree's dirty nodes as any tree's (*Allocation & incremental commit*), after the
+   catalog steps of *Deferral*.
+
+Which entries a commit puts is a function of the two catalogs, so every core builds the same tree.
+How a core finds them is its own business (tracking the objects a transaction changed, or encoding
+everything and comparing), provided it puts no entry whose bytes are unchanged outside step 2. A
+commit that changes no entry, and takes neither step 2 nor the catalog steps of *Deferral*, writes
+no catalog page and publishes the `root_page` it inherited: an `UPDATE` that reaches its leaf under
+a retained root interior is one.
+
+**A from-scratch image** (*From-scratch image*, at the end of *Trailing truncation*) does not carry
+a catalog tree over. It builds one by putting every entry of the catalog, in ascending key order,
+into an empty tree, and writes every node of it. The catalog pages of a from-scratch image are
+therefore a function of the catalog alone, not of the history of DDL behind it, which is what lets a
+golden pin them. A core that goes on committing after writing such an image (host compaction)
+continues from the tree it built.
+
+**Load.** The reader walks the tree in key order, its interiors resolved through the *Remap list*,
+and decodes each entry by its group. It is two-pass for composite types (v9): every group-`1` entry
+is collected into a name→definition map, every composite **referenced** by a column or a field is
+checked to exist and the reference graph to be **acyclic** (a dangling or cyclic reference is
+`XX001`), and only then are the tables built, each composite column's type name resolved against the
+map. Because of nested composites a single pass cannot guarantee a referenced type is already read
+(name order does not imply dependency order). A sequence entry is self-contained and is registered
+as it is read. Every table definition must have exactly one table state entry, and every table state
+entry a definition (*Table state entry*). Statistics resolve after the tables, and views after
+everything they may depend on.
+
+**Field lengths.** The fields inside a body keep their lengths: an expression text stored with a
+`u16` length (a column `DEFAULT`, a `CHECK`, an expression index key, a partial-index predicate)
+longer than 65535 bytes is `0A000` at commit, before any page is written. A body has no length limit
+of its own beyond a stored value's. One too long for a leaf record goes to an overflow chain like
+any large value; through v55 an entry longer than a page spanned `continued` chain pages (v48).
+
+### Table definition entry (group `4`)
+
+A table's definition. Its key carries the table's name (original case — it round-trips what the
+user typed). Its body (v5 adds the primary-key ordinal list after the columns and the index list
+after the checks, and retires column-flag bit0; **v56** drops the name, and moves `root_data_page`,
+`row_count` and each index's `index_root_page` to the *Table state entry*):
 
 | field | encoding |
 |---|---|
-| `name_len` | u16 |
-| `name` | `name_len` bytes UTF-8 (original case — round-trips what the user typed) |
 | `col_count` | u16 |
 | per column (×`col_count`): | |
 | &nbsp;&nbsp;`col_name_len` | u16 |
@@ -1055,10 +1141,9 @@ columns and the index list after the checks, and retires column-flag bit0):
 | &nbsp;&nbsp;`index_name` | UTF-8 (original case) |
 | &nbsp;&nbsp;`key_col_count` | u16 — ≥ 1; per index key **element** (a column or, **v26**, an expression): |
 | &nbsp;&nbsp;`key_element` ×`key_col_count` | per element a `u16` in **index-key order**: a **column ordinal** (`< col_count`; duplicates allowed — indexes.md §1; an out-of-range non-sentinel ordinal is `XX001`), **or** the sentinel **`0xFFFF`** (**new in v26**) marking an **expression key**, immediately followed by a `u16 expr_len` + `expr_len` UTF-8 bytes of the expression's canonical text (*Check-expression text* below). An expression element re-parses at load (kept unparsed on failure — [unparsable-definitions.md](../design/unparsable-definitions.md)) and re-resolves against this table's columns to recover its result type; a plain column index writes no `0xFFFF` and is byte-identical to v6 |
-| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_root_page`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); bits 6–7 reserved, written 0 (a set reserved bit is `XX001`) |
+| &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); bits 6–7 reserved, written 0 (a set reserved bit is `XX001`) |
 | &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint — `has_predicate` set on a GIN index, or on a GiST index no exclusion names, is `XX001` |
-| &nbsp;&nbsp;`index_root_page` | u32 — the root B-tree node of this index, or 0 if the table has no rows |
-| &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_root_page` |
+| &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_kind` |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
 | &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate |
 | &nbsp;&nbsp;`timezone_deps` | only when bit3 is set: `u8 dynamic`, `u16 count`, then `(name, version, checksum)` entries as specified for v32 above; follows the optional host list |
@@ -1082,8 +1167,6 @@ columns and the index list after the checks, and retires column-flag bit0):
 | &nbsp;&nbsp;`excl_elem_count` | u16 — the constraint's element count (≥ 1, else `XX001`) |
 | &nbsp;&nbsp;&nbsp;&nbsp;`excl_col_ordinal` | u16 — the element's column ordinal into **this** table (per element) |
 | &nbsp;&nbsp;&nbsp;&nbsp;`excl_op` | u8 — the element's operator strategy (`0` = `&&`, `1` = `=`; other values are `XX001`) (per element, immediately after its `excl_col_ordinal`) |
-| `root_data_page` | u32 — the **root B-tree node** of this table, or 0 if it has no rows |
-| `row_count` | i64 — **new in v28**: exact nonnegative table cardinality, eight-byte big-endian two's-complement; must be `0..i64::MAX`, and `(root_data_page == 0) == (row_count == 0)` or the file is `XX001`. A loader also rejects (`XX001`) a count above `page_count × C`: every record stores at least one byte in some leaf (v52 — a key-directory entry, or a nonempty stored key in a fixed-key tree), so no table holds more rows than that. Through v51 the bound was `page_count × floor(C / 4)` |
 
 Columns are emitted in declaration order. Checks are emitted in their **evaluation order** —
 ascending byte order of the `check_name` ([../design/constraints.md
@@ -1135,20 +1218,45 @@ BY DEFAULT`. The backing sequence is an ordinary owned sequence entry (v14 `has_
 TABLE` auto-drops it and the column's default/owner bytes are exactly a `serial` column's; the
 identity bits restore the INSERT/UPDATE gating (`428C9`) after a reopen.
 
-### Column-statistics entries (`entry_kind = 4`, v29)
+### Table state entry (group `5`, v56)
 
-Statistics entries follow every table entry and sort by `(table_name bytes, column_ordinal,
-stats_kind, item_ordinal)`. Every entry begins:
+A table's mutable state, kept apart from its definition so that ordinary DML does not rewrite the
+definition. Its key carries the table's name. Its body:
 
 | field | encoding |
 |---|---|
-| `entry_kind` | u8 = `4` |
-| `stats_kind` | u8: `0` summary, `1` MCV, `2` histogram, `3` GIN term (v42); other values `XX001` |
-| `table_name_len` | u16 |
-| `table_name` | UTF-8 table name; must name a table entry exactly |
-| `column_ordinal` | u16; must be `< col_count` |
+| `root_data_page` | u32 — the **root B-tree node** of this table, or 0 if it has no rows |
+| `row_count` | i64 — exact nonnegative table cardinality (v28), eight-byte big-endian two's-complement; must be `0..i64::MAX`, and `(root_data_page == 0) == (row_count == 0)` or the file is `XX001`. A loader also rejects (`XX001`) a count above `page_count × C`: every record stores at least one byte in some leaf (v52 — a key-directory entry, or a nonempty stored key in a fixed-key tree), so no table holds more rows than that. Through v51 the bound was `page_count × floor(C / 4)` |
+| `index_root_page` ×`index_count` | u32 each — one per index of the table's definition, in the definition's index order (ascending byte order of the index name): the root B-tree node of that index (for a GiST index, the root of its R-tree), or 0 if the table has no rows |
 
-A **summary** (`stats_kind = 0`) continues:
+The body carries no count. `index_count` is the definition's, and a body whose length is not
+`12 + 4 × index_count` (plaintext; in an encrypted file each pointer is followed by its tag,
+[encrypted.md](encrypted.md) §2) is `XX001`. A table definition with no state entry, or a state
+entry whose name has no table definition, is `XX001`.
+
+A commit puts a table's state entry exactly when one of its fields changed: a row was inserted or
+deleted, or a root moved. A root that stays under a retained interior (*Deferral*) has not moved, so
+an `UPDATE` there leaves the catalog alone. All state entries are adjacent in key order and each is
+12 bytes, 4 more per index, beside its key, so one leaf holds the state of many tables and a commit
+that writes to several of them usually dirties one catalog leaf.
+
+### Column-statistics entries (group `6`, v29; keyed v56)
+
+A statistics entry's key carries its table's name and the suffix
+`column_ordinal u16 ‖ stats_kind u8 ‖ item_ordinal u16`. Statistics entries therefore follow every
+table state entry and sort by `(table_name bytes, column_ordinal, stats_kind, item_ordinal)`, the
+order they were emitted in through v55:
+
+| key field | rule |
+|---|---|
+| the table's name | must name a table definition entry exactly |
+| `column_ordinal` | u16; must be `< col_count` |
+| `stats_kind` | u8: `0` summary, `1` MCV, `2` histogram, `3` GIN term (v42); other values `XX001` |
+| `item_ordinal` | u16: `0` for a summary (anything else `XX001`); for an item, its position among the column's items of that kind, contiguous from `0` |
+
+The body is the rest of the v55 entry, by `stats_kind`.
+
+A **summary**'s body (`stats_kind = 0`):
 
 | field | encoding |
 |---|---|
@@ -1165,34 +1273,36 @@ A **summary** (`stats_kind = 0`) continues:
 | `untracked_term_rows` | **only when bit2 is set**: non-negative i64, `<= analyzed_rows - null_count`; zero means the term list is complete |
 | `term_count` | **only when bit2 is set**: u16, `<= 100` |
 
-An **MCV item** (`stats_kind = 1`) continues:
+An **MCV item**'s body (`stats_kind = 1`; `item_ordinal` is contiguous `0...mcv_count-1`):
 
 | field | encoding |
 |---|---|
-| `item_ordinal` | u16, contiguous `0...mcv_count-1` |
 | `sample_frequency` | u32, in `1..sample_nonnull_rows` |
 | `value_len` | u16 in `1..128` |
 | `value` | ordinary non-NULL single-value codec bytes for the owning column type (`0x00` + inline body), exactly `value_len` bytes; external/compressed pointer forms are forbidden |
 
-A **histogram item** (`stats_kind = 2`) continues:
+A **histogram item**'s body (`stats_kind = 2`; `item_ordinal` is contiguous
+`0...histogram_count-1`):
 
 | field | encoding |
 |---|---|
-| `item_ordinal` | u16, contiguous `0...histogram_count-1` |
 | `value_len` | u16 in `1..128` |
 | `value` | the same ordinary non-NULL single-value codec form as MCV |
 
-A **GIN term item** (`stats_kind = 3`, v42; only under a summary with bit2 set) continues:
+A **GIN term item**'s body (`stats_kind = 3`, v42; only under a summary with bit2 set;
+`item_ordinal` is contiguous `0...term_count-1`):
 
 | field | encoding |
 |---|---|
-| `item_ordinal` | u16, contiguous `0...term_count-1` |
 | `row_count` | i64 in `1..=analyzed_rows - null_count` |
 | `term_len` | u16 in `1..128` |
 | `term` | the term's exact GIN bytes ([../design/gin.md §4](../design/gin.md)), `term_len` bytes |
 
-The loader first registers ordinary tables/types, then resolves statistics. A summary is unique per
-column and its declared item counts must exactly match following entries. Every value must decode
+The loader first registers ordinary tables/types, then resolves statistics. A column has at most
+one summary (its key is unique), an item requires its column's summary, and the summary's declared
+item counts must exactly match the entries that follow it. The `stale` bit lives in the summary: the
+first DML after an `ANALYZE` puts that one entry per analyzed column, and nothing else of the
+column's statistics. Every value must decode
 fully under the resolved column type, remain non-NULL, re-encode to the same bytes, and regenerate a
 comparison key no longer than 128 bytes. Distribution-ineligible summaries have no MCV/histogram
 items. MCV values are distinct and ordered by descending frequency then comparison key; histogram
@@ -1200,16 +1310,13 @@ bounds are nondecreasing. Terms are distinct and ordered by descending `row_coun
 bytes; a summary's bit2 must equal the column's term eligibility, and a term-ineligible summary has
 no term items. Bad flags/counts/order/references/types/bytes are `XX001`.
 
-### View entry (`entry_kind = 5`, v38; `check_option` v39; v48)
+### View entry (group `7`, v38; `check_option` v39; v48)
 
 A view entry records a `CREATE VIEW` definition ([../design/views.md](../design/views.md)). It owns
-no B-tree.
+no B-tree. Its key carries the exact view name. Its body:
 
 | field | encoding |
 |---|---|
-| `entry_kind` | u8 = `5` |
-| `name_len` | u16 |
-| `name` | `name_len` bytes UTF-8 — the exact view name |
 | `col_count` | u16 — ≥ 1 |
 | per output column (×`col_count`): | |
 | &nbsp;&nbsp;`col_name_len` | u16 — ≥ 1 |
@@ -1241,16 +1348,14 @@ application is then `XX003`. The definition is **parsed but not planned** at ope
 writes the retained text and lists back verbatim, so the bytes are stable across create → commit →
 load → commit.
 
-### Composite-type entry (`entry_kind = 1`, v9)
+### Composite-type entry (group `1`, v9)
 
 A composite-type entry records a `CREATE TYPE name AS (field type, …)` definition
-([../design/composite.md](../design/composite.md)):
+([../design/composite.md](../design/composite.md)). Its key carries the type's name (original case).
+Its body:
 
 | field | encoding |
 |---|---|
-| `entry_kind` | u8 = `1` |
-| `name_len` | u16 |
-| `name` | `name_len` bytes UTF-8 (original case) |
 | `field_count` | u16 — ≥ 1 |
 | per field (×`field_count`): | |
 | &nbsp;&nbsp;`field_name_len` | u16 |
@@ -1258,7 +1363,7 @@ A composite-type entry records a `CREATE TYPE name AS (field type, …)` definit
 | &nbsp;&nbsp;`field_type_code` | u8 (the *Stable type codes* table; `14` = a nested composite, `15` = an array-typed field, `17` = a range-typed field — **v41**) |
 | &nbsp;&nbsp;`field_type_name_len` | u16 — **only when `field_type_code == 14`** |
 | &nbsp;&nbsp;`field_type_name` | UTF-8 — **only when `field_type_code == 14`**: the referenced composite type's name |
-| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor (a `u8 element_type_code`, then `14` + `u16 name_len` + name for a composite element) — the same descriptor an array *column* uses (the *Each catalog entry* table), one level down |
+| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor (a `u8 element_type_code`, then `14` + `u16 name_len` + name for a composite element) — the same descriptor an array *column* uses (*Table definition entry*), one level down |
 | &nbsp;&nbsp;`field_range_element_code` | u8 — **only when `field_type_code == 17`** (**v41**): the range element-type descriptor, one of the six range element codes (`2`, `3`, `6`, `9`, `10`, `16`; any other code is `XX001`) — the same descriptor a range *column* uses. No typmod follows (a `numrange` element is the unconstrained `decimal`) |
 | &nbsp;&nbsp;`field_flags` | u8 — bit0 `not_null` (declared `NOT NULL`); bits 1–7 reserved, written 0 (a set reserved bit is `XX001`) |
 | &nbsp;&nbsp;`precision` | u16 — **only when `field_type_code == 6` (decimal)**; `0` = unconstrained |
@@ -1280,18 +1385,15 @@ of `17` (**v41**) is a **range-typed field** (`span i32range`, [../design/compos
 element is always a scalar, so a range field references no other type and adds no load-order
 dependency.
 
-### Sequence entry (`entry_kind = 2`, v12; owner added v13)
+### Sequence entry (group `2`, v12; owner added v13)
 
 A sequence entry records a `CREATE SEQUENCE name [options]` definition
 ([../design/sequences.md §3](../design/sequences.md)). The six i64 fields + flags are **fixed-width**
 (every one always present, no presence tags); the v13 owner reference is a **conditional tail** gated
-by the `has_owner` flag bit:
+by the `has_owner` flag bit. Its key carries the sequence's name (original case). Its body:
 
 | field | encoding |
 |---|---|
-| `entry_kind` | u8 = `2` |
-| `name_len` | u16 |
-| `name` | `name_len` bytes UTF-8 (original case) |
 | `increment` | i64 — 8 bytes **big-endian two's-complement, no sign-flip** |
 | `min_value` | i64 — same encoding |
 | `max_value` | i64 — same encoding |
@@ -1305,25 +1407,25 @@ by the `has_owner` flag bit:
 
 The six `i64` fields use the **interval-body encoding** (plain big-endian two's-complement) rather
 than the order-preserving sign-flip, because a catalog entry is a *value*-codec context, not a sorted
-key. `last_value` + `is_called` are the only mutable state; a `nextval` rewrites them, and the whole
-catalog is rewritten copy-on-write at the next commit (transactions.md §4.5). A sequence entry owns
+key. `last_value` + `is_called` are the only mutable state; a `nextval` changes them, and the next
+commit puts the sequence's entry (*Catalog*, *Commit*). A sequence is one entry, not split into
+definition and state as a table is: it is small, and its definition almost never changes. A sequence entry owns
 no B-tree (no `root_data_page`), like a foreign key. The owner reference (`has_owner`) records the
 `OWNED BY` link a `serial` column establishes ([../design/sequences.md §12](../design/sequences.md)),
 so a reopened database still auto-drops the owned sequence on `DROP TABLE`; a plain `CREATE SEQUENCE`
 is non-owned (`has_owner = 0`, no tail).
 
-### Collation reference entry (`entry_kind = 3`, v18)
+### Collation reference entry (group `3`, v18)
 
 A collation reference entry records that the database **references** a collation, by name + version
 pin — it carries **no table** (the reference-only pivot, [../design/collation.md §2/§5/§9](../design/collation.md)).
 The compiled table is **vendored into the binary** (`spec/collation/fixtures/*.coll`) and resolved by
-name on open; the entry is metadata only:
+name on open; the entry is metadata only. Its key carries the collation name (e.g. `dev-root`). Its
+body:
 
 | field | encoding |
 |---|---|
-| `entry_kind` | u8 = `3` |
 | `flags` | u8 — bit0 `is_default` (this collation is the per-database default); bits 1–7 reserved 0 (a set reserved bit is `XX001`) |
-| `name` | u16 length + UTF-8 — the collation name (e.g. `dev-root`) |
 | `unicode_version` | u16 length + UTF-8 — the Unicode version pin the keys were built under |
 | `cldr_version` | u16 length + UTF-8 — the CLDR version pin (`""` if none) |
 | `description` | u16 length + UTF-8 — optional provenance (`""` if none) |
@@ -1333,8 +1435,9 @@ and (until the graded verdict of [../design/compatibility.md](../design/compatib
 legibly — `42704` — if this build does not vendor that collation. A collation entry owns **no B-tree**
 (no `root_data_page`), like a sequence or foreign key. The **per-database default collation** is
 whichever entry carries `is_default` (`C` ⇒ none flagged); on load the engine restores it from that
-bit. Entries are emitted in ascending **case-sensitive name** order, after sequences and before tables,
-so a collated table entry is read after the entry it references. `db.SetDefaultCollation` flips the bit.
+bit. Their keys sort in ascending **case-sensitive name** order, after sequences and before table
+definitions, so a collated table's definition is read after the entry it references.
+`db.SetDefaultCollation` flips the bit: a put of each collation entry whose flag changed.
 
 ### Check-expression text
 
@@ -2125,8 +2228,9 @@ only its **dirty** pages, then publishing the new root. Atomicity uses validated
      **post-order** (a node's children before the node — so a parent's child pointers
      reference already-allocated pages), left to right; **then each of its index trees**
      (v5), in the catalog's index order (name byte order ascending), post-order each.
-   - Then the **catalog chain**, rewritten fresh when its bytes changed (it carries the possibly-moved
-     `root_data_page` of every table) and otherwise kept (*Deferral* below).
+   - Then the **catalog tree**: the commit edits it (*Catalog*, *Commit* — the table state entries
+     carry the roots just allocated), then writes its dirty nodes in post-order, like any tree's. A
+     commit that leaves it without a dirty node writes none of it.
    - Then the **free-list pages**, allocated from safe remaining free pages before high-water;
      prospective manifest page ids are reserved first by the monotone planner described above.
 3. Write **manifest overflow pages**, if the dirty body/free-list identities exceed inline capacity.
@@ -2171,12 +2275,37 @@ of the generation being committed against.
    remap list is empty.
 
 A retained interior is not written; its page is still live, is not an orphan of this commit, and is
-counted back by the live page count. **Catalog keep:** a deferring (not folding) commit whose new
-catalog chain is byte-identical to the chain the committed generation wrote keeps it; the catalog is
-not rewritten when its root is `M`, and under `synchronous = off` a commit with no dirty tree node
-rewrites it, so the batch writes at least one page. The committed chain is known only to the process
-that wrote it: a process that loads a generation (open, a page client's reload, an owner adopting a
-client's commit) rewrites the catalog on its next commit.
+counted back by the live page count.
+
+**The catalog tree (v56)** is planned in a second pass, because its edits hold the roots that
+allocation assigns. Steps 1–4 run over the table and index trees only. The catalog tree is not yet
+edited, so it has no dirty node there; the entries of `E0` that its interiors key stay in `E` and
+are counted in the fold test; and a fold writes the catalog tree's stale interiors fresh as it does
+any tree's. Then, once the other trees are allocated and the catalog tree is edited (*Catalog*,
+*Commit* steps 1–2):
+
+5. **The catalog node at `M`.** Let `a` be the page the allocator would assign next: the lowest free
+   page this commit may still reuse, or the high-water when there is none. If `M ≠ 0`, `M` is the
+   page of a node of the catalog tree that is not dirty, and `a < M`, that node is written fresh
+   with its content unchanged; an interior written this way is not retained. `M` is chosen against
+   the committed free list, which a commit may be barred from reusing (*The watermark*, or a relaxed
+   batch's allowance), and without `a < M` the node would land at the top of the file again. This
+   is the one case where a commit writes a node none of its changes reached. Through v55 a kept
+   catalog chain was likewise rewritten when its root was `M`. An overflow page is never moved.
+6. **Retention and entries**, for the catalog tree's dirty interiors, by the rules of steps 2 and 3:
+   a retained catalog interior adds an entry for each child the commit moves under it, and the
+   entries of a catalog parent the commit retires leave `E`. A commit that folded in step 4 retains
+   nothing here either.
+7. **The catalog's fallback**: if `|E| > cap` after step 6, the catalog tree retains nothing in this
+   commit. Each of its dirty interiors is written fresh and the entries it keyed leave `E`; the
+   other trees keep their plan and the commit does not fold. `E` was within `cap` before step 6 and
+   the fallback only removes entries, so it is within `cap` after.
+
+Like steps 1–4, these are functions of the committed state and the commit's changes, identical in
+every core. The catalog-keep rule of v53 is gone, and with it the writer's memory of the committed
+chain: a process that loads a generation (open, a page client's reload, an owner adopting a client's
+commit) no longer rewrites the catalog on its next commit, because the committed entries are
+whatever the tree holds.
 
 ### Free-list page (`page_type = 7`, v25)
 
@@ -2195,7 +2324,7 @@ the new one no longer does. The persisted free-list holds them; through v24 it w
 open, and through format v52's first binaries a file commit left its orphans unlisted until a
 periodic rebuild. The list's bytes are unchanged; what a commit puts on it is the rule below.
 
-- **Persisted free-list (v25).** The allocator (step 1) draws dirty/catalog pages from the
+- **Persisted free-list (v25).** The allocator (step 1) draws dirty pages from the
   free-list (lowest index first) before extending the file, exactly as before; at commit the
   free entries that were **not** consumed are written to `page_type 7` pages and their head
   recorded at meta offset 28 (*Allocation & incremental commit* above). **On open** the free-list
@@ -2212,8 +2341,8 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
 - **Each file commit lists its orphans (incremental reclamation).** Commit `N`'s **orphan set** is
   every page reachable from `N−1`'s meta that `N`'s meta does not reach: the B-tree nodes outside the
   subtrees `N` shares with `N−1` and the overflow chains of the orphaned leaves (the same walk that
-  maintains `live_pages`, now listing ids; a chain is followed page by page), `N−1`'s catalog chain,
-  its GiST R-tree pages (rewritten whole every commit), its free-list chain pages, and its
+  maintains `live_pages`, now listing ids; a chain is followed page by page; the catalog tree is one
+  of these B-trees, v56), its GiST R-tree pages (rewritten whole every commit), its free-list chain pages, and its
   manifest-overflow pages (validated-cow.md §2). **Commit `N` lists its orphan set in its own
   persisted free list — merged in ascending order with the entries it did not consume — and does not
   reuse any of it.** Every orphan is reachable from `N`'s fallback meta (`N−1`), so it joins the
@@ -2222,13 +2351,13 @@ periodic rebuild. The list's bytes are unchanged; what a commit puts on it is th
   `synchronous = off`, to the batch rule (validated-cow.md §4, which also defines the **held** pages:
   orphans written inside the pending batch, listed by the first commit planned with nothing
   pending). Because the orphans are persisted with the commit that created them, a close or a crash
-  leaks none of them. The ids of the catalog, GiST, and manifest pages are not derivable from `N`'s
+  leaks none of them. The ids of the GiST and manifest pages are not derivable from `N`'s
   snapshot, so the writer keeps them from the commit that wrote them; at open they come from what the
-  load reads anyway (the catalog chain, the GiST pages, and the selected meta's manifest chain). See
+  load reads anyway (the GiST pages and the selected meta's manifest chain). See
   [incremental-reclaim.md](../design/incremental-reclaim.md).
 
 - **The backstop rebuild.** The writer can still rebuild the free list as `[2, page_count)` minus
-  the pages reachable from the committed root (the catalog chain, every table/index node, live
+  the pages reachable from the committed root (the catalog tree, every table/index node, live
   overflow chains, **and** the current free-list pages) — a walk of the whole reachable database.
   With every commit listing its orphans it runs only to recover **leaks**: dead pages no list holds
   (held pages lost at a close or crash, a one-entry list kept only in memory, a page client's commit,
@@ -2333,7 +2462,8 @@ drops a shrink still waiting, leaving only unreferenced slack.
 [../design/api.md](../design/api.md) §2.6), and by the **golden tests / Ruby reference** — is the special case
 where *every* node is dirty: allocate and write the whole tree (post-order per table, in
 name order; each table's tree then its index trees in catalog order) starting at page 2,
-then the catalog chain, then both meta slots at `txid = 1`. Its free-list is **empty**, so
+then the catalog tree, built fresh from the catalog's entries (*Catalog*, *A from-scratch image*)
+and written post-order, then both meta slots at `txid = 1`. Its free-list is **empty**, so
 `free_list_head = 0` and it writes no `page_type 7` page (v25) — a golden's only v25 change is
 its version byte + meta CRC. This is what the fixtures pin. (An incrementally-committed file
 additionally contains a persisted free-list and leaked pages from intermediate commits; its
@@ -2342,9 +2472,10 @@ not by a static golden, because it depends on the commit history.)
 
 ## Edge cases
 
-- **Empty database** (no tables): one catalog page with `item_count = 0`; `root_page = 2`,
-  `page_count = 3` (two meta slots + the catalog page).
-- **Empty table** (no rows): `root_data_page = 0`, `row_count = 0`; no node pages.
+- **Empty database** (no tables): one catalog leaf (`page_type 2`, `item_count = 1`) holding the
+  database entry; `root_page = 2`, `page_count = 3` (two meta slots + that leaf).
+- **Empty table** (no rows): its state entry has `root_data_page = 0`, `row_count = 0` and every
+  `index_root_page = 0`; no node pages.
 - **Single-row table**: `row_count = 1`; one leaf node, `N = 1`.
 
 ## Fixtures
@@ -2355,6 +2486,12 @@ the independent Ruby reference in [verify.rb](verify.rb) (run via `mise run veri
 is the **from-scratch image** of its logical content (built by inserting the rows in the
 listed order, then serialized clean). Fixtures sized to force a **multi-level tree** exercise
 the interior-node format and the split contract.
+
+> The goldens are still the **v55** images (see the note under *Version scope*), and the table below
+> describes them as such: its catalog-chain terms (`catalog item_count`, catalog pages, the catalog
+> tail of a table entry) are v55's. Regenerating them at v56 rewrites those rows; `encrypted_catalog.jed`,
+> which exists to span catalog chain pages, needs a new purpose (a catalog tree of more than one
+> level).
 
 | fixture | exercises |
 |---|---|

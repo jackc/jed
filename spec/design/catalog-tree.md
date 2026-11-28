@@ -1,8 +1,9 @@
 # Catalog as a copy-on-write tree (proposal)
 
-**Status: proposal with a Go prototype, its design decisions taken 2026-11-21.**
-[format.md](../fileformat/format.md) *Catalog* remains the byte contract until the format bump of §8
-step 2. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
+**Status: specified as format v56, not yet implemented; its design decisions taken 2026-11-21.**
+[format.md](../fileformat/format.md) holds the byte specification since 2026-11-28 (§11), ahead of
+the cores, the Ruby reference and the goldens, which are still v55; format.md carries a note saying
+so. The Go prototype implements the design, not v56's bytes. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
 only) and what it measured: it confirms §5's byte prediction to within one interior page and removes
 the encoding cost. §7 records the four decisions and why; §3 is written to them. The prototype's
 first gaps are closed (§9.5), which put three more rules in §3.4; §10 is their review.
@@ -301,6 +302,8 @@ Each step is testable on its own:
 2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
    the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
    and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
+   **Done 2026-11-28: format.md (§11).** Still to do in this step: encrypted.md; the design docs
+   that describe the chain (§11.3); the Ruby reference and the goldens; the corpus entry.
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
    mixed-core process corpus.
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
@@ -538,4 +541,69 @@ the statistics `stale` bit all leave every body the same length or remove it.
 - **Not exact about pages.** An edit that adds nothing and lengthens nothing cannot split a node.
   A large body replaced by one of equal length that compresses worse can still take more overflow
   pages. The rule is about entries, and that case is left to the limit's ordinary overshoot.
+
+## 11. The byte specification (2026-11-28)
+
+[format.md](../fileformat/format.md) now specifies the catalog tree as `format_version` 56: the
+version entry, the meta's `root_page`, *Catalog* (the tree, keys, the database entry, the commit
+rule, the from-scratch image, load), a body layout for every entry, the new *Table state entry*,
+and the catalog steps 5–7 of *Deferral*. Where format.md and this document differ on a byte,
+format.md is the contract.
+
+### 11.1 Choices made in writing it
+
+§3 left these open or loose. Each is now fixed in format.md and needs the same look as §7 and §10:
+
+1. **A body drops the entry's name as well as its kind.** §3.2 said "minus the fields its key now
+   carries"; that is taken literally. A reader recovers the name by undoing the key's escape. The
+   alternative, keeping the name in the body, would need a rule for a key and body that disagree.
+2. **The name in a key is the `text-terminated-escape` encoding** (encoding.md §2.4), in every group,
+   though only statistics have anything after it. One rule, and the order is the name's byte order.
+3. **A statistics key always has the five-byte suffix**, with `item_ordinal = 0` for a summary. The
+   suffix could have ended at `stats_kind` for a summary; a fixed shape is simpler to validate.
+4. **A table state body has no index count.** The count is the definition's, and a body of any
+   other length is `XX001`. (The prototype writes a count.)
+5. **A from-scratch image rebuilds the catalog tree** by putting every entry in ascending key order
+   into an empty tree. Its catalog pages are then a function of the catalog alone. Without this a
+   golden's catalog pages would depend on the order and grouping of the DDL that built the database,
+   and the Ruby reference would have to replay it. Table trees are not rebuilt this way; the catalog
+   is the exception because its history is DDL, not rows a fixture lists. It also makes §6's
+   "compaction rewrites the tree packed" true, which the prototype did not do.
+6. **The relaxed-batch put is conditioned on tree pages**: no dirty B-tree node, the catalog's
+   included, and no GiST page. §3.3 said "no tree has a dirty node".
+7. **`page_type 1` and the `continued` flag are retired, not reused**: either is `XX001`.
+
+### 11.2 Where the prototype differs from v56
+
+The prototype was built to measure the design and keeps the v55 decoders. It differs from the
+specification in bytes, not in which pages a commit writes:
+
+- its bodies are whole v55 entries (kind byte and name included), a table definition carrying zero
+  roots and a zero row count;
+- its table state body has a `u16` index count before the index roots;
+- its from-scratch image carries the snapshot's catalog tree over, with the state entries re-put,
+  where v56 rebuilds it (§11.1 item 5);
+- it does not reject a group above 7, a malformed key, or a summary whose `item_ordinal` is not 0,
+  and it checks the definition and state pairing by count and lookup only;
+- it shares `format_version` 55 with the chain layout, behind its switch.
+
+Its keys, groups, the database entry, the commit steps and their order, and the catalog steps of
+*Deferral* are v56's.
+
+### 11.3 What still describes the chain
+
+Not updated with format.md, and part of §8 step 2:
+
+- [encrypted.md](../fileformat/encrypted.md): the `catalog` and `catalog_next` pointer kinds, the
+  meta's `root_tag`, a catalog page's capacity, the sealing order ("the catalog chain, last page
+  first"), and the tags after a table entry's `root_data_page` and `index_root_page`, which now
+  follow the state entry's pointers;
+- [storage.md](storage.md) and CLAUDE.md §9's pointers, which format.md's header asks to be kept in
+  step;
+- [deferred-interior.md](deferred-interior.md) §9.4–§9.6 (the scope of the list, catalog keep, the
+  relaxed-batch rule, the migration page) and [incremental-reclaim.md](incremental-reclaim.md) §3.1
+  (the carried chain page ids);
+- [memory.md](memory.md) §8.3 and §8.7 (the repair exemption's catalog clause, §10.3);
+- [../pageservice/README.md](../pageservice/README.md) §3.5 (the root-listed check);
+- format.md's own *Fixtures* table, which still describes the v55 goldens and says so.
 
