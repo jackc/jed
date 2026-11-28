@@ -34,7 +34,8 @@ A fourth independent encoder/decoder (the Ruby reference in
 ([../design/catalog-tree.md](../design/catalog-tree.md)). The chain of `page_type 1` pages is replaced
 by one more copy-on-write tree, of the table-tree page formats, whose records are the catalog's
 entries keyed by kind and name (*Catalog* below). The meta's `root_page` names that tree's root node.
-`page_type 1` and the v48 `continued` page flag retire. An entry's body is its v55 entry without the
+`page_type 1` and the v48 `continued` page flag retire, and a set `page_flags` bit is now `XX001` on
+every page type. An entry's body is its v55 entry without the
 fields its key now carries, and a table's mutable state (`root_data_page`, `row_count` and every
 `index_root_page`) moves out of its entry into a **table state entry** of its own. One **database
 entry** is always present, so the tree is never empty. A commit puts only the entries whose bytes
@@ -972,7 +973,7 @@ poisoned-handle behavior are part of the durable protocol, not additional on-dis
 | offset | size | field |
 |---|---|---|
 | 0 | 1 | `page_type` (u8) — `1` = **retired** (v56; through v55 a catalog chain page, now `XX001`), `2` = B-tree **leaf**, `3` = B-tree **interior**, `4` = overflow; `5` = GiST **leaf**, `6` = GiST **interior**; `7` = **free-list**; `8` = **commit manifest overflow** (v33, above) |
-| 1 | 1 | `page_flags` (u8) — `0` on every page; a set bit is `XX001`. (v48–v55: bit0 `continued` on a catalog chain page whose entry ran on to the next) |
+| 1 | 1 | `page_flags` (u8) — `0` on every page; a set bit is `XX001`, **on every page type from v56** (through v55 the check was made on catalog pages only). v48–v55: bit0 `continued` on a catalog chain page whose entry ran on to the next |
 | 2 | 2 | `stamp` (u16) — **new in v53**: the low 16 bits of the `txid` of the commit that wrote the page (reserved zero through v52). Checked only in manifest validation (*Commit manifest*); a page an ordinary read reaches is checked by its CRC-32 alone |
 | 4 | 4 | `item_count` (u32) — keys `N` (B-tree node) / entries (free-list, manifest) on this page |
 | 8 | 4 | `next_page` (u32) — overflow / free-list / manifest: next page of the chain, or 0. B-tree nodes write `0` here. |

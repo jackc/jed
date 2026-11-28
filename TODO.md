@@ -310,7 +310,7 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   statistics in it. A Go prototype (`JED_CATALOG_TREE=1`) brings that to ~0.13 ms and 32 KiB. Its
   four design decisions are taken (§7), the prototype's gaps are closed (§9.5: the simulator passes
   with it on) and the three rules that added are reviewed and settled (§10).
-  format.md specifies it as v56 (§11), ahead of the code. Next: the rest of §8 step 2 (encrypted.md,
+  format.md specifies it as v56 (§11; its layout choices reviewed, §12), ahead of the code. Next: the rest of §8 step 2 (encrypted.md,
   the design docs that still describe the chain, the Ruby reference, the goldens), then the three
   cores. →
   [catalog-tree.md](spec/design/catalog-tree.md) _(size: L)_

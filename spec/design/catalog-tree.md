@@ -1,6 +1,7 @@
 # Catalog as a copy-on-write tree (proposal)
 
-**Status: specified as format v56, not yet implemented; its design decisions taken 2026-11-21.**
+**Status: specified as format v56, not yet implemented; its design decisions taken 2026-11-21, the
+specification's layout choices reviewed 2026-11-28 (§12).**
 [format.md](../fileformat/format.md) holds the byte specification since 2026-11-28 (§11), ahead of
 the cores, the Ruby reference and the goldens, which are still v55; format.md carries a note saying
 so. The Go prototype implements the design, not v56's bytes. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
@@ -250,7 +251,9 @@ leaves instead of the whole catalog; DDL writes the leaves its entries fall in.
   planner, so large definitions are stored LZ4-compressed. That is deterministic and already
   byte-pinned, but it is new for catalog bytes.
 - **Tree shape is history-dependent.** Two files with equal catalogs may differ in catalog page
-  layout after different DDL histories, as tables already do. Compaction rewrites the tree packed.
+  layout after different DDL histories, as tables already do. A from-scratch image, which is what
+  compaction writes, rebuilds the tree from its entries (§11.1 item 5, §12.5): that removes the
+  history, but leaves the leaves about three quarters full, not packed.
 - **Open still reads the whole catalog.** Loading statistics lazily becomes possible with keyed
   entries; it is not part of this proposal.
 
@@ -567,8 +570,7 @@ format.md is the contract.
    into an empty tree. Its catalog pages are then a function of the catalog alone. Without this a
    golden's catalog pages would depend on the order and grouping of the DDL that built the database,
    and the Ruby reference would have to replay it. Table trees are not rebuilt this way; the catalog
-   is the exception because its history is DDL, not rows a fixture lists. It also makes §6's
-   "compaction rewrites the tree packed" true, which the prototype did not do.
+   is the exception because its history is DDL, not rows a fixture lists.
 6. **The relaxed-batch put is conditioned on tree pages**: no dirty B-tree node, the catalog's
    included, and no GiST page. §3.3 said "no tree has a dirty node".
 7. **`page_type 1` and the `continued` flag are retired, not reused**: either is `XX001`.
@@ -581,14 +583,12 @@ specification in bytes, not in which pages a commit writes:
 - its bodies are whole v55 entries (kind byte and name included), a table definition carrying zero
   roots and a zero row count;
 - its table state body has a `u16` index count before the index roots;
-- its from-scratch image carries the snapshot's catalog tree over, with the state entries re-put,
-  where v56 rebuilds it (§11.1 item 5);
 - it does not reject a group above 7, a malformed key, or a summary whose `item_ordinal` is not 0,
   and it checks the definition and state pairing by count and lookup only;
 - it shares `format_version` 55 with the chain layout, behind its switch.
 
-Its keys, groups, the database entry, the commit steps and their order, and the catalog steps of
-*Deferral* are v56's.
+Its keys, groups, the database entry, the commit steps and their order, the catalog steps of
+*Deferral*, and (since §12.5) the rebuilt catalog tree of a from-scratch image are v56's.
 
 ### 11.3 What still describes the chain
 
@@ -606,4 +606,82 @@ Not updated with format.md, and part of §8 step 2:
 - [memory.md](memory.md) §8.3 and §8.7 (the repair exemption's catalog clause, §10.3);
 - [../pageservice/README.md](../pageservice/README.md) §3.5 (the root-listed check);
 - format.md's own *Fixtures* table, which still describes the v55 goldens and says so.
+
+## 12. Review of §11.1's seven choices (2026-11-28)
+
+A second pass over each choice made in writing the byte specification. All seven stand. The review
+changed one piece of prototype code, corrected one claim in this document, and found that one
+choice reaches further than §11.1 said.
+
+### 12.1 A body drops the entry's name
+
+**Keep.** The key's name encoding is lossless, so nothing is lost, and there is no rule to write for
+a key and a body that disagree. The names that stay in bodies are references to other objects (a
+view's dependencies, a foreign key's parent, a sequence's owner), which no key carries. The cost is
+that a body is not self-describing: a decoder is handed the name, and a tool that prints a body
+needs its key.
+
+### 12.2 The name in a key is `text-terminated-escape`
+
+**Keep.** Checked against [encoding.md](encoding.md) §2.4: `00` written `00 FF`, terminator `00 01`,
+a string before every string that extends it. That is the property the statistics group needs (a
+table's entries must not interleave with those of a table whose name extends it), and it is already
+pinned by `spec/encoding/text.toml` and exercised by every `text` primary key. Raw name bytes would
+save two bytes a key in the six groups with no suffix, at the price of a second rule.
+
+### 12.3 A statistics key always has the five-byte suffix
+
+**Keep.** With `stats_kind` before `item_ordinal` the key order is v55's emission order, so the
+loader's pass over a column's entries is unchanged. The suffix uses `column_ordinal`, as the v55
+entry did: a change that renumbers a table's columns re-keys the statistics after it, which is a
+delete and a put of each, in the same commit that puts the definition.
+
+### 12.4 A table state body has no index count
+
+**Keep.** Every table definition sorts before every table state, so the count is known when a state
+entry is read, and a definition and its state change in one commit. A wrong length is `XX001`
+(format.md gives the encrypted length too). The cost is the same as §12.1's: a state body cannot be
+checked without its definition.
+
+### 12.5 A from-scratch image rebuilds the catalog tree
+
+**Keep. This is the choice with consequences, so it was built and tested.**
+
+- **The prototype now does it.** Its from-scratch image starts from an empty catalog tree and puts
+  every entry in key order, instead of carrying the snapshot's tree over. The Go suite, the
+  simulator (440 traces) and the conformance corpus are unchanged by it, switch and verify on.
+- **The property holds, and did not before.** `TestCatalogTreeImageIgnoresDDLHistory` builds the
+  same 30 analyzed tables twice, once in name order and once in reverse with thirty scratch tables
+  created and dropped on the way, and compares the two images byte for byte. They are identical.
+  With the tree carried over they differed in size, 1,138,688 bytes against 1,179,648.
+- **A claim corrected.** §6 said compaction rewrites the tree packed, and §11.1 said this choice
+  makes that true. It does not. Putting entries in key order leaves the leaves about three quarters
+  full: on a schema of 40 analyzed tables the rebuilt tree is 109 nodes, the same as the live tree
+  after DDL in name order, and 10% smaller than the live tree after DDL in reverse order (121). The
+  rebuild removes the history; it does not pack. §6 now says so.
+- **Who must follow it.** Every writer of a from-scratch image: `create`, host compaction, `rekey`,
+  serialization, the Ruby reference and the goldens. A core that keeps running after it writes one
+  (compaction) continues from the rebuilt tree. In the Go core that already holds, because
+  the image is written from the snapshot without changing it and the handle then loads what it
+  wrote.
+- **Not chosen:** rebuilding table trees the same way. A fixture lists a table's rows in insertion
+  order, so its tree is already reproducible; the catalog's history is DDL, which no fixture lists.
+
+### 12.6 The relaxed-batch put is conditioned on tree pages
+
+**Keep.** The batch protocol needs the commit to write a page; a dirty B-tree node or a GiST page
+is one. The GiST clause is close to moot: a commit that rewrites an R-tree moves its root, which
+changes the table's state entry and dirties a catalog leaf anyway. It is stated so the condition is
+exact. The put comes before the catalog steps of *Deferral*, so a commit can take both it and the
+migration rule and write two catalog pages; that is deterministic and rare.
+
+### 12.7 `page_type 1` and the `continued` flag are retired
+
+**Keep, and note that it reaches further than §11.1 said.** format.md v56 makes a set `page_flags`
+bit `XX001` on every page type. Through v55 the Go core checks that byte on catalog pages only
+(`impl/go/format.go`, the chain loader, and the integrity check); on a leaf, interior, overflow or
+free-list page it is written zero and not read. So v56 adds a check on every page read. It matches
+how the format treats its other reserved bits, and it costs one comparison, but it is a new rule,
+each core and the Ruby reference must implement it, and format.md now says it is new. The prototype
+does not make the check.
 

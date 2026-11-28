@@ -265,3 +265,63 @@ func TestPlanCatalogRetainsOrFallsBack(t *testing.T) {
 		t.Fatalf("a root written fresh: retain %v, list %v", d.retain, d.remap.sorted())
 	}
 }
+
+// A from-scratch image builds its catalog tree from the catalog's entries (format.md *Catalog*), so
+// two databases that hold the same catalog and rows have byte-identical images however their DDL was
+// ordered and whatever else was created and dropped on the way.
+func TestCatalogTreeImageIgnoresDDLHistory(t *testing.T) {
+	if !catTreeOn() {
+		t.Skip("JED_CATALOG_TREE is off")
+	}
+	const tables = 30
+	fill := func(s *Session, i int) {
+		storageExec(t, s, fmt.Sprintf("CREATE TABLE h%02d (id i64 PRIMARY KEY, a text, b i64, c text)", i))
+		storageExec(t, s, fmt.Sprintf("INSERT INTO h%02d SELECT g, 'v' || g, g %% 13, lpad(g::text, 20, 'q') FROM generate_series(1, 300) g", i))
+	}
+	image := func(db *Database) []byte {
+		img, err := db.core.roots.Load().committed.ToImage(uint32(storagePage), 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+
+	a := memDB()
+	sa := mustSession(a, SessionOptions{})
+	defer sa.Close()
+	for i := 0; i < tables; i++ {
+		fill(sa, i)
+	}
+	for i := 0; i < tables; i++ {
+		storageExec(t, sa, fmt.Sprintf("ANALYZE h%02d", i))
+	}
+
+	b := memDB()
+	sb := mustSession(b, SessionOptions{})
+	defer sb.Close()
+	for i := tables - 1; i >= 0; i-- {
+		storageExec(t, sb, fmt.Sprintf("CREATE TABLE scratch%02d (id i64 PRIMARY KEY, pad text)", i))
+		fill(sb, i)
+		if i%3 == 0 {
+			storageExec(t, sb, fmt.Sprintf("ANALYZE h%02d", i))
+		}
+	}
+	for i := 0; i < tables; i++ {
+		storageExec(t, sb, fmt.Sprintf("DROP TABLE scratch%02d", i))
+		storageExec(t, sb, fmt.Sprintf("ANALYZE h%02d", i))
+	}
+
+	_, nodes := catTreeInteriors(a)
+	if nodes < 8 {
+		t.Fatalf("the catalog should span several leaves: %d nodes", nodes)
+	}
+	ia, ib := image(a), image(b)
+	if len(ia) != len(ib) {
+		t.Fatalf("image sizes differ: %d and %d bytes", len(ia), len(ib))
+	}
+	for off := range ia {
+		if ia[off] != ib[off] {
+			t.Fatalf("images differ at byte %d (page %d)", off, off/int(storagePage))
+		}
+	}
+}

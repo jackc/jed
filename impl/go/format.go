@@ -966,14 +966,11 @@ func (s *snapshot) writeImage(pageSize uint32, txid uint64, codec *pageCodec, si
 		symRefs[ti] = symChainRef{first: first, length: uint32(len(payload))}
 	}
 	if catTreeOn() {
-		// PROTOTYPE (catalog_tree.go): the image's catalog tree is the snapshot's, brought to the
-		// image's roots. The snapshot's own tree is left alone: this edits a clone.
+		// PROTOTYPE (catalog_tree.go): a from-scratch image does not carry the snapshot's catalog tree
+		// over. It builds one by putting every entry, in ascending key order, into an empty tree
+		// (format.md *Catalog*), so the image's catalog pages are a function of the catalog alone.
 		store := newTableStore(pcap, catColTypes)
-		sync := (*catSync)(nil)
-		if have := s.stores[catStoreKey]; have != nil {
-			store, sync = have.clone(), s.catSync
-		}
-		if _, err := s.syncCatalog(store, sync, keys, rootDataPage, indexRoots, symRefs, pcap); err != nil {
+		if _, err := s.syncCatalog(store, nil, keys, rootDataPage, indexRoots, symRefs, pcap); err != nil {
 			return 0, err
 		}
 		var root pageRef
