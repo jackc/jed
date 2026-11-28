@@ -213,8 +213,12 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 		}
 		return nil
 	}
-	if err := chain(pageRef{page: mt.rootPage, tag: mt.rootTag}, "catalog", "catalog_next"); err != nil {
-		return nil, nil, err
+	// PROTOTYPE (catalog_tree.go): a catalog tree's root is the page the meta names, so it is `catalog`;
+	// its other nodes are `child`, and it has no `catalog_next` page.
+	if !catTreeOn() {
+		if err := chain(pageRef{page: mt.rootPage, tag: mt.rootTag}, "catalog", "catalog_next"); err != nil {
+			return nil, nil, err
+		}
 	}
 	if err := chain(pageRef{page: mt.freeListHead, tag: mt.freeListTag}, "free", "free_next"); err != nil {
 		return nil, nil, err
@@ -246,9 +250,13 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 		}
 	}
 	snap := e.committed
-	for _, st := range snap.stores {
+	for key, st := range snap.stores {
 		if root := st.treeRoot(); root != nil {
-			walk(root, "root")
+			if key == catStoreKey {
+				walk(root, "catalog")
+			} else {
+				walk(root, "root")
+			}
 		}
 		entries, err := st.EntriesInKeyOrder()
 		if err != nil {

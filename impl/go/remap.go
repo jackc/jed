@@ -275,6 +275,11 @@ type deferCtx struct {
 	migrate uint32
 	// capacity is the entries the meta can carry; serializeDirty checks the result against it.
 	capacity int
+	// PROTOTYPE (catalog_tree.go): the catalog tree is planned after the other trees are allocated
+	// (planCatalog). catPrev is the committed catalog tree's root and e0Parents the committed list's
+	// parents, for its drop rule.
+	catPrev   *pnode
+	e0Parents map[uint32]bool
 }
 
 // catState is the committed catalog chain, kept so a commit whose catalog bytes are unchanged does not
@@ -395,7 +400,10 @@ func (s *snapshot) planDeferral(prev *snapshot, e0 *remapState, migrate uint32, 
 	if e.len() > 0 {
 		reached := map[uint32]bool{}
 		parents := e0.parents()
-		for _, st := range prev.stores {
+		for key, st := range prev.stores {
+			if key == catStoreKey {
+				continue // PROTOTYPE (catalog_tree.go): planCatalog runs the drop rule for the catalog tree
+			}
 			visitRetired(st.treeRoot(), kept, parents, reached)
 		}
 		for _, ist := range prev.indexStores {
@@ -416,7 +424,14 @@ func (s *snapshot) planDeferral(prev *snapshot, e0 *remapState, migrate uint32, 
 	if size > capacity {
 		return nil
 	}
-	return &deferCtx{remap: e, retain: retain, migrate: migrate, capacity: capacity}
+	d := &deferCtx{remap: e, retain: retain, migrate: migrate, capacity: capacity}
+	if prev != nil {
+		if st := prev.stores[catStoreKey]; st != nil {
+			d.catPrev = st.treeRoot()
+		}
+		d.e0Parents = e0.parents()
+	}
+	return d
 }
 
 // dirtyNodes counts the dirty nodes under n.

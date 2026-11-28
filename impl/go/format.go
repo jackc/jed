@@ -1249,6 +1249,8 @@ type incrementalWrite struct {
 	// are rewritten whole every commit.
 	catalogPages uint32
 	gistPages    uint32
+	// PROTOTYPE (catalog_tree.go): catGrew says the commit adds a catalog entry or lengthens one.
+	catGrew bool
 	// Deferral (remap.go): retained is the pages that kept their place though the live-page delta
 	// counts them as replaced; remap the remap list this commit publishes (nil: the meta carries
 	// none); cat the catalog chain it leaves committed.
@@ -1433,11 +1435,16 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 			return incrementalWrite{}, err
 		}
 		if s.catMustWrite && len(pages) == 0 && dirtyNodes(store.treeRoot()) == 0 {
-			// A relaxed commit writes at least one page: rewrite the leaf holding the first entry.
-			// An empty catalog tree has no page to write; that case is open (catalog-tree.md §7).
+			// A relaxed commit writes at least one page: put the database entry (catalog-tree.md §3.3).
 			if err := catTouch(store); err != nil {
 				return incrementalWrite{}, err
 			}
+		}
+		if err := catMigrate(store, s.catMigrate); err != nil {
+			return incrementalWrite{}, err
+		}
+		if d != nil {
+			d.planCatalog(store.treeRoot())
 		}
 		var root pageRef
 		if r := store.treeRoot(); r != nil {
@@ -1459,6 +1466,7 @@ func (s *snapshot) incrementalImageDeferred(pageSize, startPage uint32, free []u
 			sharedChains:  shared,
 			gistPages:     gistPages,
 			gistIDs:       gistIDs,
+			catGrew:       sync.grew,
 		}
 		if d != nil {
 			w.retained, w.remap, w.retainedIDs = d.retained, d.remap, d.retainedIDs

@@ -69,7 +69,10 @@ type catSync struct {
 	collations       map[string]*compiledCollation
 	stats            map[string]map[int]*columnStatistics
 	defaultCollation string
-	state            map[string]string
+	state            map[string]catTableState
+	// grew says the sync that built this added an entry or lengthened a body: the catalog tree's form
+	// of "the commit grows the catalog" in the storage limit's repair exemption (memory.md §8.3).
+	grew bool
 }
 
 func catKey(group byte, name string) []byte {
@@ -108,6 +111,19 @@ type catTableState struct {
 	root       pageRef
 	rowCount   int64
 	indexRoots []pageRef
+}
+
+// same reports whether two tables' state is equal, which is whether their state bodies are.
+func (a catTableState) same(b catTableState) bool {
+	if a.root != b.root || a.rowCount != b.rowCount || len(a.indexRoots) != len(b.indexRoots) {
+		return false
+	}
+	for i := range a.indexRoots {
+		if a.indexRoots[i] != b.indexRoots[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func decodeCatState(body []byte, pcap pageCap) (catTableState, error) {
@@ -260,7 +276,14 @@ func catScan(store *tableStore, prefix []byte) ([]catEntry, error) {
 // a put for each entry that is new or whose body differs. An entry whose bytes are unchanged is never
 // rewritten (catalog-tree.md §3.3).
 func catDiff(have, want []catEntry) []catEntry {
+	ops, _ := catDiffGrows(have, want)
+	return ops
+}
+
+// catDiffGrows is catDiff, and whether the edits add an entry or lengthen a body.
+func catDiffGrows(have, want []catEntry) ([]catEntry, bool) {
 	var ops []catEntry
+	grows := false
 	i, j := 0, 0
 	for i < len(have) || j < len(want) {
 		c := 0
@@ -278,23 +301,25 @@ func catDiff(have, want []catEntry) []catEntry {
 			i++
 		case c > 0:
 			ops = append(ops, want[j])
+			grows = true
 			j++
 		default:
 			if !bytes.Equal(have[i].body, want[j].body) {
 				ops = append(ops, want[j])
+				grows = grows || len(want[j].body) > len(have[i].body)
 			}
 			i++
 			j++
 		}
 	}
-	return ops
+	return ops, grows
 }
 
 // syncCatalog brings store to the catalog of s with the given tree roots and returns what it then
 // holds. With a sync that describes store, only the objects that changed are encoded and compared
 // against the tree; otherwise every entry is.
 func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, rootDataPage []pageRef, indexRoots [][]pageRef, symRefs []symChainRef, pcap pageCap) (*catSync, error) {
-	state := make(map[string]string, len(keys))
+	facts := make([]catTableState, len(keys))
 	for ti, k := range keys {
 		rowCount, known := s.stores[k].Count()
 		if !known {
@@ -303,11 +328,20 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		if err := checkTableRowCount(rootDataPage[ti].page, rowCount); err != nil {
 			return nil, err
 		}
-		state[k] = string(catStateBody(rootDataPage[ti], rowCount, indexRoots[ti], pcap))
+		facts[ti] = catTableState{root: rootDataPage[ti], rowCount: rowCount, indexRoots: indexRoots[ti]}
 	}
+	// bodies is every table's state body, for the paths that compare the whole catalog.
+	bodies := func() map[string]string {
+		m := make(map[string]string, len(keys))
+		for ti, k := range keys {
+			m[k] = string(catStateBody(facts[ti].root, facts[ti].rowCount, facts[ti].indexRoots, pcap))
+		}
+		return m
+	}
+	out := &catSync{defaultCollation: s.defaultCollation}
 	var ops []catEntry
 	if sync == nil || sync.root != catRootPage(store) || (sync.root == 0 && store.treeRoot() != nil) {
-		want, err := s.catAllEntries(keys, state, symRefs, pcap)
+		want, err := s.catAllEntries(keys, bodies(), symRefs, pcap)
 		if err != nil {
 			return nil, err
 		}
@@ -315,15 +349,26 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		if err != nil {
 			return nil, err
 		}
-		ops = catDiff(have, want)
+		ops, out.grew = catDiffGrows(have, want)
+		out.state = make(map[string]catTableState, len(keys))
+		for ti, k := range keys {
+			out.state[k] = facts[ti]
+		}
 	} else {
+		// A map of sync is shared with out while its objects are the snapshot's; it is copied from the
+		// snapshot once one differs. No map of a catSync is written after the sync is built.
+		out.types, out.sequences, out.views = sync.types, sync.sequences, sync.views
+		out.tables, out.collations, out.stats, out.state = sync.tables, sync.collations, sync.stats, sync.state
+		typesChanged, seqsChanged, viewsChanged, statsChanged := len(sync.types) != len(s.types), len(sync.sequences) != len(s.sequences), len(sync.views) != len(s.views), false
 		// candidate compares the tree's entries under prefix with want.
 		candidate := func(prefix []byte, want []catEntry) error {
 			have, err := catScan(store, prefix)
 			if err != nil {
 				return err
 			}
-			ops = append(ops, catDiff(have, want)...)
+			edits, grows := catDiffGrows(have, want)
+			ops = append(ops, edits...)
+			out.grew = out.grew || grows
 			return nil
 		}
 		one := func(group byte, name string, present bool, body func() []byte) error {
@@ -336,6 +381,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		}
 		for name, ct := range s.types {
 			if sync.types[name] != ct {
+				typesChanged = true
 				if err := one(catGroupType, name, true, func() []byte { return append([]byte{1}, compositeTypeEntryBytes(ct)...) }); err != nil {
 					return nil, err
 				}
@@ -350,6 +396,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		}
 		for name, sq := range s.sequences {
 			if sync.sequences[name] != sq {
+				seqsChanged = true
 				if err := one(catGroupSequence, name, true, func() []byte { return append([]byte{2}, sequenceEntryBytes(sq)...) }); err != nil {
 					return nil, err
 				}
@@ -364,6 +411,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		}
 		for name, v := range s.views {
 			if sync.views[name] != v {
+				viewsChanged = true
 				if err := one(catGroupView, name, true, func() []byte { return append([]byte{5}, viewEntryBytes(v)...) }); err != nil {
 					return nil, err
 				}
@@ -378,7 +426,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		}
 		// Table definitions. A changed or dropped table also makes its statistics candidates: their
 		// entries carry the table's name and its column types.
-		tablesChanged := len(sync.types) != len(s.types)
+		typesCountChanged := len(sync.types) != len(s.types)
 		changed := map[string]bool{}
 		for ti, name := range keys {
 			if sync.tables[name] != s.tables[name] || leafSymCol {
@@ -397,13 +445,13 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 				}
 			}
 		}
-		tablesChanged = tablesChanged || len(changed) > 0
+		tablesChanged := len(changed) > 0
 		// Collation references derive from the columns and the default.
 		collsChanged := len(sync.collations) != len(s.collations)
 		for name, c := range s.collations {
 			collsChanged = collsChanged || sync.collations[name] != c
 		}
-		if tablesChanged || collsChanged || sync.defaultCollation != s.defaultCollation {
+		if typesCountChanged || tablesChanged || collsChanged || sync.defaultCollation != s.defaultCollation {
 			colls, err := s.catCollations()
 			if err != nil {
 				return nil, err
@@ -412,42 +460,78 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 				return nil, err
 			}
 		}
-		// State: the body is cheap, and sync holds the tree's.
-		for _, name := range keys {
-			if sync.state[name] != state[name] {
-				ops = append(ops, catEntry{key: catKey(catGroupState, name), body: []byte(state[name])})
+		// State: a table's facts are compared with the ones the tree holds, and a body is encoded only
+		// for a table whose facts moved. A dropped table is in changed.
+		ownState := false
+		setState := func(name string, st *catTableState) {
+			if !ownState {
+				out.state = make(map[string]catTableState, len(sync.state)+1)
+				for k, v := range sync.state {
+					out.state[k] = v
+				}
+				ownState = true
+			}
+			if st == nil {
+				delete(out.state, name)
+			} else {
+				out.state[name] = *st
 			}
 		}
-		for name := range sync.state {
-			if _, ok := state[name]; !ok {
+		for ti, name := range keys {
+			old, ok := sync.state[name]
+			if ok && old.same(facts[ti]) {
+				continue
+			}
+			out.grew = out.grew || !ok || len(facts[ti].indexRoots) > len(old.indexRoots)
+			setState(name, &facts[ti])
+			ops = append(ops, catEntry{key: catKey(catGroupState, name), body: catStateBody(facts[ti].root, facts[ti].rowCount, facts[ti].indexRoots, pcap)})
+		}
+		for name := range changed {
+			if s.tables[name] == nil {
+				setState(name, nil)
 				ops = append(ops, catEntry{key: catKey(catGroupState, name)})
 			}
 		}
 		// Statistics, per column.
-		statTables := map[string]bool{}
-		for t := range s.statistics {
-			statTables[t] = true
-		}
-		for t := range sync.stats {
-			statTables[t] = true
-		}
-		for t := range statTables {
-			cols := map[int]bool{}
-			for c := range s.statistics[t] {
-				cols[c] = true
-			}
-			for c := range sync.stats[t] {
-				cols[c] = true
-			}
-			for c := range cols {
-				if !changed[t] && sync.stats[t][c] == s.statistics[t][c] {
+		for t, cols := range s.statistics {
+			old := sync.stats[t]
+			for c, st := range cols {
+				if old[c] != st {
+					statsChanged = true
+				} else if !changed[t] {
 					continue
 				}
 				if err := candidate(catStatsPrefix(t, c), s.catStats(t, c)); err != nil {
 					return nil, err
 				}
 			}
+			for c := range old {
+				if _, ok := cols[c]; !ok {
+					statsChanged = true
+					if err := candidate(catStatsPrefix(t, c), nil); err != nil {
+						return nil, err
+					}
+				}
+			}
 		}
+		for t, old := range sync.stats {
+			if _, ok := s.statistics[t]; ok {
+				continue
+			}
+			statsChanged = true
+			for c := range old {
+				if err := candidate(catStatsPrefix(t, c), nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if !typesChanged {
+			typesChanged = typesCountChanged
+		}
+		out.fill(s, typesChanged, seqsChanged, viewsChanged, tablesChanged || len(sync.tables) != len(s.tables), collsChanged, statsChanged)
+	}
+	if sync == nil || out.tables == nil {
+		out.fill(s, true, true, true, true, true, true)
 	}
 	// Edits apply in ascending key order, so the tree is a function of the two catalogs.
 	sort.SliceStable(ops, func(i, j int) bool { return bytes.Compare(ops[i].key, ops[j].key) < 0 })
@@ -465,7 +549,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		}
 	}
 	if catTreeVerify {
-		want, err := s.catAllEntries(keys, state, symRefs, pcap)
+		want, err := s.catAllEntries(keys, bodies(), symRefs, pcap)
 		if err != nil {
 			return nil, err
 		}
@@ -476,37 +560,61 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		if d := catDiff(have, want); len(d) != 0 {
 			panic("catalog tree: an incremental sync missed a changed entry")
 		}
-	}
-	out := &catSync{root: catRootPage(store), defaultCollation: s.defaultCollation, state: state}
-	out.tables = make(map[string]*catTable, len(s.tables))
-	for k, v := range s.tables {
-		out.tables[k] = v
-	}
-	out.types = make(map[string]*compositeType, len(s.types))
-	for k, v := range s.types {
-		out.types[k] = v
-	}
-	out.sequences = make(map[string]*sequenceDef, len(s.sequences))
-	for k, v := range s.sequences {
-		out.sequences[k] = v
-	}
-	out.views = make(map[string]*viewDef, len(s.views))
-	for k, v := range s.views {
-		out.views[k] = v
-	}
-	out.collations = make(map[string]*compiledCollation, len(s.collations))
-	for k, v := range s.collations {
-		out.collations[k] = v
-	}
-	out.stats = make(map[string]map[int]*columnStatistics, len(s.statistics))
-	for t, cols := range s.statistics {
-		m := make(map[int]*columnStatistics, len(cols))
-		for c, st := range cols {
-			m[c] = st
+		if len(out.state) != len(keys) {
+			panic("catalog tree: the synced state does not cover the tables")
 		}
-		out.stats[t] = m
+		for ti, k := range keys {
+			if st, ok := out.state[k]; !ok || !st.same(facts[ti]) {
+				panic("catalog tree: the synced state is not the tables' state")
+			}
+		}
 	}
+	out.root = catRootPage(store)
 	return out, nil
+}
+
+// fill copies the snapshot's object maps into the sync, each one only when asked.
+func (c *catSync) fill(s *snapshot, types, sequences, views, tables, collations, stats bool) {
+	if types {
+		c.types = make(map[string]*compositeType, len(s.types))
+		for k, v := range s.types {
+			c.types[k] = v
+		}
+	}
+	if sequences {
+		c.sequences = make(map[string]*sequenceDef, len(s.sequences))
+		for k, v := range s.sequences {
+			c.sequences[k] = v
+		}
+	}
+	if views {
+		c.views = make(map[string]*viewDef, len(s.views))
+		for k, v := range s.views {
+			c.views[k] = v
+		}
+	}
+	if tables {
+		c.tables = make(map[string]*catTable, len(s.tables))
+		for k, v := range s.tables {
+			c.tables[k] = v
+		}
+	}
+	if collations {
+		c.collations = make(map[string]*compiledCollation, len(s.collations))
+		for k, v := range s.collations {
+			c.collations[k] = v
+		}
+	}
+	if stats {
+		c.stats = make(map[string]map[int]*columnStatistics, len(s.statistics))
+		for t, cols := range s.statistics {
+			m := make(map[int]*columnStatistics, len(cols))
+			for col, st := range cols {
+				m[col] = st
+			}
+			c.stats[t] = m
+		}
+	}
 }
 
 // catTouch puts the database entry with the body it already holds, dirtying its leaf and the path
@@ -519,6 +627,125 @@ func catTouch(store *tableStore) error {
 	return err
 }
 
+// planCatalog is deferral for the catalog tree (deferred-interior.md §9.4, catalog-tree.md §3.4). The
+// commit edits the catalog tree after the other trees are allocated, since a state entry holds their
+// roots, so it is planned then, by the same rules: a dirty catalog interior keeps its page under the
+// retention rule, and an entry of the committed list whose catalog parent the commit retires is
+// dropped. If the catalog's entries would take the list past its capacity, the catalog tree retains
+// nothing in this commit: its dirty interiors are written fresh, and the other trees keep their plan.
+func (d *deferCtx) planCatalog(root *pnode) {
+	kept := map[uint32]bool{}
+	retain := map[uint32]bool{}
+	var adds []remapKey
+	if root != nil {
+		planNode(root, d.migrate, kept, retain, &adds)
+	}
+	reached := map[uint32]bool{}
+	if len(d.e0Parents) > 0 {
+		visitRetired(d.catPrev, kept, d.e0Parents, reached)
+	}
+	e := d.remap.clone()
+	for p := range reached {
+		if !retain[p] {
+			e.dropParent(p)
+		}
+	}
+	size := e.len()
+	for _, k := range adds {
+		if !e.has(k) {
+			size++
+		}
+	}
+	if size > d.capacity {
+		for p := range reached {
+			d.remap.dropParent(p)
+		}
+		return
+	}
+	for p := range reached {
+		if !retain[p] {
+			d.remap.dropParent(p)
+		}
+	}
+	for p := range retain {
+		d.retain[p] = true
+	}
+}
+
+// catMigrate makes the commit write the catalog tree node at page m fresh (m is the migration page,
+// the top page of the file when it blocks trailing truncation; 0: none). The catalog tree is the
+// last thing every commit allocates, so its pages land at the top of the file, and a commit that
+// changes no catalog entry would otherwise leave them there. An interior is copied as a dirty node
+// that replaces no page; a leaf has its first entry put with the row it holds, which copies the leaf
+// and nothing in it. Each ancestor is a dirty copy that may still keep its page.
+func catMigrate(store *tableStore, m uint32) error {
+	root := store.treeRoot()
+	if m == 0 || root == nil {
+		return nil
+	}
+	var leafLo []byte // the lower bound of the leaf at m, when m is a leaf
+	leafFound := false
+	var move func(n *pnode, lo []byte) *pnode
+	move = func(n *pnode, lo []byte) *pnode {
+		if n.isLeaf() {
+			if n.page == m {
+				leafLo, leafFound = lo, true
+			}
+			return nil
+		}
+		if n.page == m {
+			return &pnode{keys: n.keys, children: n.children}
+		}
+		for i, c := range n.children {
+			childLo := lo
+			if i > 0 {
+				childLo = n.keys[i-1]
+			}
+			if c.node == nil {
+				if c.page == m {
+					leafLo, leafFound = childLo, true
+					return nil
+				}
+				continue
+			}
+			r := move(c.node, childLo)
+			if leafFound {
+				return nil
+			}
+			if r == nil {
+				continue
+			}
+			children := append(make([]childRef, 0, len(n.children)), n.children...)
+			children[i] = residentRef(r)
+			origin, same := originOf(n)
+			return &pnode{keys: n.keys, children: children, owner: n.owner, origin: origin, sameKeys: same}
+		}
+		return nil
+	}
+	if r := move(root, nil); r != nil {
+		store.rows.root = r
+		return nil
+	}
+	if !leafFound {
+		return nil
+	}
+	var b keyBound
+	if leafLo != nil {
+		b = keyBound{lo: leafLo, loInc: true}
+	}
+	var key []byte
+	var row storedRow
+	if err := store.ScanRange(b, func(k []byte, r storedRow) (bool, error) {
+		key, row = append([]byte(nil), k...), r
+		return false, nil
+	}); err != nil || key == nil {
+		return err
+	}
+	weight, _ := store.weight(key, row)
+	_, err := store.rows.Put(key, row, weight, store.cap, store.writeShape(), store.leafSrc())
+	return err
+}
+
 // catLoaded is a loaded catalog tree: the chain layout's entry stream (every entry but the state
 // entries, in key order), its entry count, and each table's state by its state key.
 type catLoaded struct {
@@ -526,7 +753,6 @@ type catLoaded struct {
 	payload []byte
 	items   uint32
 	state   map[string]catTableState
-	bodies  map[string]string
 }
 
 // loadCatalogTree reads the catalog tree rooted at root.
@@ -534,7 +760,7 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 	pcap := paging.cap()
 	store := newTableStore(pcap, catColTypes)
 	store.attachPaging(paging)
-	out := &catLoaded{store: store, state: map[string]catTableState{}, bodies: map[string]string{}}
+	out := &catLoaded{store: store, state: map[string]catTableState{}}
 	skeleton, err := readSkeleton(paging, root, catColTypes, remap)
 	if err != nil {
 		return nil, err
@@ -544,6 +770,22 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 	if err != nil {
 		return nil, err
 	}
+	// The load is the only reader of most catalog leaves until an entry on one changes, so it does not
+	// leave them in the pool.
+	var drop func(n *pnode)
+	drop = func(n *pnode) {
+		if n.page != 0 && n.isLeaf() {
+			paging.pool.invalidate(n.page)
+		}
+		for _, c := range n.children {
+			if c.node == nil {
+				paging.pool.invalidate(c.page)
+			} else {
+				drop(c.node)
+			}
+		}
+	}
+	drop(skeleton)
 	database := false
 	for _, e := range entries {
 		if len(e.key) == 0 {
@@ -562,7 +804,6 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 				return nil, err
 			}
 			out.state[string(e.key)] = st
-			out.bodies[string(e.key)] = string(e.body)
 			continue
 		}
 		out.payload = append(out.payload, e.body...)
@@ -578,36 +819,11 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 // tree then describes exactly.
 func (s *snapshot) adoptCatalogTree(loaded *catLoaded) {
 	s.stores[catStoreKey] = loaded.store
-	sync := &catSync{root: catRootPage(loaded.store), defaultCollation: s.defaultCollation, state: map[string]string{}}
-	sync.tables = make(map[string]*catTable, len(s.tables))
-	for k, v := range s.tables {
-		sync.tables[k] = v
-		sync.state[k] = loaded.bodies[string(catKey(catGroupState, k))]
+	sync := &catSync{root: catRootPage(loaded.store), defaultCollation: s.defaultCollation, state: make(map[string]catTableState, len(s.tables))}
+	for k := range s.tables {
+		sync.state[k] = loaded.state[string(catKey(catGroupState, k))]
 	}
-	sync.types = make(map[string]*compositeType, len(s.types))
-	for k, v := range s.types {
-		sync.types[k] = v
-	}
-	sync.sequences = make(map[string]*sequenceDef, len(s.sequences))
-	for k, v := range s.sequences {
-		sync.sequences[k] = v
-	}
-	sync.views = make(map[string]*viewDef, len(s.views))
-	for k, v := range s.views {
-		sync.views[k] = v
-	}
-	sync.collations = make(map[string]*compiledCollation, len(s.collations))
-	for k, v := range s.collations {
-		sync.collations[k] = v
-	}
-	sync.stats = make(map[string]map[int]*columnStatistics, len(s.statistics))
-	for t, cols := range s.statistics {
-		m := make(map[int]*columnStatistics, len(cols))
-		for c, st := range cols {
-			m[c] = st
-		}
-		sync.stats[t] = m
-	}
+	sync.fill(s, true, true, true, true, true, true)
 	s.catSync = sync
 }
 
@@ -624,7 +840,7 @@ func (k *integrityChecker) checkCatalogTree() error {
 	k.gistRoots = map[string]pageRef{}
 	var stored []catEntry
 	if root.page != 0 {
-		walk := &integrityTree{k: k, object: "", colTypes: catColTypes, table: catTreeTable, leafDepth: -1, readable: true}
+		walk := &integrityTree{k: k, object: "", colTypes: catColTypes, table: catTreeTable, leafDepth: -1, readable: true, catalog: true}
 		rows := k.report.Rows
 		if err := walk.visit(root, 0, nil, nil); err != nil {
 			return err

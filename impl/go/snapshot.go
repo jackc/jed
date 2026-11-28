@@ -104,6 +104,9 @@ type snapshot struct {
 	// catMustWrite is set around a relaxed commit's plan: the plan must write at least one page
 	// (validated-cow.md §4), so one that would write none rewrites a catalog tree leaf. Never cloned.
 	catMustWrite bool
+	// catMigrate is set around a commit's plan: the page that blocks trailing truncation (migrateHint),
+	// which the plan moves when it is a node of the catalog tree (catalog_tree.go; 0: none).
+	catMigrate uint32
 }
 
 // Non-zero-sized opaque equality tokens. Go permits distinct pointers to zero-sized variables to

@@ -171,7 +171,8 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 	if id != 0 || chainCRC != m.manifestCRC {
 		return nil, errDelta("the manifest chain does not match the meta")
 	}
-	if listed != m.dirtyCount || !rootSeen {
+	// PROTOTYPE (catalog_tree.go): a commit that changes no catalog entry does not write the tree's root.
+	if listed != m.dirtyCount || (!rootSeen && !catTreeOn()) {
 		return nil, errDelta("the manifest does not cover the catalog root and free-list head")
 	}
 	if carried != len(base.pending) {

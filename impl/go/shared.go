@@ -798,8 +798,12 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 		}
 		// PROTOTYPE (catalog_tree.go): the rule above for a catalog tree, which no commit rewrites whole.
 		snap.catMustWrite = catTreeOn() && st.relaxedFile()
+		if catTreeOn() {
+			snap.catMigrate = migrateHint(st.freePages, st.pageCount)
+		}
 		write, err := snap.incrementalImageDeferred(st.pageSize, st.pageCount, st.freePages, canReuse, allowed, st.paging, d, prevCat)
 		snap.catMustWrite = false
+		snap.catMigrate = 0
 		if err != nil {
 			return err
 		}
@@ -1020,6 +1024,14 @@ func (st *storage) planInMemory(snap *snapshot, reuse bool, budget *budgetCtx) (
 // ones a delete frees are dead, so a commit that stages no record version and does not grow the
 // catalog — pure deletes and drops — is admitted over the limit; anything else fails 54P06.
 func (st *storage) admitRepair(write incrementalWrite, budget *budgetCtx) (incrementalWrite, error) {
+	if catTreeOn() {
+		// PROTOTYPE (catalog_tree.go): a catalog tree is not rewritten whole, so "does not grow the
+		// catalog" is that the commit adds no catalog entry and lengthens none.
+		if !budget.stagesRows && !write.catGrew {
+			return write, nil
+		}
+		return incrementalWrite{}, errStorageLimit(budget.name, st.budget.limit)
+	}
 	if !budget.stagesRows && catalogPageCount(write.pages) <= st.budget.lastCatalogPages {
 		return write, nil
 	}
@@ -1045,10 +1057,15 @@ func (st *storage) admitFile(write incrementalWrite, budget *budgetCtx) (liveCou
 		return liveCount{}, err
 	}
 	limit := st.budget.limit
+	// PROTOTYPE (catalog_tree.go): the repair exemption's catalog test, as admitRepair has it.
+	catalogHeld := write.catalogPages <= st.live.catalog
+	if catTreeOn() {
+		catalogHeld = !write.catGrew
+	}
 	if limit <= 0 ||
 		live.live <= st.live.live ||
 		uint64(live.live)*uint64(st.pageSize) <= uint64(limit) ||
-		(!budget.stagesRows && write.catalogPages <= st.live.catalog) {
+		(!budget.stagesRows && catalogHeld) {
 		return live, nil
 	}
 	return liveCount{}, errStorageLimit(budget.name, limit)

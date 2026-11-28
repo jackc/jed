@@ -1083,11 +1083,22 @@ type integrityTree struct {
 	// tails (§3.2).
 	gin      bool
 	postings uint64
+	// PROTOTYPE (catalog_tree.go): catalog marks the catalog tree, whose damaged pages are reported
+	// as catalog pages.
+	catalog bool
+}
+
+// pageKind is the finding kind of a damaged page of this tree.
+func (w *integrityTree) pageKind() IntegrityKind {
+	if w.catalog {
+		return IntegrityCatalogPageCorrupt
+	}
+	return IntegrityPageCorrupt
 }
 
 func (w *integrityTree) corrupt(page uint32, detail string) error {
 	w.readable = false
-	return w.k.add(IntegrityPageCorrupt, w.object, integrityPage(page), nil, detail)
+	return w.k.add(w.pageKind(), w.object, integrityPage(page), nil, detail)
 }
 
 func (w *integrityTree) visit(ref pageRef, depth int, lo, hi []byte) error {
@@ -1099,7 +1110,7 @@ func (w *integrityTree) visit(ref pageRef, depth int, lo, hi []byte) error {
 	if depth >= integrityMaxTreeDepth {
 		// Reached, then reported without being read (§5.2).
 		w.readable = false
-		return w.k.add(IntegrityPageCorrupt, w.object, integrityPage(ref.page), nil, "tree deeper than any valid tree")
+		return w.k.add(w.pageKind(), w.object, integrityPage(ref.page), nil, "tree deeper than any valid tree")
 	}
 	pg, bad, err := w.k.read(ref)
 	if err != nil {

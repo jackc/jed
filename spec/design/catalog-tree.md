@@ -4,7 +4,8 @@
 [format.md](../fileformat/format.md) *Catalog* remains the byte contract until the format bump of §8
 step 2. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
 only) and what it measured: it confirms §5's byte prediction to within one interior page and removes
-the encoding cost. §7 records the four decisions and why; §3 is written to them.
+the encoding cost. §7 records the four decisions and why; §3 is written to them. The prototype's
+first gaps are closed (§9.5), which put three more rules in §3.4 that still need review.
 
 ## 1. The problem
 
@@ -158,12 +159,34 @@ entries are whatever the tree holds.
 
 - **Deferral.** The remap list's scope gains the catalog tree's interiors, so a state change writes
   one catalog leaf and no interior. "A tree root that moves rewrites the catalog chain" becomes "a
-  tree root that moves puts its table's state entry".
+  tree root that moves puts its table's state entry". The catalog tree is **planned in a second
+  step**, because its edits hold roots that allocation assigns: the other trees are planned before
+  allocation exactly as today ([deferred-interior.md](deferred-interior.md) §9.4), with the
+  committed list's catalog entries left in place and counted; after they are allocated and step 2
+  of §3.3 has run, the catalog tree's dirty interiors take the same retention rule, and the entries
+  of each catalog parent the commit retires are dropped. If the catalog's new entries would take
+  the list past `cap`, the catalog tree retains nothing in that commit (its dirty interiors are
+  written fresh, their entries dropped) and the other trees keep their plan. The commit does not
+  fold for the catalog's sake. A fold decided in the first step covers the catalog tree's stale
+  interiors as it covers any tree's.
+- **Trailing truncation.** The catalog tree is the last thing every commit allocates, so its pages
+  land at the top of the file, and unlike the chain it is not rewritten by the next commit. When
+  the migration page `M` is a node of the catalog tree that the commit would not otherwise write,
+  the commit writes that node fresh; an interior written this way is not retained. This is the one
+  case where `M` moves a node the commit was not going to serialize
+  ([deferred-interior.md](deferred-interior.md) §9.6). It costs one page per commit and only while
+  a catalog page is what blocks the file.
+- **The storage limit's repair exemption** ([memory.md](memory.md) §8.3, §8.7) admits a commit over
+  the limit when it stages no record version and "does not grow the catalog", measured today in
+  catalog pages written. For the tree it is: the commit's catalog edits add no entry and lengthen no
+  body. That is a function of the two catalogs, as §3.3's rule is.
 - **Reclamation and `live_pages`.** The catalog tree is one more tree in the orphan walk and the
   live-page delta. The writer no longer carries the previous chain's page ids
   ([incremental-reclaim.md](incremental-reclaim.md) §3.1 item 2).
 - **Open.** The loader walks the tree instead of a chain and reads the same bytes. Entry order
-  within a group is still ascending name order, so the load passes keep their shape.
+  within a group is still ascending name order, so the load passes keep their shape. The load does
+  not leave the catalog's leaves in the buffer pool: it is their only reader until an entry on one
+  changes.
 - **Empty database.** Three pages, as today: the two meta pages and one catalog leaf holding the
   database entry, where today there is one empty catalog page.
 - **Page service.** The delta check that requires the catalog root in every manifest
@@ -200,8 +223,8 @@ Predictions for §2's analyzed schema, to be checked by a prototype against the 
 | `INSERT INTO big` | 137 | 1 |
 | `nextval` | 137 | 1 |
 
-§9.2 has the measured figures: the three rewriting lanes write 2 catalog pages, not 1, because the
-prototype does not defer the catalog tree's root interior.
+§9.2 has the measured figures. The prototype first wrote 2 catalog pages in the three rewriting
+lanes, because it did not defer the catalog tree's root interior; with that closed it writes 1.
 
 A small schema is unchanged: one catalog page per state-changing commit, as now. Commit time
 should return to the not-analyzed figures. `ANALYZE` of one table writes that table's statistics
@@ -277,8 +300,9 @@ Each step is testable on its own:
 
 `impl/go/catalog_tree.go`, on with `JED_CATALOG_TREE=1`. It shares `format_version` with the chain
 layout, so a file written with the switch on opens only with it on. With the switch off the core is
-unchanged, apart from §9.4. After §7 was decided the prototype was brought to decisions 3 and 4 (the
-database entry, and its put on a relaxed commit that would write nothing); §9.3 gives both runs.
+unchanged, apart from §9.4. It was written in three steps, and §9.3 gives each run: the first
+prototype; the same brought to decisions 3 and 4 of §7 (the database entry, and its put on a relaxed
+commit that would write nothing); and then with the first prototype's gaps closed (§9.5).
 
 ### 9.1 What it does
 
@@ -286,21 +310,28 @@ database entry, and its put on a relaxed commit that would write nothing); §9.3
   column. The snapshot's clone, publish, residency flip, reachability walk, orphan walk and page
   unassignment already iterate the stores, so they cover it with no change.
 - The database entry is as §3.2 has it.
-- Every other body is the chain layout's entry, kind byte included. A table definition carries zero roots and
-  a zero row count; the state entry holds the real ones. This is not §3.2's byte layout (which drops
-  the fields); it measures the same thing and keeps the existing decoders.
+- Every other body is the chain layout's entry, kind byte included. A table definition carries zero
+  roots and a zero row count; the state entry holds the real ones, after a count of the index
+  roots. This is not §3.2's byte layout (which drops the fields and the count); it measures the same
+  thing and keeps the existing decoders.
 - The commit follows §3.3. Change detection is by identity: catalog objects are never mutated in
   place, so the commit compares the snapshot's object pointers with the ones the tree was last brought
-  to, encodes only the objects that differ, and diffs those against the tree. State bodies are
-  encoded for every table and compared with the previous bodies. `JED_CATALOG_TREE_VERIFY=1` re-checks
-  every commit against a full encoding and panics on a missed entry.
+  to, encodes only the objects that differ, and diffs those against the tree. A table's state is
+  compared as its facts (root, row count, index roots) and encoded only when one moved.
+  `JED_CATALOG_TREE_VERIFY=1` re-checks every commit against a full encoding and panics on a missed
+  entry.
+- The catalog tree's interiors are deferred, the catalog node at the migration page is moved, the
+  repair exemption takes its tree form, and the load drops the catalog's leaves from the pool, all
+  as §3.4 has them.
 - Open reads the tree, hands its entries to the existing entry loop as one run, and takes each
   table's roots and row count from its state entry.
-- The from-scratch image, the integrity check and backup's walk handle the tree.
+- The from-scratch image, the integrity check (a damaged catalog tree page is reported as
+  `catalog_page_corrupt`), backup's walk, the page-service delta check and the simulator's page
+  classifier handle the tree.
 
 ### 9.2 Measurements
 
-§2's test, same machine, one run per layout, chain and tree back to back:
+§2's test, same machine, one run per layout, chain and tree back to back, with the first prototype:
 
 | schema | lane | chain µs | tree µs | chain KiB | tree KiB |
 |---|---|---:|---:|---:|---:|
@@ -319,34 +350,62 @@ database entry, and its put on a relaxed commit that would write nothing); §9.3
 
 - With statistics in the catalog, a single-row commit is 24 to 33 times faster and the three
   rewriting lanes write 28 to 35 times fewer bytes.
-- Those lanes write two catalog pages: the leaf and the tree's root interior (§9.5).
+- Those lanes wrote two catalog pages: the leaf and the tree's root interior.
 - A small schema is at parity in bytes and within the run-to-run noise in time, except `nextval`,
   which is 9 to 24 µs slower. The orphan walk reads the replaced catalog leaf, because its column
   can hold overflow pointers.
 - The analyzed catalog is 186 tree nodes against 137 chain pages: the leaves are about three
   quarters full where the chain is packed.
 
+The analyzed schema again with the gaps closed (tree only, one run, the chain not re-run):
+
+| lane | µs / commit | KiB written | catalog tree pages |
+|---|---:|---:|---:|
+| `UPDATE big` | 116 | 24 | 0 |
+| `UPDATE small` | 132 | 32 | 1 |
+| `INSERT INTO big` | 170 | 32 | 1 |
+| `nextval` | 115 | 24 | 1 |
+
+Each rewriting lane writes one catalog leaf, as §5 predicted, and the bytes of an analyzed schema
+equal those of the same schema before `ANALYZE`. The other two schemas wrote the same bytes as in
+the table above, except the first lane (`UPDATE big` on 3 objects), 29 KiB against 26.5. Times moved by less than the difference between two runs of the same code, so the
+state comparison's effect was not measured on its own; it would show only with far more than 40
+tables.
+
 ### 9.3 What was run
 
-- **The Go suite, switch off:** 1,103 tests, one failure, `TestPageServiceEndpointPath`, which also
-  fails on the unmodified tree on this machine (a socket path length).
-- **The Go suite, switch and verify on:** it runs to the end with no missed-entry panic; 27 tests
-  fail. 21 read or compare fixtures in the chain layout (the goldens, the integrity fixtures, the
-  Ruby-written histories). 2 expect no leaf in the pool after open, and the catalog's leaves are now
-  there. 1 expects the finding kind `catalog_page_corrupt` where the tree walk reports
-  `page_corrupt`. 1 is the trailing-truncation gap below. 1 is the socket-path test. 1
-  (`TestStorageLimitOptionsAndGauge`) was not traced. Before the database entry, with
-  `root_page = 0` for an empty catalog, 32 failed: the same 27 and five that build or expect an empty
-  database's catalog page.
-- **The simulator, Go core:** `sim:sweep 1..20 all go`, 440 traces. Switch off, all pass. Switch and
-  verify on, 400 pass and 40 fail, every one at the `replay` step of the encryption profiles, in the
-  harness's page classifier, which follows the catalog as a chain. No oracle fails. Before the
-  database entry 39 failed there and `service-attachments-5` failed the durability oracle: a relaxed
-  commit of a domain with an empty catalog wrote no page. That trace now passes; `encryption-3`
-  joined the classifier failures because its empty catalog now has a page to classify. An earlier
-  run failed `relaxed-16` the same way with a non-empty catalog, which the rule of decision 3 fixed.
+All with the Go core. "Verify" is `JED_CATALOG_TREE_VERIFY=1`.
+
+| run | first prototype | with decisions 3, 4 | gaps closed |
+|---|---:|---:|---:|
+| Go suite, switch off: failures | 1 | 1 | 1 |
+| Go suite, switch and verify on: failures | 32 | 27 | 22 |
+| simulator, `sim:sweep 1..20 all go`, 440 traces, switch and verify on: failures | 40 | 40 | 0 |
+
+- **Switch off**, the one failure is `TestPageServiceEndpointPath`, which also fails on the
+  unmodified tree on this machine (a socket path length).
+- **Switch and verify on**, the suite runs to the end with no missed-entry panic. The 22 that remain
+  are that socket-path test and 21 that read or compare fixtures in the chain layout (the goldens,
+  the integrity fixtures, the Ruby-written histories); they pass again only with regenerated
+  fixtures (§8 step 2). The ten that cleared: five built or expected an empty database's catalog
+  page (the database entry); one was the trailing-truncation gap; two expected no leaf in the pool
+  after open; one expected the finding kind `catalog_page_corrupt`; one
+  (`TestStorageLimitOptionsAndGauge`) relied on the repair exemption counting catalog pages.
+- **The simulator** passes every trace with the switch off. With it on, the first prototype failed
+  39 traces in the harness's page classifier, which followed the catalog as a chain, and one
+  (`service-attachments-5`) at the durability oracle: a relaxed commit of a domain with an empty
+  catalog wrote no page. The database entry fixed that one, and the classifier now reads the tree.
+  An earlier run failed `relaxed-16` the same way with a non-empty catalog, which the rule of
+  decision 3 fixed.
+- **`TestCatalogTreeDefersAndMigrates`** (`impl/go/zz_catalog_tree_test.go`, switch on only) covers
+  what the simulator's small catalogs may not: a catalog of several levels with a body on an overflow
+  chain, state changes that leave the catalog's root and interiors in place, a file that shortens
+  after a drop, and a clean integrity check and reopen.
+- **The race detector** ran over that test and the truncation, storage-limit, page-service and
+  relaxed-durability tests, switch and verify on, with no report.
 - **Not run:** Rust, TypeScript, the Ruby image checker, the conformance corpus outside the Go
-  suite, the page-service process corpus, the race detector, `mise run ci`.
+  suite, the mixed-core page-service process corpus, the race detector over the whole suite,
+  `mise run ci`.
 
 ### 9.4 A cost outside the catalog's encoding
 
@@ -358,13 +417,28 @@ TypeScript cores were not checked for the same copy.
 
 ### 9.5 Gaps
 
-- **The catalog tree's interiors are never deferred.** `planDeferral` runs before the commit edits
-  the tree, and the edits depend on roots that allocation assigns later. A full design plans the
-  catalog's changed keys before allocation and fills the bodies in after.
-- **The migration rule does not move a catalog tree page**, so one at the top of the file blocks
-  trailing truncation (`TestTrailingTruncationWaitsForTheFlushUnderSynchronousOff`).
-- **The page-service delta check** still requires the catalog root in every manifest, and the
-  simulator's encrypted `replay` classifier still expects a chain.
-- **State is encoded for every table on every commit**: cheap per table, but linear in the table
-  count. A dirty set on the working snapshot would remove it.
+The first prototype had four, now closed:
 
+- ~~**The catalog tree's interiors are never deferred.**~~ Closed by planning the catalog tree in a
+  second step (§3.4 *Deferral*). The earlier idea, planning the catalog's changed keys before
+  allocation and filling the bodies in after, was dropped: which roots move depends on the fold
+  test, and the fold test would then depend on the catalog's entries.
+- ~~**The migration rule does not move a catalog tree page.**~~ Closed (§3.4 *Trailing
+  truncation*).
+- ~~**The page-service delta check** requires the catalog root in every manifest, and the
+  simulator's `replay` classifier expects a chain.~~ Closed; the classifier calls the tree's root
+  `catalog` and its other nodes `child`, and has no `catalog_next` page.
+- ~~**State is encoded for every table on every commit.**~~ Closed: facts are compared, and the
+  sync's maps are shared with the previous sync's while nothing in them changed. The commit still
+  visits every table to compare, as the Go commit already does to serialize.
+
+What is left is the format work of §8, not prototype work:
+
+- **The bodies are not §3.2's layout** (§9.1). Writing that layout is the byte specification of §8
+  step 2.
+- **The chain-layout fixtures**: 21 Go tests wait on regenerated goldens and the Ruby reference.
+- **Three rules this prototype had to choose** are in §3.4 and need the same review as §7's
+  decisions before they are specified: the catalog tree's second planning step and its
+  retain-nothing fallback, the catalog node at `M` being written though the commit did not touch
+  it, and the tree form of the repair exemption.
+- **Rust and TypeScript**, and everything listed as not run in §9.3.
