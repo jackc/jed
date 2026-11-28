@@ -16,7 +16,7 @@ package jed
 // as today. That scoping is a precondition of deferred interiors (deferred-interior.md §9.4): a
 // retained interior is never written and never listed, so it keeps an older stamp, and a stamp
 // checked on every page read would make retention impossible. The same holds for a shared overflow
-// chain (large-values.md §15) and a kept catalog chain.
+// chain (large-values.md §15) and a catalog tree node no later commit wrote.
 
 import "encoding/binary"
 

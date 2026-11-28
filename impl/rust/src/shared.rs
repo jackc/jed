@@ -472,8 +472,6 @@ struct StorageBudget {
     last_cat_root: crate::format::PageRef,
     /// The pages the last commit wrote.
     last_written: Vec<u32>,
-    /// How many catalog pages the last commit wrote (the catalog is rewritten whole every commit).
-    last_catalog_pages: usize,
 }
 
 impl StorageBudget {
@@ -481,7 +479,6 @@ impl StorageBudget {
     fn record(&mut self, staged: &StagedCommit) {
         self.last_cat_root = staged.root;
         self.last_written = staged.written.clone();
-        self.last_catalog_pages = staged.catalog_pages;
     }
 }
 
@@ -499,8 +496,6 @@ pub(crate) struct StagedCommit {
     free_remaining: Vec<u32>,
     /// The pages the commit wrote (unioned into the compaction's live set; the budget record).
     written: Vec<u32>,
-    /// How many of them are catalog pages (the budget's repair exemption, memory.md §8.3).
-    catalog_pages: usize,
 }
 
 /// How many session-local temp domains have spilled to a scratch file in this process
@@ -712,12 +707,12 @@ impl Storage {
         for (index, _) in &write.pages {
             self.paging.invalidate(*index);
         }
+        snap.cat_grew = false; // the commit is planned and written; the fact was its plan's
         snap.demote_clean_leaves();
         Ok(StagedCommit {
             name,
             root: write.root,
             page_count: write.page_count,
-            catalog_pages: crate::format::catalog_page_count(&write.pages),
             written: write.pages.iter().map(|(index, _)| *index).collect(),
             free_remaining: write.free_remaining,
         })
@@ -745,7 +740,7 @@ impl Storage {
     /// watermark allows, then re-plans; if it still does not fit the commit fails `54P06`.
     fn plan_in_memory(
         &mut self,
-        snap: &Snapshot,
+        snap: &mut Snapshot,
         reuse: bool,
         budget: Option<&BudgetCtx<'_>>,
     ) -> Result<crate::format::IncrementalWrite> {
@@ -783,15 +778,14 @@ impl Storage {
 
     /// The repair exemption (memory.md §8.3): copy-on-write needs fresh pages before the ones a
     /// delete frees are dead, so a commit that stages no record version and does not grow the catalog
-    /// — pure deletes and drops — is admitted over the limit; anything else fails `54P06`.
+    /// — pure deletes and drops — is admitted over the limit; anything else fails `54P06`. "Does not
+    /// grow the catalog" is that the commit adds no catalog entry and lengthens none (`cat_grew`).
     fn admit_repair(
         &self,
         write: crate::format::IncrementalWrite,
         ctx: &BudgetCtx<'_>,
     ) -> Result<crate::format::IncrementalWrite> {
-        if !ctx.stages_rows
-            && crate::format::catalog_page_count(&write.pages) <= self.budget.last_catalog_pages
-        {
+        if !ctx.stages_rows && !write.cat_grew {
             return Ok(write);
         }
         Err(storage_limit_error(ctx.name, self.budget.limit))
@@ -802,7 +796,7 @@ impl Storage {
     /// pages — reachable from the new catalog root — times the page size, so free pages do not
     /// count. A commit is admitted when the domain is
     /// unlimited, when it does not grow the live count, when it fits, or under the repair exemption
-    /// (it stages no record version and rewrites no more catalog pages than the last commit). There is
+    /// (it stages no record version and adds no catalog entry and lengthens none). There is
     /// no forced compaction: reclaiming dead pages cannot lower the measure.
     ///
     /// An incremental commit (incremental-reclaim.md §2) also lists the B-tree and overflow pages
@@ -821,7 +815,7 @@ impl Storage {
         if limit <= 0
             || live.live <= self.live.live
             || u64::from(live.live) * u64::from(self.page_size) <= limit as u64
-            || (!ctx.stages_rows && write.catalog_pages <= self.live.catalog)
+            || (!ctx.stages_rows && !write.cat_grew)
         {
             return Ok((live, tree));
         }
@@ -870,6 +864,10 @@ impl Storage {
         if self.budget.limit <= 0 {
             return Ok(());
         }
+        // The plan edits the snapshot's catalog tree, so it runs on a copy: the copy shares the
+        // dirty nodes whose page ids are released below, and the catalog edits go with it. The real
+        // commit plans the same edits again.
+        let snap = &mut snap.clone();
         if self.path.is_some() {
             self.await_flush()?;
             // Plan as the commit will: a pending relaxed batch reuses only pages free at its floor.
@@ -1228,25 +1226,18 @@ impl Storage {
                     crate::format::remap::capacity(ps, encrypted),
                 );
             }
-            let mut prev_cat = None;
-            match &d {
-                Some(d) => {
-                    prev_cat = self.paging.cat();
-                    // The catalog chain blocks truncation too: rewrite it low (§9.6).
-                    if prev_cat
-                        .as_ref()
-                        .is_some_and(|c| d.migrate != 0 && c.root.page == d.migrate)
-                    {
-                        prev_cat = None;
-                    }
-                    // A relaxed batch is open while its pending set is non-empty, so a relaxed commit
-                    // must write at least one page: with no dirty tree node, rewrite the catalog.
-                    if self.relaxed_file() && !snap.has_dirty_node() {
-                        prev_cat = None;
-                    }
-                }
-                None => snap.unstale(&committed.parents()),
+            if d.is_none() {
+                snap.unstale(&committed.parents()); // fold: the published list is empty
             }
+            // The catalog steps of the plan (format.md *Catalog*, *Commit* step 2; *Deferral* step
+            // 5). A relaxed batch is open while its pending set is non-empty, so a relaxed commit
+            // must write at least one page, and so must a page client's, whose delta lists at least
+            // one (spec/pageservice/README.md §3.5); and a catalog tree node at the migration page
+            // is moved.
+            let cat = crate::format::CatPlan {
+                must_write: self.relaxed_file() || self.service_client,
+                migrate: crate::format::remap::migrate_hint(&self.free_pages, self.page_count),
+            };
             let mut write = snap.incremental_image_deferred(
                 self.page_size,
                 self.page_count,
@@ -1255,7 +1246,7 @@ impl Storage {
                 allowed.as_deref(),
                 Some(&self.paging),
                 d.as_mut(),
-                prev_cat.as_ref(),
+                cat,
             )?;
             if defer && write.remap.is_none() {
                 write.remap = Some(Arc::default()); // a folded commit publishes an empty list
@@ -1280,10 +1271,13 @@ impl Storage {
                 self.deadline
                     .after_commit(held, batch, !pending, continues, now, background);
             }
+            snap.cat_grew = false; // the commit is done; the fact was its plan's
             Ok(())
         } else {
             let write = self.plan_in_memory(snap, can_reuse, budget)?;
-            self.commit_in_memory(snap, write, can_reclaim)
+            self.commit_in_memory(snap, write, can_reclaim)?;
+            snap.cat_grew = false; // as above
+            Ok(())
         }
     }
 
@@ -1418,6 +1412,13 @@ impl Storage {
         self.page_count = plan.page_count;
         self.free_pages = plan.persisted;
         self.free_chain = plan.chain;
+        if self.service_client && self.free_chain.is_empty() {
+            // A lone free page is not worth a chain and stays in memory (`serialize_free_list`). A
+            // page client may not keep it: its owner reads the free list from the file and would
+            // not grant the page (spec/pageservice/README.md §6.4). It is unlisted until the
+            // owner's next rebuild.
+            self.free_pages.clear();
+        }
         self.live_at_compaction = plan.live;
         self.free_gen_txid = plan.generation;
         self.live = live;
@@ -1430,10 +1431,9 @@ impl Storage {
                 .expect("incr_active creates the state")
                 .tolerated = leaked;
         }
-        // Deferral (deferred-interior.md §9): the list and catalog chain this commit published.
+        // Deferral (deferred-interior.md §9): the list this commit published.
         self.paging
             .set_remap(write.remap.clone().unwrap_or_default());
-        self.paging.set_cat(write.cat.clone());
         if cap_reached {
             self.start_cap_flush();
         }
@@ -1529,7 +1529,6 @@ impl Storage {
             name: String::new(),
             root: write.root,
             page_count: write.page_count,
-            catalog_pages: crate::format::catalog_page_count(&write.pages),
             written: write.pages.iter().map(|(index, _)| *index).collect(),
             free_remaining: write.free_remaining,
         };
@@ -1623,7 +1622,6 @@ impl Storage {
         self.adopted_txid = None;
         self.budget.last_cat_root = crate::format::PageRef::NONE;
         self.budget.last_written.clear();
-        self.budget.last_catalog_pages = 0;
         self.dir_synced = true; // compaction's own directory barrier made the new entry durable
         Ok(engine.committed)
     }
@@ -1691,7 +1689,6 @@ impl Storage {
         self.adopted_txid = None;
         self.budget.last_cat_root = crate::format::PageRef::NONE;
         self.budget.last_written.clear();
-        self.budget.last_catalog_pages = 0;
         self.dir_synced = true;
         Ok(engine.committed)
     }
@@ -7460,6 +7457,10 @@ mod leaf_lazy_tests;
 #[cfg(test)]
 #[path = "unchanged_commit_tests.rs"]
 mod unchanged_commit_tests;
+
+#[cfg(test)]
+#[path = "catalog_tree_tests.rs"]
+mod catalog_tree_tests;
 
 #[cfg(test)]
 #[path = "batched_durability_tests.rs"]

@@ -204,7 +204,11 @@ non-empty `pending`; otherwise the committed free list under a grant, and none w
   not listed; and the listed pages include the catalog root and the free-list head. **From format
   v56** the catalog root need not be listed: the catalog is a tree, and a commit that changes no
   catalog entry does not write its root ([../design/catalog-tree.md](../design/catalog-tree.md)
-  §3.4). The free-list head must still be.
+  §3.4). The free-list head must still be. The dirty count stays nonzero: a client whose commit
+  would write no tree page puts the catalog's database entry unchanged, which writes one leaf
+  (format.md *Catalog*, *Commit* step 2), so a statement that changes nothing a page holds (a
+  `setval` to the current value, `ALTER TABLE … ADD COLUMN IF NOT EXISTS` of a present column) still
+  commits through a client.
   The manifest pages are then written.
 - **Check B, for each `commit_pages` page, before it is written:** its index is listed, not a `pending` page, and not yet
   received, its page type is a body type (1–7; from format v56 2–7, type 1 being retired), its CRC-32 is valid, and its manifest identity
@@ -463,6 +467,12 @@ attachment runs this election on its own file (§6.6).
   persists is the committed one minus the pages it reused), and it reuses free pages only under the
   reuse grant. Its writes collect in the store, and the store's sync sends them as the delta: the meta
   and the manifest chain in `commit_begin`, every other page in ascending index order.
+  After its commit the client's free list is the one the file holds, as its owner reads it. A commit
+  whose list comes to a single page writes no free-list chain
+  ([incremental-reclaim.md](../design/incremental-reclaim.md) §3.5: a chain page for one entry is
+  not worth it) and a writer alone keeps that page in memory; a client does not, because its owner
+  will not grant a page the file's list does not hold. The page stays unlisted until the owner's
+  next rebuild.
 - **Outcome.** `committed`: the client adopts its own commit as its current version (no other commit
   came between its base and it) and publishes it to its sessions. `25P03` or `08P01`, a send that fails
   before `commit_end` was written, or a refusal before sending: not committed; the transaction fails

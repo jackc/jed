@@ -226,6 +226,8 @@ struct Checker<'a> {
     chain_pages: u64,
     /// Some tree was unreadable (§5.2): the live page count is not compared.
     damaged: bool,
+    /// Set while the catalog tree is walked: its damaged pages are reported as catalog pages.
+    catalog_walk: bool,
     /// Whether each table's tree was read whole, by name (the constraint stage's skips, §3.5).
     tables_ok: HashMap<String, bool>,
     /// Whether each index's structural walk reported nothing, by name (§3.5).
@@ -263,6 +265,7 @@ pub(crate) fn run(
         reached: RefCell::new(PageSet::new(generation.page_count)),
         chain_pages: 0,
         damaged: false,
+        catalog_walk: false,
         tables_ok: HashMap::new(),
         index_clean: HashMap::new(),
         engine: Engine::from_snapshot(snap.clone()),
@@ -295,6 +298,17 @@ impl Checker<'_> {
         if self.max != 0 && self.report.findings.len() == self.max {
             return Err(Halt::Truncated);
         }
+        // The catalog tree is no object, and its damaged pages are catalog pages (§3.1).
+        let (kind, object) = if self.catalog_walk {
+            let kind = if kind == kinds::PAGE_CORRUPT {
+                kinds::CATALOG_PAGE_CORRUPT
+            } else {
+                kind
+            };
+            (kind, None)
+        } else {
+            (kind, object)
+        };
         self.report.findings.push(IntegrityFinding {
             kind,
             database: self.database.to_string(),
@@ -377,69 +391,72 @@ impl Checker<'_> {
         Ok(())
     }
 
-    /// Walk the catalog chain (its pages reached first, §3.2) and compare it with the snapshot's
-    /// catalog (§3.1). Returns each GiST index's root as the stored chain records it; an index
-    /// missing from the map has no known root (the chain could not be read).
+    /// Check the generation's catalog (§3.1): walk the catalog tree (its pages reached first, §3.2),
+    /// take each GiST index's root from its table's state entry, and compare the stored entries with
+    /// the encoding of the snapshot's catalog. Returns each GiST index's root; an index missing from
+    /// the map has no known root (the tree could not be read).
     fn check_catalog(&mut self, root: PageRef) -> Step<HashMap<String, PageRef>> {
-        let mut pages = Vec::new();
-        let mut p = root;
-        while p.page != 0 {
-            self.poll()?;
-            if !self.in_body(p.page) || self.reached.borrow().contains(p.page) {
-                let detail = format!("the catalog chain names page {}", p.page);
+        let mut stored: Vec<crate::format::CatEntry> = Vec::new();
+        if root.page != 0 {
+            let shape = crate::format::cat_shape();
+            let col_types = Arc::clone(&shape.col_types);
+            let stopped = Cell::new(false);
+            let malformed = Cell::new(false);
+            self.catalog_walk = true;
+            // Catalog entries are not table rows: the walk does not count them.
+            let walked = self.walk_btree("", root, shape, true, &mut |c, page, node| {
+                for i in 0..node.len() {
+                    c.poll()?;
+                    match c.decode_values("", &col_types, &|_| "body", page, node, i, true)? {
+                        None => stopped.set(true),
+                        Some(mut row) => match row.as_mut_slice() {
+                            [Value::Bytea(body)] => stored.push(crate::format::CatEntry {
+                                key: node.key_at(i).into_owned(),
+                                body: Some(std::mem::take(body)),
+                            }),
+                            _ => malformed.set(true),
+                        },
+                    }
+                }
+                Ok(())
+            });
+            self.catalog_walk = false;
+            if !walked? || stopped.get() {
                 self.damaged = true;
-                self.add(
-                    kinds::CATALOG_PAGE_CORRUPT,
-                    None,
-                    Some(p.page),
-                    None,
-                    detail,
-                )?;
                 return Ok(HashMap::new());
             }
-            self.reached.borrow_mut().insert(p.page);
-            let problem = match crate::format::integrity_read_page(self.paging, p) {
-                Ok(raw)
-                    if raw.page_type == crate::format::PAGE_CATALOG_TYPE && raw.flags & !1 == 0 =>
-                {
-                    let next = raw.next;
-                    pages.push((p.page, raw));
-                    p = next;
-                    None
-                }
-                Ok(raw) => Some(format!("page type {} in the catalog chain", raw.page_type)),
-                Err(e) => Some(corrupt_message(e)?),
-            };
-            if let Some(detail) = problem {
+            if malformed.get() {
                 self.damaged = true;
+                let detail = "a catalog tree entry is not a byte string".to_string();
                 self.add(
                     kinds::CATALOG_PAGE_CORRUPT,
                     None,
-                    Some(p.page),
+                    Some(root.page),
                     None,
                     detail,
                 )?;
                 return Ok(HashMap::new());
             }
         }
-        match crate::format::integrity_catalog(self.snap, self.cap, &pages) {
-            Ok((None, gist)) => Ok(gist),
-            Ok((Some(page), gist)) => {
-                let detail = "the stored catalog is not the encoding of the snapshot's".to_string();
-                self.add(kinds::CATALOG_MISMATCH, None, Some(page), None, detail)?;
-                Ok(gist)
-            }
-            Err(e) => {
-                let page = pages.first().map_or(root.page, |p| p.0);
+        match crate::format::integrity_catalog(self.snap, self.cap, &stored) {
+            Ok(crate::format::CatalogCheck::StateCorrupt(detail)) => {
+                self.damaged = true;
                 self.add(
-                    kinds::CATALOG_MISMATCH,
+                    kinds::CATALOG_PAGE_CORRUPT,
                     None,
-                    Some(page),
+                    Some(root.page),
                     None,
-                    e.message.clone(),
+                    detail,
                 )?;
                 Ok(HashMap::new())
             }
+            Ok(crate::format::CatalogCheck::Decoded { gist, mismatch }) => {
+                if let Some(detail) = mismatch {
+                    self.add(kinds::CATALOG_MISMATCH, None, Some(root.page), None, detail)?;
+                }
+                Ok(gist)
+            }
+            Err(e) => Err(Halt::Error(e)),
         }
     }
 
@@ -545,8 +562,33 @@ impl Checker<'_> {
         i: usize,
         mark: bool,
     ) -> Step<Option<Vec<Value>>> {
-        let mut row = Vec::with_capacity(ctx.col_types.len());
-        for (c, ty) in ctx.col_types.iter().enumerate() {
+        let column = |c: usize| ctx.table.columns[c].name.as_str();
+        self.decode_values(
+            &ctx.table.name,
+            &ctx.col_types,
+            &column,
+            page,
+            node,
+            i,
+            mark,
+        )
+    }
+
+    /// [`decode_row`](Self::decode_row) for a tree of `object` with these value columns, named by
+    /// `column`.
+    #[allow(clippy::too_many_arguments)]
+    fn decode_values<'n>(
+        &mut self,
+        object: &str,
+        col_types: &[ColType],
+        column: &dyn Fn(usize) -> &'n str,
+        page: u32,
+        node: &Node,
+        i: usize,
+        mark: bool,
+    ) -> Step<Option<Vec<Value>>> {
+        let mut row = Vec::with_capacity(col_types.len());
+        for (c, ty) in col_types.iter().enumerate() {
             if node.col_is_null(i, c) {
                 row.push(Value::Null);
                 continue;
@@ -592,9 +634,8 @@ impl Checker<'_> {
             }
             let key = node.key_at(i);
             let key: &[u8] = &key;
-            let column = &ctx.table.columns[c].name;
-            let detail = format!("column {column}: {}", e.message);
-            let object = Some(ctx.table.name.as_str());
+            let detail = format!("column {}: {}", column(c), e.message);
+            let object = Some(object);
             match violation.get() {
                 Some((kind, at)) => self.add(kind, object, Some(at), Some(key), detail)?,
                 None => {
@@ -656,16 +697,18 @@ impl Checker<'_> {
                 self.add(kinds::PAGE_CORRUPT, Some(object), Some(page), None, detail)?;
                 continue;
             }
-            let read = match crate::format::integrity_read_tree_page(self.paging, v.page, shape) {
-                Ok(read) => read,
-                Err(e) if mark => {
-                    let detail = corrupt_message(e)?;
-                    readable = false;
-                    self.add(kinds::PAGE_CORRUPT, Some(object), Some(page), None, detail)?;
-                    continue;
-                }
-                Err(e) => return Err(Halt::Error(e)),
-            };
+            let pooled = !self.catalog_walk;
+            let read =
+                match crate::format::integrity_read_tree_page(self.paging, v.page, shape, pooled) {
+                    Ok(read) => read,
+                    Err(e) if mark => {
+                        let detail = corrupt_message(e)?;
+                        readable = false;
+                        self.add(kinds::PAGE_CORRUPT, Some(object), Some(page), None, detail)?;
+                        continue;
+                    }
+                    Err(e) => return Err(Halt::Error(e)),
+                };
             match read {
                 TreeRead::Interior { mut children, seps } => {
                     // The generation's remap entries redirect this page's slots; one naming a slot
@@ -910,7 +953,7 @@ impl Checker<'_> {
         let (readable, entries) = match idx.kind {
             IndexKind::Gist => match gist_root {
                 Some(root) => self.walk_gist(&idx.name, root, &ops)?,
-                // The catalog chain could not be read, so the tree's root is not known.
+                // The catalog tree could not be read, so the tree's root is not known.
                 None => (false, 0),
             },
             kind => {

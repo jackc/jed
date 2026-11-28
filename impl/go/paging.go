@@ -40,10 +40,8 @@ type sharedPaging struct {
 	// batches is set when the store fetches several pages in one request (a page client over the
 	// stream transport): scans read ahead (prefetchLeaves).
 	batches bool
-	// Deferral (remap.go): the committed remap list and catalog chain, and whether any persisted
-	// interior is stale (so a commit that cannot defer must fold first).
+	// Deferral (remap.go): the committed remap list.
 	remap *remapState
-	cat   *catState
 }
 
 // newSharedPaging wraps an open pager with a CLOCK pool whose leaves hold at most budget bytes.

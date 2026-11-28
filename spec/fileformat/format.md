@@ -24,11 +24,13 @@ A fourth independent encoder/decoder (the Ruby reference in
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
 
-> **v56 is specified here, and in [encrypted.md](encrypted.md), ahead of its implementation.** The
-> three cores, the Ruby reference ([verify.rb](verify.rb)) and the goldens in [fixtures/](fixtures/)
-> are still at v55, whose byte contract is these two files as they stood before v56 was written.
-> [../design/catalog-tree.md](../design/catalog-tree.md) §8 lists what lands v56. Remove this note
-> when it has.
+> **v56 has not landed in every core.** This file, [encrypted.md](encrypted.md), the Ruby reference
+> ([verify.rb](verify.rb)), the goldens in [fixtures/](fixtures/) and the **Go and Rust** cores are
+> at v56 (since 2026-11-28; [../design/catalog-tree.md](../design/catalog-tree.md) §11.7, §13). The
+> **TypeScript** core still implements v55, whose byte contract is these two files as they stood
+> before v56 was written, so its golden and fixture tests fail against these goldens, and it does
+> not read the other cores' files, until it implements v56. catalog-tree.md §8 lists what is left.
+> Remove this note when it is done.
 
 `format_version` **56** — **the catalog is a B+tree**
 ([../design/catalog-tree.md](../design/catalog-tree.md)). The chain of `page_type 1` pages is replaced
@@ -1060,12 +1062,14 @@ it edits the catalog tree it inherited from the committed generation:
 1. it **deletes** each committed key the new catalog lacks, and **puts** each entry of the new
    catalog that is new or whose **body bytes differ** from the committed entry's. The deletes and
    puts are applied together in ascending key order;
-2. under `synchronous = off`, if after step 1 the commit has no tree page to write (no dirty B-tree
-   node, the catalog tree's included, and no GiST page), it puts the database entry with its
-   unchanged body. A relaxed batch is open while its pending set is non-empty
-   ([../design/validated-cow.md](../design/validated-cow.md) §4), so a relaxed commit must write a
-   page. This is the only put of an entry whose bytes are unchanged, and being a put alone it moves
-   no entry between leaves;
+2. a commit that must write a page and, after step 1, has no tree page to write (no dirty B-tree
+   node, the catalog tree's included, and no GiST page) puts the database entry with its unchanged
+   body. Two commits must write a page: one under `synchronous = off`, since a relaxed batch is
+   open while its pending set is non-empty
+   ([../design/validated-cow.md](../design/validated-cow.md) §4); and one a page client makes, since
+   its commit delta lists at least one page ([../pageservice/README.md](../pageservice/README.md)
+   §3.5), whatever its owner's `synchronous` setting. This is the only put of an entry whose bytes
+   are unchanged, and being a put alone it moves no entry between leaves;
 3. it writes the tree's dirty nodes as any tree's (*Allocation & incremental commit*), after the
    catalog steps of *Deferral*.
 
@@ -2488,19 +2492,13 @@ is the **from-scratch image** of its logical content (built by inserting the row
 listed order, then serialized clean). Fixtures sized to force a **multi-level tree** exercise
 the interior-node format and the split contract.
 
-> The goldens are still the **v55** images (see the note under *Version scope*), and the table below
-> describes them as such: its catalog-chain terms (`catalog item_count`, catalog pages, the catalog
-> tail of a table entry) are v55's. Regenerating them at v56 rewrites those rows; `encrypted_catalog.jed`,
-> which exists to span catalog chain pages, needs a new purpose (a catalog tree of more than one
-> level).
-
 | fixture | exercises |
 |---|---|
-| `empty_db.jed` | zero tables; catalog `item_count = 0`; `root_page = 2` |
+| `empty_db.jed` | zero tables; the catalog tree is one leaf at page 2 holding the database entry (key `00`, empty body); `root_page = 2` |
 | `overflow_table.jed` | large **incompressible** `text` + `bytea` values that **spill out-of-line plain** (v3) — `page_type 4` overflow chains (3-page + 2-page), the `0x02` external pointer (compression attempted, rejected by *store-smaller*), and an inline+external+NULL mix in one leaf ([../design/large-values.md](../design/large-values.md) §12) |
 | `compressed_table.jed` | large **compressible** values (v3, Slice B) — a `0x03` inline-compressed text (a long run that compresses back under `RECORD_MAX`), a `0x04` external-compressed text (compressed block still over the cap → a chain holding **compressed** bytes), an inline-compressed bytea, and an inline-plain + NULL mix ([../design/large-values.md](../design/large-values.md) §13, [lz4.md](lz4.md)) |
 | `one_table_empty.jed` | one table, zero rows (`root_data_page = 0`) |
-| `row_count_table.jed` | **v28 row-count catalog tail in isolation** — a three-row PK table with `root_data_page != 0` and `row_count = 3`; `one_table_empty.jed` supplies the paired zero/zero encoding |
+| `row_count_table.jed` | **the row count in isolation** (v28; in the table state entry since v56) — a three-row PK table with `root_data_page != 0` and `row_count = 3`; `one_table_empty.jed` supplies the paired zero/zero encoding |
 | `pk_table.jed` | a 20-row int PK table in **one leaf** (since v52; through v51 the same rows forced an interior root over two leaves — `compact_leaf_table.jed` and `tall_tree.jed` now carry the interior-node + copy-up split proof): a fixed-key leaf with its key column elided, a shared key prefix, and a base-plus-offsets `i16` region; includes a NULL value in a row (exercising the fixed-width region's null bitmap + zero-filled slot) |
 | `max_sep_table.jed` | **degenerate interior fan-out** ([../design/bplus-reshape.md §4.2](../design/bplus-reshape.md)) — a secondary index over near-`RECORD_MAX(0)` text keys, sized so two separators + pointers overflow `C` and the pinned `N = 2 → m = 1` interior split produces a legal **`N = 0` interior node**; pins the minimum-fanout invariant and the degenerate split shape |
 | `text_table.jed` | a text column — the value codec's text branch; empty string, embedded quote, multi-byte + astral chars, a NULL (single leaf) |
@@ -2544,11 +2542,11 @@ the interior-node format and the split contract.
 | `tall_tree.jed` | 18 rows with a distinct 54-byte text each: an **interior root over six leaves** (three rows a leaf) — interior child pointers, copy-up separators, and post-order page allocation |
 | `torn_meta_slot0.jed` | slot 0 checksum corrupted → loader falls back to slot 1 |
 | `torn_meta_slot1.jed` | slot 1 checksum corrupted → loader falls back to slot 0 |
-| `encrypted_empty_db.jed` | the encrypted variant ([encrypted.md](encrypted.md)) with zero tables: the key block at pages 2–3 (host key, seeded stream), a sealed catalog page at 4, both metas authenticated |
+| `encrypted_empty_db.jed` | the encrypted variant ([encrypted.md](encrypted.md)) with zero tables: the key block at pages 2–3 (host key, seeded stream), a sealed catalog leaf at 4 (the catalog tree's root, holding the database entry), both metas authenticated |
 | `encrypted_pk_table.jed` | 300 rows under an interior root: interior child pointers carry tags |
 | `encrypted_overflow_table.jed` | incompressible values in multi-page chains of `C − 16`-byte slabs: tag-bound external pointers and chain links, chains sealed last page first |
 | `encrypted_index_table.jed` | a B-tree index with an interior root and a multi-level GiST R-tree: index roots and both kinds of index pointer carry tags |
-| `encrypted_catalog.jed` | 30 empty tables whose entries span three catalog pages, sealed last page first |
+| `encrypted_catalog.jed` | **a catalog tree of two levels, encrypted** (v56) — 96 empty tables `t00`…`t95` of `(id i32 PRIMARY KEY, a text, bNN i64)`, the third column named after its table so that no two definitions are equal (equal bodies would share one dictionary entry and the catalog would fit a page): six catalog leaves at pages 4–9 under an interior root at 10 whose child pointers carry tags, sealed post-order. Through v55: 30 identical tables spanning three catalog chain pages |
 
 **Incompressible filler (`filler64`).** Fixtures (and mirrored core tests) that need a value the
 LZ4 encoder cannot shrink generate it with a pinned PRNG, identical in all four implementations:

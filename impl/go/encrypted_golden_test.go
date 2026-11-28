@@ -161,9 +161,11 @@ func TestEncryptedGoldenIndexTable(t *testing.T) {
 
 func TestEncryptedGoldenCatalog(t *testing.T) {
 	t.Parallel()
+	// Format v56: 96 tables, the third column named after its table so that no two definitions are
+	// equal and the catalog tree has an interior root (spec/fileformat/format.md *Fixtures*).
 	var sql []string
-	for i := 0; i < 30; i++ {
-		sql = append(sql, fmt.Sprintf("CREATE TABLE t%02d (id i32 PRIMARY KEY, a text, b i64)", i))
+	for i := 0; i < 96; i++ {
+		sql = append(sql, fmt.Sprintf("CREATE TABLE t%02d (id i32 PRIMARY KEY, a text, b%02d i64)", i, i))
 	}
 	checkEncryptedGolden(t, "encrypted_catalog.jed", sql, "SELECT count(*) FROM t29")
 }

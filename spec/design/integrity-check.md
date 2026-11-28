@@ -354,7 +354,9 @@ owner and page clients may both check; a client reads its pages through the owne
 generation it pinned.
 
 Pages are read through the handle's pager, so a page already resident was verified when it was
-faulted and is not re-read from the device. A host that wants every byte read from storage checks a
+faulted and is not re-read from the device. The catalog tree's nodes are the exception: every check
+reads them from the device, as it read the catalog chain before format v56 (§3.1), so a catalog page
+damaged under an open handle is found. A host that wants every byte read from storage checks a
 freshly opened handle, which is what the CLI does (§7). The check's own faults are not admitted to the
 cache beyond what the handle's ordinary cache policy does, so a check does not evict a working set
 any more than a full scan would ([pager.md](pager.md)).

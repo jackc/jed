@@ -1,11 +1,15 @@
-# Catalog as a copy-on-write tree (proposal)
+# Catalog as a copy-on-write tree (format v56)
 
-**Status: specified as format v56, not yet implemented; its design decisions taken 2026-11-21, the
-specification's layout choices reviewed 2026-11-28 (§12).**
-[format.md](../fileformat/format.md) holds the byte specification since 2026-11-28 (§11), ahead of
-the cores, the Ruby reference and the goldens, which are still v55; format.md carries a note saying
-so. The Go prototype implements the design, not v56's bytes. §2 is measured on the Go core at format v55. §9 is the prototype (`JED_CATALOG_TREE=1`, Go
-only) and what it measured: it confirms §5's byte prediction to within one interior page and removes
+**Status: format v56, landed in the Go and Rust cores, the Ruby reference and the goldens
+(2026-11-28); TypeScript still to do.** Its design decisions were taken 2026-11-21 (§7) and the
+specification's layout choices reviewed 2026-11-28 (§12).
+[format.md](../fileformat/format.md) holds the byte specification (§11), and the Ruby reference and
+the goldens are at v56 (§11.5). v56 is the only format of the Go core (§11.7) and of the Rust core
+(§13): each agrees with the goldens byte for byte, they agree with each other, and the Ruby
+reference reads what they write. Running the two against each other found two rules a page client
+needs (§13.1, §13.2). The TypeScript core is still v55, so its golden and fixture tests fail on this
+branch and it does not read the other cores' files; format.md carries a note saying so. §2 is measured on the Go core at format v55. §9 is the
+prototype this began as (a switch, `JED_CATALOG_TREE=1`, since removed) and what it measured: it confirms §5's byte prediction to within one interior page and removes
 the encoding cost. §7 records the four decisions and why; §3 is written to them. The prototype's
 first gaps are closed (§9.5), which put three more rules in §3.4; §10 is their review.
 
@@ -152,6 +156,9 @@ node after step 2, the catalog tree included, puts the database entry with its u
 is an ordinary put: it copies the path to the tree's leftmost leaf and nothing else, so it deletes
 nothing, moves no entry between leaves, and the leaf is written with the bytes it had. It replaces
 "a commit with no dirty tree node rewrites the catalog" (format.md *Deferral*).
+
+A page client's commit takes the same put, whatever its owner's `synchronous` setting (§13.1): its
+commit delta must list at least one page.
 
 The catalog-keep rule and the per-process `cat` state (format.md *Deferral*) are deleted. A process
 that loads a generation no longer rewrites the catalog on its next commit, because the committed
@@ -305,15 +312,20 @@ Each step is testable on its own:
 2. The byte specification in format.md and encrypted.md, the version bump, the Ruby reference and
    the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
    and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
-   **Done 2026-11-28: format.md (§11), encrypted.md (§11.4) and the design docs that described
-   the chain (§11.3).** Still to do in this step: the Ruby reference and the goldens (with
-   format.md's *Fixtures* table); the corpus entry.
+   **Done 2026-11-28: format.md (§11), encrypted.md (§11.4), the design docs that described the
+   chain (§11.3), and the Ruby reference and the goldens (§11.5).** Still to do in this step: the
+   corpus entry for the stricter repair exemption, which needs a core that implements it.
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
-   mixed-core process corpus.
+   mixed-core process corpus. **Go (§11.7) and Rust (§13) are done: v56 is their only format, and
+   the mixed-core corpora pass for the two.** TypeScript is left.
 4. Grow the simulator's generator with DDL and `ANALYZE` histories that split and merge catalog
    leaves ([simulation-testing.md](simulation-testing.md)).
 
 ## 9. The Go prototype (2026-11-21)
+
+*This section is the record of the prototype. Its switch and the chain code beside it were removed
+on 2026-11-28, when v56 became the Go core's only format (§11.7); read "on with the switch" below as
+history.*
 
 `impl/go/catalog_tree.go`, on with `JED_CATALOG_TREE=1`. It shares `format_version` with the chain
 layout, so a file written with the switch on opens only with it on. With the switch off the core is
@@ -576,20 +588,14 @@ format.md is the contract.
    included, and no GiST page. §3.3 said "no tree has a dirty node".
 7. **`page_type 1` and the `continued` flag are retired, not reused**: either is `XX001`.
 
-### 11.2 Where the prototype differs from v56
+### 11.2 Where the prototype differed from v56
 
-The prototype was built to measure the design and keeps the v55 decoders. It differs from the
-specification in bytes, not in which pages a commit writes:
-
-- its bodies are whole v55 entries (kind byte and name included), a table definition carrying zero
-  roots and a zero row count;
-- its table state body has a `u16` index count before the index roots;
-- it does not reject a group above 7, a malformed key, or a summary whose `item_ordinal` is not 0,
-  and it checks the definition and state pairing by count and lookup only;
-- it shares `format_version` 55 with the chain layout, behind its switch.
-
-Its keys, groups, the database entry, the commit steps and their order, the catalog steps of
-*Deferral*, and (since §12.5) the rebuilt catalog tree of a from-scratch image are v56's.
+It no longer differs (§11.6, §11.7). When the specification was written the prototype kept whole
+v55 entries as bodies, wrote an index count in the table state body, carried the snapshot's catalog
+tree into a from-scratch image, made none of v56's key and flag checks, and sat behind a switch
+beside the chain code. All of that is gone. What is left of its shape: the loader gives each body
+back the fields its key carries and feeds the result to the entry loop the chain used, and its
+change detection and deferral pass are as §9 describes.
 
 ### 11.3 The design docs that described the chain (updated 2026-11-28)
 
@@ -622,8 +628,7 @@ prototype's log, a list of slices) is left as it was written.
 - **Left as written:** storage.md's and transactions.md's notes on format v2 and v7, the prototype
   and measurement sections of deferred-interior.md and incremental-reclaim.md, and views.md's list
   of slices. The frozen experiment cores' documents were not touched (CLAUDE.md §2).
-- **Still to do:** format.md's own *Fixtures* table, which describes the v55 goldens and says so,
-  goes with the goldens.
+- format.md's own *Fixtures* table was updated with the goldens (§11.5).
 
 One thing was tested while writing these: a page-identical backup of a file whose catalog tree has
 several levels and an entry on an overflow chain. The copy opens, passes the integrity check and
@@ -651,6 +656,126 @@ a catalog tree's nodes seal as any tree's. What changed:
 list of sealed page kinds, pointer binding); they are updated with it. The simulator's `catalog`
 and `catalog_next` replay kinds are harness terms, not bytes: the prototype's classifier already
 calls the tree's root `catalog` and has no `catalog_next` page (§9.5).
+
+### 11.5 The Ruby reference and the goldens (2026-11-28)
+
+[verify.rb](../fileformat/verify.rb) and its image checker
+([integrity.rb](../fileformat/integrity.rb)) write and read v56, and every fixture is regenerated:
+123 file-format goldens and 24 integrity fixtures.
+
+**What changed in the reference.** The catalog is built with the reference's existing table-tree
+code over a one-column pseudo-table, so it takes the split contract, the record planner and the
+overflow chains that the cores already agree with it on. New code is the key encoding, the body
+forms (each v55 entry without the fields its key carries), the table state entry, and a decoder
+that walks the tree, validates each key, pairs every definition with its state, and requires each
+body to be consumed whole. The reference also now rejects a set `page_flags` bit on any page
+(§12.7). The commit-history fixtures needed almost nothing: they are composed from from-scratch
+images, and a commit whose table root is retained now writes no catalog page where it used to keep
+the chain.
+
+**What the goldens now pin.** At 256-byte pages seventeen goldens have a catalog of more than one
+page. Seven are trees under an interior root (`statistics_terms_table.jed` has 112 entries on 13
+pages) and ten are a root leaf with a body on an overflow chain (`view_options_table.jed` has three
+overflow pages). `encrypted_catalog.jed` is redefined to keep an encrypted two-level catalog: 96 tables whose
+third column is named after the table, where it was 30 identical tables. The reason is worth
+knowing: a leaf stores equal values once (the dictionary region), so thirty identical definitions
+and thirty identical states took one page.
+
+**What they do not pin.** Every history fixture has a one-leaf catalog. No golden has a commit that
+retains a catalog interior, takes the catalog's fallback, moves a catalog node at the migration
+page, or makes the relaxed-batch put. Those are a function of commit history, which format.md leaves
+to the cores' own tests.
+
+**What it leaves broken, by design of the order chosen.** The reference is the only implementation
+of v56, so the goldens are pinned by it alone: its check is byte-exact regeneration and its own
+independent decode, not agreement with a core. Until the cores implement v56:
+
+- every core's golden and fixture tests fail. In Go, 23 tests fail with the switch off and 23 with
+  it on (22 that read fixtures, and the socket-path test), where 1 and 22 failed before. Rust and
+  TypeScript were not run; they read the same files;
+- the conformance corpus files that open a fixture fail in every core;
+- the cores' tests that build `encrypted_catalog.jed` build the old 30 tables;
+- the Ruby image check of a core-written file (`verify.rb --check-image`, which the simulator
+  runs) rejects v55 images;
+- the frozen experiment cores' fixture tests and Swift's fixture hashes are stale. They were not
+  touched (CLAUDE.md §2).
+
+§11.6 gives the goldens their second voice.
+
+### 11.6 The Go prototype at v56: the goldens cross-checked (2026-11-28)
+
+The Go prototype was brought to v56's bytes: bodies without the fields their keys carry, table
+definitions without roots, a state body without a count, `format_version` 56, the key checks of
+format.md *Catalog* (a group above 7, a malformed `name_key`, a suffix of the wrong length, a
+summary's `item_ordinal`), each body consumed whole, and `page_flags` rejected on every page. All
+of it is behind `JED_CATALOG_TREE=1`.
+
+With the switch on, the Go core and the Ruby reference now agree:
+
+| check | result |
+|---|---|
+| Go suite (it writes every golden and compares bytes, reads every golden, the encrypted goldens, the Ruby-written commit histories, the integrity fixtures) | 1 failure: the socket-path test that fails on this machine without the change |
+| conformance corpus, memory mode | 774 of 775 files; the one failure, `expr/float_underflow.test`, also fails with the switch off |
+| conformance corpus, disk mode | 687 of 688, the same file |
+| simulator, `sim.rb sweep --seeds 1..20 --profile all --cores go --check-images` | 440 traces pass every oracle, and the Ruby reference decoded all 17,390 crash and backup images the Go core wrote |
+
+- **No disagreement was found.** The first run after the change failed three tests, none a byte
+  difference between the two implementations: `TestEncryptedGoldenCatalog` built the fixture's old
+  30 tables, `TestStatisticsSemanticCorruptionRejected` patched a v55 byte pattern, and the
+  socket-path test. The first two are updated for v56.
+- **What the last row adds.** The goldens pin from-scratch images and one-leaf catalog histories
+  (§11.5). The simulator's images are incremental commits of the Go core: catalog interiors kept in
+  place, the relaxed-batch put, the migration rule, encrypted files, page clients. The Ruby
+  reference reads each one through the remap list, decodes every catalog entry and checks the live
+  page count against the pages it reached.
+- **With the switch off** the Go core is still v55 and 23 tests fail, the 22 that read fixtures and
+  the socket-path test. The frozen experiment cores were not touched.
+- **Not run:** Rust and TypeScript, the mixed-core page-service process corpus, the race detector
+  over the whole suite, `mise run ci`.
+
+
+### 11.7 v56 is the Go core's only format (2026-11-28)
+
+The switch is removed and the chain code with it. The Go core writes and reads the catalog tree,
+`format_version` 56, and nothing else.
+
+**What went.** `JED_CATALOG_TREE` and every branch it guarded; the chain's encoder, layout and
+sealing; the chain-reading half of the loader; the chain integrity check and its page type; the
+chain walks of backup and of the reachability rebuild; catalog keep and the committed chain the
+writer remembered; the catalog term of the live-page delta and the catalog page ids incremental
+reclamation carried; the page-count form of the repair exemption; and the delta check's
+root-listed rule. A table definition is encoded without roots and nothing else, and the row-count
+checks moved to the state entry's decoder. `JED_CATALOG_TREE_VERIFY=1` stays as a self-check for
+tests.
+
+**One real defect found by the removal.** `create` writes the first image and keeps running on the
+in-memory database. With the chain, the image's one catalog page was accounted for by a count the
+writer carried (the chain was rewritten whole, so its pages were orphaned whole). With the tree
+there is no such count, and the first commit after `create` built a new catalog tree beside the
+image's leaf without orphaning it: the live count ran one page high and the page leaked. It showed
+at once (the commit's live-count self-check panicked, and a page-identical backup failed its own
+count). The prototype had been hiding it behind the chain's bookkeeping. `create` now adopts the
+catalog tree its image wrote, so the first commit edits that tree and the orphan walk finds the
+leaf it replaces, as §3.3 says a commit should.
+
+**Verification**, Go core, no switch:
+
+| check | result |
+|---|---|
+| Go suite, and again with `JED_CATALOG_TREE_VERIFY=1` | 1 failure: the socket-path test that fails on this machine without the change |
+| conformance corpus | memory 774 of 775 files, disk 687 of 688; the failure is `expr/float_underflow.test`, which fails on this machine without the change |
+| simulator, `sim.rb sweep --seeds 1..20 --profile all --cores go --check-images` | 440 traces pass; the Ruby reference decoded all 17,390 crash and backup images |
+| race detector | the catalog, truncation, storage-limit, page-service, backup, compaction, rekey, encrypted-golden and remap tests, with no report |
+| `mise run verify` | all spec checks pass |
+
+The analyzed schema of §9.2 is 140 catalog tree nodes with v56's bodies, where the prototype's
+whole-entry bodies made 186; a single-row commit there is 116 to 184 µs and 24 to 32 KiB.
+
+**Not done.** Rust and TypeScript (§8 step 3): until they land, the differential set is split, the
+mixed-core page-service process corpus cannot pass, and `mise run ci` is red. The frozen
+experiment cores were not touched. The corpus entry for the stricter repair exemption (§10.3) is
+still to write. (Rust landed the same day, §13. The page-service corpora were not run in this
+step, and §13.1 and §13.2 are what they found once there were two cores to pair.)
 
 ## 12. Review of §11.1's seven choices (2026-11-28)
 
@@ -731,6 +856,96 @@ bit `XX001` on every page type. Through v55 the Go core checks that byte on cata
 (`impl/go/format.go`, the chain loader, and the integrity check); on a leaf, interior, overflow or
 free-list page it is written zero and not read. So v56 adds a check on every page read. It matches
 how the format treats its other reserved bits, and it costs one comparison, but it is a new rule,
-each core and the Ruby reference must implement it, and format.md now says it is new. The prototype
-does not make the check.
+each core and the Ruby reference must implement it, and format.md now says it is new. The Ruby
+reference and the Go prototype make the check since §11.5 and §11.6.
 
+## 13. The Rust core (2026-11-28)
+
+v56 is the Rust core's only format. `impl/rust/src/catalog_tree.rs` mirrors the Go core's
+`catalog_tree.go`; the chain's encoder, layout, loader, integrity check, catalog keep and
+bookkeeping are removed as in §11.7.
+
+**Where Rust differs from Go inside.** None of it reaches the file.
+
+- *Finding the changed entries.* Go's catalog objects are pointers and its sync compares them by
+  identity. Rust's snapshot holds each catalog map behind a shared pointer and the objects by value,
+  so the sync skips a map the snapshot has not replaced, and compares the objects of a replaced map
+  by value (a view, which has no equality, is encoded and compared with the tree). A column's
+  statistics became a shared, never-mutated fact so that a changed column is found by identity,
+  and marking a table's statistics stale now replaces only the facts that were fresh. Which entries
+  are put is the same function of the two catalogs (format.md *Catalog*, *Commit*).
+- *The budget precheck.* A commit's plan edits the snapshot's catalog tree. The precheck of a
+  multi-root commit plans on a copy of the snapshot, releases the page ids, and discards the copy;
+  the commit then plans the same edits again.
+- *The integrity check* decodes each catalog node from the bytes it has just read and leaves it out
+  of the pool (§13.3).
+
+### 13.1 A page client's commit writes a page
+
+Through v55 every commit rewrote the catalog chain, so a page client's delta always listed a page,
+and the owner's check rejects a delta whose manifest lists none
+([../pageservice/README.md](../pageservice/README.md) §3.5 check A). With the tree, a commit that
+changes no byte of any page writes nothing: `setval` to the value a sequence already has,
+`ALTER TABLE … ADD COLUMN IF NOT EXISTS` of a column that exists, `ANALYZE` that finds the same
+facts. Run through a client, seven corpus files failed with `08P01` on such statements, in both
+cores.
+
+**Rule.** A page client's commit, like a relaxed one, puts the database entry unchanged when it has
+no tree page to write (format.md *Catalog*, *Commit* step 2). The alternative was to let a delta
+list no page. It was not taken: a relaxed owner applying such a delta would have a commit with an
+empty pending set, which is the case the relaxed-batch put exists to prevent, so the client would
+need the put anyway whenever its owner is relaxed.
+
+### 13.2 A page client keeps no free page the file does not list
+
+A commit whose free list comes to one page writes no chain and keeps the page in memory
+([incremental-reclaim.md](incremental-reclaim.md) §3.5). A page client that did so then reused the
+page in its next commit, and its owner, which reads the free list from the file, rejected the page
+as not granted (`attachment_service.process.toml`, all four Go and Rust pairings). The rule is
+older than v56, and nothing in it mentions the catalog; v56 changed which pages a commit takes, and
+the scenario now leaves a client with a one-page list where v55 never did.
+
+**Rule.** After its commit a client's free list is the one the file holds
+([../pageservice/README.md](../pageservice/README.md) §6.4). The dropped page is unlisted until the
+owner's next rebuild, like the orphans of a client's commit.
+
+`storage_limit.process.toml` pins the page count of a file an owner and a client wrote in turn. It
+was 36 and is 32. Through v55 the owner could not orphan the catalog chain page of a commit it had
+not planned and leaked it until a rebuild; the catalog tree's replaced nodes are found by the
+owner's orphan walk, so those pages are listed.
+
+### 13.3 The catalog's pages are read on every integrity check
+
+The check serves a leaf already in the buffer pool from the pool
+([integrity-check.md](integrity-check.md) §5.1). The chain's pages were never in it, so the check
+always read them, and a catalog page damaged under an open handle was found (the live-only kinds'
+test). A catalog tree leaf can be in the pool. The Rust check therefore reads every catalog node
+from the device and decodes it from those bytes; the Go check reads every page it visits already.
+integrity-check.md §5.1 states the exception.
+
+### 13.4 Verification
+
+Both cores, after the two rules of §13.1 and §13.2 went into both:
+
+| check | result |
+|---|---|
+| Rust suite, and again with `JED_CATALOG_TREE_VERIFY=1` | 1,181 pass, none fail |
+| Rust golden, encrypted-golden and integrity-fixture tests | every v56 fixture written and read byte for byte |
+| Rust conformance corpus | memory 775 of 775 files, disk 688 of 688 |
+| Go suite | 1 failure: the socket-path test that fails on this machine without the change |
+| simulator, `sim.rb sweep --seeds 1..20 --profile all --cores go,rust --check-images` | 440 traces pass and agree across the two cores; the Ruby reference decoded all 17,390 crash and backup images |
+| corpus through a page client: Rust client of a Go owner, Go client of a Rust owner | 688 of 688; 687 of 688, the failure `expr/float_underflow.test`, which fails on this machine without the change |
+| real-process corpus, `JED_PROCESS_CORES=rust,go` | all 124 scenario pairings pass |
+| the scenario of `catalog_tree_defers_and_migrates` (60 analyzed tables, an overflow body, 900 commits, a drop and a truncation) run on both cores | the two 3.2 MB files are byte-identical, and so are their page-identical backups |
+| `cargo fmt --check`, `mise run lint:rust` | clean |
+
+The five tests of `impl/go/catalog_tree_test.go` are ported (`catalog_tree_tests.rs`, and the two
+unit tests in `catalog_tree.rs`).
+
+**Not done.** TypeScript (§8 step 3): until it lands the differential set is split, the pairings
+with Node cannot pass, and `mise run ci` is red. The frozen experiment cores were not touched. The
+corpus entry for the stricter repair exemption (§10.3) is still to write. The simulator's generator
+does not yet issue a commit that changes no page through a page client (§8 step 4), which is how
+§13.1 escaped it; the corpus run through a client covers the case. The Rust core checks that a
+client's delta lists the free-list head and the Go core does not (README §3.5 requires it); that
+difference is older than v56 and was left alone.

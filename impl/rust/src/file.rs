@@ -408,7 +408,8 @@ impl Engine {
         };
         db.page_size = opts.page_size;
         db.committed.txid = 1; // the initial empty image is committed as txid 1
-        db.write_full_image(files, opts.no_sync, codec.as_deref())?; // lay down the from-scratch image; later commits are incremental
+        // Lay down the from-scratch image; later commits are incremental.
+        let meta = db.write_full_image(files, opts.no_sync, codec.as_deref())?;
         // Adopt the just-written file as the open pager + buffer pool, so later commits write through
         // the seam without re-opening (spec/design/pager.md). Tables built in this session bind this
         // pager at creation (`Snapshot::store_paging`), so their committed leaves demote at each
@@ -423,6 +424,24 @@ impl Engine {
         pager.set_floor_slot((db.committed.txid & 1) as u32);
         let paging = SharedPaging::with_codec(pager, cache_budget(DEFAULT_CACHE_BYTES), codec);
         db.committed.set_store_paging(paging.clone());
+        // The image's catalog tree (one leaf holding the database entry) is the database's from here
+        // on: the first commit edits it, and the leaf that commit replaces is found by the orphan
+        // walk like any tree's node (format.md *Catalog*, *Commit*).
+        let mt = crate::format::parse_meta(&meta).ok_or_else(|| {
+            EngineError::new(
+                SqlState::DataCorrupted,
+                "the image create wrote has no valid meta",
+            )
+        })?;
+        let loaded = crate::format::load_catalog_tree(
+            &paging,
+            crate::format::PageRef {
+                page: mt.root_page,
+                tag: mt.root_tag,
+            },
+            &crate::format::RemapState::default(),
+        )?;
+        db.committed.adopt_catalog_tree(loaded);
         db.paging = Some(paging);
         Ok(db)
     }
@@ -555,34 +574,29 @@ impl Engine {
     /// spec/fileformat/format.md) durably via temp-file + rename, and record the on-disk page
     /// high-water. Used by `create` to establish a fresh file with both meta slots seeded; every later
     /// commit is incremental (`persist`).
+    /// Returns the image's meta page, from which `create_via` reads the catalog tree's root.
     fn write_full_image(
         &mut self,
         files: &dyn FileHost,
         no_sync: bool,
         codec: Option<&crate::crypto::PageCodec>,
-    ) -> Result<()> {
+    ) -> Result<Vec<u8>> {
         let path = self.path.clone().expect("write_full_image requires a path");
         let bytes = self
             .committed
             .to_image_sealed(self.page_size, self.committed.txid, codec)?;
         write_atomic(files, &path, &bytes, no_sync)?;
         self.page_count = (bytes.len() / self.page_size as usize) as u32;
-        // `create` writes an empty database: every body page is live, and every one is a catalog page.
+        // `create` writes an empty database: every body page is live (the catalog tree's one leaf).
         debug_assert_eq!(self.committed.stores_iter().count(), 0);
         let first_body = crate::format::Cap::of(self.page_size, codec.is_some()).first_body();
         let body = self.page_count - first_body;
         self.live = crate::format::LiveCount {
             live: body,
-            catalog: body,
             gist: 0,
         };
-        // Every body page of the fresh image is a catalog page, which the first commit orphans
-        // (incremental-reclaim.md §3.1).
-        self.incr = Some(crate::incr_reclaim::IncrState::fresh(
-            first_body,
-            self.page_count,
-        ));
-        Ok(())
+        self.incr = Some(crate::incr_reclaim::IncrState::fresh());
+        Ok(bytes[..self.page_size as usize].to_vec())
     }
 
     /// Durably publish `snap` to the backing file via an **incremental** copy-on-write commit
@@ -591,7 +605,7 @@ impl Engine {
     /// meta slot, then sync once. Recovery validates the complete commit before selecting it.
     /// All prior commit dependencies remain protected by the persisted free list until this
     /// commit succeeds. On any incomplete commit, further writes require closing and reopening.
-    pub(crate) fn persist(&mut self, snap: &Snapshot) -> Result<()> {
+    pub(crate) fn persist(&mut self, snap: &mut Snapshot) -> Result<()> {
         // An in-memory database has no paging context — a no-op success (the committed swap happens
         // in `commit_tx` after this returns Ok). Compute the dirty-page set + meta before locking the
         // pager (so `self.free_pages`/`page_size`/`page_count` are read first).
@@ -605,6 +619,9 @@ impl Engine {
         // reuse is always safe (transactions.md §8): the shared-core path is the one that gates reuse.
         let write =
             snap.incremental_image(self.page_size, self.page_count, &free, true, Some(&*paging))?;
+        // A bare engine plans a commit once, so the fact is spent (`Snapshot::cat_grew`).
+        snap.cat_grew = false;
+        let snap = &*snap;
         // The live-page count this commit publishes (spec/design/memory.md §8.7): `self.committed`
         // is still the previous snapshot here. A file commit reclaims incrementally
         // (incremental-reclaim.md): it lists the B-tree and overflow pages it orphans, and a bare

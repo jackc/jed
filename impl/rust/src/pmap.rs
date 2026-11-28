@@ -353,6 +353,13 @@ impl Node {
         Node::new_interior(keys, children)
     }
 
+    /// A dirty interior copy of `from` with these children and `from`'s separators, inheriting its
+    /// origin: the copy the catalog tree's migration makes of each ancestor of the node it moves
+    /// (format.rs `catalog_tree::cat_migrate`).
+    pub(crate) fn copy_with_children(from: &Node, children: Vec<Child>) -> Arc<Node> {
+        Arc::new(Node::copy_interior(from, from.keys.clone(), children, true))
+    }
+
     /// The bare dirty interior behind [`Node::new_interior`], for a caller that edits it before
     /// sharing it (the delete path-copy rebalances the rebuilt parent in place).
     fn interior(keys: Vec<Vec<u8>>, children: Vec<Child>) -> Node {

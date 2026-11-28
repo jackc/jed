@@ -23,7 +23,7 @@ const (
 	IntegrityManifestPageMismatch IntegrityKind = "manifest_page_mismatch"
 	// IntegrityCatalogPageCorrupt means a catalog page fails verification or does not decode.
 	IntegrityCatalogPageCorrupt IntegrityKind = "catalog_page_corrupt"
-	// IntegrityCatalogMismatch means the stored catalog chain is not the encoding of the snapshot's
+	// IntegrityCatalogMismatch means the stored catalog is not the encoding of the snapshot's
 	// catalog.
 	IntegrityCatalogMismatch IntegrityKind = "catalog_mismatch"
 	// IntegritySequenceOutOfRange means a sequence's current value lies outside its minimum and

@@ -163,6 +163,21 @@ func createVia(files fileHost, path string, opts databaseOptions) (*engine, erro
 	p.codec = codec
 	db.paging = newSharedPaging(p, cacheBudget(defaultCacheBytes))
 	db.committed.storePaging = db.paging
+	// The image's catalog tree (one leaf holding the database entry) is the database's from here on:
+	// the first commit edits it, and the leaf that commit replaces is found by the orphan walk like
+	// any tree's node (format.md *Catalog*, *Commit*).
+	mt, ok := parseMeta(db.createdMeta)
+	db.createdMeta = nil
+	if !ok {
+		_ = store.close()
+		return nil, newError(DataCorrupted, "the image create wrote has no valid meta")
+	}
+	loaded, err := loadCatalogTree(db.paging, pageRef{page: mt.rootPage, tag: mt.rootTag}, nil)
+	if err != nil {
+		_ = store.close()
+		return nil, err
+	}
+	db.committed.adoptCatalogTree(loaded)
 	return db, nil
 }
 
@@ -344,15 +359,12 @@ func (db *engine) writeFullImage(files fileHost, noSync bool, codec *pageCodec) 
 		return err
 	}
 	db.pageCount = uint32(len(bytes) / int(db.pageSize))
-	// create writes an empty database: every body page is live, and every one is a catalog page.
+	db.createdMeta = append([]byte(nil), bytes[:db.pageSize]...) // createVia reads the catalog root from it
+	// create writes an empty database: every body page is live (the catalog tree's one leaf).
 	body := db.pageCount - capOf(db.pageSize, codec != nil).firstBody()
-	db.live = liveCount{live: body, catalog: body}
-	if incrOn() { // every body page of a fresh image is a catalog page
-		in := &incrState{known: true}
-		for p := capOf(db.pageSize, codec != nil).firstBody(); p < db.pageCount; p++ {
-			in.catalog = append(in.catalog, p)
-		}
-		db.incr = in
+	db.live = liveCount{live: body}
+	if incrOn() {
+		db.incr = &incrState{known: true}
 	}
 	return nil
 }

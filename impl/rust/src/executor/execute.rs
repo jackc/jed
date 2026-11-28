@@ -979,7 +979,7 @@ impl Engine {
             // Published writes are no longer pending (memory.md §7).
             self.commit_stages_rows = working.staged_bytes() != 0;
             working.clear_staged();
-            self.persist(&working)?; // no-op for an in-memory database
+            self.persist(&mut working)?; // no-op for an in-memory database
             self.committed = working;
         }
         // Adopt the staged temp commit's page accounting and run within-session compaction relative to

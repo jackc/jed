@@ -444,6 +444,32 @@ impl TableStore {
         Ok(removed)
     }
 
+    /// Put `row` at `key` without staging it: an edit of the catalog tree, which a commit makes
+    /// while it plans and which is no transaction's pending write (format.rs `catalog_tree`).
+    pub(crate) fn put_unstaged(&mut self, key: Vec<u8>, row: Row) -> Result<()> {
+        let (w, _) = self.weight(&key, &row);
+        let src = make_src(&self.paging, &self.shape);
+        let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
+        let _memo = self.lend_memo();
+        self.rows.put(key, row, w, self.cap, &self.shape, src_ref)?;
+        Ok(())
+    }
+
+    /// Delete `key` without touching the staged bytes ([`put_unstaged`](Self::put_unstaged)).
+    pub(crate) fn delete_unstaged(&mut self, key: &[u8]) -> Result<()> {
+        let src = make_src(&self.paging, &self.shape);
+        let src_ref = src.as_ref().map(|s| s as &dyn LeafSource);
+        let _memo = self.lend_memo();
+        self.rows.delete(key, self.cap, &self.shape, src_ref)?;
+        Ok(())
+    }
+
+    /// Replace the tree's root with a node holding the same entries (the catalog tree's migration
+    /// copies a path of interiors). The row count is unchanged.
+    pub(crate) fn replace_tree_root(&mut self, root: Arc<Node>) {
+        self.rows.replace_root(root);
+    }
+
     /// Look up a row by its exact encoded key. Returns an **owned** row — under demand paging the
     /// holding leaf may live only in the buffer pool (spec/design/pager.md §4, [`PMap::get`]).
     pub fn get(&self, key: &[u8]) -> Result<Option<Row>> {

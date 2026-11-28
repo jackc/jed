@@ -183,8 +183,10 @@ fn encrypted_index_table() {
 
 #[test]
 fn encrypted_catalog() {
-    let sql: Vec<String> = (0..30)
-        .map(|i| format!("CREATE TABLE t{i:02} (id i32 PRIMARY KEY, a text, b i64)"))
+    // Format v56: 96 tables, the third column named after its table so that no two definitions
+    // are equal and the catalog tree has an interior root (spec/fileformat/format.md *Fixtures*).
+    let sql: Vec<String> = (0..96)
+        .map(|i| format!("CREATE TABLE t{i:02} (id i32 PRIMARY KEY, a text, b{i:02} i64)"))
         .collect();
     check("encrypted_catalog.jed", &sql, "SELECT count(*) FROM t29");
 }

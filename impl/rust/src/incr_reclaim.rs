@@ -27,11 +27,11 @@ use crate::format::{CommitPlan, IncrementalWrite};
 /// until the leak-triggered rebuild.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct IncrState {
-    /// Whether `catalog`, `gist` and `manifest` name the committed state's catalog chain, GiST
-    /// R-tree pages and manifest-overflow pages. A page client's commit leaves them unknown (the
-    /// owner did not plan it); the next owner commit then leaks them.
+    /// Whether `gist` and `manifest` name the committed state's GiST R-tree pages and
+    /// manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's
+    /// commit leaves them unknown (the owner did not plan it); the next owner commit then leaks
+    /// them.
     pub(crate) known: bool,
-    pub(crate) catalog: Vec<u32>,
     pub(crate) gist: Vec<u32>,
     pub(crate) manifest: Vec<u32>,
     /// How many manifest-overflow pages the committed meta names (known or not).
@@ -72,12 +72,10 @@ pub(crate) fn leak_due(leaked: i64, live: u32) -> bool {
 }
 
 impl IncrState {
-    /// The state of a freshly created file: every body page `[first_body, page_count)` of the
-    /// from-scratch image is a catalog page.
-    pub(crate) fn fresh(first_body: u32, page_count: u32) -> IncrState {
+    /// The state of a freshly created file: its image holds no GiST or manifest-overflow page.
+    pub(crate) fn fresh() -> IncrState {
         IncrState {
             known: true,
-            catalog: (first_body..page_count).collect(),
             ..IncrState::default()
         }
     }
@@ -141,11 +139,6 @@ impl IncrState {
     ) -> (Vec<u32>, Vec<u32>) {
         let mut all = self.tree.clone();
         if self.known {
-            // The previous catalog chain is orphaned whole unless this commit kept it unrewritten
-            // (deferred-interior.md §9.1).
-            if !write.catalog_kept {
-                all.extend_from_slice(&self.catalog);
-            }
             all.extend_from_slice(&self.gist);
             all.extend_from_slice(&self.manifest);
         }
@@ -215,9 +208,6 @@ impl IncrState {
         if plan.page_count < page_count {
             trim_gens(&mut self.gens, plan.page_count);
         }
-        if !write.catalog_kept {
-            self.catalog = write.catalog_ids.clone();
-        }
         self.gist = write.gist_ids.clone();
         self.manifest = plan.manifest.iter().map(|(index, _)| *index).collect();
         self.manifest_count = self.manifest.len() as u32;
@@ -246,7 +236,6 @@ impl IncrState {
         }
         self.gens = gens;
         self.known = false;
-        self.catalog.clear();
         self.gist.clear();
         self.manifest.clear();
         self.manifest_count = manifest_pages;

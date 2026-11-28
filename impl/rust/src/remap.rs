@@ -196,14 +196,6 @@ impl RemapState {
     }
 }
 
-/// The committed catalog chain, kept so a commit whose catalog bytes are unchanged does not rewrite
-/// it (§9.1 scope).
-#[derive(Clone, Debug)]
-pub(crate) struct CatState {
-    pub(crate) payloads: Vec<Vec<u8>>,
-    pub(crate) root: PageRef,
-}
-
 /// One commit's deferral state, decided before allocation (§9.4).
 pub(crate) struct DeferCtx {
     /// The entry set this commit publishes: the committed list minus every entry whose parent the
@@ -217,6 +209,11 @@ pub(crate) struct DeferCtx {
     /// The page that blocks trailing truncation, which this commit moves down (§9.6; 0: none).
     pub(crate) migrate: u32,
     pub(crate) capacity: usize,
+    /// The catalog tree is planned after the other trees are allocated (`plan_catalog`; format.md
+    /// *Deferral* steps 5 to 7). `cat_prev` is the committed catalog tree's root and `e0_parents`
+    /// the committed list's parents, for its drop rule.
+    pub(crate) cat_prev: Option<Arc<Node>>,
+    pub(crate) e0_parents: HashSet<u32>,
 }
 
 /// §9.6: the top page of the file when it is not free and some lower page is free, else 0.
@@ -244,7 +241,7 @@ fn retainable(n: &Node, migrate: u32) -> bool {
 /// Decide retention under `n` without allocating, recording what serialization will: the clean pages
 /// it keeps, the interiors that keep their page, and the `(parent, slot)` of each moved child of a
 /// retained interior. Reports whether `n` gets a fresh page.
-fn plan_node(
+pub(super) fn plan_node(
     n: &Node,
     migrate: u32,
     kept: &mut HashSet<u32>,
@@ -283,7 +280,12 @@ fn plan_node(
 /// Walk the previous snapshot's subtree under `n` as the live-page delta's orphan walk does
 /// (`orphaned_node_pages`), skipping every subtree the new snapshot keeps, and record each interior it
 /// reaches that keys an entry: the parents this commit retires or retains.
-fn visit_retired(n: &Node, kept: &HashSet<u32>, parents: &HashSet<u32>, out: &mut HashSet<u32>) {
+pub(super) fn visit_retired(
+    n: &Node,
+    kept: &HashSet<u32>,
+    parents: &HashSet<u32>,
+    out: &mut HashSet<u32>,
+) {
     let page = n.page_ref().page;
     if page == 0 || kept.contains(&page) || n.children.is_empty() {
         return;
@@ -321,7 +323,8 @@ pub(crate) fn plan_deferral(
         let prev = prev?;
         let parents = e0.parents();
         let mut reached = HashSet::new();
-        for st in prev.stores_iter() {
+        // The catalog tree's drop rule runs in `plan_catalog`.
+        for st in prev.table_stores_iter() {
             if let Some(root) = st.tree_root() {
                 visit_retired(root, &kept, &parents, &mut reached);
             }
@@ -348,6 +351,14 @@ pub(crate) fn plan_deferral(
         retained_ids: Vec::new(),
         migrate,
         capacity,
+        cat_prev: prev
+            .and_then(|p| p.cat_store())
+            .and_then(|st| st.tree_root().cloned()),
+        e0_parents: if prev.is_some() {
+            e0.parents()
+        } else {
+            HashSet::new()
+        },
     })
 }
 

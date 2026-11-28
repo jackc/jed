@@ -1717,19 +1717,31 @@ func TestSerializeIsDeterministic(t *testing.T) {
 
 func TestStatisticsSemanticCorruptionRejected(t *testing.T) {
 	image := fixture(t, "statistics_table.jed")
-	// kind=4, summary=0, name="fresh", column=0, flags=distribution. Keep the page checksum valid so
-	// the reserved flag is rejected by the statistics decoder rather than the CRC guard.
-	pattern := []byte{4, 0, 0, 5, 'f', 'r', 'e', 's', 'h', 0, 0, 2}
+	// The fresh table's column-0 summary: its key carries its kind, table and column, and its body
+	// leads with the flags byte (distribution alone), then the four i64 counts. The body is found as
+	// this core encodes it. Keep the page checksum valid so the reserved flag is rejected by the
+	// statistics decoder rather than the CRC guard.
+	loaded, err := loadEngine(append([]byte(nil), image...), NewEnvironment())
+	if err != nil {
+		t.Fatalf("load statistics_table.jed: %v", err)
+	}
+	snap := loaded.committed
+	entries := statisticsColumnEntries(snap, sortedColumnStatistics{table: "fresh", column: 0, statistics: snap.statistics["fresh"][0]})
+	pattern := catStatsBody(entries[0])
+	if pattern[0] != 2 {
+		t.Fatalf("the summary's flags byte is %#x, want distribution alone", pattern[0])
+	}
+	pattern = pattern[:1+32]
 	if bytes.Count(image, pattern) != 1 {
 		t.Fatal("expected one statistics summary pattern")
 	}
-	flags := bytes.Index(image, pattern) + len(pattern) - 1
+	flags := bytes.Index(image, pattern)
 	image[flags] = 0x80
 	pageStart := flags / goldenPageSize * goldenPageSize
 	covered := append([]byte(nil), image[pageStart:pageStart+12]...)
 	covered = append(covered, image[pageStart+16:pageStart+goldenPageSize]...)
 	binary.BigEndian.PutUint32(image[pageStart+12:pageStart+16], crc32IEEE(covered))
-	_, err := loadEngine(image, NewEnvironment())
+	_, err = loadEngine(image, NewEnvironment())
 	if err == nil || err.(*EngineError).Code() != "XX001" {
 		t.Fatalf("reserved statistics flag: want XX001, got %v", err)
 	}
@@ -1988,23 +2000,32 @@ func TestPersistedRowCountTracksDMLAndRollback(t *testing.T) {
 }
 
 func TestTableRowCountInvariantsAreRejected(t *testing.T) {
-	valid := tableEntryBytes(&catTable{Name: "t"}, plainRef(2), nil, 3, plainCap(8192), symChainRef{})
+	// A table state entry's body: root_data_page u32, then row_count i64 (format.md *Table state
+	// entry*).
+	valid := catStateBody(plainRef(2), 3, nil, plainCap(8192))
+	if st, err := decodeCatState(valid, plainCap(8192)); err != nil || st.rowCount != 3 || st.root.page != 2 {
+		t.Fatalf("a valid state body: %+v, %v", st, err)
+	}
 
 	rootWithZeroCount := append([]byte(nil), valid...)
-	binary.BigEndian.PutUint64(rootWithZeroCount[len(rootWithZeroCount)-8:], 0)
-	var count int64
-	if _, _, _, err := decodeTableEntry(rootWithZeroCount, new(int), &count, plainCap(8192)); err == nil {
+	binary.BigEndian.PutUint64(rootWithZeroCount[4:], 0)
+	if _, err := decodeCatState(rootWithZeroCount, plainCap(8192)); err == nil {
 		t.Fatal("expected root/nonzero-count mismatch to be rejected")
 	} else if ee, ok := err.(*EngineError); !ok || ee.Code() != "XX001" {
 		t.Fatalf("expected XX001, got %v", err)
 	}
 
 	negativeCount := append([]byte(nil), valid...)
-	binary.BigEndian.PutUint64(negativeCount[len(negativeCount)-8:], ^uint64(0))
-	if _, _, _, err := decodeTableEntry(negativeCount, new(int), &count, plainCap(8192)); err == nil {
+	binary.BigEndian.PutUint64(negativeCount[4:], ^uint64(0))
+	if _, err := decodeCatState(negativeCount, plainCap(8192)); err == nil {
 		t.Fatal("expected negative row count to be rejected")
 	} else if ee, ok := err.(*EngineError); !ok || ee.Code() != "XX001" {
 		t.Fatalf("expected XX001, got %v", err)
+	}
+
+	// A body that ends inside an index root has the wrong length.
+	if _, err := decodeCatState(append(append([]byte(nil), valid...), 0, 0), plainCap(8192)); err == nil {
+		t.Fatal("expected a state body of the wrong length to be rejected")
 	}
 }
 

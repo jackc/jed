@@ -27,7 +27,13 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 55 # v55: stored generated columns — column flags bit7 is_generated, always with bit3, the
+VERSION = 56 # v56: the catalog is a B+tree (format.md *Catalog*, catalog-tree.md) — one more table-shaped
+# tree rooted at the meta's root_page, its records the catalog's entries keyed group ‖ name_key ‖ suffix,
+# each body the v55 entry without the fields its key carries; a table's roots and row count live in a
+# table state entry of their own; one database entry is always present; page_type 1 and the `continued`
+# flag are retired, and a set page_flags bit is XX001 on every page. A from-scratch image builds the
+# catalog tree by putting every entry in ascending key order into an empty tree.
+# v55: stored generated columns — column flags bit7 is_generated, always with bit3, the
 # generation expression in the expr-text slot (format.md, generated-columns.md §6). v54: a base-plus-offsets region may store up to 16 values whole as exceptions (region kind 6,
 # format.md "Leaf node"; leaf-write-cost.md §8–§9). v53: deferred interior pages, narrow commit-manifest entries and the page stamp (format.md
 # "Version scope", deferred-interior.md §9, manifest-crc32.md). v52: the compact leaf (format.md "Leaf node", leaf-structural.md) — a leaf payload leads with a
@@ -187,7 +193,7 @@ VERSION = 55 # v55: stored generated columns — column flags bit7 is_generated,
 PAGE_HEADER = 16 # v7: the 12-byte v6 header (page_type/item_count/next_page) + a 4-byte per-page crc32 at offset 12
 ROOT_PAGE = 2  # the catalog root of a *fresh empty* db; relocatable thereafter (meta.root_page)
 TXID = 1
-PAGE_CATALOG = 1
+PAGE_CATALOG = 1 # retired in v56 (through v55 a catalog chain page); reading one is XX001
 PAGE_LEAF = 2
 PAGE_INTERIOR = 3
 PAGE_OVERFLOW = 4 # an out-of-line value slab, chained by next_page (large-values.md §12)
@@ -384,7 +390,7 @@ def seal_body(index, type, count, nxt, payload, flags: 0)
   body[2, 2] = [stamp_of($stamp_txid)].pack("n") # v53: the page stamp, sealed with the page
   body[4, 4] = u32(count)
   body[8, 4] = u32(nxt)
-  lead = [PAGE_CATALOG, PAGE_OVERFLOW, 7].include?(type) ? tag_of(nxt) : "".b
+  lead = [PAGE_OVERFLOW, 7].include?(type) ? tag_of(nxt) : "".b
   content = lead + payload
   raise "page payload overflows its page" if content.bytesize > ps - RESERVE - PAGE_HEADER
 
@@ -2331,10 +2337,15 @@ ENC_INDEX_TABLE = {
   rows: (1..150).map { |a| [a, a * 3, rng(a, a + 5)] }
 }.freeze
 
-# `encrypted_catalog`: 30 empty tables t00 … t29 of (id i32 PRIMARY KEY, a text, b i64), whose
-# entries span three catalog pages, so the catalog chain is sealed last page first.
-ENC_CATALOG_TABLES = (0...30).map do |i|
-  { name: format("t%02d", i), columns: [col("id", "i32", pk: true), col("a", "text"), col("b", "i64")], rows: [] }
+# `encrypted_catalog`: 96 empty tables t00 … t95 of (id i32 PRIMARY KEY, a text, bNN i64), the third
+# column named after its table (b00 … b95) so that no two definitions are equal — equal bodies would
+# share one dictionary entry in a catalog leaf and the whole catalog would fit a page. The catalog
+# tree then has an interior root over several leaves (v56): its interior carries bound pointers, and
+# it is sealed post-order after the (empty) table trees. Through v55 this fixture was 30 identical
+# tables spanning three catalog chain pages, sealed last page first.
+ENC_CATALOG_TABLES = (0...96).map do |i|
+  { name: format("t%02d", i),
+    columns: [col("id", "i32", pk: true), col("a", "text"), col(format("b%02d", i), "i64")], rows: [] }
 end.freeze
 
 FIXTURES = ([
@@ -3136,8 +3147,8 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
 
     # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
     out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
-    out << ptr(index_roots[k])
-    # v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_root_page.
+    out << ptr(index_roots[k]) if index_roots # v56: the roots live in the table state entry
+    # v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_kind.
     out << u16(ix[:predicate].bytesize) << ix[:predicate].b if ix[:predicate]
     # v31: the host-function dependency list (extensibility.md §8.1) after the predicate — only when
     # bit2 is set. Already in ascending (name, arg-type codes) order (a fixture writes them sorted).
@@ -3183,12 +3194,100 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << u16(col) << [{ "&&" => 0, "=" => 1 }.fetch(op)].pack("C")
     end
   end
+  return out if root_data_page.nil? # v56: a table definition entry carries no state
+
   out << ptr(root_data_page)
   raise "row_count must fit nonnegative i64" unless row_count.between?(0, (1 << 63) - 1)
   raise "root_data_page/row_count invariant violated" unless root_data_page.zero? == row_count.zero?
 
   out << [row_count].pack("q>")
   out
+end
+
+# --- v56: the catalog tree (format.md *Catalog*) ----------------------------------------------------
+#
+# The catalog is a table-shaped B+tree: a record's key is the entry's key, used as it is, and its one
+# value column is the entry's body (a `bytea`, never NULL). The encoders above still build the v55
+# entry (name first); a v56 body is that entry without the fields its key carries.
+CAT_DATABASE = 0
+CAT_TYPE = 1
+CAT_SEQUENCE = 2
+CAT_COLLATION = 3
+CAT_TABLE = 4
+CAT_STATE = 5
+CAT_STATS = 6
+CAT_VIEW = 7
+CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
+
+# group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
+# (encoding.md §2.4); the database entry has neither a name nor a suffix.
+def cat_key(group, name = nil, suffix = "".b)
+  [group].pack("C") + (name ? enc_terminated(name.b) : "".b) + suffix
+end
+
+# A v55 entry that leads with `u16 name_len ‖ name`, without them.
+def strip_entry_name(entry) = entry.byteslice((2 + entry.unpack1("n"))..)
+
+# A table state entry's body: root_data_page, row_count, then one index_root_page per index of the
+# definition, in the definition's index order. No count: it is the definition's.
+def table_state_body(root_data_page, row_count, index_roots)
+  raise "row_count must fit nonnegative i64" unless row_count.between?(0, (1 << 63) - 1)
+  raise "root_data_page/row_count invariant violated" unless root_data_page.zero? == row_count.zero?
+
+  ptr(root_data_page) + [row_count].pack("q>") + index_roots.map { |r| ptr(r) }.join.b
+end
+
+# One v55 statistics entry (entry_kind 4, stats_kind, table name, column ordinal, then an item's
+# ordinal) as a v56 [key, body]: the key carries all of those, item_ordinal 0 for a summary.
+def statistics_record(entry)
+  kind = entry.getbyte(1)
+  nl = entry.byteslice(2, 2).unpack1("n")
+  name = entry.byteslice(4, nl)
+  pos = 4 + nl
+  column = entry.byteslice(pos, 2)
+  pos += 2
+  ordinal = u16(0)
+  unless kind.zero?
+    ordinal = entry.byteslice(pos, 2)
+    pos += 2
+  end
+  [cat_key(CAT_STATS, name, column + [kind].pack("C") + ordinal), entry.byteslice(pos..)]
+end
+
+# Every entry of a catalog as [key, body], in ascending key order. `tables` are in name order with
+# `root_data` / `index_roots` parallel to them. `forge: :drop_types` leaves the composite types out
+# (the malformed_missing_type forgery).
+def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil)
+  recs = [[cat_key(CAT_DATABASE), "".b]]
+  unless forge == :drop_types
+    types.each { |ct| recs << [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))] }
+  end
+  sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
+  collations.each do |c|
+    e = collation_entry_bytes(c) # flags, then the name
+    recs << [cat_key(CAT_COLLATION, c[:name]), e.byteslice(0, 1) + strip_entry_name(e.byteslice(1..))]
+  end
+  tables.each_with_index do |t, ti|
+    recs << [cat_key(CAT_TABLE, t[:name]), strip_entry_name(table_entry_bytes(t, nil, nil, nil))]
+    recs << [cat_key(CAT_STATE, t[:name]),
+             table_state_body(root_data[ti], t[:row_count] || t[:rows].length, index_roots[ti])]
+    statistics_entries(t).each { |e| recs << statistics_record(e) }
+  end
+  views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
+  recs.sort_by!(&:first)
+  recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
+  recs
+end
+
+# The catalog tree of a from-scratch image: every entry put in ascending key order into an empty tree
+# (format.md *Catalog*, "A from-scratch image"), serialized post-order from `next_index` like any
+# table's tree. Returns [root page, next free index].
+def serialize_catalog(records, next_index, cap, pages)
+  pairs = records.map do |key, body|
+    forms, comps, size = plan_record(CATALOG_TABLE, key, [body], cap)
+    [key, { key: key, row: [body], table: CATALOG_TABLE, forms: forms, comps: comps, size: size }]
+  end
+  serialize_tree(build_tree(pairs, cap), next_index, cap, pages)
 end
 
 # Serialize one table's v29 kind-4 column-statistics groups. The caller already emits tables in name
@@ -4115,6 +4214,7 @@ end
 # (the 8-byte rowid) or only fixed-width scalar key members. An index tree never has it.
 def tree_fixed_key?(table)
   return false unless table[:name]
+  return false if table[:catalog] # the catalog tree's keys are entry keys of many lengths
 
   pk_order(table).all? { |i| FIXED_KEY_TYPES.include?(table[:columns][i][:type]) }
 end
@@ -4582,36 +4682,6 @@ def emit_leaf_pax(recs, cap, alloc, pages)
   payload
 end
 
-# Lay catalog entries out on pages of capacity `cap` (format.md *Catalog*, v48): packed greedily,
-# each wholly on one page, except that an entry longer than `cap` starts a fresh page and spans as
-# many pages as it needs — the first with item_count 1, the rest 0, every page of the run but the
-# last flagged `continued` (header byte 1 bit0); the entry after it starts a fresh page.
-def catalog_layout(entries, cap)
-  out = []
-  cur = { count: 0, continued: false, payload: +"".b }
-  entries.each do |e|
-    if e.bytesize > cap
-      if cur[:count].positive?
-        out << cur
-        cur = { count: 0, continued: false, payload: +"".b }
-      end
-      chunks = (0...e.bytesize).step(cap).map { |o| e.byteslice(o, cap) }
-      chunks.each_with_index do |c, i|
-        out << { count: i.zero? ? 1 : 0, continued: i + 1 < chunks.size, payload: c.b }
-      end
-      next
-    end
-    if cur[:count].positive? && cur[:payload].bytesize + e.bytesize > cap
-      out << cur
-      cur = { count: 0, continued: false, payload: +"".b }
-    end
-    cur[:count] += 1
-    cur[:payload] << e
-  end
-  out << cur if cur[:count].positive? || out.empty?
-  out
-end
-
 def pack(sizes, cap)
   groups = []
   cur = []
@@ -4976,9 +5046,9 @@ end
 
 # A from-scratch image (format.md "Allocation & incremental commit"): the special case where
 # every node is dirty — data B-trees post-order (per table, name order) from page 2, then the
-# catalog chain, then both meta slots at txid 1.
+# catalog tree built from its entries (v56), then both meta slots at txid 1.
 def build_image(types, sequences, tables, page_size, collations = [], start_page: ROOT_PAGE, views: [],
-                encrypted: false, txid: TXID)
+                encrypted: false, txid: TXID, forge: nil)
   return build_encrypted_image(types, sequences, tables, page_size, collations, views, txid) if encrypted
 
   ps = page_size
@@ -5018,29 +5088,14 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
     end
   end
 
-  # Catalog entries are kind-tagged: composite-type entries (kind 1, name order) first, then
-  # sequence entries (kind 2, name order, v12), then collation snapshots (kind 3, name order, v17),
-  # then table entries (kind 0) — format.md.
-  cat_root = next_index
-  cat_entries = []
-  sorted_types.each { |ct| cat_entries << ("\x01".b + composite_type_entry_bytes(ct)) }
-  sorted_seqs.each { |s| cat_entries << ("\x02".b + sequence_entry_bytes(s)) }
-  sorted_colls.each { |c| cat_entries << ("\x03".b + collation_entry_bytes(c)) }
-  sorted.each_with_index do |t, ti|
-    cat_entries << ("\x00".b + table_entry_bytes(t, root_data[ti], index_roots[ti], t[:row_count] || t[:rows].length))
-  end
-  sorted.each { |t| cat_entries.concat(statistics_entries(t)) }
-  # View entries (kind 5, v38) come last, in view-name byte order (format.md *View entry*).
-  views.sort_by { |v| v[:name] }.each { |v| cat_entries << ("\x05".b + view_entry_bytes(v)) }
-  cat_layout = catalog_layout(cat_entries, cap - tag_len)
-  page_count = cat_root + cat_layout.size
+  # The catalog tree (v56) follows every table and index tree: its table state entries carry their
+  # roots (and, encrypted, their tags, so those roots are sealed first — encrypted.md §7). It is
+  # serialized, and sealed, post-order like any tree.
+  records = catalog_records(sorted_types, sorted_seqs, sorted_colls, sorted, root_data, index_roots,
+                            views.sort_by { |v| v[:name] }, forge: forge)
+  cat_root, page_count = serialize_catalog(records, next_index, cap, data_pages)
 
   image = "\x00".b * (page_count * ps)
-  unless $enc
-    write_meta(image, ps, 0, page_size, TXID, cat_root, page_count)
-    write_meta(image, ps, 1, page_size, TXID, cat_root, page_count)
-  end
-
   data_pages.each do |index, page|
     if page[0] == :sealed
       image[index * ps, ps] = page[1]
@@ -5049,26 +5104,9 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
       write_page(image, ps, index, type, count, nxt || 0, payload)
     end
   end
-
-  if $enc
-    # Sealed last page first, so each binds its successor (encrypted.md §7); then the metas.
-    (cat_layout.size - 1).downto(0) do |gi|
-      cp = cat_layout[gi]
-      index = cat_root + gi
-      nxt = gi + 1 < cat_layout.size ? index + 1 : 0
-      image[index * ps, ps] = seal_body(index, PAGE_CATALOG, cp[:count], nxt, cp[:payload],
-                                        flags: cp[:continued] ? 1 : 0)
-    end
-    write_meta(image, ps, 0, page_size, $enc[:txid], cat_root, page_count)
-    write_meta(image, ps, 1, page_size, $enc[:txid], cat_root, page_count)
-  else
-    cat_layout.each_with_index do |cp, gi|
-      index = cat_root + gi
-      nxt = gi + 1 < cat_layout.size ? index + 1 : 0
-      write_page(image, ps, index, PAGE_CATALOG, cp[:count], nxt, cp[:payload], flags: cp[:continued] ? 1 : 0)
-    end
-  end
-
+  meta_txid = $enc ? $enc[:txid] : TXID
+  write_meta(image, ps, 0, page_size, meta_txid, cat_root, page_count)
+  write_meta(image, ps, 1, page_size, meta_txid, cat_root, page_count)
   image
 end
 
@@ -5265,14 +5303,18 @@ def deferred_interior(table, index, moves, txid)
   page
 end
 
-# The catalog chain naming `root` as t's data root (one page at this size), at `index`.
+# The catalog tree after a commit that moved t's data root to `root`: the table's state entry is put,
+# which rewrites the one catalog leaf that holds it (v56). The history's catalog is a single leaf, so
+# that leaf is the whole tree and the commit writes it at `index`.
 def deferred_catalog(table, index, root, txid)
-  entries = ["\x00".b + table_entry_bytes(table, root, [], table[:rows].length)] + statistics_entries(table)
-  layout = catalog_layout(entries, 256 - PAGE_HEADER)
-  raise "the catalog should fit one page" unless layout.size == 1
+  records = catalog_records([], [], [], [table], [root], [[]], [])
+  pages = {}
+  cat_root, nxt = with_stamp(txid) { serialize_catalog(records, index, 256 - PAGE_HEADER, pages) }
+  raise "the history's catalog should be one leaf" unless cat_root == index && nxt == index + 1
 
+  type, count, payload, = pages.fetch(index)
   page = "\x00".b * 256
-  with_stamp(txid) { write_page(page, 256, 0, PAGE_CATALOG, layout[0][:count], 0, layout[0][:payload]) }
+  with_stamp(txid) { write_page(page, 256, 0, type, count, 0, payload) }
   [index, page]
 end
 
@@ -5312,7 +5354,10 @@ def deferred_fixture_image(fx)
   ps = 256
   image = build_image([], [], [DEFERRED_BASE], ps)
   live = image.bytesize / ps - ROOT_PAGE
-  catalog = 35
+  # The catalog tree's root. A commit whose table root is retained changes no catalog entry and
+  # writes no catalog page (v56), so those histories publish this root unchanged.
+  catalog = image.byteslice(20, 4).unpack1("N")
+  raise "the history's catalog should be one leaf at page 35" unless catalog == 35 && image.bytesize / ps == 36
   y40 = deferred_edit(40 => DEFERRED_Y[40])
   case fx[:deferred_history]
   when :retained
@@ -5382,7 +5427,13 @@ def encrypted_deferred_image(fx)
   bodies.each do |i, (was, now)|
     raise "the edit moved page #{i}'s type or count" unless was.byteslice(0, 8) == now.byteslice(0, 8)
   end
-  leaves = bodies.select { |_, (was, now)| was.getbyte(0) == PAGE_LEAF && was != now }.keys
+  # The catalog tree's root leaf differs too, in the edited build only: its state entry carries the
+  # tag of the table's root, which that build resealed over the edited leaf's tag. The commit itself
+  # retains the root, so it changes no catalog entry.
+  cat_root = image.byteslice(20, 4).unpack1("N")
+  raise "the catalog should be one leaf" unless bodies.fetch(cat_root)[0].getbyte(0) == PAGE_LEAF
+
+  leaves = bodies.select { |i, (was, now)| i != cat_root && was.getbyte(0) == PAGE_LEAF && was != now }.keys
   raise "the edit should change exactly one leaf, changed #{leaves}" unless leaves.size == 1
 
   leaf = leaves.first
@@ -5410,10 +5461,10 @@ def encrypted_deferred_image(fx)
   m.setbyte(7, RESERVE)
   m[8, 4] = u32(ps)
   m[12, 8] = u64(2)
-  m[20, 4] = base_meta.byteslice(20, 4) # the catalog chain is kept
+  m[20, 4] = base_meta.byteslice(20, 4) # no catalog entry changed: the catalog tree is not written
   m[24, 4] = u32(image.bytesize / ps)
   m[56, 4] = base_meta.byteslice(56, 4) # the leaf replaced one for one
-  m[64, 16] = base_meta.byteslice(64, 16) # the kept catalog root's tag
+  m[64, 16] = base_meta.byteslice(64, 16) # the unwritten catalog root's tag
   lo, hi = manifest_area(ps, true)
   m[40, 4] = u32(1)
   m[lo, 8] = u32(index) + u32(Zlib.crc32(image.byteslice(index * ps, ps))) # the ciphertext's CRC-32
@@ -5427,26 +5478,8 @@ end
 
 # Each table's root data page, read back from a clean image's catalog.
 def table_root_pages(image, ps)
-  roots = {}
-  cat = select_meta(image, ps)[:root_page]
-  while cat != 0
-    pg = read_page(image, ps, cat)
-    pos = 0
-    pg[:item_count].times do
-      kind = pg[:payload].getbyte(pos)
-      pos += 1
-      if kind == 1
-        _ct, pos = decode_composite_type_entry(pg[:payload], pos)
-        next
-      end
-      raise "malformed fixtures carry only types and tables" unless kind.zero?
-
-      entry, pos = decode_table_entry(pg[:payload], pos)
-      roots[entry[:name]] = entry[:root_data_page]
-    end
-    cat = pg[:next_page]
-  end
-  roots
+  cat = decode_catalog(read_catalog_entries(image, ps, select_meta(image, ps)[:root_page]))
+  cat[:tables].to_h { |t| [t[:name], t[:root_data_page]] }
 end
 
 def page_u32(image, ps, index, offset) = image.byteslice(index * ps + offset, 4).unpack1("N")
@@ -5458,10 +5491,12 @@ end
 
 def malformed_fixture_image(fx)
   ps = fx[:page_size]
-  image = build_image(fx[:types] || [], [], fx[:tables], ps)
+  # drop_types: the catalog keeps the table but has no composite-type entries (v56: a catalog tree
+  # built without them, where the chain's page was patched).
+  image = build_image(fx[:types] || [], [], fx[:tables], ps, forge: fx[:malformed] == :drop_types ? :drop_types : nil)
   # A catalog the reference decoder itself rejects has no roots to read back (the forgery is the
   # table model).
-  roots = fx[:malformed] == :catalog ? {} : table_root_pages(image, ps)
+  roots = %i[catalog drop_types].include?(fx[:malformed]) ? {} : table_root_pages(image, ps)
   if %i[leaf_directory wrong_tree_leaf interior_cycle].include?(fx[:malformed])
     raise "t's root must be an interior node" unless read_page(image, ps, roots["t"])[:type] == PAGE_INTERIOR
   end
@@ -5497,15 +5532,7 @@ def malformed_fixture_image(fx)
       image.getbyte(i * ps) == PAGE_OVERFLOW && page_u32(image, ps, i, 8) != 0
     end
     set_page_u32(image, ps, first, 8, first)
-  when :drop_types
-    # The catalog keeps the table but loses the composite-type entries ahead of it.
-    cat = select_meta(image, ps)[:root_page]
-    dropped = fx[:types].sum { |t| 1 + composite_type_entry_bytes(t).bytesize }
-    payload = image.byteslice(cat * ps + PAGE_HEADER + dropped, ps - PAGE_HEADER - dropped)
-    image[cat * ps + PAGE_HEADER, ps - PAGE_HEADER] = payload + "\x00".b * dropped
-    image[cat * ps + 4, 4] = u32(page_u32(image, ps, cat, 4) - fx[:types].size)
-    refresh_body_crc(image, ps, cat)
-  when :none, :catalog
+  when :none, :catalog, :drop_types
     nil
   else
     raise "unknown malformed mutation #{fx[:malformed]}"
@@ -5753,6 +5780,7 @@ def read_page(image, ps, index)
   p = image.byteslice(off, ps)
   # Verify the per-page checksum (v7) before trusting any header field (format.md *Page header*).
   raise "page checksum mismatch (corrupted page)" unless page_crc(p) == p.byteslice(12, 4).unpack1("N")
+  raise "reserved page flags set" unless p.getbyte(1).zero? # v56: on every page type
   $reached << index if $reached
   { type: p.getbyte(0), flags: p.getbyte(1), item_count: p.byteslice(4, 4).unpack1("N"),
     next_page: p.byteslice(8, 4).unpack1("N"), payload: p.byteslice(PAGE_HEADER, ps - PAGE_HEADER) }
@@ -5776,7 +5804,8 @@ def read_sealed_page(image, ps, index)
   type = body.getbyte(0)
   nxt = body.byteslice(8, 4).unpack1("N")
   payload = body.byteslice(PAGE_HEADER, ps - RESERVE - PAGE_HEADER)
-  if [PAGE_CATALOG, PAGE_OVERFLOW, 7].include?(type)
+  raise "reserved page flags set" unless body.getbyte(1).zero? # v56: on every page type
+  if [PAGE_OVERFLOW, 7].include?(type)
     succ = payload.byteslice(0, TAG_LEN)
     raise "the last chain page carries a successor tag" if nxt.zero? && succ != ZERO_TAG
 
@@ -5869,7 +5898,7 @@ def decode_composite_type_entry(buf, pos)
   [{ name: name, fields: fields }, pos]
 end
 
-def decode_table_entry(buf, pos)
+def decode_table_entry(buf, pos, state: true)
   name_len, pos = take(buf, pos, 2)
   name, pos = take(buf, pos, name_len.unpack1("n"))
   col_count, pos = take(buf, pos, 2)
@@ -6065,8 +6094,9 @@ def decode_table_entry(buf, pos)
     raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
     has_host_deps = (fb.getbyte(0) & 0b100) != 0
     raise "a non-btree index cannot have host-function dependencies (v31)" if has_host_deps && kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
-    index_root, pos = read_ptr(buf, pos)
-    # v27: the partial-index predicate canonical text follows index_root_page when bit1 is set.
+    index_root = nil
+    index_root, pos = read_ptr(buf, pos) if state # v56: a definition entry carries no roots
+    # v27: the partial-index predicate canonical text follows index_kind when bit1 is set.
     predicate = nil
     if has_predicate
       pl, pos = take(buf, pos, 2)
@@ -6157,14 +6187,196 @@ def decode_table_entry(buf, pos)
     end
     exclusions << { name: ename, index: iname, elements: elements }
   end
-  root, pos = read_ptr(buf, pos)
-  count_raw, pos = take(buf, pos, 8)
-  row_count = count_raw.unpack1("q>")
-  raise "negative table row_count" if row_count.negative?
-  raise "root_data_page/row_count invariant violated" unless root.zero? == row_count.zero?
+  root = nil
+  row_count = nil
+  if state
+    root, pos = read_ptr(buf, pos)
+    count_raw, pos = take(buf, pos, 8)
+    row_count = count_raw.unpack1("q>")
+    raise "negative table row_count" if row_count.negative?
+    raise "root_data_page/row_count invariant violated" unless root.zero? == row_count.zero?
+  end
 
   [{ name: name, columns: columns, pk: pk, checks: checks, indexes: indexes, fks: fks,
      exclusions: exclusions, root_data_page: root, row_count: row_count }, pos]
+end
+
+# --- v56: reading the catalog tree (format.md *Catalog*) --------------------------------------------
+
+CATALOG_COLS = leaf_columns(CATALOG_TABLE[:columns], []).freeze
+
+# In-order walk of the catalog tree -> [[key, body], ...] in ascending key order. `visit`, when
+# given, is called with every page the walk is about to read: each node, and each overflow page of
+# a body stored out of line.
+def read_catalog_entries(image, ps, root_page, visit = nil)
+  raise "the catalog has no root page" if root_page.zero?
+
+  entries = []
+  seen = Set.new
+  fetch = lambda do |p|
+    visit&.call(p)
+    read_page(image, ps, p)
+  end
+  walk = lambda do |idx|
+    raise "catalog tree page reached twice" unless seen.add?(idx)
+
+    visit&.call(idx)
+    pg = read_page(image, ps, idx)
+    case pg[:type]
+    when PAGE_LEAF
+      keys, regions = parse_pax_leaf(pg[:payload], pg[:item_count], CATALOG_COLS)
+      keys.each_with_index do |key, i|
+        body = leaf_value(regions[0], CATALOG_COLS[0], i, fetch)
+        raise "a catalog entry has no body" if body.nil?
+
+        entries << [key.b, body.b]
+      end
+    when PAGE_INTERIOR
+      interior_children(pg, idx).each { |child| visit_child(child, walk) }
+    else
+      raise "expected a B-tree node page, got type #{pg[:type]}"
+    end
+  end
+  walk.call(root_page)
+  entries.each_cons(2) { |a, b| raise "catalog keys are not ascending" unless (a[0] <=> b[0]) == -1 }
+  entries
+end
+
+# A catalog key as [group, name (nil for the database entry), suffix]. The name is recovered by
+# undoing the text-terminated-escape encoding; a malformed key is corruption.
+def split_catalog_key(key)
+  group = key.getbyte(0) or raise "empty catalog key"
+  raise "unknown catalog group #{group}" if group > CAT_VIEW
+
+  if group == CAT_DATABASE
+    raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
+
+    return [group, nil, "".b]
+  end
+  name = +"".b
+  i = 1
+  loop do
+    b = key.getbyte(i) or raise "unterminated catalog key"
+    if b.zero?
+      case key.getbyte(i + 1)
+      when 0x01
+        i += 2
+        break
+      when 0xFF
+        name << 0
+        i += 2
+      else raise "malformed catalog key"
+      end
+    else
+      name << b
+      i += 1
+    end
+  end
+  suffix = key.byteslice(i..)
+  raise "catalog key suffix of #{suffix.bytesize} bytes in group #{group}" unless suffix.bytesize == (group == CAT_STATS ? 5 : 0)
+  raise "catalog name is not valid UTF-8" unless name.dup.force_encoding("UTF-8").valid_encoding?
+
+  [group, name, suffix]
+end
+
+# Decode the catalog's entries (as read_catalog_entries returns them) into its objects. Each v56 body
+# is given back the fields its key carries and handed to the entry's decoder, which must consume it
+# whole. A table's definition is joined with its state entry: root_data_page, row_count, and each
+# index's root_page. Sets $ctypes as it reads the composite types.
+def decode_catalog(entries)
+  types = []
+  sequences = []
+  collations = []
+  tables = []
+  views = []
+  statistics = []
+  expected = {}
+  states = {}
+  database = false
+  whole = lambda do |what, buf, pos|
+    raise "trailing bytes in a #{what} entry" unless pos == buf.bytesize
+  end
+  $ctypes ||= {}
+  entries.each do |key, body|
+    group, name, suffix = split_catalog_key(key)
+    named = name && (u16(name.bytesize) + name)
+    case group
+    when CAT_DATABASE
+      raise "the database entry has a body" unless body.empty?
+
+      database = true
+    when CAT_TYPE
+      buf = named + body
+      ct, pos = decode_composite_type_entry(buf, 0)
+      whole.call("composite type", buf, pos)
+      types << ct
+      $ctypes[ct[:name]] = ct[:fields]
+    when CAT_SEQUENCE
+      buf = named + body
+      sq, pos = decode_sequence_entry(buf, 0)
+      whole.call("sequence", buf, pos)
+      sequences << sq
+    when CAT_COLLATION
+      raise "empty collation entry" if body.empty?
+
+      buf = body.byteslice(0, 1) + named + body.byteslice(1..)
+      c, pos = decode_collation_entry(buf, 0)
+      whole.call("collation", buf, pos)
+      collations << c
+    when CAT_TABLE
+      buf = named + body
+      entry, pos = decode_table_entry(buf, 0, state: false)
+      whole.call("table definition", buf, pos)
+      tables << entry
+    when CAT_STATE
+      states[name] = body
+    when CAT_STATS
+      column = suffix.byteslice(0, 2)
+      kind = suffix.getbyte(2)
+      ordinal = suffix.byteslice(3, 2)
+      raise "a statistics summary's item_ordinal is not 0" if kind.zero? && ordinal != u16(0)
+
+      buf = [kind].pack("C") + named + column + (kind.zero? ? "".b : ordinal) + body
+      pos = decode_statistics_entry(buf, 0, tables, statistics, expected)
+      whole.call("statistics", buf, pos)
+    when CAT_VIEW
+      buf = named + body
+      v, pos = decode_view_entry(buf, 0)
+      whole.call("view", buf, pos)
+      views << v
+    end
+  end
+  raise "the catalog has no database entry" unless database
+
+  # Every table definition has exactly one state entry, and the reverse.
+  unless tables.map { |t| t[:name].b }.sort == states.keys.sort
+    raise "table definitions and table state entries do not pair"
+  end
+
+  tables.each do |t|
+    st = states.fetch(t[:name].b)
+    root, pos = read_ptr(st, 0)
+    count_raw, pos = take(st, pos, 8)
+    row_count = count_raw.unpack1("q>")
+    raise "negative table row_count" if row_count.negative?
+    raise "root_data_page/row_count invariant violated" unless root.zero? == row_count.zero?
+
+    t[:indexes].each do |ix|
+      ix[:root_page], pos = read_ptr(st, pos)
+    end
+    raise "a table state entry has the wrong length" unless pos == st.bytesize
+
+    t[:root_data_page] = root
+    t[:row_count] = row_count
+  end
+  expected.each do |(table, column), (mcv_count, histogram_count, term_count)|
+    item = statistics.find { |s| s[:table] == table && s[:column] == column }
+    raise "incomplete statistics group" unless item && item[:mcv].size == mcv_count &&
+                                               item[:histogram].size == histogram_count &&
+                                               (item[:terms] ? item[:terms][:entries].size : 0) == term_count
+  end
+  { types: types, sequences: sequences, collations: collations, tables: tables,
+    statistics: statistics, views: views }
 end
 
 # Read one value via the value codec (inverse of encode_value): a presence tag, then — when
@@ -6926,98 +7138,35 @@ end
 
 def decode_unlocked(image, ps, meta)
   free_pages = validate_free_list!(image, ps, meta)
-  # Every page the decode reads from the catalog root is live (v34): the catalog chain, each tree
-  # and GiST node, and each overflow page. The meta's count must equal that reachable set.
+  # Every page the decode reads from the catalog root is live (v34): the catalog tree's nodes, each
+  # tree and GiST node, and each overflow page (a catalog body's included). The meta's count must equal that reachable set.
   $reached = Set.new
   $claimed = Set.new
-  types = []
-  sequences = []
-  collations = []
   tables = []
-  views = []
-  statistics = []
-  statistics_expected = {}
   # Composite types in scope for the recursive value codec; populated as the (types-first) catalog
   # is read, so every composite a table row references is registered before its rows are decoded.
   $ctypes = {}
-  cat = meta[:root_page]
-  while cat != 0
-    pg = read_page(image, ps, cat)
-    raise "expected a catalog page" unless pg[:type] == PAGE_CATALOG && (pg[:flags] & ~1).zero?
+  cat = decode_catalog(read_catalog_entries(image, ps, meta[:root_page]))
+  types = cat[:types]
+  sequences = cat[:sequences]
+  collations = cat[:collations]
+  views = cat[:views]
+  statistics = cat[:statistics]
+  cat[:tables].each do |entry|
+    rows = read_tree_rows(image, ps, entry[:root_data_page], leaf_columns(entry[:columns], entry[:pk]))
+    raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
 
-    # A catalog entry longer than a page continues on the following chain pages (v48).
-    nxt = pg[:next_page]
-    payload = pg[:payload]
-    if pg[:flags] & 1 == 1
-      raise "a continued catalog page holds other entries" unless pg[:item_count] == 1
-
-      payload = payload.dup
-      loop do
-        raise "a continued catalog entry ends the chain" if nxt.zero?
-
-        cp = read_page(image, ps, nxt)
-        raise "bad catalog continuation page" unless cp[:type] == PAGE_CATALOG && cp[:item_count].zero? &&
-                                                        (cp[:flags] & ~1).zero?
-
-        payload << cp[:payload]
-        nxt = cp[:next_page]
-        break if (cp[:flags] & 1).zero?
-      end
+    indexes = entry[:indexes].map do |ix|
+      raw = if ix[:kind] == "gist"
+              read_gist_keys(image, ps, ix[:root_page]).sort
+            else
+              read_tree_keys(image, ps, ix[:root_page])
+            end
+      { name: ix[:name], cols: ix[:cols], timezone_deps: ix[:timezone_deps], orders: ix[:orders],
+        entries: raw.map { |k| k.unpack1("H*") } }
     end
-
-    pos = 0
-    pg[:item_count].times do
-      kb, pos = take(payload, pos, 1) # entry_kind: 0 table, 1 composite, 2 sequence, 3 collation
-      kind = kb.getbyte(0)
-      if kind == 1
-        ct, pos = decode_composite_type_entry(payload, pos)
-        types << ct
-        $ctypes[ct[:name]] = ct[:fields]
-        next
-      end
-      if kind == 2
-        s, pos = decode_sequence_entry(payload, pos)
-        sequences << s
-        next
-      end
-      if kind == 3
-        c, pos = decode_collation_entry(payload, pos)
-        collations << c
-        next
-      end
-      if kind == 4
-        pos = decode_statistics_entry(payload, pos, tables, statistics, statistics_expected)
-        next
-      end
-      if kind == 5
-        v, pos = decode_view_entry(payload, pos)
-        views << v
-        next
-      end
-      raise "unknown catalog entry kind #{kind}" unless kind.zero?
-
-      entry, pos = decode_table_entry(payload, pos)
-      rows = read_tree_rows(image, ps, entry[:root_data_page], leaf_columns(entry[:columns], entry[:pk]))
-      raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
-      indexes = entry[:indexes].map do |ix|
-        raw = if ix[:kind] == "gist"
-                read_gist_keys(image, ps, ix[:root_page]).sort
-              else
-                read_tree_keys(image, ps, ix[:root_page])
-              end
-        { name: ix[:name], cols: ix[:cols], timezone_deps: ix[:timezone_deps], orders: ix[:orders],
-          entries: raw.map { |k| k.unpack1("H*") } }
-      end
-      tables << { name: entry[:name], columns: entry[:columns], pk: entry[:pk],
-                  checks: entry[:checks], indexes: indexes, rows: rows }
-    end
-    cat = nxt
-  end
-  statistics_expected.each do |(table, column), (mcv_count, histogram_count, term_count)|
-    item = statistics.find { |s| s[:table] == table && s[:column] == column }
-    raise "incomplete statistics group" unless item && item[:mcv].size == mcv_count &&
-                                               item[:histogram].size == histogram_count &&
-                                               (item[:terms] ? item[:terms][:entries].size : 0) == term_count
+    tables << { name: entry[:name], columns: entry[:columns], pk: entry[:pk],
+                checks: entry[:checks], indexes: indexes, rows: rows }
   end
   reached = $reached
   $reached = nil

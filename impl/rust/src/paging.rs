@@ -52,12 +52,9 @@ pub(crate) struct SharedPaging {
     /// The file's page size, which read-ahead divides the byte budget by.
     page_size: u32,
     /// Deferral (spec/design/deferred-interior.md §9): the committed generation's remap list, which
-    /// interior reads of the live generation resolve through, and the catalog chain it committed, which
-    /// a deferring commit keeps when its bytes are unchanged. Both are set when an engine is loaded
-    /// from a selected meta (the chain forgotten, since another process may have rewritten it) and by
-    /// every commit.
+    /// interior reads of the live generation resolve through. Set when an engine is loaded from a
+    /// selected meta and by every commit.
     remap: Mutex<Arc<crate::format::RemapState>>,
-    cat: Mutex<Option<Arc<crate::format::CatState>>>,
 }
 
 impl SharedPaging {
@@ -83,7 +80,6 @@ impl SharedPaging {
             cap,
             page_size,
             remap: Mutex::new(Arc::default()),
-            cat: Mutex::new(None),
         })
     }
 
@@ -94,15 +90,6 @@ impl SharedPaging {
 
     pub(crate) fn set_remap(&self, remap: Arc<crate::format::RemapState>) {
         *self.remap.lock().unwrap() = remap;
-    }
-
-    /// The committed catalog chain a deferring commit may keep (`None`: forgotten).
-    pub(crate) fn cat(&self) -> Option<Arc<crate::format::CatState>> {
-        self.cat.lock().unwrap().clone()
-    }
-
-    pub(crate) fn set_cat(&self, cat: Option<Arc<crate::format::CatState>>) {
-        *self.cat.lock().unwrap() = cat;
     }
 
     /// The database's page codec, when it is encrypted.

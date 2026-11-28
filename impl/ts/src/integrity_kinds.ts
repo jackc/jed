@@ -8,7 +8,7 @@ export const IntegrityKind = {
   manifestPageMismatch: "manifest_page_mismatch",
   /** A catalog page fails verification or does not decode. */
   catalogPageCorrupt: "catalog_page_corrupt",
-  /** The stored catalog chain is not the encoding of the snapshot's catalog. */
+  /** The stored catalog is not the encoding of the snapshot's catalog. */
   catalogMismatch: "catalog_mismatch",
   /** A sequence's current value lies outside its minimum and maximum. */
   sequenceOutOfRange: "sequence_out_of_range",

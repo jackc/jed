@@ -562,16 +562,12 @@ type storageBudget struct {
 	lastCatRoot pageRef
 	// lastWritten is the pages the last commit wrote.
 	lastWritten []uint32
-	// lastCatalogPages is how many catalog pages the last commit wrote (the catalog is rewritten whole
-	// every commit).
-	lastCatalogPages int
 }
 
 // record remembers a successful in-memory commit's catalog root and written pages.
 func (b *storageBudget) record(staged stagedCommit) {
 	b.lastCatRoot = staged.root
 	b.lastWritten = append([]uint32(nil), staged.written...)
-	b.lastCatalogPages = staged.catalogPages
 }
 
 // stagedCommit is an in-memory commit whose pages are written into its block store but whose page
@@ -588,8 +584,6 @@ type stagedCommit struct {
 	freeRemaining []uint32
 	// written is the pages the commit wrote (unioned into the compaction's live set; the budget record).
 	written []uint32
-	// catalogPages is how many of them are catalog pages (the budget's repair exemption, memory.md §8.3).
-	catalogPages int
 }
 
 // newStagedCommit summarizes a written incremental plan as a stagedCommit.
@@ -604,7 +598,6 @@ func newStagedCommit(name string, write incrementalWrite) stagedCommit {
 		pageCount:     write.pageCount,
 		freeRemaining: write.freeRemaining,
 		written:       written,
-		catalogPages:  catalogPageCount(write.pages),
 	}
 }
 
@@ -774,7 +767,6 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 		// The decision is §9.4's: a pure function of the committed list, the dirty-node structure, the
 		// committed free list and the high-water, taken before allocation.
 		var d *deferCtx
-		var prevCat *catState
 		encrypted := st.paging.codec() != nil
 		if deferOn(int(st.pageSize), encrypted) {
 			var prev *snapshot
@@ -783,25 +775,16 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 			}
 			d = snap.planDeferral(prev, st.paging.remap, migrateHint(st.freePages, st.pageCount), remapCapFor(int(st.pageSize), encrypted))
 		}
-		if d != nil {
-			prevCat = st.paging.cat
-			if prevCat != nil && d.migrate != 0 && prevCat.root.page == d.migrate {
-				prevCat = nil // the catalog chain blocks truncation too; rewrite it low
-			}
-			// A relaxed batch is open while its pending set is non-empty, so a relaxed commit must
-			// write at least one page: with no dirty tree node, rewrite the catalog.
-			if st.relaxedFile() && snap.dirtyNodeCount() == 0 {
-				prevCat = nil
-			}
-		} else {
+		if d == nil {
 			snap.unstale(st.paging.remap.parents()) // fold: the published list is empty
 		}
-		// PROTOTYPE (catalog_tree.go): the rule above for a catalog tree, which no commit rewrites whole.
-		snap.catMustWrite = catTreeOn() && st.relaxedFile()
-		if catTreeOn() {
-			snap.catMigrate = migrateHint(st.freePages, st.pageCount)
-		}
-		write, err := snap.incrementalImageDeferred(st.pageSize, st.pageCount, st.freePages, canReuse, allowed, st.paging, d, prevCat)
+		// The catalog steps of the plan (format.md *Catalog*, *Commit* step 2; *Deferral* step 5). A
+		// relaxed batch is open while its pending set is non-empty, so a relaxed commit must write at
+		// least one page, and so must a page client's, whose delta lists at least one
+		// (spec/pageservice/README.md §3.5); and a catalog tree node at the migration page is moved.
+		snap.catMustWrite = st.relaxedFile() || st.serviceClient
+		snap.catMigrate = migrateHint(st.freePages, st.pageCount)
+		write, err := snap.incrementalImageDeferred(st.pageSize, st.pageCount, st.freePages, canReuse, allowed, st.paging, d)
 		snap.catMustWrite = false
 		snap.catMigrate = 0
 		if err != nil {
@@ -822,7 +805,7 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 			// A synchronous commit's own barrier ends the batch it began in (rule 3).
 			st.afterTimedCommit(!pending, st.relaxedFile() && !capReached, now)
 		}
-		snap.catGrew = false // PROTOTYPE (catalog_tree.go): the commit is done; the fact was its plan's
+		snap.catGrew = false // the commit is done; the fact was its plan's
 		return nil
 	}
 	write, err := st.planInMemory(snap, canReuse, budget)
@@ -832,7 +815,7 @@ func (st *storage) commitDurable(snap *snapshot, canReclaim, canReuse bool, budg
 	if err := st.commitInMemory(snap, write, canReclaim); err != nil {
 		return err
 	}
-	snap.catGrew = false // PROTOTYPE (catalog_tree.go): as above
+	snap.catGrew = false // as above
 	return nil
 }
 
@@ -936,6 +919,12 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 		st.incrAfter(snap.txid, write, plan, listed, held, pending)
 	}
 	st.pageCount, st.freePages, st.freeChain = plan.pageCount, plan.free, plan.chain
+	if st.serviceClient && plan.chain == nil {
+		// A lone free page is not worth a chain and stays in memory (serializeFreeList). A page
+		// client may not keep it: its owner reads the free list from the file and would not grant
+		// the page (spec/pageservice/README.md §6.4). It is unlisted until the owner's next rebuild.
+		st.freePages = nil
+	}
 	st.liveAtCompaction, st.freeGenTxid = plan.live, plan.generation
 	st.live = live
 	if incr != nil && st.incr.unknownBefore {
@@ -946,7 +935,7 @@ func (st *storage) commitFile(snap *snapshot, write incrementalWrite, live liveC
 	if incr != nil && incrVerify {
 		st.incrCheck(snap, write, plan)
 	}
-	st.paging.remap, st.paging.cat = write.remap, write.cat // remap.go
+	st.paging.remap = write.remap // remap.go
 	switch {
 	case write.retained == 0 && prevRemap.len() > 0 && write.remap.len() == 0:
 		remapStat('f')
@@ -1027,17 +1016,10 @@ func (st *storage) planInMemory(snap *snapshot, reuse bool, budget *budgetCtx) (
 
 // admitRepair is the repair exemption (memory.md §8.3): copy-on-write needs fresh pages before the
 // ones a delete frees are dead, so a commit that stages no record version and does not grow the
-// catalog — pure deletes and drops — is admitted over the limit; anything else fails 54P06.
+// catalog — pure deletes and drops — is admitted over the limit; anything else fails 54P06. "Does
+// not grow the catalog" is that the commit adds no catalog entry and lengthens none (catGrew).
 func (st *storage) admitRepair(write incrementalWrite, budget *budgetCtx) (incrementalWrite, error) {
-	if catTreeOn() {
-		// PROTOTYPE (catalog_tree.go): a catalog tree is not rewritten whole, so "does not grow the
-		// catalog" is that the commit adds no catalog entry and lengthens none.
-		if !budget.stagesRows && !write.catGrew {
-			return write, nil
-		}
-		return incrementalWrite{}, errStorageLimit(budget.name, st.budget.limit)
-	}
-	if !budget.stagesRows && catalogPageCount(write.pages) <= st.budget.lastCatalogPages {
+	if !budget.stagesRows && !write.catGrew {
 		return write, nil
 	}
 	return incrementalWrite{}, errStorageLimit(budget.name, st.budget.limit)
@@ -1048,7 +1030,7 @@ func (st *storage) admitRepair(write incrementalWrite, budget *budgetCtx) (incre
 // — reachable from the new catalog root — times the page size, so neither free pages nor the
 // co-resident append-only allocation counts. A commit is admitted when the domain is unlimited, when it
 // does not grow the live count, when it fits, or under the repair exemption (it stages no record version
-// and rewrites no more catalog pages than the last commit). There is no forced compaction: reclaiming
+// and adds no catalog entry and lengthens none). There is no forced compaction: reclaiming
 // dead pages cannot lower the measure. Caller holds st.mu.
 func (st *storage) admitFile(write incrementalWrite, budget *budgetCtx) (liveCount, error) {
 	var live liveCount
@@ -1062,15 +1044,10 @@ func (st *storage) admitFile(write incrementalWrite, budget *budgetCtx) (liveCou
 		return liveCount{}, err
 	}
 	limit := st.budget.limit
-	// PROTOTYPE (catalog_tree.go): the repair exemption's catalog test, as admitRepair has it.
-	catalogHeld := write.catalogPages <= st.live.catalog
-	if catTreeOn() {
-		catalogHeld = !write.catGrew
-	}
 	if limit <= 0 ||
 		live.live <= st.live.live ||
 		uint64(live.live)*uint64(st.pageSize) <= uint64(limit) ||
-		(!budget.stagesRows && catalogHeld) {
+		(!budget.stagesRows && !write.catGrew) {
 		return live, nil
 	}
 	return liveCount{}, errStorageLimit(budget.name, limit)
@@ -1218,7 +1195,6 @@ func (st *storage) compact(snap *snapshot, txid uint64) (*snapshot, error) {
 	st.live = loaded.live
 	st.budget.lastCatRoot = pageRef{}
 	st.budget.lastWritten = nil
-	st.budget.lastCatalogPages = 0
 	st.dirSynced = true // compaction's own directory barrier made the new entry durable
 	return loaded.committed, nil
 }
@@ -1288,7 +1264,6 @@ func (st *storage) rekey(snap *snapshot, txid uint64, target *pageCodec, spill s
 	st.live = loaded.live
 	st.budget.lastCatRoot = pageRef{}
 	st.budget.lastWritten = nil
-	st.budget.lastCatalogPages = 0
 	st.dirSynced = true // the rewrite's own directory barrier made the new entry durable
 	return loaded.committed, nil
 }

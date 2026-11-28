@@ -96,62 +96,13 @@ class IntegrityCheck
   end
 
   # The catalog as `open` loads it: any failure here is an open failure, not a finding (the check runs
-  # on an open handle, integrity-check.md §1). Catalog pages are live, so they are reached first.
+  # on an open handle, integrity-check.md §1). The catalog tree's nodes, and the overflow pages of
+  # its entries' bodies, are live, so they are reached first (format v56).
   def load_catalog
-    types = []
-    sequences = []
-    tables = []
-    statistics = []
-    statistics_expected = {}
     $ctypes = {}
-    cat = @meta[:root_page]
-    while cat != 0
-      raise "catalog page #{cat} reached twice" unless @reached.add?(cat)
-
-      pg = read_page(@image, @ps, cat)
-      raise "expected a catalog page" unless pg[:type] == PAGE_CATALOG && (pg[:flags] & ~1).zero?
-
-      nxt = pg[:next_page]
-      payload = pg[:payload]
-      if pg[:flags] & 1 == 1
-        payload = payload.dup
-        loop do
-          raise "a continued catalog entry ends the chain" if nxt.zero?
-          raise "catalog page #{nxt} reached twice" unless @reached.add?(nxt)
-
-          cp = read_page(@image, @ps, nxt)
-          payload << cp[:payload]
-          nxt = cp[:next_page]
-          break if (cp[:flags] & 1).zero?
-        end
-      end
-      pos = 0
-      pg[:item_count].times do
-        kb, pos = take(payload, pos, 1)
-        case kb.getbyte(0)
-        when 0
-          entry, pos = decode_table_entry(payload, pos)
-          tables << entry
-        when 1
-          ct, pos = decode_composite_type_entry(payload, pos)
-          types << ct
-          $ctypes[ct[:name]] = ct[:fields]
-        when 2
-          s, pos = decode_sequence_entry(payload, pos)
-          sequences << s
-        when 3
-          _c, pos = decode_collation_entry(payload, pos)
-        when 4
-          pos = decode_statistics_entry(payload, pos, tables, statistics, statistics_expected)
-        when 5
-          _v, pos = decode_view_entry(payload, pos)
-        else
-          raise "unknown catalog entry kind"
-        end
-      end
-      cat = nxt
-    end
-    { types: types, sequences: sequences, tables: tables }
+    visit = ->(page) { raise "catalog page #{page} reached twice" unless @reached.add?(page) }
+    cat = decode_catalog(read_catalog_entries(@image, @ps, @meta[:root_page], visit))
+    { types: cat[:types], sequences: cat[:sequences], tables: cat[:tables] }
   end
 
   def check_sequences(sequences)
@@ -992,18 +943,12 @@ INTEGRITY_FIXTURES = [
 # Table and index root pages by name, from a plaintext from-scratch catalog of tables only.
 def integrity_roots(image, ps)
   roots = {}
-  cat = select_meta(image, ps)[:root_page]
-  while cat != 0
-    pg = read_page(image, ps, cat)
-    pos = 0
-    pg[:item_count].times do
-      raise "integrity fixtures carry only tables" unless pg[:payload].getbyte(pos).zero?
+  cat = decode_catalog(read_catalog_entries(image, ps, select_meta(image, ps)[:root_page]))
+  raise "integrity fixtures carry only tables" unless (cat[:types] + cat[:sequences] + cat[:views]).empty?
 
-      entry, pos = decode_table_entry(pg[:payload], pos + 1)
-      roots[entry[:name]] = entry[:root_data_page]
-      entry[:indexes].each { |ix| roots[ix[:name]] = ix[:root_page] }
-    end
-    cat = pg[:next_page]
+  cat[:tables].each do |entry|
+    roots[entry[:name]] = entry[:root_data_page]
+    entry[:indexes].each { |ix| roots[ix[:name]] = ix[:root_page] }
   end
   roots
 end

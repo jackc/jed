@@ -8,8 +8,9 @@ import (
 	"testing"
 )
 
-// PROTOTYPE (catalog_tree.go; spec/design/catalog-tree.md §9). These tests run only with
-// JED_CATALOG_TREE=1: they cover the paths the simulator's small catalogs may not reach.
+// The catalog tree (catalog_tree.go; spec/fileformat/format.md *Catalog*). These cover what the
+// corpus cannot express and the simulator's small catalogs may not reach: which pages a commit
+// writes for the catalog, the deferral and migration steps, and a from-scratch image's catalog.
 
 // catTreeInteriors is the pages of the committed catalog tree's interior nodes, and its node count.
 func catTreeInteriors(db *Database) (map[uint32]bool, int) {
@@ -51,9 +52,6 @@ func catTreeClean(t *testing.T, db *Database, when string) {
 // state entries change under them, a catalog page at the top of the file moves so the file can
 // shorten, and the file reopens to the same catalog.
 func TestCatalogTreeDefersAndMigrates(t *testing.T) {
-	if !catTreeOn() {
-		t.Skip("JED_CATALOG_TREE is off")
-	}
 	path := filepath.Join(t.TempDir(), "catalog-tree.jed")
 	db := createCompactFile(t, path)
 	s := mustSession(db, SessionOptions{})
@@ -182,9 +180,6 @@ func TestCatalogTreeDefersAndMigrates(t *testing.T) {
 // catalog, and a commit keeps that fact when forced compaction makes it plan a second time: the second
 // plan finds the catalog tree already edited.
 func TestCatalogTreeGrowthSurvivesReplan(t *testing.T) {
-	if !catTreeOn() {
-		t.Skip("JED_CATALOG_TREE is off")
-	}
 	db := memDB()
 	s := mustSession(db, SessionOptions{})
 	defer s.Close()
@@ -290,9 +285,6 @@ func TestPlanCatalogRetainsOrFallsBack(t *testing.T) {
 // two databases that hold the same catalog and rows have byte-identical images however their DDL was
 // ordered and whatever else was created and dropped on the way.
 func TestCatalogTreeImageIgnoresDDLHistory(t *testing.T) {
-	if !catTreeOn() {
-		t.Skip("JED_CATALOG_TREE is off")
-	}
 	const tables = 30
 	fill := func(s *Session, i int) {
 		storageExec(t, s, fmt.Sprintf("CREATE TABLE h%02d (id i64 PRIMARY KEY, a text, b i64, c text)", i))

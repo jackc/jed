@@ -34,7 +34,7 @@ func (c pageCap) encrypted() bool { return c.tag != 0 }
 // ptr is the bytes one page pointer takes: a u32 index, plus its tag when bound.
 func (c pageCap) ptr() int { return 4 + c.tag }
 
-// chain is the content one chain page (catalog, overflow, free-list) holds after its successor's tag.
+// chain is the content one chain page (overflow, free-list) holds after its successor's tag.
 func (c pageCap) chain() int { return c.c - c.tag }
 
 // firstBody is the first body page: 2, or 4 past an encrypted file's key block.
@@ -133,7 +133,7 @@ func sealPage[S ~string | ~[]byte](s sealer, index uint32, pageType, flags byte,
 		}
 		return p, noTag, nil
 	}
-	chain := pageType == pageCatalog || pageType == pageOverflow || pageType == pageFreelist
+	chain := pageType == pageOverflow || pageType == pageFreelist
 	lead := 0
 	if chain {
 		lead = s.cap.tag

@@ -1,7 +1,7 @@
 //! Backup (spec/design/page-service.md §9; spec/pageservice/README.md §6.6): a consistent copy of the
 //! main database's committed snapshot, written to a new file, in one of two forms.
 //!
-//! - Page-identical: every page reachable from the snapshot (the catalog chain, every table and index
+//! - Page-identical: every page reachable from the snapshot (the catalog tree, every table and index
 //!   B+tree, every GiST R-tree, every live overflow chain) and its free-list chain, each copied at its
 //!   own index; every other index below the snapshot's page count is zero; both meta slots carry the
 //!   snapshot's bootstrap meta (zero manifest fields). The copy keeps the page numbering and txid.
@@ -210,7 +210,7 @@ impl Shared {
     }
 
     /// The page-identical backup's page set (page-service.md §9), ascending: the pages reachable from
-    /// `mt`'s root — the catalog chain, every table and index B+tree node, every GiST R-tree page,
+    /// `mt`'s root — the catalog tree's nodes, every table and index B+tree node, every GiST R-tree page,
     /// every live overflow chain page — and `mt`'s free-list chain. The reachable count must equal the
     /// meta's live page count (format.md *Live page count*); a mismatch is corruption.
     fn backup_pages(&self, paging: &Arc<SharedPaging>, mt: &Meta) -> Result<Vec<u32>> {
@@ -234,25 +234,14 @@ impl Shared {
         let mut reached = gist.into_inner();
         let snap = &loaded.committed;
         let read = |p: crate::format::PageRef| paging.read_body(p);
-        let mut seen: HashSet<u32> = HashSet::new();
         // Chains are followed through their bound pointers (encrypted.md §2), so every chain page of
         // an encrypted file is authenticated on the way.
         let cap = paging.cap();
         let first = paging
             .codec()
             .map_or(ROOT_PAGE, |_| crate::crypto::FIRST_BODY_PAGE);
-        let mut p = crate::format::PageRef {
-            page: mt.root_page,
-            tag: mt.root_tag,
-        };
-        while p.page != 0 {
-            if !seen.insert(p.page) || p.page < first || p.page >= mt.page_count {
-                return Err(corrupt("invalid catalog chain"));
-            }
-            reached.insert(p.page);
-            let block = read(p)?;
-            p = crate::format::chain_step(&block, cap)?.1;
-        }
+        // The catalog tree is one of the snapshot's stores: its nodes and its entries' overflow
+        // chains are walked below.
         for store in snap.stores_by_name() {
             let Some(root) = store.tree_root() else {
                 continue;

@@ -283,7 +283,7 @@ fn serialization_error_leaves_writer_usable_without_storage_work() {
 
 #[test]
 fn page_limit_is_rejected_before_wrapping_into_metadata() {
-    let seed = Engine::new();
+    let mut seed = Engine::new();
     let result = seed
         .committed
         .incremental_image(PS as u32, u32::MAX, &[], true, None);

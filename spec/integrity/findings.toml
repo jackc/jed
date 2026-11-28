@@ -44,7 +44,7 @@ kind = "catalog_mismatch"
 check = "generation"
 fields = ["page"]
 fresh = false
-description = "The stored catalog chain is not the encoding of the snapshot's catalog."
+description = "The stored catalog is not the encoding of the snapshot's catalog."
 
 [[finding]]
 kind = "sequence_out_of_range"

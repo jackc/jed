@@ -89,7 +89,6 @@ fn u64_at(b: &[u8], at: usize) -> u64 {
 /// The running state of listing a manifest's entries.
 struct Listing {
     last: u32,
-    root_seen: bool,
     free_head_seen: bool,
     listed: u32,
     /// The owner's pending pages listed so far.
@@ -101,7 +100,6 @@ impl Listing {
     fn list(
         &mut self,
         base: &DeltaBase,
-        root_page: u32,
         delta: &mut Delta,
         entries: &[u8],
         count: usize,
@@ -122,7 +120,6 @@ impl Listing {
                 }
                 self.last = index;
                 delta.protected.insert(index);
-                self.root_seen |= index == root_page;
                 self.free_head_seen |= index == delta.free_list_head;
                 self.listed += 1;
                 self.carried += 1;
@@ -136,7 +133,6 @@ impl Listing {
             self.last = index;
             delta.expected.insert(index, digest);
             delta.protected.insert(index);
-            self.root_seen |= index == root_page;
             self.free_head_seen |= index == delta.free_list_head;
             self.listed += 1;
         }
@@ -198,7 +194,6 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
     };
     let mut listing = Listing {
         last: 1,
-        root_seen: false,
         free_head_seen: m.free_list_head == 0,
         listed: 0,
         carried: 0,
@@ -206,7 +201,6 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
     let meta = delta.meta.clone();
     listing.list(
         base,
-        m.root_page,
         &mut delta,
         &meta[inline_at..],
         (m.dirty_count as usize).min(inline_capacity),
@@ -238,7 +232,7 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
         chain_crc = format::manifest_chain_extend(chain_crc, &id.to_be_bytes());
         chain_crc = format::manifest_chain_extend(chain_crc, &block);
         delta.protected.insert(id);
-        listing.list(base, m.root_page, &mut delta, &block[32..], count)?;
+        listing.list(base, &mut delta, &block[32..], count)?;
         delta.manifest.push(IndexedPage {
             index: id,
             page: block,
@@ -248,9 +242,11 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
     if id != 0 || chain_crc != m.manifest_crc {
         return Err(invalid("the manifest chain does not match the meta"));
     }
-    if listing.listed != m.dirty_count || !listing.root_seen || !listing.free_head_seen {
+    // The catalog root need not be listed: a commit that changes no catalog entry does not write
+    // it (spec/pageservice/README.md §3.5, format v56).
+    if listing.listed != m.dirty_count || !listing.free_head_seen {
         return Err(invalid(
-            "the manifest does not cover the catalog root and free-list head",
+            "the manifest does not cover the dirty pages the meta counts and the free-list head",
         ));
     }
     if listing.carried != base.pending.len() {

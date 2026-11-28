@@ -20,6 +20,9 @@ import (
 // commit swaps committed := working (rollback drops working, since committed was never touched).
 // Every write — autocommit included — runs as a transaction, which unifies the two paths.
 type engine struct {
+	// createdMeta is the meta page of the image create just wrote, held until createVia has adopted
+	// that image's catalog tree (file.go); nil otherwise.
+	createdMeta []byte
 	// planFrames is the parameter-planning frame stack (plan_params.go, estimator.md §6.1).
 	planFrames []*planFrame
 	// stmtParams, while a WITH runs its data-modifying parts, holds the statement-wide parameter

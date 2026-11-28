@@ -105,7 +105,6 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 		return nil, errDelta("commit_begin carries the wrong number of manifest pages")
 	}
 	last := uint32(1)
-	rootSeen := false
 	listed, carried := uint32(0), 0
 	size := manifestEntrySize
 	list := func(entries []byte, count uint32) error {
@@ -122,7 +121,6 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 				}
 				last = index
 				d.protected[index] = true
-				rootSeen = rootSeen || index == m.rootPage
 				listed++
 				carried++
 				continue
@@ -133,7 +131,6 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 			last = index
 			d.expected[index] = entryDigest(e)
 			d.protected[index] = true
-			rootSeen = rootSeen || index == m.rootPage
 			listed++
 		}
 		return nil
@@ -171,9 +168,10 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 	if id != 0 || chainCRC != m.manifestCRC {
 		return nil, errDelta("the manifest chain does not match the meta")
 	}
-	// PROTOTYPE (catalog_tree.go): a commit that changes no catalog entry does not write the tree's root.
-	if listed != m.dirtyCount || (!rootSeen && !catTreeOn()) {
-		return nil, errDelta("the manifest does not cover the catalog root and free-list head")
+	// The catalog root need not be listed: a commit that changes no catalog entry does not write it
+	// (spec/pageservice/README.md §3.5, format v56).
+	if listed != m.dirtyCount {
+		return nil, errDelta("the manifest does not cover the dirty pages the meta counts")
 	}
 	if carried != len(base.pending) {
 		return nil, errDelta("the manifest does not list the owner's pending pages")

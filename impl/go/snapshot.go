@@ -98,11 +98,12 @@ type snapshot struct {
 	// Main, temp, and attached domains of one handle share it. Carried through clone(); NEVER
 	// serialized.
 	env *Environment
-	// PROTOTYPE (catalog_tree.go): what this snapshot's catalog tree holds. Carried through clone();
+	// catSync is what this snapshot's catalog tree holds (catalog_tree.go). Carried through clone();
 	// replaced by the commit that edits the tree.
 	catSync *catSync
-	// catMustWrite is set around a relaxed commit's plan: the plan must write at least one page
-	// (validated-cow.md §4), so one that would write none rewrites a catalog tree leaf. Never cloned.
+	// catMustWrite is set around the plan of a relaxed commit or a page client's: the plan must write
+	// at least one page (validated-cow.md §4; spec/pageservice/README.md §3.5), so one that would
+	// write none rewrites a catalog tree leaf. Never cloned.
 	catMustWrite bool
 	// catMigrate is set around a commit's plan: the page that blocks trailing truncation (migrateHint),
 	// which the plan moves when it is a node of the catalog tree (catalog_tree.go; 0: none).

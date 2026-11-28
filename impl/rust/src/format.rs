@@ -5,7 +5,7 @@
 //! reshape, v6 the per-index unique flags byte, v7 a per-page CRC-32 on every body page — the
 //! header grows 12→16 bytes, v8 the per-column expression-default flag bit3 + expr-text,
 //! spec/fileformat/format.md *Version scope*): each table's rows are
-//! an on-disk B-tree (leaf + interior node pages), the catalog is a relocatable page chain, and
+//! an on-disk B-tree (leaf + interior node pages), the catalog is one more such tree (v56), and
 //! `to_image` lays the whole tree out post-order (the from-scratch image the goldens pin; the
 //! incremental dirty-page commit reuses the same node codec — storage.md §4). The byte layout is the
 //! canonical contract (spec/fileformat/format.md), verified byte-for-byte against shared goldens so a
@@ -180,12 +180,23 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // it saves more than kind 1 (format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9). v55:
 // stored generated columns — column flags bit7 `is_generated`, always with bit3, and the
 // expression-text slot holds the generation expression (spec/design/generated-columns.md §6).
-pub(crate) const FORMAT_VERSION: u16 = 55;
+// v56: the catalog is a copy-on-write B+tree of entries rooted at the meta's `root_page`
+// (format.md *Catalog*; spec/design/catalog-tree.md): `page_type 1` and the `continued` page flag
+// are retired, a table's roots and row count move to a table state entry, and a set `page_flags`
+// bit is corruption on every page type.
+pub(crate) const FORMAT_VERSION: u16 = 56;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
 pub(crate) mod remap;
-pub(crate) use remap::{CatState, RemapState};
+pub(crate) use remap::RemapState;
+#[path = "catalog_tree.rs"]
+mod catalog_tree;
+pub(crate) use catalog_tree::{
+    CAT_STORE_KEY, CatEntry, CatSync, CatTableState, CatalogCheck, cat_shape, integrity_catalog,
+    load_catalog_tree,
+};
+use catalog_tree::{cat_migrate, cat_migrate_target, cat_touch, new_cat_store};
 #[path = "leaf_compact.rs"]
 mod leaf_compact;
 #[path = "leaf_lazy.rs"]
@@ -266,7 +277,7 @@ impl Cap {
         4 + self.tag
     }
 
-    /// The content one chain page (catalog, overflow, free-list) holds after its successor's tag.
+    /// The content one chain page (overflow, free-list) holds after its successor's tag.
     pub(crate) fn chain(self) -> usize {
         self.c - self.tag
     }
@@ -386,7 +397,7 @@ impl<'a> Sealer<'a> {
             }
             return Ok((page, crate::crypto::NO_TAG));
         };
-        let chain = matches!(page_type, PAGE_CATALOG | PAGE_OVERFLOW | PAGE_FREELIST);
+        let chain = matches!(page_type, PAGE_OVERFLOW | PAGE_FREELIST);
         let lead = if chain { self.cap.tag } else { 0 };
         if lead + payload.len() > self.cap.c {
             return Err(corrupt("page payload overflows its page"));
@@ -406,7 +417,7 @@ impl<'a> Sealer<'a> {
     }
 }
 
-/// The content of a parsed chain page (catalog, overflow, free-list) in `cap`'s layout: its
+/// The content of a parsed chain page (overflow, free-list) in `cap`'s layout: its
 /// successor pointer and the bytes after the successor's tag (encrypted.md §2).
 fn chain_content<'p>(page: &Page<'p>, cap: Cap) -> Result<(PageRef, &'p [u8])> {
     if page.payload.len() < cap.tag {
@@ -512,8 +523,7 @@ const MAX_PAGE_SIZE: usize = 65536;
 pub(crate) fn page_size_valid(ps: usize) -> bool {
     ps.is_power_of_two() && (MIN_PAGE_SIZE..=MAX_PAGE_SIZE).contains(&ps)
 }
-/// `page_type` for a catalog page.
-const PAGE_CATALOG: u8 = 1;
+// `page_type` 1 was the catalog chain's page through v55; v56 retires it (the catalog is a tree).
 /// `page_type` for a B-tree leaf node.
 const PAGE_LEAF: u8 = 2;
 /// `page_type` for a B-tree interior node.
@@ -1943,7 +1953,7 @@ fn corrupt(msg: &str) -> EngineError {
 impl Snapshot {
     /// Serialize this snapshot's whole state to a single, clean **from-scratch** on-disk image
     /// (spec/fileformat/format.md, *Allocation & incremental commit*): every table's B-tree is
-    /// laid out post-order from page 2, then the catalog chain, then both meta slots at `txid`.
+    /// laid out post-order from page 2, then the catalog tree, then both meta slots at `txid`.
     /// This is the special case where every node is dirty — the golden fixtures pin it, and it
     /// backs `create`'s initial image and (this slice) whole-image commit. (Incremental dirty-page
     /// commit reuses `serialize_node` but writes only the dirty path; storage.md §4.)
@@ -2074,23 +2084,19 @@ impl Snapshot {
             }
         }
 
-        // The catalog chain follows the data; its head is the relocatable `root_page`. Each entry
-        // is kind-tagged (v9): composite-type entries (kind 1) first in name byte order,
-        // then table entries (kind 0) — spec/fileformat/format.md.
-        let cat_entries = self.catalog_entries(&tables, &root_data_page, &index_roots, cap)?;
-        let cat_layout = catalog_layout(&cat_entries, cap.chain());
-        let cat_root = next_index;
-        let page_count = cat_root + cat_layout.len() as u32;
-
-        // Catalog chain, consecutive pages, sealed last page first (encrypted.md §7).
-        let mut next = PageRef::NONE;
-        for (gi, cp) in cat_layout.iter().enumerate().rev() {
-            let index = cat_root + gi as u32;
-            next = PageRef {
-                page: index,
-                tag: body.catalog_page(index, cp, next)?,
-            };
-        }
+        // The catalog tree follows the data; its root is the relocatable `root_page` (format.md
+        // *Catalog*). A from-scratch image does not carry the snapshot's catalog tree over. It
+        // builds one by putting every entry, in ascending key order, into an empty tree, so the
+        // image's catalog pages are a function of the catalog alone.
+        let keys: Vec<String> = tables.iter().map(|(k, _, _)| k.to_string()).collect();
+        let facts = table_facts(&tables, &root_data_page, &index_roots);
+        let mut cat = new_cat_store(cap, None);
+        self.sync_catalog(&mut cat, None, &keys, &facts, cap)?;
+        let next = match cat.tree_root() {
+            Some(root) => serialize_node(root, &cat, &mut next_index, &mut body)?,
+            None => PageRef::NONE,
+        };
+        let page_count = next_index;
 
         // Meta last: both slots hold the current meta (a fresh from-scratch image has no distinct
         // prior version; slot alternation is the live incremental-commit path — format.md).
@@ -2113,75 +2119,26 @@ impl Snapshot {
         }
         Ok(page_count)
     }
+}
 
-    /// The catalog chain's entries, kind-tagged in stream order (format.md *Catalog*): composite
-    /// types, sequences, collation references, tables (with each tree root in `cap`'s pointer
-    /// layout), statistics, views.
-    fn catalog_entries(
-        &self,
-        tables: &[(&str, &Table, &TableStore)],
-        root_data_page: &[PageRef],
-        index_roots: &[Vec<PageRef>],
-        cap: Cap,
-    ) -> Result<Vec<Vec<u8>>> {
-        Ok(self
-            .catalog_entries_split(tables, root_data_page, index_roots, cap)?
-            .0)
-    }
-
-    /// [`catalog_entries`](Self::catalog_entries), with the position of the first table entry (the
-    /// integrity check locates each table entry in the stored chain by it).
-    fn catalog_entries_split(
-        &self,
-        tables: &[(&str, &Table, &TableStore)],
-        root_data_page: &[PageRef],
-        index_roots: &[Vec<PageRef>],
-        cap: Cap,
-    ) -> Result<(Vec<Vec<u8>>, usize)> {
-        let mut cat_entries: Vec<Vec<u8>> = Vec::new();
-        for ct in self.composite_types_sorted() {
-            let mut e = vec![1u8];
-            e.extend_from_slice(&composite_type_entry_bytes(ct));
-            cat_entries.push(e);
-        }
-        for s in self.sequences_sorted() {
-            let mut e = vec![2u8];
-            e.extend_from_slice(&sequence_entry_bytes(s));
-            cat_entries.push(e);
-        }
-        // Collation reference entries (kind 3, v18) — after sequences, before tables, so a collated
-        // table entry is read after the entry it references. Reference-only: emit one metadata entry
-        // per collation the SCHEMA references (columns + default), not an imported set
-        // (spec/design/collation.md §2/§5).
-        let default_coll = self.default_collation();
-        for coll in self.referenced_collations()? {
-            let mut e = vec![3u8];
-            e.extend_from_slice(&collation_entry_bytes(
-                &coll,
-                default_coll == Some(coll.name.as_str()),
-            ));
-            cat_entries.push(e);
-        }
-        let first_table = cat_entries.len();
-        for (ti, (_, t, store)) in tables.iter().enumerate() {
-            let row_count = store
+/// Each table's state (format.md *Table state entry*), parallel to `tables`: its data tree's root,
+/// its exact row count, and its index trees' roots.
+fn table_facts(
+    tables: &[(&str, &Table, &TableStore)],
+    root_data_page: &[PageRef],
+    index_roots: &[Vec<PageRef>],
+) -> Vec<CatTableState> {
+    tables
+        .iter()
+        .enumerate()
+        .map(|(ti, (_, _, store))| CatTableState {
+            root: root_data_page[ti],
+            row_count: store
                 .count()
-                .expect("table stores always carry an exact row count");
-            check_table_row_count(root_data_page[ti].page, row_count)?;
-            let mut e = vec![0u8];
-            e.extend_from_slice(&table_entry_bytes(
-                t,
-                root_data_page[ti],
-                &index_roots[ti],
-                row_count,
-                cap,
-            ));
-            cat_entries.push(e);
-        }
-        cat_entries.extend(statistics_catalog_entries(self));
-        cat_entries.extend(view_catalog_entries(self));
-        Ok((cat_entries, first_table))
-    }
+                .expect("table stores always carry an exact row count"),
+            index_roots: index_roots[ti].clone(),
+        })
+        .collect()
 }
 
 /// The from-scratch serializer's page output: builds each page's stored bytes through the sealer
@@ -2203,24 +2160,6 @@ impl PageSink<'_, '_> {
         let (bytes, tag) = self
             .seal
             .page(index, page_type, 0, item_count, next, payload)?;
-        (self.sink)(index, &bytes)?;
-        Ok(tag)
-    }
-
-    fn catalog_page(
-        &mut self,
-        index: u32,
-        cp: &CatalogPage,
-        next: PageRef,
-    ) -> Result<crate::crypto::Tag> {
-        let (bytes, tag) = self.seal.page(
-            index,
-            PAGE_CATALOG,
-            u8::from(cp.continued),
-            cp.item_count,
-            next,
-            &cp.payload,
-        )?;
         (self.sink)(index, &bytes)?;
         Ok(tag)
     }
@@ -2316,7 +2255,7 @@ fn serialize_node(
 /// the alternate meta slot.
 pub(crate) struct IncrementalWrite {
     pub(crate) pages: Vec<(u32, Vec<u8>)>,
-    /// The new catalog chain's head (with its tag in an encrypted file).
+    /// The catalog tree's root (with its tag in an encrypted file).
     pub(crate) root: PageRef,
     pub(crate) page_count: u32,
     /// The free-list entries this commit did **not** consume by its tree/catalog pages — all pages
@@ -2334,44 +2273,40 @@ pub(crate) struct IncrementalWrite {
     /// chain is shared with the previous snapshot, so the live-page delta does not count it as
     /// orphaned with the leaf that held it before.
     pub(crate) shared_chains: HashSet<u32>,
-    /// How many of `pages` are catalog pages, and how many are GiST R-tree pages. Both are
-    /// rewritten whole every commit.
-    pub(crate) catalog_pages: u32,
+    /// How many of `pages` are GiST R-tree pages, which are rewritten whole every commit.
     pub(crate) gist_pages: u32,
-    /// The catalog pages and the GiST R-tree pages written, which the next commit orphans whole
+    /// The GiST R-tree pages written, which the next commit orphans whole
     /// (incremental-reclaim.md §3.1).
-    pub(crate) catalog_ids: Vec<u32>,
     pub(crate) gist_ids: Vec<u32>,
-    /// Deferral (deferred-interior.md §9): pages that kept their place though the live-page delta
-    /// counts them as replaced -- retained interiors and a kept catalog chain -- and the retained
-    /// interiors' pages, which the orphan walk reaches but which stay live.
+    /// The commit adds a catalog entry or lengthens one: the catalog clause of the storage limit's
+    /// repair exemption (memory.md §8.3).
+    pub(crate) cat_grew: bool,
+    /// Deferral (deferred-interior.md §9): the retained interiors -- pages that kept their place
+    /// though the live-page delta counts them as replaced -- and their pages, which the orphan walk
+    /// reaches but which stay live.
     pub(crate) retained: u32,
     pub(crate) retained_ids: Vec<u32>,
-    /// The remap list this commit publishes (`None`: none -- the layout is off) and the catalog chain
-    /// it leaves committed; `catalog_kept` says the chain is the previous commit's, unrewritten.
+    /// The remap list this commit publishes (`None`: none -- the layout is off).
     pub(crate) remap: Option<Arc<RemapState>>,
-    pub(crate) cat: Option<Arc<CatState>>,
-    pub(crate) catalog_kept: bool,
 }
 
 /// The live-page accounting of one committed file state (spec/design/memory.md §8.7): `live` is the
-/// number of pages reachable from the catalog root — the catalog chain, every B-tree and GiST node,
-/// and every live overflow page; never the meta slots, free-list pages, or manifest pages. `catalog`
-/// and `gist` are the parts of `live` that every commit rewrites whole, so the next commit orphans
-/// them all. `live` is persisted at meta offset 56 (v34); the other two are recounted on open.
+/// number of pages reachable from the catalog root — every B-tree node (the catalog tree's among
+/// them) and GiST node, and every live overflow page; never the meta slots, free-list pages, or
+/// manifest pages. `gist` is the part of `live` that every commit rewrites whole, so the next commit
+/// orphans it all. `live` is persisted at meta offset 56 (v34); `gist` is recounted on open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct LiveCount {
     pub(crate) live: u32,
-    pub(crate) catalog: u32,
     pub(crate) gist: u32,
 }
 
 impl LiveCount {
     /// The accounting after `write` replaces `prev` (the committed snapshot this count describes):
-    /// every written page is reachable from the new root, and the orphans are `prev`'s whole catalog
-    /// chain, its whole GiST forest, and each B-tree node outside the shared subtrees together with
-    /// its leaf's overflow pages. A count that would go negative means the persisted count was wrong:
-    /// `XX001`.
+    /// every written page is reachable from the new root, and the orphans are `prev`'s whole GiST
+    /// forest and each B-tree node outside the shared subtrees (the catalog tree's among them)
+    /// together with its leaf's overflow pages. A count that would go negative means the persisted
+    /// count was wrong: `XX001`.
     pub(crate) fn after(
         self,
         write: &IncrementalWrite,
@@ -2386,13 +2321,11 @@ impl LiveCount {
             paging.cap(),
         )?;
         let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
-            - i64::from(self.catalog)
             - i64::from(self.gist)
             - orphaned as i64;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
         Ok(LiveCount {
             live,
-            catalog: write.catalog_pages,
             gist: write.gist_pages,
         })
     }
@@ -2413,14 +2346,12 @@ impl LiveCount {
             paging.cap(),
         )?;
         let live = i64::from(self.live) + write.pages.len() as i64 + i64::from(write.retained)
-            - i64::from(self.catalog)
             - i64::from(self.gist)
             - ids.len() as i64;
         let live = u32::try_from(live).map_err(|_| corrupt("live page count out of range"))?;
         Ok((
             LiveCount {
                 live,
-                catalog: write.catalog_pages,
                 gist: write.gist_pages,
             },
             ids,
@@ -2720,18 +2651,19 @@ impl PageAlloc<'_> {
 }
 
 impl Snapshot {
-    /// Assemble the dirty body pages + freshly-rewritten catalog for an **incremental** commit,
+    /// Assemble the dirty body pages for an **incremental** commit,
     /// appending page allocation from `start_page` (the on-disk high-water) — the write path's
     /// counterpart to the whole-image `to_image` (spec/fileformat/format.md, *Allocation & incremental
     /// commit*). Only **dirty** nodes are emitted (clean subtrees keep their pages — the incremental
-    /// win); the catalog chain is always rewritten (it carries each table's possibly-moved root). The
+    /// win); the catalog tree is edited for the entries that changed (a moved root is its table's
+    /// state entry) and its dirty nodes are written like any tree's. The
     /// dirty nodes' set-once page ids are assigned here. The page size was validated at file
     /// creation, so no size check is repeated.
-    /// Assembles only the dirty tree + rewritten catalog (v25: the persisted `page_type 7` free-list
+    /// Assembles only the dirty trees (v25: the persisted `page_type 7` free-list
     /// pages are serialized separately by the durable path *after* an in-commit reachability walk, so
     /// this-commit's fresh orphans are reclaimed into the persisted list — [`serialize_free_list`]).
     pub(crate) fn incremental_image(
-        &self,
+        &mut self,
         page_size: u32,
         start_page: u32,
         free: &[u32],
@@ -2765,7 +2697,7 @@ impl Snapshot {
     }
 
     pub(crate) fn incremental_image_allowed(
-        &self,
+        &mut self,
         page_size: u32,
         start_page: u32,
         free: &[u32],
@@ -2774,16 +2706,23 @@ impl Snapshot {
         paging: Option<&SharedPaging>,
     ) -> Result<IncrementalWrite> {
         self.incremental_image_deferred(
-            page_size, start_page, free, reuse, allowed, paging, None, None,
+            page_size,
+            start_page,
+            free,
+            reuse,
+            allowed,
+            paging,
+            None,
+            CatPlan::default(),
         )
     }
 
     /// [`incremental_image_allowed`](Self::incremental_image_allowed) under the deferred-interior
-    /// prototype (deferred-interior.md §9): with `d`, the interiors the plan retains keep their page;
-    /// with `prev_cat`, a catalog chain whose bytes are unchanged is not rewritten.
+    /// prototype (deferred-interior.md §9): with `d`, the interiors the plan retains keep their page.
+    /// `cat` is the catalog steps of the plan ([`CatPlan`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn incremental_image_deferred(
-        &self,
+        &mut self,
         page_size: u32,
         start_page: u32,
         free: &[u32],
@@ -2791,7 +2730,7 @@ impl Snapshot {
         allowed: Option<&HashSet<u32>>,
         paging: Option<&SharedPaging>,
         mut d: Option<&mut remap::DeferCtx>,
-        prev_cat: Option<&Arc<CatState>>,
+        cat: CatPlan,
     ) -> Result<IncrementalWrite> {
         let ps = page_size as usize;
         let seal = Sealer::of(ps, paging).stamped(self.txid); // self.txid is the txid this commit publishes
@@ -2891,14 +2830,52 @@ impl Snapshot {
             }
         }
 
-        // The catalog chain is rewritten to fresh pages every commit (table roots move). Allocate
-        // its page indices up front — they may be reused free pages, hence not contiguous — so each
-        // page can point at the next (`pack` always returns ≥ 1 group, so `cat_pages` is non-empty).
-        // Entries are kind-tagged (v9): composite-type entries (kind 1, name order) then table
-        // entries (kind 0) — spec/fileformat/format.md. The chain is sealed last page first, so
-        // each page binds its successor's tag (encrypted.md §7).
-        let cat_entries = self.catalog_entries(&tables, &root_data_page, &index_roots, cap)?;
-        let cat_layout = catalog_layout(&cat_entries, cap.chain());
+        // The catalog tree (format.md *Catalog*, *Commit*): edit it now that the other trees' roots
+        // are known, then write its dirty nodes like any tree's.
+        let keys: Vec<String> = tables.iter().map(|(k, _, _)| k.to_string()).collect();
+        let facts = table_facts(&tables, &root_data_page, &index_roots);
+        let mut store = match self.cat_store() {
+            Some(store) => store.clone(),
+            None => new_cat_store(cap, self.store_paging()),
+        };
+        let mut sync =
+            self.sync_catalog(&mut store, self.cat_sync.as_deref(), &keys, &facts, cap)?;
+        if cat.must_write
+            && pages.is_empty()
+            && store.tree_root().is_none_or(|r| r.page_ref().page != 0)
+        {
+            // A relaxed commit writes at least one page: put the database entry
+            // (catalog-tree.md §3.3).
+            cat_touch(&mut store)?;
+        }
+        cat_migrate(&mut store, cat_migrate_target(cat.migrate, &alloc))?;
+        if let Some(d) = d.as_deref_mut() {
+            d.plan_catalog(store.tree_root());
+        }
+        let root = match store.tree_root() {
+            Some(r) => serialize_dirty(
+                r,
+                cat_shape(),
+                None,
+                seal,
+                &mut alloc,
+                &mut pages,
+                &mut kept,
+                &mut shared,
+                paging,
+                &mut d,
+            )?,
+            None => PageRef::NONE,
+        };
+        // The tree's content is named by the page its root was just written to.
+        sync.root = root.page;
+        let cat_grew = self.cat_grew || sync.grew;
+        if alloc.exhausted {
+            return Err(EngineError::new(
+                SqlState::ProgramLimitExceeded,
+                "database page limit exceeded",
+            ));
+        }
         let (retained, retained_ids, remap) = match d {
             Some(d) => (
                 d.retained,
@@ -2907,66 +2884,9 @@ impl Snapshot {
             ),
             None => (0, Vec::new(), None),
         };
-        let payloads: Vec<Vec<u8>> = cat_layout.iter().map(|cp| cp.payload.clone()).collect();
-        if let Some(prev) = prev_cat
-            && prev.payloads == payloads
-        {
-            // The catalog chain is byte-identical (no root moved, no count changed): keep it.
-            if alloc.exhausted {
-                return Err(EngineError::new(
-                    SqlState::ProgramLimitExceeded,
-                    "database page limit exceeded",
-                ));
-            }
-            return Ok(IncrementalWrite {
-                pages,
-                root: prev.root,
-                page_count: alloc.next,
-                free_remaining: {
-                    let mut rest = std::mem::take(&mut alloc.skipped);
-                    rest.extend_from_slice(&alloc.free[alloc.cursor..]);
-                    rest
-                },
-                kept,
-                shared_chains: shared,
-                catalog_pages: prev.payloads.len() as u32,
-                gist_pages,
-                catalog_ids: Vec::new(),
-                gist_ids,
-                retained: retained + prev.payloads.len() as u32,
-                retained_ids,
-                remap,
-                cat: Some(Arc::clone(prev)),
-                catalog_kept: true,
-            });
-        }
-        let cat_pages: Vec<u32> = (0..cat_layout.len()).map(|_| alloc.take()).collect();
-        if alloc.exhausted {
-            return Err(EngineError::new(
-                SqlState::ProgramLimitExceeded,
-                "database page limit exceeded",
-            ));
-        }
-        let mut next = PageRef::NONE;
-        for (gi, cp) in cat_layout.iter().enumerate().rev() {
-            let (bytes, tag) = seal.page(
-                cat_pages[gi],
-                PAGE_CATALOG,
-                u8::from(cp.continued),
-                cp.item_count,
-                next,
-                &cp.payload,
-            )?;
-            pages.push((cat_pages[gi], bytes));
-            next = PageRef {
-                page: cat_pages[gi],
-                tag,
-            };
-        }
-
-        Ok(IncrementalWrite {
+        let write = IncrementalWrite {
             pages,
-            root: next,
+            root,
             page_count: alloc.next,
             // Both ascending, skipped first.
             free_remaining: {
@@ -2976,20 +2896,31 @@ impl Snapshot {
             },
             kept,
             shared_chains: shared,
-            catalog_pages: cat_pages.len() as u32,
             gist_pages,
-            catalog_ids: cat_pages,
             gist_ids,
+            cat_grew,
             retained,
             retained_ids,
             remap,
-            cat: Some(Arc::new(CatState {
-                payloads,
-                root: next,
-            })),
-            catalog_kept: false,
-        })
+        };
+        self.set_cat_store(store);
+        self.cat_sync = Some(Arc::new(sync));
+        self.cat_grew = cat_grew;
+        Ok(write)
     }
+}
+
+/// The catalog steps of an incremental commit's plan (format.md *Catalog*, *Commit* step 2;
+/// *Deferral* step 5).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CatPlan {
+    /// The plan must write at least one page (a relaxed commit, validated-cow.md §4, or a page
+    /// client's, spec/pageservice/README.md §3.5), so one that would write none rewrites a catalog
+    /// tree leaf.
+    pub(crate) must_write: bool,
+    /// The page that blocks trailing truncation ([`remap::migrate_hint`]), which the plan moves when
+    /// it is a node of the catalog tree (0: none).
+    pub(crate) migrate: u32,
 }
 
 /// Serialize the full free-list `persist` (ascending — the pages dead at the new committed snapshot,
@@ -3441,13 +3372,12 @@ impl Engine {
             selected.ok_or_else(|| corrupt("no complete valid meta page"))?
         };
         // Deferral (deferred-interior.md §9): the loaded generation's remap list redirects child
-        // pointers as the skeleton is read. A selected generation becomes the committed one, and the
-        // kept catalog chain is forgotten -- another process may have rewritten it. A load at a given
-        // meta (a backup's walk) reads through that meta's list and leaves the committed state alone.
+        // pointers as the skeleton is read. A selected generation becomes the committed one. A load
+        // at a given meta (a backup's walk) reads through that meta's list and leaves the committed
+        // state alone.
         let remap = Arc::clone(&meta.remap);
         if !given {
             paging.set_remap(Arc::clone(&remap));
-            paging.set_cat(None);
         }
 
         let cap = paging.cap();
@@ -3457,7 +3387,7 @@ impl Engine {
         snap.set_store_paging(paging.clone());
         // v25: the free-list is read from the persisted chain (below), not reconstructed by a
         // reachability walk — so the catalog + skeleton load no longer tracks a `reached` set.
-        let mut cat_page = PageRef {
+        let cat_page = PageRef {
             page: meta.root_page,
             tag: meta.root_tag,
         };
@@ -3468,10 +3398,8 @@ impl Engine {
         let mut loaded_views: Vec<crate::catalog::ViewDef> = Vec::new();
         let mut live = LiveCount {
             live: meta.live_pages,
-            catalog: 0,
             gist: 0,
         };
-        let mut cat_seen: HashSet<u32> = HashSet::new();
         // The GiST R-tree pages the load reads: the next commit orphans them whole
         // (incremental-reclaim.md §3.1).
         let loaded_gist: std::cell::RefCell<Vec<u32>> = std::cell::RefCell::new(Vec::new());
@@ -3481,208 +3409,184 @@ impl Engine {
         // table resolves its column types as it is registered, so the types it reaches must be
         // known-present and acyclic first (composite.md §3).
         let mut types_checked = true;
-        while cat_page.page != 0 {
-            if !cat_seen.insert(cat_page.page) {
-                return Err(corrupt("catalog chain revisits a page"));
+        // The catalog tree is read whole and handed to the entry loop below as one run of entries,
+        // each body given back the fields its key carries (`load_catalog_tree`); a table's roots and
+        // row count come from its state entry.
+        let tree_cat = load_catalog_tree(&paging, cat_page, &remap)?;
+        let payload: &[u8] = &tree_cat.payload;
+        let mut pos = 0usize;
+        for i in 0..tree_cat.items {
+            if i > 0 && pos != tree_cat.ends[i - 1] {
+                // Each body is consumed whole by its entry's decoder (format.md *Catalog*).
+                return Err(corrupt(
+                    "a catalog entry's body is not the length its fields give",
+                ));
             }
-            let block = paging.read_body(cat_page)?;
-            let page = parse_page(&block)?;
-            if page.page_type != PAGE_CATALOG || page.flags & !1 != 0 {
-                return Err(corrupt("expected a catalog page"));
+            // Each catalog entry is kind-tagged (v9): 1 = a composite-type entry (registered
+            // now; its nested refs are validated after the full walk), 0 = a table entry.
+            let kind = read_u8(payload, &mut pos)?;
+            if kind == 1 {
+                let ct = decode_composite_type_entry(payload, &mut pos)?;
+                snap.put_type(ct);
+                types_checked = false;
+                continue;
             }
-            live.catalog += 1;
-            // A catalog entry longer than a page continues on the following chain pages (v48):
-            // header byte 1 bit0 `continued` on every page of the run but the last.
-            let (mut next, content) = chain_content(&page, cap)?;
-            let joined: Vec<u8>;
-            let payload: &[u8] = if page.flags & 1 != 0 {
-                if page.item_count != 1 {
-                    return Err(corrupt("a continued catalog page holds other entries"));
+            if kind == 2 {
+                // A sequence entry (v12): self-contained, registered directly (no two-pass).
+                let s = decode_sequence_entry(payload, &mut pos)?;
+                snap.put_sequence(s);
+                continue;
+            }
+            if kind == 3 {
+                // A collation snapshot (v17): the baked `.coll` artifact + an `is_default` flag
+                // (spec/design/collation.md §5). Registered directly; the default restores the
+                // per-database default collation.
+                let (coll, is_default) = decode_collation_entry(payload, &mut pos, env)?;
+                if is_default {
+                    snap.set_default_collation(Some(coll.name.clone()));
                 }
-                let mut buf = content.to_vec();
-                loop {
-                    if next.page == 0 {
-                        return Err(corrupt("a continued catalog entry ends the chain"));
-                    }
-                    if !cat_seen.insert(next.page) {
-                        return Err(corrupt("catalog chain revisits a page"));
-                    }
-                    let block = paging.read_body(next)?;
-                    let cont = parse_page(&block)?;
-                    if cont.page_type != PAGE_CATALOG
-                        || cont.item_count != 0
-                        || cont.flags & !1 != 0
-                    {
-                        return Err(corrupt("bad catalog continuation page"));
-                    }
-                    live.catalog += 1;
-                    let (after, more) = chain_content(&cont, cap)?;
-                    buf.extend_from_slice(more);
-                    next = after;
-                    if cont.flags & 1 == 0 {
-                        break;
-                    }
+                snap.put_collation(std::sync::Arc::new(coll));
+                continue;
+            }
+            if kind == 4 {
+                decode_statistics_entry(payload, &mut pos, &mut snap, &mut statistics_expected)?;
+                continue;
+            }
+            if kind == 5 {
+                // A view entry (v38): parsed now, validated once every table and view is
+                // registered (its dependencies may name later entries).
+                loaded_views.push(decode_view_entry(payload, &mut pos)?);
+                continue;
+            }
+            if kind != 0 {
+                return Err(corrupt("unknown catalog entry kind"));
+            }
+            let table = decode_table_entry(payload, &mut pos)?;
+            // The table's roots and row count are its state entry's (format.md *Table state
+            // entry*).
+            let st = tree_cat
+                .state
+                .get(&catalog_tree::cat_key(
+                    catalog_tree::CAT_GROUP_STATE,
+                    &table.name,
+                ))
+                .filter(|st| st.index_roots.len() == table.indexes.len())
+                .ok_or_else(|| {
+                    corrupt(&format!("table {} has no matching state entry", table.name))
+                })?;
+            let (root_data_page, row_count) = (st.root, st.row_count);
+            let index_roots = &st.index_roots;
+            // Every record stores at least one byte in some leaf — a key-directory entry, or a
+            // nonempty stored key in a fixed-key tree (format.md "Leaf node") — so no table
+            // holds more rows than the file has room for. Checking keeps a corrupt count from
+            // sizing allocations later.
+            if row_count as u64 > meta.page_count as u64 * cap.c as u64 {
+                return Err(corrupt("table row count exceeds the file"));
+            }
+            if !types_checked {
+                snap.validate_composite_types()?;
+                types_checked = true;
+            }
+            for c in &table.columns {
+                if let Some(r) = c.ty.composite_ref()
+                    && snap.composite_type(&r.name).is_none()
+                {
+                    return Err(corrupt(&format!(
+                        "table {} references unknown type {}",
+                        table.name, r.name
+                    )));
                 }
-                joined = buf;
-                &joined
-            } else {
-                content
-            };
-            let mut pos = 0usize;
-            for _ in 0..page.item_count {
-                // Each catalog entry is kind-tagged (v9): 1 = a composite-type entry (registered
-                // now; its nested refs are validated after the full walk), 0 = a table entry.
-                let kind = read_u8(payload, &mut pos)?;
-                if kind == 1 {
-                    let ct = decode_composite_type_entry(payload, &mut pos)?;
-                    snap.put_type(ct);
-                    types_checked = false;
-                    continue;
+            }
+            if snap.table(&table.name).is_some() {
+                return Err(corrupt(&format!("duplicate table name {}", table.name)));
+            }
+            for idx in &table.indexes {
+                if !index_names.insert(idx.name.clone()) {
+                    return Err(corrupt(&format!("duplicate index name {}", idx.name)));
                 }
-                if kind == 2 {
-                    // A sequence entry (v12): self-contained, registered directly (no two-pass).
-                    let s = decode_sequence_entry(payload, &mut pos)?;
-                    snap.put_sequence(s);
-                    continue;
+            }
+            let name = table.name.clone();
+            let has_pk = !table.pk_indices().is_empty();
+            let indexes = table.indexes.clone();
+            snap.put_table(table, page_size as u32);
+            snap.store_mut(&name).attach_paging(paging.clone());
+            // The store resolved each column's `ColType` from the (types-first) catalog at
+            // `put_table` (spec/design/composite.md §3).
+            let shape = snap.store(&name).shape().clone();
+            if root_data_page.page != 0 {
+                // Reads only the interior spine — leaves stay `OnDisk`; the exact row count was
+                // restored from the v28 catalog entry (spec/design/storage.md §6).
+                let root = read_skeleton(&paging, root_data_page, &shape, &remap)?;
+                let store = snap.store_mut(&name);
+                store.set_skeleton(Some(root), Some(row_count));
+                if !has_pk {
+                    // No-PK rowid reconstruction faults the leaves to find the largest key; only
+                    // for keyless tables (most have a PK), and bounded by the pool.
+                    let entries = store.iter_entries()?;
+                    let Some((k, _)) = entries.last() else {
+                        return Err(corrupt("non-empty table tree holds no rows"));
+                    };
+                    // A rowid key is the 8-byte i64 encoding; the next rowid must not overflow.
+                    let next = (k.len() == 8)
+                        .then(|| decode_int(ScalarType::Int64, k).checked_add(1))
+                        .flatten()
+                        .ok_or_else(|| corrupt("table rowid key out of range"))?;
+                    store.bump_rowid_to(next);
                 }
-                if kind == 3 {
-                    // A collation snapshot (v17): the baked `.coll` artifact + an `is_default` flag
-                    // (spec/design/collation.md §5). Registered directly; the default restores the
-                    // per-database default collation.
-                    let (coll, is_default) = decode_collation_entry(payload, &mut pos, env)?;
-                    if is_default {
-                        snap.set_default_collation(Some(coll.name.clone()));
-                    }
-                    snap.put_collation(std::sync::Arc::new(coll));
-                    continue;
-                }
-                if kind == 4 {
-                    decode_statistics_entry(
-                        payload,
-                        &mut pos,
-                        &mut snap,
-                        &mut statistics_expected,
-                    )?;
-                    continue;
-                }
-                if kind == 5 {
-                    // A view entry (v38): parsed now, validated once every table and view is
-                    // registered (its dependencies may name later entries).
-                    loaded_views.push(decode_view_entry(payload, &mut pos)?);
-                    continue;
-                }
-                if kind != 0 {
-                    return Err(corrupt("unknown catalog entry kind"));
-                }
-                let (table, root_data_page, row_count, index_roots) =
-                    decode_table_entry(payload, &mut pos, cap)?;
-                // Every record stores at least one byte in some leaf — a key-directory entry, or a
-                // nonempty stored key in a fixed-key tree (format.md "Leaf node") — so no table
-                // holds more rows than the file has room for. Checking keeps a corrupt count from
-                // sizing allocations later.
-                if row_count as u64 > meta.page_count as u64 * cap.c as u64 {
-                    return Err(corrupt("table row count exceeds the file"));
-                }
-                if !types_checked {
-                    snap.validate_composite_types()?;
-                    types_checked = true;
-                }
-                for c in &table.columns {
-                    if let Some(r) = c.ty.composite_ref()
-                        && snap.composite_type(&r.name).is_none()
-                    {
-                        return Err(corrupt(&format!(
-                            "table {} references unknown type {}",
-                            table.name, r.name
-                        )));
-                    }
-                }
-                if snap.table(&table.name).is_some() {
-                    return Err(corrupt(&format!("duplicate table name {}", table.name)));
-                }
-                for idx in &table.indexes {
-                    if !index_names.insert(idx.name.clone()) {
-                        return Err(corrupt(&format!("duplicate index name {}", idx.name)));
-                    }
-                }
-                let name = table.name.clone();
-                let has_pk = !table.pk_indices().is_empty();
-                let indexes = table.indexes.clone();
-                snap.put_table(table, page_size as u32);
-                snap.store_mut(&name).attach_paging(paging.clone());
-                // The store resolved each column's `ColType` from the (types-first) catalog at
-                // `put_table` (spec/design/composite.md §3).
-                let shape = snap.store(&name).shape().clone();
-                if root_data_page.page != 0 {
-                    // Reads only the interior spine — leaves stay `OnDisk`; the exact row count was
-                    // restored from the v28 catalog entry (spec/design/storage.md §6).
-                    let root = read_skeleton(&paging, root_data_page, &shape, &remap)?;
-                    let store = snap.store_mut(&name);
-                    store.set_skeleton(Some(root), Some(row_count));
-                    if !has_pk {
-                        // No-PK rowid reconstruction faults the leaves to find the largest key; only
-                        // for keyless tables (most have a PK), and bounded by the pool.
-                        let entries = store.iter_entries()?;
-                        let Some((k, _)) = entries.last() else {
-                            return Err(corrupt("non-empty table tree holds no rows"));
-                        };
-                        // A rowid key is the 8-byte i64 encoding; the next rowid must not overflow.
-                        let next = (k.len() == 8)
-                            .then(|| decode_int(ScalarType::Int64, k).checked_add(1))
-                            .flatten()
-                            .ok_or_else(|| corrupt("table rowid key out of range"))?;
-                        store.bump_rowid_to(next);
-                    }
-                }
-                // The table's index trees (v5): zero-column demand-paged stores of entry
-                // keys (spec/design/indexes.md §3); no spillable columns, so no overflow
-                // collection is ever needed.
-                for (idx, &iroot) in indexes.iter().zip(&index_roots) {
-                    let mut istore = TableStore::new(cap, Vec::new());
-                    if iroot.page != 0 {
-                        if idx.kind == IndexKind::Gist {
-                            // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the
-                            // whole R-tree, recover its leaf keys into a fully-resident leaf store.
-                            // The resident R-tree is rebuilt below.
-                            let mut keys = Vec::new();
-                            let gist_pages = std::cell::Cell::new(0u32);
-                            read_gist_leaf_keys(
-                                &|p: PageRef| {
-                                    gist_pages.set(gist_pages.get() + 1);
-                                    loaded_gist.borrow_mut().push(p.page);
-                                    if let Some(hook) = at.gist {
-                                        hook(p.page);
-                                    }
-                                    let block = paging.read_body(p)?;
-                                    let pg = parse_page(&block)?;
-                                    Ok((pg.page_type, pg.item_count, pg.payload.to_vec()))
-                                },
-                                iroot,
-                                cap,
-                                &mut keys,
-                                &mut HashSet::new(),
-                                1,
-                            )?;
-                            live.gist += gist_pages.get();
-                            for k in keys {
-                                istore.insert(k, Vec::new())?;
-                            }
-                            // These keys reconstruct committed state; opening a file stages no writes.
-                            istore.clear_staged();
-                        } else {
-                            istore.attach_paging(paging.clone());
-                            // An index tree has zero value columns (empty-payload records); its
-                            // Packed leaves reconstruct empty rows from a shared empty col-type list.
-                            let root = read_skeleton(&paging, iroot, index_shape(), &remap)?;
-                            istore.set_skeleton(Some(root), None);
+            }
+            // The table's index trees (v5): zero-column demand-paged stores of entry
+            // keys (spec/design/indexes.md §3); no spillable columns, so no overflow
+            // collection is ever needed.
+            for (idx, &iroot) in indexes.iter().zip(index_roots) {
+                let mut istore = TableStore::new(cap, Vec::new());
+                if iroot.page != 0 {
+                    if idx.kind == IndexKind::Gist {
+                        // GiST is EAGER-loaded, not demand-paged (gist.md §4.1(a)): read the
+                        // whole R-tree, recover its leaf keys into a fully-resident leaf store.
+                        // The resident R-tree is rebuilt below.
+                        let mut keys = Vec::new();
+                        let gist_pages = std::cell::Cell::new(0u32);
+                        read_gist_leaf_keys(
+                            &|p: PageRef| {
+                                gist_pages.set(gist_pages.get() + 1);
+                                loaded_gist.borrow_mut().push(p.page);
+                                if let Some(hook) = at.gist {
+                                    hook(p.page);
+                                }
+                                let block = paging.read_body(p)?;
+                                let pg = parse_page(&block)?;
+                                Ok((pg.page_type, pg.item_count, pg.payload.to_vec()))
+                            },
+                            iroot,
+                            cap,
+                            &mut keys,
+                            &mut HashSet::new(),
+                            1,
+                        )?;
+                        live.gist += gist_pages.get();
+                        for k in keys {
+                            istore.insert(k, Vec::new())?;
                         }
+                        // These keys reconstruct committed state; opening a file stages no writes.
+                        istore.clear_staged();
                     } else {
                         istore.attach_paging(paging.clone());
+                        // An index tree has zero value columns (empty-payload records); its
+                        // Packed leaves reconstruct empty rows from a shared empty col-type list.
+                        let root = read_skeleton(&paging, iroot, index_shape(), &remap)?;
+                        istore.set_skeleton(Some(root), None);
                     }
-                    snap.put_index_store(idx.name.to_string(), istore);
+                } else {
+                    istore.attach_paging(paging.clone());
                 }
+                snap.put_index_store(idx.name.to_string(), istore);
             }
-            cat_page = next;
+        }
+        if pos != payload.len() {
+            return Err(corrupt("trailing bytes in the catalog tree's entries"));
+        }
+        if tree_cat.state.len() != snap.table_count() {
+            return Err(corrupt("a table state entry names no table"));
         }
 
         for ((table, column), (mcv_count, histogram_count, term_count)) in statistics_expected {
@@ -3705,6 +3609,7 @@ impl Engine {
         install_views(&mut snap, loaded_views)?;
         // Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
         snap.rebuild_gist_trees()?;
+        snap.adopt_catalog_tree(tree_cat);
         let mut db = Engine::new();
         db.set_environment(env.clone());
         db.page_size = page_size as u32;
@@ -3733,16 +3638,14 @@ impl Engine {
         db.live = live;
         if !given {
             // The committed state's wholesale pages, which the next commit orphans
-            // (incremental-reclaim.md §3.1): the catalog chain and GiST pages just read, and the
-            // meta's manifest-overflow chain.
+            // (incremental-reclaim.md §3.1): the GiST pages just read, and the meta's
+            // manifest-overflow chain.
             let mut incr = crate::incr_reclaim::IncrState {
                 known: true,
                 gist: loaded_gist.into_inner(),
                 manifest_count: meta.manifest_pages,
                 ..Default::default()
             };
-            incr.catalog = cat_seen.iter().copied().collect();
-            incr.catalog.sort_unstable();
             let mut id = meta.manifest_head;
             for _ in 0..meta.manifest_pages {
                 let block = paging.pager().read_block(id)?;
@@ -3934,11 +3837,11 @@ pub(crate) fn collect_leaf_overflow_with(
     }
 }
 
-/// Collect every page reachable from the committed snapshot whose catalog head is `cat_root`: the
-/// catalog chain, every table/index B+tree node, and (for spillable columns) the live overflow chains.
-/// The basis of within-session compaction (shared.rs `maybe_compact`): node page ids come from the
-/// in-memory tree walk (no pager reads), and only the catalog chain and spillable-leaf overflow are
-/// read through the pager. It does **not** cover a **GiST** index's on-disk R-tree pages (the resident
+/// Collect every page reachable from the committed snapshot whose catalog root is `_cat_root`: every
+/// node of the catalog tree and of each table/index B+tree, and (for spillable columns) the live
+/// overflow chains. The basis of within-session compaction (shared.rs `maybe_compact`): node page
+/// ids come from the in-memory tree walk (no pager reads), and only spillable-leaf overflow is read
+/// through the pager. It does **not** cover a **GiST** index's on-disk R-tree pages (the resident
 /// GiST store holds only the leaf-key set, no on-disk page ids) nor the current persisted free-list
 /// pages — both are handled by the caller unioning **the pages this commit just wrote** into the
 /// reached set (a GiST index rewrites its whole R-tree every commit — gist.md §4.1(b) — so all live
@@ -3947,24 +3850,11 @@ pub(crate) fn collect_leaf_overflow_with(
 pub(crate) fn reachable_pages(
     snap: &Snapshot,
     paging: &SharedPaging,
-    cat_root: PageRef,
+    _cat_root: PageRef,
 ) -> Result<HashSet<u32>> {
-    let cap = paging.cap();
     let mut reached: HashSet<u32> = HashSet::new();
-    // The catalog chain (rewritten to fresh pages every commit; its predecessor pages are the bulk of
-    // what compaction reclaims).
-    let mut p = cat_root;
-    while p.page != 0 {
-        if !reached.insert(p.page) {
-            return Err(corrupt("catalog chain revisits a page"));
-        }
-        let block = paging.read_body(p)?;
-        let page = parse_page(&block)?;
-        if page.page_type != PAGE_CATALOG {
-            return Err(corrupt("expected a catalog page"));
-        }
-        p = chain_content(&page, cap)?.0;
-    }
+    // The catalog tree is one of the snapshot's stores, so the walk below covers its nodes and its
+    // entries' overflow chains.
     // Table data trees + their live overflow chains.
     for st in snap.stores_iter() {
         if let Some(root) = st.tree_root() {
@@ -4253,15 +4143,6 @@ thread_local! {
 /// and each `OnDisk` child leaf's page (walked without faulting it — the page id is on the child). A
 /// page-0 node is a dirty node not yet persisted (never on a committed tree at compaction time); it is
 /// skipped so page 0 (a meta slot) is never marked.
-/// How many of `pages` are catalog pages (memory.md §8.3's repair exemption compares a commit's
-/// rewritten catalog with the last one's).
-pub(crate) fn catalog_page_count(pages: &[(u32, Vec<u8>)]) -> usize {
-    pages
-        .iter()
-        .filter(|(_, bytes)| bytes.first() == Some(&PAGE_CATALOG))
-        .count()
-}
-
 /// Clear the page ids a discarded incremental plan assigned (memory.md §8.3): a node whose id is in
 /// `assigned` was dirty before the plan, so it returns to page 0 and its resident children are
 /// visited; a node with any other id is clean and its subtree untouched.
@@ -5124,10 +5005,27 @@ fn write_overflow_chain(
     Ok(next)
 }
 
-/// P9 kind-4 catalog entries in canonical `(table, column, subkind, ordinal)` order.
-fn statistics_catalog_entries(snapshot: &Snapshot) -> Vec<Vec<u8>> {
+/// Test: the body of `table`'s column-`column` statistics summary entry as this core encodes it.
+#[cfg(test)]
+pub(crate) fn statistics_summary_body(snapshot: &Snapshot, table: &str, column: usize) -> Vec<u8> {
+    let statistics = snapshot
+        .column_statistics(table, column)
+        .expect("the column has statistics");
+    let entries = statistics_column_entries(snapshot, table, column, statistics);
+    catalog_tree::cat_stats_body(&entries[0]).to_vec()
+}
+
+/// One column's statistics entries in the chain layout (kind 4, `stats_kind`, table, column, an
+/// item's ordinal, then the fields): its summary, then its MCV, histogram and term items. The
+/// catalog tree's key carries the leading fields (`catalog_tree::cat_stats_key`).
+fn statistics_column_entries(
+    snapshot: &Snapshot,
+    table_key: &str,
+    column: usize,
+    statistics: &ColumnStatistics,
+) -> Vec<Vec<u8>> {
     let mut entries = Vec::new();
-    for (table_key, column, statistics) in snapshot.statistics_sorted() {
+    {
         let table = snapshot
             .table(table_key)
             .expect("statistics reference a live table");
@@ -5465,20 +5363,11 @@ fn check_table_row_count(root_data_page: u32, row_count: i64) -> Result<()> {
     Ok(())
 }
 
-/// One table's catalog entry bytes (spec/fileformat/format.md).
-fn table_entry_bytes(
-    table: &Table,
-    root_data_page: PageRef,
-    index_roots: &[PageRef],
-    row_count: i64,
-    cap: Cap,
-) -> Vec<u8> {
-    assert!(row_count >= 0, "table row count is nonnegative");
-    assert_eq!(
-        root_data_page.page == 0,
-        row_count == 0,
-        "table root and row count agree"
-    );
+/// One table's definition: its name (`u16` length, then the bytes), then the body of its table
+/// definition entry (format.md *Table definition entry*), whose key carries the name. The table's
+/// roots and row count are not here: they are its table state entry's
+/// (`catalog_tree::cat_state_body`).
+fn table_entry_bytes(table: &Table) -> Vec<u8> {
     let mut out = Vec::new();
     let name = table.name.as_bytes();
     out.extend_from_slice(&(name.len() as u16).to_be_bytes());
@@ -5658,12 +5547,11 @@ fn table_entry_bytes(
         }
     }
     // Secondary indexes (v5): count, then per index the name, key-column ordinals
-    // (index-key order, duplicates allowed), the v6 flags byte (bit0 unique —
-    // spec/design/indexes.md §8), and its tree's root page — in the catalog's ascending
-    // name byte order (spec/design/indexes.md §6).
-    debug_assert_eq!(table.indexes.len(), index_roots.len());
+    // (index-key order, duplicates allowed) and the v6 flags byte (bit0 unique —
+    // spec/design/indexes.md §8) — in the catalog's ascending name byte order
+    // (spec/design/indexes.md §6). Each index tree's root is in the table's state entry (v56).
     out.extend_from_slice(&(table.indexes.len() as u16).to_be_bytes());
-    for (idx, &root) in table.indexes.iter().zip(index_roots) {
+    for idx in &table.indexes {
         let inm = idx.name.as_bytes();
         out.extend_from_slice(&(inm.len() as u16).to_be_bytes());
         out.extend_from_slice(inm);
@@ -5694,8 +5582,7 @@ fn table_entry_bytes(
         );
         // v13: index_kind byte (0 = ordered B-tree, 1 = GIN — spec/design/gin.md §7).
         out.push(idx.kind as u8);
-        root.push(&mut out, cap);
-        // v27: a partial index's predicate canonical text (u16 len + UTF-8), after index_root_page —
+        // v27: a partial index's predicate canonical text (u16 len + UTF-8), after index_kind —
         // only when bit1 is set (indexes.md §9, format.md).
         if let Some(p) = &idx.predicate {
             let t = p.expr_text.as_bytes();
@@ -5771,8 +5658,6 @@ fn table_entry_bytes(
             out.push(exclusion_op_code(el.op));
         }
     }
-    root_data_page.push(&mut out, cap);
-    out.extend_from_slice(&row_count.to_be_bytes());
     out
 }
 
@@ -5912,69 +5797,7 @@ fn check_catalog_text_lengths(snap: &Snapshot) -> Result<()> {
     Ok(())
 }
 
-/// One page of the catalog chain (format.md *Catalog*, v48): its entry count, whether its last
-/// entry continues on the next page (header byte 1, bit0 `continued`), and its payload.
-pub(crate) struct CatalogPage {
-    item_count: u32,
-    continued: bool,
-    payload: Vec<u8>,
-}
-
-/// Lay the catalog entries out on pages of capacity `cap` (format.md *Catalog*, v48): entries are
-/// packed greedily, each wholly on one page; an entry longer than `cap` starts a fresh page and
-/// spans as many pages as it needs — the first holds the entry's first `cap` bytes with
-/// `item_count = 1`, each later one the next bytes with `item_count = 0`, and every page but the
-/// last has `continued` set. The entry after it starts a fresh page.
-pub(crate) fn catalog_layout(entries: &[Vec<u8>], cap: usize) -> Vec<CatalogPage> {
-    let mut out: Vec<CatalogPage> = Vec::new();
-    let mut cur = CatalogPage {
-        item_count: 0,
-        continued: false,
-        payload: Vec::new(),
-    };
-    for e in entries {
-        if e.len() > cap {
-            if cur.item_count > 0 {
-                out.push(std::mem::replace(
-                    &mut cur,
-                    CatalogPage {
-                        item_count: 0,
-                        continued: false,
-                        payload: Vec::new(),
-                    },
-                ));
-            }
-            let chunks: Vec<&[u8]> = e.chunks(cap).collect();
-            for (i, chunk) in chunks.iter().enumerate() {
-                out.push(CatalogPage {
-                    item_count: u32::from(i == 0),
-                    continued: i + 1 < chunks.len(),
-                    payload: chunk.to_vec(),
-                });
-            }
-            continue;
-        }
-        if cur.item_count > 0 && cur.payload.len() + e.len() > cap {
-            out.push(std::mem::replace(
-                &mut cur,
-                CatalogPage {
-                    item_count: 0,
-                    continued: false,
-                    payload: Vec::new(),
-                },
-            ));
-        }
-        cur.item_count += 1;
-        cur.payload.extend_from_slice(e);
-    }
-    if cur.item_count > 0 || out.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// A catalog page's full bytes: `make_page` with header byte 1 bit0 `continued` (v48).
-/// A catalog / B-tree page's full `page_size` bytes (header + payload, zero-padded). `to_image`
+/// A body page's full `page_size` bytes (header + payload, zero-padded). `to_image`
 /// copies it into the image; an incremental commit pwrites it directly (`file.rs`). Single-sources
 /// the page byte layout.
 fn make_page(ps: usize, page_type: u8, item_count: u32, next_page: u32, payload: &[u8]) -> Vec<u8> {
@@ -6135,7 +5958,7 @@ pub(crate) type SimPointerKinds = (std::collections::BTreeMap<String, Vec<u32>>,
 /// The page replay classifier (spec/design/simulation-testing.md §8.3 *Replays*, slice S13): the
 /// pages of `image`'s selected generation by the kind of bound pointer that names each
 /// (encrypted.md §2), each kind's pages ascending, and the pages that generation's manifest depends
-/// on (its listed pages and its manifest-overflow pages). A chain's head is `catalog`, `free`, or an
+/// on (its listed pages and its manifest-overflow pages). A chain's head is `free` or an
 /// overflow kind and every later page its `_next` kind; a tree's root is `root` and every other node
 /// `child` (`gist_child` in a GiST R-tree).
 #[cfg(feature = "sim")]
@@ -6164,14 +5987,8 @@ pub(crate) fn sim_pointer_kinds(
         }
         Ok(())
     };
-    chain(
-        PageRef {
-            page: mt.root_page,
-            tag: mt.root_tag,
-        },
-        "catalog",
-        "catalog_next",
-    )?;
+    // The catalog tree's root is the page the meta names, so it is `catalog` (below, with the other
+    // stores); its other nodes are `child`, and no page is `catalog_next`.
     chain(
         PageRef {
             page: mt.free_list_head,
@@ -6202,9 +6019,11 @@ pub(crate) fn sim_pointer_kinds(
         }
     }
     let snap = &engine.committed;
+    let cat_root = snap.cat_store().and_then(|st| st.tree_root());
     for st in snap.stores_iter() {
         if let Some(root) = st.tree_root() {
-            walk(root, "root", &mut add);
+            let catalog = cat_root.is_some_and(|c| Arc::ptr_eq(c, root));
+            walk(root, if catalog { "catalog" } else { "root" }, &mut add);
         }
         for (_, row) in st.iter_entries()? {
             for v in &row {
@@ -6567,6 +6386,10 @@ fn parse_page(block: &[u8]) -> Result<Page<'_>> {
     let stored = u32::from_be_bytes([block[12], block[13], block[14], block[15]]);
     if page_crc(block) != stored {
         return Err(corrupt("page checksum mismatch (corrupted page)"));
+    }
+    if block[1] != 0 {
+        // `page_flags` is reserved on every page type (format.md *Page header*, v56).
+        return Err(corrupt("reserved page flags set"));
     }
     Ok(Page {
         page_type: block[0],
@@ -7864,20 +7687,6 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
     Ok(CompositeType { name, fields })
 }
 
-/// The view catalog entries (`entry_kind = 5`, v38), emitted last in ascending name byte order
-/// (format.md *View entry*).
-fn view_catalog_entries(snapshot: &Snapshot) -> Vec<Vec<u8>> {
-    snapshot
-        .views_sorted()
-        .into_iter()
-        .map(|v| {
-            let mut e = vec![5u8];
-            e.extend_from_slice(&view_entry_bytes(v));
-            e
-        })
-        .collect()
-}
-
 /// Serialize a view catalog entry's BODY (after its `entry_kind = 5` byte) — format.md *View
 /// entry*: the name; the output columns, each its name, a flags byte (bit0 `has_default`, v48), and
 /// the default's text when set; the definition (`u32` length); the dependency list (in `(name,
@@ -8442,14 +8251,10 @@ fn container_generated_flag(flags: u8) -> Result<bool> {
     }
 }
 
-/// Decode one catalog table entry: the `Table` (its pk list, checks, and index definitions
-/// included), its `root_data_page`, and each index's root page (parallel to
-/// `Table::indexes`).
-fn decode_table_entry(
-    buf: &[u8],
-    pos: &mut usize,
-    cap: Cap,
-) -> Result<(Table, PageRef, i64, Vec<PageRef>)> {
+/// Decode one table definition as [`table_entry_bytes`] writes it: the name, then the definition
+/// entry's body, giving the `Table` with its pk list, checks and index definitions. The roots and
+/// the row count come from the table's state entry (`catalog_tree::decode_cat_state`).
+fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
     let name = read_string(buf, pos)?;
     let col_count = read_u16(buf, pos)? as usize;
     let mut columns = Vec::with_capacity(col_count);
@@ -8718,7 +8523,6 @@ fn decode_table_entry(
     // are legal (indexes.md §1).
     let index_count = read_u16(buf, pos)? as usize;
     let mut indexes = Vec::with_capacity(index_count);
-    let mut index_roots = Vec::with_capacity(index_count);
     for _ in 0..index_count {
         let iname = read_string(buf, pos)?;
         let kc = read_u16(buf, pos)? as usize;
@@ -8776,8 +8580,7 @@ fn decode_table_entry(
         if has_predicate && kind == IndexKind::Gin {
             return Err(corrupt("a gin index cannot be partial"));
         }
-        index_roots.push(PageRef::read(buf, pos, cap)?);
-        // v27: the partial-index predicate canonical text follows index_root_page (bit1 set) — re-parse
+        // v27: the partial-index predicate canonical text follows index_kind (bit1 set) — re-parse
         // it; text this binary cannot parse is kept, unparsed (spec/design/unparsable-definitions.md).
         let predicate = if has_predicate {
             let text = read_string(buf, pos)?;
@@ -8942,30 +8745,17 @@ fn decode_table_entry(
             elements,
         });
     }
-    let root_data_page = PageRef::read(buf, pos, cap)?;
-    let row_count = read_i64(buf, pos)?;
-    if row_count < 0 {
-        return Err(corrupt("negative table row count"));
-    }
-    if (root_data_page.page == 0) != (row_count == 0) {
-        return Err(corrupt("table root and row count disagree"));
-    }
-    Ok((
-        Table {
-            name,
-            columns,
-            pk,
-            checks,
-            indexes,
-            foreign_keys,
-            exclusions,
-            on_commit: crate::catalog::OnCommit::PreserveRows,
-            scalar_func: false,
-        },
-        root_data_page,
-        row_count,
-        index_roots,
-    ))
+    Ok(Table {
+        name,
+        columns,
+        pk,
+        checks,
+        indexes,
+        foreign_keys,
+        exclusions,
+        on_commit: crate::catalog::OnCommit::PreserveRows,
+        scalar_func: false,
+    })
 }
 
 /// Whether the value decoder **constructs** each leaf [`Value`] or merely **advances the cursor**
@@ -9914,9 +9704,6 @@ fn read_i64(buf: &[u8], pos: &mut usize) -> Result<i64> {
 
 // --- the integrity check's page readers (spec/design/integrity-check.md §3) ------------------------
 
-/// `page_type` of a catalog page, for the integrity check's catalog walk.
-pub(crate) const PAGE_CATALOG_TYPE: u8 = PAGE_CATALOG;
-
 /// One B-tree page as the integrity walk reads it (integrity-check.md §3.2).
 pub(crate) enum TreeRead {
     /// An interior node: its `N + 1` child pointers and `N` separators.
@@ -9932,14 +9719,17 @@ pub(crate) enum TreeRead {
     Other(u8),
 }
 
-/// Read the B-tree page `page` names for the integrity walk. A leaf already resident in the pool is
-/// served from it (it was verified when it was faulted); any other page is read through the pager,
-/// and a leaf is decoded and admitted to the pool as a scan's fault would. A page that fails its
-/// checksum or tag, or an interior that does not decode, is `XX001`.
+/// Read the B-tree page `page` names for the integrity walk. With `pooled`, a leaf already resident
+/// in the pool is served from it (it was verified when it was faulted); any other page is read
+/// through the pager, and a leaf is decoded and admitted to the pool as a scan's fault would. The
+/// catalog tree's walk passes `pooled` unset: its pages are re-read on every check
+/// (integrity-check.md §3.1, §5.1). A page that fails its checksum or tag, or an interior that does
+/// not decode, is `XX001`.
 pub(crate) fn integrity_read_tree_page(
     paging: &Arc<SharedPaging>,
     page: PageRef,
     shape: &Arc<LeafShape>,
+    pooled: bool,
 ) -> Result<TreeRead> {
     let leaf = |r: Result<Arc<Node>>| match r {
         Ok(node) => Ok(TreeRead::Leaf(node)),
@@ -9948,7 +9738,7 @@ pub(crate) fn integrity_read_tree_page(
         }
         Err(e) => Err(e),
     };
-    if paging.leaf_resident(page.page) {
+    if pooled && paging.leaf_resident(page.page) {
         return leaf(paging.fault_leaf(page, shape));
     }
     let block = paging.read_body(page)?;
@@ -9970,7 +9760,18 @@ pub(crate) fn integrity_read_tree_page(
             let seps = read_separators(payload, &mut pos, n)?;
             Ok(TreeRead::Interior { children, seps })
         }
-        PAGE_LEAF => leaf(paging.fault_leaf_block(page, shape, block)),
+        PAGE_LEAF if pooled => leaf(paging.fault_leaf_block(page, shape, block)),
+        // Decoded from the bytes just read, and left out of the pool.
+        PAGE_LEAF => leaf(
+            decode_leaf_node(
+                Arc::new(block),
+                page,
+                Arc::clone(shape),
+                Arc::downgrade(paging),
+                paging.cap(),
+            )
+            .map(Arc::new),
+        ),
         t => Ok(TreeRead::Other(t)),
     }
 }
@@ -9991,7 +9792,7 @@ pub(crate) fn integrity_read_page(paging: &SharedPaging, page: PageRef) -> Resul
     let block = paging.read_body(page)?;
     let p = parse_page(&block)?;
     let cap = paging.cap();
-    let (next, content) = if matches!(p.page_type, PAGE_CATALOG | PAGE_OVERFLOW | PAGE_FREELIST) {
+    let (next, content) = if matches!(p.page_type, PAGE_OVERFLOW | PAGE_FREELIST) {
         let (next, content) = chain_content(&p, cap)?;
         (next, &content[..content.len().min(cap.chain())])
     } else {
@@ -10012,109 +9813,6 @@ pub(crate) fn integrity_read_page(paging: &SharedPaging, page: PageRef) -> Resul
 /// Read a bound page pointer in `cap`'s layout at `*pos` (the integrity check's GiST walk).
 pub(crate) fn integrity_read_ptr(buf: &[u8], pos: &mut usize, cap: Cap) -> Result<PageRef> {
     PageRef::read(buf, pos, cap)
-}
-
-/// Compare the stored catalog chain `pages` (each page's index and content, in chain order) with the
-/// encoding of `snap`'s catalog (integrity-check.md §3.1). Returns the first page where they differ
-/// (`None` when the chain is byte-for-byte the encoding), and each GiST index's root as the stored
-/// table entries record it: the snapshot does not keep a GiST R-tree's page (the tree is rewritten
-/// whole every commit, gist.md §4.1), so the entry's bytes are its only record. A table entry is
-/// found by the lengths of the entries before it, which do not depend on any root's value.
-pub(crate) fn integrity_catalog(
-    snap: &Snapshot,
-    cap: Cap,
-    pages: &[(u32, RawPage)],
-) -> Result<(Option<u32>, std::collections::HashMap<String, PageRef>)> {
-    let mut gist = std::collections::HashMap::new();
-    let mut tables = snap.catalog_and_stores();
-    tables.sort_by(|a, b| a.0.cmp(b.0));
-    let roots: Vec<PageRef> = tables
-        .iter()
-        .map(|(_, _, st)| st.tree_root().map_or(PageRef::NONE, |n| n.page_ref()))
-        .collect();
-    let mut index_roots: Vec<Vec<PageRef>> = tables
-        .iter()
-        .map(|(_, t, _)| {
-            t.indexes
-                .iter()
-                .map(|idx| {
-                    if idx.kind == IndexKind::Gist {
-                        PageRef::NONE
-                    } else {
-                        snap.index_store(&idx.name)
-                            .tree_root()
-                            .map_or(PageRef::NONE, |n| n.page_ref())
-                    }
-                })
-                .collect()
-        })
-        .collect();
-    let (entries, first_table) = snap.catalog_entries_split(&tables, &roots, &index_roots, cap)?;
-    let layout = catalog_layout(&entries, cap.chain());
-    let Some(last) = pages.last() else {
-        return Ok((None, gist));
-    };
-    for (i, cp) in layout.iter().enumerate() {
-        let Some((id, raw)) = pages.get(i) else {
-            return Ok((Some(last.0), gist));
-        };
-        let len = cp.payload.len();
-        if raw.item_count != cp.item_count
-            || (raw.flags & 1 != 0) != cp.continued
-            || raw.content.len() < len
-            || raw.content[len..].iter().any(|b| *b != 0)
-        {
-            return Ok((Some(*id), gist));
-        }
-    }
-    if pages.len() > layout.len() {
-        return Ok((Some(pages[layout.len()].0), gist));
-    }
-    let mut stored = Vec::new();
-    for (cp, (_, raw)) in layout.iter().zip(pages) {
-        stored.extend_from_slice(&raw.content[..cp.payload.len()]);
-    }
-    // The chain page holding byte `at` of the entry stream.
-    let page_of = |at: usize| -> u32 {
-        let mut end = 0usize;
-        for (cp, (id, _)) in layout.iter().zip(pages) {
-            end += cp.payload.len();
-            if at < end {
-                return *id;
-            }
-        }
-        last.0
-    };
-    let mut at: usize = entries[..first_table].iter().map(Vec::len).sum();
-    for (ti, (_, t, _)) in tables.iter().enumerate() {
-        let mut pos = at + 1; // past the entry-kind byte
-        let decoded = if stored.get(at) == Some(&0) {
-            decode_table_entry(&stored, &mut pos, cap).ok()
-        } else {
-            None
-        };
-        match decoded {
-            Some((_, _, _, disk)) if disk.len() == t.indexes.len() => {
-                for (j, idx) in t.indexes.iter().enumerate() {
-                    if idx.kind == IndexKind::Gist {
-                        index_roots[ti][j] = disk[j];
-                        gist.insert(idx.name.clone(), disk[j]);
-                    }
-                }
-            }
-            _ => return Ok((Some(page_of(at)), gist)),
-        }
-        at += entries[first_table + ti].len();
-    }
-    let (entries, _) = snap.catalog_entries_split(&tables, &roots, &index_roots, cap)?;
-    let expect = entries.concat();
-    if let Some(at) = expect.iter().zip(&stored).position(|(a, b)| a != b) {
-        return Ok((Some(page_of(at)), gist));
-    }
-    if expect.len() != stored.len() {
-        return Ok((Some(page_of(expect.len().min(stored.len()))), gist));
-    }
-    Ok((None, gist))
 }
 
 /// Where the integrity check finds a generation's free list (integrity-check.md §3.3).
@@ -10641,29 +10339,31 @@ mod tests {
 
     #[test]
     fn table_row_count_invariants_are_rejected() {
-        let table = Table {
-            name: "t".to_string(),
-            columns: Vec::new(),
-            pk: Vec::new(),
-            checks: Vec::new(),
-            indexes: Vec::new(),
-            foreign_keys: Vec::new(),
-            exclusions: Vec::new(),
-            on_commit: crate::catalog::OnCommit::PreserveRows,
-            scalar_func: false,
+        // A table state entry's body: root_data_page u32, then row_count i64 (format.md *Table
+        // state entry*).
+        let cap = Cap::plain(8192);
+        let state = CatTableState {
+            root: PageRef::plain(2),
+            row_count: 3,
+            index_roots: Vec::new(),
         };
-        let valid = table_entry_bytes(&table, PageRef::plain(2), &[], 3, Cap::plain(8192));
+        let valid = catalog_tree::cat_state_body(&state, cap);
+        assert_eq!(catalog_tree::decode_cat_state(&valid, cap).unwrap(), state);
 
         let mut root_with_zero_count = valid.clone();
-        let n = root_with_zero_count.len();
-        root_with_zero_count[n - 8..].copy_from_slice(&0i64.to_be_bytes());
-        let err = decode_table_entry(&root_with_zero_count, &mut 0, Cap::plain(8192)).unwrap_err();
+        root_with_zero_count[4..].copy_from_slice(&0i64.to_be_bytes());
+        let err = catalog_tree::decode_cat_state(&root_with_zero_count, cap).unwrap_err();
         assert_eq!(err.state, SqlState::DataCorrupted);
 
-        let mut negative_count = valid;
-        let n = negative_count.len();
-        negative_count[n - 8..].copy_from_slice(&(-1i64).to_be_bytes());
-        let err = decode_table_entry(&negative_count, &mut 0, Cap::plain(8192)).unwrap_err();
+        let mut negative_count = valid.clone();
+        negative_count[4..].copy_from_slice(&(-1i64).to_be_bytes());
+        let err = catalog_tree::decode_cat_state(&negative_count, cap).unwrap_err();
+        assert_eq!(err.state, SqlState::DataCorrupted);
+
+        // A body that ends inside an index root has the wrong length.
+        let mut long = valid;
+        long.extend_from_slice(&[0, 0]);
+        let err = catalog_tree::decode_cat_state(&long, cap).unwrap_err();
         assert_eq!(err.state, SqlState::DataCorrupted);
     }
 

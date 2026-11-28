@@ -2447,16 +2447,21 @@ fn write_matches_goldens() {
 #[test]
 fn statistics_semantic_corruption_is_rejected() {
     let mut image = fixture("statistics_table.jed");
-    // kind=4, summary=0, name="fresh", column=0, flags=distribution. Forge a reserved flag while
-    // keeping the containing catalog page checksum valid, so this reaches the statistics decoder.
-    let pattern = [4, 0, 0, 5, b'f', b'r', b'e', b's', b'h', 0, 0, 2];
+    // The fresh table's column-0 summary: its key carries its kind, table and column, and its body
+    // leads with the flags byte (distribution alone), then the four i64 counts. The body is found
+    // as this core encodes it. Forge a reserved flag while keeping the containing page's checksum
+    // valid, so this reaches the statistics decoder.
+    let loaded = jed::executor::Engine::from_image_in(&image, &golden_env()).unwrap();
+    let body = jed::format::statistics_summary_body(loaded.committed(), "fresh", 0);
+    assert_eq!(body[0], 2, "the summary's flags byte is distribution alone");
+    let pattern = &body[..1 + 32];
     let matches: Vec<usize> = image
         .windows(pattern.len())
         .enumerate()
         .filter_map(|(at, bytes)| (bytes == pattern).then_some(at))
         .collect();
     assert_eq!(matches.len(), 1, "locate one statistics summary");
-    let flags = matches[0] + pattern.len() - 1;
+    let flags = matches[0];
     image[flags] = 0x80;
     let page_start = flags / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
     refresh_test_page_crc(&mut image, page_start);

@@ -14,8 +14,9 @@ byte rule of format.md applies unchanged; a reader that predates this variant re
 > **v56 is specified here ahead of its implementation**, as in format.md (see the note under its
 > *Version scope*). v56 makes the catalog a B+tree: its pages are leaves and interiors, so the
 > catalog chain's rules below are gone, and a table's root pointers and their tags move from its
-> catalog entry to its **table state entry**. The cores, [verify.rb](verify.rb) and the
-> `encrypted_*.jed` goldens are still at v55. Remove this note when v56 has landed.
+> catalog entry to its **table state entry**. [verify.rb](verify.rb) and the `encrypted_*.jed`
+> goldens and the Go and Rust cores are at v56; the TypeScript core is still at v55. Remove this
+> note when v56 has landed in it.
 
 ## 1. Constants and the suite
 

@@ -3,7 +3,7 @@ package jed
 // Backup (spec/design/page-service.md §9; spec/pageservice/README.md §6.6): a consistent copy of the
 // main database's committed snapshot, written to a new file, in one of two forms.
 //
-//   - Page-identical: every page reachable from the snapshot (the catalog chain, every table and index
+//   - Page-identical: every page reachable from the snapshot (the catalog tree, every table and index
 //     B+tree, every GiST R-tree, every live overflow chain) and its free-list chain, each copied at its
 //     own index; every other index below the snapshot's page count is zero; both meta slots carry the
 //     snapshot's bootstrap meta (zero manifest fields). The copy keeps the page numbering and txid.
@@ -156,7 +156,7 @@ func backupMeta(paging *sharedPaging, v uint64) (meta, bool, error) {
 }
 
 // backupPages is the page-identical backup's page set (page-service.md §9), ascending: the pages
-// reachable from mt's root — the catalog chain, every table and index B+tree node, every GiST R-tree
+// reachable from mt's root — the catalog tree's nodes, every table and index B+tree node, every GiST R-tree
 // page, every live overflow chain page — and mt's free-list chain. The reachable count must equal the
 // meta's live page count (format.md *Live page count*); a mismatch is corruption.
 func (c *sharedCore) backupPages(paging *sharedPaging, mt meta) ([]uint32, error) {
@@ -175,21 +175,8 @@ func (c *sharedCore) backupPages(paging *sharedPaging, mt meta) ([]uint32, error
 	readRef := func(r pageRef) ([]byte, error) { return paging.readBody(r) }
 	pcap := paging.cap()
 	first := pcap.firstBody()
-	seen := map[uint32]bool{}
-	for p := (pageRef{page: mt.rootPage, tag: mt.rootTag}); p.page != 0 && !catTreeOn(); { // catalog_tree.go: the tree is one of snap.stores
-		if seen[p.page] || p.page < first || p.page >= mt.pageCount {
-			return nil, newError(DataCorrupted, "invalid catalog chain")
-		}
-		seen[p.page] = true
-		reached[p.page] = true
-		block, err := readRef(p)
-		if err != nil {
-			return nil, err
-		}
-		if _, p, err = chainStep(block, pcap); err != nil {
-			return nil, err
-		}
-	}
+	// The catalog tree is one of snap.stores: its nodes and its entries' overflow chains are walked
+	// below.
 	names := make([]string, 0, len(snap.stores))
 	for name := range snap.stores {
 		names = append(names, name)

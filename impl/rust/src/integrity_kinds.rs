@@ -8,7 +8,7 @@ pub const META_INVALID: &str = "meta_invalid";
 pub const MANIFEST_PAGE_MISMATCH: &str = "manifest_page_mismatch";
 /// A catalog page fails verification or does not decode.
 pub const CATALOG_PAGE_CORRUPT: &str = "catalog_page_corrupt";
-/// The stored catalog chain is not the encoding of the snapshot's catalog.
+/// The stored catalog is not the encoding of the snapshot's catalog.
 pub const CATALOG_MISMATCH: &str = "catalog_mismatch";
 /// A sequence's current value lies outside its minimum and maximum.
 pub const SEQUENCE_OUT_OF_RANGE: &str = "sequence_out_of_range";

@@ -8,7 +8,7 @@ free list holds more entries, and every older binary reads it (it only stops lis
 changed is the content of each commit's free list, which is part of the cross-core byte contract, so
 the three cores adopted it together.
 
-**Format v56** ([catalog-tree.md](catalog-tree.md), specified, not yet implemented) makes the catalog
+**Format v56** ([catalog-tree.md](catalog-tree.md); landed in the Go and Rust cores, not yet in TypeScript) makes the catalog
 a B+tree. The catalog chain this document subtracts and carries (§2, §3.1 item 2) is then gone: the
 catalog tree's orphaned nodes are found by the same walk as any tree's, and the writer carries page
 ids for the GiST and manifest pages only.
@@ -138,7 +138,10 @@ With the rule, an owner's commit leaves no dead page unlisted. Some remain possi
   (the batch cap, about one page of manifest entries). A close-time maintenance commit that lists
   them would remove this case; not prototyped.
 - **A one-entry list** is kept in memory and not persisted today (`serializeFreeList`: a chain page
-  for one entry is not worth it), so a reopen loses that page.
+  for one entry is not worth it), so a reopen loses that page. A page client does not keep it even
+  in memory: its owner reads the free list from the file and would refuse the page as not granted
+  ([../pageservice/README.md](../pageservice/README.md) §6.4; [catalog-tree.md](catalog-tree.md)
+  §13.2).
 - **Page-client commits.** A client plans against its owner's free list and does not list its
   orphans (rebuilds are owner-only, page-service.md §6), and the owner's next commit does not know
   the client commit's catalog, GiST and manifest pages. Letting the client list its orphans needs the

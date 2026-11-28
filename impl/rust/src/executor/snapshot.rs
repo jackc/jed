@@ -62,6 +62,7 @@ impl Snapshot {
         self.statistics
             .get(table)
             .and_then(|columns| columns.get(&column))
+            .map(|statistics| &**statistics)
     }
 
     pub(crate) fn column_statistics_mut(
@@ -72,13 +73,14 @@ impl Snapshot {
         std::sync::Arc::make_mut(&mut self.statistics)
             .get_mut(table)
             .and_then(|columns| columns.get_mut(&column))
+            .map(std::sync::Arc::make_mut)
     }
 
     pub(crate) fn statistics_sorted(&self) -> Vec<(&str, usize, &ColumnStatistics)> {
         let mut out = Vec::new();
         for (table, columns) in self.statistics.iter() {
             for (column, statistics) in columns {
-                out.push((table.as_str(), *column, statistics));
+                out.push((table.as_str(), *column, &**statistics));
             }
         }
         out.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
@@ -95,15 +97,64 @@ impl Snapshot {
         let all = std::sync::Arc::make_mut(&mut self.statistics);
         all.entry(table.to_string())
             .or_default()
-            .insert(column, statistics);
+            .insert(column, std::sync::Arc::new(statistics));
+    }
+
+    /// One column's shared facts, for the catalog tree's sync.
+    pub(crate) fn column_statistics_shared(
+        &self,
+        table: &str,
+        column: usize,
+    ) -> Option<&std::sync::Arc<ColumnStatistics>> {
+        self.statistics
+            .get(table)
+            .and_then(|columns| columns.get(&column))
+    }
+
+    /// The snapshot's catalog objects, each map shared (format.rs `catalog_tree`).
+    pub(crate) fn catalog_maps(&self) -> CatalogMaps {
+        CatalogMaps {
+            tables: std::sync::Arc::clone(&self.tables),
+            types: std::sync::Arc::clone(&self.types),
+            sequences: std::sync::Arc::clone(&self.sequences),
+            views: std::sync::Arc::clone(&self.views),
+            collations: std::sync::Arc::clone(&self.collations),
+            statistics: std::sync::Arc::clone(&self.statistics),
+            default_collation: self.default_collation.clone(),
+        }
+    }
+
+    /// The snapshot's catalog tree (format.md *Catalog*), one of its stores under
+    /// [`CAT_STORE_KEY`](crate::format::CAT_STORE_KEY); `None` before its first commit or load.
+    pub(crate) fn cat_store(&self) -> Option<&TableStore> {
+        self.stores.get(crate::format::CAT_STORE_KEY)
+    }
+
+    /// Install the catalog tree a commit edited or a load read.
+    pub(crate) fn set_cat_store(&mut self, store: TableStore) {
+        std::sync::Arc::make_mut(&mut self.stores)
+            .insert(crate::format::CAT_STORE_KEY.to_string(), store);
     }
 
     pub(crate) fn mark_statistics_stale(&mut self, table: &str) {
         self.data_gen += 1;
+        // A fact is replaced, never mutated in place, and only when it is not stale already: the
+        // catalog tree's sync then finds the columns whose entries changed by identity.
+        if !self
+            .statistics
+            .get(table)
+            .is_some_and(|columns| columns.values().any(|statistics| !statistics.stale))
+        {
+            return;
+        }
         let all = std::sync::Arc::make_mut(&mut self.statistics);
         if let Some(columns) = all.get_mut(table) {
             for statistics in columns.values_mut() {
-                statistics.stale = true;
+                if !statistics.stale {
+                    let mut stale = (**statistics).clone();
+                    stale.stale = true;
+                    *statistics = std::sync::Arc::new(stale);
+                }
             }
         }
     }
@@ -132,6 +183,11 @@ impl Snapshot {
 
     pub(crate) fn table_by_key(&self, key: &str) -> Option<&Table> {
         self.tables.get(key)
+    }
+
+    /// How many tables the snapshot holds.
+    pub(crate) fn table_count(&self) -> usize {
+        self.tables.len()
     }
 
     /// The canonical name of every table in this snapshot, sorted ascending by exact name (the
@@ -1040,7 +1096,13 @@ impl Snapshot {
     /// budget's deterministic footprint measure (spec/design/temp-tables.md §7), summed over the
     /// session temp snapshot. Iteration order does not matter (it is a sum).
     pub(crate) fn storage_bytes(&self) -> u64 {
-        let tables: u64 = self.stores.values().map(|s| s.stored_bytes()).sum();
+        // The catalog tree is a store too, and is not a table's bytes.
+        let tables: u64 = self
+            .stores
+            .iter()
+            .filter(|(name, _)| name.as_str() != crate::format::CAT_STORE_KEY)
+            .map(|(_, s)| s.stored_bytes())
+            .sum();
         let indexes: u64 = self.index_stores.values().map(|s| s.stored_bytes()).sum();
         tables + indexes
     }
@@ -1394,6 +1456,14 @@ impl Snapshot {
         self.stores.values()
     }
 
+    /// Every table data store, without the catalog tree.
+    pub(crate) fn table_stores_iter(&self) -> impl Iterator<Item = &TableStore> {
+        self.stores
+            .iter()
+            .filter(|(name, _)| name.as_str() != crate::format::CAT_STORE_KEY)
+            .map(|(_, store)| store)
+    }
+
     /// Iterate every secondary/unique index store (empty-payload trees, never spillable).
     pub(crate) fn index_stores_iter(&self) -> impl Iterator<Item = &TableStore> {
         self.index_stores.values()
@@ -1632,14 +1702,6 @@ impl Snapshot {
         for store in std::sync::Arc::make_mut(&mut self.index_stores).values_mut() {
             store.unstale(parents);
         }
-    }
-
-    /// Deferral (deferred-interior.md §9.4): whether any store -- a GiST leaf-key store included,
-    /// whose nodes are never persisted -- has a dirty tree root. The Go core's `dirtyNodeCount() != 0`.
-    pub(crate) fn has_dirty_node(&self) -> bool {
-        self.stores_iter()
-            .chain(self.index_stores_iter())
-            .any(|st| st.tree_root().is_some_and(|r| r.page_ref().page == 0))
     }
 
     pub(crate) fn demote_clean_leaves(&mut self) {

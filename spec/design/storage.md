@@ -261,7 +261,8 @@ sits so the options stay open (CLAUDE.md §9).
   forest (both rewritten whole; from v56 the catalog is a tree and only the GiST forest is) and the
   previous B-tree pages outside the subtrees the two snapshots share, with each orphaned leaf's overflow pages counted from its external pointers' lengths —
   except the chains a rewritten record kept ([large-values.md](large-values.md) §15).
-- **The catalog as a B+tree** — **specified as `format_version` 56, not yet implemented**
+- **The catalog as a B+tree** — **`format_version` 56: landed in the Go and Rust cores, the Ruby
+  reference and the goldens (2026-11-28); TypeScript still to do**
   ([catalog-tree.md](catalog-tree.md); bytes in [../fileformat/format.md](../fileformat/format.md)
   *Catalog*). Through v55 the catalog is one chain of pages, rewritten whole by every commit that
   changes a byte of it: a moved root, a row count, a sequence's counter. With statistics in it that is
@@ -269,8 +270,8 @@ sits so the options stay open (CLAUDE.md §9).
   entries keyed by kind and name, with each table's mutable state (its roots and row count) in an
   entry apart from its definition, so a commit writes the catalog leaves whose entries changed and
   no others. Nothing above the storage layer changes: the catalog is still loaded whole at open and
-  is not visible to SQL. A Go prototype measures it; the status notes above describe the chain,
-  which is what the cores implement.
+  is not visible to SQL. The status notes above describe the chain, which is what the Rust and
+  TypeScript cores still implement.
 - **Multi-process file locking** — ✅ **landed ([locking.md](locking.md),
   [page-service.md](page-service.md)).** A stable `<path>.lock/` bundle (`protocol-v2`, carrying the
   `presence` and `arrival` OS locks) elects one owner, the `presence EX` holder, which alone reads and

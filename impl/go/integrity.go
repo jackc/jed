@@ -8,7 +8,7 @@ package jed
 // counters follow it exactly.
 //
 // Memory is bounded independent of the row count (§5.4, CLAUDE.md §9): one bitmap of page_count bits,
-// one root-to-leaf path per tree walk, the derived entries of one row, and the catalog chain. Index
+// one root-to-leaf path per tree walk, the derived entries of one row, and the catalog's entries. Index
 // agreement re-walks the table and probes the index once per derived entry through the index's own
 // lookup, counting the index's entries during its structural walk, so neither side is materialized.
 
@@ -432,7 +432,7 @@ func (k *integrityChecker) run(generation func() error) (IntegrityReport, error)
 				return err
 			}
 		}
-		if err := k.checkCatalog(); err != nil {
+		if err := k.checkCatalogTree(); err != nil {
 			return err
 		}
 		for _, sq := range k.snap.sequencesSorted() {
@@ -559,173 +559,96 @@ func (k *integrityChecker) read(ref pageRef) (pg page, corrupt error, err error)
 
 // --- the catalog (§3.1) ------------------------------------------------------------------------
 
-// integrityCatalogPage is one stored catalog chain page: its index, header, and content after the
-// successor's tag.
-type integrityCatalogPage struct {
-	page      uint32
-	flags     byte
-	itemCount uint32
-	content   []byte
-}
+// catTreeTable is the catalog tree's shape for the integrity check's structural walk: one value
+// column and no primary-key columns, so each body is decoded (reaching its overflow chain) and no key
+// is re-derived from it.
+var catTreeTable = &catTable{Columns: []catColumn{{Name: "body"}}}
 
-// checkCatalog walks the generation's catalog chain (its pages reached first, §3.2), decodes the
-// stored table entries for their GiST roots — the only tree roots the snapshot does not hold — and
-// compares the chain with the encoding of the snapshot's catalog. The check continues from the
-// snapshot's catalog either way.
-func (k *integrityChecker) checkCatalog() error {
-	if catTreeOn() {
-		return k.checkCatalogTree()
-	}
-	var stored []integrityCatalogPage
-	corrupt := func(page uint32, detail string) error {
-		k.damaged = true
-		return k.add(IntegrityCatalogPageCorrupt, "", integrityPage(page), nil, detail)
-	}
-	for p := (pageRef{page: k.gen.meta.rootPage, tag: k.gen.meta.rootTag}); p.page != 0; {
-		if !k.inRange(p.page) || !k.mark(p.page) {
-			return corrupt(p.page, "the catalog chain leaves the body range or revisits a page")
-		}
-		pg, bad, err := k.read(p)
-		if err != nil {
+// checkCatalogTree checks the generation's catalog (§3.1): it walks the catalog tree (its pages
+// reached first, §3.2), takes each GiST index's root from its table's state entry, and compares the stored entries with the
+// encoding of the snapshot's catalog.
+func (k *integrityChecker) checkCatalogTree() error {
+	root := pageRef{page: k.gen.meta.rootPage, tag: k.gen.meta.rootTag}
+	k.gistRoots = map[string]pageRef{}
+	var stored []catEntry
+	if root.page != 0 {
+		walk := &integrityTree{k: k, object: "", colTypes: catColTypes, table: catTreeTable, leafDepth: -1, readable: true, catalog: true}
+		rows := k.report.Rows
+		if err := walk.visit(root, 0, nil, nil); err != nil {
 			return err
 		}
-		if bad != nil {
-			return corrupt(p.page, bad.Error())
+		k.report.Rows = rows // catalog entries are not table rows
+		if !walk.readable || walk.badRow {
+			k.damaged = true
+			return nil
 		}
-		if pg.pageType != pageCatalog || pg.flags&^1 != 0 {
-			return corrupt(p.page, "expected a catalog page")
-		}
-		next, content, err := chainContent(pg, k.pcap)
-		if err != nil {
-			return corrupt(p.page, err.Error())
-		}
-		stored = append(stored, integrityCatalogPage{page: p.page, flags: pg.flags, itemCount: pg.itemCount, content: content})
-		p = next
-	}
-	page, detail, ok := k.decodeGistRoots(stored)
-	if !ok {
-		return corrupt(page, detail)
-	}
-	return k.compareCatalog(stored)
-}
-
-// decodeGistRoots decodes the stored catalog's entries up to the last table entry, recording each
-// GiST index's root. It reports the first page of an entry that does not decode.
-func (k *integrityChecker) decodeGistRoots(stored []integrityCatalogPage) (uint32, string, bool) {
-	k.gistRoots = map[string]pageRef{}
-	for i := 0; i < len(stored); i++ {
-		start := stored[i]
-		payload := start.content
-		if start.flags&1 != 0 {
-			if start.itemCount != 1 {
-				return start.page, "a continued catalog page holds other entries", false
+		malformed := false
+		if err := k.scanRows(root, catColTypes, 0, func(key []byte, row storedRow) error {
+			if len(row) != 1 || row[0].kind != ValBytea {
+				malformed = true
+				return nil
 			}
-			payload = append([]byte(nil), payload...)
-			for {
-				i++
-				if i == len(stored) {
-					return start.page, "a continued catalog entry ends the chain", false
-				}
-				cont := stored[i]
-				if cont.itemCount != 0 {
-					return cont.page, "bad catalog continuation page", false
-				}
-				payload = append(payload, cont.content...)
-				if cont.flags&1 == 0 {
-					break
-				}
-			}
+			stored = append(stored, catEntry{key: append([]byte(nil), key...), body: []byte(row[0].str())})
+			return nil
+		}); err != nil {
+			return err
 		}
-		pos := 0
-		for n := uint32(0); n < start.itemCount; n++ {
-			kind, err := readU8(payload, &pos)
+		if malformed {
+			k.damaged = true
+			return k.add(IntegrityCatalogPageCorrupt, "", integrityPage(root.page), nil, "a catalog tree entry is not a byte string")
+		}
+	}
+	storedState := map[string]catTableState{}
+	for _, e := range stored {
+		if len(e.key) > 0 && e.key[0] == catGroupState {
+			st, err := decodeCatState(e.body, k.pcap)
 			if err != nil {
-				return start.page, err.Error(), false
+				k.damaged = true
+				return k.add(IntegrityCatalogPageCorrupt, "", integrityPage(root.page), nil, err.Error())
 			}
-			switch kind {
-			case 0:
-				var rowCount int64
-				table, _, indexRoots, err := decodeTableEntry(payload, &pos, &rowCount, k.pcap)
-				if err != nil {
-					return start.page, err.Error(), false
-				}
-				for j, idx := range table.Indexes {
-					if idx.Kind == indexGist && j < len(indexRoots) {
-						k.gistRoots[idx.Name] = indexRoots[j]
-					}
-				}
-			case 1:
-				_, err = decodeCompositeTypeEntry(payload, &pos)
-			case 2:
-				_, err = decodeSequenceEntry(payload, &pos)
-			case 3:
-				_, _, err = decodeCollationEntry(payload, &pos, k.snap.env)
-			case 4, 5:
-				// Statistics and views follow every table entry (format.md *Catalog*).
-				k.gistKnown = true
-				return 0, "", true
-			default:
-				return start.page, "unknown catalog entry kind", false
-			}
-			if err != nil {
-				return start.page, err.Error(), false
-			}
+			storedState[string(e.key)] = st
 		}
 	}
-	k.gistKnown = true
-	return 0, "", true
-}
-
-// compareCatalog checks that the stored chain is the encoding of the snapshot's catalog, page by page
-// (§3.1): the same flags, entry counts, and content, zero-padded.
-func (k *integrityChecker) compareCatalog(stored []integrityCatalogPage) error {
 	keys := make([]string, 0, len(k.snap.tables))
 	for name := range k.snap.tables {
 		keys = append(keys, name)
 	}
 	sort.Strings(keys)
-	rootDataPage := make([]pageRef, len(keys))
-	indexRoots := make([][]pageRef, len(keys))
-	for ti, name := range keys {
-		if root := k.snap.stores[name].treeRoot(); root != nil {
-			rootDataPage[ti] = root.ref()
+	state := make(map[string]string, len(keys))
+	for _, name := range keys {
+		var tableRoot pageRef
+		if r := k.snap.stores[name].treeRoot(); r != nil {
+			tableRoot = r.ref()
 		}
-		for _, idx := range k.snap.tables[name].Indexes {
+		have := storedState[string(catKey(catGroupState, name))]
+		var indexRoots []pageRef
+		for j, idx := range k.snap.tables[name].Indexes {
 			var r pageRef
 			if idx.Kind == indexGist {
-				r = k.gistRoots[idx.Name]
+				if j < len(have.indexRoots) {
+					r = have.indexRoots[j]
+				}
+				k.gistRoots[idx.Name] = r
 			} else if ist := k.snap.indexStores[idx.Name]; ist != nil {
-				if root := ist.treeRoot(); root != nil {
-					r = root.ref()
+				if n := ist.treeRoot(); n != nil {
+					r = n.ref()
 				}
 			}
-			indexRoots[ti] = append(indexRoots[ti], r)
+			indexRoots = append(indexRoots, r)
 		}
+		rowCount, _ := k.snap.stores[name].Count()
+		state[name] = string(catStateBody(tableRoot, rowCount, indexRoots, k.pcap))
 	}
-	entries, err := k.snap.catalogEntries(keys, rootDataPage, indexRoots, k.snap.symRefs(keys), k.pcap)
+	k.gistKnown = true
+	want, err := k.snap.catAllEntries(keys, state, k.snap.symRefs(keys), k.pcap)
 	if err != nil {
 		if isCorruption(err) {
-			return k.add(IntegrityCatalogMismatch, "", integrityPage(k.gen.meta.rootPage), nil, err.Error())
+			return k.add(IntegrityCatalogMismatch, "", integrityPage(root.page), nil, err.Error())
 		}
 		return err
 	}
-	layout := catalogLayout(entries, k.pcap.chain())
-	for i, want := range layout {
-		if i == len(stored) {
-			return k.add(IntegrityCatalogMismatch, "", integrityPage(stored[len(stored)-1].page), nil, "the stored catalog chain is shorter than the catalog's encoding")
-		}
-		got := stored[i]
-		var flags byte
-		if want.continued {
-			flags = 1
-		}
-		if got.flags != flags || got.itemCount != want.itemCount || len(got.content) < len(want.payload) ||
-			!bytes.Equal(got.content[:len(want.payload)], want.payload) || !zeroBytes(got.content[len(want.payload):]) {
-			return k.add(IntegrityCatalogMismatch, "", integrityPage(got.page), nil, "the stored catalog page is not the encoding of the catalog")
-		}
-	}
-	if len(stored) > len(layout) {
-		return k.add(IntegrityCatalogMismatch, "", integrityPage(stored[len(layout)].page), nil, "the stored catalog chain is longer than the catalog's encoding")
+	if len(catDiff(stored, want)) != 0 {
+		return k.add(IntegrityCatalogMismatch, "", integrityPage(root.page), nil, "the stored catalog tree is not the encoding of the catalog")
 	}
 	return nil
 }
@@ -1083,7 +1006,7 @@ type integrityTree struct {
 	// tails (§3.2).
 	gin      bool
 	postings uint64
-	// PROTOTYPE (catalog_tree.go): catalog marks the catalog tree, whose damaged pages are reported
+	// catalog marks the catalog tree, whose damaged pages are reported
 	// as catalog pages.
 	catalog bool
 }

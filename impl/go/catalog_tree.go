@@ -1,34 +1,32 @@
 package jed
 
-// PROTOTYPE (spec/design/catalog-tree.md): the catalog as a copy-on-write B+tree of entries instead of
-// a chain rewritten whole. On with JED_CATALOG_TREE=1; a file written with it on is readable only with
-// it on (the prototype shares format_version with the chain layout).
+// The catalog tree (spec/fileformat/format.md *Catalog*; spec/design/catalog-tree.md): the catalog is
+// a copy-on-write B+tree of entries, one more table-shaped tree, rooted at the meta's root_page.
 //
 // The tree is a store of the snapshot under catStoreKey, with one bytea value column, so the snapshot's
 // clone, publish, reclamation and reachability walks cover it like a table's tree. Its entries:
 //
-//	group ‖ terminated(name) [‖ column u16 ‖ stats_kind u8 ‖ item_ordinal u16]  →  body
+//	group ‖ name_key [‖ column u16 ‖ stats_kind u8 ‖ item_ordinal u16]  →  body
 //
-// A body is the chain layout's entry, kind byte included, with two exceptions: a table definition
-// (group 4) carries zero roots and a zero row count, and a table's state (group 5: root, row count,
-// index roots) is an entry of its own.
+// A body is the entry without the fields its key carries. A table has two entries: its definition
+// (group 4) and its state (group 5: root, row count, index roots), so that ordinary DML does not
+// rewrite the definition. One database entry (group 0) is always present, so the tree is never
+// empty.
 //
-// Gaps: interiors of the catalog tree are never deferred (planDeferral runs before the tree is
-// edited); the integrity check, backup and the page-service delta check still expect a chain; the
-// Ruby reference does not read the layout.
+// A commit edits the tree (syncCatalog) after the other trees are allocated, putting only the
+// entries whose bytes changed, then plans and writes its dirty nodes (planCatalog, catMigrate).
+// JED_CATALOG_TREE_VERIFY=1 re-checks every incremental sync against a full encoding.
 
 import (
 	"bytes"
 	"os"
 	"sort"
+	"unicode/utf8"
 )
 
-var (
-	catTreeMode   = os.Getenv("JED_CATALOG_TREE") != ""
-	catTreeVerify = os.Getenv("JED_CATALOG_TREE_VERIFY") != ""
-)
-
-func catTreeOn() bool { return catTreeMode }
+// catTreeVerify makes every incremental sync of the catalog tree check itself against a full encoding
+// of the catalog, and panic on an entry it missed (a test and debugging aid).
+var catTreeVerify = os.Getenv("JED_CATALOG_TREE_VERIFY") != ""
 
 // catStoreKey is the catalog tree's key among a snapshot's stores. No table can take it: an
 // identifier never holds a NUL byte.
@@ -97,10 +95,34 @@ func catStatsKey(entry []byte) []byte {
 	return append(key, rest[2], rest[3])
 }
 
+// catStripName is a chain-layout entry (which leads with its name, a u16 length and the bytes)
+// without the name: the entry's v56 body, since the key carries the name (format.md *Catalog*).
+func catStripName(entry []byte) []byte {
+	n := int(entry[0])<<8 | int(entry[1])
+	return entry[2+n:]
+}
+
+// catCollationBody is a chain-layout collation entry (flags, then the name) as a v56 body.
+func catCollationBody(entry []byte) []byte {
+	return append([]byte{entry[0]}, catStripName(entry[1:])...)
+}
+
+// catStatsBody is a chain-layout statistics entry (kind 4, stats_kind, table, column, and an item's
+// ordinal) without those fields, which its key carries.
+func catStatsBody(entry []byte) []byte {
+	kind := entry[1]
+	rest := catStripName(entry[2:])[2:] // past the table name and the column ordinal
+	if kind != 0 {
+		rest = rest[2:] // an item's ordinal
+	}
+	return rest
+}
+
+// catStateBody is a table state entry's body (format.md *Table state entry*): root_data_page,
+// row_count, then one index_root_page per index of the definition, with no count.
 func catStateBody(root pageRef, rowCount int64, indexRoots []pageRef, pcap pageCap) []byte {
 	out := root.appendTo(nil, pcap)
 	out = appendI64(out, rowCount)
-	out = appendU16(out, uint16(len(indexRoots)))
 	for _, r := range indexRoots {
 		out = r.appendTo(out, pcap)
 	}
@@ -136,19 +158,17 @@ func decodeCatState(body []byte, pcap pageCap) (catTableState, error) {
 	if st.rowCount, err = readI64(body, &pos); err != nil {
 		return st, err
 	}
-	n, err := readU16(body, &pos)
-	if err != nil {
+	if err := checkTableRowCount(st.root.page, st.rowCount); err != nil {
 		return st, err
 	}
-	for i := 0; i < int(n); i++ {
+	// The body carries no count: the index roots run to its end, and the loader checks their number
+	// against the table definition's indexes.
+	for pos < len(body) {
 		r, err := readPageRef(body, &pos, pcap)
 		if err != nil {
-			return st, err
+			return st, newError(DataCorrupted, "a table state entry has the wrong length")
 		}
 		st.indexRoots = append(st.indexRoots, r)
-	}
-	if pos != len(body) {
-		return st, newError(DataCorrupted, "trailing bytes in a table state entry")
 	}
 	return st, nil
 }
@@ -180,8 +200,8 @@ func (s *snapshot) catTableDef(name string, pcap pageCap, sym symChainRef) catEn
 	if t.Name != name {
 		panic("catalog tree: a table is not keyed by its name")
 	}
-	body := tableEntryBytes(t, pageRef{}, make([]pageRef, len(t.Indexes)), 0, pcap, sym)
-	return catEntry{key: catKey(catGroupTable, name), body: append([]byte{0}, body...)}
+	body := tableEntryBytes(t, pcap, sym)
+	return catEntry{key: catKey(catGroupTable, name), body: catStripName(body)}
 }
 
 func (s *snapshot) catCollations() ([]catEntry, error) {
@@ -191,7 +211,7 @@ func (s *snapshot) catCollations() ([]catEntry, error) {
 	}
 	out := make([]catEntry, 0, len(refs))
 	for _, c := range refs {
-		out = append(out, catEntry{key: catKey(catGroupCollation, c.Name), body: append([]byte{3}, collationEntryBytes(c, s.defaultCollation == c.Name)...)})
+		out = append(out, catEntry{key: catKey(catGroupCollation, c.Name), body: catCollationBody(collationEntryBytes(c, s.defaultCollation == c.Name))})
 	}
 	return out, nil
 }
@@ -204,7 +224,7 @@ func (s *snapshot) catStats(table string, column int) []catEntry {
 	entries := statisticsColumnEntries(s, sortedColumnStatistics{table: table, column: column, statistics: st})
 	out := make([]catEntry, len(entries))
 	for i, e := range entries {
-		out[i] = catEntry{key: catStatsKey(e), body: e}
+		out[i] = catEntry{key: catStatsKey(e), body: catStatsBody(e)}
 	}
 	return out
 }
@@ -213,10 +233,10 @@ func (s *snapshot) catStats(table string, column int) []catEntry {
 func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs []symChainRef, pcap pageCap) ([]catEntry, error) {
 	out := []catEntry{{key: []byte{catGroupDatabase}, body: []byte{}}}
 	for _, ct := range s.compositeTypesSorted() {
-		out = append(out, catEntry{key: catKey(catGroupType, ct.Name), body: append([]byte{1}, compositeTypeEntryBytes(ct)...)})
+		out = append(out, catEntry{key: catKey(catGroupType, ct.Name), body: catStripName(compositeTypeEntryBytes(ct))})
 	}
 	for _, sq := range s.sequencesSorted() {
-		out = append(out, catEntry{key: catKey(catGroupSequence, sq.Name), body: append([]byte{2}, sequenceEntryBytes(sq)...)})
+		out = append(out, catEntry{key: catKey(catGroupSequence, sq.Name), body: catStripName(sequenceEntryBytes(sq))})
 	}
 	colls, err := s.catCollations()
 	if err != nil {
@@ -233,7 +253,7 @@ func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs
 		out = append(out, s.catStats(item.table, item.column)...)
 	}
 	for _, v := range s.viewsSorted() {
-		out = append(out, catEntry{key: catKey(catGroupView, v.Name), body: append([]byte{5}, viewEntryBytes(v)...)})
+		out = append(out, catEntry{key: catKey(catGroupView, v.Name), body: catStripName(viewEntryBytes(v))})
 	}
 	sort.SliceStable(out, func(i, j int) bool { return bytes.Compare(out[i].key, out[j].key) < 0 })
 	return out, nil
@@ -382,7 +402,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for name, ct := range s.types {
 			if sync.types[name] != ct {
 				typesChanged = true
-				if err := one(catGroupType, name, true, func() []byte { return append([]byte{1}, compositeTypeEntryBytes(ct)...) }); err != nil {
+				if err := one(catGroupType, name, true, func() []byte { return catStripName(compositeTypeEntryBytes(ct)) }); err != nil {
 					return nil, err
 				}
 			}
@@ -397,7 +417,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for name, sq := range s.sequences {
 			if sync.sequences[name] != sq {
 				seqsChanged = true
-				if err := one(catGroupSequence, name, true, func() []byte { return append([]byte{2}, sequenceEntryBytes(sq)...) }); err != nil {
+				if err := one(catGroupSequence, name, true, func() []byte { return catStripName(sequenceEntryBytes(sq)) }); err != nil {
 					return nil, err
 				}
 			}
@@ -412,7 +432,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 		for name, v := range s.views {
 			if sync.views[name] != v {
 				viewsChanged = true
-				if err := one(catGroupView, name, true, func() []byte { return append([]byte{5}, viewEntryBytes(v)...) }); err != nil {
+				if err := one(catGroupView, name, true, func() []byte { return catStripName(viewEntryBytes(v)) }); err != nil {
 					return nil, err
 				}
 			}
@@ -770,13 +790,15 @@ func catMigrate(store *tableStore, m uint32) error {
 	return err
 }
 
-// catLoaded is a loaded catalog tree: the chain layout's entry stream (every entry but the state
-// entries, in key order), its entry count, and each table's state by its state key.
+// catLoaded is a loaded catalog tree: the loader's entry stream (every entry but the state
+// entries, in key order, each led by a kind byte and its name), its entry count, and each table's state by its state key.
 type catLoaded struct {
 	store   *tableStore
 	payload []byte
 	items   uint32
-	state   map[string]catTableState
+	// ends[i] is where entry i ends in payload: its decoder must stop exactly there.
+	ends  []int
+	state map[string]catTableState
 }
 
 // loadCatalogTree reads the catalog tree rooted at root.
@@ -810,33 +832,123 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 		}
 	}
 	drop(skeleton)
+	// Each body is given back the fields its key carries, led by a kind byte (the entry stream the
+	// loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view). A table definition stays without its roots
+	// (decodeTableEntry); they come from its state entry.
 	database := false
 	for _, e := range entries {
-		if len(e.key) == 0 {
-			return nil, newError(DataCorrupted, "empty catalog tree key")
+		group, name, suffix, err := catSplitKey(e.key)
+		if err != nil {
+			return nil, err
 		}
-		if e.key[0] == catGroupDatabase {
-			if len(e.key) != 1 || len(e.body) != 0 {
-				return nil, newError(DataCorrupted, "malformed catalog database entry")
+		named := appendString(nil, name)
+		var entry []byte
+		switch group {
+		case catGroupDatabase:
+			if len(e.body) != 0 {
+				return nil, newError(DataCorrupted, "the catalog's database entry has a body")
 			}
 			database = true
 			continue
-		}
-		if e.key[0] == catGroupState {
+		case catGroupState:
 			st, err := decodeCatState(e.body, pcap)
 			if err != nil {
 				return nil, err
 			}
 			out.state[string(e.key)] = st
 			continue
+		case catGroupType:
+			entry = append(append([]byte{1}, named...), e.body...)
+		case catGroupSequence:
+			entry = append(append([]byte{2}, named...), e.body...)
+		case catGroupCollation:
+			if len(e.body) == 0 {
+				return nil, newError(DataCorrupted, "empty collation entry")
+			}
+			entry = append(append([]byte{3, e.body[0]}, named...), e.body[1:]...)
+		case catGroupTable:
+			entry = append(append([]byte{0}, named...), e.body...)
+		case catGroupStats:
+			kind := suffix[2]
+			if kind == 0 && (suffix[3] != 0 || suffix[4] != 0) {
+				return nil, newError(DataCorrupted, "a statistics summary's item ordinal is not 0")
+			}
+			entry = append(append([]byte{4, kind}, named...), suffix[0], suffix[1])
+			if kind != 0 {
+				entry = append(entry, suffix[3], suffix[4])
+			}
+			entry = append(entry, e.body...)
+		case catGroupView:
+			entry = append(append([]byte{5}, named...), e.body...)
 		}
-		out.payload = append(out.payload, e.body...)
+		out.payload = append(out.payload, entry...)
 		out.items++
+		out.ends = append(out.ends, len(out.payload))
 	}
 	if !database {
 		return nil, newError(DataCorrupted, "the catalog tree has no database entry")
 	}
 	return out, nil
+}
+
+// catSplitKey splits a catalog key (format.md *Catalog*, *Keys*) into its group, the name its
+// name_key encodes (empty for the database entry) and its suffix. A group above 7, a malformed or
+// unterminated name_key, a suffix of the wrong length for the group, or a name that is not valid
+// UTF-8 is corruption.
+func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error) {
+	bad := func(msg string) (byte, string, []byte, error) {
+		return 0, "", nil, newError(DataCorrupted, msg)
+	}
+	if len(key) == 0 {
+		return bad("empty catalog key")
+	}
+	group = key[0]
+	if group > catGroupView {
+		return bad("unknown catalog entry group")
+	}
+	if group == catGroupDatabase {
+		if len(key) != 1 {
+			return bad("the catalog's database entry has a key longer than its group")
+		}
+		return group, "", nil, nil
+	}
+	var raw []byte
+	i := 1
+	for {
+		if i >= len(key) {
+			return bad("unterminated catalog key")
+		}
+		b := key[i]
+		if b != 0 {
+			raw = append(raw, b)
+			i++
+			continue
+		}
+		if i+1 >= len(key) {
+			return bad("unterminated catalog key")
+		}
+		if key[i+1] == 0x01 {
+			i += 2
+			break
+		}
+		if key[i+1] != 0xFF {
+			return bad("malformed catalog key")
+		}
+		raw = append(raw, 0)
+		i += 2
+	}
+	suffix = key[i:]
+	want := 0
+	if group == catGroupStats {
+		want = 5
+	}
+	if len(suffix) != want {
+		return bad("a catalog key's suffix has the wrong length for its group")
+	}
+	if !utf8.Valid(raw) {
+		return bad("a catalog entry's name is not valid UTF-8")
+	}
+	return group, string(raw), suffix, nil
 }
 
 // adoptCatalogTree installs a loaded catalog tree in the snapshot the load built from it, which the
@@ -849,98 +961,4 @@ func (s *snapshot) adoptCatalogTree(loaded *catLoaded) {
 	}
 	sync.fill(s, true, true, true, true, true, true)
 	s.catSync = sync
-}
-
-// catTreeTable is the catalog tree's shape for the integrity check's structural walk: one value
-// column and no primary-key columns, so each body is decoded (reaching its overflow chain) and no key
-// is re-derived from it.
-var catTreeTable = &catTable{Columns: []catColumn{{Name: "body"}}}
-
-// checkCatalogTree is checkCatalog for a catalog tree: it walks the tree (its pages reached first),
-// takes each GiST index's root from its table's state entry, and compares the stored entries with the
-// encoding of the snapshot's catalog.
-func (k *integrityChecker) checkCatalogTree() error {
-	root := pageRef{page: k.gen.meta.rootPage, tag: k.gen.meta.rootTag}
-	k.gistRoots = map[string]pageRef{}
-	var stored []catEntry
-	if root.page != 0 {
-		walk := &integrityTree{k: k, object: "", colTypes: catColTypes, table: catTreeTable, leafDepth: -1, readable: true, catalog: true}
-		rows := k.report.Rows
-		if err := walk.visit(root, 0, nil, nil); err != nil {
-			return err
-		}
-		k.report.Rows = rows // catalog entries are not table rows
-		if !walk.readable || walk.badRow {
-			k.damaged = true
-			return nil
-		}
-		malformed := false
-		if err := k.scanRows(root, catColTypes, 0, func(key []byte, row storedRow) error {
-			if len(row) != 1 || row[0].kind != ValBytea {
-				malformed = true
-				return nil
-			}
-			stored = append(stored, catEntry{key: append([]byte(nil), key...), body: []byte(row[0].str())})
-			return nil
-		}); err != nil {
-			return err
-		}
-		if malformed {
-			k.damaged = true
-			return k.add(IntegrityCatalogPageCorrupt, "", integrityPage(root.page), nil, "a catalog tree entry is not a byte string")
-		}
-	}
-	storedState := map[string]catTableState{}
-	for _, e := range stored {
-		if len(e.key) > 0 && e.key[0] == catGroupState {
-			st, err := decodeCatState(e.body, k.pcap)
-			if err != nil {
-				k.damaged = true
-				return k.add(IntegrityCatalogPageCorrupt, "", integrityPage(root.page), nil, err.Error())
-			}
-			storedState[string(e.key)] = st
-		}
-	}
-	keys := make([]string, 0, len(k.snap.tables))
-	for name := range k.snap.tables {
-		keys = append(keys, name)
-	}
-	sort.Strings(keys)
-	state := make(map[string]string, len(keys))
-	for _, name := range keys {
-		var tableRoot pageRef
-		if r := k.snap.stores[name].treeRoot(); r != nil {
-			tableRoot = r.ref()
-		}
-		have := storedState[string(catKey(catGroupState, name))]
-		var indexRoots []pageRef
-		for j, idx := range k.snap.tables[name].Indexes {
-			var r pageRef
-			if idx.Kind == indexGist {
-				if j < len(have.indexRoots) {
-					r = have.indexRoots[j]
-				}
-				k.gistRoots[idx.Name] = r
-			} else if ist := k.snap.indexStores[idx.Name]; ist != nil {
-				if n := ist.treeRoot(); n != nil {
-					r = n.ref()
-				}
-			}
-			indexRoots = append(indexRoots, r)
-		}
-		rowCount, _ := k.snap.stores[name].Count()
-		state[name] = string(catStateBody(tableRoot, rowCount, indexRoots, k.pcap))
-	}
-	k.gistKnown = true
-	want, err := k.snap.catAllEntries(keys, state, k.snap.symRefs(keys), k.pcap)
-	if err != nil {
-		if isCorruption(err) {
-			return k.add(IntegrityCatalogMismatch, "", integrityPage(root.page), nil, err.Error())
-		}
-		return err
-	}
-	if len(catDiff(stored, want)) != 0 {
-		return k.add(IntegrityCatalogMismatch, "", integrityPage(root.page), nil, "the stored catalog tree is not the encoding of the catalog")
-	}
-	return nil
 }

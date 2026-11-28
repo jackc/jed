@@ -275,18 +275,11 @@ type deferCtx struct {
 	migrate uint32
 	// capacity is the entries the meta can carry; serializeDirty checks the result against it.
 	capacity int
-	// PROTOTYPE (catalog_tree.go): the catalog tree is planned after the other trees are allocated
-	// (planCatalog). catPrev is the committed catalog tree's root and e0Parents the committed list's
+	// The catalog tree is planned after the other trees are allocated (planCatalog; format.md
+	// *Deferral* steps 5 to 7). catPrev is the committed catalog tree's root and e0Parents the committed list's
 	// parents, for its drop rule.
 	catPrev   *pnode
 	e0Parents map[uint32]bool
-}
-
-// catState is the committed catalog chain, kept so a commit whose catalog bytes are unchanged does not
-// rewrite it.
-type catState struct {
-	payloads [][]byte
-	root     pageRef
 }
 
 // originOf is the persisted page a copy of n replaces, and whether the copy's separators are still
@@ -402,7 +395,7 @@ func (s *snapshot) planDeferral(prev *snapshot, e0 *remapState, migrate uint32, 
 		parents := e0.parents()
 		for key, st := range prev.stores {
 			if key == catStoreKey {
-				continue // PROTOTYPE (catalog_tree.go): planCatalog runs the drop rule for the catalog tree
+				continue // planCatalog runs the drop rule for the catalog tree
 			}
 			visitRetired(st.treeRoot(), kept, parents, reached)
 		}
@@ -503,18 +496,6 @@ func (m *pMap) unstale(parents map[uint32]bool) {
 	if r := unstale(m.root, parents); r != nil {
 		m.root = r
 	}
-}
-
-// dirtyNodeCount is the snapshot's dirty tree nodes.
-func (s *snapshot) dirtyNodeCount() int {
-	count := 0
-	for _, store := range s.stores {
-		count += dirtyNodes(store.treeRoot())
-	}
-	for _, store := range s.indexStores {
-		count += dirtyNodes(store.treeRoot())
-	}
-	return count
 }
 
 // resealRemapMeta recomputes a meta page's checksum after its remap list was written.

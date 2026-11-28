@@ -425,7 +425,9 @@ pub struct Snapshot {
     estimator_base_revision: std::sync::Arc<EstimatorRevision>,
     estimator_revisions: std::sync::Arc<HashMap<String, std::sync::Arc<EstimatorRevision>>>,
     /// Persisted, transactional P9 column facts, keyed by exact table name then column ordinal.
-    statistics: std::sync::Arc<HashMap<String, HashMap<usize, ColumnStatistics>>>,
+    /// Each column's facts are shared (`Arc`) and never mutated in place once published, so the
+    /// catalog tree's sync finds the changed columns by identity (format.rs `catalog_tree`).
+    statistics: std::sync::Arc<HashMap<String, HashMap<usize, std::sync::Arc<ColumnStatistics>>>>,
     tables: std::sync::Arc<HashMap<String, Table>>,
     /// User-defined composite (row) types, keyed by exact name (spec/design/composite.md).
     /// A database-level object set, separate from `tables`; serialized into the catalog's
@@ -486,6 +488,26 @@ pub struct Snapshot {
     /// `#[derive(Clone)]` (an `Arc` bump); `#[derive(Default)]` is the empty environment, which only a
     /// bare scratch snapshot keeps. NEVER serialized.
     pub(crate) env: crate::environment::Environment,
+    /// What this snapshot's catalog tree holds (format.rs `catalog_tree`): the catalog it was last
+    /// brought to. Rides `#[derive(Clone)]`; replaced by the commit that edits the tree.
+    pub(crate) cat_sync: Option<std::sync::Arc<crate::format::CatSync>>,
+    /// A plan of this snapshot's commit added a catalog entry or lengthened one. Kept across plans:
+    /// a commit planned a second time (memory.md §8.3's forced compaction) finds the catalog tree
+    /// already edited, and its second sync sees no growth. Cleared when the commit succeeds.
+    pub(crate) cat_grew: bool,
+}
+
+/// A snapshot's catalog objects, each map shared with the snapshot (format.rs `catalog_tree`).
+#[derive(Clone)]
+pub(crate) struct CatalogMaps {
+    pub(crate) tables: std::sync::Arc<HashMap<String, Table>>,
+    pub(crate) types: std::sync::Arc<HashMap<String, CompositeType>>,
+    pub(crate) sequences: std::sync::Arc<HashMap<String, SequenceDef>>,
+    pub(crate) views: std::sync::Arc<HashMap<String, ViewDef>>,
+    pub(crate) collations: std::sync::Arc<HashMap<String, std::sync::Arc<Collation>>>,
+    pub(crate) statistics:
+        std::sync::Arc<HashMap<String, HashMap<usize, std::sync::Arc<ColumnStatistics>>>>,
+    pub(crate) default_collation: Option<String>,
 }
 
 /// Non-persisted equality tokens used only by prepared-plan cache validation.

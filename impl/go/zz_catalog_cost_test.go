@@ -2,10 +2,10 @@ package jed
 
 // EXPERIMENT (not part of the core's test contract). What a single-row commit writes, by page type,
 // as the catalog grows: a schema of many analyzed tables beside the table being written. The
-// measurements behind spec/design/catalog-tree.md §2, and with JED_CATALOG_TREE=1 its §9.
+// measurements behind spec/design/catalog-tree.md §9 (its §2 was this test on the catalog chain of
+// format v55, which the core no longer writes).
 //
 //	JED_FORMAT_EXP=1 go test -run TestCatalogCostExperiment -v .
-//	JED_FORMAT_EXP=1 JED_CATALOG_TREE=1 go test -run TestCatalogCostExperiment -v .
 
 import (
 	"context"
@@ -86,19 +86,11 @@ func TestCatalogCostExperiment(t *testing.T) {
 			label, us, float64(cc.bytes)/n/1024, per(cc.byType[pageCatalog]), per(cc.byType[2]), per(cc.byType[3]), per(cc.byType[7]), per(cc.byType[8]), per(cc.meta))
 	}
 	lanes := func(title string) {
-		if catTreeOn() {
-			nodes := 0
-			if cs := db.core.roots.Load().committed.stores[catStoreKey]; cs != nil {
-				nodes = cs.NodeCount()
-			}
-			fmt.Printf("%s (catalog tree: %d nodes)\n", title, nodes)
-		} else {
-			var catPages uint32
-			if st.paging.cat != nil {
-				catPages = uint32(len(st.paging.cat.payloads))
-			}
-			fmt.Printf("%s (catalog chain: %d pages)\n", title, catPages)
+		nodes := 0
+		if cs := db.core.roots.Load().committed.stores[catStoreKey]; cs != nil {
+			nodes = cs.NodeCount()
 		}
+		fmt.Printf("%s (catalog tree: %d nodes)\n", title, nodes)
 		lane("UPDATE big (interior root)", func(i int) { ex("UPDATE big SET v = $2 WHERE id = $1", int64((i+2)*397%100000+1), int32(i)) })
 		lane("UPDATE small (root is a leaf)", func(i int) { ex("UPDATE small SET v = $2 WHERE id = $1", int64((i+2)*7%200+1), int32(i)) })
 		lane("INSERT INTO big", func(i int) { next++; ex("INSERT INTO big (id, v) VALUES ($1, $2)", next, int32(i)) })

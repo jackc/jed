@@ -43,11 +43,10 @@ var reclaimWalks atomic.Uint64
 // rebuilt at open from what the load reads anyway, and its loss (a role change, a foreign commit)
 // only leaks pages until the leak-triggered rebuild.
 type incrState struct {
-	// known is whether catalog, gist and manifest name the committed state's catalog chain, GiST
-	// R-tree pages and manifest-overflow pages. A page client's commit leaves them unknown (the owner
+	// known is whether gist and manifest name the committed state's GiST R-tree pages and
+	// manifest-overflow pages (the catalog is a tree, found by the orphan walk). A page client's commit leaves them unknown (the owner
 	// did not plan it); the next owner commit then leaks them.
 	known    bool
-	catalog  []uint32
 	gist     []uint32
 	manifest []uint32
 	// manifestCount is how many manifest-overflow pages the committed meta names (known or not).
@@ -161,9 +160,6 @@ func (st *storage) incrOrphans(write incrementalWrite, pending []manifestEntry) 
 		keySet[p] = true
 	}
 	if in.known {
-		if write.catalogIDs != nil {
-			all = append(all, in.catalog...)
-		}
 		all = append(all, in.gist...)
 		all = append(all, in.manifest...)
 	}
@@ -239,9 +235,6 @@ func (st *storage) incrAfter(txid uint64, write incrementalWrite, plan validated
 	if plan.pageCount < st.pageCount {
 		in.gens = trimGens(in.gens, plan.pageCount)
 	}
-	if write.catalogIDs != nil {
-		in.catalog = write.catalogIDs
-	}
 	in.gist = write.gistIDs
 	in.manifest = in.manifest[:0:0]
 	for _, pg := range plan.manifest {
@@ -277,7 +270,7 @@ func (st *storage) incrForeign(free []uint32, manifestPages uint32) {
 	}
 	in.gens = gens
 	in.known = false
-	in.catalog, in.gist, in.manifest = nil, nil, nil
+	in.gist, in.manifest = nil, nil
 	in.manifestCount = manifestPages
 	in.tree = nil
 }
@@ -330,11 +323,11 @@ func (lc liveCount) afterIDs(write incrementalWrite, prev *snapshot, paging *sha
 	if err != nil {
 		return liveCount{}, nil, err
 	}
-	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.catalog) - int64(lc.gist) - int64(len(ids))
+	live := int64(lc.live) + int64(len(write.pages)) + int64(write.retained) - int64(lc.gist) - int64(len(ids))
 	if live < 0 || live > 1<<32-1 {
 		return liveCount{}, nil, newError(DataCorrupted, "live page count out of range")
 	}
-	return liveCount{live: uint32(live), catalog: write.catalogPages, gist: write.gistPages}, ids, nil
+	return liveCount{live: uint32(live), gist: write.gistPages}, ids, nil
 }
 
 // orphanedTreePageIDs is orphanedTreePages listing the pages instead of counting them. An orphaned

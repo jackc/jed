@@ -213,13 +213,8 @@ func simPointerKinds(image []byte, cred *Credential) (map[string][]uint32, map[u
 		}
 		return nil
 	}
-	// PROTOTYPE (catalog_tree.go): a catalog tree's root is the page the meta names, so it is `catalog`;
-	// its other nodes are `child`, and it has no `catalog_next` page.
-	if !catTreeOn() {
-		if err := chain(pageRef{page: mt.rootPage, tag: mt.rootTag}, "catalog", "catalog_next"); err != nil {
-			return nil, nil, err
-		}
-	}
+	// The catalog tree's root is the page the meta names, so it is `catalog` (below, with the other
+	// stores); its other nodes are `child`, and no page is `catalog_next`.
 	if err := chain(pageRef{page: mt.freeListHead, tag: mt.freeListTag}, "free", "free_next"); err != nil {
 		return nil, nil, err
 	}
