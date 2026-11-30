@@ -76,6 +76,26 @@ test("shared estimator arithmetic and predicate vectors", () => {
   }
 });
 
+// An IN list lowers to an OR chain as deep as the list, so the fold must visit each node once: a
+// second evaluation per level is 2^400 visits here and never returns. The corpus cannot time a plan.
+test("an OR chain is estimated in one pass", () => {
+  const n = 1_000_000n;
+  const leaf = fractionSelectivity(SELECTIVITY_EQUALITY);
+  const per = scaleEstimateCeil(n, SELECTIVITY_EQUALITY);
+  for (const items of [3, 400]) {
+    let leftDeep = leaf;
+    let rightDeep = leaf;
+    for (let i = 1; i < items; i++) {
+      leftDeep = orSelectivity(leftDeep, leaf);
+      rightDeep = orSelectivity(leaf, rightDeep);
+    }
+    const total = per * BigInt(items);
+    const expected = total > n ? n : total;
+    assert.equal(estimateSelectivity(leftDeep, n), expected, `left-deep ${items}`);
+    assert.equal(estimateSelectivity(rightDeep, n), expected, `right-deep ${items}`);
+  }
+});
+
 test("shared candidate runtime-unit vectors", () => {
   for (const row of readTomlTables(specPath("cost/estimator_vectors.toml"), "candidate")) {
     const estimate = estimateCandidate({

@@ -93,16 +93,15 @@ export function estimateSelectivity(selectivity: Selectivity, inputRows: bigint)
       return n - estimateSelectivity(selectivity.child, n);
     case "and":
       return estimateSelectivity(selectivity.rhs, estimateSelectivity(selectivity.lhs, n));
-    case "or":
-      return saturatingEstimateAdd(
+    case "or": {
+      // Each side is estimated exactly once: an IN list lowers to an OR chain as deep as the list,
+      // so a second evaluation per level would make the walk exponential in its length.
+      const rows = saturatingEstimateAdd(
         estimateSelectivity(selectivity.lhs, n),
         estimateSelectivity(selectivity.rhs, n),
-      ) > n
-        ? n
-        : saturatingEstimateAdd(
-            estimateSelectivity(selectivity.lhs, n),
-            estimateSelectivity(selectivity.rhs, n),
-          );
+      );
+      return rows > n ? n : rows;
+    }
   }
 }
 
