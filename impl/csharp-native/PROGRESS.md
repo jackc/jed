@@ -5,8 +5,8 @@
 The maintainer asked for every experimental core to be brought up to the
 supported cores. This refresh targets
 `6b2ffb6132bcea8111b869e8c88a0675bca59f6d` and **format v56**, then followed
-master to `cc38ecbc0a754477f5c62777b5366dd8964d1069` (the `index_fetch` cost unit,
-below); the previous
+master to `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (the `index_fetch` cost unit and
+histogram interpolation, below); the previous
 target `6b2355d98` (v53) and everything below are historical. The core stays
 opt-in and experimental. No dependency, platform or packaging changed, and no
 benchmark was rerun: every performance figure in this repository is evidence for
@@ -74,6 +74,13 @@ key-set, GIN, GiST and keyed referential child table fetch's `page_read`, and ev
 index-fetching estimate counts it per fetched row (cost.md §3, estimator.md). The
 re-pinned corpus also exposed a MERGE target's view filter applying its selectivity
 twice; it now applies once to the table's logical rows, capped by the scan.
+
+**Repin to `26998b644`.** Master's 5529f4deb is ported: within a histogram bucket of
+an `i16`/`i32`/`i64`, `date`, `timestamp`, `timestamptz` or `decimal` column a probe
+sits at `floor(S × (v - lo) / (hi - lo))` with `S` = 1,000,000 from `estimator.toml`
+(a 128-bit product, or an exact decimal floor division); other types keep the step
+CDF (statistics.md §6.2). The BETWEEN conjunct-order files are part of the pinned
+corpus now, so `supplemental_corpus` is empty again.
 
 ## Authorized refresh and optimization — 2026-11-13
 

@@ -2,35 +2,34 @@
 
 ## Sync to master — 2026-12-01
 
-Semantic baseline: `cc38ecbc0a754477f5c62777b5366dd8964d1069` (master after the
-`index_fetch` cost unit), format **v56**. Source SHA-256 (`csharp-native:build`
-digest): `43a9ce923b0ac3388b1b47ed487f6c1b0afcea145a8c4d8adfcdbdf1ec8c9c90`.
-Default Release JIT only; every gate below ran against one captured copy of that
-build. Linux x86-64, .NET SDK 11.0.100.
+Semantic baseline: `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master with the
+`index_fetch` cost unit, histogram interpolation and the BETWEEN conjunct-order
+files), format **v56**. Source SHA-256 (`csharp-native:build` digest):
+`ab394b86bd4ca76a8b2e4f05c6f19793e5d37da34426da72031302463801910c`. Default Release
+JIT only; the corpus gates below ran against one captured copy of that build. Linux
+x86-64, .NET SDK 11.0.100.
 
 | Storage mode | Selected files | Passing files | Records | Failures | Declared mode exclusions |
 |---|---:|---:|---:|---:|---:|
-| Memory | 779 | 777 | 22,500 | 0 | 2 |
-| Reopened plain file | 779 | 690 | 20,311 | 0 | 89 |
-| Reopened encrypted file | 779 | 689 | 20,276 | 0 | 90 |
+| Memory | 781 | 779 | 22,562 | 0 | 2 |
+| Reopened plain file | 781 | 692 | 20,373 | 0 | 89 |
+| Reopened encrypted file | 781 | 691 | 20,338 | 0 | 90 |
 
-Before the sync, the 2026-11-13 core run against the 779 files of `6b2ffb613` passed
-686 (memory; 91 failed, 20,269 records) and 621 (file; 69 failed, 18,211 records).
-At `6b2ffb613` the synced core passed 777 / 690 / 689 files; moving to `cc38ecbc0`
-(100+ re-pinned files) failed 77 memory files until `index_fetch` was implemented.
-Independent pinned Go matches all **689 encrypted files and 2,831 cost/EXPLAIN
-events** (transcript SHA-256
-`2806b7a969747780fb75c0d643cbd593a7c3f6eaa81751ab69aede335c8ffb76`).
+Independent pinned Go matches all **691 encrypted files and 2,866 cost/EXPLAIN
+events**. At this source `csharp-native:test` passes all 66 check groups and
+`codegen --check` verifies all 14 catalogs. The histogram-interpolation port is a
+planner/estimator change only; the simulation and process gates below were last run
+at the `cc38ecbc0` tree (source `43a9ce92…`, same storage code) and not rerun.
 
-- **Supplements (2026-12-01, `e78b0983f`):** `baseline.json` lists
-  `expr/between_conjunct_order.test` and `expr/between_conjunct_order_explain.test`,
-  added one commit after `cc38ecbc0`, so `conformance --all` runs 781 files. With the
-  source digest `bc823507a91066426e607758c405f1b236596279d89b3bdeb3449bf5c66fe07b`
-  (only `baseline.json` changed) both pass in memory and reopened-file modes (27 and
-  10 records), and the encrypted `--all` run passes 691 files (20,313 records, 0
-  failures, 90 exclusions); pinned Go matches all 691 files and 2,852 events, the two
-  supplements run from a separate corpus snapshot.
-- **Host suite:** `csharp-native:test` passes all 66 check groups, including every
+Earlier steps of this sync, for the record: before it the 2026-11-13 core passed 686
+(memory; 91 failed, 20,269 records) and 621 (file; 69 failed, 18,211 records) of the
+779 files of `6b2ffb613`; the synced core then passed 777 / 690 / 689. Moving to
+`cc38ecbc0` failed 77 memory files until `index_fetch` was implemented, after which
+the same three modes passed 777 / 690 / 689 files (22,500 / 20,311 / 20,276 records;
+Go matched 689 files and 2,831 events). The BETWEEN files ran as supplements on top
+of it (`e78b0983f`) before they reached master.
+
+- **Host suite** (at `cc38ecbc0` and again at the final source): all 66 check groups, including every
   shared v56 plaintext/encrypted fixture (catalog entries re-encode byte for byte,
   catalog leaves and kind-6 leaves re-encode, 28 complete from-scratch images, the
   `multiway_split.jed` leaves rebuilt from its v54 recipe, backups, rekey and

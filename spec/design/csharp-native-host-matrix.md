@@ -2,7 +2,7 @@
 
 ## Sync gates (2026-12-01)
 
-Current target: `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56, Linux
+Current target: `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, format v56, Linux
 x86-64, .NET SDK 11.0.100, default JIT only. The gates run for this sync and their
 counts are in [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md): the
 complete corpus in memory, reopened-file and encrypted modes, the encrypted

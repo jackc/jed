@@ -2,7 +2,8 @@
 
 An independent, handwritten C# engine experiment targeting **.NET 11** and Linux
 x86-64. The 2026-12-01 sync implements supported-core revision
-`cc38ecbc0a754477f5c62777b5366dd8964d1069`, including the `index_fetch` cost unit, **format v56** (the
+`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, including the `index_fetch` cost unit, histogram
+interpolation, **format v56** (the
 catalog tree), v55 stored generated columns, v54 kind-6 leaf regions and
 plan-time constant folding; [progress](PROGRESS.md) and the
 [verification record](VERIFICATION.md) list what was run for it (JIT only).
