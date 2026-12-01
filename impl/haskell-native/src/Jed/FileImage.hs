@@ -1,6 +1,6 @@
--- | Reading an on-disk database image (spec/fileformat/format.md, format_version 55): meta-slot
+-- | Reading an on-disk database image (spec/fileformat/format.md, format_version 56): meta-slot
 -- selection with commit-manifest and remap-list validation (design/validated-cow.md), the catalog
--- chain, and the B+tree walk. Every structural failure is XX001. The engine materializes the
+-- tree (design/catalog-tree.md), and the B+tree walk. Every structural failure is XX001. The engine materializes the
 -- decoded catalog itself ('Jed.Engine.openImage').
 module Jed.FileImage
   ( Image (..)
@@ -33,7 +33,11 @@ import Data.Word (Word32)
 import Jed.Crc32
 import Jed.Encoding (corrupt)
 import Jed.Error
-import Jed.Utf8 (decode)
+import Jed.Storage.Cell (Cell (..), Row (..), cellValue)
+import Jed.Storage.Leaf (Entry (..), LeafCodec (..), decodeLeaf)
+import Jed.Types (tBytea)
+import Jed.Utf8 (decode, valid)
+import Jed.Value (Datum (..), Value (..))
 
 data Meta = Meta
   { mtSlot :: !Int
@@ -127,7 +131,6 @@ data CatEntry
   | EType String [(String, TypeDesc, Bool)]
   | ESeq CatSeq
   | ECollation CatCollation
-  | EStats
   | EView CatView
 
 -- Bytes ------------------------------------------------------------------------------------------
@@ -159,6 +162,8 @@ rawPage bytes ps count i
   | otherwise = do
       let p = slice (i * ps) ps bytes
       unless (pageCrcOk p) $ bad "page checksum mismatch"
+      -- v56: a set page_flags bit is XX001 on every page type
+      unless (B.index p 1 == 0) $ bad "page flags"
       Right p
 
 pageCrcOk :: B.ByteString -> Bool
@@ -175,7 +180,7 @@ metaSlot bytes ps slot = do
   when (B.length bytes < (slot + 1) * ps) $ bad "short meta"
   let m = slice (slot * ps) ps bytes
   unless (B.take 4 m == B.pack [0x4A, 0x45, 0x44, 0x42]) $ bad "bad magic"
-  unless (u16At m 4 == 55) $ bad "unsupported format version"
+  unless (u16At m 4 == 56) $ bad "unsupported format version"
   unless (u16At m 6 == 0) $ bad "reserved meta field"
   unless (u32At m 8 == ps) $ bad "page size mismatch"
   unless (crc32Update (crc32 (B.take 32 m)) (B.drop 36 m) == fromIntegral (u32At m 32)) $ bad "meta checksum mismatch"
@@ -243,10 +248,11 @@ manifestOk bytes ps mt floorTx = do
         Right c
   let entries = mtInline mt ++ concat [es | (_, _, es) <- chain]
       chainIds = S.fromList [i | (i, _, _) <- chain]
-  -- the root is a catalog page, never one of this commit's manifest pages
+  -- the root is the catalog tree's root node (a leaf or an interior), never one of this commit's
+  -- manifest pages
   when (S.member (mtRoot mt) chainIds || (mtFreeHead mt /= 0 && S.member (mtFreeHead mt) chainIds)) $ bad "root is a manifest page"
   rootPage <- page (mtRoot mt)
-  unless (B.index rootPage 0 == 1) $ bad "root is not a catalog page"
+  unless (B.index rootPage 0 `elem` [2, 3]) $ bad "root is not a catalog tree node"
   unless (length entries == mtEntries mt) $ bad "manifest entry count"
   forM_ (zip entries (drop 1 entries)) $ \((a, _), (b, _)) -> unless (a < b) $ bad "manifest order"
   when (mtFreeHead mt /= 0 && mtEntries mt > 0 && mtFreeHead mt `notElem` map fst entries) $ bad "manifest omits the free-list head"
@@ -254,7 +260,7 @@ manifestOk bytes ps mt floorTx = do
     when (S.member i chainIds) $ bad "manifest lists its own page"
     p <- page i
     let ty = B.index p 0
-    unless (ty >= 1 && ty <= 7) $ bad "manifest page type"
+    unless (ty >= 2 && ty <= 7) $ bad "manifest page type"
     unless (fromIntegral (u32At p 12) == c) $ bad "manifest page checksum"
     forM_ floorTx $ \fl -> do
       let window = mtTxid mt - fl
@@ -294,51 +300,6 @@ readImage bytes = do
   let im0 = Image bytes ps mt (M.fromList [((p, s), q) | (p, s, q) <- mtRemap mt]) []
   es <- catalog im0
   Right im0 {imEntries = es}
-
--- Catalog ----------------------------------------------------------------------------------------
-
--- | The catalog chain's entries (format.md "Catalog"), continued entries reassembled.
-catalog :: Image -> Result [CatEntry]
-catalog im = do
-  blobs <- walk (mtRoot (imMeta im)) S.empty []
-  mapM decodeEntry blobs
-  where
-    c = imPageSize im - 16
-    walk 0 _ acc = Right (reverse acc)
-    walk i seen acc = do
-      when (S.member i seen) $ bad "catalog chain cycle"
-      p <- pageAt im i
-      unless (B.index p 0 == 1) $ bad "catalog page type"
-      let flags = fromIntegral (B.index p 1) :: Int
-          n = u32At p 4
-          body = B.drop 16 p
-      when (flags .&. 0xFE /= 0) $ bad "catalog page flags"
-      if flags .&. 1 /= 0
-        then do
-          when (n /= 1) $ bad "continued catalog page count"
-          (blob, next, seen') <- continued (u32At p 8) (S.insert i seen) body
-          walk next seen' (blob : acc)
-        else do
-          es <- splitEntries n body
-          walk (u32At p 8) (S.insert i seen) (reverse es ++ acc)
-    continued 0 _ _ = bad "continued catalog run ends the chain"
-    continued i seen acc = do
-      when (S.member i seen) $ bad "catalog chain cycle"
-      p <- pageAt im i
-      unless (B.index p 0 == 1) $ bad "catalog continuation type"
-      when (u32At p 4 /= 0) $ bad "catalog continuation count"
-      let flags = fromIntegral (B.index p 1) :: Int
-          acc' = acc <> B.drop 16 p
-      when (flags .&. 0xFE /= 0) $ bad "catalog page flags"
-      if flags .&. 1 /= 0 then continued (u32At p 8) (S.insert i seen) acc' else Right (acc', u32At p 8, S.insert i seen)
-    -- entries packed back to back; each is measured by decoding it
-    splitEntries n body = go n body []
-      where
-        go 0 _ acc = Right (reverse acc)
-        go k b acc = do
-          len <- entryLength b
-          go (k - (1 :: Int)) (B.drop len b) (B.take len b : acc)
-    _ = c
 
 -- A tiny cursor over an entry's bytes.
 newtype P a = P {runP :: B.ByteString -> Int -> Result (a, Int)}
@@ -387,56 +348,148 @@ pFail s = P (\_ _ -> bad s)
 pPos :: P Int
 pPos = P (\_ i -> Right (i, i))
 
-entryLength :: B.ByteString -> Result Int
-entryLength b = snd <$> runP entryP b 0
+-- Catalog ----------------------------------------------------------------------------------------
 
-decodeEntry :: B.ByteString -> Result CatEntry
-decodeEntry b = do
-  (e, n) <- runP entryP b 0
-  unless (n == B.length b) $ bad "catalog entry length"
-  Right e
+-- | The catalog tree's leaf layout (format.md "Catalog"): the entry key used as the storage key as
+-- it is, never fixed-width, and one bytea value column, the body.
+catalogCodec :: LeafCodec
+catalogCodec = LeafCodec [tBytea] [-1] 0
 
-entryP :: P CatEntry
-entryP = do
-  kind <- p8
-  case kind of
-    0 -> ETable <$> tableP
-    1 -> do
-      name <- pStr
-      n <- p16
-      when (n < 1) $ pFail "empty composite type"
-      fs <- forM [1 .. n] $ \_ -> do
-        fname <- pStr
-        code <- p8
-        td0 <- typeTail code
-        fl <- p8
-        when (fl .&. 0xFE /= 0) $ pFail "composite field flags"
-        td <- typmods td0
-        pure (fname, td, fl .&. 1 /= 0)
-      pure (EType name fs)
-    2 -> do
-      name <- pStr
-      inc <- pI64
-      mn <- pI64
-      mx <- pI64
-      st <- pI64
-      ca <- pI64
-      lst <- pI64
-      fl <- p8
-      when (fl .&. 0xF8 /= 0) $ pFail "sequence flags"
-      owner <- if fl .&. 4 /= 0 then (\t o -> Just (t, o)) <$> pStr <*> p16 else pure Nothing
-      pure (ESeq (CatSeq name inc mn mx st ca lst fl owner))
-    3 -> do
-      fl <- p8
-      when (fl .&. 0xFE /= 0) $ pFail "collation flags"
-      name <- pStr
-      uv <- pStr
-      cv <- pStr
-      _ <- pStr
-      pure (ECollation (CatCollation name (fl .&. 1 /= 0) uv cv))
-    4 -> statsP >> pure EStats
-    5 -> EView <$> viewP
-    _ -> pFail "unknown catalog entry kind"
+-- | An entry key split into its group, its name and its suffix (format.md "Keys").
+splitKey :: B.ByteString -> Result (Int, String, B.ByteString)
+splitKey k = case B.uncons k of
+  Nothing -> bad "empty catalog key"
+  Just (g0, rest) -> do
+    let g = fromIntegral g0 :: Int
+    when (g > 7) $ bad "catalog key group"
+    if g == 0
+      then do
+        unless (B.null rest) $ bad "database entry key"
+        Right (0, "", B.empty)
+      else do
+        (nameBytes, suffix) <- unescape rest []
+        unless (valid nameBytes) $ bad "catalog entry name is not UTF-8"
+        if g == 6
+          then unless (B.length suffix == 5) $ bad "statistics key suffix"
+          else unless (B.null suffix) $ bad "bytes after a catalog key's name"
+        Right (g, decode nameBytes, suffix)
+  where
+    -- text-terminated-escape (encoding.md §2.4): 00 FF is a 00 byte, 00 01 ends the name
+    unescape b acc = case B.elemIndex 0 b of
+      Nothing -> bad "unterminated catalog key name"
+      Just i
+        | i + 1 >= B.length b -> bad "unterminated catalog key name"
+        | B.index b (i + 1) == 0x01 -> Right (B.concat (reverse (B.take i b : acc)), B.drop (i + 2) b)
+        | B.index b (i + 1) == 0xFF -> unescape (B.drop (i + 2) b) (B.singleton 0 : B.take i b : acc)
+        | otherwise -> bad "malformed catalog key name"
+
+-- | The catalog tree's entries in key order, each (key, body); a body is read whole (inline,
+-- decompressed, or from its overflow chain).
+catalogRecords :: Image -> Result [(B.ByteString, B.ByteString)]
+catalogRecords im = do
+  leaves <- treeLeaves im (mtRoot (imMeta im))
+  recs <- fmap concat . forM leaves $ \(_, payload, n, _) -> do
+    es <- decodeLeaf catalogCodec 0 payload n
+    forM es $ \e -> case rowCells (eRow e) of
+      [c0] -> do
+        c <-
+          if cFirstPage c0 /= 0 && B.null (cStored c0)
+            then (\b -> c0 {cStored = b}) <$> overflowBytes im (cFirstPage c0) (cStoredLen c0)
+            else Right c0
+        v <- cellValue c
+        case vDatum v of
+          DBytes b -> Right (eKey e, b)
+          _ -> bad "catalog entry body is not bytea"
+      _ -> bad "catalog record arity"
+  forM_ (zip recs (drop 1 recs)) $ \((a, _), (b, _)) -> unless (a < b) $ bad "catalog keys out of order"
+  Right recs
+
+-- | The catalog (format.md "Catalog", v56): every entry decoded by its key's group, each table's
+-- definition joined with its state entry.
+catalog :: Image -> Result [CatEntry]
+catalog im = do
+  recs <- catalogRecords im
+  keyed <- forM recs $ \(k, body) -> (\(g, n, sfx) -> (g, n, sfx, body)) <$> splitKey k
+  case [b | (0, _, _, b) <- keyed] of
+    [b] -> unless (B.null b) $ bad "database entry has a body"
+    _ -> bad "catalog has no database entry"
+  let whole p b = do
+        (x, n) <- runP p b 0
+        unless (n == B.length b) $ bad "catalog entry length"
+        Right x
+  types <- forM [(n, b) | (1, n, _, b) <- keyed] $ \(n, b) -> whole (typeP n) b
+  seqs <- forM [(n, b) | (2, n, _, b) <- keyed] $ \(n, b) -> whole (seqP n) b
+  colls <- forM [(n, b) | (3, n, _, b) <- keyed] $ \(n, b) -> whole (collationP n) b
+  defs <- forM [(n, b) | (4, n, _, b) <- keyed] $ \(n, b) -> whole (tableP n) b
+  let states = M.fromList [(n, b) | (5, n, _, b) <- keyed]
+      defNames = S.fromList (map ctbName defs)
+  forM_ (M.keys states) $ \n -> unless (S.member n defNames) $ bad "table state entry without a definition"
+  tables <- forM defs $ \t -> case M.lookup (ctbName t) states of
+    Nothing -> bad "table definition without a state entry"
+    Just b -> whole (stateP t) b
+  let colCount = M.fromList [(ctbName t, length (ctbColumns t)) | t <- tables]
+  forM_ [(n, sfx, b) | (6, n, sfx, b) <- keyed] $ \(n, sfx, b) -> do
+    let ordinal = u16At sfx 0
+        kind = fromIntegral (B.index sfx 2) :: Int
+        item = u16At sfx 3
+    case M.lookup n colCount of
+      Nothing -> bad "statistics for a missing table"
+      Just c -> when (ordinal >= c) $ bad "statistics column ordinal"
+    when (kind > 3) $ bad "statistics kind"
+    when (kind == 0 && item /= 0) $ bad "statistics summary item ordinal"
+    whole (statsP kind) b
+  views <- forM [(n, b) | (7, n, _, b) <- keyed] $ \(n, b) -> whole (viewP n) b
+  Right (map (uncurry EType) types ++ map ESeq seqs ++ map ECollation colls ++ map ETable tables ++ map EView views)
+
+-- | A table state entry's body (format.md "Table state entry"): the data root, the row count, and
+-- one root per index of the definition, in its index order.
+stateP :: CatTable -> P CatTable
+stateP t = do
+  root <- p32
+  rows <- pI64
+  when (rows < 0) $ pFail "negative row count"
+  when ((root == 0) /= (rows == 0)) $ pFail "row count without a tree"
+  roots <- forM (ctbIndexes t) (const p32)
+  pure t {ctbRoot = root, ctbRowCount = rows, ctbIndexes = [ix {ciRoot = r} | (ix, r) <- zip (ctbIndexes t) roots]}
+
+-- | A composite-type entry's body (group 1).
+typeP :: String -> P (String, [(String, TypeDesc, Bool)])
+typeP name = do
+  n <- p16
+  when (n < 1) $ pFail "empty composite type"
+  fs <- forM [1 .. n] $ \_ -> do
+    fname <- pStr
+    code <- p8
+    td0 <- typeTail code
+    fl <- p8
+    when (fl .&. 0xFE /= 0) $ pFail "composite field flags"
+    td <- typmods td0
+    pure (fname, td, fl .&. 1 /= 0)
+  pure (name, fs)
+
+-- | A sequence entry's body (group 2).
+seqP :: String -> P CatSeq
+seqP name = do
+  inc <- pI64
+  mn <- pI64
+  mx <- pI64
+  st <- pI64
+  ca <- pI64
+  lst <- pI64
+  fl <- p8
+  when (fl .&. 0xF8 /= 0) $ pFail "sequence flags"
+  owner <- if fl .&. 4 /= 0 then (\t o -> Just (t, o)) <$> pStr <*> p16 else pure Nothing
+  pure (CatSeq name inc mn mx st ca lst fl owner)
+
+-- | A collation reference entry's body (group 3).
+collationP :: String -> P CatCollation
+collationP name = do
+  fl <- p8
+  when (fl .&. 0xFE /= 0) $ pFail "collation flags"
+  uv <- pStr
+  cv <- pStr
+  _ <- pStr
+  pure (CatCollation name (fl .&. 1 /= 0) uv cv)
 
 -- | A type code's descriptor tail (a composite name, an array element, a range element).
 typeTail :: Int -> P TypeDesc
@@ -466,9 +519,9 @@ typmods td = case td of
     pure (TScalar 11 0 0 0 f pr)
   _ -> pure td
 
-tableP :: P CatTable
-tableP = do
-  name <- pStr
+-- | A table definition entry's body (group 4); the roots and row count come from its state entry.
+tableP :: String -> P CatTable
+tableP name = do
   ncol <- p16
   cols <- forM [1 .. ncol] $ \_ -> do
     cname <- pStr
@@ -516,7 +569,6 @@ tableP = do
     when (fl .&. 0xC0 /= 0) $ pFail "index flags"
     kind <- p8
     when (kind > 2) $ pFail "index kind"
-    root <- p32
     pr <- if fl .&. 2 /= 0 then Just <$> pStr else pure Nothing
     when (fl .&. 4 /= 0) hostDeps
     when (fl .&. 8 /= 0) $ do
@@ -524,7 +576,7 @@ tableP = do
       nz <- p16
       forM_ [1 .. nz] $ \_ -> pStr >> pStr >> p32
     opts <- if fl .&. 16 /= 0 then forM [1 .. nk] (const p8) else pure []
-    pure (CatIndex n keys fl kind root pr opts)
+    pure (CatIndex n keys fl kind 0 pr opts)
   nfk <- p16
   fks <- forM [1 .. nfk] $ \_ -> do
     n <- pStr
@@ -551,11 +603,7 @@ tableP = do
       when (o >= ncol || op > 1) $ pFail "exclusion element"
       pure (o, op)
     pure (CatExcl n ix els)
-  root <- p32
-  rows <- pI64
-  when (rows < 0) $ pFail "negative row count"
-  when ((root == 0) /= (rows == 0)) $ pFail "row count without a tree"
-  pure (CatTable name cols pk checks ixs fks exs root rows)
+  pure (CatTable name cols pk checks ixs fks exs 0 0)
   where
     complementBits bs = 0xFF - sum [2 ^ b | b <- bs :: [Int]]
     hostDeps = do
@@ -603,11 +651,9 @@ valueBytes td = do
             () <$ pBytes (2 * n)
       _ -> pFail "a constant default of this type is not supported"
 
-statsP :: P ()
-statsP = do
-  k <- p8
-  _ <- pStr
-  _ <- p16
+-- | A column-statistics entry's body (group 6), by the stats kind its key carries.
+statsP :: Int -> P ()
+statsP k =
   case k of
     0 -> do
       fl <- p8
@@ -617,14 +663,14 @@ statsP = do
       _ <- p16
       _ <- p16
       when (fl .&. 4 /= 0) (p64 >> p64 >> () <$ p16)
-    1 -> p16 >> p32 >> p16 >>= \n -> () <$ pBytes n
-    2 -> p16 >> p16 >>= \n -> () <$ pBytes n
-    3 -> p16 >> p64 >> p16 >>= \n -> () <$ pBytes n
+    1 -> p32 >> p16 >>= \n -> () <$ pBytes n
+    2 -> p16 >>= \n -> () <$ pBytes n
+    3 -> p64 >> p16 >>= \n -> () <$ pBytes n
     _ -> pFail "statistics kind"
 
-viewP :: P CatView
-viewP = do
-  name <- pStr
+-- | A view entry's body (group 7).
+viewP :: String -> P CatView
+viewP name = do
   n <- p16
   cols <- forM [1 .. n] $ \_ -> do
     c <- pStr
