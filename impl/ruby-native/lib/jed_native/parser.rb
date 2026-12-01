@@ -761,7 +761,7 @@ module JedNative
         low = expression(31)
         expect('and')
         high = expression(31)
-        { kind: :between, expr: left, low: low, high: high, negated: negated, symmetric: symmetric }
+        between_node(left, low, high, negated, symmetric)
       elsif similar_to?(0)
         # SIMILAR TO keeps its own node so stored text round-trips; resolution
         # desugars it to `~ similar_to_escape(p [, e])` (regex.md §8f.2).
@@ -1332,6 +1332,28 @@ module JedNative
         end
       end
       column
+    end
+
+    # An aggregate BETWEEN subject is two aggregate calls, each accumulated and
+    # charged as in the written-out `x >= lo AND x <= hi` (grammar.md §21), so
+    # it is written out here, where aggregates are collected from the tree.
+    def between_node(left, low, high, negated, symmetric)
+      node = { kind: :between, expr: left, low: low, high: high, negated: negated, symmetric: symmetric }
+      return node if symmetric || !plain_aggregate_call?(left)
+      body = { kind: :binary, op: 'and', left: { kind: :binary, op: '>=', left: left, right: low },
+               right: { kind: :binary, op: '<=', left: Marshal.load(Marshal.dump(left)), right: high } }
+      negated ? { kind: :unary, op: 'not', expr: body } : body
+    end
+
+    def plain_aggregate_call?(node)
+      case node
+      when Array then node.any? { |child| plain_aggregate_call?(child) }
+      when Hash
+        return false if %i[subquery exists array_query].include?(node[:kind]) || node[:query]
+        return true if node[:kind] == :call && !node[:over] && Functions.aggregate?(node[:name].to_s.downcase)
+        node.each_value.any? { |child| plain_aggregate_call?(child) }
+      else false
+      end
     end
 
     # GENERATED { ALWAYS | BY DEFAULT } AS ( expr ) [ STORED | VIRTUAL ]

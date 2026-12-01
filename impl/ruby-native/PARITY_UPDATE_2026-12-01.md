@@ -2,7 +2,8 @@
 
 The maintainer requested this refresh against supported-core source revision
 `cc38ecbc0` (format v56). The work started at `6b2ffb613` and was rebased onto
-`cc38ecbc0`, which adds the `index_fetch` cost unit. The previous semantic baseline was `3e5962f9a` (format
+`cc38ecbc0`, which adds the `index_fetch` cost unit, and then onto `e78b0983f`, which
+adds the `BETWEEN` conjunct-order corpus files on top of it. The previous semantic baseline was `3e5962f9a` (format
 v53, recorded by the [November 13 report](PARITY_UPDATE_2026-11-13.md)); that report
 and the historical performance measurements remain unchanged. Ruby remains an
 opt-in experiment, outside the Rust/Go/TypeScript differential set and automatic
@@ -65,6 +66,13 @@ SQL:
   to the cost completed (`aggregates/lane_key_having.test:197`). Both failed at the
   baseline too, under `execute` only. Nested and data-modifying statements keep their
   former schedule.
+- An aggregate `BETWEEN` subject (`HAVING count(*) BETWEEN 2 AND 20`, or in a grouped
+  select list) is two aggregate calls, each accumulated and charged as the written-out
+  `count(*) >= 2 AND count(*) <= 20` is (grammar.md §21, `e78b0983f`). The parser
+  writes such a `BETWEEN` out with a copy of its subject, so both calls are collected
+  for every group; it had been one call, 600 units low over 600 rows. Both the
+  interpreted and the compiled-aggregate paths are covered (`expr/between_conjunct_order`
+  and its EXPLAIN file pass with compilation `auto` and `immediate`).
 - A plan-time fold uses a private meter: it reaches neither a cursor session's
   lifetime account nor a host batch's capture. Host tests that relied on a constant
   `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
@@ -75,7 +83,7 @@ supported forms and costs are unchanged.
 
 ## Verification
 
-The inventory is 779 SQL files, 123 database fixtures, 78 opt-in host-test files and
+The inventory is 779 SQL files (781 on `e78b0983f`), 123 database fixtures, 78 opt-in host-test files and
 32 process scenarios. Verification uses interpreter Ruby 4.0.7 on Linux; the corpus
 runs were split by suite across parallel workers, each with a 600 s per-file timeout,
 and every mode ran once under each host API with identical counts.
@@ -91,6 +99,13 @@ and every mode ran once under each host API with identical counts.
 Against the `cc38ecbc0` corpus before `index_fetch` was implemented, the memory corpus
 passed 22,079 / 22,564; the 485 failures were the re-pinned costs and the
 index-path choices the new unit changes.
+
+On `e78b0983f` (781 files, the two `BETWEEN` files added), the full memory corpus under
+the `execute` API passes 22,601 / 22,601 (2 shared skips, no timeouts), and the two new
+files pass 37 / 37 records in memory and disk mode under both APIs, with runtime
+compilation `auto` and `immediate`. The disk and encrypted runs above were not
+repeated on this revision; the `BETWEEN` change is confined to the parser's tree for
+an aggregate subject.
 
 Before the refresh, every failing record and file was a new or changed corpus
 entry or a v56 fixture the v53 reader rejected; the one exception is the disk-only
