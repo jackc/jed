@@ -304,7 +304,9 @@ module SwiftInterchange
     actor.query("SELECT name FROM jed_tables ORDER BY name").each do |row|
       table = row.fetch(0)
       next if table == PROBE
-      cols = actor.query("SELECT name FROM jed_columns WHERE table_name=#{literal(table)} AND identity_generation IS NULL ORDER BY ordinal")
+      # Neither an identity ALWAYS column nor a stored generated column takes an
+      # explicit UPDATE value (generated-columns.md §3.2).
+      cols = actor.query("SELECT name FROM jed_columns WHERE table_name=#{literal(table)} AND identity_generation IS NULL AND generation_expression IS NULL ORDER BY ordinal")
       raise "table #{table} has no writable field" if cols.empty?
       field = quote(cols.last.fetch(0))
       actor.execute("UPDATE #{quote(table)} SET #{field}=#{field}")
