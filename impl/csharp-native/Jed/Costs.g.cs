@@ -1,4 +1,4 @@
-// Generated data from 6b2ffb6132bcea8111b869e8c88a0675bca59f6d.
+// Generated data from cc38ecbc0a754477f5c62777b5366dd8964d1069.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
@@ -34,4 +34,5 @@ internal static class Costs
     internal const long JsonpathStep = 1;
     internal const long SortKey = 1;
     internal const long HashKey = 1;
+    internal const long IndexFetch = 32;
 }
