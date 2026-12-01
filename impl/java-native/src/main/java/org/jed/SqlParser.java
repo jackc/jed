@@ -844,10 +844,25 @@ final class SqlParser {
         String name = identifier(); TypeName type = typeName(); String collation = take("collate") ? identifier() : null;
         List<Constraint> constraints = new ArrayList<>(); Identity identity = null;
         while (is("generated") || is("constraint") || is("primary") || is("not") || is("null") || is("default") || is("check") || is("unique") || is("references")) {
-            if (take("generated")) {
+            if (is("generated")) {
+                int as = ahead(1, "always") ? 2 : 3;
+                if (ahead(as, "as") && ahead(as + 1, "(")) {
+                    at++; boolean always = take("always"); if (!always) { expect("by"); expect("default"); }
+                    expect("as"); expect("("); Expr expression = storedExpression(); expect(")");
+                    if (!always) throw syntax("for a generated column, GENERATED ALWAYS must be specified");
+                    if (!take("stored")) throw new SqlException("0A000", "virtual generated columns are not supported");
+                    if (constraints.stream().anyMatch(c -> c.kind().equals("generated"))) throw syntax("multiple generation clauses specified for column \"" + name + "\"");
+                    constraints.add(new Constraint("generated", null, List.of(name), expression, null, List.of(), null, null));
+                    continue;
+                }
+                at++;
                 if (identity != null) throw syntax("multiple identity specifications");
                 identity = identity();
             } else constraints.add(constraint(name));
+        }
+        if (constraints.stream().anyMatch(c -> c.kind().equals("generated"))) {
+            if (constraints.stream().anyMatch(c -> c.kind().equals("default"))) throw syntax("both default and generation expression specified for column \"" + name + "\"");
+            if (identity != null) throw syntax("both identity and generation expression specified for column \"" + name + "\"");
         }
         return new Column(name, type, constraints, identity, collation);
     }
@@ -1115,6 +1130,13 @@ final class SqlParser {
                 take("column"); String name = identifier(); String action; Expr expression = null; TypeName type = null;
                 if (take("add")) {
                     expect("generated"); actions.add(new AlterAction("add_identity", name, null, null, null, null, null, false, identity(), List.of(), null)); continue;
+                }
+                if (is("set") && ahead(1, "expression")) {
+                    at += 2; expect("as"); expect("("); storedExpression(); expect(")");
+                    actions.add(new AlterAction("set_expression", name, null, null, null, null, null, false)); continue;
+                }
+                if (is("drop") && ahead(1, "expression")) {
+                    at += 2; actions.add(new AlterAction("drop_expression", name, null, null, null, null, null, ifExists())); continue;
                 }
                 if (is("restart") || is("set") && !ahead(1, "default") && !ahead(1, "not") && !ahead(1, "data")) {
                     List<SequenceOption> options = new ArrayList<>(); Boolean generated = null;

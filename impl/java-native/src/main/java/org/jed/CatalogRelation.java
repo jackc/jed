@@ -82,13 +82,13 @@ final class CatalogRelation implements RelationPlan {
         return java.util.stream.IntStream.range(0, table.columns().size()).mapToObj(i -> {
             Engine.Column column = table.columns().get(i); int key = -1;
             for (int k = 0; k < table.primaryKey().length; k++) if (table.primaryKey()[k] == i) key = k;
-            return List.of(text(table.name()), text(column.name()), ordinal(i + 1), text(column.type().toString()), bool(column.notNull()), key < 0 ? SqlValue.nullValue(SqlType.I32) : ordinal(key + 1), text(defaultText(column)), text(column.identity() == 2 ? "ALWAYS" : column.identity() == 1 ? "BY DEFAULT" : null));
+            return List.of(text(table.name()), text(column.name()), ordinal(i + 1), text(column.type().toString()), bool(column.notNull()), key < 0 ? SqlValue.nullValue(SqlType.I32) : ordinal(key + 1), text(defaultText(column)), text(column.identity() == 2 ? "ALWAYS" : column.identity() == 1 ? "BY DEFAULT" : null), text(column.isGenerated() ? column.generated().text() : null));
         });
     }
     private Stream<List<SqlValue>> viewColumns(Engine.View view) {
         List<SqlType> types;
         try (QueryPlan plan = environment.viewScope(view.name()).plan(view.query())) { types = plan.types(); }
-        return java.util.stream.IntStream.range(0, view.columns().size()).mapToObj(i -> { Engine.ViewColumn column = view.columns().get(i); return List.of(text(view.name()), text(column.name()), ordinal(i + 1), text(types.get(i) == SqlType.UNKNOWN ? "text" : types.get(i).toString()), bool(false), SqlValue.nullValue(SqlType.I32), text(column.defaultText()), text(null)); });
+        return java.util.stream.IntStream.range(0, view.columns().size()).mapToObj(i -> { Engine.ViewColumn column = view.columns().get(i); return List.of(text(view.name()), text(column.name()), ordinal(i + 1), text(types.get(i) == SqlType.UNKNOWN ? "text" : types.get(i).toString()), bool(false), SqlValue.nullValue(SqlType.I32), text(column.defaultText()), text(null), text(null)); });
     }
     private Stream<List<SqlValue>> constraints(Engine.Table table) {
         Stream<List<SqlValue>> checks = table.checks().stream().sorted(Comparator.comparing(Engine.Check::name, SqlText::compare)).map(check -> constraint(check.name(), table.name(), "check", null, check.expression().text(), null, null, null, null));
@@ -128,7 +128,7 @@ final class CatalogRelation implements RelationPlan {
         String[] names; SqlType[] types; Set<String> nullable;
         switch (name) {
             case "jed_tables" -> { names = new String[]{"name"}; types = new SqlType[]{SqlType.TEXT}; nullable = Set.of(); }
-            case "jed_columns" -> { names = new String[]{"table_name","name","ordinal","type","not_null","pk_ordinal","column_default","identity_generation"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.I32,SqlType.TEXT,SqlType.BOOLEAN,SqlType.I32,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of("pk_ordinal","column_default","identity_generation"); }
+            case "jed_columns" -> { names = new String[]{"table_name","name","ordinal","type","not_null","pk_ordinal","column_default","identity_generation","generation_expression"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.I32,SqlType.TEXT,SqlType.BOOLEAN,SqlType.I32,SqlType.TEXT,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of("pk_ordinal","column_default","identity_generation","generation_expression"); }
             case "jed_indexes" -> { names = new String[]{"name","table_name","columns","is_unique","method","predicate","descending","nulls_first"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.BOOLEAN,SqlType.TEXT,SqlType.TEXT,BOOLS,BOOLS}; nullable = Set.of("predicate"); }
             case "jed_constraints" -> { names = new String[]{"name","table_name","type","columns","expression","ref_table","ref_columns","operators","match_type"}; types = new SqlType[]{SqlType.TEXT,SqlType.TEXT,SqlType.TEXT,TEXTS,SqlType.TEXT,SqlType.TEXT,TEXTS,TEXTS,SqlType.TEXT}; nullable = Set.of("columns","expression","ref_table","ref_columns","operators","match_type"); }
             case "jed_sequences" -> { names = new String[]{"name","start_value","min_value","max_value","increment_by","cycle","cache_size","last_value","owned_by_table","owned_by_column"}; types = new SqlType[]{SqlType.TEXT,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.I64,SqlType.BOOLEAN,SqlType.I64,SqlType.I64,SqlType.TEXT,SqlType.TEXT}; nullable = Set.of("last_value","owned_by_table","owned_by_column"); }

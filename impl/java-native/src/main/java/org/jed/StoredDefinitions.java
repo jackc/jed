@@ -29,6 +29,8 @@ final class StoredDefinitions {
         for (Engine.Check check : table.checks()) require(check.expression(), "check constraint \"" + check.name() + "\" of table \"" + table.name() + "\"");
         for (Engine.Column column : table.columns()) if (rename || type && column.name().equals(action.name()))
             require(column.defaultValue(), "default of column \"" + column.name() + "\" of table \"" + table.name() + "\"");
+        for (Engine.Column column : table.columns()) if (column.isGenerated() && (rename || drop || type))
+            require(column.generated(), "generation expression of column \"" + column.name() + "\" of table \"" + table.name() + "\"");
         for (Engine.Index index : table.indexes()) require(index);
     }
 }

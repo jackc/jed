@@ -10,7 +10,7 @@ import org.jed.storage.PersistentTree;
 final class MergePlan {
     record Result(Engine.Snapshot snapshot, QueryPlan rows) {}
     private record Clause(SqlParser.MergeWhen syntax, ScalarPlan.Frame frame, ScalarPlan.Resolver resolver,
-                          ScalarPlan.Expression condition, List<Integer> columns, List<ScalarPlan.Expression> values, boolean[] assigned) {}
+                          ScalarPlan.Expression condition, List<Integer> columns, List<ScalarPlan.Expression> values, boolean[] assigned, GeneratedColumns generation) {}
     private final SqlParser.Merge command;
     private final Engine.Table table, writable;
     private final Engine.Snapshot pending;
@@ -59,11 +59,13 @@ final class MergePlan {
             ScalarPlan.Resolver resolver = clause.kind().equals("matched") ? pairResolver : clause.kind().equals("target") ? sourceResolver : environment.resolver(table.bindings(command.alias()), frame);
             ScalarPlan.Expression condition = clause.condition() == null ? null : resolver.writtenPredicate(clause.condition());
             if (condition != null && condition.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("MERGE WHEN condition must be boolean");
-            List<Integer> columns = new ArrayList<>(); List<ScalarPlan.Expression> values = new ArrayList<>(); boolean[] assigned = new boolean[table.columns().size()];
+            List<Integer> columns = new ArrayList<>(); List<ScalarPlan.Expression> values = new ArrayList<>(); boolean[] assigned = new boolean[table.columns().size()]; boolean[] generatedDefaults = new boolean[table.columns().size()];
             if (clause.action().equals("update")) for (SqlParser.Assignment assignment : clause.assignments()) {
-                int column = table.column(assignment.column()); if (assigned[column]) throw new SqlException("42701", "duplicate MERGE assignment");
-                assigned[column] = true; columns.add(column); Engine.Column definition = table.columns().get(column);
+                int column = table.column(assignment.column()); if (assigned[column] || generatedDefaults[column]) throw new SqlException("42701", "duplicate MERGE assignment");
+                Engine.Column definition = table.columns().get(column);
                 boolean generated = assignment.expression() instanceof SqlParser.Default;
+                if (definition.isGenerated()) { if (!generated) throw GeneratedColumns.updateError(definition.name()); generatedDefaults[column] = true; continue; }
+                assigned[column] = true; columns.add(column);
                 if (definition.identity() == 2 && !generated) throw new SqlException("428C9", "GENERATED ALWAYS requires DEFAULT");
                 values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition) : assignment.expression(), definition.type()));
             }
@@ -76,12 +78,19 @@ final class MergePlan {
                 for (int i = 0; i < clause.values().size(); i++) expressions.set(targets.get(i), clause.values().get(i));
                 for (int i = 0; i < table.columns().size(); i++) {
                     Engine.Column definition = table.columns().get(i); SqlParser.Expr expression = expressions.get(i);
+                    if (definition.isGenerated() && expression != null && !(expression instanceof SqlParser.Default)) throw GeneratedColumns.insertError(definition.name());
                     boolean generated = expression == null || expression instanceof SqlParser.Default || definition.identity() != 0 && "user".equals(clause.overriding());
                     if (definition.identity() == 2 && !generated && !"system".equals(clause.overriding())) throw new SqlException("428C9", "GENERATED ALWAYS requires DEFAULT");
                     columns.add(i); assigned[i] = true; values.add(Engine.assignment(resolver, generated ? Engine.defaultOf(definition) : expression, definition.type()));
                 }
             }
-            clauses.add(new Clause(clause, frame, resolver, condition, columns, values, assigned));
+            GeneratedColumns generation = null;
+            if (clause.action().equals("insert")) generation = GeneratedColumns.forInsert(table, environment);
+            else if (clause.action().equals("update")) {
+                generation = GeneratedColumns.forUpdate(table, environment, assigned);
+                for (int c = 0; c < assigned.length; c++) if (generation.computes(c)) assigned[c] = true;
+            }
+            clauses.add(new Clause(clause, frame, resolver, condition, columns, values, assigned, generation));
         }
         output = new Output(table, command, source.bindings(), environment);
         touched = Arrays.copyOf(pairResolver.touched(), table.columns().size());
@@ -228,6 +237,7 @@ final class MergePlan {
             List<SqlValue> values = new ArrayList<>(old); byte[] newKey = null;
             if (!clause.syntax.action().equals("delete")) {
                 for (int c = 0; c < clause.columns.size(); c++) values.set(clause.columns.get(c), clause.values.get(c).run(meter));
+                if (clause.generation != null) values = clause.generation.apply(values, meter);
                 for (int c = 0; c < values.size(); c++) if (table.columns().get(c).notNull() && values.get(c).isNull()) throw new SqlException("23502", "NULL in MERGE column");
                 checks.evaluate(values, meter);
                 newKey = table.primaryKey().length == 0 && entry != null ? entry.key() : Engine.key(table, values, rowId, database.environment());

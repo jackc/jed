@@ -58,16 +58,21 @@ final class CatalogCodec {
                         String colName = name(in);
                         if (!names.add(colName)) throw corrupt("duplicate catalog column");
                         int typeCode = in.u8(), flags = in.u8();
-                        if ((flags & 0x81) != 0 || (flags & 12) == 12 || (flags & 16) != 0 && (flags & 10) != 10
-                            || (flags & 32) != 0 && (flags & 16) == 0) throw corrupt("invalid column flags");
+                        boolean generated = (flags & 128) != 0;
+                        if ((flags & 1) != 0 || (flags & 12) == 12 || (flags & 16) != 0 && (flags & 10) != 10
+                            || (flags & 32) != 0 && (flags & 16) == 0
+                            || generated && ((flags & 8) == 0 || (flags & 20) != 0)) throw corrupt("invalid column flags");
                         SqlType type = resolveDescriptor(type(in, typeCode), types);
-                        if (type.kind() == SqlType.Kind.COMPOSITE && (flags & ~10) != 0) throw corrupt("invalid composite column flags");
+                        if (type.kind() == SqlType.Kind.COMPOSITE && (flags & ~138) != 0) throw corrupt("invalid composite column flags");
+                        if ((type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE)
+                            && ((flags & 52) != 0 || (flags & 8) != 0 && !generated)) throw corrupt("invalid array or range column flags");
                         if ((flags & 64) != 0 && !CollationDerivation.collatable(type)) throw corrupt("collation on non-text column");
-                        SqlParser.Expr value = (flags & 8) != 0 ? storedExpression(text(in.sized()), "default of column \"" + colName + "\" of table \"" + name + "\"")
+                        SqlParser.StoredExpression generation = generated ? storedExpression(text(in.sized()), "generation expression of column \"" + colName + "\" of table \"" + name + "\"") : null;
+                        SqlParser.Expr value = generated ? null : (flags & 8) != 0 ? storedExpression(text(in.sized()), "default of column \"" + colName + "\" of table \"" + name + "\"")
                             : (flags & 4) == 0 ? null : new SqlParser.StoredValue(Encoding.read(in, type));
                         String collation = (flags & 64) == 0 ? "C" : name(in);
                         if ((flags & 64) != 0 && (collation.equals("C") || !collations.containsKey(collation))) throw corrupt("invalid column collation reference");
-                        columns.add(new Engine.Column(colName, type, (flags & 2) != 0, value, (flags & 16) == 0 ? 0 : (flags & 32) == 0 ? 1 : 2, collation));
+                        columns.add(new Engine.Column(colName, type, (flags & 2) != 0, value, (flags & 16) == 0 ? 0 : (flags & 32) == 0 ? 1 : 2, collation, generation));
                     }
                     int[] primary = new int[in.u16()];
                     HashSet<Integer> ordinals = new HashSet<>();
@@ -416,11 +421,11 @@ final class CatalogCodec {
         if (!table.unique().isEmpty() && table.indexes().stream().noneMatch(Engine.Index::constraint)) throw unsupported("unique constraint missing backing index");
         Encoding.Sink out = new Encoding.Sink(); out.u8(0); out.sized(SqlText.encode(table.name())); out.u16(table.columns().size());
         for (Engine.Column column : table.columns()) {
-            SqlParser.StoredExpression expression = column.defaultValue() instanceof SqlParser.StoredExpression stored ? stored : null;
+            SqlParser.StoredExpression expression = column.isGenerated() ? column.generated() : column.defaultValue() instanceof SqlParser.StoredExpression stored ? stored : null;
             SqlValue value = column.defaultValue() == null || expression != null ? null : constant(column.defaultValue(), column.type());
             if (column.type().kind() == SqlType.Kind.COMPOSITE && value != null) throw unsupported("composite default without retained expression text");
             out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
-            out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64));
+            out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0));
             switch (column.type().kind()) {
                 case TEXT -> out.unsigned(Math.max(0, column.type().maxLength()), 4);
                 case DECIMAL -> { out.u16(Math.max(0, column.type().precision())); out.u16(Math.max(0, column.type().scale())); }

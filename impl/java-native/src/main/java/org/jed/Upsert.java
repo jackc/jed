@@ -19,6 +19,7 @@ final class Upsert implements AutoCloseable {
     private final ScalarPlan.Frame frame = new ScalarPlan.Frame();
     private final List<Integer> targets = new ArrayList<>();
     private final List<ScalarPlan.Expression> assignments = new ArrayList<>();
+    private final GeneratedColumns generation;
     private final ScalarPlan.Expression where;
     private final List<Arbiter> arbiters = new ArrayList<>();
     private final List<ExclusionArbiter> exclusions = new ArrayList<>();
@@ -88,11 +89,18 @@ final class Upsert implements AutoCloseable {
             int ordinal = table.column(assignment.column());
             if (targets.contains(ordinal)) throw new SqlException("42601", "multiple assignments to column");
             Engine.Column column = table.columns().get(ordinal);
+            if (column.isGenerated()) {
+                if (!(assignment.expression() instanceof SqlParser.Default)) throw GeneratedColumns.updateError(column.name());
+                continue;
+            }
             if (column.identity() == 2 && !(assignment.expression() instanceof SqlParser.Default)) throw new SqlException("428C9", "GENERATED ALWAYS column can only be updated to DEFAULT");
             SqlParser.Expr value = assignment.expression() instanceof SqlParser.Default ? Engine.defaultOf(column) : assignment.expression();
             if (label.equals("excluded")) ambiguous(value);
             targets.add(ordinal); assignments.add(Engine.assignment(resolver, value, column.type()));
         }
+        boolean[] assigned = new boolean[table.columns().size()];
+        for (int target : targets) assigned[target] = true;
+        generation = GeneratedColumns.forUpdate(table, environment, assigned);
         if (label.equals("excluded")) ambiguous(syntax.where());
         where = syntax.where() == null ? null : resolver.writtenPredicate(syntax.where());
         if (where != null && where.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("WHERE requires boolean");
@@ -193,6 +201,7 @@ final class Upsert implements AutoCloseable {
             if (where != null) { SqlValue condition = where.run(meter); if (condition.isNull() || !condition.asBoolean()) return; }
             values = new ArrayList<>(old);
             for (int i = 0; i < targets.size(); i++) values.set(targets.get(i), assignments.get(i).run(meter));
+            values = generation.apply(values, meter);
             Engine.validate(table, table.rows(), values, existing.key(), checks, meter);
             oldKey = existing.key(); remaining = remaining.remove(oldKey);
         }

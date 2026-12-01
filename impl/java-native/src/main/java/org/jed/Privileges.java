@@ -105,6 +105,7 @@ final class Privileges {
             SqlParser.Name target = statement instanceof SqlParser.Insert i ? i.table() : statement instanceof SqlParser.Update u ? u.table() : ((SqlParser.Merge)statement).table();
             Engine.Table table = DomainRouting.readDomain(snapshot, target).tables().get(Engine.name(target)); if (table == null) return;
             for (Engine.Check check : table.checks()) walk(check.expression(), ctes, true);
+            for (Engine.Column column : table.columns()) if (column.isGenerated() && StoredDefinitions.parsed(column.generated())) walk(column.generated(), ctes, true);
             if (statement instanceof SqlParser.Insert insert) {
                 defaults(table, insert.columns(), insert.values(), insert.defaultValues(), insert.overriding(), ctes);
                 if (insert.conflict() != null) assignedDefaults(table, insert.conflict().assignments(), ctes);

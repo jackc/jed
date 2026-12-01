@@ -379,6 +379,8 @@ final class ForeignKeys {
             if (!needed) return snapshot;
             Engine.Table child = snapshot.tables().get(childName); boolean[] touched = new boolean[child.columns().size()], assigned = new boolean[child.columns().size()];
             for (int column : key.local()) touched[column] = assigned[column] = true;
+            GeneratedColumns generation = GeneratedColumns.forUpdate(child, environment, assigned);
+            for (int column = 0; column < assigned.length; column++) if (generation.computes(column)) assigned[column] = true;
             PersistentTree tree = child.rows(), replacements = PersistentTree.empty(database.pageSize(), new TableLeafCodec(child.types(), child.primaryKey()), database.pageCodec());
             Engine.CheckEvaluator checks = new Engine.CheckEvaluator(child, environment);
             List<ScalarPlan.Expression> defaults = new ArrayList<>();
@@ -414,6 +416,7 @@ final class ForeignKeys {
                             SqlValue value = action == 2 ? cascadeValue(selected.get(i), type) : action == 3 ? SqlValue.nullValue(type) : defaults.get(i).run(meter);
                             replacement.set(ordinal, value);
                         }
+                        replacement = generation.apply(replacement, meter);
                         Engine.validate(child, child.rows(), replacement, entry.key(), checks, meter);
                     }
                     byte[] newKey = replacement == null ? null : child.primaryKey().length == 0 ? entry.key() : Engine.key(child, replacement, 0, database.environment());
