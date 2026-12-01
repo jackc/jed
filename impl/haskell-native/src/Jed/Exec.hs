@@ -1269,6 +1269,9 @@ alterTable0 ctx snap0 name ifExists actions viewOnly
                 v <- if isJust (colGenerated nc) then last <$> genNew Nothing (vs ++ [nullOf (colType nc)]) else exRun dflt m
                 when (colNotNull nc && isNull v) $ throwIO (sqlError "23502" ("column \"" ++ colName nc ++ "\" of relation \"" ++ tname ++ "\" contains null values"))
                 pure (vs ++ [v]))
+              -- the rewrite read every row: a later validation in this statement reads the
+              -- rewritten rows with no scan of its own (alter.md §2.6)
+              writeIORef scanned True
               let consU = [c | c <- cdConstraints d, conKind c `elem` ["unique", "check"]]
               t2 <- foldM (\tb c -> case conKind c of
                   "check" -> do
