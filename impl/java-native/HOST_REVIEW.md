@@ -83,3 +83,20 @@ contain native code; those standard host internals do not implement SQL logic.
 Host checks cover lock exclusion, descriptor lifecycle and atomic publication;
 mixed-process and deterministic fault evidence is tracked separately in
 `VERIFICATION.md`.
+
+## 2026-12-01 refresh: encryption-review host rules
+
+The master encryption review (encrypted.md §5, §13, §14; api.md §2.6) added four
+host rules, now in the Java core. An encrypted owner answers a page client's
+read of pages 2–3, and takes a backup's key block, from the key-block copy it
+holds, never from the bytes at rest (`FileDatabase.serviceRead`,
+`currentKeyBlock`); the `encrypted_key_block_planted` process scenario passes in
+every pairing. A rewrite's `.jedtmp` file is removed, created exclusively without
+following a symlink (`CREATE_NEW`, `NOFOLLOW_LINKS`) and given the database's
+permission bits before any image byte is written; a writable open removes a stale
+temp file before it writes anything else. A page-service owner already refused a
+client meta of the other file variant through its layout check. On the review's
+fourth item, the Java embedding API exports no seeded key-entropy source: the
+default is `SecureRandom`, and `Environment.Builder.keyEntropy` accepts only a
+host-supplied stream (whose choice is the host's, extensibility.md §2). The
+seeded stream used by the shared encrypted fixtures lives in the test sources.

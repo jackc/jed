@@ -1,8 +1,9 @@
 # Native Java experiment
 
 An independent, handwritten Java core targeting the supported-core specification
-at `3e5962f9affc06c768df1688765162a65a893848`, format v53. All 42 correctness
-acceptance gates pass on the recorded frozen source. It remains opt-in;
+at `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56 (refreshed 2026-12-01
+from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The correctness
+inventories pass on the refreshed source. It remains opt-in;
 promotion and production packaging require separate
 decisions. No normal test, benchmark, setup or CI task depends on Java.
 
@@ -50,7 +51,7 @@ all other values, types and errors remain checked against the corpus. Missing,
 changed or incomplete peer evidence fails the run. `--actor directory` replays
 a verified immutable actor instead of rebuilding.
 
-The process task runs all selected owner/client pairings against the 31 frozen
+The process task runs all selected owner/client pairings against the 32 frozen
 page-service scenarios. Optional Go, Rust and Node peers are exported from the
 same baseline and built using existing offline dependency caches. Node requires
 the installed repository packages to match the frozen package lock. An evidence

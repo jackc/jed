@@ -1,5 +1,58 @@
 # Java experiment progress
 
+## 2026-12-01 — refresh to master `6b2ffb613` (format v56)
+
+At the maintainer's request the frozen core was brought up to the master
+specification `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56
+(`baseline.json`). It was last refreshed at `3e5962f9a`, format v53. This is a
+refresh of the existing experiment, not a promotion; the core stays opt-in.
+
+Measured on the unchanged core against the new corpus first (stable, Java 25):
+memory 686 of 777 applicable files passed (91 failed; 20,225 records), plain
+files 621 of 690 (69 failed; 18,207 records) and encrypted files 620 of 689
+(69 failed; 18,172 records). The failures were the three new format versions
+(every v56 fixture and every file-mode open), stored generated columns, plan-time
+constant folding's cost and EXPLAIN changes, and the other new SQL below.
+
+What changed in the Java engine:
+
+- **Format v54**: leaf column region kind 6, base plus offsets with up to 16
+  exceptions, read and written with the shared layout choice.
+- **Format v55**: stored generated columns — DDL, `INSERT`/`UPDATE`/upsert/
+  `MERGE`/foreign-key actions, `jed_columns`, privileges, and the catalog's
+  bit-7 column flag.
+- **Format v56**: the catalog is a copy-on-write B+tree with a database entry and
+  per-table state entries ([CatalogTree.java](src/main/java/org/jed/CatalogTree.java)).
+  A commit diffs the encoded catalog against the committed entries and puts only
+  changed bodies; the catalog tree is planned after the other trees with the
+  must-write put, the migration-page move and the remap fallback. The repair
+  exemption now asks whether the catalog's edits add an entry or lengthen a body.
+  The chain codec and `page_type 1` are gone.
+- Plan-time constant folding (planner.md §3.7), `type(p[,s]) '…'` typed
+  literals, `generate_series` over numeric, the widened columnar aggregate lane,
+  and regenerated shared catalogs (`java-native:codegen`).
+- The encryption review's rules: an owner serves and backs up its held key-block
+  copy, rewrite temp files are created exclusively with the database's
+  permission bits, and a writable open removes a stale temp file. Page-service
+  clients follow the new v56 rules (no catalog-root manifest requirement, no
+  in-memory one-page free list, revocation learned by `read_pages`).
+- A bare `DEFAULT NULL` on a composite, array or range column now records no
+  default, matching the spec and the other cores (it had been persisted).
+- Two byte-level divergences that the new generated traces exposed were fixed:
+  after a commit a single-leaf root whose rows reference an existing overflow
+  chain is re-read from the page just written (as Go's `demoteCleanLeaves`
+  does), so a value the commit externalized keeps its chain on the next
+  rewrite; and the simulated `disconnect nth=N` fault no longer counts
+  `read_pages` frames (simulation-testing.md).
+
+After the refresh every inventory passes: memory 777 of 777 applicable files,
+plain files 690 of 690, encrypted files 689 of 689 with independent Go cost and
+EXPLAIN assertions. All 86 plaintext from-scratch goldens are rewritten byte for
+byte. Exact counts, the process matrix and the fault traces are in
+[VERIFICATION.md](VERIFICATION.md#refresh-to-master-6b2ffb613-2026-12-01).
+Benchmark evidence in [BENCHMARKS.md](BENCHMARKS.md) is historical (baseline
+`3e5962f9a`); no benchmark was rerun.
+
 ## Completed frozen experiment
 
 The independent Java core has passed full frozen correctness acceptance on

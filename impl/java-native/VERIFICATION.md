@@ -1,6 +1,56 @@
 # Java experiment verification
 
-## Final correctness acceptance
+## Refresh to master 6b2ffb613 (2026-12-01)
+
+The core was refreshed from baseline `3e5962f9a` (format v53) to
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d` (format v56); see
+[PROGRESS.md](PROGRESS.md) for what changed. All counts below are the stable
+variant (Temurin 25.0.5+8) against the new pinned corpus of 779 SQL files.
+
+Before any engine change (the frozen source with only `baseline.json` moved;
+actor `stable-20261201-1295964-nlgegb`):
+
+| Mode | Passing | Failing | Canonically inapplicable | Records in passing files |
+| --- | ---: | ---: | ---: | ---: |
+| Memory | 686 | 91 | 2 | 20,225 |
+| Plain file | 621 | 69 | 89 | 18,207 |
+| Encrypted file | 620 | 69 | 90 | 18,172 |
+
+Every file that passed before still passes after the refresh.
+
+After the refresh, the stable acceptance task passes **all 14 of 14 gates** on
+source `74d58af9f60ecfd6f23516d3535f6d47d738055a61de1299b97b79f7e1ca012a`
+(`mise run java-native:acceptance --variants stable --jobs 1`; report in
+[evidence/refresh-2026-12-01/acceptance.json](evidence/refresh-2026-12-01/acceptance.json)):
+
+| Gate | Result |
+| --- | --- |
+| Memory SQL | 777 passed, 2 canonical exclusions, 0 failed; 22,274 records |
+| Plain file SQL | 690 passed, 89 canonical exclusions, 0 failed; 20,138 records |
+| Encrypted SQL | 689 passed, 90 canonical exclusions, 0 failed; 20,103 records, independent Go cost/plan assertions |
+| Host and byte fixtures | Complete host suite; every plaintext from-scratch golden (86 files, v54 kind 6, v55 generated columns, v56 catalog trees) rewritten byte for byte; encrypted goldens including the two-level `encrypted_catalog` |
+| Threaded stress | 16,000 Java and Go snapshot checks; identical final checksum |
+| Mixed processes | 32 scenarios × 16 Java/Go/Rust/TypeScript pairings: 512 passed |
+| Shared fault traces | 20 saved (exact) + 66 generated (57 exact, 9 intrinsic) passed |
+| Review regressions | 23 SQL records in memory and plain files; four exact simulation traces |
+
+Variant checks outside the gate: ordinary JDK 28 EA24 and the value-class
+variant each pass the complete memory inventory (777 of 777, 22,274 records) on
+a source that differs from the accepted one only by the two final storage fixes
+of PROGRESS.md. A full EA or value-class acceptance was not rerun; benchmarks
+were not rerun.
+
+Fixes made while verifying, each now covered by a passing gate: the
+`attachment_service` and `encrypted_key_block_planted` process scenarios (a
+client's one-page free list; the held key-block copy), the `service-backups`
+and `service-attachments-owner-and-clients` saved traces (the disconnect fault's
+frame count), and the generated `stabilization-1` trace with the `backup`
+process scenario (which committed root leaves are re-read).
+
+The final section of this file and the sections after it record the frozen
+`3e5962f9a` experiment; they are historical and are not restated for the refresh.
+
+## Final correctness acceptance (baseline `3e5962f9a`, format v53)
 
 All **42 of 42 gates pass** on frozen source
 `419675aa4fa4b2afeaa9a645d6ebc3e68e38579e77858bb1816e12dd2848c5fc`,

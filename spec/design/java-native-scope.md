@@ -1,18 +1,21 @@
 # Java experiment scope and host matrix
 
 This matrix describes the authorized experiment, not supported-core promotion.
-Its frozen baseline is `3e5962f9affc06c768df1688765162a65a893848`, format v53.
+Its baseline is `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56 (refreshed
+2026-12-01 from `3e5962f9affc06c768df1688765162a65a893848`, format v53). The
+acceptance column records the refreshed stable variant; the JDK 28 rows and the
+performance row are from the `3e5962f9a` experiment unless stated.
 The [charter](java-native-experiment.md) controls scope; immutable run identities
 and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
 
 | Area | Required scope | Current acceptance |
 | --- | --- | --- |
 | SQL, types, built-ins, errors, costs, plans | Entire frozen implemented surface | All nine complete SQL inventories pass on one frozen source |
-| SQL inventory | All 766 files, with canonical mode exclusions | Per variant: 764 memory, 679 plain and 678 encrypted applicable files pass |
-| Persisted storage | Exact v53 pages, validated COW, reclamation, encryption | Golden fixtures, interchange, process and complete recovery gates pass on all three variants |
-| Shared processes | Protocol-v2 ownership, clients, reader pins, transport | Per variant: all 31 scenarios across 16 Java/Go/Rust/TypeScript pairings pass (496 cases) |
+| SQL inventory | All 779 files, with canonical mode exclusions | Stable: 777 memory, 690 plain and 689 encrypted applicable files pass; JDK 28 and value-class variants pass the memory inventory |
+| Persisted storage | Exact v56 pages (catalog tree, kind 6 regions, generated-column flags), validated COW, reclamation, encryption | Golden fixtures, interchange, process and complete recovery gates pass on all three variants |
+| Shared processes | Protocol-v2 ownership, clients, reader pins, transport | Stable: all 32 scenarios across 16 Java/Go/Rust/TypeScript pairings pass (512 cases) |
 | Concurrency | Shared ordered schedules and unordered threaded invariants | Seven schedules pass sequential/threaded; per variant, 12,000 Java snapshot checks plus 4,000 Go checks pass |
-| Faults and recovery | All 19 saved traces plus generated profiles | Per variant: 19 saved + 66 generated pass (76 exact peer comparisons, 9 intrinsic checks); four additional review traces pass |
+| Faults and recovery | All 20 saved traces plus generated profiles | Stable: 20 saved + 66 generated pass (77 exact peer comparisons, 9 intrinsic checks); four additional review traces pass |
 | Java host APIs | Owned rows, prepared statements, cancellation, host functions, resource limits | Complete host suites pass on all three variants |
 | Ordinary JDK 28 and value-class variant | Same semantic engine and applicable corpus | Both pass all 14 acceptance gates, matching the stable variant |
 | Performance | Matched Go/Rust workloads, startup, warmup, steady state, memory, concurrent reads and durable writes | Completed 24 workloads × five actors × three repeats and 72 separate Java memory probes; exact results/costs match. Shared-host load and bounded warmup limit timings; converged steady state is not established |

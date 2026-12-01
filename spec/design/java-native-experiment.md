@@ -11,11 +11,23 @@ plus separate Java memory probes. Shared-host load and bounded warmup limit the
 timing conclusions; they do not establish performance parity or promotion. See
 `impl/java-native/VERIFICATION.md` and `impl/java-native/BENCHMARKS.md` for evidence.
 
+**Refresh, 2026-12-01.** At the maintainer's request the frozen core was brought
+to master `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56: leaf region kind
+6 (v54), stored generated columns (v55), the catalog tree (v56), plan-time constant
+folding, typed literals, numeric `generate_series`, the widened aggregate lane and
+the encryption review's host rules. The corpus inventories, host suite, process
+matrix, threaded stress and fault traces were rerun on the refreshed source;
+before and after counts are in `impl/java-native/PROGRESS.md` and
+`impl/java-native/VERIFICATION.md`. Benchmarks were not rerun; their evidence
+remains that of the `3e5962f9a` baseline. The refresh changes no part of this
+charter, and the experiment stays frozen and opt-in.
+
 ## Baseline and lifecycle
 
 `impl/java-native` is an independent handwritten Java engine targeting the
-supported-core specification at `3e5962f9affc06c768df1688765162a65a893848`, format
-v53. The language-neutral specification and corpus are canonical; existing
+supported-core specification at `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format
+v56 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
+2026-12-01). The language-neutral specification and corpus are canonical; existing
 cores provide implementation patterns, not authority. The target is full
 implemented baseline parity, not a scalar or in-memory subset.
 
