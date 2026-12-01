@@ -75,8 +75,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         var grouping = AggregateResolve.Prepare(syntax, columns);
         var windows = WindowResolve.Prepare(grouping.Syntax, columns, grouping.Plan);
         syntax = windows.Syntax;
-        var projections = syntax.Items.Select(item => new Projection(Expr(item.Expression), item.Alias ?? OutputName(item.Expression))).ToArray();
-        var filter = syntax.Filter is null ? null : PredicatePlan.Order(Expr(syntax.Filter));
+        var projections = syntax.Items.Select(item => new Projection(ConstantFold.Fold(Expr(item.Expression))!, item.Alias ?? OutputName(item.Expression))).ToArray();
+        var filter = syntax.Filter is null ? null : PredicatePlan.Order(ConstantFold.Fold(Expr(syntax.Filter)));
         if (filter is not null && filter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown))
             throw Errors.Type("WHERE requires boolean");
         var order = (syntax.Order ?? []).Select(item =>
@@ -160,7 +160,7 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         "extract" => "extract",
         "case" when expression.Text.Length != 0 => expression.Text,
         "cast" or "subscript" => OutputName(expression.Args[0]),
-        "name" or "bound" => expression.Text.Split('.')[^1],
+        "name" or "bound" when expression.Text.Length != 0 => expression.Text.Split('.')[^1],
         _ => "?column?"
     };
 
@@ -244,6 +244,18 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 if (source.Op == "text" && target.Kind == SqlKind.Composite)
                     return new("cast", target, default, [LiteralConstant(source.Text, target, expression.Context, targetSpec)], Target: targetSpec);
                 if (source.Op == "text") return LiteralConstant(source.Text, target, expression.Context, targetSpec);
+                // composite.md §8: an explicit ROW(…) → composite cast casts each field explicitly to
+                // its declared type; the record itself takes the target type with no outer cast node.
+                if (source.Op == "row" && target.Kind == SqlKind.Composite)
+                {
+                    if (source.Args.Length != target.Fields.Count) throw new SqlException(SqlStates.CannotCoerce, "record field count mismatch");
+                    var fields = source.Args.Select((argument, index) =>
+                    {
+                        var field = target.Fields[index];
+                        return Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context));
+                    }).ToArray();
+                    return new("row", target, default, fields);
+                }
                 if (source.Op is "row" or "array")
                 {
                     if (source.Op == "array" && source.Args.Length != 0 && target.Kind == SqlKind.Array)
@@ -256,6 +268,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 }
                 var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
                 if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return inner;
+                // A parameter cast declares the parameter's type; the cast is then the identity.
+                if (source.Op == "parameter" && inner.Type == target && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
                 if (!CanCast(inner.Type, target)) throw new SqlException(
                     inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath
                         ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");

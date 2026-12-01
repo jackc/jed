@@ -94,7 +94,9 @@ internal static class ExplainExpression
             if (expression.Text != "json_exists") text.Append(" returning ").Append(expression.Type.Name());
             if (expression.Text == "json_query") text.Append(spec.Wrapper switch
             { "without" => " without array wrapper", "conditional" => " with conditional array wrapper", _ => " with unconditional array wrapper" }).Append(" keep quotes on scalar string");
-            string Behavior(string name, int index) => name == "default" ? "default cast(" + Print(expression.Args[index]) + " as " + expression.Type.Name() + ")" : name.Replace('_', ' ');
+            string Behavior(string name, int index) => name != "default" ? name.Replace('_', ' ') :
+                expression.Args[index] is { Op: "constant", ParameterIndex: 0 } folded && folded.Type == expression.Type ? "default " + Print(folded) :
+                "default cast(" + Print(expression.Args[index]) + " as " + expression.Type.Name() + ")";
             if (expression.Text != "json_exists") text.Append(' ').Append(Behavior(spec.Empty, spec.EmptyIndex)).Append(" on empty");
             text.Append(' ').Append(Behavior(spec.Error, spec.ErrorIndex)).Append(" on error");
         }

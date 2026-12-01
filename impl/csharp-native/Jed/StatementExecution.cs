@@ -257,7 +257,8 @@ internal static partial class StatementExecution
         var scanTree = database.Tree(table, readState, pending.Before);
         var columns = viewBinding?.Columns ?? Columns(table);
         var binder = new SubqueryBinder(columns, database, pending.Before, readState, readState.Catalog, meter, cancellationToken, context?.Scope);
-        var filter = PredicatePlan.Order(where is null ? null : Resolve.Expr(binder.Bind(where)));
+        var filter = PredicatePlan.Order(where is null ? null : ConstantFold.Fold(Resolve.Expr(binder.Bind(where))));
+        if (where is not null) binder.Retain(binder.CellCount, filter);
         if (filter is not null && filter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("WHERE requires boolean");
         var targets = assignments?.Select(a => (Slot: ColumnIndex(table, a.Column), Value: a.Value.Op == "default" ? a.Value : binder.Bind(a.Value))).ToArray();
         if (targets is not null && targets.Select(t => t.Slot).Distinct().Count() != targets.Length) throw new SqlException(SqlStates.DuplicateColumn, "column assigned twice");

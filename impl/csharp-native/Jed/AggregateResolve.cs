@@ -214,7 +214,7 @@ internal static class AggregateResolve
             aggregates.RemoveRange(beforeValidation, aggregates.Count - beforeValidation);
         }
         var items = syntax.Items.Select(item => item with { Expression = Rewrite(item.Expression) }).ToArray();
-        var having = syntax.Having is null ? null : PredicatePlan.Order(Resolve.Expr(Rewrite(Resolve.Bind(syntax.Having, columns))));
+        var having = syntax.Having is null ? null : PredicatePlan.Order(ConstantFold.Fold(Resolve.Expr(Rewrite(Resolve.Bind(syntax.Having, columns)))));
         if (having is not null && having.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("HAVING requires boolean");
         var order = (syntax.Order ?? []).Select(item =>
         {

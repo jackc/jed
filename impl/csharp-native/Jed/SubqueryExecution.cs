@@ -198,6 +198,20 @@ internal sealed class SubqueryBinder(BoundColumn[] columns, Database database, D
         ExpressionCells(bound);
         return bound;
     }
+    internal int CellCount => cells.Count;
+    // planner.md §3.7: an uncorrelated subquery in an operand that constant folding
+    // dropped never runs. Forget the first `count` cells unless `kept` still reaches them.
+    internal void Retain(int count, Resolved? kept)
+    {
+        var reachable = new HashSet<SubqueryCell>(ReferenceEqualityComparer.Instance);
+        void Walk(Resolved node)
+        {
+            if (node.Subquery is { } cell) reachable.Add(cell);
+            foreach (var argument in node.Args) Walk(argument);
+        }
+        if (kept is not null) Walk(kept);
+        for (var i = count - 1; i >= 0; i--) if (!reachable.Contains(cells[i])) cells.RemoveAt(i);
+    }
     internal async ValueTask Initialize()
     {
         foreach (var cell in cells) await cell.Initialize().ConfigureAwait(false);

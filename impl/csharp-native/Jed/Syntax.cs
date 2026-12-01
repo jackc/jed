@@ -276,6 +276,18 @@ internal sealed partial class Parser
                 if (name == "interval") name = IntervalQualifier(name);
                 left = Node("cast", name, literal);
             }
+            else if (Is("(") && TypedLiteralModifierLength() is var modifierLength and > 0)
+            {
+                // grammar.md §36: `type(p[, s]) '…'` is CAST('…' AS type(p[, s])).
+                Take(); var modifiers = new List<string> { Take().Text };
+                if (modifierLength == 2) { Take(); modifiers.Add(Take().Text); }
+                Expect(")");
+                var literal = Node("text", Take().Text);
+                if (name == "interval" && modifiers.Count != 1) throw Errors.Syntax("interval allows only one precision");
+                if (name == "interval" && (Is("year") || Is("month") || Is("day") || Is("hour") || Is("minute") || Is("second")))
+                    throw Errors.Syntax("interval qualifier cannot follow a precision");
+                left = Node("cast", name + "(" + string.Join(',', modifiers) + ")", literal);
+            }
             else if (Is("(") && name is "json" or "json_value" or "json_query" or "json_exists" or "json_serialize")
             {
                 Take(); left = JsonSpecial(name);
@@ -479,6 +491,15 @@ internal sealed partial class Parser
             name += "(" + sign + Take().Text + ")"; Expect(")");
         }
         return name;
+    }
+    // The lookahead `(` integer [`,` integer] `)` string; returns the modifier count, or 0.
+    private int TypedLiteralModifierLength()
+    {
+        if (Peek(1).Kind != TokenKind.Integer) return 0;
+        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == ")") return Peek(3).Kind == TokenKind.String ? 1 : 0;
+        if (Peek(2).Kind == TokenKind.Symbol && Peek(2).Text == "," && Peek(3).Kind == TokenKind.Integer &&
+            Peek(4).Kind == TokenKind.Symbol && Peek(4).Text == ")" && Peek(5).Kind == TokenKind.String) return 2;
+        return 0;
     }
     private string TypeName()
     {

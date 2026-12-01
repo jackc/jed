@@ -36,7 +36,7 @@ internal sealed partial class Parser
                 }
                 if (Is("(") && Peek().Text == ")") { Take(); Take(); return [[]]; }
                 var expression = Expr();
-                return [expression.Op == "row" ? expression.Args : [expression]];
+                return [expression.Op == "row" && expression.Text.Length == 0 ? expression.Args : [expression]];
             }
             finally { nesting--; }
         }

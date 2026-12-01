@@ -77,7 +77,7 @@ internal static partial class StatementExecution
         if (syntax.Predicate is { } expression)
         {
             ValidateStoredExpression(expression);
-            predicate = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), Columns(table)));
+            predicate = ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(expression, catalog, meter.Temporal), Columns(table))));
         }
         foreach (var candidate in candidates)
         {
@@ -86,7 +86,7 @@ internal static partial class StatementExecution
             if (!candidate.Primary && candidate.Index!.Keys.Any(key => key.Expression is not null) || !SameColumns(columns.Distinct(), members)) continue;
             if (candidate.Index?.Predicate is { } text)
             {
-                if (predicate is null || !PredicateImplies(predicate, Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog, meter.Temporal), Columns(table))))) continue;
+                if (predicate is null || !PredicateImplies(predicate, ConstantFold.Fold(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(text), catalog, meter.Temporal), Columns(table))))!)) continue;
             }
             return [candidate];
         }
@@ -138,7 +138,7 @@ internal static partial class StatementExecution
                 Assignable(Resolve.Expr(AssignmentLiteral(Resolve.Bind(assignment.Value, columns), table.Columns[assignment.Slot].Type), table.Columns[assignment.Slot].Type.Type).Type, table.Columns[assignment.Slot].Type.Type);
             }
         }
-        var filter = conflict.Filter is null ? null : Resolve.Expr(binder.Bind(conflict.Filter));
+        var filter = conflict.Filter is null ? null : ConstantFold.Fold(Resolve.Expr(binder.Bind(conflict.Filter)));
         if (filter is not null && filter.Type.Kind is not (SqlKind.Boolean or SqlKind.Unknown)) throw Errors.Type("conflict WHERE requires boolean");
         var returnTable = insert.Alias is { } alias ? table with { Name = alias } : table;
         var returnBinder = new SubqueryBinder(insert.ViewBinding?.Returning ?? ReturningColumns(returnTable, insert.ReturningAliases), database, pending.Before, readState, readState.Catalog, meter, token, context?.Scope);

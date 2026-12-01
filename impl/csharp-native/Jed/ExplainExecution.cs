@@ -84,7 +84,7 @@ internal static class ExplainExecution
             var columns = viewBinding?.Columns ?? StatementExecution.Columns(table);
             var syntaxFilter = statement is UpdateSyntax u ? u.Filter : ((DeleteSyntax)statement).Filter;
             var binder = new SubqueryBinder(columns, database, snapshot, pending, catalog, meter, token, scope);
-            var filter = syntaxFilter is null ? null : Resolve.Expr(binder.Bind(syntaxFilter), SqlType.Boolean);
+            var filter = syntaxFilter is null ? null : ConstantFold.Fold(Resolve.Expr(binder.Bind(syntaxFilter), SqlType.Boolean));
             var touched = new HashSet<int>();
             void Touch(Resolved expression)
             {

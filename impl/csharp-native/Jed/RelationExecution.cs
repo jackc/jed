@@ -171,9 +171,12 @@ var columns = left.Columns.Select((column, index) => column with { Type = Resolv
                 if (function.Function.Text != "generate_series") throw new SqlException(SqlStates.UndefinedFunction, "unknown set-returning function");
                 if (expressions.Length is not (2 or 3)) throw new SqlException(SqlStates.UndefinedFunction, "generate_series requires two or three arguments");
                 var args = expressions.All(e => e.Op == "null") ? expressions.Select(e => Resolve.Expr(e, SqlType.I64)).ToArray() : Resolve.Unify(expressions);
-                if (args.Any(a => !a.Type.IsInteger())) throw new SqlException(SqlStates.UndefinedFunction, "generate_series requires integers");
+                // functions.md §10: any decimal argument selects the numeric overload; integers promote.
+                var numeric = args.Any(a => a.Type == SqlType.Decimal);
+                if (args.Any(a => !a.Type.IsInteger() && a.Type != SqlType.Decimal)) throw new SqlException(SqlStates.UndefinedFunction, "generate_series has no overload for these argument types");
+                if (numeric) args = args.Select(a => a.Type == SqlType.Decimal ? a : new Resolved("promote", SqlType.Decimal, default, [a])).ToArray();
                 var columns = Alias([new(function.Alias ?? "generate_series", args[0].Type, ScalarRelation: true)], function.Alias ?? "generate_series", function.ColumnAliases);
-                return ExplainPlanning.Function(Finish(columns, Series(args, meter, cancellationToken), cells, args, frame), "generate_series", args, meter);
+                return ExplainPlanning.Function(Finish(columns, numeric ? NumericSeries(args, meter, cancellationToken) : Series(args, meter, cancellationToken), cells, args, frame), "generate_series", args, meter);
             }
             case DerivedRelation derived:
             {
@@ -213,7 +216,7 @@ var columns = left.Columns.Select((column, index) => column with { Type = Resolv
                 }).ToArray();
                 var cells = new List<SubqueryCell>(); var frame = new OuterFrame(inputColumns);
                 if (join.On is { } on && WindowResolve.Contains(on)) throw new SqlException(SqlStates.WindowingError, "window functions are not allowed in JOIN conditions");
-                var predicate = join.On is null ? null : Resolve.Expr(Resolve.Bind(SubqueryExecution.Bind(join.On, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, cells), inputColumns.Concat(scope?.OuterColumns ?? []).ToArray()));
+                var predicate = join.On is null ? null : ConstantFold.Fold(Resolve.Expr(Resolve.Bind(SubqueryExecution.Bind(join.On, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, cells), inputColumns.Concat(scope?.OuterColumns ?? []).ToArray())));
                 foreach (var pair in usingSlots)
                 {
                     var a = new Resolved("column", left.Columns[pair.Left].Type, default, [], Slot: pair.Left);
@@ -616,6 +619,30 @@ return Build(plan);
             var next = (Int128)current + step;
             if (next < long.MinValue || next > long.MaxValue) yield break;
             current = (long)next;
+        }
+    }
+    // functions.md §10 / cost.md: the bound compare before each element charges
+    // decimal_work (guarded), then generated_row; the step add after it charges too.
+    private static async IAsyncEnumerable<SqlValue[]> NumericSeries(Resolved[] args, Meter meter, [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        await ValueTask.CompletedTask.ConfigureAwait(false);
+        var values = new SqlValue[args.Length];
+        for (var i = 0; i < args.Length; i++) values[i] = await Evaluate.ExprAsync(args[i], meter).ConfigureAwait(false);
+        if (values.Any(v => v.IsNull)) yield break;
+        var current = values[0].AsDecimal(); var end = values[1].AsDecimal();
+        var step = values.Length == 3 ? values[2].AsDecimal() : ExactDecimal.FromInt64(1);
+        if (step.IsZero) throw new SqlException(SqlStates.InvalidParameterValue, "step size cannot equal zero");
+        var ascending = !step.Negative;
+        while (true)
+        {
+            meter.Charge(current.DecimalWork(end, "<")); meter.Guard();
+            var order = current.CompareTo(end);
+            if (ascending ? order > 0 : order < 0) yield break;
+            meter.Checkpoint(cancellationToken); meter.Charge(Costs.GeneratedRow); meter.Guard();
+            yield return [SqlValue.Decimal(current)];
+            meter.Charge(current.DecimalWork(step, "+"));
+            try { current = current.Add(step); }
+            catch (SqlException error) when (error.SqlState == SqlStates.NumericValueOutOfRange) { yield break; }
         }
     }
     private static async IAsyncEnumerable<SqlValue[]> Visible(IAsyncEnumerable<SqlValue[]> source, int[] slots)

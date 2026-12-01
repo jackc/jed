@@ -23,7 +23,13 @@ internal sealed class ColumnStatistics(CatalogTable table, int column, Meter met
     {
         var hash = 14695981039346656037UL;
         foreach (var value in bytes) hash = unchecked((hash ^ value) * 1099511628211UL);
-        return hash;
+        // statistics.md §4.0: stats_hash is splitmix64's finalizer over FNV-1a-64.
+        unchecked
+        {
+            hash = (hash ^ (hash >> 30)) * 0xBF58476D1CE4E5B9UL;
+            hash = (hash ^ (hash >> 27)) * 0x94D049BB133111EBUL;
+            return hash ^ (hash >> 31);
+        }
     }
     internal void Add(byte[] storageKey, SqlValue value)
     {

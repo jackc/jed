@@ -57,9 +57,25 @@ internal static class ExplainPlanning
     {
         if (meter.Explain is null) return relation;
         var rows = PlannerFacts.SrfRows;
+        static Resolved Promoted(Resolved argument) => argument.Op == "promote" && argument.Type == SqlType.Decimal && argument.Args[0] is { Op: "constant", ParameterUnbound: false } constant
+            ? new Resolved("constant", SqlType.Decimal, constant.Constant.IsNull ? SqlValue.Null(SqlType.Decimal) : SqlValue.Decimal(ExactDecimal.FromInt64(constant.Constant.AsInteger())), []) : argument;
+        if (name == "generate_series") arguments = arguments.Select(Promoted).ToArray();
         if (name == "generate_series" && arguments.All(argument => argument.Op == "constant" && !argument.ParameterUnbound))
         {
             if (arguments.Any(argument => argument.Constant.IsNull)) rows = 0;
+            else if (arguments[0].Type == SqlType.Decimal)
+            {
+                // estimator.md §7.2: the unscaled integers at the largest scale, when each fits i64.
+                var decimals = arguments.Select(argument => argument.Constant.AsDecimal()).ToArray();
+                var scale = decimals.Max(value => value.Scale);
+                var unscaled = decimals.Select(value => Unscaled(value, scale)).ToArray();
+                if (unscaled.All(value => value is not null))
+                {
+                    var start = unscaled[0]!.Value; var finish = unscaled[1]!.Value; var step = unscaled.Length > 2 ? unscaled[2]!.Value : Unscaled(ExactDecimal.FromInt64(1), scale) ?? 0;
+                    rows = step == 0 || step > 0 && start > finish || step < 0 && start < finish ? 0 :
+                        (long)Int128.Min(long.MaxValue, ((Int128)finish - start) / step + 1);
+                }
+            }
             else
             {
                 var start = arguments[0].Constant.AsInteger(); var finish = arguments[1].Constant.AsInteger();
@@ -69,6 +85,13 @@ internal static class ExplainPlanning
             }
         }
         return Attach(relation, new("SRF " + name, "-", rows, Estimate.Add(rows, Expressions(arguments))), meter);
+    }
+    private static long? Unscaled(ExactDecimal value, int scale)
+    {
+        var text = value.ToString(); var negative = text.StartsWith('-'); if (negative) text = text[1..];
+        var point = text.IndexOf('.'); var whole = point < 0 ? text : text[..point]; var fraction = point < 0 ? "" : text[(point + 1)..];
+        var digits = whole + fraction.PadRight(scale, '0');
+        return long.TryParse((negative ? "-" : "") + digits, System.Globalization.NumberStyles.AllowLeadingSign, System.Globalization.CultureInfo.InvariantCulture, out var result) ? result : null;
     }
     internal static long Expressions(IEnumerable<Resolved> values) => values.Aggregate(0L, (cost, value) => Estimate.Add(cost, Expression(value)));
     private static long Expression(Resolved value)
