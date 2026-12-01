@@ -33,6 +33,7 @@ public interface LeafCodec {
         return prepare(entries, allocator, txid, pageSize, codec);
     }
     /** Drop statement-local staging flags without changing retained resident value representations. */
+    /** The committed form of staged rows, or null when the written leaf must be read back instead. */
     default List<PersistentTree.Entry> committedRecords(List<PersistentTree.Entry> entries) { return entries; }
     /** Existing external chain ids retained by these rows, without materializing their contents. */
     default Set<Long> referencedPages(List<PersistentTree.Entry> entries) throws IOException { return Set.of(); }

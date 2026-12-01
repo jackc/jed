@@ -146,10 +146,16 @@ public final class PersistentTree {
         tree.height(); return tree;
     }
     /** B4 keeps only an already-resident single root leaf after publication; every other leaf demotes. */
-    public PersistentTree retainCommittedRoot(PersistentTree before) {
+    public PersistentTree retainCommittedRoot(PersistentTree before) throws IOException {
         if (root != null && before.root != null && root.height == 1) {
             Node resident = before.root.dirty != null && before.root.dirty.leaf() ? before.root.dirty : before.root.residentRootLeaf;
-            if (resident != null) root.residentRootLeaf = new Node(codec.committedRecords(resident.rows));
+            if (resident != null) {
+                List<Entry> rows = codec.committedRecords(resident.rows);
+                // A value the commit just moved to an overflow chain is known only from the written
+                // leaf; keeping the staged cell would make a later rewrite allocate a second chain.
+                if (rows == null) { Pager.Page page = pager.readBody(root.page, root.tag); rows = codec.decode(page.buffer().slice(16, capacity), (int) page.header().count()); }
+                root.residentRootLeaf = new Node(rows);
+            }
         }
         return this;
     }

@@ -93,7 +93,14 @@ final class TableLeafCodec implements LeafCodec {
     }
 
     @Override public List<PersistentTree.Entry> committedRecords(List<PersistentTree.Entry> entries) {
-        return entries.stream().map(entry -> new PersistentTree.Entry(entry.key(), new StoredRow(StoredRow.of(entry, types).cells))).toList();
+        List<PersistentTree.Entry> committed = new ArrayList<>(entries.size());
+        for (var entry : entries) {
+            StoredRow row = StoredRow.of(entry, types);
+            // A chain allocated by this commit's serialization is not in the staged cell.
+            for (StoredRow.Cell cell : row.cells) if (cell.external() && cell.firstPage == 0) return null;
+            committed.add(new PersistentTree.Entry(entry.key(), new StoredRow(row.cells)));
+        }
+        return committed;
     }
     @Override public boolean mayReferencePages() { return types.stream().anyMatch(type -> Encoding.fixedWidth(type) == 0); }
     @Override public java.util.Set<Long> referencedPages(List<PersistentTree.Entry> entries) throws IOException {
