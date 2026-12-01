@@ -21,6 +21,11 @@ CREATE TABLE u (id i32 PRIMARY KEY, n i32, d decimal)
 statement ok
 INSERT INTO u VALUES (1, 1, 1.0), (2, 3, 3), (3, 4, 4.0), (4, 9, 9)
 
+# Filler rows with NULL n and d: no join or predicate below admits them, and they make u large enough
+# that the index-nested-loop bounds' point fetches beat scanning u (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO u SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 CREATE INDEX u_n ON u (n)
 
@@ -39,7 +44,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.id = t.d
 3
 3
 
-# cost: 11
+# cost: 43
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n = t.d
 ----
@@ -47,7 +52,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.n = t.d
 2
 
 # A fractional range endpoint drops that half-bound; the residual keeps the answer exact.
-# cost: 32
+# cost: 282
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n < t.d
 ----
@@ -66,7 +71,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.n < t.d
 
 # --- integer source, decimal key ------------------------------------------------------------------
 
-# cost: 21
+# cost: 117
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.d = t.n
 ----
@@ -77,7 +82,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.d = t.n
 4
 3
 
-# cost: 21
+# cost: 117
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.d = t.big
 ----
@@ -88,7 +93,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.d = t.big
 4
 3
 
-# cost: 35
+# cost: 285
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.d > t.n
 ----
@@ -113,7 +118,7 @@ SELECT t.id, u.id FROM t JOIN u ON u.d > t.n
 
 # --- integer source of another width (no conversion needed) --------------------------------------
 
-# cost: 21
+# cost: 117
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON u.n = t.big
 ----
@@ -133,7 +138,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.d) ORDER BY id
 2
 3
 
-# cost: 28
+# cost: 124
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.d = t.n) ORDER BY id
 ----
@@ -141,7 +146,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.d = t.n) ORDER BY id
 3
 4
 
-# cost: 57
+# cost: 456
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.n <= t.d) ORDER BY id
 ----
@@ -159,19 +164,19 @@ SELECT id FROM t WHERE (SELECT count(*) FROM u WHERE u.id = t.d) > 0 ORDER BY id
 
 # --- constant sources, for contrast -------------------------------------------------------------
 
-# cost: 10
+# cost: 110
 query I nosort
 SELECT id FROM u WHERE d = 3::i64 ORDER BY id
 ----
 2
 
-# cost: 10
+# cost: 110
 query I nosort
 SELECT id FROM u WHERE n = 3.0 ORDER BY id
 ----
 2
 
-# cost: 11
+# cost: 111
 query I nosort
 SELECT id FROM u WHERE n < 3.5 ORDER BY id
 ----

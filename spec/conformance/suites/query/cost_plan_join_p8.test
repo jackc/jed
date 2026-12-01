@@ -198,6 +198,12 @@ INSERT INTO p8_ca VALUES (1, 1, 1), (2, 2, 0), (3, 3, 1), (4, 4, 0),
 statement ok
 INSERT INTO p8_cb VALUES (1, 7), (2, 18), (3, 99)
 
+# Filler rows with NULL aid (joined to no p8_ca row): p8_cb is the outer side of the competing
+# index-nested-loop order, so its row count prices that order's per-row primary-key probes against the
+# single x-equality bound's point fetches (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO p8_cb SELECT g, NULL FROM generate_series(1001, 1040) g
+
 statement ok
 INSERT INTO p8_cc VALUES (1), (2)
 
@@ -211,29 +217,29 @@ WHERE a.x = 7 AND a.y >= 0
 Nested Loop
 cross
 2
-18
+130
 1
 Nested Loop
 inner; on:conjuncts=1
 1
-13
+125
 2
 Scan p8_ca
 Index bound: using p8_ca_z_x; touched=3; filter:conjuncts=2
 1
-6
+38
 2
 Scan p8_cb
 Full scan; touched=2
-3
-4
+43
+44
 1
 Scan p8_cc
 Full scan; touched=1
 2
 3
 
-# cost: 18
+# cost: 130
 query III nosort
 SELECT a.id, b.id, c.id
 FROM p8_ca a JOIN p8_cb b ON a.id = b.aid CROSS JOIN p8_cc c

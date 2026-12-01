@@ -2194,6 +2194,7 @@ impl Engine {
                 entries,
                 pages,
                 slabs,
+                fetches: 0,
             });
         };
         let mut suffix: Vec<KeySlot> = Vec::new();
@@ -2225,6 +2226,7 @@ impl Engine {
             entries: Vec::new(),
             pages: 0,
             slabs: 0,
+            fetches: 0,
         };
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         for tuple in &t.tuples {
@@ -2232,12 +2234,15 @@ impl Engine {
                 continue;
             };
             let bound = unique_probe_bound(&prefix);
-            let (entries, pages, slabs) = match &path.index {
-                None => store.range_scan_with_units(&bound, mask)?,
+            let (entries, pages, slabs, fetches) = match &path.index {
+                None => {
+                    let (entries, pages, slabs) = store.range_scan_with_units(&bound, mask)?;
+                    (entries, pages, slabs, 0)
+                }
                 Some(name) => {
                     // Both stores come from the FK's own domain snapshot: a same-named table
                     // of the other domain must not capture the lookups (§6.6).
-                    let (entries, (pages, slabs)) = index_store_bound_entries(
+                    let (entries, (pages, slabs, fetches)) = index_store_bound_entries(
                         snap.index_store(name),
                         store,
                         &suffix,
@@ -2245,11 +2250,12 @@ impl Engine {
                         prefix.len(),
                         mask,
                     )?;
-                    (entries, pages, slabs)
+                    (entries, pages, slabs, fetches)
                 }
             };
             out.pages += pages;
             out.slabs += slabs;
+            out.fetches += fetches;
             for (key, row) in entries {
                 if seen.insert(key.clone()) {
                     out.entries.push((key, row));

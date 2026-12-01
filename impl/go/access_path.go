@@ -230,6 +230,9 @@ type mutationScanBatch struct {
 	entries []entry
 	pages   int
 	slabs   int
+	// fetches is the table rows point-fetched after a secondary-index hit (cost.md §3
+	// "index_fetch").
+	fetches int
 	empty   bool
 }
 
@@ -2049,30 +2052,30 @@ func rexprIsConstant(e *rExpr) bool {
 // indexBoundRows executes an index access-predicate bound (cost.md §3 "index-bounded scan",
 // indexes.md §5.1): build the concrete index-key range from the equality prefix + optional
 // trailing range, then fetch the rows it admits, in index-entry order (= key order, then
-// storage-key order), with the scan's up-front units (pages, slabs) — the index-tree nodes
+// storage-key order), with the scan's up-front units (pages, slabs, fetches) — the index-tree nodes
 // overlapping the range plus, per admitted entry, the table-tree nodes of that row's point
-// lookup and its touched-column decompress slabs. The caller feeds the rows through the same
+// lookup, its touched-column decompress slabs, and one index_fetch (cost.md §3 "index_fetch"). The caller feeds the rows through the same
 // scanSource as any bounded scan. A provably empty bound (a NULL / contradictory equality, a
 // NULL / contradictory range, an out-of-range integer) returns nothing and charges nothing.
-func (db *engine) indexBoundRows(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs int, err error) {
-	entries, pages, slabs, err := db.indexBoundEntries(tableName, ib, params, outer, mask, left)
+func (db *engine) indexBoundRows(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
+	entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, ib, params, outer, mask, left)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	rows = make([]storedRow, len(entries))
 	for i := range entries {
 		rows[i] = entries[i].Row
 	}
-	return rows, pages, slabs, nil
+	return rows, pages, slabs, fetches, nil
 }
 
 // indexBoundEntries is the key-preserving form of indexBoundRows. Keeping the storage key beside
 // each fetched row gives SELECT and mutation consumers one access-path result contract; SELECT's
 // compatibility wrapper above discards the keys.
-func (db *engine) indexBoundEntries(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs int, err error) {
+func (db *engine) indexBoundEntries(tableName string, ib *indexBoundPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
 	b, prefixByteLen, empty := db.buildIndexBound(ib, params, outer, left)
 	if empty {
-		return nil, 0, 0, nil
+		return nil, 0, 0, 0, nil
 	}
 	return db.indexScanBoundEntries(tableName, ib.nameKey, ib.suffix, b, prefixByteLen, mask)
 }
@@ -2152,33 +2155,33 @@ func (db *engine) buildIndexBound(ib *indexBoundPlan, params []Value, outer []st
 // suffix-skip that recovers each entry's row storage key (indexes.md §5.1). Shared by the
 // access-predicate bound (indexBoundRows) and the OR / IN-list key-set probes so both
 // drive the identical per-entry fetch — same cost by construction.
-func (db *engine) indexScanBound(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (rows []storedRow, pages, slabs int, err error) {
-	entries, pages, slabs, err := db.indexScanBoundEntries(tableName, nameKey, suffix, b, prefixByteLen, mask)
+func (db *engine) indexScanBound(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (rows []storedRow, pages, slabs, fetches int, err error) {
+	entries, pages, slabs, fetches, err := db.indexScanBoundEntries(tableName, nameKey, suffix, b, prefixByteLen, mask)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	rows = make([]storedRow, len(entries))
 	for i := range entries {
 		rows[i] = entries[i].Row
 	}
-	return rows, pages, slabs, nil
+	return rows, pages, slabs, fetches, nil
 }
 
 // indexScanBoundEntries is the key-preserving core of the ordered-index gather. Candidate ordering
 // and units are identical to indexScanBound; only the already-recovered storage key is retained.
-func (db *engine) indexScanBoundEntries(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs int, err error) {
+func (db *engine) indexScanBoundEntries(tableName, nameKey string, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
 	return indexStoreBoundEntries(db.lkpIndexStore(nameKey), db.lkpStore(tableName), suffix, b, prefixByteLen, mask)
 }
 
 // indexStoreBoundEntries is indexScanBoundEntries over already-resolved index and table stores, for
 // a caller that must not take the temp-first name walk (an FK action scoped to its own domain,
 // constraints.md §6.6).
-func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs int, err error) {
+func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBound, prefixByteLen int, mask []bool) (out []entry, pages, slabs, fetches int, err error) {
 	// The index store has no payload columns, so its mask is empty and its fused scan contributes
 	// only the index-tree page_read count (no spill/compress units).
 	entries, pages, _, err := istore.RangeScanWithUnits(b, nil)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	for _, e := range entries {
 		// Skip the equality prefix by its known byte length, then each remaining key component by
@@ -2187,16 +2190,17 @@ func indexStoreBoundEntries(istore, store *tableStore, suffix []keySlot, b keyBo
 		rowKey := indexEntryRowKey(e.Key, prefixByteLen, suffix)
 		row, ok, n, sl, err := store.GetWithUnits(rowKey, mask)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		pages += n
 		slabs += sl
+		fetches++
 		if !ok {
-			return nil, 0, 0, newError(DataCorrupted, "an index entry references a stored row")
+			return nil, 0, 0, 0, newError(DataCorrupted, "an index entry references a stored row")
 		}
 		out = append(out, entry{Key: append([]byte(nil), rowKey...), Row: row})
 	}
-	return out, pages, slabs, nil
+	return out, pages, slabs, fetches, nil
 }
 
 func buildLogicalInterval(keyType scalarType, terms []boundTerm, params []Value, outer []storedRow, coll *compiledCollation, left storedRow) (keyBound, bool) {
@@ -2525,29 +2529,30 @@ func (db *engine) pkKeySetRows(store *tableStore, ks *pkKeySetPlan, params []Val
 }
 
 // indexKeySetRows probes the set's canonical intervals in the secondary index's key space. Each admitted index entry point-looks-up the table row; the complete WHERE remains residual.
-func (db *engine) indexKeySetRows(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs int, err error) {
-	entries, pages, slabs, err := db.indexKeySetEntries(tableName, ks, params, outer, mask, left)
+func (db *engine) indexKeySetRows(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (rows []storedRow, pages, slabs, fetches int, err error) {
+	entries, pages, slabs, fetches, err := db.indexKeySetEntries(tableName, ks, params, outer, mask, left)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	rows = make([]storedRow, len(entries))
 	for i := range entries {
 		rows[i] = entries[i].Row
 	}
-	return rows, pages, slabs, nil
+	return rows, pages, slabs, fetches, nil
 }
 
-func (db *engine) indexKeySetEntries(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs int, err error) {
+func (db *engine) indexKeySetEntries(tableName string, ks *indexKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow) (entries []entry, pages, slabs, fetches int, err error) {
 	for _, pr := range ks.probes(params, outer, left) {
-		r, p, sl, err := db.indexScanBoundEntries(tableName, ks.nameKey, pr.suffix, pr.bound, pr.prefixLen, mask)
+		r, p, sl, f, err := db.indexScanBoundEntries(tableName, ks.nameKey, pr.suffix, pr.bound, pr.prefixLen, mask)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		entries = append(entries, r...)
 		pages += p
 		slabs += sl
+		fetches += f
 	}
-	return entries, pages, slabs, nil
+	return entries, pages, slabs, fetches, nil
 }
 
 // indexLogicalInterval maps one key element's LOGICAL interval (bare order-preserving key bytes,
@@ -2635,28 +2640,28 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
 	}
 	if b.index != nil {
-		entries, pages, slabs, err := db.indexBoundEntries(tableName, b.index, params, env.outer, mask, nil)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
+		entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, b.index, params, env.outer, mask, nil)
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gin != nil {
 		query := ginBoundQuery(plan.filter, b.gin)
-		entries, pages, slabs, err := db.ginBoundRows(tableName, b.gin, query, nil, env, meter, mask, false)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
+		entries, pages, slabs, fetches, err := db.ginBoundRows(tableName, b.gin, query, nil, env, meter, mask, false)
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gist != nil {
 		var query *rExpr
 		if q, ok := gistQueryOperand(plan.filter, b.gist); ok {
 			query = q
 		}
-		entries, pages, slabs, err := db.gistBoundRows(tableName, b.gist, query, nil, env, meter, mask, false)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
+		entries, pages, slabs, fetches, err := db.gistBoundRows(tableName, b.gist, query, nil, env, meter, mask, false)
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.pkSet != nil {
 		entries, pages, slabs, err := db.pkKeySetRows(store, b.pkSet, params, env.outer, mask, nil, false)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
 	}
 	if b.indexSet != nil {
-		entries, pages, slabs, err := db.indexKeySetEntries(tableName, b.indexSet, params, env.outer, mask, nil)
+		entries, pages, slabs, fetches, err := db.indexKeySetEntries(tableName, b.indexSet, params, env.outer, mask, nil)
 		if err != nil {
 			return mutationScanBatch{}, err
 		}
@@ -2672,7 +2677,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 			seen[key] = struct{}{}
 			out = append(out, e)
 		}
-		return mutationScanBatch{entries: out, pages: pages, slabs: slabs}, nil
+		return mutationScanBatch{entries: out, pages: pages, slabs: slabs, fetches: fetches}, nil
 	}
 	entries, pages, slabs, err := store.ScanWithUnits(mask)
 	return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
@@ -2685,7 +2690,8 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 // (@>, = ANY, and = → intersection, && → union) into the candidate storage-key set, and
 // point-looks-up each candidate in storage-key order. The original predicate stays the residual WHERE
 // filter (re-applied downstream), so the result is always correct. Returns the candidate rows + the
-// scan's up-front (pages, slabs); gin_entry (per posting entry visited) is charged on meter directly.
+// scan's up-front (pages, slabs, fetches) — one index_fetch per point-looked-up candidate, none for
+// a keys-only gather or the full-scan fallback; gin_entry (per posting entry visited) is charged on meter directly.
 // Degenerate queries (gin.md §6): a NULL Q, an @> whose Q holds a NULL element, an && with
 // no non-NULL term, and a NULL = ANY scalar are provably empty; @> '{}' and array = with no non-NULL
 // term fall back to the full scan.
@@ -2693,10 +2699,10 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 // (the candidate set IS the storage keys), with the up-front (page_read nodes, value_decompress
 // slabs) block. SELECT drops the keys; UPDATE/DELETE keep them to rewrite/remove the rows
 // (gin.md §6). GinEntry is charged inside (during the gather); the caller charges the block.
-func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs int, err error) {
+func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	store := db.lkpStore(tableName)
 	if query == nil {
-		return nil, 0, 0, nil
+		return nil, 0, 0, 0, nil
 	}
 	// Extract the query's terms (extract_query_terms) — a pure planning step, NOT metered (cost.md
 	// §3): evaluate Q on a scratch meter. queryRow is nil for an ordinary constant bound and the
@@ -2719,11 +2725,11 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 	for _, arm := range arms {
 		qv, err := arm.operand.eval(queryRow, env, env.exec.session.scratchMeter())
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		if gb.jsonb {
 			if qv, err = residentValue(qv); err != nil {
-				return nil, 0, 0, err
+				return nil, 0, 0, 0, err
 			}
 		}
 		q := ginQueryTerms(gb.opclass(), arm.strategy, qv)
@@ -2734,7 +2740,8 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 			// Rows the index cannot enumerate (they carry no terms) may match: scan them all and let
 			// the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes the
 			// whole disjunction fall back.
-			return store.ScanWithUnits(mask)
+			entries, p, sl, e := store.ScanWithUnits(mask)
+			return entries, p, sl, 0, e
 		}
 		tree := q.tree
 		if tree == nil {
@@ -2944,13 +2951,13 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 // candidate storage keys, ascending byte (= storage-key) order, each point-looked-up so lookups and
 // emitted rows follow storage order exactly as a full scan (gin.md §6/§8). gin_entry (per posting
 // entry visited) is charged on meter; the (pages, slabs) block is returned for the caller.
-func (db *engine) ginGather(store *tableStore, gb *ginBoundPlan, arms []*ginTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs int, err error) {
+func (db *engine) ginGather(store *tableStore, gb *ginBoundPlan, arms []*ginTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	istore := db.lkpIndexStore(gb.nameKey)
 	g := ginGatherer{istore: istore}
 	var cand [][]byte
 	if len(arms) == 1 {
 		if cand, err = g.eval(arms[0]); err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 	} else {
 		// A disjunction: each arm's candidates in source order, unioned (gin.md §6.3).
@@ -2958,7 +2965,7 @@ func (db *engine) ginGather(store *tableStore, gb *ginBoundPlan, arms []*ginTree
 		for _, arm := range arms {
 			keys, e := g.eval(arm)
 			if e != nil {
-				return nil, 0, 0, e
+				return nil, 0, 0, 0, e
 			}
 			postings = append(postings, keys)
 		}
@@ -2974,16 +2981,17 @@ func (db *engine) ginGather(store *tableStore, gb *ginBoundPlan, arms []*ginTree
 		}
 		row, ok, n, sl, e := store.GetWithUnits(key, mask)
 		if e != nil {
-			return nil, 0, 0, e
+			return nil, 0, 0, 0, e
 		}
 		pages += n
 		slabs += sl
+		fetches++
 		if !ok {
-			return nil, 0, 0, newError(DataCorrupted, "a GIN entry references a stored row")
+			return nil, 0, 0, 0, newError(DataCorrupted, "a GIN entry references a stored row")
 		}
 		out = append(out, entry{Key: key, Row: row})
 	}
-	return out, pages, slabs, nil
+	return out, pages, slabs, fetches, nil
 }
 
 // jsonbQueryTerms is the jsonb_ops query terms (gin.md §2.1) of a resident query operand qv, with the
@@ -3100,15 +3108,15 @@ func ginQueryTerm(elem scalarType, v Value) ([]byte, bool) {
 // directly. Degenerate constant queries (gist.md §5): a NULL Q and an empty && query match nothing; an
 // empty @> query (col @> 'empty') matches every row → full-scan fallback (the empty bound is invisible
 // to the overlap-descend).
-func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs int, err error) {
+func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	store := db.lkpStore(tableName)
 	if query == nil {
-		return nil, 0, 0, nil
+		return nil, 0, 0, 0, nil
 	}
 	// Extracting the constant or once-per-outer sibling query is a planning step, NOT metered.
 	qv, err := query.eval(queryRow, env, env.exec.session.scratchMeter())
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
 	// Form the resident-tree search query from the constant, handling strategy-specific degenerate
 	// cases. A NULL query is never TRUE for any row (all strategies).
@@ -3116,7 +3124,7 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 	if gb.strategy == gistEqual {
 		// scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
 		if qv.kind == ValNull {
-			return nil, 0, 0, nil
+			return nil, 0, 0, 0, nil
 		}
 		k, e := encodeKeyValue(gb.scalarType, qv, nil)
 		if e != nil {
@@ -3125,7 +3133,7 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 		gq = gistQuery{skey: k}
 	} else {
 		if qv.kind != ValRange {
-			return nil, 0, 0, nil // a NULL (or non-range) query is never TRUE (both && and @>)
+			return nil, 0, 0, 0, nil // a NULL (or non-range) query is never TRUE (both && and @>)
 		}
 		qr := qv.rangeVal()
 		if qr.Empty {
@@ -3135,9 +3143,9 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 				// it is invisible to the overlap-descend (a false-negative trap, gist.md §5). Fall back
 				// to the full scan; the residual @> keeps every row.
 				entries, p, sl, e := store.ScanWithUnits(mask)
-				return entries, p, sl, e
+				return entries, p, sl, 0, e
 			default:
-				return nil, 0, 0, nil // col && 'empty' overlaps nothing
+				return nil, 0, 0, 0, nil // col && 'empty' overlaps nothing
 			}
 		}
 		gq = gistQuery{rng: qr}
@@ -3161,16 +3169,17 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 		}
 		row, ok, n, sl, e := store.GetWithUnits(key, mask)
 		if e != nil {
-			return nil, 0, 0, e
+			return nil, 0, 0, 0, e
 		}
 		pages += n
 		slabs += sl
+		fetches++
 		if !ok {
-			return nil, 0, 0, newError(DataCorrupted, "a GiST entry references a stored row")
+			return nil, 0, 0, 0, newError(DataCorrupted, "a GiST entry references a stored row")
 		}
 		out = append(out, entry{Key: key, Row: row})
 	}
-	return out, pages, slabs, nil
+	return out, pages, slabs, fetches, nil
 }
 
 // unionPostings returns the storage keys present in ANY posting list (the && mode-ANY combine),

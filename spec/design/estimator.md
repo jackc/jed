@@ -445,7 +445,10 @@ weight; the owning base unit still counts the operation. Runtime metering remain
 - Every other bound (today, every bound) applies the access predicate's same ordered selectivity
   program to `node_count`, then clamps a non-empty result to `[height, node_count]`; an empty row
   estimate is zero. This avoids a second rounded `estimated_rows / table_rows` division.
-- A table point fetch after a secondary-index hit estimates `table_height` pages per fetched row.
+- A table point fetch after a secondary-index hit estimates `table_height` pages and one
+  `index_fetch` per fetched row ([cost.md](cost.md) §3 "`index_fetch`"). The fetch count follows the
+  candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
+  its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
 - `storage_row_read` equals the candidate rows fetched from table storage, before residual filter.
 - Overflow-chain `page_read` and `value_decompress` are zero until persisted size statistics exist;
   planning never scans leaves to discover them.

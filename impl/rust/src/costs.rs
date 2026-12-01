@@ -52,6 +52,7 @@ pub struct CostSchedule {
     pub jsonpath_step: i64,
     pub sort_key: i64,
     pub hash_key: i64,
+    pub index_fetch: i64,
 }
 
 /// The canonical cost schedule — weights accrued per unit during query execution.
@@ -86,4 +87,5 @@ pub const COSTS: CostSchedule = CostSchedule {
     jsonpath_step: 1,
     sort_key: 1,
     hash_key: 1,
+    index_fetch: 32,
 };

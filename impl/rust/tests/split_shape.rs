@@ -88,9 +88,10 @@ fn split_shape_costs_are_pinned() {
     // lookup rose from v23's 100: a B+tree point lookup always descends to a leaf
     // (interior records could terminate a v23 descent early), so each of the 17 table
     // fetches pays the full root→leaf path. Re-pinned for format v52 (the compact leaf), and again
-    // when evening out left the shuffled table tree one level shorter (1045 before).
+    // when evening out left the shuffled table tree one level shorter (1045 before). Each of the
+    // 173 fetches also charges index_fetch (32, cost.md §3): 872 before that unit.
     assert_eq!(cost(&mut shuf, "CREATE INDEX t_v_idx ON t (v)"), 1225);
-    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 872);
+    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 6408);
 
     // The complete INSERT mutation guard: the committed shape above already contains table-leaf
     // and table-interior splits plus a split secondary index. In one working root, overwrite an
@@ -107,9 +108,9 @@ fn split_shape_costs_are_pinned() {
         );
     }
     assert_eq!(cost(&mut shuf, "SELECT count(*) FROM t"), 4450);
-    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 1907);
+    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 12019);
     shuf.rollback().unwrap();
     assert_eq!(shuf_db.to_image(256, 1).unwrap(), before);
     assert_eq!(cost(&mut shuf, "SELECT count(*) FROM t"), 2436);
-    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 872);
+    assert_eq!(cost(&mut shuf, "SELECT id FROM t WHERE v = 3"), 6408);
 }

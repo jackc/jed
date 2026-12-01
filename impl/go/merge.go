@@ -893,7 +893,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 		if err != nil {
 			return outcome{}, err
 		}
-		meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs))
+		meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs) + costs.IndexFetch*int64(batch.fetches))
 		targets = make([]mergeCandidate, 0, len(batch.entries))
 		for _, e := range batch.entries {
 			if err := meter.Step(); err != nil {
@@ -943,7 +943,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 			if err != nil {
 				return outcome{}, err
 			}
-			meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs))
+			meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs) + costs.IndexFetch*int64(batch.fetches))
 			probeActual += meter.Accrued - probeBefore
 			loopActual += meter.Accrued - probeBefore
 			entries = make([]mergeCandidate, len(batch.entries))
@@ -1041,7 +1041,7 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 		if err != nil {
 			return outcome{}, err
 		}
-		meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs))
+		meter.Charge(costs.PageRead*int64(batch.pages) + costs.ValueDecompress*int64(batch.slabs) + costs.IndexFetch*int64(batch.fetches))
 		scanActual := meter.Accrued - scanBefore
 		for _, e := range batch.entries {
 			if err := meter.Step(); err != nil {

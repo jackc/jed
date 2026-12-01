@@ -360,6 +360,11 @@ A
 b
 B
 
+# Filler rows no predicate below admits (NULL s): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ct SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
 query T
 SELECT s FROM ct WHERE s::text = 'a'
 ----

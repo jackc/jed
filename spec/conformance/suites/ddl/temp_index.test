@@ -13,7 +13,7 @@
 # requires: ddl.temp_table, ddl.create_table, ddl.create_index_if_not_exists, ddl.primary_key, ddl.secondary_index, ddl.unique, ddl.drop_table, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.order_by, query.point_lookup, types.i32, session.allow_temp_ddl, resource.cost_metering
 
 # --- a secondary index on a SESSION-LOCAL temp table is built AND used by the planner ----------
-# (the cost block mirrors query/index_scan.test on a temp table — same data, same costs)
+# (the cost block mirrors query/index_scan.test on a temp table — same data plus filler rows)
 
 statement ok
 CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32, w i32)
@@ -21,8 +21,13 @@ CREATE TEMP TABLE t (id i32 PRIMARY KEY, v i32, w i32)
 statement ok
 INSERT INTO t VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), (4, 4, 4), (5, 0, 5), (6, 1, 6), (7, 2, 7), (8, 3, 8), (9, 4, 9), (10, 0, 10), (11, 1, 11), (12, 2, 12), (13, 3, 13), (14, 4, 14), (15, 0, 15), (16, 1, 16), (17, 2, 17), (18, 3, 18), (19, 4, 19), (20, 0, 20)
 
-# the full-scan baseline: page_read(1) + 20 rows + 20 filter evals + 4 produced = 45
-# cost: 45
+# Filler rows with NULL v and w that no predicate below admits: they make the table large enough that the
+# index bound's point fetches (cost.md §3 "index_fetch") really cost less than the full scan.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1120) g
+
+# the full-scan baseline: page_read(1) + 140 rows + 140 filter evals + 4 produced = 285
+# cost: 285
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----
@@ -31,14 +36,14 @@ SELECT id FROM t WHERE v = 3 ORDER BY id
 13
 18
 
-# the build scan: page_read(1) + 20 storage_row_read = 21
-# cost: 21
+# the build scan: page_read(1) + 140 storage_row_read = 141
+# cost: 141
 statement ok
 CREATE INDEX t_v_idx ON t (v)
 
-# the same query now index-bounds: index node(1) + 4 point lookups(4) + 4 rows
-# + 4 filter evals + 4 produced = 17 — identical rows, lower cost (the planner USES the temp index)
-# cost: 17
+# the same query now index-bounds: index node(1) + 4 point lookups(4) + 4 index_fetch(4 × 32) + 4 rows
+# + 4 filter evals + 4 produced = 145 — identical rows, lower cost (the planner USES the temp index)
+# cost: 145
 query I nosort
 SELECT id FROM t WHERE v = 3 ORDER BY id
 ----

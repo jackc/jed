@@ -272,6 +272,7 @@ func estimateCandidate(input candidateEstimateInputs) candidateEstimate {
 			units[estimatorUnitPageRead],
 			satEstimateMul(scanRows, clampEstimate(input.tableHeight)),
 		)
+		units[estimatorUnitIndexFetch] = scanRows
 	}
 	units[estimatorUnitOperatorEval] = satEstimateMul(scanRows, clampEstimate(input.filterNodes))
 	if input.producesRows {
@@ -1791,10 +1792,14 @@ func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, 
 				reduction = plan.root.units[estimatorUnitPageRead]
 			}
 			plan.root.units[estimatorUnitPageRead] -= reduction
+			if cap < plan.root.units[estimatorUnitIndexFetch] {
+				plan.root.units[estimatorUnitIndexFetch] = cap
+			}
 		} else if sp.phys.indexOrder != nil && bound == nil {
 			if indexStore := db.lkpIndexStoreScoped(rel.db, sp.phys.indexOrder.nameKey); indexStore != nil {
 				indexPages := clampEstimatedPages(cap, int64(indexStore.NodeCount()), int64(indexStore.Height()))
 				plan.root.units[estimatorUnitPageRead] = satEstimateAdd(indexPages, satEstimateMul(cap, height))
+				plan.root.units[estimatorUnitIndexFetch] = cap
 			}
 		} else {
 			pages := clampEstimatedPages(cap, int64(store.NodeCount()), height)
@@ -2195,6 +2200,7 @@ func (db *engine) estimateRelationProduced(sp *selectPlan, index int, ctx *estim
 						int64(indexStore.NodeCount()),
 						satEstimateMul(estimate.rows, int64(store.Height())),
 					)
+					estimate.units[estimatorUnitIndexFetch] = estimate.rows
 				}
 			}
 		}

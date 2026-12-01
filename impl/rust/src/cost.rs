@@ -248,6 +248,18 @@ pub(crate) fn block_cost(pages: usize, slabs: usize) -> i64 {
         + crate::costs::COSTS.value_decompress * slabs as i64
 }
 
+/// The up-front units of a scan that may point-fetch table rows: `(page_read nodes,
+/// value_decompress slabs, index_fetch rows)`. A secondary B-tree, GIN, or GiST gather counts one
+/// fetch per table row it point-looks-up after the index admitted it (cost.md §3 "index_fetch"); a
+/// table scan, PK bound, or PK key set counts none.
+pub(crate) type ScanUnits = (usize, usize, usize);
+
+/// [`block_cost`] plus the block's `index_fetch` charge.
+#[inline]
+pub(crate) fn fetch_block_cost(pages: usize, slabs: usize, fetches: usize) -> i64 {
+    block_cost(pages, slabs) + crate::costs::COSTS.index_fetch * fetches as i64
+}
+
 /// A [`Meter`]'s state at the start of a lane attempt that may be discarded (cost.md §6.1).
 pub(crate) struct MeterMark {
     accrued: i64,
@@ -469,6 +481,13 @@ impl Meter {
     #[inline]
     pub(crate) fn charge_block(&mut self, pages: usize, slabs: usize) {
         self.charge(block_cost(pages, slabs));
+    }
+
+    /// Charge one point-fetching storage read block: [`charge_block`](Self::charge_block) plus
+    /// `fetches` × `index_fetch` (cost.md §3 "index_fetch"), as a single accrual.
+    #[inline]
+    pub(crate) fn charge_fetch_block(&mut self, pages: usize, slabs: usize, fetches: usize) {
+        self.charge(fetch_block_cost(pages, slabs, fetches));
     }
 
     /// Charge `units` of cost. The single accrual chokepoint. Accrues into both the per-statement

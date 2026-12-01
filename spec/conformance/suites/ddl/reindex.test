@@ -15,6 +15,16 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32, email text, tags i32[], span int4rang
 statement ok
 INSERT INTO t VALUES (1, 10, 'A@x', ARRAY[1, 2], '[1,5)'), (2, 20, 'b@x', ARRAY[3], '[6,8)'), (3, 10, NULL, NULL, NULL)
 
+# Filler rows with NULL in every indexed column (no index holds an entry for them, and no predicate below
+# admits them), then ANALYZE: they make the table large enough that the index bounds' point fetches
+# beat a full scan (cost.md §3 "index_fetch"). The rebuild costs below scan them too; they are
+# dropped again before the whole-table check.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 1050) g
+
+statement ok
+ANALYZE t
+
 statement ok
 CREATE INDEX t_a ON t (a)
 
@@ -32,8 +42,8 @@ CREATE INDEX t_span ON t USING gist (span)
 
 # --- REINDEX INDEX: one index, charged its build scan -------------------------------------------
 
-# page_read(1) + 3 storage_row_read = 4, exactly CREATE INDEX t_a's build
-# cost: 4
+# page_read(1) + 53 storage_row_read (3 rows + 50 filler) = 54, exactly CREATE INDEX t_a's build
+# cost: 54
 statement ok
 REINDEX INDEX t_a
 
@@ -43,7 +53,7 @@ SELECT id FROM t WHERE a = 10
 1
 3
 
-# cost: 4
+# cost: 54
 statement ok
 REINDEX INDEX t_email
 
@@ -56,7 +66,7 @@ SELECT id FROM t WHERE lower(email) = 'a@x'
 statement error 23505
 INSERT INTO t VALUES (4, 30, 'a@X', NULL, NULL)
 
-# cost: 4
+# cost: 54
 statement ok
 REINDEX INDEX t_part
 
@@ -65,7 +75,7 @@ SELECT id FROM t WHERE a > 15
 ----
 2
 
-# cost: 4
+# cost: 54
 statement ok
 REINDEX INDEX t_tags
 
@@ -74,7 +84,7 @@ SELECT id FROM t WHERE tags @> ARRAY[3]
 ----
 2
 
-# cost: 4
+# cost: 54
 statement ok
 REINDEX INDEX t_span
 
@@ -85,8 +95,8 @@ SELECT id FROM t WHERE span && '[2,3)'::int4range
 
 # --- REINDEX TABLE: every index of the table, in catalog order -----------------------------------
 
-# five indexes, each page_read(1) + 3 rows: 5 * 4 = 20
-# cost: 20
+# five indexes, each page_read(1) + 53 rows: 5 * 54 = 270
+# cost: 270
 statement ok
 REINDEX TABLE t
 
@@ -94,6 +104,9 @@ query I nosort
 SELECT id FROM t WHERE a = 20
 ----
 2
+
+statement ok
+DELETE FROM t WHERE id > 1000
 
 query I nosort
 SELECT id FROM t ORDER BY id

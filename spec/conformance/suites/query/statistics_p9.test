@@ -17,6 +17,12 @@ INSERT INTO p9_stats VALUES
   (6, 0, 'ffffff'), (7, 0, 'ggggggg'), (8, 0, 'hhhhhhhh'),
   (9, 1, 'iiiiiiiii'), (10, NULL, NULL)
 
+# Filler rows with NULL skew and label: no predicate below admits them, and they make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"), while the
+# eight zeros stay a large enough share (16%) that the full scan still wins for them after ANALYZE.
+statement ok
+INSERT INTO p9_stats SELECT g, NULL, NULL FROM generate_series(1001, 1040) g
+
 # Before ANALYZE the structural 1/200 equality fallback makes the index cheapest.
 query ITTII nosort
 EXPLAIN SELECT id FROM p9_stats WHERE skew = 0
@@ -25,16 +31,16 @@ EXPLAIN SELECT id FROM p9_stats WHERE skew = 0
 Filter
 conjuncts=1
 1
-5
+37
 1
 Scan p9_stats
 Index bound: using p9_stats_skew_idx; touched=2
 1
-3
+35
 
-# Collection is column-selective. For these complete ten-row populations, skew has two MCVs and
-# label has nine; its C-collation comparison keys average seven bytes.
-# cost: 123
+# Collection is column-selective. For these complete fifty-row populations (forty-one NULLs), skew has
+# two MCVs and label has nine; its C-collation comparison keys average seven bytes.
+# cost: 283
 statement ok
 ANALYZE p9_stats (skew, label)
 
@@ -47,21 +53,21 @@ FROM jed_statistics ORDER BY column_name
 ----
 p9_stats
 label
-10
+50
 false
-1
+41
 9
-10
+50
 7
 9
 0
 p9_stats
 skew
-10
+50
 false
-1
+41
 2
-10
+50
 4
 2
 0
@@ -74,12 +80,12 @@ EXPLAIN SELECT id FROM p9_stats WHERE skew = 0
 Filter
 conjuncts=1
 8
-29
+109
 1
 Scan p9_stats
 Full scan; touched=2
-10
-11
+50
+51
 
 query ITTII nosort
 EXPLAIN SELECT id FROM p9_stats WHERE skew = 1
@@ -88,12 +94,12 @@ EXPLAIN SELECT id FROM p9_stats WHERE skew = 1
 Filter
 conjuncts=1
 1
-5
+37
 1
 Scan p9_stats
 Index bound: using p9_stats_skew_idx; touched=2
 1
-3
+35
 
 # IN de-duplicates canonically, NULL contributes no TRUE rows, and NOT complements inside the
 # nine-row non-NULL population. The NOT BETWEEN NULL case retains the remaining outward bound.

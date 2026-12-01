@@ -288,6 +288,8 @@ test("cost schedule matches spec/cost/schedule.toml", () => {
         return COSTS.sortKey;
       case "hash_key":
         return COSTS.hashKey;
+      case "index_fetch":
+        return COSTS.indexFetch;
       default:
         throw new Error(`cost unit ${id} has no COSTS field — update this cross-check`);
     }

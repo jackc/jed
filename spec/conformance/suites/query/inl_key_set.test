@@ -86,7 +86,16 @@ INSERT INTO ix SELECT g, g % 700, g FROM generate_series(1, 2000) AS g
 statement ok
 CREATE INDEX ix_x ON ix (x)
 
-# cost: 49
+# Filler rows with NULL x: no probe reaches them. They make the table large enough that the inner
+# index probes' point fetches beat a full scan per outer row (cost.md §3 "index_fetch"); ANALYZE shows
+# each probed value is rare.
+statement ok
+INSERT INTO ix SELECT g, NULL, g FROM generate_series(10001, 11000) AS g
+
+statement ok
+ANALYZE ix
+
+# cost: 241
 query II rowsort
 SELECT l.k, ix.w FROM lists l JOIN ix ON ix.x = ANY(l.ids)
 ----
@@ -175,7 +184,7 @@ statement ok
 CREATE INDEX ti_tk ON ti (tenant, k)
 
 # An index tuple set: the sibling tenant, then the array's points.
-# cost: 43
+# cost: 171
 query II rowsort
 SELECT t.name, ti.id FROM tenants t JOIN ti ON ti.tenant = t.tenant AND ti.k = ANY(ARRAY[7, 300])
 ----

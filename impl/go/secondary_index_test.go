@@ -184,7 +184,7 @@ func TestIndexPlannerCostsArePinned(t *testing.T) {
 	}
 	pin("SELECT id FROM t WHERE v = 3", 45) // full scan
 	pin("CREATE INDEX t_v_idx ON t (v)", 21)
-	pin("SELECT id FROM t WHERE v = 3", 17) // index-bounded
+	pin("SELECT id FROM t WHERE v = 3", 145) // index-bounded: 4 rows × index_fetch
 	if got := siIds(t, db, "SELECT id FROM t WHERE v = 3 ORDER BY id"); !slices.Equal(got, []int64{3, 8, 13, 18}) {
 		t.Fatalf("ids = %v", got)
 	}
@@ -192,14 +192,14 @@ func TestIndexPlannerCostsArePinned(t *testing.T) {
 	pin("SELECT id FROM t WHERE v = 1 AND v = 2", 0)  // contradiction
 	pin("SELECT id FROM t WHERE id = 7 AND v = 2", 6) // the PK bound wins
 	siRun(t, db, "CREATE INDEX two ON t (w, v)")
-	pin("SELECT id FROM t WHERE v = 3", 17) // t_v_idx still serves v
+	pin("SELECT id FROM t WHERE v = 3", 145) // t_v_idx still serves v
 	siRun(t, db, "DROP INDEX t_v_idx")
 	pin("SELECT id FROM t WHERE v = 3", 45) // `two` cannot serve a non-first column
 	// First-column equality on the composite index works (the entry's tail component is
 	// skipped to reach the row key); the lowest lowercased name wins a tie.
-	pin("SELECT id FROM t WHERE w = 7", 5)
+	pin("SELECT id FROM t WHERE w = 7", 37)
 	siRun(t, db, "CREATE INDEX a_first ON t (w)")
-	pin("SELECT id FROM t WHERE w = 7", 5)
+	pin("SELECT id FROM t WHERE w = 7", 37)
 	siRun(t, db, "DROP INDEX a_first")
 	siRun(t, db, "DROP INDEX two")
 	pin("SELECT id FROM t WHERE w = 7", 42) // full scan again
@@ -232,8 +232,8 @@ func TestIndexRoundTripsThroughTheImage(t *testing.T) {
 	if len(tab.Indexes) != 1 || tab.Indexes[0].Name != "t_v_idx" || !slices.Equal(tab.Indexes[0].columnOrdinals(), []int{1}) {
 		t.Fatalf("reloaded indexes = %+v", tab.Indexes)
 	}
-	if got := siCost(t, loaded, "SELECT id FROM t WHERE v = 3"); got != 17 {
-		t.Fatalf("reloaded index scan cost = %d, want 17", got)
+	if got := siCost(t, loaded, "SELECT id FROM t WHERE v = 3"); got != 145 {
+		t.Fatalf("reloaded index scan cost = %d, want 145", got)
 	}
 	siRun(t, loaded, "UPDATE t SET v = 3 WHERE id = 100")
 	if got := siIds(t, loaded, "SELECT id FROM t WHERE v = 3 ORDER BY id"); !slices.Equal(got, []int64{3, 8, 13, 18, 100}) {
@@ -248,8 +248,8 @@ func TestIndexDDLIsTransactional(t *testing.T) {
 	db := siDB20(t)
 	siRun(t, db, "BEGIN")
 	siRun(t, db, "CREATE INDEX t_v_idx ON t (v)")
-	if got := siCost(t, db, "SELECT id FROM t WHERE v = 3"); got != 17 {
-		t.Fatalf("in-tx index scan cost = %d, want 17", got)
+	if got := siCost(t, db, "SELECT id FROM t WHERE v = 3"); got != 145 {
+		t.Fatalf("in-tx index scan cost = %d, want 145", got)
 	}
 	siRun(t, db, "ROLLBACK")
 	tab, _ := db.table("t")
@@ -262,8 +262,8 @@ func TestIndexDDLIsTransactional(t *testing.T) {
 	siRun(t, db, "BEGIN")
 	siRun(t, db, "CREATE INDEX t_v_idx ON t (v)")
 	siRun(t, db, "COMMIT")
-	if got := siCost(t, db, "SELECT id FROM t WHERE v = 3"); got != 17 {
-		t.Fatalf("post-commit cost = %d, want 17", got)
+	if got := siCost(t, db, "SELECT id FROM t WHERE v = 3"); got != 145 {
+		t.Fatalf("post-commit cost = %d, want 145", got)
 	}
 }
 

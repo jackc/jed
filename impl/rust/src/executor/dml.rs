@@ -3969,7 +3969,7 @@ impl Engine {
             }
         };
         let mut scan_actual = meter.accrued - scan_before;
-        let block_cost = crate::cost::block_cost(batch.pages, batch.slabs);
+        let block_cost = crate::cost::fetch_block_cost(batch.pages, batch.slabs, batch.fetches);
         meter.charge(block_cost);
         scan_actual += block_cost;
         let mut filter_actual = scan_actual;
@@ -4450,7 +4450,7 @@ impl Engine {
             }
         };
         let mut scan_actual = meter.accrued - scan_before;
-        let block_cost = crate::cost::block_cost(batch.pages, batch.slabs);
+        let block_cost = crate::cost::fetch_block_cost(batch.pages, batch.slabs, batch.fetches);
         meter.charge(block_cost);
         scan_actual += block_cost;
         let mut filter_actual = scan_actual;

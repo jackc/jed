@@ -66,7 +66,8 @@ SELECT name FROM cp WHERE name = 'A' COLLATE "C"
 A
 
 # Collated SECONDARY INDEX equality: `name = 'A'` seeks the index by sortkey('A') and fetches the one
-# row by its PK — not a four-row table scan. page_read counts the index leaf plus the fetched row's leaf.
+# row by its PK — not a four-row table scan. page_read counts the index leaf plus the fetched row's leaf, and the
+# fetch itself charges one index_fetch (32).
 statement ok
 CREATE TABLE ci (id i32 PRIMARY KEY, name text COLLATE "unicode")
 
@@ -76,7 +77,12 @@ CREATE INDEX ci_name ON ci (name)
 statement ok
 INSERT INTO ci VALUES (1, 'a'), (2, 'A'), (3, 'b'), (4, 'z')
 
-# cost: 5
+# Filler rows no predicate below admits (NULL name): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ci SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
+# cost: 37
 query I nosort
 SELECT id FROM ci WHERE name = 'A'
 ----
@@ -90,8 +96,8 @@ SELECT id FROM ci WHERE name = 'q'
 
 # A variable-width collated equality prefix plus a fixed-width trailing range can compose with ORDER
 # BY over that exact multi-column index. Equality needs no collate units; rank order supplies the
-# within-name order. Cost: index page(1) + two table lookup pages + two storage reads + six predicate
-# evaluations + two produced = 13.
+# within-name order. Cost: index page(1) + two table lookup pages + two storage reads + two index
+# fetches (32 each) + six predicate evaluations + two produced = 77.
 statement ok
 CREATE TABLE cim (id i32 PRIMARY KEY, name text COLLATE "unicode", rank i32)
 
@@ -101,7 +107,12 @@ CREATE INDEX cim_name_rank ON cim (name, rank)
 statement ok
 INSERT INTO cim VALUES (1, 'A', 3), (2, 'A', 1), (3, 'A', 2), (4, 'b', 2)
 
-# cost: 13
+# Filler rows no predicate below admits (NULL name): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO cim SELECT 1000 + n, NULL, NULL FROM generate_series(1, 60) AS n
+
+# cost: 77
 query I nosort
 SELECT id FROM cim WHERE name = 'A' AND rank >= 2 ORDER BY name, rank LIMIT 2
 ----

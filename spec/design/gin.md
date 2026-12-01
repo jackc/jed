@@ -731,8 +731,9 @@ A GIN-bounded scan accrues, in place of the full-scan block:
   ceiling bounds it (§13). The skip-scan's ordering spans and leaf grouping are skeleton-only and
   unmetered.
 - **Per candidate row** (post-combine): `page_read` × the table-tree nodes on its point
-  lookup + that row's touched-column `value_decompress` slabs + **`storage_row_read`** —
-  i.e. each candidate fetch costs exactly a PK point lookup of that row.
+  lookup + that row's touched-column `value_decompress` slabs + one **`index_fetch`** +
+  **`storage_row_read`** — i.e. each candidate fetch costs a PK point lookup of that row plus
+  `index_fetch` ([cost.md §3](cost.md) "`index_fetch`").
 - **The residual filter** (`operator_eval` for the `@>`/`&&` recheck per candidate) and
   **`row_produced`**, unchanged.
 

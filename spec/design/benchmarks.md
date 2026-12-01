@@ -1953,6 +1953,20 @@ table-fetch storm the deterministic estimator rejects in favor of a full scan. T
 `point_lookup_pk`, `secondary_lookup`, and `index_range`, it pins the point/range and
 selective/nonselective access-path performance matrix without making wall-clock timing part of
 conformance.
+Until the `index_fetch` cost unit ([cost.md](cost.md) §3) the estimator did not in fact reject it:
+with no statistics a one-sided range is estimated at a third of the table, and at that guess the
+index path was cheaper in metered units, so the lane measured roughly a million point fetches.
+Alternating base/after runs (base `6b2ffb613`, two rounds each, jed harnesses only, p50) over the
+access-path lanes:
+
+| lane | Rust base → after | Go base → after | TS base → after |
+|---|---|---|---|
+| `index_range_nonselective` | 995–999 → 48–51 ms | 1050–1078 → 32 ms | 2773–2985 → 169–170 ms |
+
+`full_scan_agg`, `index_range`, `secondary_lookup`, `point_lookup_pk`, `interval_set_pk`,
+`order_only_index_limit`, `gin_contains`, `gist_range_select`, `index_vartail_prefix`,
+`partial_index_implied_range`, and `partial_index_live_topn` stayed within run-to-run noise (same
+plans), and every core and both variants returned the same checksums.
 P6b adds `order_only_index_limit` and `gist_range_select`, and treats `gin_contains` plus
 `interval_set_pk` as affected selector lanes. Together they cover order-only B-tree, GiST, GIN, and
 interval-set choices across every native core; timings remain observational and checksum equality is

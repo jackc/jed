@@ -339,7 +339,7 @@ impl Engine {
                                     "an index entry references a stored row",
                                 )
                             })?;
-                            meter.charge_block(pages, slabs);
+                            meter.charge_fetch_block(pages, slabs, 1);
                             process_streaming_row(
                                 store,
                                 &row,
@@ -378,7 +378,7 @@ impl Engine {
                                     "an index entry references a stored row",
                                 )
                             })?;
-                            meter.charge_block(pages, slabs);
+                            meter.charge_fetch_block(pages, slabs, 1);
                             more = process_streaming_row(
                                 store,
                                 &row,
@@ -407,7 +407,7 @@ impl Engine {
                     .filter
                     .get()
                     .and_then(|filter| gin_bound_query(filter, gb));
-                let (mut candidates, (pages, slabs)) = self.gin_bound_rows(
+                let (mut candidates, (pages, slabs, _)) = self.gin_bound_rows(
                     &plan.rels[0].table_name,
                     gb,
                     query,
@@ -427,7 +427,7 @@ impl Engine {
                         let row = if candidate.is_empty() {
                             let (row, pages, slabs) =
                                 store.get_with_units_touched(&key, &plan.rel_masks[0])?;
-                            meter.charge_block(pages, slabs);
+                            meter.charge_fetch_block(pages, slabs, 1);
                             row.ok_or_else(|| {
                                 crate::error::EngineError::data_corrupted(
                                     "a GIN entry references a stored row",
@@ -460,7 +460,7 @@ impl Engine {
                     .filter
                     .get()
                     .and_then(|filter| gist_query_operand(filter, gb));
-                let (mut candidates, (pages, slabs)) = self.gist_bound_rows(
+                let (mut candidates, (pages, slabs, _)) = self.gist_bound_rows(
                     &plan.rels[0].table_name,
                     gb,
                     query,
@@ -480,7 +480,7 @@ impl Engine {
                         let row = if candidate.is_empty() {
                             let (row, pages, slabs) =
                                 store.get_with_units_touched(&key, &plan.rel_masks[0])?;
-                            meter.charge_block(pages, slabs);
+                            meter.charge_fetch_block(pages, slabs, 1);
                             row.ok_or_else(|| {
                                 crate::error::EngineError::data_corrupted(
                                     "a GiST entry references a stored row",
@@ -1372,7 +1372,9 @@ impl Engine {
                         "an index entry references a stored row",
                     )
                 })?;
-                meter.charge(crate::cost::block_cost(pages, slabs) + COSTS.storage_row_read);
+                meter.charge(
+                    crate::cost::fetch_block_cost(pages, slabs, 1) + COSTS.storage_row_read,
+                );
                 if TableStore::needs_resolution(&row, &plan.rel_masks[0]) {
                     store.resolve_columns(&mut row, &plan.rel_masks[0])?;
                 }
@@ -2341,7 +2343,7 @@ impl Engine {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let (mut rows, (node_count, slabs)) = match bound {
+            let (mut rows, (node_count, slabs, fetches)) = match bound {
                 Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, outer, left) {
                     Some(b) => {
                         // Read-only SELECT feed: reconstruct only the touched columns (Track A1) — a Packed
@@ -2350,9 +2352,9 @@ impl Engine {
                         let (entries, pages, slabs) =
                             store.range_scan_with_units(&b, &plan.rel_masks[ri])?;
                         let rows = entries.into_iter().map(|(_, v)| v).collect();
-                        (rows, (pages, slabs))
+                        (rows, (pages, slabs, 0))
                     }
-                    None => (Vec::new(), (0, 0)),
+                    None => (Vec::new(), (0, 0, 0)),
                 },
                 Some(ScanBound::Index(ib)) => self.index_bound_rows(
                     &rel.table_name,
@@ -2441,7 +2443,7 @@ impl Engine {
                     // Read-only full-scan SELECT feed: reconstruct only the touched columns (Track A1).
                     let (entries, pages, slabs) = store.scan_with_units(&plan.rel_masks[ri])?;
                     let rows = entries.into_iter().map(|(_, v)| v).collect();
-                    (rows, (pages, slabs))
+                    (rows, (pages, slabs, 0))
                 }
             };
             // Materialize this relation's touched columns where the lazy load left unfetched references
@@ -2450,7 +2452,8 @@ impl Engine {
             for row in &mut rows {
                 store.resolve_columns_buffering(row, &plan.rel_masks[ri], buffer)?;
             }
-            meter.charge(COSTS.value_decompress * slabs as i64);
+            meter
+                .charge(COSTS.value_decompress * slabs as i64 + COSTS.index_fetch * fetches as i64);
             let mut src = ScanSource::new(rows, node_count as i64);
             // The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
             // storage_row_read and before it is admitted to the join: a failing row never enters it.

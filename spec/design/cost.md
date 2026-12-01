@@ -68,7 +68,8 @@ The core seam units, all weight `1`:
 the aggregates path, the `value_compress`/`value_decompress` units — §3 "the compression
 units" — in the large-value codec paths, the `decimal_work` unit — §3 "`decimal_work`"
 — in the decimal arithmetic/comparison evaluations, the `gin_entry` unit — §3
-"GIN-bounded scan" — in the GIN index gather, the `collate` unit — §3 "`collate`" —
+"GIN-bounded scan" — in the GIN index gather, the `index_fetch` unit — §3 "`index_fetch`" — in
+every secondary-index table point fetch, the `collate` unit — §3 "`collate`" —
 in a collated comparison's sort-key build, and the `varlen_compare` unit — §3
 "`varlen_compare`" — in a text/bytea comparison's byte scan.) Most weights are uniform on
 purpose — phase 1 proved the seam reads cost from **data**; tuning the numbers later is a
@@ -676,8 +677,8 @@ The index-bounded scan accrues, in place of the full-scan block:
   vs. range).
 - **Per admitted entry, the row fetch**: `page_read` × the **table-tree** nodes overlapping
   the *point* bound of that entry's row storage key (the root→row descent), plus that row's
-  touched-column `value_decompress` slabs — i.e. each row fetch costs exactly what a PK point
-  lookup of that row costs.
+  touched-column `value_decompress` slabs, plus one **`index_fetch`** — i.e. each row fetch costs
+  what a PK point lookup of that row costs plus `index_fetch` (below).
 - **`storage_row_read` per fetched row**, and the residual filter / projection /
   `row_produced` unchanged. The WHERE stays the residual filter; the bound only narrows
   which rows are fetched.
@@ -739,8 +740,9 @@ A GIN-bounded scan accrues, in place of the full-scan block:
   posting list is long. The skip-scan's term ordering and leaf grouping read only the resident tree
   skeleton and are unmetered.
 - **Per candidate row** (post-combine, point-looked-up in storage-key order): `page_read` × the
-  table-tree nodes on its descent + its touched-column `value_decompress` slabs +
-  **`storage_row_read`** — each candidate fetch costs exactly a PK point lookup of that row.
+  table-tree nodes on its descent + its touched-column `value_decompress` slabs + one
+  **`index_fetch`** + **`storage_row_read`** — each candidate fetch costs a PK point lookup of that
+  row plus `index_fetch`.
 - **The residual filter** — the original `@>` / `&&` / `= ANY` / `=` predicate stays the residual
   WHERE filter, so one `operator_eval` per candidate — and **`row_produced`**, unchanged.
 
@@ -780,8 +782,8 @@ accrues:
   B-tree scan's per-node `page_read`;
 - **`gist_descent` × the INTERIOR nodes visited** — the per-node consistent-descent work the bare
   node count leaves implicit (weight 1, [schedule.toml](../cost/schedule.toml));
-- per **candidate** leaf hit, the table point-lookup's `page_read` + `storage_row_read` (+ its
-  touched-column chain/decompress units);
+- per **candidate** leaf hit, the table point-lookup's `page_read` + `index_fetch` +
+  `storage_row_read` (+ its touched-column chain/decompress units);
 - the residual `operator_eval` of the always-rechecked `&&`/`@>`/`=` per candidate, and `row_produced`
   per emitted row.
 
@@ -812,6 +814,34 @@ guard immediately. Thus the reported cost includes the actual potentially quadra
 index probe. **DDL cost:** `CREATE INDEX … USING gist` charges its build scan (`page_read` × the table
 node count + `storage_row_read` per row + the bounding-key work); an empty table charges 0,
 `DROP INDEX` charges 0.
+
+### `index_fetch` — a secondary-index hit's table point lookup
+
+A secondary B-tree, GIN, or GiST scan finds a candidate in the index and then locates the table row
+by a fresh root→leaf descent on its storage key. **`index_fetch`** (weight 32,
+[schedule.toml](../cost/schedule.toml)) fires **once per table row so fetched**, beside that
+descent's `page_read`s and the row's `storage_row_read`. It is charged at exactly the point the
+fetch's `page_read`s are: inside the scan's up-front block for an eager gather (B-tree bound, index
+key set, GIN, GiST, a join's index-nested-loop inner, an UPDATE/DELETE/MERGE target, a keyed
+referential action's child gather through a child index), or with each fetched row's point-lookup
+block on a streaming path (a LIMIT-pulled bound, the secondary-index `ORDER BY` walk). It does **not**
+fire for a PK bound, a PK interval set, a GIN/GiST full-scan fallback, a keys-only probe (the
+FK existence probe, UNIQUE/EXCLUDE checks — unmetered anyway), or a candidate a LIMIT never fetches.
+
+**Why a separate unit.** `page_read` and `storage_row_read` price a row read by a full or PK-range
+scan and a row point-fetched through an index almost alike (1 + its share of a leaf, versus 1 +
+`table_height`), but the wall-clock cost is not alike: a scan amortizes one leaf decode over every
+row of the leaf, while a fetch pays a whole descent — binary searches at every level and a leaf
+decode — for one row. Measured on a 1M-row table (Rust core, data resident), a fetched row cost
+about 1.1 µs against about 50 ns for a scanned-and-filtered row, so the estimator, which minimizes
+exactly the metered units ([estimator.md](estimator.md) §2), chose a secondary-index range up to
+~50% selectivity, 2–20× slower than the full scan it rejected. With `index_fetch` at 32, a
+`count(*)` range breaks even near 8% selectivity. The weight is the tuning knob
+(§2: a data-only change); it is not a wall-clock promise.
+
+A PK point lookup's own descent does **not** charge it — a PK probe, an `IN`-list of PK points, and a
+PK index-nested-loop inner still price their descent by `page_read` alone (a deliberate boundary:
+pricing those descents consistently would re-price every point lookup; it is a follow-on).
 
 ### `collate` — a non-`C` collation's per-code-point sort-key work
 
@@ -1258,9 +1288,9 @@ stable sort's tie-break. It engages when:
 
 - **Cost.** The index tree's `page_read` is charged up front as the **full block** (like the streaming
   PK scan — only the per-row work short-circuits). Each scanned entry then charges its table
-  point-lookup's `page_read`/`value_decompress` + one `storage_row_read`, with the `LIMIT` stopping
-  the walk once the window is filled — so `storage_row_read` and the point-lookup `page_read`s drop to
-  the rows actually looked up. `row_produced` and projection `operator_eval`s accrue per produced row.
+  point-lookup's `page_read`/`value_decompress` + one `index_fetch` + one `storage_row_read`, with the
+  `LIMIT` stopping the walk once the window is filled — so `storage_row_read`, `index_fetch`, and the
+  point-lookup `page_read`s drop to the rows actually looked up. `row_produced` and projection `operator_eval`s accrue per produced row.
   The rows match the eager sort exactly. `query/order_by_index_scan.test` pins the top-N, the residual
   filter, the OFFSET, and the no-`LIMIT` / non-indexed-column contrasts that keep the eager sort.
 
@@ -1850,7 +1880,8 @@ pins both paths and the ceiling cross-core.
 Generated `CASCADE` / `SET NULL` / `SET DEFAULT` statements gather their target rows through the
 same reverse path, as a **keyed target** ([constraints.md](constraints.md) §6.6/§6.11). With a
 usable child key, each distinct parent tuple charges its probe range's bounded-scan block: the
-PK-bounded block, or the index-bounded block including each admitted row's point lookup. Without
+PK-bounded block, or the index-bounded block including each admitted row's point lookup and its
+`index_fetch`. Without
 one, the gather charges the child's ordinary full-scan block. Then each gathered row charges one
 `storage_row_read`. The parent-tuple membership test and the `ON UPDATE CASCADE` old→new lookup are
 unmetered set membership, so an action over N parents no longer accrues the N-way OR and N-arm

@@ -871,4 +871,6 @@ pub(crate) struct MutationScanBatch {
     pub(crate) entries: Vec<(Vec<u8>, Row)>,
     pub(crate) pages: usize,
     pub(crate) slabs: usize,
+    /// Table rows point-fetched after a secondary-index hit (cost.md §3 "index_fetch").
+    pub(crate) fetches: usize,
 }

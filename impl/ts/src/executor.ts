@@ -306,6 +306,7 @@ import {
   UNIT_GENERATED_ROW,
   UNIT_HASH_BUILD,
   UNIT_HASH_PROBE,
+  UNIT_INDEX_FETCH,
   UNIT_OPERATOR_EVAL,
   UNIT_PAGE_READ,
   UNIT_ROW_PRODUCED,
@@ -5257,6 +5258,7 @@ export class Engine {
       if (reduction > plan.root.units[UNIT_PAGE_READ]!)
         reduction = plan.root.units[UNIT_PAGE_READ]!;
       plan.root.units[UNIT_PAGE_READ] = plan.root.units[UNIT_PAGE_READ]! - reduction;
+      if (plan.root.units[UNIT_INDEX_FETCH]! > cap) plan.root.units[UNIT_INDEX_FETCH] = cap;
     } else if (sp.phys.indexOrder !== null && bound === null) {
       const index = this.estimatorIndexStore(rel.db, sp.phys.indexOrder.nameKey);
       const indexPages = estimatorClampPages(
@@ -5268,6 +5270,7 @@ export class Engine {
         indexPages,
         saturatingEstimateMultiply(cap, height),
       );
+      plan.root.units[UNIT_INDEX_FETCH] = cap;
     } else {
       const pages = estimatorClampPages(cap, BigInt(store.nodeCount()), height);
       if (pages < plan.root.units[UNIT_PAGE_READ]!) plan.root.units[UNIT_PAGE_READ] = pages;
@@ -5669,6 +5672,7 @@ export class Engine {
         BigInt(indexStore.nodeCount()),
         saturatingEstimateMultiply(estimate.rows, BigInt(tableStore.height())),
       );
+      estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
     }
     // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
     // logical selectivity applies once to the relation's logical population; the delivered rows
@@ -11579,7 +11583,7 @@ export class Engine {
     const path = fkChooseReversePath(snap, t.fk, child, t.parent);
     if (path === null) {
       const r = yield* store.scanWithUnitsSteps(mask);
-      return { entries: r.entries, pages: r.pages, slabs: r.slabs, empty: false };
+      return { entries: r.entries, pages: r.pages, slabs: r.slabs, fetches: 0, empty: false };
     }
     const suffix: KeySlot[] = [];
     if (path.index !== null) {
@@ -11596,7 +11600,7 @@ export class Engine {
         }
       }
     }
-    const out: MutationScanBatch = { entries: [], pages: 0, slabs: 0, empty: false };
+    const out: MutationScanBatch = { entries: [], pages: 0, slabs: 0, fetches: 0, empty: false };
     const seen = new Set<string>();
     for (const tuple of t.tuples) {
       if (shouldCooperate()) yield COOPERATE;
@@ -11606,7 +11610,7 @@ export class Engine {
       const bound = uniqueProbeBound(prefix);
       const r =
         path.index === null
-          ? yield* store.rangeScanWithUnitsSteps(bound, mask)
+          ? { ...(yield* store.rangeScanWithUnitsSteps(bound, mask)), fetches: 0 }
           : yield* indexStoreBoundEntriesSteps(
               snap.indexStore(path.index),
               store,
@@ -11617,6 +11621,7 @@ export class Engine {
             );
       out.pages += r.pages;
       out.slabs += r.slabs;
+      out.fetches += r.fetches;
       for (const e of r.entries) {
         if (shouldCooperate()) yield COOPERATE;
 
@@ -12584,7 +12589,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): { rows: Row[]; pages: number; slabs: number } {
+  ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.indexBoundRowsSteps(tableName, ib, params, outer, mask, left));
   }
 
@@ -12595,9 +12600,14 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): Steps<{ rows: Row[]; pages: number; slabs: number }> {
+  ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
     const r = yield* this.indexBoundEntriesSteps(tableName, ib, params, outer, mask, left);
-    return { rows: r.entries.map((e) => e.row), pages: r.pages, slabs: r.slabs };
+    return {
+      rows: r.entries.map((e) => e.row),
+      pages: r.pages,
+      slabs: r.slabs,
+      fetches: r.fetches,
+    };
   }
 
   // Key-preserving form of indexBoundRows. SELECT discards the keys; mutations retain them.
@@ -12608,7 +12618,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.indexBoundEntriesSteps(tableName, ib, params, outer, mask, left));
   }
 
@@ -12619,9 +12629,9 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const built = buildIndexBound(ib, params, outer, left);
-    if (built === null) return { entries: [], pages: 0, slabs: 0 };
+    if (built === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     return yield* this.indexScanBoundEntriesSteps(
       tableName,
       ib.nameKey,
@@ -12646,7 +12656,7 @@ export class Engine {
     b: KeyBound,
     prefixByteLen: number,
     mask: boolean[],
-  ): { rows: Row[]; pages: number; slabs: number } {
+  ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.indexScanBoundSteps(tableName, nameKey, suffix, b, prefixByteLen, mask));
   }
 
@@ -12657,7 +12667,7 @@ export class Engine {
     b: KeyBound,
     prefixByteLen: number,
     mask: boolean[],
-  ): Steps<{ rows: Row[]; pages: number; slabs: number }> {
+  ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
     const r = yield* this.indexScanBoundEntriesSteps(
       tableName,
       nameKey,
@@ -12666,7 +12676,12 @@ export class Engine {
       prefixByteLen,
       mask,
     );
-    return { rows: r.entries.map((e) => e.row), pages: r.pages, slabs: r.slabs };
+    return {
+      rows: r.entries.map((e) => e.row),
+      pages: r.pages,
+      slabs: r.slabs,
+      fetches: r.fetches,
+    };
   }
 
   // Key-preserving core of the ordered-index gather. Candidate order and units are unchanged.
@@ -12677,7 +12692,7 @@ export class Engine {
     b: KeyBound,
     prefixByteLen: number,
     mask: boolean[],
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
       this.indexScanBoundEntriesSteps(tableName, nameKey, suffix, b, prefixByteLen, mask),
     );
@@ -12690,7 +12705,7 @@ export class Engine {
     b: KeyBound,
     prefixByteLen: number,
     mask: boolean[],
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     return yield* indexStoreBoundEntriesSteps(
       this.lkpIndexStore(nameKey),
       this.lkpStore(tableName),
@@ -12710,7 +12725,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.pkKeySetRowsSteps(store, ks, params, outer, mask, left));
   }
 
@@ -12721,7 +12736,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const entries: Entry[] = [];
     let pages = 0;
     let slabs = 0;
@@ -12735,7 +12750,7 @@ export class Engine {
       pages += u.pages;
       slabs += u.slabs;
     }
-    return { entries, pages, slabs };
+    return { entries, pages, slabs, fetches: 0 };
   }
 
   // Map canonical logical intervals into the secondary index's present-value key space. Each
@@ -12747,7 +12762,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): { rows: Row[]; pages: number; slabs: number } {
+  ): { rows: Row[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.indexKeySetRowsSteps(tableName, ks, params, outer, mask, left));
   }
 
@@ -12758,9 +12773,14 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): Steps<{ rows: Row[]; pages: number; slabs: number }> {
+  ): Steps<{ rows: Row[]; pages: number; slabs: number; fetches: number }> {
     const r = yield* this.indexKeySetEntriesSteps(tableName, ks, params, outer, mask, left);
-    return { rows: r.entries.map((e) => e.row), pages: r.pages, slabs: r.slabs };
+    return {
+      rows: r.entries.map((e) => e.row),
+      pages: r.pages,
+      slabs: r.slabs,
+      fetches: r.fetches,
+    };
   }
 
   indexKeySetEntries(
@@ -12770,7 +12790,7 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(this.indexKeySetEntriesSteps(tableName, ks, params, outer, mask, left));
   }
 
@@ -12781,10 +12801,11 @@ export class Engine {
     outer: Row[],
     mask: boolean[],
     left: Row,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const entries: Entry[] = [];
     let pages = 0;
     let slabs = 0;
+    let fetches = 0;
     for (const probe of indexKeySetProbes(ks, params, outer, left)) {
       if (shouldCooperate()) yield COOPERATE;
 
@@ -12802,8 +12823,9 @@ export class Engine {
       }
       pages += r.pages;
       slabs += r.slabs;
+      fetches += r.fetches;
     }
-    return { entries, pages, slabs };
+    return { entries, pages, slabs, fetches };
   }
 
   // Execute a planned UPDATE/DELETE access path into the normalized keyed-row batch. A bound reading a
@@ -12833,18 +12855,18 @@ export class Engine {
     mask: boolean[],
   ): Steps<MutationScanBatch> {
     // A WHERE contradiction (planner.md §3.1) reads no page and no row, and so charges nothing.
-    if (plan.contradiction) return { entries: [], pages: 0, slabs: 0, empty: true };
+    if (plan.contradiction) return { entries: [], pages: 0, slabs: 0, fetches: 0, empty: true };
     const store = this.lkpStoreScoped(plan.db, tableName);
     const b = plan.bound;
     if (b === null) {
       const r = yield* store.scanWithUnitsSteps(mask);
-      return { entries: r.entries, pages: r.pages, slabs: r.slabs, empty: false };
+      return { entries: r.entries, pages: r.pages, slabs: r.slabs, fetches: 0, empty: false };
     }
     switch (b.kind) {
       case "pk": {
         const r = yield* scanEntriesSteps(store, b.pk, params, mask, env.outer);
-        if (r.entries === null) return { entries: [], pages: 0, slabs: 0, empty: true };
-        return { entries: r.entries, pages: r.overlap, slabs: r.slabs, empty: false };
+        if (r.entries === null) return { entries: [], pages: 0, slabs: 0, fetches: 0, empty: true };
+        return { entries: r.entries, pages: r.overlap, slabs: r.slabs, fetches: 0, empty: false };
       }
       case "index": {
         const r = yield* this.indexBoundEntriesSteps(
@@ -12914,7 +12936,7 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
       this.ginBoundRowsSteps(tableName, gb, query, queryRow, env, meter, mask, keysOnly),
     );
@@ -12929,9 +12951,9 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const store = this.lkpStore(tableName);
-    if (query === null) return { entries: [], pages: 0, slabs: 0 };
+    if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     // Extract the query's terms (extract_query_terms) — a pure planning step, NOT metered (cost.md
     // §3): evaluate Q on a scratch meter. queryRow is empty for a constant bound and the combined
     // left row for a sibling INL. A disjunctive bound's query is its OR node (gin.md §6.3): every
@@ -12953,7 +12975,7 @@ export class Engine {
         // residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes the whole
         // disjunction fall back.
         const u = yield* store.scanWithUnitsSteps(mask);
-        return { entries: u.entries, pages: u.pages, slabs: u.slabs };
+        return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
       }
       const tree =
         extracted.kind === "tree"
@@ -12986,6 +13008,7 @@ export class Engine {
     let pages = gather.pages;
 
     let slabs = 0;
+    let fetches = 0;
     const entries: Entry[] = [];
     for (const key of cand) {
       if (shouldCooperate()) yield COOPERATE;
@@ -12996,11 +13019,12 @@ export class Engine {
       const u = yield* store.getWithUnitsSteps(key, mask);
       pages += u.pages;
       slabs += u.slabs;
+      fetches++;
       if (u.row === undefined)
         throw engineError("data_corrupted", "a GIN entry references a stored row");
       entries.push({ key, row: u.row });
     }
-    return { entries, pages, slabs };
+    return { entries, pages, slabs, fetches };
   }
 
   // gistBoundRows gathers a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
@@ -13021,7 +13045,7 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): { entries: Entry[]; pages: number; slabs: number } {
+  ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
       this.gistBoundRowsSteps(tableName, gb, query, queryRow, env, meter, mask, keysOnly),
     );
@@ -13036,9 +13060,9 @@ export class Engine {
     meter: Meter,
     mask: boolean[],
     keysOnly = false,
-  ): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const store = this.lkpStore(tableName);
-    if (query === null) return { entries: [], pages: 0, slabs: 0 };
+    if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered.
     const qv = yield* evalExprSteps(query, queryRow, env, env.exec.session.scratchMeter());
     // Form the resident-tree search query from the constant, handling strategy-specific degenerate
@@ -13046,19 +13070,19 @@ export class Engine {
     let gq: GistQuery;
     if (gb.strategy === "equal") {
       // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
-      if (qv.kind === "null") return { entries: [], pages: 0, slabs: 0 };
+      if (qv.kind === "null") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
       gq = { skey: encodeKeyValue(gb.scalarType!, qv, null) };
     } else {
-      if (qv.kind !== "range") return { entries: [], pages: 0, slabs: 0 }; // NULL/non-range never TRUE
+      if (qv.kind !== "range") return { entries: [], pages: 0, slabs: 0, fetches: 0 }; // NULL/non-range never TRUE
       if (qv.empty) {
         if (gb.strategy === "contains") {
           // col @> 'empty' is TRUE for every row, but an empty bound is absorbed by the union, so it
           // is invisible to the overlap-descend (a false-negative trap, gist.md §5). Fall back to the
           // full scan; the residual @> keeps every row.
           const u = yield* store.scanWithUnitsSteps(mask);
-          return { entries: u.entries, pages: u.pages, slabs: u.slabs };
+          return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
         }
-        return { entries: [], pages: 0, slabs: 0 }; // col && 'empty' overlaps nothing
+        return { entries: [], pages: 0, slabs: 0, fetches: 0 }; // col && 'empty' overlaps nothing
       }
       gq = { rng: qv };
     }
@@ -13081,6 +13105,7 @@ export class Engine {
       if (deduped.length === 0 || cmpBytes(deduped[deduped.length - 1]!, k) !== 0) deduped.push(k);
     }
     let slabs = 0;
+    let fetches = 0;
     const entries: Entry[] = [];
     for (const key of deduped) {
       if (shouldCooperate()) yield COOPERATE;
@@ -13091,11 +13116,12 @@ export class Engine {
       const u = yield* store.getWithUnitsSteps(key, mask);
       pages += u.pages;
       slabs += u.slabs;
+      fetches++;
       if (u.row === undefined)
         throw engineError("data_corrupted", "a GiST entry references a stored row");
       entries.push({ key, row: u.row });
     }
-    return { entries, pages, slabs };
+    return { entries, pages, slabs, fetches };
   }
 
   // executeInsert runs an INSERT whose rows come from a VALUES list or a SELECT (grammar.md
@@ -16679,7 +16705,9 @@ export class Engine {
       return dmlOutcome(ret?.names ?? null, ret?.types ?? null, null, 0, meter.accrued); // empty bound
     }
     const blockCost =
-      COSTS.pageRead * BigInt(scan.pages) + COSTS.valueDecompress * BigInt(scan.slabs);
+      COSTS.pageRead * BigInt(scan.pages) +
+      COSTS.valueDecompress * BigInt(scan.slabs) +
+      COSTS.indexFetch * BigInt(scan.fetches);
     meter.charge(blockCost);
     scanActual += blockCost;
     let filterActual = scanActual;
@@ -17142,7 +17170,9 @@ export class Engine {
       return dmlOutcome(ret?.names ?? null, ret?.types ?? null, null, 0, meter.accrued); // empty bound
     }
     const blockCost =
-      COSTS.pageRead * BigInt(scan.pages) + COSTS.valueDecompress * BigInt(scan.slabs);
+      COSTS.pageRead * BigInt(scan.pages) +
+      COSTS.valueDecompress * BigInt(scan.slabs) +
+      COSTS.indexFetch * BigInt(scan.fetches);
     meter.charge(blockCost);
     scanActual += blockCost;
     let filterActual = scanActual;
@@ -18217,7 +18247,9 @@ export class Engine {
           mask,
         );
         meter.charge(
-          COSTS.pageRead * BigInt(batch.pages) + COSTS.valueDecompress * BigInt(batch.slabs),
+          COSTS.pageRead * BigInt(batch.pages) +
+            COSTS.valueDecompress * BigInt(batch.slabs) +
+            COSTS.indexFetch * BigInt(batch.fetches),
         );
         const targets: Candidate[] = [];
         for (const e of batch.entries) {
@@ -18263,7 +18295,9 @@ export class Engine {
             mask,
           );
           meter.charge(
-            COSTS.pageRead * BigInt(batch.pages) + COSTS.valueDecompress * BigInt(batch.slabs),
+            COSTS.pageRead * BigInt(batch.pages) +
+              COSTS.valueDecompress * BigInt(batch.slabs) +
+              COSTS.indexFetch * BigInt(batch.fetches),
           );
           probeActual += meter.accrued - probeBefore;
           loopActual += meter.accrued - probeBefore;
@@ -18338,7 +18372,9 @@ export class Engine {
           mask,
         );
         meter.charge(
-          COSTS.pageRead * BigInt(batch.pages) + COSTS.valueDecompress * BigInt(batch.slabs),
+          COSTS.pageRead * BigInt(batch.pages) +
+            COSTS.valueDecompress * BigInt(batch.slabs) +
+            COSTS.indexFetch * BigInt(batch.fetches),
         );
         let scanActual = meter.accrued - scanBefore;
         for (const e of batch.entries) {
@@ -25580,7 +25616,9 @@ export class Engine {
             if (u.row === undefined)
               throw engineError("data_corrupted", "an index entry references a stored row");
             meter.charge(
-              COSTS.pageRead * BigInt(u.pages) + COSTS.valueDecompress * BigInt(u.slabs),
+              COSTS.pageRead * BigInt(u.pages) +
+                COSTS.valueDecompress * BigInt(u.slabs) +
+                COSTS.indexFetch,
             );
             more = yield* processRow(u.row, true, -1);
             return more;
@@ -25653,7 +25691,9 @@ export class Engine {
               if (u.row === undefined)
                 throw engineError("data_corrupted", "an opclass entry references a stored row");
               meter.charge(
-                COSTS.pageRead * BigInt(u.pages) + COSTS.valueDecompress * BigInt(u.slabs),
+                COSTS.pageRead * BigInt(u.pages) +
+                  COSTS.valueDecompress * BigInt(u.slabs) +
+                  COSTS.indexFetch,
               );
               row = u.row;
             }
@@ -25904,6 +25944,7 @@ export class Engine {
           meter.charge(
             COSTS.pageRead * BigInt(u.pages) +
               COSTS.valueDecompress * BigInt(u.slabs) +
+              COSTS.indexFetch +
               COSTS.storageRowRead,
           );
           const row = yield* store.resolveColumnsSteps(u.row, plan.relMasks[0]!);
@@ -26771,6 +26812,7 @@ export class Engine {
     let rows: Row[];
     let nodeCount: number;
     let slabs = 0;
+    let fetches = 0; // table rows point-fetched after a secondary-index hit (cost.md §3 "index_fetch")
     // An index-nested-loop bound (per-outer-row seek) takes precedence over the once-materialized bound
     // and resolves its sibling source from the current left row (cost.md §3 "JOIN"); else the
     // once-materialized relBounds.
@@ -26813,6 +26855,7 @@ export class Engine {
       rows = r.rows;
       nodeCount = r.pages;
       slabs = r.slabs;
+      fetches = r.fetches;
     } else if (relBound !== null && relBound.kind === "gin") {
       let m: { strategy: GinStrategy; query: RExpr } | null = null;
       if (inl) {
@@ -26845,6 +26888,7 @@ export class Engine {
       rows = r.entries.map((e) => e.row);
       nodeCount = r.pages;
       slabs = r.slabs;
+      fetches = r.fetches;
     } else if (relBound !== null && relBound.kind === "gist") {
       let q: RExpr | null = null;
       if (inl) {
@@ -26874,6 +26918,7 @@ export class Engine {
       rows = r.entries.map((e) => e.row);
       nodeCount = r.pages;
       slabs = r.slabs;
+      fetches = r.fetches;
     } else if (relBound !== null && relBound.kind === "pk") {
       const b = buildKeyBound(relBound.pk, params, outer, left);
       if (b === null) {
@@ -26915,6 +26960,7 @@ export class Engine {
       rows = r.rows;
       nodeCount = r.pages;
       slabs = r.slabs;
+      fetches = r.fetches;
     } else {
       // Read-only full-scan SELECT feed: reconstruct only the touched columns (Track A1).
       const u = yield* store.scanWithUnitsSteps(plan.relMasks[ri]!);
@@ -26929,7 +26975,7 @@ export class Engine {
       if (shouldCooperate()) yield COOPERATE;
       rows[i] = yield* store.resolveColumnsBufferingSteps(rows[i]!, plan.relMasks[ri]!, buffer);
     }
-    meter.charge(COSTS.valueDecompress * BigInt(slabs));
+    meter.charge(COSTS.valueDecompress * BigInt(slabs) + COSTS.indexFetch * BigInt(fetches));
     // The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
     // storage_row_read and before it is admitted to the join: a failing row never enters it.
     const pushed = pushedFilter(plan, ri).local;
@@ -30687,6 +30733,8 @@ export type MutationScanBatch = {
   entries: Entry[];
   pages: number;
   slabs: number;
+  // Table rows point-fetched after a secondary-index hit (cost.md §3 "index_fetch").
+  fetches: number;
   empty: boolean;
 };
 
@@ -36790,7 +36838,7 @@ function indexStoreBoundEntries(
   b: KeyBound,
   prefixByteLen: number,
   mask: boolean[],
-): { entries: Entry[]; pages: number; slabs: number } {
+): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
   return runSync(indexStoreBoundEntriesSteps(istore, store, suffix, b, prefixByteLen, mask));
 }
 
@@ -36801,12 +36849,13 @@ function* indexStoreBoundEntriesSteps(
   b: KeyBound,
   prefixByteLen: number,
   mask: boolean[],
-): Steps<{ entries: Entry[]; pages: number; slabs: number }> {
+): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
   // The index store has no payload columns, so its mask is empty and its fused scan
   // contributes only the index-tree page_read count (no spill/compress units).
   const iscan = yield* istore.rangeScanWithUnitsSteps(b, []);
   let pages = iscan.pages;
   let slabs = 0;
+  let fetches = 0;
   const rows: Entry[] = [];
   for (const e of iscan.entries) {
     if (shouldCooperate()) yield COOPERATE;
@@ -36819,11 +36868,12 @@ function* indexStoreBoundEntriesSteps(
     const u = yield* store.getWithUnitsSteps(rowKey, mask);
     pages += u.pages;
     slabs += u.slabs;
+    fetches++;
     if (u.row === undefined)
       throw engineError("data_corrupted", "an index entry references a stored row");
     rows.push({ key: rowKey, row: u.row });
   }
-  return { entries: rows, pages, slabs };
+  return { entries: rows, pages, slabs, fetches };
 }
 
 // uniqueProbeBound is the half-open byte range [prefix, byte-successor(prefix)) — every

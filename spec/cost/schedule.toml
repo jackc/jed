@@ -447,3 +447,20 @@ event  = "one logical payload byte of a grouping, dedup, or partition key value,
 # checked, guarded after each key. NULL and fixed-width values measure 0. Hashing reads each key once,
 # so this is the work; probes and collision checks stay unmetered. A hash join keeps hash_build /
 # hash_probe instead. Charged once per logical row, so spill does not change it.
+
+[[unit]]
+id     = "index_fetch"
+weight = 32
+event  = "one table row point-looked-up by its storage key after a secondary B-tree, GIN, or GiST index admitted it"
+# ../design/cost.md §3 "index_fetch". A secondary-index candidate is located in the index, then the
+# table row is found by a fresh root-to-leaf descent on its storage key. `page_read` already counts
+# that descent's nodes, but a scan's `page_read` is amortized over every row of the page while a
+# point fetch pays a whole descent (binary searches and a leaf decode) for one row: measured at
+# P6a-scale (1M rows) a fetched row costs about as much wall time as 20-50 scanned-and-filtered rows,
+# where `page_read` + `storage_row_read` alone price it as about 2. Without this unit the estimator
+# (which minimizes exactly these units, ../design/estimator.md §2) chose a secondary-index range up
+# to ~50% selectivity, several times slower than the full scan. Charged once per fetched row, as
+# part of the scan's point-lookup block, at the same point in every core: the eager gather's block,
+# or the streaming fetch's per-row block. A PK lookup or PK interval set fires no fetch: it reads the
+# row where its own descent lands. The weight is the one tuning knob; 32 puts a count(*) range's
+# break-even near 8% selectivity.

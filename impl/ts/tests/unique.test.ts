@@ -267,8 +267,8 @@ test("costs are unchanged by unique", () => {
   // INSERT ... VALUES stays zero-cost — the probe is unmetered.
   assert.equal(cost(db, "INSERT INTO t VALUES (21, 9, 21)"), 0n);
   // The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
-  // lookup + 1 row + 1 filter eval + 1 produced = 5.
-  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 5n);
+  // lookup + 1 row + 1 filter eval + 1 produced = 5, plus one index_fetch (32) = 37.
+  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 37n);
 });
 
 // The v6 round-trip: the unique flag survives serialize -> load (and the reloaded

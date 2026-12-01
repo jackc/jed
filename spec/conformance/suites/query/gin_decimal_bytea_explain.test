@@ -26,6 +26,11 @@ INSERT INTO t VALUES
   (4, '{}', '{}', NULL),
   (5, NULL, NULL, '{5}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM t WHERE d @> '{1.500}'::decimal[]
 ----

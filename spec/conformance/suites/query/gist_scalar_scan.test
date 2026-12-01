@@ -36,12 +36,17 @@ INSERT INTO t VALUES
   (8, 50),
   (9, NULL)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # --- `=` gather: rows whose room equals the query value (duplicates all returned) ----------------
 # The `# cost:` assertions PIN that the GiST bound (not a full scan) is taken: page_read per R-tree
 # node visited + gist_descent per interior node + per-candidate point lookup (page_read +
-# storage_row_read) + residual operator_eval + row_produced (gist.md §6 / cost.md §3). Cross-core
+# storage_row_read + index_fetch) + residual operator_eval + row_produced (gist.md §6 / cost.md §3). Cross-core
 # identical (CLAUDE.md §8).
-# cost: 15
+# cost: 111
 query I nosort
 SELECT id FROM t WHERE room = 10 ORDER BY id
 ----
@@ -49,7 +54,7 @@ SELECT id FROM t WHERE room = 10 ORDER BY id
 3
 7
 
-# cost: 12
+# cost: 76
 query I nosort
 SELECT id FROM t WHERE room = 20 ORDER BY id
 ----

@@ -6915,6 +6915,13 @@ mod expr_index_tests {
             "INSERT INTO t VALUES (1, 2, 3), (2, 4, 6), (3, 5, 5)",
         )
         .unwrap();
+        // Filler (a+b ≥ 200) so the index bound's point fetches beat a full scan
+        // (cost.md §3 "index_fetch"); a three-row table full-scans.
+        execute(
+            &mut db,
+            "INSERT INTO t SELECT g, g, g FROM generate_series(100, 160) AS g",
+        )
+        .unwrap();
         // The access-predicate bound names the auto-named expression index (a+b → `t_expr_idx`).
         // The EXPLAIN plan's `detail` column (r[2]) carries "Index bound: using <name>".
         let plan = match execute(&mut db, "EXPLAIN SELECT id FROM t WHERE a + b = 10").unwrap() {
@@ -7040,6 +7047,13 @@ mod partial_index_tests {
         execute(
             &mut db,
             "INSERT INTO pt VALUES (1,'active',10),(2,'inactive',10),(3,'active',30)",
+        )
+        .unwrap();
+        // Filler (amt ≥ 100) so the index bound's point fetches beat a full scan
+        // (cost.md §3 "index_fetch"); a three-row table full-scans.
+        execute(
+            &mut db,
+            "INSERT INTO pt SELECT g, 'active', g FROM generate_series(100, 160) AS g",
         )
         .unwrap();
         execute(

@@ -1267,7 +1267,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if !ok {
 				return false, newError(DataCorrupted, "an index entry references a stored row")
 			}
-			meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
+			meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch)
 			keepGoing, err = visitRow(row, true, -1)
 			return keepGoing, err
 		})
@@ -1332,7 +1332,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if plan.filter != nil {
 				query = ginBoundQuery(plan.filter, sb.gin)
 			}
-			entries, pages, slabs, err = db.ginBoundRows(plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
+			entries, pages, slabs, _, err = db.ginBoundRows(plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
 		} else {
 			var query *rExpr
 			if plan.filter != nil {
@@ -1340,7 +1340,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					query = q
 				}
 			}
-			entries, pages, slabs, err = db.gistBoundRows(plan.rels[0].tableName, sb.gist, query, nil, env, meter, plan.relMasks[0], true)
+			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].tableName, sb.gist, query, nil, env, meter, plan.relMasks[0], true)
 		}
 		if err != nil {
 			return selectResult{}, err
@@ -1369,7 +1369,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 					if !ok {
 						return selectResult{}, newError(DataCorrupted, "an opclass entry references a stored row")
 					}
-					meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl))
+					meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch)
 				}
 				more, err := visitRow(row, true, -1)
 				if err != nil {
@@ -1556,7 +1556,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 			if !ok {
 				return false, newError(DataCorrupted, "an index entry references a stored row")
 			}
-			meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.StorageRowRead)
+			meter.Charge(costs.PageRead*int64(n) + costs.ValueDecompress*int64(sl) + costs.IndexFetch + costs.StorageRowRead)
 			row, err = store.resolveColumns(row, plan.relMasks[0])
 			if err != nil {
 				return false, err
@@ -2417,10 +2417,10 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		inlFilters = append(inlFilters, plan.filter)
 	}
 	var rows []storedRow
-	var nodeCount, slabs int
+	var nodeCount, slabs, fetches int
 	if sb != nil && sb.index != nil {
 		var err error
-		if rows, nodeCount, slabs, err = db.indexBoundRows(rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
+		if rows, nodeCount, slabs, fetches, err = db.indexBoundRows(rel.tableName, sb.index, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}
 	} else if sb != nil && sb.gin != nil {
@@ -2437,7 +2437,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		} else if access := plan.accessPredicate(); access != nil {
 			query = ginBoundQuery(access, sb.gin)
 		}
-		entries, pages, sl, err := db.ginBoundRows(rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.ginBoundRows(rel.tableName, sb.gin, query, left, env, meter, plan.relMasks[ri], false)
 		if err != nil {
 			return nil, err
 		}
@@ -2446,7 +2446,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		for i := range entries {
 			rows[i] = entries[i].Row
 		}
-		nodeCount, slabs = pages, sl
+		nodeCount, slabs, fetches = pages, sl, f
 	} else if sb != nil && sb.gist != nil {
 		// Re-find Q using the same operand class as planning. GiST remains always-recheck.
 		var query *rExpr
@@ -2469,7 +2469,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 				query = q
 			}
 		}
-		entries, pages, sl, err := db.gistBoundRows(rel.tableName, sb.gist, query, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.gistBoundRows(rel.tableName, sb.gist, query, left, env, meter, plan.relMasks[ri], false)
 		if err != nil {
 			return nil, err
 		}
@@ -2477,7 +2477,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		for i := range entries {
 			rows[i] = entries[i].Row
 		}
-		nodeCount, slabs = pages, sl
+		nodeCount, slabs, fetches = pages, sl, f
 	} else if sb != nil && sb.pk != nil {
 		b, empty := db.buildKeyBound(sb.pk, params, outer, left)
 		if !empty {
@@ -2506,7 +2506,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 	} else if sb != nil && sb.indexSet != nil {
 		// Merged secondary-index point-set (cost.md §3 "OR / IN-list").
 		var err error
-		if rows, nodeCount, slabs, err = db.indexKeySetRows(rel.tableName, sb.indexSet, params, outer, plan.relMasks[ri], left); err != nil {
+		if rows, nodeCount, slabs, fetches, err = db.indexKeySetRows(rel.tableName, sb.indexSet, params, outer, plan.relMasks[ri], left); err != nil {
 			return nil, err
 		}
 	} else {
@@ -2529,7 +2529,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			return nil, err
 		}
 	}
-	meter.Charge(costs.ValueDecompress * int64(slabs))
+	meter.Charge(costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 	src := &scanSource{rows: rows, nodeCount: nodeCount}
 	// The relation's pushed WHERE conjuncts (planner.md §3.2) run on each admitted row, after its
 	// storage_row_read and before it is admitted to the join: a failing row never enters it.

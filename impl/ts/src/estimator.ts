@@ -9,6 +9,7 @@ import {
   MAX_ESTIMATE,
   UNIT_GIN_ENTRY,
   UNIT_GIST_DESCENT,
+  UNIT_INDEX_FETCH,
   UNIT_OPERATOR_EVAL,
   UNIT_PAGE_READ,
   UNIT_ROW_PRODUCED,
@@ -239,6 +240,7 @@ export function estimateCandidate(input: CandidateEstimateInputs): CandidateEsti
       units[UNIT_PAGE_READ]!,
       saturatingEstimateMultiply(scanRows, clampEstimate(input.tableHeight)),
     );
+    units[UNIT_INDEX_FETCH] = scanRows;
   }
   units[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
     scanRows,

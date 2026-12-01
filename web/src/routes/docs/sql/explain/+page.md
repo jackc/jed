@@ -29,8 +29,11 @@ INSERT INTO region VALUES
 
 	const fullScan = `EXPLAIN SELECT name FROM city ORDER BY name LIMIT 2;`;
 	const pkBound = `EXPLAIN SELECT name FROM city WHERE id = 3;`;
-	const indexBound = `EXPLAIN SELECT name FROM city WHERE region = 1;`;
-	const indexRange = `EXPLAIN SELECT name FROM city WHERE region > 1;`;
+	const ticketSeed = `CREATE TABLE ticket (id i32 PRIMARY KEY, region i32 NOT NULL);
+INSERT INTO ticket SELECT g, g % 100 FROM generate_series(1, 2000) AS g;
+CREATE INDEX ticket_region ON ticket (region);`;
+	const indexBound = `EXPLAIN SELECT id FROM ticket WHERE region = 1;`;
+	const indexRange = `EXPLAIN SELECT id FROM ticket WHERE region > 1;`;
 	const pointSet = `EXPLAIN SELECT name FROM city WHERE id IN (1, 3, 5);`;
 	const anyPointSet = `EXPLAIN SELECT name FROM city WHERE id = ANY(ARRAY[1, 3, 5]);`;
 	const stockSeed = `CREATE TABLE stock (
@@ -165,16 +168,19 @@ on the next member; a predicate on only a non-leading member remains a full scan
 ## A secondary-index bound
 
 An applicable predicate on an indexed non-key column contributes an index candidate. When its
-estimate wins, EXPLAIN shows `Index bound: using <index>`. An **equality** (`region = 1`) is normally
-selective enough to seek the matching entries:
+estimate wins, EXPLAIN shows `Index bound: using <index>`. Every row the index admits then needs its
+own lookup in the table, which costs far more than reading the next row of a scan, so an index pays
+off only when it admits a small share of a table that is not tiny. On this 2,000-row table an
+**equality** (`region = 1`) is selective enough to seek the matching entries:
 
-<LiveSql demo="indexBound" seed={seed} query={indexBound} rows={8} />
+<LiveSql demo="indexBound" seed={ticketSeed} query={indexBound} rows={8} />
 
-A **range** on an indexed column (`region > 1`, `<`, `<=`, `>=`, `BETWEEN`) is also a candidate, but
-a broad secondary-index range can cost more than reading the table once because every admitted index
-entry needs a table point fetch. This tiny-table example therefore chooses the full scan:
+A **range** on an indexed column (`region > 1`, `<`, `<=`, `>=`, `BETWEEN`) is also a candidate. Without
+[statistics](../statistics/), a one-sided range is assumed to admit a third of the table, and a
+third of the rows fetched one by one costs more than reading the table once, so this example chooses
+the full scan:
 
-<LiveSql demo="indexRange" seed={seed} query={indexRange} rows={8} />
+<LiveSql demo="indexRange" seed={ticketSeed} query={indexRange} rows={8} />
 
 On a **composite** index over `(a, b, …)` the candidate bound extends to a **multi-column prefix**: an equality
 on the leading columns, optionally followed by a range on the next (`a = 1 AND b > 3`). The `WHERE`
@@ -318,15 +324,16 @@ join, shown as `filter:conjuncts=N` on its node.)
 <LiveSql demo="derivedPushdown" seed={seed} query={derivedPushdown} rows={4} />
 
 A grouped subquery takes the condition too when it only compares **grouping columns**: it then decides
-which whole groups exist, so it runs before the grouping — here it bounds the `city_region` index under
-the `Aggregate`, and only one region's cities are counted. A condition on an aggregate result, or on a
+which whole groups exist, so it runs before the grouping — here it filters `city`'s scan under the
+`Aggregate` (on a larger table it could bound the `city_region` index), and only one region's cities
+are counted. A condition on an aggregate result, or on a
 `ROLLUP`/`CUBE`/`GROUPING SETS` subquery, stays outside.
 
 <LiveSql demo="groupedPushdown" seed={seed} query={groupedPushdown} rows={4} />
 
 A subquery with a window function takes the condition when every window is `PARTITION BY` the columns
 it compares: it then keeps or drops whole partitions, so each row's window value is unchanged. Here
-`r.region = 2` runs below the `Window` and bounds `city_region`, and only region 2's cities are
+`r.region = 2` runs below the `Window` as a filter on `city`'s scan, and only region 2's cities are
 numbered. A condition on any other column — or on a window without `PARTITION BY` — stays outside,
 since filtering first would change the numbering.
 

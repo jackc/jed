@@ -21,6 +21,12 @@ CREATE INDEX t_r_gist ON t USING gist (r)
 statement ok
 INSERT INTO t VALUES (1, '{1,2}', '{"k": 1}', '[1,5)', 1), (2, '{3}', '["k"]', '[7,9)', 2)
 
+# Filler rows with NULL indexed columns: no GIN or GiST entries, and no predicate below admits them.
+# They make the table large enough that the GIN bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 1060) g
+
 statement error 42704
 ALTER TABLE t ALTER COLUMN a TYPE text
 

@@ -19,8 +19,14 @@ CREATE TABLE pt (id i32 PRIMARY KEY, status text, amt i32)
 statement ok
 INSERT INTO pt VALUES (1,'active',10),(2,'inactive',20),(3,'active',30),(4,'active',10),(5,'inactive',30),(6,'active',50),(7,'active',30),(8,'inactive',30),(9,'active',70),(10,'active',30)
 
+# Filler rows outside the partial index (inactive) that no predicate below admits: they make the table
+# large enough that the index bound's point fetches (cost.md §3 "index_fetch") really cost less than
+# the full scan the baseline pays.
+statement ok
+INSERT INTO pt SELECT g, 'inactive', NULL FROM generate_series(1001, 1050) g
+
 # full-scan baseline: active rows with amt=30 are ids 3, 7, 10
-# cost: 91
+# cost: 491
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -34,7 +40,7 @@ CREATE INDEX pt_amt_active ON pt (amt) WHERE status = 'active'
 # GATED — the WHERE contains status = 'active' (the index predicate), so the amt = 30 access
 # predicate seeks the partial index: identical rows, LOWER cost (query.index_partial). A core that
 # ignored the partial index would compute the higher full-scan cost above.
-# cost: 34
+# cost: 130
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -45,7 +51,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 # UNGATED — no predicate conjunct in the WHERE, so the partial index is NOT usable (it holds only
 # active rows): full scan, same full-scan cost as the baseline. amt = 30 across all statuses is
 # ids 3, 5, 7, 8, 10.
-# cost: 26
+# cost: 126
 query I nosort
 SELECT id FROM pt WHERE amt = 30 ORDER BY id
 ----
@@ -61,7 +67,7 @@ SELECT id FROM pt WHERE amt = 30 ORDER BY id
 statement ok
 INSERT INTO pt VALUES (11,'active',30)
 
-# cost: 45
+# cost: 173
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -74,7 +80,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 UPDATE pt SET status = 'active' WHERE id = 8
 
-# cost: 56
+# cost: 216
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -88,7 +94,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 UPDATE pt SET status = 'inactive' WHERE id = 3
 
-# cost: 45
+# cost: 173
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----
@@ -101,7 +107,7 @@ SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 statement ok
 DELETE FROM pt WHERE id = 7
 
-# cost: 34
+# cost: 130
 query I nosort
 SELECT id FROM pt WHERE status = 'active' AND amt = 30 ORDER BY id
 ----

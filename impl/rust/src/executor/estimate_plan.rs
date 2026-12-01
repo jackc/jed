@@ -151,11 +151,13 @@ impl Engine {
         if index_fetch {
             let reduction = sat_mul(delta, height).min(plan.root.units[UNIT_PAGE_READ]);
             plan.root.units[UNIT_PAGE_READ] -= reduction;
+            plan.root.units[UNIT_INDEX_FETCH] = plan.root.units[UNIT_INDEX_FETCH].min(cap);
         } else if let (Some(order), None) = (&sp.phys.index_order, bound) {
             let index = self.index_store_scoped(rel.db.as_deref(), &order.name_key);
             let index_pages =
                 estimator_clamp_pages(cap, index.node_count() as i64, index.height() as i64);
             plan.root.units[UNIT_PAGE_READ] = sat_add(index_pages, sat_mul(cap, height));
+            plan.root.units[UNIT_INDEX_FETCH] = cap;
         } else {
             let pages = estimator_clamp_pages(cap, store.node_count() as i64, height);
             plan.root.units[UNIT_PAGE_READ] = plan.root.units[UNIT_PAGE_READ].min(pages);
@@ -645,6 +647,7 @@ impl Engine {
                 index_store.node_count() as i64,
                 sat_mul(estimate.rows, table_store.height() as i64),
             );
+            estimate.units[UNIT_INDEX_FETCH] = estimate.rows;
         }
         // A pushed WHERE filter (planner.md §3.2) runs on every row the access path delivers. Its
         // logical selectivity applies once to the relation's logical population; the delivered rows

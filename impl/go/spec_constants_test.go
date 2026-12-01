@@ -472,6 +472,8 @@ func TestCostScheduleMatchesSpec(t *testing.T) {
 			return costs.SortKey
 		case "hash_key":
 			return costs.HashKey
+		case "index_fetch":
+			return costs.IndexFetch
 		default:
 			t.Fatalf("cost unit %q has no Costs field — update this cross-check", id)
 			return 0

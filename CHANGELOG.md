@@ -26,6 +26,12 @@ All notable changes to jed are documented here. The format follows
   - Initialisms are spelled in one case (`SQLState`, `JSONNode`, `UUIDValue`, …).
   - `Value` hides its fields: use `Kind()`, `Scan` and `String` (was `Render`). `Decimal`,
     `Interval` and `Value` no longer export engine internals.
+- **Cost of secondary-index lookups.** A new cost unit, `index_fetch` (weight 32,
+  [cost.md §3](spec/design/cost.md)), is charged for each table row fetched after a secondary
+  B-tree, GIN or GiST index finds it. Queries that fetch rows this way report a higher cost and
+  reach a `max_cost` ceiling sooner. The planner now prefers a full scan unless an index admits a
+  small share of the table: before this change it chose a secondary-index range up to about 50%
+  selectivity, 2–20× slower than the full scan.
 
 ## [0.3.0] — 2026-11-14
 

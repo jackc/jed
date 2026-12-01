@@ -22,6 +22,11 @@ INSERT INTO f VALUES
   (4, '{}', '{}'),
   (5, NULL, NULL)
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO f SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM f WHERE '-0'::f64 = ANY(v)
 ----

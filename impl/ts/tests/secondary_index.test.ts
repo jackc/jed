@@ -157,20 +157,20 @@ test("planner costs are pinned", () => {
   const db = db20();
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 45n); // full scan
   assert.equal(cost(db, "CREATE INDEX t_v_idx ON t (v)"), 21n);
-  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 17n); // index-bounded
+  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 145n); // index-bounded: 4 point fetches
   assert.deepEqual(ids(db, "SELECT id FROM t WHERE v = 3 ORDER BY id"), [3n, 8n, 13n, 18n]);
   assert.equal(cost(db, "SELECT id FROM t WHERE v = NULL"), 0n); // 3VL-empty
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 1 AND v = 2"), 0n); // contradiction
   assert.equal(cost(db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 6n); // PK bound wins
   run(db, "CREATE INDEX two ON t (w, v)");
-  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 17n); // t_v_idx still serves v
+  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 145n); // t_v_idx still serves v
   run(db, "DROP INDEX t_v_idx");
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 45n); // non-first column: full
   // First-column equality on the composite index works (the entry's tail component is
   // skipped to reach the row key); the lowest lowercased name wins a tie.
-  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 5n);
+  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 37n);
   run(db, "CREATE INDEX a_first ON t (w)");
-  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 5n);
+  assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 37n);
   run(db, "DROP INDEX a_first");
   run(db, "DROP INDEX two");
   assert.equal(cost(db, "SELECT id FROM t WHERE w = 7"), 42n); // full scan again
@@ -190,7 +190,7 @@ test("round-trips through the on-disk image", () => {
   assert.equal(t.indexes.length, 1);
   assert.equal(t.indexes[0]!.name, "t_v_idx");
   assert.deepEqual(indexColumnOrdinals(t.indexes[0]!), [1]);
-  assert.equal(cost(loaded, "SELECT id FROM t WHERE v = 3"), 17n);
+  assert.equal(cost(loaded, "SELECT id FROM t WHERE v = 3"), 145n);
   run(loaded, "UPDATE t SET v = 3 WHERE id = 100");
   assert.deepEqual(ids(loaded, "SELECT id FROM t WHERE v = 3 ORDER BY id"), [
     3n,
@@ -207,14 +207,14 @@ test("index DDL is transactional", () => {
   const db = db20();
   run(db, "BEGIN");
   run(db, "CREATE INDEX t_v_idx ON t (v)");
-  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 17n);
+  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 145n);
   run(db, "ROLLBACK");
   assert.equal(db.table("t")!.indexes.length, 0);
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 45n);
   run(db, "BEGIN");
   run(db, "CREATE INDEX t_v_idx ON t (v)");
   run(db, "COMMIT");
-  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 17n);
+  assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 145n);
 });
 
 test("file-backed paged reopen uses the index", () => {

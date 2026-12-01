@@ -11,7 +11,7 @@
 #
 # The `# cost:` assertions PIN that the GIN bound (not a full scan) is taken: page_read for each
 # distinct-element posting range + gin_entry per posting entry visited + per-candidate point lookup
-# (page_read + storage_row_read) + the residual `operator_eval` + row_produced (gin.md §6 /
+# (page_read + storage_row_read + index_fetch) + the residual `operator_eval` + row_produced (gin.md §6 /
 # cost.md §3). The two no-non-NULL-term shapes — `= '{}'` and a whole-NULL const — FALL BACK to the
 # full scan (their matching rows carry no index terms), charging the full scan, not 0. The costs are
 # cross-core identical (CLAUDE.md §8). Format: ../../../design/conformance.md.
@@ -34,16 +34,21 @@ INSERT INTO t VALUES
   (6, NULL),
   (7, ARRAY[10,NULL])
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1050) g
+
 # --- col = const: exact equality, gathered as @> distinct(const) + residual = ------------------
 # = {10,20,30} → row 1 only (the @>{10,20,30} gather is a superset; residual = confirms)
-# cost: 12
+# cost: 44
 query I nosort
 SELECT id FROM t WHERE tags = ARRAY[10,20,30] ORDER BY id
 ----
 1
 
 # = {20,40} → row 2 only
-# cost: 11
+# cost: 43
 query I nosort
 SELECT id FROM t WHERE tags = ARRAY[20,40] ORDER BY id
 ----
@@ -51,7 +56,7 @@ SELECT id FROM t WHERE tags = ARRAY[20,40] ORDER BY id
 
 # = {10,10,20} → row 4 only (duplicate elements: distinct terms {10,20} gather rows 1 and 4;
 # residual = rejects row 1 {10,20,30} on cardinality/multiset)
-# cost: 16
+# cost: 80
 query I nosort
 SELECT id FROM t WHERE tags = ARRAY[10,10,20] ORDER BY id
 ----
@@ -59,7 +64,7 @@ SELECT id FROM t WHERE tags = ARRAY[10,10,20] ORDER BY id
 
 # order-sensitive: = {20,10} → empty (gather @>{10,20} admits rows 1 and 4; residual = rejects
 # both — array `=` is ordered, {10,...} ≠ {20,...})
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM t WHERE tags = ARRAY[20,10] ORDER BY id
 ----
@@ -72,7 +77,7 @@ SELECT id FROM t WHERE tags = ARRAY[10,20,40] ORDER BY id
 
 # NULL element: = {10,NULL} → row 7 (distinct NON-NULL term {10} gathers rows 1,4,7; residual =
 # confirms only {10,NULL}; a NULL element does NOT empty the bound — unlike @>)
-# cost: 14
+# cost: 110
 query I nosort
 SELECT id FROM t WHERE tags = ARRAY[10,NULL] ORDER BY id
 ----
@@ -81,7 +86,7 @@ SELECT id FROM t WHERE tags = ARRAY[10,NULL] ORDER BY id
 # --- no-non-NULL-term shape: full-scan fallback (rows with no index terms — gin.md §6) ----------
 # = '{}' → row 5 (the empty-array row carries no terms; the bound cannot enumerate it, so this
 # falls back to the full scan and the residual = keeps row 5)
-# cost: 16
+# cost: 116
 query I nosort
 SELECT id FROM t WHERE tags = '{}'::i32[] ORDER BY id
 ----

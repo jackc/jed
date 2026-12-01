@@ -198,6 +198,16 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     histogram (PostgreSQL's `elem_count_histogram`) for array `=`.
   - [ ] _follow-on:_ broader physical search — costed outer/barrier shapes, bushy trees, parallel
     plan search, or adaptive runtime re-planning; each requires a bounded deterministic contract.
+  - [ ] _follow-on:_ price PK point descents like secondary-index fetches. `index_fetch`
+    ([cost.md §3](spec/design/cost.md)) prices only a table fetch after a secondary-index hit; a PK
+    `IN`-list probe or a PK index-nested-loop inner pays its descent by `page_read` alone, so a large
+    PK point set or PK INL still looks cheaper than it runs against a full scan or hash join.
+    Re-pins every point-lookup cost. _(size: M)_
+  - [ ] _follow-on:_ refine a partial index's predicate conjuncts with column statistics. Its scan
+    rows AND in the predicate with the structural rules only ([estimator.md §7](spec/design/estimator.md)),
+    so a full scan of `ON t (...) WHERE hot` estimates half the table and, with `index_fetch`, never
+    beats a full scan without a LIMIT however rare `hot` is (`query/index_partial_full_scan.test`).
+    _(size: S)_
 - [ ] **Parallel execution within a query** — fan one query's scans, joins, aggregation, and sorts
   out across threads over the pinned snapshot (DuckDB does this; CLAUDE.md §2 cites Rayon-grade
   parallelism as a reason to wrap Rust). Results, cost, and errors must stay identical to serial

@@ -31,7 +31,12 @@ INSERT INTO doc VALUES
   (14, '{}'),
   (15, NULL)
 
-# cost: 58
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO doc SELECT g, NULL FROM generate_series(1001, 1060) g
+
+# cost: 338
 query II nosort
 SELECT p.id, d.id FROM probe p JOIN doc d ON d.body @> p.q ORDER BY p.id, d.id
 ----
@@ -48,7 +53,7 @@ SELECT p.id, d.id FROM probe p JOIN doc d ON d.body @> p.q ORDER BY p.id, d.id
 5
 10
 
-# cost: 59
+# cost: 339
 query II nosort
 SELECT p.id, d.id FROM probe p LEFT JOIN doc d ON d.body @> p.q ORDER BY p.id, d.id
 ----
@@ -67,7 +72,7 @@ NULL
 5
 10
 
-# cost: 44
+# cost: 268
 query II nosort
 SELECT p.id, d.id FROM probe p JOIN doc d ON d.body ? p.k ORDER BY p.id, d.id
 ----
@@ -84,7 +89,7 @@ SELECT p.id, d.id FROM probe p JOIN doc d ON d.body ? p.k ORDER BY p.id, d.id
 5
 10
 
-# cost: 25
+# cost: 121
 query II nosort
 SELECT p.id, d.id FROM probe p JOIN doc d ON d.body ?| p.ks ORDER BY p.id, d.id
 ----
@@ -95,7 +100,7 @@ SELECT p.id, d.id FROM probe p JOIN doc d ON d.body ?| p.ks ORDER BY p.id, d.id
 1
 12
 
-# cost: 54
+# cost: 326
 query II nosort
 SELECT p.id, d.id FROM probe p LEFT JOIN doc d ON d.body ?& p.ks ORDER BY p.id, d.id
 ----

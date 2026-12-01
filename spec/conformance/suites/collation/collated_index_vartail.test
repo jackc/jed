@@ -4,7 +4,7 @@
 # the identical level (the string's terminated `C` key) — so the slot is self-delimiting and an
 # admitted entry's storage key is recovered by skipping it. A range on the collated element encodes
 # its endpoints as sort keys, so it range-scans the index in collation order. Engagement is pinned
-# the cost way: each query reads only its range, strictly less than a full scan of the 30 rows.
+# the cost way: each query reads only its range, strictly less than a full scan of the 90 rows (30 real plus 60 filler).
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.collate_column, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.set_returning, query.index_range, query.index_variable_width_tail, query.or_in_point_lookup, query.interval_set, query.composite_key_set, expr.in_list, query.logical_connectives, types.i32, types.text, null.three_valued, resource.cost_metering
 
@@ -19,11 +19,16 @@ INSERT INTO cv SELECT n, n % 3, 'x' || n FROM generate_series(1, 24) AS n
 statement ok
 INSERT INTO cv VALUES (25, 1, 'a'), (26, 1, 'A'), (27, 1, 'b'), (28, 1, 'B'), (29, 1, NULL), (30, 1, 'z')
 
+# Filler rows no predicate below admits (NULL g and name): they make the table large enough that the
+# index bounds' point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO cv SELECT 1000 + n, NULL, NULL FROM generate_series(1, 60) AS n
+
 statement ok
 CREATE INDEX cv_g_name ON cv (g, name)
 
 # the trailing collated slot is skipped to reach the storage key
-# cost: 33
+# cost: 289
 query IT rowsort
 SELECT id, name FROM cv WHERE g = 2
 ----
@@ -45,7 +50,7 @@ x5
 x8
 
 # a range on the collated element after the equality prefix: unicode order a < A < b < B < … < z
-# cost: 37
+# cost: 133
 query IT rowsort
 SELECT id, name FROM cv WHERE g = 1 AND name > 'a' AND name < 'x'
 ----
@@ -60,7 +65,7 @@ statement ok
 CREATE INDEX cv_name ON cv (name)
 
 # a bare range on a collated leading element
-# cost: 25
+# cost: 89
 query IT rowsort
 SELECT id, name FROM cv WHERE name >= 'B' AND name <= 'x1'
 ----
@@ -71,7 +76,7 @@ B
 
 # An index tuple interval set steps over a collated slot too (cost.md §3 "Multi-column secondary
 # indexes"): a set on g with a final range on the collated name probes each g prefix.
-# cost: 43
+# cost: 139
 query IT rowsort
 SELECT id, name FROM cv WHERE g IN (0, 1) AND name > 'a' AND name < 'x'
 ----
@@ -83,7 +88,7 @@ b
 B
 
 # a set on the collated element itself, its points encoded as sort keys
-# cost: 27
+# cost: 91
 query IT rowsort
 SELECT id, name FROM cv WHERE g IN (1, 2) AND name IN ('B', 'x2', 'x3')
 ----
@@ -92,8 +97,13 @@ x2
 28
 B
 
+# Statistics make the one-sided range union's selectivity honest (without them each one-sided
+# inequality estimates a third of the table).
+statement ok
+ANALYZE cv
+
 # a leading collated range union on the single-column index
-# cost: 40
+# cost: 168
 query IT rowsort
 SELECT id, name FROM cv WHERE name < 'b' OR name > 'x8'
 ----

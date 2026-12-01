@@ -58,6 +58,7 @@ type costSchedule struct {
 	JsonpathStep        int64
 	SortKey             int64
 	HashKey             int64
+	IndexFetch          int64
 }
 
 // Costs is the canonical cost schedule — weights accrued per unit during query execution.
@@ -92,4 +93,5 @@ var costs = costSchedule{
 	JsonpathStep:        1,
 	SortKey:             1,
 	HashKey:             1,
+	IndexFetch:          32,
 }

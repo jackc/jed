@@ -31,8 +31,13 @@ INSERT INTO gist_slot VALUES
   (7, 'empty', '[1,2)'),
   (8, NULL, '[1,2)')
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO gist_slot SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
 # Empty and NULL overlap queries are provably empty per outer row.
-# cost: 35
+# cost: 195
 query II nosort
 SELECT p.id, s.id
 FROM gist_probe p JOIN gist_slot s ON s.r && p.q
@@ -50,7 +55,7 @@ ORDER BY p.id, s.id
 4
 
 # LEFT null-extension is sound for empty/NULL queries.
-# cost: 37
+# cost: 197
 query II nosort
 SELECT p.id, s.id
 FROM gist_probe p LEFT JOIN gist_slot s ON s.r && p.q
@@ -73,7 +78,7 @@ NULL
 
 # @> uses the same overlap descent as a lossy superset and residual-rechecks containment. An empty
 # sibling query falls back to a full inner scan because every non-NULL range contains empty.
-# cost: 55
+# cost: 303
 query II nosort
 SELECT p.id, s.id
 FROM gist_probe p JOIN gist_slot s ON s.r @> p.q
@@ -103,7 +108,7 @@ ORDER BY p.id, s.id
 4
 
 # WHERE-derived CROSS bound; the single-relation conjuncts are pushed to their scans.
-# cost: 29
+# cost: 157
 query II nosort
 SELECT p.id, s.id
 FROM gist_probe p CROSS JOIN gist_slot s
@@ -118,7 +123,7 @@ ORDER BY p.id, s.id
 6
 
 # The storage-key-ordered GiST candidate source composes with the join top-N lane.
-# cost: 17
+# cost: 81
 query II nosort
 SELECT p.id, s.id
 FROM gist_probe p JOIN gist_slot s ON s.r && p.q

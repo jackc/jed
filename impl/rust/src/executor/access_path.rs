@@ -3,12 +3,13 @@
 //! (mirrors part of impl/go access_path.go). The filter-analysis that DETECTS a bound is in mod.rs.
 
 use super::*;
+use crate::cost::ScanUnits;
 use crate::gin_jsonpath::GinTree;
 
 impl Engine {
     /// Execute an index equality bound (cost.md §3 "index-bounded scan"): fetch the rows the
     /// equality admits, in index-entry order (= storage-key order among equal values), and
-    /// return them with the scan's up-front units `(pages, slabs)` — the index-tree nodes
+    /// return them with the scan's up-front units `(pages, slabs, fetches)` — the index-tree nodes
     /// overlapping the prefix range plus, per admitted entry, the table-tree nodes of that
     /// row's point lookup and its touched-column decompress slabs. The caller feeds the rows
     /// through the same ScanSource as any bounded scan (page_read block + per-row
@@ -22,7 +23,7 @@ impl Engine {
         outer: &[&[Value]],
         mask: &[bool],
         left: &[Value],
-    ) -> Result<(Vec<Row>, (usize, usize))> {
+    ) -> Result<(Vec<Row>, ScanUnits)> {
         let (entries, units) =
             self.index_bound_entries(table_name, ib, params, outer, mask, left)?;
         Ok((entries.into_iter().map(|(_, row)| row).collect(), units))
@@ -38,9 +39,9 @@ impl Engine {
         outer: &[&[Value]],
         mask: &[bool],
         left: &[Value],
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let Some((bound, prefix_len)) = build_index_bound(ib, params, outer, left) else {
-            return Ok((Vec::new(), (0, 0))); // provably empty — read nothing, charge nothing
+            return Ok((Vec::new(), (0, 0, 0))); // provably empty — read nothing, charge nothing
         };
         self.index_scan_bound_entries(
             table_name,
@@ -62,7 +63,7 @@ impl Engine {
         bound: &KeyBound,
         prefix_byte_len: usize,
         mask: &[bool],
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         index_store_bound_entries(
             self.index_store(name_key),
             self.store(table_name),
@@ -83,7 +84,7 @@ impl Engine {
         outer: &[&[Value]],
         mask: &[bool],
         left: &[Value],
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let mut entries: Vec<(Vec<u8>, Row)> = Vec::new();
         let mut pages = 0usize;
         let mut slabs = 0usize;
@@ -93,7 +94,7 @@ impl Engine {
             pages += p;
             slabs += s;
         }
-        Ok((entries, (pages, slabs)))
+        Ok((entries, (pages, slabs, 0)))
     }
 
     /// Probe the set's canonical intervals in the secondary index's key space. Each admitted index
@@ -106,7 +107,7 @@ impl Engine {
         outer: &[&[Value]],
         mask: &[bool],
         left: &[Value],
-    ) -> Result<(Vec<Row>, (usize, usize))> {
+    ) -> Result<(Vec<Row>, ScanUnits)> {
         let (entries, units) =
             self.index_key_set_entries(table_name, ks, params, outer, mask, left)?;
         Ok((entries.into_iter().map(|(_, row)| row).collect(), units))
@@ -120,12 +121,13 @@ impl Engine {
         outer: &[&[Value]],
         mask: &[bool],
         left: &[Value],
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let mut rows: Vec<(Vec<u8>, Row)> = Vec::new();
         let mut pages = 0usize;
         let mut slabs = 0usize;
+        let mut fetches = 0usize;
         for probe in ks.probes(params, outer, left) {
-            let (r, (p, s)) = self.index_scan_bound_entries(
+            let (r, (p, s, f)) = self.index_scan_bound_entries(
                 table_name,
                 &ks.name_key,
                 &probe.suffix,
@@ -136,8 +138,9 @@ impl Engine {
             rows.extend(r);
             pages += p;
             slabs += s;
+            fetches += f;
         }
-        Ok((rows, (pages, slabs)))
+        Ok((rows, (pages, slabs, fetches)))
     }
 
     /// Execute a planned UPDATE/DELETE access path into the normalized keyed-row batch. A bound
@@ -161,20 +164,21 @@ impl Engine {
                 entries: Vec::new(),
                 pages: 0,
                 slabs: 0,
+                fetches: 0,
             });
         }
         let store = self.store_scoped(plan.db.as_deref(), table_name);
-        let (entries, (pages, slabs)) = match plan.bound.as_ref() {
+        let (entries, (pages, slabs, fetches)) = match plan.bound.as_ref() {
             None => {
                 let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                (entries, (pages, slabs))
+                (entries, (pages, slabs, 0))
             }
             Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, env.outer, &[]) {
                 Some(bound) => {
                     let (entries, pages, slabs) = store.range_scan_with_units(&bound, mask)?;
-                    (entries, (pages, slabs))
+                    (entries, (pages, slabs, 0))
                 }
-                None => (Vec::new(), (0, 0)),
+                None => (Vec::new(), (0, 0, 0)),
             },
             Some(ScanBound::Index(ib)) => {
                 self.index_bound_entries(table_name, ib, params, env.outer, mask, &[])?
@@ -204,6 +208,7 @@ impl Engine {
             entries,
             pages,
             slabs,
+            fetches,
         })
     }
 
@@ -215,7 +220,7 @@ impl Engine {
     /// candidate storage-key set, and point-looks-up each candidate in storage-key order. The
     /// original predicate stays the residual WHERE filter (re-applied downstream), so the result is
     /// always correct — the bound only narrows which rows are fetched. Returns the candidate rows +
-    /// the scan's up-front units `(pages, slabs)` (entry-tree overlap nodes per term + each
+    /// the scan's up-front units `(pages, slabs, fetches)` (entry-tree overlap nodes per term + each
     /// candidate's table point-lookup); `gin_entry` (per posting entry visited) is charged on
     /// `meter` directly. Degenerate constant queries (gin.md §6): a NULL `Q`, an `@>` whose `Q`
     /// holds a NULL element, an `&&` with no non-NULL term, and a NULL `= ANY` scalar are provably
@@ -236,13 +241,13 @@ impl Engine {
         meter: &mut Meter,
         mask: &[bool],
         keys_only: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let store = self.store(table_name);
         // Extract the query's distinct terms. This (the opclass `extract_query_terms`) is a pure
         // planning step, NOT metered (cost.md §3) — evaluate `Q` on a scratch meter.
         // `query_row` is empty for a constant bound and the combined left row for a sibling INL.
         let Some(query) = query else {
-            return Ok((Vec::new(), (0, 0)));
+            return Ok((Vec::new(), (0, 0, 0)));
         };
         // A disjunctive bound's query is its `OR` node (gin.md §6.3): every arm's operand is
         // extracted, in source order, before any posting list is read.
@@ -267,7 +272,7 @@ impl Engine {
                 // the whole disjunction fall back.
                 GinQuery::FullScan => {
                     let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                    return Ok((entries, (pages, slabs)));
+                    return Ok((entries, (pages, slabs, 0)));
                 }
                 GinQuery::Terms(terms) => queries.push(
                     GinTree::from_terms(strategy.is_any(), terms)
@@ -302,6 +307,7 @@ impl Engine {
         let mut pages = gather.pages;
 
         let mut slabs = 0usize;
+        let mut fetches = 0usize;
         let mut rows = Vec::with_capacity(candidates.len());
         for key in candidates {
             if keys_only {
@@ -311,6 +317,7 @@ impl Engine {
             let (row, n, s) = store.get_with_units(&key, mask)?;
             pages += n;
             slabs += s;
+            fetches += 1;
             rows.push((
                 key,
                 row.ok_or_else(|| {
@@ -318,7 +325,7 @@ impl Engine {
                 })?,
             ));
         }
-        Ok((rows, (pages, slabs)))
+        Ok((rows, (pages, slabs, fetches)))
     }
 
     /// Gather a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
@@ -342,14 +349,14 @@ impl Engine {
         meter: &mut Meter,
         mask: &[bool],
         keys_only: bool,
-    ) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         use crate::gist::{GistQuery, GistStrategy};
         let store = self.store(table_name);
         // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered
         // (cost.md §3), and uses a scratch meter.
         let qv = match query {
             Some(q) => q.eval(query_row, env, &mut env.exec.session.scratch_meter())?,
-            None => return Ok((Vec::new(), (0, 0))),
+            None => return Ok((Vec::new(), (0, 0, 0))),
         };
         // Form the resident-tree search query from the constant, handling the strategy-specific
         // degenerate cases. A NULL query is 3VL-unknown for every row → never TRUE (all strategies).
@@ -357,7 +364,7 @@ impl Engine {
             GistStrategy::Equal => {
                 // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
                 match qv {
-                    Value::Null => return Ok((Vec::new(), (0, 0))),
+                    Value::Null => return Ok((Vec::new(), (0, 0, 0))),
                     v => {
                         let s = gb
                             .scalar_type
@@ -371,8 +378,8 @@ impl Engine {
             GistStrategy::Overlaps | GistStrategy::Contains => {
                 let qrange = match qv {
                     Value::Range(rv) => rv,
-                    Value::Null => return Ok((Vec::new(), (0, 0))),
-                    _ => return Ok((Vec::new(), (0, 0))), // not a range (impossible post-resolve)
+                    Value::Null => return Ok((Vec::new(), (0, 0, 0))),
+                    _ => return Ok((Vec::new(), (0, 0, 0))), // not a range (impossible post-resolve)
                 };
                 if qrange.empty {
                     return match gb.strategy {
@@ -382,10 +389,10 @@ impl Engine {
                         // back to the full scan; the residual `@>` keeps every row.
                         GistStrategy::Contains => {
                             let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                            Ok((entries, (pages, slabs)))
+                            Ok((entries, (pages, slabs, 0)))
                         }
                         // `col && 'empty'` overlaps nothing.
-                        _ => Ok((Vec::new(), (0, 0))),
+                        _ => Ok((Vec::new(), (0, 0, 0))),
                     };
                 }
                 GistQuery::Range(qrange)
@@ -405,6 +412,7 @@ impl Engine {
         skeys.sort_unstable();
         skeys.dedup();
         let mut slabs = 0usize;
+        let mut fetches = 0usize;
         let mut rows = Vec::with_capacity(skeys.len());
         for key in skeys {
             if keys_only {
@@ -414,6 +422,7 @@ impl Engine {
             let (row, n, s) = store.get_with_units(&key, mask)?;
             pages += n;
             slabs += s;
+            fetches += 1;
             rows.push((
                 key,
                 row.ok_or_else(|| {
@@ -423,7 +432,7 @@ impl Engine {
                 })?,
             ));
         }
-        Ok((rows, (pages, slabs)))
+        Ok((rows, (pages, slabs, fetches)))
     }
 }
 
@@ -438,11 +447,12 @@ pub(crate) fn index_store_bound_entries(
     bound: &KeyBound,
     prefix_byte_len: usize,
     mask: &[bool],
-) -> Result<(Vec<(Vec<u8>, Row)>, (usize, usize))> {
+) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
     // The index store has no payload columns, so its mask is empty and its fused scan
     // contributes only the index-tree page_read count (no spill/compress units).
     let (entries, mut pages, _) = istore.range_scan_with_units(bound, &[])?;
     let mut slabs = 0usize;
+    let mut fetches = 0usize;
     let mut rows = Vec::with_capacity(entries.len());
     for (ekey, _) in entries {
         // Skip the equality prefix by its known byte length, then each remaining key component by
@@ -452,6 +462,7 @@ pub(crate) fn index_store_bound_entries(
         let (row, n, s) = store.get_with_units(row_key, mask)?;
         pages += n;
         slabs += s;
+        fetches += 1;
         rows.push((
             row_key.to_vec(),
             row.ok_or_else(|| {
@@ -459,7 +470,7 @@ pub(crate) fn index_store_bound_entries(
             })?,
         ));
     }
-    Ok((rows, (pages, slabs)))
+    Ok((rows, (pages, slabs, fetches)))
 }
 
 /// The posting reads of one GIN gather and their units: `page_read` nodes and `gin_entry` entries.

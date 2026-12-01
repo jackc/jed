@@ -168,9 +168,9 @@ filter_nodes = 1
 access_work = 0
 produces_rows = true
 tie_key = "1:ix_a"
-units = { storage_row_read = 5, page_read = 17, row_produced = 5, operator_eval = 5 }
+units = { storage_row_read = 5, page_read = 17, row_produced = 5, operator_eval = 5, index_fetch = 5 }
 est_rows = 5
-est_cost = 32
+est_cost = 192
 
 [[candidate]]
 id = "btree_unique_equality"
@@ -184,9 +184,9 @@ filter_nodes = 1
 access_work = 0
 produces_rows = true
 tie_key = "1:ux_a"
-units = { storage_row_read = 1, page_read = 5, row_produced = 1, operator_eval = 1 }
+units = { storage_row_read = 1, page_read = 5, row_produced = 1, operator_eval = 1, index_fetch = 1 }
 est_rows = 1
-est_cost = 8
+est_cost = 40
 
 [[candidate]]
 id = "gist_matching_fallback"
@@ -200,9 +200,9 @@ filter_nodes = 1
 access_work = 2
 produces_rows = true
 tie_key = "2:gx_r"
-units = { storage_row_read = 10, page_read = 33, row_produced = 10, operator_eval = 10, gist_descent = 2 }
+units = { storage_row_read = 10, page_read = 33, row_produced = 10, operator_eval = 10, gist_descent = 2, index_fetch = 10 }
 est_rows = 10
-est_cost = 65
+est_cost = 385
 
 [[candidate]]
 id = "gin_matching_fallback"
@@ -216,9 +216,9 @@ filter_nodes = 1
 access_work = 10
 produces_rows = true
 tie_key = "3:gin_a"
-units = { storage_row_read = 10, page_read = 33, row_produced = 10, operator_eval = 10, gin_entry = 10 }
+units = { storage_row_read = 10, page_read = 33, row_produced = 10, operator_eval = 10, gin_entry = 10, index_fetch = 10 }
 est_rows = 10
-est_cost = 73
+est_cost = 393
 
 [[candidate]]
 id = "pk_interval_two_points"
@@ -248,6 +248,6 @@ filter_nodes = 3
 access_work = 0
 produces_rows = true
 tie_key = "5:ix_a"
-units = { storage_row_read = 10, page_read = 34, row_produced = 10, operator_eval = 30 }
+units = { storage_row_read = 10, page_read = 34, row_produced = 10, operator_eval = 30, index_fetch = 10 }
 est_rows = 10
-est_cost = 84
+est_cost = 404

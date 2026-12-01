@@ -361,13 +361,19 @@ fn costs_are_unchanged_by_unique() {
             &format!("INSERT INTO t VALUES ({i}, {}, {i})", i % 5),
         );
     }
-    // The unique build charges the same page_read(1) + 20 rows = 21 as a plain build.
-    assert_eq!(cost(&mut db, "CREATE UNIQUE INDEX t_w_idx ON t (w)"), 21);
+    // 60 filler rows (w NULL) so the index bound's point fetch (cost.md §3 "index_fetch") beats
+    // the full scan below.
+    run(
+        &mut db,
+        "INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) AS g",
+    );
+    // The unique build charges the same page_read(1) + 80 rows = 81 as a plain build.
+    assert_eq!(cost(&mut db, "CREATE UNIQUE INDEX t_w_idx ON t (w)"), 81);
     // INSERT ... VALUES stays zero-cost — the probe is unmetered.
     assert_eq!(cost(&mut db, "INSERT INTO t VALUES (21, 9, 21)"), 0);
     // The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
-    // lookup + 1 row + 1 filter eval + 1 produced = 5.
-    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 5);
+    // lookup + 1 index_fetch (32) + 1 row + 1 filter eval + 1 produced = 37.
+    assert_eq!(cost(&mut db, "SELECT id FROM t WHERE w = 7"), 37);
 }
 
 /// The v6 round-trip: the unique flag survives serialize -> load (and the reloaded

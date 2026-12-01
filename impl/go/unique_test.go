@@ -331,9 +331,9 @@ func TestUniqueCostsAreUnchanged(t *testing.T) {
 		t.Fatalf("insert cost = %d, want 0", c)
 	}
 	// The unique index bounds a scan exactly like a plain one: 1 index node + 1 point
-	// lookup + 1 row + 1 filter eval + 1 produced = 5.
-	if c := uqCost(t, db, "SELECT id FROM t WHERE w = 7"); c != 5 {
-		t.Fatalf("bounded scan cost = %d, want 5", c)
+	// lookup + 1 index_fetch (32) + 1 row + 1 filter eval + 1 produced = 37.
+	if c := uqCost(t, db, "SELECT id FROM t WHERE w = 7"); c != 37 {
+		t.Fatalf("bounded scan cost = %d, want 37", c)
 	}
 }
 

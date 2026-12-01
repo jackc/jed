@@ -1583,19 +1583,20 @@ func (db *engine) fkKeyedScan(t *fkKeyedTarget, childTable string, mask []bool) 
 		}
 		bound := uniqueProbeBound(prefix)
 		var entries []entry
-		var pages, slabs int
+		var pages, slabs, fetches int
 		if path.index == "" {
 			entries, pages, slabs, err = store.RangeScanWithUnits(bound, mask)
 		} else {
 			// Resolve the child's stores in the FK's own domain snapshot, never through the temp-first
 			// name walk a same-named table of the other domain would capture.
-			entries, pages, slabs, err = indexStoreBoundEntries(snap.indexStore(path.index), store, suffix, bound, len(prefix), mask)
+			entries, pages, slabs, fetches, err = indexStoreBoundEntries(snap.indexStore(path.index), store, suffix, bound, len(prefix), mask)
 		}
 		if err != nil {
 			return mutationScanBatch{}, err
 		}
 		out.pages += pages
 		out.slabs += slabs
+		out.fetches += fetches
 		for _, e := range entries {
 			if _, dup := seen[string(e.Key)]; dup {
 				continue

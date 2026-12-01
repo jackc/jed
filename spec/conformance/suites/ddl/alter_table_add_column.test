@@ -100,6 +100,11 @@ b
 c
 3
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO alter_add_serial (label, id) SELECT 'f' || g, g FROM generate_series(1001, 1050) g
+
 query I nosort
 SELECT id FROM alter_add_serial WHERE label = 'b'
 ----

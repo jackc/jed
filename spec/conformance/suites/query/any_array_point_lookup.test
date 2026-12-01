@@ -314,9 +314,14 @@ INSERT INTO s VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 10)
 statement ok
 CREATE INDEX sx ON s (x)
 
-# Each distinct value is an index point probe plus a row lookup per entry: 10 → rows 1 and 5, 30 →
-# row 3.
-# cost: 19
+# Filler rows with NULL x: no point probe reaches them. They make the table large enough that the
+# index probes' point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO s SELECT g, NULL FROM generate_series(1001, 1050) g
+
+# Each distinct value is an index point probe plus a row lookup per entry (page_read +
+# storage_row_read + index_fetch): 10 → rows 1 and 5, 30 → row 3.
+# cost: 115
 query I rowsort
 SELECT id FROM s WHERE x = ANY(ARRAY[30, 10])
 ----

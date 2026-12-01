@@ -5,7 +5,8 @@
 # B-tree leading with the FK columns), else one full scan of the child. A row is a target iff its
 # FK tuple is one of the batch's parent tuples, and ON UPDATE CASCADE takes its new values from the
 # batch's old -> new map. Both are unmetered set membership. The rows then run the ordinary
-# pipeline. All units weigh 1, and every table fits in one leaf unless stated otherwise.
+# pipeline. Every unit weighs 1 except index_fetch (32, charged once per child row point-looked-up
+# through an index), and every table fits in one leaf unless stated otherwise.
 # requires: ddl.create_table, ddl.primary_key, ddl.foreign_key, ddl.foreign_key_child_index, ddl.secondary_index, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.aggregates, query.set_returning, query.where_eq, query.comparison_order, query.point_lookup, types.i32, types.text, types.varchar_length, ddl.unique, expr.in_list, query.logical_connectives, null.three_valued, resource.cost_metering, resource.cost_limit
 
 # --- ON DELETE CASCADE: full-scan fallback vs an index on the FK column -------------------------
@@ -40,8 +41,8 @@ statement ok
 CREATE INDEX kc_pid ON kc (pid)
 
 # With kc_pid, the cascade probes the index for pid = 2 (1 index page) and point-looks-up the one
-# admitted row (1 table page), then reads it (1 row). 3 + 3 = 6.
-# cost: 6
+# admitted row (1 table page + 1 index_fetch of 32), then reads it (1 row). 3 + 3 + 32 = 38.
+# cost: 38
 statement ok
 DELETE FROM kp WHERE id = 2
 
@@ -84,8 +85,9 @@ SELECT id, pid FROM kc
 
 # The parent UPDATE is 1 page + 1 row + 1 filter eval = 3, and RETURNING adds 1 produced row. The
 # cascade probes kc_pid for pid = 3 (1 index page), point-looks-up its one child (1 page) and
-# reads it (1 row). The cascade's assignment is a placeholder self-reference: 0 evals. 4 + 3 = 7.
-# cost: 7
+# reads it (1 row), plus the 32 index_fetch. The cascade's assignment is a placeholder self-reference:
+# 0 evals. 4 + 3 + 32 = 39.
+# cost: 39
 query I nosort
 UPDATE kp SET id = 30 WHERE id = 3 RETURNING id
 ----
@@ -117,10 +119,10 @@ INSERT INTO kcc VALUES (1, 1, 1), (2, 1, 2), (3, 2, 1), (4, 2, 1), (5, NULL, 1)
 # Deleting three parents gathers through kcc_yx once per tuple. The parent full scan is 1 page +
 # 4 rows + the `a = 1 OR b = 1` (three operators, two on the a=1 rows where `a = 1` decides the OR):
 # 2 + 2 + 3 + 3 = 10, so 15. The three probes (1, 1), (1, 2) and (2, 1) each charge 1 index page,
-# and they admit rows 1, 2, 3, 4, each a 1-page point lookup: 3 + 4 = 7. The four gathered rows are
-# 4 row reads. 15 + 7 + 4 = 26. The (NULL, 1)
+# and they admit rows 1, 2, 3, 4, each a 1-page point lookup and a 32-unit index_fetch: 3 + 4 + 128 =
+# 135. The four gathered rows are 4 row reads. 15 + 135 + 4 = 154. The (NULL, 1)
 # child references nothing (MATCH SIMPLE) and survives.
-# cost: 26
+# cost: 154
 statement ok
 DELETE FROM kcp WHERE a = 1 OR b = 1
 
@@ -287,12 +289,12 @@ SELECT count(*) FROM mc
 statement ok
 CREATE INDEX mc_pid ON mc (pid)
 
-# Indexed, it is one probe (2 index pages) and one point lookup (2 table pages) per parent, plus
-# the gathered row's read: 1000 x 5 on top of the parent's 1000 rows + 1000 evals + 4 pages. The
+# Indexed, it is one probe (2 index pages) and one point lookup (2 table pages + a 32-unit index_fetch) per
+# parent, plus the gathered row's read: 1000 x 37 on top of the parent's 1000 rows + 1000 evals + 4 pages. The
 # former generated predicate, an OR of 1000 equalities evaluated per child row, cost about 4 million
-# here; the ceiling now admits the statement with room to spare.
-# max_cost: 20000
-# cost: 5001
+# here; the ceiling (index_fetch included) now admits the statement with room to spare.
+# max_cost: 100000
+# cost: 37001
 statement ok
 DELETE FROM mp WHERE id <= 2000
 

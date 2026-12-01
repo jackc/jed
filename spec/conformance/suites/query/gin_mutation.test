@@ -11,7 +11,7 @@
 #
 # The `# cost:` assertions (on each mutation `statement`/`query`) PIN that the GIN bound — not a full
 # scan — is taken: page_read per query term's posting range + gin_entry per posting entry visited +
-# per-candidate point lookup (page_read + storage_row_read) + the residual operator_eval; a bare
+# per-candidate point lookup (page_read + storage_row_read + index_fetch) + the residual operator_eval; a bare
 # mutation omits row_produced (a RETURNING clause restores it + its projection units), and the
 # phase-2 rewrite/remove + index maintenance are unmetered writes (gin.md §6 / cost.md §3). The costs
 # are cross-core identical (CLAUDE.md §8). Format: ../../../design/conformance.md.
@@ -34,6 +34,11 @@ INSERT INTO t VALUES
   (6, NULL, 0),
   (7, ARRAY[10], 0)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, 0 FROM generate_series(1001, 1050) g
+
 # --- DELETE @> miss: no row contains 99 → the gather finds nothing, deletes nothing -------------
 # (a real GIN gather over the empty posting list, NOT a provably-empty bound — pins the bound is
 # taken even on a miss; the table is unchanged)
@@ -42,7 +47,7 @@ statement ok
 DELETE FROM t WHERE tags @> ARRAY[99]
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 0
@@ -60,12 +65,12 @@ SELECT id, m FROM t ORDER BY id
 0
 
 # --- UPDATE via @> (contains): rows whose tags contain BOTH 10 and 20 → ids 1,4 get m = 1 --------
-# cost: 15
+# cost: 79
 statement ok
 UPDATE t SET m = 1 WHERE tags @> ARRAY[10,20]
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 1
@@ -83,12 +88,12 @@ SELECT id, m FROM t ORDER BY id
 0
 
 # --- UPDATE via && (overlaps): rows sharing 40 → ids 2,3 get m = m + 10 (arithmetic over the bound)
-# cost: 11
+# cost: 75
 statement ok
 UPDATE t SET m = m + 10 WHERE tags && ARRAY[40]
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 1
@@ -107,14 +112,14 @@ SELECT id, m FROM t ORDER BY id
 
 # --- DELETE via = ANY (membership) RETURNING: rows containing 50 → id 3 (RETURNING restores
 # row_produced, so this cost carries one more row_produced than the bare deletes below) -----------
-# cost: 8
+# cost: 40
 query I rowsort
 DELETE FROM t WHERE 50 = ANY(tags) RETURNING id
 ----
 3
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 1
@@ -131,12 +136,12 @@ SELECT id, m FROM t ORDER BY id
 
 # --- DELETE via = (exact array equality): tags exactly {10,20} → id 4 (the @>-superset gather +
 # residual = makes it exact — only id 4, not id 1 which merely CONTAINS {10,20}) -----------------
-# cost: 15
+# cost: 79
 statement ok
 DELETE FROM t WHERE tags = ARRAY[10,20]
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 1
@@ -152,7 +157,7 @@ SELECT id, m FROM t ORDER BY id
 # the GIN index itself reflects the deletions — a GIN-bounded SELECT now finds only the surviving
 # rows that still carry the term: ids 1 and 7 hold 10; id 4 (which also held 10) was removed by the
 # DELETE above, so its GIN entries are gone. (Pins that a GIN-bounded mutation maintains the index.)
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE 10 = ANY(tags) ORDER BY id
 ----
@@ -162,12 +167,12 @@ SELECT id FROM t WHERE 10 = ANY(tags) ORDER BY id
 # --- DELETE via @> '{}' (full-scan fallback): every NON-NULL array contains the empty array, so
 # this falls back to the full scan and the residual @> '{}' keeps ids 1,2,5,7 — only the NULL-tags
 # row 6 survives (its tags are NULL, never @> anything) ------------------------------------------
-# cost: 11
+# cost: 111
 statement ok
 DELETE FROM t WHERE tags @> '{}'::i32[]
 
 query II nosort
-SELECT id, m FROM t ORDER BY id
+SELECT id, m FROM t WHERE id < 1000 ORDER BY id
 ----
 6
 0

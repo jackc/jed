@@ -15,7 +15,17 @@
 # fixture: fileformat/fixtures/collation_skew_twin.jed
 # load-collation: unicode = collation/17.0.0/root.allkeys
 
-# The identical query to skew.test — correct today (full scan) and correct under future pushdown
+# Filler rows no predicate below admits (NULL name): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
+# Statistics make the one-sided range's selectivity honest (without them `>=` estimates a third of
+# the table, which never beats a full scan).
+statement ok
+ANALYZE t
+
+# The identical query to skew.test — correct under index pushdown
 # (the index agrees with the loaded order). Set + order both pinned.
 query I rowsort
 SELECT id FROM t WHERE name >= 'b' COLLATE "unicode"
@@ -39,6 +49,10 @@ SELECT id FROM t WHERE name = 'Z' COLLATE "unicode"
 # A Full (non-skewed) table is read-write — a write the skewed twin refuses with XX002 succeeds here.
 statement ok
 INSERT INTO t VALUES (5, 'c')
+
+# Drop the filler so the whole-table read below sees only the real rows.
+statement ok
+DELETE FROM t WHERE id > 1000
 
 # The new row participates in the loaded-collation order: a < ä < b < c < z-family < Z → 1,3,4,5,2.
 query I nosort

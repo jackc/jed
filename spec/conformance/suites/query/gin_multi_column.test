@@ -24,9 +24,14 @@ INSERT INTO t VALUES
   (5, ARRAY[3], '{"k": "y"}', '{}'),
   (6, ARRAY[1,3], '{}', ARRAY['blue'])
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL FROM generate_series(1001, 1060) g
+
 # ---- the first key column ---------------------------------------------------------------------
 
-# cost: 16
+# cost: 112
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[3] ORDER BY id
 ----
@@ -34,7 +39,7 @@ SELECT id FROM t WHERE tags @> ARRAY[3] ORDER BY id
 5
 6
 
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE 1 = ANY(tags) ORDER BY id
 ----
@@ -43,7 +48,7 @@ SELECT id FROM t WHERE 1 = ANY(tags) ORDER BY id
 
 # ---- a later key column -----------------------------------------------------------------------
 
-# cost: 16
+# cost: 112
 query I nosort
 SELECT id FROM t WHERE doc ? 'k' ORDER BY id
 ----
@@ -51,13 +56,13 @@ SELECT id FROM t WHERE doc ? 'k' ORDER BY id
 3
 5
 
-# cost: 13
+# cost: 45
 query I nosort
 SELECT id FROM t WHERE doc @> '{"a": 1}' ORDER BY id
 ----
 1
 
-# cost: 17
+# cost: 113
 query I nosort
 SELECT id FROM t WHERE words && ARRAY['blue', 'green'] ORDER BY id
 ----
@@ -67,7 +72,7 @@ SELECT id FROM t WHERE words && ARRAY['blue', 'green'] ORDER BY id
 
 # ---- conjuncts on two columns: the first key column's bound, the other conjunct filters --------
 
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM t WHERE doc ? 'a' AND tags @> ARRAY[2] ORDER BY id
 ----
@@ -76,7 +81,7 @@ SELECT id FROM t WHERE doc ? 'a' AND tags @> ARRAY[2] ORDER BY id
 
 # ---- an OR on one column ---------------------------------------------------------------------
 
-# cost: 34
+# cost: 162
 query I nosort
 SELECT id FROM t WHERE doc ? 'k' OR doc @> '{"a": 2}' ORDER BY id
 ----
@@ -86,7 +91,7 @@ SELECT id FROM t WHERE doc ? 'k' OR doc @> '{"a": 2}' ORDER BY id
 5
 
 # an OR across two columns of the index is not one GIN bound: a full scan
-# cost: 27
+# cost: 267
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[1] OR doc ? 'k' ORDER BY id
 ----
@@ -97,7 +102,7 @@ SELECT id FROM t WHERE tags @> ARRAY[1] OR doc ? 'k' ORDER BY id
 
 # ---- maintenance --------------------------------------------------------------------------------
 
-# cost: 6
+# cost: 38
 statement ok
 UPDATE t SET doc = '{"k": "z"}', tags = ARRAY[9] WHERE words @> ARRAY['green']
 
@@ -118,7 +123,7 @@ SELECT id FROM t WHERE words @> ARRAY['green'] ORDER BY id
 ----
 3
 
-# cost: 10
+# cost: 42
 statement ok
 DELETE FROM t WHERE doc @> '{"a": 2}'
 
@@ -145,7 +150,12 @@ CREATE INDEX r_twice ON r USING gin (a, a)
 statement ok
 INSERT INTO r VALUES (1, ARRAY[1,2]), (2, ARRAY[2]), (3, NULL)
 
-# cost: 11
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO r SELECT g, NULL FROM generate_series(1001, 1060) g
+
+# cost: 75
 query I nosort
 SELECT id FROM r WHERE a @> ARRAY[2] ORDER BY id
 ----

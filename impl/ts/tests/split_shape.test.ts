@@ -73,9 +73,10 @@ test("split shape costs are pinned", () => {
   // lookup rose from v23's 100: a B+tree point lookup always descends to a leaf
   // (interior records could terminate a v23 descent early), so each of the 17 table
   // fetches pays the full root→leaf path. Re-pinned for format v52 (the compact leaf), and again
-  // when evening out left the shuffled table tree one level shorter (1045 before).
+  // when evening out left the shuffled table tree one level shorter (1045 before). Each of the 173
+  // point fetches also charges one index_fetch (cost.md §3): 872 + 173 × 32 = 6408.
   assert.equal(cost(shuf, "CREATE INDEX t_v_idx ON t (v)"), 1225n);
-  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 872n);
+  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 6408n);
 
   // The complete INSERT mutation guard: the committed shape above already contains table-leaf and
   // table-interior splits plus a split secondary index. In one working root, overwrite an existing
@@ -86,9 +87,9 @@ test("split shape costs are pinned", () => {
   execute(shuf, "UPDATE t SET v = 42 WHERE id = 1209");
   for (let id = 1210; id <= 2209; id++) execute(shuf, `INSERT INTO t VALUES (${id}, ${id % 7})`);
   assert.equal(cost(shuf, "SELECT count(*) FROM t"), 4450n);
-  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 1907n);
+  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 12019n);
   tx.rollback();
   assert.deepEqual(toImage(shuf, 256, 1n), before, "rollback changed the committed image");
   assert.equal(cost(shuf, "SELECT count(*) FROM t"), 2436n);
-  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 872n);
+  assert.equal(cost(shuf, "SELECT id FROM t WHERE v = 3"), 6408n);
 });

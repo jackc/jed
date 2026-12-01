@@ -54,6 +54,7 @@ export interface CostSchedule {
   jsonpathStep: bigint;
   sortKey: bigint;
   hashKey: bigint;
+  indexFetch: bigint;
 }
 
 // The canonical cost schedule — weights accrued per unit during query execution.
@@ -88,4 +89,5 @@ export const COSTS: CostSchedule = {
   jsonpathStep: 1n,
   sortKey: 1n,
   hashKey: 1n,
+  indexFetch: 32n,
 };

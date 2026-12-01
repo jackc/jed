@@ -39,8 +39,13 @@ INSERT INTO u VALUES
   (6, NULL),
   (7, '{00000000-0000-0000-0000-0000000000aa}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO u SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # @> (contains): rows whose tags contain BOTH aa and bb → ids 1, 4 (the two-posting-list intersection)
-# cost: 17
+# cost: 81
 query I nosort
 SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000aa,00000000-0000-0000-0000-0000000000bb}'::uuid[] ORDER BY id
 ----
@@ -48,7 +53,7 @@ SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000aa,00000000-0
 4
 
 # && (overlaps): rows sharing dd → ids 2, 3 (the posting-list union)
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM u WHERE tags && '{00000000-0000-0000-0000-0000000000dd}'::uuid[] ORDER BY id
 ----
@@ -56,7 +61,7 @@ SELECT id FROM u WHERE tags && '{00000000-0000-0000-0000-0000000000dd}'::uuid[] 
 3
 
 # = ANY (membership): rows containing aa → ids 1, 4, 7 (a single-term @> gather)
-# cost: 19
+# cost: 115
 query I nosort
 SELECT id FROM u WHERE '00000000-0000-0000-0000-0000000000aa'::uuid = ANY(tags) ORDER BY id
 ----
@@ -66,7 +71,7 @@ SELECT id FROM u WHERE '00000000-0000-0000-0000-0000000000aa'::uuid = ANY(tags) 
 
 # = (exact array equality): tags exactly {aa,bb} → id 4 (the @>-superset gather + residual = — only
 # id 4, not id 1 which merely CONTAINS {aa,bb})
-# cost: 16
+# cost: 80
 query I nosort
 SELECT id FROM u WHERE tags = '{00000000-0000-0000-0000-0000000000aa,00000000-0000-0000-0000-0000000000bb}'::uuid[] ORDER BY id
 ----
@@ -80,7 +85,7 @@ SELECT id FROM u WHERE tags @> '{00000000-0000-0000-0000-0000000000ff}'::uuid[] 
 
 # GIN-bounded DELETE: remove the rows containing dd → ids 2, 3; the index is maintained (a probe after
 # the delete finds dd in no surviving row)
-# cost: 12
+# cost: 76
 statement ok
 DELETE FROM u WHERE '00000000-0000-0000-0000-0000000000dd'::uuid = ANY(tags)
 
@@ -90,7 +95,7 @@ SELECT id FROM u WHERE '00000000-0000-0000-0000-0000000000dd'::uuid = ANY(tags) 
 ----
 
 query I nosort
-SELECT id FROM u ORDER BY id
+SELECT id FROM u WHERE id < 1000 ORDER BY id
 ----
 1
 4
@@ -115,8 +120,13 @@ INSERT INTO d VALUES
   (3, '{2026-03-03}'),
   (4, '{}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # @> (contains): rows holding 2026-02-02 → ids 1, 2
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM d WHERE ds @> '{2026-02-02}'::date[] ORDER BY id
 ----
@@ -124,7 +134,7 @@ SELECT id FROM d WHERE ds @> '{2026-02-02}'::date[] ORDER BY id
 2
 
 # = ANY (membership): rows holding 2026-03-03 → ids 2, 3
-# cost: 14
+# cost: 78
 query I nosort
 SELECT id FROM d WHERE '2026-03-03'::date = ANY(ds) ORDER BY id
 ----
@@ -132,7 +142,7 @@ SELECT id FROM d WHERE '2026-03-03'::date = ANY(ds) ORDER BY id
 3
 
 # && (overlaps): rows sharing 2026-01-01 or 2026-03-03 → ids 1, 2, 3
-# cost: 17
+# cost: 113
 query I nosort
 SELECT id FROM d WHERE ds && '{2026-01-01,2026-03-03}'::date[] ORDER BY id
 ----
@@ -156,8 +166,13 @@ INSERT INTO ts VALUES
   (2, '{2026-06-15 12:30:00}'),
   (3, '{2026-12-31 23:59:59}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ts SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # @> (contains): rows holding 2026-06-15 12:30:00 → ids 1, 2
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM ts WHERE t @> '{2026-06-15 12:30:00}'::timestamp[] ORDER BY id
 ----
@@ -165,7 +180,7 @@ SELECT id FROM ts WHERE t @> '{2026-06-15 12:30:00}'::timestamp[] ORDER BY id
 2
 
 # = (exact array equality): t exactly {2026-06-15 12:30:00} → id 2
-# cost: 10
+# cost: 74
 query I nosort
 SELECT id FROM ts WHERE t = '{2026-06-15 12:30:00}'::timestamp[] ORDER BY id
 ----
@@ -189,8 +204,13 @@ INSERT INTO b VALUES
   (3, '{f}'),
   (4, '{}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO b SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # = ANY (membership): rows holding true → ids 1, 2
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM b WHERE true = ANY(flags) ORDER BY id
 ----
@@ -198,7 +218,7 @@ SELECT id FROM b WHERE true = ANY(flags) ORDER BY id
 2
 
 # @> (contains): rows holding false → ids 1, 3
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM b WHERE flags @> '{f}'::boolean[] ORDER BY id
 ----

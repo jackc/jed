@@ -4235,7 +4235,7 @@ func (db *engine) executeDeleteTarget(del *deleteStmt, params []Value, ctx cteCt
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
 	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
-	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs)
+	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(batch.fetches)
 	meter.Charge(blockCost)
 	scanActual += blockCost
 	filterActual := scanActual
@@ -4702,7 +4702,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		return dmlOutcome(retNames, retTypes, nil, 0, meter.Accrued), nil
 	}
 	entries, overlap, slabs := batch.entries, batch.pages, batch.slabs
-	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs)
+	blockCost := costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(batch.fetches)
 	meter.Charge(blockCost)
 	scanActual += blockCost
 	filterActual := scanActual

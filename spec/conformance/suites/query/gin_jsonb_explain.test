@@ -24,6 +24,11 @@ INSERT INTO d VALUES
   (7, '{"b": true}', 7),
   (8, '[1, 2]', 8)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM d WHERE doc @> '{"a": 1}'
 ----

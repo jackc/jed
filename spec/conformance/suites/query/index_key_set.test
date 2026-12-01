@@ -6,7 +6,8 @@
 # the residual filter, so the rows are unchanged and only the cost drops.
 #
 # `ix` is 1,200 rows (three `a` values of 400 `b` values); the table and its index each have a
-# two-level tree, so an index probe charges 2 page_read plus 2 per fetched row. Rows verified against
+# two-level tree, so an index probe charges 2 page_read plus 34 per fetched row (2 for the
+# row's page and storage read, 32 index_fetch). Rows verified against
 # the live PostgreSQL 18 oracle; the costs are jed-owned, so the `# cost:` lines are the cross-core
 # pin. The plans are pinned by EXPLAIN in index_key_set_explain.test.
 # Format + `requires`: ../../../design/conformance.md.
@@ -25,7 +26,7 @@ CREATE INDEX ix_ab ON ix (a, b)
 
 # Equality on the leading column and an array on the trailing one: three index probes, one a miss.
 # The plain `a = 1` index bound would fetch all 400 of its rows.
-# cost: 23
+# cost: 87
 query I rowsort
 SELECT v FROM ix WHERE a = 1 AND b = ANY(ARRAY[2, 4, 900])
 ----
@@ -33,7 +34,7 @@ SELECT v FROM ix WHERE a = 1 AND b = ANY(ARRAY[2, 4, 900])
 1004
 
 # The IN spelling reads the same probes.
-# cost: 25
+# cost: 89
 query I rowsort
 SELECT v FROM ix WHERE a = 1 AND b IN (2, 4, 900)
 ----
@@ -42,7 +43,7 @@ SELECT v FROM ix WHERE a = 1 AND b IN (2, 4, 900)
 
 # A bound list.
 # params: 2, ARRAY[1, 3]
-# cost: 21
+# cost: 85
 query I rowsort
 SELECT v FROM ix WHERE a = $1 AND b = ANY($2)
 ----
@@ -52,7 +53,7 @@ SELECT v FROM ix WHERE a = $1 AND b = ANY($2)
 # --- leading-member point sets ---------------------------------------------------------------------
 
 # A set on the leading column and an equality on the trailing one: one probe per `a`.
-# cost: 21
+# cost: 85
 query I rowsort
 SELECT v FROM ix WHERE a IN (1, 3) AND b = 7
 ----
@@ -60,7 +61,7 @@ SELECT v FROM ix WHERE a IN (1, 3) AND b = 7
 3007
 
 # Sets on both columns probe their cartesian product: {1,2} × {2,9} = 4 probes.
-# cost: 49
+# cost: 177
 query I rowsort
 SELECT v FROM ix WHERE a = ANY(ARRAY[1, 2]) AND b IN (2, 9)
 ----
@@ -70,7 +71,7 @@ SELECT v FROM ix WHERE a = ANY(ARRAY[1, 2]) AND b IN (2, 9)
 2009
 
 # Every column is fixed-width, so byte-adjacent probes merge: b in {5, 6, 7} is one index range.
-# cost: 32
+# cost: 128
 query I rowsort
 SELECT v FROM ix WHERE a = 2 AND b IN (5, 6, 7)
 ----
@@ -81,7 +82,7 @@ SELECT v FROM ix WHERE a = 2 AND b IN (5, 6, 7)
 # --- a final range member --------------------------------------------------------------------------
 
 # A range on the trailing column maps under every leading point.
-# cost: 38
+# cost: 166
 query I rowsort
 SELECT v FROM ix WHERE a IN (1, 3) AND b >= 399
 ----
@@ -91,7 +92,7 @@ SELECT v FROM ix WHERE a IN (1, 3) AND b >= 399
 3400
 
 # A range union on the trailing column.
-# cost: 34
+# cost: 130
 query I rowsort
 SELECT v FROM ix WHERE a = 1 AND (b < 2 OR b BETWEEN 200 AND 201)
 ----
@@ -102,7 +103,7 @@ SELECT v FROM ix WHERE a = 1 AND (b < 2 OR b BETWEEN 200 AND 201)
 # --- clipping, NULLs, empty sets -------------------------------------------------------------------
 
 # A same-column range clips the points: only 5 and 9 survive b > 2.
-# cost: 29
+# cost: 93
 query I rowsort
 SELECT v FROM ix WHERE a = 3 AND b IN (1, 5, 9) AND b > 2
 ----
@@ -110,7 +111,7 @@ SELECT v FROM ix WHERE a = 3 AND b IN (1, 5, 9) AND b > 2
 3009
 
 # A NULL element contributes no probe.
-# cost: 10
+# cost: 42
 query I rowsort
 SELECT v FROM ix WHERE a = 1 AND b = ANY(ARRAY[8, NULL])
 ----
@@ -125,7 +126,7 @@ SELECT v FROM ix WHERE a = 1 AND b = ANY('{}'::i64[])
 # --- order, LIMIT, mutation ------------------------------------------------------------------------
 
 # The probes come out in index-key order, so ORDER BY the index needs no sort.
-# cost: 81
+# cost: 273
 query II nosort
 SELECT a, b FROM ix WHERE a IN (1, 2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a, b
 ----
@@ -143,7 +144,7 @@ SELECT a, b FROM ix WHERE a IN (1, 2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a, 
 30
 
 # With a LIMIT the probes stream and stop after the third row.
-# cost: 36
+# cost: 132
 query I nosort
 SELECT v FROM ix WHERE a IN (2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a, b LIMIT 3
 ----
@@ -152,11 +153,11 @@ SELECT v FROM ix WHERE a IN (2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a, b LIMI
 3010
 
 # UPDATE and DELETE share the path.
-# cost: 19
+# cost: 83
 statement ok
 UPDATE ix SET v = 0 WHERE a = 2 AND b IN (1, 3)
 
-# cost: 44
+# cost: 172
 statement ok
 DELETE FROM ix WHERE a IN (1, 3) AND b = ANY(ARRAY[1, 4])
 
@@ -200,7 +201,7 @@ INSERT INTO dup SELECT g, (g - 1) / 400 + 1, ((g - 1) % 400) / 2 + 1 FROM genera
 statement ok
 CREATE INDEX dup_ab ON dup (a, b)
 
-# cost: 34
+# cost: 162
 query III rowsort
 SELECT id, a, b FROM dup WHERE a = 2 AND b IN (3, 150)
 ----
@@ -228,7 +229,7 @@ INSERT INTO uq SELECT g, (g - 1) / 400 + 1, (g - 1) % 400 + 1, g FROM generate_s
 statement ok
 CREATE UNIQUE INDEX uq_ab ON uq (a, b)
 
-# cost: 48
+# cost: 176
 query I rowsort
 SELECT v FROM uq WHERE a IN (1, 3) AND b IN (10, 20)
 ----
@@ -252,8 +253,19 @@ INSERT INTO ev SELECT row_number() OVER (ORDER BY r, d, s), r, d, s FROM (VALUES
 statement ok
 CREATE INDEX ev_rds ON ev (region, day, seq)
 
+# Filler rows in region 'north' with day 99: no predicate below admits them (the text range union
+# skips 'north' and day 99 is never probed). They make the table large enough that the index set's
+# point fetches beat a full scan (cost.md §3 "index_fetch"); ANALYZE shows the range union admits
+# only a minority of the rows.
+statement ok
+INSERT INTO ev SELECT 10000 + n, 'north', 99, n FROM generate_series(1, 3000) AS n
+
+statement ok
+ANALYZE ev
+
+
 # A leading text set, then sets on the fixed-width columns after it: 2 × 2 × 1 = 4 probes.
-# cost: 71
+# cost: 203
 query TII rowsort
 SELECT region, day, seq FROM ev WHERE region IN ('west', 'east') AND day IN (1, 2) AND seq = 1
 ----
@@ -271,7 +283,7 @@ west
 1
 
 # A final range on the third column.
-# cost: 42
+# cost: 174
 query TII rowsort
 SELECT region, day, seq FROM ev WHERE region = ANY(ARRAY['west', 'north']) AND day = 2 AND seq > 18
 ----
@@ -297,13 +309,18 @@ INSERT INTO tm SELECT row_number() OVER (ORDER BY a, s, c), a, s, c FROM generat
 statement ok
 CREATE INDEX tm_asc ON tm (a, s, c)
 
+# Filler rows with a = 5: no `a` set or equality below admits them. They make the table large enough
+# that the index set's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO tm SELECT 10000 + n, 5, 'x', n FROM generate_series(1, 1000) AS n
+
 # Without statistics the estimator reads `a = 2 AND s = 'y'` as one of 900 rows, so the plain prefix
 # bound ties the tuple set and wins the canonical order; ANALYZE shows the prefix holds 100 rows.
 statement ok
 ANALYZE tm
 
 # A text equality between fixed-width members: `s` is a single known point, so `c`'s set is consumed.
-# cost: 23
+# cost: 89
 query III rowsort
 SELECT a, c, id FROM tm WHERE a = 2 AND s = 'y' AND c IN (7, 70)
 ----
@@ -316,7 +333,7 @@ SELECT a, c, id FROM tm WHERE a = 2 AND s = 'y' AND c IN (7, 70)
 
 # A set on the text column is consumed too: each admitted entry steps over its text slot by decoding
 # the terminator, so `(2, 'x', 7)` and `(2, 'y', 7)` are two probes.
-# cost: 23
+# cost: 89
 query III rowsort
 SELECT a, c, id FROM tm WHERE a = 2 AND s IN ('x', 'y') AND c = 7
 ----
@@ -328,7 +345,7 @@ SELECT a, c, id FROM tm WHERE a = 2 AND s IN ('x', 'y') AND c = 7
 407
 
 # A final range on the text column under a set: each `a` prefix maps `s > 'x'` to its text slot range.
-# cost: 2419
+# cost: 15619
 query III rowsort
 SELECT a, c, id FROM tm WHERE a IN (1, 3) AND s > 'x' AND c = 4
 ----
@@ -357,7 +374,7 @@ INSERT INTO vw SELECT g, g % 4, CASE g % 3 WHEN 0 THEN NULL WHEN 1 THEN 'v1' ELS
 statement ok
 CREATE INDEX vw_all ON vw (a, t, b, d, iv, c)
 
-# cost: 1288
+# cost: 7688
 query IITI rowsort
 SELECT id, a, t, c FROM vw WHERE a IN (1, 3) AND c = 7 AND id < 120
 ----
@@ -411,7 +428,7 @@ v1
 7
 
 # A leading text range union steps over its own slot the same way.
-# cost: 4052
+# cost: 30452
 query TII rowsort
 SELECT region, day, seq FROM ev WHERE (region < 'f' OR region > 'v') AND day = 3 AND seq = 4
 ----
@@ -438,13 +455,13 @@ INSERT INTO wide SELECT (x - 1) * 100 + (y - 1) * 10 + z, x, y, z FROM generate_
 statement ok
 CREATE INDEX wide_abc ON wide (a, b, c)
 
-# cost: 6411
+# cost: 6443
 query I nosort
 SELECT id FROM wide WHERE a = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139}'::i32[]) AND b = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139}'::i32[]) AND c = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139}'::i32[])
 ----
 1
 
-# cost: 625
+# cost: 945
 query I nosort
 SELECT id FROM wide WHERE a = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140}'::i32[]) AND b = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140}'::i32[]) AND c = ANY('{1,101,102,103,104,105,106,107,108,109,110,111,112,113,114,115,116,117,118,119,120,121,122,123,124,125,126,127,128,129,130,131,132,133,134,135,136,137,138,139,140}'::i32[])
 ----

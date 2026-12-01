@@ -361,8 +361,13 @@ a
 statement ok
 CREATE INDEX ct_lower ON ct (lower(s))
 
-# The equality seeks the index (a full scan + filter would cost 15).
-# cost: 11
+# Filler rows no predicate below admits (NULL s): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ct SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
+# The equality seeks the index (a full scan + filter of the 64 rows would cost far more).
+# cost: 75
 query I rowsort
 SELECT id FROM ct WHERE lower(s) = 'a'
 ----
@@ -380,6 +385,10 @@ INSERT INTO ct VALUES (5, 'C'), (6, 'c')
 
 statement ok
 DELETE FROM ct WHERE lower(s) = 'c'
+
+# Drop the filler so the whole-table read below sees only the real rows.
+statement ok
+DELETE FROM ct WHERE id > 1000
 
 query T nosort
 SELECT s FROM ct ORDER BY lower(s), s

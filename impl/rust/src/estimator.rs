@@ -250,6 +250,7 @@ pub(crate) fn estimate_candidate(input: CandidateInputs) -> CandidateEstimate {
             units[UNIT_PAGE_READ],
             sat_mul(scan_rows, input.table_height.clamp(0, MAX_ESTIMATE)),
         );
+        units[UNIT_INDEX_FETCH] = scan_rows;
     }
     units[UNIT_OPERATOR_EVAL] = sat_mul(scan_rows, input.filter_nodes.clamp(0, MAX_ESTIMATE));
     if input.produces_rows {

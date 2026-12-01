@@ -23,6 +23,11 @@ CREATE INDEX cd_code ON cd (code DESC)
 statement ok
 INSERT INTO pd VALUES (1, 100), (2, 200), (3, -5)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO pd SELECT g, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 INSERT INTO cd VALUES (10, 100), (11, 200), (12, NULL), (13, -5)
 
@@ -60,6 +65,11 @@ CREATE TABLE pm (a i16, b i32, PRIMARY KEY (b, a))
 
 statement ok
 CREATE UNIQUE INDEX pm_ab ON pm (a DESC, b ASC)
+
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO pm SELECT 100 + g, 1 FROM generate_series(1, 50) g
 
 statement ok
 CREATE TABLE cm (id i32 PRIMARY KEY, a i64, b i16, FOREIGN KEY (a, b) REFERENCES pm (a, b))

@@ -66,6 +66,9 @@ test("partial planner gates on the predicate conjunct", () => {
   const db = memDb().session();
   run(db, "CREATE TABLE pt (id i32 PRIMARY KEY, status text, amt i32)");
   run(db, "INSERT INTO pt VALUES (1,'active',10),(2,'inactive',10),(3,'active',30)");
+  // Filler (amt ≥ 100) so the index bound's point fetches beat a full scan (cost.md §3
+  // "index_fetch"); a three-row table full-scans.
+  run(db, "INSERT INTO pt SELECT g, 'active', g FROM generate_series(100, 160) AS g");
   run(db, "CREATE INDEX pt_amt_active ON pt (amt) WHERE status = 'active'");
   const plan = (sql: string): string =>
     cells(db, sql)

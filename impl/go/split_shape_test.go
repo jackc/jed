@@ -86,9 +86,10 @@ func TestSplitShapeCostsArePinned(t *testing.T) {
 	// lookup rose from v23's 100: a B+tree point lookup always descends to a leaf
 	// (interior records could terminate a v23 descent early), so each of the 17 table
 	// fetches pays the full root→leaf path. Re-pinned for format v52 (the compact leaf), and again
-	// when evening out left the shuffled table tree one level shorter (1045 before).
+	// when evening out left the shuffled table tree one level shorter (1045 before), and again for
+	// the index_fetch unit (872 before: + 173 fetches × 32).
 	pin(shuf, "CREATE INDEX t_v_idx ON t (v)", 1225)
-	pin(shuf, "SELECT id FROM t WHERE v = 3", 872)
+	pin(shuf, "SELECT id FROM t WHERE v = 3", 6408)
 
 	// The complete INSERT mutation guard: the committed shape above already contains table-leaf and
 	// table-interior splits plus a split secondary index. In one working root, overwrite an existing
@@ -107,7 +108,7 @@ func TestSplitShapeCostsArePinned(t *testing.T) {
 		siRun(t, shuf, fmt.Sprintf("INSERT INTO t VALUES (%d, %d)", id, id%7))
 	}
 	pin(shuf, "SELECT count(*) FROM t", 4450)
-	pin(shuf, "SELECT id FROM t WHERE v = 3", 1907)
+	pin(shuf, "SELECT id FROM t WHERE v = 3", 12019) // 1907 before index_fetch: + 316 fetches × 32
 	if err := tx.Rollback(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -119,5 +120,5 @@ func TestSplitShapeCostsArePinned(t *testing.T) {
 		t.Fatal("rollback changed the committed image")
 	}
 	pin(shuf, "SELECT count(*) FROM t", 2436)
-	pin(shuf, "SELECT id FROM t WHERE v = 3", 872)
+	pin(shuf, "SELECT id FROM t WHERE v = 3", 6408)
 }

@@ -36,6 +36,12 @@ SELECT id, v FROM sk ORDER BY id
 2
 20
 
+# Filler rows with a NULL v: no predicate below admits them. They make the table large enough that the
+# index bound's point fetches beat a full scan (cost.md §3 "index_fetch"). They are dropped again
+# before the next whole-table check.
+statement ok
+INSERT INTO sk SELECT g, NULL FROM generate_series(1001, 1050) g
+
 query I nosort
 SELECT id FROM sk WHERE v = 10
 ----
@@ -44,6 +50,9 @@ SELECT id FROM sk WHERE v = 10
 query I nosort
 SELECT id FROM sk WHERE v = 11
 ----
+
+statement ok
+DELETE FROM sk WHERE id > 1000
 
 # The rolled-back move left key 101 free; re-key again and keep it.
 query II nosort
@@ -65,6 +74,12 @@ SELECT id, v FROM sk ORDER BY id
 10
 101
 20
+
+# Filler rows with a NULL v: no predicate below admits them. They make the table large enough that the
+# index bound's point fetches beat a full scan (cost.md §3 "index_fetch"). They are dropped again
+# before the next whole-table check.
+statement ok
+INSERT INTO sk SELECT g, NULL FROM generate_series(1001, 1050) g
 
 query I nosort
 SELECT id FROM sk WHERE v = 20

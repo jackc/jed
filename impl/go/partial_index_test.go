@@ -47,6 +47,9 @@ func TestPartialPlannerGatesOnPredicateConjunct(t *testing.T) {
 	db := mustSession(memDB(), SessionOptions{})
 	mustExec(t, db, "CREATE TABLE pt (id i32 PRIMARY KEY, status text, amt i32)")
 	mustExec(t, db, "INSERT INTO pt VALUES (1,'active',10),(2,'inactive',10),(3,'active',30)")
+	// Enough non-matching rows that the one-row index fetch (index_fetch, cost.md §3) is cheaper
+	// than the full scan, so the gated choice is a cost decision the index wins.
+	mustExec(t, db, "INSERT INTO pt SELECT g, 'active', g FROM generate_series(100, 199) AS s(g)")
 	mustExec(t, db, "CREATE INDEX pt_amt_active ON pt (amt) WHERE status = 'active'")
 	planNames := func(sql string) string {
 		rows := queryRows(t, db, sql)

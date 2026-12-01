@@ -1137,7 +1137,7 @@ impl Engine {
                     &mut meter,
                     &mask,
                 )?;
-                meter.charge_block(batch.pages, batch.slabs);
+                meter.charge_fetch_block(batch.pages, batch.slabs, batch.fetches);
                 let mut targets: Vec<Candidate> = Vec::with_capacity(batch.entries.len());
                 for (key, mut row) in batch.entries {
                     meter.checkpoint()?;
@@ -1187,7 +1187,7 @@ impl Engine {
                         &mut meter,
                         &mask,
                     )?;
-                    meter.charge_block(batch.pages, batch.slabs);
+                    meter.charge_fetch_block(batch.pages, batch.slabs, batch.fetches);
                     probe_actual += meter.accrued - probe_before;
                     loop_actual += meter.accrued - probe_before;
                     (
@@ -1309,7 +1309,7 @@ impl Engine {
                 &mut meter,
                 &mask,
             )?;
-            meter.charge_block(batch.pages, batch.slabs);
+            meter.charge_fetch_block(batch.pages, batch.slabs, batch.fetches);
             let mut scan_actual = meter.accrued - scan_before;
             for (key, mut row) in batch.entries {
                 meter.checkpoint()?;

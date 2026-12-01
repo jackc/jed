@@ -18,27 +18,43 @@ INSERT INTO idxmut_m VALUES (1,10,1),(2,10,2),(3,20,3),(4,30,4),(5,40,5),(6,NULL
 statement ok
 CREATE INDEX idxmut_m_v_idx ON idxmut_m (v)
 
-# index leaf(1) + two table point lookups(2) + two row reads + two Eq residuals = 7.
-# cost: 7
+# Filler rows with NULL indexed columns: no bound below admits them. They make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"); they are
+# deleted again before the table is read back whole.
+statement ok
+INSERT INTO idxmut_m SELECT n, NULL, NULL FROM generate_series(1001, 1060) AS n
+
+# Analyzed so the one-sided range below is estimated selective.
+statement ok
+ANALYZE idxmut_m
+
+# index leaf(1) + two table point lookups(2) + two row reads + two Eq residuals + two index_fetch
+# (64) = 71.
+# cost: 71
 statement ok
 UPDATE idxmut_m SET w = 99 WHERE v = 10
 
-# The candidate key is retained while the PK changes. 2 pages + 1 row + Eq + Add + produced = 6.
-# cost: 6
+# The candidate key is retained while the PK changes. 2 pages + 1 row + Eq + Add + produced +
+# index_fetch (32) = 38.
+# cost: 38
 query I nosort
 UPDATE idxmut_m SET id = id + 100 WHERE v = 20 RETURNING id
 ----
 103
 
 # Updating the indexed column itself is safe because both old candidates were gathered first.
-# cost: 7
+# cost: 71
 statement ok
 UPDATE idxmut_m SET v = 50 WHERE v = 10
 
-# The range admits v={30,40,50,50}: index(1) + four row lookups + four reads + four residuals = 13.
-# cost: 13
+# The range admits v={30,40,50,50}: index(1) + four row lookups (each a page, a row read and an
+# index_fetch) + four residuals.
+# cost: 141
 statement ok
 DELETE FROM idxmut_m WHERE v >= 30
+
+statement ok
+DELETE FROM idxmut_m WHERE id >= 1001
 
 query III nosort
 SELECT id, v, w FROM idxmut_m ORDER BY id
@@ -72,10 +88,19 @@ INSERT INTO idxmut_c VALUES (1,1,1,0),(2,1,2,0),(3,1,3,0),(4,2,2,0)
 statement ok
 CREATE INDEX idxmut_c_ab_idx ON idxmut_c (a, b)
 
-# index(1) + two lookups + two reads + 2 × And(Eq,Ge)=6 = 11.
-# cost: 11
+# Filler rows with NULL indexed columns: no bound below admits them. They make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"); they are
+# deleted again before the table is read back whole.
+statement ok
+INSERT INTO idxmut_c SELECT n, NULL, NULL, 0 FROM generate_series(1001, 1060) AS n
+
+# index(1) + two lookups + two reads + 2 × And(Eq,Ge)=6 + two index_fetch (64) = 75.
+# cost: 75
 statement ok
 UPDATE idxmut_c SET w = 9 WHERE a = 1 AND b >= 2
+
+statement ok
+DELETE FROM idxmut_c WHERE id >= 1001
 
 query II nosort
 SELECT id, w FROM idxmut_c ORDER BY id
@@ -100,10 +125,19 @@ INSERT INTO idxmut_e VALUES (1,0,1),(2,0,2),(3,0,3)
 statement ok
 CREATE INDEX idxmut_e_w_expr ON idxmut_e ((w + 1))
 
-# index(1) + one lookup + one read + Add/Eq residual = 5.
-# cost: 5
+# Filler rows with NULL indexed columns: no bound below admits them. They make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"); they are
+# deleted again before the table is read back whole.
+statement ok
+INSERT INTO idxmut_e SELECT n, 0, NULL FROM generate_series(1001, 1060) AS n
+
+# index(1) + one lookup + one read + Add/Eq residual + one index_fetch (32) = 37.
+# cost: 37
 statement ok
 UPDATE idxmut_e SET v = 9 WHERE w + 1 = 3
+
+statement ok
+DELETE FROM idxmut_e WHERE id >= 1001
 
 query II nosort
 SELECT id, v FROM idxmut_e ORDER BY id
@@ -124,10 +158,19 @@ INSERT INTO idxmut_p VALUES (1,10,1),(2,10,1),(3,10,-1),(4,20,1)
 statement ok
 CREATE INDEX idxmut_p_v_pos ON idxmut_p (v) WHERE w > 0
 
-# index(1) + two lookups + two reads + 2 × And(Gt,Eq)=6 = 11.
-# cost: 11
+# Filler rows with NULL indexed columns: no bound below admits them. They make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"); they are
+# deleted again before the table is read back whole.
+statement ok
+INSERT INTO idxmut_p SELECT n, NULL, NULL FROM generate_series(1001, 1060) AS n
+
+# index(1) + two lookups + two reads + 2 × And(Gt,Eq)=6 + two index_fetch (64) = 75.
+# cost: 75
 statement ok
 DELETE FROM idxmut_p WHERE w > 0 AND v = 10
+
+statement ok
+DELETE FROM idxmut_p WHERE id >= 1001
 
 query III nosort
 SELECT id, v, w FROM idxmut_p ORDER BY id
@@ -150,6 +193,12 @@ INSERT INTO idxmut_s VALUES (1,10,1),(2,20,2),(3,30,3),(4,40,4),(5,10,5)
 statement ok
 CREATE INDEX idxmut_s_x_idx ON idxmut_s (x)
 
+# Filler rows with NULL indexed columns: no bound below admits them. They make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"); they are
+# deleted again before the table is read back whole.
+statement ok
+INSERT INTO idxmut_s SELECT n, NULL, 0 FROM generate_series(1001, 1060) AS n
+
 # The second candidate traps; the first candidate was not written (two-phase all-or-nothing).
 statement error 22012
 UPDATE idxmut_s SET w = 100 / (id - 4) WHERE x IN (20, 40)
@@ -164,8 +213,9 @@ SELECT id, w FROM idxmut_s WHERE id IN (2, 4) ORDER BY id
 
 # Duplicate 20 and NULL add no probes. Two probes cost 4 pages + 2 reads; the four-element IN
 # residual (3 or + 4 eq) stops at its first TRUE element — 4 nodes for x=20, all 7 for x=40 — the
-# PK assignment is one per row, and RETURNING produces two: 4+2+11+2+2=21.
-# cost: 21
+# PK assignment is one per row, RETURNING produces two, and two rows are index_fetched (64):
+# 4+2+11+2+2+64=85.
+# cost: 85
 query I rowsort
 UPDATE idxmut_s SET id = id + 100 WHERE x IN (20, 20, NULL, 40) RETURNING id
 ----
@@ -173,10 +223,13 @@ UPDATE idxmut_s SET id = id + 100 WHERE x IN (20, 20, NULL, 40) RETURNING id
 104
 
 # Non-unique x=10 admits two rows, x=30 one: 5 pages + 3 reads + residual 2 + 2 + 3 = 15 (the OR
-# stops at `x = 10` on the x=10 rows).
-# cost: 15
+# stops at `x = 10` on the x=10 rows) + three index_fetch (96) = 111.
+# cost: 111
 statement ok
 DELETE FROM idxmut_s WHERE x IN (10, 30)
+
+statement ok
+DELETE FROM idxmut_s WHERE id >= 1001
 
 query III nosort
 SELECT id, x, w FROM idxmut_s ORDER BY id

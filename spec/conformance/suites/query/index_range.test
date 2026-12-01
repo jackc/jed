@@ -6,7 +6,7 @@
 # NULL, 3VL). A NULL endpoint / contradictory pair is a provably-empty bound. The WHERE stays the
 # residual filter, so rows NEVER change — only cost does. Cost is the cross-core contract: page_read
 # × (index nodes overlapping the range + per admitted entry the table-tree point-lookup nodes) +
-# storage_row_read per fetched row.
+# storage_row_read and index_fetch per fetched row.
 # Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.comparison_order, query.order_by, query.limit, query.point_lookup, query.index_range, types.i32, null.three_valued, resource.cost_metering, expr.between
 
@@ -30,9 +30,19 @@ SELECT id FROM t WHERE v > 55 ORDER BY id
 statement ok
 CREATE INDEX t_v_idx ON t (v)
 
+# Filler rows with NULL v: no range below admits them (a range is never true for NULL). They make the
+# table large enough that the index range's point fetches beat a full scan (cost.md §3
+# "index_fetch"); ANALYZE shows the one-sided ranges below admit only a few rows.
+statement ok
+INSERT INTO t SELECT n, NULL, 0 FROM generate_series(1001, 1100) AS n
+
+statement ok
+ANALYZE t
+
 # the same query now index-range-bounds: index node(1) + 5 point lookups(5) + 5 rows
-# + 5 filter evals + 5 produced = 21 — identical rows, lower cost
-# cost: 21
+# + 5 filter evals + 5 produced + 5 index_fetch (160) = 181 — identical rows, and cheaper than the
+# 110-row table's full scan (226)
+# cost: 181
 query I nosort
 SELECT id FROM t WHERE v > 55 ORDER BY id
 ----
@@ -42,8 +52,8 @@ SELECT id FROM t WHERE v > 55 ORDER BY id
 9
 10
 
-# a two-sided half-open range [30, 70): index(1) + 4 lookups(4) + 4 rows + 4×3 evals + 4 produced = 25
-# cost: 25
+# a two-sided half-open range [30, 70): index(1) + 4 lookups(4) + 4 rows + 4×3 evals + 4 produced + 4 index_fetch (128) = 153
+# cost: 153
 query I nosort
 SELECT id FROM t WHERE v >= 30 AND v < 70 ORDER BY id
 ----
@@ -52,8 +62,8 @@ SELECT id FROM t WHERE v >= 30 AND v < 70 ORDER BY id
 5
 6
 
-# BETWEEN desugars to v >= 20 AND v <= 50 (both inclusive): 1 + 4 + 4 + 12 + 4 = 25
-# cost: 25
+# BETWEEN desugars to v >= 20 AND v <= 50 (both inclusive): 1 + 4 + 4 + 12 + 4 + 4 index_fetch (128) = 153
+# cost: 153
 query I nosort
 SELECT id FROM t WHERE v BETWEEN 20 AND 50 ORDER BY id
 ----
@@ -62,8 +72,8 @@ SELECT id FROM t WHERE v BETWEEN 20 AND 50 ORDER BY id
 4
 5
 
-# an upper-only range: index(1) + 2 lookups(2) + 2 rows + 2 evals + 2 produced = 9
-# cost: 9
+# an upper-only range: index(1) + 2 lookups(2) + 2 rows + 2 evals + 2 produced + 2 index_fetch (64) = 73
+# cost: 73
 query I nosort
 SELECT id FROM t WHERE v <= 25 ORDER BY id
 ----
@@ -89,8 +99,8 @@ UPDATE t SET v = NULL WHERE id = 5
 
 # id=5's v (was 50) is now NULL; the range [40, 60] admits only present values 40, 60 —
 # the NULL is excluded even though its index slot sorts after every present value:
-# index(1) + 2 lookups(2) + 2 rows + 2×3 evals + 2 produced = 13
-# cost: 13
+# index(1) + 2 lookups(2) + 2 rows + 2×3 evals + 2 produced + 2 index_fetch (64) = 77
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE v >= 40 AND v <= 60 ORDER BY id
 ----
@@ -98,8 +108,8 @@ SELECT id FROM t WHERE v >= 40 AND v <= 60 ORDER BY id
 6
 
 # an unbounded-above range past 45: present v in {60,70,80,90,100}; the NULL (id 5) sorts
-# high but is excluded by the range's NULL-stop upper endpoint: 1 + 5 + 5 + 5 + 5 = 21
-# cost: 21
+# high but is excluded by the range's NULL-stop upper endpoint: 1 + 5 + 5 + 5 + 5 + 5 index_fetch (160) = 181
+# cost: 181
 query I nosort
 SELECT id FROM t WHERE v > 45 ORDER BY id
 ----
@@ -136,7 +146,8 @@ SELECT id FROM t WHERE v > 55 ORDER BY id LIMIT 1
 statement ok
 DROP INDEX t_v_idx
 
-# cost: 26
+# the table now holds the 100 filler rows too, so the full scan reads 110 rows: 1 + 110 + 110 + 5 = 226
+# cost: 226
 query I nosort
 SELECT id FROM t WHERE v > 55 ORDER BY id
 ----

@@ -64,7 +64,7 @@ var estimatorAccessPathOrder = [...]string{
 	"full",
 }
 
-const estimatorUnitCount = 30
+const estimatorUnitCount = 31
 const (
 	estimatorUnitStorageRowRead      = 0
 	estimatorUnitStatisticsValue     = 1
@@ -96,6 +96,7 @@ const (
 	estimatorUnitJsonpathStep        = 27
 	estimatorUnitSortKey             = 28
 	estimatorUnitHashKey             = 29
+	estimatorUnitIndexFetch          = 30
 )
 
 var estimatorUnitIDs = [...]string{
@@ -129,6 +130,7 @@ var estimatorUnitIDs = [...]string{
 	"jsonpath_step",
 	"sort_key",
 	"hash_key",
+	"index_fetch",
 }
 
 var estimatorUnitWeights = [...]int64{
@@ -162,4 +164,5 @@ var estimatorUnitWeights = [...]int64{
 	1,
 	1,
 	1,
+	32,
 }

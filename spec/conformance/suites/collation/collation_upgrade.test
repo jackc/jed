@@ -34,10 +34,15 @@ INSERT INTO t VALUES (5, 'c')
 # Run the migration: rebuild the skewed collated keys under the loaded version + re-pin the stamp.
 # upgrade-collations:
 
+# Filler rows no predicate below admits (NULL name): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
 # AFTER the upgrade — the SAME equality query now PUSHES DOWN to the rebuilt (correct) unicode index:
-# index leaf + the fetched row's leaf (2 pages) + 1 row + 1 filter + 1 produced = 5, strictly less than
-# the pre-upgrade full scan (10). That drop IS the proof the migration re-enabled pushdown.
-# cost: 5
+# index leaf + the fetched row's leaf (2 pages) + 1 row + 1 index fetch + 1 filter + 1 produced, far less
+# than a full scan of the 64 rows. The cost staying that low IS the proof the migration re-enabled pushdown.
+# cost: 38
 query I rowsort
 SELECT id FROM t WHERE name = 'Z'
 ----
@@ -48,6 +53,10 @@ statement ok
 INSERT INTO t VALUES (5, 'c')
 
 # The new row participates in the loaded-collation order: a < ä < b < c < z-family < Z → 1,3,4,5,2.
+# Drop the filler so the whole-table read below sees only the real rows.
+statement ok
+DELETE FROM t WHERE id > 1000
+
 query I nosort
 SELECT id FROM t ORDER BY name COLLATE "unicode"
 ----
