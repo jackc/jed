@@ -55,7 +55,11 @@ internal static class SimulationPointerKinds
                 }
             }
         }
-        await Chain(new(snapshot.Meta.Root, snapshot.Encrypted!.RootTag), "catalog", "catalog_next");
+        // v56: meta -> the catalog tree's root; its interiors' pointers are
+        // child pointers and its bodies' chains are overflow chains. No
+        // catalog_next page exists (simulation-testing.md, replay kinds).
+        Add("catalog", snapshot.Meta.Root);
+        await Tree(new(snapshot.Meta.Root, snapshot.Encrypted!.RootTag), CatalogTree.Schema, false);
         await Chain(new(snapshot.Meta.FreeListHead, snapshot.Encrypted.FreeListTag), "free", "free_next");
         foreach (var page in recovered.ManifestPages) Add("manifest", page);
         foreach (var table in snapshot.Catalog.Tables)

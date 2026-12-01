@@ -15,7 +15,10 @@ public sealed partial class Database
         var snapshot = pin.Snapshot; var source = snapshot.Pager ?? pager;
         if (compacted && snapshot.Meta.TransactionId == ulong.MaxValue) throw new SqlException(SqlStates.ProgramLimitExceeded, "database transaction identifier exhausted");
         StorageKeyBlock? selected = null;
-        if (source.Encrypted)
+        // An owner writes the key-block copy it holds; a page client reads pages
+        // 2 and 3 through the service, which answers with the owner's held copy.
+        if (source.Encrypted && fileState is { Client: null } && keyBlock is { } held) selected = held.Block;
+        else if (source.Encrypted)
         {
             var first = new byte[source.PageSize]; var second = new byte[source.PageSize];
             await source.Store.ReadAsync(2L * source.PageSize, first, token).ConfigureAwait(false);

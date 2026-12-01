@@ -76,7 +76,9 @@ public sealed class DatabaseEnvironmentBuilder
     public DatabaseEnvironmentBuilder WithRandomSource(IRandomSource source) { random = source ?? throw new ArgumentNullException(nameof(source)); return this; }
     public DatabaseEnvironmentBuilder WithClockSource(IClockSource source) { clock = source ?? throw new ArgumentNullException(nameof(source)); return this; }
     public DatabaseEnvironmentBuilder WithKeyEntropySource(Func<IRandomSource> factory) { keyEntropy = factory ?? throw new ArgumentNullException(nameof(factory)); return this; }
-    public DatabaseEnvironmentBuilder WithInsecureKeySeed(ulong seed) { keyEntropy = () => new SeededRandomSource(seed); return this; }
+    // Predictable keys: reachable only from the in-repo tests and simulator,
+    // never from the embedding API (encrypted.md, the seeded source).
+    internal DatabaseEnvironmentBuilder WithInsecureKeySeed(ulong seed) { keyEntropy = () => new SeededRandomSource(seed); return this; }
     internal DatabaseEnvironmentBuilder WithLoadedData(UnicodeData? unicode, TimeZoneData? zones)
     { this.unicode = unicode; this.zones = zones; return this; }
     public DatabaseEnvironment Build() => new(unicode, zones, random, clock, keyEntropy, functions);

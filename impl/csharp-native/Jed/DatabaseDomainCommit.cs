@@ -40,5 +40,7 @@ public sealed partial class Database
             }
         }
         finally { publication?.Dispose(); publicationGate.Release(); }
+        foreach (var item in plans.Where(item => item.Prepared.Pending.FileWrite?.ResolvedAfterRoleChange == true))
+            await item.Domain.Database.RefreshAfterResolvedCommitAsync(cancellationToken).ConfigureAwait(false);
     }
 }

@@ -8,6 +8,9 @@ internal static class EnvironmentHostTests
         var clock = new ManualClock(1_000_000);
         var random = new SeededRandomSource(7);
         var environment = DatabaseEnvironment.Builder().WithClockSource(clock).WithRandomSource(random).WithInsecureKeySeed(19).Build();
+        // The seeded key-entropy hook is not part of the embedding API (encrypted.md).
+        Corpus.Equal(false, typeof(DatabaseEnvironmentBuilder).GetMethods().Any(method => method.Name.Contains("Insecure", StringComparison.Ordinal)),
+            "public builder surface does not reach the seeded key-entropy hook");
         await using var first = await Database.CreateAsync(new() { Environment = environment });
         await using var second = await Database.CreateInMemoryAsync(environment: environment);
         try { await Database.CreateAsync(new() { PageSize = 300 }); throw new InvalidDataException("invalid page size admitted"); }

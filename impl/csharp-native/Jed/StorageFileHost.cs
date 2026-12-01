@@ -43,7 +43,8 @@ internal sealed class NativeFileHost : IFileHost
     public ValueTask<int?> GetPermissionsAsync(string path, CancellationToken token = default)
     {
         token.ThrowIfCancellationRequested();
-        return ValueTask.FromResult<int?>(OperatingSystem.IsLinux() ? (int)File.GetUnixFileMode(path) : null);
+        // Only the nine permission bits are copied to a rewrite's temp file (api.md §2.6).
+        return ValueTask.FromResult<int?>(OperatingSystem.IsLinux() ? (int)File.GetUnixFileMode(path) & 0x1FF : null);
     }
 
     public ValueTask SetPermissionsAsync(string path, int? permissions, CancellationToken token = default)

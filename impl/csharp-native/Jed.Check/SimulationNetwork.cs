@@ -122,7 +122,11 @@ internal sealed class SimulationNetwork
             lock (Link.Network.gate)
             {
                 if (Link.Ended) throw new IOException("simulated connection lost");
-                if (++Link.Network.frames == Link.Network.disconnectAt)
+                // A read_pages request and its pages reply are not counted:
+                // which pages a client fetches depends on its buffer pool
+                // (simulation-testing.md, the service lane's faults).
+                var counted = source.Length < 5 || source.Span[4] is not (3 or 0x43);
+                if (counted && ++Link.Network.frames == Link.Network.disconnectAt)
                 { Link.Network.Disconnected = true; Link.End(); throw new IOException("simulated frame disconnect"); }
                 var completion = Signal(); Peer.queued.Enqueue(source.ToArray()); Peer.consumed.Add(completion);
                 Peer.Waiting = false; Peer.Wake(); Link.Network.Pulse(); receipt = completion.Task;

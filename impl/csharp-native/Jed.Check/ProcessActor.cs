@@ -81,8 +81,10 @@ internal static class ProcessActor
                         case "COMPACT": await activeDatabase.CompactAsync(argument.Length == 0 ? "main" : argument).ConfigureAwait(false); break;
                         case "BACKUP":
                             var backup = argument.Split('\t', 2);
-                            if (backup.Length != 2 || backup[0] is not ("page_identical" or "compacted")) throw new SqlException("22023", "invalid backup arguments");
-                            await activeDatabase.BackupForTestingAsync(backup[1], backup[0] == "compacted").ConfigureAwait(false); break;
+                            // As in the supported actors, every form but page_identical is
+                            // compacted (encrypted_key_block_planted names its forms pages/compact).
+                            if (backup.Length != 2 || backup[1].Length == 0) throw new SqlException("22023", "invalid backup arguments");
+                            await activeDatabase.BackupForTestingAsync(backup[1], backup[0] != "page_identical").ConfigureAwait(false); break;
                         case "CHANGE_KEY":
                             using (var replacement = DatabaseCredential.FromKey(Convert.FromHexString(argument))) await activeDatabase.ChangeCredentialAsync(replacement).ConfigureAwait(false); break;
                         case "REKEY":

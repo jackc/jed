@@ -238,6 +238,14 @@ public sealed partial class Database
         // Opening only adopts a readable generation. A pending rename and an
         // adopted incremental generation become durable at the first new write.
         state.DirectoryPending = true;
+        // A writable owner removes the temp file a crashed rewrite left beside
+        // the database (a crashed decrypt's is the database in plaintext), through
+        // the file host and before the key-block repair (api.md §2.6). Best effort.
+        if (!state.Options.ReadOnly)
+        {
+            try { await state.Options.FileHost.DeleteAsync(state.Path + ".jedtmp", token).ConfigureAwait(false); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
         if (state.RepairKeys && !state.Options.ReadOnly && keyBlock is { NeedsRepair: true } repair)
         {
             await SyncOwnerDirectoryAsync(token).ConfigureAwait(false);
@@ -281,7 +289,12 @@ public sealed partial class Database
         var backend = new PageOwnerBackend(state.Ledger,
             async (index, cancellation) =>
             {
-                CheckRole(role); var bytes = new byte[pager.PageSize]; await pager.Store.ReadAsync((long)index * bytes.Length, bytes, cancellation).ConfigureAwait(false); return bytes;
+                CheckRole(role); var bytes = new byte[pager.PageSize];
+                // An encrypted owner answers pages 2 and 3 with the key-block copy
+                // it holds, never the bytes at rest (encrypted.md §5, §14).
+                if (ownedCodec is not null && index is 2 or 3 && keyBlock is { } held)
+                { held.Block.Bytes.Span[..Math.Min(held.Block.Bytes.Length, bytes.Length)].CopyTo(bytes); return bytes; }
+                await pager.Store.ReadAsync((long)index * bytes.Length, bytes, cancellation).ConfigureAwait(false); return bytes;
             },
             (relaxed, cancellation) => BeginRemoteWriterAsync(role, relaxed, cancellation),
             async cancellation => { if (state.Admission is { } admission) await admission.Task.WaitAsync(cancellation).ConfigureAwait(false); CheckRole(role); },

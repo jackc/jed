@@ -89,10 +89,20 @@ internal sealed class PageClientConnection : IAsyncDisposable
         var reply = await RequestAsync(2, 0x42, [("incarnation", incarnation), ("last_txid", lastTransactionId)], cancellationToken).ConfigureAwait(false);
         return Snapshot(reply);
     }
+    // A write transaction the owner revoked and reported through a read_pages
+    // naming its pin has ended: no abort and no commit frame follow it
+    // (spec/pageservice/README.md §3.5; catalog-tree.md §14.1).
+    private ulong? activeWrite;
+    private volatile bool writeEnded;
+    internal bool WriteEnded => writeEnded;
+
     internal async ValueTask<byte[][]> ReadPagesAsync(ulong transactionId, uint[] indices, CancellationToken cancellationToken = default)
     {
         if (indices.Length > MaxReadPages) throw new ArgumentOutOfRangeException(nameof(indices));
-        var reply = await RequestAsync(3, 0x43, [("txid", transactionId), ("indices", indices)], cancellationToken).ConfigureAwait(false);
+        PageWireMessage reply;
+        try { reply = await RequestAsync(3, 0x43, [("txid", transactionId), ("indices", indices)], cancellationToken).ConfigureAwait(false); }
+        catch (SqlException error) when (error.SqlState == SqlStates.IdleInTransactionSessionTimeout && activeWrite == transactionId)
+        { writeEnded = true; activeWrite = null; throw; }
         var pages = reply.Get<byte[][]>("pages");
         if (pages.Length != indices.Length) { Fail(PageWire.Invalid("read reply count differs")); ThrowFailed(); }
         return pages;
@@ -104,9 +114,15 @@ internal sealed class PageClientConnection : IAsyncDisposable
     {
         var reply = await RequestAsync(5, 0x45, [("incarnation", incarnation), ("last_txid", lastTransactionId),
             ("lock_timeout_ms", lockTimeoutMilliseconds), ("flags", (byte)(relaxed ? 1 : 0))], cancellationToken).ConfigureAwait(false);
-        return new(Snapshot(reply), reply.Get<bool>("reuse_grant"), reply.Get<PageWireDigest[]>("pending"), reply.Get<uint[]>("reuse"));
+        var snapshot = Snapshot(reply); writeEnded = false; activeWrite = snapshot.TransactionId;
+        return new(snapshot, reply.Get<bool>("reuse_grant"), reply.Get<PageWireDigest[]>("pending"), reply.Get<uint[]>("reuse"));
     }
-    internal ValueTask AbortAsync(CancellationToken cancellationToken = default) => SendAsync(9, [], cancellationToken);
+    internal ValueTask AbortAsync(CancellationToken cancellationToken = default)
+    {
+        activeWrite = null;
+        if (writeEnded) { writeEnded = false; return ValueTask.CompletedTask; }
+        return SendAsync(9, [], cancellationToken);
+    }
     internal async ValueTask<byte> CommitStatusAsync(ulong transactionId, ulong digest, CancellationToken cancellationToken = default)
     {
         var reply = await RequestAsync(0x0a, 0x4a, [("txid", transactionId), ("digest", digest)], cancellationToken).ConfigureAwait(false);
@@ -128,6 +144,8 @@ internal sealed class PageClientConnection : IAsyncDisposable
     internal async ValueTask<ulong> CommitAsync(StorageCommitPlan plan, CancellationToken cancellationToken = default, Action? commitEndWritten = null)
     {
         if (plan.Meta.PageSize != PageSize) throw new ArgumentException("wrong commit page size");
+        if (writeEnded) throw new SqlException(SqlStates.IdleInTransactionSessionTimeout, "page-service write transaction expired");
+        activeWrite = null;
         var manifest = plan.Manifest.Select(p => new PageWirePage(p.Page, p.Bytes)).ToArray();
         var begin = Message(6, 1, ("txid", plan.Meta.TransactionId), ("meta", plan.MetaBytes), ("manifest_pages", manifest));
         // Preflight the single begin frame before acquiring or sending anything.

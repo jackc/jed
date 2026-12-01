@@ -236,6 +236,15 @@ public sealed partial class Database : IAsyncDisposable
             }
         }
         finally { DomainPublication.Release(); }
+        // A lost acknowledgement resolved as committed through a new role: the
+        // old snapshot cannot be adopted, so publish the committed generation
+        // the new role serves.
+        if (pending.FileWrite?.ResolvedAfterRoleChange == true) await RefreshAfterResolvedCommitAsync(cancellationToken).ConfigureAwait(false);
+    }
+    internal async ValueTask RefreshAfterResolvedCommitAsync(CancellationToken cancellationToken)
+    {
+        try { await using var refreshed = await PinAsync(cancellationToken).ConfigureAwait(false); }
+        catch (SqlException error) when (error.SqlState is SqlStates.ConnectionFailure or SqlStates.IoError) { }
     }
     internal async ValueTask ValidatePendingStorageAsync(PendingDatabase pending, string name, CancellationToken cancellationToken = default)
     {
