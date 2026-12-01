@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "32feb48fd961598c2d7e60f0de284ba619a74ab0"
+  BASELINE = "6b2ffb6132bcea8111b869e8c88a0675bca59f6d"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
@@ -75,7 +75,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen conformance corpus: #{corpus_error}" unless corpus_status.success?
   CORPUS_INPUTS = corpus_listing.lines.map(&:strip).select { |path| path.end_with?(".test") }.sort.freeze
-  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 764 &&
+  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 779 &&
     CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 7
 
   process_listing, process_error, process_status = Open3.capture3(
@@ -84,7 +84,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen process corpus: #{process_error}" unless process_status.success?
   PROCESS_INPUTS = process_listing.lines.map(&:strip).select { |path| path.end_with?(".process.toml") }.sort.freeze
-  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 31
+  abort "frozen process inventory changed" unless PROCESS_INPUTS.length == 32
 
   simulation_listing, simulation_error, simulation_status = Open3.capture3(
     "git", "ls-tree", "-r", "--name-only", BASELINE,
@@ -92,7 +92,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen simulation inputs: #{simulation_error}" unless simulation_status.success?
   SIMULATION_INPUTS = simulation_listing.lines.map(&:strip).select { |path| path.end_with?(".sim", ".toml") }.sort.freeze
-  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 19 &&
+  abort "frozen simulation inventory changed" unless SIMULATION_INPUTS.count { |path| path.end_with?(".sim") } == 20 &&
     SIMULATION_INPUTS.count { |path| path.end_with?(".toml") } == 22
 
   integrity_listing, integrity_error, integrity_status = Open3.capture3(

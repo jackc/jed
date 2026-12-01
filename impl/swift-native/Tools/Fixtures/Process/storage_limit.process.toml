@@ -233,10 +233,14 @@ actor = "b"
 command = "storage_bytes"
 expect = "163840"
 
+# The file is longer than the solo one (27): the owner cannot list the pages a client's commit
+# orphans (incremental-reclaim.md §3.1). Through format v55 it was 36, since the owner also leaked
+# the catalog chain page of each client commit; from v56 the catalog is a tree and the owner's orphan
+# walk finds its replaced nodes (catalog-tree.md §13.2).
 [[step]]
 actor = "a"
 command = "page_count"
-expect = "36"
+expect = "32"
 
 # A client's delete lowers the live count the owner commits against.
 

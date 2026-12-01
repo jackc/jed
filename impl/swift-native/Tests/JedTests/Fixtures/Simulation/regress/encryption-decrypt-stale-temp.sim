@@ -1,0 +1,47 @@
+# A process that died after writing a rewrite's temp file and before renaming it leaves the temp
+# file beside the database; a decrypt's is the whole database in plaintext beside a file that is
+# still encrypted. The next writable open removes it (api.md §2.6). The directory is not in the
+# transcript, so this trace does not show the removal itself (each core's unit tests do): it keeps
+# the cores in step through what follows one, since a pending removal decides which directory syncs
+# count as barriers. It crashes a decrypt, a compaction and two rekeys at the temp file's sync, then
+# rewrites, loses power and reopens. Hand-written for the 2026-11 security review.
+# format: simulation
+# profile: encryption
+# seed: 7
+# page_size: 1024
+# cache_bytes: 8192
+# encrypted: 1
+# clock: 1700000000000000
+open w1 write
+on w1 CREATE TABLE t1 (id i64 PRIMARY KEY, c1 bytea, c2 text)
+on w1 INSERT INTO t1 (id, c1, c2) SELECT g, decode(md5(g::text), 'hex'), repeat(md5(g::text), 6) FROM generate_series(1, 60) g
+commit w1
+check
+fault process_crash issue=1000 nth=1
+rekey plain
+check
+open w2 write
+on w2 INSERT INTO t1 (id, c1, c2) SELECT g, decode(md5(g::text), 'hex'), md5(g::text) FROM generate_series(61, 90) g
+commit w2
+fault process_crash issue=1000 nth=1
+compact
+open w3 write
+on w3 DELETE FROM t1 WHERE id % 3 = 0
+commit w3
+compact
+check
+fault process_crash issue=1000 nth=1
+rekey 2
+crash power survive=1000 tear=0
+check
+rekey plain
+check
+fault process_crash issue=1000 nth=1
+rekey 1
+open w4 write
+on w4 UPDATE t1 SET c2 = md5(id::text) WHERE id % 2 = 0
+commit w4
+crash power survive=500 tear=120
+check
+reopen
+check

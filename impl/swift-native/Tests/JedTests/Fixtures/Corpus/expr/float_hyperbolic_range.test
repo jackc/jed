@@ -1,0 +1,74 @@
+# sinh / cosh leave the binary64 range by the OPERAND (spec/design/float.md §8): for a finite x,
+#   |x| <= 710.4758600739439  (binary64 0x408633CE8FB9F87D)  -> a finite value
+#   |x| >  710.4758600739439                                 -> ±Infinity, with NO trap (PG)
+# so the finite-or-infinite outcome never depends on a core's libm or on the CPU architecture.
+# The bound is pinned by the two adjacent doubles around it. The band below it is where a naive
+# exp(|x|) / 2 overflows early: e^x itself overflows at 709.782712893384, half a binade sooner
+# than e^x / 2 does. Go's math.Sinh / math.Cosh compute it that way and returned ±Infinity across
+# the band (sinh(710) measured on arm64 and amd64, Go 1.27.4).
+# requires: query.constant_folding, query.select, query.select_no_from, cast.operator, expr.comparison_value, types.f64, types.f32, resource.cost_metering
+
+# --- the bound ---------------------------------------------------------------------------
+# the bound itself is the last finite result, for both functions and both signs
+# cost: 5
+query RRRR nosort
+SELECT sinh(710.4758600739439::float8), cosh(710.4758600739439::float8), sinh(-710.4758600739439::float8), cosh(-710.4758600739439::float8)
+----
+1.7976931348621744e+308
+1.7976931348621744e+308
+-1.7976931348621744e+308
+1.7976931348621744e+308
+
+# the smallest double above the bound overflows to an infinity of the right sign; no error
+# cost: 5
+query RRRR nosort
+SELECT sinh(710.475860073944::float8), cosh(710.475860073944::float8), sinh(-710.475860073944::float8), cosh(-710.475860073944::float8)
+----
+Infinity
+Infinity
+-Infinity
+Infinity
+
+# --- the band where exp(|x|) alone has already overflowed -----------------------------------
+# cost: 5
+query RRRR nosort
+SELECT sinh(709.44::float8), sinh(709.5::float8), sinh(710::float8), sinh(710.4::float8)
+----
+6.380390295112264e+307
+6.774931596573164e+307
+1.1169973830808555e+308
+1.6663642832806496e+308
+
+# cost: 5
+query RRRR nosort
+SELECT cosh(709.44::float8), cosh(709.5::float8), cosh(710::float8), cosh(710.4::float8)
+----
+6.380390295112264e+307
+6.774931596573164e+307
+1.1169973830808555e+308
+1.6663642832806496e+308
+
+# cost: 3
+query RR nosort
+SELECT sinh(-710::float8), cosh(-710::float8)
+----
+-1.1169973830808555e+308
+1.1169973830808555e+308
+
+# ... and finite, stated as a comparison too
+# cost: 5
+query BB nosort
+SELECT sinh(710::float8) < 'Infinity'::float8, cosh(-710::float8) < 'Infinity'::float8
+----
+true
+true
+
+# --- an f32 operand widens exactly to f64 and takes the same bound -----------------------------
+# cost: 5
+query RRRR nosort
+SELECT sinh(710::float4), cosh(710::float4), sinh(711::float4), cosh(-711::float4)
+----
+1.1169973830808555e+308
+1.1169973830808555e+308
+Infinity
+Infinity
