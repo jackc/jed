@@ -212,7 +212,12 @@ final class TableQueryPlan implements QueryPlan {
             if (bound == null) pages = index.entries().structuralFacts().nodeCount();
             else { scans = Math.min(scans, bound.rows()); pages = Math.max(0, bound.pages() - PlanEstimate.mul(bound.rows(), facts.height())); }
             long ordered = PlanEstimate.add(pages, PlanEstimate.mul(scans, facts.height() + 1 + Costs.INDEX_FETCH + operations));
-            return ordered <= blocking ? ordered : Long.MAX_VALUE;
+            // Candidates are considered in (kind, index name) order and a later one must be strictly
+            // cheaper (as the other cores do): an eager bound on an index whose name sorts before the
+            // walked index keeps a tie, so its top-k sort serves the ORDER BY.
+            boolean earlierBound = existing != null && blocking == existing.cost() && existing.index() != index
+                && java.util.Arrays.compareUnsigned(SqlText.encode(existing.index().name()), SqlText.encode(index.name())) < 0;
+            return ordered < blocking || ordered == blocking && !earlierBound ? ordered : Long.MAX_VALUE;
         } catch (IOException failure) { throw Engine.storageError(failure); }
         catch (SqlException unsupported) { if (unsupported.sqlState().equals("0A000")) return Long.MAX_VALUE; throw unsupported; }
     }
