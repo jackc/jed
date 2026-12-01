@@ -45,6 +45,14 @@ tracks `32feb48fd`: format v53, deferred interiors, narrow manifests and page st
 incremental reclamation and sibling-leaf redistribution. It preserves experimental
 status and the historical benchmark evidence.
 
+The explicitly requested [December 1 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-01.md)
+tracks `6b2ffb613`: format v56 (the catalog tree, with v54 leaf exception regions and
+v55 generated-column flags), stored generated columns, plan-time constant folding,
+typed literals with a modifier, `generate_series(numeric, …)`, GROUP BY expression
+terms and the encryption review fixes. Folded literals the runtime-compilation emitter
+does not embed keep the interpreted path. It preserves experimental status and the
+historical benchmark evidence.
+
 The cleaned integration history retains the implementation, opt-in tooling and
 readable reports. Generated evidence and run-specific drivers remain on the
 [original experiment branch](../../bench/ruby-native/ARCHIVE.md); both Ruby result

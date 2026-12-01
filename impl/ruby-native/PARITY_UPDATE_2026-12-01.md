@@ -1,0 +1,131 @@
+# Parity update (2026-12-01)
+
+The maintainer requested this refresh against supported-core source revision
+`6b2ffb613` (format v56). The previous semantic baseline was `3e5962f9a` (format
+v53, recorded by the [November 13 report](PARITY_UPDATE_2026-11-13.md)); that report
+and the historical performance measurements remain unchanged. Ruby remains an
+opt-in experiment, outside the Rust/Go/TypeScript differential set and automatic
+future feature maintenance.
+
+## Changes
+
+Storage (formats v54, v55 and v56):
+
+- v54: leaf column region kind 6, base plus offsets with up to 16 exceptions,
+  encoded by the least-size layout rule and decoded with its validation rules.
+- v55: the column `flags` bit 7 `is_generated` for scalar, composite, array and
+  range columns, with the `XX001` combinations.
+- v56: the catalog is a copy-on-write B+tree of keyed entries (database entry,
+  table definition and table state entries, statistics, views). A commit deletes
+  and puts only the entries whose bodies changed; a relaxed or page-client commit
+  with no tree page to write puts the database entry. Catalog interiors take the
+  deferral steps 5–7 (the node at the migration page, retention, the fallback), and
+  the migration page is computed from the committed free list. From-scratch images
+  (create, compaction, backups, rekey, serialization) build the tree from its
+  entries; load enforces the key, state-entry and page-flag rules; the integrity
+  check reads catalog nodes from the device; foreign commits list orphaned catalog
+  pages.
+- The encryption review fixes of `14c0fd375`: the owner serves and backs up its
+  held key block, refuses a client commit naming the other file variant (`08P01`),
+  creates rewrite temp files exclusively with the database's permission bits, and
+  a writable open removes a stale `<path>.jedtmp`.
+
+SQL:
+
+- Plan-time constant folding (planner.md §3.7) for filters, HAVING, select lists
+  and EXPLAIN, with the AND/OR operand drops. An independent subquery's value is
+  never a plan-time constant, and a dropped operand returns its hoisted subquery's
+  charge. A bare parameter cast to `text`, `bytea`, `uuid`, `json`, `jsonb` or a
+  datetime type takes that type with no run-time cast node (api.md §5).
+- Stored generated columns (generated-columns.md): the surface, admission,
+  writes through INSERT, UPDATE, ON CONFLICT, MERGE, views and FK actions,
+  the ALTER TABLE forms, `jed_columns.generation_expression`, the EXECUTE
+  preflight and persistence.
+- `type(p[, s]) '…'` typed literals; `generate_series(numeric, …)` with its
+  costs and EXPLAIN cardinality; a GROUP BY term parsed as one expression.
+- The in-memory aggregate group-table account takes one integer grouping
+  expression on the safe-to-discard allowlist (memory.md §5.4, cost.md §6.1).
+- The bounded-spill emission of a grouped result read through a cursor accrues
+  each produced row before guarding its output expressions, as the eager row path
+  does. This fixes a disk-only `max_cost` boundary in
+  `aggregates/lane_key_having.test` that failed at the baseline too.
+- A plan-time fold uses a private meter: it reaches neither a cursor session's
+  lifetime account nor a host batch's capture. Host tests that relied on a constant
+  `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
+
+The runtime-compilation emitter is unchanged. Folded literals of types it does not
+embed (decimal, float, bytea, uuid, arrays) keep the interpreted path, so its
+supported forms and costs are unchanged.
+
+## Verification
+
+The inventory is 779 SQL files, 123 database fixtures, 78 opt-in host-test files and
+32 process scenarios. Verification uses interpreter Ruby 4.0.7 on Linux; the corpus
+runs were split by suite across parallel workers.
+
+| Audit | Before (unchanged core) | After |
+|---|---:|---:|
+| Memory SQL/concurrency corpus | 21,786 / 22,171 (25 files failed whole) | 22,378 / 22,378 |
+| Plaintext disk corpus | 19,653 / 20,037 | 20,138 / 20,138 |
+| Encrypted disk corpus | 19,844 / 20,002 | 20,103 / 20,103 |
+| Host/storage test files | — | 78 / 78 |
+| Ruby/Go/Rust process pairings | — | 288 / 288 |
+
+Before the refresh, every failing record and file was a new or changed corpus
+entry or a v56 fixture the v53 reader rejected; the one exception is the disk-only
+`lane_key_having.test:197` boundary above. All runs report zero unsupported files,
+timeouts and memory-limit terminations; the skipped files are the shared
+memory/plaintext/encrypted exclusions.
+
+Byte compatibility: all readable shared fixtures decode, the malformed ones
+(including `malformed_generated_flags.jed`) are rejected, all table goldens
+re-encode byte-exact (including `generated_table.jed`, `multiway_split.jed` at page
+size 512 and the 96-table `encrypted_catalog.jed`), and the 50 integrity fixture
+runs match their JSON. `mise run ruby-native:go-byte-parity` (new, opt-in) runs
+three SQL histories of 259, 412 and 920 statements through the Go and Ruby process
+actors and finds the files page-for-page identical, covering multi-level catalogs,
+drops, migration of the top page, table and catalog deferral and reclamation.
+`synchronous = off` is left out because its flush batching depends on wall-clock
+time. The process corpus ran once on the storage refresh, before the SQL-layer
+changes, with the actors built offline from cached dependencies.
+
+No dependency was added, the PostgreSQL oracle was not rerun, and no benchmark or
+performance claim is made; benchmark evidence remains historical.
+
+Reproduction:
+
+```sh
+JED_NATIVE_QUERY_API=query JED_NATIVE_FILE_TIMEOUT=300 \
+  mise run ruby-native:conformance
+JED_NATIVE_QUERY_API=query JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
+  JED_NATIVE_FILE_TIMEOUT=600 mise run ruby-native:conformance
+JED_NATIVE_QUERY_API=query JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
+  JED_NATIVE_ENCRYPTED=1 JED_NATIVE_FILE_TIMEOUT=600 \
+  mise run ruby-native:conformance
+JED_NATIVE_TIMEOUT=600 mise run ruby-native:test
+mise run ruby-native:process:build
+mise run ruby-native:process:rust-build
+JED_PROCESS_CORES=ruby-native,go,rust mise run ruby-native:process
+mise run ruby-native:go-byte-parity
+```
+
+## Remaining experimental limitations
+
+The [previous omissions](PARITY_UPDATE_2026-11-13.md#remaining-experimental-limitations)
+remain. In addition:
+
+- The engine commits only when its exported state changed, so a statement that
+  changes nothing visible (`setval` to the current value) does not commit in Ruby
+  while the supported cores do. Transaction ids and file bytes then differ; nothing
+  visible through SQL does.
+- The file domain has no memory.md §8.3/§8.7 repair exemption or forced
+  compaction; it only refuses live-page growth.
+- The integrity check does not re-encode the catalog (`catalog_mismatch`).
+- `JedNative::SeededRandom` stays public because the host tests use it; the spec
+  makes the seeded source repository tooling, not an embedding API.
+- Ruby has no columnar aggregate lane: the expression-key/HAVING widening of
+  `81fbb4a02` is reproduced only in the memory accounting that the corpus observes.
+- Constant folding is applied at the resolution sites the corpus exercises
+  (filters, HAVING, select lists, EXPLAIN); expression-index keys are not folded.
+
+Production delivery, promotion, and performance comparisons are separate decisions.
