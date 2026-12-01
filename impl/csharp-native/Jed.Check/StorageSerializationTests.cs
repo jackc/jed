@@ -30,8 +30,7 @@ internal static class StorageSerializationTests
             var first = await Serialize(tree, before);
             var shape = tree.SerializedShape; var resident = tree.SerializedRootRecords;
             Corpus.Equal(count == 1, resident is not null, "only a single-leaf root retains records");
-            // A written root names the chains it allocated; later rewrites keep them.
-            if (resident is not null) Corpus.Equal(false, resident[0].FreshChains?[1] is not null, "committed root names its written chains");
+            if (resident is not null) Corpus.Equal(overflow, resident[0].FreshChains?[1] is not null, "root preserves fresh payload ownership");
             var repeated = await Serialize(tree, before);
             Corpus.Equal(first.Body.Length, repeated.Body.Length, "serialization does not consume pending fresh chains");
             for (var i = 0; i < first.Body.Length; i++)
