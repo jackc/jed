@@ -73,8 +73,10 @@ begin
       when 'CRASH_NEXT_ACK' then database.engine.instance_variable_get(:@storage).instance_variable_set(:@service_crash_ack, true)
       when 'COMPACT' then database.compact(argument.empty? ? 'main' : argument)
       when 'BACKUP'
+        # The driver's forms are `pages` and `compact` (scripts/process_conformance.rb).
         form, destination = argument.split("\t", 2)
-        database.backup(destination, form: form.to_sym)
+        form = { 'pages' => :page_identical, 'compact' => :compacted }.fetch(form, form.to_sym)
+        database.backup(destination, form: form)
       when 'CLOSE'
         reader&.close
         writer&.close
