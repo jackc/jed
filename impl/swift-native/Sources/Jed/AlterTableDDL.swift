@@ -59,10 +59,11 @@ extension CatalogDDL {
                     if ifNotExists { continue }
                     throw JedError("42701", "column already exists: \(syntax.name)")
                 }
+                let earlier = Set(sources.compactMap { source -> SQLText? in if case .added(let column) = source { column.name } else { nil } })
                 let captured = try AlterColumnDDL.add(syntax, table: &table, image: &image, source: source,
-                    snapshot: snapshot, settings: settings, context: context, added: &addedConstraints)
+                    snapshot: snapshot, settings: settings, context: context, added: &addedConstraints, earlier: earlier)
                 sources.append(.added(captured))
-                steps.append(try AlterRowRewrite.append(captured, snapshot: snapshot, settings: settings, context: context))
+                steps.append(try AlterRowRewrite.append(captured, snapshot: snapshot, settings: settings, context: context, table: table))
             case .renameTable(let new):
                 try CatalogSQL.reserved(new, kind: "table")
                 guard !CatalogDomain.relations(image, settings: settings).contains(new) else { throw JedError("42P07", "relation already exists: \(new)") }
@@ -101,11 +102,19 @@ extension CatalogDDL {
                 }
             case .setDefault(let name, let expression):
                 let ordinal = try column(name)
+                guard table.columns[ordinal].generated == nil else {
+                    throw JedError("42601", "column \"\(name)\" of relation \"\(table.name)\" is a generated column")
+                        .hinted("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.")
+                }
                 guard table.columns[ordinal].identity == nil else { throw JedError("42601", "identity column cannot have an explicit default") }
                 let resolver = try resolver(snapshot: snapshot, settings: settings, context: context)
                 table.columns[ordinal].defaultValue = try defaultValue(expression, target: table.columns[ordinal].type.resolve(snapshot.types), source: source, resolver: resolver, context: context)
             case .dropDefault(let name):
                 let ordinal = try column(name)
+                guard table.columns[ordinal].generated == nil else {
+                    throw JedError("42601", "column \"\(name)\" of relation \"\(table.name)\" is a generated column")
+                        .hinted("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.")
+                }
                 guard table.columns[ordinal].identity == nil else { throw JedError("42601", "identity column cannot drop its default") }
                 table.columns[ordinal].defaultValue = nil
             case .setNotNull(let name, let enabled):
@@ -132,6 +141,15 @@ extension CatalogDDL {
                 guard case .scalar(let scalar) = table.columns[ordinal].type.type else { throw JedError.corruption("identity column is not an integer") }
                 if let always { table.columns[ordinal].identity = always }
                 if !options.isEmpty { image.sequences[sequence] = try SequenceDefinition.alter(image.sequences[sequence], options: options, type: scalar) }
+            case .dropExpression(let name, let ifExists):
+                // The column becomes ordinary and keeps its stored values
+                // (generated-columns.md §4.2): a catalog-only change.
+                let ordinal = try column(name)
+                if table.columns[ordinal].generated == nil {
+                    if ifExists { continue }
+                    throw JedError("55000", "column \"\(name)\" of relation \"\(table.name)\" is not a generated column")
+                }
+                table.columns[ordinal].generated = nil
             case .dropIdentity(let name, let ifExists):
                 let ordinal = try column(name)
                 if table.columns[ordinal].identity == nil {
@@ -145,10 +163,25 @@ extension CatalogDDL {
                 image.sequences.remove(at: owned)
                 table.columns[ordinal].identity = nil; table.columns[ordinal].defaultValue = nil
             case .dropColumn(let name, let ifExists, let cascade):
-                guard let ordinal = table.columns.firstIndex(where: { $0.name == name }) else {
+                guard let target = table.columns.firstIndex(where: { $0.name == name }) else {
                     if ifExists { continue }
                     throw JedError("42703", "column does not exist: \(name)")
                 }
+                // A generated column that reads this one depends on it
+                // (generated-columns.md §4.4): 2BP01, or CASCADE drops it too.
+                var dependents: [SQLText] = []
+                for (index, other) in table.columns.enumerated() where index != target {
+                    if let generated = other.generated, try AlterColumnDDL.uses(generated, column: name, table: table.name) {
+                        dependents.append(other.name)
+                    }
+                }
+                if let dependent = dependents.first, !cascade {
+                    throw JedError("2BP01", "cannot drop column \(name) of table \(table.name) because other objects depend on it")
+                        .detailed("column \(dependent) of table \(table.name) depends on column \(name) of table \(table.name)")
+                        .hinted(DependencyDiagnostics.cascade)
+                }
+                for dropped in dependents + [name] {
+                let ordinal = table.columns.firstIndex(where: { $0.name == dropped })!
                 let removedSequences = Set(image.sequences.filter {
                     $0.owner?.table == table.name && $0.owner?.column == ordinal
                 }.map(\.name))
@@ -156,9 +189,10 @@ extension CatalogDDL {
                 try AlterColumnDDL.drop(ordinal, table: &table, image: &image, cascade: cascade,
                     removedIndexes: &removedIndexes, added: &addedConstraints,
                     externalViews: externalViews, domain: settings.targetDomain)
-                CatalogExternalViews.drop(&externalViews, table: removedTable, column: name, sequences: removedSequences)
+                CatalogExternalViews.drop(&externalViews, table: removedTable, column: dropped, sequences: removedSequences)
                 sources.remove(at: ordinal); steps.append(.remove(ordinal)); clearStatistics = true
                 changedTypes = Set(changedTypes.filter { $0 != ordinal }.map { $0 > ordinal ? $0 - 1 : $0 })
+                }
             case .dropConstraint(let name, let ifExists, let cascade):
                 guard CatalogSQL.constraints(table).contains(name) else {
                     if ifExists { continue }
@@ -207,6 +241,16 @@ extension CatalogDDL {
                 table.foreignKeys = image.tables[position].foreignKeys
             case .setType(let name, let target, let using):
                 let ordinal = try column(name)
+                if table.columns[ordinal].generated != nil {
+                    if using != nil { throw JedError("42611", "cannot specify USING when altering type of generated column").detailed("Column \"\(name)\" is a generated column.") }
+                    throw JedError("0A000", "ALTER COLUMN ... TYPE of a generated column is not supported")
+                }
+                for other in table.columns where other.generated != nil {
+                    if try AlterColumnDDL.uses(other.generated!, column: name, table: table.name) {
+                        throw JedError("0A000", "cannot alter type of a column used by a generated column")
+                            .detailed("Column \"\(name)\" is used by generated column \"\(other.name)\".")
+                    }
+                }
                 let value = try AlterColumnType.apply(ordinal, target: target, using: using, table: &table,
                     image: &image, source: source, snapshot: snapshot, settings: settings, context: context, preparationCost: &preparationCost)
                 changedTypes.insert(ordinal); clearStatistics = true; steps.append(.convert(ordinal, value))

@@ -101,11 +101,23 @@ internal enum FloatFunctions {
         case "degrees": result = try arithmetic("/", x, radiansPerDegree, width: .f64)
         case "mod": result = try arithmetic("%", x, number(args[1]), width: .f64)
         case "exp":
-            result = exp(x)
+            // The range trap is decided by the operand (float.md §7): two
+            // binary64 bounds, with the edge bands computed by an exact halving.
             if x.isFinite {
-                if !result.isFinite { throw overflow(.f64) }
-                if result == 0 { throw underflow() }
-            }
+                if x > Double(bitPattern: 0x4086_2E42_FEFA_39EF) { throw overflow(.f64) }
+                if x < Double(bitPattern: 0xC087_4910_D52D_3051) { throw underflow() }
+                if x > 709 || x < -708 { let half = exp(x / 2); result = half * half }
+                else { result = exp(x) }
+            } else { result = exp(x) }
+        case "sinh", "cosh":
+            // Finite or infinite is decided by the operand (float.md §7).
+            let magnitude = abs(x), bound = Double(bitPattern: 0x4086_33CE_8FB9_F87D)
+            if x.isFinite && magnitude > bound {
+                result = name == "cosh" ? .infinity : (x < 0 ? -.infinity : .infinity)
+            } else if x.isFinite && magnitude > 709 {
+                let half = exp(magnitude / 2), value = (half / 2) * half
+                result = name == "cosh" ? value : (x < 0 ? -value : value)
+            } else { result = name == "sinh" ? sinh(x) : cosh(x) }
         case "ln", "log10":
             if x == 0 { throw JedError("2201E", "cannot take logarithm of zero") }
             if x < 0 { throw JedError("2201E", "cannot take logarithm of a negative number") }
@@ -125,8 +137,6 @@ internal enum FloatFunctions {
             result = name == "asin" ? asin(x) : acos(x)
         case "atan": result = atan(x)
         case "atan2": result = atan2(x, try number(args[1]))
-        case "sinh": result = sinh(x)
-        case "cosh": result = cosh(x)
         case "tanh": result = tanh(x)
         case "asinh": result = asinh(x)
         case "acosh":

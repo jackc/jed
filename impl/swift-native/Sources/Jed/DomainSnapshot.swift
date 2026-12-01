@@ -15,6 +15,10 @@ internal struct DomainSnapshot: Sendable {
         var tables: [SQLText: TableStore]
         var indexes: [SQLText: TableStore]
         var gistTrees: [SQLText: GistTree]
+        /// The committed catalog tree (format v56) and its entries in key
+        /// order. Changed only by a commit or a load.
+        var catalogTree: BPlusTree?
+        var catalogEntries: [CatalogTreeEntry] = []
         var catalogRevision: StorageRevision
         var dataRevision: StorageRevision
         var estimatorRevisions: [SQLText: StorageRevision]
@@ -42,6 +46,7 @@ internal struct DomainSnapshot: Sendable {
         func copy() -> Storage {
             let copy = Storage(identity: identity, catalogID: catalogID, pool: pool, txid: txid, catalog: catalog, types: types, borrowedTypes: borrowedTypes, borrowedReferences: borrowedReferences, tables: tables, indexes: indexes, gistTrees: gistTrees, catalogRevision: catalogRevision, dataRevision: dataRevision, estimatorRevisions: estimatorRevisions, nextTypeID: nextTypeID)
             copy.borrowStamp = borrowStamp
+            copy.catalogTree = catalogTree; copy.catalogEntries = catalogEntries
             return copy
         }
     }
@@ -83,6 +88,18 @@ internal struct DomainSnapshot: Sendable {
     private(set) var gistTrees: [SQLText: GistTree] {
         get { storage.gistTrees }
         _modify { unique(); yield &storage.gistTrees }
+    }
+    private(set) var catalogTree: BPlusTree? {
+        get { storage.catalogTree }
+        _modify { unique(); yield &storage.catalogTree }
+    }
+    private(set) var catalogEntries: [CatalogTreeEntry] {
+        get { storage.catalogEntries }
+        _modify { unique(); yield &storage.catalogEntries }
+    }
+    /// Installs the committed catalog tree a load read.
+    mutating func adoptCatalogTree(_ tree: BPlusTree, entries: [CatalogTreeEntry]) {
+        catalogTree = tree; catalogEntries = entries
     }
     private(set) var catalogRevision: StorageRevision {
         get { storage.catalogRevision }
@@ -270,12 +287,19 @@ internal struct DomainSnapshot: Sendable {
                 try tree.refaultRoot(afterWriting: written, read: read)
                 indexes[name]!.installPersistedTree(tree)
             }
+            if var tree = catalogTree {
+                try tree.refaultRoot(afterWriting: written, read: read)
+                catalogTree = tree
+            }
         } catch { pool.pager?.poisonWriter() }
     }
 
     mutating func finishCommit(txid: UInt64, catalog: CatalogImage,
-                               tables: [SQLText: TableStore], indexes: [SQLText: TableStore]) {
+                               tables: [SQLText: TableStore], indexes: [SQLText: TableStore],
+                               catalogTree: BPlusTree? = nil, catalogEntries: [CatalogTreeEntry]? = nil) {
         self.txid = txid; self.catalog = catalog; self.tables = tables; self.indexes = indexes
+        if let catalogTree { self.catalogTree = catalogTree }
+        if let catalogEntries { self.catalogEntries = catalogEntries }
         for name in self.tables.keys { self.tables[name]!.clearPending() }
         for name in self.indexes.keys { self.indexes[name]!.clearPending() }
     }

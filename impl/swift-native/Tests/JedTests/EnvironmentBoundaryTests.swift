@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 import XCTest
-@testable import Jed
+@_spi(JedTooling) @testable import Jed
 
 final class EnvironmentBoundaryTests: XCTestCase {
     private func fixture(_ name: String) throws -> [UInt8] {

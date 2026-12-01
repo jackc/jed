@@ -73,6 +73,9 @@ internal struct CatalogColumn: Sendable {
     var defaultValue: CatalogDefault?
     /// nil = ordinary, false = BY DEFAULT, true = ALWAYS.
     var identity: Bool?
+    /// A stored generated column's expression (generated-columns.md §6). A
+    /// generated column has no default.
+    var generated: CatalogExpression?
 }
 
 internal struct CatalogComposite: Sendable {

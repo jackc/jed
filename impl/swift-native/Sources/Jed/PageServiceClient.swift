@@ -14,6 +14,9 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
     private var servedMeta: [UInt8] = []
     private var heldCodec: (any PageCodec)?
     private var revoked = false
+    /// The owner reported the write pin revoked through a read (README §3.5):
+    /// the write transaction has ended and sends no abort or commit.
+    private var writeRevoked = false
     private var openingDeadline: ContinuousClock.Instant?
     private let resolve: @Sendable (UInt64, UInt64) throws -> Bool
 
@@ -197,7 +200,7 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
               (relaxed || reply.pending.isEmpty), (reply.reuseGrant && !reply.pending.isEmpty) || reply.reuse.isEmpty else {
             throw PageServiceProtocol.violation("invalid write grant")
         }
-        pins.lock(); writePin = meta.txid; let previousMeta = servedMeta; servedMeta = reply.read.meta; pins.unlock()
+        pins.lock(); writePin = meta.txid; writeRevoked = false; let previousMeta = servedMeta; servedMeta = reply.read.meta; pins.unlock()
         do {
             let snapshot = try adopt(reply.read, core: core)
             try core.storage.pager.grantRemoteWrite(reply)
@@ -217,6 +220,7 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
         let response: ServiceReply
         pins.lock()
         do {
+            if writeRevoked { writeRevoked = false; throw JedError("25P03", "idle write transaction was revoked") }
             guard writePin == prepared.pages.baseTxid else { throw JedError("08006", "remote writer no longer holds its base") }
             response = try connection.sendCommit(begin, body: prepared.pages.body, endSent: &endSent)
             writePin = nil; pins.unlock()
@@ -236,22 +240,32 @@ internal final class PageServiceClient: DatabaseRemote, @unchecked Sendable {
     }
     func endWrite() {
         pins.lock(); defer { pins.unlock() }
+        writeRevoked = false
         guard writePin != nil else { return }; writePin = nil
         try? connection.notify(.abort)
     }
     fileprivate func readPages(_ indices: [UInt32]) throws -> [[UInt8]] {
         pins.lock()
-        let request: ServiceReply
+        let request: ServiceReply, named: UInt64
         let deadline = openingDeadline
         do {
             try checkRole()
             guard let newest = (Array(readers.keys) + [writePin].compactMap { $0 }).max() else {
                 throw JedError("08006", "remote page read has no live snapshot pin")
             }
+            named = newest
             request = try connection.request(.readPages(txid: newest, indices: indices))
             pins.unlock()
         } catch { pins.unlock(); throw error }
-        guard case .pages(let pages) = try request.wait(deadline: deadline, onCancel: { self.connection.close() }), pages.count == indices.count else {
+        let reply: ServiceMessage
+        do { reply = try request.wait(deadline: deadline, onCancel: { self.connection.close() }) }
+        catch let error as JedError where error.code == "25P03" {
+            pins.lock()
+            if writePin == named { writePin = nil; writeRevoked = true }
+            pins.unlock()
+            throw error
+        }
+        guard case .pages(let pages) = reply, pages.count == indices.count else {
             throw PageServiceProtocol.violation("read_pages returned the wrong page count")
         }
         return pages

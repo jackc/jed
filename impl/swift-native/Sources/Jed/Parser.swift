@@ -14,6 +14,8 @@ internal final class SQLParser {
     var intoView = false
     var intoNesting = 0
     var bareRowEnd = -1
+    /// Token index of the `(` of the most recent bare `(a, b, …)` row.
+    var bareRowStart = -1
     static let maximumNesting = 256
     static let maximumInElements = 1000
     static let intervalQualifiers: Set<String> = {
@@ -142,6 +144,22 @@ internal final class SQLParser {
             throw syntax("expected an integer literal")
         }
         return negative ? "-" + raw : raw
+    }
+    /// The token count of a `type(p[, s]) '…'` typed literal at the cursor
+    /// (a word, `(`, one or two integers, `)`, a string), or nil (grammar.md §36).
+    func typmodLiteralLookahead() -> Int? {
+        func integer(_ offset: Int) -> Bool {
+            if case .number(let raw) = peek(offset).kind { return Self.isInteger(raw) }
+            return false
+        }
+        guard isIdentifier(), symbol("(", 1), integer(2) else { return nil }
+        var index = 3
+        if symbol(",", index) {
+            guard integer(index + 1) else { return nil }
+            index += 2
+        }
+        guard symbol(")", index), case .string = peek(index + 1).kind else { return nil }
+        return index + 2
     }
     static func isInteger(_ raw: String) -> Bool {
         let s = raw.lowercased()
@@ -396,8 +414,18 @@ internal final class SQLParser {
             try expectSymbol(")")
             return start == "cube" ? .cube(groups) : start == "rollup" ? .rollup(groups) : .sets(groups)
         }
-        if eatSymbol("(") { return .set(try expressionList(close: ")", allowEmpty: true)) }
-        return .set([try expression()])
+        // A term is one expression (aggregates.md §15). Only a bare row
+        // constructor that is the whole term, however parenthesized, is a
+        // column group flattened into its members; `()` is the empty set.
+        if symbol("(") && symbol(")", 1) { advance(); advance(); return .set([]) }
+        let first = cursor
+        var term = try expression()
+        while case .parenthesized(let inner) = term.kind { term = inner }
+        if case .row(let fields) = term.kind, bareRowStart >= first,
+           (first..<bareRowStart).allSatisfy({ tokens[$0].kind == .symbol("(") }) {
+            return .set(fields)
+        }
+        return .set([term])
     }
     func fromItem() throws -> SQLFrom {
         return try finishFromItem(tableReference())

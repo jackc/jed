@@ -128,7 +128,7 @@ internal final class PackedLeaf: Sendable {
         case key(Int, Int)
         case fixed(bitmap: Int, values: Int, width: Int)
         case spans([Range<Int>])
-        case base(bitmap: Int, values: Int, width: Int, base: UInt64, stride: Int)
+        case base(bitmap: Int, values: Int, width: Int, base: UInt64, stride: Int, exceptions: [Int: Int])
         case arrays(counts: [Int], offsets: [Int], values: Int, width: Int, base: UInt64, bits: Int)
     }
     let bytes: [UInt8]
@@ -248,7 +248,31 @@ internal final class PackedLeaf: Sendable {
                     let delta = CompactRegion.unsigned(try region.take(stride))
                     guard delta <= maximum - base, !null(bitmap, row) || delta == 0 else { throw JedError.corruption("invalid column offset") }
                 }
-                regions.append(.base(bitmap: bitmap, values: values, width: width, base: base, stride: stride))
+                regions.append(.base(bitmap: bitmap, values: values, width: width, base: base, stride: stride, exceptions: [:]))
+            case 6:
+                // Base plus offsets with exceptions (format v54).
+                guard LeafValue.integer(type), let width = LeafValue.width(type) else { throw JedError.corruption("invalid base-offset column") }
+                let bitmap = try bitmap(&region, start: start)
+                let base = CompactRegion.unsigned(try region.take(width)), stride = Int(try region.u8())
+                guard [0, 1, 2, 4].contains(stride), stride < width else { throw JedError.corruption("invalid offset width") }
+                let count = Int(try region.u8())
+                guard count >= 1, count <= 16 else { throw JedError.corruption("invalid exception count") }
+                var rows: [Int] = []
+                for _ in 0..<count {
+                    let row = Int(try region.u16())
+                    guard row < n, rows.last.map({ row > $0 }) ?? true, !null(bitmap, row) else { throw JedError.corruption("invalid exception row") }
+                    rows.append(row)
+                }
+                var exceptions: [Int: Int] = [:]
+                for row in rows { exceptions[row] = start + region.offset; _ = try region.take(width) }
+                let values = start + region.offset
+                guard region.remaining == n * stride else { throw JedError.corruption("invalid offset width") }
+                let maximum = width == 8 ? UInt64.max : (UInt64(1) << (width * 8)) - 1
+                for row in 0..<n {
+                    let delta = CompactRegion.unsigned(try region.take(stride))
+                    guard delta <= maximum - base, (!null(bitmap, row) && exceptions[row] == nil) || delta == 0 else { throw JedError.corruption("invalid column offset") }
+                }
+                regions.append(.base(bitmap: bitmap, values: values, width: width, base: base, stride: stride, exceptions: exceptions))
             case 2:
                 guard LeafValue.bare(type.type) else { throw JedError.corruption("invalid dictionary column") }
                 let count = Int(try region.u16())
@@ -302,7 +326,7 @@ internal final class PackedLeaf: Sendable {
     func isNull(row: Int, column: Int) -> Bool {
         switch regions[column] {
         case .key: false
-        case .fixed(let bitmap, _, _), .base(let bitmap, _, _, _, _): null(bitmap, row)
+        case .fixed(let bitmap, _, _), .base(let bitmap, _, _, _, _, _): null(bitmap, row)
         case .spans(let spans): spans[row].isEmpty
         case .arrays(let counts, _, _, _, _, _): counts[row] < 0
         }
@@ -317,7 +341,8 @@ internal final class PackedLeaf: Sendable {
         case .fixed(_, let values, let width):
             return StoredCell(bytes: bytes[(values + row * width)..<(values + (row + 1) * width)], width: width)
         case .spans(let spans): return StoredCell(bytes: bytes[spans[row]], width: 0)
-        case .base(_, let values, let width, let base, let stride):
+        case .base(_, let values, let width, let base, let stride, let exceptions):
+            if let at = exceptions[row] { return StoredCell(bytes: bytes[at..<(at + width)], width: width) }
             let value = base + CompactRegion.unsigned(bytes[(values + row * stride)..<(values + (row + 1) * stride)])
             return StoredCell(bytes: CompactRegion.bytes(value, width: width)[...], width: width)
         case .arrays(let counts, let offsets, let values, let width, let base, let bits):
@@ -339,7 +364,8 @@ internal final class PackedLeaf: Sendable {
         switch regions[column] {
         case .fixed(_, let start, let width) where width <= 8:
             return CompactRegion.unsigned(bytes[(start + row * width)..<(start + (row + 1) * width)])
-        case .base(_, let start, _, let base, let stride):
+        case .base(_, let start, let width, let base, let stride, let exceptions):
+            if let at = exceptions[row] { return CompactRegion.unsigned(bytes[at..<(at + width)]) }
             return base + CompactRegion.unsigned(bytes[(start + row * stride)..<(start + (row + 1) * stride)])
         case .key(let offset, let width) where width <= 8:
             var value: UInt64 = 0

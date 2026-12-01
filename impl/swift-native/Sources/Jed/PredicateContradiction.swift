@@ -32,10 +32,22 @@ internal enum PredicateContradiction {
                    (!isText(a) && !isText(b) || operation == "="),
                    let order = order(a, b), !matches(order, operation) { return true }
             }
+            // A bare column, or one an implicit integer widening wraps (a
+            // folded literal of a wider integer type compares with it).
+            func bare(_ expression: ResolvedExpression) -> Int? {
+                switch expression.node {
+                case .column(let slot): return slot
+                case .convert(let inner, let target):
+                    guard case .column(let slot) = inner.node, case .scalar(let from) = inner.type?.type, from.integerWidth != nil,
+                          case .scalar(let to) = target.type, to.integerWidth != nil else { return nil }
+                    return slot
+                default: return nil
+                }
+            }
             let column: Int, bound: Bound
-            if case .column(let slot) = left.node, literalShape(right) {
+            if let slot = bare(left), literalShape(right) {
                 column = slot; bound = Bound(operation: operation, source: right)
-            } else if case .column(let slot) = right.node, literalShape(left) {
+            } else if let slot = bare(right), literalShape(left) {
                 column = slot
                 bound = Bound(operation: ["<": ">", "<=": ">=", ">": "<", ">=": "<="][operation] ?? operation, source: left)
             } else { continue }

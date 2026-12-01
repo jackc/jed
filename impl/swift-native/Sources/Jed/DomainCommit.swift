@@ -40,7 +40,6 @@ internal struct DomainStorageState: Sendable {
 
 internal struct DomainBodyLayout {
     let catalog: CatalogImage
-    let root: PageReference
     let allocation: PageAllocator
     let written: Set<UInt32>
     let catalogPages: [UInt32]
@@ -48,7 +47,40 @@ internal struct DomainBodyLayout {
     let kept: Set<UInt32>
     let keptChains: Set<UInt32>
     var deferral = InteriorDeferral()
-    var catalogKept = false
+    /// The commit's catalog edits add an entry or lengthen a body: the
+    /// storage limit's repair exemption refuses it (memory.md §8.3).
+    var catalogGrew = false
+    /// The catalog tree's retained interiors (its second planning step).
+    var catalogRetained: Set<UInt32> = []
+}
+
+/// The catalog tree after a commit's edits (format.md *Catalog*, *Commit*).
+internal struct CatalogCommit {
+    var tree: BPlusTree
+    var entries: [CatalogTreeEntry]
+    var grew: Bool
+    var deferral: InteriorDeferral
+    var dropped: Set<UInt32>
+
+    /// Steps 1–2 of *Commit* and steps 5–7 of *Deferral*: puts and deletes the
+    /// changed entries, puts the database entry when the commit must write a
+    /// page and has none, moves a clean catalog node at the migration page,
+    /// and plans the catalog tree's retention.
+    static func edit(_ snapshot: DomainSnapshot, image: CatalogImage, mustWrite: Bool, otherWrites: Bool,
+                     deferral: InteriorDeferral, next: UInt32) throws -> CatalogCommit {
+        let codec = snapshot.pool.codec
+        let want = try CatalogTree.entries(image, encrypted: codec.reservedBytes != 0)
+        let (edits, grew) = CatalogTree.diff(snapshot.catalogEntries, want)
+        var tree = snapshot.catalogTree ?? BPlusTree(codec: codec, types: CatalogTree.types, pool: snapshot.pool, layout: .index)
+        try CatalogTree.apply(edits, to: &tree, codec: codec)
+        if mustWrite && !otherWrites && tree.root?.reference != nil {
+            guard let database = want.first, database.key == CatalogTree.databaseKey else { throw JedError.corruption("missing catalog database entry") }
+            _ = try tree.insert(CatalogTree.record(database, codec: codec))
+        }
+        if deferral.migrate != 0 && next < deferral.migrate { _ = try tree.rewriteClean(page: deferral.migrate) }
+        let planned = deferral.planCatalog(tree, previous: snapshot.catalogTree)
+        return CatalogCommit(tree: tree, entries: want, grew: grew, deferral: planned.deferral, dropped: planned.dropped)
+    }
 }
 
 internal struct DomainBodyWrite {
@@ -61,13 +93,13 @@ internal struct DomainBodyWrite {
     let kept: Set<UInt32>
     let keptChains: Set<UInt32>
     var remaps: [PageRemap] = []
-    var catalogKept = false
 }
 
 /// Handwritten structural preflight and serialization compose the same existing
 /// tree/chain primitives. A dry layout draws no entropy and performs no writes.
 internal enum DomainCommitPlanner {
-    static func layout(_ snapshot: DomainSnapshot, highWater: UInt32, free: [UInt32], deferral: InteriorDeferral = InteriorDeferral()) throws -> DomainBodyLayout {
+    static func layout(_ snapshot: DomainSnapshot, highWater: UInt32, free: [UInt32], deferral: InteriorDeferral = InteriorDeferral(),
+                       mustWrite: Bool = false) throws -> DomainBodyLayout {
         let codec = snapshot.pool.codec, slab = codec.capacity - (codec.reservedBytes == 0 ? 0 : 16)
         var allocation = try PageAllocator(highWater: highWater, free: free, firstBody: codec.firstBodyPage)
         var written: Set<UInt32> = [], kept: Set<UInt32> = [], chains: Set<UInt32> = [], gistPages: [UInt32] = []
@@ -76,10 +108,10 @@ internal enum DomainCommitPlanner {
             let page = try allocation.allocate(); written.insert(page)
             return PageReference(page, tag: zero.tag)
         }
-        func visitTree(_ child: TreeChild, source: BPlusTree) throws -> PageReference {
+        func visitTree(_ child: TreeChild, source: BPlusTree, deferral: InteriorDeferral = deferral) throws -> PageReference {
             if let reference = child.reference, !deferral.rewrite.contains(reference.index) { kept.insert(reference.index); return reference }
             let node = try source.resolve(child)
-            for child in node.children { _ = try visitTree(child, source: source) }
+            for child in node.children { _ = try visitTree(child, source: source, deferral: deferral) }
             guard node.payloadSize <= codec.capacity else { throw JedError("0A000", "tree node exceeds page capacity") }
             if node.isLeaf {
                 guard node.entryCount > 0 else { throw JedError.corruption("cannot plan an empty leaf") }
@@ -151,16 +183,21 @@ internal enum DomainCommitPlanner {
             throw JedError.corruption("orphaned index store")
         }
         // Validate all catalog strings and metadata before the first page seal.
-        let catalogKept = try deferral.keepsCatalog(image, codec: codec)
-        let count = catalogKept ? 0 : try CatalogChain.pageCount(image.entries(), codec: codec)
+        let catalog = try CatalogCommit.edit(snapshot, image: image, mustWrite: mustWrite, otherWrites: !written.isEmpty,
+            deferral: deferral, next: allocation.next)
         var catalogPages: [UInt32] = []
-        for _ in 0..<count { catalogPages.append(try allocate().index) }
-        return DomainBodyLayout(catalog: image, root: catalogKept ? deferral.catalogRoot! : PageReference(catalogPages[0], tag: zero.tag),
-            allocation: allocation, written: written, catalogPages: catalogKept ? deferral.catalogPages : catalogPages, gistPages: gistPages, kept: kept, keptChains: chains, deferral: deferral, catalogKept: catalogKept)
+        if let root = catalog.tree.root {
+            let before = written
+            _ = try visitTree(root, source: catalog.tree, deferral: catalog.deferral)
+            catalogPages = written.subtracting(before).sorted()
+        }
+        return DomainBodyLayout(catalog: image, allocation: allocation, written: written, catalogPages: catalogPages,
+            gistPages: gistPages, kept: kept, keptChains: chains, deferral: deferral, catalogGrew: catalog.grew,
+            catalogRetained: catalog.deferral.retained.subtracting(deferral.retained))
     }
 
     static func write(_ snapshot: DomainSnapshot, highWater: UInt32, free: [UInt32],
-                      entropy: KeyEntropy?, deferral: InteriorDeferral = InteriorDeferral()) throws -> DomainBodyWrite {
+                      entropy: KeyEntropy?, deferral: InteriorDeferral = InteriorDeferral(), mustWrite: Bool = false) throws -> DomainBodyWrite {
         let codec = StampedPageCodec(base: snapshot.pool.codec, txid: snapshot.txid + 1)
         var allocation = try PageAllocator(highWater: highWater, free: free, firstBody: codec.firstBodyPage)
         var image = snapshot.catalog, tables = snapshot.tables, indexes = snapshot.indexes
@@ -191,22 +228,25 @@ internal enum DomainCommitPlanner {
             }
             image.tables[position] = table
         }
-        let catalogKept = try deferral.keepsCatalog(image, codec: codec)
-        let catalog = catalogKept ? CatalogChainWrite(root: deferral.catalogRoot!, pages: [])
-            : try CatalogChain.write(image.entries(), allocator: &allocation, codec: codec, entropy: entropy)
-        pages.append(contentsOf: catalog.pages)
+        let catalog = try CatalogCommit.edit(snapshot, image: image, mustWrite: mustWrite, otherWrites: !pages.isEmpty,
+            deferral: deferral, next: allocation.next)
+        remaps.removeAll { catalog.dropped.contains($0.parent) }
+        let written = try catalog.tree.serialize(allocator: &allocation, entropy: entropy, writeCodec: codec,
+            deferral: catalog.deferral, remaps: remaps)
+        append(written)
         var cleaned = snapshot
         guard snapshot.txid < UInt64.max else { throw JedError.corruption("transaction id exhausted") }
-        cleaned.finishCommit(txid: snapshot.txid + 1, catalog: image, tables: tables, indexes: indexes)
-        return DomainBodyWrite(snapshot: cleaned, root: catalog.root, allocation: allocation, pages: pages,
-            catalogPages: catalogKept ? deferral.catalogPages : catalog.pages.map(\.index), gistPages: gistPages, kept: kept, keptChains: chains, remaps: remaps, catalogKept: catalogKept)
+        cleaned.finishCommit(txid: snapshot.txid + 1, catalog: image, tables: tables, indexes: indexes,
+            catalogTree: written.tree, catalogEntries: catalog.entries)
+        return DomainBodyWrite(snapshot: cleaned, root: written.root, allocation: allocation, pages: pages,
+            catalogPages: written.pages.map(\.index), gistPages: gistPages, kept: kept, keptChains: chains, remaps: remaps)
     }
 
     static func live(after layout: DomainBodyLayout, previous: DomainStorageState, pageCount: UInt32) throws -> UInt32 {
         let orphaned = try PageReachability.orphaned(previous.snapshot, kept: layout.kept,
             keptChains: layout.keptChains, pageCount: pageCount)
         let before = UInt64(previous.livePages) + UInt64(layout.written.count)
-        let removed = UInt64(layout.catalogKept ? 0 : previous.catalogPages.count) + UInt64(previous.gistPages.count) + orphaned - UInt64(layout.deferral.retained.count)
+        let removed = UInt64(previous.gistPages.count) + orphaned - UInt64(layout.deferral.retained.count + layout.catalogRetained.count)
         guard removed <= before, before - removed <= UInt32.max else { throw JedError.corruption("live page count out of range") }
         return UInt32(before - removed)
     }

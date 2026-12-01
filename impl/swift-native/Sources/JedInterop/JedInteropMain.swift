@@ -1,5 +1,5 @@
 import Foundation
-import Jed
+@_spi(JedTooling) import Jed
 
 /// Opt-in file interchange transport. Every operation uses the public host API;
 /// the Ruby driver supplies SQL and owns all comparisons and applicability rules.

@@ -57,6 +57,9 @@ extension CatalogDDL {
             }
             let chosen = try name(local.map { table.columns[$0].name }, label: "fkey", relation: false)
             let actions: [String: UInt8] = ["no action": 0, "restrict": 1, "cascade": 2, "set null": 3, "set default": 4]
+            if let onDelete = actions[reference.onDelete], let onUpdate = actions[reference.onUpdate] {
+                try GeneratedColumns.validateForeignKey(local, table: table, onDelete: onDelete, onUpdate: onUpdate)
+            }
             guard let onDelete = actions[reference.onDelete], let onUpdate = actions[reference.onUpdate] else {
                 throw JedError("XX000", "unresolved foreign-key action")
             }

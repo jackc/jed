@@ -274,7 +274,14 @@ private final class PageServiceOwnerConnection: @unchecked Sendable {
                   indices.allSatisfy({ $0 >= 2 && $0 < selected.meta.pageCount }) else {
                 throw PageServiceProtocol.violation("read_pages is outside a pinned snapshot")
             }
-            let pages = try indices.map { try owner.core.storage.pager.readStored($0) }
+            // An encrypted file's key block is answered from the owner's held
+            // copy, zero-filled to page_size (README §3.3; encrypted.md §14).
+            let pager = owner.core.storage.pager
+            let held = try selected.meta.encrypted ? pager.selectedKeyBlock.map { try $0.encode(pageSize: selected.meta.pageSize) } : nil
+            let pages = try indices.map { index in
+                if let held, index == 2 || index == 3 { return held }
+                return try pager.readStored(index)
+            }
             try send(frame.request, .pages(pages))
         case .endRead(let txid):
             guard var pins = reads[txid], let pin = pins.popLast() else { throw PageServiceProtocol.violation("end_read has no matching pin") }

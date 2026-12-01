@@ -268,6 +268,9 @@ internal enum MutationExecutor {
         case .defaultValues: source = [Array(repeating: nil, count: destinations.count)]
         case .values(let rows): source = rows
         case .query(let query):
+            if let column = destinations.first(where: { relation.table.columns[$0].generated != nil }) {
+                throw GeneratedColumns.insertError(relation.table.columns[column].name)
+            }
             if let column = always.min() { throw JedError("428C9", "cannot insert a non-DEFAULT value into an identity column").identity(relation.table.columns[column].name, insert: true) }
             source = []
             try InsertLiteralInput.inferParameters(query, targets: destinations.map { relation.types[$0] }, resolver: resolver)
@@ -305,6 +308,9 @@ internal enum MutationExecutor {
         var slots: [InsertSlot] = [], defaults: [Int: ResolvedExpression] = [:]
         func defaultSlot(_ index: Int) throws -> ResolvedExpression {
             if let found = defaults[index] { return found }
+            if viewDefaults.contains(index), relation.table.columns[index].generated != nil {
+                throw GeneratedColumns.insertError(relation.table.columns[index].name)
+            }
             if viewDefaults.contains(index), relation.table.columns[index].identity == true, syntax.overriding != "system" {
                 throw JedError("428C9", "cannot insert a view default into a GENERATED ALWAYS identity column").identity(relation.table.columns[index].name, insert: true)
             }
@@ -317,6 +323,9 @@ internal enum MutationExecutor {
             var provided: [Int: SQLExpression] = [:]
             for (index, value) in row.enumerated() {
                 let column = destinations[index]
+                if value != nil, relation.table.columns[column].generated != nil {
+                    throw GeneratedColumns.insertError(relation.table.columns[column].name)
+                }
                 if let value, !discarded.contains(column) {
                     guard !always.contains(column) else { throw JedError("428C9", "cannot insert a non-DEFAULT value into an identity column").identity(relation.table.columns[column].name, insert: true) }
                     provided[column] = value
@@ -347,10 +356,12 @@ internal enum MutationExecutor {
         if !returning.oldTouched.isEmpty || !returning.newTouched.isEmpty { try relation.requireSelect(inputSettings) }
         let conflict = try syntax.conflict.map { try ConflictPlan($0, alias: syntax.alias, relation: relation,
             indexes: indexes, resolver: resolver, snapshot: read, settings: settings, inputSettings: inputSettings, context: baseContext) }
+        let generated = try GeneratedColumns.plans(relation, resolver: resolver)
         return InsertPreparation(read: read, settings: settings, inputSettings: inputSettings, relation: relation,
             destinations: destinations, discarded: discarded, sourcePlan: sourcePlan, inputLiterals: inputLiterals,
             slots: slots, defaults: defaults, checks: check, indexes: indexes, returning: returning,
-            conflict: conflict, parameterTypes: try baseContext.parameterInference == nil ? ParameterBinding.finalize(resolver) : [], sourceValidationError: sourceValidationError)
+            conflict: conflict, parameterTypes: try baseContext.parameterInference == nil ? ParameterBinding.finalize(resolver) : [], sourceValidationError: sourceValidationError,
+            generated: generated)
         } catch let error as JedError { throw error.inDatabase(inputSettings.targetDomain) }
     }
     static func executeInsert(_ plan: InsertPreparation, snapshot: inout DomainSnapshot,
@@ -436,7 +447,7 @@ internal enum MutationExecutor {
         if let conflict {
             return try upsert(conflict, slots: slots, supplied: materialized, relation: relation, indexes: indexes,
                 checks: check, returning: returning, snapshot: &snapshot, settings: settings,
-                inputSettings: inputSettings, context: context)
+                inputSettings: inputSettings, context: context, generated: plan.generated)
         }
         let result = MutationResult(command: "INSERT", columns: returning.columns, hasAffectedRows: !returning.present, meter: context.meter)
         var store = snapshot.tables[relation.table.name] ?? relation.store
@@ -445,7 +456,7 @@ internal enum MutationExecutor {
         var indexBatches = Array(repeating: Set<[UInt8]>(), count: indexes.count)
         for (rowIndex, slot) in slots.enumerated() {
             try context.meter.checkpoint()
-            let values = try insertedValues(slot, supplied: materialized[rowIndex], relation: relation, context: context)
+            let values = try insertedValues(slot, supplied: materialized[rowIndex], relation: relation, context: context, generated: plan.generated)
             try relation.validateNotNull(Array(relation.types.indices), value: { values[$0] }, context: context)
             try validate(check, relation: relation, value: { values[$0] }, context: context)
             let key = try relation.key(values, store: &store, collatedKey: context.collatedKey)
@@ -559,7 +570,7 @@ internal enum MutationExecutor {
         try CatalogEnvironment.checkWritable(relation.table, image: read.catalog, environment: settings.environment,
             borrowedTypes: read.borrowedTypes, rowTypes: relation.types)
         let resolver = resolver(relation, snapshot: read, settings: inputSettings, context: baseContext, columns: true)
-        let predicate = try syntax.map { PredicateOrdering.order(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean)))) }
+        let predicate = try syntax.map { PredicateOrdering.order(ConstantFolding.fold(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode)) }
         guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(syntax?.expressionLocation ?? 0) }
         var changes: [(Int, ResolvedExpression)] = [], assigned: Set<Int> = []
         if let target, !deleting {
@@ -578,6 +589,13 @@ internal enum MutationExecutor {
         for (ordinal, assignment) in (assignments ?? []).enumerated() {
             let column = try relation.view == nil ? relation.column(assignment.column, position: assignment.position) : viewDestinations[ordinal]
             guard assigned.insert(column).inserted else { throw JedError("42701", "multiple assignments to same column") }
+            if relation.table.columns[column].generated != nil {
+                // Only DEFAULT, which changes nothing on its own; a view
+                // default is a supplied value.
+                let viewDefault = relation.view.map { $0.layers[0].view.columns[viewTargets[ordinal]].defaultText != nil } ?? false
+                if assignment.value != nil || viewDefault { throw GeneratedColumns.updateError(relation.table.columns[column].name) }
+                continue
+            }
             if relation.table.columns[column].identity == true, assignment.value != nil || relation.view != nil {
                 throw JedError("428C9", "identity column can only be updated to DEFAULT").identity(relation.table.columns[column].name, insert: false)
             }
@@ -595,6 +613,14 @@ internal enum MutationExecutor {
         var touched = relation.physicalColumns(resolver.referencedColumns)
         if let target { touched.formUnion(target.plan.foreign.columns) }
         let readsColumns = !resolver.referencedColumns.isEmpty
+        // A generated column is recomputed exactly when its expression reads
+        // a SET target (generated-columns.md §3.2); it then counts as written.
+        var generated: [GeneratedColumns.Plan] = []
+        if !deleting {
+            let written = Set(changes.map(\.0))
+            generated = GeneratedColumns.recomputed(try GeneratedColumns.plans(relation, resolver: resolver), assigned: written)
+            for plan in generated { assigned.insert(plan.column); touched.formUnion(plan.references.subtracting(written)) }
+        }
         if readsColumns { try relation.requireSelect(inputSettings) }
         let check = deleting ? [] : try checks(relation, resolver: resolver, environment: settings.environment)
         let indexes = try relation.table.indexes.sorted { $0.name < $1.name }.map {
@@ -615,7 +641,8 @@ internal enum MutationExecutor {
         return MutationPreparation(read: read, settings: settings, inputSettings: inputSettings, relation: relation,
             deleting: deleting, predicate: predicate, changes: changes, assigned: assigned, touched: touched,
             checks: check, indexes: indexes, returning: returning, filters: filters, target: target,
-            parameterTypes: try baseContext.parameterInference == nil ? ParameterBinding.finalize(resolver) : [], readsColumns: readsColumns)
+            parameterTypes: try baseContext.parameterInference == nil ? ParameterBinding.finalize(resolver) : [], readsColumns: readsColumns,
+            generated: generated)
         } catch let error as JedError { throw error.inDatabase(inputSettings.targetDomain) }
     }
     static func executeMutation(_ plan: MutationPreparation, snapshot: inout DomainSnapshot,
@@ -704,6 +731,12 @@ internal enum MutationExecutor {
                     if let target, let targetPosition, let mapped = try target.mapped(targetPosition, column: column, context: context) { value = mapped }
                     else { value = evaluated }
                     replacements[column] = try relation.coerce(value, expression: expression, column: column, context: context)
+                }
+                if !plan.generated.isEmpty {
+                    let needed = plan.generated.reduce(into: Set<Int>()) { $0.formUnion($1.references) }
+                    var full = try relation.types.indices.map { needed.contains($0) ? try replacements[$0] ?? row.value($0) : SQLValue.null }
+                    try GeneratedColumns.compute(plan.generated, values: &full, relation: relation, context: context)
+                    for generated in plan.generated { replacements[generated.column] = full[generated.column] }
                 }
                 func updated(_ column: Int) throws -> SQLValue { try replacements[column] ?? row.value(column) }
                 try relation.validateNotNull(assigned.sorted(), value: updated, context: context)

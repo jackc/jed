@@ -3,7 +3,7 @@
 internal enum AlterColumnDDL {
     static func add(_ syntax: SQLColumnDefinition, table: inout CatalogTable, image: inout CatalogImage,
                     source: SQLText, snapshot: DomainSnapshot, settings: SessionSettings,
-                    context: ExpressionContext, added: inout Set<SQLText>) throws -> CatalogColumn {
+                    context: ExpressionContext, added: inout Set<SQLText>, earlier: Set<SQLText> = []) throws -> CatalogColumn {
         let ordinal = table.columns.count, serial = SequenceDefinition.serialType(syntax.type)
         var descriptor = try serial.map { TypeDescriptor(.scalar($0)) } ?? TypeRules.resolve(syntax.type, composites: snapshot.types)
         if ExpressionCollation.collatable(descriptor.type) { descriptor.collation = image.collations.first(where: \.isDefault)?.name }
@@ -13,6 +13,15 @@ internal enum AlterColumnDDL {
         let hasDefault = syntax.constraints.contains { if case .default = $0.kind { true } else { false } }
         guard identities.count <= 1, !hasDefault || serial == nil && identities.isEmpty, serial == nil || identities.isEmpty else {
             throw JedError("42601", "conflicting default or identity specifications")
+        }
+        let generation = syntax.constraints.compactMap { constraint -> SQLExpression? in
+            if case .generated(let expression) = constraint.kind { expression } else { nil }
+        }
+        if !generation.isEmpty {
+            let label = "column \"\(syntax.name)\" of table \"\(table.name)\""
+            guard generation.count == 1 else { throw JedError("42601", "multiple generation clauses specified for \(label)") }
+            guard !hasDefault else { throw JedError("42601", "both default and generation expression specified for \(label)") }
+            guard serial == nil && identities.isEmpty else { throw JedError("42601", "both identity and generation expression specified for \(label)") }
         }
         var column = CatalogColumn(name: syntax.name, type: try CatalogSQL.typeUse(descriptor))
         let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context)
@@ -38,6 +47,18 @@ internal enum AlterColumnDDL {
             column.defaultValue = .expression(SequenceName.defaultExpression(sequence.name))
         }
         table.columns.append(column)
+        if let expression = generation.first {
+            // The backfill computes it over each existing row (§4.1).
+            var scope = table; scope.columns[ordinal].generated = CatalogExpression(SQLText(validatedUTF8: []))
+            let generated = Set(scope.columns.indices.filter { scope.columns[$0].generated != nil })
+            let tableResolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: scope)
+            column.generated = try GeneratedColumns.admit(expression, ordinal: ordinal, table: scope, generated: generated,
+                target: descriptor, resolver: tableResolver, environment: settings.environment, source: source)
+            for name in earlier.sorted() where try uses(column.generated!, column: name, table: table.name) {
+                throw JedError("0A000", "a generation expression cannot reference a column added by the same statement")
+            }
+            table.columns[ordinal] = column
+        }
         let primaries = syntax.constraints.filter { if case .primaryKey = $0.kind { true } else { false } }
         guard primaries.count <= 1, primaries.isEmpty || table.primaryKey.isEmpty else { throw JedError("42P16", "multiple primary keys are not allowed") }
         if !primaries.isEmpty { try KeyEncoding.validateType(descriptor.type); table.primaryKey = [ordinal] }

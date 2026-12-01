@@ -47,7 +47,8 @@ internal struct ServiceIncomingDelta {
                 guard let bytes = supplied[index] else { throw PageServiceProtocol.violation("missing manifest page") }
                 return bytes
             }
-            guard parsed.chain == begin.manifest.map(\.index), parsed.entries.contains(where: { $0.pageIndex == meta.root.index }) else {
+            // From format v56 the catalog root need not be listed (README §3.5).
+            guard parsed.chain == begin.manifest.map(\.index) else {
                 throw PageServiceProtocol.violation("manifest pages are not in chain order")
             }
             var expected: [UInt32: UInt64] = [:], carried = 0
@@ -85,7 +86,7 @@ internal struct ServiceIncomingDelta {
             throw PageServiceProtocol.violation("duplicate, unlisted or mismatched body page")
         }
         if !meta.encrypted {
-            guard (1...7).contains(page.bytes[0]),
+            guard (2...7).contains(page.bytes[0]),
                   try PageEnvelope.readU32(page.bytes, at: 12) == PageEnvelope.checksum(page.bytes, at: 12) else {
                 throw PageServiceProtocol.violation("body type or checksum is invalid")
             }

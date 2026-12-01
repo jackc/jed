@@ -380,6 +380,8 @@ internal final class StatementPrivileges {
                 if case .expression(let value) = table.columns[index].defaultValue { expression(value.parsed) }
             }
             if checks { for check in table.checks { expression(check.expression.parsed) } }
+            // A write computes or may recompute every generation expression.
+            if checks { for column in table.columns { if let generated = column.generated { expression(generated.parsed) } } }
         }
     }
 }

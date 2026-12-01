@@ -21,8 +21,10 @@ internal enum BackupImage {
         }
         let keyBlock: KeyBlock?
         if meta.encrypted {
-            let page2 = try pager.readStored(2), page3 = try pager.readStored(3)
-            keyBlock = try KeyBlock.select(page2: page2, page3: page3, pageSize: codec.pageSize).block
+            // The held copy, never the bytes at pages 2 and 3: a copy planted at
+            // rest under a running owner must not reach a backup (encrypted.md §5).
+            guard let held = pager.selectedKeyBlock else { throw JedError("58030", "encrypted backup has no held key block") }
+            keyBlock = held
         } else { keyBlock = nil }
         func emit(_ page: StoredPage) throws { try source.pin.checkRole(); try sink(page) }
         if form == .compacted {
@@ -38,7 +40,6 @@ internal enum BackupImage {
             let clear = try codec.openBody(pageIndex: reference.index, sealed: stored, expectedTag: reference.tag)
             try emit(StoredPage(index: reference.index, bytes: stored)); return clear
         }
-        let catalog = try CatalogChain.read(root: meta.root, pageCount: meta.pageCount, codec: codec, read: copy)
         var gistPages: [UInt32] = []
         func gist(_ reference: PageReference, depth: Int) throws {
             if reference.index == 0 { return }
@@ -63,7 +64,7 @@ internal enum BackupImage {
         for table in snapshot.catalog.tables.sorted(by: { $0.name < $1.name }) {
             for index in table.indexes.sorted(by: { $0.name < $1.name }) where index.kind == 2 { try gist(index.root, depth: 1) }
         }
-        let reached = try PageReachability.collect(snapshot, catalogPages: catalog.pages, gistPages: gistPages,
+        let reached = try PageReachability.collect(snapshot, catalogPages: [], gistPages: gistPages,
             pageCount: meta.pageCount, readAllPages: true, read: copy)
         guard reached.count == Int(meta.livePages) else { throw JedError.corruption("backup live-page count differs from metadata") }
         let free = try FreeList.load(meta: meta, protected: reached.union(source.selected.protectedPages), read: copy)

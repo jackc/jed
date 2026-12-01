@@ -20,6 +20,46 @@ internal enum CompactRegion {
               (try? reader.u32()) == 1, reader.remaining == Int(count) * width else { return nil }
         return (0..<Int(count)).map { _ in unsigned(try! reader.take(width)) }
     }
+    /// Region kind 6 (format v54): the admissible layout of least size
+    /// `(E + 1)·(w + 2) + N·bw` with an offset width narrower than kind 1's,
+    /// a base among the present values and 1…16 exceptions; the narrower
+    /// width, then the lower base, wins a tie.
+    static func exceptionLayout(_ present: [UInt64], rows n: Int, width: Int,
+                                narrowerThan limit: Int) -> (base: UInt64, width: Int, saving: Int)? {
+        guard !present.isEmpty else { return nil }
+        let sorted = present.sorted()
+        var best: (base: UInt64, width: Int, size: Int)?
+        for bw in [0, 1, 2, 4] where bw < limit && bw < width {
+            let span: UInt64 = bw == 0 ? 0 : (UInt64(1) << (8 * bw)) - 1
+            var chosen: (base: UInt64, exceptions: Int)?
+            var index = 0
+            // Every value below the base is an exception, so the base is one
+            // of the 17 smallest present values (a multiset).
+            while index < sorted.count && index <= 16 {
+                let base = sorted[index]
+                let top = base > UInt64.max - span ? UInt64.max : base + span
+                var low = index, high = sorted.count
+                while low < high {
+                    let mid = (low + high) / 2
+                    if sorted[mid] > top { high = mid } else { low = mid + 1 }
+                }
+                let exceptions = index + (sorted.count - low)
+                if exceptions >= 1 && exceptions <= 16 && (chosen == nil || exceptions < chosen!.exceptions) {
+                    chosen = (base, exceptions)
+                }
+                var next = index + 1
+                while next < sorted.count && sorted[next] == base { next += 1 }
+                index = next
+            }
+            guard let chosen else { continue }
+            let size = (chosen.exceptions + 1) * (width + 2) + n * bw
+            if best == nil || size < best!.size { best = (chosen.base, bw, size) }
+        }
+        guard let best else { return nil }
+        let saving = n * width - best.size
+        return saving > 0 ? (best.base, best.width, saving) : nil
+    }
+
     static func encode(_ cells: [StoredCell], type: TypeDescriptor) -> [UInt8] {
         let n = cells.count
         var plain = ByteWriter(); plain.u8(0)
@@ -34,8 +74,31 @@ internal enum CompactRegion {
             if LeafValue.integer(type) {
                 let present = cells.compactMap { $0.bytes.map(unsigned) }
                 let base = present.min() ?? 0, delta = (present.max() ?? 0) - base
-                let bw = delta == 0 ? 0 : delta <= 255 ? 1 : delta <= 65535 ? 2 : delta <= UInt32.max ? 4 : 8
-                if bw < width, n * (width - bw) > width + 1 {
+                let fitted = delta == 0 ? 0 : delta <= 255 ? 1 : delta <= 65535 ? 2 : delta <= UInt32.max ? 4 : 8
+                let bw = min(fitted, width)
+                let plainSaving = bw < width ? n * (width - bw) - (width + 1) : 0
+                // Of kinds 1 and 6 the larger saving wins, kind 1 on a tie.
+                if let patched = exceptionLayout(present, rows: n, width: width, narrowerThan: bw),
+                   patched.saving > max(0, plainSaving) {
+                    var packed = ByteWriter(); packed.u8(6); packed.append(bitmap)
+                    packed.append(bytes(patched.base, width: width)); packed.u8(UInt8(patched.width))
+                    let top = patched.width == 0 ? patched.base : patched.base &+ ((UInt64(1) << (8 * patched.width)) - 1)
+                    var rows: [Int] = [], bodies: [UInt64] = []
+                    for (row, cell) in cells.enumerated() {
+                        guard let value = cell.bytes.map(unsigned) else { continue }
+                        if value < patched.base || value > top { rows.append(row); bodies.append(value) }
+                    }
+                    packed.u8(UInt8(rows.count))
+                    for row in rows { packed.u16(UInt16(row)) }
+                    for body in bodies { packed.append(bytes(body, width: width)) }
+                    for cell in cells {
+                        let value = cell.bytes.map(unsigned)
+                        let offset = value.map { $0 < patched.base || $0 > top ? 0 : $0 - patched.base } ?? 0
+                        packed.append(bytes(offset, width: patched.width))
+                    }
+                    return packed.bytes
+                }
+                if plainSaving > 0 {
                     var packed = ByteWriter(); packed.u8(1); packed.append(bitmap)
                     packed.append(bytes(base, width: width)); packed.u8(UInt8(bw))
                     for cell in cells { packed.append(bytes(cell.bytes.map { unsigned($0) - base } ?? 0, width: bw)) }

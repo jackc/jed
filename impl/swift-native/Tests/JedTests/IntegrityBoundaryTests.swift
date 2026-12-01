@@ -73,7 +73,7 @@ final class IntegrityBoundaryTests: XCTestCase {
         let root = try XCTUnwrap(Bundle.module.url(forResource: "Fixtures", withExtension: nil))
         let images = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension == "jed" }.sorted { $0.lastPathComponent < $1.lastPathComponent }
-        XCTAssertEqual(images.count, 121)
+        XCTAssertEqual(images.count, 123)
         let skips: [String: [IntegritySkip]] = [
             "collation_skew_corrupt.jed": [.init(object: "t_name_idx", reason: "missing_loaded_data")],
             "hostfunc_index_table.jed": [.init(object: "t_geo_idx", reason: "missing_host_function")],

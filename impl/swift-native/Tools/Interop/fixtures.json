@@ -1,11 +1,11 @@
 {
-  "baseline": "32feb48fd961598c2d7e60f0de284ba619a74ab0",
-  "scope": "121 frozen spec/fileformat/fixtures images; excludes separate 24 integrity finding images",
+  "baseline": "6b2ffb6132bcea8111b869e8c88a0675bca59f6d",
+  "scope": "123 frozen spec/fileformat/fixtures images; excludes separate 24 integrity finding images",
   "classes": {
-    "ordinary_writable": 81,
+    "ordinary_writable": 82,
     "skewed_collation": 1,
     "writable_recovery": 22,
-    "expected_open_error": 4,
+    "expected_open_error": 5,
     "encrypted_writable": 7,
     "lazy_corruption": 5,
     "unparsable_definitions": 1
@@ -13,7 +13,7 @@
   "fixtures": [
     {
       "file": "array_composite_table.jed",
-      "sha256": "37cc660c94a520f89a64f409a093a0f891db79af0b325f67806c0a20e4b65565",
+      "sha256": "d48946cca73b41cab53025722140289a9ce0aaeab55cf51baa102d7039235c2c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -27,7 +27,7 @@
     },
     {
       "file": "array_pk_table.jed",
-      "sha256": "4da927f6da3a23b880c87b34dfef053992eda8fcb9900db421fe7d49a015ec3c",
+      "sha256": "bd3cd64f13f807baab175f1a0b2cc143033ab53d68039e6311d860fe26a254ca",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -41,7 +41,7 @@
     },
     {
       "file": "array_table.jed",
-      "sha256": "616ddc1484e1e94f179ab9c7e9a837d87eb3b5336414bd1a31444728920301bf",
+      "sha256": "0c4ce6cd4768097e4ca5c9ce25ae34aa57a079fe5261a6a3c4285d555d116221",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -55,7 +55,7 @@
     },
     {
       "file": "bool_pk_table.jed",
-      "sha256": "b34a764bede4101b1a89f3f6c20139b87c5fa043a565bb86dc89d07caaf4dd51",
+      "sha256": "d177ffdd6155868c62a67e32bd3e9012a0a1665d94990044927fc2a1314443d3",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -69,7 +69,7 @@
     },
     {
       "file": "bool_table.jed",
-      "sha256": "5a9f3773b6c8575e552f0cad6debc8a203266760dbfd9cf2be635908b675dfa3",
+      "sha256": "fc0026bf78c845213d4b81326fe945f49e245eea04baab2b09e2f567af7995d2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -83,7 +83,7 @@
     },
     {
       "file": "bytea_pk_table.jed",
-      "sha256": "dd207a00762c2c891f0b352a1c86f7a7f4acbd2005bf00bdba41303e5495daf8",
+      "sha256": "9eea8801ec9233eec4e77f0733239983591a859ab9965d54dd613e099c474ced",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -97,7 +97,7 @@
     },
     {
       "file": "bytea_table.jed",
-      "sha256": "c1a439ccd202224beaa23147d19d3b624542a89d936dc2dacd9907edf6d7e183",
+      "sha256": "1d6f9728dfe938ed6b28ccf607773845ab040121618237caf1d3f335c2c1a534",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -111,7 +111,7 @@
     },
     {
       "file": "check_table.jed",
-      "sha256": "bff84cfd15fd4a924f7be3d28728010bd6ffe366fbcb98acf13dac8d718495b0",
+      "sha256": "efdfe4dba0e2b0b447dc0c42c81b16bcc92d9ca3c926e89121218d36c37d5a2b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -125,7 +125,7 @@
     },
     {
       "file": "collation_array_table.jed",
-      "sha256": "a8917551270c5e55e35f88b9e1a134c39a0f655cba09c447f9fbc666b98a0f6b",
+      "sha256": "bf92d787714a6ca2b5350ed71194482faa4c8f0002a89f908604451708a474a4",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -141,7 +141,7 @@
     },
     {
       "file": "collation_pk_table.jed",
-      "sha256": "c0fcc3088f042cd8d07e7aa3c3af95232b491e5a6bc3bea2da53c098a6b40c9a",
+      "sha256": "a890f6fac7b93c9f4a027f702b67a23490e3fa36dba2f13d3e718d5a8c95acd0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -157,7 +157,7 @@
     },
     {
       "file": "collation_skew_corrupt.jed",
-      "sha256": "add22022383297657972e667a8befa8b815d260d25eb349d4af4ab7f6fb136cf",
+      "sha256": "3545179ab541a64c41cc1ebea4009c27753bdbf9dd57ace0e56497de21845b32",
       "class": "skewed_collation",
       "open": "success",
       "sidecar_mutation": true,
@@ -211,7 +211,7 @@
     },
     {
       "file": "collation_skew_twin.jed",
-      "sha256": "ccf48ff4ac97ce01c0fb234b5ac70ee04a182c5c20b8acf415d5724eef53b093",
+      "sha256": "61572a0b1b107c6a04dec9a4e940a4c2134e9fa4ccc4355c0623f357e3af530e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -227,7 +227,7 @@
     },
     {
       "file": "collation_table.jed",
-      "sha256": "f4e1baddd131e6d314411b8d52e9db7857d7e8f6ed6edb7f5b911d9d55cec50d",
+      "sha256": "d0be18d3a0ff85566fabbb2c76f935969feb9ed1d900285c5bb609aa368afe05",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -251,11 +251,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "d6e8d9c3eee771c0ab457b513f02d9080518af763b45fe6e333ebc8e4de05e36"
+      "sha256": "919b30d906d7cdc2b318133ef82ae63d0a3b8df5e880801fe55f3c69062c4267"
     },
     {
       "file": "composite_array_field_table.jed",
-      "sha256": "a66d1d44d506e3f24002ad133e65e1edbda39eb922cc7b722335f1561a9a38ff",
+      "sha256": "373aaa7c1d3dc3bae4c8f20893f1e0ea45474446553e2d743740bc9427cea0c9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -269,7 +269,7 @@
     },
     {
       "file": "composite_key_table.jed",
-      "sha256": "a3f079a1086b9a99c9d2bd1e1820122e48d3a8ef977c6505dc38164a3cb03845",
+      "sha256": "665241ac840920a6f85b9f7c4b88f8951df0b11ceb65d09902d184a267dec242",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -283,7 +283,7 @@
     },
     {
       "file": "composite_pk_table.jed",
-      "sha256": "f659073756d2abb1ae37ed896d5e2da996b1ed441ecd2e9d44cf1d34b07389aa",
+      "sha256": "14a1ebe011bb52dd88b012061634d68fed44ce369618d061b002dffd1f7b67bd",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -297,7 +297,7 @@
     },
     {
       "file": "composite_range_field_table.jed",
-      "sha256": "99477406bedda56f970171c5f3b91b629f3f42b60c004b65e5166cc13f5c7bf6",
+      "sha256": "ce66b8ae0367b362f9893be7f22c84f318fafbae86d58cbf67689c7259edc5c7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -311,7 +311,7 @@
     },
     {
       "file": "composite_type_table.jed",
-      "sha256": "7d76b3d6fc6ebae78fe43a46335364daf42a6a8f3c5fc968443d82d6f9ffe321",
+      "sha256": "cdb54036a35278795ad50943c6239888d9888a0026c78df7c01ca4543bb1af52",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -325,7 +325,7 @@
     },
     {
       "file": "compressed_table.jed",
-      "sha256": "f88822f2e7fcca557a06539e1eb6a5d686d4cac73822b61237ae33b15c27bc30",
+      "sha256": "aca510d3571f40a97e000f68f2bde3efc67cae5a3ade5a9b59130c5bb57db0e1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -339,7 +339,7 @@
     },
     {
       "file": "cow_bad_padding.jed",
-      "sha256": "74f11b993ae2c85ab8eea8a3c01793ff4eac82bb74bc1661647c801068fc4848",
+      "sha256": "d46b20c446e421f2d218c5fe17ee8aaa63cde9b6f000062f6846fc59f451741f",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -385,7 +385,7 @@
     },
     {
       "file": "cow_deferred_fold.jed",
-      "sha256": "03ce319aededc8ef143f9390123cb0ee0e0d27115f1d445df6245fc4b3404095",
+      "sha256": "a1ba402952245ce5b06fd0f575ee1885972e45d8afad701f60a116814c25ec71",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -766,7 +766,7 @@
     },
     {
       "file": "cow_deferred_overwrite.jed",
-      "sha256": "5a6e0096b5d2d1a7e013a948868cd854f03690142c4492cc4432af961df1dbfc",
+      "sha256": "fd5c9879558e48f6c200e38370ad4b6d68ac3b3f13fb1e6834206160a5a2aac1",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1147,7 +1147,7 @@
     },
     {
       "file": "cow_deferred_retained.jed",
-      "sha256": "a02af29c824dd6e00a938a3aaf21456c1a39bfd77940f2b79a92fe2cd7369c25",
+      "sha256": "e8a8c70d9f3d836e9e4faa2433c538c31045bd3ccc312f8bd3180b09aa7c9f18",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1528,7 +1528,7 @@
     },
     {
       "file": "cow_deferred_retire.jed",
-      "sha256": "ff2947347f9eb3aa8aa996920571fd4144c3552e182a21ad074922a9df1d1278",
+      "sha256": "d4a86d33d2a34f73b35156ac07ba047d6725147bfe61926f3cdeec96881dc800",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1909,7 +1909,7 @@
     },
     {
       "file": "cow_duplicate_entry.jed",
-      "sha256": "2d3bb8b48240f8debcf370e6347faa1b810dc6af80933463e53edb696eb73ab9",
+      "sha256": "1109389df8b05c15d9a935d3ef5a161c74b088d706b748e88132ec63023b1638",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -1955,7 +1955,7 @@
     },
     {
       "file": "cow_empty_tail.jed",
-      "sha256": "3ddb9a01e7b2688f97f1ecb682da9001b753ab3f40c121dddc15c941149235ce",
+      "sha256": "b8badd4471ccf97643ed99ffdde5a4bbb8f6761522c9f35d6ef6123a8df5a4d0",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2001,7 +2001,7 @@
     },
     {
       "file": "cow_free_head_manifest.jed",
-      "sha256": "3d14ead94f2d5077089dbc137d96aff759c6a0e74e5ceebe67afef7889462f6b",
+      "sha256": "c5f4e3d3bce6d348c3017f2fd4e1b498c0cee2266734103bbf1f4dcd38f6d88c",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2047,7 +2047,7 @@
     },
     {
       "file": "cow_inline.jed",
-      "sha256": "51acb9caae904bc583bae55105659432daa7bb93da303e7345bc1ab1b9997879",
+      "sha256": "de23af61102646861b926b7c545f1c8c5f737614c3124e14167017421bed2dbc",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2093,7 +2093,7 @@
     },
     {
       "file": "cow_invalid_free_list.jed",
-      "sha256": "31a8944f4da626bd41810c6c907b011f6e541c125332278d3850bfde9cab2ef8",
+      "sha256": "ff9e7e1cd321343bdbe00d431457685b359b349d84215f581b8abcabefde18dc",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -2107,7 +2107,7 @@
     },
     {
       "file": "cow_manifest_cycle.jed",
-      "sha256": "943abdd93ebb7bb9f09e2bfc69c2dff5c6259542e785eed525ece196b2719197",
+      "sha256": "db851cf1843a33546f444c9e4d22bde013dab1e9c228dd2582eb3058cffe8fe4",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2153,7 +2153,7 @@
     },
     {
       "file": "cow_missing_root.jed",
-      "sha256": "2fef128975a4cd847769945ed5073ab3a53be0ff1255595b4e370a70113722fb",
+      "sha256": "8004f9e3aa15474925c7509973cc54103537c5e09f8ba886de6878f33e9c0061",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2199,7 +2199,7 @@
     },
     {
       "file": "cow_out_of_bounds.jed",
-      "sha256": "78e508c72fe2d99975b286c1e74bf911932bd14315b2995311b9d88adcfdf8f5",
+      "sha256": "340391318299858d7c6e00139816103996176c20431d5308bedcf3a3f925da71",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2245,7 +2245,7 @@
     },
     {
       "file": "cow_overflow.jed",
-      "sha256": "6449aea7839976f71e209dc6759bcedc33b139fd5239104bedc84b0343d6e489",
+      "sha256": "06c9ed1289a6d87f433d2ccfda4d7c427777a596961d4993e6a6e957caf46142",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2291,7 +2291,7 @@
     },
     {
       "file": "cow_root_manifest.jed",
-      "sha256": "51ea54fbde9bacfc10fd30b83c9530d31c3373d4ec8559e896709fe3dcae0c84",
+      "sha256": "ca5f62023bb94da2b70955b8a5bebf993deea5a13fa3e9b10b278ad25ee40da6",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2337,7 +2337,7 @@
     },
     {
       "file": "cow_stale_body.jed",
-      "sha256": "766cdc65d19c7a55023486bb1c82b0619cb77c5d194225c34b624ec809e0dc7d",
+      "sha256": "465a5eb244b6113150f46b9e007895e310ec936444043b9cadb9ee01acba9e9a",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2383,7 +2383,7 @@
     },
     {
       "file": "cow_stale_orphan.jed",
-      "sha256": "a8198a5124109d6a29bd456c336e45ab1206d8cf51229c9c188befd6746dc91f",
+      "sha256": "7b213bfbbc013013d99a085648b99db651e73d3bd87293f79255732c27c5f523",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2429,7 +2429,7 @@
     },
     {
       "file": "cow_torn_body.jed",
-      "sha256": "f275afd1e956c10afda1b8bf27b657adf16fbb10884a3d97c37d96261bc720eb",
+      "sha256": "74b37ba55e9bfd0cf3b956a2971eebc0f26af84a48455aa874e78c754ef7ae51",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2475,7 +2475,7 @@
     },
     {
       "file": "cow_torn_manifest.jed",
-      "sha256": "acf9214c09259528e44674480b337018c9fe58048f934d71e2a039c91d3e2e30",
+      "sha256": "5785c86f5adbbe3f7bb38b2cb721aac2791b267c7448e606a3fb2c006e7c086f",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2521,7 +2521,7 @@
     },
     {
       "file": "cow_torn_meta.jed",
-      "sha256": "7f30894b2086e661c6b446ec2e388ebef9ce5b61c23fe6bea1b2dcf79cbef0fe",
+      "sha256": "69cddc4d41c3fa96ec98908691b3e65798746b20cc7ce7431dd765496793eff7",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2567,7 +2567,7 @@
     },
     {
       "file": "cow_wrong_manifest_txid.jed",
-      "sha256": "676026dcd9a8d679f15b169dff78ee53b8c057cd7dcec03e2bed7ca87cb61e28",
+      "sha256": "131186dd6379c2e740e8f8d7f6bd3c8a4d20717765fcba5f0276c9e95921032c",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -2613,7 +2613,7 @@
     },
     {
       "file": "date_table.jed",
-      "sha256": "1c16a975fae0d1212b24f78c035ea3d5b2ed3d0e8e90d1cae6f9e59f0e4cc798",
+      "sha256": "7835af8d14ef4dcedb78ad94631999035b043d6f4ff4a44292cef4bf4e6933f2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2635,11 +2635,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "6497b78db7b707b40c9b54374adf9e99e526efc9bf4ccd509fbf8dc64120cd48"
+      "sha256": "13f9f971aa894d682674694f39f0e3781bd1016d73c71f5a7047c46ee8dd8f8b"
     },
     {
       "file": "decimal_pk_table.jed",
-      "sha256": "f5c5c8daefcd5d0677930667e90e0c7e84f354b79de8c2d94d86da4cba17dada",
+      "sha256": "d241c132e879f9333b2c27898bc8b4b1c7b1b7a2fd29e59f07331ba27e6d9fe3",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2653,7 +2653,7 @@
     },
     {
       "file": "decimal_table.jed",
-      "sha256": "24df5f8a424e78b309cc20b497bb52215b712b6ad43842615afebcccb1a2deaa",
+      "sha256": "9b7b8707ab4f025a96b3e381dd5e82ad509fc951d4812b3c3c782c62ad8df2ea",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2667,7 +2667,7 @@
     },
     {
       "file": "default_expr_table.jed",
-      "sha256": "91a4b05d2faf9b57dcef7c0cd8825c33ec33a66bec04140eece584a06b252305",
+      "sha256": "e84dfcc74c19b990c5b3e2492c1a414f2cbb16c0f46a2d58a326f60af856c540",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2681,7 +2681,7 @@
     },
     {
       "file": "default_table.jed",
-      "sha256": "e2b0c602a28ab45c960139ca6307bee0d8586ef90bc07d0bab939473b19d097c",
+      "sha256": "116249a0d1c24e94e02e54a86427541e28c8f6dd3718e6ac37396b908f109a51",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2695,7 +2695,7 @@
     },
     {
       "file": "empty_db.jed",
-      "sha256": "e9e6da9f2c445c5fe09b211c2aecea3b4c1a3337541d9a5a01a6ca9e1c2c7711",
+      "sha256": "1e15b1bde1bc5a8ddb6189bc0a0581552f0daa681239e8065dd57c7349e7aafc",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2709,7 +2709,7 @@
     },
     {
       "file": "encrypted_catalog.jed",
-      "sha256": "e02112ad1ab1aa63405f7769f091f210fc5238d5b4a571bc8fb391b14d30d30a",
+      "sha256": "2f1ba238b3081d35352a3ce39787089ecb629c8defe717af3733f90dec19c9f7",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2733,7 +2733,7 @@
     },
     {
       "file": "encrypted_cow_deferred_retained.jed",
-      "sha256": "86da5f29ae1fac5eedcb06ffa5d915553da0c92b316e0bc229a37ff766897df0",
+      "sha256": "82f84d2c9370f9f2ce30324834cf4a5801e5f5917c83dc9bdb30fc25b75e0f4a",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2752,7 +2752,7 @@
     },
     {
       "file": "encrypted_empty_db.jed",
-      "sha256": "be44a90da5c0bbbe78b1438ea54238d7887233c37ff3bb413c5e1688a51cc2c7",
+      "sha256": "fdc39f39c8458fc7b5efa022e2e9014f04bbf18247592b99154462661558606f",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2776,7 +2776,7 @@
     },
     {
       "file": "encrypted_index_table.jed",
-      "sha256": "a3fcc1fe62d6d8084c326ebb58d626f92f42106dfc771baf1316c834a9df35cf",
+      "sha256": "1e1875c06dae12caf98a6828657505dd4f3da0f1f2e545a70c1216ae7b5866e8",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2800,7 +2800,7 @@
     },
     {
       "file": "encrypted_overflow_table.jed",
-      "sha256": "812c96e25f8c8ef8bdfdf9df894c0b55b1b15050e00c70aa970800901b0911bc",
+      "sha256": "8e364e63f411f0e33526ff385318b88c31924228cf25a9ebbfb8ad28ca1b04bd",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2824,7 +2824,7 @@
     },
     {
       "file": "encrypted_pk_table.jed",
-      "sha256": "a243aa5747a29228f8bf41fdddf4a7a6d7c3b46b85471fc77963fa5a6be3800b",
+      "sha256": "0795ca95966e76960133c76c4dd98ed84670f048c373f133960ac5bc18479493",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2848,7 +2848,7 @@
     },
     {
       "file": "encrypted_rekey_index_table.jed",
-      "sha256": "f2000f2b62795ad20d9a0adabf75b179c1ec9238718154feedc5f5a006aa1e08",
+      "sha256": "c09eaeedf1f2e52ab2745b6c74b62ac5c2f856517ada55beabe0896712280294",
       "class": "encrypted_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2872,7 +2872,7 @@
     },
     {
       "file": "exclude_followon_table.jed",
-      "sha256": "65fbc75401b0ce385d696b30a73c9d7c1bf17140315240929f955dcb3bfaa828",
+      "sha256": "14b3d6a6d2dd622bbf0eadc8635dd08de383046f2d3abcb1b7601fb6e24cbbff",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2886,7 +2886,7 @@
     },
     {
       "file": "expr_index_table.jed",
-      "sha256": "2379a005290f2f2d10029f65a5bcb2375d5eb065c21dd1d73e2fdf42ed019646",
+      "sha256": "9f9ac6a7fb35b44484c163545dbcedd46fc8d65644d0e1b24af610647b10e61d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2900,7 +2900,7 @@
     },
     {
       "file": "fk_table.jed",
-      "sha256": "17d8da371400ae3b69086d03c8481f5772fc2ff20b6c9d3ce3afb88b6be7d6eb",
+      "sha256": "093c6fe80a1766e424160dd2b700d223dcf959b4248207ce7a7de5a5dce5e5e2",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2914,7 +2914,7 @@
     },
     {
       "file": "float32_pk_table.jed",
-      "sha256": "7d1121d249cd4ed2201a4b268259045548dffe4b6b15ddf44671fbea88ea27b4",
+      "sha256": "45c1e481992b7927501bf8d2c3eb99f078bb83439269836b7e282269eec4bf0a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2928,7 +2928,7 @@
     },
     {
       "file": "float32_table.jed",
-      "sha256": "f37ccc517424f8f11f47629209cbc0bcdad4743ad72c16598eb26d178c077eb2",
+      "sha256": "eb24104ee264f926e362e884576834273004a6e6105ae8724076abd2f8b6a61d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2942,7 +2942,7 @@
     },
     {
       "file": "float64_pk_table.jed",
-      "sha256": "e6b2f8b9f47ad979b307aa0684d39db32348b7ab67b768030c6705e5be6be78e",
+      "sha256": "610940c19c47d13138be63e41401bac431088241190cf35e026453d769a5dced",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2956,7 +2956,7 @@
     },
     {
       "file": "float64_table.jed",
-      "sha256": "4312f8d89471189a949c02ce3a37fb2a5df0e2618ef854a7d94e3c6dfbaceb7d",
+      "sha256": "b98574227168338998d51f7d4d91b28032e9f662c892791732cd2e7d33025bd1",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2969,8 +2969,21 @@
       ]
     },
     {
+      "file": "generated_table.jed",
+      "sha256": "77ce82b114aa31e9be1a038824cc226c5cadca9c5e21643ec95862af85abc448",
+      "class": "ordinary_writable",
+      "open": "success",
+      "sidecar_mutation": true,
+      "environment": [],
+      "verification": "Snapshot all original base table values and portable catalog fields before and after opposite-core reopen; perform reserved sidecar insert/update/delete across both readers/writers. Self-update original rows where stored definitions permit.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/design/generated-columns.md:205"
+      ]
+    },
+    {
       "file": "gin_array_table.jed",
-      "sha256": "8f449d7ee773b26488ffff7dd7bb5ee2db77be12b71cd18b39acac58c338dca5",
+      "sha256": "da6e53d222dc737d941346d1390130c2fd7357f94c982d3e0fb3ece3da32797a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2984,7 +2997,7 @@
     },
     {
       "file": "gin_decimal_bytea_table.jed",
-      "sha256": "f43dab1489b06faed6394a3d22c118e84210cc0595a42554a7c41fbc13c62c26",
+      "sha256": "d230c92699b21d103c888772f6a71ef3aa1667474ee961e5b7012829f5af94a0",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -2998,7 +3011,7 @@
     },
     {
       "file": "gin_float_table.jed",
-      "sha256": "83237db17490d59de15fc6738e1519b2f56b14b03f92c64b9ba3fb1cdd46c65b",
+      "sha256": "51c2905aa672da540cb594e8c026810342dcf480b4bbd5185002d2461fa2e5bc",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3012,7 +3025,7 @@
     },
     {
       "file": "gin_interval_table.jed",
-      "sha256": "0e1cf984c44d0b33a42d73a171121bf0f4d4f0c28240732755cd9725c27c4845",
+      "sha256": "c0b4f89bfb5dab61735c55582b4970ce66a670842c2fc84f99139acebfb3f9f5",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3026,7 +3039,7 @@
     },
     {
       "file": "gin_jsonb_table.jed",
-      "sha256": "e90334220b7191e75076aba350af8307d246e46c9d619990d19c75b82948dc60",
+      "sha256": "f7742d239731b7826d5b2a2b03049c3b2bbb928cefb4b6782350df2025321ee8",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3040,7 +3053,7 @@
     },
     {
       "file": "gin_multi_table.jed",
-      "sha256": "7ed71bd6611835c56ca2490117bb4611fa357551e637ff53f2ee2355f7fc7519",
+      "sha256": "b6bf3f7ebef1ed028de2f6722070bb9f10d8f2588a4e45c4db2012c965a21aeb",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3054,7 +3067,7 @@
     },
     {
       "file": "gin_text_table.jed",
-      "sha256": "bab3942bba1c40b22012fa8a3ea3d3c4b469f095ad0414ad2bc7128c27915581",
+      "sha256": "5dc67a9708fb7af323fa631138ff29fca9cc1b1b0cd88897d5b397a50fb6ca09",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3068,7 +3081,7 @@
     },
     {
       "file": "gin_uuid_table.jed",
-      "sha256": "167f4aa0e11ef879db4503295ee44b3e6cfca4144c2c8d346f651b6abaac5f69",
+      "sha256": "58901e1aa9f15b9f89e1fae2ae49ee7bb5fd10cde7f220efb31a1f31ef130293",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3082,7 +3095,7 @@
     },
     {
       "file": "gist_exclude_table.jed",
-      "sha256": "ff09f71a00adf73559ac0c884595825a875c82b494491dac3499418ba287373e",
+      "sha256": "6b938be6b531a3220ff4343913cb86b42bc7fca224f0aef25551c400f01a6d05",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3096,7 +3109,7 @@
     },
     {
       "file": "gist_range_table.jed",
-      "sha256": "f89ff8def9691a0d455462160cb07c49cad42f63d759001f66f3a8cc77d4a162",
+      "sha256": "b76e318a7da694d3e8072960e4f0be3c7de4a5205127a441fa6494577e054b6e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3110,7 +3123,7 @@
     },
     {
       "file": "gist_scalar_table.jed",
-      "sha256": "6fec94807cdc46fbb3683fb9a6f121810f3a061e961092597139b9b227b98302",
+      "sha256": "3a5174e010aa02e43d1f5fe642c719a2f0113a4d759da6cf36cf4320d2605b08",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3124,7 +3137,7 @@
     },
     {
       "file": "hostfunc_check_table.jed",
-      "sha256": "d49731cd13af994d2925ec2d62d51bfdc90ca0ad72877c20906d809facb90cf7",
+      "sha256": "bccb85f4950e4c91010a99a6951fb3792256a1263699bb979018c74a3a532245",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3140,7 +3153,7 @@
     },
     {
       "file": "hostfunc_index_table.jed",
-      "sha256": "1874371ff069747666137b50ae88a69165e89fa9a53ced717d88eeca8ed133a6",
+      "sha256": "dcd44876f57dbf183d4f0f07c85545ebf7b2ed2d5963a5ccc641ff4227c57e3a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3156,7 +3169,7 @@
     },
     {
       "file": "identity_table.jed",
-      "sha256": "07bad693db21a443437c47cf66ccd200b2b240fbd2e510298cc9e72480e4d3c7",
+      "sha256": "ba7fe1830fb3dbe550f0b18be36b3f5b7ce7e85bcea919956323bccca3f61bb5",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3170,7 +3183,7 @@
     },
     {
       "file": "index_table.jed",
-      "sha256": "fb961b1fb2cd382a26019c4243f1907734f168db8bc2e1c4d0fef5ffb1d155c1",
+      "sha256": "6f887103555f1731dea58e05d87fa08e06d4d0ef84ad8c83b5043be9baaff77f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3184,7 +3197,7 @@
     },
     {
       "file": "interval_pk_table.jed",
-      "sha256": "bca163b2b35dc1c08270d4ab00b58fe7a12aec9583423a640ee8c9cf5ef5c85d",
+      "sha256": "418836a65c8bb9e5a91dcfccb0f2edcb91ca95ef3f8c1dc810aafed0e681ca9c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3198,7 +3211,7 @@
     },
     {
       "file": "interval_table.jed",
-      "sha256": "811ab3c58ef6c6c5d4ace6f2a587e9a054ec0f69e7ddf4702af73bbe82531af8",
+      "sha256": "e62c006501e93e886df5fc8844cc2af7a37272b6c269da5ba2b73ebbd055250c",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3212,7 +3225,7 @@
     },
     {
       "file": "json_table.jed",
-      "sha256": "7f6d3b457da40e63ea26c86d7cf8331f3d70fbb1da90c001dff314b733dd1efa",
+      "sha256": "d9d88bb13e63ede550585370c8df53f3d1f629e3397cf62ff5eff0b1829aabb7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3226,7 +3239,7 @@
     },
     {
       "file": "jsonb_table.jed",
-      "sha256": "58e86fbeffde3e5ff37f32103866c5f7f69b7fc86d10b68a9832dad7ddae9aa5",
+      "sha256": "cf52439144905f85708a0251529045faf275307ff66f8e5d827b3d8659c78cbe",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3240,7 +3253,7 @@
     },
     {
       "file": "malformed_decimal_group.jed",
-      "sha256": "ede4e53213f743f810e133bf0eb0abb16c77c1b890a06dcdce7d0cedb95be092",
+      "sha256": "0a5074ffe550a79ea0b54a808c9b8ffdf40a641e5c18bf884f039d8845d1fca9",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3267,7 +3280,7 @@
     },
     {
       "file": "malformed_fk_type.jed",
-      "sha256": "c8c39af7d4d93ca0a009c564a032f6cbf8a47295a3f713e6a1dfb260084f1249",
+      "sha256": "f58b7a83c79c31067ea4bec220fadf3b24b563456e5e1c7e65dd5d06a9d1fb45",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3280,8 +3293,21 @@
       ]
     },
     {
+      "file": "malformed_generated_flags.jed",
+      "sha256": "31b4dc2ae08281b998e7951f448e93276a1ca30aad8d0add2a34081f0fa5c408",
+      "class": "expected_open_error",
+      "open": "XX001",
+      "sidecar_mutation": false,
+      "environment": [],
+      "verification": "Copy exact original bytes and require XX001 at open from each core; do not rewrite/repair before testing.",
+      "sources": [
+        "spec/fileformat/verify.rb",
+        "spec/conformance/suites/storage/malformed_generated_flags.test"
+      ]
+    },
+    {
       "file": "malformed_interior_cycle.jed",
-      "sha256": "70b3aacc37b5a77df48bdd4a304701e3fe4f5c0e792d9333368d9b8dbdcd5f69",
+      "sha256": "ff7bd90df62e116bd3c6151fd734587a5e02d4dc3d550cf37d30be9ed7dfda8e",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3295,7 +3321,7 @@
     },
     {
       "file": "malformed_leaf_directory.jed",
-      "sha256": "bb3d7e8a5d58089df378b42e8330da78ae47d7137e9587f959c34af5e0d9a07b",
+      "sha256": "b386b271c0616c3e4652a2dad758e9e04d0d22f87edf74cd372200e2917f98fa",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3322,7 +3348,7 @@
     },
     {
       "file": "malformed_missing_type.jed",
-      "sha256": "0ba833261a5fe83d9edce400c2a3f88ec38e1769bdf29a5284cd4bbfba736155",
+      "sha256": "55ae2526d500f2bafeb923d9b5dce6a153d5c821c727f519c55a632fe2e9ef8d",
       "class": "expected_open_error",
       "open": "XX001",
       "sidecar_mutation": false,
@@ -3336,7 +3362,7 @@
     },
     {
       "file": "malformed_overflow_cycle.jed",
-      "sha256": "5c0706f1a4f2b53f6f51203dced44759ae6356df67537ae9ef8e774711201ace",
+      "sha256": "ddc7432380a636aa061413224294d34acc2296f1c28096cdacd20740598e405b",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3369,7 +3395,7 @@
     },
     {
       "file": "malformed_row_count.jed",
-      "sha256": "838b31863bd68d5b8ab61302d2f4c2fd1d3a6f63f33134142c4fe0c008cfc4fe",
+      "sha256": "0e84c6f46b6eab98a2dbf0f4e97494efbec5f9c62ba18165a0790a566e697d9a",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3396,7 +3422,7 @@
     },
     {
       "file": "malformed_wrong_tree_leaf.jed",
-      "sha256": "73a18eda025f9341120203f3add0aa4963aba1602502f0584ef673abf7013c17",
+      "sha256": "bede25f9063c665489d73949a49413f49b30473cb3711094eed7f18374f4ee9a",
       "class": "lazy_corruption",
       "open": "success",
       "sidecar_mutation": false,
@@ -3432,7 +3458,7 @@
     },
     {
       "file": "max_sep_table.jed",
-      "sha256": "99814bc5d4d47738ba5b7a1ace0d6d2a1b77efde7e1108d0edcd09301d480acc",
+      "sha256": "c4fab37bce30399164dfc5ce630d5db7c1710a516a55386afa41031899359062",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3454,11 +3480,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "fd0f72ff745c4286c792b3dae64a46610c40695e403afa8160da642a0aa1b549"
+      "sha256": "4ebfff2802b7228cf0f363ee86c441bd6bb108249e7499c074e570f6dcc54b6b"
     },
     {
       "file": "nested_composite_table.jed",
-      "sha256": "d367674a6c05c164259a0cbd22688e47aca450baaeb9fb9a003b8f65e8549779",
+      "sha256": "b6b82a50016165c04c233d7337383c7b83b0f2d86eedbde6c6d4c3410b93ae51",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3472,7 +3498,7 @@
     },
     {
       "file": "nopk_table.jed",
-      "sha256": "66db88eb41f7f45ace9aaa4878a9a2501256b96a60658fb1d5d6fedc4c77e3f1",
+      "sha256": "890af7e4552c50dcb25660bc51cb5ba8061dc8b2a0d240a782f546b1ab68c547",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3486,7 +3512,7 @@
     },
     {
       "file": "one_table_empty.jed",
-      "sha256": "8e5fc40d4bbabcae395f1371a5e8e1af8c80fb2ea570a46b93173b9e7beb5c8a",
+      "sha256": "7a31d832722c120e2105104acc09deaaf692c51abb68f23e3b2a2883d5de3b68",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3500,7 +3526,7 @@
     },
     {
       "file": "ordered_index_table.jed",
-      "sha256": "736534150859671042d9eccc23585892ebdc1bc7c78d425a3b0f63f72c092b02",
+      "sha256": "a253601ec5a7b83b9bea1982ce2ac744f8990da4ad939a4d2da7efd77e3b141e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3514,7 +3540,7 @@
     },
     {
       "file": "overflow_table.jed",
-      "sha256": "2f37b8f94e3a54a891fd5d7e48ee0a596d0fd58e51ce86cddf418cf395e189e9",
+      "sha256": "10aee60c7a729721ac35e149dc68a450b483dcb0043f6e1fa0893f889e41d7a9",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3528,7 +3554,7 @@
     },
     {
       "file": "partial_index_table.jed",
-      "sha256": "9d9fd20ec025321527a9cf2ccb8740489721d2182855a69e2f6ddf9642037409",
+      "sha256": "b902df7580fd49941f1c8f5c6e93b32aa4b8c1745b0d2941d0ca7ab1884a164e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3542,7 +3568,7 @@
     },
     {
       "file": "pk_table.jed",
-      "sha256": "98fa95f911c3d8d722fd7582fc32bb262ef8080230030262b6151dc861861c9e",
+      "sha256": "cb9e5e47794fc32edd1f1343758c149c0e295e865434f3819bb9e7cb01ff0e0f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3556,7 +3582,7 @@
     },
     {
       "file": "range_pk_table.jed",
-      "sha256": "6c522a8e873b432e3510b6fb4be9ccaf9a3f24b87ad0bea362ec9054cd69b939",
+      "sha256": "9fc3c0ff586cff39f2a00d49c6732c790c0456c3b4248080b6e0ecfea91b4e29",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3570,7 +3596,7 @@
     },
     {
       "file": "range_table.jed",
-      "sha256": "46ca0206f8bbab4385a15e4c9ee8bb3274c2fbf2b786f4032f9aa9b18388c2d6",
+      "sha256": "c9f992758aefa38c72c061d34441943d4023acdc35f9d587933537d11cec525a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3584,7 +3610,7 @@
     },
     {
       "file": "row_count_table.jed",
-      "sha256": "81b78109c3bb87debd6336bb376274d55283b6da85af99e9e2b288f37237a483",
+      "sha256": "418d4fbd6a553edc4e35b7480d1dab1f5554c54ac3f99fe13da003c98d41e32e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3598,7 +3624,7 @@
     },
     {
       "file": "sequence_table.jed",
-      "sha256": "7905181e3cecb2417b221c1a295cc0d15b4113874e045d7d1ff5b5d28248df92",
+      "sha256": "5124ab7b0d2fc0d3af135c88e6ddaee1bb7e38a6a53b9af8b99a3b60718db36e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3612,7 +3638,7 @@
     },
     {
       "file": "serial_table.jed",
-      "sha256": "0c0b34709062fb4f1a0f31ce44c450da33973cc0623695b820f4d84fecf7a28f",
+      "sha256": "3ba9fc8930233570307dd1669a444348a919cae02e2a270033a6851772d354dc",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3634,11 +3660,11 @@
       "sources": [
         "spec/fileformat/format.md"
       ],
-      "sha256": "c5408df96098f82e261aa6999fa4998aa917eb59def41bc65f2b3ef6038fd621"
+      "sha256": "06155aca83c41b59248e19f3790f33a6b9e4248e4bfba8d7e7937f34dda3a6bf"
     },
     {
       "file": "statistics_table.jed",
-      "sha256": "29d03e9f5f1037c75b30e553123780f4c0ace987fa4759e08b6a5155f041dac0",
+      "sha256": "df71b499f831440994c835230520022d9929c4fca3359a221540ded9c5b49360",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3652,7 +3678,7 @@
     },
     {
       "file": "statistics_terms_table.jed",
-      "sha256": "76b030b1adf2c8b01e7b850edf04f044e6dadc7598d3acc1cc97731c339732c8",
+      "sha256": "e8175cc0d0b295c761990e6604f4c003c0820d9e05040bea2fc0adb73026a942",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3666,7 +3692,7 @@
     },
     {
       "file": "tall_tree.jed",
-      "sha256": "eeac3bc0ca2eda2c73bae99348f5135b9ca1c3604fa253dac0dfd6d872dc392c",
+      "sha256": "8a5393b158a293993bbdd64e88b83c84e443ab57615d23f6a925ba229b1e4748",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3680,7 +3706,7 @@
     },
     {
       "file": "temporal_typmod_table.jed",
-      "sha256": "9c21d040c69fa2ab94f39b86c03e4c02e4ad75cf39616a6d9ed1a1c25de9a6e6",
+      "sha256": "706a997c33c2ac59bbdbf9f707abe7618d08c2ddaa5c5521232c201852d7f57e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3694,7 +3720,7 @@
     },
     {
       "file": "text_pk_table.jed",
-      "sha256": "60626300f55a9421550e9095b4f24d9d13b97425ff0f1c630c164cd427ec9124",
+      "sha256": "8c4fe94279d0600cbb08a11095359b4570d7397b93f09d96586feb88ec99f77e",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3708,7 +3734,7 @@
     },
     {
       "file": "text_table.jed",
-      "sha256": "e07eccb251e7e9bc7f80a1295fde8ff96bdadb992e1ab105f3be82d9911cb4c7",
+      "sha256": "0ccc48e1aa07df54eb2c0e386bf33261c6c9606c1ae09d78fad5d779ddd63754",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3722,7 +3748,7 @@
     },
     {
       "file": "timestamp_table.jed",
-      "sha256": "d3ab223e4a047dffdd90b54c4dad9b21dcfa7d04bd87098beea89094a6767e3a",
+      "sha256": "2a18e9733e0a76d36bd811a790392b1004467e3a5767a358a025098d8c69dd83",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3736,7 +3762,7 @@
     },
     {
       "file": "timestamptz_table.jed",
-      "sha256": "05d02aa4cd116f4ec12da76eb727b60669202966add34c819f156f377544bce0",
+      "sha256": "e72f71636f28be98ceeb19ee4b395aabb1e561677dc673be63e65938882a2a3f",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3750,7 +3776,7 @@
     },
     {
       "file": "timezone_index_table.jed",
-      "sha256": "51bfa28f36ed12dc03ad61e3f48cb2aaf57204ba01420b108f8db2fcba714d8c",
+      "sha256": "70154a7c9eb9d84136467aa88f21aac92b0c1a1aca6f576047724db94b5c386b",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3766,7 +3792,7 @@
     },
     {
       "file": "torn_meta_slot0.jed",
-      "sha256": "b30d002d3183f08104e1d1e6c95e8d603340c452af356d694edc1f6251a0745e",
+      "sha256": "038fc9e7920891afed2cb4127bb54173a8b9034e0ba55cb94c951ac637f977e7",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -3868,7 +3894,7 @@
     },
     {
       "file": "torn_meta_slot1.jed",
-      "sha256": "1674cbc8146463a3a4b095a0ccadd4201ccf35e34eff30155ece588d6c3c2bc1",
+      "sha256": "3c27ff3ae509241fa1ea8e536128ee54055d4fae4a1c50623a6a0052740caff2",
       "class": "writable_recovery",
       "open": "success",
       "sidecar_mutation": true,
@@ -3970,7 +3996,7 @@
     },
     {
       "file": "unique_table.jed",
-      "sha256": "143bf3d9d6207c09565afc93135b5968a212498615f527df53d3b5e141f95611",
+      "sha256": "60083caa4229482a14a36b7c421750fecdbba506b30f41e81e17b7dc967a3f3d",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -3984,7 +4010,7 @@
     },
     {
       "file": "unparsable_definitions.jed",
-      "sha256": "ddca5477ee6fc52d00aa473570a2d3fbf3278d884526e9ad92e0901fe5e33b32",
+      "sha256": "9932c075b83b872a97d0ae34440267961800091472deb8e5713e3995454083d4",
       "class": "unparsable_definitions",
       "open": "success",
       "sidecar_mutation": true,
@@ -4091,7 +4117,7 @@
     },
     {
       "file": "uuid_table.jed",
-      "sha256": "72bd72eca5cf70acb3fe9b7cc8d3f93ebcbab810cd2c8b960c68988a631ba073",
+      "sha256": "61066238726276fd8604d1343a6ce3bbce1b9a74f6ac031cfc9c275f8a3fe1cc",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4105,7 +4131,7 @@
     },
     {
       "file": "varchar_table.jed",
-      "sha256": "4d031ddc12b0b75557eee0262d9e18a9e3beec1674197821f9d68c7aac01c499",
+      "sha256": "a21a4874e5bf51e132c34120a8f5ed3c591df4c026e7817b4379446efe4607ee",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4119,7 +4145,7 @@
     },
     {
       "file": "view_options_table.jed",
-      "sha256": "53d9d7ec369f9be1a8af5070e760cf1b0337089cd94925e1ea901eebb48cf852",
+      "sha256": "8211bb3bd0be16a119b75846b95130a1e64d07768fffe195fd2ccd1488d3f89a",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,
@@ -4133,7 +4159,7 @@
     },
     {
       "file": "view_table.jed",
-      "sha256": "74776feae71d63a8cef5e331fc0900dfab9b85bc6eb255183f8e433421552217",
+      "sha256": "6d7b30d29cb3301cb88d59a7fe4b5ab30d461f5a9c82cce4505792e954a4f2e7",
       "class": "ordinary_writable",
       "open": "success",
       "sidecar_mutation": true,

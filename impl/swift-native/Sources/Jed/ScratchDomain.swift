@@ -17,7 +17,7 @@ internal struct ScratchDomain {
         guard cacheBytes >= 0 else { throw JedError("22023", "negative scratch cache size") }
         guard try store.size() == 0 else { throw JedError("55006", "scratch storage must be empty") }
         var allocation = try PageAllocator(highWater: codec.firstBodyPage, free: [], firstBody: codec.firstBodyPage)
-        let catalog = try CatalogChain.write([], allocator: &allocation, codec: codec, entropy: entropy)
+        let catalog = try CatalogTree.writeEmpty(allocator: &allocation, codec: codec, entropy: entropy)
         let pager = try Pager.scratch(store: store, codec: codec, root: catalog.root,
             pageCount: allocation.highWater, body: catalog.pages)
         return try ScratchDomain(pager: pager, pool: NodePool(pager: pager, cacheBytes: cacheBytes),

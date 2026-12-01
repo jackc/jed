@@ -46,7 +46,11 @@ internal enum DomainImage {
             }
             image.tables[position] = table
         }
-        let root = try CatalogChain.writeImage(image.entries(), allocator: &allocation, codec: stamped, entropy: entropy, sink: sink)
+        // The catalog tree is built from the catalog alone: every entry put in
+        // ascending key order into an empty tree, then written post-order.
+        let catalogTree = try CatalogTree.build(CatalogTree.entries(image, encrypted: codec.reservedBytes != 0),
+            codec: snapshot.pool.codec, pool: nil)
+        let root = try catalogTree.writeImage(allocator: &allocation, codec: stamped, entropy: entropy, sink: sink)
         let live = allocation.highWater - codec.firstBodyPage
         let manifest = try CommitManifest.build(pageSize: codec.pageSize, encrypted: codec.reservedBytes != 0,
             txid: txid, root: root, pageCount: allocation.highWater, freeList: PageSealer.nullReference(codec),

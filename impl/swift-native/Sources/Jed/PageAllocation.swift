@@ -24,6 +24,8 @@ internal struct PageAllocator {
     }
 
     var remaining: ArraySlice<UInt32> { free[offset...] }
+    /// The page the next allocation would return.
+    var next: UInt32 { offset < free.count ? free[offset] : highWater }
 
     static func trimTrailing(safe: [UInt32], highWater: UInt32) -> (safe: [UInt32], highWater: UInt32) {
         var count = safe.count, high = highWater

@@ -30,6 +30,8 @@ internal struct MergePreparation {
     let indexes: [StoredIndexPlan]
     let touched: [Int]
     let parameterTypes: [TypeDescriptor]
+    /// Every generated column of the target (generated-columns.md §3.2).
+    var generated: [GeneratedColumns.Plan] = []
     let profileIdentity = QueryProfileIdentity()
     let probeProfileIdentity = QueryProfileIdentity()
     let loopProfileIdentity = QueryProfileIdentity()
@@ -169,6 +171,11 @@ internal enum MergeExecutor {
                     let visible = try target.view.map { try $0.column(assignment.column) } ?? target.column(assignment.column)
                     let column = try target.view.map { try $0.destinations([visible])[0] } ?? visible
                     guard assigned.insert(column).inserted else { throw JedError("42701", "multiple assignments to same column") }
+                    if target.table.columns[column].generated != nil {
+                        let viewDefault = target.view.map { $0.layers[0].view.columns[visible].defaultText != nil } ?? false
+                        if assignment.value != nil || viewDefault { throw GeneratedColumns.updateError(target.table.columns[column].name) }
+                        continue
+                    }
                     guard assignment.value == nil || target.table.columns[column].identity != true else {
                         throw JedError("428C9", "identity column can only be updated to DEFAULT").identity(target.table.columns[column].name, insert: false)
                     }
@@ -210,6 +217,7 @@ internal enum MergeExecutor {
                 var provided: [Int: ResolvedExpression] = [:]
                 for (slot, value) in supplied.enumerated() {
                     let column = destinations[slot]
+                    if value != nil, table.columns[column].generated != nil { throw GeneratedColumns.insertError(table.columns[column].name) }
                     if overriding == "user" && table.columns[column].identity != nil { continue }
                     if let value {
                         guard table.columns[column].identity != true || overriding == "system" else { throw JedError("428C9", "cannot insert a non-DEFAULT value into an identity column").identity(table.columns[column].name, insert: true) }
@@ -219,6 +227,9 @@ internal enum MergeExecutor {
                 var row: [ResolvedExpression] = []
                 for column in target.types.indices {
                     if let expression = provided[column] { row.append(expression); continue }
+                    if viewDefaults.contains(column), table.columns[column].generated != nil {
+                        throw GeneratedColumns.insertError(table.columns[column].name)
+                    }
                     if viewDefaults.contains(column), table.columns[column].identity == true, overriding != "system", overriding != "user" {
                         throw JedError("428C9", "cannot insert a view default into a GENERATED ALWAYS identity column").identity(table.columns[column].name, insert: true)
                     }
@@ -239,11 +250,13 @@ internal enum MergeExecutor {
             for filter in view.filters { physical.formUnion(view.physicalColumns(filter.expression, level: filter.level)) }
         }
         let probe = probeExpression(condition, relation: relation)
+        let generated = try GeneratedColumns.plans(relation, resolver: resolver)
+        for plan in generated { physical.formUnion(plan.references) }
         let parameterTypes = try schemaOnly || context.parameterInference != nil ? [] : ParameterBinding.finalize(resolver)
         return MergePreparation(read: read, settings: settings, inputSettings: inputSettings, relation: relation,
             source: source, sourceColumns: sourceColumns, sourceWidth: source.columns.count, condition: condition,
             probe: probe, clauses: clauses, returning: returning, checks: checks, indexes: indexes,
-            touched: physical.sorted(), parameterTypes: parameterTypes)
+            touched: physical.sorted(), parameterTypes: parameterTypes, generated: generated)
         } catch let error as JedError { throw error.inDatabase(inputSettings.targetDomain) }
     }
     static func shifted(_ columns: [ExpressionColumn], by offset: Int) -> [ExpressionColumn] {
@@ -267,7 +280,7 @@ internal enum MergeExecutor {
     static func boolean(_ syntax: SQLExpression, resolver: ExpressionResolver) throws -> ResolvedExpression {
         let value = try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
         guard value.type == nil || value.type?.type == .scalar(.boolean) else { throw JedError("42804", "MERGE condition requires a boolean expression") }
-        return value
+        return ConstantFolding.fold(value, unicode: resolver.unicode)
     }
     static func probeExpression(_ expression: ResolvedExpression, relation: MutationExecutor.Relation) -> ResolvedExpression {
         var result = expression

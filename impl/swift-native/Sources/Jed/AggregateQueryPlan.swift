@@ -358,7 +358,7 @@ internal struct AggregateQueryPlan {
         }
         guard !projections.isEmpty else { throw JedError("42601", "SELECT requires a target list") }
         resolver.resolveWindow = WindowQueryBuilder.forbidden
-        let having = try select.having.map { PredicateOrdering.order(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), planningProbe: planningProbe) }
+        let having = try select.having.map { PredicateOrdering.order(ConstantFolding.fold(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode), planningProbe: planningProbe) }
         resolver.resolveWindow = previousWindow
         if let having {
             guard having.type == nil || having.type?.type == .scalar(.boolean) else { throw JedError("42804", "HAVING requires a boolean expression").at(having.location) }

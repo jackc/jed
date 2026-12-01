@@ -95,7 +95,7 @@ internal final class UnixBlockStore: BlockStore {
         try descriptor.withLock { fd in
             try valid(fd); var info = stat()
             guard fstat(fd, &info) == 0 else { throw Self.ioError("read permissions") }
-            return UInt32(info.st_mode & 0o7777)
+            return UInt32(info.st_mode & 0o777)
         }
     }
     func setPermissions(_ mode: UInt32) throws {

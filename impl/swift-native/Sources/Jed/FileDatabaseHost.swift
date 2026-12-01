@@ -196,6 +196,9 @@ internal final class FileDatabaseHost: DatabaseHostLifetime, DatabaseFilesystemP
         do {
             let device = try operations.open(path, readOnly: options.readOnly, skipFsync: options.skipFsync)
             store = device
+            // A writable open removes a stale rewrite temp file a crash left
+            // (api.md §2.6): after a crashed decrypt it is the plaintext database.
+            if !options.readOnly { try? operations.remove(path + ".jedtmp") }
             let storage = try StorageDomain.open(store: device, kind: .file, catalogID: catalogID,
                 cacheBytes: options.cacheBytes, credential: options.credential, readOnly: options.readOnly, unlockedCodec: unlockedCodec,
                 heldSessionKey: structural && unlockedCodec != nil,

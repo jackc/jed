@@ -204,7 +204,9 @@ public struct EnvironmentBuilder {
     public mutating func setClockSource(_ source: any ClockSource) { clockSource = source }
     /// Test/fixture-only key stream. Every database takes a fresh stream from
     /// this seed; SQL random reseeding can never affect it.
-    public mutating func useInsecureKeyEntropy(seed: UInt64) { keySeed = seed }
+    /// Reachable from no embedding API: only tooling that imports the
+    /// `JedTooling` SPI (encryption.md §9, encrypted.md §8).
+    @_spi(JedTooling) public mutating func useInsecureKeyEntropy(seed: UInt64) { keySeed = seed }
     public mutating func useOSKeyEntropy() { keySeed = nil }
     public mutating func register(_ function: HostFunction) throws {
         guard function.cost >= 0, (function.kernel == nil) != (function.batchKernel == nil) else {

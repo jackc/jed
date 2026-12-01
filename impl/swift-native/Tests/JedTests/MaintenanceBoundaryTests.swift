@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import Synchronization
-@testable import Jed
+@_spi(JedTooling) @testable import Jed
 
 private final class MaintenanceRecordedStore: BlockStore {
     let memory = MemoryBlockStore()

@@ -602,6 +602,36 @@ internal struct BPlusTree: Sendable {
         return TreeNode(keys: keys, children: children, codec: codec, owner: editToken)
     }
 
+    /// Makes the clean node at `page` dirty with its content unchanged, so the
+    /// commit writes it fresh (format.md *Deferral* step 5, the catalog node at
+    /// the migration page). An interior becomes a copy that replaces no page
+    /// (so it is not retained); a leaf has its first record put again. Each
+    /// ancestor becomes an ordinary dirty copy. Returns whether `page` is a
+    /// node of this tree.
+    mutating func rewriteClean(page: UInt32) throws -> Bool {
+        guard let root else { return false }
+        var leafRecord: PackedRecord?
+        func descend(_ child: TreeChild) throws -> TreeNode? {
+            if let reference = child.reference, reference.index == page {
+                let node = try resolve(child)
+                if node.isLeaf { leafRecord = node.record(at: 0); return nil }
+                return TreeNode(keys: node.keys, children: node.children, codec: codec)
+            }
+            guard case .resident(let node) = child, !node.isLeaf else { return nil }
+            for (slot, grandchild) in node.children.enumerated() {
+                if let replaced = try descend(grandchild) {
+                    return replacing(slot, in: node, with: replaced, replacedCount: grandchild.nodeCount)
+                }
+                if leafRecord != nil { return nil }
+            }
+            return nil
+        }
+        if let replaced = try descend(root) { self.root = .resident(replaced); return true }
+        guard let record = leafRecord else { return false }
+        _ = try insert(record)
+        return true
+    }
+
     /// A mixed resident root is re-faulted after persistence when any unchanged
     /// external value was inherited from disk. That converts the entire leaf
     /// to stored references, including fresh values serialized beside it.

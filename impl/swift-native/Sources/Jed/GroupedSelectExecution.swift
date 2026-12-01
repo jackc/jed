@@ -191,9 +191,13 @@ internal final class GroupedSelectExecution {
             if columnar && ColumnarExecution.packedAggregation(plan, aggregate, context) {
                 try foldPacked(members: members, membership: membership)
             } else if columnar {
-                while let row = try input.next() {
-                    var current = context; current.column = { row[$0] }
+                while let source = try input.next() {
+                    var current = context; current.column = { source[$0] }
                     if !input.predicateApplied, let predicate = plan.predicate, try !context.profile(plan.profileIdentity, .filter, { try current.matches(predicate) }) { continue }
+                    var row = source
+                    for (column, expression) in zip(aggregate.keyColumns, aggregate.keys) where column >= aggregate.sourceWidth {
+                        row.append(try current.evaluate(expression))
+                    }
                     try fold(row)
                 }
             } else { for row in sources { try fold(row) } }
@@ -258,9 +262,14 @@ internal final class GroupedSelectExecution {
         for operand in operands where !operand.nullness {
             if let column = operand.column { nullnessOnly.remove(column) }
         }
-        for column in aggregate.keyColumns { nullnessOnly.remove(column) }
+        var keyInputs: Set<Int> = []
+        for (column, expression) in zip(aggregate.keyColumns, aggregate.keys) {
+            if column < aggregate.sourceWidth { keyInputs.insert(column); continue }
+            StoredExpressionDependencies.walk([expression]) { if case .column(let index) = $0.node { keyInputs.insert(index) } }
+        }
+        for column in keyInputs { nullnessOnly.remove(column) }
         let required = Set(operands.filter { !$0.nullness }.compactMap { $0.column })
-            .union(aggregate.keyColumns)
+            .union(keyInputs)
         let decoded: [Int]
         if filter.hasEncodedPredicates { decoded = plan.touched.filter { required.contains($0) } }
         else if plan.predicate == nil { decoded = plan.touched.filter { !nullnessOnly.contains($0) } }
@@ -268,7 +277,8 @@ internal final class GroupedSelectExecution {
         // With no predicate there is no decoded value to reuse. Fill one
         // compact vector directly, retaining touched order before any fold.
         // Filtered consumers keep the frame's once-per-record value reuse.
-        let direct = plan.predicate == nil && aggregate.calls.allSatisfy { $0.arguments.allSatisfy { if case .column = $0.node { return true }; return false } }, pager = plan.store!.tree.pool?.pager
+        let direct = plan.predicate == nil && aggregate.calls.allSatisfy { $0.arguments.allSatisfy { if case .column = $0.node { return true }; return false } }
+            && aggregate.keyColumns.allSatisfy { $0 < aggregate.sourceWidth }, pager = plan.store!.tree.pool?.pager
         var values = Array(repeating: SQLValue.null, count: direct ? decoded.count : 0)
         let keySlots = direct ? aggregate.keyColumns.map { decoded.firstIndex(of: $0)! } : []
         let reads: [PackedOperand] = operands.enumerated().map { ordinal, operand in
@@ -326,7 +336,7 @@ internal final class GroupedSelectExecution {
                 else {
                     let allKeys: [SQLValue]
                     if direct { allKeys = keySlots.map { values[$0] } }
-                    else { allKeys = try aggregate.keyColumns.map { try row.value($0) } }
+                    else { allKeys = try ColumnarExecution.keys(aggregate, read: { try row.value($0) }, context: current) }
                     let keys = members.map { allKeys[$0] }
                     for value in keys {
                         let payload = MemorySizes.payload(value)

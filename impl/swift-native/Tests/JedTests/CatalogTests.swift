@@ -19,51 +19,66 @@ final class CatalogTests: XCTestCase {
         let paths = GeneratedSpec.sourceHashes.keys.filter {
             $0.hasPrefix("spec/fileformat/fixtures/") && !$0.contains("/cow_") && !$0.contains("/malformed_")
         }.sorted()
-        XCTAssertEqual(paths.count, 92)
+        XCTAssertEqual(paths.count, 93)
         for path in paths {
             let name = String(path.split(separator: "/").last!.dropLast(4))
             do {
                 let bytes = try fixture(name), encrypted = name.hasPrefix("encrypted_")
                 let pager = try pager(bytes, encrypted: encrypted), codec = pager.codec
-                let catalog = try CatalogChain.read(root: pager.selected.meta.root, pageCount: pager.selected.meta.pageCount,
-                    codec: codec, read: pager.readBody)
+                let catalog = try CatalogTree.read(pager: pager)
                 let image = try CatalogImage.collect(catalog.entries, catalogID: 1)
-                let originalEntries = try catalog.entries.map { try CatalogCodec.encode($0, encrypted: encrypted) }
-                let sortedEntries = try image.entries().map { try CatalogCodec.encode($0, encrypted: encrypted) }
-                XCTAssertEqual(originalEntries, sortedEntries, name)
-                var allocator = try PageAllocator(highWater: pager.selected.meta.pageCount, free: catalog.pages.sorted(), firstBody: codec.firstBodyPage)
-                var nonces = catalog.pages.reversed().map { page in
-                    let end = (Int(page) + 1) * codec.pageSize
-                    return Array(bytes[(end - 40)..<(end - 16)])
-                }.makeIterator()
+                // Re-encoding the loaded catalog reproduces the stored entries.
+                XCTAssertEqual(try CatalogTree.entries(image, encrypted: encrypted), catalog.stored, name)
+                // A from-scratch image's catalog tree is its last pages, built by
+                // putting every entry in key order into an empty tree.
+                guard !encrypted else { continue }
+                let first = pager.selected.meta.pageCount - UInt32(catalog.pages.count)
+                XCTAssertEqual(catalog.pages, Array(first..<pager.selected.meta.pageCount), name)
+                var allocator = try PageAllocator(highWater: first, free: [], firstBody: codec.firstBodyPage)
                 let originalRoot = try pager.readBody(pager.selected.meta.root)
                 let stamp = UInt64(originalRoot[2]) << 8 | UInt64(originalRoot[3])
-                let rebuilt = try CatalogChain.write(image.entries(), allocator: &allocator, codec: StampedPageCodec(base: codec, txid: stamp),
-                    entropy: encrypted ? { count in XCTAssertEqual(count, 24); return try XCTUnwrap(nonces.next()) } : nil)
-                XCTAssertEqual(rebuilt.root, pager.selected.meta.root, name)
-                XCTAssertEqual(rebuilt.pages.map(\.index), catalog.pages, name)
-                for page in rebuilt.pages {
+                let tree = try CatalogTree.build(catalog.stored, codec: codec, pool: nil)
+                var rebuilt: [StoredPage] = []
+                let root = try tree.writeImage(allocator: &allocator, codec: StampedPageCodec(base: codec, txid: stamp), entropy: nil) { rebuilt.append($0) }
+                XCTAssertEqual(root, pager.selected.meta.root, name)
+                for page in rebuilt {
                     XCTAssertEqual(page.bytes, Array(bytes[(Int(page.index) * codec.pageSize)..<((Int(page.index) + 1) * codec.pageSize)]), name)
                 }
             } catch { XCTFail("\(name): \(error)") }
         }
     }
 
-    func testContinuedEntryFramingAndCorruption() throws {
+    func testCatalogTreeKeysAndLargeBodies() throws {
+        // name_key escapes NUL and terminates with 00 01 (format.md *Keys*).
+        let name = SQLText(validatedUTF8: [0x61, 0, 0x62])
+        XCTAssertEqual(CatalogTree.key(CatalogTree.groupView, name), [7, 0x61, 0, 0xFF, 0x62, 0, 1])
+        XCTAssertEqual(try CatalogTree.split([7, 0x61, 0, 0xFF, 0x62, 0, 1]).name, name)
+        for bad: [UInt8] in [[8, 0, 1], [7, 0x61], [7, 0x61, 0, 2], [7, 0x61, 0, 1, 9], [6, 0x61, 0, 1, 0], [0, 0]] {
+            XCTAssertThrowsError(try CatalogTree.split(bad)) { XCTAssertEqual(($0 as? JedError)?.code, "XX001") }
+        }
+        // A view body longer than a page goes to an overflow chain.
         let codec = try PlainPageCodec(pageSize: 256)
         let text = try SQLText(String(repeating: "select 1 ", count: 100))
         let view = CatalogView(name: try SQLText("v"), columns: [.init(name: try SQLText("x"))], definition: text, dependencies: [])
+        var image = CatalogImage(); image.views = [view]
+        let entries = try CatalogTree.entries(image, encrypted: false)
+        XCTAssertEqual(entries.map { $0.key.first! }, [0, 7])
+        let tree = try CatalogTree.build(entries, codec: codec, pool: nil)
         var allocator = try PageAllocator(highWater: 2, free: [], firstBody: 2)
-        let write = try CatalogChain.write([.view(view)], allocator: &allocator, codec: codec)
-        XCTAssertGreaterThan(write.pages.count, 3)
-        var pages = Dictionary(uniqueKeysWithValues: write.pages.map { ($0.index, $0.bytes) })
-        let read: (PageReference) throws -> [UInt8] = { try XCTUnwrap(pages[$0.index]) }
-        let decoded = try CatalogChain.read(root: write.root, pageCount: allocator.highWater, codec: codec, read: read)
-        XCTAssertEqual(decoded.entries.count, 1)
-        XCTAssertEqual(try CatalogCodec.encode(decoded.entries[0], encrypted: false), try CatalogCodec.encode(.view(view), encrypted: false))
-        var middle = try XCTUnwrap(pages[3]); try PageEnvelope.putU32(1, into: &middle, at: 4)
-        try PageEnvelope.putU32(PageEnvelope.checksum(middle, at: 12), into: &middle, at: 12); pages[3] = middle
-        XCTAssertThrowsError(try CatalogChain.read(root: write.root, pageCount: allocator.highWater, codec: codec, read: read)) {
+        var pages: [StoredPage] = []
+        _ = try tree.writeImage(allocator: &allocator, codec: codec, entropy: nil) { pages.append($0) }
+        XCTAssertTrue(pages.contains { $0.bytes[0] == 4 })
+        XCTAssertEqual(try CatalogTree.decode(entries, encrypted: false, pageCount: 100, capacity: codec.capacity).count, 1)
+        // A table definition without its state entry is XX001.
+        var tables = CatalogImage()
+        tables.tables = [CatalogTable(name: try SQLText("t"), columns: [CatalogColumn(name: try SQLText("a"), type: CatalogTypeUse(.scalar(.i32)))],
+            root: PageReference(0))]
+        let paired = try CatalogTree.entries(tables, encrypted: false)
+        XCTAssertEqual(paired.map { $0.key.first! }, [0, 4, 5])
+        XCTAssertThrowsError(try CatalogTree.decode(paired.filter { $0.key.first != 5 }, encrypted: false, pageCount: 100, capacity: codec.capacity)) {
+            XCTAssertEqual(($0 as? JedError)?.code, "XX001")
+        }
+        XCTAssertThrowsError(try CatalogTree.decode(Array(paired.dropFirst()), encrypted: false, pageCount: 100, capacity: codec.capacity)) {
             XCTAssertEqual(($0 as? JedError)?.code, "XX001")
         }
     }
@@ -72,7 +87,7 @@ final class CatalogTests: XCTestCase {
         for name in ["malformed_missing_type", "malformed_fk_type"] {
             XCTAssertThrowsError(try {
                 let pager = try pager(fixture(name))
-                let raw = try CatalogChain.read(root: pager.selected.meta.root, pageCount: pager.selected.meta.pageCount, codec: pager.codec, read: pager.readBody)
+                let raw = try CatalogTree.read(pager: pager)
                 _ = try CatalogImage.collect(raw.entries, catalogID: 1)
             }(), name) { XCTAssertEqual(($0 as? JedError)?.code, "XX001", name) }
         }
@@ -80,8 +95,7 @@ final class CatalogTests: XCTestCase {
         // malformed_row_count's 25-over-20 mismatch is a write/integrity error,
         // not an open-time catalog error (shared malformed_row_count.test).
         let countPager = try pager(fixture("malformed_row_count"))
-        let countCatalog = try CatalogChain.read(root: countPager.selected.meta.root, pageCount: countPager.selected.meta.pageCount,
-            codec: countPager.codec, read: countPager.readBody)
+        let countCatalog = try CatalogTree.read(pager: countPager)
         var counts = try CatalogImage.collect(countCatalog.entries, catalogID: 1)
         XCTAssertEqual(counts.tables[0].rowCount, 25)
         counts.tables[0].root = PageReference(0)

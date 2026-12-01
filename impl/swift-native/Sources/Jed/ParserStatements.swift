@@ -175,10 +175,22 @@ extension SQLParser {
             else if word() == "references" { kind = .foreignKey(columns: [name], try references()) }
             else if eat("collate") { kind = .collate(try quotedCollation()) }
             else if eat("generated") {
-                if column.constraints.contains(where: { if case .identity = $0.kind { return true }; return false }) {
-                    throw syntax("multiple identity specifications for column \(name)")
+                // GENERATED {ALWAYS | BY DEFAULT} AS ( … ) is a generation clause;
+                // AS IDENTITY is an identity column.
+                let generation = (word() == "always" && word(1) == "as" && symbol("(", 2))
+                    || (word() == "by" && word(1) == "default" && word(2) == "as" && symbol("(", 3))
+                if generation {
+                    guard eat("always") else { throw syntax("for a generated column, GENERATED ALWAYS must be specified") }
+                    try expect("as"); try expectSymbol("("); let value = try expression(); try expectSymbol(")")
+                    if eat("virtual") { throw error("0A000", "virtual generated columns are not supported") }
+                    guard eat("stored") else { throw error("0A000", "virtual generated columns are not supported") }
+                    kind = .generated(value)
+                } else {
+                    if column.constraints.contains(where: { if case .identity = $0.kind { return true }; return false }) {
+                        throw syntax("multiple identity specifications for column \(name)")
+                    }
+                    kind = .identity(try identity())
                 }
-                kind = .identity(try identity())
             }
             else {
                 if constraintName != nil { throw syntax("expected CHECK or UNIQUE after CONSTRAINT") }
@@ -340,11 +352,16 @@ extension SQLParser {
         if eat("drop") {
             if eat("default") { return .dropDefault(column) }
             if eat("not") { try expect("null"); return .setNotNull(column, false) }
+            if eat("expression") { return .dropExpression(column, ifExists: try ifExists()) }
             try expect("identity"); return .dropIdentity(column, ifExists: try ifExists())
         }
         if eat("add") { try expect("generated"); return .addIdentity(column, try identity()) }
         if eat("set") {
             if eat("default") { return .setDefault(column, try expression()) }
+            if eat("expression") {
+                try expect("as"); try expectSymbol("("); _ = try expression(); try expectSymbol(")")
+                throw error("0A000", "ALTER COLUMN ... SET EXPRESSION is not supported")
+            }
             if eat("not") { try expect("null"); return .setNotNull(column, true) }
             if eat("data") {
                 try expect("type"); let type = try typeSyntax()

@@ -14,48 +14,59 @@ internal extension IntegrityChecker {
             try add("manifest_page_mismatch", page: last, error.message)
         }
     }
+    /// The catalog tree (format v56): every node and body overflow page is
+    /// read from the device and verified, every entry decodes, and the stored
+    /// entries equal the encoding of the snapshot's catalog.
     func checkCatalog() throws {
-        var current = meta.root, last = current.index
-        var stored: [(UInt32, [UInt8])] = []
-        let start = meta.encrypted ? 32 : 16
+        var last = meta.root.index, stored: [CatalogTreeEntry] = []
+        let type = CatalogTree.types[0]
         do {
-            let decoded = try CatalogChain.read(root: current, pageCount: meta.pageCount, codec: codec) { reference in
-                last = reference.index; try self.poll()
-                guard !self.marked(reference.index) else { throw JedError.corruption("catalog page repeated") }
-                self.mark(reference.index)
-                let bytes = try self.body(reference, cached: false)
-                stored.append((reference.index, bytes)); return bytes
+            func read(_ reference: PageReference) throws -> [UInt8] {
+                last = reference.index; try poll()
+                guard reference.index >= meta.firstBodyPage, reference.index < meta.pageCount, !marked(reference.index) else {
+                    throw JedError.corruption("catalog page repeated or out of range")
+                }
+                mark(reference.index)
+                return try body(reference, cached: false)
             }
-            for entry in decoded.entries {
+            func visit(_ reference: PageReference, depth: Int) throws {
+                guard depth < 256 else { throw JedError.corruption("catalog tree nesting exceeds limit") }
+                let bytes = try read(reference)
+                if bytes[0] == 2 {
+                    let leaf = try PackedLeaf(bytes: bytes, types: CatalogTree.types, codec: codec, layout: .index)
+                    for row in 0..<leaf.count {
+                        let cell = leaf.cell(row: row, column: 0)
+                        guard !cell.isNull else { throw JedError.corruption("malformed catalog tree entry") }
+                        let value: SQLValue
+                        if let facts = try cell.largeFacts(encrypted: meta.encrypted), let head = facts.external {
+                            let content = try OverflowChain.read(head, length: facts.stored, pageCount: meta.pageCount, codec: codec, read: read)
+                            let raw = facts.compressed ? try LZ4.decompress(content, rawLength: facts.raw) : content
+                            value = try ValueCodec.decodeRawBody(raw, type: type)
+                        } else { value = try cell.materialize(type: type) }
+                        guard case .bytea(let body) = value else { throw JedError.corruption("malformed catalog tree entry") }
+                        stored.append(CatalogTreeEntry(key: Array(leaf.key(at: row)), body: body))
+                    }
+                } else if bytes[0] == 3 {
+                    let interior = try IntegrityInterior(bytes, encrypted: meta.encrypted)
+                    for child in try PageRemap.resolve(interior.children, parent: reference.index, entries: meta.remaps) {
+                        try visit(child, depth: depth + 1)
+                    }
+                } else { throw JedError.corruption("catalog tree page has the wrong type") }
+            }
+            try visit(meta.root, depth: 1)
+            let decoded = try CatalogTree.decode(stored, encrypted: meta.encrypted, pageCount: meta.pageCount, capacity: codec.capacity)
+            for entry in decoded {
                 if case .table(let table) = entry {
                     for index in table.indexes where index.kind == 2 { gistRoots[index.name] = index.root }
                 }
             }
         } catch let error as JedError where error.code == "XX001" {
             damaged = true
-            // A link rejected before the callback still names the bad page.
-            if let previous = stored.last {
-                current = PageReference(try PageEnvelope.readU32(previous.1, at: 8))
-                if current.index != 0 && (current.index < meta.firstBodyPage || current.index >= meta.pageCount || marked(current.index)) {
-                    last = current.index
-                }
-            }
             try add("catalog_page_corrupt", page: last, error.message); return
         }
         do {
-            let expected = try CatalogChain.layout(snapshot.catalog.entries(), codec: codec)
-            for ordinal in expected.indices {
-                guard ordinal < stored.count else { try add("catalog_mismatch", page: stored.last?.0 ?? meta.root.index); return }
-                let (index, bytes) = stored[ordinal], wanted = expected[ordinal]
-                let content = bytes[start...]
-                let storedCount = try PageEnvelope.readU32(bytes, at: 4)
-                if bytes[1] != (wanted.continued ? 1 : 0) || storedCount != wanted.count ||
-                    content.count < wanted.bytes.count || !content.prefix(wanted.bytes.count).elementsEqual(wanted.bytes) ||
-                    !content.dropFirst(wanted.bytes.count).allSatisfy({ $0 == 0 }) {
-                    try add("catalog_mismatch", page: index); return
-                }
-            }
-            if stored.count > expected.count { try add("catalog_mismatch", page: stored[expected.count].0) }
+            let expected = try CatalogTree.entries(snapshot.catalog, encrypted: meta.encrypted)
+            if expected != stored { try add("catalog_mismatch", page: meta.root.index) }
         } catch let error as JedError where error.code == "XX001" {
             try add("catalog_mismatch", page: meta.root.index, error.message)
         }

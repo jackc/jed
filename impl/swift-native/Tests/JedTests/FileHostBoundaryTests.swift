@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 import Synchronization
-@testable import Jed
+@_spi(JedTooling) @testable import Jed
 #if os(Linux)
 import Glibc
 #elseif canImport(Darwin)

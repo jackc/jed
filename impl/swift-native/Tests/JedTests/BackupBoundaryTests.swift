@@ -35,7 +35,7 @@ final class BackupBoundaryTests: XCTestCase {
         let paths = GeneratedSpec.sourceHashes.keys.filter {
             $0.hasPrefix("spec/fileformat/fixtures/") && !$0.contains("/cow_") && !$0.contains("/malformed_")
         }.sorted()
-        XCTAssertEqual(paths.count, 92)
+        XCTAssertEqual(paths.count, 93)
         for path in paths {
             let name = String(path.split(separator: "/").last!.dropLast(4))
             do {
@@ -54,9 +54,7 @@ final class BackupBoundaryTests: XCTestCase {
                     // A commit-history fixture has dead pages. Bootstrap backup
                     // preserves reachable ciphertext and zeros these holes.
                     let meta = source.selected.meta
-                    let catalog = try CatalogChain.read(root: meta.root, pageCount: meta.pageCount,
-                        codec: domain.pager.codec, read: domain.pager.readBody)
-                    let reached = try PageReachability.collect(domain.committed, catalogPages: catalog.pages,
+                    let reached = try PageReachability.collect(domain.committed, catalogPages: [],
                         gistPages: [], pageCount: meta.pageCount, read: domain.pager.readBody)
                     let free = try FreeList.load(meta: meta, protected: reached.union(source.selected.protectedPages),
                         read: domain.pager.readBody)
@@ -93,9 +91,9 @@ final class BackupBoundaryTests: XCTestCase {
         XCTAssertEqual(reopened.committed.catalog.sequences.map { $0.name.description }, ["first"])
         XCTAssertEqual(reopened.committed.txid, source.selected.meta.txid)
         XCTAssertTrue(reopened.pager.selected.entries.isEmpty)
-        let image = try CatalogChain.read(root: source.selected.meta.root, pageCount: source.selected.meta.pageCount,
-            codec: domain.pager.codec, read: { try domain.pager.readBody($0) })
-        for page in domain.pager.codec.firstBodyPage..<source.selected.meta.pageCount where !image.pages.contains(page) {
+        let live = try PageReachability.collect(source.pin.snapshot, catalogPages: [], gistPages: [],
+            pageCount: source.selected.meta.pageCount, read: { try domain.pager.readBody($0) })
+        for page in domain.pager.codec.firstBodyPage..<source.selected.meta.pageCount where !live.contains(page) {
             XCTAssertEqual(try target.read(at: UInt64(page) * 256, count: 256), [UInt8](repeating: 0, count: 256))
         }
     }

@@ -15,7 +15,7 @@ internal struct CatalogStatisticEntry: Sendable {
     var body: Body
 }
 
-/// Handwritten v50 catalog bytes. Entry framing belongs to CatalogChain; type
+/// Handwritten catalog entry bytes. Keys and framing belong to CatalogTree; type
 /// graphs, references and statistics are checked after collecting the stream.
 internal enum CatalogCodec {
     private static func short(_ text: SQLText, _ w: inout ByteWriter) throws {
@@ -124,15 +124,21 @@ internal enum CatalogCodec {
             }
             if let always = column.identity { flags |= 16; if always { flags |= 32 } }
             if column.type.collation != nil { flags |= 64 }
+            // v55: bit7 is_generated, always with bit3; the text takes the
+            // expression-default slot.
+            if column.generated != nil { flags |= 8 | 128 }
         }
         w.u8(flags)
         if !field { try typeTail(column.type.type, &w) }
         try typmod(column.type, &w)
         if !field {
-            switch column.defaultValue {
-            case .constant(let value): w.append(try ValueCodec.encode(value, type: column.type.resolve([:])))
-            case .expression(let expression): try short(expression.text, &w)
-            case nil: break
+            if let generated = column.generated { try short(generated.text, &w) }
+            else {
+                switch column.defaultValue {
+                case .constant(let value): w.append(try ValueCodec.encode(value, type: column.type.resolve([:])))
+                case .expression(let expression): try short(expression.text, &w)
+                case nil: break
+                }
             }
             if let collation = column.type.collation { try short(collation, &w) }
         }
@@ -149,17 +155,20 @@ internal enum CatalogCodec {
             guard flags & ~1 == 0 else { throw JedError.corruption("invalid composite field flags") }
             return column
         }
-        guard flags & 0x81 == 0, flags & 12 != 12,
-              flags & 32 == 0 || flags & 16 != 0 else { throw JedError.corruption("invalid column flags") }
+        let generated = flags & 128 != 0
+        guard flags & 0x01 == 0, flags & 12 != 12,
+              flags & 32 == 0 || flags & 16 != 0,
+              !generated || (flags & 8 != 0 && flags & 20 == 0) else { throw JedError.corruption("invalid column flags") }
         switch raw {
         case .composite:
-            guard flags & ~10 == 0 else { throw JedError.corruption("invalid composite column flags") }
+            guard flags & ~138 == 0 else { throw JedError.corruption("invalid composite column flags") }
         case .array(let element):
-            guard flags & ~66 == 0, flags & 64 == 0 || element == .scalar(.text) else {
+            guard flags & ~202 == 0, flags & 64 == 0 || element == .scalar(.text),
+                  (flags & 8 != 0) == generated else {
                 throw JedError.corruption("invalid array column flags")
             }
         case .range:
-            guard flags & ~2 == 0 else { throw JedError.corruption("invalid range column flags") }
+            guard flags & ~138 == 0, (flags & 8 != 0) == generated else { throw JedError.corruption("invalid range column flags") }
         case .scalar(let scalar):
             guard flags & 64 == 0 || scalar == .text else { throw JedError.corruption("collation on a non-text column") }
             if flags & 16 != 0 {
@@ -171,7 +180,10 @@ internal enum CatalogCodec {
             let present = try r.u8()
             guard present <= 1 else { throw JedError.corruption("invalid catalog default value") }
             column.defaultValue = .constant(present == 1 ? .null : try ValueCodec.readBody(&r, type: type.resolve([:])))
-        } else if flags & 8 != 0 { column.defaultValue = .expression(CatalogExpression(try short(&r))) }
+        } else if flags & 8 != 0 {
+            let text = CatalogExpression(try short(&r))
+            if generated { column.generated = text } else { column.defaultValue = .expression(text) }
+        }
         if flags & 64 != 0 { column.type.collation = try short(&r) }
         return column
     }
@@ -213,7 +225,9 @@ internal enum CatalogCodec {
         return values
     }
 
-    static func encode(_ entry: CatalogEntry, encrypted: Bool) throws -> [UInt8] {
+    /// `definition` writes a v56 table definition: no index roots and no
+    /// trailing root/row count, which live in the table state entry.
+    static func encode(_ entry: CatalogEntry, encrypted: Bool, definition: Bool = false) throws -> [UInt8] {
         var w = ByteWriter()
         switch entry {
         case .composite(let value):
@@ -248,7 +262,8 @@ internal enum CatalogCodec {
                 let options = item.keyOptions.contains { $0 != 0 }
                 let flags: UInt8 = (item.unique ? 1 : 0) | (item.predicate == nil ? 0 : 2) |
                     (item.hosts.isEmpty ? 0 : 4) | (zoneFlag ? 8 : 0) | (options ? 16 : 0) | (item.isConstraint ? 32 : 0)
-                w.u8(flags); w.u8(item.kind); try reference(item.root, encrypted, &w)
+                w.u8(flags); w.u8(item.kind)
+                if !definition { try reference(item.root, encrypted, &w) }
                 if let predicate = item.predicate { try short(predicate.text, &w) }
                 if !item.hosts.isEmpty { try hosts(item.hosts, &w) }
                 if zoneFlag {
@@ -271,7 +286,7 @@ internal enum CatalogCodec {
                 try short(item.name, &w); try short(item.index, &w); try count(item.elements.count, &w)
                 for element in item.elements { try count(element.column, &w); w.u8(element.strategy) }
             }
-            try reference(value.root, encrypted, &w); w.i64(value.rowCount)
+            if !definition { try reference(value.root, encrypted, &w); w.i64(value.rowCount) }
         case .statistic(let value): try writeStatistic(value, &w)
         case .view(let value):
             w.u8(5); try short(value.name, &w); try count(value.columns.count, &w)
@@ -289,9 +304,9 @@ internal enum CatalogCodec {
         return w.bytes
     }
 
-    static func decode(_ r: inout ByteReader, encrypted: Bool) throws -> CatalogEntry {
+    static func decode(_ r: inout ByteReader, encrypted: Bool, definition: Bool = false) throws -> CatalogEntry {
         switch try r.u8() {
-        case 0: return .table(try readTable(&r, encrypted: encrypted))
+        case 0: return .table(try readTable(&r, encrypted: encrypted, definition: definition))
         case 1:
             let name = try short(&r), count = Int(try r.u16())
             guard count > 0 else { throw JedError.corruption("empty composite definition") }
@@ -340,7 +355,7 @@ internal enum CatalogCodec {
         }
     }
 
-    private static func readTable(_ r: inout ByteReader, encrypted: Bool) throws -> CatalogTable {
+    private static func readTable(_ r: inout ByteReader, encrypted: Bool, definition: Bool) throws -> CatalogTable {
         let name = try short(&r), count = Int(try r.u16())
         var columns: [CatalogColumn] = []
         for _ in 0..<count { columns.append(try column(&r, field: false)) }
@@ -368,7 +383,8 @@ internal enum CatalogCodec {
                     elements.append(.column(ordinal))
                 }
             }
-            let flags = try r.u8(), kind = try r.u8(), root = try reference(&r, encrypted)
+            let flags = try r.u8(), kind = try r.u8()
+            let root = definition ? PageReference(0, tag: encrypted ? [UInt8](repeating: 0, count: 16) : []) : try reference(&r, encrypted)
             guard flags & 192 == 0, kind <= 2, kind == 0 || flags & 29 == 0,
                   kind != 1 || flags & 2 == 0, flags & 32 == 0 || flags & 1 != 0 else {
                 throw JedError.corruption("invalid index flags or kind")
@@ -418,8 +434,10 @@ internal enum CatalogCodec {
             }
             table.exclusions.append(CatalogExclusion(name: name, index: index, elements: keys))
         }
-        table.root = try reference(&r, encrypted); table.rowCount = try r.i64()
-        guard table.rowCount >= 0, (table.root.index == 0) == (table.rowCount == 0) else { throw JedError.corruption("table cardinality disagrees with its root") }
+        if !definition {
+            table.root = try reference(&r, encrypted); table.rowCount = try r.i64()
+            guard table.rowCount >= 0, (table.root.index == 0) == (table.rowCount == 0) else { throw JedError.corruption("table cardinality disagrees with its root") }
+        }
         for index in table.indexes where index.kind == 2 && index.predicate != nil {
             guard table.exclusions.contains(where: { $0.index == index.name }) else { throw JedError.corruption("partial GiST has no exclusion constraint") }
         }

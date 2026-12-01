@@ -44,7 +44,7 @@ internal final class TableFunctionPlan {
         if JSONRecordPlan.names.contains(name) { return try JSONRecordPlan.resolve(input, call: call, resolver: resolver) }
         let path = name == "jsonb_path_query" || name == "jsonb_path_query_tz"
         let facts = GeneratedSpec.functions.filter { $0.kind == "set_returning" && $0.name == (path ? "jsonb_path_query" : name) }
-        guard let fact = facts.first(where: { path || FunctionResolver.strings($0.metadata, "arg_families").count == call.arguments.count }) else {
+        guard var fact = facts.first(where: { path || FunctionResolver.strings($0.metadata, "arg_families").count == call.arguments.count }) else {
             throw JedError("42883", "table function does not exist: \(call.name)")
         }
         if !path, call.arguments.contains(where: { $0.name != nil }) { throw JedError("42883", "named arguments are not supported by this table function") }
@@ -56,13 +56,23 @@ internal final class TableFunctionPlan {
             arguments = resolved.arguments; resultType = resolved.resultType
         } else if name == "generate_series" {
             arguments = try call.arguments.map { try resolver.resolve($0.value) }
+            // Any decimal argument selects the numeric overload (functions.md §10);
+            // integer arguments promote to decimal and the column has no typmod.
+            let numeric = arguments.contains { $0.type?.type == .scalar(.decimal) }
             var scalar: ScalarType = .i16
             for argument in arguments {
                 guard let type = argument.type?.type else { continue }
+                if numeric, type == .scalar(.decimal) { continue }
                 guard case .scalar(let integer) = type, let width = integer.integerWidth else { throw JedError("42883", "generate_series requires integer arguments") }
                 if width > scalar.integerWidth! { scalar = integer }
             }
             if arguments.allSatisfy({ $0.type == nil }) { scalar = .i64 }
+            if numeric {
+                scalar = .decimal
+                if let decimal = facts.first(where: {
+                    FunctionResolver.strings($0.metadata, "arg_families") == Array(repeating: "decimal", count: call.arguments.count)
+                }) { fact = decimal }
+            }
             resultType = TypeDescriptor(.scalar(scalar))
             arguments = try call.arguments.map { try resolver.resolve($0.value, expected: resultType) }
         } else if name == "unnest" {
@@ -140,7 +150,30 @@ internal final class TableFunctionPlan {
         if JSONRecordPlan.names.contains(name) { try JSONRecordPlan.produce(self, values: values, context: context, visit: visit); return }
         guard !values.contains(where: \.isNull) else { return }
         func emit(_ row: [SQLValue]) throws { try meter.step(); meter.charge(1); try visit(row) }
-        if name == "generate_series" {
+        if name == "generate_series", function.resultType.type == .scalar(.decimal) {
+            func decimal(_ value: SQLValue) throws -> SQLDecimal {
+                switch value {
+                case .decimal(let n): return n
+                case .integer(let n): return SQLDecimal(n)
+                default: throw JedError("42804", "series values must be numeric")
+                }
+            }
+            let start = try decimal(values[0]), stop = try decimal(values[1])
+            let step = values.count == 3 ? try decimal(values[2]) : SQLDecimal(1)
+            guard !step.isZero else { throw JedError("22023", "step size cannot equal zero") }
+            let ascending = !step.negative
+            var value = start
+            while true {
+                // compare charge, guard, generated_row, the row, add charge (cost.md §3).
+                try DecimalFunctions.chargeWork("<=", value, stop, meter: meter)
+                let order = value.compare(to: stop)
+                guard ascending ? order <= 0 : order >= 0 else { break }
+                try emit([.decimal(value)])
+                try DecimalFunctions.chargeWork("+", value, step, meter: meter)
+                guard let next = try? value.adding(step) else { break }
+                value = next
+            }
+        } else if name == "generate_series" {
             guard case .integer(let start) = values[0], case .integer(let stop) = values[1] else { throw JedError("42804", "series values must be integers") }
             let step: Int64
             if values.count == 3, case .integer(let value) = values[2] { step = value } else { step = 1 }

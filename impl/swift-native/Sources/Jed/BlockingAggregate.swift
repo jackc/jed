@@ -233,7 +233,9 @@ internal final class BlockingAggregateExecution {
     private func prepare() throws {
         var rows = try context.profile(plan.profileIdentity, .aggregate, excluding: [.source, .filter, .sort]) {
             if allowColumnar, aggregate.keys.count == 1, ColumnarExecution.aggregation(plan, aggregate, context) {
-                return try ColumnarGroupSpool.build(plan: plan, aggregate: aggregate, context: context)
+                // The lane's output spool takes the bounded-spill HAVING stage.
+                return try BlockingAggregate.having(ColumnarGroupSpool.build(plan: plan, aggregate: aggregate, context: context),
+                    aggregate: aggregate, context: context)
             }
             let source = try BlockingRows.gather(plan, context: context)
             let input = try BlockingRows.filter(source, plan: plan, context: context)

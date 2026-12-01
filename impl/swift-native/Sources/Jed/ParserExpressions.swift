@@ -167,7 +167,7 @@ extension SQLParser {
             if eatSymbol(",") {
                 var fields = [first, try expression()]
                 while eatSymbol(",") { fields.append(try expression()) }
-                try expectSymbol(")"); bareRowEnd = cursor
+                try expectSymbol(")"); bareRowEnd = cursor; bareRowStart = start
                 return expressionNode(.row(fields), from: start)
             }
             try expectSymbol(")")
@@ -212,6 +212,22 @@ extension SQLParser {
             var type = SQLTypeSyntax(name: name, span: typeSpan)
             if name.utf8 == Array("interval".utf8) { try intervalQualifier(&type) }
             return expressionNode(.typedString(type, body), from: start, at: bodyPosition)
+        }
+        // `type(p[, s]) '…'` is CAST('…' AS type(p[, s])) (grammar.md §36),
+        // recognized by the lookahead name ( integer [, integer] ) string.
+        if isIdentifier() && !["true", "false", "null"].contains(keyword), let count = typmodLiteralLookahead() {
+            let name = try identifier()
+            var type = SQLTypeSyntax(name: name, span: span(start))
+            try expectSymbol("(")
+            type.modifiers.append(try integerSpelling(signed: false))
+            if eatSymbol(",") { type.modifiers.append(try integerSpelling(signed: false)) }
+            try expectSymbol(")")
+            type.span = span(start)
+            _ = count
+            let literalStart = cursor, bodyPosition = sourcePosition(cursor)
+            guard case .string(let body) = advance().kind else { throw syntax("expected a string literal") }
+            let literal = expressionNode(.string(body), from: literalStart)
+            return expressionNode(.cast(literal, type), from: start, at: bodyPosition)
         }
         if ["json", "json_exists", "json_value", "json_query"].contains(keyword) && symbol("(", 1) {
             return try jsonExpression()

@@ -12,9 +12,14 @@ internal enum AlterRowStep {
 internal enum AlterRowRewrite {
     struct Row { let key: [UInt8]; let values: [SQLValue]; let record: PackedRecord }
     static func append(_ column: CatalogColumn, snapshot: DomainSnapshot, settings: SessionSettings,
-                       context: ExpressionContext) throws -> AlterRowStep {
+                       context: ExpressionContext, table: CatalogTable? = nil) throws -> AlterRowStep {
         let type = try column.type.resolve(snapshot.types)
         let expression: ResolvedExpression
+        if let generated = column.generated, let table {
+            guard let syntax = generated.parsed else { throw JedError("XX003", "stored generation expression cannot be parsed") }
+            let resolver = try CatalogDDL.resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+            return .append(column, type, try AssignmentValues.resolve(syntax, to: type, resolver: resolver))
+        }
         switch column.defaultValue {
         case .none: expression = ResolvedExpression(type: type, node: .constant(.null), position: 0)
         case .constant(let value): expression = ResolvedExpression(type: type, node: .constant(value), position: 0)
@@ -44,7 +49,9 @@ internal enum AlterRowRewrite {
             for step in steps {
                 switch step {
                 case .append(let column, let type, let expression):
-                    let value = try AssignmentValues.store(context.evaluate(expression), expression: expression, to: type, context: context)
+                    var execution = context; let stable = values
+                    execution.column = { stable[$0] }
+                    let value = try AssignmentValues.store(execution.evaluate(expression), expression: expression, to: type, context: context)
                     if column.notNull && value.isNull { throw JedError("23502", "column \(column.name) contains null values").object(table: table.name, column: column.name) }
                     values.append(value)
                 case .remove(let ordinal): values.remove(at: ordinal)

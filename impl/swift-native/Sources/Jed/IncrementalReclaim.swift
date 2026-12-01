@@ -67,6 +67,7 @@ internal extension PageReachability {
             }
         }
         for tree in InteriorDeferral.trees(snapshot) { if let root = tree.root { try visit(root, tree: tree) } }
+        if let tree = snapshot.catalogTree, let root = tree.root { try visit(root, tree: tree) }
         return pages
     }
 }

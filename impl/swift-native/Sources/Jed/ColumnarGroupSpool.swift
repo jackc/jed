@@ -36,7 +36,7 @@ internal enum ColumnarGroupSpool {
         while try input.next() {
             guard try filter.keep(input.row, context: current) else { continue }
             try meter.checkpoint()
-            let key = try input.row.value(aggregate.keyColumns[0])
+            let key = try ColumnarExecution.keys(aggregate, read: { try input.row.value($0) }, context: current)[0]
             if let spilled, let keys {
                 let stored = try spilled.get([key]), states = fresh()
                 defer { for state in states { state.close() } }

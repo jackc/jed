@@ -56,8 +56,8 @@ internal enum PageEnvelope {
     static func validateHeader(_ bytes: [UInt8], encrypted: Bool) throws {
         guard bytes.count >= 16 else { throw JedError.corruption("truncated body page") }
         let type = bytes[0], flags = bytes[1]
-        guard (1...(encrypted ? 7 : 8)).contains(Int(type)),
-              type == 1 ? flags & ~1 == 0 : flags == 0 else {
+        // v56 retires page_type 1 and any set page_flags bit.
+        guard (2...(encrypted ? 7 : 8)).contains(Int(type)), flags == 0 else {
             throw JedError.corruption("invalid body page header")
         }
         if type == 2 || type == 3 || type == 5 || type == 6 {

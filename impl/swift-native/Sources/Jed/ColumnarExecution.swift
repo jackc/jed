@@ -14,14 +14,19 @@ internal enum ColumnarExecution {
     }
     static func aggregation(_ plan: SelectPlan, _ aggregate: AggregateQueryPlan, _ context: ExpressionContext) -> Bool {
         guard enabled(plan, context), !plan.distinct, plan.productionCharge, plan.window == nil, plan.distinctOn == nil,
-              aggregate.having == nil, aggregate.sets.count == 1, aggregate.grouping.isEmpty,
+              aggregate.sets.count == 1, aggregate.grouping.isEmpty,
               aggregate.keys.count <= 1, aggregate.sets[0].count == aggregate.keys.count,
               !aggregate.calls.isEmpty else { return false }
-        for key in aggregate.keys {
-            guard case .column = key.node, case .scalar(let scalar) = key.type?.type, scalar.integerWidth != nil else { return false }
+        // One integer key: a bare column, or one grouping expression on the
+        // safe-to-discard allowlist (memory.md §5.4).
+        for (key, column) in zip(aggregate.keys, aggregate.keyColumns) {
+            guard case .scalar(let scalar) = key.type?.type, scalar.integerWidth != nil else { return false }
+            if case .column = key.node, column < aggregate.sourceWidth { continue }
+            guard column >= aggregate.sourceWidth, discardSafe(key) else { return false }
         }
         if attempts(aggregate, context),
-           !(plan.predicate.map(discardSafe) ?? true) || !plan.order.allSatisfy({ discardSafe($0.expression) }) { return false }
+           !(plan.predicate.map(discardSafe) ?? true) || !plan.order.allSatisfy({ discardSafe($0.expression) })
+            || !(aggregate.having.map(discardSafe) ?? true) { return false }
         return aggregate.calls.allSatisfy { call in
             guard !call.distinct, call.filter == nil, call.order.isEmpty, call.direct.isEmpty, call.plan.withinGroup.isEmpty else { return false }
             if call.plan.name == "count_star" { return call.arguments.isEmpty }
@@ -35,6 +40,15 @@ internal enum ColumnarExecution {
     static func attempts(_ aggregate: AggregateQueryPlan, _ context: ExpressionContext) -> Bool {
         context.meter.limit > 0 || context.meter.lifetimeLimit > 0 || aggregate.calls.contains {
             $0.arguments.contains { if case .column = $0.node { return false }; return true }
+        } || aggregate.keyColumns.contains { $0 >= aggregate.sourceWidth }
+    }
+    /// The lane's group key values for one surviving record: a stored column
+    /// is read, an expression key is evaluated (after the WHERE, before the
+    /// aggregates' operands).
+    static func keys(_ aggregate: AggregateQueryPlan, read: (Int) throws -> SQLValue,
+                     context: ExpressionContext) throws -> [SQLValue] {
+        try zip(aggregate.keyColumns, aggregate.keys).map { column, expression in
+            column < aggregate.sourceWidth ? try read(column) : try context.evaluate(expression)
         }
     }
     /// The shared safe-to-discard allowlist (cost.md §6.1). In particular,

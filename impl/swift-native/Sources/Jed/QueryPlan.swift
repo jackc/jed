@@ -349,6 +349,7 @@ internal struct SelectPlan {
         resolver.checkFunction = { try settings.privileges.require(.execute, on: $0, function: true) }
         var predicate = try select.predicate.map { try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))) }
         guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(select.predicate?.expressionLocation ?? 0) }
+        predicate = ConstantFolding.fold(predicate, unicode: resolver.unicode)
         predicate = predicate.map { PredicateOrdering.order($0, planningProbe: settings.planningProbe) }
         let completePredicate = predicate
         let proofValues = ParameterBinding.proofValues(settings.planningParameters,
@@ -433,6 +434,9 @@ internal struct SelectPlan {
         let limit = try RowCountBound.resolve(query.limit, code: "2201W", resolver: resolver, settings: settings)
         let offset = try RowCountBound.resolve(query.offset, code: "2201X", resolver: resolver, settings: settings) ?? 0
         let parameters = try finalizeParameters ? ParameterBinding.finalize(resolver) : []
+        // Plan-time constant folding of the select list (planner.md §3.7),
+        // after every ORDER BY / DISTINCT match against the written items.
+        projections = projections.map { ConstantFolding.fold($0, unicode: resolver.unicode) }
 
         var plan = SelectPlan(columns: columns, projections: projections, predicate: predicate, store: source,
                           touched: resolver.referencedColumns.union((relation?.initialFunctionOuterTouched ?? []).filter { index in scope.contains { $0.index == index } }).sorted(), parameters: parameters,

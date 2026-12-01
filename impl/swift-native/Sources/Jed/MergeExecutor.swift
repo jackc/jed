@@ -117,11 +117,17 @@ extension MergeExecutor {
                     for (column, expression) in changes {
                         values[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context)
                     }
+                    let recompute = GeneratedColumns.recomputed(plan.generated, assigned: Set(changes.map { $0.0 }))
+                    if !recompute.isEmpty {
+                        var full = try relation.types.indices.map { try values[$0] ?? old.value($0) }
+                        try GeneratedColumns.compute(recompute, values: &full, relation: relation, context: context)
+                        for generated in recompute { values[generated.column] = full[generated.column] }
+                    }
                     func value(_ column: Int) throws -> SQLValue { try values[column] ?? old.value(column) }
                     try relation.validateNotNull(Array(relation.types.indices), value: value, context: context)
                     try MutationExecutor.validate(plan.checks, relation: relation, value: value, context: context)
                     var key = old.record.key
-                    if !Set(changes.map { $0.0 }).isDisjoint(with: relation.table.primaryKey) {
+                    if !Set(changes.map { $0.0 } + recompute.map(\.column)).isDisjoint(with: relation.table.primaryKey) {
                         key = []
                         for column in relation.table.primaryKey { key += try KeyEncoding.encode(value(column), type: relation.types[column], collatedKey: context.collatedKey) }
                     }
@@ -133,6 +139,11 @@ extension MergeExecutor {
                         let expression = expressions[column]
                         let value = try evaluated[column] ?? row.evaluate(expression)
                         values[column] = try rowRelation.coerce(value, expression: expression, column: column, context: context)
+                    }
+                    if !plan.generated.isEmpty {
+                        var full = relation.types.indices.map { values[$0]! }
+                        try GeneratedColumns.compute(plan.generated, values: &full, relation: relation, context: context)
+                        for generated in plan.generated { values[generated.column] = full[generated.column] }
                     }
                     try relation.validateNotNull(Array(relation.types.indices), value: { values[$0]! }, context: context)
                     try MutationExecutor.validate(plan.checks, relation: relation, value: { values[$0]! }, context: context)

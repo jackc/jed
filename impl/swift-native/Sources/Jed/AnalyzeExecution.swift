@@ -54,8 +54,13 @@ internal enum AnalyzeExecution {
             left.priority == right.priority ? left.ordinal < right.ordinal : left.priority < right.priority
         }
     }
+    /// stats_hash = mix(FNV-1a-64(bytes)), mix being splitmix64's finalizer
+    /// (statistics.md §4.0).
     private static func hash(_ bytes: [UInt8]) -> UInt64 {
-        bytes.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
+        var z = bytes.reduce(UInt64(14_695_981_039_346_656_037)) { ($0 ^ UInt64($1)) &* 1_099_511_628_211 }
+        z ^= z >> 30; z = z &* 0xBF58_476D_1CE4_E5B9
+        z ^= z >> 27; z = z &* 0x94D0_49BB_1331_11EB
+        return z ^ (z >> 31)
     }
     private static func eligible(_ type: SQLType) -> Bool {
         switch type {

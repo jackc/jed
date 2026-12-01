@@ -34,6 +34,9 @@ internal enum CatalogRewrite {
             if case .expression(let old) = table.columns[index].defaultValue {
                 table.columns[index].defaultValue = .expression(try expression(old, table: name, column: column, renamedTable: renamedTable))
             }
+            if let old = table.columns[index].generated {
+                table.columns[index].generated = try expression(old, table: name, column: column, renamedTable: renamedTable)
+            }
         }
         for index in table.checks.indices {
             table.checks[index].expression = try expression(table.checks[index].expression, table: name, column: column, renamedTable: renamedTable)

@@ -333,6 +333,7 @@ internal final class RelationPlan {
                 columns = first + columns.filter { !merged.contains($0.index) }
             }
             guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "JOIN ON requires a boolean expression").at(syntax?.expressionLocation ?? 0) }
+            predicate = ConstantFolding.fold(predicate, unicode: resolver.unicode)
             predicate = predicate.map { PredicateOrdering.order($0, planningProbe: settings.planningProbe) }
             let dependencies = left.functionalDependencies + right.functionalDependencies.map { fact in
                 (primaryKey: fact.primaryKey.map { $0 + left.columns.count }, columns: fact.columns.map { $0 + left.columns.count })

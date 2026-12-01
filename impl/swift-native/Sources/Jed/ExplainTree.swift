@@ -434,9 +434,35 @@ internal final class ExplainTree {
         let model = PlanCardinality(table: nil, snapshot: nil, parameters: parameters, planningProbe: context.planningProbe)
         let args = function.expressions.map(model.known)
         if args.contains(where: { $0?.isNull == true }) { return 0 }
-        guard args.count >= 2, case .integer(let start) = args[0], case .integer(let end) = args[1] else { return nil }
-        let step: Int64
-        if args.count > 2 { guard case .integer(let value) = args[2] else { return nil }; step = value } else { step = 1 }
+        guard args.count >= 2 else { return nil }
+        var integers: [Int64] = []
+        if args.contains(where: { if case .decimal = $0 { return true }; return false }) {
+            // The numeric overload takes the bounds and step at their largest
+            // scale; unscaled integers that fit i64 use the integer rule
+            // (estimator.md §7.2), otherwise default_srf_rows.
+            var decimals: [SQLDecimal] = []
+            for arg in args {
+                switch arg {
+                case .decimal(let n): decimals.append(n)
+                case .integer(let n): decimals.append(SQLDecimal(n))
+                default: return nil
+                }
+            }
+            let scale = decimals.map(\.scale).max() ?? 0
+            for value in decimals {
+                let digits = value.isZero ? "0" : value.magnitude.description + String(repeating: "0", count: scale - value.scale)
+                guard let unscaled = Int64((value.negative ? "-" : "") + digits) else { return nil }
+                integers.append(unscaled)
+            }
+            if integers.count == 2 {
+                guard let one = Int64("1" + String(repeating: "0", count: scale)) else { return nil }
+                integers.append(one)
+            }
+        } else {
+            for arg in args { guard case .integer(let value) = arg else { return nil }; integers.append(value) }
+        }
+        let start = integers[0], end = integers[1]
+        let step: Int64 = integers.count > 2 ? integers[2] : 1
         guard step != 0 else { return 0 }
         if step > 0 && start > end || step < 0 && start < end { return 0 }
         let count = (Int128(end) - Int128(start)) / Int128(step) + 1

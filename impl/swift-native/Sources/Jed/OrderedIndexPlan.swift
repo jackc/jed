@@ -29,7 +29,7 @@ internal struct OrderedIndexPlan {
                     collation: ExpressionCollation.collatable(columns[index].type.type) ? .implicit(columns[index].type.collation ?? SQLText(validatedUTF8: [67])) : nil)
             case .expression(let definition):
                 guard let syntax = definition.parsed else { throw JedError("XX003", "stored index expression cannot be parsed") }
-                return try resolver.resolve(syntax)
+                return ConstantFolding.fold(try resolver.resolve(syntax), unicode: resolver.unicode)
             }
         }
         let types = try keys.map { key -> TypeDescriptor in
@@ -42,7 +42,7 @@ internal struct OrderedIndexPlan {
         }
         let predicate = try index.predicate.map { definition in
             guard let syntax = definition.parsed else { throw JedError("XX003", "stored index predicate cannot be parsed") }
-            return try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean)))
+            return ConstantFolding.fold(try resolver.resolve(syntax, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode)
         }
         try StoredExpressionDependencies.validateHosts(index.hosts, expressions: keys + (predicate.map { [$0] } ?? []), environment: settings.environment)
         let meter = CostMeter(resources: context.meter.resources, cancellation: context.meter.cancellation)

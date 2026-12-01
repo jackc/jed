@@ -20,8 +20,7 @@ final class GistBoundaryTests: XCTestCase {
             try store.write(at: 0, bytes: bytes)
             let encrypted = name.hasPrefix("encrypted_")
             let pager = try Pager.open(store: store, credential: encrypted ? .hostKey([UInt8](repeating: 0x4a, count: 32)) : nil)
-            let catalog = try CatalogChain.read(root: pager.selected.meta.root, pageCount: pager.selected.meta.pageCount,
-                codec: pager.codec, read: pager.readBody)
+            let catalog = try CatalogTree.read(pager: pager)
             let image = try CatalogImage.collect(catalog.entries, catalogID: 1), types = try image.resolvedTypes(catalogID: 1)
             for table in image.tables {
                 for index in table.indexes where index.kind == 2 {

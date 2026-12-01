@@ -14,7 +14,7 @@ require "time"
 # and transport references; no default benchmark/CI task imports this module.
 module SwiftNativeBenchmark
   ROOT = SwiftNativeTasks::ROOT
-  BASELINE = "32feb48fd961598c2d7e60f0de284ba619a74ab0"
+  BASELINE = "6b2ffb6132bcea8111b869e8c88a0675bca59f6d"
   WORKLOAD_COUNT = 157
   CORES = %w[swift rust go ts].freeze
   HASHES = {

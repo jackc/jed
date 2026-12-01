@@ -5,7 +5,9 @@ extension MutationExecutor {
         let changes: [(Int, ResolvedExpression)]
         let predicate: ResolvedExpression?
         let exclusions: [ExclusionValidation]
-        var assigned: Set<Int> { Set(changes.map { $0.0 }) }
+        /// Generated columns the DO UPDATE recomputes; they count as written.
+        var generated: [GeneratedColumns.Plan] = []
+        var assigned: Set<Int> { Set(changes.map { $0.0 }).union(generated.map(\.column)) }
 
         init(_ syntax: SQLConflict, alias: SQLText?, relation: Relation, indexes: [StoredIndexPlan],
              resolver: ExpressionResolver, snapshot: DomainSnapshot, settings: SessionSettings,
@@ -41,6 +43,11 @@ extension MutationExecutor {
             for (ordinal, assignment) in syntax.assignments.enumerated() {
                 let column = destinations[ordinal]
                 guard assigned.insert(column).inserted else { throw JedError("42701", "multiple assignments to same column") }
+                if relation.table.columns[column].generated != nil {
+                    let viewDefault = relation.view.map { $0.layers[0].view.columns[targets[ordinal]].defaultText != nil } ?? false
+                    if assignment.value != nil || viewDefault { throw GeneratedColumns.updateError(relation.table.columns[column].name) }
+                    continue
+                }
                 if relation.table.columns[column].identity == true, assignment.value != nil || relation.view != nil {
                     throw JedError("428C9", "identity column can only be updated to DEFAULT").identity(relation.table.columns[column].name, insert: false)
                 }
@@ -55,10 +62,12 @@ extension MutationExecutor {
                 } else { expression = try defaultExpression(column, relation: relation, resolver: resolver) }
                 changes.append((column, expression))
             }
-            predicate = try syntax.updatePredicate.map { try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))) }
+            predicate = try syntax.updatePredicate.map { ConstantFolding.fold(try resolver.resolve($0, expected: TypeDescriptor(.scalar(.boolean))), unicode: resolver.unicode) }
             guard predicate?.type == nil || predicate?.type?.type == .scalar(.boolean) else { throw JedError("42804", "WHERE requires a boolean expression").at(syntax.updatePredicate?.expressionLocation ?? 0) }
             if !resolver.referencedColumns.isEmpty { try relation.requireSelect(inputSettings) }
             self.changes = changes
+            generated = GeneratedColumns.recomputed(try GeneratedColumns.plans(relation, resolver: resolver),
+                assigned: Set(changes.map(\.0)))
         }
         func prepare(relation: Relation, context: ExpressionContext) throws {
             let expressions = changes.map { $0.1 } + (predicate.map { [$0] } ?? [])
@@ -74,7 +83,7 @@ extension MutationExecutor {
         let supplied: Set<Int>
     }
     static func insertedValues(_ slot: InsertSlot, supplied: [Int: SQLValue], relation: Relation,
-                               context: ExpressionContext) throws -> [SQLValue] {
+                               context: ExpressionContext, generated: [GeneratedColumns.Plan] = []) throws -> [SQLValue] {
         var values: [SQLValue] = []
         for column in relation.types.indices {
             var expression = slot.expressions[column]
@@ -84,6 +93,8 @@ extension MutationExecutor {
             if slot.inputLiterals.contains(column) { expression.type = relation.types[column] }
             values.append(try relation.coerce(value, expression: expression, column: column, context: context))
         }
+        // Generated columns follow the base row, before NOT NULL and CHECK.
+        try GeneratedColumns.compute(generated, values: &values, relation: relation, context: context)
         return values
     }
     private struct ConflictRow {
@@ -97,7 +108,8 @@ extension MutationExecutor {
     static func upsert(_ plan: ConflictPlan, slots: [InsertSlot], supplied: [[Int: SQLValue]],
                        relation: Relation, indexes: [StoredIndexPlan], checks: [Check], returning: Returning,
                        snapshot: inout DomainSnapshot, settings: SessionSettings,
-                       inputSettings: SessionSettings, context: ExpressionContext) throws -> MutationResult {
+                       inputSettings: SessionSettings, context: ExpressionContext,
+                       generated: [GeneratedColumns.Plan] = []) throws -> MutationResult {
         let read = context.writeScope?.readSnapshot ?? snapshot
         let foreignState = context.writeScope?.foreignKeys ?? ForeignKeyActions.State()
         try plan.prepare(relation: relation, context: context)
@@ -144,7 +156,7 @@ extension MutationExecutor {
         }
         for (ordinal, slot) in slots.enumerated() {
             try context.meter.checkpoint()
-            let values = try insertedValues(slot, supplied: supplied[ordinal], relation: relation, context: context)
+            let values = try insertedValues(slot, supplied: supplied[ordinal], relation: relation, context: context, generated: generated)
             try relation.validateNotNull(Array(relation.types.indices), value: { values[$0] }, context: context)
             try validate(checks, relation: relation, value: { values[$0] }, context: context)
             if try skipped(values) { continue }
@@ -167,7 +179,11 @@ extension MutationExecutor {
                 for (column, expression) in plan.changes {
                     replacements[column] = try relation.coerce(row.evaluate(expression), expression: expression, column: column, context: context)
                 }
-                let changed = try relation.types.indices.map { try replacements[$0] ?? oldRow.value($0) }
+                var changed = try relation.types.indices.map { try replacements[$0] ?? oldRow.value($0) }
+                if !plan.generated.isEmpty {
+                    try GeneratedColumns.compute(plan.generated, values: &changed, relation: relation, context: context)
+                    for generated in plan.generated { replacements[generated.column] = changed[generated.column] }
+                }
                 try relation.validateNotNull(plan.assigned.sorted(), value: { changed[$0] }, context: context)
                 try validate(checks, relation: relation, value: { changed[$0] }, context: context)
                 try relation.view?.validateNew({ changed[$0] }, context: context)

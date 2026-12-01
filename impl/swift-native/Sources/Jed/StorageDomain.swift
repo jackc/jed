@@ -77,8 +77,11 @@ internal final class StorageDomain: Sendable {
                                      collationVerdict: ((CatalogCollation) throws -> Bool)?,
                                      validateCatalog: (CatalogImage) throws -> Void) throws -> DomainStorageState {
         let meta = selected.meta
-        let chain = try CatalogChain.read(root: meta.root, pageCount: meta.pageCount, codec: pager.codec, read: pager.readBody)
-        let catalog = try CatalogImage.collect(chain.entries, catalogID: catalogID, collatedKey: collatedKey, collationVerdict: collationVerdict)
+        let catalogTree = try CatalogTree.open(root: meta.root, pageCount: meta.pageCount, pool: pool)
+        let treeEntries = try CatalogTree.scan(catalogTree, pager: pager, pageCount: meta.pageCount)
+        let entries = try CatalogTree.decode(treeEntries, encrypted: pager.codec.reservedBytes != 0,
+            pageCount: meta.pageCount, capacity: pager.codec.capacity)
+        let catalog = try CatalogImage.collect(entries, catalogID: catalogID, collatedKey: collatedKey, collationVerdict: collationVerdict)
         try validateCatalog(catalog)
         let types = try catalog.resolvedTypes(catalogID: catalogID)
         var tables: [SQLText: TableStore] = [:], indexes: [SQLText: TableStore] = [:], gistTrees: [SQLText: GistTree] = [:]
@@ -119,14 +122,15 @@ internal final class StorageDomain: Sendable {
                 }
             }
         }
-        let snapshot = try DomainSnapshot(catalogID: catalogID, txid: meta.txid, catalog: catalog,
+        var snapshot = try DomainSnapshot(catalogID: catalogID, txid: meta.txid, catalog: catalog,
             pool: pool, tables: tables, indexes: indexes, gistTrees: gistTrees)
+        snapshot.adoptCatalogTree(catalogTree, entries: treeEntries)
         let free = try pager.allocationSnapshot(reuseAllowed: true)
         let freeChain = try FreeList.load(meta: meta, protected: pager.selected.protectedPages, read: pager.readBody).chain
         let tolerated = max(0, IncrementalReclaim.leaked(meta: meta, free: free.persistedFree.count, chain: freeChain.count, held: 0))
-        return DomainStorageState(snapshot: snapshot, catalogPages: chain.pages, gistPages: gistPages,
+        return DomainStorageState(snapshot: snapshot, catalogPages: [], gistPages: gistPages,
             livePages: meta.livePages, liveAtCompaction: meta.pageCount - UInt32(free.persistedFree.count),
-            freeGeneration: meta.txid, lastWritten: [], repairCatalogPages: kind == .file ? chain.pages.count : 0,
+            freeGeneration: meta.txid, lastWritten: [], repairCatalogPages: 0,
             reclaim: IncrementalReclaim(tolerated: tolerated), freeChain: freeChain)
     }
 
@@ -209,7 +213,7 @@ internal final class StorageDomain: Sendable {
             keyBlock = created.block; codec = try EncryptedPageCodec(pageSize: pageSize, dataKey: created.dataKey)
         } else { codec = try PlainPageCodec(pageSize: pageSize) }
         var allocation = try PageAllocator(highWater: codec.firstBodyPage, free: [], firstBody: codec.firstBodyPage)
-        let catalog = try CatalogChain.write([], allocator: &allocation, codec: StampedPageCodec(base: codec, txid: kind == .memory ? 0 : 1), entropy: entropy)
+        let catalog = try CatalogTree.writeEmpty(allocator: &allocation, codec: StampedPageCodec(base: codec, txid: kind == .memory ? 0 : 1), entropy: entropy)
         let manifest = try CommitManifest.build(pageSize: pageSize, encrypted: credential != nil,
             txid: kind == .memory ? 0 : 1, root: catalog.root, pageCount: allocation.highWater,
             freeList: PageSealer.nullReference(codec), livePages: UInt32(catalog.pages.count), entries: [], chain: [])
@@ -253,12 +257,15 @@ internal final class StorageDomain: Sendable {
         }
         let deferral = kind == .file ? InteriorDeferral.plan(working, previous: previous, meta: pager.selected.meta,
             free: free.persistedFree, enabled: true, synchronous: synchronous) : InteriorDeferral()
-        var layout = try DomainCommitPlanner.layout(working, highWater: free.highWater, free: free.reusableFree, deferral: deferral)
+        // A relaxed batch and a page client's delta must write a page
+        // (format.md *Catalog*, *Commit* step 2).
+        let mustWrite = kind == .file && (!synchronous || pager.isRemote)
+        var layout = try DomainCommitPlanner.layout(working, highWater: free.highWater, free: free.reusableFree, deferral: deferral, mustWrite: mustWrite)
         var live = try DomainCommitPlanner.live(after: layout, previous: previous, pageCount: free.highWater)
         var current = previous
         if try !DomainCommitPlanner.admit(layout: layout, live: live, previous: current, pageCount: free.highWater, kind: kind, policy: policy),
            kind == .memory, policy.canCompactCommitted, policy.oldestPinnedVersion >= previous.snapshot.txid {
-            var reached = try PageReachability.collect(previous.snapshot, catalogPages: previous.catalogPages,
+            var reached = try PageReachability.collect(previous.snapshot, catalogPages: [],
                 gistPages: previous.gistPages, pageCount: free.highWater, read: pager.readBody)
             reached.formUnion(previous.lastWritten)
             let rebuilt = (pager.codec.firstBodyPage..<free.highWater).filter { !reached.contains($0) }
@@ -278,12 +285,12 @@ internal final class StorageDomain: Sendable {
                 current.liveAtCompaction = UInt32(reached.count); current.freeGeneration = previous.snapshot.txid
                 free = PagerAllocationState(highWater: free.highWater, persistedFree: rebuilt,
                     reusableFree: rebuilt, pending: free.pending, protected: free.protected)
-                layout = try DomainCommitPlanner.layout(working, highWater: free.highWater, free: free.reusableFree)
+                layout = try DomainCommitPlanner.layout(working, highWater: free.highWater, free: free.reusableFree, mustWrite: mustWrite)
                 live = try DomainCommitPlanner.live(after: layout, previous: current, pageCount: free.highWater)
             }
         }
         if try !DomainCommitPlanner.admit(layout: layout, live: live, previous: current, pageCount: free.highWater, kind: kind, policy: policy),
-           !(working.pendingBytes == 0 && layout.catalogPages.count <= current.repairCatalogPages) {
+           !(working.pendingBytes == 0 && !layout.catalogGrew) {
             throw DomainCommitPlanner.refusal(policy)
         }
         return (current, free, layout, live)
@@ -303,7 +310,9 @@ internal final class StorageDomain: Sendable {
         }
         let (previous, free, layout, live) = preparation
         let codec = pager.codec
-        let body = try DomainCommitPlanner.write(working, highWater: free.highWater, free: free.reusableFree, entropy: entropy, deferral: layout.deferral)
+        let mustWrite = kind == .file && (!synchronous || pager.isRemote)
+        let body = try DomainCommitPlanner.write(working, highWater: free.highWater, free: free.reusableFree, entropy: entropy,
+            deferral: layout.deferral, mustWrite: mustWrite)
         let written = Set(body.pages.map(\.index))
         guard written == layout.written, body.allocation.highWater == layout.allocation.highWater,
               body.kept == layout.kept, body.keptChains == layout.keptChains else {
@@ -328,9 +337,8 @@ internal final class StorageDomain: Sendable {
         if incremental {
             listed = try PageReachability.orphanIDs(previous.snapshot, kept: body.kept,
                 keptChains: body.keptChains, pageCount: free.highWater)
-            listed.subtract(layout.deferral.retained)
+            listed.subtract(layout.deferral.retained); listed.subtract(layout.catalogRetained)
             if previous.reclaim.known {
-                if !body.catalogKept { listed.formUnion(previous.catalogPages) }
                 listed.formUnion(previous.gistPages)
                 listed.formUnion(pager.selected.chain)
             }
@@ -343,7 +351,7 @@ internal final class StorageDomain: Sendable {
         }
         var reached: Set<UInt32>?
         if reclaim || verifyLiveCount {
-            reached = try PageReachability.collect(body.snapshot, catalogPages: body.catalogPages, gistPages: body.gistPages,
+            reached = try PageReachability.collect(body.snapshot, catalogPages: [], gistPages: body.gistPages,
                 pageCount: body.allocation.highWater, read: read)
             if verifyLiveCount, reached!.count != Int(live) { throw JedError.corruption("live-page delta disagrees with reachability") }
         }
@@ -370,7 +378,10 @@ internal final class StorageDomain: Sendable {
             freeChain = allocation.freeList.pages.map(\.index)
             prepared = try pager.prepare(body: body.pages + allocation.freeList.pages, root: body.root,
                 pageCount: allocation.freeList.highWater, freeList: allocation.freeList.head, livePages: live,
-                freePages: allocation.freeList.entries, manifestPages: allocation.manifestIDs,
+                // A page client keeps no free page the file does not list
+                // (README §6.4): a one-entry list writes no chain.
+                freePages: pager.isRemote && allocation.freeList.pages.isEmpty ? [] : allocation.freeList.entries,
+                manifestPages: allocation.manifestIDs,
                 reuseAllowed: policy.oldestPinnedVersion >= previous.freeGeneration, entropy: entropy,
                 initialStage: PageWriteStage(count: body.pages.count, highWater: body.allocation.highWater), remaps: body.remaps)
         } else {

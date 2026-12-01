@@ -104,6 +104,7 @@ internal enum CatalogDDL {
         var sequences: [CatalogSequence] = [], sequenceNames = relations.union([name])
         var constraints: [Constraint] = [], names: Set<SQLText> = [], columnPrimary: Set<Int> = []
         let emptyResolver = try resolver(snapshot: snapshot, settings: settings, context: context)
+        var generations: [(Int, SQLExpression, TypeDescriptor)] = []
         for (index, column) in definition.columns.enumerated() {
             guard names.insert(column.name).inserted else { throw JedError("42701", "column \(column.name) specified more than once") }
             let serial = SequenceDefinition.serialType(column.type)
@@ -115,6 +116,15 @@ internal enum CatalogDDL {
             guard identities.count <= 1 else { throw JedError("42601", "multiple identity specifications for column \(column.name)") }
             guard !hasDefault || serial == nil && identities.isEmpty else { throw JedError("42601", "multiple default values or both default and identity specified for column \(column.name)") }
             guard serial == nil || identities.isEmpty else { throw JedError("42601", "both default and identity specified for column \(column.name)") }
+            let generation = column.constraints.compactMap { constraint -> SQLExpression? in
+                if case .generated(let expression) = constraint.kind { expression } else { nil }
+            }
+            if !generation.isEmpty {
+                let label = "column \"\(column.name)\" of table \"\(name)\""
+                guard generation.count == 1 else { throw JedError("42601", "multiple generation clauses specified for \(label)") }
+                guard !hasDefault else { throw JedError("42601", "both default and generation expression specified for \(label)") }
+                guard serial == nil && identities.isEmpty else { throw JedError("42601", "both identity and generation expression specified for \(label)") }
+            }
             if ExpressionCollation.collatable(descriptor.type) {
                 descriptor.collation = (settings.domains?.snapshots[DomainNames.main]?.catalog ?? snapshot.catalog).collations.first(where: \.isDefault)?.name
             }
@@ -132,6 +142,7 @@ internal enum CatalogDDL {
                     output.defaultValue = try defaultValue(expression, target: descriptor, source: source,
                                                            resolver: emptyResolver, context: context)
                 case .identity: break // synthesized after the complete column definition
+                case .generated(let expression): generations.append((index, expression, descriptor))
                 default: constraints.append(Constraint(syntax: constraint, column: index))
                 }
             }
@@ -147,6 +158,17 @@ internal enum CatalogDDL {
                 output.defaultValue = .expression(SequenceName.defaultExpression(sequence.name))
             }
             table.columns.append(output)
+        }
+        // Every column is in scope of a generation expression (§2), including
+        // later ones; a reference to a generated column is 42P17.
+        if !generations.isEmpty {
+            let generationResolver = try resolver(snapshot: snapshot, settings: settings, context: context, table: table)
+            let generatedColumns = Set(generations.map(\.0))
+            for (index, expression, descriptor) in generations {
+                table.columns[index].generated = try GeneratedColumns.admit(expression, ordinal: index, table: table,
+                    generated: generatedColumns, target: descriptor, resolver: generationResolver,
+                    environment: settings.environment, source: source)
+            }
         }
         constraints += definition.constraints.map { Constraint(syntax: $0, column: nil) }
         constraints.sort { $0.syntax.span.byteStart < $1.syntax.span.byteStart }
@@ -225,6 +247,7 @@ internal enum CatalogDDL {
                 try addConstraintName(foreignName, table: name, local: &localConstraints, schema: &schemaConstraints)
                 let actions = ["no action": UInt8(0), "restrict": 1, "cascade": 2, "set null": 3, "set default": 4]
                 guard let onDelete = actions[reference.onDelete], let onUpdate = actions[reference.onUpdate] else { throw JedError("XX000", "unresolved foreign-key action") }
+                try GeneratedColumns.validateForeignKey(local, table: table, onDelete: onDelete, onUpdate: onUpdate)
                 table.foreignKeys.append(CatalogForeignKey(name: foreignName, columns: local, referencedTable: parentName,
                     referencedColumns: remote, onDelete: onDelete, onUpdate: onUpdate, matchFull: reference.match == "full"))
             default: break

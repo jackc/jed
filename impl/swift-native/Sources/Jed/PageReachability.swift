@@ -38,6 +38,7 @@ internal enum PageReachability {
             let tree = snapshot.indexes[name]!.tree
             if let root = tree.root { total += try count(root, tree: tree) }
         }
+        if let tree = snapshot.catalogTree, let root = tree.root { total += try count(root, tree: tree) }
         return total
     }
 
@@ -103,6 +104,7 @@ internal enum PageReachability {
         for name in snapshot.indexes.keys.sorted() where snapshot.gistTrees[name] == nil {
             if let root = snapshot.indexes[name]!.tree.root { try tree(root, types: []) }
         }
+        if let catalog = snapshot.catalogTree, let root = catalog.root { try tree(root, types: catalog.types, layout: catalog.layout) }
         return reached
     }
 }

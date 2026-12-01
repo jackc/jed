@@ -18,6 +18,8 @@ extension MutationExecutor {
         let conflict: ConflictPlan?
         let parameterTypes: [TypeDescriptor]
         var sourceValidationError: JedError? = nil
+        /// Every generated column, computed for each inserted row.
+        var generated: [GeneratedColumns.Plan] = []
         let profileIdentity = QueryProfileIdentity()
     }
     struct MutationPreparation {
@@ -38,6 +40,8 @@ extension MutationExecutor {
         let parameterTypes: [TypeDescriptor]
         /// Whether WHERE or SET read a target column, which needs SELECT.
         var readsColumns = false
+        /// The generated columns this UPDATE recomputes (they read a SET target).
+        var generated: [GeneratedColumns.Plan] = []
         let profileIdentity = QueryProfileIdentity()
         var accessPredicate: ResolvedExpression? {
             var result: ResolvedExpression?
