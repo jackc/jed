@@ -1318,7 +1318,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					// (aggregates.md §13/§17) — so it may reference grouping columns. Unmetered
 					// (the finalize step, like the sort), via a scratch meter. mode has none.
 					if fe := plan.aggSpecs[si].osaFrac; fe != nil {
-						fv, ferr := fe.eval(srow, env, env.exec.session.scratchMeter())
+						fv, ferr := fe.evalDirectArg(srow, env, meter)
 						if ferr != nil {
 							return emitter{}, ferr
 						}
@@ -1331,7 +1331,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					if hp := plan.aggSpecs[si].hypo; hp != nil {
 						hyp := make([]Value, len(hp.args))
 						for ai, arg := range hp.args {
-							av, aerr := arg.eval(srow, env, env.exec.session.scratchMeter())
+							av, aerr := arg.evalDirectArg(srow, env, meter)
 							if aerr != nil {
 								return emitter{}, aerr
 							}
@@ -1749,10 +1749,10 @@ func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes
 			return err
 		}
 	}
-	// Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in it
-	// runs once at plan setup (cost.md "Subqueries", which also fixes this order): a GROUP BY /
-	// ORDER BY / window key, an aggregate's FILTER or direct argument, and a window function's
-	// arguments included.
+	// Every expression the query evaluates is visited, so an uncorrelated subquery anywhere in it
+	// becomes a shared slot that runs at most once, on first use (cost.md "Subqueries"): a
+	// GROUP BY / ORDER BY / window key, an aggregate's FILTER or direct argument, and a window
+	// function's arguments included.
 	for _, ge := range sp.groupExprs {
 		if err := db.foldUncorrelatedInRExpr(ge, bound, ctes, cost); err != nil {
 			return err

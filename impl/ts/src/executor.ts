@@ -12,6 +12,7 @@ import {
 } from "./execution.ts";
 import {
   evalExprMaybeSteps,
+  evalDirectArgSteps,
   evalExprSteps,
   evalFilterMaybeSteps,
   evalFilterSteps,
@@ -30048,7 +30049,7 @@ export class Engine {
             ) {
               const fe = plan.aggSpecs[si]!.osaFrac;
               if (fe !== undefined && fe !== null) {
-                a.osaFrac = yield* evalExprSteps(fe, srow, env, env.exec.session.scratchMeter());
+                a.osaFrac = yield* evalDirectArgSteps(fe, srow, env, meter);
               }
             }
             // A hypothetical-set aggregate is finalized INLINE here (not via finalizeAcc) because it
@@ -30060,7 +30061,7 @@ export class Engine {
               const hyp: Value[] = [];
               for (const arg of hp.args) {
                 if (shouldCooperate()) yield COOPERATE;
-                hyp.push(yield* evalExprSteps(arg, srow, env, env.exec.session.scratchMeter()));
+                hyp.push(yield* evalDirectArgSteps(arg, srow, env, meter));
               }
               srow.push(finalizeHypothetical(a.plan, a.hypoRows!, hyp, hp.sorts));
               continue;
@@ -30450,10 +30451,10 @@ export class Engine {
     refreshPushdownResiduals(sp);
     if (sp.having !== null)
       sp.having = yield* this.foldUncorrelatedInRExprSteps(sp.having, bound, ctes, cost);
-    // Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in it
-    // runs once at plan setup (cost.md "Subqueries", which also fixes this order): a GROUP BY /
-    // ORDER BY / window key, an aggregate's FILTER or direct argument, and a window function's
-    // arguments included.
+    // Every expression the query evaluates is visited, so an uncorrelated subquery anywhere in it
+    // becomes a shared slot that runs at most once, on first use (cost.md "Subqueries"): a
+    // GROUP BY / ORDER BY / window key, an aggregate's FILTER or direct argument, and a window
+    // function's arguments included.
     sp.groupExprs = yield* this.foldUncorrelatedInRExprsSteps(sp.groupExprs, bound, ctes, cost);
     for (const s of sp.aggSpecs) {
       if (shouldCooperate()) yield COOPERATE;
@@ -49898,7 +49899,7 @@ function* finalizeBlockingCollectionSteps(
     const hyp: Value[] = [];
     for (const arg of hp.args) {
       if (shouldCooperate()) yield COOPERATE;
-      hyp.push(yield* evalExprSteps(arg, synthetic, env, env.exec.session.scratchMeter()));
+      hyp.push(yield* evalDirectArgSteps(arg, synthetic, env, meter));
     }
     let count = 0;
     let before = 0;
@@ -50036,7 +50037,7 @@ function* finalizeBlockingCollectionSteps(
   )
     return finalizeAcc(a);
   if (spec.osaFrac != null)
-    a.osaFrac = yield* evalExprSteps(spec.osaFrac, synthetic, env, env.exec.session.scratchMeter());
+    a.osaFrac = yield* evalDirectArgSteps(spec.osaFrac, synthetic, env, meter);
   // The WITHIN GROUP sort; a collated key carries its sort-key bytes appended.
   const sorter = new SpoolSorter(
     (x, y) =>

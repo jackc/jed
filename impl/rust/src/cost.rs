@@ -311,6 +311,10 @@ pub struct Meter {
     lifetime: Option<Lifetime>,
     /// Operation-owned cancellation state, sampled independently of cost enforcement.
     cancel: Option<CancellationToken>,
+    /// The nested charges ([`charge_nested`](Meter::charge_nested)) this meter received: a scratch
+    /// meter's caller forwards them, so a subquery that unmetered work runs on first use still
+    /// charges the statement (cost.md "Subqueries").
+    pub(crate) nested: i64,
 }
 
 impl Meter {
@@ -527,6 +531,7 @@ impl Meter {
     /// already counted it toward the session's cumulative gauge and checked the lifetime budget, so
     /// only the statement total, and its ceiling, take it here.
     pub(crate) fn charge_nested(&mut self, units: i64) {
+        self.nested = self.nested.saturating_add(units);
         if self.ceiling_hit == CeilingHit::None
             && self.limit > 0
             && units >= self.limit - self.accrued

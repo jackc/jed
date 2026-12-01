@@ -1356,6 +1356,16 @@ func (e *rExpr) evalFilter(row storedRow, env *evalEnv, m *costMeter) (bool, err
 	return e.rhs.evalFilter(row, env, m)
 }
 
+// evalDirectArg evaluates an ordered-set or hypothetical-set direct argument at finalize. The
+// argument's own work is unmetered (a scratch meter), but an uncorrelated subquery in it that runs
+// there on first use charges its cost to the statement meter m (cost.md "Subqueries").
+func (e *rExpr) evalDirectArg(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	scratch := env.exec.session.scratchMeter()
+	v, err := e.eval(row, env, scratch)
+	m.chargeNested(scratch.nested)
+	return v, err
+}
+
 func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	// Enforce the cost ceiling before evaluating this node (CLAUDE.md §13). eval recurses once
 	// per expression node, so guarding here bounds a pathological expression to ~O(1) overshoot;

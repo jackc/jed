@@ -1348,11 +1348,7 @@ impl Engine {
                                 && let Some(osa) = &plan.agg_specs[si].osa
                                 && let Some(fe) = &osa.frac
                             {
-                                *frac = Some(fe.eval(
-                                    &srow,
-                                    &env,
-                                    &mut env.exec.session.scratch_meter(),
-                                )?);
+                                *frac = Some(fe.eval_direct_arg(&srow, &env, meter)?);
                             }
                             // A hypothetical-set aggregate is finalized here (not via `Acc::finalize`)
                             // because it needs the spec's per-key sort specs: evaluate the hypothetical
@@ -1366,9 +1362,7 @@ impl Engine {
                                 let hyp = hp
                                     .args
                                     .iter()
-                                    .map(|a| {
-                                        a.eval(&srow, &env, &mut env.exec.session.scratch_meter())
-                                    })
+                                    .map(|a| a.eval_direct_arg(&srow, &env, meter))
                                     .collect::<Result<Vec<Value>>>()?;
                                 finalize_hypothetical(*kind, rows, &hyp, &hp.sorts)?
                             } else if let Acc::Ordered { rows } = acc {
@@ -1742,8 +1736,8 @@ impl Engine {
         if let Some(h) = &mut sp.having {
             self.fold_uncorrelated_in_rexpr(h, bound, ctes, cost)?;
         }
-        // Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in
-        // it runs once at plan setup (cost.md "Subqueries", which also fixes this order): a
+        // Every expression the query evaluates is visited, so an uncorrelated subquery anywhere in it
+        // becomes a shared slot that runs at most once, on first use (cost.md "Subqueries"): a
         // GROUP BY / ORDER BY / window key, an aggregate's FILTER or direct argument, and a window
         // function's arguments included.
         for ge in &mut sp.group_exprs {

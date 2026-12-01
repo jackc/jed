@@ -5,6 +5,21 @@
 use super::*;
 
 impl RExpr {
+    /// Evaluate an ordered-set or hypothetical-set direct argument at finalize. The argument's own
+    /// work is unmetered (a scratch meter), but an uncorrelated subquery in it that runs there on
+    /// first use charges its cost to the statement meter `m` (cost.md "Subqueries").
+    pub(crate) fn eval_direct_arg(
+        &self,
+        row: &[Value],
+        env: &EvalEnv,
+        m: &mut Meter,
+    ) -> Result<Value> {
+        let mut scratch = env.exec.session.scratch_meter();
+        let result = self.eval(row, env, &mut scratch);
+        m.charge_nested(scratch.nested);
+        result
+    }
+
     /// Evaluate a predicate in a **filter context** — WHERE, ON, HAVING, a partial index's WHERE,
     /// ON CONFLICT … WHERE — returning whether it keeps the row (it is TRUE). The top-level AND
     /// chain stops at the first conjunct that is not TRUE (FALSE or NULL: the predicate can no

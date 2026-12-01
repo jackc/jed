@@ -234,6 +234,10 @@ export type MeterMark = {
 // above 2^53 and would silently diverge (CLAUDE.md §8).
 export class Meter {
   private ceilingHit = 0;
+  // nested is the total of this meter's nested charges (chargeNested): a scratch meter's caller
+  // forwards it, so a subquery that unmetered work runs on first use still charges the statement
+  // (cost.md "Subqueries").
+  nested = 0n;
   scalarBytes = { used: 0n };
   scalarLimit = DEFAULT_SCALAR_BYTES;
   reserveScalar(bytes: bigint): void {
@@ -376,6 +380,7 @@ export class Meter {
   // nested run already counted it toward the session's cumulative gauge and checked the lifetime
   // budget, so only the statement total, and its ceiling, take it here.
   chargeNested(units: bigint): void {
+    this.nested = saturatingCostAdd(this.nested, units);
     if (this.ceilingHit === 0 && this.limit > 0n && units >= this.limit - this.accrued)
       this.ceilingHit = 1;
     this.accrued = saturatingCostAdd(this.accrued, units);

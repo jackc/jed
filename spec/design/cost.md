@@ -1811,18 +1811,20 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
   (its value never changes), so it too is counted once. The nested run counts its own cost toward
   the session's cumulative gauge (session.md §5.4); the statement adds it to its own total once.
 
-  The fold reaches **every expression the query evaluates**: join `ON`, `WHERE`, `HAVING`, the
+  This holds in **every expression the query evaluates**: join `ON`, `WHERE`, `HAVING`, the
   select list, a `GROUP BY` key, an `ORDER BY` key, a window `PARTITION BY` / `ORDER BY` key, a
   window function's arguments and `FILTER`, an aggregate's operand, `FILTER`, in-aggregate
   `ORDER BY` keys, ordered-set fraction and hypothetical-set direct arguments and keys, and a
   set-returning function's arguments. So `GROUP BY (SELECT 1)` costs its subquery once and groups
   by a constant leaf key, exactly as `WHERE k = (SELECT 1)` does (PostgreSQL makes each an
-  initplan). The fold visits them in this order: `ON`, `WHERE`, `HAVING`, `GROUP BY` keys,
-  aggregates, window keys, window functions, select list, `ORDER BY` keys, set-returning
-  arguments — which fixes the cost accrued if a ceiling trips or a subquery raises partway through.
-  Two written copies of one subquery are two subqueries and fold twice, unless the second resolves
-  to the first by structural match (a `HAVING` or select-list expression matching a `GROUP BY` key
-  reads the group value — aggregates.md §15). Corpus: `subquery/fold_clauses.test`.
+  initplan). The cost lands on the statement wherever the first use falls, including where the
+  surrounding evaluation is itself unmetered: an ordered-set or hypothetical-set direct argument
+  is evaluated per group at finalize without charge (aggregates.md §13, §19), but a subquery it
+  runs there still adds its cost. Which subquery runs first, and so which error a statement with
+  two failing subqueries raises, follows the evaluator's order (*When it runs* below). Two written
+  copies of one subquery are two subqueries and run twice, unless the second resolves to the first
+  by structural match (a `HAVING` or select-list expression matching a `GROUP BY` key reads the
+  group value — aggregates.md §15). Corpus: `subquery/fold_clauses.test`.
 
 - **Correlated** — re-executed once **per outer row** that reaches its expression node, reading
   the enclosing-row values its plan references. Each execution adds that execution's full
@@ -1843,10 +1845,8 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
 Both are fully deterministic and identical across cores: the same `(query, database)` always
 visits the same outer rows in the same order and runs the subquery the same number of times.
 
-**Where an uncorrelated subquery runs once.** In a `SELECT`: its `WHERE`, its join `ON` conditions,
-`HAVING`, the select list, aggregate arguments and in-aggregate `ORDER BY` keys, the arguments of a
-set-returning function in `FROM`, `VALUES` rows, each set-operation arm, and the body of another
-subquery. The DML positions are below. A subquery that plan-time constant folding removes
+**Where an uncorrelated subquery runs once.** In a `SELECT`: every expression slot listed above,
+`VALUES` rows, each set-operation arm, and the body of another subquery. The DML positions are below. A subquery that plan-time constant folding removes
 ([planner.md](planner.md) §3.7 — `WHERE false AND …`) never runs.
 
 **When it runs. Decision.** At its first use: when an evaluation first reaches it, in the
@@ -1872,12 +1872,6 @@ does (planned before any subquery runs).
 subquery runs each time its node is evaluated, charging one `operator_eval` plus its full cost each
 time, exactly as a correlated one does (the second formula, with every `cost(s | r)` equal):
 
-- a key of the query's own `ORDER BY`, `GROUP BY`, or `DISTINCT ON`. That includes an `ORDER BY`
-  ordinal or output name that names an expression item, which evaluates the item again as the key
-  (the `ORDER BY` expression-key rule, § "`collate`" above), while the item's own evaluation in the
-  select list folds;
-- an aggregate's `FILTER (WHERE …)`, and a window function's arguments, `FILTER`, and `PARTITION BY`
-  / `ORDER BY` keys;
 - anywhere in the body of a derived table, a `LATERAL` subquery, a view reference, a CTE (inlined or
   `MATERIALIZED`), or a nested `WITH`. Such a subquery runs with that body, once for each body row
   that reaches it, each time the body runs. An uncorrelated `IN` / `= ANY` subquery there still

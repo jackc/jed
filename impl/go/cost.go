@@ -61,6 +61,10 @@ type costMeter struct {
 	// steps sample it independently of deterministic cost enforcement.
 	cancel      <-chan struct{}
 	cancelSteps uint8
+	// nested is the total of this meter's nested charges (chargeNested): a scratch meter's caller
+	// forwards it, so a subquery that unmetered work runs on first use still charges the statement
+	// (cost.md "Subqueries").
+	nested int64
 }
 
 // NewMeter returns a fresh meter with zero accrued cost, no ceiling, and no session context.
@@ -146,6 +150,7 @@ func (m *costMeter) rewind(mk meterMark) {
 // nested run already counted it toward the session's cumulative gauge and checked the lifetime
 // budget, so only the statement total, and its ceiling, take it here.
 func (m *costMeter) chargeNested(units int64) {
+	m.nested = saturatingCostAdd(m.nested, units)
 	if m.ceilingHit == 0 && m.Limit > 0 && units >= m.Limit-m.Accrued {
 		m.ceilingHit = 1
 	}
