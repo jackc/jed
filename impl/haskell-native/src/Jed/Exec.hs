@@ -92,7 +92,8 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
     deps <- newIORef []
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False
+    ran <- newIORef []
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran
     -- the statement's account opens holding the transaction's pending writes; after it succeeds
     -- they alone must fit the budget (memory.md §7.3)
     openPending meter (snapshotPending base)
@@ -3180,6 +3181,7 @@ targetPlan ctx sc alias wh = do
     old <- readIORef (rFold r)
     writeIORef (rFold r) True
     e <- filterPredicate r w
+    markKeyBound ctx e
     writeIORef (rFold r) old
     when (exType e /= tBool) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
     pure e
@@ -3728,6 +3730,7 @@ mergeRun explainOnly ctx0 snap st = do
   -- target rows are the rows a view shows: its WHERE chain leads the join condition
   viewOn <- tsFilters sc fBoth
   onUser <- filterPredicate rBoth (mrgOn st)
+  markKeyBound ctx onUser
   when (exType onUser /= tBool) $ throwIO (typeMismatch "argument of MERGE ON must be type boolean")
   let onE = fromMaybe onUser (andChain (viewOn ++ [onUser]))
   viewTgt <- andChain <$> tsFilters sc fTgt

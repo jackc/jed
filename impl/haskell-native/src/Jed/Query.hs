@@ -18,6 +18,7 @@ module Jed.Query
   , collectTop
   , releaseRows
   , runInits
+  , markKeyBound
   , queryHooks
   , baseHooks
   , storageKey
@@ -135,7 +136,7 @@ data QCtx = QCtx
   , qcCtes :: M.Map Name CteDef
   , qcOuter :: Maybe Resolver
   , qcHooksFor :: QCtx -> Hooks
-  , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ uncorrelated subqueries, folded once at plan setup
+  , qcInits :: IORef [(IORef Bool, Meter -> IO ())] -- ^ the block's setup actions: its key-bound IN / = ANY sources (cost.md §3)
   , qcDeps :: IORef [(Int, Name)] -- ^ relations and types the plan bound (0 table, 1 view, 3 type)
   , qcSeq :: IORef SeqState -- ^ statement-local sequence counters and session history
   , qcStars :: Maybe (IORef [(Select, Int, [Item])]) -- ^ CREATE VIEW's `*` expansions (views.md §5); planning without pushdown
@@ -146,6 +147,7 @@ data QCtx = QCtx
   , qcInView :: Bool -- ^ planning a view body (a reference here is not one written outside any view, views.md §4.1)
   , qcCatalogBase :: Maybe Snapshot -- ^ a catalog relation's whole snapshot, when qcSnapshot is one domain (a view body plans against it)
   , qcPerRowSubqueries :: Bool -- ^ planning a derived-table body: its uncorrelated subqueries run with the body, per row, not folded first (cost.md §3)
+  , qcRan :: IORef [IO ()] -- ^ the uncorrelated subqueries run so far, newest first: each entry forgets its result (a discarded lane attempt, cost.md §6.1)
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,
@@ -155,7 +157,9 @@ data DmlProbes = DmlProbes {dpRoot :: Probe, dpScan :: Probe, dpFilter :: Probe,
 recordDep :: QCtx -> Int -> Name -> IO ()
 recordDep ctx k n = modifyIORef' (qcDeps ctx) ((k, n) :)
 
--- | Run every registered initplan not yet run, in registration order (cost.md §3 "Subqueries").
+-- | Set up a query block: run its key-bound IN / = ANY sources not yet run, in registration order
+-- (cost.md §3 "Subqueries": ON then WHERE, left to right). Every other uncorrelated subquery runs on
+-- its first use ('initOnce').
 runInits :: QCtx -> Meter -> IO ()
 runInits ctx m = do
   inits <- readIORef (qcInits ctx)
@@ -169,6 +173,54 @@ registerInit :: QCtx -> (Meter -> IO ()) -> IO ()
 registerInit ctx act = do
   done <- newIORef False
   modifyIORef' (qcInits ctx) (++ [(done, act)])
+
+-- | An uncorrelated subquery (an initplan) runs at most once per statement, on its first use
+-- (grammar.md §26, cost.md §3 "Subqueries", a decision): the first evaluation that reaches it runs
+-- the body, charging its cost there, and keeps the result; one no evaluation reaches never runs.
+-- A discarded lane attempt forgets what it ran ('qcRan'), so the row path runs it afresh.
+initOnce :: QCtx -> (Meter -> IO a) -> IO (Meter -> IO a)
+initOnce ctx act = do
+  cell <- newIORef Nothing
+  pure $ \m -> do
+    kept <- readIORef cell
+    case kept of
+      Just v -> pure v
+      Nothing -> do
+        v <- act m
+        writeIORef cell (Just v)
+        modifyIORef' (qcRan ctx) (writeIORef cell Nothing :)
+        pure v
+
+-- | The key-bound sources of a WHERE or join ON root (cost.md §3 "Key-bound sources run when the
+-- block is set up", a pin): an uncorrelated `col IN (SELECT …)` / `col = ANY (SELECT …)` over a bare
+-- column, not negated, whose values are point-capable for that column (memory.md §5.4), reached
+-- through AND / OR alone. Each is registered to run when its block is set up.
+markKeyBound :: QCtx -> Expression -> IO ()
+markKeyBound ctx root = mapM_ (\arr -> registerInit ctx (\m -> () <$ exRun arr m)) (sources root)
+  where
+    sources e = case exNode e of
+      NAnd x y -> sources x ++ sources y
+      NOr x y -> sources x ++ sources y
+      NChain xs -> concatMap sources xs
+      NInSub _ s arr
+        | NColumn _ <- exNode s
+        , Just et <- tElement (exType arr)
+        , pointCapable et (exType s) ->
+            [arr]
+      _ -> []
+    -- both scalars, and the same type or both in the integer and decimal family without both being
+    -- decimal (memory.md §5.4 "Folded membership lists")
+    pointCapable a b =
+      scalarKind a && scalarKind b
+        && (tKind a == tKind b || (intOrDec a && intOrDec b && not (tKind a == KDecimal && tKind b == KDecimal)))
+    intOrDec t = isInteger t || tKind t == KDecimal
+    scalarKind t = tKind t `elem` [KBool, KI16, KI32, KI64, KF32, KF64, KText, KDecimal, KBytea, KUuid, KDate, KTimestamp, KTimestamptz, KInterval]
+
+-- | A subquery body's own context: its block's key-bound sources set up when the body runs.
+bodyCtx :: QCtx -> Resolver -> IO QCtx
+bodyCtx ctx r = do
+  setups <- newIORef []
+  pure (nestedCtx ctx r) {qcInits = setups}
 
 data CteDef = CteDef
   { cdNames :: [Name]
@@ -771,7 +823,9 @@ arraySubquery :: QCtx -> Resolver -> Statement -> IO Expression
 arraySubquery ctx r st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
-  p <- planStatement (nestedCtx ctx r') st
+  bctx <- bodyCtx ctx r'
+  p0 <- planStatement bctx st
+  let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
   let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
@@ -787,20 +841,17 @@ arraySubquery ctx r st = do
       releaseRows m "subquery result" rows
       pure (build rows)
     else do
-      cell <- newIORef Nothing
-      registerInit ctx $ \m -> do
-        rows <- collectPlan p m
-        writeIORef cell (Just (build rows))
-      pure (mkConst t (\m -> do
-        runInits ctx m
-        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell))
+      once <- initOnce ctx (\m -> build <$> collectPlan p m)
+      pure (mkConst t once)
 
 -- | x op ANY/ALL(SELECT …) (array-functions.md §11.6): the same fold over the result rows.
 quantSubquery :: QCtx -> Resolver -> String -> Expr -> String -> Statement -> IO Expression
 quantSubquery ctx r op lhs quant st = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
-  p <- planStatement (nestedCtx ctx r') st
+  bctx <- bodyCtx ctx r'
+  p0 <- planStatement bctx st
+  let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
   let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
@@ -824,20 +875,16 @@ quantSubquery ctx r op lhs quant st = do
       releaseRows m "subquery result" rows
       pure r
     else do
-      cell <- newIORef Nothing
-      registerInit ctx $ \m -> do
-        rows <- collectPlan p m
-        writeIORef cell (Just rows)
+      rowsOnce <- initOnce ctx (collectPlan p)
       let valuesArr = mkExpr (tArray (head (plTypes p))) $ \m -> do
-            runInits ctx m
-            rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+            rows <- rowsOnce m
             pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
           planCost = maybe 0 (estCost . enEst) (plExplain p)
           node = if op == "=" && quant == "any" then NInSub planCost x valuesArr else NSub False planCost [x, constExpr (nullOf (head (plTypes p)))]
+      -- the subquery runs before the left operand is evaluated (grammar.md §26)
       pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
-        runInits ctx m
+        rows <- rowsOnce m
         operation m
-        rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
         fold m rows
 
 -- Row-valued subqueries (grammar.md §26) ----------------------------------------------------------
@@ -850,7 +897,9 @@ rowBody ctx r lhs st = do
       n = case lhs of
         RowCtor vs -> length vs
         _ -> 1
-  p <- planStatement (nestedCtx ctx r') st
+  bctx <- bodyCtx ctx r'
+  p0 <- planStatement bctx st
+  let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
   let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
@@ -868,12 +917,7 @@ bodyRecord p = tRecord [TField ("f" ++ show i) t False | (i, t) <- zip [1 :: Int
 rowBodyRows :: QCtx -> Plan -> Bool -> IO (Meter -> IO [[Value]])
 rowBodyRows ctx p correlated
   | correlated = pure (\m -> collectPlan p m)
-  | otherwise = do
-      cell <- newIORef Nothing
-      registerInit ctx $ \m -> collectPlan p m >>= writeIORef cell . Just
-      pure $ \m -> do
-        runInits ctx m
-        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+  | otherwise = initOnce ctx (collectPlan p)
 
 -- | row op (SELECT …): the one body row compares under the row-constructor 3VL; zero rows is NULL.
 rowComparison :: QCtx -> Resolver -> String -> Expr -> Statement -> IO Expression
@@ -938,7 +982,9 @@ subqueryExpr :: QCtx -> Resolver -> Statement -> Bool -> IO Expression
 subqueryExpr ctx r st isExists = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
-  p <- planStatement (nestedCtx ctx r') st
+  bctx <- bodyCtx ctx r'
+  p0 <- planStatement bctx st
+  let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
   let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
@@ -961,21 +1007,16 @@ subqueryExpr ctx r st isExists = do
       charge m costOperatorEval
       pure v
     else do
-      cell <- newIORef Nothing
-      registerInit ctx $ \m -> do
-        rows <- collectPlan p m
-        v <- consume rows
-        writeIORef cell (Just v)
-      pure (mkConst t (\m -> do
-        runInits ctx m
-        v <- readIORef cell
-        maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure v)) {exColl = coll, exNode = subNode}
+      once <- initOnce ctx (\m -> collectPlan p m >>= consume)
+      pure (mkConst t once) {exColl = coll, exNode = subNode}
 
 membershipExpr :: QCtx -> Resolver -> Expr -> Statement -> Bool -> IO Expression
 membershipExpr ctx r subj st neg = do
   corrRef <- newIORef False
   let r' = r {rOnCorrelated = writeIORef corrRef True >> rOnCorrelated r}
-  p <- planStatement (nestedCtx ctx r') st
+  bctx <- bodyCtx ctx r'
+  p0 <- planStatement bctx st
+  let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
   let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
@@ -1014,19 +1055,15 @@ membershipExpr ctx r subj st neg = do
       releaseRows m "subquery result" rows
       pure r
     else do
-      cell <- newIORef Nothing
-      registerInit ctx $ \m -> do
-        rows <- collectPlan p m
-        writeIORef cell (Just rows)
-      -- the folded values as an array: an IN (SELECT …) bound is a point per value (cost.md §3)
+      rowsOnce <- initOnce ctx (collectPlan p)
+      -- the run values as an array: an IN (SELECT …) bound is a point per value (cost.md §3)
       let valuesArr = mkExpr (tArray (head (plTypes p))) $ \m -> do
-            runInits ctx m
-            rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+            rows <- rowsOnce m
             pure (vArray (tArray (head (plTypes p))) (if null rows then arrayEmpty else arrayVector (map head rows)))
           node = if neg then subNode else NInSub (maybe 0 (estCost . enEst) (plExplain p)) s valuesArr
+      -- the subquery runs before the subject is evaluated (grammar.md §26)
       pure . (\e -> e {exNode = node}) . mkExpr tBool $ \m -> do
-        runInits ctx m
-        rows <- maybe (throwIO (sqlError "XX000" "internal: initplan not run")) pure =<< readIORef cell
+        rows <- rowsOnce m
         member m rows
 
 -- Storage helpers --------------------------------------------------------------------------------
@@ -1316,6 +1353,7 @@ planJoin ctx l r kind on using natural = do
     (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
     _ -> pure Nothing
   forM_ cond $ \c -> when (exType c /= tBool) $ throwIO (typeMismatch "argument of JOIN/ON must be type boolean")
+  mapM_ (markKeyBound ctx) cond
   let nullsL = map (nullOf . bType) lb
       nullsR = map (nullOf . bType) rb
       matches m vals = case cond of
@@ -1666,6 +1704,7 @@ planSelectIn ctx sel = do
   wh <- forM (selWhere sel) $ \w -> do
     e <- resolveFoldedPredicate r w
     when (exType e /= tBool && tKind (exType e) /= KUnknown) $ throwIO (typeMismatch "argument of WHERE must be type boolean")
+    markKeyBound ctx e
     pure e
   constR <- newResolver (qcArgs ctx) [] frame (qcOuter ctx) (queryHooks ctx) (Just (qcMeter ctx))
   lim <- constBound constR (selLimit sel)
@@ -2293,6 +2332,7 @@ planMultiFrom ctx frame froms edgeSyn = do
       (Nothing, cs@(_ : _)) -> Just <$> resolveFoldedPredicate r0 (foldl1 (Binary "and") cs)
       _ -> pure Nothing
     forM_ cond $ \c -> when (exType c /= tBool) $ throwIO (typeMismatch "argument of JOIN/ON must be type boolean")
+    mapM_ (markKeyBound ctx) cond
     tc <- touched r0
     modifyIORef' onTouched (IS.union tc)
     pure (EdgeIn (if kind == "inner" && isNothing cond then "cross" else kind) cond (not movedSafe))
@@ -3878,12 +3918,20 @@ planAggregate ctx sel rel frame r items names wh jp lim off aggExprs0 = do
                     then blocking m False
                     else do
                       mk <- meterMark m
+                      ranBefore <- length <$> readIORef (qcRan ctx)
                       r <- (Right <$> (blocking m True <* guard m)) `catch` (pure . Left)
                       case r of
                         Right x -> pure x
                         Left e
                           | errCode e == "57014" -> throwIO e
-                          | otherwise -> meterRewind m mk >> blocking m False
+                          | otherwise -> do
+                              meterRewind m mk
+                              -- a discarded attempt forgets the subqueries it ran (cost.md §6.1)
+                              ran <- readIORef (qcRan ctx)
+                              let n = length ran - ranBefore
+                              sequence_ (take n ran)
+                              writeIORef (qcRan ctx) (drop n ran)
+                              blocking m False
                 else blocking m False
         let window = take (fromIntegral (min limitN (fromIntegral (length sorted)))) (drop (fromIntegral skipN) sorted)
             go [] = pure ()
