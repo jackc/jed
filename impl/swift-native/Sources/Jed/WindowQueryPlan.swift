@@ -110,7 +110,7 @@ internal final class WindowQueryBuilder {
         return (try? equivalent(calls[a], calls[b])) == true
     }
     func sameKey(_ left: ResolvedExpression, _ right: ResolvedExpression) -> Bool {
-        ExpressionIdentity.same(left, right, columns: sameColumn)
+        ExpressionIdentity.same(left, right, columns: sameColumn, subqueries: true)
     }
     private func equivalent(_ a: ResolvedWindow, _ b: ResolvedWindow) throws -> Bool {
         func expressions(_ left: [ResolvedExpression], _ right: [ResolvedExpression]) -> Bool {

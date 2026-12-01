@@ -2,26 +2,29 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-The refresh targets supported-core revision `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master
-through `5529f4deb`, the within-bucket histogram interpolation, plus the commit pinning BETWEEN's
-conjunct order and aggregate subject): format **v56**, **781 SQL files**, **123 database
+The refresh targets supported-core revision `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master
+through `5529f4deb`, the within-bucket histogram interpolation, the commit pinning BETWEEN's
+conjunct order and aggregate subject, and the every-clause subquery fold): format **v56**,
+**782 SQL files**, **123 database
 fixtures**, **20 saved simulations**, 22 generated profiles and 32 process scenarios. The pinned
-input fingerprint is `c21e6c834ad0b9430c94b16bf37d87ce4584779127d5b1f574aacea1fa19893a`. Linux
+input fingerprint is `e4082876effe9a1dfbc6e52621c73befc2346bfabf0dc31f2e540615c40645d8`. Linux
 x86-64, Swift 6.4.2, debug XCTest actors. Swift remains opt-in and experimental; Apple platforms
 remain unverified. No benchmark was run and no new performance is claimed.
 
-### Final gates at `26998b644` (histogram interpolation port)
+### Final gates at `637bd3e7a` (every-clause subquery fold)
 
 | Gate | Result |
 |---|---|
-| SQL corpus (`--all-sql`, auto mode) | **781/781 files**, **22,566 records**, 40,659 cells, 2,357 cost / 1,182 name / 117 type assertions, **0 failures**, 0 blocked. |
-| SQL corpus (`--all-sql --sql-mode disk`) | **692/692 selected files** (89 corpus-declared exclusions), **20,373 records**, 39,512 cells, **0 failures**. |
-| Interpolation pins (`query/statistics_estimates_p9.test`, `params/custom_plans.test`) | Both pass in auto and disk modes (129 records, 15 cost assertions). |
+| SQL corpus (`--all-sql`, auto mode) | **782/782 files**, **22,593 records**, 40,736 cells, 2,383 cost / 1,205 name / 117 type assertions, **0 failures**, 0 blocked. |
+| SQL corpus (`--all-sql --sql-mode disk`) | **693/693 selected files** (89 corpus-declared exclusions), **20,400 records**, 39,589 cells, **0 failures**. |
+| Fold pins (`subquery/fold_clauses.test`, `aggregates/group_by_expr.test`) | Both pass in auto and disk modes (57 records, 26 cost assertions). Before the port, `fold_clauses` failed lines 40 and 155 (key matching through a written subquery copy: 42803 / 42P10) and lines 120 and 143 (ORDER BY-key subqueries ran per row: 21 vs 12, 26 vs 17). |
 | Native/API suite (`swift-native:test`) | **560 tests**, 0 failures. |
-| Spec/adapter checks | `swift-native:codegen --check` passes at `26998b644`; benchmark adapter (169 workloads) and interchange adapter (123 entries, 2,943 phases) checks pass. |
+| Spec/adapter checks | `swift-native:codegen --check` passes at `637bd3e7a`; benchmark adapter (169 workloads) and interchange adapter (123 entries, 2,943 phases) checks pass. |
 
-The interpolation is planner and estimator only, so no format or cross-core matrix was rerun for
-it. The cross-core rows below certify the `e78b0983f` actor (`7be76381…`) and, where marked, the
+The histogram interpolation (`26998b644`: 781/781 auto files, 22,566 records; 692/692 disk files,
+20,373 records; 560 unit tests; all with 0 failures) and the subquery fold are planner, estimator
+and fold changes, so no format or cross-core matrix was rerun for them.
+The cross-core rows below certify the `e78b0983f` actor (`7be76381…`) and, where marked, the
 `cc38ecbc0` actor.
 
 ### V56 acceptance run (`e78b0983f` actor unless marked)
@@ -44,7 +47,11 @@ The interchange matrix, the sweep and the saved simulations ran on the `cc38ecbc
 later engine change, the aggregate BETWEEN occurrence, is in planning and writes no different
 bytes.
 
-### Open cross-core difference: a grouping-key initplan
+### Resolved cross-core difference: a grouping-key initplan
+
+`637bd3e7a` made the supported cores fold a GROUP BY key's uncorrelated subquery once, as Swift
+did. `group_by_expr` record 24 is now pinned at cost 13, with query-memory peaks of 160/224, which
+are Swift's. The record of the original finding follows.
 
 `GROUP BY (SELECT 1)` (and `GROUP BY a + (SELECT 1)`): Swift folds the uncorrelated subquery once
 before the scan, as cost.md §"Subqueries" requires ("executed exactly once, at plan setup, and

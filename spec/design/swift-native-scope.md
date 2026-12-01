@@ -2,9 +2,9 @@
 
 ## Authorized refresh (2026-12-01)
 
-The current semantic target is **`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`**, superseding the
+The current semantic target is **`637bd3e7a701fcc4f571cc24b39ac6198af14d36`**, superseding the
 2026-11-13 target `32feb48fd961598c2d7e60f0de284ba619a74ab0` and the original November 5
-target. The mechanical snapshot pins **781 SQL files**, **123 byte fixtures**, **20 simulation
+target. The mechanical snapshot pins **782 SQL files**, **123 byte fixtures**, **20 simulation
 regressions**, 22 simulation profiles and 32 process scenarios. Format v56 makes the catalog a
 copy-on-write B+tree of keyed entries (separate table state entries, an always-present database
 entry, a second deferral step for its interiors and the migration-page rule); v55 adds stored

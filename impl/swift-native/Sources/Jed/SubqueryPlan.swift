@@ -26,9 +26,9 @@ internal final class ResolvedSubquery {
     let rowArity: Int?
     let outerReferences: Set<OuterColumnReference>
     var correlated: Bool { !outerReferences.isEmpty }
-    // Frozen cores leave ORDER-only subqueries outside the initplan fold.
-    // A shared projection occurrence can still fold this identity first.
-    var runtimeOrderKey = false
+    /// The written subquery, for structural matching of a key's copies
+    /// (cost.md "Subqueries", aggregates.md §15).
+    var syntax: SQLQuery?
     var operand: ResolvedExpression? {
         if case .membership(_, _, _, _, let value) = kind { return value }
         return nil
@@ -160,6 +160,7 @@ extension ExpressionResolver {
         }
         let value = ResolvedSubquery(plan: plan, settings: scope.settings, kind: kind, type: outputType,
             rowArity: rowArity, outerReferences: child.outerReferences)
+        value.syntax = query
         subqueryPlans[key] = value
         return subqueryNode(value, position: position)
     }
@@ -196,6 +197,7 @@ extension ExpressionResolver {
             resolved = ResolvedSubquery(plan: source.plan, settings: source.settings,
                 kind: .membership(operation, all, negated, membership, left), type: type,
                 rowArity: rowArity, outerReferences: source.outerReferences)
+            resolved.syntax = query
             subqueryPlans[key] = resolved
         }
         return subqueryNode(resolved, position: position)

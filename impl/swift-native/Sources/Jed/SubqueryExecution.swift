@@ -66,7 +66,7 @@ internal final class SubqueryExecution {
 
     func evaluate(_ query: ResolvedSubquery, context: ExpressionContext) throws -> SQLValue {
         let result: Result
-        let runtime = query.correlated || ((!context.eagerSubqueries || query.runtimeOrderKey)
+        let runtime = query.correlated || (!context.eagerSubqueries
             && folded[ObjectIdentifier(query)] == nil)
         if runtime {
             context.meter.charge(1); try context.meter.step()

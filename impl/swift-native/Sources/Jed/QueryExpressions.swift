@@ -19,12 +19,28 @@ internal enum QueryExpressions {
                     }
                     continue
                 }
+                if folding {
+                    // cost.md "Subqueries" fixes the plan-setup fold's order: ON,
+                    // WHERE, HAVING, GROUP BY keys, aggregates, window keys, window
+                    // functions, select list, ORDER BY keys, set-returning arguments.
+                    var joins: [ResolvedExpression] = [], generators: [ResolvedExpression] = []
+                    if let relation = plan.relation { relationFolds(relation, on: &joins, generators: &generators) }
+                    result.append(contentsOf: joins)
+                    if let predicate = plan.predicate { result.append(predicate) }
+                    if let aggregate = plan.aggregation { result.append(contentsOf: aggregate.foldExpressions) }
+                    result.append(contentsOf: plan.window?.expressions ?? [])
+                    result.append(contentsOf: plan.projections)
+                    if let aggregate = plan.aggregation { result.append(contentsOf: aggregate.projections) }
+                    result.append(contentsOf: plan.order.map(\.expression))
+                    result.append(contentsOf: generators)
+                    if let compound = plan.compound { pending.append(.compound(compound)) }
+                    continue
+                }
                 result.append(contentsOf: plan.projections)
                 if let predicate = plan.predicate { result.append(predicate) }
-                if !folding { result.append(contentsOf: plan.order.map(\.expression)) }
-                if let aggregate = plan.aggregation { result.append(contentsOf: folding ? aggregate.foldExpressions : aggregate.expressions) }
-                if folding { result.append(contentsOf: plan.window?.expressions ?? []) }
-                else if let window = plan.window { pending.append(.items(window.expressions)) }
+                result.append(contentsOf: plan.order.map(\.expression))
+                if let aggregate = plan.aggregation { result.append(contentsOf: aggregate.expressions) }
+                if let window = plan.window { pending.append(.items(window.expressions)) }
                 // The VALUES query wrapper follows the same derived-body
                 // boundary as SELECT: its cell subqueries execute in that body.
                 if let relation = plan.relation { pending.append(.relation(relation)) }
@@ -58,5 +74,27 @@ internal enum QueryExpressions {
             }
         }
         return result
+    }
+    /// A FROM tree's join `ON` predicates (inner joins first, as written) and
+    /// its set-returning and JSON_TABLE arguments, which fold at the two ends
+    /// of a query block's fold. Derived bodies fold in their own execution.
+    private static func relationFolds(_ root: RelationPlan, on: inout [ResolvedExpression],
+                                      generators: inout [ResolvedExpression]) {
+        enum Step { case relation(RelationPlan), predicate(ResolvedExpression) }
+        var pending: [Step] = [.relation(root)]
+        while let step = pending.popLast() {
+            switch step {
+            case .predicate(let expression): on.append(expression)
+            case .relation(let relation):
+                switch relation.body {
+                case .base, .cte, .system, .derived, .lateralDerived: break
+                case .function(let function): generators.append(contentsOf: function.expressions)
+                case .jsonTable(let table): generators.append(contentsOf: table.expressions)
+                case .join(let left, let right, _, let predicate):
+                    if let predicate { pending.append(.predicate(predicate)) }
+                    pending.append(.relation(right)); pending.append(.relation(left))
+                }
+            }
+        }
     }
 }

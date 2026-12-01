@@ -1,0 +1,264 @@
+# An uncorrelated subquery folds ONCE at plan setup in every clause that evaluates an expression
+# (spec/design/cost.md "Subqueries", grammar.md §26) — not only WHERE and the select list, but a
+# GROUP BY key, an ORDER BY key, a window PARTITION BY / ORDER BY key, a window function's argument,
+# an aggregate's or window aggregate's FILTER, and an ordered-set / hypothetical-set direct argument.
+# Its cost is added once and the folded constant is a leaf, so each record costs exactly its
+# literal twin (the subquery replaced by its value) plus the subquery's own cost: `(SELECT 1)` is 1
+# (one row_produced). A per-row re-execution would instead add 2 per input row (the subquery node's
+# operator_eval plus its cost).
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.order_by_expr, query.aggregates, query.group_by, query.group_by_expr, query.aggregate_filter, query.ordered_set_aggregate, query.hypothetical_set_aggregate, query.window, query.window_aggregate, query.window_aggregate_filter, query.window_expr_keys, query.distinct_on, query.subquery_scalar, expr.arithmetic, types.i32, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32)
+
+statement ok
+INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3)
+
+# GROUP BY a constant subquery: one group. The literal twin `GROUP BY 1 + 1` charges one
+# operator_eval per row for its `+` (17); the folded key is a leaf, so 1 page + 5 storage_row_read
+# + 5 aggregate_accumulate + 1 row_produced = 12, plus the subquery's 1 = 13.
+# names: count
+# cost: 13
+query I nosort
+SELECT count(*) FROM t GROUP BY (SELECT 1)
+----
+5
+
+# Two folded keys: each subquery is counted once (12 + 1 + 1).
+# names: count
+# cost: 14
+query I nosort
+SELECT count(*) FROM t GROUP BY (SELECT 1), (SELECT 2)
+----
+5
+
+# A subquery inside an expression key: the `+` is still one operator_eval per row (5), the folded
+# operand is a leaf. 1 page + 5 read + 5 `+` + 5 accumulate + 3 groups produced + sort over the
+# three groups, and the subquery once.
+# names: ?column?, count
+# cost: 20
+query II nosort
+SELECT a + (SELECT 1), count(*) FROM t GROUP BY a + (SELECT 1) ORDER BY 1
+----
+2
+2
+3
+2
+4
+1
+
+# A folded key inside ROLLUP: the constant key is one grouping column like any other.
+# names: a, count
+# cost: 27
+query II nosort
+SELECT a, count(*) FROM t GROUP BY ROLLUP ((SELECT 1), a) ORDER BY 1 NULLS LAST
+----
+1
+2
+2
+2
+3
+1
+NULL
+5
+NULL
+5
+
+# GROUP BY and HAVING both fold: literal twin, then the folded form (+1 for the HAVING subquery).
+# (HAVING repeats count(*), a second aggregate; a HAVING `(SELECT 1)` would instead match the GROUP
+# BY key structurally and read the group value — aggregates.md §15.)
+# names: count
+# cost: 19
+query I nosort
+SELECT count(*) FROM t GROUP BY (SELECT 1) HAVING count(*) > 2
+----
+5
+
+# names: count
+# cost: 20
+query I nosort
+SELECT count(*) FROM t GROUP BY (SELECT 1) HAVING count(*) > (SELECT 2)
+----
+5
+
+# A GROUP BY subquery nested inside an uncorrelated scalar subquery folds once with it.
+# cost: 24
+query I nosort
+SELECT (SELECT count(*) FROM t GROUP BY (SELECT 1)) FROM t ORDER BY id
+----
+5
+5
+5
+5
+5
+
+# A globally-uncorrelated GROUP BY subquery nested inside a CORRELATED one is still folded once;
+# only the correlated subquery re-runs per outer row.
+# cost: 86
+query I nosort
+SELECT (SELECT count(*) FROM t i WHERE i.a = o.a GROUP BY (SELECT 1)) FROM t o ORDER BY id
+----
+2
+2
+2
+2
+1
+
+# A CORRELATED GROUP BY key is not folded: it re-executes per input row.
+# names: count
+# cost: 39
+query I rowsort
+SELECT count(*) FROM t GROUP BY (SELECT o.a FROM t o WHERE o.id = t.id)
+----
+1
+2
+2
+
+# ORDER BY keys. A bare constant key: 1 page + 5 read + 5 produced + the subquery once.
+# names: id
+# cost: 12
+query I nosort
+SELECT id FROM t ORDER BY (SELECT 1), id
+----
+1
+2
+3
+4
+5
+
+# Literal twin of the next record: the `+` is one operator_eval per row.
+# names: id
+# cost: 16
+query I nosort
+SELECT id FROM t ORDER BY id + 1
+----
+1
+2
+3
+4
+5
+
+# names: id
+# cost: 17
+query I nosort
+SELECT id FROM t ORDER BY id + (SELECT 1)
+----
+1
+2
+3
+4
+5
+
+# DISTINCT ON a folded key keeps the first row of its one run.
+# names: id
+# cost: 8
+query I nosort
+SELECT DISTINCT ON ((SELECT 1)) id FROM t ORDER BY (SELECT 1), id
+----
+1
+
+# Window ORDER BY key: literal twin, then the folded form (+1).
+# names: row_number
+# cost: 21
+query I nosort
+SELECT row_number() OVER (ORDER BY id + 1) FROM t ORDER BY id
+----
+1
+2
+3
+4
+5
+
+# names: row_number
+# cost: 22
+query I nosort
+SELECT row_number() OVER (ORDER BY id + (SELECT 1)) FROM t ORDER BY id
+----
+1
+2
+3
+4
+5
+
+# Window function argument: literal twin, then the folded form (+1).
+# names: sum
+# cost: 26
+query I nosort
+SELECT sum(a + 1) OVER (ORDER BY id) FROM t ORDER BY id
+----
+2
+4
+7
+10
+14
+
+# names: sum
+# cost: 27
+query I nosort
+SELECT sum(a + (SELECT 1)) OVER (ORDER BY id) FROM t ORDER BY id
+----
+2
+4
+7
+10
+14
+
+# Aggregate FILTER: literal twin, then the folded form (+1).
+# names: count
+# cost: 15
+query I nosort
+SELECT count(*) FILTER (WHERE a > 1) FROM t
+----
+3
+
+# names: count
+# cost: 16
+query I nosort
+SELECT count(*) FILTER (WHERE a > (SELECT 1)) FROM t
+----
+3
+
+# Window aggregate FILTER: literal twin, then the folded form (+1).
+# names: count
+# cost: 22
+query I nosort
+SELECT count(*) FILTER (WHERE a > 1) OVER () FROM t ORDER BY id LIMIT 1
+----
+3
+
+# names: count
+# cost: 23
+query I nosort
+SELECT count(*) FILTER (WHERE a > (SELECT 1)) OVER () FROM t ORDER BY id LIMIT 1
+----
+3
+
+# Hypothetical-set direct argument: literal twin, then the folded form (+1).
+# names: rank
+# cost: 12
+query I nosort
+SELECT rank(2) WITHIN GROUP (ORDER BY a) FROM t
+----
+3
+
+# names: rank
+# cost: 13
+query I nosort
+SELECT rank((SELECT 2)) WITHIN GROUP (ORDER BY a) FROM t
+----
+3
+
+# Ordered-set fraction: literal twin, then the folded form (+1).
+# names: percentile_disc
+# cost: 12
+query I nosort
+SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY a) FROM t
+----
+2
+
+# names: percentile_disc
+# cost: 13
+query I nosort
+SELECT percentile_disc((SELECT 0.5)) WITHIN GROUP (ORDER BY a) FROM t
+----
+2

@@ -266,8 +266,11 @@ SELECT a, count(*) FROM t GROUP BY (a, b) IS NOT NULL, a ORDER BY 1
 statement error 42803
 SELECT a, b, count(*) FROM t GROUP BY ROW(a, b)
 
-# A scalar subquery is a parenthesized expression too (a constant key: one group).
+# A scalar subquery is a parenthesized expression too (a constant key: one group). It is
+# uncorrelated, so it folds once at plan setup to a constant leaf key (cost.md "Subqueries"):
+# 1 page + 5 storage_row_read + 5 aggregate_accumulate + 1 row_produced, plus the subquery once (1).
 # names: count
+# cost: 13
 query I nosort
 SELECT count(*) FROM t GROUP BY (SELECT 1)
 ----

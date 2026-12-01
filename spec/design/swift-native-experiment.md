@@ -1,7 +1,7 @@
 # Native Swift core experiment
 
 Approved 2026-11-05; explicitly refreshed 2026-12-01 to supported-core revision
-`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`. The pinned inventory now contains 781 SQL
+`637bd3e7a701fcc4f571cc24b39ac6198af14d36`. The pinned inventory now contains 782 SQL
 files, 123 database fixtures and 20 saved simulation regressions, including the
 v54 exception regions, v55 generated columns and the v56 catalog tree. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
 records current Linux evidence and its limits. Older implementation checkpoints and
@@ -9,7 +9,7 @@ records current Linux evidence and its limits. Older implementation checkpoints 
 the refresh does not claim their measured performance.
 
 The explicitly requested 2026-12-01 Swift refresh targets
-`26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (v56, 781 SQL files, 123 byte fixtures).
+`637bd3e7a701fcc4f571cc24b39ac6198af14d36` (v56, 782 SQL files, 123 byte fixtures).
 It implements format v54 (leaf region kind 6), v55 (stored generated columns) and v56
 (the copy-on-write catalog tree, with its second deferral step, migration-page rule,
 relaxed/page-client put and entry-based repair exemption), plan-time constant folding,
@@ -17,7 +17,7 @@ relaxed/page-client put and entry-based repair exemption), plan-time constant fo
 `index_fetch` cost unit,
 operand-decided `exp`/`sinh`/`cosh`, the statistics hash finalizer, expression keys and
 HAVING on the columnar aggregate lane, within-bucket histogram interpolation (statistics.md
-§6.2), an aggregate BETWEEN subject as two aggregate
+§6.2), the every-clause uncorrelated-subquery fold, an aggregate BETWEEN subject as two aggregate
 occurrences (grammar.md §21), and the encryption-review fixes. Its Linux evidence (native
 suite, the whole SQL corpus in memory/auto and disk modes, the four-core file interchange,
 encrypted SQL and query-memory matrices, and the generated simulation sweep against Go) is in

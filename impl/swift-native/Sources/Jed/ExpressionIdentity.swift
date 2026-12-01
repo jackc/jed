@@ -10,8 +10,15 @@ internal enum ExpressionIdentity {
     static func sameIndexKey(_ a: ResolvedExpression, _ b: ResolvedExpression) -> Bool {
         same(a, b, columns: nil, storageKey: true)
     }
-    static func same(_ a: ResolvedExpression, _ b: ResolvedExpression, columns: ((Int, Int) -> Bool)?, storageKey: Bool = false) -> Bool {
-        func same(_ a: ResolvedExpression, _ b: ResolvedExpression) -> Bool { Self.same(a, b, columns: columns, storageKey: storageKey) }
+    /// With `subqueries`, two written copies of one subquery match by their
+    /// syntax with positions ignored, as GROUP BY / DISTINCT ON / window key
+    /// matching compares parsed trees (aggregates.md §15). Otherwise a subquery
+    /// matches only itself.
+    static func same(_ a: ResolvedExpression, _ b: ResolvedExpression, columns: ((Int, Int) -> Bool)?,
+                     storageKey: Bool = false, subqueries: Bool = false) -> Bool {
+        func same(_ a: ResolvedExpression, _ b: ResolvedExpression) -> Bool {
+            Self.same(a, b, columns: columns, storageKey: storageKey, subqueries: subqueries)
+        }
         func type(_ a: TypeDescriptor?, _ b: TypeDescriptor?, collation: Bool = true) -> Bool {
             guard storageKey, var left = a, var right = b else { return a == b }
             if ExpressionCollation.collatable(left.type) {
@@ -32,7 +39,16 @@ internal enum ExpressionIdentity {
         guard a.rowPresence == b.rowPresence else { return false }
         switch (a.node, b.node) {
         case (.outerColumn(let x), .outerColumn(let y)): return x == y
-        case (.subquery(let x), .subquery(let y)): return x === y
+        case (.subquery(let x), .subquery(let y)):
+            if x === y { return true }
+            guard subqueries, let xs = x.syntax, let ys = y.syntax, x.rowArity == y.rowArity,
+                  SyntaxIdentity.same(xs, ys) else { return false }
+            switch (x.kind, y.kind) {
+            case (.scalar, .scalar), (.exists, .exists): return true
+            case (.membership(let xo, let xa, let xn, let xm, let xv), .membership(let yo, let ya, let yn, let ym, let yv)):
+                return xo == yo && xa == ya && xn == yn && xm == ym && same(xv, yv)
+            default: return false
+            }
         case (.constant(let x), .constant(let y)):
             if x.isNull || y.isNull { return x.isNull && y.isNull }
             guard let type = a.type else { return false }

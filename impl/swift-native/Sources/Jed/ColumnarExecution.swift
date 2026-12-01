@@ -80,7 +80,7 @@ internal enum ColumnarExecution {
                   FunctionResolver.text(call.metadata.metadata, "volatility") != "volatile" else { return false }
         case .pattern(let pattern): guard pattern.like else { return false }
         case .subquery(let query):
-            guard foldedSubqueries, !query.correlated, !query.runtimeOrderKey else { return false }
+            guard foldedSubqueries, !query.correlated else { return false }
             switch query.kind {
             case .scalar: return true
             case .membership(_, _, _, _, let operand):

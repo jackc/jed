@@ -48,9 +48,16 @@ internal struct AggregateQueryPlan {
         keys + calls.flatMap { $0.arguments + $0.direct + ($0.filter.map { [$0] } ?? []) + $0.order.map(\.expression) }
             + (having.map { [$0] } ?? []) + projections + order.map(\.expression)
     }
+    /// The plan-setup fold's share of this stage, in cost.md "Subqueries"
+    /// order: HAVING, the GROUP BY keys, then each aggregate's operand, FILTER,
+    /// in-aggregate ORDER BY keys and direct arguments (a hypothetical-set
+    /// aggregate's direct arguments precede its WITHIN GROUP keys).
     var foldExpressions: [ResolvedExpression] {
-        keys + calls.flatMap { $0.arguments + $0.direct + ($0.filter.map { [$0] } ?? []) + $0.order.map(\.expression) }
-            + (having.map { [$0] } ?? []) + projections
+        (having.map { [$0] } ?? []) + keys + calls.flatMap { call -> [ResolvedExpression] in
+            let head = call.arguments + (call.filter.map { [$0] } ?? [])
+            let keys = call.order.map(\.expression)
+            return AggregateOrderedSet.hypothetical.contains(call.plan.name) ? head + call.direct + keys : head + keys + call.direct
+        }
     }
     /// Repeated aggregate spellings keep their fold occurrences but designate
     /// the same DISTINCT ON sort key. This does not perform aggregate CSE.
@@ -339,7 +346,7 @@ internal struct AggregateQueryPlan {
             return result
         }
         resolver.rewriteResolved = { expression in
-            if let index = keys.firstIndex(where: { ExpressionIdentity.same($0, expression) }) {
+            if let index = keys.firstIndex(where: { ExpressionIdentity.same($0, expression, columns: nil, subqueries: true) }) {
                 var result = expression; result.node = .column(keyColumns[index]); return result
             }
             return expression

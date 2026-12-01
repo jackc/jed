@@ -2,17 +2,19 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-Target: `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master through `5529f4deb`, the within-bucket
-histogram interpolation, plus the commit that pins BETWEEN's conjunct order and aggregate subject). The mechanical snapshot now contains 781 SQL
+Target: `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master through `5529f4deb`, the within-bucket
+histogram interpolation, the commit that pins BETWEEN's conjunct order and aggregate subject, and the
+fold of uncorrelated subqueries in every clause). The mechanical snapshot now contains 782 SQL
 files, 123 database fixtures, 20 saved regressions, 22 generated profiles and 32 process
 scenarios (input fingerprint
-`c21e6c834ad0b9430c94b16bf37d87ce4584779127d5b1f574aacea1fa19893a`). The previous semantic
+`e4082876effe9a1dfbc6e52621c73befc2346bfabf0dc31f2e540615c40645d8`). The previous semantic
 refresh was v53 at `32feb48fd`; the 2026-12-01 repair of the interop transports (`25ba2e538`)
 changed no engine source.
 
 The work began against `6b2ffb613` and was rebased onto `cc38ecbc0` (the `index_fetch` cost
 unit, 107 re-pinned corpus files), then onto `e78b0983f` (two BETWEEN corpus files), and finally
-onto `26998b644` (the same BETWEEN commit on top of `17fbe87a2`, `cf4f1018a` and `5529f4deb`). Measured before any engine change, on the
+onto `26998b644` (the same BETWEEN commit on top of `17fbe87a2`, `cf4f1018a` and `5529f4deb`), and
+onto `637bd3e7a` (the every-clause subquery fold). Measured before any engine change, on the
 snapshot regenerated at `6b2ffb613` (debug XCTest, `--all-sql`, auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
 records) and 25 files were adapter-blocked because the v53 reader could not open the v56
 fixtures.
@@ -65,11 +67,10 @@ repinned to the new inventory; no benchmark was run.
 
 The four-core matrices then ran: file interchange 2,943/2,943 phases, the generated sweep against
 Go with 0 transcript differences, encrypted SQL 81,252 records with 0 failures, and exact query
-memory with 252,468 measurements. The one open difference is a grouping-key initplan
-(`GROUP BY (SELECT 1)`, 3 measurements). Swift folds it once, as cost.md requires. Go and Rust
-leave it unfolded and run it once per row, so they keep the row path. That needs a spec or
-supported-core decision, not a Swift change. The encrypted and query-memory adapters now build the
-Go peer with its `jedtooling` tag.
+memory with 252,468 measurements. The one difference was a grouping-key initplan
+(`GROUP BY (SELECT 1)`, 3 measurements). Swift folded it once, as cost.md requires, while Go and
+Rust ran it once per row. `637bd3e7a` resolved it in the supported cores (below). The encrypted
+and query-memory adapters now build the Go peer with its `jedtooling` tag.
 
 Within-bucket histogram interpolation (`5529f4deb`, statistics.md §6.2): a range probe that falls
 strictly inside a histogram bucket of an `i16`/`i32`/`i64`, `date`, `timestamp`, `timestamptz` or
@@ -81,6 +82,21 @@ Equal-bound runs and probes outside the histogram follow §6.2's cases, and ever
 the step CDF. Single inequalities and paired ranges share one position helper over
 `(bound_count − 1) × S`. `17fbe87a2` (in-place group-state fold) is a performance change with
 nothing to port.
+
+Every-clause subquery fold (`637bd3e7a`, cost.md "Subqueries"):
+- Swift had kept ORDER BY-key subqueries per-row (`runtimeOrderKey`) to match the old supported
+  cores. That exception is removed, so they fold once at plan setup like every other clause.
+- The plan-setup fold now visits expressions in the order cost.md fixes: `ON`, `WHERE`, `HAVING`,
+  GROUP BY keys, aggregates (operand, `FILTER`, in-aggregate keys, direct arguments, with a
+  hypothetical-set aggregate's direct arguments before its keys), window keys, window functions,
+  select list, ORDER BY keys, then set-returning arguments.
+- A select-list or HAVING expression that matches a GROUP BY key now matches through written copies
+  of the same subquery: `SELECT a + (SELECT 1) … GROUP BY a + (SELECT 1)` reads the group value.
+  DISTINCT ON and window keys match the same way. The comparison uses the parsed syntax with
+  positions ignored (`SyntaxIdentity`, the counterpart of Go's `astEqual`), and it is used only
+  for key matching.
+- `subquery/fold_clauses.test` and the re-pinned `aggregates/group_by_expr.test` pass. The window
+  aggregate `FILTER` costs (lines 224 and 231) already matched.
 
 Results are recorded in [VERIFICATION.md](VERIFICATION.md).
 

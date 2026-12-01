@@ -1,7 +1,7 @@
 # Native Swift experiment
 
 The explicitly requested 2026-12-01 refresh targets the supported jed surface at
-`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, including format **v56**, **781 SQL files**,
+`637bd3e7a701fcc4f571cc24b39ac6198af14d36`, including format **v56**, **782 SQL files**,
 **123 database fixtures**, and **20 saved simulation regressions**. It remains a
 pinned, opt-in experiment. See [VERIFICATION.md](VERIFICATION.md) for the refresh's
 actual Linux checks and remaining platform limits, and [PROGRESS.md](PROGRESS.md)

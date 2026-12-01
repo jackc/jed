@@ -395,9 +395,6 @@ internal struct SelectPlan {
         guard !projections.isEmpty else { throw JedError("42601", "SELECT requires a target list") }
         let resolvedOrder = try aggregation?.order ?? resolveOutputOrder(orderSyntax, writtenOrderCount: query.orderBy.count,
             resolver: resolver, windows: windows, projectionSyntax: projectionSyntax, projections: projections, columns: columns)
-        StoredExpressionDependencies.walk(Array(resolvedOrder.prefix(query.orderBy.count)).map(\.expression)) {
-            if case .subquery(let query) = $0.node { query.runtimeOrderKey = true }
-        }
         var order = Array(resolvedOrder.prefix(query.orderBy.count))
         var distinctOn: DistinctOnPlan?
         if !select.distinctOn.isEmpty {

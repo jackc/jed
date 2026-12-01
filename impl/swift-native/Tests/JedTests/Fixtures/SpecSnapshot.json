@@ -1,6 +1,6 @@
 {
-  "baseline": "26998b64481cdde3a6c04d81ea55ae3d790a9cf4",
-  "fingerprint": "c21e6c834ad0b9430c94b16bf37d87ce4584779127d5b1f574aacea1fa19893a",
+  "baseline": "637bd3e7a701fcc4f571cc24b39ac6198af14d36",
+  "fingerprint": "e4082876effe9a1dfbc6e52621c73befc2346bfabf0dc31f2e540615c40645d8",
   "source_hashes": {
     "spec/integrity/findings.toml": "1352fde239589beda261a5f2329f4cd299980707a6db5c5194c58caae19d8cdb",
     "spec/types/scalars.toml": "8b82f81965452cf031d8fb2b91642ad5165fb7a8973421b9e333969a69874a8d",
@@ -193,7 +193,7 @@
     "spec/conformance/suites/aggregates/every.test": "41d83660faaa5488aa5cdebc8c997312af124fc6ad3fc1c2cc1dee188b492949",
     "spec/conformance/suites/aggregates/filter.test": "b9ea5bbf637f7e60f6f1dac8fe05f093225cd34e19d8d76d55a6c0c7953c9e8b",
     "spec/conformance/suites/aggregates/group_by.test": "327bc4adfdd382b3df6240ed701fcfe8d6c53f651eb8601c2518c48cbf19b794",
-    "spec/conformance/suites/aggregates/group_by_expr.test": "3722b0a95dff0f813c87ad3593017efb8e07ccfc718ac059aeb6dba665b54276",
+    "spec/conformance/suites/aggregates/group_by_expr.test": "33e87d6d292e60b38129c5b307a612c1015a7e10038cf7923fa4579c17afd512",
     "spec/conformance/suites/aggregates/group_by_functional_dependency.test": "7cc5f6ac4b9f80392ed797f6d0fe9afc57d4ba456ab6ee891b71321d04e23d20",
     "spec/conformance/suites/aggregates/group_by_star.test": "8741364f689edde2b3c75d8fb715dba4d62c54c56378de4df8823d4405c7069a",
     "spec/conformance/suites/aggregates/group_by_types.test": "c1dba80f80bd9f63c5765fd406f6ef4eab6d872cbcffadd68c0fbf510753c5ba",
@@ -866,6 +866,7 @@
     "spec/conformance/suites/subquery/derived_pushdown.test": "53788d553ef8aefbca02fbce5e105ad5b613440c3ec026817bf90f3462b3574a",
     "spec/conformance/suites/subquery/errors.test": "8cac4ddbd48ab8b2ef101d5613209560fa7f2d6e6d760c5633b48fe93af071d1",
     "spec/conformance/suites/subquery/exists.test": "39bc432f8452005a8be1e1ec2e0db61498d2476ddc861b658b0b3fe3bc9eea11",
+    "spec/conformance/suites/subquery/fold_clauses.test": "e3aa72c29969e46c71385c75d1630e8b2a2c58cf36efe48aaf37f25ee965de04",
     "spec/conformance/suites/subquery/group_by_correlated.test": "3a46e5bcc38cdd2ef50df1d0a8fe34b2a6c3854c4277356f9314473c65971957",
     "spec/conformance/suites/subquery/grouped_setop_pushdown.test": "a86de0034ab4c7ed864e4ac836c21987f18a4977a9048e14fd965d3e167696a3",
     "spec/conformance/suites/subquery/in.test": "bebe3d717bdf96a937e17a53771a288bd4a3dcd51dfc3bde83c34e3153353403",

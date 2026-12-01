@@ -9,7 +9,7 @@ require "tmpdir"
 
 # Opt-in public-host interchange. No engine or default task imports this file.
 module SwiftInterchange
-  BASELINE = "26998b64481cdde3a6c04d81ea55ae3d790a9cf4"
+  BASELINE = "637bd3e7a701fcc4f571cc24b39ac6198af14d36"
   FIXTURES = File.join(SwiftNativeTasks::PACKAGE, "Tests/JedTests/Fixtures")
   TOOLS = File.join(SwiftNativeTasks::PACKAGE, "Tools/Interop")
   PEERS = %w[rust go ts].freeze
