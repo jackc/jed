@@ -615,7 +615,26 @@ func (db *engine) explainDmlFilter(table *catTable, where *exprNode, bindings []
 	s := writeTargetScope(db, table, vw)
 	s.ctes = bindings
 	filter, err := db.resolveWriteFilter(s, table, vw, where, db.newParamTypes())
-	return filter, err
+	if err != nil {
+		return nil, err
+	}
+	db.markUncorrelatedForExplain(filter)
+	return filter, nil
+}
+
+// markUncorrelatedForExplain runs execution's uncorrelated pass over a DML filter in mark-only mode,
+// so DML EXPLAIN plans the same filter execution does before it chooses the target's access path
+// (estimator.md §9.3): each uncorrelated subquery becomes an unrun shared slot, which is a constant
+// GIN / GiST operand and estimates as an unknown value. Nothing runs: plain EXPLAIN never executes a
+// subquery, so a key-bound IN source has no values here, while execution has run it.
+func (db *engine) markUncorrelatedForExplain(filter *rExpr) {
+	if filter == nil {
+		return
+	}
+	db.explainMarkOnly = true
+	defer func() { db.explainMarkOnly = false }()
+	var ignored int64
+	_ = db.foldUncorrelatedInFilter(filter, nil, cteCtx{}, &ignored) // marking alone cannot fail
 }
 
 // renderDmlScan emits the residual Filter (when present) and the target Scan for an UPDATE/DELETE,

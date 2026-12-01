@@ -31,6 +31,67 @@ SELECT max(n) FROM g WHERE id <= 10
 ----
 10
 
+# DML EXPLAIN marks uncorrelated subqueries as execution does before it chooses the target's
+# access path (estimator.md §9.3), without running them, so it shows the plan the statement runs: a
+# subquery operand is a constant GiST / GIN query, estimated as an unknown value. The subquery's body
+# adds its estimate once.
+query ITTII nosort
+EXPLAIN UPDATE g SET id = id WHERE n = (SELECT max(n) FROM g WHERE id <= 10)
+----
+0
+Update g
+sets=1
+10
+407
+1
+Filter
+conjuncts=1
+10
+407
+2
+Scan g
+GiST bound: using g_n; touched=2
+10
+354
+
+query ITTII nosort
+EXPLAIN DELETE FROM g WHERE tags @> ARRAY[(SELECT max(n) FROM g WHERE id <= 10)]
+----
+0
+Delete g
+-
+20
+815
+1
+Filter
+conjuncts=1
+20
+815
+2
+Scan g
+GIN bound: using g_tags; touched=1
+20
+722
+
+query ITTII nosort
+EXPLAIN UPDATE g SET id = id WHERE (SELECT max(n) FROM g WHERE id <= 10) = ANY(tags)
+----
+0
+Update g
+sets=1
+20
+795
+1
+Filter
+conjuncts=1
+20
+795
+2
+Scan g
+GIN bound: using g_tags; touched=2
+20
+722
+
 # GiST scalar `=`: the literal twin, then the subquery operand (+33). A full scan would cost
 # thousands, so both use the GiST bound.
 # cost: 58

@@ -598,7 +598,24 @@ impl Engine {
         let mut scope = Scope::write_target(self, table, vw);
         scope.ctes = bindings;
         let mut ptypes = ParamTypes::default();
-        self.resolve_write_filter(&scope, table, vw, where_, &mut ptypes)
+        let mut filter = self.resolve_write_filter(&scope, table, vw, where_, &mut ptypes)?;
+        if let Some(f) = filter.as_mut() {
+            self.mark_uncorrelated_for_explain(f);
+        }
+        Ok(filter)
+    }
+
+    /// Run execution's uncorrelated pass over a DML filter in mark-only mode, so DML EXPLAIN plans
+    /// the same filter execution does before it chooses the target's access path (estimator.md
+    /// §9.3): each uncorrelated subquery becomes an unrun shared slot, which is a constant GIN /
+    /// GiST operand and estimates as an unknown value. Nothing runs: plain EXPLAIN never executes a
+    /// subquery, so a key-bound IN source has no values here, while execution has run it.
+    fn mark_uncorrelated_for_explain(&self, filter: &mut RExpr) {
+        self.explain_mark_only.set(true);
+        let mut ignored = 0i64;
+        // Marking alone cannot fail.
+        let _ = self.fold_uncorrelated_in_filter(filter, &[], CteCtx::empty(), &mut ignored);
+        self.explain_mark_only.set(false);
     }
 
     /// Emit the residual Filter (when present) and the target Scan for an UPDATE/DELETE, choosing the

@@ -665,6 +665,9 @@ pub struct Engine {
     /// Populated only while EXPLAIN ANALYZE executes its inner statement. Exact operator sub-meter
     /// snapshots are recorded here; ordinary execution pays only a RefCell/Option nil check.
     pub(crate) explain_actual: std::cell::RefCell<Option<ActualCostProfile>>,
+    /// Makes the uncorrelated pass mark subqueries without running the key-bound ones, for DML
+    /// EXPLAIN (`mark_uncorrelated_for_explain`).
+    pub(crate) explain_mark_only: std::cell::Cell<bool>,
     /// Populated only while a view body is planned at `CREATE VIEW`, view re-validation, or a
     /// rename rewrite (spec/design/views.md §5–§8): the FROM items, columns, and `*` expansions the
     /// planner binds. `None` on every ordinary statement, which then pays one `RefCell` nil check.

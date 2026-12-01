@@ -1654,6 +1654,9 @@ func boundCapableInit(e *rExpr) bool {
 // values when its scan starts, and a mutation chooses its access path from them, so they run when the
 // block is set up, in filter order; every other uncorrelated subquery waits for its first use.
 func (db *engine) runBoundCapableInits(filter *rExpr, bound []Value, ctes cteCtx, cost *int64) error {
+	if db.explainMarkOnly {
+		return nil
+	}
 	// An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the native
 	// stack (cost.md §7f); pushing the right side first keeps left-to-right order.
 	stack := []*rExpr{filter}

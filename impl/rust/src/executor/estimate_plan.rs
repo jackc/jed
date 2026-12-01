@@ -186,6 +186,17 @@ impl Engine {
             }
             return;
         }
+        // A marked uncorrelated subquery still runs once in the statement, as an unmarked
+        // uncorrelated one does: the estimate counts it once either way, so DML EXPLAIN and
+        // execution, which plan after marking, show the same total as a plan made before it.
+        if let RExpr::InitPlan { slot, lhs } = expr {
+            self.add_expression_subqueries(dst, lhs.as_deref(), invocations, ctx);
+            let extra = self.estimate_query_plan(&slot.plan, ctx).root.repeated(1);
+            for (value, addend) in dst.units.iter_mut().zip(extra.units) {
+                *value = sat_add(*value, addend);
+            }
+            return;
+        }
         if let RExpr::And(..) | RExpr::Or(..) = expr {
             // A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is walked along
             // its left spine iteratively, not by recursing into each lhs, so the stack does not

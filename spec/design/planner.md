@@ -890,8 +890,10 @@ without composition: estimate every inventory candidate's access work plus the c
 scan row over the snapshot the mutation scan reads, and take the minimum, keeping the first
 candidate in canonical order on an exact tie ([estimator.md §9.3](estimator.md)). Mutation-only
 work is per affected row and identical for every candidate, so it is not part of the comparison.
-Execution plans after uncorrelated WHERE subqueries fold; DML EXPLAIN plans the unfolded filter. A
-WHERE contradiction (§3.1) still selects and renders a path, which is then not executed.
+Execution and DML EXPLAIN both plan after marking uncorrelated WHERE subqueries, which EXPLAIN
+does without running them; only a key-bound `IN` source can still estimate differently
+([estimator.md §9.3](estimator.md)). A WHERE contradiction (§3.1) still selects and renders a path,
+which is then not executed.
 
 The selected path's natural emission order — storage-key order, or the named index's order for an
 ordered B-tree or ordered-index interval set — is the phase-one visitation order. It therefore

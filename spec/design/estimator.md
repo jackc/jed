@@ -785,10 +785,14 @@ Only target-scan work enters the comparison. Assignment, CHECK, uniqueness/forei
 complete WHERE's selectivity against `N` regardless of path (§7), so that work adds the same amount
 to every candidate and could not change the winner.
 
-Execution plans after folding globally-uncorrelated WHERE subqueries, so a folded value is a
-literal to the estimator, while DML EXPLAIN plans its resolved, unfolded filter, where the subquery
-is opaque. The two can therefore select differently for such a filter; a bound parameter is a
-literal in both (§6.1). This is the existing folding boundary, not a mutation-specific relaxation.
+Execution marks the WHERE's globally-uncorrelated subqueries before it chooses the access path
+([cost.md](cost.md) "Subqueries"), and DML EXPLAIN runs the same marking pass without running any
+subquery, so both inventory the same candidates over the same filter: an unrun subquery is a
+constant GIN / GiST operand, estimates as an unknown value, and adds its body's estimate once
+(`subquery/index_operand_first_use.test`). The one difference left is a key-bound `IN` / `= ANY`
+source: execution has already run it and reads its values as the value list, while EXPLAIN never
+executes a subquery and reads it as an array of unknown values. A filter with such a source can
+still select differently. A bound parameter is a literal in both (§6.1).
 
 **Visitation and error order.** The selected path's natural emission order is the phase-one
 visitation order: table storage-key order for full, PK, PK interval, GIN, and GiST paths, and the

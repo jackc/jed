@@ -1604,6 +1604,9 @@ impl Engine {
     ) -> Result<()> {
         // An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the
         // native stack (cost.md §7f); pushing the right side first keeps left-to-right order.
+        if self.explain_mark_only.get() {
+            return Ok(());
+        }
         let mut stack: Vec<&RExpr> = vec![filter];
         while let Some(e) = stack.pop() {
             match e {

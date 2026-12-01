@@ -2326,6 +2326,9 @@ export class Engine {
   // Non-null only while EXPLAIN ANALYZE executes its inner statement. Execution records exact
   // operator sub-meter snapshots here; ordinary statements pay only this null check.
   private explainActualProfile: Map<string, bigint[]> | null = null;
+  // explainMarkOnly makes the uncorrelated pass mark subqueries without running the key-bound ones,
+  // for DML EXPLAIN (markUncorrelatedForExplain).
+  private explainMarkOnly = false;
   // stmtParams, while a WITH runs its data-modifying parts, holds the statement-wide parameter state
   // those parts type into and bind from (bindPartParams, api.md §5).
   private stmtParams: StmtParams | null = null;
@@ -5092,8 +5095,18 @@ export class Engine {
         }
         return;
       }
+      case "initPlan": {
+        // A marked uncorrelated subquery still runs once in the statement, as an unmarked
+        // uncorrelated one does: the estimate counts it once either way, so DML EXPLAIN and
+        // execution, which plan after marking, show the same total as a plan made before it.
+        add(expr.lhs);
+        const extra = repeatPlanEstimate(this.estimateQueryPlan(expr.slot.plan, ctx).root, 1n);
+        for (let i = 0; i < ESTIMATOR_UNIT_COUNT; i++) {
+          dst.units[i] = saturatingEstimateAdd(dst.units[i]!, extra.units[i]!);
+        }
+        return;
+      }
       case "inValues":
-      case "initPlan":
         add(expr.lhs);
         return;
       case "quantified":
@@ -7037,7 +7050,22 @@ export class Engine {
   ): RExpr | null {
     const scope = Scope.writeTarget(this, table, vw);
     scope.ctes = bindings;
-    return this.resolveWriteFilter(scope, table, vw, where, new ParamTypes());
+    const filter = this.resolveWriteFilter(scope, table, vw, where, new ParamTypes());
+    return filter === null ? null : this.markUncorrelatedForExplain(filter);
+  }
+
+  // markUncorrelatedForExplain runs execution's uncorrelated pass over a DML filter in mark-only mode,
+  // so DML EXPLAIN plans the same filter execution does before it chooses the target's access path
+  // (estimator.md §9.3): each uncorrelated subquery becomes an unrun shared slot, which is a constant
+  // GIN / GiST operand and estimates as an unknown value. Nothing runs: plain EXPLAIN never executes
+  // a subquery, so a key-bound IN source has no values here, while execution has run it.
+  private markUncorrelatedForExplain(filter: RExpr): RExpr {
+    this.explainMarkOnly = true;
+    try {
+      return runSync(this.foldUncorrelatedInFilterSteps(filter, [], EMPTY_CTE_CTX, { value: 0n }));
+    } finally {
+      this.explainMarkOnly = false;
+    }
   }
 
   // renderDmlScan emits the residual Filter (when present) and the target Scan for an UPDATE/DELETE,
@@ -30283,6 +30311,7 @@ export class Engine {
     ctes: CteCtx,
     cost: { value: bigint },
   ): Steps<void> {
+    if (this.explainMarkOnly) return;
     // An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the native
     // stack (cost.md §7f); pushing the right side first keeps left-to-right order.
     const stack: RExpr[] = [filter];

@@ -38,6 +38,9 @@ type engine struct {
 	// explainActual is non-nil only while EXPLAIN ANALYZE executes its inner statement. Execution
 	// records exact operator sub-meter snapshots here; ordinary statements pay only this nil check.
 	explainActual *actualCostProfile
+	// explainMarkOnly makes the uncorrelated pass mark subqueries without running the key-bound
+	// ones, for DML EXPLAIN (markUncorrelatedForExplain).
+	explainMarkOnly bool
 	// attemptInits is the uncorrelated subqueries each open lane attempt ran, innermost attempt last
 	// (grammar.md §26, cost.md §6.1). A discarded attempt clears their results, so the row path that
 	// replaces it runs each one afresh at its own first use; an accepted one hands them to its
