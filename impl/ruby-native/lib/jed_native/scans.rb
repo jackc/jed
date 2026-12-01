@@ -50,7 +50,9 @@ module JedNative
         sequence = reverse ? ordinals.reverse_each : ordinals.each
         sequence.each do |ordinal|
           if lookup
-            charge(stored.dig(:native_primary_metadata, :height) || 1)
+            # A secondary-index hit's table point fetch: its descent's
+            # page_read plus one index_fetch (cost.md §3 "index_fetch").
+            charge((stored.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH)
             charge_scan_payload(stored, [ordinal])
           end
           output << stored[:rows][ordinal]

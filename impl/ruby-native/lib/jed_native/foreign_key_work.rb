@@ -133,7 +133,7 @@ module JedNative
         gathered = []
         keys.each do |key|
           pages, ordinals = fk_probe(child, path, locals, key)
-          pages += ordinals.length * (child.dig(:native_primary_metadata, :height) || 1) if path[:kind] == :secondary
+          pages += ordinals.length * ((child.dig(:native_primary_metadata, :height) || 1) + CostSchedule::INDEX_FETCH) if path[:kind] == :secondary
           charge(pages)
           charge_scan_payload(child, ordinals, locals)
           gathered.concat(ordinals)

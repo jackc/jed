@@ -142,11 +142,13 @@ module JedNative
         value = ArrayValue.new([value], element_type: type[0...-2]) if operator == 'any'
         return [[], :all] if operator == '@>' && value.any?(&:nil?)
         element = type.delete_suffix('[]')
-        converted = value.filter_map do |item|
+        # A boolean FALSE element is a term like any other (filter_map would drop it).
+        converted = []
+        value.each do |item|
           next if item.nil?
           normalized = exact_gin_element(item, element)
           return [[], :all] if normalized.nil? && mode == :all
-          normalized
+          converted << normalized unless normalized.nil?
         end
         value = ArrayValue.new(converted, element_type: element)
         terms = gin_terms(stored, name, position, value)

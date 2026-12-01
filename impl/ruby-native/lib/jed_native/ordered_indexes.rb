@@ -63,7 +63,7 @@ module JedNative
       charge(stored[:native_secondary_metadata][access[:name]][:node_count])
       iterator = Enumerator.new do |output|
         storage_scan_entries(stored, access[:name]).each do |_, ordinal|
-          charge(stored[:native_primary_metadata][:height])
+          charge(stored[:native_primary_metadata][:height] + CostSchedule::INDEX_FETCH)
           charge_scan_payload(stored, [ordinal])
           output << storage_row(stored, ordinal)
         end

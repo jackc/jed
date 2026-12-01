@@ -326,7 +326,7 @@ module JedNative
           pages = rows.zero? ? 0 : [[rows, index[:height]].max, index[:node_count]].min
         end
       end
-      fetches = %i[secondary secondary_interval gin gist].include?(access[:kind]) ? rows * structure[:height] : 0
+      fetches = %i[secondary secondary_interval gin gist].include?(access[:kind]) ? rows * (structure[:height] + CostSchedule::INDEX_FETCH) : 0
       access[:scan_rows] = rows
       access[:scan_cost] = [pages + fetches + rows + work, QueryPlans::MAX_ESTIMATE].min
       access[:output_rows] = [rows, estimate_predicate(count, predicate)].min

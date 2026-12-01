@@ -6,5 +6,7 @@ root = File.expand_path('../../..', __dir__)
 data = TomlRB.load_file(File.join(root, 'spec/cost/schedule.toml'))
 lines = ["# frozen_string_literal: true", "# Generated from spec/cost/schedule.toml; opt-in experiment snapshot.", "module JedNative", "  module MemorySchedule"]
 data.fetch('memory').each { |key, value| lines << "    #{key.upcase} = #{value}" }
+lines.concat(["  end", "", "  # Cost-unit weights (spec/cost/schedule.toml [[unit]]).", "  module CostSchedule"])
+data.fetch('unit').each { |unit| lines << "    #{unit.fetch('id').upcase} = #{unit.fetch('weight')}" }
 lines.concat(["  end", "end", ""])
 File.write(File.join(root, 'impl/ruby-native/lib/jed_native/memory_schedule.rb'), lines.join("\n"))

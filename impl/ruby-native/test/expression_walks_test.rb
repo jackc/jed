@@ -316,6 +316,7 @@ module NativeExpressionWalkTests
     database.execute_script(<<~SQL)
       CREATE TABLE ew_t(id i32 PRIMARY KEY, a i32, b i32);
       INSERT INTO ew_t VALUES(1,1,9),(2,2,2),(3,3,7),(4,4,4),(5,5,5),(6,6,1),(7,7,7),(8,8,8),(9,9,9),(10,0,0);
+      INSERT INTO ew_t SELECT g,100,g FROM generate_series(11,200) AS g;
       CREATE INDEX ew_sum ON ew_t((a+b));
       CREATE TABLE ew_p(id i32 PRIMARY KEY, k i32, gone i32);
       INSERT INTO ew_p SELECT g,g%50,CASE WHEN g%20=0 THEN NULL ELSE 1 END FROM generate_series(1,200) AS g;
@@ -347,21 +348,23 @@ module NativeExpressionWalkTests
     APIS.each do |api|
       queries.each { |sql, params| compare(database, sql, params, api: api) }
       result = compare(database, indexed, api: api)
-      # Existing ddl/expression_index.test is the authority for this fixture,
-      # including the exact16 cost after the expression index is added.
-      assert(result[0, 5] == [:rows, [[1], [3], [5]], ['id'], ['i32'], 16],
+      # Filler rows (a+b > 110) keep the expression index cheaper than a
+      # full scan under index_fetch (cost.md §3); three fetches cost 112.
+      assert(result[0, 5] == [:rows, [[1], [3], [5]], ['id'], ['i32'], 112],
         'expression-index reference values, metadata or cost changed')
       explain = compare(database, 'EXPLAIN SELECT id FROM ew_p WHERE gone IS NULL', api: api)
-      assert(explain[1] == [[0, 'Filter', 'conjuncts=1', 1, 5],
-        [1, 'Scan ew_p', 'Index scan: using ew_live; touched=2', 1, 3]],
+      assert(explain[1] == [[0, 'Filter', 'conjuncts=1', 1, 37],
+        [1, 'Scan ew_p', 'Index scan: using ew_live; touched=2', 1, 35]],
         'partial-index EXPLAIN differs from shared index_partial_explain fixture')
       range = compare(database, 'EXPLAIN SELECT id FROM ew_p WHERE k>40', api: api)
-      assert(range[1] == [[0, 'Filter', 'conjuncts=1', 67, 269],
-        [1, 'Scan ew_p', 'Index bound: using ew_pos; touched=2', 67, 135]],
+      # At the range's one-third selectivity, index_fetch makes the full scan
+      # cheaper than the implied partial index (cost.md §3 "index_fetch").
+      assert(range[1] == [[0, 'Filter', 'conjuncts=1', 67, 468],
+        [1, 'Scan ew_p', 'Full scan; touched=2', 200, 201]],
         'partial-index implication EXPLAIN changed')
       failure = compare(database, 'SELECT id,10/(a-$1) FROM ew_t WHERE id<=3 ORDER BY id', [3], api: api)
       assert(failure[0] == :error && failure[2] == '22012', 'division error fixture did not fail')
-      (1..17).each do |limit|
+      (1..113).each do |limit|
         %i[max_cost lifetime_max_cost].each do |setting|
           compare(database, indexed, api: api, setting: setting, limit: limit)
         end

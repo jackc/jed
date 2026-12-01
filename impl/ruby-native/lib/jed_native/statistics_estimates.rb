@@ -323,7 +323,7 @@ module JedNative
         rows = [rows, required_scan_input(predicate, limit + offset, rows)].min if limit.is_a?(Integer)
       end
       access[:scan_rows] = rows
-      access[:scan_cost] = [QueryPlans::MAX_ESTIMATE, pages + estimate[:entries] + rows * (stored[:native_primary_metadata][:height] + 1)].min
+      access[:scan_cost] = [QueryPlans::MAX_ESTIMATE, pages + estimate[:entries] + rows * (stored[:native_primary_metadata][:height] + 1 + CostSchedule::INDEX_FETCH)].min
       access[:output_rows] = [rows, estimate_predicate(stored[:rows].length, predicate)].min
       access[:pipeline_cost] = [QueryPlans::MAX_ESTIMATE, access[:scan_cost] + rows * expression_work(predicate)].min
       access

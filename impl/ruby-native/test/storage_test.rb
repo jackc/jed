@@ -391,7 +391,10 @@ module RubyStorageTest
     db.execute('rollback')
     assert(db.upgrade_collations == 1)
     assert(db.upgrade_collations == 0)
-    assert(db.execute("select id from t where name = 'Z'").cost == 5)
+    # As collation/collation_upgrade.test: filler rows let the rebuilt index's
+    # point fetch (index_fetch, cost.md §3) beat a full scan.
+    db.execute('insert into t select 1000 + n, null from generate_series(1, 60) as n')
+    assert(db.execute("select id from t where name = 'Z'").cost == 38)
     db.close
     database.close
 

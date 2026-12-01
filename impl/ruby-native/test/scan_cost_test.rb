@@ -151,7 +151,7 @@ module NativeScanCostTests
       intervals = engine.send(:tuple_scan_intervals, table, access)
       pages = intervals.map { |lower, upper| engine.storage_tree_page_count(table, access[:name], lower: lower, upper: upper) }
       assert(pages.length == 2 && pages.all? { |count| count > 1 }, 'intervals must each span multiple pages')
-      lookup = access[:name] ? table[:native_primary_metadata][:height] : 0
+      lookup = access[:name] ? table[:native_primary_metadata][:height] + JedNative::CostSchedule::INDEX_FETCH : 0
       { 0 => 0, 1 => pages.first + lookup, 71 => pages.sum + lookup * 71 }.each do |count, expected|
         engine.instance_variable_set(:@cost, 0)
         input = engine.send(:execute_interval_access, table, predicate, access)
