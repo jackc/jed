@@ -63,6 +63,14 @@ folding like the planner and comparing `R` values with the corpus tolerance) and
 integrity walk follows the catalog tree. Interchange, simulation-sweep and benchmark adapters are
 repinned to the new inventory; no benchmark was run.
 
+The four-core matrices then ran: file interchange 2,943/2,943 phases, the generated sweep against
+Go with 0 transcript differences, encrypted SQL 81,252 records with 0 failures, and exact query
+memory with 252,468 measurements. The one open difference is a grouping-key initplan
+(`GROUP BY (SELECT 1)`, 3 measurements). Swift folds it once, as cost.md requires. Go and Rust
+leave it unfolded and run it once per row, so they keep the row path. That needs a spec or
+supported-core decision, not a Swift change. The encrypted and query-memory adapters now build the
+Go peer with its `jedtooling` tag.
+
 Results are recorded in [VERIFICATION.md](VERIFICATION.md).
 
 ## Authorized v53 refresh (2026-11-13, complete)

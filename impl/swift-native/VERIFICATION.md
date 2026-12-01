@@ -2,33 +2,57 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-The refresh targets supported-core revision `cc38ecbc0a754477f5c62777b5366dd8964d1069`:
-format **v56**, **779 SQL files**, **123 database fixtures**, **20 saved simulations**,
-22 generated profiles and 32 process scenarios. The pinned input fingerprint is
-`c53b785fa88e49c4c89aa012c6c5476c5a2f8f39118b03a84a43074ad1e06732`. Linux x86-64,
-Swift 6.4.2, debug XCTest actors. Swift remains opt-in and experimental; Apple platforms
-remain unverified. No benchmark was run and no new performance is claimed.
+The refresh targets supported-core revision `e78b0983ff37e7e4c56595620b52ddd4b0e85c4a` (master
+`cc38ecbc0` plus the commit pinning BETWEEN's conjunct order and aggregate subject): format **v56**,
+**781 SQL files**, **123 database fixtures**, **20 saved simulations**, 22 generated profiles and
+32 process scenarios. The pinned input fingerprint is
+`8df0c9319231ebecbea83bd914a311ae7ba5583cc0024f0711d143b125c2aa75`. Linux x86-64, Swift 6.4.2,
+debug XCTest actors (final actor `7be76381bfb4671a12f5e02d990be1587139fc6911d2adf12e8e18d209deae02`,
+resources `af92093a…`). Swift remains opt-in and experimental; Apple platforms remain unverified.
+No benchmark was run and no new performance is claimed.
 
 ### V56 acceptance run
 
 | Gate | Result |
 |---|---|
 | SQL corpus before the engine change (snapshot regenerated at `6b2ffb613`, auto mode) | 688/779 files passing; 66 files with failures (394 of 22,111 executed records); 25 files adapter-blocked (v53 reader against v56 fixtures). |
-| SQL corpus after (`--all-sql`, auto mode) | **779/779 files**, **22,504 records**, 40,431 cells, 2,338 cost / 1,182 name / 117 type assertions, **0 failures**, 0 blocked. |
-| SQL corpus after (`--all-sql --sql-mode disk`) | **690/690 selected files** (89 corpus-declared `# skip: disk` / concurrency exclusions), **20,311 records**, 39,284 cells, **0 failures**. |
-| Native/API suite (`swift-native:test`) | **560 tests**, 0 failures (the keyed-gather unit test re-pinned for `index_fetch` and rerun) — including the byte-exact golden, catalog-tree rebuild, from-scratch image stream, integrity-fixture and backup tests over all 123 fixtures. |
-| Saved recovery simulations (`swift-native:sim:regress`) | **20/20 traces** pass (each replayed twice by the native simulator), 188 independently checked Swift images; simulator actor `bc907ba2…` for the first run, rerun on the final source. |
-| File interchange (`swift-native:interop`, Swift ↔ Rust/Go/TS, both writer orders, byte comparisons) | Full matrix: **2,919/2,943 phases**; the 24 failing phases were all `generated_table`, where the harness's self-update assigned the generated column (`428C9`, correct per generated-columns.md §3.2). With the harness fixed to skip generated columns, those **24/24 phases** pass (`--filter generated_table`, same actors), so **2,943/2,943** phases have passed on this source. Peers built offline from cached deps; `impl/ts/node_modules` was a temporary symlink to the main checkout's. |
-| Generated simulation sweep against pinned Go (`swift-native:sim:sweep --seeds 1..3 --cores go`) | **66 traces** (22 profiles × seeds 1–3), Swift and Go 66/66 pass, **57 transcript comparisons** with **0 differences** (the transcripts carry each crash/backup image's hash, so the files are byte-identical), **2,642 independently checked Swift images**; the shared driver's 9 per-core-fault exemptions (corruption, resource, spill) remain. `stabilization-1`, the trace that pins re-reading a committed single-leaf root still referencing an overflow chain, is transcript-identical to Go. |
-| Spec/adapter checks | `swift-native:codegen --check` passes; `swift-native:interop --check-adapter` passes with 123 applicability entries and 2,943 required phases. |
+| SQL corpus after (`--all-sql`, auto mode, final actor) | **781/781 files**, **22,541 records**, 40,514 cells, 2,357 cost / 1,182 name / 117 type assertions, **0 failures**, 0 blocked. |
+| SQL corpus after (`--all-sql --sql-mode disk`, final actor) | **692/692 selected files** (89 corpus-declared `# skip: disk` / concurrency exclusions), **20,348 records**, 39,367 cells, **0 failures**. |
+| BETWEEN files (`expr/between_conjunct_order{,_explain}.test`) | Both pass in auto and disk modes (37 records, 19 cost assertions each run). Before the aggregate-subject fix, the coordinator's 45 pinned probes failed 3 records (the HAVING `count(*) BETWEEN 2 AND 20` record, 600 units low); after it, all 45 pass. |
+| Native/API suite (`swift-native:test`, final actor) | **560 tests**, 0 failures — including the byte-exact golden, catalog-tree rebuild, from-scratch image stream, integrity-fixture and backup tests over all 123 fixtures. |
+| Saved recovery simulations (`swift-native:sim:regress`, `cc38ecbc0` source) | **20/20 traces** pass (each replayed twice by the native simulator), 188 independently checked Swift images. |
+| File interchange (`swift-native:interop`, Swift ↔ Rust/Go/TS, both writer orders, byte comparisons, `cc38ecbc0` actor) | Full matrix: **2,919/2,943 phases**; the 24 failing phases were all `generated_table`, where the harness's self-update assigned the generated column (`428C9`, correct per generated-columns.md §3.2). With the harness fixed to skip generated columns, those **24/24 phases** pass (`--filter generated_table`, same actors), so **2,943/2,943** phases have passed on this source. Peers built offline from cached deps; `impl/ts/node_modules` was a temporary symlink to the main checkout's. |
+| Generated simulation sweep against pinned Go (`swift-native:sim:sweep --seeds 1..3 --cores go`, `cc38ecbc0` actor) | **66 traces** (22 profiles × seeds 1–3), Swift and Go 66/66 pass, **57 transcript comparisons** with **0 differences** (the transcripts carry each crash/backup image's hash, so the files are byte-identical), **2,642 independently checked Swift images**; the shared driver's 9 per-core-fault exemptions (corruption, resource, spill) remain. `stabilization-1`, the trace that pins re-reading a committed single-leaf root still referencing an overflow chain, is transcript-identical to Go. |
+| Encrypted SQL (`swift-native:encrypted`, four cores, final actor) | **81,252 records** (20,313 per core; 691 files each, 90 encrypted-mode/disk skips), **0 failures**; the four cost transcripts are byte-identical. A first run on the `cc38ecbc0` actor (81,104 records) also had 0 failures, after the Go peer was built with its `jedtooling` tag (the adapter had been calling `go run ./cmd/conformance` without it). The per-record peak ledgers this gate does not compare differ only for the four `# fixture:` files, Swift = Rust against Go = TS: Rust opens a fixture from an in-memory image (`Database::from_image`), Go from a temp-file copy, and TS matches Go. |
+| Exact query memory (`swift-native:query-memory`, memory/disk/disk-spill × four cores, final actor) | **252,468 measurements**, **3 differences**: all `aggregates/group_by_expr.test` record 24 (`SELECT count(*) FROM t GROUP BY (SELECT 1)`). Swift 160/224/224 bytes against Rust = Go = TS 896/1440/384. See "Open cross-core difference" below. |
+| Spec/adapter checks | `swift-native:codegen --check` passes at `e78b0983f`; `swift-native:interop --check-adapter` passes with 123 applicability entries and 2,943 required phases. |
+
+The interchange matrix, the sweep and the saved simulations ran on the `cc38ecbc0` actor. The only
+later engine change, the aggregate BETWEEN occurrence, is in planning and writes no different
+bytes.
+
+### Open cross-core difference: a grouping-key initplan
+
+`GROUP BY (SELECT 1)` (and `GROUP BY a + (SELECT 1)`): Swift folds the uncorrelated subquery once
+before the scan, as cost.md §"Subqueries" requires ("executed exactly once, at plan setup, and
+folded"). A folded constant is discard-safe (cost.md §6.1), so the key admits the columnar lane.
+Go and Rust fold initplans in the WHERE, HAVING, aggregate operands, projections and SRF
+arguments, but not in grouping-key expressions (`foldUncorrelatedInSelectAt` /
+`fold_uncorrelated_in_select`); TS's peaks match theirs. The key's subquery is then still present at execution, which keeps
+the row path (the query-memory difference above). A scratch probe on Go also shows it re-executed
+per input row: 5 rows cost Go 22 / Swift 13, 10 rows cost Go 42 / Swift 23, so 2 units per row
+against one fold. No corpus record pins that cost. Making only Swift's lane admission skip key
+initplans was tried and reverted: the row path then held the folded result (64 bytes over Go), and
+matching Go fully would mean per-row execution, which the spec forbids. The spec or the supported
+cores need to decide this; Swift keeps the spec's behavior.
 
 ### Not rerun in this refresh
 
-The four-core query-memory, page-service SQL, mixed-process and threaded-stress matrices, the
-Rust/TS generated-simulation comparison, the integrity CLI matrix, the PostgreSQL oracle probes and the
-release-configuration native run recorded for v53 below were not repeated. Their v53 results do
-not certify this source. The process and simulation inventories (32 scenarios, 20 traces) and
-the adapters are repinned so that they can be.
+The page-service SQL, mixed-process and threaded-stress matrices, the Rust/TS generated-simulation
+comparison, the integrity CLI matrix, the PostgreSQL oracle probes and the release-configuration
+native run recorded for v53 below were not repeated. Their v53 results do not certify this
+source. The process and simulation inventories (32 scenarios, 20 traces) and the adapters are
+repinned so that they can be.
 
 ## Authorized v53 refresh (2026-11-13, complete)
 
