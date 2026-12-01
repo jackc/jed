@@ -9,8 +9,9 @@ internal sealed partial class StorageLeaf
     internal readonly struct NumericColumn
     {
         private readonly StorageLeaf leaf;
-        private readonly ReadOnlyMemory<byte> bitmap, data;
+        private readonly ReadOnlyMemory<byte> bitmap, data, exceptions;
         private readonly int width, stride, keyOffset;
+        private readonly byte kind;
         private readonly ulong baseValue;
 
         internal NumericColumn(StorageLeaf leaf, int column)
@@ -25,11 +26,17 @@ internal sealed partial class StorageLeaf
             bitmap = region.Slice(1, bitmapLength);
             var start = 1 + bitmapLength;
             stride = width;
-            if (region.Span[0] == 1)
+            kind = region.Span[0];
+            if (kind is 1 or 6)
             {
                 baseValue = Read(region.Span.Slice(start, width));
                 stride = region.Span[start + width];
                 start += width + 1;
+            }
+            if (kind == 6)
+            {
+                exceptions = region.Slice(start + 1, region.Span[start] * (2 + width));
+                start += 1 + exceptions.Length;
             }
             data = region[start..];
         }
@@ -46,6 +53,16 @@ internal sealed partial class StorageLeaf
                 bits = Read(destination); return true;
             }
             if ((bitmap.Span[row / 8] & (0x80 >> (row % 8))) != 0) { bits = 0; return false; }
+            if (kind == 6)
+            {
+                var list = exceptions.Span; var count = list.Length / (2 + width);
+                for (var k = 0; k < count; k++)
+                {
+                    var exceptionRow = BinaryPrimitives.ReadUInt16BigEndian(list[(k * 2)..]);
+                    if (exceptionRow == row) { bits = Read(list.Slice(count * 2 + k * width, width)); return true; }
+                    if (exceptionRow > row) break;
+                }
+            }
             bits = baseValue + Read(data.Span.Slice(row * stride, stride));
             return true;
         }

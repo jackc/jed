@@ -125,15 +125,12 @@ internal sealed partial class StorageLeaf
         var descriptor = schema.Columns[column];
         var region = Region(column); var bytes = region.Span;
         if (descriptor.KeyOffset >= 0) return Key(row).AsMemory(descriptor.KeyOffset, descriptor.Width);
-        if (bytes[0] is 0 or 1 && descriptor.Width > 0)
+        if (descriptor.Width > 0)
         {
             var bitmap = (Count + 7) / 8;
             if ((bytes[1 + row / 8] & (0x80 >> (row % 8))) != 0) return null;
             if (bytes[0] == 0) return region.Slice(1 + bitmap + row * descriptor.Width, descriptor.Width);
-            var value = ReadUnsigned(bytes.Slice(1 + bitmap, descriptor.Width));
-            var offsetWidth = bytes[1 + bitmap + descriptor.Width];
-            value += ReadUnsigned(bytes.Slice(2 + bitmap + descriptor.Width + row * offsetWidth, offsetWidth));
-            return WriteUnsigned(value, descriptor.Width);
+            return WriteUnsigned(OffsetValue(bytes, Count, descriptor.Width, row), descriptor.Width);
         }
         if (bytes[0] == 0)
         {
@@ -205,9 +202,7 @@ internal sealed partial class StorageLeaf
                     values[column] = StoredValues.FromLeafBytes(bytes.Slice(1 + bitmap + row * descriptor.Width, descriptor.Width), spec);
                     continue;
                 }
-                var value = ReadUnsigned(bytes.Slice(1 + bitmap, descriptor.Width));
-                var offsetWidth = bytes[1 + bitmap + descriptor.Width];
-                value += ReadUnsigned(bytes.Slice(2 + bitmap + descriptor.Width + row * offsetWidth, offsetWidth));
+                var value = OffsetValue(bytes, Count, descriptor.Width, row);
                 for (var i = destination.Length - 1; i >= 0; i--) { destination[i] = unchecked((byte)value); value >>= 8; }
             }
             values[column] = StoredValues.FromLeafBytes(destination, spec);
@@ -243,6 +238,7 @@ internal sealed partial class StorageLeaf
         }
         if (bytes.IsEmpty) throw StorageFormat.Corrupt("missing column region");
         var kind = bytes[0];
+        if (descriptor.Width > 0 && kind == 6) { ValidateExceptionRegion(bytes, descriptor); return; }
         if (descriptor.Width > 0 && kind is 0 or 1)
         {
             var bitmap = (Count + 7) / 8;
@@ -358,25 +354,16 @@ internal sealed partial class StorageLeaf
             return 0;
         }
         if (descriptor.Width == 0) return MeasureVariableRegion(descriptor, rows, column);
-        var minimum = ulong.MaxValue; ulong maximum = 0; var any = false;
+        var extremes = descriptor.Integer ? new IntegerExtremes() : null;
         for (var i = 0; i < rows.Count; i++)
         {
             var row = rows[i];
             if (row.Cells[column] is not { } value) continue;
             if (value.Length != descriptor.Width) throw new ArgumentException("wrong fixed cell width");
-            if (descriptor.Integer)
-            {
-                var number = ReadUnsigned(value);
-                minimum = Math.Min(minimum, number); maximum = Math.Max(maximum, number); any = true;
-            }
+            extremes?.Add(ReadUnsigned(value));
         }
-        var plain = 1L + (rows.Count + 7L) / 8 + (long)rows.Count * descriptor.Width;
-        if (!descriptor.Integer) return plain;
-        if (!any) minimum = maximum = 0;
-        var range = maximum - minimum;
-        var width = range == 0 ? 0 : range <= byte.MaxValue ? 1 : range <= ushort.MaxValue ? 2 : range <= uint.MaxValue ? 4 : 8;
-        if (width >= descriptor.Width || (long)rows.Count * (descriptor.Width - width) <= descriptor.Width + 1) return plain;
-        return 2L + (rows.Count + 7L) / 8 + descriptor.Width + (long)rows.Count * width;
+        if (extremes is null) return 1L + (rows.Count + 7L) / 8 + (long)rows.Count * descriptor.Width;
+        return extremes.Choose(rows.Count, descriptor.Width).Size(rows.Count, descriptor.Width);
     }
 
     private static long MeasureVariableRegion(StorageColumn descriptor, IReadOnlyList<StorageRecord> rows, int column)
@@ -483,33 +470,9 @@ internal sealed partial class StorageLeaf
         using var plain = new MemoryStream(); plain.WriteByte(0);
         if (descriptor.Width > 0)
         {
-            var bitmap = new byte[(rows.Count + 7) / 8];
-            for (var i = 0; i < rows.Count; i++) if (rows[i].Cells[column] is null) bitmap[i / 8] |= (byte)(0x80 >> (i % 8));
-            plain.Write(bitmap);
-            var minimum = ulong.MaxValue; ulong maximum = 0; var any = false;
-            foreach (var row in rows)
-            {
-                var value = row.Cells[column];
-                if (value is null) plain.Write(new byte[descriptor.Width]);
-                else
-                {
-                    if (value.Length != descriptor.Width) throw new ArgumentException("wrong fixed cell width");
-                    plain.Write(value);
-                    if (descriptor.Integer)
-                    {
-                        var number = ReadUnsigned(value); minimum = Math.Min(minimum, number); maximum = Math.Max(maximum, number); any = true;
-                    }
-                }
-            }
-            if (!descriptor.Integer) return plain.ToArray();
-            if (!any) minimum = maximum = 0;
-            var range = maximum - minimum;
-            var width = range == 0 ? 0 : range <= byte.MaxValue ? 1 : range <= ushort.MaxValue ? 2 : range <= uint.MaxValue ? 4 : 8;
-            if (width >= descriptor.Width || (long)rows.Count * (descriptor.Width - width) <= descriptor.Width + 1) return plain.ToArray();
-            using var compact = new MemoryStream(); compact.WriteByte(1); compact.Write(bitmap);
-            compact.Write(WriteUnsigned(minimum, descriptor.Width)); compact.WriteByte((byte)width);
-            foreach (var row in rows) compact.Write(WriteUnsigned(row.Cells[column] is { } value ? ReadUnsigned(value) - minimum : 0, width));
-            return compact.ToArray();
+            var cells = new byte[]?[rows.Count];
+            for (var i = 0; i < cells.Length; i++) cells[i] = rows[i].Cells[column];
+            return EncodeFixedRegion(descriptor, cells);
         }
         var total = 0;
         foreach (var row in rows)
@@ -649,6 +612,115 @@ internal sealed partial class StorageLeaf
     {
         ulong result = 0;
         for (var i = start; i < start + count; i++) result = (result << 1) | (uint)((bytes[i / 8] >> (7 - i % 8)) & 1);
+        return result;
+    }
+
+    // Kind 1 and kind 6 share the base and offset width; kind 6 then lists its
+    // exception rows and their whole value bodies before the offsets.
+    private static ulong OffsetValue(ReadOnlySpan<byte> region, int count, int width, int row)
+    {
+        var at = 1 + (count + 7) / 8;
+        var baseValue = ReadUnsigned(region.Slice(at, width));
+        var offsetWidth = region[at + width];
+        at += width + 1;
+        if (region[0] == 6)
+        {
+            int exceptions = region[at++];
+            for (var k = 0; k < exceptions; k++)
+            {
+                var exceptionRow = U16(region, at + k * 2);
+                if (exceptionRow == row) return ReadUnsigned(region.Slice(at + exceptions * 2 + k * width, width));
+                if (exceptionRow > row) break;
+            }
+            at += exceptions * (2 + width);
+        }
+        return baseValue + ReadUnsigned(region.Slice(at + row * offsetWidth, offsetWidth));
+    }
+
+    private void ValidateExceptionRegion(ReadOnlySpan<byte> bytes, StorageColumn descriptor)
+    {
+        var width = descriptor.Width;
+        if (!descriptor.Integer || width > 8) throw StorageFormat.Corrupt("offset encoding on noninteger column");
+        var bitmap = (Count + 7) / 8;
+        Need(bytes, 1, bitmap);
+        if (Count % 8 != 0 && (bytes[bitmap] & ((1 << (8 - Count % 8)) - 1)) != 0) throw StorageFormat.Corrupt("nonzero bitmap padding");
+        var at = 1 + bitmap;
+        Need(bytes, at, width + 2);
+        var baseValue = ReadUnsigned(bytes.Slice(at, width)); int offsetWidth = bytes[at + width]; int exceptions = bytes[at + width + 1];
+        at += width + 2;
+        if (offsetWidth is not (0 or 1 or 2 or 4) || offsetWidth >= width) throw StorageFormat.Corrupt("invalid integer offset width");
+        if (exceptions is < 1 or > 16) throw StorageFormat.Corrupt("invalid exception count");
+        if ((long)at + exceptions * (2L + width) + (long)offsetWidth * Count != bytes.Length) throw StorageFormat.Corrupt("invalid fixed region size");
+        var offsets = at + exceptions * (2 + width);
+        var prior = -1; var listed = new bool[Count];
+        for (var k = 0; k < exceptions; k++)
+        {
+            var row = U16(bytes, at + k * 2);
+            if (row <= prior || row >= Count) throw StorageFormat.Corrupt("invalid exception row");
+            if ((bytes[1 + row / 8] & (0x80 >> (row % 8))) != 0) throw StorageFormat.Corrupt("NULL exception row");
+            prior = row; listed[row] = true;
+        }
+        for (var row = 0; row < Count; row++)
+        {
+            var cell = bytes.Slice(offsets + row * offsetWidth, offsetWidth);
+            if (listed[row] || (bytes[1 + row / 8] & (0x80 >> (row % 8))) != 0)
+            {
+                if (!StorageFormat.IsZero(cell)) throw StorageFormat.Corrupt("nonzero exception or NULL offset");
+            }
+            else if (ReadUnsigned(cell) > Maximum(width) - baseValue) throw StorageFormat.Corrupt("integer offset overflow");
+        }
+    }
+
+    // The canonical fixed-width region for these cells (null = SQL NULL), shared
+    // by whole-leaf encoding and the in-place fixed overwrite.
+    private static byte[] EncodeFixedRegion(StorageColumn descriptor, byte[]?[] cells)
+    {
+        var width = descriptor.Width; var count = cells.Length;
+        var bitmap = new byte[(count + 7) / 8];
+        for (var i = 0; i < count; i++)
+        {
+            if (cells[i] is not { } value) { bitmap[i / 8] |= (byte)(0x80 >> (i % 8)); continue; }
+            if (value.Length != width) throw new ArgumentException("wrong fixed cell width");
+        }
+        var layout = new IntegerLayout(0, 0, width, 0);
+        if (descriptor.Integer)
+        {
+            var extremes = new IntegerExtremes();
+            foreach (var value in cells) if (value is not null) extremes.Add(ReadUnsigned(value));
+            layout = extremes.Choose(count, width);
+        }
+        var result = new byte[layout.Size(count, width)]; result[0] = layout.Kind;
+        bitmap.CopyTo(result, 1);
+        var at = 1 + bitmap.Length;
+        if (layout.Kind == 0)
+        {
+            for (var i = 0; i < count; i++) cells[i]?.CopyTo(result, at + i * width);
+            return result;
+        }
+        WriteUnsigned(layout.Base, width).CopyTo(result, at);
+        result[at + width] = (byte)layout.OffsetWidth;
+        at += width + 1;
+        if (layout.Kind == 6)
+        {
+            result[at++] = (byte)layout.Exceptions;
+            var k = 0;
+            for (var i = 0; i < count; i++)
+            {
+                if (cells[i] is not { } value || !layout.Excepts(ReadUnsigned(value))) continue;
+                result[at + k * 2] = (byte)(i >> 8); result[at + k * 2 + 1] = (byte)i;
+                value.CopyTo(result, at + layout.Exceptions * 2 + k * width);
+                k++;
+            }
+            if (k != layout.Exceptions) throw new InvalidOperationException("exception count mismatch");
+            at += layout.Exceptions * (2 + width);
+        }
+        for (var i = 0; i < count; i++)
+        {
+            if (cells[i] is not { } value) continue;
+            var number = ReadUnsigned(value);
+            if (layout.Excepts(number)) continue;
+            WriteUnsigned(number - layout.Base, layout.OffsetWidth).CopyTo(result, at + i * layout.OffsetWidth);
+        }
         return result;
     }
 }

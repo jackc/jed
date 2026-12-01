@@ -9,8 +9,8 @@ internal sealed partial class StorageLeaf
 
     // Keep the leaf packed when an overwrite changes only fixed-width cells.
     // The untouched variable regions (including external pointers) are copied
-    // verbatim; integer regions are recoded by the same canonical minimum/range
-    // rule as EncodeRegion. Each result owns fresh bytes, so an older tree and
+    // verbatim; fixed regions are recoded by the same canonical kind 0/1/6
+    // choice as EncodeRegion. Each result owns fresh bytes, so an older tree and
     // every cursor over it remain immutable.
     internal StorageLeaf? ReplaceFixed(int row, StorageRecord replacement, bool encrypted)
     {
@@ -47,59 +47,10 @@ internal sealed partial class StorageLeaf
 
     private byte[] EncodeFixedReplacement(int edited, int column, byte[]? replacement)
     {
-        var descriptor = schema.Columns[column]; var width = descriptor.Width;
-        if (replacement is not null && replacement.Length != width) throw new ArgumentException("wrong fixed cell width");
-        var source = Region(column).Span;
-        var bitmap = (Count + 7) / 8;
-        var stride = source[0] == 0 ? width : source[1 + bitmap + width];
-        var start = source[0] == 0 ? 1 + bitmap : 2 + bitmap + width;
-        var baseValue = source[0] == 0 ? 0 : ReadUnsigned(source.Slice(1 + bitmap, width));
-        ulong minimum = ulong.MaxValue, maximum = 0; var any = false;
-        if (descriptor.Integer)
-        {
-            for (var i = 0; i < Count; i++)
-            {
-                if (i == edited ? replacement is null : (source[1 + i / 8] & (0x80 >> (i % 8))) != 0) continue;
-                var value = i == edited ? ReadUnsigned(replacement!) : baseValue + ReadUnsigned(source.Slice(start + i * stride, stride));
-                minimum = Math.Min(minimum, value); maximum = Math.Max(maximum, value); any = true;
-            }
-        }
-        if (!any) minimum = maximum = 0;
-        var range = maximum - minimum;
-        var compactWidth = range == 0 ? 0 : range <= byte.MaxValue ? 1 : range <= ushort.MaxValue ? 2 : range <= uint.MaxValue ? 4 : 8;
-        var compact = descriptor.Integer && compactWidth < width && (long)Count * (width - compactWidth) > width + 1;
-        var targetStride = compact ? compactWidth : width;
-        var targetStart = 1 + bitmap + (compact ? width + 1 : 0);
-        var result = new byte[targetStart + Count * targetStride]; result[0] = compact ? (byte)1 : (byte)0;
-        source.Slice(1, bitmap).CopyTo(result.AsSpan(1));
-        var mask = (byte)(0x80 >> (edited % 8));
-        if (replacement is null) result[1 + edited / 8] |= mask;
-        else result[1 + edited / 8] &= unchecked((byte)~mask);
-        if (compact)
-        {
-            PutUnsigned(result.AsSpan(1 + bitmap, width), minimum);
-            result[1 + bitmap + width] = (byte)compactWidth;
-        }
-        for (var i = 0; i < Count; i++)
-        {
-            if ((result[1 + i / 8] & (0x80 >> (i % 8))) != 0) continue;
-            var target = result.AsSpan(targetStart + i * targetStride, targetStride);
-            if (!descriptor.Integer)
-            {
-                if (i == edited) replacement!.AsSpan().CopyTo(target);
-                else source.Slice(start + i * stride, stride).CopyTo(target);
-            }
-            else
-            {
-                var value = i == edited ? ReadUnsigned(replacement!) : baseValue + ReadUnsigned(source.Slice(start + i * stride, stride));
-                PutUnsigned(target, compact ? value - minimum : value);
-            }
-        }
-        return result;
-    }
-
-    private static void PutUnsigned(Span<byte> destination, ulong value)
-    {
-        for (var i = destination.Length - 1; i >= 0; i--) { destination[i] = unchecked((byte)value); value >>= 8; }
+        var descriptor = schema.Columns[column];
+        if (replacement is not null && replacement.Length != descriptor.Width) throw new ArgumentException("wrong fixed cell width");
+        var cells = new byte[]?[Count];
+        for (var i = 0; i < Count; i++) cells[i] = i == edited ? replacement : Cell(i, column)?.ToArray();
+        return EncodeFixedRegion(descriptor, cells);
     }
 }
