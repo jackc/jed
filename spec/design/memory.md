@@ -334,7 +334,9 @@ contract, because it decides what a statement reserves:
   set that is either `()` (whole-table) or a single integer key, with no
   `GROUPING()`. The key is a bare integer column, or one grouping expression whose
   resolved type is an integer and that is on the safe-to-discard allowlist
-  ([cost.md](cost.md) §6.1) (`GROUP BY amount / 1000`). Every aggregate is one of
+  ([cost.md](cost.md) §6.1) (`GROUP BY amount / 1000`). The choice is made after the
+  plan-setup fold (cost.md "Subqueries"), so an uncorrelated subquery key such as
+  `GROUP BY (SELECT 1)` is a constant integer key and takes the lane. Every aggregate is one of
   `count(*)`, `count`, `sum`, `avg`, `min`, `max` (`sum`/`avg` over an integer,
   decimal, or float) over a bare column or over an expression on the allowlist, with
   no `DISTINCT`, `FILTER`, or in-aggregate `ORDER BY`; no window or `DISTINCT`. A

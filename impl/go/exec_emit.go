@@ -1615,22 +1615,77 @@ func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes
 			return err
 		}
 	}
+	// Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in it
+	// runs once at plan setup (cost.md "Subqueries", which also fixes this order): a GROUP BY /
+	// ORDER BY / window key, an aggregate's FILTER or direct argument, and a window function's
+	// arguments included.
+	for _, ge := range sp.groupExprs {
+		if err := db.foldUncorrelatedInRExpr(ge, bound, ctes, cost); err != nil {
+			return err
+		}
+	}
 	for i := range sp.aggSpecs {
-		if sp.aggSpecs[i].operand != nil {
-			if err := db.foldUncorrelatedInRExpr(sp.aggSpecs[i].operand, bound, ctes, cost); err != nil {
+		s := &sp.aggSpecs[i]
+		if s.operand != nil {
+			if err := db.foldUncorrelatedInRExpr(s.operand, bound, ctes, cost); err != nil {
 				return err
 			}
 		}
-		if o := sp.aggSpecs[i].order; o != nil {
+		if s.filter != nil {
+			if err := db.foldUncorrelatedInRExpr(s.filter, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
+		if o := s.order; o != nil {
 			for _, k := range o.keys {
 				if err := db.foldUncorrelatedInRExpr(k, bound, ctes, cost); err != nil {
 					return err
 				}
 			}
 		}
+		if s.osaFrac != nil {
+			if err := db.foldUncorrelatedInRExpr(s.osaFrac, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
+		if h := s.hypo; h != nil {
+			for _, e := range h.args {
+				if err := db.foldUncorrelatedInRExpr(e, bound, ctes, cost); err != nil {
+					return err
+				}
+			}
+			for _, e := range h.keys {
+				if err := db.foldUncorrelatedInRExpr(e, bound, ctes, cost); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, wk := range sp.windowKeys {
+		if err := db.foldUncorrelatedInRExpr(wk, bound, ctes, cost); err != nil {
+			return err
+		}
+	}
+	for i := range sp.windowSpecs {
+		w := &sp.windowSpecs[i]
+		for _, a := range w.args {
+			if err := db.foldUncorrelatedInRExpr(a, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
+		if w.filter != nil {
+			if err := db.foldUncorrelatedInRExpr(w.filter, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
 	}
 	for _, p := range sp.projections {
 		if err := db.foldUncorrelatedInRExpr(p, bound, ctes, cost); err != nil {
+			return err
+		}
+	}
+	for _, oe := range sp.orderExprs {
+		if err := db.foldUncorrelatedInRExpr(oe, bound, ctes, cost); err != nil {
 			return err
 		}
 	}

@@ -1608,18 +1608,50 @@ impl Engine {
         if let Some(h) = &mut sp.having {
             self.fold_uncorrelated_in_rexpr(h, bound, ctes, cost)?;
         }
+        // Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in
+        // it runs once at plan setup (cost.md "Subqueries", which also fixes this order): a
+        // GROUP BY / ORDER BY / window key, an aggregate's FILTER or direct argument, and a window
+        // function's arguments included.
+        for ge in &mut sp.group_exprs {
+            self.fold_uncorrelated_in_rexpr(ge, bound, ctes, cost)?;
+        }
         for s in &mut sp.agg_specs {
             if let Some(op) = &mut s.operand {
                 self.fold_uncorrelated_in_rexpr(op, bound, ctes, cost)?;
+            }
+            if let Some(f) = &mut s.filter {
+                self.fold_uncorrelated_in_rexpr(f, bound, ctes, cost)?;
             }
             if let Some(order) = &mut s.order {
                 for k in &mut order.keys {
                     self.fold_uncorrelated_in_rexpr(k, bound, ctes, cost)?;
                 }
             }
+            if let Some(frac) = s.osa.as_mut().and_then(|o| o.frac.as_mut()) {
+                self.fold_uncorrelated_in_rexpr(frac, bound, ctes, cost)?;
+            }
+            if let Some(hypo) = &mut s.hypo {
+                for e in hypo.args.iter_mut().chain(hypo.keys.iter_mut()) {
+                    self.fold_uncorrelated_in_rexpr(e, bound, ctes, cost)?;
+                }
+            }
+        }
+        for wk in &mut sp.window_keys {
+            self.fold_uncorrelated_in_rexpr(wk, bound, ctes, cost)?;
+        }
+        for w in &mut sp.window_specs {
+            for a in &mut w.args {
+                self.fold_uncorrelated_in_rexpr(a, bound, ctes, cost)?;
+            }
+            if let Some(f) = &mut w.filter {
+                self.fold_uncorrelated_in_rexpr(f, bound, ctes, cost)?;
+            }
         }
         for p in &mut sp.projections {
             self.fold_uncorrelated_in_rexpr(p, bound, ctes, cost)?;
+        }
+        for oe in &mut sp.order_exprs {
+            self.fold_uncorrelated_in_rexpr(oe, bound, ctes, cost)?;
         }
         // A set-returning relation's arguments may themselves contain an (uncorrelated) subquery
         // to fold once before the generator runs (functions.md §10).

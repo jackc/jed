@@ -1776,6 +1776,19 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
   A globally-uncorrelated subquery is folded once **even when it is nested inside a correlated
   one** (its value never changes), so it too is counted once.
 
+  The fold reaches **every expression the query evaluates**: join `ON`, `WHERE`, `HAVING`, the
+  select list, a `GROUP BY` key, an `ORDER BY` key, a window `PARTITION BY` / `ORDER BY` key, a
+  window function's arguments and `FILTER`, an aggregate's operand, `FILTER`, in-aggregate
+  `ORDER BY` keys, ordered-set fraction and hypothetical-set direct arguments and keys, and a
+  set-returning function's arguments. So `GROUP BY (SELECT 1)` costs its subquery once and groups
+  by a constant leaf key, exactly as `WHERE k = (SELECT 1)` does (PostgreSQL makes each an
+  initplan). The fold visits them in this order: `ON`, `WHERE`, `HAVING`, `GROUP BY` keys,
+  aggregates, window keys, window functions, select list, `ORDER BY` keys, set-returning
+  arguments — which fixes the cost accrued if a ceiling trips or a subquery raises partway through.
+  Two written copies of one subquery are two subqueries and fold twice, unless the second resolves
+  to the first by structural match (a `HAVING` or select-list expression matching a `GROUP BY` key
+  reads the group value — aggregates.md §15). Corpus: `subquery/fold_clauses.test`.
+
 - **Correlated** — re-executed once **per outer row** that reaches its expression node, reading
   the enclosing-row values its plan references. Each execution adds that execution's full
   operand cost (which can vary per outer row, since the correlated values filter the inner scan

@@ -30335,14 +30335,35 @@ export class Engine {
     refreshPushdownResiduals(sp);
     if (sp.having !== null)
       sp.having = yield* this.foldUncorrelatedInRExprSteps(sp.having, bound, ctes, cost);
+    // Every expression the query evaluates is folded, so an uncorrelated subquery anywhere in it
+    // runs once at plan setup (cost.md "Subqueries", which also fixes this order): a GROUP BY /
+    // ORDER BY / window key, an aggregate's FILTER or direct argument, and a window function's
+    // arguments included.
+    sp.groupExprs = yield* this.foldUncorrelatedInRExprsSteps(sp.groupExprs, bound, ctes, cost);
     for (const s of sp.aggSpecs) {
       if (shouldCooperate()) yield COOPERATE;
       if (s.operand !== null)
         s.operand = yield* this.foldUncorrelatedInRExprSteps(s.operand, bound, ctes, cost);
+      if (s.filter != null)
+        s.filter = yield* this.foldUncorrelatedInRExprSteps(s.filter, bound, ctes, cost);
       if (s.order != null)
         s.order.keys = yield* this.foldUncorrelatedInRExprsSteps(s.order.keys, bound, ctes, cost);
+      if (s.osaFrac != null)
+        s.osaFrac = yield* this.foldUncorrelatedInRExprSteps(s.osaFrac, bound, ctes, cost);
+      if (s.hypo != null) {
+        s.hypo.args = yield* this.foldUncorrelatedInRExprsSteps(s.hypo.args, bound, ctes, cost);
+        s.hypo.keys = yield* this.foldUncorrelatedInRExprsSteps(s.hypo.keys, bound, ctes, cost);
+      }
+    }
+    sp.windowKeys = yield* this.foldUncorrelatedInRExprsSteps(sp.windowKeys, bound, ctes, cost);
+    for (const w of sp.windowSpecs) {
+      if (shouldCooperate()) yield COOPERATE;
+      w.args = yield* this.foldUncorrelatedInRExprsSteps(w.args, bound, ctes, cost);
+      if (w.filter != null)
+        w.filter = yield* this.foldUncorrelatedInRExprSteps(w.filter, bound, ctes, cost);
     }
     sp.projections = yield* this.foldUncorrelatedInRExprsSteps(sp.projections, bound, ctes, cost);
+    sp.orderExprs = yield* this.foldUncorrelatedInRExprsSteps(sp.orderExprs, bound, ctes, cost);
     // A set-returning relation's arguments may themselves contain an (uncorrelated) subquery to
     // fold once before the generator runs (functions.md §10).
     for (const rel of sp.rels) {

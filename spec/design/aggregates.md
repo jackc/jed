@@ -535,8 +535,11 @@ is matched by the column it resolves to, so `x` and `t.x` read the same group va
 
 **Cost** (the cross-core contract, §8). A materialized grouping expression is evaluated **once per
 post-`WHERE` row** (its `operator_eval`s charged, like an aggregate operand) and the value cached in
-a synthetic column reused across grouping sets; a plain column key adds nothing. The bucketing /
-finalize stay unmetered. Deterministic and identical across cores. New capability
+a synthetic column reused across grouping sets; a plain column key adds nothing. An
+**uncorrelated** subquery in a key (`GROUP BY (SELECT 1)`, `GROUP BY a + (SELECT k FROM c)`) is
+folded once at plan setup like one anywhere else ([cost.md](cost.md) "Subqueries"): its cost lands
+once and the folded constant is a leaf, so `GROUP BY (SELECT 1)` is a constant key that charges no
+per-row work. A correlated one re-executes per row. The bucketing / finalize stay unmetered. Deterministic and identical across cores. New capability
 `query.group_by_expr`.
 
 ## 16. Functional-dependency grouping
