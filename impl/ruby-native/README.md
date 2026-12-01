@@ -73,7 +73,7 @@ comparators and measures whole-query gains with interpreter/YJIT/ZJIT controls.
 [Runtime instructions](../../bench/ruby-native/RUNTIMES.md)
 describe the separate opt-in build; the repository's normal Ruby version is unchanged.
 The [December 1 parity update](PARITY_UPDATE_2026-12-01.md) refreshes the experiment
-against source revision `26998b644`, including format v56 (the catalog tree), stored
+against source revision `637bd3e7a`, including format v56 (the catalog tree), stored
 generated columns and plan-time constant folding. The
 [November 13 parity update](PARITY_UPDATE_2026-11-13.md) records format v53, deferred
 commits and incremental reclamation; the [previous refresh](PARITY_UPDATE_2026-11-12.md)

@@ -1,11 +1,12 @@
 # Parity update (2026-12-01)
 
 The maintainer requested this refresh against supported-core source revision
-`26998b644` (format v56). The work started at `6b2ffb613` and was rebased onto
+`637bd3e7a` (format v56). The work started at `6b2ffb613` and was rebased onto
 `cc38ecbc0` (the `index_fetch` cost unit), then onto `e78b0983f` (the `BETWEEN`
 conjunct-order corpus files), and finally onto `26998b644`: master's
 `17fbe87a2`, `cf4f1018a` and `5529f4deb` (histogram interpolation) with those
-`BETWEEN` files on top. The previous semantic baseline was `3e5962f9a` (format
+`BETWEEN` files on top, and last onto `637bd3e7a` (uncorrelated subqueries folded in
+every clause). The previous semantic baseline was `3e5962f9a` (format
 v53, recorded by the [November 13 report](PARITY_UPDATE_2026-11-13.md)); that report
 and the historical performance measurements remain unchanged. Ruby remains an
 opt-in experiment, outside the Rust/Go/TypeScript differential set and automatic
@@ -82,6 +83,15 @@ SQL:
   timestamps use their stored integers (±infinity are the extreme sentinels) with
   Ruby's exact Integer arithmetic; `decimal` uses an exact rational floor. Every other
   type keeps the step CDF; a paired range is `cdf(upper) − cdf(lower complement)`.
+- Uncorrelated subqueries fold once in every clause (`637bd3e7a`, cost.md
+  "Subqueries"). Ruby already hoisted each subquery once; two rules were missing. A
+  select-list, `HAVING` or `ORDER BY` subtree that structurally matches a subquery-bearing
+  `GROUP BY` key, or an `ORDER BY` key matching a `DISTINCT ON` key, is now that key's own
+  node, so its subquery runs once (`key_subqueries.rb`). A window aggregate with `FILTER`
+  over the default frame (a running aggregate, or the whole partition with no `ORDER BY`)
+  is one pass: a row whose frame equals the previous row's reuses its result, so each frame
+  row is visited and filtered once, as for an unfiltered aggregate; an explicit frame with
+  `FILTER` still re-folds each row's frame.
 - A plan-time fold uses a private meter: it reaches neither a cursor session's
   lifetime account nor a host batch's capture. Host tests that relied on a constant
   `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
@@ -125,6 +135,11 @@ runner's default cap (`JED_NATIVE_MEMORY_BYTES`) is now 1 GiB, so that file pass
 without an override: 66 / 66 records under `execute` (peak RSS 680 MB) and 66 / 66 under `query` (635 MB). All 78
 host-test files pass. Disk, encrypted and process runs were not repeated on this
 revision; the change is confined to the estimator's histogram position.
+
+On `637bd3e7a` (782 files), with the default worker cap and `JED_NATIVE_FILE_TIMEOUT=600`,
+the full memory corpus passes 22,653 / 22,653 under `execute` and 22,653 / 22,653 under `query` (2 shared
+skips each, no timeouts, no failures), including `subquery/fold_clauses.test` and the
+re-pinned `aggregates/group_by_expr.test`. All 78 host-test files pass.
 
 Before the refresh, every failing record and file was a new or changed corpus
 entry or a v56 fixture the v53 reader rejected; the one exception is the disk-only

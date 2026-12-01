@@ -447,7 +447,15 @@ module JedNative
                       previous_low, previous_high = low, high
                       window_accumulator_value(accumulator, name, expression.type)
                     else
-                      if expression.extra[:filter_expr]
+                      # The default frame (a running aggregate, or the whole
+                      # partition with no ORDER BY) is one pass: a row whose frame
+                      # equals the previous row's reuses that result, FILTER or not,
+                      # so each frame row is visited and filtered once. An explicit
+                      # frame with FILTER re-folds each row's frame.
+                      reusable = !expression.extra[:filter_expr] || !spec[:frame]
+                      if reusable && (!frame[:exclude] || frame[:exclude] == :no_others) && indices == previous_indices
+                        previous_result
+                      elsif expression.extra[:filter_expr]
                         selected = indices.filter_map do |position|
                           charge
                           input = partition[position]
@@ -455,9 +463,8 @@ module JedNative
                           values_at.call(position)
                         end
                         aggregate_expr.extra[:window_fold_charged] = true
-                        aggregate(aggregate_expr, selected)
-                      elsif (!frame[:exclude] || frame[:exclude] == :no_others) && indices == previous_indices
-                        previous_result
+                        previous_indices = indices
+                        previous_result = aggregate(aggregate_expr, selected)
                       else
                         previous_indices = indices
                         previous_result = aggregate(aggregate_expr, indices.map { |position| values_at.call(position) })
