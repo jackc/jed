@@ -1012,24 +1012,34 @@ module JedNative
         charge(rel.rows.length) unless source[:native_inline_group]
       when :function, :call, :srf
         call = source[:expr] || source[:call] || source
-        args = (call[:args] || []).map { |a| evaluate(compile(a, []), []) }
+        compiled = (call[:args] || []).map { |a| compile(a, []) }
+        args = compiled.map { |expression| evaluate(expression, []) }
         name = call[:name]
         case name
         when 'generate_series'
-          first, last, step = args
-          step = 1 if args.length < 3
+          types = compiled.map(&:type)
+          raise Error.new('42883', 'function generate_series does not exist for float arguments') if types.any? { |type| %w[f32 f64].include?(type) }
+          numeric = types.include?('decimal')
+          first, last, step = numeric ? args.map { |value| value.nil? ? nil : cast_value(value, 'decimal') } : args
+          step = (numeric ? cast_value(1, 'decimal') : 1) if args.length < 3
           raise Error.new('22023', 'zero series step') if step && step.zero?
           rows = []
           memory_owner = query_memory_owner if @query_memory
           unless first.nil? || last.nil? || step.nil?
-            while step.positive? ? first <= last : first >= last
+            # The numeric overload (functions.md §10): each element is the
+            # previous plus step; the bound compare and the add charge
+            # decimal_work (cost.md §3).
+            loop do
+              scalar_work(step.positive? ? '<=' : '>=', first, last) if numeric
+              break unless step.positive? ? Types.compare(first, last) <= 0 : Types.compare(first, last) >= 0
               charge
               query_memory_add_row(memory_owner, [first]) if @query_memory
               rows << [first]
-              first += step
+              scalar_work('+', first, step) if numeric
+              first = numeric ? Types.binary('+', first, step, type: 'decimal') : first + step
             end
           end
-          rel = Relation.new(columns: [{ name: name, type: 'i64' }], rows: rows)
+          rel = Relation.new(columns: [{ name: name, type: numeric ? 'decimal' : 'i64' }], rows: rows)
           query_memory_attach(rel, memory_owner) if @query_memory
         when 'unnest'
           values = args.first

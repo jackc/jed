@@ -150,6 +150,9 @@ module JedNative
         value[0, modifier.is_a?(Hash) ? modifier[:precision] : Array(modifier).first]
       elsif type == 'decimal'
         precision, scale = modifier.is_a?(Hash) ? [modifier[:precision], modifier[:scale]] : Array(modifier)
+        unless precision.is_a?(Integer) && precision.between?(1, 1000) && (scale || 0).between?(0, precision)
+          raise Error.new('22023', 'invalid decimal precision')
+        end
         result = value.round(scale || 0)
         raise Error.new('22003', 'numeric field overflow') if result.abs >= 10**(precision - (scale || 0))
         result

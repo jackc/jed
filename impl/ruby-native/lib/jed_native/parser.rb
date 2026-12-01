@@ -561,19 +561,21 @@ module JedNative
         sets = separated { group_set }
         expect(')')
         { kind: :grouping_sets, sets: sets }
-      elsif at?('(')
+      else
         items = group_set
         items.length == 1 ? items.first : { kind: :grouping_sets, sets: [items] }
-      else
-        expression
       end
     end
 
+    # A grouping term is the empty set `()` or one expression; a bare row
+    # constructor term is a column group of its members (aggregates.md §15).
     def group_set
-      return [expression] unless accept('(')
-      items = at?(')') ? [] : separated { expression }
-      expect(')')
-      items
+      if at?('(') && at?(')', 1)
+        @index += 2
+        return []
+      end
+      value = expression
+      value[:kind] == :row && value[:group_row] ? value[:args] : [value]
     end
 
     def order_term
@@ -832,7 +834,9 @@ module JedNative
         else
           value = expression
           if accept(',')
-            value = { kind: :row, args: [value] + separated { expression }, bare_row: true }
+            # group_row survives further parentheses: a GROUP BY term that is a
+            # bare row, however parenthesized, is a column group.
+            value = { kind: :row, args: [value] + separated { expression }, bare_row: true, group_row: true }
           elsif value[:kind] == :row
             value = value.merge(bare_row: false)
           end
@@ -908,8 +912,32 @@ module JedNative
         value[:type_mod] = interval_modifier if name == 'interval' && interval_field?
         return value
       end
+      return typmod_literal(name) if at?('(') && typmod_literal?
       return function_call(name, quoted) if at?('(')
       { kind: :column, name: name, quoted: quoted }
+    end
+
+    # type ( int [, int] ) 'string' is CAST('string' AS type(p[, s]))
+    # (grammar.md §36); anything else after name( is a function call.
+    def typmod_literal?
+      return false unless token(1).kind == :integer
+      return token(3).kind == :string if at?(')', 2)
+      at?(',', 2) && token(3).kind == :integer && at?(')', 4) && token(5).kind == :string
+    end
+
+    def typmod_literal(name)
+      expect('(')
+      precision = advance.value
+      scale = accept(',') ? advance.value : nil
+      expect(')')
+      type = TYPE_ALIASES.fetch(name, name)
+      if type == 'interval'
+        syntax('interval takes one precision') if scale
+        precision = 6 if precision > 6
+      end
+      value = { kind: :cast, expr: literal(advance.value, 'text'), type: type, type_mod: { precision: precision, scale: scale } }
+      syntax('no interval qualifier follows a precision') if type == 'interval' && interval_field?
+      value
     end
 
     def nested_array

@@ -142,12 +142,17 @@ module JedNative
         window = rows.lazy.drop(offset)
         window = window.take(limit) if limit
         host_batch_rows(window, expressions, pulled: true).each do |row|
-          values = expressions.map { |expression| evaluate(expression, row) }
-          query_memory_add_row(output_owner, values, columns) if output_owner
+          # As on the row path: the produced row accrues, then each output
+          # expression's evaluation is a guarded point (cost.md §6).
           charge(0)
           @cost += 1
           @lifetime_cost += 1
           @cursor_session.engine.instance_variable_set(:@lifetime_cost, @lifetime_cost) if @cursor_session
+          values = expressions.map do |expression|
+            charge(0)
+            evaluate(expression, row)
+          end
+          query_memory_add_row(output_owner, values, columns) if output_owner
           output << values
         end
       end

@@ -352,7 +352,49 @@ module JedNative
       return false if aggregates.empty? || !window_nodes(statement[:columns]).empty?
       return false unless aggregates.all? { |node| %w[count sum avg min max bool_and bool_or every bit_and bit_or bit_xor].include?(node[:name]) && !node[:distinct] && !node[:filter] && (node[:order_by] || []).empty? }
       groups = statement[:group_by] || []
-      groups.empty? || groups.length == 1 && groups[0][:kind] == :column && stored[:columns].any? { |column| column[:name] == groups[0][:name] && Types::INTEGER_BITS.key?(column[:type]) }
+      return true if groups.empty?
+      return false unless groups.length == 1
+      group = groups[0]
+      return stored[:columns].any? { |column| column[:name] == group[:name] && Types::INTEGER_BITS.key?(column[:type]) } if group[:kind] == :column
+      # One integer grouping expression on the safe-to-discard allowlist
+      # (memory.md §5.4, cost.md §6.1).
+      return false if %i[grouping_sets rollup cube literal].include?(group[:kind])
+      scope = table_columns(stored, sources.first[:alias] || stored[:name])
+      expression = compile(group, scope)
+      return false unless Types::INTEGER_BITS.key?(expression.type) && discard_safe?(expression)
+      # An expression key makes the run an attempt, which also needs its
+      # WHERE on the allowlist.
+      [statement[:where]].compact.all? { |node| discard_safe?(compile(node, scope)) }
+    rescue Error
+      false
+    end
+
+    DISCARD_SAFE_TYPES = %w[i16 i32 i64 boolean text decimal f32 f64 bytea uuid timestamp timestamptz date interval null unknown].freeze
+    DISCARD_SAFE_BINARY = ['and', 'or', '+', '-', '*', '/', '%', '=', '<>', '!=', '<', '<=', '>', '>=', 'is distinct from',
+                           'is not distinct from', 'like', 'ilike', 'not like', 'not ilike'].freeze
+
+    # The safe-to-discard allowlist of resolved nodes (cost.md §6.1).
+    def discard_safe?(expression)
+      args = expression.args || []
+      case expression.kind
+      when :column, :param then true
+      when :literal then !expression.extra&.dig(:subquery_origin) && DISCARD_SAFE_TYPES.include?(expression.type)
+      when :unary then ['not', '-', 'is null', 'is not null'].include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
+      when :binary then DISCARD_SAFE_BINARY.include?(expression.value) && args.all? { |arg| discard_safe?(arg) }
+      when :cast
+        source = args.first
+        DISCARD_SAFE_TYPES.include?(expression.type) && DISCARD_SAFE_TYPES.include?(source.type) && discard_safe?(source)
+      when :case
+        operand, branches, fallback = args
+        (!operand || discard_safe?(operand)) && branches.all? { |pair| pair.all? { |part| discard_safe?(part) } } && discard_safe?(fallback)
+      when :call
+        name = expression.value
+        return false if Functions.aggregate?(name) || expression.extra&.dig(:over) || name.start_with?('regexp_')
+        entries = FunctionCatalog::VOLATILITY[name]
+        known = %w[coalesce nullif greatest least].include?(name) || entries && entries.none? { |_, volatility| volatility == 'volatile' }
+        known && args.all? { |arg| arg.kind == :star || discard_safe?(arg) }
+      else false
+      end
     end
 
     def query_memory_stage_changes(table, changes)
