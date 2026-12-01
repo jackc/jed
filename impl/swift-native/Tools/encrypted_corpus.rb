@@ -238,7 +238,7 @@ module SwiftEncryptedCorpus
         command = ["cargo", "run", "--release", "--quiet", "--bin", "conformance", "--manifest-path", File.join(SwiftNativeTasks::ROOT, "impl/rust/Cargo.toml"), "--", "disk"]
         directory = SwiftNativeTasks::ROOT
       when "go"
-        command = ["go", "run", "./cmd/conformance", "disk"]; directory = File.join(SwiftNativeTasks::ROOT, "impl/go")
+        command = ["go", "run", "-tags", "jedtooling", "./cmd/conformance", "disk"]; directory = File.join(SwiftNativeTasks::ROOT, "impl/go")
       when "ts"
         command = ["node", "src/bin/conformance.ts", "disk"]; directory = File.join(SwiftNativeTasks::ROOT, "impl/ts")
       end

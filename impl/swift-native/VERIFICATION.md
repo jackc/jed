@@ -18,12 +18,14 @@ remain unverified. No benchmark was run and no new performance is claimed.
 | SQL corpus after (`--all-sql --sql-mode disk`) | **690/690 selected files** (89 corpus-declared `# skip: disk` / concurrency exclusions), **20,311 records**, 39,284 cells, **0 failures**. |
 | Native/API suite (`swift-native:test`) | **560 tests**, 0 failures (the keyed-gather unit test re-pinned for `index_fetch` and rerun) — including the byte-exact golden, catalog-tree rebuild, from-scratch image stream, integrity-fixture and backup tests over all 123 fixtures. |
 | Saved recovery simulations (`swift-native:sim:regress`) | **20/20 traces** pass (each replayed twice by the native simulator), 188 independently checked Swift images; simulator actor `bc907ba2…` for the first run, rerun on the final source. |
+| File interchange (`swift-native:interop`, Swift ↔ Rust/Go/TS, both writer orders, byte comparisons) | Full matrix: **2,919/2,943 phases**; the 24 failing phases were all `generated_table`, where the harness's self-update assigned the generated column (`428C9`, correct per generated-columns.md §3.2). With the harness fixed to skip generated columns, those **24/24 phases** pass (`--filter generated_table`, same actors), so **2,943/2,943** phases have passed on this source. Peers built offline from cached deps; `impl/ts/node_modules` was a temporary symlink to the main checkout's. |
+| Generated simulation sweep against pinned Go (`swift-native:sim:sweep --seeds 1..3 --cores go`) | **66 traces** (22 profiles × seeds 1–3), Swift and Go 66/66 pass, **57 transcript comparisons** with **0 differences** (the transcripts carry each crash/backup image's hash, so the files are byte-identical), **2,642 independently checked Swift images**; the shared driver's 9 per-core-fault exemptions (corruption, resource, spill) remain. `stabilization-1`, the trace that pins re-reading a committed single-leaf root still referencing an overflow chain, is transcript-identical to Go. |
 | Spec/adapter checks | `swift-native:codegen --check` passes; `swift-native:interop --check-adapter` passes with 123 applicability entries and 2,943 required phases. |
 
 ### Not rerun in this refresh
 
-The four-core file-interchange, query-memory, encrypted-SQL, page-service SQL, mixed-process,
-threaded-stress and generated-simulation matrices, the integrity CLI matrix, the PostgreSQL oracle probes and the
+The four-core query-memory, page-service SQL, mixed-process and threaded-stress matrices, the
+Rust/TS generated-simulation comparison, the integrity CLI matrix, the PostgreSQL oracle probes and the
 release-configuration native run recorded for v53 below were not repeated. Their v53 results do
 not certify this source. The process and simulation inventories (32 scenarios, 20 traces) and
 the adapters are repinned so that they can be.

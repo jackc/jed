@@ -294,7 +294,7 @@ module SwiftQueryMemory
                   File.join(SwiftNativeTasks::ROOT, "impl/rust/Cargo.toml"), "--", *disk]
           directory = SwiftNativeTasks::ROOT
         when "go"
-          args = ["go", "run", "./cmd/conformance", *disk]; directory = File.join(SwiftNativeTasks::ROOT, "impl/go")
+          args = ["go", "run", "-tags", "jedtooling", "./cmd/conformance", *disk]; directory = File.join(SwiftNativeTasks::ROOT, "impl/go")
         when "ts"
           args = ["node", "src/bin/conformance.ts", *disk]; directory = File.join(SwiftNativeTasks::ROOT, "impl/ts")
         end
