@@ -1,17 +1,15 @@
 {
   "schema_version": 1,
-  "semantic_revision": "cc38ecbc0a754477f5c62777b5366dd8964d1069",
+  "semantic_revision": "26998b64481cdde3a6c04d81ea55ae3d790a9cf4",
   "format_version": 56,
   "status": "refreshed-experimental",
   "platform": "linux-x64",
-  "supplemental_corpus": [
-    "spec/conformance/suites/expr/between_conjunct_order.test",
-    "spec/conformance/suites/expr/between_conjunct_order_explain.test"
-  ],
-  "previous_semantic_revision": "6b2ffb6132bcea8111b869e8c88a0675bca59f6d",
+  "supplemental_corpus": [],
+  "previous_semantic_revision": "cc38ecbc0a754477f5c62777b5366dd8964d1069",
   "historical_semantic_revisions": [
     "b1a6affca7725e0b07a4f734eddb1c569ef76bcf",
     "6b2355d98a7fd3738c60474779d1d63548f350dc",
-    "6b2ffb6132bcea8111b869e8c88a0675bca59f6d"
+    "6b2ffb6132bcea8111b869e8c88a0675bca59f6d",
+    "cc38ecbc0a754477f5c62777b5366dd8964d1069"
   ]
 }

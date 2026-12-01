@@ -168,18 +168,63 @@ internal static partial class Estimate
     private static long HistogramCdf(StatisticsView facts, CollationDerivation? derivation, SqlValue value, bool inclusive)
     {
         if (facts.Histogram.Length < 2) return Fraction(facts.HistogramRows, "inequality");
-        return Scale(facts.HistogramRows, HistogramOrdinal(facts, derivation, value, inclusive), facts.Histogram.Length - 1);
+        return HistogramRows(facts, HistogramPosition(facts, derivation, value, inclusive));
     }
-    private static int HistogramOrdinal(StatisticsView facts, CollationDerivation? derivation, SqlValue value, bool inclusive)
+    // The histogram's share of the residual across span position units (statistics.md §6).
+    private static long HistogramRows(StatisticsView facts, long span) =>
+        Math.Min(facts.HistogramRows, Scale(facts.HistogramRows, Math.Max(0, span), (facts.Histogram.Length - 1L) * StatisticsLimits.InterpolationScale));
+
+    // statistics.md §6.2: the probe's position among the bounds in units of
+    // 1/((B - 1) × S) of the histogram mass, interpolated within a bucket for
+    // the types with a numeric distance and the step CDF for every other.
+    private static long HistogramPosition(StatisticsView facts, CollationDerivation? derivation, SqlValue value, bool inclusive)
     {
-        var ordinal = 0;
+        const long scale = StatisticsLimits.InterpolationScale;
+        var bounds = facts.Histogram.Length; int below = 0, through = 0;
         foreach (var bound in facts.Histogram)
         {
             var order = CollationRules.Compare(StatisticsView.Value(bound, value.Type), value, derivation);
-            if (order > 0 || !inclusive && order == 0) break;
-            ordinal++;
+            if (order < 0) below++;
+            if (order <= 0) through++;
         }
-        return Math.Min(ordinal, facts.Histogram.Length - 1);
+        if (!Interpolates(value.Type)) return (inclusive ? through : below) * scale;
+        if (below < through) return inclusive ? (through - 1L) * scale : below * scale;
+        if (below == 0) return 0;
+        if (below == bounds) return (bounds - 1L) * scale;
+        var offset = BucketOffset(StatisticsView.Value(facts.Histogram[below - 1], value.Type), value,
+            StatisticsView.Value(facts.Histogram[below], value.Type)) ?? scale;
+        return (below - 1L) * scale + offset;
+    }
+    private static bool Interpolates(SqlType type) => type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or
+        SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Decimal;
+    // floor(S × (v - lo) / (hi - lo)) for lo < v < hi, exactly: a 128-bit product
+    // for the i64-valued types (the ±infinity timestamps included) and an exact
+    // decimal floor division.
+    private static long? BucketOffset(SqlValue low, SqlValue value, SqlValue high)
+    {
+        const long scale = StatisticsLimits.InterpolationScale;
+        if (low.IsNull || value.IsNull || high.IsNull) return null;
+        if (value.Type.Kind == SqlKind.Decimal)
+        {
+            try
+            {
+                var lo = low.AsDecimal(); var offset = value.AsDecimal().Subtract(lo); var width = high.AsDecimal().Subtract(lo);
+                if (width.IsZero || width.Negative || offset.Negative) return null;
+                var quotient = ExactDecimal.FromUnscaled(scale, 0).Multiply(offset).DivideAtScale(width, 0, round: false).ToInt64();
+                return Math.Clamp(quotient, 0, scale);
+            }
+            catch (SqlException) { return null; }
+        }
+        static long Position(SqlValue item) => item.Type.Kind switch
+        {
+            SqlKind.Date => item.AsDate(),
+            SqlKind.Timestamp or SqlKind.Timestamptz => item.AsTimestamp(),
+            _ => item.AsInteger()
+        };
+        long l = Position(low), v = Position(value), h = Position(high);
+        if (h <= l || v < l || v >= h) return null;
+        var distance = unchecked((ulong)v - (ulong)l); var span = unchecked((ulong)h - (ulong)l);
+        return (long)((UInt128)distance * (ulong)scale / span);
     }
     private static long Range(StatisticsView facts, CollationDerivation? derivation, ComparisonFact lower, ComparisonFact upper)
     {
@@ -192,8 +237,8 @@ internal static partial class Estimate
             if ((a > 0 || a == 0 && lower.Op == ">=") && (b < 0 || b == 0 && upper.Op == "<=")) rows = Add(rows, facts.McvRows[i]);
         }
         var residual = facts.Histogram.Length < 2 ? Fraction(facts.HistogramRows, "paired_range") :
-            Scale(facts.HistogramRows, Math.Max(0, HistogramOrdinal(facts, derivation, upper.Value, upper.Op == "<=") -
-                HistogramOrdinal(facts, derivation, lower.Value, lower.Op == ">")), facts.Histogram.Length - 1);
+            HistogramRows(facts, HistogramPosition(facts, derivation, upper.Value, upper.Op == "<=") -
+                HistogramPosition(facts, derivation, lower.Value, lower.Op == ">"));
         return Math.Min(facts.NonnullRows, Add(rows, residual));
     }
     private static long Membership(StatisticsView facts, CollationDerivation? derivation, IEnumerable<Resolved> elements, SqlType type, bool complement)
