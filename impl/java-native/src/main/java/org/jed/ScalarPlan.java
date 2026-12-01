@@ -6,7 +6,9 @@ import java.util.List;
 /** Resolved FROM-less SELECT. Table plans will share these typed expression kernels. */
 final class ScalarPlan implements QueryPlan {
     interface Eval { SqlValue run(CostMeter meter); }
-    record Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation) {
+    /** {@code folded}: a fold-domain constant (a literal or a plan-time fold, never a parameter), whose implicit coercions fold too. */
+    record Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation, boolean folded) {
+        Expression(SqlType type, Eval eval, boolean constant, CollationDerivation collation) { this(type, eval, constant, collation, false); }
         Expression(SqlType type, Eval eval, boolean constant) { this(type, eval, constant, CollationDerivation.NONE); }
         Expression(SqlType type, Eval eval) { this(type, eval, false); }
         SqlValue run(CostMeter meter) { return eval.run(meter); }
@@ -272,7 +274,8 @@ final class ScalarPlan implements QueryPlan {
                 List<long[]> before = new ArrayList<>();
                 for (Resolver scope = this; scope != null; scope = scope.outer) before.add(scope.referenceUsage());
                 Expression result = resolveInner(syntax, context);
-                result = new Expression(result.type, result.eval, (result.constant || constantSyntax(syntax, constants)) && immutableHostCalls(syntax), CollationDerivation.derive(syntax, result.type, this, result.collation));
+                boolean folded = result.folded || (syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.StoredValue) && result.constant && ConstantFolding.foldable(result);
+                result = new Expression(result.type, result.eval, (result.constant || constantSyntax(syntax, constants)) && immutableHostCalls(syntax), CollationDerivation.derive(syntax, result.type, this, result.collation), folded);
                 boolean[] local = new boolean[before.size()], inherited = new boolean[before.size()];
                 int index = 0;
                 for (Resolver scope = this; scope != null; scope = scope.outer, index++) {
@@ -307,8 +310,11 @@ final class ScalarPlan implements QueryPlan {
             if (syntax instanceof SqlParser.Field field) return CompositeExpressions.field(field, this);
             if (syntax instanceof SqlParser.Access access) return ArrayExpressions.access(access, this);
             if (syntax instanceof SqlParser.StoredValue stored) {
-                if (stored.origin() != null && context != null && context != SqlType.UNKNOWN && !context.equals(stored.value().type()))
-                    return ConstantFolding.refold(stored, context, this, meter());
+                if (stored.origin() != null && context != null && context != SqlType.UNKNOWN && !context.equals(stored.value().type())) {
+                    Expression refolded = ConstantFolding.refold(stored, context, this, meter());
+                    // An f32 constant meets an f64 context through the widening §3.7 folds.
+                    return refolded.type() == SqlType.F32 && context == SqlType.F64 && refolded.constant() ? ConstantFolding.coerced(refolded, SqlType.F64) : refolded;
+                }
                 return constant(stored.value());
             }
             if (syntax instanceof SqlParser.Literal literal) {
@@ -926,6 +932,7 @@ final class ScalarPlan implements QueryPlan {
         if (type.isComposite()) for (SqlType.Field field : type.fields()) requireComparable(field.type());
     }
     private static Expression widenFloat(Expression source) {
+        if (source.folded()) return ConstantFolding.coerced(source, SqlType.F64);
         return new Expression(SqlType.F64, meter -> { meter.operation(); return SqlCasts.cast(source.run(meter), SqlType.F64); }, source.constant());
     }
     static int compare(SqlValue a, SqlValue b, CostMeter meter) {

@@ -187,6 +187,7 @@ final class ExplainExpression {
         if (!behavior.kind().equals("default")) return (behavior.kind().equals("array") || behavior.kind().equals("object") ? "empty " : "") + behavior.kind().replace('_', ' ');
         SqlParser.Expr value = behavior.value();
         if (value instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return "default " + typed(value, output);
+        if (value instanceof SqlParser.StoredValue stored && stored.origin() instanceof SqlParser.Cast) return "default " + print(value);
         return "default cast(" + print(value) + " as " + output + ")";
     }
 

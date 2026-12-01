@@ -23,6 +23,16 @@ final class PredicateImplication {
                 }
                 if (result != null) return result;
             }
+            if (node instanceof SqlParser.Quantified q && q.query() == null && q.operator().equals("=") && !q.quantifier().equals("all")
+                    && q.array() instanceof SqlParser.StoredValue stored && stored.origin() != null && !stored.value().isNull() && stored.value().type().kind() == SqlType.Kind.ARRAY) {
+                // A folded ARRAY[...] constant (planner.md §3.7) expands like its constructor.
+                SqlParser.Expr result = null;
+                for (SqlValue value : stored.value().asArray().elements()) {
+                    if (value.isNull()) continue;
+                    SqlParser.Expr equal = new SqlParser.Binary("=", q.subject(), new SqlParser.StoredValue(value)); result = result == null ? equal : new SqlParser.Binary("or", result, equal);
+                }
+                if (result != null) return result;
+            }
             if (node instanceof SqlParser.In in && in.query() == null && !in.negated()) {
                 SqlParser.Expr result = null;
                 for (SqlParser.Expr value : in.values()) { SqlParser.Expr equal = new SqlParser.Binary("=", in.subject(), value); result = result == null ? equal : new SqlParser.Binary("or", result, equal); }

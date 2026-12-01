@@ -29,6 +29,8 @@ final class PlanEstimate {
         long count = syntax instanceof SqlParser.Collate ? 0 : syntax instanceof SqlParser.Between ? 3 : 1;
         if (syntax instanceof SqlParser.In in && in.query() == null) count = Math.max(1, 2L * in.values().size() - 1);
         if (syntax instanceof SqlParser.Quantified value && value.array() instanceof SqlParser.ArrayConstructor array) count = add(count, array.values().size());
+        if (syntax instanceof SqlParser.Quantified value && value.query() == null && value.array() instanceof SqlParser.StoredValue stored && stored.value().type().kind() == SqlType.Kind.ARRAY)
+            count = add(count, stored.value().isNull() ? 0 : stored.value().asArray().elements().size());
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) count = add(count, operations(child));
         return count;
     }

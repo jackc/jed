@@ -159,9 +159,28 @@ final class ConstantFolding {
                 }
                 return changed ? new SqlParser.Access(base, subscripts) : access;
             }
+            case SqlParser.JsonSql json -> {
+                SqlParser.JsonSql mapped = json.map(child -> child == null ? null : node(child));
+                SqlParser.JsonBehavior empty = behavior(mapped.onEmpty(), json.onEmpty(), json.returning()), error = behavior(mapped.onError(), json.onError(), json.returning());
+                if (mapped.equals(json) && empty == json.onEmpty() && error == json.onError()) return json;
+                return new SqlParser.JsonSql(mapped.kind(), mapped.context(), mapped.path(), mapped.passing(), mapped.returning(), mapped.wrapper(), mapped.omitQuotes(), empty, error, mapped.unique(), mapped.contextFormat());
+            }
             case SqlParser.Field field -> { SqlParser.Expr base = node(field.base()); return base == field.base() ? field : new SqlParser.Field(base, field.name()); }
             default -> { return expression; }
         }
+    }
+
+    /** A DEFAULT behavior coerces to RETURNING; a constant default folds through that coercion. */
+    private SqlParser.JsonBehavior behavior(SqlParser.JsonBehavior folded, SqlParser.JsonBehavior original, SqlParser.TypeName returning) {
+        if (original == null || original.value() == null || !original.kind().equals("default") || returning == null) return original;
+        if (original.value() instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.STRING) return original;
+        try { JsonSqlFunctions.validate(original.value()); } catch (RuntimeException invalid) { return original; }
+        SqlParser.Expr value = folded.value();
+        if (constant(value)) {
+            SqlParser.Expr coerced = evaluate(new SqlParser.Cast(value, returning));
+            if (coerced != null) return new SqlParser.JsonBehavior("default", coerced);
+        }
+        return value == original.value() ? original : new SqlParser.JsonBehavior("default", value);
     }
 
     private List<SqlParser.Expr> list(List<SqlParser.Expr> values) {
@@ -183,8 +202,12 @@ final class ConstantFolding {
             case SqlParser.Conditional ignored -> true;
             case SqlParser.Extrema extrema -> !extrema.kind().equals("nullif");
             case SqlParser.ArrayConstructor array -> array.query() == null;
+            case SqlParser.Call call -> coalesce(call);
             default -> false;
         };
+    }
+    private static boolean coalesce(SqlParser.Call call) {
+        return call.name().equals("coalesce") && !call.distinct() && !call.star() && call.order().isEmpty() && call.filter() == null && !call.withinGroup();
     }
 
     private static boolean operandsConstant(SqlParser.Expr expression) {
@@ -198,6 +221,7 @@ final class ConstantFolding {
                 && conditional.conditions().stream().allMatch(ConstantFolding::constant) && conditional.results().stream().allMatch(ConstantFolding::constant);
             case SqlParser.Extrema extrema -> extrema.args().stream().allMatch(ConstantFolding::constant);
             case SqlParser.ArrayConstructor array -> array.values().stream().allMatch(ConstantFolding::constant);
+            case SqlParser.Call call -> call.args().stream().allMatch(ConstantFolding::constant);
             default -> false;
         };
     }
@@ -240,6 +264,21 @@ final class ConstantFolding {
             if (!meter.ceilingReached() && domain(value) && resolved.collation().equals(CollationDerivation.NONE)) return ScalarPlan.constant(value);
         } catch (RuntimeException | StackOverflowError failure) { }
         return resolved;
+    }
+
+    /** A constant whose value is in the fold domain (its eval reads no meter). */
+    static boolean foldable(ScalarPlan.Expression expression) {
+        try { return domain(expression.run(null)); } catch (RuntimeException failure) { return false; }
+    }
+    /** The implicit coercion of a folded constant, folded: the cast node §3.7 would fold. */
+    static ScalarPlan.Expression coerced(ScalarPlan.Expression source, SqlType target) {
+        try {
+            SqlValue value = source.run(null);
+            SqlValue result = value.isNull() ? SqlValue.nullValue(target) : SqlCasts.cast(value, target);
+            return new ScalarPlan.Expression(target, ignored -> result, true, source.collation(), true);
+        } catch (RuntimeException failure) {
+            return new ScalarPlan.Expression(target, meter -> { meter.operation(); return SqlCasts.cast(source.run(meter), target); }, source.constant());
+        }
     }
 
     /** NULL, the integers, decimal, f32/f64, boolean, text, bytea, uuid, and one-level arrays of those. */

@@ -107,6 +107,7 @@ final class JsonSqlFunctions {
         if (value.type() != SqlType.JSONB && value.type() != SqlType.BOOLEAN && !SqlCasts.allowed(value.type(), output)) throw new SqlException("42846", "JSON default cannot be coerced");
         return new Behavior("default", value);
     }
+    static void validate(SqlParser.Expr syntax) { validateDefault(syntax); }
     private static void validateDefault(SqlParser.Expr syntax) {
         SqlParser.Expr root = syntax;
         while (root instanceof SqlParser.Cast || root instanceof SqlParser.Collate) root = root instanceof SqlParser.Cast cast ? cast.value() : ((SqlParser.Collate) root).value();

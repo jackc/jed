@@ -63,6 +63,7 @@ final class ScalarFunctions {
             if (target != null && !target.equals(argument.type())) {
                 SqlType destination = target;
                 boolean widenFloat = argument.type() == SqlType.F32 && target == SqlType.F64;
+                if (widenFloat && argument.folded()) { converted.add(ConstantFolding.coerced(argument, target)); continue; }
                 converted.add(new ScalarPlan.Expression(target, meter -> {
                     if (widenFloat) meter.operation();
                     return SqlCasts.cast(argument.run(meter), destination);
