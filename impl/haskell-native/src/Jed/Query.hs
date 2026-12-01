@@ -1455,6 +1455,9 @@ collectAggregates e
       Subquery _ -> []
       Exists _ -> []
       In s vs (Just _) _ -> collectAggregates s ++ concatMap collectAggregates vs
+      -- BETWEEN is `s >= lo AND s <= hi`: an aggregate subject is two aggregate calls, each
+      -- accumulated and charged (grammar.md §21)
+      Between s lo hi _ -> concatMap collectAggregates [s, lo, s, hi]
       -- an inline window's keys belong to the query's grouped row (window.md §5.1)
       WindowCall _ (Just w) _ -> concatMap collectAggregates (children e ++ wsPartition w ++ map oExpr (wsOrder w))
       _ -> concatMap collectAggregates (children e)

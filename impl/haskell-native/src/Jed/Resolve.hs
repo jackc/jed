@@ -795,9 +795,17 @@ writtenPredicate r syntax = case syntax of
   _ -> resolve r syntax (Just tBool)
 
 binary :: Resolver -> String -> Expr -> Expr -> Bool -> IO Expression
-binary r op a b filterCtx
+binary r op a0 b0 filterCtx
   | filterCtx && op == "and" = do
-      let terms0 = conjuncts (Binary "and" a b)
+      -- a positive BETWEEN on the AND spine is its two comparisons, two conjuncts each keyed on its
+      -- own (planner.md §3.0, grammar.md §21); NOT BETWEEN stays one
+      let splitBetween s = case s of
+            Binary "and" x y -> Binary "and" (splitBetween x) (splitBetween y)
+            Between v lo hi False -> Binary "and" (Binary ">=" v lo) (Binary "<=" v hi)
+            _ -> s
+          a = splitBetween a0
+          b = splitBetween b0
+          terms0 = conjuncts (Binary "and" a b)
       -- a constant left conjunct that decides the chain drops the rest, and with it the
       -- uncorrelated subqueries it would never reach (planner.md §3.7)
       -- 0: every conjunct so far folded TRUE; 1: one folded FALSE/NULL (the rest is dropped);
@@ -840,8 +848,10 @@ binary r op a b filterCtx
                   v <- exRun (exprs !! i) m
                   if isNull v || not (boolOf v) then pure v else go is
             go order
-        else (\x -> x {exNode = NChain tagged}) <$> filterWritten r (Binary "and" a b) exprs
-  | otherwise = binaryWritten r op a b filterCtx
+        -- an unchanged chain keeps its written spine, a BETWEEN's two comparisons nested as written
+        -- (EXPLAIN VERBOSE prints that tree, planner.md §3.0)
+        else (\x -> x {exNode = NChain tagged, exSpell = Just (spell x)}) <$> filterWritten r (Binary "and" a b) exprs
+  | otherwise = binaryWritten r op a0 b0 filterCtx
 
 -- | Rebuild the written left-deep AND spine over already-resolved conjuncts.
 filterWritten :: Resolver -> Expr -> [Expression] -> IO Expression

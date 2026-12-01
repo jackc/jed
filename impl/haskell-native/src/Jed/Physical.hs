@@ -303,7 +303,12 @@ pipelineAbove fromNode0 sh elided topk contradiction =
               rows = min logical input
               u = addUnits (eUnits (enEst fromNode)) noUnits {uOps = satMulE (opNodes w) input, uOther = subqueryCost input w}
               detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
-              verbose = "filter=" ++ andChainSpell (conjunctsOf w) ++ (if contradiction then "; contradiction" else "")
+              -- an unchanged chain prints its written tree (a BETWEEN's comparisons nested), a sorted
+              -- one its conjuncts left-deep
+              chainSpell = case (exNode w, exSpell w) of
+                (NChain _, Just s) -> s
+                _ -> andChainSpell (conjunctsOf w)
+              verbose = "filter=" ++ chainSpell ++ (if contradiction then "; contradiction" else "")
            in (ENode "Filter" detail (Est rows logical u) [fromNode]) {enVerbose = Just verbose}
       afterAgg = case shAgg sh of
         Nothing -> afterFilter
