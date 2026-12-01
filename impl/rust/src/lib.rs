@@ -191,6 +191,18 @@ pub mod tooling {
     /// Session-local temp domains spilled to a scratch file (spec/design/temp-tables.md §6).
     pub use crate::shared::TEMP_SPILLS;
 
+    /// Draw encrypted databases' key material and nonces from the **insecure** seeded stream
+    /// (spec/fileformat/encrypted.md §8), for in-repo tools that compare encrypted files byte for
+    /// byte across cores. Compiled only with the non-default `sim` feature, so no ordinary build of
+    /// the crate carries it: the keys are predictable and the stream restarts at every open.
+    #[cfg(feature = "sim")]
+    pub fn insecure_seeded_key_entropy(
+        builder: crate::EnvironmentBuilder,
+        seed: u64,
+    ) -> crate::EnvironmentBuilder {
+        builder.insecure_seeded_key_entropy(seed)
+    }
+
     /// Give `db` (and the sessions minted from it afterwards) a spill directory — the conformance
     /// harness's forced temp-spill mode runs in-memory databases, which otherwise have none
     /// (spec/design/temp-tables.md §6, spill.md §2).

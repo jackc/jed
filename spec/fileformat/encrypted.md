@@ -264,6 +264,12 @@ a crate-private method compiled only into the crate's tests and the `sim` featur
 function of `src/environment.ts` that the builder does not carry and no package entry point exports.
 Each core tests that its public surface does not reach it where the language cannot guarantee it.
 
+In-repo tools outside a core's own package that must write byte-identical encrypted files (the
+cross-core interchange transports) reach the hook through each core's tooling surface, which no
+ordinary build carries: Go's `SetInsecureSeededKeyEntropyForTooling` under the `jedtooling` build
+tag, Rust's `tooling::insecure_seeded_key_entropy` under the `sim` feature, and the TS in-repo
+entry point `src/tooling.ts`.
+
 ## 9. Credentials and errors
 
 The credential is a `create` / `open` / `attach` argument — a passphrase or a 32-byte host key — never a

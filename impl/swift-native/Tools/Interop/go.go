@@ -84,7 +84,10 @@ func run() error {
 	}
 	if a[5] == "full" {
 		f := jed.NewHostFunction("geo_hash", []string{"i64"}, "i64", func(v []jed.Value) (jed.Value, error) {
-			n := v[0].Int
+			var n int64
+			if e := v[0].Scan(&n); e != nil {
+				return jed.Value{}, e
+			}
 			if n > 922337203685477580 || n < -922337203685477580 {
 				return jed.Value{}, fmt.Errorf("host overflow")
 			}
@@ -94,7 +97,7 @@ func run() error {
 			return e
 		}
 	}
-	b.SetInsecureSeededKeyEntropy(0x4a454442)
+	jed.SetInsecureSeededKeyEntropyForTooling(b, 0x4a454442)
 	env := b.Build()
 	c, e := cred(a[3], a[4])
 	if e != nil {
@@ -104,9 +107,9 @@ func run() error {
 	var db *jed.Database
 	switch a[0] {
 	case "create":
-		db, e = jed.CreateDatabase(jed.CreateOptions{Path: a[1], PageSize: 1024, Environment: env, Credential: c, KDF: kdf, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
+		db, e = jed.Create(jed.CreateOptions{Path: a[1], PageSize: 1024, Environment: env, Credential: c, KDF: kdf, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
 	case "open":
-		db, e = jed.OpenDatabaseWithOptions(a[1], jed.OpenOptions{Environment: env, Credential: c, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
+		db, e = jed.Open(a[1], jed.OpenOptions{Environment: env, Credential: c, Locking: jed.LockingNone, ScratchEncryption: jed.ScratchEncryptionOn})
 	default:
 		return fmt.Errorf("invalid action")
 	}
@@ -151,16 +154,16 @@ func run() error {
 				c, e = cred(f[2], f[3])
 			}
 			if e == nil {
-				e = db.Attach("aux", jed.AttachFileWithOptions(p, jed.AttachFileOptions{Locking: jed.LockingNone}).WithCredential(c), false)
+				e = db.Attach(context.Background(), "aux", jed.AttachFile(p, jed.AttachFileOptions{Locking: jed.LockingNone}).WithCredential(c), jed.AttachOptions{})
 			}
 		case "REWRAP":
 			var c *jed.Credential
 			c, e = cred(f[1], f[2])
 			if e == nil {
-				e = db.ChangeCredential("main", c, kdf)
+				e = db.ChangeCredential(context.Background(), "main", c, kdf)
 			}
 		case "UPGRADE":
-			_, e = db.UpgradeCollations()
+			_, e = db.UpgradeCollations(context.Background())
 		case "CLOSE":
 			e = db.Close()
 			if e != nil {

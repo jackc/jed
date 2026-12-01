@@ -87,7 +87,7 @@ fn run() -> Result<()> {
             .semantic_version(1),
         )?;
     }
-    let environment = builder.insecure_seeded_key_entropy(0x4a454442).build();
+    let environment = jed::tooling::insecure_seeded_key_entropy(builder, 0x4a454442).build();
     let cred = credential(&a[3], &a[4])?;
     let kdf = Argon2Params {
         memory_kib: 32,

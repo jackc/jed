@@ -31,6 +31,14 @@ func PageServiceAttachmentRoleForTesting(db *Database, name string) string {
 // SetPageClientReadAheadForTesting toggles page-client read-ahead.
 func SetPageClientReadAheadForTesting(enabled bool) { setPageClientReadAheadForTesting(enabled) }
 
+// SetInsecureSeededKeyEntropyForTooling makes encrypted databases opened with the built
+// Environment draw key material and nonces from a predictable stream that restarts at every open
+// (spec/fileformat/encrypted.md §8). It writes byte-identical encrypted files for fixtures and
+// cross-core comparisons; it gives no security and must never reach an application.
+func SetInsecureSeededKeyEntropyForTooling(b *EnvironmentBuilder, seed uint64) {
+	b.setInsecureSeededKeyEntropy(seed)
+}
+
 // SetSpillDirForTooling supplies a scratch directory to the conformance harness.
 func SetSpillDirForTooling(db *Database, dir string) { setSpillDirForTooling(db, dir) }
 

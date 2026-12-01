@@ -9,4 +9,5 @@ name = "jed-interop-rust"
 path = "../rust.rs"
 
 [dependencies]
-jed = { path = "../../../../rust" }
+# `sim` compiles the tooling-only seeded key-entropy hook this transport needs.
+jed = { path = "../../../../rust", features = ["sim"] }

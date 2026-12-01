@@ -164,7 +164,8 @@ impl EnvironmentBuilder {
     ///
     /// Compiled only into this crate's tests and the `sim` feature, and never public: the keys are
     /// predictable, and because the stream restarts at every open, a second open of one file repeats
-    /// nonces under one key. No embedding API reaches it.
+    /// nonces under one key. No embedding API reaches it; in-repo tools built with the `sim` feature
+    /// reach it through `tooling::insecure_seeded_key_entropy`.
     #[cfg(any(test, feature = "sim"))]
     pub(crate) fn insecure_seeded_key_entropy(mut self, seed: u64) -> Self {
         self.contents.key_entropy = KeyEntropy::InsecureSeeded(seed);

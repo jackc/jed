@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-const { createDatabase, openDatabase, EnvironmentBuilder, EngineError, attachFile, intValue } = await import(process.env["JED_INTEROP_TS_TOOLING"]!);
+const { createDatabase, openDatabase, EnvironmentBuilder, EngineError, attachFile, intValue, insecureSeededKeyEntropy } = await import(process.env["JED_INTEROP_TS_TOOLING"]!);
 const args=process.argv.slice(2);
 function decode(input:string):string {
  if(!/^(?:[0-9a-fA-F]{2})*$/.test(input))throw Error("invalid hex input");
@@ -23,7 +23,7 @@ async function run(){
  if(mode==="full")builder.registerFunction({name:"geo_hash",argTypes:["i64"],result:"i64",cost:1n,volatility:"immutable",crossCore:true,componentId:"com.example/geo_hash",semanticVersion:1,kernel:(v)=>{
    if(v[0]?.kind!=="int")throw Error("expected host integer");return intValue(v[0].int*10n);
  }});
- const environment=builder.insecureSeededKeyEntropy(0x4a454442n).build();
+ const environment=insecureSeededKeyEntropy(builder,0x4a454442n).build();
  const kdf={memoryKib:32,iterations:1,parallelism:1};const options={environment,credential:credential(kind,encoded),locking:"none" as const,scratchEncryption:"on" as const};
  const database=action==="create"?createDatabase({path,pageSize:1024,kdf,...options}):action==="open"?openDatabase(path,options):(()=>{throw Error("invalid action")})();
  console.log("READY");

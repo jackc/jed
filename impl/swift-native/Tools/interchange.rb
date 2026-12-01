@@ -333,7 +333,7 @@ module SwiftInterchange
         invoke_build([env, *argv], SwiftNativeTasks::PACKAGE, File.join(output, "build-swift.log"))
       end
       if peers.include?("go")
-        invoke_build(["go", "build", "-o", File.join(build_root,"go"), File.join(TOOLS,"go.go")], File.join(SwiftNativeTasks::ROOT,"impl/go"), File.join(output,"build-go.log"))
+        invoke_build(["go", "build", "-tags", "jedtooling", "-o", File.join(build_root,"go"), File.join(TOOLS,"go.go")], File.join(SwiftNativeTasks::ROOT,"impl/go"), File.join(output,"build-go.log"))
       end
       if peers.include?("rust")
         # Keep Cargo's wrapper bookkeeping in the evidence directory. Seed the
