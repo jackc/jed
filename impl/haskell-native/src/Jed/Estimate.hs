@@ -232,9 +232,13 @@ literalCmp :: Expression -> Expression -> Maybe Ordering
 literalCmp a b = do
   x <- literalValueOf a
   y <- literalValueOf b
-  if isNull x || isNull y || tKind (vType x) /= tKind (vType y) && not (isInteger (vType x) && isInteger (vType y))
+  if isNull x || isNull y || tKind (vType x) /= tKind (vType y) && not (isInteger (vType x) && isInteger (vType y)) || not (ordered (vType x))
     then Nothing
     else Just (compareValues x y)
+  where
+    -- only scalar literals order here: a container's order may rest on a collation (a text[]
+    -- literal against a collated column), which a literal pair does not carry (planner.md §3.1)
+    ordered t = tKind t `elem` [KI16, KI32, KI64, KBool, KText, KUuid, KBytea, KDecimal, KInterval, KF32, KF64, KDate, KTimestamp, KTimestamptz]
 
 satisfied :: Ordering -> String -> Bool
 satisfied o = \case
