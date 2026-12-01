@@ -1,6 +1,21 @@
 # C# experiment scope and acceptance
 
-## Authorized refresh
+## Sync to master (2026-12-01)
+
+Target: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56. The pinned
+corpus is 779 SQL files (the three former supplements are part of it), 32 process
+scenarios and 20 saved simulation regressions.
+
+| Area | Implemented | Evidence boundary |
+|---|---|---|
+| Storage format | v56 catalog tree (keyed entries, table state, commit diff, must-write put, migration move, second-step catalog deferral, from-scratch rebuild); v54 kind-6 regions; v55 generated-column flag | Every shared fixture decodes and re-encodes; 28 complete from-scratch images, backups, rekey and compaction byte-exact; saved fault traces exact against pinned Go |
+| SQL | Constant folding, typed literals with a modifier, numeric `generate_series`, GROUP BY expressions, lane expression keys/HAVING, generated columns, operand-decided float ranges | Every applicable corpus file in memory and reopened-file modes |
+| Hosts | Held key block for owner reads/backups, stale temp removal, nine permission bits, internal seeded key hook, revoked-write handling, resolved-commit refresh | Host suite; process corpus with C# and pinned Go actors |
+
+NativeAOT/runtime-async variants, Rust/Node process pairings and measurements were
+not rerun for this sync; see [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md).
+
+## Authorized refresh (2026-11-13, historical)
 
 Target: `6b2355d98a7fd3738c60474779d1d63548f350dc`, format v53. The
 implementation refresh, internal optimizations and final correctness acceptance

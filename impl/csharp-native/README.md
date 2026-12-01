@@ -1,11 +1,15 @@
 # Native C# experiment
 
 An independent, handwritten C# engine experiment targeting **.NET 11** and Linux
-x86-64. The authorized refresh implements supported-core revision
-`6b2355d98a7fd3738c60474779d1d63548f350dc`, including format v53, and restructures
-storage and query hot paths. All four final JIT/NativeAOT configurations pass
-the complete acceptance matrix. It remains opt-in; production delivery and
-supported-core promotion require separate decisions.
+x86-64. The 2026-12-01 sync implements supported-core revision
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, including **format v56** (the
+catalog tree), v55 stored generated columns, v54 kind-6 leaf regions and
+plan-time constant folding; [progress](PROGRESS.md) and the
+[verification record](VERIFICATION.md) list what was run for it (JIT only).
+It remains opt-in; production delivery and supported-core promotion require
+separate decisions. The paragraphs below describe the 2026-11-13 refresh at
+`6b2355d98a7fd3738c60474779d1d63548f350dc` (format v53), whose four-variant
+acceptance and measurements are historical.
 
 The refresh adds generation stamps, retained-page remaps and incremental
 reclamation. Packed leaf updates, direct fixed-width scans, reusable prepared
@@ -67,8 +71,8 @@ uses the same reopened file path under a fixed fixture credential and writes the
 cost/EXPLAIN transcript; `csharp-native:conformance-peer <run-log>` compares complete passing
 files against an independently executed pinned Go transcript. Explicit shared mode exclusions
 are reported as `SKIP`; unsupported SQL still fails. The default selection runs
-all configured supplements: scalar foundations, aggregate expression memory/error
-ordering, and dedicated numeric coercion.
+the pinned scalar-foundation file plus any configured supplements (none at the
+current revision: the former three are part of the pinned corpus).
 No normal repository task builds or installs this experiment.
 
 `mise run csharp-native:performance --profile extended --variant aot` runs the

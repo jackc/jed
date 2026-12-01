@@ -1,5 +1,18 @@
 # Native C# core experiment
 
+**Sync to master, 2026-12-01.** The maintainer asked that every experimental core
+be brought up to the supported cores. The C# core now targets
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, **format v56**: the catalog is the
+copy-on-write catalog tree ([catalog-tree.md](catalog-tree.md)), leaves take the v54
+kind-6 region, columns may be v55 stored generated columns, constants fold at plan
+time, and the 2026-11 encryption review's host rules apply. Every applicable
+corpus file of that revision passes in memory and reopened-file modes, the host
+suite and the saved fault traces (exactly against pinned Go) pass, and the process
+corpus passes with C#/Go pairings; [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md)
+records the counts and what was not rerun (NativeAOT and runtime-async variants,
+Rust/Node process pairings, benchmarks). The sync adds no dependency and does not
+promote the core; the 2026-11-13 refresh below and its measurements are historical.
+
 The maintainer explicitly authorized a parity and performance refresh on 2026-11-13,
 including large internal refactoring while preserving correctness. Its target is
 `6b2355d98a7fd3738c60474779d1d63548f350dc` (format v53). Current refresh work and

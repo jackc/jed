@@ -1,5 +1,59 @@
 # C# experiment progress
 
+## Authorized sync to master — 2026-12-01
+
+The maintainer asked for every experimental core to be brought up to the
+supported cores. This refresh targets
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d` and **format v56**; the previous
+target `6b2355d98` (v53) and everything below are historical. The core stays
+opt-in and experimental. No dependency, platform or packaging changed, and no
+benchmark was rerun: every performance figure in this repository is evidence for
+an earlier source.
+
+`baseline.json` now pins the new revision with `format_version: 56`. Every
+former supplement is part of the pinned corpus, so the supplement list is empty
+and the default conformance selection is the pinned scalar-foundation file. The
+14 generated catalogs were regenerated from the new revision (one new SQLSTATE,
+`42611`). The process inventory grew to 32 scenarios.
+
+Implemented from the spec (Go/Rust/TypeScript consulted only for ambiguity):
+
+- **Format v56, the catalog tree** (format.md *Catalog*, catalog-tree.md). The
+  catalog chain and `page_type 1` are gone. Entries are records of one more
+  table tree (`group ‖ name_key ‖ suffix`, a never-NULL `bytea` body): a database
+  entry, composite types, sequences, collations, table definitions, table state
+  (roots, row count, index roots and their tags), keyed statistics and views. A
+  commit diffs the committed and new entries and applies deletes and puts in key
+  order, takes the relaxed/page-client must-write put of the database entry, moves
+  a clean catalog node at the migration page when a lower page is free, and plans
+  the catalog's deferral in a second step with its own cap fallback. A
+  from-scratch image rebuilds the tree from the entries. The storage limit's
+  repair exemption now asks whether the edits added an entry or lengthened a body,
+  judged against the committed catalog. Page flags must be zero on every page.
+- **Format v54, leaf region kind 6** (base plus offsets with up to 16 exceptions),
+  chosen against kind 1 by saving from the 17 smallest and largest values, in the
+  encoder, the split measure, the in-place fixed overwrite and every reader.
+- **Format v55 and SQL**: stored generated columns end to end, plan-time constant
+  folding (planner.md §3.7), `type(p[, s]) '…'` literals, numeric
+  `generate_series`, GROUP BY terms as one expression, the aggregate lane with
+  expression keys and HAVING, operand-decided `exp`/`sinh`/`cosh` ranges and the
+  splitmix64 statistics hash.
+- **Encryption review and page service**: an encrypted owner answers reads of
+  pages 2–3 and takes backups from its held key block; a writable open removes a
+  crashed rewrite's `.jedtmp`; rewrites copy only the nine permission bits; the
+  seeded key-entropy hook left the public builder; a client told of a revoked
+  write by `read_pages` sends neither abort nor commit; a lost acknowledgement
+  resolved as committed refreshes the client's published generation.
+- **Tooling**: the simulated network no longer counts `read_pages` frames
+  (simulation-testing.md), replay pointer kinds walk the catalog tree, Go peers
+  build with the `jedtooling` tag, and the process actor reads backup forms as the
+  supported actors do.
+
+Corpus, measured on the same 779 current files (memory / reopened file mode):
+before this work 686 / 621 files passed (91 / 69 failed, 2 / 89 declared
+exclusions; 20,269 / 18,211 records). After it all applicable files pass; see
+[VERIFICATION.md](VERIFICATION.md) for the final counts and the other gates.
+
 ## Authorized refresh and optimization — 2026-11-13
 
 The explicitly requested refresh targets supported-core revision

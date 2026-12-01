@@ -45,6 +45,15 @@ internal sealed partial class StorageLeaf
         return new(encoded, schema, encrypted, verifyChecksum: true);
     }
 
+    // An unchanged copy for a node written fresh with its content (the v56
+    // catalog migration move). A decrypted page carries no checksum, so the
+    // copy is resealed as every fresh page is before allocation.
+    internal StorageLeaf FreshCopy(bool encrypted)
+    {
+        var encoded = encodedPage.ToArray(); StorageFormat.SealPage(encoded);
+        return new(encoded, schema, encrypted, verifyChecksum: true);
+    }
+
     private byte[] EncodeFixedReplacement(int edited, int column, byte[]? replacement)
     {
         var descriptor = schema.Columns[column];

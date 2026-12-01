@@ -87,6 +87,7 @@ internal sealed partial class StorageTree
             if (reference.Dirty is null && reference.Page == page)
             {
                 var found = await Load(reference, token).ConfigureAwait(false);
+                if (found.Packed is { } packed) found = found with { Packed = packed.FreshCopy(pager.Encrypted) };
                 dead.Add(page);
                 return new(Dirty: Replacement(reference, found, found, true));
             }

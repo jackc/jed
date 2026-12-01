@@ -1,8 +1,20 @@
 # C# experiment host and tool gates
 
-## Refresh gates
+## Sync gates (2026-12-01)
 
-Current target: `6b2355d98a7fd3738c60474779d1d63548f350dc`, format v53,
+Current target: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56, Linux
+x86-64, .NET SDK 11.0.100, default JIT only. The gates run for this sync and their
+counts are in [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md): the
+complete corpus in memory, reopened-file and encrypted modes, the encrypted
+cost/EXPLAIN transcript against pinned Go, the full host suite and every other check
+case, the 20 saved fault traces and generated profiles against pinned Go, and the
+32-scenario process corpus with C#/C# and C#/Go pairings. Not rerun: NativeAOT and
+runtime-async variants, Rust/Node process pairings, the threaded stress unless
+recorded there, and benchmarks.
+
+## Refresh gates (2026-11-13, historical)
+
+Target then: `6b2355d98a7fd3738c60474779d1d63548f350dc`, format v53,
 Linux x86-64 and .NET SDK 11.0.100. Final correctness acceptance passes at source
 `6f0da47cc73888be3557572ea523a52e80d8c64a131fad80e4a95943c7073bf3`.
 The historical matrix below applies only to its named frozen captures.

@@ -13,7 +13,7 @@ unless File.file?(marker)
 end
 peer = File.join(peer_root, "process_actor")
 unless File.executable?(peer)
-  abort "Go peer build failed" unless system("go", "build", "-o", peer, "./cmd/process_actor", chdir: File.join(peer_root, "impl/go"))
+  abort "Go peer build failed" unless system("go", "build", "-tags", "jedtooling", "-o", peer, "./cmd/process_actor", chdir: File.join(peer_root, "impl/go"))
 end
 puts "Peer Go semantic revision: #{revision}"
 CSharpNativeTasks.check("service-interop", peer)

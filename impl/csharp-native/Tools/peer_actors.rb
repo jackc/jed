@@ -27,7 +27,7 @@ module CSharpPeerActors
     when "go"
       actor = File.join(directory, "impl/go/process_actor")
       unless File.executable?(actor)
-        abort "Offline pinned Go process build failed" unless system({ "GOPROXY" => "off" }, "go", "build", "-o", actor, "./cmd/process_actor", chdir: File.join(directory, "impl/go"))
+        abort "Offline pinned Go process build failed" unless system({ "GOPROXY" => "off" }, "go", "build", "-tags", "jedtooling", "-o", actor, "./cmd/process_actor", chdir: File.join(directory, "impl/go"))
       end
       [actor]
     when "rust"
