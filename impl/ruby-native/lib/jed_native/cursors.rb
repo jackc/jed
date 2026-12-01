@@ -20,6 +20,19 @@ module JedNative
   end
 
   module CursorExecution
+    CURSOR_KINDS = %i[select values setop set_operation with].freeze
+
+    # A statement the query API would read through a cursor: its root SELECT
+    # keeps the cursor's projection schedule under every API (root_output?).
+    def run(statement, params = [])
+      previous = @native_root_read
+      @native_root_read = statement.is_a?(Hash) && CURSOR_KINDS.include?(statement[:kind]) &&
+                          !Session.statement_writes?(statement)
+      super
+    ensure
+      @native_root_read = previous
+    end
+
     def cursor_metadata(statement)
       ast = route_domains(statement)
       validate_cte_structure(ast, true)
@@ -46,6 +59,11 @@ module JedNative
     def select(statement)
       @cursor_select_depth = (@cursor_select_depth || 0) + 1 if @native_cursor
       root = @native_cursor && @cursor_select_depth == 1
+      # The same root/WITH tracking without a cursor, so the statement's
+      # projection schedule does not depend on the host API (root_output?).
+      @native_select_depth = (@native_select_depth || 0) + 1
+      previous_root_buffered = @native_root_buffered
+      @native_root_buffered = true if @native_select_depth == 1 && statement[:with]
       previous_buffered = @cursor_buffered_output
       # WITH owns its final result until the body has completed. Preserve that
       # buffered drive, including its output reservations, before yielding it.
@@ -59,8 +77,11 @@ module JedNative
     ensure
       @cursor_buffered_output = previous_buffered
       @cursor_select_depth -= 1 if @native_cursor
+      @native_root_buffered = previous_root_buffered
+      @native_select_depth -= 1
     end
     def cursor_output? = @native_cursor && @cursor_select_depth == 1 && !@cursor_buffered_output
+    def root_output? = cursor_output? || !@native_cursor && @native_root_read && @native_select_depth == 1 && !@native_root_buffered
     def cursor_output(columns) = cursor_output? ? CursorOutput.new(self, columns) : []
     def cursor_yield(row, columns)
       @native_cursor_emitted = true

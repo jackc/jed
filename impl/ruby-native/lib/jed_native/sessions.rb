@@ -483,7 +483,9 @@ module JedNative
     end
     def execute_prepared(statement, *params) = query_prepared(statement, *params)
 
-    def statement_writes?(node)
+    def statement_writes?(node) = Session.statement_writes?(node)
+
+    def self.statement_writes?(node)
       return false unless node.is_a?(Hash)
       kind = node[:kind]
       return false if kind == :explain && !node[:analyze]

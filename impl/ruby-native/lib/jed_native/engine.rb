@@ -766,7 +766,9 @@ module JedNative
         prepare_window_values(stmt, rel.columns, contexts) if respond_to?(:prepare_window_values)
         profile_checkpoint(:window) if @explain_profile_frames
         # DISTINCT ON projects only the rows its dedup keeps (grammar.md §11.1).
-        defer_projection = !plain_distinct && (distinct_on || cursor_output? || !grouped && !contains_window?(stmt[:columns]))
+        # A grouped result projects after its sort whichever host API reads
+        # it, so cost and the ceiling's abort point do not depend on the API.
+        defer_projection = !plain_distinct && (distinct_on || root_output? || !grouped && !contains_window?(stmt[:columns]))
         # A DISTINCT query sorts before it dedups, so its sort receives every
         # row (cost.md §3 "sort_key / hash_key").
         distinct_sort = distinct_sort_keys(stmt, projections, columns, rel.columns) if plain_distinct

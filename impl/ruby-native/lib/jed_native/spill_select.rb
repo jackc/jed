@@ -141,11 +141,11 @@ module JedNative
       unless limit == 0
         window = rows.lazy.drop(offset)
         window = window.take(limit) if limit
-        # A grouped result read through a cursor projects its group rows as
+        # A statement's own grouped result projects its group rows as
         # the eager row path does: the produced row accrues, then each output
         # expression is a guarded point (cost.md §6). Other rows project, then
         # accrue, with no trailing guard.
-        deferred = grouped && cursor_output?
+        deferred = grouped && root_output?
         host_batch_rows(window, expressions, pulled: true).each do |row|
           values = expressions.map { |expression| evaluate(expression, row) } unless deferred
           charge(0)
