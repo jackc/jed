@@ -176,7 +176,8 @@ final class ExpressionBoundaryTests: XCTestCase {
                     let resolver = ExpressionResolver(scalar: context.scalar)
                     resolver.unicode = settings.environment.unicode
                     resolver.checkFunction = { try settings.privileges.require(.execute, on: $0, function: true) }
-                    let expressions = try select.items.map { try resolver.resolve($0.expression!) }
+                    // The select list folds as the query planner folds it (planner.md §3.7).
+                    let expressions = try select.items.map { ConstantFolding.fold(try resolver.resolve($0.expression!), unicode: resolver.unicode) }
                     context.parameters = try ParameterBinding.bind(record.parameters, types: ParameterBinding.finalize(resolver), timezone: settings.timeZone)
                     // The FROM-less projection's owning row charge precedes its
                     // expression evaluations, exactly as the eventual query drive.
@@ -187,7 +188,14 @@ final class ExpressionBoundaryTests: XCTestCase {
                     }
                     if let expected = record.error { XCTFail("expected \(expected): \(label)") }
                     else {
-                        XCTAssertEqual(actual.map { Array($0.utf8) }, record.expected.map { Array($0.utf8) }, label)
+                        // As the corpus runner's `R` compare: a transcendental's
+                        // low bits are exempt (float.md, float-transcendental).
+                        func close(_ a: String, _ b: String) -> Bool {
+                            guard let x = Double(a), let y = Double(b), x.isFinite, y.isFinite, a.contains("e"), b.contains("e") else { return false }
+                            return abs(x - y) <= 1e-9 * max(abs(x), abs(y), 1)
+                        }
+                        let matched = actual.count == record.expected.count && zip(actual, record.expected).allSatisfy { $0 == $1 || close($0, $1) }
+                        if !matched { XCTAssertEqual(actual.map { Array($0.utf8) }, record.expected.map { Array($0.utf8) }, label) }
                         cells += actual.count
                         if let expected = record.cost { XCTAssertEqual(meter.accrued, expected, label); costs += 1 }
                         if let expected = record.types { XCTAssertEqual(expressions.map { $0.type?.type.name ?? "text" }, expected, label); types += 1 }

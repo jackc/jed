@@ -50,15 +50,18 @@ final class CatalogTests: XCTestCase {
 
     func testCatalogTreeKeysAndLargeBodies() throws {
         // name_key escapes NUL and terminates with 00 01 (format.md *Keys*).
-        let name = SQLText(validatedUTF8: [0x61, 0, 0x62])
-        XCTAssertEqual(CatalogTree.key(CatalogTree.groupView, name), [7, 0x61, 0, 0xFF, 0x62, 0, 1])
-        XCTAssertEqual(try CatalogTree.split([7, 0x61, 0, 0xFF, 0x62, 0, 1]).name, name)
+        XCTAssertEqual(CatalogTree.key(CatalogTree.groupView, SQLText(validatedUTF8: [0x61, 0, 0x62])), [7, 0x61, 0, 0xFF, 0x62, 0, 1])
+        XCTAssertEqual(try CatalogTree.split([7, 0x61, 0x62, 0, 1]).name, try SQLText("ab"))
+        XCTAssertEqual(try CatalogTree.split([6, 0x61, 0, 1, 0, 2, 1, 0, 3]).suffix, [0, 2, 1, 0, 3])
         for bad: [UInt8] in [[8, 0, 1], [7, 0x61], [7, 0x61, 0, 2], [7, 0x61, 0, 1, 9], [6, 0x61, 0, 1, 0], [0, 0]] {
             XCTAssertThrowsError(try CatalogTree.split(bad)) { XCTAssertEqual(($0 as? JedError)?.code, "XX001") }
         }
         // A view body longer than a page goes to an overflow chain.
         let codec = try PlainPageCodec(pageSize: 256)
-        let text = try SQLText(String(repeating: "select 1 ", count: 100))
+        // Incompressible text: compression is rejected and the body is external.
+        var state: UInt64 = 0x4a45_4442, letters = ""
+        for _ in 0..<900 { state = state &* 6364136223846793005 &+ 1442695040888963407; letters.append(Character(UnicodeScalar(UInt8(97 + (state >> 59) % 26)))) }
+        let text = try SQLText("select '" + letters + "'")
         let view = CatalogView(name: try SQLText("v"), columns: [.init(name: try SQLText("x"))], definition: text, dependencies: [])
         var image = CatalogImage(); image.views = [view]
         let entries = try CatalogTree.entries(image, encrypted: false)

@@ -27,7 +27,7 @@ internal enum SimIntegrity {
         let selected = storage.pager.selected, meta = selected.meta
         let free = try FreeList.load(meta: meta, protected: selected.protectedPages, read: storage.pager.readBody)
         var walk = Walker(pager: storage.pager, pageCount: meta.pageCount, free: Set(free.entries))
-        try walk.catalog(storage.committed.catalog, root: meta.root)
+        try walk.catalog(storage.committed)
         try walk.trees(storage.committed)
         guard walk.reached.count == meta.livePages else { throw violation("live count differs from reachable pages") }
         guard Set(free.entries).count == free.entries.count,
@@ -46,7 +46,7 @@ internal enum SimIntegrity {
         var walk = Walker(pager: storage.pager, pageCount: allocation.highWater, free: Set(allocation.persistedFree))
         // Catalog/GiST pages have no retained TreeChild identity. Their root
         // references remain in the same committed catalog as the resident trees.
-        try walk.catalog(snapshot.catalog, root: storage.pager.selected.meta.root)
+        try walk.catalog(snapshot)
         try walk.trees(snapshot)
         guard walk.reached.count == storage.livePages else { throw violation("live resident count differs from committed count") }
     }
@@ -70,14 +70,12 @@ internal enum SimIntegrity {
             }
             kinds[kind, default: []].append(reference.index)
         }
-        mutating func catalog(_ image: CatalogImage, root: PageReference) throws {
-            var current = root, first = true
-            while current.index != 0 {
-                try add(current, kind: first ? "catalog" : "catalog_next"); first = false
-                let bytes = try pager.readBody(current)
-                guard bytes[0] == 1 else { throw violation("catalog pointer names a non-catalog page") }
-                current = PageReference(try PageEnvelope.readU32(bytes, at: 8), tag: encrypted ? Array(bytes[16..<32]) : [])
-            }
+        /// The catalog tree (v56): its root is `catalog`, its other nodes
+        /// `child`; no page is `catalog_next` (simulation-testing.md S13).
+        mutating func catalog(_ snapshot: DomainSnapshot) throws {
+            guard let tree = snapshot.catalogTree, let root = tree.root else { throw violation("committed catalog tree is absent") }
+            try node(root, tree: tree, kind: "catalog", depth: 0)
+            let image = snapshot.catalog
             for table in image.tables.sorted(by: { $0.name < $1.name }) {
                 for index in table.indexes.sorted(by: { $0.name < $1.name }) where index.kind == 2 && index.root.index != 0 {
                     try gist(index.root, kind: "root", depth: 0)

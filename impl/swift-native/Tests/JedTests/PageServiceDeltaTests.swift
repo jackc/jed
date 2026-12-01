@@ -11,7 +11,7 @@ final class PageServiceDeltaTests: XCTestCase {
     private func prepare(_ pager: Pager) throws -> PreparedPageCommit {
         let index = pager.selected.meta.pageCount, random = SeededRandomSource(seed: UInt64(index))
         let entropy: KeyEntropy = { try random.bytes(count: $0) }
-        let body = try PageSealer.seal(codec: pager.codec, index: index, type: 1, count: 0, payload: [], entropy: entropy)
+        let body = try PageSealer.seal(codec: pager.codec, index: index, type: 4, count: 0, payload: [], entropy: entropy)
         return try pager.prepare(body: [body.page], root: body.reference, pageCount: index + 1,
             freeList: PageSealer.nullReference(pager.codec), livePages: 1, freePages: [], manifestPages: [],
             reuseAllowed: false, entropy: entropy)

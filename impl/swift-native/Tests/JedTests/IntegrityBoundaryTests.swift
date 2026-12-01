@@ -93,7 +93,7 @@ final class IntegrityBoundaryTests: XCTestCase {
                     credential: credential, readOnly: true, locking: .exclusive))
             } catch {
                 XCTAssertEqual((error as? JedError)?.code, "XX001", name)
-                XCTAssertTrue(["cow_invalid_free_list.jed", "malformed_fk_type.jed", "malformed_missing_type.jed", "malformed_interior_cycle.jed"].contains(name), "unexpected open refusal \(name): \(error)")
+                XCTAssertTrue(["cow_invalid_free_list.jed", "malformed_fk_type.jed", "malformed_missing_type.jed", "malformed_interior_cycle.jed", "malformed_generated_flags.jed"].contains(name), "unexpected open refusal \(name): \(error)")
                 rejected += 1; continue
             }
             defer { try? database.close() }
@@ -109,7 +109,7 @@ final class IntegrityBoundaryTests: XCTestCase {
             }
             checked += 1
         }
-        XCTAssertEqual(checked, 117); XCTAssertEqual(rejected, 4)
+        XCTAssertEqual(checked, 118); XCTAssertEqual(rejected, 5)
     }
     func testDefaultsNamedDomainsCancellationAndConcurrentWriter() throws {
         let database = try Database(); defer { try? database.close() }

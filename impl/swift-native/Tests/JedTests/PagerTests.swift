@@ -25,7 +25,7 @@ private final class RecordedStore: BlockStore {
 
 final class PagerTests: XCTestCase {
     private func body(_ index: UInt32, marker: UInt8 = 0, txid: UInt64 = 1) throws -> StoredPage {
-        var page = [UInt8](repeating: 0, count: 256); page[0] = 1; page[2] = UInt8(truncatingIfNeeded: txid >> 8); page[3] = UInt8(truncatingIfNeeded: txid); page[16] = marker
+        var page = [UInt8](repeating: 0, count: 256); page[0] = 4; page[2] = UInt8(truncatingIfNeeded: txid >> 8); page[3] = UInt8(truncatingIfNeeded: txid); page[16] = marker
         let sealed = try PlainPageCodec(pageSize: 256).sealBody(pageIndex: index, plaintext: page, salt: [])
         return StoredPage(index: index, bytes: sealed.bytes)
     }
@@ -176,7 +176,7 @@ final class PagerTests: XCTestCase {
         let key = stride(from: 0, to: keyText.count, by: 2).map { UInt8(String(keyText[$0..<$0 + 2]), radix: 16)! }
         let credential = try Credential.hostKey(key)
         let pager = try Pager.open(store: store, credential: credential)
-        XCTAssertEqual(try pager.readBody(pager.selected.meta.root).first, 1)
+        XCTAssertEqual(try pager.readBody(pager.selected.meta.root).first, 2) // the catalog tree's root leaf (v56)
         var meta = try store.read(at: 0, count: 1024)
         meta[19] = 2 // structurally complete higher generation, unauthenticated change
         try PageEnvelope.putU32(PageEnvelope.checksum(meta, at: 32), into: &meta, at: 32)

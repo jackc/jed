@@ -5,7 +5,7 @@ import XCTest
 final class MetaTests: XCTestCase {
     private func body(_ index: UInt32, marker: UInt8 = 0) throws -> [UInt8] {
         var page = [UInt8](repeating: 0, count: 256)
-        page[0] = 1; page[3] = 2; page[16] = marker
+        page[0] = 4; page[3] = 2; page[16] = marker
         return try PlainPageCodec(pageSize: 256).sealBody(pageIndex: index, plaintext: page, salt: []).bytes
     }
 

@@ -7,7 +7,7 @@ import JedCrypto
 /// files are counted separately and never enter GeneratedSpec's baseline hash.
 final class PostbaselineSQLTests: XCTestCase {
     func testSharedStatisticsKMVBoundaryCorrection() throws {
-        try run("statistics_kmv_boundary", digest: "bba8932e0e99b38d4e588367a5227d235b3e499753601971d5c6cd5034b07858", records: 14)
+        try run("statistics_kmv_boundary", digest: "1cea8fb7f168b36f0dedff9600ce560fe47b9823b8511045aa5bdfc24e1df4f5", records: 14)
     }
     func testSharedGINRootStringCorrection() throws {
         try run("gin_jsonb_root_string", digest: "197f69977c2888947dbd317c5a1f26b5f08d741a16c879a7169f3241cacfd046", records: 7)

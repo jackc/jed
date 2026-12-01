@@ -205,7 +205,9 @@ final class TreeBoundaryTests: XCTestCase {
                     children.formUnion(interior.children.map(\.index))
                 }
             }
-            let roots = candidates.subtracting(children).sorted()
+            // The catalog tree's nodes are table-tree pages too (v56).
+            let catalogPages = Set(try CatalogTree.read(pager: Pager.open(store: store)).pages)
+            let roots = candidates.subtracting(children).subtracting(catalogPages).sorted()
             let root = try XCTUnwrap(selectLast ? roots.last : roots.first)
             let layout: LeafLayout = types.isEmpty ? .index : .table(types: types, primaryKey: [0])
             let source = try BPlusTree.open(root: PageReference(root), pageCount: pageCount,

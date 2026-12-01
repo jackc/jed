@@ -38,7 +38,8 @@ final class DatabaseBoundaryTests: XCTestCase {
     func testCursorFreezesStatementLimitsAndSharesLifetimeAccrual() throws {
         let database = try Database(), session = try database.session()
         session.maxCost = 5
-        let old = try session.query("SELECT 1 + 2")
+        // A bound operand is never folded, so the addition still charges.
+        let old = try session.query("SELECT $1 + 2", parameters: [.integer(1)])
         session.maxCost = 1
         _ = try old.next(); XCTAssertEqual(old.cost, 2); old.close()
         fails("54P01") { _ = try session.query("SELECT 1").next() }

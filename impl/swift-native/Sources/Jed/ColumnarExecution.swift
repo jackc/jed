@@ -8,7 +8,7 @@ internal enum ColumnarExecution {
             && context.executionProfile == nil
     }
     static func projection(_ plan: SelectPlan, _ context: ExpressionContext) -> Bool {
-        enabled(plan, context) && (context.meter.limit == 0 && context.meter.lifetimeLimit == 0 || plan.predicate.map(discardSafe) ?? true) && !plan.materializeSource && plan.aggregation == nil && plan.window == nil
+        enabled(plan, context) && (context.meter.limit == 0 && context.meter.lifetimeLimit == 0 || plan.predicate.map { discardSafe($0) } ?? true) && !plan.materializeSource && plan.aggregation == nil && plan.window == nil
             && !plan.distinct && plan.order.isEmpty && plan.limit == nil && plan.offset == 0
             && !plan.projections.isEmpty && plan.projections.allSatisfy { if case .column = $0.node { return true }; return false }
     }
@@ -22,15 +22,16 @@ internal enum ColumnarExecution {
         for (key, column) in zip(aggregate.keys, aggregate.keyColumns) {
             guard case .scalar(let scalar) = key.type?.type, scalar.integerWidth != nil else { return false }
             if case .column = key.node, column < aggregate.sourceWidth { continue }
-            guard column >= aggregate.sourceWidth, discardSafe(key) else { return false }
+            guard column >= aggregate.sourceWidth, discardSafe(key, foldedSubqueries: context.eagerSubqueries) else { return false }
         }
         if attempts(aggregate, context),
-           !(plan.predicate.map(discardSafe) ?? true) || !plan.order.allSatisfy({ discardSafe($0.expression) })
-            || !(aggregate.having.map(discardSafe) ?? true) { return false }
+           !(plan.predicate.map { discardSafe($0, foldedSubqueries: context.eagerSubqueries) } ?? true)
+            || !plan.order.allSatisfy({ discardSafe($0.expression) })
+            || !(aggregate.having.map { discardSafe($0) } ?? true) { return false }
         return aggregate.calls.allSatisfy { call in
             guard !call.distinct, call.filter == nil, call.order.isEmpty, call.direct.isEmpty, call.plan.withinGroup.isEmpty else { return false }
             if call.plan.name == "count_star" { return call.arguments.isEmpty }
-            guard call.arguments.count == 1, discardSafe(call.arguments[0]) else { return false }
+            guard call.arguments.count == 1, discardSafe(call.arguments[0], foldedSubqueries: context.eagerSubqueries) else { return false }
             if ["count", "min", "max"].contains(call.plan.name) { return true }
             guard let type = call.arguments[0].type?.type else { return false }
             return ["sum", "avg"].contains(call.plan.name) && [.scalar(.i16), .scalar(.i32), .scalar(.i64), .scalar(.decimal), .scalar(.f32), .scalar(.f64)].contains(type)
@@ -53,7 +54,11 @@ internal enum ColumnarExecution {
     }
     /// The shared safe-to-discard allowlist (cost.md §6.1). In particular,
     /// host calls, volatile built-ins, subqueries and regex state cannot replay.
-    static func discardSafe(_ expression: ResolvedExpression) -> Bool {
+    /// With `foldedSubqueries`, an uncorrelated subquery the query driver
+    /// folds before the scan (an initplan) is a constant to the lane; a
+    /// membership test over it is safe only when its operand and column types
+    /// differ (an exact-type membership keeps the eager path).
+    static func discardSafe(_ expression: ResolvedExpression, foldedSubqueries: Bool = false) -> Bool {
         func scalar(_ type: SQLType?) -> Bool {
             guard case .scalar(let value) = type else { return false }
             return ![.json, .jsonb, .jsonpath].contains(value)
@@ -74,9 +79,18 @@ internal enum ColumnarExecution {
                   scalar(call.resultType.type), call.arguments.allSatisfy({ $0.type == nil || scalar($0.type?.type) }),
                   FunctionResolver.text(call.metadata.metadata, "volatility") != "volatile" else { return false }
         case .pattern(let pattern): guard pattern.like else { return false }
+        case .subquery(let query):
+            guard foldedSubqueries, !query.correlated, !query.runtimeOrderKey else { return false }
+            switch query.kind {
+            case .scalar: return true
+            case .membership(_, _, _, _, let operand):
+                guard let column = query.plan.columns.first?.type?.type, operand.type?.type != column else { return false }
+                return discardSafe(operand, foldedSubqueries: true)
+            case .exists: return false
+            }
         default: return false
         }
-        return StoredExpressionDependencies.children(expression).allSatisfy(discardSafe)
+        return StoredExpressionDependencies.children(expression).allSatisfy { discardSafe($0, foldedSubqueries: foldedSubqueries) }
     }
 
     /// The existing lane admits packed operands, filters, and its one integer
