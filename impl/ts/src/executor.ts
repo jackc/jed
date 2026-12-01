@@ -12,7 +12,7 @@ import {
 } from "./execution.ts";
 import {
   evalExprMaybeSteps,
-  evalDirectArgSteps,
+  evalUnmeteredSteps,
   evalExprSteps,
   evalFilterMaybeSteps,
   evalFilterSteps,
@@ -12976,7 +12976,7 @@ export class Engine {
     const queries: GinTree[] = [];
     for (const arm of arms) {
       if (shouldCooperate()) yield COOPERATE;
-      const qv = yield* evalExprSteps(arm.query, queryRow, env, env.exec.session.scratchMeter());
+      const qv = yield* evalUnmeteredSteps(arm.query, queryRow, env, meter);
       const extracted = ginQueryTerms(arm.strategy, gb.elemType, qv);
       if (extracted.kind === "empty") continue;
       if (extracted.kind === "fullScan") {
@@ -13073,7 +13073,7 @@ export class Engine {
     const store = this.lkpStore(tableName);
     if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
     // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered.
-    const qv = yield* evalExprSteps(query, queryRow, env, env.exec.session.scratchMeter());
+    const qv = yield* evalUnmeteredSteps(query, queryRow, env, meter);
     // Form the resident-tree search query from the constant, handling strategy-specific degenerate
     // cases. A NULL query is never TRUE for any row (all strategies).
     let gq: GistQuery;
@@ -30049,7 +30049,7 @@ export class Engine {
             ) {
               const fe = plan.aggSpecs[si]!.osaFrac;
               if (fe !== undefined && fe !== null) {
-                a.osaFrac = yield* evalDirectArgSteps(fe, srow, env, meter);
+                a.osaFrac = yield* evalUnmeteredSteps(fe, srow, env, meter);
               }
             }
             // A hypothetical-set aggregate is finalized INLINE here (not via finalizeAcc) because it
@@ -30061,7 +30061,7 @@ export class Engine {
               const hyp: Value[] = [];
               for (const arg of hp.args) {
                 if (shouldCooperate()) yield COOPERATE;
-                hyp.push(yield* evalDirectArgSteps(arg, srow, env, meter));
+                hyp.push(yield* evalUnmeteredSteps(arg, srow, env, meter));
               }
               srow.push(finalizeHypothetical(a.plan, a.hypoRows!, hyp, hp.sorts));
               continue;
@@ -49899,7 +49899,7 @@ function* finalizeBlockingCollectionSteps(
     const hyp: Value[] = [];
     for (const arg of hp.args) {
       if (shouldCooperate()) yield COOPERATE;
-      hyp.push(yield* evalDirectArgSteps(arg, synthetic, env, meter));
+      hyp.push(yield* evalUnmeteredSteps(arg, synthetic, env, meter));
     }
     let count = 0;
     let before = 0;
@@ -50037,7 +50037,7 @@ function* finalizeBlockingCollectionSteps(
   )
     return finalizeAcc(a);
   if (spec.osaFrac != null)
-    a.osaFrac = yield* evalDirectArgSteps(spec.osaFrac, synthetic, env, meter);
+    a.osaFrac = yield* evalUnmeteredSteps(spec.osaFrac, synthetic, env, meter);
   // The WITHIN GROUP sort; a collated key carries its sort-key bytes appended.
   const sorter = new SpoolSorter(
     (x, y) =>

@@ -553,7 +553,7 @@ func (db *engine) finalizeSpilledAcc(a *acc, spec aggSpec, srow storedRow, colle
 	if spec.hypo != nil {
 		hyp := make(storedRow, len(spec.hypo.args))
 		for i, e := range spec.hypo.args {
-			v, err := e.evalDirectArg(srow, env, m)
+			v, err := e.evalUnmetered(srow, env, m)
 			if err != nil {
 				return NullValue(), err
 			}
@@ -606,7 +606,7 @@ func (db *engine) finalizeSpilledAcc(a *acc, spec aggSpec, srow storedRow, colle
 	case planMode, planPercentileDisc, planPercentileCont, planPercentileContInterval:
 		var fraction *Value
 		if spec.osaFrac != nil {
-			v, err := spec.osaFrac.evalDirectArg(srow, env, m)
+			v, err := spec.osaFrac.evalUnmetered(srow, env, m)
 			if err != nil {
 				return NullValue(), err
 			}

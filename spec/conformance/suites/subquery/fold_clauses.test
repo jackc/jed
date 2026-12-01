@@ -1,8 +1,8 @@
-# An uncorrelated subquery folds ONCE at plan setup in every clause that evaluates an expression
+# An uncorrelated subquery runs at most ONCE, on first use, in every clause that evaluates an expression
 # (spec/design/cost.md "Subqueries", grammar.md §26) — not only WHERE and the select list, but a
 # GROUP BY key, an ORDER BY key, a window PARTITION BY / ORDER BY key, a window function's argument,
 # an aggregate's or window aggregate's FILTER, and an ordered-set / hypothetical-set direct argument.
-# Its cost is added once and the folded constant is a leaf, so each record costs exactly its
+# Its cost is added once and the node is then a leaf, so each record costs exactly its
 # literal twin (the subquery replaced by its value) plus the subquery's own cost: `(SELECT 1)` is 1
 # (one row_produced). A per-row re-execution would instead add 2 per input row (the subquery node's
 # operator_eval plus its cost).

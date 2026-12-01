@@ -2743,7 +2743,7 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 	}
 	var queries []*ginTree
 	for _, arm := range arms {
-		qv, err := arm.operand.eval(queryRow, env, env.exec.session.scratchMeter())
+		qv, err := arm.operand.evalUnmetered(queryRow, env, meter)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
@@ -3134,7 +3134,7 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 		return nil, 0, 0, 0, nil
 	}
 	// Extracting the constant or once-per-outer sibling query is a planning step, NOT metered.
-	qv, err := query.eval(queryRow, env, env.exec.session.scratchMeter())
+	qv, err := query.evalUnmetered(queryRow, env, meter)
 	if err != nil {
 		return nil, 0, 0, 0, err
 	}

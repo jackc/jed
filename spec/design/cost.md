@@ -1819,8 +1819,9 @@ folding/membership/cardinality machinery is **unmetered**, like the `LIMIT` slic
   by a constant leaf key, exactly as `WHERE k = (SELECT 1)` does (PostgreSQL makes each an
   initplan). The cost lands on the statement wherever the first use falls, including where the
   surrounding evaluation is itself unmetered: an ordered-set or hypothetical-set direct argument
-  is evaluated per group at finalize without charge (aggregates.md §13, §19), but a subquery it
-  runs there still adds its cost. Which subquery runs first, and so which error a statement with
+  is evaluated per group at finalize without charge (aggregates.md §13, §19), and a GIN or GiST
+  query operand is evaluated without charge when its terms are extracted (§3), but a subquery
+  either runs there still adds its cost (`subquery/index_operand_first_use.test`). Which subquery runs first, and so which error a statement with
   two failing subqueries raises, follows the evaluator's order (*When it runs* below). Two written
   copies of one subquery are two subqueries and run twice, unless the second resolves to the first
   by structural match (a `HAVING` or select-list expression matching a `GROUP BY` key reads the

@@ -1356,10 +1356,11 @@ func (e *rExpr) evalFilter(row storedRow, env *evalEnv, m *costMeter) (bool, err
 	return e.rhs.evalFilter(row, env, m)
 }
 
-// evalDirectArg evaluates an ordered-set or hypothetical-set direct argument at finalize. The
-// argument's own work is unmetered (a scratch meter), but an uncorrelated subquery in it that runs
-// there on first use charges its cost to the statement meter m (cost.md "Subqueries").
-func (e *rExpr) evalDirectArg(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+// evalUnmetered evaluates e as unmetered work on a scratch meter: an ordered-set or hypothetical-set
+// direct argument at finalize, or a GIN / GiST query operand when its terms are extracted. An
+// uncorrelated subquery in e that runs there on first use still charges its cost to the statement
+// meter m (cost.md "Subqueries").
+func (e *rExpr) evalUnmetered(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 	scratch := env.exec.session.scratchMeter()
 	v, err := e.eval(row, env, scratch)
 	m.chargeNested(scratch.nested)

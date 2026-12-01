@@ -1318,7 +1318,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					// (aggregates.md §13/§17) — so it may reference grouping columns. Unmetered
 					// (the finalize step, like the sort), via a scratch meter. mode has none.
 					if fe := plan.aggSpecs[si].osaFrac; fe != nil {
-						fv, ferr := fe.evalDirectArg(srow, env, meter)
+						fv, ferr := fe.evalUnmetered(srow, env, meter)
 						if ferr != nil {
 							return emitter{}, ferr
 						}
@@ -1331,7 +1331,7 @@ func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []V
 					if hp := plan.aggSpecs[si].hypo; hp != nil {
 						hyp := make([]Value, len(hp.args))
 						for ai, arg := range hp.args {
-							av, aerr := arg.evalDirectArg(srow, env, meter)
+							av, aerr := arg.evalUnmetered(srow, env, meter)
 							if aerr != nil {
 								return emitter{}, aerr
 							}

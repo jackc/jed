@@ -1348,7 +1348,7 @@ impl Engine {
                                 && let Some(osa) = &plan.agg_specs[si].osa
                                 && let Some(fe) = &osa.frac
                             {
-                                *frac = Some(fe.eval_direct_arg(&srow, &env, meter)?);
+                                *frac = Some(fe.eval_unmetered(&srow, &env, meter)?);
                             }
                             // A hypothetical-set aggregate is finalized here (not via `Acc::finalize`)
                             // because it needs the spec's per-key sort specs: evaluate the hypothetical
@@ -1362,7 +1362,7 @@ impl Engine {
                                 let hyp = hp
                                     .args
                                     .iter()
-                                    .map(|a| a.eval_direct_arg(&srow, &env, meter))
+                                    .map(|a| a.eval_unmetered(&srow, &env, meter))
                                     .collect::<Result<Vec<Value>>>()?;
                                 finalize_hypothetical(*kind, rows, &hyp, &hp.sorts)?
                             } else if let Acc::Ordered { rows } = acc {

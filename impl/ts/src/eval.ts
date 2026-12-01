@@ -452,10 +452,11 @@ export function isPendingEval<T>(value: EvalResult<T>): value is Steps<T> {
   return typeof value === "object" && value !== null && "next" in value;
 }
 
-// evalDirectArgSteps evaluates an ordered-set or hypothetical-set direct argument at finalize. The
-// argument's own work is unmetered (a scratch meter), but an uncorrelated subquery in it that runs
-// there on first use charges its cost to the statement meter m (cost.md "Subqueries").
-export function* evalDirectArgSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
+// evalUnmeteredSteps evaluates e as unmetered work on a scratch meter: an ordered-set or
+// hypothetical-set direct argument at finalize, or a GIN / GiST query operand when its terms are
+// extracted. An uncorrelated subquery in e that runs there on first use still charges its cost to
+// the statement meter m (cost.md "Subqueries").
+export function* evalUnmeteredSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): Steps<Value> {
   const scratch = env.exec.session.scratchMeter();
   try {
     return yield* evalExprSteps(e, row, env, scratch);

@@ -5,10 +5,11 @@
 use super::*;
 
 impl RExpr {
-    /// Evaluate an ordered-set or hypothetical-set direct argument at finalize. The argument's own
-    /// work is unmetered (a scratch meter), but an uncorrelated subquery in it that runs there on
-    /// first use charges its cost to the statement meter `m` (cost.md "Subqueries").
-    pub(crate) fn eval_direct_arg(
+    /// Evaluate as unmetered work on a scratch meter: an ordered-set or hypothetical-set direct
+    /// argument at finalize, or a GIN / GiST query operand when its terms are extracted. An
+    /// uncorrelated subquery in it that runs there on first use still charges its cost to the
+    /// statement meter `m` (cost.md "Subqueries").
+    pub(crate) fn eval_unmetered(
         &self,
         row: &[Value],
         env: &EvalEnv,

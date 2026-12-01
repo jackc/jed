@@ -1060,7 +1060,7 @@ impl Engine {
                     .osa
                     .as_ref()
                     .and_then(|o| o.frac.as_ref())
-                    .map(|expr| expr.eval_direct_arg(srow, env, meter))
+                    .map(|expr| expr.eval_unmetered(srow, env, meter))
                     .transpose()?;
                 let key_slot = usize::from(collation.is_some());
                 let mut sorter = self.new_sorter(&[SortKey {
@@ -1154,7 +1154,7 @@ impl Engine {
                 let hyp = hp
                     .args
                     .iter()
-                    .map(|expr| expr.eval_direct_arg(srow, env, meter))
+                    .map(|expr| expr.eval_unmetered(srow, env, meter))
                     .collect::<Result<Row>>()?;
                 let mut distinct = self.blocking_map();
                 let (mut n, mut before, mut le, mut unique) = (0u64, 0u64, 0u64, 0u64);

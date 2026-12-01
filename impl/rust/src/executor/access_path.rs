@@ -264,7 +264,7 @@ impl Engine {
         };
         let mut queries: Vec<GinTree> = Vec::with_capacity(arms.len());
         for (strategy, operand) in arms {
-            let qv = operand.eval(query_row, env, &mut env.exec.session.scratch_meter())?;
+            let qv = operand.eval_unmetered(query_row, env, meter)?;
             match gin_query_terms(gb.opclass, strategy, &qv) {
                 GinQuery::Empty => {}
                 // Rows the index cannot enumerate (they carry no terms) may match: scan them all and
@@ -355,7 +355,7 @@ impl Engine {
         // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered
         // (cost.md §3), and uses a scratch meter.
         let qv = match query {
-            Some(q) => q.eval(query_row, env, &mut env.exec.session.scratch_meter())?,
+            Some(q) => q.eval_unmetered(query_row, env, meter)?,
             None => return Ok((Vec::new(), (0, 0, 0))),
         };
         // Form the resident-tree search query from the constant, handling the strategy-specific
