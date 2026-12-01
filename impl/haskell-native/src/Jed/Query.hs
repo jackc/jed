@@ -148,6 +148,7 @@ data QCtx = QCtx
   , qcCatalogBase :: Maybe Snapshot -- ^ a catalog relation's whole snapshot, when qcSnapshot is one domain (a view body plans against it)
   , qcPerRowSubqueries :: Bool -- ^ planning a derived-table body: its uncorrelated subqueries run with the body, per row, not folded first (cost.md §3)
   , qcRan :: IORef [IO ()] -- ^ the uncorrelated subqueries run so far, newest first: each entry forgets its result (a discarded lane attempt, cost.md §6.1)
+  , qcShapeOnly :: Bool -- ^ analysis only: a data-modifying statement stops once its RETURNING shape is known ('ReturningShape')
   }
 
 -- | EXPLAIN ANALYZE attribution for a DML statement's own nodes (explain.md §3): the target scan,

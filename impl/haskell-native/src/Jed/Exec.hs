@@ -10,7 +10,7 @@ module Jed.Exec
   ) where
 
 import Control.Applicative ((<|>))
-import Control.Exception (SomeException, catch, evaluate, throwIO)
+import Control.Exception (Exception, SomeException, catch, evaluate, throwIO)
 import System.Mem.StableName (makeStableName)
 import Jed.Statistics (collectColumn)
 import Control.Monad (foldM, forM, forM_, join, unless, when)
@@ -93,7 +93,7 @@ executeStatement pages committed tx hooksFor meter stmt args = case stmt of
     hist <- readIORef (txSeqHistory tx)
     seqs <- newIORef ((newSeqState hist) {ssReadOnly = isJust working && readOnly})
     ran <- newIORef []
-    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran
+    let ctx = QCtx base args meter M.empty Nothing hooksFor inits deps seqs Nothing Nothing [] [] Nothing False Nothing False ran False
     -- the statement's account opens holding the transaction's pending writes; after it succeeds
     -- they alone must fit the budget (memory.md §7.3)
     openPending meter (snapshotPending base)
@@ -278,7 +278,7 @@ withStatementE mode ctx0 base recursive ctes primary = do
           dp <- newDmlProbes
           (res, w') <-
             if dry
-              then unmetered m (runDml c {qcSnapshot = w} w (cteBody cte))
+              then returningShape (unmetered m (runDml c {qcSnapshot = w, qcShapeOnly = True} w (cteBody cte))) w
               else atStage m (Just (dpRoot dp)) (runDml c {qcProbes = if explaining then Just dp else Nothing} w (cteBody cte))
           src <- readIORef (dpSource dp)
           let node = fmap (\n -> (attachDml False dp src n) {enProbe = if dry then Nothing else Just (dpRoot dp)}) node0
@@ -613,11 +613,11 @@ createTableAs ctx snap st = do
         pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing False, Just (erRows res, w))
       else if writable
         then do
-          -- WITH NO DATA (or a taken name): the output columns only, from a discarded unmetered run
+          -- WITH NO DATA (or a taken name): the output columns only, from the query's analysis; no
+          -- part of the query runs (create-table-as.md §3)
           let SWith rec' ctes body = q
-          -- its foreign-key checks are queued and never settled: no part of the query runs
           discard <- newIORef []
-          (res, _) <- unmetered (qcMeter ctx) (withStatement ctx {qcFkDefer = Just discard} snap rec' ctes body)
+          ((res, _), _) <- unmetered (qcMeter ctx) (withStatementE (Just True) ctx {qcFkDefer = Just discard} snap rec' ctes body)
           pure (Plan (erNames res) (erTypes res) (map (const collNone) (erTypes res)) (\_ _ -> pure ()) Nothing False, Nothing)
         else do
           inits <- newIORef []
@@ -1600,8 +1600,22 @@ newChecks ctx sc = case tsView sc of
     cs <- viewChecks vt frame
     pure (runViewChecks (qcMeter ctx) frame cs)
 
+-- | A data-modifying statement analyzed for its RETURNING shape alone (qcShapeOnly): raised once
+-- the RETURNING list resolves, before the statement reads or writes a row (a plain EXPLAIN's or
+-- CREATE TABLE AS … WITH NO DATA's data-modifying WITH part, create-table-as.md §3).
+data ReturningShape = ReturningShape [String] [SqlType]
+
+instance Show ReturningShape where
+  show _ = "ReturningShape"
+
+instance Exception ReturningShape
+
+-- | Run an analysis-only statement for its RETURNING shape: no rows, the snapshot unchanged.
+returningShape :: IO (ExecResult, Snapshot) -> Snapshot -> IO (ExecResult, Snapshot)
+returningShape act w = (act >> throwIO (sqlError "XX000" "internal: a data-modifying statement analyzed past its RETURNING")) `catch` \(ReturningShape ns ts) -> pure (ExecResult ns ts [], w)
+
 newReturning :: QCtx -> TScope -> Maybe Name -> Maybe Returning -> Bool -> IO (Maybe Ret)
-newReturning _ _ _ Nothing _ = pure Nothing
+newReturning ctx0 _ _ Nothing _ = if qcShapeOnly ctx0 then throwIO (ReturningShape [] []) else pure Nothing
 newReturning ctx0 sc alias (Just ret) baseOld = do
   -- RETURNING's initplans run when it first projects, after the statement's own rows
   retInits <- newIORef []
@@ -1642,6 +1656,7 @@ newReturning ctx0 sc alias (Just ret) baseOld = do
     e -> do
       x <- resolve r e Nothing
       pure [(fromMaybe (outputName e) (itemAlias it), x)]
+  when (qcShapeOnly ctx0) $ throwIO (ReturningShape (map fst parts) (map (exType . snd) parts))
   pending <- newIORef []
   pure (Just (Ret (map fst parts) (map snd parts) frame baseOld oldVis newVis (map (nullOf . colType) (tblColumns t)) pending r side (runInits ctx)))
 
@@ -3789,6 +3804,7 @@ mergeRun explainOnly ctx0 snap st = do
     pure (MClause (mwKind w) cond (mwAction w) assigns ins)
   -- RETURNING: the source relation, then the target, then old./new. (§7)
   actionRef <- newIORef "INSERT"
+  when (qcShapeOnly ctx && isNothing (mrgReturning st)) $ throwIO (ReturningShape [] [])
   ret <- forM (mrgReturning st) $ \rt -> do
     let oldA = retOld rt
         newA = retNew rt
@@ -3831,6 +3847,7 @@ mergeRun explainOnly ctx0 snap st = do
       e -> do
         x <- resolve r e Nothing
         pure [(fromMaybe (outputName e) (itemAlias it), x)]
+    when (qcShapeOnly ctx) $ throwIO (ReturningShape (map fst parts) (map (exType . snd) parts))
     pure (fRet, fT, fO, fN, parts)
   check <- newChecks ctx sc
   -- the target probe: the join condition with the source columns as sibling sources (§3)
