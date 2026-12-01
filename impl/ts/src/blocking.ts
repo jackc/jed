@@ -271,9 +271,26 @@ type Located = {
 // Existing keys rewrite their value block in place, or move it when it outgrows its capacity, so
 // repeated updates never grow a resident directory or a chain of stale versions. A single value can
 // exceed work_mem.
+// loadAndPutForTest makes the grouped fold get and set every state even while its map is resident —
+// the form the in-place fold must be indistinguishable from (memory.md §6.6.2). Tests only.
+let loadAndPutForTest = false;
+export function setLoadAndPutForTest(on: boolean): void {
+  loadAndPutForTest = on;
+}
+
+const EMPTY_ROW: Row = [];
+
 export class SpillMap {
   // Each resident entry keeps its measured key and value bytes, so a replacement charges the growth.
-  private memory = new KeyMap<{ value: Row; keyLen: number; valueLen: number }>();
+  // An entry folded in place (memory.md §6.6.2) holds its live payload instead of an encoded row;
+  // encodeLive turns it into the row a lookup or a spill sees.
+  private memory = new KeyMap<{ value: Row; keyLen: number; valueLen: number; live?: unknown }>();
+  private encodeLive: ((live: unknown) => Row) | null = null;
+  // The entry liveGet last found, so the setLive that follows for the same key looks it up once.
+  private lastLive: {
+    key: string;
+    entry: { value: Row; keyLen: number; valueLen: number; live?: unknown };
+  } | null = null;
   private bytes = 0;
   private file: BufferedScratch | null = null;
   private sink: SpillSink;
@@ -360,7 +377,11 @@ export class SpillMap {
     return loc;
   }
   get(key: string): Row | undefined {
-    if (this.file === null) return this.memory.get(key)?.value;
+    if (this.file === null) {
+      const entry = this.memory.get(key);
+      if (entry?.live !== undefined) return this.encodeLive!(entry.live);
+      return entry?.value;
+    }
     const loc = this.locate(key);
     if (loc.node === 0) return undefined;
     if (loc.value === null) {
@@ -374,25 +395,57 @@ export class SpillMap {
   // + valueLen, a replaced value as its growth (or shrinkage).
   set(key: string, value: Row, keyLen = 0, valueLen = keyBytes(value)): void {
     if (this.file === null) {
-      const old = this.memory.get(key);
-      const delta = old === undefined ? MEMORY_ENTRY + keyLen + valueLen : valueLen - old.valueLen;
-      // A growth the account rejects spills the map, the new entry with it, uncharged (memory.md §6.6).
-      let rejected = false;
-      if (delta > 0) rejected = !this.charge.tryReserveDirect(delta);
-      else this.charge.release(-delta);
-      this.memory.set(key, { value, keyLen: old?.keyLen ?? keyLen, valueLen });
-      this.bytes += delta;
-      if (!rejected && this.bytes <= this.budget) return;
-      this.file = new BufferedScratch(this.sink.createScratch!());
-      this.segments.push(this.file.reserve(INITIAL_BUCKETS * 8));
-      // The entries left memory: the map's whole resident charge goes with them.
-      this.charge.releaseAll();
-      for (const [k, v] of this.memory) this.write(k, v.value);
-      this.memory.clear();
-      this.bytes = 0;
+      this.store(key, value, undefined, keyLen, valueLen);
       return;
     }
     this.write(key, value);
+  }
+  // liveGet returns key's live payload while the map is resident (undefined when key is absent), or
+  // null once it has spilled — the caller then gets and sets (memory.md §6.6.2).
+  liveGet<T>(key: string): T | undefined | null {
+    if (this.file !== null || loadAndPutForTest) return null;
+    const entry = this.memory.get(key);
+    this.lastLive = entry === undefined ? null : { key, entry };
+    return entry?.live as T | undefined;
+  }
+  // setLive is set for a resident entry folded in place (memory.md §6.6.2): it stores the live
+  // payload, charging exactly what set charges for the value `encode` makes of it, and spills by the
+  // same rule — the spill writes each entry's encoding.
+  setLive<T>(
+    key: string,
+    live: T,
+    encode: (live: T) => Row,
+    keyLen: number,
+    valueLen: number,
+  ): void {
+    this.encodeLive = encode as (live: unknown) => Row;
+    this.store(key, EMPTY_ROW, live, keyLen, valueLen);
+  }
+  private store(key: string, value: Row, live: unknown, keyLen: number, valueLen: number): void {
+    const last = this.lastLive;
+    this.lastLive = null;
+    const old = last !== null && last.key === key ? last.entry : this.memory.get(key);
+    const delta = old === undefined ? MEMORY_ENTRY + keyLen + valueLen : valueLen - old.valueLen;
+    // A growth the account rejects spills the map, the new entry with it, uncharged (memory.md §6.6).
+    let rejected = false;
+    if (delta > 0) rejected = !this.charge.tryReserveDirect(delta);
+    else this.charge.release(-delta);
+    if (old === undefined) this.memory.set(key, { value, keyLen, valueLen, live });
+    else {
+      old.value = value;
+      old.valueLen = valueLen;
+      old.live = live;
+    }
+    this.bytes += delta;
+    if (!rejected && this.bytes <= this.budget) return;
+    this.file = new BufferedScratch(this.sink.createScratch!());
+    this.segments.push(this.file.reserve(INITIAL_BUCKETS * 8));
+    // The entries left memory: the map's whole resident charge goes with them.
+    this.charge.releaseAll();
+    for (const [k, v] of this.memory)
+      this.write(k, v.live !== undefined ? this.encodeLive!(v.live) : v.value);
+    this.memory.clear();
+    this.bytes = 0;
   }
   // insert adds `key` with an empty value unless present; reports whether it was new.
   insert(key: string, keyLen: number): boolean {

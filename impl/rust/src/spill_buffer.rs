@@ -109,6 +109,21 @@ impl RowSpool {
             charge: StateCharge::default(),
         })
     }
+    /// Visit every row in push order without consuming the spool: a resident row by reference (no
+    /// copy), a spilled one as it is decoded.
+    pub(crate) fn each(&self, mut f: impl FnMut(&Row) -> Result<()>) -> Result<()> {
+        if self.scratch.is_some() {
+            let mut reader = self.reader()?;
+            while let Some(row) = reader.next()? {
+                f(&row)?;
+            }
+            return Ok(());
+        }
+        for row in self.rows.iter() {
+            f(row)?;
+        }
+        Ok(())
+    }
     /// Consume the spool into its reader, which takes over the resident charge (returned when the
     /// reader is discarded — memory.md §6.6).
     pub(crate) fn into_reader(mut self) -> Result<SpoolReader> {
@@ -192,6 +207,13 @@ pub(crate) struct StateMap {
     disk: Option<StateDisk>,
     /// The resident entries' query-memory charge (memory.md §6.6), returned on spill or discard.
     charge: StateCharge,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes the grouped fold get and put every state even while its map is resident — the form the
+    /// in-place fold must be indistinguishable from (memory.md §6.6.2). Tests only.
+    pub(crate) static LOAD_AND_PUT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// A spilled [`StateMap`]: its table and the last key looked up (with its encoding and place), so a
@@ -333,31 +355,75 @@ impl StateMap {
                     crate::costs::MEMORY_ENTRY + key_len + value_len
                 }
             };
-            // A growth the account rejects spills the map, the new entry with it, uncharged.
-            let mut rejected = false;
-            if delta > 0 {
-                rejected = !self.charge.try_reserve_direct(delta);
-            } else {
-                self.charge.release(-delta);
-            }
-            self.bytes = usize::try_from(self.bytes as i64 + delta).unwrap_or(0);
-            if !rejected && self.bytes <= self.budget {
-                return Ok(());
-            }
-            let scratch: Scratch = Arc::from(self.spill.create(crate::spillhost::SpillKind::Hash)?);
-            self.disk = Some(StateDisk {
-                table: SpillTable::new(scratch)?,
-                last: None,
-            });
-            // The entries left memory: the map's whole resident charge goes with them.
-            self.charge.release_all();
-            self.index = RowIndex::default();
-            for (key, value) in std::mem::take(&mut self.memory) {
-                self.put_disk(&key, &value)?;
-            }
-            return Ok(());
+            return self.account(delta);
         }
         self.put_disk(&Self::owned(key), &value)
+    }
+    /// Charges a resident put's change in bytes, then spills the map when its residency exceeds
+    /// `work_mem` or the account rejected the growth (memory.md §6.6).
+    fn account(&mut self, delta: i64) -> Result<()> {
+        // A growth the account rejects spills the map, the new entry with it, uncharged.
+        let mut rejected = false;
+        if delta > 0 {
+            rejected = !self.charge.try_reserve_direct(delta);
+        } else {
+            self.charge.release(-delta);
+        }
+        self.bytes = usize::try_from(self.bytes as i64 + delta).unwrap_or(0);
+        if !rejected && self.bytes <= self.budget {
+            return Ok(());
+        }
+        let scratch: Scratch = Arc::from(self.spill.create(crate::spillhost::SpillKind::Hash)?);
+        self.disk = Some(StateDisk {
+            table: SpillTable::new(scratch)?,
+            last: None,
+        });
+        // The entries left memory: the map's whole resident charge goes with them.
+        self.charge.release_all();
+        self.index = RowIndex::default();
+        for (key, value) in std::mem::take(&mut self.memory) {
+            self.put_disk(&key, &value)?;
+        }
+        Ok(())
+    }
+    /// Where `key`'s state is while the map is resident (memory.md §6.6.2): `Ok(at)` for a stored
+    /// entry, `Err(hash)` for an absent key (the hash [`StateMap::insert_resident`] files it under).
+    /// `None` once the map has spilled — the caller then gets and puts.
+    pub(crate) fn resident_slot(&self, key: &[&Value]) -> Option<std::result::Result<usize, u64>> {
+        #[cfg(test)]
+        if LOAD_AND_PUT_FOR_TEST.get() {
+            return None;
+        }
+        if self.disk.is_some() {
+            return None;
+        }
+        Some(match self.resident(key) {
+            (_, Some(at)) => Ok(at),
+            (hash, None) => Err(hash),
+        })
+    }
+    /// Stores a new resident entry under `hash`, uncharged until [`StateMap::commit`], and returns
+    /// where it is.
+    pub(crate) fn insert_resident(&mut self, hash: u64, key: Row, value: Row) -> usize {
+        self.index.insert(hash, self.memory.len());
+        self.memory.push((key, value));
+        self.memory.len() - 1
+    }
+    /// The stored value at `at`, to fold in place.
+    pub(crate) fn resident_value_mut(&mut self, at: usize) -> &mut Row {
+        &mut self.memory[at].1
+    }
+    /// The put for a resident value folded in place (memory.md §6.6.2): a new entry reserves `ENTRY +
+    /// key + value`, an existing one the `grown` bytes its value changed by — exactly what put
+    /// reserves — and the map spills by the same rule.
+    pub(crate) fn commit(&mut self, at: usize, new: bool, grown: i64) -> Result<()> {
+        let delta = if new {
+            let (key, value) = &self.memory[at];
+            crate::costs::MEMORY_ENTRY + key_bytes(key) + key_bytes(value)
+        } else {
+            grown
+        };
+        self.account(delta)
     }
     fn put_disk(&mut self, key: &Row, value: &Row) -> Result<()> {
         let disk = self.disk.as_mut().unwrap();

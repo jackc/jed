@@ -224,7 +224,7 @@ func (m *stateMap) put(key []Value, value storedRow) error {
 	if m.disk != nil {
 		return m.disk.set(k.String(), m.codec.encode(value, 0))
 	}
-	if !m.canSpill() && !m.charge.active() {
+	if !m.measuring() {
 		m.entries.set(k, value)
 		return nil
 	}
@@ -236,6 +236,47 @@ func (m *stateMap) put(key []Value, value storedRow) error {
 	} else {
 		delta = memoryEntry + memKeyBytes(key) + memKeyBytes(value)
 	}
+	return m.account(delta)
+}
+
+// measuring reports whether a put measures residency: a spill-capable map, or one charging an
+// active account. Otherwise it only stores.
+func (m *stateMap) measuring() bool { return m.canSpill() || m.charge.active() }
+
+// loadAndPutGroupsForTest makes the grouped fold load and put every state even while its map is
+// resident — the form the in-place fold must be indistinguishable from (memory.md §6.6.2). Tests only.
+var loadAndPutGroupsForTest bool
+
+// residentGet returns k's stored value while the map is resident — the stored row itself, which the
+// caller may fold in place and then record with commit (memory.md §6.6.2). resident is false once
+// the map has spilled; the caller then loads and puts.
+func (m *stateMap) residentGet(k rowKey) (value storedRow, ok, resident bool) {
+	if m.disk != nil || loadAndPutGroupsForTest {
+		return nil, false, false
+	}
+	value, ok = m.entries.get(k)
+	return value, ok, true
+}
+
+// commit is put for a resident value folded in place (memory.md §6.6.2): value is k's value now,
+// and grown how much its key_bytes changed since it was last stored (had) — or k is new (!had). It
+// reserves exactly what put would and spills by the same rule.
+func (m *stateMap) commit(k rowKey, key []Value, value storedRow, had bool, grown int64) error {
+	if !had {
+		m.entries.set(k, value)
+	}
+	if !m.measuring() {
+		return nil
+	}
+	if had {
+		return m.account(grown)
+	}
+	return m.account(memoryEntry + memKeyBytes(key) + memKeyBytes(value))
+}
+
+// account charges a put's change in resident bytes and spills the map when its residency then
+// exceeds work_mem or the account rejected the growth (memory.md §6.6).
+func (m *stateMap) account(delta int64) error {
 	// A growth the account rejects spills a spill-capable map, the new entry with it, uncharged
 	// (memory.md §6.6); a map that cannot spill returns the 54P05 for the caller's costFirst.
 	rejected := false

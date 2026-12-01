@@ -660,7 +660,14 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   stored-byte atoms ([packed-leaf.md §11 Track A4](packed-leaf.md)): text/bytea `=`/`<>`, `IS [NOT]
   NULL`, array `@>`/`<@`/`&&` against a constant, and `COUNT(col)`, against wrapped spellings the span
   compiler leaves to the evaluator (`s || ''`, `COALESCE(tags, NULL)`, `NOT (…)`, `count(s || '')`),
-  over NULLs, empty and multibyte values, NULL elements, and compressed / out-of-line values; **contradiction** — a plan-time-proven
+  over NULLs, empty and multibyte values, NULL elements, and compressed / out-of-line values;
+  **grouped_fold** — the bounded-spill aggregate folding its resident group state map in place
+  ([memory.md §6.6.2](memory.md)): multi-key `GROUP BY` queries with count/sum/min/max, a growing
+  decimal sum, `DISTINCT`, `FILTER`, `HAVING`, and a `WHERE`, against correlated scalar subqueries over
+  the `SELECT DISTINCT` keys, which hold no group state. Since the path runs only on a file-backed
+  database, the sweep also runs this scenario's files in the disk mode, once at the default `work_mem`
+  (folded in place throughout) and once at 256 bytes (the map spills mid-fold), and every form must
+  return the by-construction rows in all three runs; **contradiction** — a plan-time-proven
   empty bare-column literal AND-chain reads nothing ([planner.md §3.1](planner.md)) and must agree with
   the unproven `col + 0` spelling (empty rows, a zero ungrouped COUNT), plus satisfiable near-miss
   ranges; **dml_contradiction** — UPDATE/DELETE whose WHERE is a proven contradiction read nothing,

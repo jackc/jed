@@ -1897,7 +1897,24 @@ datasets (10k / 1M rows). Known gaps, tracked in TODO.md Phase 8:
 - ✅ **GROUP BY aggregate** — `group_by_agg` (an expression key folding the 1M `large` rows into
   100 groups, all returned) and `group_by_agg_high_card` (~100k `customer_id` groups, a `HAVING`
   keeping the busiest ~0.3% so the grouping rather than the result transfer dominates), on every
-  engine;
+  engine. Both take the columnar aggregate lane (memory.md §5.4). `group_by_agg_multi_key` (two
+  expression keys, 100 groups) and `group_by_agg_multi_key_high_card` (`(customer_id, amount /
+  50000)`, ~200k groups, a `HAVING` keeping 1,088) fold the same rows with the same aggregates
+  through the general bounded-spill grouped path instead (memory.md §6.6), which the columnar
+  lane's single-integer-key shape does not cover. Timings are p50 on the file-backed `large` dataset,
+  2026-12-01: before → after folding the resident group state map in place (memory.md §6.6.2).
+
+  | Benchmark | Go | Rust | TS | PostgreSQL | SQLite (modernc) |
+  |---|---|---|---|---|---|
+  | `group_by_agg` | 61 → 60 ms | 73 → 72 ms | 275 → 279 ms | | |
+  | `group_by_agg_high_card` | 263 → 248 ms | 177 → 174 ms | 612 → 609 ms | | |
+  | `group_by_agg_multi_key` | 523 → 264 ms | 542 → 296 ms | 1,924 → 1,224 ms | 33 ms | 913 ms |
+  | `group_by_agg_multi_key_high_card` | 1,276 → 656 ms | 1,226 → 746 ms | 7,248 → 2,479 ms | 197 ms | 1,575 ms |
+
+  Every engine returned the same checksum before and after. In Go and Rust the general path went
+  from about 500 ns to about 270 ns per input row. It is still several times slower than the
+  columnar lane on the same rows: most of what is left is the stage spools, which copy each
+  scanned row and then copy it again with its group keys appended;
 - ✅ UPDATE / DELETE throughput — `secondary_update`, `costed_update`, `secondary_pointset_delete`,
   the `fk_*delete*` lanes, and the DELETE-heavy tree lanes `delete_rollback_serial` (leaf drains
   and merges), `delete_rollback_random`, `delete_range_rollback` (10,000 rows in one statement), and

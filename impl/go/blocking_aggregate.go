@@ -74,7 +74,10 @@ func scratchAccPlan(spec aggSpec) bool {
 // blockingAccInto is blockingAccFromRow for a scratchAccPlan spec, into caller-owned a: the same
 // accumulator newAccFromSpec builds and blockingAccFromRow fills, without the allocation.
 func blockingAccInto(a *acc, spec aggSpec, r storedRow, zone zoneRef) {
-	*a = acc{plan: spec.plan, jsonTypes: spec.jsonTypes, jsonZone: zone}
+	// Only the fields a scratchAccPlan fold and finalize read are reset: zeroing the whole (large)
+	// accumulator for every fold dominated the grouped loop.
+	a.plan, a.jsonTypes, a.jsonZone, a.collation = spec.plan, spec.jsonTypes, zone, nil
+	a.count, a.sumInt, a.seen, a.sumDec, a.cur, a.hasCur = 0, 0, false, Decimal{}, Value{}, false
 	switch spec.plan {
 	case planCountStar, planCount:
 		a.count = r[0].num
@@ -91,6 +94,43 @@ func blockingAccInto(a *acc, spec aggSpec, r storedRow, zone zoneRef) {
 		a.collation = spec.collation
 		if !r[0].IsNull() {
 			a.cur, a.hasCur = r[0], true
+		}
+	}
+}
+
+// packedFixedSize reports whether spec's packed tuple keeps one size however it folds — a count, an
+// integer sum, the float folds — so an in-place fold need not measure it (memory.md §6.6.2).
+func packedFixedSize(spec aggSpec) bool {
+	if spec.order != nil {
+		return true // its packed tuple is empty; the tuples it spools are the collection's
+	}
+	switch spec.plan {
+	case planCountStar, planCount, planRegrCount, planSumInt,
+		planSumFloat32, planSumFloat64, planAvgFloat32, planAvgFloat64,
+		planVarPopFloat, planVarSampFloat, planStddevSampFloat, planStddevPopFloat,
+		planCovarPop, planCovarSamp, planCorr, planRegrAvgx, planRegrAvgy, planRegrSxx, planRegrSyy, planRegrSxy, planRegrSlope, planRegrIntercept, planRegrR2:
+		return true
+	}
+	return false
+}
+
+// blockingAccStore writes a scratchAccPlan accumulator back over its packed tuple r in place — the
+// fields blockingAccRow would build, into a tuple of the same fixed shape (memory.md §6.6.2).
+func blockingAccStore(a *acc, r storedRow) {
+	switch a.plan {
+	case planCountStar, planCount:
+		r[0] = IntValue(a.count)
+	case planSumInt:
+		r[0], r[1] = IntValue(a.sumInt), BoolValue(a.seen)
+	case planSumDecimal:
+		r[0], r[1] = DecimalValue(a.sumDec), BoolValue(a.seen)
+	case planAvg:
+		r[0], r[1] = DecimalValue(a.sumDec), IntValue(a.count)
+	case planMin, planMax:
+		if a.hasCur {
+			r[0] = a.cur
+		} else {
+			r[0] = NullValue()
 		}
 	}
 }
@@ -154,7 +194,7 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 			if err := m.Step(); err != nil {
 				return err
 			}
-			row = append(storedRow(nil), row...)
+			row = append(make(storedRow, 0, len(row)+len(p.groupExprs)), row...)
 			for _, e := range p.groupExprs {
 				v, err := e.eval(row, env, m)
 				if err != nil {
@@ -172,10 +212,32 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 	}
 	output := own.spool()
 	nspecs := uint64(len(p.aggSpecs))
+	// Each aggregate's fresh packed tuple, built once: a new group copies them. A fold only ever
+	// replaces a packed field (or the whole tuple), never mutates a value through it, so the copies
+	// may share the template's values.
+	templates := make([]storedRow, len(p.aggSpecs))
+	for si, spec := range p.aggSpecs {
+		templates[si] = blockingAccRow(newAccFromSpec(spec, env.exec.session.timeZone))
+	}
+	// The aggregates whose packed size can change as they fold: an in-place fold measures only these.
+	var variable []int
+	for si, spec := range p.aggSpecs {
+		if !packedFixedSize(spec) {
+			variable = append(variable, si)
+		}
+	}
+	measureVariable := func(state storedRow) int64 {
+		var n int64
+		for _, si := range variable {
+			n += memValueBytes(state[si+1])
+		}
+		return n
+	}
 	fresh := func(ordinal int64) storedRow {
-		state := storedRow{IntValue(ordinal)}
-		for _, spec := range p.aggSpecs {
-			state = append(state, CompositeValue(blockingAccRow(newAccFromSpec(spec, env.exec.session.timeZone))))
+		state := make(storedRow, 1, 1+len(templates))
+		state[0] = IntValue(ordinal)
+		for _, t := range templates {
+			state = append(state, CompositeValue(append(storedRow(nil), t...)))
 		}
 		return state
 	}
@@ -203,27 +265,38 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 					return err
 				}
 			}
-			var scratch acc // refilled per row for the plain-valued aggregates (scratchAccPlan)
+			var scratch acc                       // refilled per row for the plain-valued aggregates (scratchAccPlan)
+			key := make([]Value, len(gs.keyCols)) // the row's group key, reused; a new group copies it
 			if err := rows.each(func(row storedRow) error {
 				if err := m.Step(); err != nil {
 					return err
 				}
-				key := make([]Value, len(gs.keyCols))
 				for i, c := range gs.keyCols {
 					key[i] = row[c]
 				}
 				if err := chargeHashKeys(m, key); err != nil {
 					return err
 				}
-				state, ok, err := groups.get(key)
-				if err != nil {
-					return err
+				// While the map is resident the stored state is folded in place and committed with
+				// put's charge (memory.md §6.6.2); once it has spilled, the state is loaded and put.
+				k := makeRowKey(key)
+				state, ok, resident := groups.residentGet(k)
+				var before int64
+				var err error
+				if !resident {
+					if state, ok, err = groups.get(key); err != nil {
+						return err
+					}
+					if ok {
+						state = append(storedRow(nil), state...)
+					}
+				} else if ok && groups.measuring() {
+					// Only these packed tuples can change size; the ordinal and the rest never do.
+					before = measureVariable(state)
 				}
-				if ok {
-					state = append(storedRow(nil), state...)
-				} else {
+				if !ok {
 					state = fresh(keys.count)
-					if err := keys.push(key); err != nil {
+					if err := keys.push(append(storedRow(nil), key...)); err != nil {
 						return err
 					}
 				}
@@ -294,12 +367,18 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						continue
 					}
 					if scratchAccPlan(spec) {
-						// Nothing for blockingFold to retain or check: fold and repack.
-						blockingAccInto(&scratch, spec, *state[si+1].composite(), env.exec.session.timeZone)
+						// Nothing for blockingFold to retain or check: fold and repack — in place while
+						// the state is the resident map's own.
+						packed := *state[si+1].composite()
+						blockingAccInto(&scratch, spec, packed, env.exec.session.timeZone)
 						if err := scratch.fold(v, m); err != nil {
 							return err
 						}
-						state[si+1] = CompositeValue(blockingAccRow(&scratch))
+						if resident {
+							blockingAccStore(&scratch, packed)
+						} else {
+							state[si+1] = CompositeValue(blockingAccRow(&scratch))
+						}
 						continue
 					}
 					a := blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone)
@@ -307,6 +386,13 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 						return err
 					}
 					state[si+1] = CompositeValue(blockingAccRow(a))
+				}
+				if resident {
+					var grown int64
+					if ok && groups.measuring() {
+						grown = measureVariable(state) - before
+					}
+					return groups.commit(k, key, state, ok, grown)
 				}
 				return groups.put(key, state)
 			}); err != nil {
@@ -327,7 +413,13 @@ func (db *engine) blockingAggregate(p *selectPlan, rows *rowSpool, env *evalEnv,
 					}
 				}
 				for si, spec := range p.aggSpecs {
-					a := blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone)
+					var a *acc
+					if scratchAccPlan(spec) {
+						blockingAccInto(&scratch, spec, *state[si+1].composite(), env.exec.session.timeZone)
+						a = &scratch
+					} else {
+						a = blockingAccFromRow(spec, *state[si+1].composite(), env.exec.session.timeZone)
+					}
 					v, err := db.finalizeSpilledAcc(a, spec, out, collections, group*nspecs+uint64(si), env, m)
 					if err != nil {
 						return err

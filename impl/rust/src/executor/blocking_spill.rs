@@ -818,6 +818,24 @@ impl Engine {
             rows = decorated;
         }
         let mut output = self.blocking_spool();
+        let zone = &env.exec.session.time_zone;
+        // Each aggregate's fresh packed tuple, built once: a new group clones them.
+        let templates: Vec<Row> = plan
+            .agg_specs
+            .iter()
+            .map(|s| pack_acc(Acc::from_spec(s, zone)))
+            .collect();
+        // The aggregates whose packed size can change as they fold: an in-place fold measures only
+        // these (memory.md §6.6.2).
+        let variable: Vec<usize> = (0..plan.agg_specs.len())
+            .filter(|&si| !packed_fixed_size(&plan.agg_specs[si]))
+            .collect();
+        let measure_variable = |state: &Row| -> i64 {
+            variable
+                .iter()
+                .map(|&si| crate::memsize::value_bytes(&state[si + 1]))
+                .sum()
+        };
         for gset in &plan.group_sets {
             let mut groups = self.blocking_map();
             let mut keys = self.blocking_spool();
@@ -825,46 +843,66 @@ impl Engine {
             let mut unique = self.blocking_map();
             let mut collections = self.blocking_hash_rows();
             let fresh = |ordinal: usize| -> Row {
-                let mut state = vec![Value::Int(ordinal as i64)];
-                state.extend(plan.agg_specs.iter().map(|s| {
-                    Value::Composite(pack_acc(Acc::from_spec(s, &env.exec.session.time_zone)))
-                }));
+                let mut state = Vec::with_capacity(1 + templates.len());
+                state.push(Value::Int(ordinal as i64));
+                state.extend(templates.iter().map(|t| Value::Composite(t.clone())));
                 state
             };
             if gset.key_cols.is_empty() {
                 groups.put(&[], fresh(0))?;
                 keys.push(Vec::new())?;
             }
-            let mut scan = rows.reader()?;
-            while let Some(row) = scan.next()? {
+            rows.each(|row| {
                 meter.checkpoint()?;
                 // The group key is the row's own key slots: an existing group is found without
                 // copying them, and only a new group's key is copied (into the key spool and the map).
                 let key: Vec<&Value> = gset.key_cols.iter().map(|&k| &row[k]).collect();
                 charge_hash_keys(meter, key.iter().copied())?;
-                let mut state = match groups.get(&key)? {
-                    Some(state) => state,
-                    None => {
+                // While the map is resident the stored state is folded in place and committed with
+                // put's charge (memory.md §6.6.2); once it has spilled, the state is got and put.
+                let slot = groups.resident_slot(&key);
+                let mut loaded: Row = Vec::new();
+                let (state, at, new) = match slot {
+                    Some(Ok(at)) => (groups.resident_value_mut(at), Some(at), false),
+                    Some(Err(hash)) => {
                         let state = fresh(keys.len());
-                        keys.push(key.iter().map(|v| (*v).clone()).collect())?;
-                        state
+                        let owned: Row = key.iter().map(|v| (*v).clone()).collect();
+                        keys.push(owned.clone())?;
+                        let at = groups.insert_resident(hash, owned, state);
+                        (groups.resident_value_mut(at), Some(at), true)
                     }
+                    None => {
+                        loaded = match groups.get(&key)? {
+                            Some(state) => state,
+                            None => {
+                                let state = fresh(keys.len());
+                                keys.push(key.iter().map(|v| (*v).clone()).collect())?;
+                                state
+                            }
+                        };
+                        (&mut loaded, None, false)
+                    }
+                };
+                let before = if at.is_some() && !new {
+                    measure_variable(state)
+                } else {
+                    0
+                };
+                let Value::Int(group) = state[0] else {
+                    unreachable!()
                 };
                 for (si, spec) in plan.agg_specs.iter().enumerate() {
                     if let Some(f) = &spec.filter
-                        && !f.eval(&row, env, meter)?.is_true()
+                        && !f.eval(row, env, meter)?.is_true()
                     {
                         continue;
                     }
                     meter.charge(COSTS.aggregate_accumulate);
-                    let Value::Int(group) = state[0] else {
-                        unreachable!()
-                    };
                     let owner = group as u64 * plan.agg_specs.len() as u64 + si as u64;
                     if let Some(hp) = &spec.hypo {
                         let mut tuple = Vec::with_capacity(hp.keys.len());
                         for (k, sort) in hp.keys.iter().zip(&hp.sorts) {
-                            let v = k.eval(&row, env, meter)?;
+                            let v = k.eval(row, env, meter)?;
                             charge_sort_key(meter, &v, sort.collation.as_deref())?;
                             tuple.push(v);
                         }
@@ -872,12 +910,12 @@ impl Engine {
                         continue;
                     }
                     let v = match &spec.operand {
-                        Some(op) => op.eval(&row, env, meter)?,
+                        Some(op) => op.eval(row, env, meter)?,
                         None => Value::Null,
                     };
                     // An in-aggregate ORDER BY's keys follow the argument (aggregates.md §22).
                     let tuple = match &spec.order {
-                        Some(order) => Some(agg_order_tuple(order, v.clone(), &row, env, meter)?),
+                        Some(order) => Some(agg_order_tuple(order, v.clone(), row, env, meter)?),
                         None => None,
                     };
                     if spec.distinct {
@@ -885,7 +923,7 @@ impl Engine {
                             continue;
                         }
                         charge_hash_key(meter, &v)?;
-                        if !seen.insert(&[&state[0], &Value::Int(si as i64), &v])? {
+                        if !seen.insert(&[&Value::Int(group), &Value::Int(si as i64), &v])? {
                             continue;
                         }
                     }
@@ -895,25 +933,34 @@ impl Engine {
                         collections.push(owner, tuple)?;
                         continue;
                     }
-                    let packed = std::mem::replace(&mut state[si + 1], Value::Null);
-                    let Value::Composite(packed) = packed else {
+                    let Value::Composite(packed) = &mut state[si + 1] else {
                         unreachable!()
                     };
-                    let mut acc = unpack_acc(spec, packed, &env.exec.session.time_zone);
+                    let mut acc = unpack_acc(spec, packed, zone);
                     fold_spilled_value(
                         &mut acc,
                         v,
                         meter,
                         &mut unique,
-                        &[state[0].clone(), Value::Int(si as i64)],
+                        &[Value::Int(group), Value::Int(si as i64)],
                         &mut collections,
                         owner,
                     )?;
-                    state[si + 1] = Value::Composite(pack_acc(acc));
+                    repack_acc(acc, packed);
                 }
-                groups.put(&key, state)?;
-            }
-            drop(scan);
+                match at {
+                    Some(at) => {
+                        let grown = if new {
+                            0
+                        } else {
+                            measure_variable(state) - before
+                        };
+                        groups.commit(at, new, grown)?;
+                    }
+                    None => groups.put(&key, loaded)?,
+                }
+                Ok(())
+            })?;
             let mut key_scan = keys.into_reader()?;
             while let Some(key) = key_scan.next()? {
                 let state = groups.get(&key.iter().collect::<Vec<_>>())?.unwrap();
@@ -934,7 +981,7 @@ impl Engine {
                     let Value::Composite(packed) = packed else {
                         unreachable!()
                     };
-                    let acc = unpack_acc(spec, packed, &env.exec.session.time_zone);
+                    let acc = unpack_acc(spec, &packed, &env.exec.session.time_zone);
                     out.push(self.finalize_spilled_acc(
                         acc,
                         spec,
@@ -1405,7 +1452,7 @@ impl LaneGroupSpill {
         let Value::Composite(packed) = packed else {
             unreachable!("a group state holds packed accumulators")
         };
-        let mut acc = unpack_acc(spec, packed, zone);
+        let mut acc = unpack_acc(spec, &packed, zone);
         acc.fold(v, meter)?;
         state[si + 1] = Value::Composite(pack_acc(acc));
         Ok(())
@@ -1500,7 +1547,7 @@ impl Engine {
                 let Value::Composite(packed) = packed else {
                     unreachable!("a group state holds packed accumulators")
                 };
-                out.push(unpack_acc(spec, packed, zone).finalize()?);
+                out.push(unpack_acc(spec, &packed, zone).finalize()?);
             }
             output.push(out)?;
         }
@@ -1564,8 +1611,51 @@ fn pack_acc(acc: Acc) -> Row {
         Acc::OrderedSet { .. } | Acc::Hypothetical { .. } | Acc::Ordered { .. } => Vec::new(),
     }
 }
-fn unpack_acc(spec: &AggSpec, state: Row, zone: &crate::timezone::ZoneRef) -> Acc {
-    let mut acc = Acc::from_spec(spec, zone);
+/// Writes `acc` back over its packed tuple `row` — the fields [`pack_acc`] builds, overwritten in
+/// place when the tuple keeps its shape, so a resident group's fold allocates nothing
+/// (memory.md §6.6.2).
+fn repack_acc(acc: Acc, row: &mut Row) {
+    match acc {
+        Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => row[0] = Value::Int(n),
+        Acc::SumInt { sum, seen } => {
+            row[0] = Value::Int(sum);
+            row[1] = Value::Bool(seen);
+        }
+        Acc::SumDecimal { sum, seen } => {
+            row[0] = Value::Decimal(sum);
+            row[1] = Value::Bool(seen);
+        }
+        Acc::Avg { sum, count } => {
+            row[0] = Value::Decimal(sum);
+            row[1] = Value::Int(count);
+        }
+        Acc::MinMax { cur, .. } => row[0] = cur.unwrap_or(Value::Null),
+        Acc::Bool { cur, .. } => row[0] = cur.map_or(Value::Null, Value::Bool),
+        Acc::Bit { cur, .. } => row[0] = cur.map_or(Value::Null, Value::Int),
+        acc => *row = pack_acc(acc),
+    }
+}
+
+/// Whether `spec`'s packed tuple keeps one size however it folds — a count, an integer sum, the float
+/// folds — so an in-place fold need not measure it (memory.md §6.6.2).
+fn packed_fixed_size(spec: &AggSpec) -> bool {
+    if spec.order.is_some() {
+        return true; // its packed tuple is empty; the tuples it spools are the collection's
+    }
+    matches!(
+        spec.plan,
+        AggPlan::CountStar
+            | AggPlan::Count
+            | AggPlan::RegrCount
+            | AggPlan::SumInt
+            | AggPlan::SumFloat(_)
+            | AggPlan::AvgFloat(_)
+            | AggPlan::Moment { float: true, .. }
+            | AggPlan::Pair { .. }
+    )
+}
+
+fn unpack_acc(spec: &AggSpec, state: &[Value], zone: &crate::timezone::ZoneRef) -> Acc {
     let int = |i| match state[i] {
         Value::Int(n) => n,
         _ => unreachable!(),
@@ -1575,6 +1665,43 @@ fn unpack_acc(spec: &AggSpec, state: Row, zone: &crate::timezone::ZoneRef) -> Ac
         Value::Decimal(d) => d.clone(),
         _ => unreachable!(),
     };
+    // The plain-valued plans are built straight from their packed fields — the accumulator
+    // `Acc::from_spec` makes and the general path below fills, without building the JSON
+    // conversion context they ignore (this runs once per row per aggregate).
+    if spec.order.is_none() {
+        match spec.plan {
+            AggPlan::CountStar => return Acc::CountStar(int(0)),
+            AggPlan::Count => return Acc::Count(int(0)),
+            AggPlan::RegrCount => return Acc::RegrCount(int(0)),
+            AggPlan::SumInt => {
+                return Acc::SumInt {
+                    sum: int(0),
+                    seen: flag(1),
+                };
+            }
+            AggPlan::SumDecimal => {
+                return Acc::SumDecimal {
+                    sum: dec(0),
+                    seen: flag(1),
+                };
+            }
+            AggPlan::Avg => {
+                return Acc::Avg {
+                    sum: dec(0),
+                    count: int(1),
+                };
+            }
+            AggPlan::Min | AggPlan::Max => {
+                return Acc::MinMax {
+                    cur: (!matches!(state[0], Value::Null)).then(|| state[0].clone()),
+                    is_min: spec.plan == AggPlan::Min,
+                    collation: spec.collation.clone(),
+                };
+            }
+            _ => {}
+        }
+    }
+    let mut acc = Acc::from_spec(spec, zone);
     match &mut acc {
         Acc::CountStar(n) | Acc::Count(n) | Acc::RegrCount(n) => *n = int(0),
         Acc::SumInt { sum, seen } => {
@@ -1746,6 +1873,136 @@ impl SpillHashTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Folding the resident group state map in place is indistinguishable from getting and putting
+    /// each state (memory.md §6.6.2): the same rows, cost, and error at every `work_mem` (so the map
+    /// spills at the same row) and the same minimal passing query-memory budget, with the same
+    /// outcomes around it (so the same reservation is rejected).
+    #[test]
+    fn grouped_fold_in_place_matches_load_and_put() {
+        use crate::spill_buffer::LOAD_AND_PUT_FOR_TEST;
+        let path = std::env::temp_dir().join(format!(
+            "{}-jed-grouped-fold-in-place.jed",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let db = crate::Database::create(crate::CreateOptions {
+            path: Some(path.clone()),
+            skip_fsync: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut session = db.session(crate::SessionOptions::default());
+        session
+            .execute(
+                "CREATE TABLE t (id i32 PRIMARY KEY, g i32, h text, d decimal, v i32, b bool)",
+                &[],
+            )
+            .unwrap();
+        let mut seed = 7u64;
+        let mut next = |n: u64| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        let mut values = Vec::new();
+        for id in 1..=240u64 {
+            let h = if next(9) == 0 {
+                "NULL".to_string()
+            } else {
+                let c = char::from(b'a' + next(5) as u8);
+                format!("'{}'", c.to_string().repeat(1 + next(40) as usize))
+            };
+            // Decimals of growing magnitude and scale, so a sum's digit groups change as it folds.
+            let scale = next(6) as usize;
+            let frac = next(1000);
+            let d = if scale == 0 {
+                format!("{}", next(1 + id * id * 10))
+            } else {
+                format!("{}.{:0scale$}", next(1 + id * id * 10), frac)
+            };
+            values.push(format!(
+                "({id}, {}, {h}, {d}, {}, {})",
+                next(25),
+                next(200) as i64 - 50,
+                next(3) != 0
+            ));
+        }
+        session
+            .execute(&format!("INSERT INTO t VALUES {}", values.join(", ")), &[])
+            .unwrap();
+        let queries = [
+            "SELECT g, h, count(*), count(v), sum(v), sum(d), avg(d), min(h), max(d), bool_and(b), bit_or(v) FROM t GROUP BY g, h ORDER BY 1, 2",
+            "SELECT g % 7, string_agg(h, ',' ORDER BY id), json_agg(v), count(DISTINCT v), sum(v) FILTER (WHERE b), array_agg(id ORDER BY id DESC) FROM t GROUP BY g % 7 ORDER BY 1",
+            "SELECT g, h, sum(d), max(h) FROM t GROUP BY ROLLUP (g, h) ORDER BY 1, 2",
+            "SELECT g, var_samp(d), stddev_pop(v::float8), corr(v, g), sum(v::float8), regr_count(v, g) FROM t GROUP BY g ORDER BY g",
+            "SELECT count(*), sum(d), min(h), max(v) FROM t",
+            "SELECT h, count(*) FROM t WHERE v > 0 GROUP BY h HAVING sum(d) > 0 ORDER BY h",
+        ];
+        let mut run = |sql: &str, work_mem: usize, budget: i64, load_and_put: bool| -> String {
+            LOAD_AND_PUT_FOR_TEST.set(load_and_put);
+            session.set_work_mem(work_mem);
+            session.set_max_query_memory_bytes(budget);
+            let out = match session.query(sql, &[]) {
+                Err(e) => format!("error {}", e.code()),
+                Ok(mut rows) => {
+                    let mut out = String::new();
+                    let mut failed = None;
+                    for row in rows.by_ref() {
+                        match row {
+                            Ok(row) => out.push_str(&format!("{row:?}\n")),
+                            Err(e) => failed = Some(e.code()),
+                        }
+                    }
+                    match failed {
+                        Some(code) => format!("error {code}"),
+                        None => format!("{out}cost {}", rows.cost()),
+                    }
+                }
+            };
+            LOAD_AND_PUT_FOR_TEST.set(false);
+            out
+        };
+        for sql in queries {
+            let plain = run(sql, 1 << 30, 0, false);
+            assert!(!plain.starts_with("error"), "{sql}: {plain}");
+            for work_mem in [256, 4096, 1 << 30] {
+                // The smallest budget the statement passes under, found the same way in each form.
+                let mut min_budget = |load_and_put: bool| {
+                    let (mut lo, mut hi) = (1i64, 1i64 << 22);
+                    while lo < hi {
+                        let mid = lo + (hi - lo) / 2;
+                        if run(sql, work_mem, mid, load_and_put).starts_with("error 54P05") {
+                            lo = mid + 1;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    lo
+                };
+                let (in_place, load_and_put) = (min_budget(false), min_budget(true));
+                assert_eq!(in_place, load_and_put, "{sql}: work_mem {work_mem}");
+                for budget in [
+                    0,
+                    1 << 40,
+                    in_place,
+                    in_place - 1,
+                    in_place * 3 / 4,
+                    in_place / 2,
+                ] {
+                    assert_eq!(
+                        run(sql, work_mem, budget, false),
+                        run(sql, work_mem, budget, true),
+                        "{sql}: work_mem {work_mem}, budget {budget}"
+                    );
+                }
+            }
+        }
+        drop(session);
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn bounded_scan_releases_untouched_inline_page_references() {

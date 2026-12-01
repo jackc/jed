@@ -219,6 +219,9 @@ reordering the fold by hash partition. This is necessary because decimal work, i
 overflow, FILTER short-circuiting, and failures in other groups are observable. A
 group retains its first-occurrence ordinal; finalization follows that ordinal and
 grouping-set order. Empty grouping sets retain their pre-created grand-total group.
+While the group state map is resident, a core may fold each group's stored state in place
+instead of loading and putting it back. The charge and the spill point stay those of the put
+([memory.md](memory.md) §6.6.2).
 
 DISTINCT uses the same partitioned exact-key lookup discipline, retaining the first
 occurrence. Aggregate DISTINCT includes the group and aggregate ordinal in the key;

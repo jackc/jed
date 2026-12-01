@@ -1938,6 +1938,31 @@ warmup = 1
 iterations = 3
 seed = 4288
 
+# The general grouped aggregate (spill.md §GROUP BY, memory.md §6.6): the same 1M rows and
+# aggregates as the pair above, but two grouping keys, which the columnar aggregate lane's
+# single-integer-key shape (memory.md §5.4) does not take. Each row therefore goes through the
+# bounded-spill lane's per-row group-state lookup, fold, and repack — the path these two measure.
+[[bench]]
+name = "group_by_agg_multi_key"
+description = "GROUP BY two expression keys into 100 groups over 1M rows (count + sum per group) — the general grouped path"
+dataset = "large"
+kind = "query"
+sql = "SELECT customer_id % 10 AS a, amount / 10000 AS b, count(*), sum(amount) FROM orders GROUP BY customer_id % 10, amount / 10000 ORDER BY a, b"
+warmup = 1
+iterations = 3
+seed = 4823
+expect_rows_per_iter = 100
+
+[[bench]]
+name = "group_by_agg_multi_key_high_card"
+description = "GROUP BY (customer_id, amount / 50000) into ~200k groups over 1M rows, HAVING keeps the busiest ~0.5% — the general grouped path"
+dataset = "large"
+kind = "query"
+sql = "SELECT customer_id, amount / 50000 AS half, count(*), sum(amount) FROM orders GROUP BY customer_id, amount / 50000 HAVING count(*) >= 12 ORDER BY customer_id, half"
+warmup = 1
+iterations = 3
+seed = 4824
+
 [[bench]]
 name = "order_by_limit"
 description = "Top-100 by a non-indexed column over 1M fixed-width rows — blocking scan into the bounded stable top-k heap (K=100), with no spill runs"

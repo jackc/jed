@@ -28890,9 +28890,12 @@ export class Engine {
           const collections = hashRows();
           const fresh = (): Acc[] =>
             plan.aggSpecs.map((s) => newAccFromSpec(s, this.session.timeZone));
+          const encodeAccs = (accs: Acc[]): Row => encodeBlockingAccs([], accs);
           if (gset.keyCols.length === 0) {
             const accs = fresh();
-            states.set("", encodeBlockingAccs([], accs), 0, packedStateBytes(accs));
+            if (states.liveGet<Acc[]>("") === null)
+              states.set("", encodeAccs(accs), 0, packedStateBytes(accs));
+            else states.setLive("", accs, encodeAccs, 0, packedStateBytes(accs));
             order.push([]);
           }
           for (const row of rows) {
@@ -28901,12 +28904,24 @@ export class Engine {
             const keys = gset.keyCols.map((index) => row[index]!);
             chargeHashKeys(meter, keys); // the group table receives the row (cost.md §3)
             const key = distinctRowKey(keys);
-            const previous = states.get(key);
-            const accs =
-              previous === undefined
-                ? fresh()
-                : decodeBlockingAccs(previous, plan.aggSpecs, this.session.timeZone).accs;
-            if (previous === undefined) order.push(keys);
+            // While the map is resident a group's live accumulators are folded in place and stored
+            // back with set's charge (memory.md §6.6.2); once it has spilled, the state is decoded
+            // and encoded again.
+            const live = states.liveGet<Acc[]>(key);
+            let accs: Acc[];
+            let created: boolean;
+            if (live === null) {
+              const previous = states.get(key);
+              created = previous === undefined;
+              accs =
+                previous === undefined
+                  ? fresh()
+                  : decodeBlockingAccs(previous, plan.aggSpecs, this.session.timeZone).accs;
+            } else {
+              created = live === undefined;
+              accs = live ?? fresh();
+            }
+            if (created) order.push(keys);
             for (let si = 0; si < plan.aggSpecs.length; si++) {
               if (shouldCooperate()) yield COOPERATE;
               const spec = plan.aggSpecs[si]!;
@@ -28960,21 +28975,18 @@ export class Engine {
             }
             // The first-occurrence spool owns the original key representation; accumulator
             // state does not duplicate a wide key on every update.
-            states.set(
-              key,
-              encodeBlockingAccs([], accs),
-              previous === undefined ? keyBytes(keys) : 0,
-              packedStateBytes(accs),
-            );
+            const keyLen = created ? keyBytes(keys) : 0;
+            if (live === null) states.set(key, encodeAccs(accs), keyLen, packedStateBytes(accs));
+            else states.setLive(key, accs, encodeAccs, keyLen, packedStateBytes(accs));
           }
           for (const keys of order) {
             if (shouldCooperate()) yield COOPERATE;
             const key = distinctRowKey(keys);
-            const group = decodeBlockingAccs(
-              states.get(key)!,
-              plan.aggSpecs,
-              this.session.timeZone,
-            );
+            const live = states.liveGet<Acc[]>(key);
+            const group =
+              live != null
+                ? { accs: live }
+                : decodeBlockingAccs(states.get(key)!, plan.aggSpecs, this.session.timeZone);
             const row = gset.slotSrc.map((src) => (src < 0 ? nullValue() : keys[src]!));
             for (let si = 0; si < group.accs.length; si++) {
               if (shouldCooperate()) yield COOPERATE;

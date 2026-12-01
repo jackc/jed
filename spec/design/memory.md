@@ -566,6 +566,46 @@ under the `LIMIT`/`OFFSET` window and released when emission completes, as the
 bounded-spill lane's is. No group row is a Q1 buffer row, so nothing in this form
 fails `54P05`.
 
+### 6.6.2 Folding a resident group state map in place
+
+The bounded-spill aggregate's per-row step is *load the group's state, fold each
+aggregate, put the state back* (§6.6.1). While its group state map is **resident**,
+an implementation may instead fold the stored state **in place**. This is an
+implementation choice inside one owner, with no observable effect. The contract below
+pins it down, so every core that takes it keeps the account identical to the
+load-and-put form.
+
+- *What is held.* The map's value is still the §6.6 state `[int ordinal,
+  composite(packed) per aggregate]`, for every aggregate (`DISTINCT`, `FILTER`,
+  retained-input, ordered-set, hypothetical, and in-aggregate `ORDER BY` ones
+  included). A fold reads an aggregate's packed tuple, folds the argument, and writes
+  the packed result back into the stored state. The packed tuple is the accumulator's
+  complete running state, so a fold from it matches a fold from a fresh load. The
+  in-place form never changes what a fold sees.
+- *The key.* The row's group-key values are canonicalized once and looked up once. A
+  new group's key row is pushed to the key spool, and its state created, before the
+  row's folds, as before. Its `hash_key` cost is charged per row as before.
+- *Fold order.* Unchanged. Rows fold in input order and each row's aggregates in
+  plan order. `FILTER`, operand evaluation, `DISTINCT` membership, and retained-input
+  pushes all happen in the same sequence with the same charges.
+- *The charge.* The map's reservation happens where the put would make it, after the
+  row's last fold, and it is the same amount. A new group reserves `ENTRY +
+  key_bytes(key) + key_bytes(state)`. An existing group reserves the growth (or
+  releases the shrinkage) of `key_bytes(state)`, measured before its first fold and
+  after its last. The rule is the put's: `tryReserve` on a spill-capable map and
+  `reserve` (`54P05` through cost-first, §6.7) on one that cannot spill. A map that
+  neither spills nor charges measures nothing.
+- *Fallback.* The map spills at that reservation by §6.6's rule: its resident bytes
+  exceed `work_mem`, or the account rejected the growth. Its elements, including this
+  row's state, move to scratch, and its whole charge is released. From the next row
+  on, the set uses load-and-put against the spilled map. The fallback happens at the
+  same reservation as with load-and-put, so the spill row, the balance afterwards, and
+  every later `54P05` are unchanged.
+
+Results, costs, query-memory balances and peak, the spill row, and `54P05` are
+therefore §6.6's by construction. The corpus runs unchanged in its plain,
+forced-spill, and query-memory modes.
+
 ### 6.7 Cost wins
 
 A Q2 reservation follows §2: when it is rejected, the statement meter's cost guard

@@ -244,6 +244,13 @@
 #              HAVING, and HAVING over the key with LIMIT/OFFSET, against the same query with a no-op
 #              `FILTER (WHERE TRUE)` that keeps the row path; and a key overflow beside a later filter
 #              error, where both must report the filter's. Rows known by construction.
+#   grouped_fold — the bounded-spill aggregate folding its resident group state map in place
+#              (memory.md §6.6.2): multi-key GROUP BY queries (which the columnar lane never takes)
+#              with count/sum/min/max, a growing decimal sum, DISTINCT, FILTER, HAVING, and a WHERE,
+#              against correlated scalar subqueries over the SELECT DISTINCT keys (no group state at
+#              all). The sweep also runs this scenario on disk (folded in place throughout) and on
+#              disk with a tiny work_mem (the map spills mid-fold), so every form must return the
+#              by-construction rows in every mode.
 #   gin_stats — GIN term statistics (statistics.md §4.5/§6.1): the same `tags @> Q AND n = k` and
 #              `c = ANY(tags)` queries before and after ANALYZE, which flips their plans between the GIN
 #              index, the ordered index on n, and a full scan, plus the `<@` full-scan spellings. All
@@ -313,10 +320,15 @@ require "fileutils"
 NOREC_FILTER = { "JED_CONFORMANCE_FILTER" => "metamorphic/_norec_" }.freeze
 CORES = {
   "rust" => { dir: %w[impl rust], env: NOREC_FILTER,
-              cmd: %w[cargo run --profile checked --quiet --bin conformance] },
-  "go" => { dir: %w[impl go], env: NOREC_FILTER, cmd: %w[go run -tags jedtooling ./cmd/conformance] },
-  "ts" => { dir: %w[impl ts], env: NOREC_FILTER, cmd: %w[npm run --silent conformance] },
+              cmd: %w[cargo run --profile checked --quiet --bin conformance], disk: %w[-- disk] },
+  "go" => { dir: %w[impl go], env: NOREC_FILTER, cmd: %w[go run -tags jedtooling ./cmd/conformance],
+            disk: %w[disk] },
+  "ts" => { dir: %w[impl ts], env: NOREC_FILTER, cmd: %w[npm run --silent conformance], disk: %w[-- disk] },
 }.freeze
+
+# Scenarios whose optimization runs only on a file-backed database. Their files also run in the disk
+# mode, at the default work_mem and at a tiny one that makes every spill-capable structure spill.
+DISK_SCENARIOS = { "grouped_fold" => [{}, { "JED_CONFORMANCE_WORK_MEM" => "256" }] }.freeze
 
 # Per-scenario `# requires:` — the minimal capability set, so a still-incomplete core skips a
 # scenario it can't run rather than failing (conformance.md §3), and each scenario gates tightly.
@@ -2883,6 +2895,95 @@ end
 # the by-construction groups: NULL keys one group, PostgreSQL's truncating `/` and dividend-signed
 # `%`, HAVING over the key and the aggregates, ORDER BY / LIMIT / OFFSET over the kept groups, and a
 # key that overflows beside a later filter error (the row path filters every row first, cost.md §6.1).
+# --- scenario: grouped fold in place vs non-grouping reference forms ----------------------------
+GROUPED_FOLD_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
+                      query.aggregates query.aggregate_distinct query.aggregate_filter query.group_by
+                      query.having query.order_by query.distinct query.derived_table
+                      query.subquery_scalar query.subquery_correlated query.is_distinct_from
+                      expr.arithmetic types.i32 types.text types.decimal].freeze
+
+def gen_grouped_fold(seed)
+  rng = Random.new(seed)
+  n = rng.rand(60..160)
+  words = %w[a b c d e].map { |c| c * rng.rand(1..3) }
+  # d is held in cents: its magnitude varies over nine digits, so a decimal sum gains and loses
+  # digit groups as it folds (the packed state's measure changes in place).
+  rows = (1..n).map do |id|
+    [id,
+     rng.rand(7).zero? ? nil : rng.rand(0..5),
+     rng.rand(7).zero? ? nil : words[rng.rand(words.size)],
+     rng.rand(6).zero? ? nil : rng.rand(-50..50),
+     rng.rand(6).zero? ? nil : rng.rand(-(10**rng.rand(1..9))..(10**rng.rand(1..9)))]
+  end
+  str = ->(v) { v.nil? ? "NULL" : v.to_s }
+  cents = lambda do |c|
+    return "NULL" if c.nil?
+
+    digits = c.abs.to_s.rjust(3, "0")
+    "#{c.negative? ? '-' : ''}#{digits[0..-3]}.#{digits[-2..]}"
+  end
+  sum = ->(vs) { (c = vs.compact).empty? ? nil : c.sum }
+  # ASC, NULLS LAST on each key in turn (PostgreSQL's default), the keys' text ordering plain ASCII.
+  sort_key = ->(k) { k.map { |x| x.nil? ? [1, 0] : [0, x] } }
+  out = header(seed, GROUPED_FOLD_REQ, "grouped fold in place vs correlated-subquery reference forms")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text, v i32, d decimal)")
+  rows.each_slice(25) do |chunk|
+    values = chunk.map do |id, a, b, v, d|
+      "(#{id}, #{str.call(a)}, #{b.nil? ? 'NULL' : "'#{b}'"}, #{str.call(v)}, #{d.nil? ? 'NULL' : cents.call(d)})"
+    end
+    stmt(out, "INSERT INTO t VALUES #{values.join(', ')}")
+  end
+  pair = lambda do |label, types, grouped, reference, exp|
+    out << "# #{label}"
+    q(out, types, grouped, exp)
+    out << "# the same groups through correlated subqueries over the distinct keys — MUST match"
+    q(out, types, reference, exp)
+  end
+  match = "t.a IS NOT DISTINCT FROM k.a AND t.b IS NOT DISTINCT FROM k.b"
+
+  groups = rows.group_by { |r| [r[1], r[2]] }
+  exp = groups.keys.sort_by(&sort_key).flat_map do |k|
+    g = groups[k]
+    vs = g.map { |r| r[3] }
+    [str.call(k[0]), str.call(k[1]), g.size.to_s, vs.compact.size.to_s, str.call(sum.call(vs)),
+     str.call(vs.compact.min), g.map(&:first).max.to_s, cents.call(sum.call(g.map { |r| r[4] }))]
+  end
+  aggs = %w[count(*) count(v) sum(v) min(v) max(id) sum(d)]
+  pair.call("two keys: count, sum, min, max, a growing decimal sum", "ITIIIIID",
+            "SELECT a, b, #{aggs.join(', ')} FROM t GROUP BY a, b ORDER BY a, b",
+            "SELECT k.a, k.b, #{aggs.map { |f| "(SELECT #{f} FROM t WHERE #{match})" }.join(', ')} " \
+            "FROM (SELECT DISTINCT a, b FROM t) k ORDER BY k.a, k.b", exp)
+
+  c = rng.rand(1..4)
+  kept = groups.keys.select { |k| groups[k].size >= c }
+  exp = kept.sort_by(&sort_key).flat_map do |k|
+    vs = groups[k].map { |r| r[3] }
+    [str.call(k[0]), str.call(k[1]), vs.compact.uniq.size.to_s, str.call(sum.call(vs.compact.select(&:positive?)))]
+  end
+  pair.call("DISTINCT and FILTER aggregates under HAVING count(*) >= #{c}", "ITII",
+            "SELECT a, b, count(DISTINCT v), sum(v) FILTER (WHERE v > 0) FROM t GROUP BY a, b " \
+            "HAVING count(*) >= #{c} ORDER BY a, b",
+            "SELECT k.a, k.b, (SELECT count(DISTINCT v) FROM t WHERE #{match}), " \
+            "(SELECT sum(v) FROM t WHERE #{match} AND v > 0) FROM (SELECT DISTINCT a, b FROM t) k " \
+            "WHERE (SELECT count(*) FROM t WHERE #{match}) >= #{c} ORDER BY k.a, k.b", exp)
+
+  m = rng.rand(2..5)
+  surv = rows.reject { |r| (r[0] % m).zero? }
+  groups = surv.group_by { |r| [r[2], r[1]] }
+  exp = groups.keys.sort_by(&sort_key).flat_map do |k|
+    g = groups[k]
+    [str.call(k[0]), str.call(k[1]), g.size.to_s, cents.call(sum.call(g.map { |r| r[4] })),
+     str.call(g.map { |r| r[3] }.compact.max)]
+  end
+  rmatch = "t.b IS NOT DISTINCT FROM k.b AND t.a IS NOT DISTINCT FROM k.a AND t.id % #{m} <> 0"
+  pair.call("keys (b, a) under WHERE id % #{m} <> 0", "TIIDI",
+            "SELECT b, a, count(*), sum(d), max(v) FROM t WHERE id % #{m} <> 0 GROUP BY b, a ORDER BY b, a",
+            "SELECT k.b, k.a, (SELECT count(*) FROM t WHERE #{rmatch}), (SELECT sum(d) FROM t WHERE #{rmatch}), " \
+            "(SELECT max(v) FROM t WHERE #{rmatch}) FROM (SELECT DISTINCT b, a FROM t WHERE id % #{m} <> 0) k " \
+            "ORDER BY k.b, k.a", exp)
+  out.join("\n") + "\n"
+end
+
 LANE_KEY_HAVING_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                          query.where_eq query.aggregates query.aggregate_filter query.group_by
                          query.group_by_expr query.having query.order_by query.limit expr.arithmetic
@@ -5844,6 +5945,7 @@ SCENARIOS = {
   "gin_bytea" => method(:gen_gin_bytea),
   "varwidth_span" => method(:gen_varwidth_span),
   "lane_key_having" => method(:gen_lane_key_having),
+  "grouped_fold" => method(:gen_grouped_fold),
   "gist" => method(:gen_gist),
   "gist_scalar" => method(:gen_gist_scalar),
   "exclude_btree" => method(:gen_exclude_btree),
@@ -5872,8 +5974,8 @@ SCENARIOS = {
 
 # Run one core's harness once; return {basename => "PASS"/"FAIL"/"SKIP"} and the detail line per
 # non-pass file, for every metamorphic file in the tree.
-def run_core(repo, core)
-  out, = Open3.capture2e(core[:env], *core[:cmd], chdir: File.join(repo, *core[:dir]))
+def run_core(repo, core, args: [], env: {})
+  out, = Open3.capture2e(core[:env].merge(env), *core[:cmd], *args, chdir: File.join(repo, *core[:dir]))
   status = {}
   detail = {}
   out.each_line do |l|
@@ -5922,6 +6024,23 @@ failures = 0
 begin
   cores.each do |name|
     status, detail = run_core(repo, CORES[name])
+    # A disk scenario's files run again on disk (memory.md §6.6.2), once per work_mem; each must pass
+    # every pass.
+    DISK_SCENARIOS.each do |scn, passes|
+      next unless specs.any? { |sp| sp[:scn] == scn }
+
+      passes.each do |env|
+        filter = { "JED_CONFORMANCE_FILTER" => "metamorphic/_norec_#{scn}_" }
+        disk_status, disk_detail = run_core(repo, CORES[name], args: CORES[name][:disk], env: filter.merge(env))
+        specs.select { |sp| sp[:scn] == scn }.each do |sp|
+          next if disk_status[sp[:base]] == "PASS"
+
+          status[sp[:base]] = "FAIL"
+          detail[sp[:base]] = "disk#{env.empty? ? '' : " #{env.map { |k, v| "#{k}=#{v}" }.join(' ')}"}: " \
+                              "#{disk_detail[sp[:base]] || "#{sp[:base]} (not run)"}"
+        end
+      end
+    end
     failed = specs.reject { |sp| status[sp[:base]] == "PASS" }
     failures += failed.size
     printf("  %-4s %3d/%-3d files PASS%s\n", name, specs.size - failed.size, specs.size,

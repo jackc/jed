@@ -83,7 +83,11 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     still excludes regex, array, range and JSON operators, so such filters keep the row path under
     a cost ceiling. A grouped fold over ~100k groups is bound by scattered accumulator access (each
     group's accumulators are separate heap objects in every core); a flat per-aggregate state array
-    would be the next step.
+    would be the next step. The shapes left to the row path fold their resident group state map in
+    place ([memory.md §6.6.2](spec/design/memory.md); `group_by_agg_multi_key*` in
+    [benchmarks.md](spec/design/benchmarks.md)), but they remain several times slower than the
+    lane. Most of what is left is the bounded-spill lane's stage spools, which copy every scanned
+    row and then copy it again with its group keys appended.
 - [x] **`timestamp` / `timestamptz`.** → [timestamp.md](spec/design/timestamp.md), [timezones.md](spec/design/timezones.md), [formatting.md](spec/design/formatting.md)
   - [ ] _follow-on:_ a separate `time` type; `current_timestamp(p)` / `localtimestamp(p)`; the `timestamp(p) with[out] time zone '…'` typed literal; zone abbreviations in `to_timestamp` input (`'… EST'` under `TZ` is `0A000` until the abbreviation-table decision, [timezones.md §15](spec/design/timezones.md), [formatting.md §5](spec/design/formatting.md)).
 - [x] **`interval`.** → [interval.md](spec/design/interval.md) (element typmods: *Array element typmods* above)
