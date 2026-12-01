@@ -4,7 +4,9 @@
 
 The maintainer asked for every experimental core to be brought up to the
 supported cores. This refresh targets
-`6b2ffb6132bcea8111b869e8c88a0675bca59f6d` and **format v56**; the previous
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d` and **format v56**, then followed
+master to `cc38ecbc0a754477f5c62777b5366dd8964d1069` (the `index_fetch` cost unit,
+below); the previous
 target `6b2355d98` (v53) and everything below are historical. The core stays
 opt-in and experimental. No dependency, platform or packaging changed, and no
 benchmark was rerun: every performance figure in this repository is evidence for
@@ -61,8 +63,17 @@ checksum (encrypted corpus); a compacted image's live count was compared with
 the snapshot's although v56 rebuilds the catalog tree (generated compaction
 traces); the simulated network counted `read_pages` frames, and a client's
 resolved commit left its published generation stale (saved service traces).
-One generated trace, `stabilization-1`, still diverges from Go on whether a
-resident root's in-session chain is rewritten; VERIFICATION.md gives the detail.
+The generated trace `stabilization-1` diverged from Go on whether a resident
+root's chain is rewritten; the rule Go's `demoteCleanLeaves` follows (a committed
+single-leaf root that references an existing chain is taken as written) fixes it
+without disturbing the six traces a broader rule broke.
+
+**Follow-up to `cc38ecbc0`.** The branch was rebased onto that master commit and
+pinned to it. One `index_fetch` (weight 32) now accrues with each B-tree, index
+key-set, GIN, GiST and keyed referential child table fetch's `page_read`, and every
+index-fetching estimate counts it per fetched row (cost.md §3, estimator.md). The
+re-pinned corpus also exposed a MERGE target's view filter applying its selectivity
+twice; it now applies once to the table's logical rows, capped by the scan.
 
 ## Authorized refresh and optimization — 2026-11-13
 

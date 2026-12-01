@@ -2,7 +2,8 @@
 
 ## Sync to master (2026-12-01)
 
-Target: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56. The pinned
+Target: `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56 (with the
+`index_fetch` cost unit). The pinned
 corpus is 779 SQL files (the three former supplements are part of it), 32 process
 scenarios and 20 saved simulation regressions.
 
