@@ -21,11 +21,12 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
-### Refresh to `cc38ecbc0` (format v56, `index_fetch`), 2026-12-01
+### Refresh to `cc38ecbc0` (format v56, `index_fetch`) and `e78b0983f`, 2026-12-01
 
 An explicitly requested, best-effort refresh: the core is an experiment, not a supported core, so
 only what could be brought up to date was. The experiment branch was rebased onto master
-`6b2ffb613`, then again onto `cc38ecbc0` (conflicts in two of the branch's Go-core commits, the strict-call and initplan
+`6b2ffb613`, then onto `cc38ecbc0`, then onto `e78b0983f` (BETWEEN's conjunct-order and aggregate
+pins, one commit above master) (conflicts in two of the branch's Go-core commits, the strict-call and initplan
 changes, resolved to master's renamed `Value` fields; the branch's own `query/index_volatile_operand.test`
 was re-pinned for `index_fetch` with filler rows, as master did for its files; the Rust, Go and
 TypeScript cores pass the whole corpus in memory and disk modes). What changed in the Haskell core:
@@ -46,15 +47,17 @@ TypeScript cores pass the whole corpus in memory and disk modes). What changed i
   every index-fetching candidate. Three older gaps it exposed were fixed with it: collated
   statistics keys (statistics.md §4.1), unknown-array elements on analyzed columns (statistics.md
   §6), and fixture trees keeping the image's page size.
+- **BETWEEN** (`e78b0983f`, grammar.md §21, planner.md §3.0): a positive BETWEEN is now two
+  conjuncts in the filter sort and an aggregate subject two aggregate calls (FINDINGS 53).
 - **The rest of master since `b0b51810c`** (regex metering batches, the encryption review fixes,
   the `exp` / `sinh` / `cosh` range decisions, regenerated shared data) needed no change: their
   corpus files already passed, the generated catalogs were current, and this core has no
   encryption, page service or file writer.
 
-Result: 776 of 776 applicable corpus files pass in memory mode (22484 records), up from 746
+Result: 778 of 778 applicable corpus files pass in memory mode (22521 records), up from 746
 right after the rebase (the 23 fixture files failed on the version check, and 5 branch decisions
 were missing). Benchmark figures in `impl/haskell-native/BENCHMARKS.md` are historical (2026-11-18)
-and were not re-run. New findings are 51 and 52 in
+and were not re-run. New findings are 51 to 53 in
 [`FINDINGS.md`](../../impl/haskell-native/FINDINGS.md).
 
 ## Spec findings (the point of the experiment)
