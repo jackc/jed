@@ -188,15 +188,13 @@ test("catalog growth survives a second plan", () => {
   // The update leaves its old path dead until a compaction lists it.
   s.execute("UPDATE t SET v = v || 'y' WHERE id < 20");
   db.setMaxStorageBytes("main", db.storageBytes("main"));
-  // A view whose definition needs more pages than the compaction frees. It stages no row. Eight long
-  // literals rather than the Go test's four hundred: this core's selectivity estimate is exponential
-  // in the length of an IN list.
+  // A view whose definition needs more pages than the compaction frees. It stages no row.
   let x = 88172645463325252n;
   const mask = (1n << 64n) - 1n;
   const literals: string[] = [];
-  for (let i = 0; i < 8; i++) {
+  for (let i = 0; i < 400; i++) {
     let lit = "";
-    for (let j = 0; j < 1600; j++) {
+    for (let j = 0; j < 32; j++) {
       x ^= (x << 13n) & mask;
       x ^= x >> 7n;
       x ^= (x << 17n) & mask;
