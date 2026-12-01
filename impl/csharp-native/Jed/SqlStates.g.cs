@@ -1,4 +1,4 @@
-// Generated data from 6b2355d98a7fd3738c60474779d1d63548f350dc.
+// Generated data from 6b2ffb6132bcea8111b869e8c88a0675bca59f6d.
 // Regenerate only with mise run csharp-native:codegen.
 namespace Jed;
 
@@ -87,6 +87,7 @@ public static class SqlStates
     public const string InvalidRecursion = "42P19";
     public const string UndefinedParameter = "42P02";
     public const string InvalidObjectDefinition = "42P17";
+    public const string InvalidColumnDefinition = "42611";
     public const string WindowingError = "42P20";
     public const string CollationMismatch = "42P21";
     public const string IndeterminateCollation = "42P22";

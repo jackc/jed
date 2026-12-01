@@ -9,7 +9,7 @@
 #USAGE flag "--all" help="Attempt every pinned SQL corpus file and current supplemental file"
 #USAGE flag "--suite <name>" help="One directory of complete frozen corpus files"
 #USAGE flag "--match <pattern>" help="Complete frozen files whose basenames match this glob"
-#USAGE flag "--file <path>" help="One complete .test file; default is the shared scalar foundation supplement"
+#USAGE flag "--file <path>" help="One complete .test file; default is the pinned scalar foundation file"
 require_relative "../../impl/csharp-native/Tools/tasks"
 require "tmpdir"
 files = ENV["usage_file"] ? [ENV.fetch("usage_file")] : []
@@ -35,7 +35,11 @@ elsif suite
   abort "Unknown suite" unless directory.start_with?(base + "/") && File.directory?(directory)
   files = Dir.glob(File.join(directory, "**/*.test")).sort
 else
-  files = CSharpNativeTasks::BASELINE.fetch("supplemental_corpus") if files.empty?
+  # The default selection is the pinned scalar foundation file plus any configured supplements.
+  if files.empty?
+    files = [File.join(CSharpNativeTasks.baseline_spec, "conformance/suites/query/scalar_foundations.test")] +
+            CSharpNativeTasks::BASELINE.fetch("supplemental_corpus")
+  end
   files = files.map { |f| File.expand_path(f, CSharpNativeTasks::ROOT) }
 end
 abort "No corpus files selected" if files.empty?
