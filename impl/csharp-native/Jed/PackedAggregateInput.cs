@@ -9,7 +9,7 @@ internal sealed record PackedAggregateInput(CatalogTable Table, StorageTree Tree
     internal PackedNumericAggregate? Numeric { get; init; }
     internal static PackedAggregateInput? Create(SelectPlan plan, CatalogTable table, StorageTree tree)
     {
-        if (!plan.AggregateLane || plan.Group is not { Keys.Length: 0 } group || tree.HasValueReadUnits() ||
+        if (!plan.AggregateLane || plan.Group is not { Keys.Length: 0, Having: null } group || tree.HasValueReadUnits() ||
             PlanTransform.DynamicAccess(plan.Filter) || !AggregateLanePlan.DiscardSafe(plan.Filter) ||
             group.Aggregates.Any(aggregate => aggregate.Argument is { } argument && !argument.Type.IsInteger() && !argument.Type.IsFloat())) return null;
         // Empty key entry + ordinal + each packed accumulator. Integer decimal

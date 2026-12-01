@@ -73,7 +73,7 @@ internal static class SpillGroup
         if (lane && filter is not null)
         {
             source = AggregateLanePlan.Filtered(source, filter, meter, token,
-                !meter.HasCostCeiling && plan.Aggregates.All(aggregate => aggregate.Argument is null or { Op: "column" }), filterObservation);
+                !AggregateLanePlan.RequiresAttempt(plan, meter), filterObservation);
             filter = null;
         }
         var sets = plan.Sets ?? [Enumerable.Range(0, plan.Keys.Length).ToArray()];
@@ -154,9 +154,20 @@ internal static class SpillGroup
                     using (meter.SuppressCost()) for (var d = 0; d < direct.Length; d++) direct[d] = await Evaluate.ExprAsync(aggregate.Direct![d], meter, row: row).ConfigureAwait(false);
                     row[aggregateStart + i] = await collections.Result(entry.Value.Ordinal, i, aggregate, group.Folds[i], direct, token).ConfigureAwait(false);
                 }
-                if (await QueryExecution.KeepsAsync(plan.Having, row, meter).ConfigureAwait(false)) await output.AppendOwned(row, token).ConfigureAwait(false);
+                if (lane || await QueryExecution.KeepsAsync(plan.Having, row, meter).ConfigureAwait(false)) await output.AppendOwned(row, token).ConfigureAwait(false);
             }
         await groups.DisposeAsync().ConfigureAwait(false); await collections.DisposeAsync().ConfigureAwait(false);
+        if (lane && plan.Having is not null)
+        {
+            // memory.md §6: the bounded lane's HAVING stage copies the kept rows of the
+            // finished output spool into a new spool and discards the old one.
+            await using var kept = new SpillRowSpool(policy.Host, policy.WorkMem, meter);
+            await foreach (var row in output.Read(token).ConfigureAwait(false))
+                if (await QueryExecution.KeepsAsync(plan.Having, row, meter).ConfigureAwait(false)) await kept.Append(row, token).ConfigureAwait(false);
+            await output.DisposeAsync().ConfigureAwait(false);
+            await foreach (var row in kept.Read(token).ConfigureAwait(false)) yield return row;
+            yield break;
+        }
         await foreach (var row in output.Read(token).ConfigureAwait(false)) yield return row;
     }
 }

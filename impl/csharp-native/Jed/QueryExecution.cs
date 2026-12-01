@@ -320,7 +320,7 @@ internal static class QueryExecution
         if (meter.Explain?.Analyze == true) plan = plan with { AggregateLane = false };
         if (!plan.AggregateLane || !AggregateLanePlan.RequiresAttempt(plan, meter))
             return SelectCore(plan, source, meter, token, sourceMemory, eagerInput, transferIdentity);
-        if (!AggregateLanePlan.DiscardSafe(plan.Filter) || plan.Order?.Any(key => !AggregateLanePlan.DiscardSafe(key.Expression)) == true)
+        if (!AggregateLanePlan.DiscardSafe(plan.Filter) || !AggregateLanePlan.DiscardSafe(plan.Group?.Having) || plan.Order?.Any(key => !AggregateLanePlan.DiscardSafe(key.Expression)) == true)
             return SelectCore(plan with { AggregateLane = false }, source, meter, token, sourceMemory, eagerInput, transferIdentity);
         return AttemptSelect(plan, source, meter, token, sourceMemory, eagerInput, transferIdentity);
     }

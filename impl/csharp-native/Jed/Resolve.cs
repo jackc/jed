@@ -252,7 +252,13 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                     var fields = source.Args.Select((argument, index) =>
                     {
                         var field = target.Fields[index];
-                        return Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context));
+                        Resolved value;
+                        try { value = Expr(new Expression("cast", "", [argument], Type: new TypeSpec(field.Type, field.Precision, field.Scale, field.Length, field.IntervalFields), Context: argument.Context ?? source.Context)); }
+                        catch (SqlException error) when (error.SqlState == SqlStates.DatatypeMismatch && argument.Op is "row" or "array")
+                        { throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch"); }
+                        if (argument.Op is "row" or "array" && value.Op == "cast" && !CanCast(value.Args[0].Type, field.Type))
+                            throw new SqlException(SqlStates.CannotCoerce, "record field type mismatch");
+                        return value;
                     }).ToArray();
                     return new("row", target, default, fields);
                 }
@@ -268,8 +274,8 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
                 }
                 var inner = Expr(source, source.Op == "parameter" ? target : target == SqlType.Boolean ? SqlType.I32 : target.IsFloat() && source.Op is "integer" or "decimal" ? target : SqlType.Unknown);
                 if (target.Kind is SqlKind.Range or SqlKind.Array && inner.Type == target) return inner;
-                // A parameter cast declares the parameter's type; the cast is then the identity.
-                if (source.Op == "parameter" && inner.Type == target && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
+                // A parameter cast to a non-numeric scalar declares its type and is then the identity.
+                if (source.Op == "parameter" && inner.Type == target && target.Kind is SqlKind.Bytea or SqlKind.Uuid or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath or SqlKind.Date or SqlKind.Timestamp or SqlKind.Timestamptz or SqlKind.Interval && targetSpec.Precision is null && targetSpec.Scale is null && targetSpec.Length is null && targetSpec.IntervalFields == 0) return inner;
                 if (!CanCast(inner.Type, target)) throw new SqlException(
                     inner.Type.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath || target.Kind is SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Jsonpath
                         ? SqlStates.CannotCoerce : SqlStates.DatatypeMismatch, $"cannot cast {inner.Type.Name()} to {target.Name()}");

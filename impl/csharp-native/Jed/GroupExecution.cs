@@ -47,9 +47,10 @@ internal static class GroupExecution
         { meter.Memory.Release(MemoryBytes); MemoryBytes = 0; foreach (var fold in Folds) fold.Release(meter); }
     }
 
-    internal static bool Lane(SelectPlan plan) => plan.Group is { Aggregates.Length: > 0 } group && !plan.Empty && plan.Access?.Kind is null or AccessKind.Full or AccessKind.Primary && !plan.Distinct && plan.DistinctOnCount == 0 && plan.Windows is null && group.Having is null &&
+    internal static bool Lane(SelectPlan plan) => plan.Group is { Aggregates.Length: > 0 } group && !plan.Empty && plan.Access?.Kind is null or AccessKind.Full or AccessKind.Primary && !plan.Distinct && plan.DistinctOnCount == 0 && plan.Windows is null &&
         group.Sets is not { Length: > 1 } && group.GroupingColumns is not { Length: > 0 } &&
-        (group.Keys.Length == 0 || group.Keys is [{ Op: "column" } key] && key.Type.IsInteger()) &&
+        // memory.md §5.4: one integer key, a bare column or an allowlisted expression.
+        (group.Keys.Length == 0 || group.Keys is [var key] && key.Type.IsInteger() && (key.Op == "column" || AggregateLanePlan.DiscardSafe(key))) &&
         group.Aggregates.All(aggregate => aggregate.Name is "count" or "sum" or "avg" or "min" or "max" && !aggregate.Distinct &&
             aggregate.Filter is null && aggregate.Order is not { Length: > 0 } && aggregate.WithinOrder is null &&
             (aggregate.Name is not ("sum" or "avg") || aggregate.Argument?.Type.Kind is SqlKind.I16 or SqlKind.I32 or SqlKind.I64 or SqlKind.Decimal or SqlKind.F32 or SqlKind.F64) &&
@@ -88,7 +89,7 @@ internal static class GroupExecution
         if (lane && filter is not null)
         {
             source = AggregateLanePlan.Filtered(source, filter, meter, cancellationToken,
-                !meter.HasCostCeiling && plan.Aggregates.All(aggregate => aggregate.Argument is null or { Op: "column" }), filterObservation);
+                !AggregateLanePlan.RequiresAttempt(plan, meter), filterObservation);
             filter = null;
         }
         var sets = plan.Sets ?? [Enumerable.Range(0, plan.Keys.Length).ToArray()];
@@ -193,11 +194,28 @@ internal static class GroupExecution
 
             }
             group.Release(meter);
-            if (!lane) outputMemory.Reserve(row);
+            if (lane) { output.Add(row); continue; }
+            outputMemory.Reserve(row);
             if (await QueryExecution.KeepsAsync(plan.Having, row, meter).ConfigureAwait(false)) output.Add(row);
             else outputMemory.Release(row);
         }
-        if (lane) foreach (var row in output) outputMemory.Reserve(row);
+        if (lane)
+        {
+            foreach (var row in output) outputMemory.Reserve(row);
+            // memory.md §5.4: the lane's HAVING filters its admitted group rows in creation
+            // order once every group is finalized, releasing each dropped one.
+            if (plan.Having is not null)
+            {
+                var kept = 0;
+                for (var index = 0; index < output.Count; index++)
+                {
+                    var row = output[index];
+                    if (await QueryExecution.KeepsAsync(plan.Having, row, meter).ConfigureAwait(false)) output[kept++] = row;
+                    else outputMemory.Release(row);
+                }
+                output.RemoveRange(kept, output.Count - kept);
+            }
+        }
         inputMemory.Dispose();
         foreach (var row in output) { outputMemory.Transfer(row); yield return row; }
         }

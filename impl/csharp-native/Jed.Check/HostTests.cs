@@ -29,7 +29,8 @@ internal static class HostTests
         await using var failing = await session.QueryAsync("SELECT 1 / 0");
         await Error(SqlStates.DivisionByZero, async () => { _ = await failing.ReadAsync(); });
         Corpus.Equal(2L, failing.Cost, "drain-time error cost");
-        await using var limited = await session.QueryAsync("SELECT 1 + 2", maxCost: 2);
+        // planner.md §3.7: a call is never folded, so this still evaluates two nodes.
+        await using var limited = await session.QueryAsync("SELECT abs(-1) + 2", maxCost: 2);
         await Error(SqlStates.CostLimitExceeded, async () => { _ = await limited.ReadAsync(); });
         Corpus.Equal(2L, limited.Cost, "cost abort checkpoint");
 

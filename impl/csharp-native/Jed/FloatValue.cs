@@ -111,9 +111,15 @@ internal static class FloatValue
                 return function == "ln" ? Math.Log(value) : Math.Log10(value);
             case "exp":
             {
-                var result = Math.Exp(value);
-                if (double.IsFinite(value)) { if (double.IsInfinity(result)) throw Overflow(); if (result == 0) throw Underflow(); }
-                return result;
+                // float.md: the range traps are decided by the operand, and the edge
+                // bands are computed by halving so no libm scaling is trusted there.
+                if (double.IsFinite(value))
+                {
+                    if (value > ExpOverflowBound) throw Overflow();
+                    if (value < ExpUnderflowBound) throw Underflow();
+                    if (value > 709 || value < -708) { var half = Math.Exp(value / 2); return half * half; }
+                }
+                return Math.Exp(value);
             }
             case "radians": return Binary("*", value, RadiansPerDegree);
             case "degrees": return Binary("/", value, RadiansPerDegree);
@@ -125,8 +131,18 @@ internal static class FloatValue
                 if (value is < -1 or > 1) throw OutOfRange();
                 return function == "asin" ? Math.Asin(value) : Math.Acos(value);
             case "atan": return Math.Atan(value);
-            case "sinh": return Math.Sinh(value);
-            case "cosh": return Math.Cosh(value);
+            case "sinh": case "cosh":
+            {
+                // float.md: finite or infinite is decided by |x| against the bound.
+                var magnitude = Math.Abs(value);
+                if (double.IsFinite(value) && magnitude > HyperbolicBound) return function == "cosh" || value > 0 ? double.PositiveInfinity : double.NegativeInfinity;
+                if (double.IsFinite(value) && magnitude > 709)
+                {
+                    var half = Math.Exp(magnitude / 2); var result = half / 2 * half;
+                    return function == "sinh" && value < 0 ? -result : result;
+                }
+                return function == "sinh" ? Math.Sinh(value) : Math.Cosh(value);
+            }
             case "tanh": return Math.Tanh(value);
             case "asinh": return Math.Asinh(value);
             case "acosh":
@@ -277,6 +293,9 @@ internal static class FloatValue
     private static bool Digit(char c) => c is >= '0' and <= '9';
     private static SqlException Invalid() => new(SqlStates.InvalidTextRepresentation, "invalid input syntax for floating point");
     private static SqlException Overflow() => new(SqlStates.NumericValueOutOfRange, "value out of range: overflow");
+    private static readonly double ExpOverflowBound = BitConverter.Int64BitsToDouble(0x40862E42FEFA39EF);
+    private static readonly double ExpUnderflowBound = BitConverter.Int64BitsToDouble(unchecked((long)0xC0874910D52D3051));
+    private static readonly double HyperbolicBound = BitConverter.Int64BitsToDouble(0x408633CE8FB9F87D);
     private static SqlException Underflow() => new(SqlStates.NumericValueOutOfRange, "value out of range: underflow");
     private static SqlException OutOfRange() => new(SqlStates.NumericValueOutOfRange, "input is out of range");
 }

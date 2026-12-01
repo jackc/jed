@@ -6,8 +6,10 @@ namespace Jed;
 // observable contracts. This is separate from predicate pushdown's no-error gate.
 internal static class AggregateLanePlan
 {
-    internal static bool RequiresAttempt(SelectPlan plan, Meter meter) => meter.HasCostCeiling ||
-        plan.Group!.Aggregates.Any(aggregate => aggregate.Argument is { Op: not "column" });
+    internal static bool RequiresAttempt(SelectPlan plan, Meter meter) => RequiresAttempt(plan.Group!, meter);
+    // cost.md §6.1: an expression operand or an expression grouping key always attempts.
+    internal static bool RequiresAttempt(GroupPlan group, Meter meter) => meter.HasCostCeiling ||
+        group.Aggregates.Any(aggregate => aggregate.Argument is { Op: not "column" }) || group.Keys.Any(key => key.Op != "column");
 
     private static bool Scalar(SqlType type) => type.Kind is not
         (SqlKind.Array or SqlKind.Composite or SqlKind.Range or SqlKind.Json or SqlKind.Jsonb or SqlKind.Jsonpath);
