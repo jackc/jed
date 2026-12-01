@@ -43,8 +43,8 @@ final class ViewWrites {
     static Expanded expand(SqlParser.Statement statement, Engine.Snapshot snapshot, QueryEnvironment environment) {
         ViewWrites rewrite = new ViewWrites(snapshot, environment);
         for (int depth = 0; depth <= 256; depth++) {
-            SqlParser.Name target = target(statement); if (target == null) return new Expanded(statement, List.copyOf(rewrite.checks));
-            Engine.View view = DomainRouting.readDomain(snapshot, target).views().get(Engine.name(target)); if (view == null) return new Expanded(statement, List.copyOf(rewrite.checks));
+            SqlParser.Name target = target(statement); if (target == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
+            Engine.View view = DomainRouting.readDomain(snapshot, target).views().get(Engine.name(target)); if (view == null) return new Expanded(ConstantFolding.mutation(statement, environment), List.copyOf(rewrite.checks));
             statement = rewrite.level(statement, view);
         }
         throw new SqlException("54001", "view write nesting limit");

@@ -1806,7 +1806,7 @@ private MutationResult writableStatement(SqlParser.With with, Snapshot snapshot,
             catch (RuntimeException | Error failure) { source.close(); throw failure; }
         }
         if (query instanceof SqlParser.With with) { QueryEnvironment scope = withScope(with, snapshot, args, environment); return new WithPlan(with, scope, read(with.body(), snapshot, args, scope)); }
-        if (query instanceof SqlParser.Select select) return environment.wrap(select(select, snapshot, args, environment));
+        if (query instanceof SqlParser.Select select) return environment.wrap(select(ConstantFolding.select(select, environment), snapshot, args, environment));
         if (query instanceof SqlParser.Values values) return environment.wrap(values(values, args, environment));
         if (query instanceof SqlParser.SetOperation set) {
             QueryPlan left = read(set.left(), snapshot, args, environment), right = null;

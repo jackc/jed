@@ -4,6 +4,7 @@ final class CostMeter {
     private final Session session;
     private final Cancellation cancellation;
     private final long limit;
+    private final boolean detached;
     private long accrued;
     PlanMetrics writeMetrics;
     PlanNode writeSourceActual;
@@ -36,10 +37,14 @@ final class CostMeter {
     private final java.util.IdentityHashMap<Object, Boolean> regexCompiles = new java.util.IdentityHashMap<>();
     void regexCompile(Object node, RegexProgram program) { if (regexCompiles.put(node, Boolean.TRUE) == null) program.chargeCompile(this); }
 
-    CostMeter(Session session, Cancellation cancellation) {
+    /** A plan-time fold meter (planner.md §3.7): its own ceiling, never charged to the session. */
+    static CostMeter folding(CostMeter base, long ceiling) { CostMeter meter = new CostMeter(base.session, base.cancellation, ceiling, true); meter.collations(base.collations); return meter; }
+    CostMeter(Session session, Cancellation cancellation) { this(session, cancellation, session.maxCost(), false); }
+    private CostMeter(Session session, Cancellation cancellation, long limit, boolean detached) {
         this.session = session;
         this.cancellation = cancellation;
-        this.limit = session.maxCost();
+        this.limit = limit;
+        this.detached = detached;
         this.scalarLimit = session.maxScalarBytes();
         this.memory = new MemoryAccount(session.maxQueryMemoryBytes());
         this.memory.onRejected(this::guard);
@@ -81,6 +86,7 @@ final class CostMeter {
     void charge(long units) {
         if (units < 0) throw new IllegalArgumentException("negative cost");
         if (unmetered != 0) return;
+        if (detached) { accrued = saturatingAdd(accrued, units); if (accrued >= limit) ceilingHit = 1; return; }
         if (ceilingHit == 0) {
             long statementRemaining = limit > 0 ? limit - accrued : Long.MAX_VALUE;
             long lifetimeRemaining = session.lifetimeMaxCost() > 0 ? session.lifetimeMaxCost() - session.lifetimeCost() : Long.MAX_VALUE;
@@ -92,10 +98,12 @@ final class CostMeter {
         accrued = saturatingAdd(accrued, units);
         session.addCost(units);
     }
+    boolean ceilingReached() { return ceilingHit != 0 || limit > 0 && accrued >= limit; }
     void cancellationGuard() { if (cancellation != null && cancellation.isCancelled()) throw new SqlException("57014", "query cancelled"); }
     void guard() {
         cancellationGuard();
         if (ceilingHit == 1 || limit > 0 && accrued >= limit) throw new SqlException("54P01", "statement cost limit reached");
+        if (detached) return;
         if (ceilingHit == 2 || session.lifetimeMaxCost() > 0 && session.lifetimeCost() >= session.lifetimeMaxCost()) {
             throw new SqlException("54P02", "session lifetime cost limit reached");
         }

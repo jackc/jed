@@ -256,7 +256,7 @@ final class ScalarPlan implements QueryPlan {
             if (!(syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Parameter
                     || syntax instanceof SqlParser.ArrayConstructor || syntax instanceof SqlParser.RowConstructor
                     || syntax instanceof SqlParser.Conditional || syntax instanceof SqlParser.StoredExpression
-                    || syntax instanceof SqlParser.Collate)) context = null;
+                    || syntax instanceof SqlParser.Collate || syntax instanceof SqlParser.StoredValue stored && stored.origin() != null)) context = null;
             resolving++;
             try {
                 var variants = resolved.get(syntax);
@@ -306,7 +306,11 @@ final class ScalarPlan implements QueryPlan {
             if (syntax instanceof SqlParser.RowConstructor row) return CompositeExpressions.constructor(row, context, this);
             if (syntax instanceof SqlParser.Field field) return CompositeExpressions.field(field, this);
             if (syntax instanceof SqlParser.Access access) return ArrayExpressions.access(access, this);
-            if (syntax instanceof SqlParser.StoredValue stored) return constant(stored.value());
+            if (syntax instanceof SqlParser.StoredValue stored) {
+                if (stored.origin() != null && context != null && context != SqlType.UNKNOWN && !context.equals(stored.value().type()))
+                    return ConstantFolding.refold(stored, context, this, meter());
+                return constant(stored.value());
+            }
             if (syntax instanceof SqlParser.Literal literal) {
                 return switch (literal.kind()) {
                     case INTEGER -> {
@@ -348,6 +352,17 @@ final class ScalarPlan implements QueryPlan {
                 if (target.isComposite() && cast.value() instanceof SqlParser.RowConstructor row) {
                     Expression value = CompositeExpressions.constructor(row, target, this, true);
                     return new Expression(target, meter -> { meter.operation(); return value.run(meter); }, value.constant());
+                }
+                // A bind parameter cast to a non-numeric, non-boolean scalar declares the parameter's
+                // type (api.md §5): the parameter is the operand itself, with no cast node to charge.
+                if (cast.value() instanceof SqlParser.Parameter bound && bound.index() <= arguments.length && (target.equals(SqlType.TEXT) || switch (target.kind()) {
+                        case BYTEA, UUID, JSON, JSONB, JSONPATH, DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL -> true;
+                        default -> false; })) {
+                    Expression parameter = resolve(cast.value(), target);
+                    if (parameter.type.equals(target)) return parameter;
+                    if (!SqlCasts.allowed(parameter.type, target)) throw new SqlException(target == SqlType.JSONPATH ? "42846" : "42804", "cannot cast " + parameter.type + " to " + target);
+                    SqlValue source = arguments[bound.index() - 1];
+                    return constant(source.isNull() ? SqlValue.nullValue(target) : SqlCasts.cast(source, target));
                 }
                 SqlType inputContext = target.isInteger() || unknown(cast.value()) || target.kind() == SqlType.Kind.ARRAY && cast.value() instanceof SqlParser.ArrayConstructor array && ArrayExpressions.needsContext(array) ? target
                     : target == SqlType.BOOLEAN && integerLiteral(cast.value()) ? SqlType.I32 : null;

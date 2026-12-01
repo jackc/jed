@@ -33,7 +33,8 @@ final class SqlParser {
     record Access(Expr base, List<Subscript> subscripts) implements Expr { Access { subscripts = List.copyOf(subscripts); } }
     record Field(Expr base, String name) implements Expr {} // name null means .*
     record Collate(Expr value, String name) implements Expr {}
-    record StoredValue(SqlValue value) implements Expr {}
+    /** A constant. {@code origin} is the closed expression a plan-time fold replaced (planner.md §3.7), else null. */
+    record StoredValue(SqlValue value, Expr origin) implements Expr { StoredValue(SqlValue value) { this(value, null); } }
     record UnparsedExpression(String text, String detail) implements Expr {
         UnparsedExpression(String text) { this(text, "stored expression"); }
     }

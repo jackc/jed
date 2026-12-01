@@ -302,7 +302,7 @@ final class Corpus {
                 oracle.check("rows", record.sql(), String.join(" ", actual));
             } else {
             List<String> expected = sorted(record.expected(), tags.length(), sort);
-            equal(expected.size(), actual.size(), "value count");
+            equal(expected.size(), actual.size(), "value count (actual " + actual + ")");
             for (int i = 0; i < expected.size(); i++) {
                 if (!expected.get(i).equals(actual.get(i)) && !(tags.charAt(i % tags.length()) == 'R' && realEqual(expected.get(i), actual.get(i)))) {
                     fail("cell " + i + ": expected " + expected.get(i) + ", got " + actual.get(i));

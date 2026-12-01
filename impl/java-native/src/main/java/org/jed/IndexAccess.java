@@ -251,6 +251,11 @@ final class IndexAccess {
             if (literal.kind() == Lexer.Kind.INTEGER && !type.isInteger() && !type.isFloat() || literal.kind() == Lexer.Kind.DECIMAL && type.kind() != SqlType.Kind.DECIMAL && !type.isFloat()) return null;
             syntax = literal;
         }
+        // A folded constant is a literal to the index rules (planner.md §3.7), by its value's type.
+        if (syntax instanceof SqlParser.StoredValue stored && stored.origin() != null && !stored.value().isNull()) {
+            SqlType source = stored.value().type();
+            if (source.isInteger() && !type.isInteger() && !type.isFloat() || source.kind() == SqlType.Kind.DECIMAL && type.kind() != SqlType.Kind.DECIMAL && !type.isFloat()) return null;
+        }
         if (!(syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.Name || syntax instanceof SqlParser.StoredValue)) return null;
         try { ScalarPlan.Expression value = constants.resolve(syntax, syntax instanceof SqlParser.Parameter ? null : type); if (syntax instanceof SqlParser.Parameter && value.type() == SqlType.UNKNOWN) value = constants.resolve(syntax, type); return (syntax instanceof SqlParser.Name || value.constant()) && (TableScan.keyCompatible(value.type(), type) || value.type() == SqlType.UNKNOWN) ? value : null; }
         catch (SqlException failure) { if (List.of("42703", "42P01").contains(failure.sqlState())) return null; throw failure; }

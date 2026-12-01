@@ -39,6 +39,7 @@ final class Contradictions {
     }
     private static SqlValue literal(SqlParser.Expr syntax, SqlValue[] arguments) {
         if (syntax instanceof SqlParser.Parameter parameter) return parameter.index() <= arguments.length ? arguments[parameter.index() - 1] : null;
+        if (syntax instanceof SqlParser.StoredValue stored) return stored.value();
         SqlParser.Literal literal = DefaultExpression.literal(syntax);
         if (literal == null) return null;
         try {
