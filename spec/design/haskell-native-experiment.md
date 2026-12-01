@@ -21,13 +21,14 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
-### Refresh to `6b2ffb613` (format v56), 2026-12-01
+### Refresh to `cc38ecbc0` (format v56, `index_fetch`), 2026-12-01
 
 An explicitly requested, best-effort refresh: the core is an experiment, not a supported core, so
 only what could be brought up to date was. The experiment branch was rebased onto master
-`6b2ffb613` (conflicts in two of the branch's Go-core commits, the strict-call and initplan
-changes, resolved to master's renamed `Value` fields; the Rust, Go and TypeScript cores still pass the whole corpus in memory and
-disk modes). What changed in the Haskell core:
+`6b2ffb613`, then again onto `cc38ecbc0` (conflicts in two of the branch's Go-core commits, the strict-call and initplan
+changes, resolved to master's renamed `Value` fields; the branch's own `query/index_volatile_operand.test`
+was re-pinned for `index_fetch` with filler rows, as master did for its files; the Rust, Go and
+TypeScript cores pass the whole corpus in memory and disk modes). What changed in the Haskell core:
 
 - **Format v56.** The fixture loader reads the catalog as a copy-on-write B+tree (format.md
   *Catalog*, [catalog-tree.md](catalog-tree.md)): table-tree leaves keyed by group and name, one
@@ -40,12 +41,17 @@ disk modes). What changed in the Haskell core:
   use with key-bound sources run at block setup (grammar.md §26, cost.md §3), a rewriting
   `ADD COLUMN` serves the one validating scan (alter.md §2.6), and `CREATE TABLE … AS WITH <DML> …
   WITH NO DATA` analyzes the writable WITH without running it (create-table-as.md §3).
+- **`index_fetch`** (`cc38ecbc0`, cost.md §3): charged once per table row point-fetched after a
+  secondary B-tree, GIN or GiST hit, with the fetch's page reads, and counted by the estimator for
+  every index-fetching candidate. Three older gaps it exposed were fixed with it: collated
+  statistics keys (statistics.md §4.1), unknown-array elements on analyzed columns (statistics.md
+  §6), and fixture trees keeping the image's page size.
 - **The rest of master since `b0b51810c`** (regex metering batches, the encryption review fixes,
   the `exp` / `sinh` / `cosh` range decisions, regenerated shared data) needed no change: their
   corpus files already passed, the generated catalogs were current, and this core has no
   encryption, page service or file writer.
 
-Result: 776 of 776 applicable corpus files pass in memory mode (22297 records), up from 746
+Result: 776 of 776 applicable corpus files pass in memory mode (22484 records), up from 746
 right after the rebase (the 23 fixture files failed on the version check, and 5 branch decisions
 were missing). Benchmark figures in `impl/haskell-native/BENCHMARKS.md` are historical (2026-11-18)
 and were not re-run. New findings are 51 and 52 in
