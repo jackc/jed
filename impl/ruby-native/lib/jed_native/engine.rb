@@ -587,6 +587,9 @@ module JedNative
                 end
                 replacement[i] = assign(replacement[i], child[:columns][i])
               end
+              written = child_indices.map { |i| child[:columns][i][:name] }
+              recompute = child[:columns].each_index.select { |i| child[:columns][i][:generated] && (generation_references(child[:columns][i]) & written).any? }
+              compute_generated(child, replacement, generation_plan(child, recompute)) unless recompute.empty?
               child_changes << [row, replacement]
               rows.replace(row, replacement) if paged
               row = replacement

@@ -50,6 +50,7 @@ module JedNative
         t[:constraints].each { |c| c[:columns] = c[:columns].map { |n| n == stmt[:column] ? stmt[:new_name] : n } if c[:columns] }
         t[:constraints] = schema_rename_expression(t[:constraints], stmt[:column], stmt[:new_name])
         t[:indexes] = schema_rename_expression(t[:indexes], stmt[:column], stmt[:new_name])
+        t[:columns].each { |column| column[:generated] = schema_rename_expression(column[:generated], stmt[:column], stmt[:new_name]) if column[:generated] }
         t[:indexes].each { |index| index[:columns]&.map! { |name| name == stmt[:column] ? stmt[:new_name] : name } }
         @tables.transform_values! do |other|
           constraints = other[:constraints].map do |constraint|
@@ -90,8 +91,15 @@ module JedNative
               column[:nullable] = false
               column[:identity] = identity[:mode] if identity
             end
-            expression = column[:default] && compile(column[:default], [])
-            t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
+            if column[:generated]
+              # Each existing row's value is the expression over that row
+              # (generated-columns.md §4.1).
+              generation = compile(column[:generated], table_columns(t))
+              t[:rows].each { |row| row << assign(evaluate(generation, row), column, generation) }
+            else
+              expression = column[:default] && compile(column[:default], [])
+              t[:rows].each { |row| row << assign(expression && evaluate(expression, []), column, expression) }
+            end
             t[:columns] << column
             if column[:primary_key]
               raise Error.new('42P16', 'multiple primary keys') if t[:constraints].any? { |constraint| constraint[:kind] == :primary_key }
@@ -160,6 +168,14 @@ module JedNative
             t[:indexes].reject! { |index| index[:name] == found[:name] } if found && %i[unique exclude].include?(found[:kind])
           when :add_identity, :drop_identity, :set_generated, :set_identity_options, :alter_identity
             apply_identity_action(t, action)
+          when :drop_expression
+            column = t[:columns].find { |c| c[:name] == action[:column] }
+            raise Error.new('42703', 'column does not exist') unless column
+            if column[:generated]
+              column.delete(:generated)
+            elsif !action[:if_exists]
+              raise Error.new('55000', "column \"#{column[:name]}\" of relation \"#{t[:name]}\" is not a generated column")
+            end
           when :set_default, :drop_default, :set_not_null, :drop_not_null, :set_type
             index = t[:columns].index { |c| c[:name] == action[:column] }
             raise Error.new('42703', 'column does not exist') unless index

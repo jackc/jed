@@ -8,7 +8,7 @@ module JedNative
   module Introspection
     CATALOG_COLUMNS = {
       'jed_tables' => [['name', 'text']],
-      'jed_columns' => [['table_name', 'text'], ['name', 'text'], ['ordinal', 'i32'], ['type', 'text'], ['not_null', 'boolean'], ['pk_ordinal', 'i32'], ['column_default', 'text'], ['identity_generation', 'text']],
+      'jed_columns' => [['table_name', 'text'], ['name', 'text'], ['ordinal', 'i32'], ['type', 'text'], ['not_null', 'boolean'], ['pk_ordinal', 'i32'], ['column_default', 'text'], ['identity_generation', 'text'], ['generation_expression', 'text']],
       'jed_indexes' => [['name', 'text'], ['table_name', 'text'], ['columns', 'text[]'], ['is_unique', 'boolean'], ['method', 'text'], ['predicate', 'text'], ['descending', 'boolean[]'], ['nulls_first', 'boolean[]']],
       'jed_constraints' => [['name', 'text'], ['table_name', 'text'], ['type', 'text'], ['columns', 'text[]'], ['expression', 'text'], ['ref_table', 'text'], ['ref_columns', 'text[]'], ['operators', 'text[]'], ['match_type', 'text']],
       'jed_statistics' => [['table_name', 'text'], ['column_name', 'text'], ['analyzed_rows', 'i64'], ['is_stale', 'boolean'], ['null_count', 'i64'], ['distinct_count', 'i64'], ['sample_rows', 'i64'], ['average_width', 'i64'], ['mcv_count', 'i32'], ['histogram_count', 'i32'], ['term_count', 'i32']],
@@ -102,13 +102,13 @@ module JedNative
             identity = column[:identity].is_a?(Hash) ? column[:identity][:mode] : column[:identity]
             identity = identity && (identity.to_s == 'always' ? 'ALWAYS' : 'BY DEFAULT')
             [table[:name], column[:name], index + 1, introspection_type(column), column[:nullable] == false || !key.nil?,
-             key && key + 1, introspection_default(column), identity]
+             key && key + 1, introspection_default(column), identity, column[:generated] && catalog_expression(column[:generated])]
           end
         end
         catalog_views(scope).each do |view_name, view|
           view_schema(view).each_with_index do |column, index|
             column = column.merge(default: view[:defaults]&.dig(column[:name]), view_default: true)
-            rows << [view_name, column[:name], index + 1, introspection_type(column), false, nil, introspection_default(column), nil]
+            rows << [view_name, column[:name], index + 1, introspection_type(column), false, nil, introspection_default(column), nil, nil]
           end
         end
         rows

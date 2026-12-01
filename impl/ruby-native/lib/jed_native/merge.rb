@@ -343,7 +343,7 @@ module JedNative
     def merge_resolve_insert(t, clause, scope)
       columns = t[:columns]
       if clause[:default_values]
-        return { provided: Array.new(columns.length), defaults: merge_insert_defaults(t, Array.new(columns.length)) }
+        return { provided: Array.new(columns.length), defaults: merge_insert_defaults(t, Array.new(columns.length)), generation: generation_plan(t) }
       end
       values = clause[:values]
       targets = clause[:columns] ? mutation_target_indices(t, clause[:columns]) : (0...columns.length).to_a
@@ -355,13 +355,14 @@ module JedNative
         ordinal = targets[position]
         column = columns[ordinal]
         next if node[:kind] == :default
+        raise Error.new('428C9', "cannot insert a non-DEFAULT value into column \"#{column[:name]}\"") if column[:generated]
         next if column[:identity] && clause[:overriding] == 'user'
         if column[:identity] == :always && clause[:overriding] != 'system'
           raise Error.new('428C9', "cannot insert a non-DEFAULT value into column #{column[:name]}")
         end
         provided[ordinal] = compile(node, scope)
       end
-      { provided: provided, defaults: merge_insert_defaults(t, provided) }
+      { provided: provided, defaults: merge_insert_defaults(t, provided), generation: generation_plan(t) }
     end
 
     def merge_insert_defaults(t, provided)
@@ -383,6 +384,7 @@ module JedNative
         value = expression && assignment_value(expression)
         candidate[ordinal] = assign(value, assignment_columns[ordinal], expression)
       end
+      compute_generated(t, candidate, plan[:generation] || [])
       validate_candidate(t, candidate, checks)
       candidate
     end

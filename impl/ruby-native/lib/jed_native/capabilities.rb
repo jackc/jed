@@ -159,6 +159,7 @@ module JedNative
       end
       return if kind == :delete
       stored[:constraints].each { |constraint| authorize_node(constraint[:expr], ctes, false, seen_views) if constraint[:kind] == :check }
+      stored[:columns].each { |column| authorize_node(column[:generated], ctes, false, seen_views) if column[:generated] }
       visible = view ? view_schema(view) : stored[:columns]
       mapping = plan ? plan[:writable] : visible.to_h { |column| [column[:name], column[:name]] }
       defaults = plan ? plan[:defaults] : {}

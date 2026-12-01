@@ -104,6 +104,7 @@ require_relative 'jed_native/paged_deltas'
 require_relative 'jed_native/gin_queries'
 require_relative 'jed_native/join_edges'
 require_relative 'jed_native/constant_folding'
+require_relative 'jed_native/generated_columns'
 
 module JedNative
   Engine.prepend(RecordShapes)

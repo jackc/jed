@@ -220,6 +220,13 @@ module JedNative
       end
       identity = column[:identity]
       result[:identity] = identity.is_a?(Hash) ? identity[:mode] : identity if identity
+      if column[:generated]
+        # v55: bit7 is_generated with bit3; the expression-text slot holds the
+        # generation expression (generated-columns.md §6).
+        result[:default] = :none
+        result[:default_expr] = catalog_expression(column[:generated])
+        result[:generated] = true
+      end
       result.delete(:pk) if composite
       result
     end
@@ -465,13 +472,20 @@ module JedNative
                    fields = temporal[:fields]
                    temporal.merge(fields: fields.to_i.zero? ? nil : DateTimeUnits::INTERVAL_QUALIFIER_CODES.key(fields))
                  end
-      default = if column[:default_expr]
+      if column[:generated]
+        generated = parse_stored_expression(column[:default_expr], "generation expression of column #{column[:name].inspect}")
+      end
+      default = if generated
+                  nil
+                elsif column[:default_expr]
                   parse_stored_expression(column[:default_expr], "default of column #{column[:name].inspect}")
                 elsif column.key?(:default) && column[:default] != :none
                   { kind: :literal, type: column[:type], value: from_storage_value(column[:type], column[:default]) }
                 end
-      { name: column[:name], type: column[:type], nullable: !column[:not_null], primary_key: !!column[:pk],
-        type_mod: modifier, default: default, identity: column[:identity], collation: column[:collation], checks: [] }
+      result = { name: column[:name], type: column[:type], nullable: !column[:not_null], primary_key: !!column[:pk],
+                 type_mod: modifier, default: default, identity: column[:identity], collation: column[:collation], checks: [] }
+      result[:generated] = generated if generated
+      result
     end
 
     def import_index(table, index)

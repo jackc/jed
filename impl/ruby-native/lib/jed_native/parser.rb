@@ -1277,6 +1277,7 @@ module JedNative
         elsif accept('null')
           column[:nullable] = true
         elsif accept('default')
+          generation_conflict(column, 'both default and generation expression') if column[:generated]
           syntax('multiple defaults or identity clauses') if column[:default] || column[:identity] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:default] = expression
         elsif accept('unique')
@@ -1291,7 +1292,10 @@ module JedNative
           column[:references] = references.merge(name: constraint_name)
         elsif accept('collate')
           column[:collation] = identifier
+        elsif at?('generated') && generation_clause?
+          generation_definition(column)
         elsif accept('generated')
+          generation_conflict(column, 'both identity and generation expression') if column[:generated]
           syntax('multiple defaults or identity clauses') if column[:identity] || column[:default] || %w[smallserial serial bigserial serial2 serial4 serial8].include?(type)
           column[:identity] = identity_definition
         else
@@ -1300,6 +1304,36 @@ module JedNative
         end
       end
       column
+    end
+
+    # GENERATED { ALWAYS | BY DEFAULT } AS ( expr ) [ STORED | VIRTUAL ]
+    # (generated-columns.md §1); GENERATED ... AS IDENTITY is the identity form.
+    def generation_clause?
+      offset = at?('always', 1) ? 2 : (at?('by', 1) && at?('default', 2) ? 3 : nil)
+      offset && at?('as', offset) && at?('(', offset + 1)
+    end
+
+    def generation_definition(column)
+      expect('generated')
+      always = accept('always')
+      unless always
+        expect('by')
+        expect('default')
+      end
+      expect('as')
+      raise Error.new('42601', 'for a generated column, GENERATED ALWAYS must be specified') unless always
+      expect('(')
+      expr = expression
+      expect(')')
+      generation_conflict(column, 'multiple generation clauses specified') if column[:generated]
+      generation_conflict(column, 'both default and generation expression') if column[:default]
+      generation_conflict(column, 'both identity and generation expression') if column[:identity]
+      unsupported('virtual generated columns are not supported') unless accept('stored')
+      column[:generated] = expr
+    end
+
+    def generation_conflict(column, message)
+      raise Error.new('42601', "#{message} specified for column \"#{column[:name]}\"")
     end
 
     def references
@@ -1533,6 +1567,12 @@ module JedNative
           expect('type')
           type, modifier = type_name
           { kind: :set_type, type: type, type_mod: modifier, using: accept('using') ? expression : nil }
+        elsif accept('expression')
+          expect('as')
+          expect('(')
+          expr = expression
+          expect(')')
+          { kind: :set_expression, expr: expr }
         elsif accept('generated')
           mode = accept('always') ? :always : (expect('by'); expect('default'); :by_default)
           { kind: :set_generated, mode: mode }
@@ -1550,6 +1590,8 @@ module JedNative
           { kind: :drop_not_null }
         elsif accept('identity')
           { kind: :drop_identity, if_exists: if_exists }
+        elsif accept('expression')
+          { kind: :drop_expression, if_exists: if_exists }
         else
           syntax('expected DEFAULT, NOT NULL or IDENTITY')
         end

@@ -12,6 +12,7 @@ module JedNative
       end
       names = stmt[:columns] || t[:columns].map { |c| c[:name] }
       indices = mutation_target_indices(t, names)
+      validate_generated_insert(t, stmt, indices)
       indices.each_with_index do |ordinal, position|
         next unless t[:columns][ordinal][:identity] == :always
         next if %w[system user].include?(stmt[:overriding])
@@ -82,6 +83,7 @@ module JedNative
         predicate = compile_source_order_filter(conflict[:where], update_scope)
       end
       checks = mutation_checks(t)
+      generation = generation_plan(t)
       paged = t[:rows].is_a?(PagedRows)
       rows = paged ? PendingRows.new(t) : t[:rows].dup
       rowids = paged ? rows.rowids : t[:rowids].dup
@@ -96,6 +98,7 @@ module JedNative
           value = expr && assignment_value(expr)
           candidate[ordinal] = assign(value, assignment_columns[ordinal], expr)
         end
+        compute_generated(t, candidate, generation)
         validate_candidate(t, candidate, checks)
         target = conflict && conflict_row(arbiters, candidate, rows, affected)
         if target
