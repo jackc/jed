@@ -176,7 +176,7 @@ func TestEncryptedGoldenRekeyIndexTable(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "golden_rekey_index_table.jed")
 	env := NewEnvironmentBuilder()
-	env.SetInsecureSeededKeyEntropy(encGoldenSeed)
+	env.setInsecureSeededKeyEntropy(encGoldenSeed)
 	db, err := Create(CreateOptions{
 		Path: path, PageSize: encGoldenPage, SkipFsync: true, Environment: env.Build(),
 		ScratchEncryption: ScratchEncryptionOn, Locking: LockingExclusive,

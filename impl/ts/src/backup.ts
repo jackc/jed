@@ -22,7 +22,7 @@ import { engineError } from "./errors.ts";
 import type { Engine, Snapshot } from "./executor.ts";
 import type { Environment } from "./environment.ts";
 import type { FileHost, WriteAt } from "./filehost.ts";
-import { osFiles } from "./file.ts";
+import { osFiles, TEMP_SUFFIX } from "./file.ts";
 import {
   anySpillable,
   chainStep,
@@ -99,11 +99,11 @@ function backup(c: BackupCore, dest: string, pageIdentical: boolean): void {
         fill = (writeAt) => writePageIdentical(c, paging, pageSize, mt, pages, writeAt);
       } else {
         // An encrypted database's copy keeps its data key and key block, every page resealed under
-        // fresh nonces, as compaction does (spec/fileformat/encrypted.md §13). The copy takes the file's
-        // selected key-block copy, as the page-identical form does: a page client's codec still holds
-        // the copy it unlocked from, which a credential change since has replaced.
+        // fresh nonces, as compaction does (spec/fileformat/encrypted.md §13). The copy takes the
+        // owner's held key-block copy, as the page-identical form does: a page client's codec still
+        // holds the copy it unlocked from, which a credential change since has replaced.
         let codec = paging?.codec() ?? null;
-        if (codec !== null) codec = codec.withKeyBlock(currentKeyBlock(paging!));
+        if (codec !== null) codec = codec.withKeyBlock(backupKeyBlock(c, paging!));
         fill = (writeAt) => {
           writeImage(
             snap,
@@ -122,9 +122,13 @@ function backup(c: BackupCore, dest: string, pageIdentical: boolean): void {
   }
 }
 
-// currentKeyBlock is the selected copy of the key-block pair the file holds now (pages 2 and 3, read
-// through the service for a page client; encrypted.md §5).
-function currentKeyBlock(paging: SharedPaging): Uint8Array {
+// backupKeyBlock is the key-block copy a backup writes to both pages of the copy (encrypted.md §13):
+// the owner's held copy. An owner takes it from its own codec and never from pages 2 and 3, whose
+// unkeyed CRC cannot tell a credential change's copy from one altered at rest (encrypted.md §5); a
+// page client reads the two pages through the service, which answers with the owner's held copy, and
+// selects.
+function backupKeyBlock(c: BackupCore, paging: SharedPaging): Uint8Array {
+  if (c.client === null) return paging.codec()!.keyBlock.slice(0, KEY_BLOCK_LEN);
   return selectedKeyPage(paging.readBlock(2), paging.readBlock(3)).slice(0, KEY_BLOCK_LEN);
 }
 
@@ -249,12 +253,12 @@ function writePageIdentical(
       writeAt(batch[i]! * ps, block);
     }
   }
-  // An encrypted copy holds the key block at pages 2 and 3, which no pointer reaches: the file's
-  // selected copy, written to both, so the pair is complete at one generation even while a credential
-  // change runs (encrypted.md §13). A page client reads the pages through the service.
+  // An encrypted copy holds the key block at pages 2 and 3, which no pointer reaches: the owner's
+  // held copy, written to both, so the pair is complete at one generation even while a credential
+  // change runs (encrypted.md §13).
   if (codec !== null) {
-    const pair = read([2, 3]);
-    const block = selectedKeyPage(pair[0]!, pair[1]!);
+    const block = new Uint8Array(ps);
+    block.set(backupKeyBlock(c, paging), 0);
     writeAt(2 * ps, block);
     writeAt(3 * ps, block);
   }
@@ -301,7 +305,7 @@ function writeBackupFile(
   noSync: boolean,
   fill: (writeAt: WriteAt) => void,
 ): void {
-  const tmp = dest + ".jedtmp";
+  const tmp = dest + TEMP_SUFFIX;
   try {
     files.writeFile(tmp, "", noSync, fill);
   } catch (e) {

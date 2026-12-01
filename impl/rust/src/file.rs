@@ -495,6 +495,9 @@ impl Engine {
             }
         };
         db.path = Some(path.to_path_buf());
+        if !opts.read_only {
+            remove_stale_temp(files, path);
+        }
         if repair {
             db.repair_key_block()?;
         }
@@ -912,12 +915,28 @@ pub(crate) struct Encryption<'a> {
     pub(crate) environment: &'a crate::environment::Environment,
 }
 
+/// The suffix of the sibling temp file create, host compaction, rekey and a backup write their image
+/// to before renaming it into place (spec/design/api.md §3).
+pub(crate) const TEMP_SUFFIX: &str = ".jedtmp";
+
 /// The sibling temp path used during an atomic commit. A single writer (CLAUDE.md §3) means no
 /// two commits race for it.
-fn tmp_path(path: &Path) -> PathBuf {
+pub(crate) fn tmp_path(path: &Path) -> PathBuf {
     let mut s = path.as_os_str().to_os_string();
-    s.push(".jedtmp");
+    s.push(TEMP_SUFFIX);
     PathBuf::from(s)
+}
+
+/// Remove the temp file a crashed create, compaction or rekey left beside the database at `path`
+/// (spec/design/api.md §2.6). A crashed decrypt's holds the whole database in plaintext beside a file
+/// that is still encrypted, so a writable open does not leave it there. Only the process that owns
+/// the file opens it this way, and only that process rewrites it, so no rewrite is in progress. Best
+/// effort, like every other cleanup: the removal becomes durable with the directory's next barrier.
+pub(crate) fn remove_stale_temp(files: &dyn FileHost, path: &Path) {
+    let Ok(real) = files.real_path(path) else {
+        return;
+    };
+    files.remove(&tmp_path(&real));
 }
 
 #[cfg(test)]

@@ -1484,6 +1484,8 @@ impl<'a> Runner<'a> {
             Engine::open_paged(pager, cache_budget(cache), env, self.credential("main"))?;
         // The path marks the engine durable; the simulated filesystem is its only storage.
         engine.path = Some(PathBuf::from(MAIN_FILE));
+        // A writable open removes the temp file a crashed rewrite left (api.md §2.6), as open_via does.
+        crate::file::remove_stale_temp(&SimHost(self.fs.clone()), Path::new(MAIN_FILE));
         // A writable open finishes a credential change a crash interrupted (encrypted.md §5).
         engine.repair_key_block()?;
         // Spill and temp-table spill scratch files, whose operations can fail; sealed in an

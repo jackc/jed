@@ -24,6 +24,7 @@ import {
   EngineError,
   TransportError,
 } from "../src/async/node.ts";
+import { insecureSeededKeyEntropy } from "../src/environment.ts";
 import { errCode } from "./util.ts";
 
 const PAGE = 4096;
@@ -168,7 +169,7 @@ test("encrypted and malformed inputs fail", () => {
     path,
     pageSize: 1024,
     skipFsync: true,
-    environment: Environment.builder().insecureSeededKeyEntropy(1n).build(),
+    environment: insecureSeededKeyEntropy(Environment.builder(), 1n).build(),
     credential: { key: new Uint8Array(32).fill(0x4a) },
   });
   assert.equal(

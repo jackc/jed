@@ -485,7 +485,11 @@ this file sound?". Attachments are checked by opening them directly. The output 
   cannot be detected and may produce spurious findings; giving those commits distinct versions in
   every core closes it (in-memory main and file databases already retry);
 - an offline mode that checks every recoverable generation, not only the one recovery selects
-  (`verify.rb --check-image` covers that for diagnosis).
+  (`verify.rb --check-image` covers that for diagnosis);
+- an encrypted database's key block on a live owner: a finding when the selected copy at pages 2–3 is
+  not the copy the owner holds (a copy altered at rest; [encryption.md](encryption.md) §8). It is a
+  live-handle finding with no damaged fixture, and must accept a credential change in progress (the
+  held copy or the change's new one).
 
 ## 9. Slices
 

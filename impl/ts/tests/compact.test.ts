@@ -30,6 +30,8 @@ import {
   openDatabase,
   type Value,
 } from "../src/lib.ts";
+import { osFiles } from "../src/file.ts";
+import type { WriteAt } from "../src/filehost.ts";
 import { createOpfsWithHandle } from "../src/opfs.ts";
 import type { SyncAccessHandle } from "../src/opfsblockstore.ts";
 import { errCode } from "./util.ts";
@@ -301,6 +303,72 @@ test("compaction keeps symlinks and permission bits", {
   assert.equal(statSync(path).mode & 0o777, 0o640);
   db = openDatabase(link);
   assert.deepEqual(count(db, "SELECT count(*) FROM t"), [[intValue(100n)]]);
+  db.close();
+});
+
+// The temp file an image is written to (api.md §3) may hold a database in plaintext, so it has the
+// database's permission bits before the first byte is written, whatever the umask and whatever was at
+// its name: a leftover file's bits are not inherited, and a symlink there is replaced, not followed.
+test("the temp file is created fresh with the database's permission bits", {
+  skip: process.platform === "win32",
+}, () => {
+  const source = tmp("source.jed");
+  writeFileSync(source, "database", { mode: 0o600 });
+  chmodSync(source, 0o600);
+  const fill =
+    (temp: string) =>
+    (writeAt: WriteAt): void => {
+      const info = lstatSync(temp);
+      assert.ok(info.isFile(), "while filling, the temp file is not a regular file");
+      assert.equal(info.mode & 0o777, 0o600, "while filling, the temp file's mode");
+      writeAt(0, new TextEncoder().encode("image"));
+    };
+
+  // A leftover temp file, readable by everyone.
+  const leftover = tmp("leftover.jedtmp");
+  writeFileSync(leftover, "old");
+  chmodSync(leftover, 0o666);
+  osFiles.writeFile(leftover, source, true, fill(leftover));
+  assert.equal(readFileSync(leftover, "utf8"), "image");
+  assert.equal(statSync(leftover).mode & 0o777, 0o600);
+
+  // A symlink at the temp file's name, naming someone else's file.
+  const victim = tmp("victim");
+  writeFileSync(victim, "victim", { mode: 0o644 });
+  const planted = tmp("planted.jedtmp");
+  symlinkSync(victim, planted);
+  osFiles.writeFile(planted, source, true, fill(planted));
+  assert.equal(readFileSync(victim, "utf8"), "victim", "the symlink's target was written through");
+  assert.ok(lstatSync(planted).isFile());
+  assert.equal(readFileSync(planted, "utf8"), "image");
+});
+
+// A crash between writing the temp file and renaming it leaves the temp file (api.md §2.6); a crashed
+// decrypt's is the whole database in plaintext. A writable open removes it. A read-only open, which
+// writes nothing, leaves it.
+test("a writable open removes a stale temp file", () => {
+  const path = tmp("stale.jed");
+  const link = tmp("stale-link.jed");
+  createFile(path).close();
+  const stale = path + ".jedtmp";
+  const plant = (): void => writeFileSync(stale, "a crashed rewrite's image", { mode: 0o600 });
+  // lstat, so a dangling entry would count too.
+  const exists = (): boolean => lstatSync(stale, { throwIfNoEntry: false }) !== undefined;
+
+  plant();
+  openDatabase(path, { readOnly: true }).close();
+  assert.ok(exists(), "a read-only open removed the temp file");
+
+  let db = openDatabase(path);
+  assert.ok(!exists(), "a writable open left the stale temp file");
+  db.close();
+
+  // Opened through a symlink, the temp file is the one beside the real file.
+  if (process.platform === "win32") return;
+  symlinkSync(path, link);
+  plant();
+  db = openDatabase(link);
+  assert.ok(!exists(), "an open through a symlink left the stale temp file");
   db.close();
 });
 

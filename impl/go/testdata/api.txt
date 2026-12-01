@@ -427,7 +427,6 @@ method (*EnvironmentBuilder) LoadTimeZoneData([]byte) error
 method (*EnvironmentBuilder) LoadUnicodeData([]byte) error
 method (*EnvironmentBuilder) RegisterFunction(*HostFunction) error
 method (*EnvironmentBuilder) SetClockSource(ClockSource)
-method (*EnvironmentBuilder) SetInsecureSeededKeyEntropy(uint64)
 method (*EnvironmentBuilder) SetRandomSource(RandomSource)
 method (*HostFunction) WithComponentID(string) *HostFunction
 method (*HostFunction) WithCost(int64) *HostFunction

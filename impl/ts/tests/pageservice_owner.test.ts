@@ -18,6 +18,8 @@ import {
   manifestOverflowCapacity,
 } from "../src/commit_manifest.ts";
 import "../src/crc32_node.ts";
+import "../src/crypto_node.ts";
+import { osKeyEntropy, PageCodec } from "../src/crypto.ts";
 import { makePage, metaPage } from "../src/format.ts";
 import {
   PS_COMMIT_STATUS_COMMITTED,
@@ -322,6 +324,29 @@ test("pageservice delta: a valid delta passes; each structural fault is refused"
           : m.body[next(m.body.length)]!.page;
     target[next(target.length)]! ^= 1 + next(255);
     assert.throws(() => applyDelta(base, m.cb, m.body), DeltaFailure, `trial ${trial}`);
+  }
+});
+
+// A delta's meta must be of the file's variant (README §3.5): a plaintext file takes no meta that
+// names the encrypted layout and an encrypted file none that names the plaintext one, each refused
+// before anything is written.
+test("pageservice delta: the meta names the file's variant", () => {
+  const ps = 1024;
+  const noTag = new Uint8Array(16);
+  const plainMeta = metaPage(ps, 6n, 12, 14, 0, 2);
+  const sealedMeta = metaPage(ps, 6n, 12, 14, 0, 2, undefined, { root: noTag, freeList: noTag });
+  const codec = new PageCodec(new Uint8Array(32), osKeyEntropy(), new Uint8Array(128));
+  const plain: DeltaBase = { committedTxid: 5n, pageSize: ps, pageCount: 10, granted: new Set() };
+  const cases: [string, DeltaBase, Uint8Array][] = [
+    ["an encrypted meta for a plaintext file", plain, sealedMeta],
+    ["a plaintext meta for an encrypted file", { ...plain, codec }, plainMeta],
+  ];
+  for (const [name, base, meta] of cases) {
+    assert.throws(
+      () => Delta.begin(base, { kind: "commit_begin", txid: 6n, meta, manifestPages: [] }),
+      (e: unknown) => e instanceof DeltaFailure && /another file variant/.test(e.message),
+      name,
+    );
   }
 });
 

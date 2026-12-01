@@ -156,7 +156,9 @@ know the list; anything cross-core; the page-service process corpus; the race de
   write 17, 46, and 45 KB, against 41, 91, and 90 KB without deferral: slightly more than plaintext,
   because a third as many entries fit and folds come sooner. The randomized test passes on an
   encrypted file. The simulator's `replay` step does not yet put an old page back at a remap
-  entry, which is a new kind of bound pointer; that case is untested and needs the security review.
+  entry, which is a new kind of bound pointer; that case is untested. The 2026-11 security review
+  found the binding sound (an entry carries the tag of the page it names, and the meta tag covers the
+  list) and asked for the test ([encryption.md](encryption.md) §9).
 - With all three on, `mise run sim:sweep 1..200 all go` (4,400 traces) passes; the four encryption
   profiles (60 seeds each) recorded 1,014 commits that left a non-empty list and 5,556 opens that
   applied one.
@@ -835,8 +837,8 @@ Beyond the three cores and `verify.rb`:
   fresh names its children directly. The wire fixtures (`spec/pageservice/`) grow with it. A client
   forgets the kept catalog chain on every reload, since another process may have rewritten it.
 - **The simulator.** The `replay` step must put an old page back at a remap entry — a new kind of
-  bound pointer, and in an encrypted file a case the security review owes an opinion on
-  ([encryption.md](encryption.md)). The bounded-growth oracle needs no allowance (§9.5).
+  bound pointer. In an encrypted file the 2026-11 security review found the binding sound and left
+  this test owed ([encryption.md](encryption.md) §9). The bounded-growth oracle needs no allowance (§9.5).
 - **A race review** of the commit path, which sets a page id on the committing snapshot's own nodes
   and swaps the resident list during planning (§6).
 - **`unassignPages`**, or its equivalent, must undo a retained interior when a plan is discarded --

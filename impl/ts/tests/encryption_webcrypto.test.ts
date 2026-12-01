@@ -26,7 +26,7 @@ import {
   XaesKeyAsync,
 } from "../src/crypto.ts";
 import { installWebCrypto } from "../src/crypto_web.ts";
-import { Environment } from "../src/environment.ts";
+import { Environment, insecureSeededKeyEntropy } from "../src/environment.ts";
 import { ioSteps, runAsync, type Steps } from "../src/execution.ts";
 import { toImageSteps } from "../src/format.ts";
 import { createDatabase, type Database } from "../src/lib.ts";
@@ -259,7 +259,7 @@ class FakeSyncAccessHandle implements SyncAccessHandle {
 }
 
 function seeded(): Environment {
-  return Environment.builder().insecureSeededKeyEntropy(ENC_SEED).build();
+  return insecureSeededKeyEntropy(Environment.builder(), ENC_SEED).build();
 }
 
 // WORKLOAD spans every page kind an encrypted commit seals: multi-level trees, a secondary and a GiST

@@ -159,6 +159,12 @@ pub(crate) fn begin_delta(base: &DeltaBase, cb: CommitBegin) -> Result<Delta> {
     let Some(m) = format::meta_fields(&cb.meta) else {
         return Err(invalid("the meta page does not parse"));
     };
+    // The variant is the file's, never the delta's to choose (README.md §3.5): a meta of the other
+    // one would be written to its slot as it stands, and the next open would find a file whose newest
+    // generation names a layout its pages do not have.
+    if m.encrypted != base.encrypted {
+        return Err(invalid("the meta page names another file variant"));
+    }
     if m.txid != cb.txid {
         return Err(invalid("the meta page names another txid"));
     }
@@ -462,6 +468,52 @@ mod tests {
     /// A relaxed client's delta is checked against the owner's named pending set (README.md §3.5):
     /// the cumulative manifest lists each pending page with its digest, those pages never arrive
     /// again, and the invalidation entry names only the pages the delta wrote.
+    /// A delta's meta must be of the file's variant (README.md §3.5): a plaintext file takes no meta
+    /// that names the encrypted layout and an encrypted file none that names the plaintext one, each
+    /// refused with 08P01 before anything is written.
+    #[test]
+    fn a_delta_names_the_files_variant() {
+        const PS: u32 = 1024;
+        let meta = |encrypted: bool| {
+            format::meta_page(
+                format::Cap::of(PS, encrypted),
+                PS,
+                6,
+                format::PageRef::plain(12),
+                14,
+                format::PageRef::NONE,
+                2,
+            )
+        };
+        let base = |encrypted: bool| DeltaBase {
+            committed_txid: 5,
+            page_size: PS,
+            page_count: 10,
+            granted: Some(HashSet::new()),
+            pending: HashMap::new(),
+            encrypted,
+        };
+        for (name, file_encrypted) in [
+            ("an encrypted meta for a plaintext file", false),
+            ("a plaintext meta for an encrypted file", true),
+        ] {
+            let cb = CommitBegin {
+                txid: 6,
+                meta: meta(!file_encrypted),
+                manifest_pages: Vec::new(),
+            };
+            let err = match begin_delta(&base(file_encrypted), cb) {
+                Ok(_) => panic!("{name}: accepted"),
+                Err(err) => err,
+            };
+            assert_eq!(err.code(), "08P01", "{name}");
+            assert!(
+                err.to_string().contains("another file variant"),
+                "{name}: {err}"
+            );
+        }
+    }
+
     #[test]
     fn relaxed_delta_validation_checks_the_pending_set() {
         let (cb, all) = test_delta(10, &[12, 4, 13]);

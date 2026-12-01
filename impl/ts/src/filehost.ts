@@ -16,9 +16,11 @@ export interface FileHost {
   realPath(path: string): string;
   // exists reports whether path names an existing file (create refuses one, 58P02).
   exists(path: string): boolean;
-  // writeFile creates (or truncates) path, lets fill write it with positioned writes, gives it the
-  // permission bits of the file at modeFrom ("" keeps the default), makes it durable unless noSync,
-  // and closes it. The caller removes path on failure.
+  // writeFile writes a new file at path: it removes whatever is there (a temp file a crash left),
+  // creates the file, lets fill write it with positioned writes, makes it durable unless noSync, and
+  // closes it. The file has the permission bits of the file at modeFrom ("" keeps the default) before
+  // fill writes a byte, and is never reached through a symlink (api.md §3). The caller removes path
+  // on failure.
   writeFile(
     path: string,
     modeFrom: string,

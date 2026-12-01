@@ -1,0 +1,170 @@
+schema_version = 1
+name = "encrypted-key-block-altered-at-rest-under-a-running-owner"
+description = "An encrypted database's key block is altered at rest while its owner runs (spec/fileformat/encrypted.md §5): pages 2 and 3 are overwritten with a copy that passes every keyless check and that no credential unwraps. The owner uses the copy it holds wherever it needs the key block, so a page client still unlocks with the database's credential (the owner answers its read of pages 2 and 3 with the held copy, §14), a backup of either form taken by the client or by the owner opens with that credential (§13), and compaction writes the held copy back, after which the file opens again."
+requires = ["file.page_service"]
+
+[[step]]
+actor = "a"
+command = "start"
+argument = "create key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE t (id i64 PRIMARY KEY, s text)"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "INSERT INTO t SELECT g, 'secret-' || g FROM generate_series(1, 500) g"
+
+[[step]]
+actor = "-"
+command = "plant_key_block"
+
+# The client reads pages 2 and 3 through the owner, which answers with the copy it holds.
+[[step]]
+actor = "b"
+command = "start"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "b"
+command = "role"
+expect = "client"
+
+[[step]]
+actor = "b"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "500"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO t VALUES (501, 'from the client')"
+
+# Every backup carries the held copy, not the one at pages 2 and 3.
+[[step]]
+actor = "b"
+command = "backup"
+form = "pages"
+path = "client_pi"
+
+[[step]]
+actor = "b"
+command = "backup"
+form = "compact"
+path = "client_c"
+
+[[step]]
+actor = "a"
+command = "backup"
+form = "pages"
+path = "owner_pi"
+
+[[step]]
+actor = "a"
+command = "backup"
+form = "compact"
+path = "owner_c"
+
+[[step]]
+actor = "c"
+command = "start"
+path = "client_pi"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "c"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "c"
+command = "close"
+
+[[step]]
+actor = "c"
+command = "start"
+path = "client_c"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "c"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "c"
+command = "close"
+
+[[step]]
+actor = "c"
+command = "start"
+path = "owner_pi"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "c"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "c"
+command = "close"
+
+[[step]]
+actor = "c"
+command = "start"
+path = "owner_c"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "c"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "c"
+command = "close"
+
+# Compaction writes the held copy to both pages of the new file. A client's end_read gets no reply,
+# so its last pin may still be releasing (compact.process.toml).
+[[step]]
+actor = "a"
+command = "compact"
+retry_ms = 2000
+
+[[step]]
+actor = "b"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "b"
+command = "close"
+
+[[step]]
+actor = "a"
+command = "close"
+
+[[step]]
+actor = "c"
+command = "start"
+argument = "open key=4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a"
+
+[[step]]
+actor = "c"
+command = "query_i64"
+sql = "SELECT count(*) FROM t"
+expect = "501"
+
+[[step]]
+actor = "c"
+command = "close"

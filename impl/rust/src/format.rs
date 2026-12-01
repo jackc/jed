@@ -6334,6 +6334,8 @@ pub(crate) fn meta_txid_and_page_count(m: &[u8]) -> Option<(u64, u32)> {
 /// The page service's view of a meta page (spec/pageservice/README.md §3.5): the fields an owner
 /// checks a page client's commit delta against. `None` when `m` is not a valid meta page.
 pub(crate) struct MetaFields {
+    /// The meta names the encrypted variant (a nonzero suite, encrypted.md §6).
+    pub(crate) encrypted: bool,
     pub(crate) txid: u64,
     pub(crate) root_page: u32,
     pub(crate) page_count: u32,
@@ -6351,6 +6353,7 @@ pub(crate) fn meta_fields(m: &[u8]) -> Option<MetaFields> {
     let meta = parse_meta(m)?;
     let u32_at = |at: usize| u32::from_be_bytes(m[at..at + 4].try_into().unwrap());
     Some(MetaFields {
+        encrypted: meta.suite != 0,
         txid: meta.txid,
         root_page: meta.root_page,
         page_count: meta.page_count,

@@ -315,6 +315,9 @@ func openViaHeld(files fileHost, path string, opts OpenOptions, held *pageCodec)
 		return nil, err
 	}
 	db.path = path
+	if !opts.ReadOnly {
+		removeStaleTemp(files, path)
+	}
 	if held == nil && !opts.ReadOnly {
 		if err := db.repairKeyBlock(); err != nil {
 			_ = db.Close()
@@ -441,12 +444,30 @@ func (db *engine) Close() error {
 	return nil
 }
 
+// tempSuffix names the sibling temp file create, host compaction, rekey and a backup write their
+// image to before renaming it into place (spec/design/api.md §3).
+const tempSuffix = ".jedtmp"
+
+// removeStaleTemp removes the temp file a crashed create, compaction or rekey left beside the
+// database at path (spec/design/api.md §2.6). A crashed decrypt's holds the whole database in
+// plaintext beside a file that is still encrypted, so a writable open does not leave it there. Only
+// the process that owns the file opens it this way, and only that process rewrites it, so no rewrite
+// is in progress. Best effort, like every other cleanup: the removal becomes durable with the
+// directory's next barrier.
+func removeStaleTemp(files fileHost, path string) {
+	real, err := files.realPath(path)
+	if err != nil {
+		return
+	}
+	files.remove(real + tempSuffix)
+}
+
 // writeAtomic writes bytes to path crash-safely (spec/design/api.md §3): a sibling temp file,
 // fsync, atomic rename over the target, then a best-effort directory fsync so the rename is
 // durable. Under noSync (fsync=off) the two fsyncs are skipped — the write + rename still happen,
 // but the bytes are only in the OS page cache (dev/testing; no durability on an OS crash).
 func writeAtomic(files fileHost, path string, bytes []byte, noSync bool) error {
-	tmp := path + ".jedtmp"
+	tmp := path + tempSuffix
 	if err := files.writeFile(tmp, "", noSync, func(writeAt func(off int64, p []byte) error) error {
 		return writeAt(0, bytes)
 	}); err != nil {
@@ -494,7 +515,7 @@ func rewriteFile(files fileHost, path string, snap *snapshot, pageSize uint32, t
 	if err != nil {
 		return nil, err
 	}
-	tmp := real + ".jedtmp"
+	tmp := real + tempSuffix
 	var pageCount uint32
 	if err := files.writeFile(tmp, real, noSync, func(writeAt func(off int64, p []byte) error) error {
 		var err error

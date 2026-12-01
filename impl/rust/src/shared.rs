@@ -2223,6 +2223,16 @@ impl Shared {
         ))
     }
 
+    /// The owner's held key-block copy as a whole page, or `None` for a plaintext database
+    /// (spec/fileformat/encrypted.md §5): what a client's read of page 2 or 3 is answered with. The
+    /// caller holds a pin, so no compaction or rekey is replacing the paging context.
+    #[cfg(unix)]
+    pub(crate) fn page_service_key_block_page(&self) -> Option<Vec<u8>> {
+        let st = self.storage.lock().expect("storage lock not poisoned");
+        let codec = st.paging.codec()?;
+        Some(codec.key_block_page(st.page_size as usize))
+    }
+
     /// Publish a client commit under the registry lock (README.md §6.4): release the connection's
     /// write pin on `base`, record the commit's meta, written indices, and resolution pair in the
     /// service window, and mark it for the owner's roots to adopt (`foreign`).

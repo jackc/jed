@@ -62,8 +62,8 @@ jed implements a broad surface, but notable gaps remain. As representative (not 
 - Ordered `jsonb` primary/index keys and arrays of composites as keys; composite foreign keys.
 - Browser/OPFS disk spill. Native file hosts spill sorts, hash joins, aggregates, and `DISTINCT`;
   browser and in-memory hosts keep that work resident. Resource budgets are guardrails, not a heap cap.
-- A public online-backup API/CLI command, automatic file-format upgrades, replication, and a
-  completed encryption security review.
+- A public online-backup API/CLI command, automatic file-format upgrades, replication, and an
+  outside audit of the encryption (the project's own review is done).
 
 Temporary and recursive views, keyable composites with keyable fields, `to_char` / `to_timestamp`,
 file compaction, and automatic truncation of trailing free pages **are implemented**. See

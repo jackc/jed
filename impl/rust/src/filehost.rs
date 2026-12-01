@@ -49,9 +49,11 @@ pub(crate) trait FileHost: Send + Sync {
     fn real_path(&self, path: &Path) -> Result<PathBuf>;
     /// Whether `path` names an existing file (create refuses one, `58P02`).
     fn exists(&self, path: &Path) -> Result<bool>;
-    /// Create (or truncate) `path`, let `fill` write it with positioned writes, give it the
-    /// permission bits of the file at `mode_from` (`None` keeps the default), make it durable unless
-    /// `no_sync`, and close it. The caller removes `path` on failure.
+    /// Write a new file at `path`: remove whatever is there (a temp file a crash left), create the
+    /// file, let `fill` write it with positioned writes, make it durable unless `no_sync`, and close
+    /// it. The file has the permission bits of the file at `mode_from` (`None` keeps the default)
+    /// before `fill` writes a byte, and is never reached through a symlink (api.md §3). The caller
+    /// removes `path` on failure.
     fn write_file(
         &self,
         path: &Path,
@@ -122,14 +124,53 @@ impl FileHost for OsFileHost {
         no_sync: bool,
         fill: &mut dyn FnMut(&mut WriteAt<'_>) -> Result<()>,
     ) -> Result<()> {
-        let mut file = File::create(path).map_err(io_error)?;
+        // The image may be a database in plaintext, so the file it lands in is one this call made: a
+        // leftover (or planted) file or symlink at the name is removed, and exclusive creation then
+        // refuses to create through anything that appears in its place. Creating with the final
+        // permission bits, where truncating an existing file would keep that file's, means the image
+        // is never readable by more users than the database it replaces.
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // An empty directory at the name is removed too, as Go's `os.Remove` does.
+            Err(e) => {
+                if fs::remove_dir(path).is_err() {
+                    return Err(io_error(e));
+                }
+            }
+        }
+        let source = match mode_from {
+            Some(mode_from) => Some(fs::metadata(mode_from).map_err(io_error)?.permissions()),
+            None => None,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        let perm = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let perm = source.as_ref().map(|source| source.mode() & 0o777);
+            if let Some(perm) = perm {
+                options.mode(perm);
+            }
+            perm
+        };
+        let mut file = options.open(path).map_err(io_error)?;
+        #[cfg(unix)]
+        if let Some(perm) = perm {
+            use std::os::unix::fs::PermissionsExt;
+            // The umask may have cleared bits the source file has.
+            file.set_permissions(fs::Permissions::from_mode(perm))
+                .map_err(io_error)?;
+        }
         fill(&mut |offset, bytes| {
             file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
             file.write_all(bytes).map_err(io_error)
         })?;
-        if let Some(mode_from) = mode_from {
-            let permissions = fs::metadata(mode_from).map_err(io_error)?.permissions();
-            fs::set_permissions(path, permissions).map_err(io_error)?;
+        // A host without unix permission bits copies what it has (the read-only flag) once the
+        // image is written.
+        #[cfg(not(unix))]
+        if let Some(source) = source {
+            fs::set_permissions(path, source).map_err(io_error)?;
         }
         if !no_sync {
             file.sync_all().map_err(io_error)?;

@@ -19,9 +19,11 @@ type fileHost interface {
 	realPath(path string) (string, error)
 	// exists reports whether path names an existing file (create refuses one, 58P02).
 	exists(path string) (bool, error)
-	// writeFile creates (or truncates) path, lets fill write it with positioned writes, gives it the
-	// permission bits of the file at modeFrom ("" keeps the default), makes it durable unless noSync,
-	// and closes it. The caller removes path on failure.
+	// writeFile writes a new file at path: it removes whatever is there (a temp file a crash left),
+	// creates the file, lets fill write it with positioned writes, makes it durable unless noSync, and
+	// closes it. The file has the permission bits of the file at modeFrom ("" keeps the default) before
+	// fill writes a byte, and is never reached through a symlink (api.md §3). The caller removes path
+	// on failure.
 	writeFile(path, modeFrom string, noSync bool, fill func(writeAt func(off int64, p []byte) error) error) error
 	rename(from, to string) error
 	// remove deletes path, ignoring any error (cleanup after a failure).
@@ -57,23 +59,39 @@ func (osFileHost) exists(path string) (bool, error) {
 }
 
 func (osFileHost) writeFile(path, modeFrom string, noSync bool, fill func(writeAt func(off int64, p []byte) error) error) error {
-	f, err := os.Create(path)
+	// The image may be a database in plaintext, so the file it lands in is one this call made: a
+	// leftover (or planted) file or symlink at the name is removed, and O_EXCL then refuses to create
+	// through anything that appears in its place. Creating with the final permission bits, where
+	// truncating an existing file would keep that file's, means the image is never readable by more
+	// users than the database it replaces.
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return ioError(err)
+	}
+	perm := os.FileMode(0o666)
+	if modeFrom != "" {
+		info, err := os.Stat(modeFrom)
+		if err != nil {
+			return ioError(err)
+		}
+		perm = info.Mode().Perm()
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, perm)
 	if err != nil {
 		return ioError(err)
 	}
-	err = fill(func(off int64, p []byte) error {
-		if _, werr := f.WriteAt(p, off); werr != nil {
-			return ioError(werr)
-		}
-		return nil
-	})
-	if err == nil && modeFrom != "" {
-		var info os.FileInfo
-		if info, err = os.Stat(modeFrom); err != nil {
-			err = ioError(err)
-		} else if cerr := f.Chmod(info.Mode().Perm()); cerr != nil {
+	if modeFrom != "" {
+		// The umask may have cleared bits the source file has.
+		if cerr := f.Chmod(perm); cerr != nil {
 			err = ioError(cerr)
 		}
+	}
+	if err == nil {
+		err = fill(func(off int64, p []byte) error {
+			if _, werr := f.WriteAt(p, off); werr != nil {
+				return ioError(werr)
+			}
+			return nil
+		})
 	}
 	if err == nil && !noSync {
 		if serr := f.Sync(); serr != nil {

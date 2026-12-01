@@ -16,7 +16,6 @@ use super::*;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
 
 use crate::filehost::{FileHost, OsFileHost, WriteAt};
 use crate::format::{LoadAt, Meta, PAGE_FREELIST, ROOT_PAGE};
@@ -173,12 +172,12 @@ impl Shared {
                 self.write_page_identical(&paging, &mt, &pages, page_size, write_at)
             })?;
         } else {
-            // An encrypted database's copy keeps its data key and the file's selected key-block
-            // copy, as the page-identical form does — a page client's codec still holds the copy it
+            // An encrypted database's copy keeps its data key and the owner's held key-block copy,
+            // as the page-identical form does — a page client's codec still holds the copy it
             // unlocked from, which a credential change since has replaced — every page resealed
             // under fresh nonces, as compaction does (encrypted.md §13).
             let codec = match paging.codec() {
-                Some(codec) => Some(codec.with_key_block(self.current_key_block(&paging)?)),
+                Some(codec) => Some(codec.with_key_block(self.backup_key_block(&paging)?)),
                 None => None,
             };
             write_backup_file(files, dest, no_sync, &mut |write_at| {
@@ -191,10 +190,20 @@ impl Shared {
         Ok(true)
     }
 
-    /// The selected copy of the key-block pair the file holds now (pages 2 and 3, read through its
-    /// pager, so through the service page by page for a page client; encrypted.md §5), as its 128
-    /// key-block bytes.
-    fn current_key_block(&self, paging: &SharedPaging) -> Result<Vec<u8>> {
+    /// The key-block copy a backup writes to both pages of the copy (encrypted.md §13), as its 128
+    /// key-block bytes: the owner's held copy. An owner takes it from its own codec and never from
+    /// pages 2 and 3, whose unkeyed CRC cannot tell a credential change's copy from one altered at
+    /// rest (encrypted.md §5); a page client reads the two pages through the service, which answers
+    /// with the owner's held copy, and selects.
+    fn backup_key_block(&self, paging: &SharedPaging) -> Result<Vec<u8>> {
+        #[cfg(unix)]
+        let is_client = self.page_client().is_some();
+        #[cfg(not(unix))]
+        let is_client = false;
+        if !is_client {
+            let codec = paging.codec().expect("checked encrypted by the caller");
+            return Ok(codec.key_block());
+        }
         let pair = read_local(paging, &[2, 3])?;
         let page = crate::crypto::selected_key_page(&pair[0], &pair[1])?;
         Ok(page[..crate::crypto::KEY_BLOCK_LEN].to_vec())
@@ -335,19 +344,11 @@ impl Shared {
             }
         }
         // An encrypted copy holds the key block at pages 2 and 3, which no pointer reaches: the
-        // file's selected copy, written to both, so the pair is complete at one generation even while
-        // a credential change runs (encrypted.md §13). A page client reads the pages through the
-        // service; selection already tolerates a change in progress, which never leaves both
-        // copies invalid.
+        // owner's held copy, written to both, so the pair is complete at one generation even while a
+        // credential change runs (encrypted.md §13).
         if paging.codec().is_some() {
-            #[cfg(unix)]
-            let pair = match &client {
-                Some(cl) => cl.read_pages(&[2, 3])?,
-                None => read_local(paging, &[2, 3])?,
-            };
-            #[cfg(not(unix))]
-            let pair = read_local(paging, &[2, 3])?;
-            let block = crate::crypto::selected_key_page(&pair[0], &pair[1])?;
+            let mut block = vec![0u8; page_size as usize];
+            block[..crate::crypto::KEY_BLOCK_LEN].copy_from_slice(&self.backup_key_block(paging)?);
             write_at(2 * ps, &block)?;
             write_at(3 * ps, &block)?;
         }
@@ -401,9 +402,7 @@ fn write_backup_file(
     no_sync: bool,
     fill: &mut dyn FnMut(&mut WriteAt<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut tmp = dest.as_os_str().to_os_string();
-    tmp.push(".jedtmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = crate::file::tmp_path(dest);
     if let Err(e) = files.write_file(&tmp, None, no_sync, fill) {
         files.remove(&tmp);
         return Err(e);

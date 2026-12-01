@@ -966,3 +966,67 @@ fn an_encrypted_database_backs_up_in_both_forms() {
         before
     );
 }
+
+/// A key block altered at rest under a running owner reaches neither backup form nor the compacted
+/// file: wherever the owner needs the key block it writes the copy it holds, never the bytes at pages
+/// 2 and 3, whose CRC is unkeyed (spec/fileformat/encrypted.md §5). The next open of the altered file
+/// is what meets it.
+#[test]
+fn an_owner_never_copies_a_key_block_altered_at_rest() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let path = tmp("enc_planted.jed");
+    let db = create(&path, Credential::Key(KEY));
+    populate(&db);
+    let before = summary(&db);
+    let (held, _) = key_pages(&path);
+    // A copy at the next generation with a valid CRC: selection prefers it and nothing unwraps it
+    // (the generation is in the wrap's associated data).
+    let mut planted = held.clone();
+    let generation = u64::from_be_bytes(planted[8..16].try_into().unwrap());
+    planted[8..16].copy_from_slice(&(generation + 1).to_be_bytes());
+    let crc = crc32(&planted[..124]);
+    planted[124..128].copy_from_slice(&crc.to_be_bytes());
+    assert_ne!(planted, held);
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for page in [2u64, 3] {
+            file.seek(SeekFrom::Start(page * PAGE as u64)).unwrap();
+            file.write_all(&planted).unwrap();
+        }
+    }
+    let (page2, page3) = key_pages(&path);
+    assert!(page2 == planted && page3 == planted, "the copy is planted");
+    for (form, page_identical) in [("pages", true), ("compact", false)] {
+        let dest = tmp(&format!("enc_planted_{form}.jed"));
+        db.backup_for_testing(&dest, page_identical).unwrap();
+        let (page2, page3) = key_pages(&dest);
+        assert!(
+            page2 == held && page3 == held,
+            "{form}: the copy does not carry the owner's held key block"
+        );
+        let copy = open(&dest, Some(Credential::Key(KEY))).unwrap();
+        assert_eq!(summary(&copy), before, "{form}");
+        copy.close().unwrap();
+    }
+    // The altered file itself: a fresh open selects the planted copy and cannot unwrap it.
+    let altered = tmp("enc_planted_as_found.jed");
+    std::fs::write(&altered, std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        open(&altered, Some(Credential::Key(KEY)))
+            .err()
+            .unwrap()
+            .code(),
+        "28P01"
+    );
+    // Compaction writes the held copy to both pages of the new file, so the file opens again.
+    db.compact("main").unwrap();
+    let (page2, page3) = key_pages(&path);
+    assert!(
+        page2 == held && page3 == held,
+        "compaction did not write the held key block"
+    );
+    db.close().unwrap();
+    let db = open(&path, Some(Credential::Key(KEY))).unwrap();
+    assert_eq!(summary(&db), before);
+}

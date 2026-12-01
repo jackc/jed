@@ -250,8 +250,11 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     change), replicas and read replicas; amend [replication.md](spec/design/replication.md). Includes
     the encryption key-block item in the stream (encrypted.md §10).
 - [x] **Encryption at rest.** → [encryption.md](spec/design/encryption.md), [encrypted.md](spec/fileformat/encrypted.md)
-  - [ ] **The security review** and XAES lifetime bounds (encryption.md §9). Needs a human reviewer.
   - [ ] _follow-on:_ measure the browser's Argon2id cost (the WebCrypto page codec itself is measured).
+  - [ ] _follow-on (2026-11 review):_ a host API for the rollback anchor — return the newest meta slot's tag after a commit and check a remembered one at open (encryption.md §1, §9).
+  - [ ] _follow-on (2026-11 review):_ a simulator oracle that no `(key, nonce)` pair repeats across a run's seals (encryption.md §9).
+  - [ ] _follow-on (2026-11 review):_ passphrase hardening — refuse an empty passphrase, a floor on Argon2id parameters at `create`, and a host-set ceiling on the KDF cost an opened key block may demand (encryption.md §9).
+  - [ ] _follow-on (2026-11 review):_ model the replication protocol's key-block item (TLA+ or similar) before building it (encryption.md §8, §9).
 - [x] **File compaction / shrink.** → [api.md §2.6](spec/design/api.md), [format.md *Trailing truncation*](spec/fileformat/format.md)
   - [ ] _follow-on:_ compaction options — repack half-empty leaves (today nodes are kept as-is so costs are unchanged) and change `page_size` during the rewrite. (The R-tree itself is still built from the index's keys in memory, as every commit does.) _(size: M)_
 - [x] **Blocking sort and hash-operator spill.** → [spill.md](spec/design/spill.md)
@@ -289,8 +292,9 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   - [ ] _follow-on:_ page-service validation of a client delta's remap list (count, order, bounds, no
     parent in the delta's own dirty set) plus `spec/pageservice/` wire fixtures. Page clients do not
     defer today, so their deltas carry no entries (deferred-interior.md §9.9). _(size: M)_
-  - [ ] _follow-on:_ the simulator's `replay` step at a remap entry — a new kind of bound pointer — and
-    the encryption security review's opinion on it ([encryption.md](spec/design/encryption.md)). _(size: M)_
+  - [ ] _follow-on:_ the simulator's `replay` step at a remap entry, a new kind of bound pointer. The
+    2026-11 encryption review found the binding sound and asked for this test
+    ([encryption.md §9](spec/design/encryption.md)). _(size: M)_
   - [ ] _follow-on:_ a race review of the commit path, which sets page ids on the committing
     snapshot's own nodes and swaps the resident list during planning. _(size: S)_
   - [ ] _follow-on:_ re-measure the bytes written per commit with all three parts unconditional, and a
@@ -329,6 +333,9 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   - [ ] _follow-on:_ an in-memory attachment's commits share one version, so the check cannot tell a
     commit racing it apart (spurious findings possible); give them distinct versions in every core
     ([integrity-check.md §8](spec/design/integrity-check.md)).
+  - [ ] _follow-on:_ a live owner's check reports an encrypted database's key block altered at rest
+    (the selected copy at pages 2–3 is not the copy the owner holds). The owner already keeps such a
+    copy out of backups, compaction and clients' reads ([encryption.md §8](spec/design/encryption.md)).
 - [ ] **Change notifications** — host callbacks after a commit (tables touched, `txid`), plus a cheap
   "has anything committed since" counter (SQLite's update/commit hooks and `PRAGMA data_version`), for
   reactive embedded apps and cache invalidation. Must cover commits from other page-service

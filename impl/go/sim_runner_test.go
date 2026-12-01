@@ -578,7 +578,7 @@ func (r *simRunner) newEnv(pid int) *Environment {
 	b.SetClockSource(simClock{now: &r.clock})
 	if r.encrypted {
 		// Seeded so the cores' images stay byte-identical (encrypted.md §8).
-		b.SetInsecureSeededKeyEntropy(simDecide(r.seed, simLaneKeySeed, r.opens, uint64(pid), 0))
+		b.setInsecureSeededKeyEntropy(simDecide(r.seed, simLaneKeySeed, r.opens, uint64(pid), 0))
 	}
 	r.opens++
 	return b.Build()
@@ -962,6 +962,8 @@ func (r *simRunner) openDatabase(env *Environment, coord *fileCoordinator) (*Dat
 		return nil, err
 	}
 	e.path = simDiskPath
+	// A writable open removes the temp file a crashed rewrite left (api.md §2.6), as openVia does.
+	removeStaleTemp(r.fs, simDiskPath)
 	// A writable open finishes a credential change a crash interrupted (encrypted.md §5).
 	if err := e.repairKeyBlock(); err != nil {
 		return nil, err

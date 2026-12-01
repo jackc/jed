@@ -1,15 +1,17 @@
 # Encryption at rest — design (built)
 
-> CLAUDE.md §9, storage.md §6, [TODO.md](../../TODO.md). **Status (2026-10-20):** the encrypted
-> file variant is built in the Rust, Go and TypeScript (Node) cores — its bytes are specified in
-> [../fileformat/encrypted.md](../fileformat/encrypted.md), pinned by the `encrypted_*` goldens and
+> CLAUDE.md §9, storage.md §6, [TODO.md](../../TODO.md). **Status (2026-11-30):** the encrypted
+> file variant is built in the Rust, Go and TypeScript cores (Node, and the browser/OPFS host through
+> WebCrypto) — its bytes are specified in [../fileformat/encrypted.md](../fileformat/encrypted.md),
+> pinned by the `encrypted_*` goldens and
 > [encryption_vectors.toml](../fileformat/encryption_vectors.toml), and authored independently by the
-> Ruby reference. The crypto dependencies were confirmed under CLAUDE.md §14 that day. Still to
-> build, each failing closed until then (encrypted.md §10): credential change, DEK rotation and
-> conversion, scratch encryption, page-service and replication support, encrypted backups, the
-> browser host, the corpus's encrypted mode and the simulator's growth (§7). The security review
-> (§9) is still owed. When a decision here changes, update CLAUDE.md §9 and storage.md §6 in the
-> same edit. Decided points are marked **Decided**; everything else is direction.
+> Ruby reference. Credential change, DEK rotation and conversion, scratch encryption, encrypted
+> backups, the page service, the corpus's encrypted mode and the simulator's encryption slices are
+> built too. Still to build, failing closed until then (encrypted.md §10): replication's key-block
+> item, with replication itself. The crypto dependencies were confirmed under CLAUDE.md §14 on
+> 2026-10-20. The security review ran in 2026-11; its findings and what was done about each are in
+> §9. When a decision here changes, update CLAUDE.md §9 and storage.md §6 in the same edit. Decided
+> points are marked **Decided**; everything else is direction.
 
 ## 1. Threat model and guarantees
 
@@ -23,13 +25,33 @@ VM clone with duplicated RNG state.
 
 Against that attacker jed guarantees **confidentiality of page contents** and **detection of
 tampering**: a tampered or replayed page is `XX001` or a credential error, never wrong rows. Out
-of scope: confidentiality of structure (the plaintext meta slot shows live size, commit count and
-the pages the last commit wrote); rollback — of the whole file, of the newest commit by corrupting
-one page its manifest lists (the same fallback a plaintext file makes), or by substituting another
-valid database under the same credential — all of which need trusted state the engine does not
-have, and a host that holds some closes all three by remembering the meta slot's tag; and secrecy
-of keys in process memory (Go and TS cannot zeroize; hosts should disable core dumps and encrypt
-swap, which can hold keys and plaintext pages).
+of scope:
+
+- **Confidentiality of structure.** The plaintext meta slot shows live size, commit count, the pages
+  the last commit wrote, and in its remap list which interior nodes' children moved (format.md
+  *Remap list*; each entry is a parent page, a slot and the child's page and tag). Manifest-overflow
+  pages, also plaintext, hold the rest of a large commit's page list. The key block shows the KDF,
+  its parameters and how many times the credential has changed since the data key was made.
+- **Sizes.** Which pages a commit writes, and how many pages the file has, depend on the data.
+  Large values are compressed before they are sealed (large-values.md), and a leaf stores a column as a
+  dictionary, base plus offsets or packed integers when that is smaller (leaf-structural.md), so
+  how many rows fit a page depends on how compressible and how repetitive they are. An attacker who
+  can choose some values stored beside a secret, and watch the file's size or its manifests across
+  commits, learns about the secret at page granularity — the compression side channel of CRIME, at a
+  far coarser grain. A host that stores attacker-chosen data beside secrets it must not leak this
+  way keeps them in separate tables.
+- **Rollback** — of the whole file, of the newest commit by corrupting one page its manifest lists
+  (the same fallback a plaintext file makes), or by substituting another valid database under the
+  same credential. All three need trusted state the engine does not have. A host that keeps some
+  closes them by remembering the newest meta slot's tag after each commit and comparing it at the
+  next open. **No host API returns that tag today** (§9); until one does, such a host reads it from
+  the file, whose meta layout is public (encrypted.md §6).
+- **What stays on the medium.** Encrypting a plaintext file, decrypting an encrypted one and every
+  rewrite replace the file by rename; the blocks of the file replaced, and of a temp file removed,
+  are freed, not erased (§5). Encrypting a database that has been stored in plaintext does not
+  protect what the medium already holds.
+- **Secrecy of keys in process memory.** Go and TS cannot zeroize; hosts should disable core dumps
+  and encrypt swap, which can hold keys and plaintext pages.
 
 **Edge cases fail closed; they are not survived.** A crash, lost connection or owner change at a
 bad moment may cost the host a reopen. It may never cost security. Wherever a resume protocol
@@ -72,8 +94,10 @@ single-block CMACs per page — is written in Go, TS, Ruby and future cores agai
 the C2SP vectors. That is glue over a library AES, not a primitive, and is recorded as admissible
 under CLAUDE.md §14 on that basis. (A jed-specific HKDF-then-fixed-nonce layout was weighed and
 set aside: it avoided the glue by inventing a composition a reviewer would have to review rather
-than recognize.) A repeated 192-bit nonce under one data key is the hazard; fixtures check uniqueness
-of the whole nonce, and the collision term for `q` seals is about `q(q−1)/2^193`.
+than recognize.) A repeated 192-bit nonce under one data key is the hazard; the collision term for
+`q` seals is about `q(q−1)/2^193` (§9 gives the lifetime bound). No fixture checks uniqueness of the
+nonces a run draws: it rests on the CSPRNG, and on every seal drawing its own nonce, which no test
+asserts yet (§9).
 XAES is not nonce-misuse-resistant or key-committing, and need not be: one
 DEK per file and rotation by compaction mean no reader ever tries two keys against a page, and a
 partitioning-oracle attack on the passphrase wrap needs an attacker who can already read the
@@ -109,9 +133,10 @@ need a cache or a counter protocol for a sub-microsecond saving. Reports are und
 (environment.md) as a field separate from the seeded SQL entropy source. Fixtures and the
 simulator install an explicitly insecure **seeded** source instead — the same splitmix64 stream
 `seeded_random_source(u64)` already provides (entropy.md §2), so every core draws identical salts
-from one seed and no salt repeats. Two independent streams: one per database (pages,
-meta, key block) and one per handle (scratch), so per-core scratch framing cannot desynchronize
-page salts under the fixed source. A commit draws one nonce per page as it seals it, after every
+from one seed and no salt repeats within one opening. Each opening restarts the stream, so the
+seeded source is repository tooling and no embedding API installs it (encrypted.md §8). Two
+independent streams: one per database (pages, meta, key block) and one per handle (scratch), so
+per-core scratch framing cannot desynchronize page salts under the fixed source. A commit draws one nonce per page as it seals it, after every
 check that can refuse the commit, in the **seal order** of encrypted.md §7 (per table post-order with
 a leaf's fresh chains before the leaf, index trees, the catalog chain, then the free-list chain —
 every chain last page first — then the meta); images draw in stream order after the DEK, KDF salt
@@ -258,6 +283,13 @@ a backup, a snapshot, the replication log — plus its old credential still yiel
 Rotation protects the live data going forward; it cannot revoke access to old copies or promise
 erasure of copy-on-write remnants.
 
+**A rewrite does not erase what it replaces.** Rotation and conversion write a new file and rename
+it over the old one, whose blocks the filesystem frees and may keep for any length of time.
+Encrypting a plaintext file therefore leaves the plaintext on the medium, and so does decrypting an
+encrypted one — in the result, and in a temp file a crashed decrypt left, which the next writable
+open removes without erasing (encrypted.md §12). A host that needs the old bytes gone erases the
+medium, or begins encrypted.
+
 ## 6. Scratch files
 
 Spill runs, hash-operator scratch and spilled temp domains belong to the session, not to one
@@ -295,10 +327,13 @@ The corpus runs encrypted as a harness **mode**: rows and errors as written, cos
 (`# cost:` lines, EXPLAIN estimates, limit trip points) compared across cores rather than against
 the file, and a ledger of entries whose rows or errors legitimately differ — the record-cap cases
 of §4 and plan-driven error visitation where fan-out changed the chosen path. The fault fixtures
-are growth of the simulator (`sim_gen.rb`, simulation-testing.md): a crash at every key-block
-boundary, replay at every pointer kind, restore followed by divergent writes, independently
-written copies, conversion and rotation, scratch spill of every operator, and salt uniqueness
-across every attempted seal.
+are growth of the simulator (`sim_gen.rb`, simulation-testing.md §14 S12–S13), which has: crashes
+at the key-block boundaries of a credential change, replay at every pointer kind, a restore followed
+by divergent writes, conversion and rotation under crashes, encrypted attachments and service
+traces, and sealed scratch files behind its spill host. Two things this section once listed are
+**not** built: a check that no nonce repeats across the seals of a run (§9), and scratch spill of
+every operator under encryption as a case of its own (the spill profile and the encrypted profiles
+are separate).
 
 ## 8. Multiple processes and replication
 
@@ -316,7 +351,10 @@ promoted process without the credential leaves a differing key-block pair unrepa
 makes safe. Over SSH the client sends its credential in every `hello` on the encrypted stream,
 never in `argv` or the environment, and keeps it for the handle's lifetime: the SSH helper uses it
 only when it must own the file and discards it when it relays, so the credential reaches the remote
-host (§1) even when it is not needed there. Sending it unconditionally keeps the handshake a single
+host (§1) even when it is not needed there. What crosses is the **credential itself** — the
+passphrase or the host key, not a key derived for this file — so the remote host learns a secret
+that opens every file sharing it, wherever that file is. A database reached over SSH should have a
+credential of its own. Sending it unconditionally keeps the handshake a single
 message with no conditional exchange, and a reconnect that starts a fresh helper whose owner is
 gone carries the credential like the first connection. There is no cached-DEK resume: the DEK never
 crosses the wire. Sealing follows
@@ -333,10 +371,19 @@ variant and reserve they opened and still authenticates under their held subkey;
 client cannot tell a rotation from tampering and need not, since the reopen with the credential
 surfaces tampering as `28P01` or `XX001`. Read-ahead's held ciphertext counts against `cache_bytes`.
 
-**Backups** (page-service.md §9) read the two key-block pages and write the **selected** copy to
-both pages of the copy, so the copy holds a complete pair at one generation even while a change runs
-(a torn page read mid-change is simply not selected; encrypted.md §13). Taking a page-identical backup
-needs the DEK, since the walk follows pointers; only applying deltas is keyless.
+**Backups** (page-service.md §9) write the owner's **held** key-block copy to both pages of the
+copy, so the copy holds a complete pair at one generation even while a change runs (encrypted.md
+§13). Taking a page-identical backup needs the DEK, since the walk follows pointers; only applying
+deltas is keyless.
+
+**The owner's held copy is the authority while it runs** (encrypted.md §5). Nothing a process holds
+but the credential can authenticate a key-block copy — its CRC is unkeyed, and the DEK-derived tag
+that once let a DEK holder check one is gone (*Removed*, below). So an owner never re-reads pages 2–3
+for a purpose that outlives it: compaction, a backup, and a client's read of those pages all take the
+copy the owner unwrapped or wrote. A copy planted at rest under a running owner is then met only by
+the next open (`28P01`), and never copied into a backup or handed to a client. Two limits remain: an
+owner that promoted with a held key adopted its copy unchecked, and the owner does not *detect* the
+alteration — a live integrity-check finding for it is a follow-on (integrity-check.md §8).
 
 **Replication.** A credential change is an item in the stream, ordered after the commit it
 follows; the cursor is `(txid, key_generation)`. The replica applies it with the same
@@ -351,13 +398,12 @@ promoted replica finishes a torn pair from its log entry.
 
 ## 9. Open
 
-- **XAES lifetime bounds across every DEK use.** The library route is decided: every core,
-  Rust included, writes the derivation glue over its library's raw AES block (RustCrypto `aes` +
-  `aes-gcm`; Go `crypto/aes` + `crypto/cipher`; Node `node:crypto`), checked against the C2SP vectors.
-- **The security review**: the composition as a mutable page codec (the ePrint 2025/878 analysis
-  covers only the CMAC derivation; the GCM composition rests on the C2SP argument), the pointer
-  chain, the key-block wrap, the lifetime bounds. With the fixtures of §7 this turns direction into
-  a format decision.
+- **A host API for the rollback anchor** (§1): return the newest meta slot's tag after a commit and
+  check a remembered one at open, so a host with trusted state need not parse the file itself.
+- **A nonce-uniqueness check.** No test asserts that every seal draws its own nonce. A simulator
+  oracle recording each `(key, nonce)` pair a run seals with, and failing on a repeat, would catch a
+  path that seals twice with one draw. Under the seeded source it checks the code, not the CSPRNG.
+- **A live owner's detection of a key block altered at rest** (§8, integrity-check.md §8).
 - **Tag only in the parent pointer?** Would cut the reserve from 40 to 24 bytes; against it, no
   standalone page verification and a rejoined copy per library call.
 - **Key-block export/import** (the LUKS header-backup model), accepted only if the imported
@@ -389,6 +435,57 @@ promoted replica finishes a torn pair from its log entry.
 - **SQL crypto functions** are a separate, unscheduled proposal: authenticated seal/open over
   byte values with explicit application keys, never the file's DEK, through the sanctioned
   entropy seam and the cost schedule. Not a prerequisite for encryption at rest.
+
+### The 2026-11 security review
+
+A review of this design and of the Go core's implementation (the other cores where a fix was ported),
+by the maintainer with Claude. It found no flaw that breaks confidentiality of page contents or
+detection of tampering.
+
+**Reviewed and accepted.**
+
+- *The XAES glue.* The CMAC subkey and the two single-block CMACs match the C2SP specification and
+  its vectors in every core.
+- *Lifetime bounds.* C2SP states the construction's bound as 2^80 messages under one key at a
+  nonce-collision risk of 2^-32, and a message of up to about 64 GiB. A page seal is one message of
+  at most 64 KiB and a meta seal one empty message, under separate subkeys (`jed/v1/page`,
+  `jed/v1/meta`). A database sealing a million pages a second for a century seals about 2^52. No
+  wear-driven rotation is needed. The key-block wrap is one AES-256-GCM message per KEK, since every
+  wrap derives its KEK from a fresh 32-byte salt; a scratch file's key seals that file only.
+- *The pointer chain.* Every body-page read in the Go core arrives through a pointer that binds the
+  page's tag, the v53 remap list's entries included; the meta tag covers the manifest chain and the
+  remap list. The simulator's `replay` step does not yet target a remap entry, which stays owed
+  (deferred-interior.md §9).
+- *The key block.* The two-copy protocol was traced by hand through every crash point of a
+  credential change: one valid copy always survives, and selection never falls back.
+- *The composition as a mutable page codec* rests on the C2SP argument and on nonce freshness, not
+  on a proof of its own. Accepted on that basis.
+
+**Found and fixed** (2026-11, all three cores unless noted):
+
+1. *A key block altered at rest under a running owner* reached backups and page clients, because a
+   holder of only the data key cannot check a copy. An owner now uses the copy it holds (§8,
+   encrypted.md §5).
+2. *The seeded key-entropy source was in each core's public API.* It is now reachable from no
+   embedding API (encrypted.md §8).
+3. *A rewrite's temp file* was created with default permission bits, through whatever was at its
+   name, and never removed after a crash; a crashed decrypt's is the database in plaintext. It is
+   now created fresh with the database's bits, and a writable open removes a stale one (api.md §2.6).
+4. *A page client's commit could name the other file variant* in Go and Rust. The owner now refuses
+   it (`08P01`, spec/pageservice/README.md §3.5).
+
+**Found and recorded, not changed.** The limits now stated in §1 (sizes, the remap list, what stays
+on the medium, the rollback anchor's missing API), the SSH credential (§8), and the two fixtures §7
+no longer claims. Smaller hardening left open: an empty passphrase is accepted; `create` accepts
+any Argon2id parameters the format allows, down to 8 KiB of memory and one pass; a tampered key
+block can demand up to 1 GiB of memory and 16 passes before its unwrap fails (the format's limits,
+encrypted.md §5); and the meta tag's associated data buffers the whole manifest chain.
+
+**Formal methods.** Considered and not adopted for what is built: the primitives are a library's
+and a published construction's, and the file protocol's hazards are crash interleavings that the
+simulator already explores. A model checker (TLA+ or similar) would earn its cost on the
+replication protocol before it is built — the key-block item, the `(txid, key_generation)` cursor,
+keyless replicas and promotion (§8).
 
 ### Removed in the 2026-10-20 simplification
 

@@ -1222,6 +1222,13 @@ impl PageServiceOwner {
         if indices.is_empty() || indices.len() > limit {
             return Err(violation("read_pages names too few or too many pages"));
         }
+        // An encrypted database's key block is answered from the owner's held copy, never from
+        // pages 2 and 3 (spec/fileformat/encrypted.md §5, §14).
+        let key_block = if indices.iter().any(|&index| index == 2 || index == 3) {
+            shared.page_service_key_block_page()
+        } else {
+            None
+        };
         let file = self.file.read().expect("page-service file lock poisoned");
         let mut pages = Vec::with_capacity(indices.len());
         for &index in indices {
@@ -1229,6 +1236,12 @@ impl PageServiceOwner {
                 return Err(violation(
                     "read_pages names a page outside the pinned snapshot",
                 ));
+            }
+            if let Some(block) = &key_block
+                && index < crate::crypto::FIRST_BODY_PAGE
+            {
+                pages.push(block.clone());
+                continue;
             }
             let mut page = vec![0u8; self.page_size as usize];
             file.read_exact_at(&mut page, u64::from(index) * u64::from(self.page_size))?;

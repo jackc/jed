@@ -128,7 +128,9 @@ its plan caches (page-service.md §5.3–§5.4).
   Otherwise the request is a protocol violation.
 - `pages`: `pages page_list`, the current bytes at each requested index, in request order. They are
   the file's stored bytes (ciphertext under encryption — page-service.md §5.1); the client checks each
-  page's CRC-32 when it decodes it, as for a local read.
+  page's CRC-32 when it decodes it, as for a local read. The one exception is an encrypted database's
+  key block: for index 2 or 3 the owner answers with its held key-block copy, zero-filled to
+  `page_size`, not the bytes at that page ([../fileformat/encrypted.md](../fileformat/encrypted.md) §5, §14).
 
 ### 3.4 `end_read` (phase 2, no reply)
 
@@ -191,7 +193,10 @@ page count or granted. The **granted** pages are `reuse` when the write transact
 non-empty `pending`; otherwise the committed free list under a grant, and none without.
 
 - **Check A, at `commit_begin`, before anything is written:** `txid` is the committed `txid` + 1; the
-  meta is one page that parses as a meta page of the file's format and page size, names `txid`, and has
+  meta is one page that parses as a meta page of the file's format and page size, is of the file's
+  variant (its `suite` byte is zero for a plaintext file and the file's suite for an encrypted one,
+  encrypted.md §6: the owner writes an accepted meta to its slot, so the other variant's would leave
+  the newest generation naming a layout its pages do not have), names `txid`, and has
   a page count no smaller than the committed one and a nonzero dirty count; `manifest_pages` is exactly
   the meta's manifest chain (its head, length, per-page header and ordinal, and chain CRC, as recovery
   checks them, format.md); the listed indices are strictly ascending, and include every `pending` page with its

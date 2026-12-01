@@ -7,7 +7,19 @@
 // impl/rust/tests/encryption.rs and impl/go/encryption_test.go.
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -15,10 +27,13 @@ import { after, test } from "node:test";
 import { backupForTesting } from "../src/backup.ts";
 import type { Argon2Params, Credential } from "../src/crypto.ts";
 import { crc32Ieee } from "../src/crc32.ts";
+import { PageClient } from "../src/pageservice/client.ts";
+import { pageServiceSupported, readOwnerRecord } from "../src/pageservice/endpoint.ts";
 import { writeKeyBlockSteps } from "../src/persist.ts";
 import { runSync } from "../src/execution.ts";
 import type { Engine } from "../src/executor.ts";
 import { setSpillDirForTest, tempSpills } from "../src/tooling.ts";
+import { insecureSeededKeyEntropy } from "../src/environment.ts";
 import { EngineError } from "../src/errors.ts";
 import {
   attachFile,
@@ -42,7 +57,7 @@ function tmp(name: string): string {
 }
 
 function seededEnv(): Environment {
-  return Environment.builder().insecureSeededKeyEntropy(0x4a45_4442n).build();
+  return insecureSeededKeyEntropy(Environment.builder(), 0x4a45_4442n).build();
 }
 
 function create(path: string, credential: Credential): Database {
@@ -925,4 +940,137 @@ test("an encrypted database backs up in both forms", () => {
   assert.deepEqual(summary(changed), before);
   changed.close();
   db.close();
+});
+
+// plantedKeyPage is page, a key-block page, as a copy at the next generation with a valid CRC:
+// selection prefers it and nothing unwraps it (the generation is in the wrap's associated data).
+function plantedKeyPage(page: Uint8Array): Uint8Array {
+  const planted = page.slice();
+  const view = new DataView(planted.buffer);
+  view.setBigUint64(8, generation(page) + 1n, false);
+  view.setUint32(124, crc32Ieee(planted.subarray(0, 124)), false);
+  return planted;
+}
+
+// plantKeyPages overwrites pages 2 and 3 of the file at path, under whatever handle has it open.
+function plantKeyPages(path: string, page: Uint8Array): void {
+  const fd = openSync(path, "r+");
+  try {
+    writeSync(fd, page, 0, page.length, 2 * PAGE);
+    writeSync(fd, page, 0, page.length, 3 * PAGE);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A key block altered at rest under a running owner reaches neither backup form nor the compacted
+// file: wherever the owner needs the key block it writes the copy it holds, never the bytes at pages 2
+// and 3, whose CRC is unkeyed (spec/fileformat/encrypted.md §5). The next open of the altered file is
+// what meets it. Mirrors Go's TestEncryptedOwnerNeverCopiesAKeyBlockAlteredAtRest.
+test("an owner never copies a key block altered at rest", () => {
+  const path = tmp("enc_planted.jed");
+  const db = create(path, KEY);
+  populate(db);
+  const before = summary(db);
+  const [held] = keyPages(path);
+  plantKeyPages(path, plantedKeyPage(held));
+  for (const [form, pageIdentical] of [
+    ["pages", true],
+    ["compact", false],
+  ] as const) {
+    const dest = tmp(`enc_planted_${form}.jed`);
+    backupForTesting(db, dest, pageIdentical);
+    const [page2, page3] = keyPages(dest);
+    assert.deepEqual(page2, held, `${form}: page 2 is the owner's held key block`);
+    assert.deepEqual(page3, held, `${form}: page 3 is the owner's held key block`);
+    const copy = open(dest, KEY);
+    assert.deepEqual(summary(copy), before, form);
+    copy.close();
+  }
+  // The altered file itself: a fresh open selects the planted copy and cannot unwrap it.
+  const altered = tmp("enc_planted_as_found.jed");
+  copyFileSync(path, altered);
+  assert.equal(openCode(altered, KEY), "28P01");
+  // Compaction writes the held copy to both pages of the new file, so the file opens again.
+  db.compact("main");
+  const [page2, page3] = keyPages(path);
+  assert.deepEqual(page2, held);
+  assert.deepEqual(page3, held);
+  db.close();
+  const back = open(path, KEY);
+  assert.deepEqual(summary(back), before);
+  back.close();
+});
+
+// The page service answers a client's read of page 2 or 3 with the owner's held key-block copy,
+// zero-filled to a page, never with the stored bytes (spec/fileformat/encrypted.md §5, §14;
+// spec/pageservice/README.md §3.3): the copy the owner unlocked with, then the one a credential change
+// wrote, then a rekey's. Every other page is the stored bytes. A raw connection to the owner's
+// service worker stands in for a page client.
+test("the page service answers a key-block read with the owner's held copy", {
+  skip: !pageServiceSupported(),
+}, () => {
+  const path = tmp("enc_served_key.jed");
+  const db = create(path, KEY);
+  populate(db);
+  const real = realpathSync(path);
+  const record = readOwnerRecord(real);
+  assert.ok(record?.serving, "the handle is a serving owner");
+  const client = new PageClient(real);
+  try {
+    assert.deepEqual(client.connect(record.endpoint, true), { ok: true });
+    let pin = client.beginRead().txid;
+
+    const [held] = keyPages(path);
+    plantKeyPages(path, plantedKeyPage(held));
+    const stored = new Uint8Array(readFileSync(path)).slice(4 * PAGE, 5 * PAGE);
+    assert.deepEqual(client.readPages([2, 3, 4]), [held, held, stored]);
+    assert.deepEqual(client.readPages([3]), [held]);
+
+    // A credential change replaces the held copy once both pages are written.
+    db.changeCredential("main", key(5));
+    const [changed] = keyPages(path);
+    assert.notDeepEqual(changed, held);
+    plantKeyPages(path, plantedKeyPage(changed));
+    assert.deepEqual(client.readPages([2, 3]), [changed, changed]);
+
+    // A rekey replaces the file and its data key: the held copy is the new codec's.
+    client.releasePin(pin);
+    db.rekey("main", key(6));
+    const [rotated] = keyPages(path);
+    assert.notDeepEqual(rotated, changed);
+    plantKeyPages(path, plantedKeyPage(rotated));
+    pin = client.beginRead().txid;
+    assert.deepEqual(client.readPages([2, 3]), [rotated, rotated]);
+    client.releasePin(pin);
+  } finally {
+    client.close();
+    db.close();
+  }
+});
+
+// A plaintext database's pages 2 and 3 are ordinary body pages, served as stored.
+test("the page service serves a plaintext database's pages 2 and 3 as stored", {
+  skip: !pageServiceSupported(),
+}, () => {
+  const path = tmp("plain_served.jed");
+  const db = createDatabase({ path, pageSize: PAGE, skipFsync: true });
+  exec(db, "CREATE TABLE t (id i64 PRIMARY KEY, note text)");
+  exec(db, "INSERT INTO t SELECT g, 'row-' || g FROM generate_series(1, 200) g");
+  const real = realpathSync(path);
+  const record = readOwnerRecord(real);
+  assert.ok(record?.serving, "the handle is a serving owner");
+  const client = new PageClient(real);
+  try {
+    assert.deepEqual(client.connect(record.endpoint, true), { ok: true });
+    client.beginRead();
+    const bytes = new Uint8Array(readFileSync(path));
+    assert.deepEqual(client.readPages([2, 3]), [
+      bytes.slice(2 * PAGE, 3 * PAGE),
+      bytes.slice(3 * PAGE, 4 * PAGE),
+    ]);
+  } finally {
+    client.close();
+    db.close();
+  }
 });

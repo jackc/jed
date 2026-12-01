@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import type { Credential } from "../src/crypto.ts";
-import { Environment } from "../src/environment.ts";
+import { Environment, insecureSeededKeyEntropy } from "../src/environment.ts";
 import { ioSteps, runSync } from "../src/execution.ts";
 import { createDatabase, Database, intValue, type Value } from "../src/lib.ts";
 import { createOpfsWithHandle, openOpfsWithHandle } from "../src/opfs.ts";
@@ -123,7 +123,7 @@ class Dir {
 }
 
 function seeded(): Environment {
-  return Environment.builder().insecureSeededKeyEntropy(SEED).build();
+  return insecureSeededKeyEntropy(Environment.builder(), SEED).build();
 }
 
 // WORKLOAD leaves most pages dead: a multi-level tree with a secondary and a GiST index, overflow

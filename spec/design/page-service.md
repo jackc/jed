@@ -283,8 +283,8 @@ granted free page, so none is reachable from any pinned snapshot or the fallback
 
 **Owner validation** (cheap, structural; it catches client bugs, not malice — §13):
 
-- before any page is written: `txid == committed + 1`, `page_size` and `format_version` match, the
-  meta's CRC and bounds are valid, and every index the manifest lists is beyond the previous
+- before any page is written: `txid == committed + 1`, `page_size`, `format_version` and the file
+  variant (plaintext or encrypted) match, the meta's CRC and bounds are valid, and every index the manifest lists is beyond the previous
   `page_count` or in the granted reusable set;
 - before each page is written: its index is listed in the manifest and not yet received, and its
   manifest identity matches the manifest's;
@@ -513,8 +513,9 @@ byte-identical to the local handle's, whether `jed pages` relays or owns (`tests
   the snapshot's `txid`, page count, free-list head, and live count, so the copy opens without the
   original's last manifest. The result has the original's page numbering, so it can seed a replica
   (§10). In an encrypted database the backup also writes the **key block** (pages 2–3), which no
-  pointer reaches: the selected copy of the two pages it reads, to both pages, so the image holds a
-  complete pair at one generation; a backup without it would hold no wrapped key
+  pointer reaches: the owner's held copy (its own, or the one the service answers a client's read of
+  those pages with), to both pages, so the image holds a complete pair at one generation; a backup
+  without it would hold no wrapped key
   ([encryption.md](encryption.md) §8, [../fileformat/encrypted.md](../fileformat/encrypted.md) §13).
 - **Compacted** (the SQLite `VACUUM INTO` analogue). A client pins a snapshot and runs the existing
   streaming `compact` image writer locally against it, writing a fresh, renumbered file at the

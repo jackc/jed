@@ -810,6 +810,20 @@ func (sc *psServerConn) beginRead(m psBeginRead) psMessage {
 	return psReadBegun{incarnation: o.incarnation, txid: txid, invalidate: invalidate, indices: indices, meta: o.meta}
 }
 
+// heldKeyBlockPage is the owner's held key-block copy as a whole page, or nil for a plaintext database
+// (spec/fileformat/encrypted.md §5): what a client's read of page 2 or 3 is answered with. The caller
+// holds a pin, so no compaction or rekey is replacing the paging context.
+func (o *pageServiceOwner) heldKeyBlockPage() []byte {
+	st := o.core.storage
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	codec := st.paging.codec()
+	if codec == nil {
+		return nil
+	}
+	return codec.keyBlockPage(int(o.pageSize))
+}
+
 // pinnedPageCount returns the page count of a snapshot this connection pins, or ok=false.
 func (sc *psServerConn) pinnedPageCount(txid uint64) (uint32, bool) {
 	c := sc.owner.core
@@ -843,11 +857,24 @@ func (sc *psServerConn) readPages(m psReadPages) (psMessage, error) {
 		return nil, newError(ProtocolViolation, "read_pages names too few or too many pages")
 	}
 	pages := make([][]byte, len(m.indices))
+	// An encrypted database's key block is answered from the owner's held copy, never from pages 2 and
+	// 3 (spec/fileformat/encrypted.md §5, §14).
+	var keyBlock []byte
+	for _, index := range m.indices {
+		if index == 2 || index == 3 {
+			keyBlock = o.heldKeyBlockPage()
+			break
+		}
+	}
 	o.fileMu.RLock()
 	defer o.fileMu.RUnlock()
 	for i, index := range m.indices {
 		if index < 2 || index >= pageCount {
 			return nil, newError(ProtocolViolation, "read_pages names a page outside the pinned snapshot")
+		}
+		if keyBlock != nil && index < firstBodyEncrypted {
+			pages[i] = keyBlock
+			continue
 		}
 		page, err := o.file.readAt(int64(index)*int64(o.pageSize), int(o.pageSize))
 		if err != nil {

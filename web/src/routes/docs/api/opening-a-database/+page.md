@@ -167,7 +167,10 @@ the connection (`["ssh", "--", "db1", "jed pages '/srv/app.jed'"]`): `Database::
 name, options)` in Rust, `jed.OpenRemote(command, name, opts)` in Go, and
 `await openRemoteDatabase(command, name, options)` in Node. `name` identifies the database in your
 process. The handle runs its own engine and never owns the file, and a `credential` in the options
-unlocks an encrypted database. The serving side is `jed pages` (Rust's
+unlocks an encrypted database. That credential is sent to the remote host over the ssh connection,
+as given (the passphrase or key itself), because the process there may have to open the file with
+it. Encryption does not protect a database from the host it lives on, so give a remote database a
+credential you use nowhere else. The serving side is `jed pages` (Rust's
 `Database::serve_page_stream`), so the remote host needs the `jed` binary whichever language your
 program is written in.
 
@@ -198,7 +201,9 @@ when the database was attached.
 
 Compaction rewrites the committed data as a fresh, contiguous file next to the original
 (`<path>.jedtmp`), syncs it, and atomically renames it into place, so a crash at any point leaves
-either the old file or the new one, never a mix. Afterwards the file is exactly as large as its live
+either the old file or the new one, never a mix. The temporary file has the database's permission
+bits from the moment it is created, and if a crash leaves it behind, the next writable open removes
+it. Afterwards the file is exactly as large as its live
 data. The database version advances by one; rows, query results, query costs, and prepared
 statements are unchanged. An in-memory database compacts too, which lowers its `storage_bytes`.
 
@@ -281,10 +286,14 @@ of at least 1024 bytes.
 | `0A000` | the page size is below 1024 |
 | `28P04` | another process rotated the key while this one was connected; reopen |
 
-The encryption implementation is still awaiting its security review. Within its documented threat
+The encryption design and implementation were reviewed in November 2026. jed is still a preview,
+and the review was the project's own, not an outside audit. Within its documented threat
 model, encryption protects the file's contents at rest: backups, snapshots and copies of the file, and
-anyone who can read the disk. It does not hide the file's size or how many commits it has had, and
-it cannot protect a process that is already running with the key.
+anyone who can read the disk. It does not hide the file's size, how many commits it has had, or
+which pages each commit wrote. Since compressible and repetitive data takes fewer pages, someone who
+can store chosen values next to a secret and watch the file grow can learn about that secret; keep
+such data in separate tables. It cannot protect a process that is already running with the key, and
+it does not stop someone replacing the file with an older copy of itself.
 
 ### Changing the credential
 
@@ -305,6 +314,8 @@ compaction (above) and has the same rules: it never waits, and fails with
 `.jedcompact` copy as compaction. A row that fits a plaintext page but not an
 encrypted one (which holds 40 bytes less) fails before the file is touched. Copies of the file made
 before still open with their old credential: rotation protects the file from now on, not old copies.
+Encrypting a file that was stored in plaintext does not erase the plaintext from the disk: the old
+file's blocks are freed, not overwritten. Start encrypted when that matters.
 
 ### Temporary files
 

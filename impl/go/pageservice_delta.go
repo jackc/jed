@@ -76,6 +76,12 @@ func beginDelta(base psDeltaBase, cb psCommitBegin) (*psDelta, error) {
 	if !ok {
 		return nil, errDelta("the meta page does not parse")
 	}
+	// The variant is the file's, never the delta's to choose (README.md §3.5): a meta of the other one
+	// would be written to its slot as it stands, and the next open would find a file whose newest
+	// generation names a layout its pages do not have.
+	if (m.suite != 0) != base.encrypted {
+		return nil, errDelta("the meta page names another file variant")
+	}
 	if m.txid != cb.txid {
 		return nil, errDelta("the meta page names another txid")
 	}

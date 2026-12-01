@@ -259,6 +259,76 @@ fn relayed_hello_drops_the_credential_and_a_reconnect_resends_it() {
     remote.close().unwrap();
 }
 
+/// The owner answers a read of page 2 or 3 with the key-block copy it holds, never the bytes at
+/// those pages (spec/pageservice/README.md §3.3, spec/fileformat/encrypted.md §5, §14): with a copy
+/// altered at rest under the running owner, a client still unlocks, and its backups carry the held
+/// copy in both forms.
+#[test]
+fn the_owner_serves_its_held_key_block_not_the_stored_pages() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let path = tmp("encrypted_planted.jed");
+    create_encrypted(&path);
+    let ps = jed::DEFAULT_PAGE_SIZE as usize;
+    let key_pages = |path: &Path| {
+        let bytes = std::fs::read(path).unwrap();
+        (
+            bytes[2 * ps..3 * ps].to_vec(),
+            bytes[3 * ps..4 * ps].to_vec(),
+        )
+    };
+    let mut owner = open_with(&path, Some(Credential::Key(KEY))).unwrap();
+    assert_eq!(owner.page_service_role_for_testing(), "owner");
+    let (held, _) = key_pages(&path);
+    // The genuine block at the next generation with its CRC-32/IEEE recomputed: selection prefers
+    // it and no credential unwraps it.
+    let mut planted = held.clone();
+    let generation = u64::from_be_bytes(planted[8..16].try_into().unwrap());
+    planted[8..16].copy_from_slice(&(generation + 1).to_be_bytes());
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in &planted[..124] {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    planted[124..128].copy_from_slice(&(!crc).to_be_bytes());
+    {
+        let mut file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for page in [2usize, 3] {
+            file.seek(SeekFrom::Start((page * ps) as u64)).unwrap();
+            file.write_all(&planted).unwrap();
+        }
+    }
+    let (page2, page3) = key_pages(&path);
+    assert!(page2 == planted && page3 == planted, "the copy is planted");
+
+    // The stored pages would fail the unlock with 28P01.
+    let mut remote = open_remote_with(&path, Some(Credential::Key(KEY))).unwrap();
+    assert_eq!(remote.page_service_role_for_testing(), "client");
+    assert_eq!(scalar(&mut remote, "SELECT count(*) FROM t"), 2000);
+    for (form, page_identical) in [("identical", true), ("compacted", false)] {
+        let dest = path.with_extension(format!("planted.{form}.jed"));
+        let _ = std::fs::remove_file(&dest);
+        remote.backup_for_testing(&dest, page_identical).unwrap();
+        let (page2, page3) = key_pages(&dest);
+        assert!(
+            page2 == held && page3 == held,
+            "{form}: the client's copy does not carry the owner's held key block"
+        );
+        let mut copy = open_with(&dest, Some(Credential::Key(KEY))).unwrap();
+        assert_eq!(scalar(&mut copy, "SELECT count(*) FROM t"), 2000, "{form}");
+        copy.close().unwrap();
+    }
+    remote.close().unwrap();
+    assert_eq!(scalar(&mut owner, "SELECT count(*) FROM t"), 2000);
+    owner.close().unwrap();
+}
+
 /// An error the serving side reports at open is the open's error.
 #[test]
 fn missing_remote_file_is_the_open_error() {

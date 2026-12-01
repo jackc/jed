@@ -297,6 +297,47 @@ func TestPageServiceResolutionWindow(t *testing.T) {
 	}
 }
 
+// TestPageServiceDeltaNamesTheFilesVariant checks that a delta's meta must be of the file's variant
+// (README.md §3.5): a plaintext file takes no meta that names the encrypted layout and an encrypted
+// file none that names the plaintext one, each refused with 08P01 before anything is written. The
+// owner writes an accepted meta to its slot, so the other variant's would leave the file's newest
+// generation naming a layout its pages do not have.
+func TestPageServiceDeltaNamesTheFilesVariant(t *testing.T) {
+	const ps = 1024
+	plain := psDeltaBase{committedTxid: 5, pageSize: ps, pageCount: 10, granted: map[uint32]bool{}}
+	sealed := plain
+	sealed.encrypted = true
+
+	cb, body := testDelta(t, ps, 10, []uint32{12, 13})
+	if err := applyDelta(plain, cb, body); err != nil {
+		t.Fatalf("a valid plaintext delta was refused: %v", err)
+	}
+	// The same delta's meta in the encrypted layout: it parses as an encrypted file's meta.
+	dirty := make([]dirtyPage, len(body))
+	for i, pg := range body {
+		dirty[i] = dirtyPage{index: pg.index, bytes: pg.page}
+	}
+	meta, _ := commitManifest(capOf(ps, true), ps, 6, plainRef(12), 14, pageRef{}, 2, manifestEntriesOf(dirty, true), nil, nil)
+	if m, ok := parseMeta(meta); !ok || m.suite == 0 {
+		t.Fatalf("the encrypted-layout meta does not parse as one (ok %v)", ok)
+	}
+
+	cases := []struct {
+		name string
+		base psDeltaBase
+		meta []byte
+	}{
+		{"an encrypted meta for a plaintext file", plain, meta},
+		{"a plaintext meta for an encrypted file", sealed, cb.meta},
+	}
+	for _, c := range cases {
+		_, err := beginDelta(c.base, psCommitBegin{txid: 6, meta: c.meta})
+		if err == nil || psErrCode(err) != "08P01" || !strings.Contains(err.Error(), "another file variant") {
+			t.Errorf("%s: got %v, want 08P01 naming the variant", c.name, err)
+		}
+	}
+}
+
 // TestPageServiceRelaxedDeltaValidation checks a relaxed client's delta against the owner's named
 // pending set (README.md §3.5): the cumulative manifest lists each pending page with its digest, those
 // pages never arrive again, and the invalidation entry names only the pages the delta wrote.

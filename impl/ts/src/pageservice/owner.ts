@@ -178,8 +178,10 @@ export class ServiceOwner implements ServiceOwnerHandle {
       }
     }
     owner.state.resetLocked(txid, meta, false);
-    // The worker checks and reseals an encrypted client commit's meta (encrypted.md §14).
-    owner.state.setKeyLocked(paging.codec()?.dataKey() ?? null);
+    // The worker checks and reseals an encrypted client commit's meta, and answers a read of the key
+    // block with the held copy (encrypted.md §5, §14).
+    const codec = paging.codec();
+    owner.state.setKeyLocked(codec?.dataKey() ?? null, codec?.keyBlock ?? null);
     // The service sees the owner's batched-durability state (validated-cow.md §4): it flushes a pending
     // batch before granting a begin_write and writes a client commit's meta to the non-floor slot.
     paging.setBatchMirror(owner.state);
@@ -265,8 +267,10 @@ export class ServiceOwner implements ServiceOwnerHandle {
   // invalid, and the worker reopens its file handle. The caller holds the lock (and no pin exists).
   compactedLocked(txid: bigint, paging: SharedPaging, facts: ServiceEngineFacts): void {
     this.state.resetLocked(txid, readCommittedMeta(paging, txid), true);
-    // A rekey replaced the data key, or encrypted or decrypted the file (encrypted.md §12).
-    this.state.setKeyLocked(paging.codec()?.dataKey() ?? null);
+    // A rekey replaced the data key, or encrypted or decrypted the file (encrypted.md §12); the new
+    // file's key block is the new codec's held copy either way.
+    const codec = paging.codec();
+    this.state.setKeyLocked(codec?.dataKey() ?? null, codec?.keyBlock ?? null);
     paging.setBatchMirror(this.state);
     this.state.setEngineFactsLocked(
       facts.freeGenTxid,
@@ -274,6 +278,17 @@ export class ServiceOwner implements ServiceOwnerHandle {
       facts.localOldest,
       facts.heldPages,
     );
+  }
+
+  // keyBlockChanged records the held key-block copy a credential change just adopted, so the service
+  // answers a read of page 2 or 3 with it from here on (encrypted.md §5, §14).
+  keyBlockChanged(block: Uint8Array): void {
+    this.state.lock();
+    try {
+      this.state.setKeyBlockLocked(block);
+    } finally {
+      this.state.unlock();
+    }
   }
 
   epoch(): number {

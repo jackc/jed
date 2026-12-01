@@ -181,7 +181,11 @@ an ordered list of pending changes until a directory sync makes them durable. Th
 `.jedtmp` temp files. The filesystem is also the database's **file host** (`filehost.{go,rs,ts}`):
 `create`'s existence check, temp file, rename, and directory sync, compaction's, and the open of a
 file attachment all go through it in every core, so a crash can land between any two of those steps.
-The runner creates `sim.jed` through it before the first step.
+The runner creates `sim.jed` through it before the first step. A writable open removes a temp file a
+crashed rewrite left (api.md §2.6) through the same host, before it repairs the key block, so every
+core's directory sees the removal at the same point. The directory is not in the transcript; the
+removal shows only in which later directory syncs have something to make durable, and so count as
+barriers (regression trace `encryption-decrypt-stale-temp.sim`).
 
 Spill scratch files go through a second seam, the **spill host** (`spillhost.go`, Rust's
 `spillhost.rs`, TypeScript's `SpillSink`): sort runs, blocking-operator spools and hash partitions,
@@ -963,8 +967,9 @@ primitive) gets a simulated implementation.
       - A held key meeting a file decrypted since reported `XX001` ("too small for its key block") when
         the plaintext file had fewer than four pages; the variant is now checked before the size.
       - A compacted backup through a page client wrote the key block the client had unlocked from, so
-        after a credential change the copy opened only with the old key; it now writes the file's
-        selected copy, as the page-identical form already did (encrypted.md §13).
+        after a credential change the copy opened only with the old key; it now writes the owner's
+        key block, as the page-identical form already did (encrypted.md §13; since 2026-11 the copy
+        the owner holds, never the bytes at pages 2–3, encrypted.md §5).
       - TypeScript only: the owner resealed a client commit's meta with OS randomness rather than its
         own key-entropy stream, so encrypted service traces with client commits were not byte-identical
         under the seeded source (nor self-deterministic).

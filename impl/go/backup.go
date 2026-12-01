@@ -83,10 +83,10 @@ func (c *sharedCore) backup(dest string, pageIdentical bool) error {
 				codec = paging.codec()
 			}
 			if codec != nil {
-				// The copy takes the file's selected key-block copy, as the page-identical form does: a
+				// The copy takes the owner's held key-block copy, as the page-identical form does: a
 				// page client's codec still holds the copy it unlocked from, which a credential change
 				// since has replaced.
-				block, err := currentKeyBlock(paging)
+				block, err := c.backupKeyBlock(paging)
 				if err != nil {
 					c.deregisterPin(gen, v)
 					return err
@@ -106,9 +106,15 @@ func (c *sharedCore) backup(dest string, pageIdentical bool) error {
 	}
 }
 
-// currentKeyBlock is the selected copy of the key-block pair the file holds now (pages 2 and 3, read
-// through the service for a page client; encrypted.md §5).
-func currentKeyBlock(paging *sharedPaging) ([]byte, error) {
+// backupKeyBlock is the key-block copy a backup writes to both pages of the copy (encrypted.md §13):
+// the owner's held copy. An owner takes it from its own codec and never from pages 2 and 3, whose
+// unkeyed CRC cannot tell a credential change's copy from one altered at rest (encrypted.md §5); a
+// page client reads the two pages through the service, which answers with the owner's held copy, and
+// selects.
+func (c *sharedCore) backupKeyBlock(paging *sharedPaging) ([]byte, error) {
+	if c.pageClient() == nil {
+		return append([]byte(nil), paging.codec().selectedKeyBlock()...), nil
+	}
 	var block []byte
 	err := paging.withPager(func(p *pager) error {
 		page2, err := p.readBlock(2)
@@ -276,16 +282,11 @@ func (c *sharedCore) writePageIdentical(paging *sharedPaging, mt meta, pages []u
 			}
 		}
 	}
-	// An encrypted copy holds the key block at pages 2 and 3, which no pointer reaches: the file's
-	// selected copy, written to both, so the pair is complete at one generation even while a credential
-	// change runs (encrypted.md §13). A page client reads the pages through the service; selection
-	// already tolerates a change in progress, which never leaves both copies invalid.
+	// An encrypted copy holds the key block at pages 2 and 3, which no pointer reaches: the owner's
+	// held copy, written to both, so the pair is complete at one generation even while a credential
+	// change runs (encrypted.md §13).
 	if encrypted {
-		pair, err := read([]uint32{2, 3})
-		if err != nil {
-			return err
-		}
-		block, err := selectKeyBlock(pair[0], pair[1])
+		block, err := c.backupKeyBlock(paging)
 		if err != nil {
 			return err
 		}
@@ -327,7 +328,7 @@ func (c *sharedCore) writePageIdentical(paging *sharedPaging, mt meta, pages []u
 // writeBackupFile writes dest the way create writes a new database (api.md §2.1): a sibling temp file,
 // filled and synced, renamed into place, and the directory synced. A failure removes the temp file.
 func writeBackupFile(files fileHost, dest string, noSync bool, fill func(writeAt func(off int64, p []byte) error) error) error {
-	tmp := dest + ".jedtmp"
+	tmp := dest + tempSuffix
 	if err := files.writeFile(tmp, "", noSync, fill); err != nil {
 		files.remove(tmp)
 		return err

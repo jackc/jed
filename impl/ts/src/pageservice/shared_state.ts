@@ -99,7 +99,9 @@ const FLOOR_SLOT = 12;
 const PENDING_COUNT = 13;
 // KEY_STATE is whether the database is encrypted (spec/fileformat/encrypted.md §14): 1 when KEY holds
 // its data key, which the worker checks and reseals a client commit's meta with, and opens free-list
-// pages with. The engine thread sets it at start and after a rekey.
+// pages with, and KEY_BLOCK the owner's held key-block copy, which the worker answers a read of page 2
+// or 3 with (§5). The engine thread sets both at start and after a compaction or rekey, and the key
+// block again when a credential change is acknowledged.
 const KEY_STATE = 14;
 const BATCH_LOCK = 15;
 const BATCH_GENERATION = 16;
@@ -144,7 +146,11 @@ const META_OFFSET = ARENA_OFFSET + WINDOW_ARENA * 4;
 const RESOLUTION_OFFSET = META_OFFSET + META_MAX;
 const KEY_OFFSET = RESOLUTION_OFFSET + PS_RESOLUTION_WINDOW_COMMITS * 16;
 const KEY_LEN = 32;
-const PENDING_DIGEST_OFFSET = KEY_OFFSET + KEY_LEN;
+// The owner's held key-block copy (spec/fileformat/encrypted.md §5), beside the data key: KEY_BLOCK_LEN
+// is crypto.ts's (128; kept here so this module imports no cryptography).
+const KEY_BLOCK_OFFSET = KEY_OFFSET + KEY_LEN;
+const KEY_BLOCK_LEN = 128;
+const PENDING_DIGEST_OFFSET = KEY_BLOCK_OFFSET + KEY_BLOCK_LEN;
 const PENDING_INDEX_OFFSET = PENDING_DIGEST_OFFSET + PENDING_SLOTS * 8;
 const TOTAL_BYTES = PENDING_INDEX_OFFSET + PENDING_SLOTS * 4;
 
@@ -525,15 +531,18 @@ export class ServiceState {
     this.big[ENGINE_OLDEST] = -1n;
   }
 
-  // setKeyLocked records the database's data key (null: plaintext) for the worker
-  // (spec/fileformat/encrypted.md §14).
-  setKeyLocked(dek: Uint8Array | null): void {
+  // setKeyLocked records the database's data key and the owner's held key-block copy (both null:
+  // plaintext) for the worker (spec/fileformat/encrypted.md §5, §14).
+  setKeyLocked(dek: Uint8Array | null, keyBlock: Uint8Array | null): void {
     const key = new Uint8Array(this.buffer, KEY_OFFSET, KEY_LEN);
-    if (dek === null) {
+    const block = new Uint8Array(this.buffer, KEY_BLOCK_OFFSET, KEY_BLOCK_LEN);
+    if (dek === null || keyBlock === null) {
       key.fill(0);
+      block.fill(0);
       this.header[KEY_STATE] = 0;
     } else {
       key.set(dek);
+      block.set(keyBlock.subarray(0, KEY_BLOCK_LEN));
       this.header[KEY_STATE] = 1;
     }
   }
@@ -542,6 +551,25 @@ export class ServiceState {
   keyLocked(): Uint8Array | null {
     if (this.header[KEY_STATE] === 0) return null;
     return new Uint8Array(this.buffer, KEY_OFFSET, KEY_LEN).slice();
+  }
+
+  // setKeyBlockLocked replaces the held key-block copy of an encrypted database: a credential change
+  // was acknowledged (both pages written, spec/fileformat/encrypted.md §5).
+  setKeyBlockLocked(keyBlock: Uint8Array): void {
+    if (this.header[KEY_STATE] === 0) return;
+    new Uint8Array(this.buffer, KEY_BLOCK_OFFSET, KEY_BLOCK_LEN).set(
+      keyBlock.subarray(0, KEY_BLOCK_LEN),
+    );
+  }
+
+  // keyBlockPageLocked is the owner's held key-block copy as a whole page of pageSize bytes (the copy,
+  // then zeros), or null for a plaintext database: what a client's read of page 2 or 3 is answered
+  // with (spec/fileformat/encrypted.md §5, §14).
+  keyBlockPageLocked(pageSize: number): Uint8Array | null {
+    if (this.header[KEY_STATE] === 0) return null;
+    const page = new Uint8Array(pageSize);
+    page.set(new Uint8Array(this.buffer, KEY_BLOCK_OFFSET, KEY_BLOCK_LEN), 0);
+    return page;
   }
 
   // metaLocked copies the committed meta page.

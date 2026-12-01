@@ -57,6 +57,28 @@ type Contents = {
 // seeds a key.
 type KeyEntropy = { kind: "os" } | { kind: "insecureSeeded"; seed: bigint };
 
+// setKeyEntropy writes a builder's key-entropy source. EnvironmentBuilder assigns it from a static
+// block, so only this module can reach the builder's private contents and the builder itself has no
+// method for it (see insecureSeededKeyEntropy).
+let setKeyEntropy: (builder: EnvironmentBuilder, source: KeyEntropy) => void;
+
+// insecureSeededKeyEntropy makes builder's environments draw encrypted databases' key material and
+// nonces from an INSECURE splitmix64 stream seeded with seed instead of the OS CSPRNG
+// (spec/fileformat/encrypted.md §8): each database opened through the environment starts its own
+// stream from seed, so every core writes byte-identical encrypted files.
+//
+// Deliberately a function of this module and not a builder method, and exported by no package entry
+// point (src/lib.ts does not re-export it): the keys are predictable, and because the stream restarts
+// at every open, a second open of one file repeats nonces under one key. Only this repository's
+// tests, goldens and simulator import it, by path.
+export function insecureSeededKeyEntropy(
+  builder: EnvironmentBuilder,
+  seed: bigint,
+): EnvironmentBuilder {
+  setKeyEntropy(builder, { kind: "insecureSeeded", seed });
+  return builder;
+}
+
 function emptyContents(): Contents {
   return {
     collations: new Map(),
@@ -219,6 +241,12 @@ export class EnvironmentBuilder {
     this.contents = contents ?? emptyContents();
   }
 
+  static {
+    setKeyEntropy = (builder, source) => {
+      builder.contents.keyEntropy = source;
+    };
+  }
+
   // loadUnicodeData loads a JUCD Unicode-data bundle (spec/design/collation.md §4/§9): parse the
   // bundle, merge the root + each per-locale delta (§5.1), add every collation by name, and keep the
   // property/casing section (§16). FIRST-WINS — a collation name already present is NOT replaced, and
@@ -263,15 +291,6 @@ export class EnvironmentBuilder {
   // clockSource installs the clock source (default: wallClock()).
   clockSource(source: ClockSource): this {
     this.contents.clock = source;
-    return this;
-  }
-
-  // insecureSeededKeyEntropy draws encrypted databases' key material and nonces from an INSECURE
-  // splitmix64 stream seeded with seed instead of the OS CSPRNG (spec/fileformat/encrypted.md §8):
-  // each database opened through the environment starts its own stream from seed, so every core writes
-  // byte-identical encrypted files. For tests and fixtures only — the keys are predictable.
-  insecureSeededKeyEntropy(seed: bigint): this {
-    this.contents.keyEntropy = { kind: "insecureSeeded", seed };
     return this;
   }
 

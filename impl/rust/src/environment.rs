@@ -60,11 +60,13 @@ struct Contents {
 }
 
 /// Where an encrypted database draws its key material and nonces (spec/fileformat/encrypted.md §8):
-/// the OS CSPRNG, or — for tests and the goldens only — an explicitly insecure seeded stream. Separate
-/// from the SQL random source, so seeding `uuidv4` never seeds a key.
+/// the OS CSPRNG, or — in this crate's tests and the simulator only — an explicitly insecure seeded
+/// stream. Separate from the SQL random source, so seeding `uuidv4` never seeds a key. The seeded
+/// variant does not exist in an ordinary build.
 #[derive(Clone, Copy, Debug)]
 enum KeyEntropy {
     Os,
+    #[cfg(any(test, feature = "sim"))]
     InsecureSeeded(u64),
 }
 
@@ -158,8 +160,13 @@ impl EnvironmentBuilder {
     /// Draw encrypted databases' key material and nonces from an **insecure** splitmix64 stream
     /// seeded with `seed` instead of the OS CSPRNG (spec/fileformat/encrypted.md §8): each database
     /// opened through the environment starts its own stream from `seed`, so every core writes
-    /// byte-identical encrypted files. For tests and fixtures only — the keys are predictable.
-    pub fn insecure_seeded_key_entropy(mut self, seed: u64) -> Self {
+    /// byte-identical encrypted files.
+    ///
+    /// Compiled only into this crate's tests and the `sim` feature, and never public: the keys are
+    /// predictable, and because the stream restarts at every open, a second open of one file repeats
+    /// nonces under one key. No embedding API reaches it.
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn insecure_seeded_key_entropy(mut self, seed: u64) -> Self {
         self.contents.key_entropy = KeyEntropy::InsecureSeeded(seed);
         self
     }
@@ -305,6 +312,7 @@ impl Environment {
     pub(crate) fn key_stream(&self) -> Arc<dyn RandomSource> {
         match self.0.key_entropy {
             KeyEntropy::Os => crate::seam::os_random_source(),
+            #[cfg(any(test, feature = "sim"))]
             KeyEntropy::InsecureSeeded(seed) => crate::seam::seeded_random_source(seed),
         }
     }

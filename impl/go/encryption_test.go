@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -25,7 +26,7 @@ func encKey() *Credential { return KeyCredential(filledKey(0x4A)) }
 
 func encSeededEnv() *Environment {
 	b := NewEnvironmentBuilder()
-	b.SetInsecureSeededKeyEntropy(0x4A454442)
+	b.setInsecureSeededKeyEntropy(0x4A454442)
 	return b.Build()
 }
 
@@ -445,6 +446,102 @@ func TestEncryptedDatabaseBacksUpInBothForms(t *testing.T) {
 	defer cdb.Close()
 	if got := fmt.Sprint(encRows(t, cdb, encSummary)); got != before {
 		t.Fatalf("changed copy %s, want %s", got, before)
+	}
+}
+
+// The insecure seeded key-entropy hook (encrypted.md §8) makes keys predictable and repeats nonces
+// across opens, so it is no part of the embedding API: neither the builder nor the environment has an
+// exported method that installs or reveals it.
+func TestSeededKeyEntropyIsNotExported(t *testing.T) {
+	for _, typ := range []reflect.Type{reflect.TypeOf(&EnvironmentBuilder{}), reflect.TypeOf(&Environment{})} {
+		for i := 0; i < typ.NumMethod(); i++ {
+			name := strings.ToLower(typ.Method(i).Name)
+			if strings.Contains(name, "insecure") || strings.Contains(name, "keyentropy") || strings.Contains(name, "keyseed") {
+				t.Errorf("%s exports %s", typ, typ.Method(i).Name)
+			}
+		}
+	}
+}
+
+// A key block altered at rest under a running owner reaches neither backup form nor the compacted
+// file: wherever the owner needs the key block it writes the copy it holds, never the bytes at pages 2
+// and 3, whose CRC is unkeyed (spec/fileformat/encrypted.md §5). The next open of the altered file is
+// what meets it.
+func TestEncryptedOwnerNeverCopiesAKeyBlockAlteredAtRest(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "enc_planted.jed")
+	db := encCreate(t, path, encKey())
+	defer db.Close()
+	encPopulate(t, db)
+	before := fmt.Sprint(encRows(t, db, encSummary))
+	held, _ := encKeyPages(t, path)
+	// A copy at the next generation with a valid CRC: selection prefers it and nothing unwraps it
+	// (the generation is in the wrap's associated data).
+	planted := append([]byte(nil), held...)
+	binary.BigEndian.PutUint64(planted[8:], keyBlockGeneration(held)+1)
+	binary.BigEndian.PutUint32(planted[124:], crc32IEEE(planted[:124]))
+	if _, _, ok := parseKeyBlock(planted); !ok {
+		t.Fatal("the planted copy is not a valid key block")
+	}
+	plant := func() {
+		t.Helper()
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		for _, page := range []int64{2, 3} {
+			if _, err := f.WriteAt(planted, page*encPage); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	plant()
+	for _, form := range []struct {
+		name          string
+		pageIdentical bool
+	}{{"pages", true}, {"compact", false}} {
+		dest := filepath.Join(dir, "enc_planted_"+form.name+".jed")
+		if err := backupForTesting(db, dest, form.pageIdentical); err != nil {
+			t.Fatalf("%s: %v", form.name, err)
+		}
+		page2, page3 := encKeyPages(t, dest)
+		if !bytes.Equal(page2, held) || !bytes.Equal(page3, held) {
+			t.Fatalf("%s: the copy does not carry the owner's held key block", form.name)
+		}
+		cdb := encMustOpen(t, dest, encKey())
+		if got := fmt.Sprint(encRows(t, cdb, encSummary)); got != before {
+			t.Fatalf("%s: copy %s, want %s", form.name, got, before)
+		}
+		_ = cdb.Close()
+	}
+	// The altered file itself: a fresh open selects the planted copy and cannot unwrap it.
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	altered := filepath.Join(dir, "enc_planted_as_found.jed")
+	if err := os.WriteFile(altered, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if c := encOpenCode(altered, encKey()); c != "28P01" {
+		t.Fatalf("the altered file opened: %q", c)
+	}
+	// Compaction writes the held copy to both pages of the new file, so the file opens again.
+	if err := db.Compact(context.Background(), "main"); err != nil {
+		t.Fatal(err)
+	}
+	if page2, page3 := encKeyPages(t, path); !bytes.Equal(page2, held) || !bytes.Equal(page3, held) {
+		t.Fatal("compaction did not write the held key block")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rdb := encMustOpen(t, path, encKey())
+	defer rdb.Close()
+	if got := fmt.Sprint(encRows(t, rdb, encSummary)); got != before {
+		t.Fatalf("after compaction %s, want %s", got, before)
 	}
 }
 

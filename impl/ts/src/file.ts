@@ -9,9 +9,8 @@ import "./crc32_node.ts";
 import "./crypto_node.ts";
 
 import {
-  chmodSync,
   closeSync,
-  existsSync,
+  fchmodSync,
   fsyncSync,
   openSync,
   realpathSync,
@@ -419,6 +418,9 @@ export function* openViaSteps(
     db.path = path;
     db.persistHook = persistImpl; // autocommit each later write (transactions.md §4.1)
     db.readOnly = readOnly;
+    // A writable open removes the temp file a crashed rewrite left (api.md §2.6), whichever key opened
+    // the file, and before the key-block repair writes anything.
+    if (!readOnly) removeStaleTemp(files, path);
     if (!readOnly && held === null) yield* repairKeyBlockSteps(db);
     db.storageBudget.limit = opts.maxStorageBytes ?? 0n;
     setDurability(db, durabilityOptions(opts));
@@ -594,7 +596,7 @@ export function compactFile(
   const noSync = old.skipsSync();
   // Rename over the real file, never over a symlink naming it (the symlink keeps pointing at it).
   const real = files.realPath(path);
-  const tmp = real + ".jedtmp";
+  const tmp = real + TEMP_SUFFIX;
   // An encrypted file keeps its data key and key block; every page is resealed under fresh nonces
   // (spec/design/encryption.md §5). A rekey writes under its target codec instead.
   const codec = rekey === undefined ? old.codec() : rekey.codec;
@@ -681,8 +683,21 @@ export const osFiles: FileHost = {
     fill: (writeAt: WriteAt) => void,
   ): void {
     try {
-      const fd = openSync(path, "w");
+      // The image may be a database in plaintext, so the file it lands in is one this call made: a
+      // leftover (or planted) file or symlink at the name is removed, and the exclusive create (O_EXCL)
+      // then refuses to create through anything that appears in its place. Creating with the final
+      // permission bits, where truncating an existing file would keep that file's, means the image is
+      // never readable by more users than the database it replaces.
       try {
+        unlinkSync(path);
+      } catch (e) {
+        if (errnoCode(e) !== "ENOENT") throw e;
+      }
+      const perm = modeFrom === "" ? 0o666 : statSync(modeFrom).mode & 0o777;
+      const fd = openSync(path, "wx+", perm);
+      try {
+        // The umask may have cleared bits the source file has.
+        if (modeFrom !== "") fchmodSync(fd, perm);
         fill((offset, bytes) => {
           let done = 0;
           while (done < bytes.length) {
@@ -691,7 +706,6 @@ export const osFiles: FileHost = {
             done += count;
           }
         });
-        if (modeFrom !== "") chmodSync(path, statSync(modeFrom).mode & 0o7777);
         if (!noSync) fsyncSync(fd);
       } finally {
         closeSync(fd);
@@ -752,10 +766,12 @@ registerDirectorySync((host, path) => {
 });
 
 function removeQuietly(path: string): void {
+  // Unlinked without a prior existence check: that check follows symlinks, so it would leave a
+  // dangling link at the name in place.
   try {
-    if (existsSync(path)) unlinkSync(path);
+    unlinkSync(path);
   } catch {
-    // best-effort cleanup
+    // best-effort cleanup (the file may not exist)
   }
 }
 
@@ -990,12 +1006,32 @@ export function close(db: Engine): void {
   }
 }
 
+// TEMP_SUFFIX names the sibling temp file create, host compaction, rekey and a backup write their
+// image to before renaming it into place (spec/design/api.md §3).
+export const TEMP_SUFFIX = ".jedtmp";
+
+// removeStaleTemp removes the temp file a crashed create, compaction or rekey left beside the
+// database at path (spec/design/api.md §2.6). A crashed decrypt's holds the whole database in
+// plaintext beside a file that is still encrypted, so a writable open does not leave it there. Only
+// the process that owns the file opens it this way, and only that process rewrites it, so no rewrite
+// is in progress. Best effort, like every other cleanup: the removal becomes durable with the
+// directory's next barrier.
+export function removeStaleTemp(files: FileHost, path: string): void {
+  let real: string;
+  try {
+    real = files.realPath(path);
+  } catch {
+    return;
+  }
+  files.remove(real + TEMP_SUFFIX);
+}
+
 // writeAtomic writes bytes to path crash-safely through the file host files (spec/design/api.md §3):
 // a sibling temp file, fsync, atomic rename over the target, then a best-effort directory fsync so the
 // rename is durable. Under noSync (fsync=off) the two fsyncs are skipped — the write + rename still
 // happen, but the bytes are only in the OS page cache (dev/testing; no durability on an OS crash).
 function writeAtomic(files: FileHost, path: string, bytes: Uint8Array, noSync: boolean): void {
-  const tmp = path + ".jedtmp";
+  const tmp = path + TEMP_SUFFIX;
   try {
     files.writeFile(tmp, "", noSync, (writeAt) => writeAt(0, bytes));
   } catch (e) {

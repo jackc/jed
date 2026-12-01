@@ -460,3 +460,126 @@ func TestCompactionKeepsSymlinksAndPermissionBits(t *testing.T) {
 		t.Fatalf("count = %d, want 100", got)
 	}
 }
+
+// The temp file an image is written to (api.md §3) may hold a database in plaintext, so it has the
+// database's permission bits before the first byte is written, whatever the umask and whatever was at
+// its name: a leftover file's bits are not inherited, and a symlink there is replaced, not followed.
+func TestTheTempFileIsCreatedFreshWithTheDatabasesPermissionBits(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks and unix permission bits")
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.jed")
+	if err := os.WriteFile(source, []byte("database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fill := func(tmp string) func(writeAt func(off int64, p []byte) error) error {
+		return func(writeAt func(off int64, p []byte) error) error {
+			info, err := os.Lstat(tmp)
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+				t.Errorf("while filling, the temp file is %v, want a regular file with mode 600", info.Mode())
+			}
+			return writeAt(0, []byte("image"))
+		}
+	}
+
+	// A leftover temp file, readable by everyone.
+	leftover := filepath.Join(dir, "leftover.jedtmp")
+	if err := os.WriteFile(leftover, []byte("old"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(leftover, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := osFiles.writeFile(leftover, source, true, fill(leftover)); err != nil {
+		t.Fatal(err)
+	}
+
+	// A symlink at the temp file's name, naming someone else's file.
+	victim := filepath.Join(dir, "victim")
+	if err := os.WriteFile(victim, []byte("victim"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	planted := filepath.Join(dir, "planted.jedtmp")
+	if err := os.Symlink(victim, planted); err != nil {
+		t.Fatal(err)
+	}
+	if err := osFiles.writeFile(planted, source, true, fill(planted)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(victim); err != nil || string(got) != "victim" {
+		t.Fatalf("the symlink's target was written through: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(planted); err != nil || string(got) != "image" {
+		t.Fatalf("temp file = %q, %v", got, err)
+	}
+}
+
+// A crash between writing the temp file and renaming it leaves the temp file (api.md §2.6); a crashed
+// decrypt's is the whole database in plaintext. A writable open removes it. A read-only open, which
+// writes nothing, leaves it.
+func TestAWritableOpenRemovesAStaleTempFile(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "stale.jed")
+	link := filepath.Join(dir, "stale-link.jed")
+	db := createCompactFile(t, path)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stale := path + ".jedtmp"
+	plant := func() {
+		t.Helper()
+		if err := os.WriteFile(stale, []byte("a crashed rewrite's image"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exists := func() bool {
+		_, err := os.Lstat(stale)
+		return err == nil
+	}
+
+	plant()
+	ro, err := Open(path, OpenOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ro.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("a read-only open removed the temp file")
+	}
+
+	db, err = Open(path, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exists() {
+		t.Fatal("a writable open left the stale temp file")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Opened through a symlink, the temp file is the one beside the real file.
+	if runtime.GOOS == "windows" {
+		return
+	}
+	if err := os.Symlink(path, link); err != nil {
+		t.Fatal(err)
+	}
+	plant()
+	db, err = Open(link, OpenOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if exists() {
+		t.Fatal("an open through a symlink left the stale temp file")
+	}
+}

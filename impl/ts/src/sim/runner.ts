@@ -22,7 +22,13 @@ import {
   unlockCodec,
 } from "../crypto.ts";
 import { runSync } from "../execution.ts";
-import { close as closeEngine, createVia, openServiceWith, repairKeyBlockSteps } from "../file.ts";
+import {
+  close as closeEngine,
+  createVia,
+  openServiceWith,
+  removeStaleTemp,
+  repairKeyBlockSteps,
+} from "../file.ts";
 import { backupForTesting } from "../backup.ts";
 import {
   adoptHeldCodecSteps,
@@ -38,7 +44,7 @@ import { readFreeListChain } from "../pageservice/delta.ts";
 import { ServiceHandoff } from "../pageservice/handoff.ts";
 import { cacheBudget, DEFAULT_CACHE_BYTES, SharedPaging } from "../paging.ts";
 import { persistImpl, setDurability } from "../persist.ts";
-import { Environment } from "../environment.ts";
+import { Environment, insecureSeededKeyEntropy } from "../environment.ts";
 import { type ClockSource, osRandomSource, type RandomSource, SeededRandom } from "../seam.ts";
 import { attachFile, Database, type Session } from "../shared.ts";
 import { CheckError, checkImage, checkLive as checkLiveDatabase, pointerKinds } from "./check.ts";
@@ -682,12 +688,10 @@ export class SimRunner {
   // an owner and its client, or one process before and after a crash — would draw the same data keys
   // and nonces, which the CSPRNG it models never does (encryption.md §3).
   private newEnv(pid: number): Environment {
-    let env = Environment.builder().randomSource(this.random).clockSource(this.clockSource);
+    const env = Environment.builder().randomSource(this.random).clockSource(this.clockSource);
     if (this.encrypted) {
       // Seeded so the cores' images stay byte-identical (encrypted.md §8).
-      env = env.insecureSeededKeyEntropy(
-        decide(this.seed, LANE_KEY_SEED, this.opens, BigInt(pid), 0n),
-      );
+      insecureSeededKeyEntropy(env, decide(this.seed, LANE_KEY_SEED, this.opens, BigInt(pid), 0n));
     }
     this.opens++;
     return env.build();
@@ -1018,6 +1022,8 @@ export class SimRunner {
       throw err;
     }
     e.path = MAIN_FILE; // marks the engine durable; the simulated filesystem is its only storage
+    // A writable open removes the temp file a crashed rewrite left (api.md §2.6), as openVia does.
+    removeStaleTemp(this.fs, MAIN_FILE);
     // A writable open finishes a credential change a crash interrupted (encrypted.md §5).
     if (held === null) runSync(repairKeyBlockSteps(e));
     // Create, compaction, and attachments go through the simulated filesystem.

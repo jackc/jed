@@ -602,7 +602,13 @@ the storage is swapped), compaction serializes the committed snapshot at **`txid
 image and installs it:
 
 - **File:** the image is streamed page by page to the sibling temp file `<path>.jedtmp` (the same
-  name `create` uses), given the old file's permission bits, and synced. The old file handle is
+  name `create` uses) and synced. **The temp file is made by this call and has the old file's
+  permission bits before a byte of the image is written**: whatever is at the name is removed first,
+  the file is created exclusively (so never through a symlink, and never by truncating a file whose
+  owner and bits something else chose), and the bits are set on the empty file. An image is the whole
+  database, in plaintext when a rekey decrypts, so it is never readable by more users than the file
+  it replaces. `create` and a backup make their temp file the same way, with the platform's default
+  bits for a new file. The old file handle is
   closed, the temp file is atomically renamed over the database path, and the directory is synced
   (the `create` recipe, §3). The pager then reopens the new file with a cold buffer pool of the
   same `cache_bytes` budget. `path` is resolved through symlinks first, so a symlinked database
@@ -619,7 +625,13 @@ half-empty leaves. Prepared statements stay valid and replan lazily. Compaction 
 it is not metered and no session's cost or memory account is charged.
 
 **Crash safety.** Until the rename, the old file is intact and is what a crash leaves; a crash may
-also leave a stale `<path>.jedtmp`, which `open` ignores and the next compaction overwrites. After
+also leave a stale `<path>.jedtmp`. **A writable open removes it** (the file beside the database's
+real path), before it writes anything else; a read-only open, which writes nothing, leaves it, and
+the next rewrite replaces it. Only the process that owns the file opens it this way, and only that
+process rewrites it, so no rewrite is in progress when the temp file is removed. The removal is best
+effort and becomes durable with the directory's next sync. It matters most after a crashed decrypt,
+whose temp file is the database in plaintext beside a file that is still encrypted
+([encrypted.md](../fileformat/encrypted.md) §12). After
 the rename the new file is complete, and once the directory sync completes its entry is durable too
 (with `skip_fsync`, only across a process crash — §2.1). A process that dies between the rename and
 the directory sync leaves the new file in place but its entry unsynced, so the first durable commit
@@ -1739,6 +1751,6 @@ and a page size of at least 1024 (`0A000`). Under the page service only the owne
 connected meanwhile fails `28P04` at its next transaction. Other errors match `change_credential`,
 and a page client's `change_credential` is `55000`. Copies of the
 file made before still open with their old credential: rotation protects the file from here on. The environment's
-key-entropy source draws the key material and nonces — the OS CSPRNG, or for tests only an
-insecure seeded stream (`insecure_seeded_key_entropy(seed)` and its Go/TS equivalents) under
-which every core writes identical bytes.
+key-entropy source draws the key material and nonces: the OS CSPRNG. The insecure seeded stream
+under which every core writes identical bytes is repository tooling, not part of this API
+(encrypted.md §8).

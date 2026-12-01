@@ -317,3 +317,93 @@ fn compaction_keeps_symlinks_and_permission_bits() {
     );
     db.close().unwrap();
 }
+
+/// The temp file an image is written to (api.md §3) may hold a database in plaintext, so it has the
+/// database's permission bits before the first byte is written, whatever the umask and whatever was
+/// at its name: a leftover file's bits are not inherited, and a symlink there is replaced, not
+/// followed.
+#[cfg(unix)]
+#[test]
+fn the_temp_file_is_created_fresh_with_the_databases_permission_bits() {
+    use crate::filehost::{FileHost, OsFileHost};
+    use std::os::unix::fs::PermissionsExt;
+
+    let source = tmp("temp-mode-source.jed");
+    std::fs::write(&source, b"database").unwrap();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let write = |tmp: &Path| {
+        OsFileHost
+            .write_file(tmp, Some(&source), true, &mut |write_at| {
+                let info = std::fs::symlink_metadata(tmp).unwrap();
+                assert!(
+                    info.file_type().is_file() && info.permissions().mode() & 0o777 == 0o600,
+                    "while filling, the temp file is {:o}, want a regular file with mode 600",
+                    info.permissions().mode()
+                );
+                write_at(0, b"image")
+            })
+            .unwrap();
+    };
+
+    // A leftover temp file, readable by everyone.
+    let leftover = tmp("temp-mode-leftover.jedtmp");
+    std::fs::write(&leftover, b"old").unwrap();
+    std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o666)).unwrap();
+    write(&leftover);
+    assert_eq!(std::fs::read(&leftover).unwrap(), b"image");
+
+    // A symlink at the temp file's name, naming someone else's file.
+    let victim = tmp("temp-mode-victim");
+    std::fs::write(&victim, b"victim").unwrap();
+    let planted = tmp("temp-mode-planted.jedtmp");
+    std::os::unix::fs::symlink(&victim, &planted).unwrap();
+    write(&planted);
+    assert_eq!(
+        std::fs::read(&victim).unwrap(),
+        b"victim",
+        "the symlink's target was written through"
+    );
+    assert_eq!(std::fs::read(&planted).unwrap(), b"image");
+}
+
+/// A crash between writing the temp file and renaming it leaves the temp file (api.md §2.6); a
+/// crashed decrypt's is the whole database in plaintext. A writable open removes it. A read-only
+/// open, which writes nothing, leaves it.
+#[test]
+fn a_writable_open_removes_a_stale_temp_file() {
+    let path = tmp("stale.jed");
+    let stale = sibling(&path, ".jedtmp");
+    create_file(&path).close().unwrap();
+    let plant = || std::fs::write(&stale, b"a crashed rewrite's image").unwrap();
+    let exists = || std::fs::symlink_metadata(&stale).is_ok();
+
+    plant();
+    let ro = Database::open_with_options(
+        &path,
+        OpenOptions {
+            read_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    ro.close().unwrap();
+    assert!(exists(), "a read-only open removed the temp file");
+
+    let db = Database::open(&path).unwrap();
+    assert!(!exists(), "a writable open left the stale temp file");
+    db.close().unwrap();
+
+    // Opened through a symlink, the temp file is the one beside the real file.
+    #[cfg(unix)]
+    {
+        let link = tmp("stale-link.jed");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        plant();
+        let db = Database::open(&link).unwrap();
+        assert!(
+            !exists(),
+            "an open through a symlink left the stale temp file"
+        );
+        db.close().unwrap();
+    }
+}

@@ -7,7 +7,7 @@
 > here changes, update encryption.md and [CLAUDE.md](../../CLAUDE.md) §9 in the same change.
 
 An encrypted file is the same page-structured copy-on-write B+tree as a plaintext file, at the same
-`format_version` (51). A meta slot whose `suite` byte is `0` describes a plaintext file and every other
+`format_version`, whatever that version is. A meta slot whose `suite` byte is `0` describes a plaintext file and every other
 byte rule of format.md applies unchanged; a reader that predates this variant rejects a nonzero
 `suite` as a nonzero reserved field (`XX001`), so no version bump was needed.
 
@@ -158,6 +158,17 @@ never falls back to the other.
 A key block is written only by `create`, by compaction (which copies the selected copy to both pages
 of the new file), and by a credential change.
 
+**The held copy.** A process keeps the copy it selected: the one it unwrapped at unlock, or adopted
+when it opened with a held data key (§14). A credential change replaces it once both pages are
+written, which is when the change is acknowledged. A key block's CRC is unkeyed, so a process that
+holds only the data key cannot tell a copy written by a credential change from one altered at rest.
+The owner is the only writer of the key block, so its held copy is the authority while it runs:
+**wherever an owner needs the key block it uses its held copy, never the bytes at pages 2 and 3** —
+compaction, a backup (§13), and a page client's read of those pages (§14). A copy altered at rest
+under a running owner therefore reaches no backup, no compacted file and no client; the next open of
+the file meets it (`28P01` or `XX001`). The owner does not look for the alteration (the
+`encrypted_key_block_planted` process scenario).
+
 **Changing the credential** rewraps the same DEK; no other page is written. The new copy has
 `generation` one greater than the selected copy, the new credential's `kdf` and parameters, and a fresh
 `kdf_salt` and `wrap_nonce`. The writer, holding the writer gate and the file:
@@ -243,6 +254,16 @@ one more draw — so each draw of `n` bytes consumes `ceil(n / 8)` words, and th
 two). Under the seeded source every core writes byte-identical encrypted files for the same
 history. A commit that fails after it began sealing may have drawn an unspecified number of nonces.
 
+**The seeded source is not an embedding API.** Its keys are predictable, and because every opening
+starts the stream again from the seed, two openings of one file under one seed seal different pages
+with the same nonce under the same data key, which gives up both confidentiality and authenticity.
+A fixture is written in one opening, and the simulator gives every opening a seed of its own
+(simulation-testing.md, decision lane 14), so neither repeats a nonce. A host has no such discipline to
+rely on, so no core offers the hook to one: in Go it is an unexported method of the package, in Rust
+a crate-private method compiled only into the crate's tests and the `sim` feature, and in TS a
+function of `src/environment.ts` that the builder does not carry and no package entry point exports.
+Each core tests that its public surface does not reach it where the language cannot guarantee it.
+
 ## 9. Credentials and errors
 
 The credential is a `create` / `open` / `attach` argument — a passphrase or a 32-byte host key — never a
@@ -257,7 +278,8 @@ setting, so it reaches no SQL surface or error message.
 | In-memory database with a credential | `55000 object_not_in_prerequisite_state` |
 | `create` with a credential and `page_size < 1024` | `0A000` |
 
-(`28P04 stale_key` is registered for the page-service follow-on and not yet raised.)
+(`28P04 stale_key` is raised under the page service, §14: a connected client whose held data key no
+longer authenticates the file reopens with the credential.)
 
 ## 10. Not yet built (fail closed)
 
@@ -321,6 +343,19 @@ at least 1024 (`0A000`). A rekey keeps compaction's rules: it never waits (`5500
 write transaction or another process), and it starts a new key lineage, so earlier copies of the file
 still open with their old credential.
 
+**The temp file of a decrypt is plaintext.** A rekey writes its image to `<path>.jedtmp` as compaction
+does, and a decrypt's image is the database unsealed. The file host creates that file fresh, with the
+database's permission bits before the first byte (api.md §2.6), so nobody who could not read the
+encrypted file can read it. A process that dies before the rename leaves the encrypted database
+intact and the plaintext temp file beside it; the next writable open removes the temp file. Removing
+a file does not erase its blocks: a decrypt, finished or crashed, leaves plaintext on the medium, as
+its result does. A decrypt that fails without a crash removes its temp file itself.
+
+**Encrypting does not erase the plaintext it replaces.** The rename frees the old file's blocks; the
+filesystem may keep them for any length of time, and a copy-on-write or snapshotting filesystem keeps
+them on purpose. A file that has been stored in plaintext is protected from the rekey on, not before
+(encryption.md §1, §5).
+
 ## 13. Backups
 
 Both backup forms of page-service.md §9 work on an encrypted database, from its owner or a page client
@@ -328,14 +363,17 @@ Both backup forms of page-service.md §9 work on an encrypted database, from its
 
 - **Page-identical**: the walk follows every chain through its bound pointers, so chain pages and
   interior nodes are authenticated as they are read; every copied page keeps its stored (ciphertext)
-  bytes at its index. Pages 2 and 3 both receive the database's **selected key-block copy** — the one a
+  bytes at its index. Pages 2 and 3 both receive the owner's **held key-block copy** (§5) — the one a
   credential change replaces only after writing both pages — so the copy holds a complete pair at one
   generation even while a change runs. Both meta slots carry the bootstrap meta of the pinned version
   (its root and free-list tags at 64 and 80), each sealed for its own slot index.
-- **Compacted**: the from-scratch image at `txid + 1` under the same DEK and the database's selected
-  key-block copy (read from pages 2 and 3, as for the page-identical form, so a page client that
-  unlocked before a credential change copies the current pair), every page resealed with fresh nonces
-  from the database's key-entropy stream, as compaction does.
+- **Compacted**: the from-scratch image at `txid + 1` under the same DEK and the owner's held
+  key-block copy, as for the page-identical form, every page resealed with fresh nonces from the
+  database's key-entropy stream, as compaction does.
+
+An owner takes the held copy from its own codec. A page client reads pages 2 and 3 through the
+service, which answers with the owner's held copy (§14), and selects by §5 — so a client that
+unlocked before a credential change copies the current pair, not the one it unlocked from.
 
 Either copy opens with the database's credential at the time of the backup.
 
@@ -345,10 +383,12 @@ An encrypted database is served like a plaintext one (page-service.md); every pr
 writes its pages holds the DEK. No message is added to the wire protocol (spec/pageservice/):
 
 - **Unlocking a client.** A page client learns the variant from the meta in `read_begun` (offset 6) and
-  unlocks with its own credential, reading pages 2 and 3 through `read_pages` like any page and
-  selecting a copy by §5. A credential change in progress never leaves both copies invalid, so this
-  needs no lock; no credential is `28P02`, a wrong one `28P01`, a credential for a plaintext database
-  `28P03`. Pages cross the connection as stored bytes and the client opens them with its own codec.
+  unlocks with its own credential, reading pages 2 and 3 through `read_pages` and selecting a copy by
+  §5. The owner answers a read of page 2 or 3 with its **held copy** (§5), zero-filled to a page, the
+  same bytes for both, so a client never takes a key block the owner did not unwrap or write, and a
+  credential change in progress shows the old copy until it is acknowledged; this needs no lock. No
+  credential is `28P02`, a wrong one `28P01`, a credential for a plaintext database `28P03`. Every
+  other page crosses the connection as stored bytes and the client opens it with its own codec.
 - **The served meta has no slot.** `read_begun` carries the meta's bytes, not the slot that holds them,
   so a client authenticates a served meta under either slot index. It seals its commit's meta for
   either index; the owner checks the tag (under either index — a meta that authenticates under neither
@@ -357,6 +397,8 @@ writes its pages holds the DEK. No message is added to the wire protocol (spec/p
   therefore taken with the meta's CRC field and reserve zeroed (spec/pageservice/README.md §3.5), so
   the resealed meta and the one the client sent resolve alike. A delta's inline manifest starts at 96,
   it may not write pages below 4, and its body pages are checked by their manifest identity alone.
+  Its meta must name this variant, as a plaintext file's delta must name the plaintext one: the other
+  is `08P01` (spec/pageservice/README.md §3.5).
 - **Credential change** is the owner's: a page client's request is `55000`.
 - **Promotion.** A client that promotes itself opens the file with the **data key it holds**, not its
   credential, so a credential changed since it unlocked does not stop it. It adopts the file's selected

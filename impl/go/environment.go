@@ -175,12 +175,16 @@ func (b *EnvironmentBuilder) SetClockSource(c ClockSource) {
 	b.clock = c
 }
 
-// SetInsecureSeededKeyEntropy makes encrypted databases draw their key material and nonces from a
-// deterministic stream seeded with seed instead of the operating system's secure random source.
-// Each database opened or created with the Environment starts its own stream from seed, so the
-// same operations write identical encrypted files. It is independent of [SetRandomSource]. Use it
-// only for tests and fixtures: the keys it produces are predictable and offer no security.
-func (b *EnvironmentBuilder) SetInsecureSeededKeyEntropy(seed uint64) {
+// setInsecureSeededKeyEntropy makes encrypted databases draw their key material and nonces from a
+// deterministic stream seeded with seed instead of the operating system's secure random source
+// (spec/fileformat/encrypted.md §8). Each database opened or created with the Environment starts
+// its own stream from seed, so the same operations write identical encrypted files. It is
+// independent of [EnvironmentBuilder.SetRandomSource].
+//
+// Unexported on purpose: the keys are predictable, and because the stream restarts at every open, a
+// second open of one file repeats nonces under one key. Only this package's tests, the goldens and
+// the simulator may call it; no embedding API reaches it.
+func (b *EnvironmentBuilder) setInsecureSeededKeyEntropy(seed uint64) {
 	b.keySeed = &seed
 }
 
@@ -361,7 +365,7 @@ func (e *Environment) fill(buf []byte) error {
 func (e *Environment) nowMicros() int64 { return e.clock.NowMicros() }
 
 // keyStream is a fresh key-entropy stream for one encrypted database (encrypted.md §8): the OS
-// CSPRNG, or the insecure seeded stream SetInsecureSeededKeyEntropy installed.
+// CSPRNG, or the insecure seeded stream setInsecureSeededKeyEntropy installed (tests only).
 func (e *Environment) keyStream() RandomSource {
 	if e.keySeed != nil {
 		return NewSeededRandom(*e.keySeed)

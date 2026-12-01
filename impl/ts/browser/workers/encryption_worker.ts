@@ -6,7 +6,7 @@
 // file equals the Node file host's byte for byte — and its per-page cost is measured
 // against the same database in plaintext (cold full scans after a reopen, and bulk commits).
 import { installWebCrypto } from "../../src/crypto_web.ts";
-import { Environment } from "../../src/environment.ts";
+import { Environment, insecureSeededKeyEntropy } from "../../src/environment.ts";
 import { runAsync as runAsyncDefault, type Steps } from "../../src/execution.ts";
 import { createOpfsWithHandleSteps, openOpfsWithHandleSteps } from "../../src/opfs.ts";
 import type { SyncAccessHandle } from "../../src/opfsblockstore.ts";
@@ -129,7 +129,7 @@ addEventListener("message", async (event: MessageEvent<EncryptionRequest>) => {
     const seed = BigInt(req.seed);
     const key = new Uint8Array(req.key);
     const credential = { key };
-    const env = () => Environment.builder().insecureSeededKeyEntropy(seed).build();
+    const env = () => insecureSeededKeyEntropy(Environment.builder(), seed).build();
 
     // The goldens, as files: each opens with the key and reads what the Node host reads.
     const dir = await navigator.storage.getDirectory();

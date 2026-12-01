@@ -6,6 +6,7 @@ require "fileutils"
 require "open3"
 require "tmpdir"
 require "timeout"
+require "zlib"
 require_relative "lib/bundle_setup" # works under mise and when invoked directly
 require "toml-rb"
 
@@ -205,6 +206,12 @@ def run_scenario(path, first_core, second_core)
             raise "#{step.fetch('paths').join(' and ')} differ" unless first == second
             next
           end
+          if command == "plant_key_block"
+            # Overwrite an encrypted file's key-block pages at rest, under whatever processes hold it
+            # open (spec/fileformat/encrypted.md §5): a copy that passes every keyless check.
+            plant_key_block(File.join(dir, "#{step.fetch('path', 'shared')}.jed"))
+            next
+          end
           actor = actors.fetch(actor_name)
           if command == "await"
             # The reply of this actor's earlier `async` step: an exit after an async close, or a command's
@@ -306,6 +313,20 @@ def committed_image(path)
   ps = image.byteslice(8, 4).unpack1("N")
   page_count = [0, ps].map { |offset| image.byteslice(offset + 24, 4).unpack1("N") }.max
   image.byteslice(0, ps * page_count)
+end
+
+# Writes over pages 2 and 3 of an encrypted file its own key block at the next generation, the CRC
+# recomputed: selection prefers it, and no credential unwraps it (the generation is in the wrap's
+# associated data). What a process holding only the data key cannot tell from a credential change.
+def plant_key_block(path)
+  File.open(path, "r+b") do |file|
+    ps = file.pread(4, 8).unpack1("N")
+    block = file.pread(128, 2 * ps)
+    raise "#{File.basename(path)} has no key block" unless block.byteslice(0, 4) == "JEDK"
+    planted = block.byteslice(0, 8) + [block.byteslice(8, 8).unpack1("Q>") + 1].pack("Q>") + block.byteslice(16, 108)
+    planted << [Zlib.crc32(planted)].pack("N")
+    [2, 3].each { |page| file.pwrite(planted, page * ps) }
+  end
 end
 
 def check_image(path, expected)

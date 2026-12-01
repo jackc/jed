@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import type { Credential } from "../src/crypto.ts";
+import { insecureSeededKeyEntropy } from "../src/environment.ts";
 import {
   createDatabase,
   type Database,
@@ -140,7 +141,7 @@ test("encrypted_rekey_index_table", () => {
     path,
     pageSize: PAGE,
     skipFsync: true,
-    environment: Environment.builder().insecureSeededKeyEntropy(ENC_SEED).build(),
+    environment: insecureSeededKeyEntropy(Environment.builder(), ENC_SEED).build(),
     scratchEncryption: "on",
     locking: "exclusive",
   });

@@ -272,3 +272,23 @@ test("attachments and temp tables use the handle's environment", () => {
   ]);
   db.close();
 });
+
+// The insecure seeded key-entropy hook (spec/fileformat/encrypted.md §8) makes keys predictable and
+// repeats nonces across opens, so no builder method and no package entry point may offer it: a host's
+// configure(builder) cannot call it, and it is imported only by path, from src/environment.ts.
+test("the insecure seeded key-entropy hook is not on the builder or any package entry point", async () => {
+  const builder = Environment.builder() as unknown as Record<string, unknown>;
+  for (let o: object | null = builder; o !== null; o = Object.getPrototypeOf(o)) {
+    for (const name of Object.getOwnPropertyNames(o)) {
+      assert.ok(!/insecure|keyEntropy/i.test(name), `builder exposes ${name}`);
+    }
+  }
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  // The browser entries import browser-only globals lazily, so their modules load under Node.
+  for (const [entry, file] of Object.entries(pkg.exports as Record<string, string>)) {
+    const mod = await import(new URL(`../${file}`, import.meta.url).href);
+    for (const name of Object.keys(mod)) {
+      assert.ok(!/insecure|keyEntropy/i.test(name), `${entry} exports ${name}`);
+    }
+  }
+});

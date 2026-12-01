@@ -6,6 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { insecureSeededKeyEntropy } from "../src/environment.ts";
 import { createDatabase, Environment, openDatabase } from "../src/lib.ts";
 import { render } from "../src/value.ts";
 
@@ -46,7 +47,7 @@ try {
     path,
     pageSize: PAGE,
     skipFsync: true,
-    environment: Environment.builder().insecureSeededKeyEntropy(SEED).build(),
+    environment: insecureSeededKeyEntropy(Environment.builder(), SEED).build(),
     credential: { key: KEY },
     locking: "none",
   });

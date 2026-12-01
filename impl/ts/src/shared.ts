@@ -180,6 +180,9 @@ export interface ServiceOwnerHandle {
   published(txid: bigint, meta: Uint8Array, written: number[], facts: ServiceEngineFacts): void;
   // compactedLocked resets the service after compaction published txid over paging (lock held).
   compactedLocked(txid: bigint, paging: SharedPaging, facts: ServiceEngineFacts): void;
+  // keyBlockChanged records the key-block copy a credential change adopted once both pages were
+  // written: the held copy the service answers a read of page 2 or 3 with (encrypted.md §5).
+  keyBlockChanged(block: Uint8Array): void;
   // epoch changes whenever a client commit is published or the gate is handed to the engine thread:
   // one atomic load, the owner's whole per-transaction cost while nothing changed.
   epoch(): number;
@@ -2623,6 +2626,9 @@ export class Database {
     }
     try {
       yield* uncancelableSteps(writeKeyBlockSteps(storage, block));
+      // The change is acknowledged: the service answers a read of the key block with the new held
+      // copy from here on (encrypted.md §5, §14). An attachment's own service is its inner handle's.
+      if (name === "main") c.service?.keyBlockChanged(block);
     } finally {
       c.releaseWriter();
     }

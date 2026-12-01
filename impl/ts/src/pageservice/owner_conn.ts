@@ -30,6 +30,7 @@ import {
   manifestInlineCapacity,
   parseCommitMeta,
 } from "../commit_manifest.ts";
+import { FIRST_BODY_ENCRYPTED } from "../cap.ts";
 import { COMPACT_MIN_PAGES, RECLAIM_LEAK_DEN } from "../costs.ts";
 import { KEY_BLOCK_LEN, PageCodec } from "../crypto.ts";
 import type { RandomSource } from "../seam.ts";
@@ -510,13 +511,22 @@ export class Connection {
     }
     // The page count only grows between compactions, and a pin blocks compaction, so the current
     // count bounds every page of the pinned snapshot.
+    // An encrypted database's key block is answered from the owner's held copy, never from pages 2
+    // and 3 (spec/fileformat/encrypted.md §5, §14): null for a plaintext database, whose pages 2 and 3
+    // are ordinary body pages.
+    const wantsKeyBlock = indices.some((index) => index === 2 || index === 3);
     this.db.state.lock();
     const pageCount = this.db.state.pageCountLocked();
+    const keyBlock = wantsKeyBlock ? this.db.state.keyBlockPageLocked(this.db.pageSize) : null;
     this.db.state.unlock();
     const pages: Uint8Array[] = [];
     for (const index of indices) {
       if (index < 2 || index >= pageCount) {
         throw violation("read_pages names a page outside the pinned snapshot");
+      }
+      if (keyBlock !== null && index < FIRST_BODY_ENCRYPTED) {
+        pages.push(keyBlock);
+        continue;
       }
       pages.push(this.db.readPage(index));
     }

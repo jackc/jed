@@ -109,13 +109,16 @@ export class Delta {
     if (cb.meta.length !== base.pageSize) throw failure("the meta page has the wrong size");
     const m = parseCommitMeta(cb.meta, base.pageSize, 0xffff_ffff);
     if (m === null) throw failure("the meta page does not parse");
+    // The variant is the file's, never the delta's to choose (README §3.5): a meta of the other one
+    // would be written to its slot as it stands, and the next open would find a file whose newest
+    // generation names a layout its pages do not have.
+    const codec = base.codec ?? null;
+    if ((m.suite !== 0) !== (codec !== null)) {
+      throw failure("the meta page names another file variant");
+    }
     if (m.txid !== cb.txid) throw failure("the meta page names another txid");
     if (m.pageCount < base.pageCount) throw failure("the page count shrinks");
     if (m.dirtyCount === 0) throw failure("the manifest lists no page");
-    const codec = base.codec ?? null;
-    if ((m.suite !== 0) !== (codec !== null)) {
-      throw failure("the meta is not of the database's variant");
-    }
     const ps = base.pageSize;
     const d = new Delta(cb.txid, cb.meta.slice(), m, codec !== null);
     if (cb.manifestPages.length !== m.overflowCount) {
