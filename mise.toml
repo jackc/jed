@@ -899,6 +899,11 @@ run = "ruby impl/ruby-native/test/storage_operations_test.rb"
 description = "Build the existing Rust actor for opt-in Ruby page-service interoperability"
 run = "cargo build --offline --release --bin process_actor --manifest-path impl/rust/Cargo.toml"
 
+[tasks."ruby-native:go-byte-parity"]
+description = "Explicit opt-in: SQL histories through the Go and Ruby actors leave byte-identical files (needs ruby-native:process:build)"
+usage = 'arg "[scenario]..." var=#true help="Scenario names (default: all)"'
+run = 'ruby impl/ruby-native/tools/go_byte_parity.rb ${usage_scenario:-}'
+
 [tasks."ruby-native:bounded"]
 description = "Run one opt-in experimental Ruby command with enforced process-group limits"
 run = "ruby impl/ruby-native/tools/run_bounded.rb"
