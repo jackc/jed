@@ -63,6 +63,12 @@ internal final class ExpressionResolver {
     var cteExpansionEnabled = true
     var mergeActionSlot: Int?
     var resolveAggregate: ((SQLCall, Int) throws -> ResolvedExpression?)?
+    /// Which desugared copy of a syntax node is resolving. A positive BETWEEN
+    /// resolves its subject once per bound (grammar.md §21), so an aggregate
+    /// subject is two aggregate occurrences at one source position. The path is
+    /// a binary-tree index (0 outside any BETWEEN), so nesting stays injective and
+    /// re-resolving the same node (literal adoption) yields the same occurrences.
+    var syntaxOccurrence = 0
     var resolveWindow: ((SQLCall, Int) throws -> ResolvedExpression?)? = WindowQueryBuilder.forbidden
     /// Query stages may substitute an already-materialized expression value.
     /// Input expressions temporarily disable this hook while they resolve.
@@ -298,8 +304,16 @@ internal final class ExpressionResolver {
         case .between(let source, let lower, let upper, let negated):
             let low = SQLExpression(kind: .binary(">=", source, lower), span: syntax.span, position: syntax.position)
             let high = SQLExpression(kind: .binary("<=", source, upper), span: syntax.span, position: syntax.position)
-            let combined = SQLExpression(kind: .binary("and", low, high), span: syntax.span, position: syntax.position)
-            let resolved = try resolve(combined)
+            // `x >= lo AND x <= hi`, resolved as the AND would be, with each
+            // comparison's copy of the subject as its own occurrence.
+            let outer = syntaxOccurrence
+            defer { syntaxOccurrence = outer }
+            syntaxOccurrence = outer &* 2 &+ 1
+            let a = try resolve(low, expected: boolean)
+            syntaxOccurrence = outer &* 2 &+ 2
+            let b = try resolve(high, expected: boolean)
+            try requireBoolean(a); try requireBoolean(b)
+            let resolved = result(boolean, .binary("and", a, b, boolean))
             return negated ? result(boolean, .unary("not", resolved)) : resolved
         case .member(let source, let candidates, let negated):
             var accumulated: ResolvedExpression?

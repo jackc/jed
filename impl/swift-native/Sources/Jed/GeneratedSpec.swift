@@ -46,8 +46,8 @@ struct RangeSpecFact: Equatable, Sendable {
 }
 
 enum GeneratedSpec {
-    static let baseline = "cc38ecbc0a754477f5c62777b5366dd8964d1069"
-    static let fingerprint = "c53b785fa88e49c4c89aa012c6c5476c5a2f8f39118b03a84a43074ad1e06732"
+    static let baseline = "e78b0983ff37e7e4c56595620b52ddd4b0e85c4a"
+    static let fingerprint = "8df0c9319231ebecbea83bd914a311ae7ba5583cc0024f0711d143b125c2aa75"
     static let sourceHashes: [String: String] = [
         "spec/integrity/findings.toml": "1352fde239589beda261a5f2329f4cd299980707a6db5c5194c58caae19d8cdb",
         "spec/types/scalars.toml": "8b82f81965452cf031d8fb2b91642ad5165fb7a8973421b9e333969a69874a8d",
@@ -495,6 +495,8 @@ enum GeneratedSpec {
         "spec/conformance/suites/expr/at_time_zone.test": "65f615f28f0e2d333bc6d4cb8368a04de59043afae23cd076111e572b0a453e4",
         "spec/conformance/suites/expr/at_time_zone_offset_bounds.test": "8cee8a97c78c3974efd4c102b83c60ad33cf260a1542e0ac7eee065481fd8834",
         "spec/conformance/suites/expr/between.test": "25e8c9df818a1af0f83cf9b1e7c294117a2315ea65c09be9158c0522e9b38a78",
+        "spec/conformance/suites/expr/between_conjunct_order.test": "1639be23a12212d45c33d316a55eb89d9ec284a34af69435fdf32356811ffe9a",
+        "spec/conformance/suites/expr/between_conjunct_order_explain.test": "c857ddf4a8f2ef934816ca9c90a4c6f52af4dd258e8efcebcff0a0e38354c6b8",
         "spec/conformance/suites/expr/boolean.test": "a872d188f8526bfefb118847e15695866738bb850a4f674aef093c62df58e72f",
         "spec/conformance/suites/expr/bytea_base64_strict.test": "82d9926ba35f05078d55183bc927d76055507582afc76c8ebea4458d5a80ac6c",
         "spec/conformance/suites/expr/bytea_functions.test": "9e1b1110469955a689d76ae2d5c52ac2366a73f2ff8d3e1eece219b0d57ab136",

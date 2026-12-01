@@ -14,7 +14,7 @@ require "fileutils"
 
 module SwiftSpecGenerator
   ROOT = File.expand_path("../../..", __dir__)
-  BASELINE = "cc38ecbc0a754477f5c62777b5366dd8964d1069"
+  BASELINE = "e78b0983ff37e7e4c56595620b52ddd4b0e85c4a"
   INPUTS = %w[
     spec/integrity/findings.toml
     spec/types/scalars.toml
@@ -75,7 +75,7 @@ module SwiftSpecGenerator
   )
   abort "cannot list frozen conformance corpus: #{corpus_error}" unless corpus_status.success?
   CORPUS_INPUTS = corpus_listing.lines.map(&:strip).select { |path| path.end_with?(".test") }.sort.freeze
-  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 779 &&
+  abort "frozen corpus inventory changed" unless CORPUS_INPUTS.length == 781 &&
     CORPUS_INPUTS.count { |path| path.include?("/concurrency/") } == 7
 
   process_listing, process_error, process_status = Open3.capture3(

@@ -1,0 +1,214 @@
+# BETWEEN in the conjunct order (spec/design/planner.md §3.0, grammar.md §21). A positive
+# `x BETWEEN lo AND hi` resolves to `x >= lo AND x <= hi`, so the AND chain the planner sorts holds
+# its two comparisons as two conjuncts, each weighed on its own; the sort, the executor's evaluation
+# order, EXPLAIN's filter, and a LIMIT cap's selectivity fold all see that chain. `NOT BETWEEN` is
+# `NOT (x >= lo AND x <= hi)`, one conjunct. When the subject is an aggregate, the desugar names it
+# twice, and both are accumulated and charged, exactly as the written-out comparisons. Rows agree
+# with the PostgreSQL oracle; plans and costs are jed-owned and cross-core checked.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_key_order, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.order_by, query.limit, query.set_returning, query.aggregates, query.group_by, query.having, query.join_inner, query.subquery_exists, query.subquery_correlated, maintenance.analyze, expr.between, types.i32, types.text, resource.cost_metering
+
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, a i32, b i32, pad text)
+
+# 600 rows: a in 0..49 (NULL every 97th row), b in 0..12 (NULL every 31st row).
+statement ok
+INSERT INTO o SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE i % 50 END, CASE WHEN i % 31 = 0 THEN NULL ELSE i % 13 END, 'p' FROM generate_series(1, 600) AS i
+
+statement ok
+CREATE INDEX o_a_desc ON o (a DESC)
+
+statement ok
+CREATE INDEX o_ab ON o (a NULLS FIRST, b DESC)
+
+# Filler rows (negative ids, a = 25, NULL b) outside every predicate below, so the index bounds'
+# fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO o SELECT -i, 25, NULL, 'p' FROM generate_series(1, 600) AS i
+
+statement ok
+ANALYZE o
+
+# An unindexed table: every predicate below is a filter over a full scan.
+statement ok
+CREATE TABLE f (id i32 PRIMARY KEY, a i32, b i32, pad text)
+
+statement ok
+INSERT INTO f SELECT i, i % 50, i % 13, CASE WHEN i % 7 = 0 THEN 'q' ELSE 'p' END FROM generate_series(1, 600) AS i
+
+# A positive BETWEEN under an index bound: the residual `b = 3` sorts with the bound's two
+# comparisons.
+# cost: 2407
+query I nosort
+SELECT id FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 ORDER BY id
+----
+55
+107
+159
+406
+458
+
+# The other written order: `b = 3`, `a >= 5` and `a <= 9` weigh the same, and the stable sort keeps
+# equal conjuncts in written order, so this chain differs from the one above.
+# cost: 2242
+query I nosort
+SELECT id FROM o WHERE b = 3 AND a BETWEEN 5 AND 9 ORDER BY id
+----
+55
+107
+159
+406
+458
+
+# A LIMIT over the bound: the cap folds the filter selectivities in the sorted order.
+# cost: 884
+statement ok
+SELECT id, b FROM o WHERE a BETWEEN 5 AND 9 AND b = 3 LIMIT 2
+
+# A PK bound written as BETWEEN, with a residual.
+# cost: 307
+query I nosort
+SELECT id FROM o WHERE id BETWEEN 1 AND 50 AND b = 3 ORDER BY id
+----
+3
+16
+29
+42
+
+# A full scan: `b >= 2` and `b <= 3` each weigh the same as `a = 4`, so the written order stands
+# and both halves run before `a = 4`.
+# cost: 3004
+query I nosort
+SELECT count(*) FROM f WHERE b BETWEEN 2 AND 3 AND a = 4
+----
+2
+
+# Reversed, `a = 4` runs first and stops most rows before either half.
+# cost: 1838
+query I nosort
+SELECT count(*) FROM f WHERE a = 4 AND b BETWEEN 2 AND 3
+----
+2
+
+# A heavier conjunct sorts after both halves of the BETWEEN.
+# cost: 8972
+query I nosort
+SELECT count(*) FROM o WHERE id * 2 > 5 AND b BETWEEN 2 AND 3 AND a > 30
+----
+33
+
+# A text comparison against the BETWEEN halves.
+# cost: 5474
+query I nosort
+SELECT count(*) FROM o WHERE b BETWEEN 2 AND 3 AND pad = 'p'
+----
+90
+
+# Two BETWEENs and a heavier conjunct.
+# cost: 6873
+query I nosort
+SELECT count(*) FROM o WHERE b BETWEEN 2 AND 3 AND a BETWEEN 4 AND 30 AND id % 3 = 0
+----
+16
+
+# NOT BETWEEN is not an AND chain: it stays one conjunct, NOT (b >= 2 AND b <= 3).
+# cost: 7596
+query I nosort
+SELECT count(*) FROM o WHERE id * 2 > 5 AND b NOT BETWEEN 2 AND 3
+----
+490
+
+# A BETWEEN whose subject is an expression.
+# cost: 2448
+query I nosort
+SELECT count(*) FROM f WHERE b * 1 BETWEEN 2 AND 3 AND a = 4
+----
+2
+
+# Inside a correlated EXISTS.
+# cost: 6259
+query I nosort
+SELECT count(*) FROM f WHERE EXISTS (SELECT 1 FROM f g WHERE g.id = f.id AND g.a * 2 > 10 AND g.b BETWEEN 2 AND 3)
+----
+82
+
+# Across a join's WHERE.
+# cost: 2941
+query I nosort
+SELECT count(*) FROM f JOIN o ON f.id = o.id WHERE o.a + 1 > 10 AND f.b BETWEEN 2 AND 3
+----
+74
+
+# An aggregate BETWEEN subject in HAVING: the desugar `count(*) >= 2 AND count(*) <= 20` names
+# count(*) twice, and each is accumulated and charged, exactly as the written-out form below.
+# cost: 2705
+query II nosort
+SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) BETWEEN 2 AND 20 ORDER BY a
+----
+46
+12
+47
+12
+48
+12
+49
+12
+
+# The written-out form costs the same.
+# cost: 2705
+query II nosort
+SELECT a, count(*) FROM f GROUP BY a HAVING a * 2 > 90 AND count(*) >= 2 AND count(*) <= 20 ORDER BY a
+----
+46
+12
+47
+12
+48
+12
+49
+12
+
+# Another aggregate subject, without a key filter.
+# cost: 2543
+query II nosort
+SELECT a, sum(b) FROM f GROUP BY a HAVING sum(b) BETWEEN 70 AND 71 ORDER BY a
+----
+5
+71
+6
+70
+18
+71
+19
+70
+31
+71
+32
+70
+44
+71
+45
+70
+
+# An aggregate BETWEEN in the select list.
+# cost: 1830
+query IB nosort
+SELECT b, count(*) BETWEEN 2 AND 46 FROM f GROUP BY b HAVING b < 4 ORDER BY b
+----
+0
+true
+1
+false
+2
+false
+3
+true
+
+# A searched UPDATE's WHERE sorts the same way.
+# cost: 5473
+statement ok
+UPDATE o SET pad = 'q' WHERE id * 2 > 900 AND b BETWEEN 2 AND 3
+
+# And a DELETE's.
+# cost: 3094
+statement ok
+DELETE FROM f WHERE id * 3 > 1700 AND b BETWEEN 2 AND 3

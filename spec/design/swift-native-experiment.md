@@ -1,7 +1,7 @@
 # Native Swift core experiment
 
 Approved 2026-11-05; explicitly refreshed 2026-12-01 to supported-core revision
-`cc38ecbc0a754477f5c62777b5366dd8964d1069`. The pinned inventory now contains 779 SQL
+`e78b0983ff37e7e4c56595620b52ddd4b0e85c4a`. The pinned inventory now contains 781 SQL
 files, 123 database fixtures and 20 saved simulation regressions, including the
 v54 exception regions, v55 generated columns and the v56 catalog tree. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
 records current Linux evidence and its limits. Older implementation checkpoints and
@@ -9,18 +9,19 @@ records current Linux evidence and its limits. Older implementation checkpoints 
 the refresh does not claim their measured performance.
 
 The explicitly requested 2026-12-01 Swift refresh targets
-`cc38ecbc0a754477f5c62777b5366dd8964d1069` (v56, 779 SQL files, 123 byte fixtures).
+`e78b0983ff37e7e4c56595620b52ddd4b0e85c4a` (v56, 781 SQL files, 123 byte fixtures).
 It implements format v54 (leaf region kind 6), v55 (stored generated columns) and v56
 (the copy-on-write catalog tree, with its second deferral step, migration-page rule,
 relaxed/page-client put and entry-based repair exemption), plan-time constant folding,
 `type(p[, s]) '…'` literals, numeric `generate_series`, one-expression GROUP BY terms, the
 `index_fetch` cost unit,
 operand-decided `exp`/`sinh`/`cosh`, the statistics hash finalizer, expression keys and
-HAVING on the columnar aggregate lane, and the encryption-review fixes. Its Linux
-evidence (native suite and the whole SQL corpus in memory/auto and disk modes) is in
-`impl/swift-native/VERIFICATION.md`; the four-core matrices of the v53 refresh were not
-rerun, and earlier verification and historical benchmarks apply only to their recorded
-actors. Swift remains opt-in and experimental.
+HAVING on the columnar aggregate lane, an aggregate BETWEEN subject as two aggregate
+occurrences (grammar.md §21), and the encryption-review fixes. Its Linux evidence (native
+suite, the whole SQL corpus in memory/auto and disk modes, the four-core file interchange,
+encrypted SQL and query-memory matrices, and the generated simulation sweep against Go) is in
+`impl/swift-native/VERIFICATION.md`; earlier verification and historical benchmarks apply only
+to their recorded actors. Swift remains opt-in and experimental.
 
 The language-neutral specification and shared corpus define behavior. Existing cores
 provide implementation patterns, never authority over the spec. Ruby's frozen surface

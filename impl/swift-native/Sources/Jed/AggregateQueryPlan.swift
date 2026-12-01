@@ -190,13 +190,15 @@ internal struct AggregateQueryPlan {
         resolver.groupedColumns = allowed
         resolver.resolveWindow = previousWindow
         var calls: [ResolvedAggregateCall] = []
-        var resolvedCalls: [Int: ResolvedExpression] = [:]
+        var resolvedCalls: [AggregateOccurrence: ResolvedExpression] = [:]
         resolver.resolveAggregate = { call, position in
             guard isAggregate(call) else { return nil }
             // Literal adoption may resolve the same syntax node twice. It is
             // still one aggregate occurrence; separately authored occurrences
             // retain distinct slots and their own accumulation charges.
-            if let existing = resolvedCalls[position] { return existing }
+            // BETWEEN's two copies of an aggregate subject are two occurrences.
+            let occurrence = AggregateOccurrence(position: position, path: resolver.syntaxOccurrence)
+            if let existing = resolvedCalls[occurrence] { return existing }
             if call.name.description == "grouping" {
                 guard !call.star, !call.arguments.isEmpty,
                       call.over == nil, call.overName == nil, !call.distinct,
@@ -220,7 +222,7 @@ internal struct AggregateQueryPlan {
                 let slot = -1 - grouping.count
                 grouping.append(positions)
                 let result = ResolvedExpression(type: TypeDescriptor(.scalar(.i32)), node: .column(slot), position: position)
-                resolvedCalls[position] = result; return result
+                resolvedCalls[occurrence] = result; return result
             }
             guard call.over == nil, call.overName == nil else { throw JedError("0A000", "window aggregate plan is not yet connected") }
             guard call.arguments.allSatisfy({ $0.name == nil && !$0.variadic }) else { throw JedError("42883", "aggregate named or variadic arguments are not supported") }
@@ -281,7 +283,7 @@ internal struct AggregateQueryPlan {
                 calls.append(ResolvedAggregateCall(plan: plan, arguments: arguments, direct: direct, filter: filter, distinct: false, order: []))
                 let derivation = ExpressionCollation.collatable(plan.resultType.type) ? try ExpressionCollation.combine(arguments) : CollationDerivation.none
                 let result = ResolvedExpression(type: plan.resultType, node: .column(slot), position: position, collation: derivation)
-                resolvedCalls[position] = result; return result
+                resolvedCalls[occurrence] = result; return result
             }
             if call.star && call.name.description != "count" { throw JedError("42601", "* is only valid in COUNT") }
             let collector = resolver.resolveAggregate
@@ -333,7 +335,7 @@ internal struct AggregateQueryPlan {
             calls.append(ResolvedAggregateCall(plan: plan, arguments: arguments, direct: [], filter: filter, distinct: call.distinct, order: order))
             let derivation = ExpressionCollation.collatable(plan.resultType.type) ? try ExpressionCollation.combine(arguments) : CollationDerivation.none
             let result = ResolvedExpression(type: plan.resultType, node: .column(slot), position: position, collation: derivation)
-            resolvedCalls[position] = result
+            resolvedCalls[occurrence] = result
             return result
         }
         resolver.rewriteResolved = { expression in
@@ -418,4 +420,11 @@ internal struct AggregateQueryPlan {
         try ResolutionDiagnostics.comparable(type.type, at: position ?? expression.location, ordering: false)
         _ = try ExpressionCollation.derive(expression).orderingName()
     }
+}
+
+/// One aggregate occurrence: its source position and the desugared copy
+/// (`ExpressionResolver.syntaxOccurrence`) it was resolved under.
+struct AggregateOccurrence: Hashable {
+    let position: Int
+    let path: Int
 }

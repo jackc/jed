@@ -2,15 +2,17 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-Target: `cc38ecbc0a754477f5c62777b5366dd8964d1069`. The mechanical snapshot now contains 779 SQL
+Target: `e78b0983ff37e7e4c56595620b52ddd4b0e85c4a` (master `cc38ecbc0` plus the commit that pins
+BETWEEN's conjunct order and aggregate subject). The mechanical snapshot now contains 781 SQL
 files, 123 database fixtures, 20 saved regressions, 22 generated profiles and 32 process
 scenarios (input fingerprint
-`c53b785fa88e49c4c89aa012c6c5476c5a2f8f39118b03a84a43074ad1e06732`). The previous semantic
+`8df0c9319231ebecbea83bd914a311ae7ba5583cc0024f0711d143b125c2aa75`). The previous semantic
 refresh was v53 at `32feb48fd`; the 2026-12-01 repair of the interop transports (`25ba2e538`)
 changed no engine source.
 
 The work began against `6b2ffb613` and was rebased onto `cc38ecbc0` (the `index_fetch` cost
-unit, 107 re-pinned corpus files) before completion. Measured before any engine change, on the
+unit, 107 re-pinned corpus files) and then onto `e78b0983f` (two BETWEEN corpus files) before
+completion. Measured before any engine change, on the
 snapshot regenerated at `6b2ffb613` (debug XCTest, `--all-sql`, auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
 records) and 25 files were adapter-blocked because the v53 reader could not open the v56
 fixtures.
@@ -48,6 +50,12 @@ memory.md §5.4 and the other changed design docs:
   per fetched row of every fetching candidate, and EXPLAIN's pulled-prefix cost adds it per row.
 - Uncorrelated initplans are constants for columnar lane admission
   (`resource/query_memory_aggregate_expression.test`, added by the C# refresh).
+- An aggregate BETWEEN subject (`HAVING count(*) BETWEEN 2 AND 20`, or a grouped select list) is
+  two aggregate occurrences, accumulated and charged as the written-out `>= AND <=` (grammar.md
+  §21). The desugar shares one source position, and the grouped planner's occurrence cache had
+  collapsed the two copies into one slot (600 cost units low on the probe). The resolver now
+  carries a per-copy occurrence path that the cache keys on, beside the position. The conjunct
+  order already treated a positive BETWEEN as two conjuncts (planner.md §3.0).
 
 Host tests were aligned with v56 (catalog reads through `CatalogTree`, synthetic body pages of a
 live type, refreshed inventory counts, the corrected KMV regression copy, the FROM-less harness
