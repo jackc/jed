@@ -33,7 +33,7 @@ final class RemoteBlockStore implements BlockStore {
         if (requestedPageSize != pageSize || indices.length < 1 || indices.length > maxReadPages()) throw new IOException("invalid batched page read");
         long newest = writeMeta == null ? 0 : writeMeta.txid(); for (long pinned : reads.keySet()) if (Long.compareUnsigned(pinned, newest) > 0) newest = pinned;
         if (newest == 0) throw new IOException("client batched read without snapshot pin");
-        var reply = expect(connection.request(new ReadPages(newest, indices)), Pages.class);
+        var reply = expect(readPagesUnder(newest, indices), Pages.class);
         if (reply.pages().size() != indices.length) throw new Violation("wrong batched page reply count");
         return reply.pages();
     }
@@ -90,9 +90,21 @@ final class RemoteBlockStore implements BlockStore {
             if(page==null){if(index<2)page=meta.encoded();else{
                 long newest=writeMeta==null?0:writeMeta.txid();for(long pinned:reads.keySet())if(Long.compareUnsigned(pinned,newest)>0)newest=pinned;
                 if(newest==0)throw new IOException("client page read without a snapshot pin");
-                Pages reply=expect(connection.request(new ReadPages(newest,new long[]{index})),Pages.class);if(reply.pages().size()!=1)throw new Violation("wrong page reply count");page=reply.pages().getFirst();}}
+                Pages reply=expect(readPagesUnder(newest,new long[]{index}),Pages.class);if(reply.pages().size()!=1)throw new Violation("wrong page reply count");page=reply.pages().getFirst();}}
             System.arraycopy(page,within,result,copied,count);copied+=count;
         }return result;
+    }
+    /**
+     * A read_pages under a revoked write pin reports 25P03 and clears the revocation, so the write
+     * transaction has ended: no abort or commit frame may follow for it (pageservice README §3.5).
+     * From format v56 a commit reads the catalog pages it edits, so this can be the first to learn it.
+     */
+    private Message readPagesUnder(long txid,long[] indices)throws IOException{
+        try{return connection.request(new ReadPages(txid,indices));}
+        catch(PageConnection.RemoteFailure failure){
+            if(failure.sqlState().equals("25P03")&&writeMeta!=null&&writeMeta.txid()==txid){writeMeta=null;staged.clear();}
+            throw failure;
+        }
     }
     public synchronized void writeAt(long offset,byte[] bytes)throws IOException{
         if(closed||writeMeta==null||offset<0||offset%pageSize!=0||bytes.length!=pageSize||offset+bytes.length>virtualSize)throw new IOException("invalid client staged write");
