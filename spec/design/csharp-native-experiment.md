@@ -2,7 +2,7 @@
 
 **Sync to master, 2026-12-01.** The maintainer asked that every experimental core
 be brought up to the supported cores. The C# core now targets
-`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, **format v56**: the catalog is the
+`637bd3e7a701fcc4f571cc24b39ac6198af14d36`, **format v56**: the catalog is the
 copy-on-write catalog tree ([catalog-tree.md](catalog-tree.md)), leaves take the v54
 kind-6 region, columns may be v55 stored generated columns, constants fold at plan
 time, and the 2026-11 encryption review's host rules apply. Every applicable

@@ -5,8 +5,8 @@
 The maintainer asked for every experimental core to be brought up to the
 supported cores. This refresh targets
 `6b2ffb6132bcea8111b869e8c88a0675bca59f6d` and **format v56**, then followed
-master to `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (the `index_fetch` cost unit and
-histogram interpolation, below); the previous
+master to `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (the `index_fetch` cost unit,
+histogram interpolation and the every-clause subquery fold, below); the previous
 target `6b2355d98` (v53) and everything below are historical. The core stays
 opt-in and experimental. No dependency, platform or packaging changed, and no
 benchmark was rerun: every performance figure in this repository is evidence for
@@ -81,6 +81,14 @@ sits at `floor(S × (v - lo) / (hi - lo))` with `S` = 1,000,000 from `estimator.
 (a 128-bit product, or an exact decimal floor division); other types keep the step
 CDF (statistics.md §6.2). The BETWEEN conjunct-order files are part of the pinned
 corpus now, so `supplemental_corpus` is empty again.
+
+**Repin to `637bd3e7a`.** Master's every-clause subquery fold is ported (cost.md
+"Subqueries"): an ORDER BY key's uncorrelated subquery folds once at plan setup like
+every other clause's (a VALUES body's ORDER BY keeps its per-row run), cells initialize
+in the spec's clause order, two written subqueries are two GROUP BY keys (the old key
+dedup ignored the subquery and silently dropped the second), and a subquery's token
+text is its structural identity, so a select-list, HAVING or DISTINCT ON copy that
+matches a GROUP BY or ORDER BY key reads the first and its own subquery never runs.
 
 ## Authorized refresh and optimization — 2026-11-13
 

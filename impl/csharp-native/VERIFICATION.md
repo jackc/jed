@@ -2,24 +2,26 @@
 
 ## Sync to master — 2026-12-01
 
-Semantic baseline: `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master with the
-`index_fetch` cost unit, histogram interpolation and the BETWEEN conjunct-order
-files), format **v56**. Source SHA-256 (`csharp-native:build` digest):
-`ab394b86bd4ca76a8b2e4f05c6f19793e5d37da34426da72031302463801910c`. Default Release
-JIT only; the corpus gates below ran against one captured copy of that build. Linux
-x86-64, .NET SDK 11.0.100.
+Semantic baseline: `637bd3e7a701fcc4f571cc24b39ac6198af14d36` (master with the
+`index_fetch` cost unit, histogram interpolation, the BETWEEN conjunct-order files and
+the every-clause subquery fold), format **v56**. Source SHA-256 (`csharp-native:build`
+digest): `da3445a581cabeebb3e66ef930dae8fd0a32a4607e46eea5d0d1eefa3d4a34bf`. Default
+Release JIT only; the corpus gates below ran `conformance --all` against one captured
+copy of that build. Linux x86-64, .NET SDK 11.0.100.
 
 | Storage mode | Selected files | Passing files | Records | Failures | Declared mode exclusions |
 |---|---:|---:|---:|---:|---:|
-| Memory | 781 | 779 | 22,562 | 0 | 2 |
-| Reopened plain file | 781 | 692 | 20,373 | 0 | 89 |
-| Reopened encrypted file | 781 | 691 | 20,338 | 0 | 90 |
+| Memory | 782 | 780 | 22,589 | 0 | 2 |
+| Reopened plain file | 782 | 693 | 20,400 | 0 | 89 |
+| Reopened encrypted file | 782 | 692 | 20,365 | 0 | 90 |
 
-Independent pinned Go matches all **691 encrypted files and 2,866 cost/EXPLAIN
+Independent pinned Go matches all **692 encrypted files and 2,892 cost/EXPLAIN
 events**. At this source `csharp-native:test` passes all 66 check groups and
-`codegen --check` verifies all 14 catalogs. The histogram-interpolation port is a
-planner/estimator change only; the simulation and process gates below were last run
-at the `cc38ecbc0` tree (source `43a9ce92…`, same storage code) and not rerun.
+`codegen --check` verifies all 14 catalogs. The last two ports (histogram
+interpolation, the every-clause subquery fold) are planner/estimator/executor-cost
+changes only; the simulation and process gates below were last run at the
+`cc38ecbc0` tree (source `43a9ce92…`, same storage code) and not rerun. At
+`26998b644` the three modes passed 779 / 692 / 691 of 781 files.
 
 Earlier steps of this sync, for the record: before it the 2026-11-13 core passed 686
 (memory; 91 failed, 20,269 records) and 621 (file; 69 failed, 18,211 records) of the
