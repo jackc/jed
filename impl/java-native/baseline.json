@@ -4,5 +4,14 @@
   "format_version": 56,
   "status": "experimental",
   "platform": "linux-x64",
-  "supplemental_corpus": []
+  "supplemental_corpus": [
+    {
+      "revision": "e78b0983ff37e7e4c56595620b52ddd4b0e85c4a",
+      "path": "spec/conformance/suites/expr/between_conjunct_order.test"
+    },
+    {
+      "revision": "e78b0983ff37e7e4c56595620b52ddd4b0e85c4a",
+      "path": "spec/conformance/suites/expr/between_conjunct_order_explain.test"
+    }
+  ]
 }

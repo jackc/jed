@@ -157,6 +157,25 @@ module JavaNativeTasks
     exec(*actor_command(capture(directory, variant), variant), *arguments, chdir: ROOT)
   end
 
+  # Corpus files added after the pinned revision (baseline.json `supplemental_corpus`), each extracted
+  # from its own immutable revision so `conformance --all` runs them too.
+  def supplemental_corpus
+    BASELINE.fetch("supplemental_corpus").map do |entry|
+      revision, path = entry.fetch("revision"), entry.fetch("path")
+      abort "Supplemental corpus entries must be .test files under spec/conformance/suites" unless
+        path.start_with?("spec/conformance/suites/") && path.end_with?(".test") && !path.include?("..")
+      destination = File.join(DEV, "supplemental-#{revision}", path)
+      unless File.file?(destination)
+        bytes, status = Open3.capture2("git", "show", "#{revision}:#{path}", chdir: ROOT, binmode: true)
+        abort "Cannot extract supplemental corpus #{revision}:#{path}" unless status.success?
+        FileUtils.mkdir_p(File.dirname(destination))
+        File.binwrite(destination + ".tmp", bytes)
+        File.rename(destination + ".tmp", destination)
+      end
+      destination
+    end
+  end
+
   # Immutable local Git objects pin the acceptance target without fetching.
   def baseline_spec
     revision = BASELINE.fetch("semantic_revision")

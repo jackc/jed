@@ -105,6 +105,20 @@ counts as two conjuncts in the sort is likewise only implicit in the spec. After
 not reach the target, `LIMIT`/`OFFSET` variants, `BETWEEN` in reordered chains) equal Go's
 exactly, and the stable acceptance passes again (source `d1113bfd…`).
 
+**BETWEEN follow-up (`e78b0983f`).** The branch was rebased onto
+`claude/experimental-cores-sync-3979ef` (`e78b0983f`, one commit on master `cc38ecbc0`), which
+states both `BETWEEN` rules in grammar.md §21 and planner.md §3.0 and adds
+`expr/between_conjunct_order.test` and `expr/between_conjunct_order_explain.test`. They are
+listed in `baseline.json`'s `supplemental_corpus` (each pinned to its revision), which
+`conformance --all` now runs after the pinned suites. They confirmed the conjunct-order
+fix and found one more divergence, now fixed: an aggregate `BETWEEN` subject
+(`HAVING count(*) BETWEEN 2 AND 20`, or a grouped select list) was one aggregate call, where
+the desugar makes it two, each accumulated and charged as in the written-out
+`count(*) >= 2 AND count(*) <= 20` (600 cost units low over 600 rows). Both files pass in
+memory, plain-file and encrypted modes (37 records; the encrypted run checks costs against
+the pinned Go peer), and the memory inventory passes 779 of 779 applicable files of 781
+(22,497 records).
+
 ## Completed frozen experiment
 
 The independent Java core has passed full frozen correctness acceptance on

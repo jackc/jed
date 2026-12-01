@@ -2,6 +2,15 @@
 
 ## Refresh to master 6b2ffb613 (2026-12-01)
 
+### BETWEEN follow-up (`e78b0983f`)
+
+Two supplemental files pinned to `e78b0983f` (`baseline.json` `supplemental_corpus`),
+`expr/between_conjunct_order.test` and `expr/between_conjunct_order_explain.test`, pass in
+memory, plain-file and encrypted modes (37 records, encrypted costs checked against the
+pinned Go peer). The full memory inventory with them passes: 781 attempted, 0 failed, 2
+canonically inapplicable, 22,497 records. The 14 acceptance gates below were not rerun for
+this one-line aggregate change.
+
 ### Follow-up to `cc38ecbc0` (`index_fetch`)
 
 The pin then moved to `cc38ecbc0a754477f5c62777b5366dd8964d1069`, which adds the

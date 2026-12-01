@@ -332,6 +332,12 @@ final class AggregatePlan implements QueryPlan {
             throw new SqlException("42803", "ungrouped column in aggregate query");
         }
         if (expression instanceof SqlParser.Star) throw new SqlException("42803", "ungrouped column in aggregate query");
+        if (expression instanceof SqlParser.Between between && contains(between.subject())) {
+            // grammar.md §21: BETWEEN is `x >= lo AND x <= hi`, so an aggregate subject is two
+            // aggregate calls, each accumulated and charged as in the written-out form.
+            SqlParser.Expr desugared = new SqlParser.Binary("and", new SqlParser.Binary(">=", between.subject(), between.lower()), new SqlParser.Binary("<=", between.subject(), between.upper()));
+            return rewriteBody(between.negated() ? new SqlParser.Unary("not", desugared) : desugared, input);
+        }
         if (expression instanceof SqlParser.Call call) {
             if (call.name().equals("grouping")) {
                 if (call.star() || call.args().isEmpty()) throw new SqlException("42601", "GROUPING requires columns");
