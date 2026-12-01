@@ -118,13 +118,13 @@ EXPLAIN SELECT id FROM items WHERE cat > $1
 0
 Filter
 conjuncts=1
-49
-1814
+50
+1851
 1
 Scan items
 Index bound: using items_cat; touched=2
-49
-1716
+50
+1751
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat > 500
@@ -132,13 +132,13 @@ EXPLAIN SELECT id FROM items WHERE cat > 500
 0
 Filter
 conjuncts=1
-49
-1814
+50
+1851
 1
 Scan items
 Index bound: using items_cat; touched=2
-49
-1716
+50
+1751
 
 # A NULL key proves no row.
 # params: NULL

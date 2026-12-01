@@ -1,6 +1,6 @@
 # Swift resource acceptance audit
 
-The authorized 2026-12-01 refresh targets `e78b0983ff37e7e4c56595620b52ddd4b0e85c4a`
+The authorized 2026-12-01 refresh targets `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`
 (v56, 781 SQL files, 123 database fixtures, 20 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.

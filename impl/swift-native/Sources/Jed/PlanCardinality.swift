@@ -235,6 +235,69 @@ internal struct PlanCardinality {
         guard let table else { return nil }
         return snapshot?.catalog.statistics.first { $0.table == table.name && $0.column == slot && $0.analyzed > 0 }
     }
+    /// statistics.md §6.2: the probe's histogram position in units of
+    /// 1 / ((bound_count - 1) × S). Types without a numeric distance keep the
+    /// step CDF; the interpolating types place a probe strictly inside a bucket
+    /// at floor(S × (v - lo) / (hi - lo)).
+    private func histogramPosition(_ bounds: [SQLValue], _ value: SQLValue, inclusive: Bool,
+                                   type: TypeDescriptor) throws -> Int64 {
+        let scale = Self.constant("statistics_interpolation_scale")
+        var below = 0, through = 0
+        for bound in bounds {
+            let order = try ValueComparison.total(bound, value, type: type, collatedKey: collatedKey)
+            if order < 0 { below += 1 }
+            if order <= 0 { through += 1 } else { break }
+        }
+        guard Self.interpolates(type) else { return Int64(inclusive ? through : below) * scale }
+        if below < through { return Int64(inclusive ? through - 1 : below) * scale }
+        if below == 0 { return 0 }
+        if below == bounds.count { return Int64(bounds.count - 1) * scale }
+        let offset = Self.bucketOffset(bounds[below - 1], value, bounds[below], scale: scale) ?? scale
+        return Int64(below - 1) * scale + offset
+    }
+    /// The histogram's share of `residual` across `span` position units, capped
+    /// to the residual.
+    private func histogramRows(_ residual: Int64, span: Int64, bounds: Int) -> Int64 {
+        let denominator = Int64(bounds - 1) * Self.constant("statistics_interpolation_scale")
+        return min(residual, QueryEstimate.scale(residual, numerator: max(0, span), denominator: denominator))
+    }
+    /// The column types with the numeric distance §6.2 interpolates over.
+    private static func interpolates(_ type: TypeDescriptor) -> Bool {
+        guard case .scalar(let scalar) = type.type else { return false }
+        return [.i16, .i32, .i64, .date, .timestamp, .timestamptz, .decimal].contains(scalar)
+    }
+    /// floor(S × (v - lo) / (hi - lo)) for lo < v < hi, exactly: a 128-bit
+    /// product for the i64-valued families (integers, date days, timestamp
+    /// microseconds, whose ±infinity sentinels are their extreme values) and an
+    /// exact floor division for decimal. Nil when the values are not one family.
+    private static func bucketOffset(_ lo: SQLValue, _ v: SQLValue, _ hi: SQLValue, scale: Int64) -> Int64? {
+        func decimal(_ value: SQLValue) -> SQLDecimal? {
+            switch value {
+            case .decimal(let number): number
+            case .integer(let number): SQLDecimal(number)
+            default: nil
+            }
+        }
+        if case .decimal = lo, case .decimal = hi, let low = decimal(lo), let probe = decimal(v), let high = decimal(hi) {
+            let offset = probe.addingUncapped(low.negated()), width = high.addingUncapped(low.negated())
+            guard !width.isZero, !width.negative, !offset.negative,
+                  let quotient = try? SQLDecimal(scale).multiplyingUncapped(offset).divided(width, scale: 0, round: false),
+                  let whole = Int64(quotient.description) else { return nil }
+            return min(max(whole, 0), scale)
+        }
+        func position(_ value: SQLValue) -> Int64? {
+            switch value {
+            case .integer(let number), .timestamp(let number), .timestamptz(let number): number
+            case .date(let days): Int64(days)
+            default: nil
+            }
+        }
+        guard let low = position(lo), let probe = position(v), let high = position(hi),
+              high > low, probe >= low, probe < high else { return nil }
+        let offset = UInt64(bitPattern: probe &- low), width = UInt64(bitPattern: high &- low)
+        let product = offset.multipliedFullWidth(by: UInt64(scale))
+        return Int64(width.dividingFullWidth(product).quotient)
+    }
     private static func matches(_ order: Int, _ operation: String) -> Bool {
         switch operation { case "=": order == 0; case "<>", "!=": order != 0; case "<": order < 0; case "<=": order <= 0; case ">": order > 0; case ">=": order >= 0; default: false }
     }
@@ -261,17 +324,12 @@ internal struct PlanCardinality {
             }
         }
         guard facts.histogram.count > 1 else { return min(nonnull, matched) }
-        var low: Int64 = 0, high: Int64 = 0
-        for bytes in facts.histogram {
-            let value = try ValueCodec.decode(bytes, type: type)
-            let below = try ValueComparison.total(value, lo, type: type, collatedKey: collatedKey)
-            let above = try ValueComparison.total(value, hi, type: type, collatedKey: collatedKey)
-            if below < 0 || below == 0 && lower.operation == ">" { low += 1 }
-            if above < 0 || above == 0 && upper.operation == "<=" { high += 1 }
-        }
-        let buckets = Int64(facts.histogram.count - 1)
-        let fraction = max(0, min(buckets, high) - min(buckets, low))
-        return min(nonnull, saturatingAdd(matched, QueryEstimate.scale(nonnull - mass, numerator: fraction, denominator: buckets)))
+        // statistics.md §6: cdf(upper, upper_op) - cdf(lower, lower_complement),
+        // once, over (bound_count - 1) × S.
+        let bounds = try facts.histogram.map { try ValueCodec.decode($0, type: type) }
+        let span = try histogramPosition(bounds, hi, inclusive: upper.operation == "<=", type: type)
+            - histogramPosition(bounds, lo, inclusive: lower.operation == ">", type: type)
+        return min(nonnull, saturatingAdd(matched, histogramRows(nonnull - mass, span: span, bounds: bounds.count)))
     }
     private func statistical(_ comparison: Comparison, input: Int64) throws -> Int64? {
         if let population = statisticsPopulation, population > 0 {
@@ -323,13 +381,9 @@ internal struct PlanCardinality {
         }
         guard facts.histogram.count > 1 else { return min(nonnull, match) }
         let inclusive = comparison.operation == "<=" || comparison.operation == ">"
-        var ordinal: Int64 = 0
-        for bytes in facts.histogram {
-            let item = try ValueCodec.decode(bytes, type: storedType)
-            let order = try ValueComparison.total(item, value, type: storedType, collatedKey: collatedKey)
-            if order < 0 || inclusive && order == 0 { ordinal += 1 } else { break }
-        }
-        let cdf = min(residual, QueryEstimate.scale(residual, numerator: ordinal, denominator: Int64(facts.histogram.count - 1)))
+        let bounds = try facts.histogram.map { try ValueCodec.decode($0, type: storedType) }
+        let position = try histogramPosition(bounds, value, inclusive: inclusive, type: storedType)
+        let cdf = histogramRows(residual, span: position, bounds: bounds.count)
         return min(nonnull, saturatingAdd(match, comparison.operation == ">" || comparison.operation == ">=" ? residual - cdf : cdf))
     }
     func distinct(_ keys: [ResolvedExpression], input: Int64) -> Int64 {

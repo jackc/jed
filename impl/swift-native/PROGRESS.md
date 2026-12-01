@@ -2,17 +2,17 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-Target: `e78b0983ff37e7e4c56595620b52ddd4b0e85c4a` (master `cc38ecbc0` plus the commit that pins
-BETWEEN's conjunct order and aggregate subject). The mechanical snapshot now contains 781 SQL
+Target: `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master through `5529f4deb`, the within-bucket
+histogram interpolation, plus the commit that pins BETWEEN's conjunct order and aggregate subject). The mechanical snapshot now contains 781 SQL
 files, 123 database fixtures, 20 saved regressions, 22 generated profiles and 32 process
 scenarios (input fingerprint
-`8df0c9319231ebecbea83bd914a311ae7ba5583cc0024f0711d143b125c2aa75`). The previous semantic
+`c21e6c834ad0b9430c94b16bf37d87ce4584779127d5b1f574aacea1fa19893a`). The previous semantic
 refresh was v53 at `32feb48fd`; the 2026-12-01 repair of the interop transports (`25ba2e538`)
 changed no engine source.
 
 The work began against `6b2ffb613` and was rebased onto `cc38ecbc0` (the `index_fetch` cost
-unit, 107 re-pinned corpus files) and then onto `e78b0983f` (two BETWEEN corpus files) before
-completion. Measured before any engine change, on the
+unit, 107 re-pinned corpus files), then onto `e78b0983f` (two BETWEEN corpus files), and finally
+onto `26998b644` (the same BETWEEN commit on top of `17fbe87a2`, `cf4f1018a` and `5529f4deb`). Measured before any engine change, on the
 snapshot regenerated at `6b2ffb613` (debug XCTest, `--all-sql`, auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
 records) and 25 files were adapter-blocked because the v53 reader could not open the v56
 fixtures.
@@ -70,6 +70,17 @@ memory with 252,468 measurements. The one open difference is a grouping-key init
 leave it unfolded and run it once per row, so they keep the row path. That needs a spec or
 supported-core decision, not a Swift change. The encrypted and query-memory adapters now build the
 Go peer with its `jedtooling` tag.
+
+Within-bucket histogram interpolation (`5529f4deb`, statistics.md §6.2): a range probe that falls
+strictly inside a histogram bucket of an `i16`/`i32`/`i64`, `date`, `timestamp`, `timestamptz` or
+`decimal` column sits at `floor(S × (v − lo) / (hi − lo))` of that bucket, with
+`S = statistics_interpolation_scale` (1,000,000, shared estimator data). Integers, dates and
+timestamps take a 128-bit product (`multipliedFullWidth` / `dividingFullWidth`), so the ±infinity
+sentinels need no special case. Decimal takes an exact truncating division of the scaled offset.
+Equal-bound runs and probes outside the histogram follow §6.2's cases, and every other type keeps
+the step CDF. Single inequalities and paired ranges share one position helper over
+`(bound_count − 1) × S`. `17fbe87a2` (in-place group-state fold) is a performance change with
+nothing to port.
 
 Results are recorded in [VERIFICATION.md](VERIFICATION.md).
 
