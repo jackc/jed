@@ -6,11 +6,12 @@ be brought up to the supported cores. The C# core now targets
 copy-on-write catalog tree ([catalog-tree.md](catalog-tree.md)), leaves take the v54
 kind-6 region, columns may be v55 stored generated columns, constants fold at plan
 time, and the 2026-11 encryption review's host rules apply. Every applicable
-corpus file of that revision passes in memory and reopened-file modes, the host
-suite and the saved fault traces (exactly against pinned Go) pass, and the process
-corpus passes with C#/Go pairings; [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md)
-records the counts and what was not rerun (NativeAOT and runtime-async variants,
-Rust/Node process pairings, benchmarks). The sync adds no dependency and does not
+corpus file of that revision passes in memory, reopened-file and encrypted modes,
+the host suite and the saved fault traces (exactly against pinned Go) pass, one
+generated fault trace still diverges from Go, and the process corpus runs with Go
+and Rust peers; [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md) records
+the counts and what was not rerun (NativeAOT and runtime-async variants, Node
+process pairings, stress, benchmarks). The sync adds no dependency and does not
 promote the core; the 2026-11-13 refresh below and its measurements are historical.
 
 The maintainer explicitly authorized a parity and performance refresh on 2026-11-13,

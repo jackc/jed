@@ -1,5 +1,48 @@
 # C# experiment — verification history
 
+## Sync to master — 2026-12-01
+
+Semantic baseline: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format **v56**.
+Source SHA-256 (`csharp-native:build` digest):
+`32a8ef042d44079820251e082078adfe7323cc9fabb65b83e681dc8a238c9386`.
+Default Release JIT only; every gate below ran against one captured copy of that
+build. Linux x86-64, .NET SDK 11.0.100.
+
+| Storage mode | Selected files | Passing files | Records | Failures | Declared mode exclusions |
+|---|---:|---:|---:|---:|---:|
+| Memory | 779 | 777 | 22,314 | 0 | 2 |
+| Reopened plain file | 779 | 690 | 20,138 | 0 | 89 |
+| Reopened encrypted file | 779 | 689 | 20,103 | 0 | 90 |
+
+Before the sync, the 2026-11-13 core run against the same 779 files passed 686
+(memory; 91 failed, 20,269 records) and 621 (file; 69 failed, 18,211 records).
+Every file that passed then passes now. Independent pinned Go matches all **689
+encrypted files and 2,831 cost/EXPLAIN events** (transcript SHA-256
+`5e9f081d8fb33cf1ce58959a3da7ca3ffd6dd99f63bc8aa86d7269f6cd42b783`).
+
+- **Host suite:** `csharp-native:test` passes all 66 check groups, including every
+  shared v56 plaintext/encrypted fixture (catalog entries re-encode byte for byte,
+  catalog leaves and kind-6 leaves re-encode, 28 complete from-scratch images, the
+  `multiway_split.jed` leaves rebuilt from its v54 recipe, backups, rekey and
+  compaction goldens). The other 14 check cases (native API, query optimization,
+  packed overwrite, incremental reclaim, v53 storage, encoding, maintenance, rekey,
+  spill operators, crypto, environment host, host functions, simulation host, page
+  service) pass. `codegen --check` verifies all 14 catalogs.
+- **Fault simulation:** all 20 saved regressions are exact against pinned Go; the
+  generated profiles at seeds 1–3 pass 65 of 66 (56 of 57 exact, 9 of 9
+  intrinsic). **`stabilization-1` diverges:** after a commit leaves a single-leaf
+  root resident, C# rewrites the chain of an unchanged in-session value when a later
+  transaction splits that leaf (large-values.md §15, "its in-session rows rewrite
+  their chains"); Go keeps the chain there, so the image has two more pages. Keeping
+  the chain instead fixes that trace and breaks six others (`growth-3`,
+  `large-values-1`, `reuse-under-pins-1..3`, `service-attachments-3`), so the rule
+  Go follows is narrower than the spec text and is not identified.
+- **Process corpus:** all 32 scenarios pass in every pairing of C# with pinned Go (128 cases) and with pinned Rust (128 cases, its C#/C# pairings repeated), both peers built offline from the pinned revision.
+- **Not rerun:** NativeAOT and runtime-async variants (their AOT restore needs
+  packages this sync did not download), Node process pairings (no installed
+  `node_modules` in this checkout), the threaded stress task, and every benchmark.
+  BENCHMARKS.md describes older sources only.
+
 ## Refreshed experiment acceptance — 2026-11-13
 
 Semantic baseline: `6b2355d98a7fd3738c60474779d1d63548f350dc`, format **v53**.

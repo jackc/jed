@@ -7,10 +7,10 @@ x86-64, .NET SDK 11.0.100, default JIT only. The gates run for this sync and the
 counts are in [VERIFICATION.md](../../impl/csharp-native/VERIFICATION.md): the
 complete corpus in memory, reopened-file and encrypted modes, the encrypted
 cost/EXPLAIN transcript against pinned Go, the full host suite and every other check
-case, the 20 saved fault traces and generated profiles against pinned Go, and the
-32-scenario process corpus with C#/C# and C#/Go pairings. Not rerun: NativeAOT and
-runtime-async variants, Rust/Node process pairings, the threaded stress unless
-recorded there, and benchmarks.
+case, the 20 saved fault traces (all exact) and the generated profiles at seeds 1–3
+(65 of 66; `stabilization-1` diverges) against pinned Go, and the 32-scenario process
+corpus with C#, C#/Go and C#/Rust pairings. Not rerun: NativeAOT and runtime-async
+variants, Node process pairings, the threaded stress, and benchmarks.
 
 ## Refresh gates (2026-11-13, historical)
 

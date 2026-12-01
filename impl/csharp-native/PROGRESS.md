@@ -51,8 +51,18 @@ Implemented from the spec (Go/Rust/TypeScript consulted only for ambiguity):
 
 Corpus, measured on the same 779 current files (memory / reopened file mode):
 before this work 686 / 621 files passed (91 / 69 failed, 2 / 89 declared
-exclusions; 20,269 / 18,211 records). After it all applicable files pass; see
-[VERIFICATION.md](VERIFICATION.md) for the final counts and the other gates.
+exclusions; 20,269 / 18,211 records). After it all applicable files pass (777 /
+690, plus 689 in encrypted mode); see [VERIFICATION.md](VERIFICATION.md) for the
+final counts and the other gates.
+
+Defects found by the cross-core gates and fixed during the sync: an encrypted
+catalog leaf moved by the migration step reached the allocator without a
+checksum (encrypted corpus); a compacted image's live count was compared with
+the snapshot's although v56 rebuilds the catalog tree (generated compaction
+traces); the simulated network counted `read_pages` frames, and a client's
+resolved commit left its published generation stale (saved service traces).
+One generated trace, `stabilization-1`, still diverges from Go on whether a
+resident root's in-session chain is rewritten; VERIFICATION.md gives the detail.
 
 ## Authorized refresh and optimization — 2026-11-13
 
