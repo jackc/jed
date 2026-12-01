@@ -28,7 +28,7 @@ replacements.each { |from, to| abort "Frozen process transport adapter changed: 
 spec = JavaNativeTasks.baseline_spec
 corpus = File.join(spec, "conformance/process")
 files = Dir.glob(File.join(corpus, "*.process.toml")).sort
-abort "Frozen process inventory must contain 31 scenarios" unless files.length == 31
+abort "Frozen process inventory must contain 32 scenarios" unless files.length == 32
 filter = ENV["usage_filter"]
 selected = files.select { filter.nil? || File.basename(_1).include?(filter) }
 abort "Filter selects no process scenario" if selected.empty?
@@ -55,7 +55,7 @@ Dir.mktmpdir("jed-java-process-") do |directory|
   File.chmod(0o500, actor)
   driver_path = File.join(directory, "process_conformance.rb")
   File.write(driver_path, driver)
-  warn "Frozen Java process selection: #{selected.length}/31 scenarios; source #{metadata.fetch('source_sha256')}; actor #{capture}"
+  warn "Frozen Java process selection: #{selected.length}/32 scenarios; source #{metadata.fetch('source_sha256')}; actor #{capture}"
   environment = { "JED_PROCESS_CORES" => cores.join(","), "JED_JAVA_PROCESS_ACTOR" => actor,
     "JED_PROCESS_PAGES_ACTOR" => actor, "JED_PROCESS_CORPUS" => corpus,
     "JED_PROCESS_FIXTURE_ROOT" => File.join(spec, "fileformat/fixtures"), "JED_PROCESS_STRICT_CORES" => "1" }

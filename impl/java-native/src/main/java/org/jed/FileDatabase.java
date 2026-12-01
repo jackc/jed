@@ -95,6 +95,9 @@ final class FileDatabase implements AutoCloseable {
             else if (!retained && credential != null) throw new SqlException("28P03", "credential does not apply to plaintext database");
             pager = new Pager(store, selected.meta().pageSize(), cacheBytes, false, codec);
             FileDatabase database = new FileDatabase(lock, pager, selected, host, path);
+            // A writable open removes the temp file a crashed create, compaction or rekey left (api.md
+            // §2.6), before it writes anything else. Best effort; durable with the next directory sync.
+            if (!readOnly) try { host.delete(Path.of(path + ".jedtmp")); } catch (IOException ignored) { }
             // A promoted page client retains the DEK, not the credential that
             // authenticates a key block. It adopts the selected pair without
             // repairing it (encrypted.md §14); only credential-open may repair.
@@ -301,7 +304,10 @@ final class FileDatabase implements AutoCloseable {
     PageLayout layout() { return pager.layout(); }
     PageCodec pageCodec() { return pager.codec(); }
     synchronized byte[] currentKeyBlock() throws IOException {
-        return encryption == null ? null : KeyBlock.select(pager.readRaw(2), pager.readRaw(3)).bytes();
+        if (encryption == null) return null;
+        // The owner's held copy, never the bytes at pages 2-3 (encrypted.md §5, §13).
+        if (remote == null && keyBlock != null) return keyBlock.bytes();
+        return KeyBlock.select(pager.readRaw(2), pager.readRaw(3)).bytes();
     }
     synchronized void compact() throws IOException { rewriteImage(snapshot(), pager.codec(), currentKeyBlock(), 0); }
     record RekeyTarget(PageCodec codec, byte[] keyBlock) { }
@@ -336,7 +342,10 @@ final class FileDatabase implements AutoCloseable {
         var selected = committer.current(); long cacheBytes = pager.cacheBytes();
         boolean replaced = false, reopenedStore = false;
         try {
-            try (BlockStore output = host.rewrite(temporary)) {
+            // The temp file is created exclusively (never through a symlink or by truncating another
+            // file) and given the old file's permission bits before a byte is written (api.md §2.6).
+            host.delete(temporary);
+            try (BlockStore output = host.create(temporary)) {
                 host.permissions(storagePath, temporary);
                 var image = ImageWriter.write(before, pageSize(), before.version() + 1, target, targetKeyBlock,
                     (page, bytes) -> output.writeAt(page * pageSize(), bytes));
@@ -438,7 +447,12 @@ final class FileDatabase implements AutoCloseable {
     synchronized void serviceBeginWrite(boolean relaxed) throws IOException { batchBefore(relaxed, true); }
     synchronized List<org.jed.host.PageProtocol.Digest> servicePending() { return committer.pendingEntries().stream().map(e -> new org.jed.host.PageProtocol.Digest(e.page(), e.crc())).toList(); }
     synchronized long[] serviceFloorFree() { return committer.hasPending() ? committer.floorFreePages() : new long[0]; }
-    byte[] serviceRead(long index) throws IOException { return pager.readRaw(index); }
+    byte[] serviceRead(long index) throws IOException {
+        // An encrypted owner answers a read of the key-block pages with the copy it holds, never the
+        // bytes at rest (encrypted.md §5, §14; pageservice README §3.3).
+        if (encryption != null && (index == 2 || index == 3)) { synchronized (this) { return java.util.Arrays.copyOf(keyBlock.bytes(), pageSize()); } }
+        return pager.readRaw(index);
+    }
     synchronized PageCommitDelta serviceBegin(org.jed.host.PageProtocol.CommitBegin begin, long[] granted) throws IOException {
         PageCommitDelta delta = new PageCommitDelta(serviceMeta(), begin, id -> java.util.Arrays.binarySearch(granted, id) >= 0, committer.pendingEntries());
         if (encryption != null) {
@@ -590,7 +604,9 @@ final class FileDatabase implements AutoCloseable {
         FinalPlan publication = finish(catalog.prepared().allocator(), remaining, body, txid, catalog.prepared().root(), catalog.prepared().rootTag(), live, catalog.prepared().remaps());
         for (var write : publication.writes) nextRetiredAt.remove(write.page());
         // The canonical single-page residue remains allocatable in RAM without paying for a free-list page.
-        if (publication.freeHead == 0) nextHeld.addAll(publication.remaining);
+        // A page client keeps no free page the file's list does not hold (pageservice README §6.4):
+        // its owner would not grant it. The page stays unlisted until the owner's next rebuild.
+        if (publication.freeHead == 0 && remote == null) nextHeld.addAll(publication.remaining);
         var plannedMeta = PlaintextRecovery.parseMeta(publication.meta);
         Map<String, Engine.Table> tables = new HashMap<>();
         PersistentTree publishedCatalog;
@@ -617,7 +633,7 @@ final class FileDatabase implements AutoCloseable {
         var published = committer.commit(publication.meta, publication.writes,
             id -> remote != null ? remote.reuse() : Long.compareUnsigned(retiredAt.getOrDefault(id, 0L), safeWatermark) <= 0, remote != null || options.synchronous());
         batchAfter(wasPending);
-        committer.residentFree(publication.freeHead == 0 ? publication.remaining : Set.of());
+        committer.residentFree(publication.freeHead == 0 && remote == null ? publication.remaining : Set.of());
         nextRetiredAt.keySet().removeIf(id -> id >= published.meta().pageCount());
         snapshot = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()); retiredAt = nextRetiredAt; held = nextHeld; foreignWholesale = false;
         catalogTree = publishedCatalog; catalogEntries = catalog.entries();

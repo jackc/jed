@@ -43,7 +43,8 @@ public final class PageCommitDelta {
             previous=entries(bytes,32,count,previous,legal);next=header.next();pages.add(new ManifestEncoder.Write(id,bytes));
         }
         if(next!=0||expected.size()!=meta.manifestEntries()||chain.getValue()!=meta.manifestCrc()
-                ||!expected.containsKey(meta.root())||meta.freeListHead()!=0&&!expected.containsKey(meta.freeListHead()))throw violation("incomplete commit manifest");
+                ||meta.freeListHead()!=0&&!expected.containsKey(meta.freeListHead()))throw violation("incomplete commit manifest");
+        // From format v56 the catalog root need not be listed: an unchanged catalog tree writes no page (README §3.5).
         for(long id:expected.keySet())if(!dependencies.add(id))throw violation("manifest/body overlap");
         for(var entry:retained.entrySet()) { if(!entry.getValue().equals(expected.get(entry.getKey())))throw violation("pending manifest identity changed");received.add(entry.getKey()); }
         manifests=List.copyOf(pages);
