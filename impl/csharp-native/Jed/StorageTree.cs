@@ -444,7 +444,16 @@ internal sealed partial class StorageTree
             Node? resident = null;
             if (retainResident)
             {
-                if (!ReferenceEquals(rows, original))
+                // As the supported cores do (Go demoteCleanLeaves): a root whose rows
+                // still reference an existing chain is taken as written, so every
+                // external value, including one this commit wrote, is a reference a
+                // later rewrite keeps. A root of resident values stays resident and a
+                // later rewrite of its leaf writes them to fresh chains.
+                var referencesChain = false;
+                foreach (var row in original)
+                    for (var c = 0; c < row.Cells.Length && !referencesChain; c++)
+                        referencesChain = schema.Columns[c].Width == 0 && StorageLargeValues.External(row.Cells[c]) && row.FreshChains?[c] is null;
+                if (!referencesChain && !ReferenceEquals(rows, original))
                     for (var i = 0; i < rows.Length; i++)
                         if (!ReferenceEquals(rows[i], original[i])) rows[i] = rows[i] with { FreshChains = original[i].FreshChains };
                 resident = new(Rows: rows);
