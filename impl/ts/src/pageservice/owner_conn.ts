@@ -1015,7 +1015,12 @@ export class Connection {
     else this.pins.set(w.base, n - 1);
     this.write = null;
     const hook = state.takeAckHook();
-    if (hook === ACK_CRASH) process.kill(process.pid, "SIGKILL");
+    if (hook === ACK_CRASH) {
+      // The signal ends the process a moment after this call returns, so nothing more is sent: an
+      // acknowledgement written here could reach the client first.
+      process.kill(process.pid, "SIGKILL");
+      return;
+    }
     if (hook === ACK_HANG_UP) this.socket.destroy();
     else this.send(requestId, { kind: "committed", txid: d.txid });
     // A relaxed client commit that brought the pending set to the batch cap is flushed now, before any
