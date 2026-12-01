@@ -1,7 +1,7 @@
 # Frozen simulation comparison evidence
 
-The authorized 2026-11-13 refresh targets `32feb48fd961598c2d7e60f0de284ba619a74ab0`
-(v53, 764 SQL files, 121 database fixtures, 19 saved simulations). See
+The authorized 2026-12-01 refresh targets `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`
+(v56, 779 SQL files, 123 database fixtures, 20 saved simulations). See
 [current verification](../VERIFICATION.md) for its results and actor provenance.
 The investigation and measurements below retain their original baseline.
 

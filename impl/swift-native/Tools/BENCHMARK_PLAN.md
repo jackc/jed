@@ -1,6 +1,6 @@
 # Frozen Swift release benchmark plan
 
-The 2026-11-13 refresh pins future runs to `32feb48fd961598c2d7e60f0de284ba619a74ab0`: 157 workloads and the current dataset fingerprint. Its adapter checks are separate from measurements; no new timings are claimed. The record below describes the original 143-workload comparison. To re-analyze those archived runs, use `bench-report --repo` with their original checkout; the analyzer accepts that checkout's pinned contract. New runs require freshly generated v53 datasets.
+The 2026-12-01 refresh pins future runs to `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`: the benchmark contract and the current dataset fingerprint. Its adapter checks are separate from measurements; no new timings are claimed. The record below describes the original 143-workload comparison. To re-analyze those archived runs, use `bench-report --repo` with their original checkout; the analyzer accepts that checkout's pinned contract. New runs require freshly generated v56 datasets; the 2026-12-01 refresh ran no benchmarks.
 
 
 The handwritten executable and immutable comparison driver are implemented,

@@ -15,10 +15,10 @@ require "time"
 module SwiftNativeBenchmark
   ROOT = SwiftNativeTasks::ROOT
   BASELINE = "6b2ffb6132bcea8111b869e8c88a0675bca59f6d"
-  WORKLOAD_COUNT = 157
+  WORKLOAD_COUNT = 166
   CORES = %w[swift rust go ts].freeze
   HASHES = {
-    "benchmarks.toml" => "8cc81154901f7d89b2738cea9a6687821cd7d59613e10220b9be0779b5ff7c2f",
+    "benchmarks.toml" => "3c6a58ee62e506f7d05758b547076b43960b55870466d7ad4390b952577c4f75",
     "datasets.toml" => "77e7b55e6a890ad4aac467e35dd5231a7582090dff8cf7398b483709408767ca",
     "spill.toml" => "53c7d9034296e5c6cb03c61f30323f859f034a0ceb8645a49032f00790f084fb"
   }.freeze

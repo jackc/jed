@@ -1,15 +1,15 @@
 # Native Swift experiment
 
-The explicitly requested 2026-11-13 refresh targets the supported jed surface at
-`32feb48fd961598c2d7e60f0de284ba619a74ab0`, including format **v53**, **764 SQL files**,
-**121 database fixtures**, and **19 saved simulation regressions**. It remains a
+The explicitly requested 2026-12-01 refresh targets the supported jed surface at
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, including format **v56**, **779 SQL files**,
+**123 database fixtures**, and **20 saved simulation regressions**. It remains a
 pinned, opt-in experiment. See [VERIFICATION.md](VERIFICATION.md) for the refresh's
 actual Linux checks and remaining platform limits, and [PROGRESS.md](PROGRESS.md)
 for implementation history. The refresh preserves the experiment’s opt-in status
 and pinned maintenance scope.
 
 [BENCHMARKS.md](BENCHMARKS.md) preserves the older actors' measurements. Those
-v50 results are historical and do not establish performance for this v53 refresh.
+v50 results are historical and do not establish performance for this v56 refresh.
 The [experiment design](../../spec/design/swift-native-experiment.md) and scope/host
 matrices record the acceptance boundaries.
 
@@ -78,7 +78,7 @@ disk-spill modes. Filters are diagnostic subsets; see
 comparison; [resource acceptance evidence](Tools/RESOURCE_ACCEPTANCE.md) preserves
 the original baseline investigation.
 
-`swift-native:interop` exercises all 121 frozen images with Swift and each
+`swift-native:interop` exercises all 123 frozen images with Swift and each
 supported core in both writer orders, plus generated plaintext/key/passphrase
 and attachment cases. Corruption and recovery fixtures have explicit probes;
 missing phases fail. See [interchange acceptance](Tools/INTERCHANGE_PLAN.md).

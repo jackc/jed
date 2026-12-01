@@ -16,7 +16,7 @@ module SwiftInterchange
   KEY = "4a" * 32
   PASS = "Jed interchange test passphrase — 2026".unpack1("H*")
   CHECKERS = {
-    "verify.rb" => "ba6455106cce40198e4ea7a1424f2f8d6e5dea467f659b25db9df2a944b5ee20",
+    "verify.rb" => "ab0fccfbec55cef6d38ae994081c08de9dd2645310e6bd92ba31fdf8e2085bb0",
     "lz4.rb" => "c4eb2a3fd9fe6d455d83351deb6512f8277661f1b6c3e287125e65417663e609",
     "xaes.rb" => "aeebcb1541f0c3312006852ec0928ce2aef0fa50fce328bc0b8bbde24b7d1882",
     "expr.rb" => "7b09424c5beb719a4527d8fed113010cd219bfc55752b1ccf9120bdff6111e76"
@@ -611,7 +611,7 @@ module SwiftInterchange
     end
     entries = inventory
     wanted = wanted_phases(entries, PEERS)
-    raise "coverage inventory changed" unless wanted.length == 2907
+    raise "coverage inventory changed" unless wanted.length == 2943
     key = wanted.first
     records = {}; record(records, key, checked: true)
     begin
