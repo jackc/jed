@@ -2,7 +2,16 @@
 
 ## Refresh to master 6b2ffb613 (2026-12-01)
 
-### Final pin `26998b644` (histogram interpolation)
+### Final pin `637bd3e7a` (clause-wide subquery fold)
+
+Pinned to `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, stable variant, `conformance --all`
+(782 files): memory 780 passed, 0 failed, 2 inapplicable, 22,549 records; plain files 693
+passed, 0 failed, 89 inapplicable, 20,400 records; encrypted files 692 passed, 0 failed, 90
+inapplicable, 20,365 records (costs checked against the pinned Go peer). Includes
+`subquery/fold_clauses.test` and `aggregates/group_by_expr.test`. `java-native:check` and
+`java-native:codegen --check` pass. Process, fault-trace and stress gates were not rerun.
+
+### Pin `26998b644` (histogram interpolation)
 
 Pinned to `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master's `5529f4deb` plus the BETWEEN
 rules), stable variant: memory `--all` 781 attempted, 0 failed, 2 canonically inapplicable,

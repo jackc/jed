@@ -559,6 +559,9 @@ final class AggregatePlan implements QueryPlan {
     }
     private boolean havingCheck;
     private boolean discardSafe(SqlParser.Expr syntax) {
+        // An expression matching a GROUP BY key reads the group value (aggregates.md §15); resolving it
+        // again here would fold a second copy of an uncorrelated subquery in it (cost.md "Subqueries").
+        if (syntax != null && grouping.contains(normalize(syntax))) return true;
         if (syntax == null) return true;
         syntax = DefaultExpression.unwrap(syntax);
         if (syntax instanceof SqlParser.Subquery || syntax instanceof SqlParser.Exists) return environment != null && environment.hasInit(syntax);
@@ -584,7 +587,12 @@ final class AggregatePlan implements QueryPlan {
         } else if (!(syntax instanceof SqlParser.Literal || syntax instanceof SqlParser.Name || syntax instanceof SqlParser.ColumnSlot || syntax instanceof SqlParser.Parameter || syntax instanceof SqlParser.StoredValue || syntax instanceof SqlParser.Unary || syntax instanceof SqlParser.Cast || syntax instanceof SqlParser.Conditional || syntax instanceof SqlParser.Extrema || syntax instanceof SqlParser.In || syntax instanceof SqlParser.Between || syntax instanceof SqlParser.Collate)) return false;
         if (!(syntax instanceof SqlParser.Call call && aggregateName(call.name()))) {
             SqlType type;
-            try { type = inputResolver.resolve(syntax, null).type(); }
+            // Subtrees matching a GROUP BY key are typed by the key, not resolved again (cost.md "Subqueries").
+            SqlParser.Expr whole = syntax; boolean[] replaced = {false};
+            SqlParser.Expr mapped = WindowSyntax.map(syntax, node -> { int key = node == whole ? -1 : grouping.indexOf(normalize(node)); if (key < 0) return node; replaced[0] = true; return new SqlParser.StoredValue(SqlValue.nullValue(keys.get(key).type())); });
+            // Unchanged syntax keeps its identity, which plan-setup folds are keyed by.
+            SqlParser.Expr probe = replaced[0] ? mapped : syntax;
+            try { type = inputResolver.resolve(probe, null).type(); }
             catch (SqlException unresolvedOutput) {
                 // A HAVING node over aggregates resolves only against the group row; its parts are checked below.
                 if (!havingCheck || !contains(syntax)) return false;

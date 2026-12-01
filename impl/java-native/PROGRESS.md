@@ -1,6 +1,24 @@
 # Java experiment progress
 
-## 2026-12-01 — refresh to master `26998b644` (format v56)
+## 2026-12-01 — refresh to master `637bd3e7a` (format v56)
+
+**Clause-wide subquery fold (`637bd3e7a`).** The pin moved to
+`637bd3e7a701fcc4f571cc24b39ac6198af14d36`, a child of `26998b644` that folds an uncorrelated
+subquery once in every clause, GROUP BY keys included (cost.md "Subqueries", aggregates.md §15,
+memory.md), with `subquery/fold_clauses.test` and a re-pinned `aggregates/group_by_expr.test`.
+Java already folded each subquery syntax node once at plan setup; the new file found three
+divergences, now fixed. (1) A select-list, HAVING or ORDER BY expression matching a GROUP BY key
+reads the group value, but the columnar-lane eligibility check resolved it again and so folded a
+second copy of its subquery; it now types key-matching subtrees by the key. (2) A DISTINCT ON key
+matching an ORDER BY key was resolved separately, folding a second copy; it now reuses the sort
+key. (3) `count(*) FILTER (WHERE …) OVER ()` rebuilt the whole-partition frame per row: with the
+default frame (no frame clause) a filtered window aggregate now keeps its state across rows,
+evaluating each row's FILTER once, while an explicit frame with a FILTER still rebuilds each row's
+frame. Those rules were checked against the pinned Go peer on 26 probes (key-matching
+expressions, DISTINCT ON/ORDER BY pairs, window FILTERs over default, ROWS, RANGE and GROUPS
+frames, partitions and EXCLUDE). At the new pin: memory 780 of 780 applicable files of 782
+(22,549 records), plain 693 of 693 (20,400), encrypted 692 of 692 (20,365); host suite and
+codegen check pass. The window-FILTER sliding rule is not spelled out in the spec (spec gap).
 
 **Histogram interpolation (`5529f4deb`), and the final pin.** Master moved on: `17fbe87a2`
 (a performance-only group-state change, nothing to port), `cf4f1018a` (the `index_fetch`

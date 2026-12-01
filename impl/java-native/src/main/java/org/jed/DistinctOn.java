@@ -18,9 +18,14 @@ final class DistinctOn {
             if (resolver.resolve(key, null).type() == SqlType.JSON) throw new SqlException("42883", "json has no ordering operator");
             effective.add(new SqlParser.Order(key, term.descending(), term.nullsFirst()));
         }
+        List<SqlParser.Expr> sorted = new ArrayList<>();
+        for (SqlParser.Order term : effective) sorted.add(canonical(term.expression(), bindings));
         for (SqlParser.Expr raw : on) {
-            SqlParser.Expr key = resolve(raw, projected, names); resolver.resolve(key, null);
-            if (resolver.resolve(key, null).type() == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
+            SqlParser.Expr key = resolve(raw, projected, names);
+            // A key matching an ORDER BY key reads that sort key's value: resolving it again would fold a
+            // second copy of an uncorrelated subquery in it (cost.md "Subqueries").
+            int sortedAt = sorted.indexOf(canonical(key, bindings));
+            if (resolver.resolve(sortedAt >= 0 ? effective.get(sortedAt).expression() : key, null).type() == SqlType.JSON) throw new SqlException("42883", "json has no equality operator");
             key = canonical(key, bindings); if (!keys.contains(key)) keys.add(key);
         }
         boolean nonMatching = false; int prefix = 0;

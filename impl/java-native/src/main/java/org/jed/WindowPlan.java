@@ -276,7 +276,11 @@ final class WindowPlan implements RelationPlan {
                     if (!nullNth) for (int j = name.equals("last_value") ? hi - 1 : lo; j >= lo && j < hi; j += name.equals("last_value") ? -1 : 1) if (!excluded(spec, i, j, loPeer, hiPeer) && --nth == 0) { result = cache.get(j); break; }
                 }
                 default -> {
-                    boolean sliding = spec.fold.filter() == null && (spec.syntax.spec().frame() == null || spec.syntax.spec().frame().exclude().equals("none"));
+                    // The default frame (no frame clause) only grows, so its aggregate state is kept across rows,
+                    // FILTER or not (each row's FILTER is evaluated once); an explicit frame with a FILTER
+                    // rebuilds each row's frame, as the other cores do.
+                    boolean whole = spec.syntax.spec().frame() == null;
+                    boolean sliding = (spec.fold.filter() == null || whole) && (spec.syntax.spec().frame() == null || spec.syntax.spec().frame().exclude().equals("none"));
                     boolean retain = sliding && state != null && hi >= previousHi && (lo == previousLo || name.equals("count") && lo >= previousLo);
                     if (!retain) { if (state != null) release(stateBytes); state = new AggregatePlan.State(spec.fold); stateBytes = state.retainedBytes(); reserve(stateBytes); previousHi = lo; }
                     else if (lo > previousLo) for (int j = previousLo; j < Math.min(lo, previousHi); j++) { meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard(); if (accepted[j]) state.count--; }
@@ -284,7 +288,7 @@ final class WindowPlan implements RelationPlan {
                     for (int j = begin; j < hi; j++) {
                         if (excluded(spec, i, j, loPeer, hiPeer)) continue;
                         meter.charge(Costs.WINDOW_FRAME_STEP); meter.guard();
-                        if (!visited[j] || spec.fold.filter() != null) {
+                        if (!visited[j] || spec.fold.filter() != null && !whole) {
                             if (visited[j] && operandCache[j] != null) { long bytes = cacheOperands ? MemoryAccount.value(operandCache[j]) : 0; release(bytes); cacheBytes -= bytes; operandCache[j] = null; }
                             frame.values = rows.get(partition.get(j));
                             SqlValue filter = spec.fold.filter() == null ? SqlValue.ofBoolean(true) : spec.fold.filter().run(meter);

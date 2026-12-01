@@ -12,14 +12,15 @@ timing conclusions; they do not establish performance parity or promotion. See
 `impl/java-native/VERIFICATION.md` and `impl/java-native/BENCHMARKS.md` for evidence.
 
 **Refresh, 2026-12-01.** At the maintainer's request the frozen core was brought
-to master `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, format v56 (in steps: `6b2ffb613`, the
-`index_fetch` cost unit, the BETWEEN rules, histogram interpolation): leaf region kind
+to master `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, format v56 (in steps: `6b2ffb613`, the
+`index_fetch` cost unit, the BETWEEN rules, histogram interpolation, the clause-wide
+subquery fold): leaf region kind
 6 (v54), stored generated columns (v55), the catalog tree (v56), plan-time constant
 folding, typed literals, numeric `generate_series`, the widened aggregate lane and
 the encryption review's host rules. The corpus inventories, host suite, process
 matrix, threaded stress and fault traces (the stable acceptance task's 14 gates) passed
 on the `index_fetch` source, and the SQL inventories, host suite and codegen check pass at
-`26998b644`;
+`637bd3e7a`;
 before and after counts are in `impl/java-native/PROGRESS.md` and
 `impl/java-native/VERIFICATION.md`. Benchmarks were not rerun; their evidence
 remains that of the `3e5962f9a` baseline. The refresh changes no part of this
@@ -28,7 +29,7 @@ charter, and the experiment stays frozen and opt-in.
 ## Baseline and lifecycle
 
 `impl/java-native` is an independent handwritten Java engine targeting the
-supported-core specification at `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, format
+supported-core specification at `637bd3e7a701fcc4f571cc24b39ac6198af14d36`, format
 v56 (originally `3e5962f9affc06c768df1688765162a65a893848`, format v53, refreshed
 2026-12-01). The language-neutral specification and corpus are canonical; existing
 cores provide implementation patterns, not authority. The target is full
