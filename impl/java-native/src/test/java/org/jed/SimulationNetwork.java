@@ -60,7 +60,10 @@ final class SimulationNetwork {
                     if (count == 0) return;
                     synchronized (SimulationNetwork.this) {
                         if (link.ended) throw new IOException("simulated connection lost");
-                        if (++frames == disconnectAt) { disconnected = true; link.end(); throw new IOException("simulated frame disconnect"); }
+                        // simulation-testing.md: every frame counts but a read_pages request (3) and its pages reply (0x43),
+                        // since which pages a client fetches depends on what its buffer pool holds.
+                        int kind = count > 4 ? bytes[start + 4] & 255 : -1;
+                        if (kind != 3 && kind != 0x43 && ++frames == disconnectAt) { disconnected = true; link.end(); throw new IOException("simulated frame disconnect"); }
                         Packet packet = new Packet(Arrays.copyOfRange(bytes, start, start + count)); peer.queued.addLast(packet); peer.waiting = false; SimulationNetwork.this.notifyAll();
                         while (!packet.consumed && !link.ended) waitForChange();
                         if (!packet.consumed) throw new IOException("simulated connection lost");
