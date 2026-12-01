@@ -27,6 +27,20 @@ final class CompositeExpressions {
             return SqlValue.ofComposite(type, values);
         }, expressions.stream().allMatch(ScalarPlan.Expression::constant));
     }
+    /** The charged explicit field casts of ROW(...)::type: a scalar field whose value is not a folded constant. */
+    static long fieldCasts(SqlParser.RowConstructor row, SqlType target, ScalarPlan.Resolver resolver) {
+        long casts = 0;
+        for (int i = 0; i < row.values().size(); i++) {
+            SqlType wanted = target.fields().get(i).type();
+            if (wanted.kind() == SqlType.Kind.ARRAY || wanted.kind() == SqlType.Kind.RANGE || wanted.isComposite()) continue;
+            SqlParser.Expr item = row.values().get(i);
+            // A folded field's cast folded with it; a string or NULL literal is parsed as the field type.
+            if (item instanceof SqlParser.StoredValue stored && stored.origin() != null) continue;
+            if (item instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.STRING || literal.kind() == Lexer.Kind.WORD && literal.text().equals("null"))) continue;
+            casts++;
+        }
+        return casts;
+    }
     static ScalarPlan.Expression field(SqlParser.Field access, ScalarPlan.Resolver resolver) {
         ScalarPlan.Expression base = resolver.resolve(access.base(), null);
         if (!base.type().isComposite()) throw new SqlException("42809", "field selection requires composite type");

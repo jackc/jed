@@ -117,7 +117,11 @@ final class ConstantFolding {
                 SqlParser.Expr left = node(binary.left()), right = node(binary.right());
                 return left == binary.left() && right == binary.right() ? binary : new SqlParser.Binary(binary.op(), left, right);
             }
-            case SqlParser.Cast cast -> { SqlParser.Expr value = node(cast.value()); return value == cast.value() ? cast : new SqlParser.Cast(value, cast.target()); }
+            case SqlParser.Cast cast -> {
+                SqlParser.Expr value = node(cast.value());
+                if (value instanceof SqlParser.RowConstructor row) value = explicitFields(row, cast.target());
+                return value == cast.value() ? cast : new SqlParser.Cast(value, cast.target());
+            }
             case SqlParser.Collate collate -> { SqlParser.Expr value = node(collate.value()); return value == collate.value() ? collate : new SqlParser.Collate(value, collate.name()); }
             case SqlParser.Between between -> {
                 SqlParser.Expr subject = node(between.subject()), lower = node(between.lower()), upper = node(between.upper());
@@ -183,6 +187,29 @@ final class ConstantFolding {
         return value == original.value() ? original : new SqlParser.JsonBehavior("default", value);
     }
 
+    /** ROW(...)::type casts each field to its type explicitly; a constant field's cast folds. */
+    private SqlParser.Expr explicitFields(SqlParser.RowConstructor row, SqlParser.TypeName target) {
+        SqlType type;
+        try { type = environment.resolver().type(target); } catch (RuntimeException unresolved) { return row; }
+        if (!type.isComposite() || type.fields().size() != row.values().size()) return row;
+        List<SqlParser.Expr> values = new ArrayList<>(row.values()); boolean changed = false;
+        for (int i = 0; i < values.size(); i++) {
+            SqlType wanted = type.fields().get(i).type(); SqlParser.Expr item = values.get(i);
+            if (wanted.kind() == SqlType.Kind.ARRAY || wanted.kind() == SqlType.Kind.RANGE || wanted.isComposite() || !constant(item)) continue;
+            if (item instanceof SqlParser.Literal literal && (literal.kind() == Lexer.Kind.STRING || literal.kind() == Lexer.Kind.WORD && literal.text().equals("null"))) continue;
+            try {
+                CostMeter base = environment.meter();
+                ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(item, wanted));
+                CostMeter meter = CostMeter.folding(base, LIMIT);
+                SqlValue value = resolved.run(meter);
+                SqlValue cast = value.isNull() ? SqlValue.nullValue(wanted) : SqlCasts.cast(value, wanted, meter);
+                if (meter.ceilingReached() || !domain(cast)) continue;
+                values.set(i, new SqlParser.StoredValue(cast, item)); changed = true;
+            } catch (RuntimeException | StackOverflowError failure) { }
+        }
+        return changed ? new SqlParser.RowConstructor(values) : row;
+    }
+
     private List<SqlParser.Expr> list(List<SqlParser.Expr> values) {
         List<SqlParser.Expr> result = null;
         for (int i = 0; i < values.size(); i++) {
@@ -226,6 +253,12 @@ final class ConstantFolding {
         };
     }
 
+    private static boolean nullConstant(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.Collate collate) return nullConstant(collate.value());
+        return expression instanceof SqlParser.StoredValue stored && stored.value().isNull()
+            || expression instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equals("null");
+    }
+
     /** A literal, or a constant already folded into the domain; COLLATE is a property of its operand. */
     private static boolean constant(SqlParser.Expr expression) {
         if (expression instanceof SqlParser.Collate collate) return constant(collate.value());
@@ -240,11 +273,19 @@ final class ConstantFolding {
     private SqlParser.Expr evaluate(SqlParser.Expr expression) {
         CostMeter base = environment.meter();
         try {
+            // A cast to a type outside the fold domain (a datetime literal may read the clock) never resolves here.
+            // A cast of NULL folds to NULL whatever its target (a NULL value is in the domain).
+            boolean nullCast = expression instanceof SqlParser.Cast cast0 && nullConstant(cast0.value());
+            if (expression instanceof SqlParser.Cast cast && !nullCast) {
+                SqlType target = environment.resolver().type(cast.target());
+                if (!(target.kind() == SqlType.Kind.ARRAY ? scalar(target.element()) : scalar(target))) return null;
+            }
             ScalarPlan.Expression resolved = base.unmetered(() -> environment.resolver().resolve(expression, null));
             // Array casts never fold: to an array type, or from one.
             if (expression instanceof SqlParser.Cast cast && (resolved.type().kind() == SqlType.Kind.ARRAY
                 || cast.value() instanceof SqlParser.StoredValue operand && operand.value().type().kind() == SqlType.Kind.ARRAY)) return null;
             if (!resolved.collation().equals(CollationDerivation.NONE)) return null;
+            if (!nullCast && !(resolved.type().kind() == SqlType.Kind.ARRAY ? scalar(resolved.type().element()) : scalar(resolved.type()))) return null;
             CostMeter meter = CostMeter.folding(base, LIMIT);
             SqlValue value = resolved.run(meter);
             if (meter.ceilingReached() || !domain(value)) return null;

@@ -357,7 +357,9 @@ final class ScalarPlan implements QueryPlan {
                 if (target == SqlType.DATE && cast.value() instanceof SqlParser.Literal text && text.kind() == Lexer.Kind.STRING && Temporal.clockDate(text.text())) return Temporal.dateLiteral(text.text());
                 if (target.isComposite() && cast.value() instanceof SqlParser.RowConstructor row) {
                     Expression value = CompositeExpressions.constructor(row, target, this, true);
-                    return new Expression(target, meter -> { meter.operation(); return value.run(meter); }, value.constant());
+                    // Each scalar field takes an explicit cast, free when it folds (planner.md §3.7).
+                    long casts = CompositeExpressions.fieldCasts(row, target, this);
+                    return new Expression(target, meter -> { if (casts != 0) { meter.charge(casts * Costs.OPERATOR_EVAL); meter.guard(); } return value.run(meter); }, value.constant());
                 }
                 // A bind parameter cast to a non-numeric, non-boolean scalar declares the parameter's
                 // type (api.md §5): the parameter is the operand itself, with no cast node to charge.

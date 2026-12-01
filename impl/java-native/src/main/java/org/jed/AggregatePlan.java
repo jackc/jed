@@ -551,6 +551,7 @@ final class AggregatePlan implements QueryPlan {
         output = null; sorter = null; results = null; retainedInput = null; groups = null; collections = null; distinctInputs = null; distinctOutputs = null;
         collectingInput = false; scannedInput = null; groupKeyRows = null; distinctGroupInputs.clear();
     }
+    private boolean havingCheck;
     private boolean discardSafe(SqlParser.Expr syntax) {
         if (syntax == null) return true;
         syntax = DefaultExpression.unwrap(syntax);
@@ -578,7 +579,11 @@ final class AggregatePlan implements QueryPlan {
         if (!(syntax instanceof SqlParser.Call call && aggregateName(call.name()))) {
             SqlType type;
             try { type = inputResolver.resolve(syntax, null).type(); }
-            catch (SqlException unresolvedOutput) { return false; }
+            catch (SqlException unresolvedOutput) {
+                // A HAVING node over aggregates resolves only against the group row; its parts are checked below.
+                if (!havingCheck || !contains(syntax)) return false;
+                type = SqlType.BOOLEAN;
+            }
             if (type.kind() == SqlType.Kind.ARRAY || type.kind() == SqlType.Kind.RANGE || type.isComposite() || type == SqlType.JSON || type == SqlType.JSONB || type == SqlType.JSONPATH) return false;
         }
         for (SqlParser.Expr child : DefaultExpression.children(syntax)) if (!discardSafe(child)) return false;
@@ -710,8 +715,10 @@ final class AggregatePlan implements QueryPlan {
         }
     }
     private boolean columnarShape() {
-        if (table == null || source != null || distinct || distinctOn != null || having != null || groupingSets.size() != 1 || grouping.size() > 1 || !groupingResults.isEmpty()) return false;
-        if (!grouping.isEmpty() && (!(grouping.getFirst() instanceof SqlParser.Name || grouping.getFirst() instanceof SqlParser.ColumnSlot) || !keys.getFirst().type().isInteger())) return false;
+        if (table == null || source != null || distinct || distinctOn != null || groupingSets.size() != 1 || grouping.size() > 1 || !groupingResults.isEmpty()) return false;
+        // memory.md §5.4: one integer key, a bare column or an allowlisted expression; a HAVING is part of the shape.
+        if (!grouping.isEmpty() && (!keys.getFirst().type().isInteger() || !discardSafe(grouping.getFirst()))) return false;
+        if (query.having() != null) { havingCheck = true; try { if (!discardSafe(query.having())) return false; } finally { havingCheck = false; } }
         for (Fold fold : folds) if (!Set.of("count", "sum", "avg", "min", "max").contains(fold.name) || fold.distinct || fold.filter != null || !fold.order.isEmpty()) return false;
         return true;
     }
