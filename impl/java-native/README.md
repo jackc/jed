@@ -1,9 +1,10 @@
 # Native Java experiment
 
 An independent, handwritten Java core targeting the supported-core specification
-at `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56 (refreshed 2026-12-01
-from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable
-correctness acceptance (14 gates) passes on the refreshed source. It remains opt-in;
+at `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, format v56 (refreshed 2026-12-01
+from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable SQL
+inventories pass at that revision, and the 14 acceptance gates on the refresh's
+`index_fetch` source. It remains opt-in;
 promotion and production packaging require separate
 decisions. No normal test, benchmark, setup or CI task depends on Java.
 

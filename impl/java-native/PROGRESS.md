@@ -1,6 +1,21 @@
 # Java experiment progress
 
-## 2026-12-01 — refresh to master `cc38ecbc0` (format v56)
+## 2026-12-01 — refresh to master `26998b644` (format v56)
+
+**Histogram interpolation (`5529f4deb`), and the final pin.** Master moved on: `17fbe87a2`
+(a performance-only group-state change, nothing to port), `cf4f1018a` (the `index_fetch`
+commit rebased, the same tree as `cc38ecbc0`), and `5529f4deb`, which places a range probe
+inside its histogram bucket at `floor(S × (v − lo) / (hi − lo))`, `S = 1,000,000`
+(statistics.md §6.2, the new `statistics_interpolation_scale` estimator fact). The BETWEEN
+commit was rebased onto it as `26998b644`; the branch was rebased there and the pin moved to
+`26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, which carries both BETWEEN files, so the
+supplemental corpus is empty again; the catalogs were regenerated from it. Java now
+interpolates for `i16`/`i32`/`i64`, `date`, `timestamp`, `timestamptz` and `decimal`, with an
+exact `BigInteger` product and floor division (the `±infinity` sentinels are the extreme
+integers and need no special case), and keeps the step CDF for every other type. At the new
+pin the memory inventory passes 779 of 779 applicable files of 781 (22,522 records), and the
+host suite and `codegen --check` pass. The SHAs `cc38ecbc0`, `e78b0983f` and `6b2ffb613` below
+are historical; they are not on master.
 
 At the maintainer's request the frozen core was brought up to the master
 specification `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56

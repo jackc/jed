@@ -170,12 +170,13 @@ final class StatisticsEstimate {
         if (low == null || high == null || low.isNull() || high.isNull()) return null;
         low = exact(low, fact.definition.type()); high = exact(high, fact.definition.type()); if (low == null || high == null) return null;
         Cdf a = steps(fact, low, lowerInclusive), b = steps(fact, high, upperInclusive);
-        return Math.max(0, b.mcv() - a.mcv()) + Math.min(a.residual(), scale(a.residual(), Math.max(0, b.ordinal() - a.ordinal()), Math.max(1, a.denominator())));
+        return Math.max(0, b.mcv() - a.mcv()) + Math.min(a.residual(), scale(a.residual(), Math.max(0, b.position() - a.position()), Math.max(1, a.denominator())));
     }
-    private record Cdf(long mcv, long residual, long ordinal, long denominator) {}
+    /** {@code position} is the histogram position of statistics.md §6.2, in units of 1 / denominator = 1 / ((B - 1) × S). */
+    private record Cdf(long mcv, long residual, long position, long denominator) {}
     private long cdf(Fact fact, SqlValue value, boolean inclusive) {
         Cdf cdf = steps(fact, value, inclusive);
-        return Math.min(fact.nonnull(), cdf.mcv() + (cdf.denominator() > 0 ? Math.min(cdf.residual(), scale(cdf.residual(), cdf.ordinal(), cdf.denominator())) : PlanEstimate.scale(cdf.residual(), EstimatorFacts.INEQUALITY)));
+        return Math.min(fact.nonnull(), cdf.mcv() + (cdf.denominator() > 0 ? Math.min(cdf.residual(), scale(cdf.residual(), cdf.position(), cdf.denominator())) : PlanEstimate.scale(cdf.residual(), EstimatorFacts.INEQUALITY)));
     }
     private Cdf steps(Fact fact, SqlValue value, boolean inclusive) {
         byte[] key = ColumnStatistics.key(value, fact.definition, meter); long matched = 0, used = 0;
@@ -185,10 +186,47 @@ final class StatisticsEstimate {
         }
         var bounds = fact.statistics.histogram(); long residual = fact.nonnull() - used;
         if (bounds.size() >= 2) {
-            int ordinal = 0; for (SqlValue bound : bounds) { int order = Arrays.compareUnsigned(ColumnStatistics.key(bound, fact.definition, meter), key); if (order < 0 || inclusive && order == 0) ordinal++; else break; }
-            return new Cdf(matched, residual, ordinal, bounds.size() - 1);
+            long scaleS = EstimatorFacts.STATISTICS_INTERPOLATION_SCALE; int count = bounds.size(), below = 0, through = 0;
+            for (SqlValue bound : bounds) {
+                int order = Arrays.compareUnsigned(ColumnStatistics.key(bound, fact.definition, meter), key);
+                if (order > 0) break;
+                if (order < 0) below++;
+                through++;
+            }
+            long position;
+            if (!interpolating(fact.definition.type())) position = (inclusive ? through : below) * scaleS;
+            else if (below < through) position = (inclusive ? through - 1 : below) * scaleS;
+            else if (below == 0) position = 0;
+            else if (below == count) position = (count - 1L) * scaleS;
+            else position = (below - 1L) * scaleS + within(bounds.get(below - 1), value, bounds.get(below), scaleS);
+            return new Cdf(matched, residual, position, (count - 1L) * scaleS);
         }
         return new Cdf(matched, residual, 0, 0);
+    }
+    /** statistics.md §6.2: the types with a numeric distance interpolate within a histogram bucket. */
+    private static boolean interpolating(SqlType type) {
+        return switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true; default -> false; };
+    }
+    /** floor(S × (v − lo) / (hi − lo)) for lo < v < hi, exactly (a 128-bit product; decimals exactly). */
+    private static long within(SqlValue lo, SqlValue v, SqlValue hi, long scaleS) {
+        java.math.BigInteger d, w;
+        if (v.type().kind() == SqlType.Kind.DECIMAL) {
+            Decimal low = lo.asDecimal(), value = v.asDecimal(), high = hi.asDecimal();
+            int common = Math.max(low.scale(), Math.max(value.scale(), high.scale()));
+            d = unscaled(value, common).subtract(unscaled(low, common)); w = unscaled(high, common).subtract(unscaled(low, common));
+        } else {
+            d = java.math.BigInteger.valueOf(numeric(v)).subtract(java.math.BigInteger.valueOf(numeric(lo)));
+            w = java.math.BigInteger.valueOf(numeric(hi)).subtract(java.math.BigInteger.valueOf(numeric(lo)));
+        }
+        if (d.signum() < 0 || w.signum() <= 0) return 0;
+        return d.multiply(java.math.BigInteger.valueOf(scaleS)).divide(w).longValueExact();
+    }
+    private static long numeric(SqlValue value) {
+        return switch (value.type().kind()) { case DATE -> value.asDate(); case TIMESTAMP, TIMESTAMPTZ -> value.asTimestamp(); default -> value.asInteger(); };
+    }
+    private static java.math.BigInteger unscaled(Decimal value, int scale) {
+        java.math.BigInteger digits = new java.math.BigInteger(value.coefficientDigits()).multiply(java.math.BigInteger.TEN.pow(scale - value.scale()));
+        return value.negative() ? digits.negate() : digits;
     }
     private SqlValue known(SqlParser.Expr expression, SqlType type) {
         if (!literalSyntax(expression)) return null;

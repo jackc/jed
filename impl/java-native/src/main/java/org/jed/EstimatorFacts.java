@@ -1,4 +1,4 @@
-// Generated data from cc38ecbc0a754477f5c62777b5366dd8964d1069.
+// Generated data from 26998b64481cdde3a6c04d81ea55ae3d790a9cf4.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -18,6 +18,7 @@ final class EstimatorFacts {
     static final long STATISTICS_KMV_HASHES = 4096L;
     static final long STATISTICS_MCV_ENTRIES = 100L;
     static final long STATISTICS_HISTOGRAM_BOUNDS = 101L;
+    static final long STATISTICS_INTERPOLATION_SCALE = 1000000L;
     static final long STATISTICS_MAX_VALUE_BYTES = 128L;
     static final long STATISTICS_NDV_SCALE_NUMERATOR = 1L;
     static final long STATISTICS_NDV_SCALE_DENOMINATOR = 10L;

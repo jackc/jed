@@ -2,6 +2,14 @@
 
 ## Refresh to master 6b2ffb613 (2026-12-01)
 
+### Final pin `26998b644` (histogram interpolation)
+
+Pinned to `26998b64481cdde3a6c04d81ea55ae3d790a9cf4` (master's `5529f4deb` plus the BETWEEN
+rules), stable variant: memory `--all` 781 attempted, 0 failed, 2 canonically inapplicable,
+22,522 records, including `query/statistics_estimates_p9.test`, `params/custom_plans.test` and
+both BETWEEN files. Plain files pass 692 of 692 applicable (89 inapplicable; 20,373 records) and encrypted files 691 of 691 (90 inapplicable; 20,338 records, costs checked against the pinned Go peer). The host suite and `java-native:codegen --check` pass.
+The process, fault-trace and stress gates were not rerun (estimator-only change).
+
 ### BETWEEN follow-up (`e78b0983f`)
 
 Two supplemental files pinned to `e78b0983f` (`baseline.json` `supplemental_corpus`),

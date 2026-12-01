@@ -1,9 +1,10 @@
 # Java experiment scope and host matrix
 
 This matrix describes the authorized experiment, not supported-core promotion.
-Its baseline is `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56 (refreshed
+Its baseline is `26998b64481cdde3a6c04d81ea55ae3d790a9cf4`, format v56 (refreshed
 2026-12-01 from `3e5962f9affc06c768df1688765162a65a893848`, format v53). The
-acceptance column records the refreshed stable variant at `cc38ecbc0`; the JDK 28 rows and the
+acceptance column records the refreshed stable variant (the SQL row at `26998b644`, the
+other gates at the refresh's `index_fetch` source, `cc38ecbc0`); the JDK 28 rows and the
 performance row are from the `3e5962f9a` experiment unless stated.
 The [charter](java-native-experiment.md) controls scope; immutable run identities
 and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
@@ -11,7 +12,7 @@ and limits belong in [VERIFICATION.md](../../impl/java-native/VERIFICATION.md).
 | Area | Required scope | Current acceptance |
 | --- | --- | --- |
 | SQL, types, built-ins, errors, costs, plans | Entire frozen implemented surface | All nine complete SQL inventories pass on one frozen source |
-| SQL inventory | All 779 files, with canonical mode exclusions | Stable at `cc38ecbc0`: 777 memory, 690 plain and 689 encrypted applicable files pass; the JDK 28 and value-class variants passed the memory inventory at `6b2ffb613` |
+| SQL inventory | All 781 files, with canonical mode exclusions | Stable at `26998b644`: 779 memory, 692 plain and 691 encrypted applicable files pass; the JDK 28 and value-class variants passed the memory inventory at `6b2ffb613` |
 | Persisted storage | Exact v56 pages (catalog tree, kind 6 regions, generated-column flags), validated COW, reclamation, encryption | Golden fixtures, interchange, process and complete recovery gates pass on all three variants |
 | Shared processes | Protocol-v2 ownership, clients, reader pins, transport | Stable: all 32 scenarios across 16 Java/Go/Rust/TypeScript pairings pass (512 cases) |
 | Concurrency | Shared ordered schedules and unordered threaded invariants | Seven schedules pass sequential/threaded; per variant, 12,000 Java snapshot checks plus 4,000 Go checks pass |
