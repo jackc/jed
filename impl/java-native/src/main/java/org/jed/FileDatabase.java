@@ -34,7 +34,10 @@ final class FileDatabase implements AutoCloseable {
     private final IdentityHashMap<Engine.Snapshot, Integer> pins = new IdentityHashMap<>();
     private volatile boolean closed;
     private boolean reclamationKnown;
-    private boolean catalogRetained;
+    // The committed catalog tree and its entries (format v56): a commit edits the tree toward its new
+    // catalog, putting only entries whose bodies changed.
+    private PersistentTree catalogTree;
+    private java.util.TreeMap<byte[], byte[]> catalogEntries;
     private boolean foreignWholesale;
     private FileOptions options = FileOptions.defaults();
     private long batchDeadline;
@@ -52,7 +55,7 @@ final class FileDatabase implements AutoCloseable {
     private FileDatabase(ExclusiveFileLock lock, Pager pager, PlaintextRecovery.Selected selected, FileHost host, Path path) throws IOException {
         this.host = host; this.storagePath = path; this.lock = lock; this.pager = pager; encryption = pager.codec() instanceof EncryptedPageCodec codec ? codec : null;
         committer = new DurableCommitter(pager, selected, storagePath == null ? null : () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-        snapshot = CatalogCodec.read(pager, selected.meta());
+        adoptLoaded(CatalogCodec.load(pager, selected.meta()));
         for (long page : committer.freePages()) retiredAt.put(page, selected.meta().txid());
     }
     static FileDatabase openExclusive(Path path, long cacheBytes) throws IOException {
@@ -151,7 +154,7 @@ final class FileDatabase implements AutoCloseable {
         if (next.txid() != committer.current().meta().txid() || invalidate == 1) {
             var selected = new PlaintextRecovery.Selected(next, 0, 0, PlaintextRecovery.validateManifest(remote, next, null));
             committer = new DurableCommitter(pager, selected, null, encryption == null ? null : encryption::authenticateMeta);
-            snapshot = CatalogCodec.read(pager, next); catalogRetained = false;
+            adoptLoaded(CatalogCodec.load(pager, next));
         }
     }
     boolean client() { return remote != null; }
@@ -257,14 +260,19 @@ final class FileDatabase implements AutoCloseable {
                 keyBlock = KeyBlock.wrap(pageSize, 1, dataKey, credential, entropy);
                 codec = new EncryptedPageCodec(dataKey, entropy); java.util.Arrays.fill(dataKey, (byte) 0);
             }
-            PageLayout layout = new PageLayout(pageSize, codec.encrypted()); long root = layout.firstBody();
-            byte[] page = new byte[pageSize]; page[0] = 1; PageFormat.put16(page, 2, 1); page = codec.sealBody(root, page);
-            byte[] meta = ManifestEncoder.encode(layout, 1, root, codec.bodyTag(page), root + 1, 0, new byte[layout.tagBytes()], 1, List.of(), new long[0], List.of()).meta();
+            PageLayout layout = new PageLayout(pageSize, codec.encrypted());
+            // v56: the empty catalog is one leaf holding the database entry (format.md *Edge cases*).
+            List<ManifestEncoder.Write> pages = new ArrayList<>();
+            var catalog = CatalogTree.build(CatalogTree.entries(Engine.Snapshot.empty(), Map.of(), layout.tagBytes()), pageSize, codec)
+                .writeImage(new PageAllocator(layout.firstBody(), new long[0]), 1, codec, (id, bytes) -> pages.add(new ManifestEncoder.Write(id, bytes)));
+            long count = catalog.allocator().highWater();
+            byte[] meta = ManifestEncoder.encode(layout, 1, catalog.root(), catalog.rootTag(), count, 0, new byte[layout.tagBytes()], count - layout.firstBody(), List.of(), new long[0], List.of()).meta();
             byte[] first = meta, second = meta;
             if (codec instanceof EncryptedPageCodec encrypted) { first = encrypted.sealMeta(0, meta, List.of()); second = encrypted.sealMeta(1, meta, List.of()); }
-            store.setSize((root + 1) * pageSize); store.writeAt(0, first); store.writeAt(pageSize, second);
+            store.setSize(count * pageSize); store.writeAt(0, first); store.writeAt(pageSize, second);
             if (keyBlock != null) { store.writeAt(2L * pageSize, keyBlock); store.writeAt(3L * pageSize, keyBlock); }
-            store.writeAt(root * pageSize, page); store.sync();
+            for (var page : pages) store.writeAt(page.page() * pageSize, page.bytes());
+            store.sync();
             host.rename(temporary, path, false); host.syncDirectory(path.getParent());
             var selected = PlaintextRecovery.recover(store, pageSize);
             pager = new Pager(store, pageSize, cacheBytes, false, codec);
@@ -350,14 +358,14 @@ final class FileDatabase implements AutoCloseable {
             var recovered = PlaintextRecovery.parseMeta(first);
             committer = new DurableCommitter(pager, new PlaintextRecovery.Selected(recovered, (int) (recovered.txid() & 1), (int) (recovered.txid() & 1), Set.of()),
                 () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-            snapshot = CatalogCodec.read(pager, recovered); catalogRetained = false; retiredAt.clear(); held.clear(); reclamationKnown = true;
+            adoptLoaded(CatalogCodec.load(pager, recovered)); retiredAt.clear(); held.clear(); reclamationKnown = true;
             if (serviceWindows != null) serviceWindows = new org.jed.host.PageWindows(serviceIncarnation(), first, second);
         } catch (IOException | RuntimeException | Error failure) {
             if (replaced) pager.poison();
             else if (reopenedStore) {
                 try {
                     committer = new DurableCommitter(pager, selected, () -> host.syncDirectory(storagePath.getParent()), encryption == null ? null : encryption::authenticateMeta);
-                    snapshot = CatalogCodec.read(pager, selected.meta());
+                    adoptLoaded(CatalogCodec.load(pager, selected.meta()));
                 } catch (IOException | RuntimeException recovery) { pager.poison(); failure.addSuppressed(recovery); }
             }
             throw failure;
@@ -389,7 +397,7 @@ final class FileDatabase implements AutoCloseable {
     synchronized Engine.Snapshot snapshot() {
         if (pager.revoked()) throw new SqlException("58030", "database storage was revoked after a failed barrier");
         if (snapshot.version() != committer.current().meta().txid()) {
-            try { snapshot = CatalogCodec.read(pager, committer.current().meta()); catalogRetained = false; }
+            try { adoptLoaded(CatalogCodec.load(pager, committer.current().meta())); }
             catch (IOException failure) { throw Engine.storageError(failure); }
         }
         return snapshot;
@@ -500,19 +508,12 @@ final class FileDatabase implements AutoCloseable {
         var allocator = new PageAllocator(before.meta().pageCount(), safe);
         PageCodec codec = encryption == null ? pager.codec() : DRAFT_CODEC;
         Plan plan = trees(next, allocator, txid, false, codec);
-        if (plan.remaps.size() > layout().remapCapacity()) plan = trees(next, allocator, txid, true, codec);
-        List<byte[]> entries = new ArrayList<>();
-        for (var type : CatalogCodec.orderedTypes(next)) entries.add(CatalogCodec.definition(type));
-        for (var sequence : CatalogCodec.orderedSequences(next)) entries.add(CatalogCodec.sequence(sequence));
-        for (var collation : CatalogCodec.orderedCollations(next)) entries.add(CatalogCodec.collation(collation));
-        for (var table : CatalogCodec.ordered(next)) entries.add(CatalogCodec.table(table, plan.roots.get(table.name()).page(), plan.roots.get(table.name()).tag(), plan.roots));
-        entries.addAll(CatalogCodec.statistics(next));
-        for (var view : CatalogCodec.orderedViews(next)) entries.add(CatalogCodec.view(view));
-        var catalog = CatalogChain.prepare(pageSize(), entries, plan.allocator, txid, pager, before.meta().root(), before.meta().pageCount(), codec,
-            before.meta().rootTag(), !catalogRetained || before.meta().root() == migrateHint() || remote != null && (!plan.writes.isEmpty() || !plan.remaps.equals(before.meta().remaps())));
-        long live = before.meta().livePages() + plan.writes.size() - plan.retired.size() + catalog.writes().size() - catalog.retiredPages().size();
+        boolean fold = plan.remaps.size() > layout().remapCapacity();
+        if (fold) plan = trees(next, allocator, txid, true, codec);
+        CatalogPlan catalog = catalogPlan(next, plan, txid, fold, codec, codec);
+        long live = before.meta().livePages() + plan.writes.size() - plan.retired.size() + catalog.prepared().writes().size() - catalog.prepared().retiredPages().size();
         if (live < 0) throw new CorruptStorageException("negative planned live-page count");
-        boolean repair = catalog.writes().size() <= catalog.retiredPages().size() && next.tables().values().stream().noneMatch(table ->
+        boolean repair = !catalog.grew() && next.tables().values().stream().noneMatch(table ->
             table.rows().hasStagedRecords() || table.indexes().stream().anyMatch(index -> index.entries().hasStagedRecords()));
         if (limit > 0 && live > before.meta().livePages() && live > limit / pageSize() && !repair) throw StorageLimit.exceeded(limit);
     }
@@ -545,22 +546,12 @@ final class FileDatabase implements AutoCloseable {
         boolean fold = plan.remaps.size() > layout().remapCapacity();
         if (fold || encryption != null) plan = trees(next, allocator, txid, fold, pager.codec());
         if (plan.remaps.size() > layout().remapCapacity()) throw new IllegalStateException("remap fold left excess entries");
-        List<byte[]> entries = new ArrayList<>();
-        for (SqlType type : CatalogCodec.orderedTypes(next)) entries.add(CatalogCodec.definition(type));
-        for (Engine.Sequence sequence : CatalogCodec.orderedSequences(next)) entries.add(CatalogCodec.sequence(sequence));
-        for (Engine.CollationReference collation : CatalogCodec.orderedCollations(next)) entries.add(CatalogCodec.collation(collation));
-        for (Engine.Table table : CatalogCodec.ordered(next)) entries.add(CatalogCodec.table(table, plan.roots.get(table.name()).page(), plan.roots.get(table.name()).tag(), plan.roots));
-        entries.addAll(CatalogCodec.statistics(next));
-        for (Engine.View view : CatalogCodec.orderedViews(next)) entries.add(CatalogCodec.view(view));
-        var catalog = CatalogChain.prepare(pageSize(), entries, plan.allocator, txid, pager, before.meta().root(), before.meta().pageCount(), pager.codec(), before.meta().rootTag(), !catalogRetained || maintenance || before.meta().root() == migrateHint() || remote != null && (!plan.writes.isEmpty() || !plan.remaps.equals(before.meta().remaps())));
-        List<ManifestEncoder.Write> body = new ArrayList<>(plan.writes); body.addAll(catalog.writes());
-        // Logical no-ops were rejected by snapshot identity above. A metadata
-        // write such as repeated ANALYZE still publishes a new generation when
-        // its catalog bytes happen to match and the catalog chain is retained.
-        Set<Long> retired = new HashSet<>(plan.retired); retired.addAll(catalog.retiredPages());
-        long live = before.meta().livePages() + plan.writes.size() - plan.retired.size() + catalog.writes().size() - catalog.retiredPages().size();
+        CatalogPlan catalog = catalogPlan(next, plan, txid, fold, planner, pager.codec());
+        List<ManifestEncoder.Write> body = new ArrayList<>(plan.writes); body.addAll(catalog.prepared().writes());
+        Set<Long> retired = new HashSet<>(plan.retired); retired.addAll(catalog.prepared().retiredPages());
+        long live = before.meta().livePages() + plan.writes.size() - plan.retired.size() + catalog.prepared().writes().size() - catalog.prepared().retiredPages().size();
         if (live < 0) throw new CorruptStorageException("negative planned live-page count");
-        boolean repair = catalog.writes().size() <= catalog.retiredPages().size() && next.tables().values().stream().noneMatch(table -> table.rows().hasStagedRecords() || table.indexes().stream().anyMatch(index -> index.entries().hasStagedRecords()));
+        boolean repair = !catalog.grew() && next.tables().values().stream().noneMatch(table -> table.rows().hasStagedRecords() || table.indexes().stream().anyMatch(index -> index.entries().hasStagedRecords()));
         if (limit > 0 && live > before.meta().livePages() && live > limit / pageSize() && !repair) throw StorageLimit.exceeded(limit);
         FreeList oldFree = FreeList.read(pager, before);
         long leaked = before.meta().pageCount() - layout().firstBody() - oldFree.size() - before.meta().livePages()
@@ -572,7 +563,6 @@ final class FileDatabase implements AutoCloseable {
         if (foreignWholesale && !rebuild) {
             // A foreign commit invalidates the owner's incremental wholesale inventory.
             // These pages become bounded leaks until the canonical backstop walk.
-            retired.removeAll(catalog.retiredPages());
             for (var table : snapshot.tables().values()) for (var index : table.indexes())
                 if (index.kind() == 2) retired.removeAll(index.physicalPages());
         }
@@ -597,12 +587,13 @@ final class FileDatabase implements AutoCloseable {
         for (long id : held) if (remaining.contains(id) && java.util.Arrays.binarySearch(previouslyFree, id) < 0)
             nextRetiredAt.put(id, txid);
         for (var write : body) { remaining.remove(write.page()); nextRetiredAt.remove(write.page()); }
-        FinalPlan publication = finish(catalog.allocator(), remaining, body, txid, catalog.root(), catalog.rootTag(), live, plan.remaps);
+        FinalPlan publication = finish(catalog.prepared().allocator(), remaining, body, txid, catalog.prepared().root(), catalog.prepared().rootTag(), live, catalog.prepared().remaps());
         for (var write : publication.writes) nextRetiredAt.remove(write.page());
         // The canonical single-page residue remains allocatable in RAM without paying for a free-list page.
         if (publication.freeHead == 0) nextHeld.addAll(publication.remaining);
         var plannedMeta = PlaintextRecovery.parseMeta(publication.meta);
         Map<String, Engine.Table> tables = new HashMap<>();
+        PersistentTree publishedCatalog;
         // Build the committed skeleton while the writer pin still protects the base.
         // After a client's commit_end the owner may reclaim immediately, so adoption
         // must perform no further page reads under the released writer generation.
@@ -620,13 +611,16 @@ final class FileDatabase implements AutoCloseable {
             }
             tables.put(table.name(), table.changed(tree, table.nextRowId()).withIndexes(indexes).withStatistics(table.statistics()));
         }
+        publishedCatalog = CatalogTree.published(plannedPager, new PagePointer(catalog.prepared().root(), catalog.prepared().rootTag()), catalog.entries().size(),
+            plannedMeta.pageCount(), plannedMeta.remaps(), pager);
         }
         var published = committer.commit(publication.meta, publication.writes,
             id -> remote != null ? remote.reuse() : Long.compareUnsigned(retiredAt.getOrDefault(id, 0L), safeWatermark) <= 0, remote != null || options.synchronous());
         batchAfter(wasPending);
         committer.residentFree(publication.freeHead == 0 ? publication.remaining : Set.of());
         nextRetiredAt.keySet().removeIf(id -> id >= published.meta().pageCount());
-        snapshot = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()); retiredAt = nextRetiredAt; held = nextHeld; catalogRetained = true; foreignWholesale = false;
+        snapshot = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()); retiredAt = nextRetiredAt; held = nextHeld; foreignWholesale = false;
+        catalogTree = publishedCatalog; catalogEntries = catalog.entries();
         if (serviceWindows != null) serviceWindows.published(published.meta().encoded(), publication.writes.stream().mapToLong(ManifestEncoder.Write::page).toArray());
         if (rebuild) reclamationKnown = true;
         return snapshot;
@@ -649,10 +643,7 @@ final class FileDatabase implements AutoCloseable {
     }
     private Set<Long> unlistedDead(PlaintextRecovery.Selected before, FreeList free) throws IOException {
         Set<Long> reachable = new HashSet<>();
-        try (var catalog = CatalogChain.cursor(pager, before.meta().root(), before.meta().pageCount(), before.meta().rootTag())) {
-            while (catalog.next() != null) { }
-            reachable.addAll(catalog.visitedPages());
-        }
+        reachable.addAll(catalogTree.physicalPages());
         for (Engine.Table table : snapshot.tables().values()) {
             for (long page : table.rows().physicalPages()) if (!reachable.add(page)) throw new CorruptStorageException("catalog trees overlap");
             for (Engine.Index index : table.indexes()) for (long page : index.physicalPages()) if (!reachable.add(page)) throw new CorruptStorageException("catalog index trees overlap");
@@ -666,6 +657,31 @@ final class FileDatabase implements AutoCloseable {
         Set<Long> dead = new HashSet<>();
         for (long page = layout().firstBody(); page < before.meta().pageCount(); page++) if (!reachable.contains(page) && !free.contains(page)) dead.add(page);
         return dead;
+    }
+    private void adoptLoaded(CatalogCodec.Loaded loaded) { snapshot = loaded.snapshot(); catalogTree = loaded.tree(); catalogEntries = loaded.entries(); }
+
+    private record CatalogPlan(PersistentTree.Prepared prepared, java.util.TreeMap<byte[], byte[]> entries, boolean grew) { }
+    /**
+     * The catalog tree's commit (format.md *Catalog*, *Commit*; *Deferral* steps 5-7), planned after
+     * the other trees are allocated. {@code planner} decides the fallback without drawing key entropy;
+     * {@code encoder} seals the final pages.
+     */
+    private CatalogPlan catalogPlan(Engine.Snapshot next, Plan plan, long txid, boolean fold, PageCodec planner, PageCodec encoder) throws IOException {
+        var want = CatalogTree.entries(next, plan.roots, layout().tagBytes());
+        var edit = CatalogTree.edit(catalogTree, catalogEntries, want, layout());
+        PersistentTree tree = edit.tree();
+        boolean mustWrite = remote != null || !options.synchronous();
+        if (mustWrite && plan.writes.isEmpty() && !tree.dirty()) tree = CatalogTree.touchDatabase(tree, layout());
+        long migrate = migrateHint();
+        if (migrate != 0) {
+            long[] remaining = plan.allocator.remainingPages();
+            long nextPage = remaining.length != 0 ? remaining[0] : plan.allocator.highWater();
+            if (nextPage < migrate) tree = tree.touchPage(migrate);
+        }
+        boolean retainNone = !fold && tree.prepare(plan.allocator, txid, plan.remaps, false, planner, migrate).remaps().size() > layout().remapCapacity();
+        var prepared = tree.prepare(plan.allocator, txid, plan.remaps, fold, encoder, migrate, retainNone);
+        if (prepared.remaps().size() > layout().remapCapacity()) throw new IllegalStateException("catalog fallback left excess remap entries");
+        return new CatalogPlan(prepared, want, edit.grew());
     }
     private record Plan(PageAllocator allocator, List<ManifestEncoder.Write> writes, List<PlaintextRecovery.Remap> remaps,
                         Set<Long> retired, Map<String, PagePointer> roots) { }

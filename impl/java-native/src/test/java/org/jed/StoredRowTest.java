@@ -19,7 +19,9 @@ public final class StoredRowTest {
                     check(snapshot.tables().size() == 1, "fixture table inventory");
                     var table = snapshot.tables().values().iterator().next();
                     TableLeafCodec codec = new TableLeafCodec(table.types(), table.primaryKey(), pager, selected.meta().pageCount());
+                    var tablePages = table.rows().physicalPages();
                     for (long page = 2; page < selected.meta().pageCount(); page++) {
+                        if (!tablePages.contains(page)) continue;
                         var physical = pager.readBody(page);
                         if (physical.header().type() != 2) continue;
                         var entries = codec.decode(physical.buffer().slice(16, pager.pageSize() - 16), (int) physical.header().count());

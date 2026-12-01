@@ -7,7 +7,6 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import org.jed.storage.CatalogChain;
 import org.jed.storage.Pager;
 import org.jed.storage.PersistentTree;
 import org.jed.storage.PlaintextRecovery;
@@ -16,41 +15,63 @@ import org.jed.storage.PlaintextRecovery;
 final class CatalogCodec {
     private CatalogCodec() {}
 
-    static Engine.Snapshot read(Pager pager, PlaintextRecovery.Meta meta) throws IOException {
+    static Engine.Snapshot read(Pager pager, PlaintextRecovery.Meta meta) throws IOException { return load(pager, meta).snapshot(); }
+
+    record Loaded(Engine.Snapshot snapshot, PersistentTree tree, TreeMap<byte[], byte[]> entries) { }
+
+    /** v56: walk the catalog tree in key order; each body regains the fields its key carries. */
+    static Loaded load(Pager pager, PlaintextRecovery.Meta meta) throws IOException {
         Map<String, Engine.Table> tables = new TreeMap<>();
         Map<String, Engine.View> views = new TreeMap<>();
         Map<String, Engine.Sequence> sequences = new TreeMap<>();
         Map<String, Engine.CollationReference> collations = new TreeMap<>();
         Map<String, SqlType> rawTypes = new TreeMap<>(), types = null;
         StatisticsCodec.Decoder statistics = new StatisticsCodec.Decoder();
-        byte[] previous = null; int previousRank = -1;
-        try (var cursor = CatalogChain.cursor(pager, meta.root(), meta.pageCount(), meta.rootTag())) {
-            CatalogChain.Chunk chunk;
-            while ((chunk = cursor.next()) != null) {
-                byte[] bytes = new byte[chunk.payload().remaining()]; chunk.payload().get(bytes);
+        CatalogTree.Loaded catalog = CatalogTree.open(pager, meta);
+        Map<String, byte[]> states = new TreeMap<>();
+        List<byte[]> stream = new ArrayList<>();
+        boolean database = false;
+        for (var stored : catalog.entries().entrySet()) {
+            CatalogTree.Split key = CatalogTree.split(stored.getKey()); byte[] body = stored.getValue();
+            Encoding.Sink entry = new Encoding.Sink(false);
+            switch (key.group()) {
+                case CatalogTree.DATABASE -> { if (body.length != 0) throw corrupt("the catalog's database entry has a body"); database = true; continue; }
+                case CatalogTree.STATE -> { states.put(text(key.name()), body); continue; }
+                case CatalogTree.TYPE -> { entry.u8(1); entry.sized(key.name()); }
+                case CatalogTree.SEQUENCE -> { entry.u8(2); entry.sized(key.name()); }
+                case CatalogTree.COLLATION -> {
+                    if (body.length == 0) throw corrupt("empty collation entry");
+                    entry.u8(3); entry.u8(body[0] & 255); entry.sized(key.name()); body = Arrays.copyOfRange(body, 1, body.length);
+                }
+                case CatalogTree.TABLE -> { entry.u8(0); entry.sized(key.name()); }
+                case CatalogTree.STATISTICS -> {
+                    byte[] suffix = key.suffix(); int kind = suffix[2] & 255;
+                    if (kind == 0 && (suffix[3] != 0 || suffix[4] != 0)) throw corrupt("a statistics summary's item ordinal is not 0");
+                    entry.u8(4); entry.u8(kind); entry.sized(key.name()); entry.raw(Arrays.copyOf(suffix, 2));
+                    if (kind != 0) entry.raw(Arrays.copyOfRange(suffix, 3, 5));
+                }
+                default -> { entry.u8(5); entry.sized(key.name()); }
+            }
+            entry.raw(body); stream.add(entry.bytes());
+        }
+        if (!database) throw corrupt("the catalog tree has no database entry");
+        {
+            for (byte[] bytes : stream) {
                 Encoding.Reader in = new Encoding.Reader(bytes);
-                for (int i = 0; i < chunk.itemCount(); i++) {
+                {
                     int kind = in.u8();
-                    if (kind > 5) throw corrupt("unknown catalog object kind");
-                    int rank = kind == 0 ? 3 : kind <= 3 ? kind - 1 : kind;
-                    if (rank < previousRank) throw corrupt("catalog object group order");
-                    if (rank != previousRank) previous = null;
-                    previousRank = rank;
-                    if (kind == 4) { statistics.read(in, tables); continue; }
+                    if (kind == 4) { statistics.read(in, tables); in.end(); continue; }
                     int collationFlags = kind == 3 ? in.u8() : 0;
                     if ((collationFlags & ~1) != 0) throw corrupt("invalid collation reference flags");
                     String name = name(in);
-                    byte[] encodedName = SqlText.encode(name);
-                    if (previous != null && Arrays.compareUnsigned(previous, encodedName) >= 0) throw corrupt("catalog object name order");
-                    previous = encodedName;
                     if (kind == 3) {
                         if (name.equals("C") || collationFlags != 0 && collations.values().stream().anyMatch(Engine.CollationReference::isDefault)) throw corrupt("invalid default collation reference");
-                        collations.put(name, new Engine.CollationReference(name, text(in.sized()), text(in.sized()), text(in.sized()), collationFlags != 0)); continue;
+                        collations.put(name, new Engine.CollationReference(name, text(in.sized()), text(in.sized()), text(in.sized()), collationFlags != 0)); in.end(); continue;
                     }
-                    if (kind == 2) { sequences.put(name, readSequence(in, name)); continue; }
+                    if (kind == 2) { sequences.put(name, readSequence(in, name)); in.end(); continue; }
                     int count = in.u16();
-                    if (kind == 5) { views.put(name, readView(in, name, count)); continue; }
-                    if (kind == 1) { rawTypes.put(name, readDefinition(in, name, count)); continue; }
+                    if (kind == 5) { views.put(name, readView(in, name, count)); in.end(); continue; }
+                    if (kind == 1) { rawTypes.put(name, readDefinition(in, name, count)); in.end(); continue; }
                     if (types == null) types = resolveDefinitions(rawTypes);
                     List<Engine.Column> columns = new ArrayList<>();
                     HashSet<String> names = new HashSet<>();
@@ -92,7 +113,12 @@ final class CatalogCodec {
                         if ((flags & ~1) != 0) throw corrupt("invalid check flags");
                         checks.add(new Engine.Check(checkName, expression, flags == 0 ? List.of() : readHostDependencies(in)));
                     }
-                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta);
+                    byte[] stateBody = states.remove(name);
+                    if (stateBody == null) throw corrupt("a table definition has no state entry");
+                    Encoding.Reader state = new Encoding.Reader(stateBody);
+                    long root = state.unsigned(4); byte[] rootTag = state.raw(pager.layout().tagBytes()); long rows = state.unsigned(8);
+                    List<Engine.Index> indexes = readIndexes(in, name, columns, pager, meta, state);
+                    if (state.remaining() != 0) throw corrupt("a table state entry has the wrong length");
                     List<Engine.ForeignKey> foreignKeys = new ArrayList<>(); byte[] previousForeignKey = null;
                     for (int f = in.u16(); f > 0; f--) {
                         String fkName = name(in); byte[] encoded = SqlText.encode(fkName);
@@ -120,7 +146,7 @@ final class CatalogCodec {
                         exclusions.add(new Engine.Exclusion(exclusionName, indexName, ordinalsForExclusion, operators));
                     }
                     for (var index : indexes) if (index.kind() == 2 && (index.keys().size() != 1 || index.predicate() != null) && exclusions.stream().noneMatch(exclusion -> exclusion.index().equals(index.name()))) throw corrupt("GiST constraint index has no exclusion");
-                    long root = in.unsigned(4); byte[] rootTag = in.raw(pager.layout().tagBytes()); long rows = in.unsigned(8);
+                    in.end();
                     if (root == 0) for (byte value : rootTag) if (value != 0) throw corrupt("nonzero empty table tag");
                     if (rows < 0 || (root == 0) != (rows == 0) || root != 0 && (root < pager.layout().firstBody() || root >= meta.pageCount())
                         || rows > meta.pageCount() * pager.layout().capacity()) throw corrupt("invalid table root or cardinality");
@@ -138,9 +164,9 @@ final class CatalogCodec {
                         .map(index -> index.keys().stream().mapToInt(Engine.IndexKey::column).toArray()).toList();
                     tables.put(name, new Engine.Table(name, columns, primary, unique, tree, nextRow, checks, indexes, foreignKeys, exclusions));
                 }
-                while (in.remaining() != 0) if (in.u8() != 0) throw corrupt("nonzero catalog padding");
             }
         }
+        if (!states.isEmpty()) throw corrupt("a table state entry has no table definition");
         statistics.finish(tables);
         Engine.Snapshot snapshot = new Engine.Snapshot(tables, types == null ? resolveDefinitions(rawTypes) : types, views, sequences, meta.txid(), collations);
         for (Engine.Sequence sequence : sequences.values()) {
@@ -159,10 +185,10 @@ final class CatalogCodec {
                 throw corrupt("incompatible foreign key column types");
         }
         validateViews(snapshot);
-        return snapshot;
+        return new Loaded(snapshot, catalog.tree(), catalog.entries());
     }
 
-    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta) throws IOException {
+    private static List<Engine.Index> readIndexes(Encoding.Reader in, String table, List<Engine.Column> columns, Pager pager, PlaintextRecovery.Meta meta, Encoding.Reader state) throws IOException {
         int count = in.u16(); List<Engine.Index> indexes = new ArrayList<>(count); byte[] previous = null;
         var bindings = columns.stream().map(column -> new ScalarPlan.Binding(List.of(table), column.name(), column.type(), false, false, CollationDerivation.collatable(column.type()) ? CollationDerivation.implicit(column.collation()) : CollationDerivation.NONE)).toList();
         for (int n = 0; n < count; n++) {
@@ -187,7 +213,8 @@ final class CatalogCodec {
                     try { GinIndex.validateType(key.type()); } catch (SqlException failure) { throw corrupt("invalid GIN key type"); }
                 }
             }
-            long root = in.unsigned(4); byte[] tag = in.raw(pager.layout().tagBytes());
+            if (state.remaining() < 4 + pager.layout().tagBytes()) throw corrupt("a table state entry has the wrong length");
+            long root = state.unsigned(4); byte[] tag = state.raw(pager.layout().tagBytes());
             if (root == 0) for (byte value : tag) if (value != 0) throw corrupt("nonzero empty index tag");
             SqlParser.StoredExpression predicate = (flags & 2) == 0 ? null : storedExpression(text(in.sized()), "index \"" + indexName + "\" of table \"" + table + "\"");
             List<HostDependencies.Dependency> hostDependencies = (flags & 4) == 0 ? List.of() : readHostDependencies(in);
@@ -411,18 +438,18 @@ final class CatalogCodec {
         SqlType resolved = definitions.get(type.name()); if (resolved == null) throw corrupt("dangling composite type reference"); return resolved;
     }
 
-    static byte[] table(Engine.Table table, long root) {
-        return table(table, root, new byte[0]);
-    }
-    static byte[] table(Engine.Table table, long root, byte[] rootTag) {
-        return table(table, root, rootTag, Map.of());
-    }
-    static byte[] table(Engine.Table table, long root, byte[] rootTag, Map<String, org.jed.storage.PagePointer> indexRoots) {
+    /** v56 table definition body: the v55 entry without its kind, name and every root (now in the state entry). */
+    static byte[] tableDefinition(Engine.Table table) {
         if (!table.unique().isEmpty() && table.indexes().stream().noneMatch(Engine.Index::constraint)) throw unsupported("unique constraint missing backing index");
-        Encoding.Sink out = new Encoding.Sink(); out.u8(0); out.sized(SqlText.encode(table.name())); out.u16(table.columns().size());
+        Encoding.Sink out = new Encoding.Sink(); out.u16(table.columns().size());
         for (Engine.Column column : table.columns()) {
-            SqlParser.StoredExpression expression = column.isGenerated() ? column.generated() : column.defaultValue() instanceof SqlParser.StoredExpression stored ? stored : null;
-            SqlValue value = column.defaultValue() == null || expression != null ? null : constant(column.defaultValue(), column.type());
+            SqlType.Kind kind = column.type().kind();
+            boolean container = kind == SqlType.Kind.COMPOSITE || kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE;
+            // A bare DEFAULT NULL on a composite, array or range column is the same as no default and records nothing.
+            SqlParser.Expr defaultValue = container && bareNull(column.defaultValue()) ? null : column.defaultValue();
+            if ((kind == SqlType.Kind.ARRAY || kind == SqlType.Kind.RANGE) && defaultValue != null && !column.isGenerated()) throw unsupported("a DEFAULT on an array- or range-typed column");
+            SqlParser.StoredExpression expression = column.isGenerated() ? column.generated() : defaultValue instanceof SqlParser.StoredExpression stored ? stored : null;
+            SqlValue value = defaultValue == null || expression != null ? null : constant(defaultValue, column.type());
             if (column.type().kind() == SqlType.Kind.COMPOSITE && value != null) throw unsupported("composite default without retained expression text");
             out.sized(SqlText.encode(column.name())); out.u8(code(column.type()));
             out.u8((column.notNull() ? 2 : 0) | (expression != null ? 8 : value == null ? 0 : 4) | (column.identity() == 0 ? 0 : column.identity() == 1 ? 16 : 48) | (column.collation().equals("C") ? 0 : 64) | (column.isGenerated() ? 128 : 0));
@@ -453,8 +480,6 @@ final class CatalogCodec {
             for (Engine.IndexKey key : index.keys()) { out.u16(key.column() < 0 ? 65535 : key.column()); if (key.column() < 0) out.sized(SqlText.encode(key.expression().text())); }
             boolean options = index.keys().stream().anyMatch(key -> key.descending() || key.nullsFirst());
             out.u8((index.unique() ? 1 : 0) | (index.predicate() == null ? 0 : 2) | (index.hostDependencies().isEmpty() ? 0 : 4) | (index.timezoneDependencies().present() ? 8 : 0) | (options ? 16 : 0) | (index.constraint() ? 32 : 0)); out.u8(index.kind());
-            var pointer = indexRoots.get(index.name());
-            out.unsigned(pointer == null ? index.rootPointer().page() : pointer.page(), 4); out.raw(pointer == null ? index.rootPointer().tag() : pointer.tag());
             if (index.predicate() != null) out.sized(SqlText.encode(index.predicate().text()));
             if (!index.hostDependencies().isEmpty()) writeHostDependencies(out, index.hostDependencies());
             if (index.timezoneDependencies().present()) {
@@ -474,10 +499,14 @@ final class CatalogCodec {
             out.sized(SqlText.encode(exclusion.name())); out.sized(SqlText.encode(exclusion.index())); out.u16(exclusion.columns().size());
             for (int i = 0; i < exclusion.columns().size(); i++) { out.u16(exclusion.columns().get(i)); out.u8(exclusion.operators().get(i).equals("&&") ? 0 : 1); }
         }
-        out.unsigned(root, 4); out.raw(rootTag); out.unsigned(table.rows().size(), 8);
         return out.bytes();
     }
 
+    private static boolean bareNull(SqlParser.Expr expression) {
+        if (expression instanceof SqlParser.StoredValue stored) return stored.value().isNull() && stored.origin() == null;
+        SqlParser.Expr syntax = DefaultExpression.unwrap(expression);
+        return syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD && literal.text().equalsIgnoreCase("null");
+    }
     private static SqlValue constant(SqlParser.Expr expression, SqlType target) {
         if (expression instanceof SqlParser.StoredValue value) return SqlCasts.cast(value.value(), target);
         if (expression instanceof SqlParser.Cast cast) return SqlCasts.cast(constant(cast.value(), new ScalarPlan.Resolver(new SqlValue[0]).type(cast.target())), target);

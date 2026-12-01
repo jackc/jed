@@ -35,7 +35,7 @@ final class SimulationStorageChecks {
     }
     static Facts inspect(Engine.Snapshot snapshot, Pager pager, PlaintextRecovery.Selected selected) throws IOException {
         var meta = selected.meta(); var free = FreeList.read(pager, selected); Set<Long> pages = new HashSet<>();
-        try (var cursor = CatalogChain.cursor(pager, meta.root(), meta.pageCount(), meta.rootTag())) { while (cursor.next() != null) { } add(pages, cursor.visitedPages(), meta, free); }
+        add(pages, CatalogTree.open(pager, meta).tree().physicalPages(), meta, free);
         for (var table : snapshot.tables().values()) {
             add(pages, table.rows().physicalPages(), meta, free); long rows = 0; byte[] previous = null;
             try (var cursor = table.rows().cursor()) {

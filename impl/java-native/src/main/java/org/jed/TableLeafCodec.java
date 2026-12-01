@@ -28,6 +28,8 @@ final class TableLeafCodec implements LeafCodec {
     TableLeafCodec(List<SqlType> types, int[] primaryKey) { this(types, primaryKey, null, 0); }
     TableLeafCodec(List<SqlType> types, int[] primaryKey, org.jed.storage.Pager pager, long highWater) { this(types, primaryKey, pager, highWater, false); }
     static TableLeafCodec index() { return new TableLeafCodec(List.of(), new int[0], null, 0, true); }
+    /** v56 catalog tree: raw entry keys (never fixed-key, nothing elided) and one bytea body column. */
+    static TableLeafCodec catalog(org.jed.storage.Pager pager, long highWater) { return new TableLeafCodec(List.of(SqlType.BYTEA), new int[0], pager, highWater, true); }
     private TableLeafCodec(List<SqlType> types, int[] primaryKey, org.jed.storage.Pager pager, long highWater, boolean index) {
         this.pager = pager; this.highWater = highWater;
         this.types = List.copyOf(types);

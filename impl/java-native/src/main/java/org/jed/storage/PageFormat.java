@@ -4,7 +4,7 @@ import java.util.zip.CRC32;
 
 /** Format-v53 fixed-width primitives; all stored integers are big-endian. */
 public final class PageFormat {
-    public static final int VERSION = 53;
+    public static final int VERSION = 56;
     public static final int HEADER_SIZE = 16;
     private PageFormat() { }
 
@@ -65,7 +65,7 @@ public final class PageFormat {
         if (!validPageSize(bytes.length)) throw new CorruptStorageException("invalid body page size");
         int type = bytes[0] & 255;
         int flags = bytes[1] & 255;
-        if (type < 1 || type > 8 || (type == 1 ? (flags & ~1) != 0 : flags != 0)) {
+        if (type < 2 || type > 8 || flags != 0) {
             throw new CorruptStorageException("invalid body page header");
         }
         if (checksum ? u32(bytes, 12) != bodyCrc(bytes) : u32(bytes, 12) != 0) throw new CorruptStorageException("body page checksum mismatch");

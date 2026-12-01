@@ -87,8 +87,7 @@ public final class EncryptedDatabaseTest {
         byte[] key = KeyBlock.wrap(1024, 1, dataKey, credential, entropy);
         var codec = new EncryptedPageCodec(dataKey, entropy); var layout = new PageLayout(1024, true);
         PageAllocator allocator = new PageAllocator(4, new long[0]);
-        var writes = new java.util.ArrayList<ManifestEncoder.Write>(); var entries = new java.util.ArrayList<byte[]>();
-        for (SqlType type : CatalogCodec.orderedTypes(snapshot)) entries.add(CatalogCodec.definition(type));
+        var writes = new java.util.ArrayList<ManifestEncoder.Write>(); var roots = new java.util.HashMap<String, PagePointer>();
         for (var table : CatalogCodec.ordered(snapshot)) {
             var tree = PersistentTree.empty(1024, new TableLeafCodec(table.types(), table.primaryKey()), codec);
             try (var cursor = table.rows().cursor()) {
@@ -96,10 +95,10 @@ public final class EncryptedDatabaseTest {
                 while ((row = cursor.next()) != null) tree = tree.put(Encoding.entry(row.key(), Encoding.row(row, table.types()), null, null, layout, null, table.primaryKey()));
             }
             var prepared = tree.writeImage(allocator, 1, codec, (page, bytes) -> writes.add(new ManifestEncoder.Write(page, bytes))); allocator = prepared.allocator();
-            entries.add(CatalogCodec.table(table, prepared.root(), prepared.rootTag()));
+            roots.put(table.name(), new PagePointer(prepared.root(), prepared.rootTag()));
         }
-        var catalog = CatalogChain.prepare(1024, entries, allocator, 1, null, 0, 4, codec, new byte[16]);
-        writes.addAll(catalog.writes()); long pages = catalog.allocator().highWater();
+        var catalog = CatalogTree.build(CatalogTree.entries(snapshot, roots, 16), 1024, codec).writeImage(allocator, 1, codec, (page, bytes) -> writes.add(new ManifestEncoder.Write(page, bytes)));
+        long pages = catalog.allocator().highWater();
         byte[] meta = ManifestEncoder.encode(layout, 1, catalog.root(), catalog.rootTag(), pages, 0, new byte[16], pages - 4, List.of(), new long[0], List.of()).meta();
         byte[] image = new byte[(int) pages * 1024];
         System.arraycopy(codec.sealMeta(0, meta, List.of()), 0, image, 0, 1024);

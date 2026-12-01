@@ -48,10 +48,7 @@ final class Backup {
     private static void identical(Engine.Snapshot snapshot, Pager pager, PlaintextRecovery.Selected selected,
                                   byte[] keyBlock, BlockStore output) throws IOException {
         var meta = selected.meta(); Set<Long> pages = new HashSet<>();
-        try (var catalog = CatalogChain.cursor(pager, meta.root(), meta.pageCount(), meta.rootTag())) {
-            while (catalog.next() != null) { }
-            pages.addAll(catalog.visitedPages());
-        }
+        add(pages, CatalogTree.open(pager, meta).tree().physicalPages());
         for (var table : snapshot.tables().values()) {
             add(pages, table.rows().physicalPages());
             // Verify every leaf's bound tag as well as its CRC, including fixed-only tables.

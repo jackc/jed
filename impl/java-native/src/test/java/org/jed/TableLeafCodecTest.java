@@ -116,10 +116,12 @@ public final class TableLeafCodecTest {
         int pages = 0;
         // These selected canonical fixtures all use 256-byte pages and contain
         // one table without secondary indexes; every type-2 page is its leaf.
+        // v56: the catalog of these fixtures is one leaf at the meta's root_page; skip it.
+        long catalog = org.jed.storage.PlaintextRecovery.parseMeta(Arrays.copyOfRange(image, 0, 256)).root();
         for (int at = 512; at < image.length; at += 256) {
             byte[] page = Arrays.copyOfRange(image, at, at + 256);
             var header = PageFormat.parseBody(page);
-            if (header.type() != 2) continue;
+            if (header.type() != 2 || at / 256 == catalog) continue;
             List<PersistentTree.Entry> rows = codec.decode(ByteBuffer.wrap(page, 16, 240).slice(), (int) header.count());
             byte[] encoded = codec.encode(rows);
             check(encoded.length <= 240, fixture.name + " payload size");

@@ -10,9 +10,16 @@ import org.jed.storage.*;
 public final class ImageWriterTest {
     public static void main(String[] args) throws Exception {
         Path fixtures = Path.of(args.length == 0 ? "spec/fileformat/fixtures" : args[0]);
-        List<String> names = List.of("pk_table", "multiway_split", "compact_leaf_table", "compressed_table", "overflow_table",
-            "gin_multi_table", "gist_range_table", "gist_scalar_table", "ordered_index_table", "expr_index_table",
-            "statistics_table", "statistics_terms_table", "hostfunc_index_table", "hostfunc_check_table", "view_options_table", "sequence_table");
+        // Every plaintext golden that is a from-scratch image (format.md *Fixtures*); the commit-history,
+        // torn-meta and malformed fixtures are not, and the encrypted ones are checked by CryptoTest.
+        List<String> names;
+        try (var listing = Files.list(fixtures)) {
+            names = listing.map(path -> path.getFileName().toString()).filter(file -> file.endsWith(".jed"))
+                .map(file -> file.substring(0, file.length() - 4))
+                .filter(name -> !name.startsWith("cow_") && !name.startsWith("malformed_") && !name.startsWith("torn_meta_") && !name.startsWith("encrypted_"))
+                .sorted().toList();
+        }
+        if (names.size() < 80) throw new AssertionError("too few from-scratch goldens: " + names.size());
         for (String name : names) {
             byte[] expected = Files.readAllBytes(fixtures.resolve(name + ".jed"));
             try (var original = FileBlockStore.open(fixtures.resolve(name + ".jed"), false)) {

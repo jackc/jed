@@ -16,21 +16,24 @@ final class MemoryDomain implements AutoCloseable {
     private final int pageSize;
     private final IdentityHashMap<Engine.Snapshot,Integer> pins = new IdentityHashMap<>();
     private Engine.Snapshot snapshot = Engine.Snapshot.empty();
-    private long high = 2, catalogRoot, lastCompactedLive;
-    private int lastCatalogPages;
+    private long high = 2, lastCompactedLive;
     private boolean spilled;
     private long[] free = new long[0];
-    private Set<Long> catalogPages = Set.of();
+    // The committed catalog tree (format v56) and its entries.
+    private PersistentTree catalogTree;
+    private java.util.TreeMap<byte[], byte[]> catalogEntries;
 
     MemoryDomain(int pageSize) throws IOException { this(pageSize, true); }
     MemoryDomain(int pageSize, boolean mainDomain) throws IOException {
         this.pageSize = pageSize;
         pager = new Pager(new MemoryBlockStore(pageSize), pageSize, 0, true);
-        var initial = CatalogChain.prepare(pageSize, List.of(), new PageAllocator(2, new long[0]), 0, pager, 0, 2);
-        high = initial.allocator().highWater(); catalogRoot = initial.root(); lastCompactedLive = mainDomain ? high : 0;
-        catalogPages = initial.writes().stream().map(ManifestEncoder.Write::page).collect(java.util.stream.Collectors.toUnmodifiableSet());
+        var entries = CatalogTree.entries(Engine.Snapshot.empty(), Map.of(), 0);
+        var initial = CatalogTree.build(entries, pageSize, PageCodec.PLAINTEXT).prepare(new PageAllocator(2, new long[0]), 0, List.of(), true, PageCodec.PLAINTEXT);
+        high = initial.allocator().highWater(); lastCompactedLive = mainDomain ? high : 0;
         pager.reserve(high);
         for (var write : initial.writes()) pager.writePage(write.page(), write.bytes());
+        catalogTree = PersistentTree.open(pager, initial.root(), entries.size(), high, List.of(), CatalogTree.codec(pager, high), initial.rootTag());
+        catalogEntries = entries;
     }
     Engine.Snapshot compactImage() throws IOException {
         synchronized (pins) { if (!pins.isEmpty()) throw new SqlException("55006", "database is in use"); }
@@ -41,11 +44,9 @@ final class MemoryDomain implements AutoCloseable {
             output.setSize(image.pageCount() * pageSize);
             replacement = new Pager(output, pageSize, 0, true);
             var meta = PlaintextRecovery.parseMeta(image.firstMeta());
-            var loaded = CatalogCodec.read(replacement, meta);
-            var pages = new HashSet<Long>();
-            for (long page = meta.root(); page != 0;) { if (!pages.add(page)) throw new CorruptStorageException("cyclic image catalog"); page = replacement.readBody(page).header().next(); }
-            pager.close(); pager = replacement; replacement = null; snapshot = loaded; high = image.pageCount();
-            catalogRoot = meta.root(); catalogPages = pages; lastCatalogPages = pages.size(); free = new long[0]; lastCompactedLive = high;
+            var loaded = CatalogCodec.load(replacement, meta);
+            pager.close(); pager = replacement; replacement = null; snapshot = loaded.snapshot(); high = image.pageCount();
+            catalogTree = loaded.tree(); catalogEntries = loaded.entries(); free = new long[0]; lastCompactedLive = high;
             return snapshot;
         } catch (IOException | RuntimeException | Error failure) { if (replacement != null) replacement.close(); else if (pager != replacement) output.close(); throw failure; }
     }
@@ -62,8 +63,8 @@ final class MemoryDomain implements AutoCloseable {
         return true;
     }
     private record Plan(PageAllocator allocator, List<ManifestEncoder.Write> writes,
-                        Map<String,PagePointer> roots, CatalogChain.Prepared catalog) {}
-    record Staged(Engine.Snapshot before, Engine.Snapshot after, Plan plan) {}
+                        Map<String,PagePointer> roots, PersistentTree.Prepared catalog, java.util.TreeMap<byte[], byte[]> entries, boolean grew) {}
+    record Staged(Engine.Snapshot before, Engine.Snapshot after, Plan plan, PersistentTree catalog) {}
 
     Engine.Snapshot commit(Engine.Snapshot next, long limit) throws IOException {
         if (next == snapshot) return snapshot;
@@ -74,7 +75,7 @@ final class MemoryDomain implements AutoCloseable {
         Plan plan = plan(next);
         boolean repair = next.tables().values().stream().noneMatch(table -> table.rows().hasStagedRecords()
             || table.indexes().stream().anyMatch(index -> index.entries().hasStagedRecords()))
-            && plan.catalog.writes().size() <= lastCatalogPages;
+            && !plan.grew;
         if (!fits(plan, limit) && snapshot.version() != 0 && reclaimable(snapshot.version())) {
             int before = free.length;
             compact();
@@ -85,7 +86,7 @@ final class MemoryDomain implements AutoCloseable {
     }
     /** Writes only free or fresh pages; adoption waits until every domain's durable work succeeds. */
     Staged stage(Engine.Snapshot next, long limit) throws IOException {
-        if (next == snapshot) return new Staged(snapshot, snapshot, null);
+        if (next == snapshot) return new Staged(snapshot, snapshot, null, null);
         Plan plan = admittedPlan(next, limit);
         long txid = snapshot.version() + 1, newHigh = plan.allocator.highWater();
         pager.reserve(newHigh);
@@ -107,7 +108,8 @@ final class MemoryDomain implements AutoCloseable {
             tables.put(table.name(), table.changed(rows, table.nextRowId()).withIndexes(indexes).withStatistics(table.statistics()));
         }
         var after = new Engine.Snapshot(tables, next.types(), next.views(), next.sequences(), txid, next.collations()).withTempActions(next.tempActions());
-        return new Staged(snapshot, after, plan);
+        var catalog = PersistentTree.open(pager, plan.catalog.root(), plan.entries.size(), newHigh, List.of(), CatalogTree.codec(pager, newHigh), plan.catalog.rootTag());
+        return new Staged(snapshot, after, plan, catalog);
     }
     /** Scratch migration is staged before any domain publishes, so I/O failure commits nothing. */
     void prepareTempSpill(Staged staged, java.nio.file.Path directory, long buffers,
@@ -133,9 +135,8 @@ final class MemoryDomain implements AutoCloseable {
         if (staged.before != snapshot) throw new IllegalStateException("staged memory snapshot is stale");
         if (staged.plan == null) return snapshot;
         Plan plan = staged.plan;
-        snapshot = staged.after; high = plan.allocator.highWater(); free = plan.allocator.remainingPages(); catalogRoot = plan.catalog.root();
-        catalogPages = plan.catalog.writes().stream().map(ManifestEncoder.Write::page).collect(java.util.stream.Collectors.toUnmodifiableSet());
-        lastCatalogPages = plan.catalog.writes().size();
+        snapshot = staged.after; high = plan.allocator.highWater(); free = plan.allocator.remainingPages();
+        catalogTree = staged.catalog; catalogEntries = plan.entries;
         if (reclaimable(snapshot.version()) && high - free.length > ReclamationSchedule.COMPACT_MIN_PAGES
             && high - free.length > ReclamationSchedule.COMPACT_GROWTH * lastCompactedLive) {
             // Publication succeeded. A failed maintenance walk cannot turn that into a failed commit.
@@ -168,19 +169,14 @@ final class MemoryDomain implements AutoCloseable {
                 }
             }
         }
-        List<byte[]> entries = new ArrayList<>();
-        for (var type : CatalogCodec.orderedTypes(next)) entries.add(CatalogCodec.definition(type));
-        for (var sequence : CatalogCodec.orderedSequences(next)) entries.add(CatalogCodec.sequence(sequence));
-        for (var collation : CatalogCodec.orderedCollations(next)) entries.add(CatalogCodec.collation(collation));
-        for (var table : CatalogCodec.ordered(next)) entries.add(CatalogCodec.table(table, roots.get(table.name()).page(), roots.get(table.name()).tag(), roots));
-        entries.addAll(CatalogCodec.statistics(next));
-        for (var view : CatalogCodec.orderedViews(next)) entries.add(CatalogCodec.view(view));
-        var catalog = CatalogChain.prepare(pageSize, entries, allocator, txid, pager, catalogRoot, high, PageCodec.PLAINTEXT, new byte[0], true);
+        var entries = CatalogTree.entries(next, roots, 0);
+        var edit = CatalogTree.edit(catalogTree, catalogEntries, entries, pager.layout());
+        var catalog = edit.tree().prepare(allocator, txid, List.of(), true, PageCodec.PLAINTEXT);
         writes.addAll(catalog.writes());
-        return new Plan(catalog.allocator(), List.copyOf(writes), roots, catalog);
+        return new Plan(catalog.allocator(), List.copyOf(writes), roots, catalog, entries, edit.grew());
     }
     private void compact() throws IOException {
-        Set<Long> live = new HashSet<>(catalogPages);
+        Set<Long> live = new HashSet<>(catalogTree.physicalPages());
         for (var table : snapshot.tables().values()) {
             live.addAll(table.rows().physicalPages());
             for (var index : table.indexes()) live.addAll(index.physicalPages());

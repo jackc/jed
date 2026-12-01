@@ -247,6 +247,39 @@ public final class PersistentTree {
         return false;
     }
 
+    /** Whether a commit would write any node of this tree. */
+    public boolean dirty() { return root != null && root.dirty != null; }
+
+    /**
+     * Copies the clean node at {@code page} as a dirty node with unchanged content (format.md
+     * *Deferral* step 5). A copied interior has no origin, so it is written fresh; each ancestor is a
+     * dirty copy that may still keep its page. Returns this tree when no clean node has that page.
+     */
+    public PersistentTree touchPage(long page) throws IOException {
+        if (root == null || page == 0) return this;
+        Map<Long, Ref> dropped = new java.util.HashMap<>(retired);
+        Ref moved = touch(root, page, dropped, new HashSet<>());
+        return moved == null ? this : with(moved, size, dropped);
+    }
+    private Ref touch(Ref ref, long page, Map<Long, Ref> dropped, Set<Long> ancestors) throws IOException {
+        if (ref.page == page) {
+            Node node = load(ref);
+            retire(ref, dropped);
+            return new Ref(0, node.leaf() ? new Node(node.rows) : new Node(node.keys, node.children));
+        }
+        if (kind(ref) == 2) return null;
+        checkCycle(ref, ancestors);
+        Node node = load(ref);
+        for (int i = 0; i < node.children.size(); i++) {
+            Ref moved = touch(node.children.get(i), page, dropped, ancestors);
+            if (moved == null) continue;
+            retire(ref, dropped);
+            List<Ref> children = new ArrayList<>(node.children); children.set(i, moved);
+            return new Ref(0, new Node(node.keys, children, origin(ref), sameKeys(ref)));
+        }
+        return null;
+    }
+
     /** Committed root, or zero for an empty or not-yet-serialized root. */
     public long rootPage() { return root == null || root.dirty != null ? 0 : root.page; }
 
@@ -337,9 +370,15 @@ public final class PersistentTree {
     }
     public Prepared prepare(PageAllocator allocator, long txid, List<PlaintextRecovery.Remap> currentRemaps,
                             boolean fold, PageCodec encoder, long migratePage) throws IOException {
+        return prepare(allocator, txid, currentRemaps, fold, encoder, migratePage, false);
+    }
+    /** {@code retainNone}: every dirty interior is written fresh and the entries it keyed leave the list (the catalog's fallback). */
+    public Prepared prepare(PageAllocator allocator, long txid, List<PlaintextRecovery.Remap> currentRemaps,
+                            boolean fold, PageCodec encoder, long migratePage, boolean retainNone) throws IOException {
         if (encoder.encrypted() != layout.encrypted()) throw new IllegalArgumentException("tree encoder layout mismatch");
         Serializer serializer = new Serializer(allocator.copy(), txid, currentRemaps, fold, encoder);
         serializer.migratePage = fold ? 0 : migratePage;
+        serializer.retainNone = retainNone;
         return serializer.run();
     }
 
@@ -354,6 +393,7 @@ public final class PersistentTree {
         PageAllocator allocator;
         final long txid;
         long migratePage;
+        boolean retainNone;
         final boolean fold;
         final boolean fresh;
         final ImageSink sink;
@@ -486,7 +526,7 @@ public final class PersistentTree {
                     for (int i = 0; i < rawChildren.length; i++) rawChildren[i] = readPointer(bytes, 16 + i * layout.pointerBytes());
                 }
             }
-            if (sameKeys && original.page != migratePage && (!fold || !originalMappings.stream().anyMatch(key -> key.parent == original.page) && Arrays.equals(rawChildren, frame.children))) {
+            if (sameKeys && !retainNone && original.page != migratePage && (!fold || !originalMappings.stream().anyMatch(key -> key.parent == original.page) && Arrays.equals(rawChildren, frame.children))) {
                 for (int i = 0; i < frame.children.length; i++) {
                     RemapKey key = new RemapKey(original.page, i);
                     // A retained parent records every moved logical child. A reused

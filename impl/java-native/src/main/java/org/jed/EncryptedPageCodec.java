@@ -34,7 +34,7 @@ final class EncryptedPageCodec implements org.jed.storage.PageCodec {
             byte[] decoded = pages.open(Arrays.copyOfRange(stored, end, end + 24), unpack(stored), associated(1, index));
             if (!PageFormat.zeros(decoded, 12, 16)) throw Encoding.corrupt("encrypted body has a nonzero CRC field");
             int kind = decoded[0] & 255, flags = decoded[1] & 255;
-            if (kind < 1 || kind > 7 || (kind == 1 ? (flags & ~1) != 0 : flags != 0)) throw Encoding.corrupt("invalid encrypted body header");
+            if (kind < 2 || kind > 7 || flags != 0) throw Encoding.corrupt("invalid encrypted body header");
             return Arrays.copyOf(decoded, stored.length);
         } catch (GeneralSecurityException failure) { throw Encoding.corrupt("encrypted page authentication failed"); }
     }

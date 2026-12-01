@@ -30,15 +30,8 @@ final class ImageWriter {
                 }
             }
         }
-        List<byte[]> entries = new ArrayList<>();
-        for (var type : CatalogCodec.orderedTypes(snapshot)) entries.add(CatalogCodec.definition(type));
-        for (var sequence : CatalogCodec.orderedSequences(snapshot)) entries.add(CatalogCodec.sequence(sequence));
-        for (var collation : CatalogCodec.orderedCollations(snapshot)) entries.add(CatalogCodec.collation(collation));
-        for (var table : CatalogCodec.ordered(snapshot)) entries.add(CatalogCodec.table(table, roots.get(table.name()).page(), roots.get(table.name()).tag(), roots));
-        entries.addAll(CatalogCodec.statistics(snapshot));
-        for (var view : CatalogCodec.orderedViews(snapshot)) entries.add(CatalogCodec.view(view));
-        var catalog = CatalogChain.prepare(pageSize, entries, allocator, txid, null, 0, 0, codec, new byte[layout.tagBytes()]);
-        for (var page : catalog.writes()) sink.write(page.page(), page.bytes());
+        // v56: the catalog tree is rebuilt from the catalog's entries, put in key order into an empty tree.
+        var catalog = CatalogTree.build(CatalogTree.entries(snapshot, roots, layout.tagBytes()), pageSize, codec).writeImage(allocator, txid, codec, sink);
         long count = catalog.allocator().highWater();
         byte[] meta = ManifestEncoder.encode(layout, txid, catalog.root(), catalog.rootTag(), count, 0, new byte[layout.tagBytes()],
             count - layout.firstBody(), List.of(), new long[0], List.of()).meta();

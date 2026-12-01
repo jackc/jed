@@ -50,8 +50,8 @@ public final class IndexStorageTest {
     }
     private static void checkLive(Path path,FileDatabase file,Engine.Snapshot snapshot)throws Exception {
         var meta=file.serviceMeta(); long live=0;
-        try(var store=FileBlockStore.open(path,false);var pager=new Pager(store,1024,1024,false,file.pageCodec());var catalog=CatalogChain.cursor(pager,meta.root(),meta.pageCount(),meta.rootTag())) {
-            while(catalog.next()!=null){}live+=catalog.visitedPages().size();
+        try(var store=FileBlockStore.open(path,false);var pager=new Pager(store,1024,1024,false,file.pageCodec())) {
+            live+=CatalogTree.open(pager,meta).tree().physicalPages().size();
         }
         for(var table:snapshot.tables().values()){live+=table.rows().physicalPages().size();for(var index:table.indexes())live+=index.entries().physicalPages().size();}
         check(live==meta.livePages(),"exact live count after index or rename mutation");

@@ -197,7 +197,7 @@ public final class PlaintextRecovery {
                 if (meta.encrypted) {
                     CRC32 crc = new CRC32(); crc.update(body);
                     if (crc.getValue() != expectedCrc) throw corrupt("encrypted manifest dependency mismatch");
-                } else if (body[0] < 1 || body[0] > 7 || u32(body, 12) != expectedCrc
+                } else if (body[0] < 2 || body[0] > 7 || u32(body, 12) != expectedCrc
                     || bodyCrc(body) != expectedCrc || !validStamp(u16(body, 2))) throw corrupt("manifest dependency mismatch");
                 freeHeadSeen |= id == meta.freeListHead;
                 seen++;

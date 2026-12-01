@@ -11,7 +11,16 @@ final class SimulationPointers {
         try (var lease = database.backupLease()) {
             Pager pager = lease.pager(); var meta = lease.selected().meta();
             Map<String,Set<Long>> kinds = new TreeMap<>();
-            chain(kinds, pager, meta.root(), meta.rootTag(), "catalog", "catalog_next");
+            // v56: the catalog tree's root is `catalog`, its other nodes `child`; no page is `catalog_next`.
+            var catalog = CatalogTree.open(pager, meta).tree();
+            for (long page : catalog.physicalPages()) {
+                byte[] bytes = pager.readRaw(page); var header = pager.readBody(page, pager.codec().bodyTag(bytes)).header();
+                if (header.type() == 2 || header.type() == 3) add(kinds, page == meta.root() ? "catalog" : "child", page);
+            }
+            try (var cursor = catalog.cursor()) { for (PersistentTree.Entry entry; (entry = cursor.next()) != null;) {
+                for (var cell : StoredRow.of(entry, List.of(SqlType.BYTEA)).cells) if (cell.external())
+                    chain(kinds, pager, cell.firstPage, cell.chainTag, cell.compressed() ? "overflow_lz4" : "overflow", "overflow_next");
+            } }
             chain(kinds, pager, meta.freeListHead(), meta.freeTag(), "free", "free_next");
             for (long page = meta.manifestHead(); page != 0;) { add(kinds, "manifest", page); page = PageFormat.u32(pager.readRaw(page), 8); }
             for (var table : lease.snapshot().tables().values()) {

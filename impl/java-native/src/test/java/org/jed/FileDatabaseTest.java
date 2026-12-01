@@ -127,9 +127,8 @@ public final class FileDatabaseTest {
     private static void checkLive(Path path, Engine.Snapshot state) throws Exception {
         try (var store = FileBlockStore.open(path, false)) {
             var selected = PlaintextRecovery.recover(store);
-            try (var pager = new Pager(store, 256, 256, false); var cursor = CatalogChain.cursor(pager, selected.meta().root(), selected.meta().pageCount())) {
-                while (cursor.next() != null) { }
-                long count = cursor.visitedPages().size();
+            try (var pager = new Pager(store, 256, 256, false)) {
+                long count = CatalogTree.open(pager, selected.meta()).tree().physicalPages().size();
                 for (var table : state.tables().values()) count += table.rows().scanPageCount();
                 check(count == selected.meta().livePages(), "live page delta mismatch: " + count + " vs " + selected.meta().livePages());
             }

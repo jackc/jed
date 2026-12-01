@@ -16,17 +16,16 @@ public final class CatalogCodecTest {
             try (var store = FileBlockStore.open(fixtures.resolve(name + ".jed"), false)) {
                 var selected = PlaintextRecovery.recover(store);
                 try (var pager = new Pager(store, selected.meta().pageSize(), 512, false)) {
-                    var snapshot = CatalogCodec.read(pager, selected.meta());
-                    var entries = new java.util.ArrayList<byte[]>();
-                    for (var type : CatalogCodec.orderedTypes(snapshot)) entries.add(CatalogCodec.definition(type));
-                    for (var sequence : CatalogCodec.orderedSequences(snapshot)) entries.add(CatalogCodec.sequence(sequence));
-                    for (var collation : CatalogCodec.orderedCollations(snapshot)) entries.add(CatalogCodec.collation(collation));
-                    for (var table : CatalogCodec.ordered(snapshot)) entries.add(CatalogCodec.table(table, table.rows().rootPage()));
-                    entries.addAll(CatalogCodec.statistics(snapshot));
-                    for (var view : CatalogCodec.orderedViews(snapshot)) entries.add(CatalogCodec.view(view));
-                    var planned = CatalogChain.prepare(pager.pageSize(), entries, new PageAllocator(selected.meta().pageCount(), new long[0]),
-                        selected.meta().txid() + 1, pager, selected.meta().root(), selected.meta().pageCount());
-                    check(planned.writes().isEmpty(), name + " catalog bytes differ");
+                    var loaded = CatalogCodec.load(pager, selected.meta()); var snapshot = loaded.snapshot();
+                    var roots = new java.util.HashMap<String, PagePointer>();
+                    for (var table : snapshot.tables().values()) {
+                        roots.put(table.name(), new PagePointer(table.rows().rootPage(), table.rows().rootTag()));
+                        for (var index : table.indexes()) roots.put(index.name(), index.rootPointer());
+                    }
+                    var want = CatalogTree.entries(snapshot, roots, pager.layout().tagBytes());
+                    check(want.size() == loaded.entries().size() && want.entrySet().stream().allMatch(entry -> java.util.Arrays.equals(entry.getValue(), loaded.entries().get(entry.getKey()))), name + " catalog bytes differ");
+                    var edit = CatalogTree.edit(loaded.tree(), loaded.entries(), want, pager.layout());
+                    check(!edit.changed() && !edit.tree().dirty(), name + " catalog edit is not empty");
                     for (var table : snapshot.tables().values()) {
                         long count = 0;
                         try (var cursor = table.rows().cursor()) {
@@ -97,10 +96,13 @@ public final class CatalogCodecTest {
                 List.of(SqlType.composite("a", List.of(new SqlType.Field("value", b)))),
                 List.of(SqlType.composite("a", List.of(new SqlType.Field("value", a)))),
                 List.of(SqlType.composite("a", List.of(new SqlType.Field("values", SqlType.array(b)))), SqlType.composite("b", List.of(new SqlType.Field("parent", a)))))) {
-            var catalog = CatalogChain.prepare(256, definitions.stream().map(CatalogCodec::definition).toList(), new PageAllocator(2, new long[0]), 1, null, 0, 2);
+            var entries = CatalogTree.newEntries(); entries.put(new byte[] {0}, new byte[0]);
+            for (var definition : definitions) { byte[] entry = CatalogCodec.definition(definition); var in = new Encoding.Reader(entry); in.u8(); byte[] name = in.sized(); entries.put(CatalogTree.key(1, name, new byte[0]), in.raw(in.remaining())); }
+            var written = new java.util.ArrayList<ManifestEncoder.Write>();
+            var catalog = CatalogTree.build(entries, 256, PageCodec.PLAINTEXT).writeImage(new PageAllocator(2, new long[0]), 1, PageCodec.PLAINTEXT, (page, bytes) -> written.add(new ManifestEncoder.Write(page, bytes)));
             try (var store = new MemoryBlockStore(256)) {
-                for (var write : catalog.writes()) store.writeAt(write.page() * 256, write.bytes());
-                byte[] encoded = ManifestEncoder.encode(256, 1, catalog.root(), catalog.allocator().highWater(), 0, catalog.writes().size(), List.of(), new long[0], List.of()).meta();
+                for (var write : written) store.writeAt(write.page() * 256, write.bytes());
+                byte[] encoded = ManifestEncoder.encode(256, 1, catalog.root(), catalog.allocator().highWater(), 0, written.size(), List.of(), new long[0], List.of()).meta();
                 try (var pager = new Pager(store, 256, 256, false)) {
                     try { CatalogCodec.read(pager, PlaintextRecovery.parseMeta(encoded)); throw new AssertionError("invalid type graph accepted"); }
                     catch (SqlException failure) { check(failure.sqlState().equals("XX001"), "type graph error classification"); }

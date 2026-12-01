@@ -57,7 +57,6 @@ public final class Check {
                 org.jed.storage.BlockStoreTest.main(new String[0]);
                 org.jed.storage.PagerTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
                 org.jed.storage.PersistentTreeTest.main(new String[0]);
-                org.jed.storage.CatalogChainTest.main(new String[0]);
                 org.jed.storage.Lz4Test.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/lz4_vectors.toml").toString() });
                 org.jed.storage.OverflowChainTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
                 CatalogCodecTest.main(new String[] { Path.of(args.length == 2 ? args[1] : "spec", "fileformat/fixtures").toString() });
