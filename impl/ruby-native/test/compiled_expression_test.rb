@@ -149,7 +149,8 @@ module NativeCompiledExpressionTests
     compare('SELECT NULL::boolean AND 1 / 0 > 0', expected: [:error, '22012'])
     compare('SELECT 1 WHERE NULL::boolean AND 1 / 0 > 0', filter: true, expected: [:value, nil])
     compare('SELECT 1 WHERE (NULL::boolean OR FALSE) AND 1 / 0 > 0', filter: true, expected: [:value, nil])
-    compare('SELECT 1 WHERE (NULL::boolean AND 1 / 0 > 0) OR FALSE', filter: true, expected: [:error, '22012'])
+    # A constant FALSE right operand folds away (planner.md §3.7); a call keeps the OR.
+    compare('SELECT 1 WHERE (NULL::boolean AND 1 / 0 > 0) OR abs(0) > 0', filter: true, expected: [:error, '22012'])
 
     [true, false, nil].each do |condition|
       compare('SELECT CASE WHEN $1 THEN $2 + 1 ELSE $3 - 1 END',

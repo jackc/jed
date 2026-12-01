@@ -105,7 +105,7 @@ module NativeCompiledJoinPredicateTests
     end
     scalar_compare('l.flag AND 10 / r.id > 0', values: [1, nil, 0, true], expected: [:value, nil])
     scalar_compare('l.flag AND 10 / r.id > 0', values: [1, nil, 0, true], filter: false, expected: [:error, '22012'])
-    scalar_compare('(l.flag AND 10 / r.id > 0) OR FALSE', values: [1, nil, 0, true], expected: [:error, '22012'])
+    scalar_compare('(l.flag AND 10 / r.id > 0) OR l.id < 0', values: [1, nil, 0, true], expected: [:error, '22012'])
     scalar_compare('l.id + r.id > 0', values: [nil, true, 1, false], failure: 2, expected: [:error, 'XX001'])
     scalar_compare('l.flag AND r.flag', values: [1, false, 1, true], failure: 3, expected: [:value, false])
     scalar_compare('CASE WHEN l.flag THEN l.id = r.id ELSE 10 / r.id > 0 END', values: [2, true, 2, nil], expected: [:value, true])

@@ -90,11 +90,12 @@ module NativeHostSettingsTests
       session = database.session
       session.begin
       session.lifetime_max_cost = 5
-      session.execute('SELECT 1 + 2')
+      # The bound operand keeps the addition from folding at plan time (planner.md §3.7).
+      session.execute('SELECT $1 + 2', 1)
       session.rollback
       assert(session.lifetime_cost == 2, 'rollback reset cumulative work')
-      session.execute('SELECT 1 + 2')
-      error('54P02') { session.execute('SELECT 1 + 2') }
+      session.execute('SELECT $1 + 2', 1)
+      error('54P02') { session.execute('SELECT $1 + 2', 1) }
       assert(session.lifetime_cost == 5, 'partial failed work did not accrue')
       error('54P02') { session.execute('SELECT 1') }
       assert(session.lifetime_cost == 5, 'exhausted admission accrued additional work')

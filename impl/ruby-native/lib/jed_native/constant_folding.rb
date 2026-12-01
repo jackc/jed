@@ -131,7 +131,9 @@ module JedNative
     end
 
     def fold_evaluate(expression)
-      saved = [@cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes]
+      saved = [@cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @cursor_session, @host_batch_source_charges]
+      # The plan-time meter is private: no cursor session or host batch sees it.
+      @cursor_session = @host_batch_source_charges = nil
       @cost = 0
       @lifetime_cost = 0
       @max_cost = FOLD_COST_LIMIT
@@ -142,7 +144,7 @@ module JedNative
     rescue StandardError
       nil
     ensure
-      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes = saved
+      @cost, @lifetime_cost, @max_cost, @lifetime_max_cost, @scalar_bytes, @cursor_session, @host_batch_source_charges = saved
     end
 
     # TRUE decides OR and FALSE decides AND. A deciding left operand replaces

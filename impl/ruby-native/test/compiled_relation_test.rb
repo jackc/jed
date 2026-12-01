@@ -195,7 +195,7 @@ module NativeCompiledRelationTests
     direct_compare('SELECT 1 WHERE FALSE', memory: true, owner_present: false, column_failure: [0, 1], expected: [:error, 'XX001'])
     direct_compare('SELECT 1 WHERE flag', memory: true, owner_present: false)
     direct_compare('SELECT 1 WHERE NULL::boolean AND 10 / v > 0', values: [[0, 0, nil]])
-    direct_compare('SELECT 1 WHERE (NULL::boolean AND 10 / v > 0) OR FALSE', values: [[0, 0, nil]], expected: [:error, '22012'])
+    direct_compare('SELECT 1 WHERE (NULL::boolean AND 10 / v > 0) OR id < 0', values: [[0, 0, nil]], expected: [:error, '22012'])
     direct_compare('SELECT id, v, flag', mode: :keys)
     direct_compare('SELECT id % 2, coalesce(v, 99), flag', mode: :keys)
     direct_compare('SELECT id + $1, CASE WHEN flag THEN v ELSE -v END', mode: :keys, params: [5], types: ['i32'])
