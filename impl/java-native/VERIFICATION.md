@@ -9,15 +9,21 @@ The pin then moved to `cc38ecbc0a754477f5c62777b5366dd8964d1069`, which adds the
 
 | Mode | Before (pin moved only) | After |
 | --- | --- | --- |
-| Memory | 700 passed, 77 failed, 2 inapplicable; 20,123 records | 776 passed, 1 failed, 2 inapplicable; 22,430 records |
-| Plain file | 614 passed, 76 failed, 89 inapplicable; 18,002 records | 689 passed, 1 failed, 89 inapplicable; 20,281 records |
-| Encrypted file | 613 passed, 76 failed, 90 inapplicable; 17,967 records | 688 passed, 1 failed, 90 inapplicable; 20,246 records, independent Go cost/EXPLAIN assertions |
+| Memory | 700 passed, 77 failed, 2 inapplicable; 20,123 records | 777 passed, 0 failed, 2 inapplicable; 22,460 records |
+| Plain file | 614 passed, 76 failed, 89 inapplicable; 18,002 records | 690 passed, 0 failed, 89 inapplicable; 20,311 records |
+| Encrypted file | 613 passed, 76 failed, 90 inapplicable; 17,967 records | 689 passed, 0 failed, 90 inapplicable; 20,276 records, independent Go cost/EXPLAIN assertions |
 
-The host suite and `java-native:codegen --check` pass. The one failure, in every mode,
-is `query/order_by_index_key_order.test:235` (correct rows, cost 150 against a pinned
-438): see [PROGRESS.md](PROGRESS.md) for the plan difference. The process matrix, fault
-traces, stress and review gates were not rerun on this source; the table below is the
-`6b2ffb613` acceptance.
+The stable acceptance task passes **all 14 of 14 gates** on source
+`989cf6df295493da2dbd50d6b9f371d6254149498b00d4cdf6bb9e60fa1d194c` (report in
+[evidence/refresh-2026-12-01/acceptance-cc38ecbc0.json](evidence/refresh-2026-12-01/acceptance-cc38ecbc0.json)):
+the three SQL inventories above, the host suite, threaded stress (16,000 checks), 32
+scenarios × 16 Java/Go/Rust/TypeScript pairings (512 passed), 20 saved traces (exact)
+and 66 generated (57 exact, 9 intrinsic), and the review SQL and four review traces.
+`java-native:codegen --check` passes. The last failure to close was
+`query/order_by_index_key_order.test:235`, a tie-break between the index-ordered walk
+and an eager bound plus top-k sort; [PROGRESS.md](PROGRESS.md) records it and the
+estimator spec gap behind it. The JDK 28 variants were not rerun at `cc38ecbc0`.
+The table below is the earlier acceptance at `6b2ffb613`.
 
 ### At `6b2ffb613`
 
@@ -40,7 +46,7 @@ Every file that passed before still passes after the refresh.
 After the refresh, the stable acceptance task passes **all 14 of 14 gates** on
 source `74d58af9f60ecfd6f23516d3535f6d47d738055a61de1299b97b79f7e1ca012a`
 (`mise run java-native:acceptance --variants stable --jobs 1`; report in
-[evidence/refresh-2026-12-01/acceptance.json](evidence/refresh-2026-12-01/acceptance.json)):
+[evidence/refresh-2026-12-01/acceptance-6b2ffb613.json](evidence/refresh-2026-12-01/acceptance-6b2ffb613.json)):
 
 | Gate | Result |
 | --- | --- |

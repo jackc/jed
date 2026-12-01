@@ -69,14 +69,27 @@ files 614 of 690 (76 failed; 18,002 records), encrypted files 613 of 689 (76 fai
 records), encrypted 688 of 689 (20,246 records, independent Go cost/EXPLAIN assertions);
 the host suite and `codegen --check` pass. Every file that passed before still passes.
 
-One statement still fails in all three modes: `query/order_by_index_key_order.test:235`,
-`SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4`. The rows are
-right; the cost is 150 where 438 is pinned. Java streams the `o_ab` walk under the
-`a = 7` bound and stops after four fetches; the other cores choose the eager `o_a_desc`
-bound plus a top-k sort for any `LIMIT` of 2 or more (and the walk for `LIMIT 1`),
-because their estimate caps the walk's fetches by the filter's selectivity over the
-bound's rows, which leaves it uncapped here. The full acceptance gates were not rerun
-on the `cc38ecbc0` source; the 14-gate result below is for `6b2ffb613`.
+`query/order_by_index_key_order.test:235`
+(`SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4`) at first
+failed in all three modes: right rows, cost 150 against a pinned 438. Java took the
+`o_ab` ordered walk on a cost tie with the eager `o_a_desc` bound plus top-k sort,
+which the other cores keep because `o_a_desc` sorts first by name. With that tie rule
+Java matches the Go peer for `LIMIT` 1, 2, 4, 12 and none (costs 39, 436, 438, 446, 446),
+and every SQL inventory passes: memory 777 of 777 (22,460 records), plain files 690 of
+690 (20,311), encrypted files 689 of 689 (20,276).
+
+The stable acceptance task then passed all 14 gates on the `cc38ecbc0` source,
+including 512 process pairings and 20 saved plus 66 generated fault traces
+([VERIFICATION.md](VERIFICATION.md#refresh-to-master-6b2ffb613-2026-12-01)).
+
+**Spec gap (not changed in spec/):** estimator.md says a streaming `OFFSET + LIMIT`
+prefix caps an index-fetching candidate's fetches "exactly as its `storage_row_read` is",
+but does not spell out the cap for a *bounded* index-ordered walk under a residual filter:
+the other cores take the least input count, within the bound's estimated rows, whose
+filter-selectivity estimate reaches `OFFSET + LIMIT` (so the cap applies only when that
+estimate over the bound's rows reaches it), and they consider candidates in (kind, index
+name) order with a later candidate required to be strictly cheaper. The Java walk keeps
+its table-wide cap, which agrees on every corpus case, and now applies the tie rule.
 
 ## Completed frozen experiment
 

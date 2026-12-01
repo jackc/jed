@@ -17,8 +17,8 @@ to master `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56 (first to
 6 (v54), stored generated columns (v55), the catalog tree (v56), plan-time constant
 folding, typed literals, numeric `generate_series`, the widened aggregate lane and
 the encryption review's host rules. The corpus inventories, host suite, process
-matrix, threaded stress and fault traces were rerun at `6b2ffb613`, and the three
-SQL inventories and host suite again at `cc38ecbc0`, where one cost divergence remains;
+matrix, threaded stress and fault traces (the stable acceptance task's 14 gates) pass
+at `cc38ecbc0`, as they did at `6b2ffb613`;
 before and after counts are in `impl/java-native/PROGRESS.md` and
 `impl/java-native/VERIFICATION.md`. Benchmarks were not rerun; their evidence
 remains that of the `3e5962f9a` baseline. The refresh changes no part of this

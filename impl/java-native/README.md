@@ -2,9 +2,8 @@
 
 An independent, handwritten Java core targeting the supported-core specification
 at `cc38ecbc0a754477f5c62777b5366dd8964d1069`, format v56 (refreshed 2026-12-01
-from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The correctness
-inventories pass on the refreshed source except one recorded cost divergence. It
-remains opt-in;
+from `3e5962f9a`, format v53; see [PROGRESS.md](PROGRESS.md)). The stable
+correctness acceptance (14 gates) passes on the refreshed source. It remains opt-in;
 promotion and production packaging require separate
 decisions. No normal test, benchmark, setup or CI task depends on Java.
 

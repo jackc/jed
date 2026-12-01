@@ -36,6 +36,7 @@ the supported peer/spec revision and toolchains are pinned. Reproduce the gate
 with `mise run java-native:acceptance --evidence-dir NEW_EMPTY_DIRECTORY` after
 the explicit Java setup task. See the experiment README for prerequisites.
 
-`refresh-2026-12-01/acceptance.json` is the 14-gate stable-variant report for the
-2026-12-01 refresh to master `6b2ffb613` (format v56); see VERIFICATION.md. Its gate
-logs were not committed.
+`refresh-2026-12-01/acceptance-cc38ecbc0.json` and `acceptance-6b2ffb613.json` are the
+14-gate stable-variant reports for the 2026-12-01 refresh at master `cc38ecbc0` and,
+before the `index_fetch` follow-up, `6b2ffb613` (format v56); see VERIFICATION.md. Their
+gate logs were not committed.
