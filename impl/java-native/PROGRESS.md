@@ -1,6 +1,6 @@
 # Java experiment progress
 
-## 2026-12-01 — refresh to master `6b2ffb613` (format v56)
+## 2026-12-01 — refresh to master `cc38ecbc0` (format v56)
 
 At the maintainer's request the frozen core was brought up to the master
 specification `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`, format v56
@@ -52,6 +52,31 @@ byte. Exact counts, the process matrix and the fault traces are in
 [VERIFICATION.md](VERIFICATION.md#refresh-to-master-6b2ffb613-2026-12-01).
 Benchmark evidence in [BENCHMARKS.md](BENCHMARKS.md) is historical (baseline
 `3e5962f9a`); no benchmark was rerun.
+
+**Follow-up to `cc38ecbc0` (same day).** Master then added the `index_fetch` cost unit
+(cost.md §3 "`index_fetch`", weight 32): one per table row point-looked-up after a
+B-tree, GIN or GiST hit, and in every index-fetching estimator candidate; 100+ corpus
+files were re-pinned. The branch was rebased onto `cc38ecbc0`, the pin moved to
+`cc38ecbc0a754477f5c62777b5366dd8964d1069`, the catalogs regenerated, and the unit
+implemented at the runtime fetch points and in the estimator. An `= ANY(array)` whose
+array is known only at execution now estimates as `default_array_elements` points
+priced by column statistics, as the other cores do.
+
+On the `cc38ecbc0` corpus, before the change (the refreshed core with only the pin
+moved): memory 700 of 777 applicable files passed (77 failed; 20,123 records), plain
+files 614 of 690 (76 failed; 18,002 records), encrypted files 613 of 689 (76 failed;
+17,967 records). After: memory 776 of 777 (22,430 records), plain 689 of 690 (20,281
+records), encrypted 688 of 689 (20,246 records, independent Go cost/EXPLAIN assertions);
+the host suite and `codegen --check` pass. Every file that passed before still passes.
+
+One statement still fails in all three modes: `query/order_by_index_key_order.test:235`,
+`SELECT id, b FROM o WHERE a = 7 ORDER BY a NULLS FIRST, b DESC LIMIT 4`. The rows are
+right; the cost is 150 where 438 is pinned. Java streams the `o_ab` walk under the
+`a = 7` bound and stops after four fetches; the other cores choose the eager `o_a_desc`
+bound plus a top-k sort for any `LIMIT` of 2 or more (and the walk for `LIMIT 1`),
+because their estimate caps the walk's fetches by the filter's selectivity over the
+bound's rows, which leaves it uncapped here. The full acceptance gates were not rerun
+on the `cc38ecbc0` source; the 14-gate result below is for `6b2ffb613`.
 
 ## Completed frozen experiment
 

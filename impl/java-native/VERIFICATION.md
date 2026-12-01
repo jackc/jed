@@ -2,6 +2,25 @@
 
 ## Refresh to master 6b2ffb613 (2026-12-01)
 
+### Follow-up to `cc38ecbc0` (`index_fetch`)
+
+The pin then moved to `cc38ecbc0a754477f5c62777b5366dd8964d1069`, which adds the
+`index_fetch` cost unit and re-pins 100+ corpus files. Stable variant, 779 SQL files:
+
+| Mode | Before (pin moved only) | After |
+| --- | --- | --- |
+| Memory | 700 passed, 77 failed, 2 inapplicable; 20,123 records | 776 passed, 1 failed, 2 inapplicable; 22,430 records |
+| Plain file | 614 passed, 76 failed, 89 inapplicable; 18,002 records | 689 passed, 1 failed, 89 inapplicable; 20,281 records |
+| Encrypted file | 613 passed, 76 failed, 90 inapplicable; 17,967 records | 688 passed, 1 failed, 90 inapplicable; 20,246 records, independent Go cost/EXPLAIN assertions |
+
+The host suite and `java-native:codegen --check` pass. The one failure, in every mode,
+is `query/order_by_index_key_order.test:235` (correct rows, cost 150 against a pinned
+438): see [PROGRESS.md](PROGRESS.md) for the plan difference. The process matrix, fault
+traces, stress and review gates were not rerun on this source; the table below is the
+`6b2ffb613` acceptance.
+
+### At `6b2ffb613`
+
 The core was refreshed from baseline `3e5962f9a` (format v53) to
 `6b2ffb6132bcea8111b869e8c88a0675bca59f6d` (format v56); see
 [PROGRESS.md](PROGRESS.md) for what changed. All counts below are the stable
