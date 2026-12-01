@@ -5154,6 +5154,8 @@ pushOnIntoBodies ctx sel = do
           let kept' = [either (Stored movedOnMarker) id c | c <- kept]
               residual = [c | Right c <- kept]
               onExpr = case (residual, [c | Left c <- kept]) of
+                -- nothing moved: the ON stays as written (EXPLAIN prints its written tree)
+                (_, []) | not (null residual) -> on
                 ([], []) -> Lit LWord "true"
                 ([], _) -> foldl1 (Binary "and") (Lit LWord "true" : kept')
                 _ -> foldl1 (Binary "and") kept'

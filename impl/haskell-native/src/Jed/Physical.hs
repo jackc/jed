@@ -29,7 +29,7 @@ import Control.Monad (forM)
 import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Data.List (intercalate, sortBy)
-import Jed.Verbose (andChainSpell, spell)
+import Jed.Verbose (andChainSpell, filterSpell, spell)
 import Data.Maybe (fromMaybe, isJust, isNothing)
 import Data.Ord (comparing)
 import Jed.Access
@@ -305,9 +305,7 @@ pipelineAbove fromNode0 sh elided topk contradiction =
               detail = "conjuncts=" ++ show (length (conjunctsOf w)) ++ (if contradiction then "; contradiction" else "")
               -- an unchanged chain prints its written tree (a BETWEEN's comparisons nested), a sorted
               -- one its conjuncts left-deep
-              chainSpell = case (exNode w, exSpell w) of
-                (NChain _, Just s) -> s
-                _ -> andChainSpell (conjunctsOf w)
+              chainSpell = filterSpell [w]
               verbose = "filter=" ++ chainSpell ++ (if contradiction then "; contradiction" else "")
            in (ENode "Filter" detail (Est rows logical u) [fromNode]) {enVerbose = Just verbose}
       afterAgg = case shAgg sh of

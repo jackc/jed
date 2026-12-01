@@ -25,7 +25,7 @@ import qualified Data.IntSet as IS
 import Data.Int (Int64)
 import Jed.Payload (entryBytes, rowBytesMasked)
 import Data.List (sortBy, sortOn)
-import Jed.Verbose (andChainSpell)
+import Jed.Verbose (andChainSpell, filterSpell)
 import qualified Data.Map.Strict as M
 import Data.Maybe (catMaybes, fromMaybe, isJust, isNothing, listToMaybe, mapMaybe)
 import Data.Ord (comparing)
@@ -250,7 +250,11 @@ prepareJoin (leafProbes, stepProbes) ins predsPer edges frame wh =
                 _ -> Nothing
         ]
       pushedFor i = costOrder ([c | ons <- onPush, (c, Just t) <- ons, t == i] ++ [c | (c, Just t) <- wherePush, t == i])
-      residualOn k = andChain [c | (c, Nothing) <- onPush !! k]
+      -- an ON nothing was pushed out of stays the resolved expression, so EXPLAIN (VERBOSE) prints
+      -- its written tree when the cost sort left it in order (planner.md §3.0)
+      residualOn k
+        | all (isNothing . snd) (onPush !! k), Just o <- eiOn (edges !! k) = Just o
+        | otherwise = andChain [c | (c, Nothing) <- onPush !! k]
       residualWhere =
         if any (isJust . snd) wherePush then andChain [c | (c, Nothing) <- wherePush] else wh
       accessPred i = andChain' (maybe [] conjunctsOf wh ++ [c | ons <- onPush, (c, Just t) <- ons, t == i])
@@ -495,7 +499,7 @@ treeEstimate env tch st topN = go (length (sOrder st))
           label = if stAlg step == AlgHash then "Hash Join" else "Nested Loop"
           keysNote = if stAlg step == AlgHash then "; keys=" ++ show (length (stKeys step)) else ""
           detail = stepKind ++ keysNote ++ (if null resOns then "" else "; on:conjuncts=" ++ show (sum (map (length . conjunctsOf) resOns)))
-          vdetail = stepKind ++ keysNote ++ (if null resOns then "" else "; on=" ++ andChainSpell (concatMap conjunctsOf resOns))
+          vdetail = stepKind ++ keysNote ++ (if null resOns then "" else "; on=" ++ filterSpell resOns)
        in (rootE, (ENode label detail rootE [outerN, innerNode]) {enProbe = Just (evStepProbes env !! (k - 1)), enVerbose = Just vdetail})
     -- selectivity uses the residual ON (estimator.md §8.3)
     evResOnFull i = evResOn env !! i

@@ -42,7 +42,7 @@ import Jed.Gen.Scalars (scalarFacts)
 import Jed.Access (partialImplied, inventory, estimateCandidates, runAccess, scanEstimate, candidateDetail, Candidate (cSibling, cKind), AccessKind (..))
 import Jed.Estimate (estCost, ENode (..), Est (..), Units (..), emptyEst, noUnits, leafNode, subqueryCost, conjunctsOf, satMulE, satAddE, repeatUnits, addUnits, opNodes, unitsCost)
 import Jed.Join (keyTuple, fnv1a, hashWidth)
-import Jed.Verbose (andChainSpell)
+import Jed.Verbose (andChainSpell, filterSpell)
 import Jed.Physical (whereContradiction, resolveIndexPredicates)
 import Jed.Temporal (isClockDate, parseDate)
 import Jed.Sequences
@@ -3928,7 +3928,7 @@ mergeRun explainOnly ctx0 snap st = do
           scanNode = leafNode ("Scan " ++ displayName tname) (outerDetail ++ touchedNote) scanRep
           (_, hashU, mRows) = loopUnits sEst
           onNote = "on:conjuncts=" ++ show (length (conjunctsOf onE))
-          onVerbose = "on=" ++ andChainSpell (conjunctsOf onE)
+          onVerbose = "on=" ++ filterSpell [onE]
           loop
             | useHash =
                 let keysNote = "left; keys=" ++ show (length hashKeys) ++ "; "

@@ -9,6 +9,7 @@ module Jed.Verbose
   , spellBinary
   , quoteExplain
   , andChainSpell
+  , filterSpell
   ) where
 
 import Data.List (intercalate)
@@ -69,6 +70,18 @@ spellCall :: String -> [Expression] -> String
 spellCall n xs = n ++ "(" ++ intercalate ", " (map spell xs) ++ ")"
 
 -- | A filter context's conjuncts as the left-deep AND.
+-- | A filter / ON chain as EXPLAIN (VERBOSE) prints it (planner.md §3.0): an AND chain the cost
+-- sort left in written order prints its written tree (kept as its spelling, a BETWEEN's two
+-- comparisons nested); any other chain prints its conjuncts left-deep.
+filterSpell :: [Expression] -> String
+filterSpell [e] | NChain _ <- exNode e, Just s <- exSpell e = s
+filterSpell es = andChainSpell (concatMap flat es)
+  where
+    flat x = case exNode x of
+      NAnd l r -> flat l ++ flat r
+      NChain cs -> concatMap flat cs
+      _ -> [x]
+
 andChainSpell :: [Expression] -> String
 andChainSpell xs = case map spell xs of
   [] -> "true"
