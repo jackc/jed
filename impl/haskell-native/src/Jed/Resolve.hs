@@ -1077,11 +1077,13 @@ binaryWritten r op a b filterCtx = do
       let rt = if bytes then tBytea else tText
       pure . (\e -> e {exSpell = Just (spellBinary "||" x y)}) . mkExpr rt $ \m -> do
         operation m
+        -- `||` is a strict call: both operands are evaluated before a NULL one yields NULL
+        -- (functions.md §3)
         xv <- exRun x m
+        yv <- exRun y m
         if isNull xv
           then pure (nullOf rt)
           else do
-            yv <- exRun y m
             if isNull yv
               then pure (nullOf rt)
               else do

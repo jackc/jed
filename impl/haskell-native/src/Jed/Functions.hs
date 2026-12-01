@@ -134,14 +134,13 @@ scalarCall name args origins
           pure . Just $
             mkExpr result $ \m -> do
               operation m
-              let collect [] acc = pure (Just (reverse acc))
-                  collect (e : es) acc = do
-                    v <- exRun e m
-                    if isNull v && name /= "quote_nullable" then pure Nothing else collect es (v : acc)
-              vs <- collect converted []
-              case vs of
-                Nothing -> pure (nullOf result)
-                Just vals -> do
+              -- STRICT, but every argument is evaluated first, left to right: a NULL argument
+              -- never skips a later one's charges or errors (functions.md §3, cost.md §3).
+              -- quote_nullable is the non-strict exception.
+              vals <- mapM (\e -> exRun e m) converted
+              if any isNull vals && name /= "quote_nullable"
+                then pure (nullOf result)
+                else do
                   out <- evaluate name vals result m
                   when (name `elem` ["encode", "overlay", "quote_literal", "quote_ident", "quote_nullable"] && not allConst) $
                     scalarInput m (fromIntegral (valueBytes out))
@@ -665,11 +664,12 @@ numericPair name args origins = do
         | otherwise = if tKind l == KI64 || tKind r == KI64 then tI64 else if tKind l == KI32 || tKind r == KI32 then tI32 else tI16
   pure $ mkExpr result $ \m -> do
     operation m
+    -- both arguments are evaluated before a NULL one yields NULL (functions.md §3)
     a <- exRun (head args) m
+    b <- exRun (args !! 1) m
     if isNull a
       then pure (nullOf result)
       else do
-        b <- exRun (args !! 1) m
         if isNull b
           then pure (nullOf result)
           else
@@ -742,15 +742,12 @@ widthBucket args origins = do
   unless (isInteger (exType (args !! 3)) || origins !! 3 == "unknown") $ throwIO (missing "width_bucket")
   pure $ mkExpr tI32 $ \m -> do
     operation m
-    let collect [] acc = pure (Just (reverse acc))
-        collect ((i, e) : es) acc = do
-          v <- exRun e m
-          if isNull v
-            then pure Nothing
-            else do
-              v' <- if i < (3 :: Int) && floating then castPure v tF64 else pure v
-              collect es (v' : acc)
-    r <- collect (zip [0 ..] args) []
+    -- every argument is evaluated before a NULL one yields NULL (functions.md §3)
+    vs <- mapM (\e -> exRun e m) args
+    r <-
+      if any isNull vs
+        then pure Nothing
+        else Just <$> mapM (\(i, v) -> if i < (3 :: Int) && floating then castPure v tF64 else pure v) (zip [0 ..] vs)
     case r of
       Nothing -> pure (nullOf tI32)
       Just [op, lo, hi, cnt] -> do

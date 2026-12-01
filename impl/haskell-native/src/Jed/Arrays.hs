@@ -133,10 +133,15 @@ arrayAccess r base subs = do
   pure . mkExpr resultT $ \m -> do
     operation m
     v <- exRun b m
-    specs <- forM bounds $ \(s, lo, hi) -> do
-      l <- mapM (\e -> exRun e m) lo
-      h <- mapM (\e -> exRun e m) hi
-      pure (subSlice s, l, h)
+    -- every subscript is evaluated before a NULL one yields NULL; only a NULL array skips them
+    -- (array.md §6, functions.md §3)
+    specs <-
+      if isNull v
+        then pure []
+        else forM bounds $ \(s, lo, hi) -> do
+          l <- mapM (\e -> exRun e m) lo
+          h <- mapM (\e -> exRun e m) hi
+          pure (subSlice s, l, h)
     if isNull v || any (\(_, l, h) -> maybe False isNull l || maybe False isNull h) specs
       then pure (nullOf resultT)
       else do
@@ -665,11 +670,13 @@ widthBucketArray r opE arrE = do
     Nothing -> pure Nothing
   pure . (\e -> e {exNode = NCall "width_bucket" [x, arr]}) . mkExpr tI32 $ \m -> do
     operation m
+    -- operand then thresholds, both evaluated before a NULL one yields NULL (functions.md §3,
+    -- array-functions.md §14.1)
     xv <- exRun x m
+    av <- exRun arr m
     if isNull xv
       then pure (nullOf tI32)
       else do
-        av <- exRun arr m
         if isNull av
           then pure (nullOf tI32)
           else do
