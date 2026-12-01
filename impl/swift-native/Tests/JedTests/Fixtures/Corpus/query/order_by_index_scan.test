@@ -10,10 +10,10 @@
 # full scan + sort, so a no-LIMIT ORDER BY keeps the eager sort (the contrast below). The ORDER BY
 # must be EXACTLY the index's columns (a strict prefix of a multi-column index would tie-break by the
 # remaining index columns, not the PK — a divergence from the eager stable sort). DESC (a reverse
-# index walk) is a follow-on. All units weigh 1, so for every record:
+# index walk) is a follow-on. All units weigh 1 except index_fetch (32), so for every record:
 #   cost = page_read (index tree nodes + each point lookup's nodes) + storage_row_read (one per
-#          looked-up row) + filter operator_evals (per looked-up row) + row_produced + projection
-#          operator_evals (per produced row).
+#          looked-up row) + index_fetch (32 per looked-up row) + filter operator_evals (per
+#          looked-up row) + row_produced + projection operator_evals (per produced row).
 # requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.limit, query.offset, query.order_by_index_scan, types.i32, types.text, resource.cost_metering
 
 statement ok
@@ -28,10 +28,18 @@ CREATE INDEX t_name ON t (name)
 statement ok
 INSERT INTO t VALUES (1, 'cherry', 30), (2, 'apple', 10), (3, 'banana', 20), (4, 'date', 40), (5, 'elderberry', 50)
 
+# Filler rows with NULL name and amt: NULL names sort after every name, so they never enter the
+# LIMIT window. They make the table large enough that the index walk's point fetches beat a full
+# scan plus sort (cost.md §3 "index_fetch"); they are deleted again after this query, because the
+# contrasts below price the five-row table.
+statement ok
+INSERT INTO t SELECT n, NULL, NULL FROM generate_series(1001, 1100) AS n
+
 # ORDER BY the indexed non-PK column `name` with a LIMIT: the t_name index walk yields rows in name
 # order, so LIMIT 2 short-circuits after the first two index entries (apple, banana) — only those two
-# rows are looked up. 1 index page + 2 point-lookup pages + 2 storage_row_read + 2 produced = 7.
-# cost: 7
+# rows are looked up. 1 index page + 2 point-lookup pages + 2 storage_row_read + 2 produced + 2
+# index_fetch (64) = 71.
+# cost: 71
 query IT nosort
 SELECT id, name FROM t ORDER BY name LIMIT 2
 ----
@@ -39,6 +47,9 @@ SELECT id, name FROM t ORDER BY name LIMIT 2
 apple
 3
 banana
+
+statement ok
+DELETE FROM t WHERE id >= 1001
 
 # A residual WHERE composes with whole-pipeline selection. At five rows, the generic inequality
 # estimate prices the full scan plus blocking sort below the order-only index walk. Runtime charges

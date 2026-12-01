@@ -38,12 +38,12 @@ EXPLAIN SELECT id, a FROM o ORDER BY a DESC LIMIT 8
 Limit
 limit=8
 8
-25
+281
 1
 Scan o
 Full scan; touched=2; ordered: index order: o_a_desc
 8
-17
+273
 
 # A mismatched NULL placement is not the index order: the blocking top-k sort.
 query ITTII nosort
@@ -93,12 +93,12 @@ EXPLAIN SELECT id, a, b FROM o ORDER BY a NULLS FIRST, b DESC LIMIT 9
 Limit
 limit=9
 9
-30
+318
 1
 Scan o
 Full scan; touched=3; ordered: index order: o_ab
 9
-21
+309
 
 # Flipping b's NULL placement no longer matches o_ab.
 query ITTII nosort
@@ -120,21 +120,6 @@ Full scan; touched=3
 600
 601
 
-# A range over the DESC column seeks o_a_desc.
-query ITTII nosort
-EXPLAIN SELECT id FROM o WHERE a >= 48
-----
-0
-Filter
-conjuncts=1
-200
-801
-1
-Scan o
-Index bound: using o_a_desc; touched=2
-200
-401
-
 # An equality prefix then a range on the DESC second key seeks o_ab.
 query ITTII nosort
 EXPLAIN SELECT id, b FROM o WHERE a = 7 AND b > 8
@@ -143,12 +128,12 @@ EXPLAIN SELECT id, b FROM o WHERE a = 7 AND b > 8
 Filter
 conjuncts=2
 1
-8
+40
 1
 Scan o
 Index bound: using o_ab; touched=3
 1
-4
+36
 
 # An IN list over the DESC column is an index interval set.
 query ITTII nosort
@@ -158,12 +143,12 @@ EXPLAIN SELECT id FROM o WHERE a IN (3, 47) AND id < 200
 Filter
 conjuncts=2
 2
-45
+237
 1
 Scan o
 Index interval set: using o_a_desc; intervals=2; touched=2
 6
-13
+205
 
 # The set composes with the walk of the same DESC index.
 query ITTII nosort
@@ -173,17 +158,17 @@ EXPLAIN SELECT id, k FROM w WHERE k IN (37, 74, 999, 111, 500) ORDER BY k DESC L
 Limit
 limit=10
 10
-121
+441
 1
 Filter
 conjuncts=1
 10
-111
+431
 2
 Scan w
 Index interval set: using w_k; intervals=5; touched=2; ordered: index order: w_k
 10
-21
+341
 
 # An index-nested-loop seek into the DESC index.
 query ITTII nosort
@@ -193,7 +178,7 @@ EXPLAIN SELECT s.x, o.id FROM s JOIN o ON o.a = s.x WHERE o.id < 150
 Nested Loop
 inner; on:conjuncts=1
 2
-27
+219
 1
 Scan s
 Full scan; touched=1
@@ -203,4 +188,24 @@ Full scan; touched=1
 Scan o
 Index-nested-loop Index bound: using o_a_desc; touched=2; filter:conjuncts=1
 2
-20
+212
+
+# A range over the DESC column seeks o_a_desc. Without statistics a one-sided range estimates a third
+# of the table, which a full scan beats once each index fetch is priced (cost.md §3 "index_fetch"), so
+# the table is analyzed first (last in the file, so the plans above keep their unanalyzed estimates).
+statement ok
+ANALYZE o
+
+query ITTII nosort
+EXPLAIN SELECT id FROM o WHERE a >= 48
+----
+0
+Filter
+conjuncts=1
+24
+865
+1
+Scan o
+Index bound: using o_a_desc; touched=2
+24
+817

@@ -21,6 +21,11 @@ INSERT INTO iv VALUES
   (5, '{}'),
   (6, NULL)
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO iv SELECT g, NULL FROM generate_series(1001, 1060) g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM iv WHERE '1 mon'::interval = ANY(v)
 ----

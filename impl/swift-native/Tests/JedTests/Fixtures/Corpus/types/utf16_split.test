@@ -197,6 +197,15 @@ INSERT INTO u2 VALUES (7, 'A'), (3, 'é'), (9, '中'), (1, '豈'), (5, 'ﬀ'), (
 statement ok
 CREATE INDEX u2_s ON u2 (s)
 
+# Filler rows no predicate below admits (NULL s): they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch"). ANALYZE makes the one-sided
+# range's selectivity honest (without statistics `>` estimates a third of the table).
+statement ok
+INSERT INTO u2 SELECT 1000 + n, NULL FROM generate_series(1, 60) AS n
+
+statement ok
+ANALYZE u2
+
 # equality via the index, on an astral key
 query I nosort
 SELECT id FROM u2 WHERE s = '🚀'

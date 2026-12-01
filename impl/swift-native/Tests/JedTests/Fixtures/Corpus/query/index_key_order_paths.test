@@ -4,7 +4,7 @@
 # skipper to recover the storage key), a range and a key set on a DESC text element (endpoints
 # swapped, probes emitted in physical order), a partial DESC index (full partial walk, range, and a
 # bounded UPDATE), and REINDEX, which rebuilds an ordered index with its options. Each cost pins the
-# index engagement (strictly below the full scan) and is identical to the equivalent ASC index's;
+# index engagement (the planner's choice, which carries one index_fetch per fetched row) and is identical to the equivalent ASC index's;
 # the post-REINDEX costs equal the pre-REINDEX ones, so the rebuilt indexes keep their order.
 # Rows agree with the PostgreSQL oracle.
 # requires: query.constant_folding, ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.reindex, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.index_variable_width_tail, query.index_mutation, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.index_partial_full_scan, query.index_partial_access_paths, query.order_by, query.order_by_keys, query.order_by_index_scan, query.limit, query.set_returning, expr.in_list, func.array_quantified, types.array, types.i32, types.text, resource.cost_metering
@@ -23,6 +23,13 @@ SELECT count(*) FROM k WHERE g + 0 = 1 AND name > 'n4' AND name < 'n55'
 ----
 5
 
+# Filler rows with NULL g, name and score: the partial index excludes them and no predicate below
+# admits them (the NULL names sort after every name, so they never enter a LIMIT window). They make
+# the table large enough that the index paths' point fetches beat a full scan (cost.md §3
+# "index_fetch").
+statement ok
+INSERT INTO k SELECT n, NULL, NULL, NULL FROM generate_series(1001, 1100) AS n
+
 statement ok
 CREATE INDEX k_g_name ON k (g, name DESC)
 
@@ -35,7 +42,7 @@ CREATE INDEX k_live ON k (score DESC) WHERE score > 10
 # --- a DESC text element after the equality prefix --------------------------------------------
 
 # the trailing DESC text slot (its NULL tag FE, or FF + the inverted body) is skipped to the PK
-# cost: 161
+# cost: 1121
 query IT rowsort
 SELECT id, name FROM k WHERE g = 2 AND id < 30
 ----
@@ -61,7 +68,7 @@ n5
 n8
 
 # a range on the DESC text element: the logical (n4, n55) maps to swapped byte endpoints
-# cost: 56
+# cost: 216
 query IT rowsort
 SELECT id, name FROM k WHERE g = 1 AND name > 'n4' AND name < 'n55'
 ----
@@ -77,7 +84,7 @@ n49
 n52
 
 # a key set over (g, name DESC): each member's points are its ordered slots
-# cost: 114
+# cost: 274
 query IT rowsort
 SELECT id, name FROM k WHERE g IN (0, 2) AND name IN ('n3', 'n12', 'n27', 'n33', 'n80', 'n81')
 ----
@@ -94,7 +101,7 @@ n81
 
 # ORDER BY matching (g, name DESC) under an equality on g and a range on name walks the bounded
 # index (the range keeps the NULLs, which tie, out of the window)
-# cost: 32
+# cost: 160
 query IT nosort
 SELECT id, name FROM k WHERE g = 0 AND name < 'n99' ORDER BY g, name DESC LIMIT 4
 ----
@@ -109,7 +116,7 @@ n84
 
 # --- a leading DESC NULLS LAST text element -----------------------------------------------------
 
-# cost: 63
+# cost: 287
 query IT rowsort
 SELECT id, name FROM k WHERE name >= 'n7' AND name <= 'n75'
 ----
@@ -128,7 +135,7 @@ n74
 75
 n75
 
-# cost: 21
+# cost: 117
 query IT rowsort
 SELECT id, name FROM k WHERE name = ANY (ARRAY['n5', 'n50', 'n9', NULL])
 ----
@@ -139,7 +146,7 @@ n50
 9
 n9
 
-# cost: 16
+# cost: 176
 query IT nosort
 SELECT id, name FROM k ORDER BY name DESC NULLS LAST LIMIT 5
 ----
@@ -158,7 +165,7 @@ n86
 
 # the WHERE implies the predicate: the full partial walk serves ORDER BY score DESC; 39, 39, 38, 38
 # are the top four (no tie crosses the LIMIT)
-# cost: 17
+# cost: 145
 query II rowsort
 SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 ----
@@ -172,7 +179,7 @@ SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 39
 
 # a range inside the partial index's predicate
-# cost: 31
+# cost: 191
 query II rowsort
 SELECT id, score FROM k WHERE score > 25 AND score < 29
 ----
@@ -188,11 +195,11 @@ SELECT id, score FROM k WHERE score > 25 AND score < 29
 28
 
 # an index-bounded UPDATE through the partial DESC index (moves 31 -> 32 and 32 -> 33)
-# cost: 25
+# cost: 153
 statement ok
 UPDATE k SET score = score + 1 WHERE score > 30 AND score < 33
 
-# cost: 37
+# cost: 229
 query II rowsort
 SELECT id, score FROM k WHERE score >= 31 AND score <= 33
 ----
@@ -210,7 +217,7 @@ SELECT id, score FROM k WHERE score >= 31 AND score <= 33
 33
 
 # an index-bounded DELETE through the DESC text element
-# cost: 11
+# cost: 43
 statement ok
 DELETE FROM k WHERE g = 1 AND name > 'n8' AND name < 'n85'
 
@@ -223,7 +230,7 @@ statement ok
 REINDEX TABLE k
 
 # the same walks and bounds after the rebuild: same rows, same costs
-# cost: 16
+# cost: 176
 query IT nosort
 SELECT id, name FROM k ORDER BY name DESC NULLS LAST LIMIT 5
 ----
@@ -238,7 +245,7 @@ n87
 86
 n86
 
-# cost: 17
+# cost: 145
 query II rowsort
 SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 ----
@@ -251,7 +258,7 @@ SELECT id, score FROM k WHERE score > 10 ORDER BY score DESC LIMIT 4
 79
 39
 
-# cost: 56
+# cost: 216
 query IT rowsort
 SELECT id, name FROM k WHERE g = 1 AND name > 'n4' AND name < 'n55'
 ----
@@ -266,7 +273,7 @@ n49
 52
 n52
 
-# cost: 114
+# cost: 274
 query IT rowsort
 SELECT id, name FROM k WHERE g IN (0, 2) AND name IN ('n3', 'n12', 'n27', 'n33', 'n80', 'n81')
 ----

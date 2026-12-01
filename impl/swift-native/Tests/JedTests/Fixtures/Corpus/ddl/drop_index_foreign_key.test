@@ -35,8 +35,13 @@ DROP INDEX p_id
 statement error 2BP01
 DROP TABLE p
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO p SELECT g, g FROM generate_series(1001, 1050) g
+
 # The refused drop changed nothing: the FK still enforces on both sides.
-# cost: 7
+# cost: 39
 statement ok
 DELETE FROM p WHERE id = 1
 

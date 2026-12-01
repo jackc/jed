@@ -21,7 +21,12 @@ INSERT INTO seat VALUES
   (1, 10), (2, 20), (3, 10), (4, 30), (5, 20),
   (6, 40), (7, 10), (8, 50), (9, NULL)
 
-# cost: 34
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO seat SELECT g, NULL FROM generate_series(1001, 1060) g
+
+# cost: 194
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p JOIN seat s ON s.room = p.room
@@ -38,7 +43,7 @@ ORDER BY p.id, s.id
 2
 5
 
-# cost: 36
+# cost: 196
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p LEFT JOIN seat s ON s.room = p.room
@@ -62,7 +67,7 @@ NULL
 # WHERE-derived conjuncts plus a pushed reject. `s.id > 2` moves to seat's scan, which changes the
 # estimates enough that a full nested loop now wins the estimate over the GiST INL (estimator.md §1:
 # estimates choose the plan; the actual cost is whatever the chosen plan runs).
-# cost: 51
+# cost: 411
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p CROSS JOIN seat s
@@ -76,7 +81,7 @@ ORDER BY p.id, s.id
 2
 5
 
-# cost: 18
+# cost: 114
 query II nosort
 SELECT p.id, s.id
 FROM room_probe p JOIN seat s ON s.room = p.room
@@ -99,7 +104,7 @@ EXPLAIN SELECT p.id, s.id FROM room_probe p JOIN seat s ON s.room = p.room
 Nested Loop
 inner; on:conjuncts=1
 4
-25
+153
 1
 Scan room_probe
 Full scan; touched=2
@@ -109,7 +114,7 @@ Full scan; touched=2
 Scan seat
 Index-nested-loop Index bound: using seat_room_btree; touched=2
 4
-12
+140
 
 # A primary-key sibling bound is cheaper still and wins over a GiST index on that same key.
 statement ok

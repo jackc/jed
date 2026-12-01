@@ -841,10 +841,14 @@ internal enum ScanCost {
     }
     /// Decode the point's packed record once; accounting consumes its retained
     /// large-value facts without walking the same table interval again.
+    /// A secondary-index hit's table point fetch: its descent's page reads,
+    /// its touched-column payload units and one `index_fetch` (cost.md §3).
     static func point(_ key: [UInt8], store: TableStore, touched: [Int]) throws -> (record: PackedRecord, units: Int64) {
         guard let record = try store.get(key) else { throw JedError.corruption("index entry refers to a missing table row") }
-        return (record, saturatingAdd(Int64(store.tree.height), try payload(record, store: store, touched: touched)))
+        let units = saturatingAdd(Int64(store.tree.height), try payload(record, store: store, touched: touched))
+        return (record, saturatingAdd(units, indexFetchWeight))
     }
+    static let indexFetchWeight: Int64 = GeneratedSpec.costs.first { $0.id == "index_fetch" }!.weight
     /// A primary point can legitimately miss. Keep its one reconstructed row
     /// with the scan-wide disposition cost for the first cursor pull.
     static func primaryPoint(_ key: [UInt8], store: TableStore, touched: [Int]) throws -> (record: PackedRecord?, units: Int64) {

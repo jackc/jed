@@ -16,7 +16,8 @@ CREATE INDEX z_b ON p6a (b)
 statement ok
 INSERT INTO p6a VALUES (1, 7, 1)
 
-# At one row, the full scan costs less than a secondary-index descent plus table point fetch.
+# At one row, the full scan costs less than a secondary-index descent plus table point fetch
+# (page_read + storage_row_read + index_fetch).
 # names: depth, node, detail, est_rows, est_cost
 # types: i32, text, text, i64, i64
 query ITTII nosort
@@ -39,10 +40,16 @@ SELECT id FROM p6a WHERE a = 7
 ----
 1
 
+# Filler rows with NULL a and b (no predicate below admits them) grow the table until the equality
+# index's point fetch beats the full scan (each fetched row costs an index_fetch, cost.md §3). The
+# stages are 1 row, then 2 real rows plus 20 filler rows, then 4 real rows plus 60 filler rows.
 statement ok
 INSERT INTO p6a VALUES (2, 8, 2)
 
-# At two rows, the equality index estimate is cheaper and the plan flips.
+statement ok
+INSERT INTO p6a SELECT g, NULL, NULL FROM generate_series(1001, 1020) g
+
+# At two real rows plus filler, the equality index estimate is cheaper and the plan flips.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6a WHERE a = 7
 ----
@@ -50,14 +57,14 @@ EXPLAIN SELECT id FROM p6a WHERE a = 7
 Filter
 conjuncts=1
 1
-5
+37
 1
 Scan p6a
 Index bound: using a_first; touched=2
 1
-3
+35
 
-# cost: 5
+# cost: 37
 query I nosort
 SELECT id FROM p6a WHERE a = 7
 ----
@@ -72,17 +79,17 @@ EXPLAIN SELECT id FROM p6a WHERE a = 7 ORDER BY id
 Sort
 keys=1
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-4
+36
 2
 Scan p6a
 Index bound: using a_first; touched=2
 1
-3
+35
 
 # The same selected bound can satisfy the exact a_first order under the existing index top-N rule.
 query ITTII nosort
@@ -92,19 +99,19 @@ EXPLAIN SELECT id FROM p6a WHERE a = 7 ORDER BY a LIMIT 1
 Limit
 limit=1
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-4
+36
 2
 Scan p6a
 Index bound: using a_first; touched=2; ordered: index order: a_first
 1
-3
+35
 
-# With two rows, a PK inequality estimate is still cheaper than the competing B-tree equality.
+# At that size, a PK inequality estimate is still cheaper than the competing B-tree equality.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6a WHERE id > 0 AND b = 1
 ----
@@ -112,14 +119,14 @@ EXPLAIN SELECT id FROM p6a WHERE id > 0 AND b = 1
 Filter
 conjuncts=2
 1
-6
+34
 1
 Scan p6a
 PK bound: id > 0; touched=2
-1
-2
+8
+9
 
-# cost: 10
+# cost: 90
 query I nosort
 SELECT id FROM p6a WHERE id > 0 AND b = 1
 ----
@@ -128,7 +135,10 @@ SELECT id FROM p6a WHERE id > 0 AND b = 1
 statement ok
 INSERT INTO p6a VALUES (3, 9, 3), (4, 10, 4)
 
-# At four rows, the equality B-tree estimate beats the one-sided PK-range estimate.
+statement ok
+INSERT INTO p6a SELECT g, NULL, NULL FROM generate_series(2001, 2040) g
+
+# At four real rows plus more filler, the equality B-tree estimate beats the one-sided PK-range estimate.
 query ITTII nosort
 EXPLAIN SELECT id FROM p6a WHERE id > 0 AND b = 1
 ----
@@ -136,14 +146,14 @@ EXPLAIN SELECT id FROM p6a WHERE id > 0 AND b = 1
 Filter
 conjuncts=2
 1
-7
+39
 1
 Scan p6a
 Index bound: using z_b; touched=2
 1
-3
+35
 
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM p6a WHERE id > 0 AND b = 1
 ----
@@ -157,12 +167,12 @@ EXPLAIN SELECT id FROM p6a WHERE a = 7 AND b = 1
 Filter
 conjuncts=2
 1
-7
+39
 1
 Scan p6a
 Index bound: using a_first; touched=3
 1
-3
+35
 
 # A lower name loses when its range estimate costs more than the equality on z_b.
 query ITTII nosort
@@ -172,12 +182,12 @@ EXPLAIN SELECT id FROM p6a WHERE a > 0 AND b = 1
 Filter
 conjuncts=2
 1
-7
+39
 1
 Scan p6a
 Index bound: using z_b; touched=3
 1
-3
+35
 
 # UPDATE uses the same costed selector (estimator.md §9.3): it leaves the PK range for z_b, exactly
 # like the one-relation SELECT above. The dedicated mutation suite is dml/cost_plan_mutation.test.
@@ -188,14 +198,14 @@ EXPLAIN UPDATE p6a SET a = a WHERE id > 0 AND b = 1
 Update p6a
 sets=1
 1
-6
+38
 1
 Filter
 conjuncts=2
 1
-6
+38
 2
 Scan p6a
 Index bound: using z_b; touched=3
 1
-3
+35

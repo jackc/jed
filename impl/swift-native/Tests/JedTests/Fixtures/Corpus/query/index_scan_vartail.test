@@ -27,7 +27,7 @@ statement ok
 CREATE INDEX vt_ab ON vt (a, b)
 
 # equality on the leading column: the trailing text slot is skipped by its terminator.
-# cost: 49
+# cost: 433
 query IT rowsort
 SELECT id, b FROM vt WHERE a = 1
 ----
@@ -57,7 +57,7 @@ v9
 v11
 
 # a RANGE on the text element after the equality prefix
-# cost: 31
+# cost: 127
 query IT rowsort
 SELECT id, b FROM vt WHERE a = 1 AND b >= 'v4' AND b < 'v8'
 ----
@@ -72,7 +72,16 @@ v6
 statement ok
 CREATE INDEX vt_b ON vt (b)
 
-# cost: 16
+# Filler rows with NULL a and b: the range below never admits them. They make the table large enough
+# that the index range's point fetches beat a full scan (cost.md §3 "index_fetch"); ANALYZE lets the
+# one-sided range be estimated selective.
+statement ok
+INSERT INTO vt SELECT n, NULL, NULL FROM generate_series(1001, 1100) AS n
+
+statement ok
+ANALYZE vt
+
+# cost: 112
 query I rowsort
 SELECT id FROM vt WHERE b > 'v8'
 ----
@@ -94,7 +103,7 @@ INSERT INTO vd VALUES (37, 1, NULL), (38, 1, 0), (39, 1, -0.001), (40, 1, 123456
 statement ok
 CREATE INDEX vd_ab ON vd (a, b)
 
-# cost: 65
+# cost: 577
 query ID rowsort
 SELECT id, b FROM vd WHERE a = 1
 ----
@@ -132,7 +141,7 @@ NULL
 -16.25
 
 # a decimal RANGE crossing zero (negative, zero, and positive class bytes)
-# cost: 118
+# cost: 630
 query ID rowsort
 SELECT id, b FROM vd WHERE a = 1 AND b > -5 AND b <= 5
 ----
@@ -159,7 +168,7 @@ INSERT INTO vb VALUES (31, 1, NULL), (32, 1, '\x'), (33, 1, '\x0000')
 statement ok
 CREATE INDEX vb_ab ON vb (a, b)
 
-# cost: 53
+# cost: 469
 query IT rowsort
 SELECT id, b FROM vb WHERE a = 1
 ----
@@ -190,7 +199,7 @@ NULL
 7
 \x030007
 
-# cost: 49
+# cost: 305
 query I rowsort
 SELECT id FROM vb WHERE a = 1 AND b < '\x80'
 ----
@@ -217,7 +226,7 @@ INSERT INTO vi VALUES (31, 1, NULL), (32, 1, '1 mon'), (33, 1, '-30 days')
 statement ok
 CREATE INDEX vi_ab ON vi (a, b)
 
-# cost: 43
+# cost: 267
 query IT rowsort
 SELECT id, b FROM vi WHERE a = 1 AND b >= '3 days'
 ----
@@ -247,7 +256,7 @@ INSERT INTO vm SELECT g, g % 2, 'k' || (g % 5), g FROM generate_series(1, 40) AS
 statement ok
 CREATE INDEX vm_abc ON vm (a, b, c)
 
-# cost: 29
+# cost: 157
 query I rowsort
 SELECT id FROM vm WHERE a = 0 AND b = 'k2'
 ----
@@ -256,7 +265,7 @@ SELECT id FROM vm WHERE a = 0 AND b = 'k2'
 22
 32
 
-# cost: 57
+# cost: 313
 query I rowsort
 SELECT id FROM vm WHERE a = 0 AND b > 'k2'
 ----
@@ -276,7 +285,7 @@ UPDATE vm SET b = 'k9' WHERE id = 2
 statement ok
 DELETE FROM vm WHERE id = 4
 
-# cost: 57
+# cost: 313
 query I rowsort
 SELECT id FROM vm WHERE a = 0 AND b > 'k2'
 ----
@@ -290,7 +299,7 @@ SELECT id FROM vm WHERE a = 0 AND b > 'k2'
 8
 
 # a LIMIT streams the bound in index order
-# cost: 52
+# cost: 308
 query IT nosort
 SELECT id, b FROM vm WHERE a = 1 AND b >= 'k3' ORDER BY id LIMIT 3
 ----

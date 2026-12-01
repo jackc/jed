@@ -30,12 +30,17 @@ INSERT INTO t VALUES
   (7, 'empty'),
   (8, NULL)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # --- && overlaps: rows whose range overlaps the query range -----------------------------------
 # [4,6) overlaps [1,5) and [3,8); empty / NULL never overlap a non-empty query. The `# cost:`
 # assertions PIN that the GiST bound (not a full scan) is taken: page_read per R-tree node visited
-# + gist_descent per interior node + per-candidate point lookup (page_read + storage_row_read) +
+# + gist_descent per interior node + per-candidate point lookup (page_read + storage_row_read + index_fetch) +
 # residual operator_eval + row_produced (gist.md §5 / cost.md §3). Cross-core identical (CLAUDE.md §8).
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE r && int4range(4,6) ORDER BY id
 ----
@@ -62,7 +67,7 @@ SELECT id FROM t WHERE r && int4range(300,400) ORDER BY id
 
 # --- @> contains: rows whose range contains the query range ------------------------------------
 # {4} = [4,5): contained by [1,5) and [3,8)
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE r @> int4range(4,5) ORDER BY id
 ----

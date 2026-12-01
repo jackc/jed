@@ -39,6 +39,12 @@ SELECT id FROM widei ORDER BY code DESC NULLS FIRST, id
 3
 1
 
+# Filler rows with NULL tags and a non-NULL first column: no GIN entries, outside the partial index and
+# every query below. They make the table large enough that the GIN bound's point fetches beat a full
+# scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO widei (id, column_with_a_rather_long_name_1) SELECT g, 1 FROM generate_series(1001, 1060) g
+
 query I rowsort
 SELECT id FROM widei WHERE tags @> ARRAY[2] AND labels @> ARRAY['b']
 ----

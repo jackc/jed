@@ -14,6 +14,12 @@ CREATE INDEX t_v ON t (v)
 statement ok
 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)
 
+# Filler rows with a NULL v: no probe below admits them. They make the target large enough that the t_v
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch"). The whole-table checks read only
+# the original ids.
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 CREATE TABLE a (k i32, x i32)
 
@@ -54,7 +60,7 @@ PK bound: id = outer; touched=2
 
 # Plain EXPLAIN wrote nothing.
 query II nosort
-SELECT id, v FROM t ORDER BY id
+SELECT id, v FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 10
@@ -73,12 +79,12 @@ WHEN MATCHED THEN DELETE
 Merge t
 when=1
 2
-12
+76
 1
 Nested Loop
 left; on:conjuncts=1
 2
-12
+76
 2
 Subquery s
 -
@@ -93,7 +99,7 @@ rows=2
 Scan t
 Index bound: using t_v; touched=1
 2
-6
+70
 
 query ITTII nosort
 EXPLAIN MERGE INTO t USING a ON t.v + 0 = a.x
@@ -103,12 +109,12 @@ WHEN MATCHED THEN DELETE
 Merge t
 when=1
 2
-25
+325
 1
 Nested Loop
 left; on:conjuncts=1
 2
-25
+325
 2
 Scan a
 Full scan; touched=2
@@ -117,8 +123,8 @@ Full scan; touched=2
 2
 Scan t
 Full scan; touched=1
-6
-8
+106
+108
 
 # NOT MATCHED BY SOURCE adds the full target scan; ANALYZE attributes the actual cost.
 query ITTIII nosort
@@ -129,16 +135,16 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.w)
 ----
 0
 Analyze
-cost=15 rows=3
-5
-14
-15
+cost=115 rows=3
+55
+64
+115
 1
 Merge t
 when=3
-5
-14
-15
+55
+64
+115
 2
 Nested Loop
 left; on:conjuncts=1
@@ -166,13 +172,13 @@ PK bound: id = outer; touched=2
 2
 Scan t
 Full scan; touched=2
-3
-4
-4
+53
+54
+54
 
 # ANALYZE ran it.
 query II nosort
-SELECT id, v FROM t ORDER BY id
+SELECT id, v FROM t WHERE id < 1000 ORDER BY id
 ----
 1
 15
@@ -211,12 +217,12 @@ WHEN NOT MATCHED THEN INSERT VALUES (a.k + 1, o.v)
 Merge t
 when=1
 2
-31
+331
 1
 Nested Loop
 left; on:conjuncts=1
 2
-31
+331
 2
 Nested Loop
 inner; on:conjuncts=1
@@ -235,8 +241,8 @@ Index-nested-loop PK bound: id = join; touched=2
 2
 Scan t
 Full scan; touched=1
-6
-8
+106
+108
 
 # A MERGE in a writable CTE renders below its definition.
 query ITTII nosort
@@ -290,6 +296,12 @@ CTE Scan m
 
 # Into a view: the base-table statement, whose join condition leads with the view's WHERE, and
 # whose not-matched-by-source scan filters by it.
+# The view's `v > 0` is a one-sided range, which without statistics estimates a third of the rows; the
+# ANALYZE (over mostly NULL v) lets the t_v bound's point fetches beat a full scan again (cost.md §3
+# "index_fetch").
+statement ok
+ANALYZE t
+
 statement ok
 CREATE VIEW tv AS SELECT id, v FROM t WHERE v > 0
 
@@ -301,8 +313,8 @@ WHEN NOT MATCHED BY SOURCE THEN DELETE
 0
 Merge t
 when=2
-2
-11
+4
+113
 1
 Nested Loop
 left; on:conjuncts=2
@@ -326,13 +338,13 @@ PK bound: id = outer; touched=2
 1
 Filter
 conjuncts=1
-1
-4
+3
+106
 2
 Scan t
 Index bound: using t_v; touched=2
-1
 3
+103
 
 # A join condition no access path narrows, over inputs large enough that the hash form is cheaper:
 # one full scan of the target builds the table each source row probes.

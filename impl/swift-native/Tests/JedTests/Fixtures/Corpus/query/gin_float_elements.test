@@ -35,8 +35,13 @@ INSERT INTO f VALUES
   (7, '{0.1,-2.5}'),
   (8, '{NaN,-0,0,NaN}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO f SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # = ANY: +0 and -0 are one term, so rows holding either zero → ids 1, 2, 8
-# cost: 20
+# cost: 116
 query I nosort
 SELECT id FROM f WHERE '0'::f64 = ANY(v) ORDER BY id
 ----
@@ -44,7 +49,7 @@ SELECT id FROM f WHERE '0'::f64 = ANY(v) ORDER BY id
 2
 8
 
-# cost: 20
+# cost: 116
 query I nosort
 SELECT id FROM f WHERE '-0'::f64 = ANY(v) ORDER BY id
 ----
@@ -53,7 +58,7 @@ SELECT id FROM f WHERE '-0'::f64 = ANY(v) ORDER BY id
 8
 
 # = ANY: every NaN is one term (NaN = NaN in the total order) → ids 3, 8
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM f WHERE 'NaN'::f64 = ANY(v) ORDER BY id
 ----
@@ -61,21 +66,21 @@ SELECT id FROM f WHERE 'NaN'::f64 = ANY(v) ORDER BY id
 8
 
 # = ANY over an inexact decimal fraction stored verbatim → id 7
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM f WHERE '0.1'::f64 = ANY(v) ORDER BY id
 ----
 7
 
 # @> (contains): a NaN and a zero together → id 8 (the two-posting-list intersection)
-# cost: 11
+# cost: 43
 query I nosort
 SELECT id FROM f WHERE v @> '{0,NaN}'::f64[] ORDER BY id
 ----
 8
 
 # @> with a -0 query element finds +0 rows too → ids 1, 2, 8
-# cost: 16
+# cost: 112
 query I nosort
 SELECT id FROM f WHERE v @> '{-0}'::f64[] ORDER BY id
 ----
@@ -90,7 +95,7 @@ SELECT id FROM f WHERE v @> '{2.5}'::f64[] ORDER BY id
 ----
 
 # && (overlaps): either infinity → ids 3, 4 (the posting-list union)
-# cost: 12
+# cost: 76
 query I nosort
 SELECT id FROM f WHERE v && '{Infinity,-Infinity}'::f64[] ORDER BY id
 ----
@@ -98,7 +103,7 @@ SELECT id FROM f WHERE v && '{Infinity,-Infinity}'::f64[] ORDER BY id
 4
 
 # = (exact array equality): element-wise float =, so {-0,-0} equals the stored {0,0} → id 2
-# cost: 14
+# cost: 110
 query I nosort
 SELECT id FROM f WHERE v = '{-0,-0}'::f64[] ORDER BY id
 ----
@@ -106,7 +111,7 @@ SELECT id FROM f WHERE v = '{-0,-0}'::f64[] ORDER BY id
 
 # = ANY with an f32 query value against the f64[] index: the f32 widens exactly. 1.5 is exact in both
 # widths → id 1; 0.1::f32 widens to a different double than the stored 0.1 → no row.
-# cost: 8
+# cost: 40
 query I nosort
 SELECT id FROM f WHERE '1.5'::f32 = ANY(v) ORDER BY id
 ----
@@ -119,7 +124,7 @@ SELECT id FROM f WHERE '0.1'::f32 = ANY(v) ORDER BY id
 
 # GIN-bounded DELETE: remove the NaN rows → ids 3, 8; the index is maintained (a probe after the
 # delete finds NaN in no surviving row)
-# cost: 11
+# cost: 75
 statement ok
 DELETE FROM f WHERE 'NaN'::f64 = ANY(v)
 
@@ -128,7 +133,7 @@ query I nosort
 SELECT id FROM f WHERE 'NaN'::f64 = ANY(v) ORDER BY id
 ----
 
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM f WHERE '0'::f64 = ANY(v) ORDER BY id
 ----
@@ -136,7 +141,7 @@ SELECT id FROM f WHERE '0'::f64 = ANY(v) ORDER BY id
 2
 
 query I nosort
-SELECT id FROM f ORDER BY id
+SELECT id FROM f WHERE id < 1000 ORDER BY id
 ----
 1
 2
@@ -161,32 +166,37 @@ INSERT INTO g VALUES
   (5, '{}'),
   (6, NULL)
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO g SELECT g, NULL FROM generate_series(1001, 1060) g
+
 statement ok
 CREATE INDEX g_w_gin ON g USING gin (w)
 
 # = ANY: the f32 zero term → id 1
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM g WHERE '0'::f32 = ANY(w) ORDER BY id
 ----
 1
 
 # = ANY: the f32 NaN term → id 3
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM g WHERE 'NaN'::f32 = ANY(w) ORDER BY id
 ----
 3
 
 # @> (contains) → id 2
-# cost: 6
+# cost: 38
 query I nosort
 SELECT id FROM g WHERE w @> '{0.1}'::f32[] ORDER BY id
 ----
 2
 
 # && (overlaps): the largest finite f32 or 0.1 → ids 2, 4
-# cost: 12
+# cost: 76
 query I nosort
 SELECT id FROM g WHERE w && '{3.4028235e38,0.1}'::f32[] ORDER BY id
 ----
@@ -195,13 +205,13 @@ SELECT id FROM g WHERE w && '{3.4028235e38,0.1}'::f32[] ORDER BY id
 
 # = ANY with an f64 query value against the f32[] index: the f32 elements are promoted, so an f64
 # that is exactly an f32 narrows to that term (1.5 → id 1; NaN → id 3) ...
-# cost: 8
+# cost: 40
 query I nosort
 SELECT id FROM g WHERE '1.5'::f64 = ANY(w) ORDER BY id
 ----
 1
 
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM g WHERE 'NaN'::f64 = ANY(w) ORDER BY id
 ----
@@ -215,7 +225,7 @@ SELECT id FROM g WHERE '0.1'::f64 = ANY(w) ORDER BY id
 ----
 
 # GIN-bounded UPDATE: rewrite the rows holding a zero; the entry set moves with the new value
-# cost: 5
+# cost: 37
 statement ok
 UPDATE g SET w = '{2.5}' WHERE w @> '{-0}'::f32[]
 
@@ -224,7 +234,7 @@ query I nosort
 SELECT id FROM g WHERE '0'::f32 = ANY(w) ORDER BY id
 ----
 
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM g WHERE '2.5'::f32 = ANY(w) ORDER BY id
 ----

@@ -1,5 +1,33 @@
 # Swift experiment verification
 
+## Authorized v56 refresh (2026-12-01)
+
+The refresh targets supported-core revision `cc38ecbc0a754477f5c62777b5366dd8964d1069`:
+format **v56**, **779 SQL files**, **123 database fixtures**, **20 saved simulations**,
+22 generated profiles and 32 process scenarios. The pinned input fingerprint is
+`c53b785fa88e49c4c89aa012c6c5476c5a2f8f39118b03a84a43074ad1e06732`. Linux x86-64,
+Swift 6.4.2, debug XCTest actors. Swift remains opt-in and experimental; Apple platforms
+remain unverified. No benchmark was run and no new performance is claimed.
+
+### V56 acceptance run
+
+| Gate | Result |
+|---|---|
+| SQL corpus before the engine change (snapshot regenerated at `6b2ffb613`, auto mode) | 688/779 files passing; 66 files with failures (394 of 22,111 executed records); 25 files adapter-blocked (v53 reader against v56 fixtures). |
+| SQL corpus after (`--all-sql`, auto mode) | **779/779 files**, **22,504 records**, 40,431 cells, 2,338 cost / 1,182 name / 117 type assertions, **0 failures**, 0 blocked. |
+| SQL corpus after (`--all-sql --sql-mode disk`) | **690/690 selected files** (89 corpus-declared `# skip: disk` / concurrency exclusions), **20,311 records**, 39,284 cells, **0 failures**. |
+| Native/API suite (`swift-native:test`) | **560 tests**, 0 failures (the keyed-gather unit test re-pinned for `index_fetch` and rerun) — including the byte-exact golden, catalog-tree rebuild, from-scratch image stream, integrity-fixture and backup tests over all 123 fixtures. |
+| Saved recovery simulations (`swift-native:sim:regress`) | **20/20 traces** pass (each replayed twice by the native simulator), 188 independently checked Swift images; simulator actor `bc907ba2…` for the first run, rerun on the final source. |
+| Spec/adapter checks | `swift-native:codegen --check` passes; `swift-native:interop --check-adapter` passes with 123 applicability entries and 2,943 required phases. |
+
+### Not rerun in this refresh
+
+The four-core file-interchange, query-memory, encrypted-SQL, page-service SQL, mixed-process,
+threaded-stress and generated-simulation matrices, the integrity CLI matrix, the PostgreSQL oracle probes and the
+release-configuration native run recorded for v53 below were not repeated. Their v53 results do
+not certify this source. The process and simulation inventories (32 scenarios, 20 traces) and
+the adapters are repinned so that they can be.
+
 ## Authorized v53 refresh (2026-11-13, complete)
 
 Linux acceptance is complete against supported-core revision

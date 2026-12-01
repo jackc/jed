@@ -10,6 +10,11 @@ CREATE TABLE d (id i32 PRIMARY KEY, doc jsonb)
 statement ok
 INSERT INTO d VALUES (1, '"x"'), (2, '"y"'), (3, '{"a":"x"}')
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL FROM generate_series(1001, 1060) g
+
 query I nosort
 SELECT id FROM d WHERE doc @@ 'strict $ == "x"'
 ----

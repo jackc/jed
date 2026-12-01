@@ -27,6 +27,12 @@ UPDATE events SET closed = TIMESTAMPTZ '2024-07-01 00:00:00+00' WHERE id = 1
 statement ok
 UPDATE events SET closed = NULL WHERE id = 2
 
+# Filler rows that are closed with a NULL account: outside the partial unique index and every predicate
+# below. They make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO events SELECT g, NULL, TIMESTAMPTZ '2024-02-01 00:00:00+00', NULL, 'UTC' FROM generate_series(1001, 1050) g
+
 query I nosort
 SELECT id FROM events WHERE closed IS NULL AND account = 7 ORDER BY id
 ----

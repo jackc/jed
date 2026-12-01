@@ -16,6 +16,12 @@ CREATE INDEX t_tags_gin ON t USING gin (tags)
 statement ok
 INSERT INTO t SELECT g::i32, ARRAY[g % 10, g % 7]::i32[], g::i32 FROM generate_series(1, 200) AS g
 
+# Filler rows with NULL tags/doc: they carry no index terms and no predicate below admits them.
+# They make the table large enough that the GIN bound's point fetches beat a full scan, including
+# under the post-ANALYZE term-frequency estimates (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g::i32, NULL, NULL FROM generate_series(1001, 1800) AS g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM t WHERE tags IN (ARRAY[1,2], ARRAY[3,4])
 ----
@@ -103,6 +109,12 @@ CREATE INDEX d_doc_gin ON d USING gin (doc)
 statement ok
 INSERT INTO d SELECT g::i32, jsonb_build_object('k', g % 9, 'g' || (g % 5), true) FROM generate_series(1, 200) AS g
 
+# Filler rows with NULL tags/doc: they carry no index terms and no predicate below admits them.
+# They make the table large enough that the GIN bound's point fetches beat a full scan, including
+# under the post-ANALYZE term-frequency estimates (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g::i32, NULL FROM generate_series(1001, 1800) AS g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM d WHERE doc @> '{"k": 2}' OR doc ? 'g3'
 ----
@@ -132,13 +144,13 @@ EXPLAIN SELECT id FROM t WHERE tags IN (ARRAY[1,2], ARRAY[3,4])
 0
 Filter
 conjuncts=1
-2
-27
+10
+771
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2
-4
-13
+20
+701
 
 statement ok
 ANALYZE t
@@ -149,13 +161,13 @@ EXPLAIN SELECT id FROM t WHERE tags IN (ARRAY[1,2], ARRAY[3,4])
 0
 Filter
 conjuncts=1
-2
-297
+6
+413
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2
-22
-229
+6
+389
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE tags @> ARRAY[3] OR tags && ARRAY[5,7] OR 8 = ANY(tags)
@@ -164,9 +176,9 @@ EXPLAIN SELECT id FROM t WHERE tags @> ARRAY[3] OR tags && ARRAY[5,7] OR 8 = ANY
 Filter
 conjuncts=1
 131
-1180
+5372
 1
 Scan t
 GIN bound: using t_tags_gin; touched=2
 131
-394
+4586

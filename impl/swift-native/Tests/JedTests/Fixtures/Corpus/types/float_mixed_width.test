@@ -445,7 +445,7 @@ SELECT id FROM t WHERE a = ANY(SELECT b FROM u) ORDER BY id
 3
 4
 
-# cost: 31
+# cost: 37
 query I nosort
 SELECT id FROM t WHERE b < ALL(SELECT a FROM u WHERE a < 1) ORDER BY id
 ----
@@ -464,30 +464,39 @@ Infinity
 NULL
 NaN
 
+# Filler rows no predicate below admits (NULL a and b): they make u large enough that the index
+# bounds' point fetches beat a full scan (cost.md §3 "index_fetch"). Only the EXISTS and join
+# queries below read u, and a NULL key matches nothing there.
+statement ok
+INSERT INTO u SELECT 1000 + n, NULL, NULL FROM generate_series(1, 60) AS n
+
+statement ok
+ANALYZE u
+
 # --- access paths: a widened key never bounds; a cast literal folds -------------------------------
 
 # u_a holds f32 keys; the f64 probe is compared after widening, so it scans (16777217 as f32 is
 # 16777216, which equals no f64 16777217).
-# cost: 17
+# cost: 197
 query I nosort
 SELECT id FROM u WHERE a = 1.5::f64 ORDER BY id
 ----
 1
 
-# cost: 16
+# cost: 196
 query I nosort
 SELECT id FROM u WHERE a = 16777217::f64 ORDER BY id
 ----
 
 # An f32 literal against the f64 key folds at plan time (planner.md §3.7) to a constant the u_b
 # index probes, like a plain literal.
-# cost: 5
+# cost: 37
 query I nosort
 SELECT id FROM u WHERE b = 1.5::f32 ORDER BY id
 ----
 1
 
-# cost: 20
+# cost: 200
 query I nosort
 SELECT id FROM u WHERE a > 0.1::f64 ORDER BY id
 ----
@@ -496,21 +505,21 @@ SELECT id FROM u WHERE a > 0.1::f64 ORDER BY id
 3
 5
 
-# cost: 9
+# cost: 73
 query I nosort
 SELECT id FROM u WHERE b < 0.1::f32 ORDER BY id
 ----
 2
 4
 
-# cost: 43
+# cost: 583
 query I nosort
 SELECT id FROM u WHERE a IN (1.5::f64, 0.1::f64, 16777217::f64) ORDER BY id
 ----
 1
 
 # A same-width f32 equality does bound the f32 index.
-# cost: 5
+# cost: 37
 query I nosort
 SELECT id FROM u WHERE a = 1.5 ORDER BY id
 ----
@@ -518,7 +527,7 @@ SELECT id FROM u WHERE a = 1.5 ORDER BY id
 
 # --- joins: the mixed pair is a residual filter, never an index-nested-loop or hash key ------------
 
-# cost: 87
+# cost: 987
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.a = u.b
 ----
@@ -529,7 +538,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.a = u.b
 4
 4
 
-# cost: 87
+# cost: 987
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.b = u.a
 ----
@@ -540,7 +549,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.b = u.a
 4
 4
 
-# cost: 91
+# cost: 991
 query II rowsort
 SELECT t.id, u.id FROM t LEFT JOIN u ON t.b = u.a
 ----
@@ -559,7 +568,7 @@ NULL
 7
 NULL
 
-# cost: 133
+# cost: 1393
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.b) ORDER BY id
 ----
@@ -567,7 +576,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.a = t.b) ORDER BY id
 3
 4
 
-# cost: 133
+# cost: 1393
 query I nosort
 SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a) ORDER BY id
 ----
@@ -576,7 +585,7 @@ SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.b = t.a) ORDER BY id
 4
 
 # A same-width f32 join key takes no cast.
-# cost: 30
+# cost: 158
 query II rowsort
 SELECT t.id, u.id FROM t JOIN u ON t.a = u.a
 ----
@@ -589,7 +598,7 @@ SELECT t.id, u.id FROM t JOIN u ON t.a = u.a
 4
 4
 
-# cost: 31
+# cost: 159
 query I nosort
 SELECT count(*) FROM t JOIN u USING (a)
 ----

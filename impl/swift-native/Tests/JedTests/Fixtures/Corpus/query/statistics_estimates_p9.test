@@ -275,6 +275,16 @@ Full scan; touched=2
 # Reuse the complete ten-row/six-row populations above. The pushed filter must consult the left
 # relation's facts throughout candidate selection, including its delivered/logical row estimates.
 # An 80% MCV selects a full scan; the rare value and the complete-MCV absence proof select the index.
+# Filler rows with NULL k (they match no join row and no parameter below) and a fresh ANALYZE: they
+# make the left relation large enough that the index bound's point fetches beat a full scan for the
+# rare value, while the 8 zeros stay a large enough share that the full scan still wins for them
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO p9_left SELECT g, NULL FROM generate_series(1001, 1030) g
+
+statement ok
+ANALYZE p9_left (k)
+
 statement ok
 CREATE INDEX p9_left_k ON p9_left(k)
 
@@ -285,13 +295,13 @@ EXPLAIN SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k 
 0
 Nested Loop
 inner; on:conjuncts=1
-12
-88
+3
+139
 1
 Scan p9_left
 Full scan; touched=2; filter:conjuncts=1
 8
-21
+81
 1
 Scan p9_right
 Full scan; touched=2
@@ -299,7 +309,7 @@ Full scan; touched=2
 7
 
 # params: 0
-# cost: 92
+# cost: 152
 query II nosort
 SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k = $1 ORDER BY l.id, r.id
 ----
@@ -343,13 +353,13 @@ EXPLAIN SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k 
 0
 Nested Loop
 inner; on:conjuncts=1
-2
-19
+1
+50
 1
 Scan p9_left
 Index bound: using p9_left_k; touched=2; filter:conjuncts=1
 1
-4
+36
 1
 Scan p9_right
 Full scan; touched=2
@@ -357,7 +367,7 @@ Full scan; touched=2
 7
 
 # params: 1
-# cost: 19
+# cost: 51
 query II nosort
 SELECT l.id, r.id FROM p9_left l JOIN p9_right r ON l.k = r.k WHERE l.k = $1 ORDER BY l.id, r.id
 ----

@@ -50,6 +50,15 @@ INSERT INTO rb VALUES (5, 2)
 statement ok
 INSERT INTO rb VALUES (6, NULL), (7, 7)
 
+# Filler rows (ri: not live, NULL code and span, so outside both partial backing indexes; rb: distinct
+# keys no predicate below admits): they make the tables large enough that the index bound's point
+# fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ri SELECT g, NULL, false, NULL FROM generate_series(1001, 1050) g
+
+statement ok
+INSERT INTO rb SELECT g, g FROM generate_series(1001, 1050) g
+
 query I nosort
 SELECT id FROM ri WHERE live AND code = 'a' ORDER BY id
 ----

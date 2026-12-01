@@ -31,9 +31,14 @@ INSERT INTO t VALUES
   (5, '{}'),
   (6, NULL)
 
+# Filler rows with NULL tags: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1050) g
+
 # --- @> contains: rows whose tags contain ALL query terms (posting-list intersection) -----
 # both 10 and 20 → rows 1 and 4
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[10,20] ORDER BY id
 ----
@@ -41,7 +46,7 @@ SELECT id FROM t WHERE tags @> ARRAY[10,20] ORDER BY id
 4
 
 # a single term → every row containing 20 (the bare ARRAY[…] adapts to tags's i32 element)
-# cost: 16
+# cost: 112
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 ----
@@ -50,7 +55,7 @@ SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 4
 
 # duplicate query terms are a SET — @> ARRAY[10,10] is @> ARRAY[10]
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[10,10] ORDER BY id
 ----
@@ -65,7 +70,7 @@ SELECT id FROM t WHERE tags @> ARRAY[99] ORDER BY id
 
 # --- && overlap: rows whose tags share ANY query term (posting-list union) -----------------
 # 30 or 40 → row 1 (30), row 2 (40), row 3 (40)
-# cost: 17
+# cost: 113
 query I nosort
 SELECT id FROM t WHERE tags && ARRAY[30,40] ORDER BY id
 ----
@@ -75,7 +80,7 @@ SELECT id FROM t WHERE tags && ARRAY[30,40] ORDER BY id
 
 # --- degenerate constant queries (gin.md §6) ----------------------------------------------
 # @> '{}' is TRUE for every NON-NULL array (the full-scan fallback) — rows 1..5, not the NULL row 6
-# cost: 18
+# cost: 118
 query I nosort
 SELECT id FROM t WHERE tags @> '{}'::i32[] ORDER BY id
 ----
@@ -105,7 +110,7 @@ statement ok
 DELETE FROM t WHERE id = 1
 
 # row 1's entries are gone from every posting — rows containing 20 are now just 2 and 4
-# cost: 11
+# cost: 75
 query I nosort
 SELECT id FROM t WHERE tags @> ARRAY[20] ORDER BY id
 ----

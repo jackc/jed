@@ -2,7 +2,7 @@
 
 ## Authorized refresh (2026-12-01)
 
-The current semantic target is **`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`**, superseding the
+The current semantic target is **`cc38ecbc0a754477f5c62777b5366dd8964d1069`**, superseding the
 2026-11-13 target `32feb48fd961598c2d7e60f0de284ba619a74ab0` and the original November 5
 target. The mechanical snapshot pins **779 SQL files**, **123 byte fixtures**, **20 simulation
 regressions**, 22 simulation profiles and 32 process scenarios. Format v56 makes the catalog a
@@ -11,7 +11,8 @@ entry, a second deferral step for its interiors and the migration-page rule); v5
 generated columns (column flag bit 7); v54 adds the base-plus-offsets region with exceptions
 (kind 6). SQL additions include plan-time constant folding, `type(p[, s]) '…'` literals,
 `generate_series(numeric…)`, one-expression GROUP BY terms, operand-decided `exp`/`sinh`/`cosh`,
-the statistics hash finalizer and expression keys/HAVING on the columnar aggregate lane. The
+the statistics hash finalizer, expression keys/HAVING on the columnar aggregate lane and the
+`index_fetch` cost unit for secondary-index table fetches. The
 encryption review's owner key-block, tooling-only seeded entropy, rewrite temp-file and page-client
 rules are included.
 

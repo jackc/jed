@@ -132,6 +132,12 @@ Full scan; touched=1; ordered: pk ordered
 statement ok
 CREATE INDEX p5_l_k_idx ON p5_l (k)
 
+# Filler rows (k NULL, so they sort after every real key) added only now so the earlier small-table
+# plans stay as pinned: with them the index-ordered LIMIT prefix's point fetches beat sorting the
+# whole table (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO p5_l SELECT g, NULL FROM generate_series(1001, 1100) g
+
 # An unbounded ordered-index scan prices both the index prefix and table point fetches.
 query ITTII nosort
 EXPLAIN SELECT id, k FROM p5_l ORDER BY k LIMIT 2
@@ -140,9 +146,9 @@ EXPLAIN SELECT id, k FROM p5_l ORDER BY k LIMIT 2
 Limit
 limit=2
 2
-7
+71
 1
 Scan p5_l
 Full scan; touched=2; ordered: index order: p5_l_k_idx
 2
-5
+69

@@ -53,13 +53,13 @@ final class ForeignKeyBoundaryTests: XCTestCase {
                 if case .integer(let value) = try ScanRecord(record, types: plan.childTypes, pager: nil).value(0) { ids.append(value) }
             }
             XCTAssertEqual(ids, [2, 10])
-            XCTAssertEqual(meter.accrued, 3, "one index leaf plus two table point lookups; row reads belong to the mutation loop")
-            let limited = CostMeter(limit: 3)
+            XCTAssertEqual(meter.accrued, 67, "one index leaf plus two table point lookups with their index_fetch; row reads belong to the mutation loop")
+            let limited = CostMeter(limit: 67)
             XCTAssertThrowsError(try target.gather(snapshot: snapshot, settings: settings,
                 context: ExpressionContext(meter: limited), touched: [1])) {
                 XCTAssertEqual(($0 as? JedError)?.code, "54P01")
             }
-            XCTAssertEqual(limited.accrued, 3)
+            XCTAssertEqual(limited.accrued, 67)
         }
     }
 

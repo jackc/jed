@@ -339,6 +339,11 @@ CREATE INDEX nn_b ON nn (b)
 statement ok
 INSERT INTO nn (a) VALUES (NULL), (4)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO nn (a) SELECT NULL FROM generate_series(1, 50) g
+
 query I nosort
 SELECT a FROM nn WHERE b = 4
 ----

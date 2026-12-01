@@ -12,6 +12,12 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32, b text)
 statement ok
 INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')
 
+# Filler rows with NULL indexed columns, no predicate below admits them: they make the table large enough
+# that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"). They are dropped
+# again before the final whole-table check.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 CREATE INDEX t_a ON t (a)
 
@@ -116,6 +122,9 @@ SELECT id FROM t WHERE a = 50
 
 statement error 23505
 INSERT INTO t VALUES (6, 60, 'v')
+
+statement ok
+DELETE FROM t WHERE id > 1000
 
 query IIT nosort
 SELECT id, a, b FROM t ORDER BY id

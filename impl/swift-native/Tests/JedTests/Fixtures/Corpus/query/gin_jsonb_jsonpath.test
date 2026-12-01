@@ -30,10 +30,15 @@ INSERT INTO d VALUES
   (9, NULL),
   (10, '{"c": {"d": "y", "e": [{"f": 3}]}}')
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # ---- @@: equality predicates --------------------------------------------------------------------
 
 # key a + number 1 (lax unwraps row 3's array; row 4's 1.0 is the same number)
-# cost: 98
+# cost: 226
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.a == 1' ORDER BY id
 ----
@@ -43,7 +48,7 @@ SELECT id FROM d WHERE doc @@ '$.a == 1' ORDER BY id
 5
 
 # a string in lax mode is a key OR a value term: rows 1 (value), 7 (array element = key term)
-# cost: 59
+# cost: 123
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.b == "x"' ORDER BY id
 ----
@@ -51,34 +56,34 @@ SELECT id FROM d WHERE doc @@ '$.b == "x"' ORDER BY id
 7
 
 # strict mode: a member's string is a value term only; row 7's array is not unwrapped
-# cost: 38
+# cost: 70
 query I nosort
 SELECT id FROM d WHERE doc @@ 'strict $.b == "x"' ORDER BY id
 ----
 1
 
 # strict [*]: an array element string is a key term
-# cost: 55
+# cost: 87
 query I nosort
 SELECT id FROM d WHERE doc @@ 'strict $.tags[*] == "blue"' ORDER BY id
 ----
 1
 
 # nested keys
-# cost: 45
+# cost: 77
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.c.d == "x"' ORDER BY id
 ----
 3
 
 # && and ||
-# cost: 65
+# cost: 97
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.a == 1 && $.b == "x"' ORDER BY id
 ----
 1
 
-# cost: 165
+# cost: 261
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.a == 2 || $.c.d == "y"' ORDER BY id
 ----
@@ -87,7 +92,7 @@ SELECT id FROM d WHERE doc @@ '$.a == 2 || $.c.d == "y"' ORDER BY id
 10
 
 # ! flips the operator: !(A || B) extracts nothing (an AND of negations), so the full scan
-# cost: 396
+# cost: 516
 query I nosort
 SELECT id FROM d WHERE doc @@ '!($.a == 2 || $.c.d == "y")' ORDER BY id
 ----
@@ -100,7 +105,7 @@ SELECT id FROM d WHERE doc @@ '!($.a == 2 || $.c.d == "y")' ORDER BY id
 
 # !(!A && B) is A || !B: a negated && with one unextractable side is not narrowed to the other side
 # (PostgreSQL's index scan narrows it and drops rows; its sequential scan returns these)
-# cost: 383
+# cost: 503
 query I nosort
 SELECT id FROM d WHERE doc @@ '!(!($.a == 1) && $.b == "x")' ORDER BY id
 ----
@@ -114,7 +119,7 @@ SELECT id FROM d WHERE doc @@ '!(!($.a == 1) && $.b == "x")' ORDER BY id
 10
 
 # a comparison other than == extracts nothing
-# cost: 160
+# cost: 280
 query I nosort
 SELECT id FROM d WHERE doc @@ '$.a > 1' ORDER BY id
 ----
@@ -122,13 +127,13 @@ SELECT id FROM d WHERE doc @@ '$.a > 1' ORDER BY id
 3
 
 # exists inside a predicate: only its filters count, so `exists ($.n)` alone is a full scan
-# cost: 182
+# cost: 302
 query I nosort
 SELECT id FROM d WHERE doc @@ 'exists ($.n)' ORDER BY id
 ----
 7
 
-# cost: 65
+# cost: 97
 query I nosort
 SELECT id FROM d WHERE doc @@ 'exists ($.c.e[*] ? (@.f == 3))' ORDER BY id
 ----
@@ -136,7 +141,7 @@ SELECT id FROM d WHERE doc @@ 'exists ($.c.e[*] ? (@.f == 3))' ORDER BY id
 
 # ---- @?: a path's filters ------------------------------------------------------------------------
 
-# cost: 115
+# cost: 243
 query I nosort
 SELECT id FROM d WHERE doc @? '$ ? (@.a == 1)' ORDER BY id
 ----
@@ -146,14 +151,14 @@ SELECT id FROM d WHERE doc @? '$ ? (@.a == 1)' ORDER BY id
 5
 
 # a filter on a later accessor keeps the earlier keys
-# cost: 45
+# cost: 77
 query I nosort
 SELECT id FROM d WHERE doc @? '$.c ? (@.d == "y")' ORDER BY id
 ----
 10
 
 # .** reaches any depth: the scalar may be a key or a value
-# cost: 231
+# cost: 391
 query I nosort
 SELECT id FROM d WHERE doc @? 'strict $.** ? (@ == "x")' ORDER BY id
 ----
@@ -164,7 +169,7 @@ SELECT id FROM d WHERE doc @? 'strict $.** ? (@ == "x")' ORDER BY id
 7
 
 # a filter whose comparison has a jsonb-array element as the scalar side's partner
-# cost: 89
+# cost: 153
 query I nosort
 SELECT id FROM d WHERE doc @? '$.tags[*] ? (@ == "red")' ORDER BY id
 ----
@@ -172,14 +177,14 @@ SELECT id FROM d WHERE doc @? '$.tags[*] ? (@ == "red")' ORDER BY id
 2
 
 # a path without a filter extracts nothing: the full scan
-# cost: 93
+# cost: 213
 query I nosort
 SELECT id FROM d WHERE doc @? '$.n' ORDER BY id
 ----
 7
 
 # an item method ends the walk: only the filters before it count
-# cost: 274
+# cost: 394
 query I nosort
 SELECT id FROM d WHERE doc @? '$.tags.size() ? (@ == 2)' ORDER BY id
 ----
@@ -192,16 +197,16 @@ query I nosort
 SELECT id FROM d WHERE doc @? NULL ORDER BY id
 ----
 
-# cost: 44
+# cost: 76
 statement ok
 UPDATE d SET doc = '{"a": 5}' WHERE doc @@ '$.c.d == "x"'
 
-# cost: 29
+# cost: 61
 statement ok
 DELETE FROM d WHERE doc @? '$ ? (@.a == 5)'
 
 query I nosort
-SELECT id FROM d ORDER BY id
+SELECT id FROM d WHERE id < 1000 ORDER BY id
 ----
 1
 2

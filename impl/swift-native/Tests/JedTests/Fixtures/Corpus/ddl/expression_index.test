@@ -18,8 +18,14 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32)
 statement ok
 INSERT INTO t VALUES (1, 1, 9), (2, 2, 2), (3, 3, 7), (4, 4, 4), (5, 5, 5), (6, 6, 1), (7, 7, 7), (8, 8, 8), (9, 9, 9), (10, 0, 0)
 
+# Filler rows with NULL columns (their expression keys are NULL, and no predicate below admits them):
+# they make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
 # a+b = 10 matches ids 1, 3, 5 (full-scan baseline)
-# cost: 34
+# cost: 214
 query I nosort
 SELECT id FROM t WHERE a + b = 10 ORDER BY id
 ----
@@ -32,7 +38,7 @@ CREATE INDEX ON t ((a + b))
 
 # the same query now index-bounds the scan — identical rows, LOWER cost (query.index_expr);
 # a core that ignored the expression index would compute the higher full-scan cost above
-# cost: 16
+# cost: 112
 query I nosort
 SELECT id FROM t WHERE a + b = 10 ORDER BY id
 ----
@@ -84,12 +90,6 @@ INSERT INTO u VALUES (2, 'ALICE@EXAMPLE.COM')
 statement ok
 INSERT INTO u VALUES (2, 'bob@example.com')
 
-# the accelerated case-insensitive lookup
-query I nosort
-SELECT id FROM u WHERE lower(email) = 'alice@example.com'
-----
-1
-
 # a NULL expression value never conflicts (NULLS DISTINCT) — two NULL emails coexist
 statement ok
 INSERT INTO u VALUES (3, NULL), (4, NULL)
@@ -101,6 +101,18 @@ SELECT id FROM u ORDER BY id
 2
 3
 4
+
+# Filler rows with NULL columns (their expression keys are NULL, and no predicate below admits them):
+# they make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO u SELECT g, NULL FROM generate_series(1001, 1050) g
+
+# the accelerated case-insensitive lookup
+query I nosort
+SELECT id FROM u WHERE lower(email) = 'alice@example.com'
+----
+1
 
 # --- a lower(x) expression index accelerates a case-insensitive lookup (the headline shape) ------
 # lower(x)/upper(x) resolve to a dedicated casing node, NOT the generic scalar-function node, so the
@@ -115,8 +127,14 @@ CREATE TABLE c (id i32 PRIMARY KEY, email text)
 statement ok
 INSERT INTO c VALUES (1, 'Alice@Example.com'), (2, 'Bob@Example.com'), (3, 'carol@example.com'), (4, 'Dave@Example.com'), (5, 'eve@example.com')
 
+# Filler rows with NULL columns (their expression keys are NULL, and no predicate below admits them):
+# they make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO c SELECT g, NULL FROM generate_series(1001, 1050) g
+
 # full-scan baseline (no index yet)
-# cost: 87
+# cost: 237
 query I nosort
 SELECT id FROM c WHERE lower(email) = 'bob@example.com' ORDER BY id
 ----
@@ -127,7 +145,7 @@ CREATE INDEX ON c (lower(email))
 
 # the same case-insensitive lookup now seeks the expression index — identical row, LOWER cost; a core
 # that failed to match the casing node against the key would recompute the higher full-scan cost above
-# cost: 20
+# cost: 52
 query I nosort
 SELECT id FROM c WHERE lower(email) = 'bob@example.com' ORDER BY id
 ----
@@ -137,7 +155,7 @@ SELECT id FROM c WHERE lower(email) = 'bob@example.com' ORDER BY id
 statement ok
 CREATE INDEX ON c (upper(email))
 
-# cost: 20
+# cost: 52
 query I nosort
 SELECT id FROM c WHERE upper(email) = 'BOB@EXAMPLE.COM' ORDER BY id
 ----
@@ -153,6 +171,12 @@ CREATE INDEX ON m (kind, lower(name))
 
 statement ok
 INSERT INTO m VALUES (1, 'Zed', 5), (2, 'alice', 5), (3, 'Bob', 7)
+
+# Filler rows with NULL columns (their expression keys are NULL, and no predicate below admits them):
+# they make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO m SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
 
 # the equality prefix on the leading column + the expression seeks; rows unchanged
 query I nosort

@@ -2,15 +2,16 @@
 
 ## Authorized v56 refresh (2026-12-01)
 
-Target: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`. The mechanical snapshot now contains 779 SQL
+Target: `cc38ecbc0a754477f5c62777b5366dd8964d1069`. The mechanical snapshot now contains 779 SQL
 files, 123 database fixtures, 20 saved regressions, 22 generated profiles and 32 process
 scenarios (input fingerprint
-`e57f1b7335649d62737db7c03ce684a34f8731d2247793dc315eef7bff2cf4b9`). The previous semantic
+`c53b785fa88e49c4c89aa012c6c5476c5a2f8f39118b03a84a43074ad1e06732`). The previous semantic
 refresh was v53 at `32feb48fd`; the 2026-12-01 repair of the interop transports (`25ba2e538`)
 changed no engine source.
 
-Measured before any engine change, on the regenerated snapshot (debug XCTest, `--all-sql`,
-auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
+The work began against `6b2ffb613` and was rebased onto `cc38ecbc0` (the `index_fetch` cost
+unit, 107 re-pinned corpus files) before completion. Measured before any engine change, on the
+snapshot regenerated at `6b2ffb613` (debug XCTest, `--all-sql`, auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
 records) and 25 files were adapter-blocked because the v53 reader could not open the v56
 fixtures.
 
@@ -42,6 +43,9 @@ memory.md §5.4 and the other changed design docs:
   the seeded key entropy is reachable only through the `JedTooling` SPI; a writable open removes
   a stale `.jedtmp`, and rewrites copy only the nine permission bits. Page clients keep no free
   page the file does not list and end a write transaction whose revocation a read reports.
+- `index_fetch` (weight 32) on every secondary B-tree/GIN/GiST table point fetch, eager or
+  streaming, including a keyed referential action's child-index gather; the estimator counts one
+  per fetched row of every fetching candidate, and EXPLAIN's pulled-prefix cost adds it per row.
 - Uncorrelated initplans are constants for columnar lane admission
   (`resource/query_memory_aggregate_expression.test`, added by the C# refresh).
 

@@ -71,11 +71,21 @@ statement ok
 MERGE INTO j USING (VALUES (5), (6)) AS s(k) ON j.v = s.k
 WHEN MATCHED THEN DELETE
 
-# A join condition on a unique secondary index probes that index once per source row.
-# cost: 10
+# Filler rows with a NULL code: the join below never matches them. They make the target large enough that
+# the unique index probe's point fetch beats a full scan (cost.md §3 "index_fetch"). They are dropped
+# again right after, so the costs pinned around it stay those of the original rows.
+statement ok
+INSERT INTO j SELECT g, 0, NULL FROM generate_series(1001, 1050) g
+
+# A join condition on a unique secondary index probes that index once per source row (and point-fetches
+# each admitted row: index_fetch).
+# cost: 42
 statement ok
 MERGE INTO j USING (VALUES ('a', 1), ('zz', 2)) AS s(c, w) ON j.code = s.c
 WHEN MATCHED THEN UPDATE SET v = j.v + s.w
+
+statement ok
+DELETE FROM j WHERE id > 1000
 
 # NOT MATCHED BY SOURCE adds one full scan.
 # cost: 14

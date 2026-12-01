@@ -144,6 +144,11 @@ active
 10
 inactive
 
+# Filler rows outside the partial index (inactive) and every predicate below: they make the table large
+# enough that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO pr SELECT g, g, 'inactive' FROM generate_series(1001, 1050) g
+
 query I nosort
 SELECT id FROM pr WHERE k = 10 AND status = 'active'
 ----

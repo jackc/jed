@@ -113,6 +113,11 @@ CREATE TABLE onc2 (id i32 PRIMARY KEY, code i32 UNIQUE, v i32)
 statement ok
 INSERT INTO onc2 VALUES (1, 100, 10), (2, 200, 20)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO onc2 SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
+
 # Arbiter is the code unique index: the existing row with that code is updated.
 statement ok
 INSERT INTO onc2 (id, code, v) VALUES (3, 100, 30) ON CONFLICT (code) DO UPDATE SET v = excluded.v

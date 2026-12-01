@@ -22,6 +22,12 @@ INSERT INTO b VALUES (4, 1, 'x')
 statement ok
 INSERT INTO b VALUES (4, 1, NULL), (5, 1, NULL), (6, NULL, 'x'), (7, NULL, 'x')
 
+# Filler rows with NULL excluded columns (they never conflict, and no predicate below admits them):
+# they make the table large enough that the index bound's point fetches beat a full scan
+# (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO b SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
+
 # two new rows of one statement conflict with each other; nothing is written
 statement error 23P01
 INSERT INTO b VALUES (8, 3, 'z'), (9, 3, 'z')

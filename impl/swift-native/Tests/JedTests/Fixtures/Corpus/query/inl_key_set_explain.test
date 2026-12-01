@@ -111,14 +111,20 @@ INSERT INTO ix SELECT g, g % 700, g FROM generate_series(1, 2000) AS g
 statement ok
 CREATE INDEX ix_x ON ix (x)
 
+# With no statistics each of an array's ten assumed elements matches a fixed fraction of the table, so
+# the probes would cost more than a full scan once each fetch is priced (cost.md §3 "index_fetch").
+# Analyzing x gives the real per-value row count (about three rows), which keeps the index set cheaper.
+statement ok
+ANALYZE ix
+
 query ITTII nosort
 EXPLAIN SELECT l.k, ix.w FROM lists l JOIN ix ON ix.x = ANY(l.ids)
 ----
 0
 Nested Loop
 inner; on:conjuncts=1
-400
-2021
+120
+4461
 1
 Scan lists
 Full scan; touched=2
@@ -127,8 +133,8 @@ Full scan; touched=2
 1
 Scan ix
 Index-nested-loop Index interval set: using ix_x; intervals=1; arrays=1; touched=2
-400
-1216
+120
+4216
 
 # --- tuple-set members from a sibling --------------------------------------------------------------
 
@@ -221,7 +227,7 @@ EXPLAIN SELECT t.name, ti.id FROM tenants t JOIN ti ON ti.tenant = t.tenant AND 
 Nested Loop
 inner; on:conjuncts=2
 4
-43
+171
 1
 Scan tenants
 Full scan; touched=2
@@ -231,4 +237,4 @@ Full scan; touched=2
 Scan ti
 Index-nested-loop Index interval set: using ti_tk (tenant, k); intervals=1; arrays=1; touched=3
 4
-16
+144

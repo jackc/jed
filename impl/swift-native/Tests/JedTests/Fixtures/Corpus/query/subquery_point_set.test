@@ -138,7 +138,7 @@ INSERT INTO ix SELECT g, g % 500, g FROM generate_series(1, 2000) AS g
 statement ok
 CREATE INDEX ix_x ON ix (x)
 
-# cost: 97
+# cost: 353
 query I rowsort
 SELECT id FROM ix WHERE x IN (SELECT k FROM pick)
 ----

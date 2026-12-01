@@ -98,6 +98,15 @@ WHEN MATCHED AND s.gg IS NULL THEN DELETE
 WHEN MATCHED THEN UPDATE SET g = s.gg
 WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.gg, 'new')
 
+# Filler rows with a NULL g, then ANALYZE: no predicate below admits them, and the statistics make even the
+# one-sided `g >= 30` range selective. They make the table large enough that the index bound's point
+# fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ix SELECT g, NULL, 'f' FROM generate_series(1001, 1060) g
+
+statement ok
+ANALYZE ix
+
 query IIT nosort
 SELECT id, g, n FROM ix WHERE g = 11
 ----
@@ -185,10 +194,19 @@ statement ok
 MERGE INTO idn USING (VALUES (1, 'a'), (2, 'b')) AS s(k, v) ON idn.k = s.k
 WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
 
+# Filler rows with NULL k, keyed explicitly so the identity sequence is untouched: they make the table
+# large enough that the unique index probe's point fetch beats a full scan (cost.md §3 "index_fetch"). They are dropped
+# again before the whole-table check.
+statement ok
+INSERT INTO idn OVERRIDING SYSTEM VALUE SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 MERGE INTO idn USING (VALUES (2, 'B'), (3, 'c')) AS s(k, v) ON idn.k = s.k
 WHEN MATCHED THEN UPDATE SET v = s.v
 WHEN NOT MATCHED THEN INSERT (k, v) VALUES (s.k, s.v)
+
+statement ok
+DELETE FROM idn WHERE id > 1000
 
 query IIT nosort
 SELECT id, k, v FROM idn ORDER BY id
@@ -210,6 +228,11 @@ WHEN MATCHED THEN UPDATE SET id = 5
 statement error 428C9
 MERGE INTO idn USING (VALUES (9)) AS s(k) ON idn.k = s.k
 WHEN NOT MATCHED THEN INSERT (id, k) VALUES (9, s.k)
+
+# Filler rows with NULL k, keyed explicitly so the identity sequence is untouched: they make the table
+# large enough that the unique index probe's point fetch beats a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO idn OVERRIDING SYSTEM VALUE SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
 
 statement ok
 MERGE INTO idn USING (VALUES (9)) AS s(k) ON idn.k = s.k

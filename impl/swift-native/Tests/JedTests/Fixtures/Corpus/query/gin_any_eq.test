@@ -10,7 +10,7 @@
 #
 # The `# cost:` assertions PIN that the GIN bound (not a full scan) is taken: page_read for the
 # single term's posting-list range + gin_entry per posting entry visited + per-candidate point
-# lookup (page_read + storage_row_read) + the residual `operator_eval` + row_produced (gin.md §6 /
+# lookup (page_read + storage_row_read + index_fetch) + the residual `operator_eval` + row_produced (gin.md §6 /
 # cost.md §3). A provably-empty bound — a NULL `c` or a `c` outside the i32 element range — charges
 # 0. The costs are cross-core identical (CLAUDE.md §8). Format: ../../../design/conformance.md.
 # requires: ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_any_eq, dml.insert, dml.insert_multi_row, dml.delete, query.select, query.order_by, query.where_eq, types.i32, types.i64, types.array, func.array_quantified, resource.cost_metering
@@ -31,9 +31,14 @@ INSERT INTO t VALUES
   (5, '{}'),
   (6, NULL)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1001, 1050) g
+
 # --- c = ANY(col): rows whose tags contain c (a single-term posting gather) -----------------
 # 20 → rows 1, 2, 4 (the bare literal adapts to tags's i32 element)
-# cost: 22
+# cost: 118
 query I nosort
 SELECT id FROM t WHERE 20 = ANY(tags) ORDER BY id
 ----
@@ -42,7 +47,7 @@ SELECT id FROM t WHERE 20 = ANY(tags) ORDER BY id
 4
 
 # 10 → rows 1 and 4 (row 4's duplicate 10 is one posting entry per row — term dedup)
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM t WHERE 10 = ANY(tags) ORDER BY id
 ----
@@ -56,7 +61,7 @@ SELECT id FROM t WHERE 99 = ANY(tags) ORDER BY id
 ----
 
 # SOME is a synonym for ANY
-# cost: 14
+# cost: 78
 query I nosort
 SELECT id FROM t WHERE 40 = SOME(tags) ORDER BY id
 ----
@@ -75,7 +80,7 @@ statement ok
 DELETE FROM t WHERE id = 1
 
 # row 1's entries are gone from every posting — rows containing 20 are now just 2 and 4
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM t WHERE 20 = ANY(tags) ORDER BY id
 ----

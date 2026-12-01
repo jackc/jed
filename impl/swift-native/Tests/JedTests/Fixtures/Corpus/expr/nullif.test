@@ -225,8 +225,13 @@ CREATE TABLE ei (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO ei VALUES (1, 1), (2, 0), (3, 3), (4, 0), (5, 5), (6, 6), (7, 7), (8, 8), (9, 9), (10, 10)
 
+# Filler rows no predicate below admits (a never equals the probed value): they make the table large
+# enough that the index bound's point fetch beats a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ei SELECT 1000 + n, 100 + n FROM generate_series(1, 60) AS n
+
 # Full scan: every row evaluates the WHERE (1 NULLIF node + 1 compare = 2 per row).
-# cost: 32
+# cost: 212
 query I rowsort
 SELECT id FROM ei WHERE NULLIF(a, 0) = 7
 ----
@@ -236,7 +241,7 @@ statement ok
 CREATE INDEX ei_nullif_idx ON ei ((NULLIF(a, 0)))
 
 # The same query now seeks the index: the pinned cost must be lower than the full scan's.
-# cost: 6
+# cost: 38
 query I rowsort
 SELECT id FROM ei WHERE NULLIF(a, 0) = 7
 ----

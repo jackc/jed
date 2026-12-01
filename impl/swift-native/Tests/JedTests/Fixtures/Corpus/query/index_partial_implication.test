@@ -15,20 +15,29 @@ CREATE TABLE pi (id i32 PRIMARY KEY, status text, amt i32, price decimal, d date
 statement ok
 INSERT INTO pi SELECT g, CASE g % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' ELSE NULL END, g % 50 - 10, (g % 7) * 0.5, date '2024-01-01' + g FROM generate_series(1, 200) AS g
 
+# Filler rows with NULL in every column but id: no predicate below admits them, and no partial index
+# holds them. They make the table large enough that the index range's point fetches beat a full scan
+# (cost.md §3 "index_fetch"); ANALYZE lets the one-sided `amt > 30` be estimated selective.
+statement ok
+INSERT INTO pi SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 2000) AS g
+
+statement ok
+ANALYZE pi
+
 # --- comparison implication: index predicate `amt > 0` ---------------------------------------------
 
 statement ok
 CREATE INDEX pi_amt_pos ON pi (amt) WHERE amt > 0
 
 # `amt > 30` implies `amt > 0`: a range seek of the partial index
-# cost: 146
+# cost: 1334
 query I rowsort
 SELECT count(*) FROM pi WHERE amt > 30
 ----
 36
 
 # `amt = 7` implies `amt > 0`
-# cost: 17
+# cost: 149
 query I rowsort
 SELECT id FROM pi WHERE amt = 7
 ----
@@ -38,14 +47,14 @@ SELECT id FROM pi WHERE amt = 7
 67
 
 # BETWEEN desugars to two comparisons; `amt >= 3` implies `amt > 0`
-# cost: 74
+# cost: 470
 query I rowsort
 SELECT count(*) FROM pi WHERE amt BETWEEN 3 AND 5
 ----
 12
 
 # IN is an OR: each `amt = k` (k > 0) implies the predicate
-# cost: 46
+# cost: 310
 query I rowsort
 SELECT id FROM pi WHERE amt IN (4, 33)
 ----
@@ -59,7 +68,7 @@ SELECT id FROM pi WHERE amt IN (4, 33)
 93
 
 # `amt = ANY(array)` premises likewise
-# cost: 46
+# cost: 310
 query I rowsort
 SELECT id FROM pi WHERE amt = ANY(ARRAY[4, 33])
 ----
@@ -74,13 +83,13 @@ SELECT id FROM pi WHERE amt = ANY(ARRAY[4, 33])
 
 # NOT implied — `amt >= 0` admits 0, `amt > -1` admits 0, and an IN with a non-positive element:
 # the full scan (the same rows a seek could not have returned)
-# cost: 562
+# cost: 2564
 query I rowsort
 SELECT count(*) FROM pi WHERE amt >= 0
 ----
 160
 
-# cost: 805
+# cost: 4807
 query I rowsort
 SELECT id FROM pi WHERE amt IN (4, -3)
 ----
@@ -101,7 +110,7 @@ DROP INDEX pi_amt_pos
 statement ok
 CREATE INDEX pi_amt_ab ON pi (amt) WHERE status = 'a' OR status = 'b'
 
-# cost: 13
+# cost: 79
 query I rowsort
 SELECT id FROM pi WHERE status = 'b' AND amt = 3
 ----
@@ -109,7 +118,7 @@ SELECT id FROM pi WHERE status = 'b' AND amt = 3
 13
 
 # an IN subset of the predicate's disjuncts implies it
-# cost: 15
+# cost: 81
 query I rowsort
 SELECT id FROM pi WHERE status IN ('a', 'b') AND amt = 4
 ----
@@ -117,7 +126,7 @@ SELECT id FROM pi WHERE status IN ('a', 'b') AND amt = 4
 64
 
 # a superset does not
-# cost: 615
+# cost: 3617
 query I rowsort
 SELECT id FROM pi WHERE status IN ('a', 'c') AND amt = 4
 ----
@@ -134,7 +143,7 @@ DROP INDEX pi_amt_ab
 statement ok
 CREATE INDEX pi_status_nn ON pi (amt) WHERE status IS NOT NULL
 
-# cost: 21
+# cost: 153
 query I rowsort
 SELECT id FROM pi WHERE status > 'b' AND amt = 12
 ----
@@ -149,7 +158,7 @@ DROP INDEX pi_status_nn
 statement ok
 CREATE INDEX pi_price ON pi (amt) WHERE price >= 2.0
 
-# cost: 5
+# cost: 38
 query I rowsort
 SELECT id FROM pi WHERE price = 2.50 AND amt = 5
 ----
@@ -160,14 +169,14 @@ DROP INDEX pi_price
 statement ok
 CREATE INDEX pi_recent ON pi (amt) WHERE d > '2024-06-01'
 
-# cost: 7
+# cost: 40
 query I rowsort
 SELECT id FROM pi WHERE d >= '2024-07-01' AND amt = 30
 ----
 190
 
 # an earlier date does not imply it
-# cost: 683
+# cost: 3685
 query I rowsort
 SELECT id FROM pi WHERE d >= '2024-05-01' AND amt = 30
 ----
@@ -182,7 +191,7 @@ DROP INDEX pi_recent
 statement ok
 CREATE INDEX pi_both ON pi (amt) WHERE status = 'c' AND amt < 20
 
-# cost: 13
+# cost: 79
 query I rowsort
 SELECT id FROM pi WHERE status = 'c' AND amt = 12
 ----
@@ -190,7 +199,7 @@ SELECT id FROM pi WHERE status = 'c' AND amt = 12
 22
 
 # `amt = 25` does not imply `amt < 20` — the full scan finds the same rows
-# cost: 651
+# cost: 3653
 query I rowsort
 SELECT id FROM pi WHERE status = 'c' AND amt = 25
 ----

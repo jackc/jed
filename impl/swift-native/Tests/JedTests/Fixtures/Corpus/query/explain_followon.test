@@ -515,7 +515,7 @@ SELECT id, v FROM t ORDER BY id
 20
 
 # A deliberately skewed secondary-index lookup pins the scan sub-meter, rather than reusing its
-# cardinality estimate: three matching point fetches cost seven below the residual Filter.
+# cardinality estimate: three matching point fetches (each an index_fetch) cost 103 below the residual Filter.
 statement ok
 CREATE TABLE ai (id i32 PRIMARY KEY, v i32)
 
@@ -525,21 +525,26 @@ CREATE INDEX ai_v_idx ON ai (v)
 statement ok
 INSERT INTO ai VALUES (1, 1), (2, 1), (3, 1), (4, 9)
 
+# Filler rows with NULL v that the predicate does not admit: they make the table large enough that
+# the index bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ai SELECT g, NULL FROM generate_series(1001, 1040) g
+
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT id FROM ai WHERE v = 1
 ----
 0
 Analyze
-cost=13 rows=3
-13
+cost=109 rows=3
+109
 1
 Filter
 conjuncts=1
-13
+109
 2
 Scan ai
 Index bound: using ai_v_idx; touched=2
-7
+103
 
 # The specialized ordered lanes expose the same execution-derived checkpoints: an index-ordered
 # scan that rejects two candidates, a streaming external/top-k sort, a windowed PK prefix, and an
@@ -554,25 +559,31 @@ CREATE INDEX io_v_idx ON io (v)
 statement ok
 INSERT INTO io VALUES (1, 1, 0), (2, 2, 0), (3, 3, 1)
 
+# Filler rows with NULL v sort after every real key, so the LIMIT 1 ordered walk below stops at id 3
+# before reaching them; they make the table large enough that the index-ordered prefix's point
+# fetches beat sorting the whole table (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO io SELECT g, NULL, 0 FROM generate_series(1001, 1100) g
+
 query ITTI nosort
 EXPLAIN (ANALYZE, COSTS FALSE) SELECT id FROM io WHERE w = 1 ORDER BY v LIMIT 1
 ----
 0
 Analyze
-cost=11 rows=1
-11
+cost=107 rows=1
+107
 1
 Limit
 limit=1
-11
+107
 2
 Filter
 conjuncts=1
-10
+106
 3
 Scan io
 Full scan; touched=3; ordered: index order: io_v_idx
-7
+103
 
 statement ok
 CREATE TABLE ss (id i32 PRIMARY KEY, v i32, w i32)

@@ -23,12 +23,12 @@ EXPLAIN SELECT v FROM ix WHERE a = 1 AND b = ANY(ARRAY[2, 4, 900])
 Filter
 conjuncts=2
 3
-32
+128
 1
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=1; arrays=1; touched=3
 3
-11
+107
 
 # The IN spelling counts its disjuncts.
 query ITTII nosort
@@ -38,12 +38,12 @@ EXPLAIN SELECT v FROM ix WHERE a = 1 AND b IN (2, 4, 900)
 Filter
 conjuncts=2
 3
-35
+131
 1
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=3; touched=3
 3
-11
+107
 
 # Sets on both columns.
 query ITTII nosort
@@ -53,12 +53,12 @@ EXPLAIN SELECT v FROM ix WHERE a = ANY(ARRAY[1, 2]) AND b IN (2, 9)
 Filter
 conjuncts=2
 2
-24
+88
 1
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=3; arrays=1; touched=3
 2
-8
+72
 
 # A final range column.
 query ITTII nosort
@@ -68,12 +68,12 @@ EXPLAIN SELECT v FROM ix WHERE a IN (1, 3) AND b >= 399
 Filter
 conjuncts=2
 4
-38
+166
 1
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=2; touched=3
 4
-14
+142
 
 # A set on the leading column alone keeps the plain spelling.
 query ITTII nosort
@@ -83,12 +83,12 @@ EXPLAIN SELECT v FROM ix WHERE a IN (1, 3)
 Filter
 conjuncts=1
 12
-86
+470
 1
 Scan ix
 Index interval set: using ix_ab; intervals=2; touched=2
 12
-38
+422
 
 # Index-key order elides the sort.
 query ITTII nosort
@@ -98,12 +98,12 @@ EXPLAIN SELECT a, b FROM ix WHERE a IN (1, 2, 3) AND b = ANY(ARRAY[30, 10]) ORDE
 Filter
 conjuncts=2
 2
-28
+92
 1
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=4; arrays=1; touched=2; ordered: index order: ix_ab
 2
-8
+72
 
 # LIMIT streams the probes.
 query ITTII nosort
@@ -113,17 +113,17 @@ EXPLAIN SELECT v FROM ix WHERE a IN (2, 3) AND b = ANY(ARRAY[30, 10]) ORDER BY a
 Limit
 limit=3
 2
-24
+88
 1
 Filter
 conjuncts=2
 2
-22
+86
 2
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=3; arrays=1; touched=3; ordered: index order: ix_ab
 2
-8
+72
 
 # UPDATE and DELETE share the path.
 query ITTII nosort
@@ -133,17 +133,17 @@ EXPLAIN UPDATE ix SET v = 0 WHERE a = 2 AND b IN (1, 3)
 Update ix
 sets=1
 2
-18
+82
 1
 Filter
 conjuncts=2
 2
-18
+82
 2
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=2; touched=2
 2
-8
+72
 
 query ITTII nosort
 EXPLAIN DELETE FROM ix WHERE a IN (1, 3) AND b = ANY(ARRAY[1, 4])
@@ -152,17 +152,17 @@ EXPLAIN DELETE FROM ix WHERE a IN (1, 3) AND b = ANY(ARRAY[1, 4])
 Delete ix
 -
 2
-22
+86
 1
 Filter
 conjuncts=2
 2
-22
+86
 2
 Scan ix
 Index interval set: using ix_ab (a, b); intervals=3; arrays=1; touched=2
 2
-8
+72
 
 # A unique index whose every column is a point: the estimate is the smaller of the members' AND and
 # the probe count.
@@ -182,12 +182,12 @@ EXPLAIN SELECT v FROM uq WHERE a IN (1, 3) AND b IN (10, 20)
 Filter
 conjuncts=2
 2
-24
+88
 1
 Scan uq
 Index interval set: using uq_ab (a, b); intervals=4; touched=3
 2
-8
+72
 
 # A text point column before the first later set.
 statement ok
@@ -195,6 +195,12 @@ CREATE TABLE tm (id i64 PRIMARY KEY, a i32, s text, c i32)
 
 statement ok
 INSERT INTO tm SELECT row_number() OVER (ORDER BY a, s, c), a, s, c FROM generate_series(1, 3) AS a, (VALUES ('x'), ('y'), ('z')) AS t(s), generate_series(1, 100) AS c
+
+# Filler rows with a = 4, outside every a set below: the final text range (s > 'x') admits two thirds
+# of the rows its leading set selects, so only a table far larger than that selection lets the index
+# interval set's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO tm SELECT 1000 + g, 4, 'y', g FROM generate_series(1, 2000) AS g
 
 statement ok
 CREATE INDEX tm_asc ON tm (a, s, c)
@@ -209,12 +215,12 @@ EXPLAIN SELECT a, c, id FROM tm WHERE a = 2 AND s = 'y' AND c IN (7, 70)
 Filter
 conjuncts=3
 2
-22
+88
 1
 Scan tm
 Index interval set: using tm_asc (a, s, c); intervals=2; touched=4
 2
-6
+72
 
 # A set on the text column is consumed too: an admitted entry steps over its text slot by decoding
 # the terminator.
@@ -224,13 +230,13 @@ EXPLAIN SELECT a, c, id FROM tm WHERE a = 2 AND s IN ('x', 'y') AND c = 7
 0
 Filter
 conjuncts=3
-2
-22
+1
+45
 1
 Scan tm
 Index interval set: using tm_asc (a, s, c); intervals=2; touched=4
-2
-6
+1
+37
 
 # A final text range under a set.
 query ITTII nosort
@@ -239,13 +245,13 @@ EXPLAIN SELECT a, c, id FROM tm WHERE a IN (1, 3) AND s > 'x' AND c = 4
 0
 Filter
 conjuncts=3
-4
-3607
+2
+22600
 1
 Scan tm
 Index interval set: using tm_asc (a, s); intervals=2; touched=4
-400
-803
+538
+18832
 
 # Every variable-width key type after a leading set is stepped over.
 statement ok
@@ -264,9 +270,9 @@ EXPLAIN SELECT id, a, t, c FROM vw WHERE a IN (1, 3) AND c = 7 AND id < 120
 Filter
 conjuncts=3
 1
-43
+171
 1
 Scan vw
 Index interval set: using vw_all; intervals=2; touched=4
 4
-14
+142

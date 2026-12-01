@@ -34,6 +34,12 @@ SELECT id, v FROM rk ORDER BY id
 101
 11
 
+# Filler rows with NULL indexed columns: no predicate below admits them. They make the table large enough
+# that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"). They are dropped
+# again before the next whole-table check.
+statement ok
+INSERT INTO rk SELECT g, NULL FROM generate_series(1001, 1050) g
+
 # The secondary index followed the row to its new key.
 query II nosort
 SELECT id, v FROM rk WHERE v = 11
@@ -90,6 +96,9 @@ INSERT INTO rk VALUES (7, 0), (7, 1) ON CONFLICT (id) DO UPDATE SET id = 70 WHER
 70
 21
 
+statement ok
+DELETE FROM rk WHERE id > 1000
+
 query II nosort
 SELECT id, v FROM rk ORDER BY id
 ----
@@ -131,6 +140,11 @@ b
 109
 a
 1
+
+# Filler rows with NULL indexed columns: no predicate below admits them. They make the table large enough
+# that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO ru SELECT g, NULL, NULL FROM generate_series(1001, 1050) g
 
 # The unique index followed both rows.
 query IT nosort
@@ -338,6 +352,12 @@ INSERT INTO rgi VALUES (1, '{1,2}', '[1,5)'), (2, '{3}', '[10,20)')
 statement ok
 INSERT INTO rgi VALUES (1, '{}', 'empty') ON CONFLICT (id) DO UPDATE SET id = 7
 
+# Filler rows with NULL indexed columns: no predicate below admits them. They make the table large enough
+# that the index bound's point fetches beat a full scan (cost.md §3 "index_fetch"). They are dropped
+# again before the whole-table check.
+statement ok
+INSERT INTO rgi SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
 query I nosort
 SELECT id FROM rgi WHERE tags @> '{2}'::i32[]
 ----
@@ -347,6 +367,9 @@ query I nosort
 SELECT id FROM rgi WHERE r && '[2,3)'::int4range
 ----
 7
+
+statement ok
+DELETE FROM rgi WHERE id > 1000
 
 query I nosort
 SELECT id FROM rgi ORDER BY id

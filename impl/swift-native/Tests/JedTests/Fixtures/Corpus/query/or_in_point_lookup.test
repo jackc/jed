@@ -145,10 +145,16 @@ INSERT INTO s VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 10)
 statement ok
 CREATE INDEX sx ON s (x)
 
+# Filler rows with NULL x: no point probe reaches them. They make the table large enough that the
+# index probes' point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO s SELECT n, NULL FROM generate_series(1001, 1050) AS n
+
 # `x IN (10, 30)` → 2 index probes. Value 10: index leaf (1 page) + two row lookups (rows 1,5: +2) =
 # 3 page, 2 rows. Value 30: index leaf (1) + one row lookup (row 3: +1) = 2 page, 1 row. So 5 page +
-# 3 storage_row_read + `Or(Eq,Eq)` (2 on the x=10 rows, 3 on x=30) = 7 + 3 produced = 18.
-# cost: 18
+# 3 storage_row_read + `Or(Eq,Eq)` (2 on the x=10 rows, 3 on x=30) = 7 + 3 produced + 3 index_fetch
+# (96) = 114.
+# cost: 114
 query I rowsort
 SELECT id FROM s WHERE x IN (10, 30)
 ----
@@ -157,8 +163,9 @@ SELECT id FROM s WHERE x IN (10, 30)
 5
 
 # The OR spelling over the index: `x = 20 OR x = 40` → 2 probes, each index leaf (1) + one row lookup
-# (1) = 2 page, so 4 page + 2 scanned + `Or(Eq,Eq)` (2 for x=20, 3 for x=40) = 5 + 2 produced = 13.
-# cost: 13
+# (1) = 2 page, so 4 page + 2 scanned + `Or(Eq,Eq)` (2 for x=20, 3 for x=40) = 5 + 2 produced + 2
+# index_fetch (64) = 77.
+# cost: 77
 query I rowsort
 SELECT id FROM s WHERE x = 20 OR x = 40
 ----
@@ -174,12 +181,12 @@ EXPLAIN SELECT id FROM s WHERE x IN (10, 30)
 Filter
 conjuncts=1
 2
-13
+77
 1
 Scan s
 Index interval set: using sx; intervals=2; touched=2
 2
-5
+69
 
 # --- Text key set ---
 statement ok

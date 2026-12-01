@@ -35,13 +35,18 @@ INSERT INTO tb VALUES
   (12, ARRAY[('\x' || repeat('00', 129))::bytea]),
   (13, ARRAY[('\x' || repeat('00', 128) || '01')::bytea])
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO tb SELECT g, NULL FROM generate_series(1001, 1060) g
+
 query I nosort
 SELECT id FROM tb WHERE b @> ARRAY['\x61'::bytea] ORDER BY id
 ----
 1
 2
 
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM tb WHERE b @> ARRAY['\x6162'::bytea, '\x61'::bytea] ORDER BY id
 ----
@@ -53,7 +58,7 @@ SELECT id FROM tb WHERE b && ARRAY['\x0000'::bytea, '\xff'::bytea] ORDER BY id
 3
 8
 
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM tb WHERE '\x61'::bytea = ANY(b) ORDER BY id
 ----
@@ -88,7 +93,7 @@ SELECT id FROM tb WHERE b = ARRAY['\x61'::bytea] ORDER BY id
 ----
 2
 
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM tb WHERE b = ARRAY['\x00'::bytea, '\x0000'::bytea, '\x00'::bytea] ORDER BY id
 ----
@@ -99,21 +104,21 @@ SELECT id FROM tb WHERE b @> ARRAY['\x61'::bytea, NULL] ORDER BY id
 ----
 
 # rows 9 and 10 share their first 128 bytes, so one term gathers both and the recheck keeps row 9
-# cost: 536
+# cost: 600
 query I nosort
 SELECT id FROM tb WHERE ('\x' || repeat('6b', 128) || '31')::bytea = ANY(b) ORDER BY id
 ----
 9
 
 # row 11 is exactly 128 bytes and differs from rows 9 and 10 in its last byte: its own term
-# cost: 267
+# cost: 299
 query I nosort
 SELECT id FROM tb WHERE ('\x' || repeat('6b', 127) || '7a')::bytea = ANY(b) ORDER BY id
 ----
 11
 
 # 128 zero bytes escape to 256 bytes and share their term
-# cost: 536
+# cost: 600
 query I nosort
 SELECT id FROM tb WHERE ('\x' || repeat('00', 128) || '01')::bytea = ANY(b) ORDER BY id
 ----
@@ -145,7 +150,7 @@ SELECT id FROM tb WHERE b && ARRAY['\x61'::bytea, '\x'::bytea, '\x6100'::bytea] 
 statement ok
 DROP INDEX tb_b_gin
 
-# cost: 12
+# cost: 72
 statement ok
 CREATE INDEX tb_b_gin ON tb USING gin (b)
 

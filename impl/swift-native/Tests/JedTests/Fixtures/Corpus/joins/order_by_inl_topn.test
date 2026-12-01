@@ -75,8 +75,9 @@ SELECT o.id, i.id FROM o JOIN i ON i.id = o.k WHERE i.v > 20 ORDER BY o.id LIMIT
 5
 
 # Secondary-index INL fanout preserves the eager per-outer index/PK order. Each started bound is
-# gathered completely, so p1 and p2 each cost index page(1) + two table pages + two row reads = 5;
-# p3 is never opened. Outer 4 + bounds 10 + ON 3 + produced 3 = 20.
+# gathered completely, so p1 and p2 each cost index page(1) + two table pages + two row reads = 5
+# plus two index_fetch charges (2 × 32 = 64) = 69; p3 is never opened. Outer 4 + bounds 138 + ON 3 +
+# produced 3 = 148.
 statement ok
 CREATE TABLE p (id i32 PRIMARY KEY)
 
@@ -92,7 +93,12 @@ INSERT INTO p VALUES (1), (2), (3)
 statement ok
 INSERT INTO c VALUES (10, 1), (11, 1), (12, 2), (13, 2), (14, 3)
 
-# cost: 20
+# Filler rows with NULL pref (no p row joins them): they make c large enough that the per-outer index
+# bounds' point fetches beat scanning c (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO c SELECT g, NULL FROM generate_series(1001, 1050) g
+
+# cost: 148
 query II nosort
 SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id LIMIT 3
 ----
@@ -104,8 +110,9 @@ SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id LIMIT 3
 12
 
 # An inner ORDER BY tie-break is still blocking. The eager INL path opens all three bounds, evaluates
-# all five ON pairs, sorts, then emits three rows: outer 4 + inner 13 + ON 5 + produced 3 = 25.
-# cost: 25
+# all five ON pairs, sorts, then emits three rows: outer 4 + inner 13 + five index_fetch (160) + ON 5 +
+# produced 3 = 185.
+# cost: 185
 query II nosort
 SELECT p.id, c.id FROM p JOIN c ON c.pref = p.id ORDER BY p.id, c.id LIMIT 3
 ----

@@ -105,6 +105,11 @@ CREATE TABLE pu (id i32 PRIMARY KEY, code i16 UNIQUE)
 statement ok
 INSERT INTO pu VALUES (1, 10), (2, 20)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO pu SELECT g, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 CREATE TABLE cu (id i32 PRIMARY KEY, code i64 REFERENCES pu (code))
 

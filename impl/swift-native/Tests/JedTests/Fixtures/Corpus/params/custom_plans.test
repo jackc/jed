@@ -63,12 +63,12 @@ EXPLAIN SELECT id FROM items WHERE cat = $1
 Filter
 conjuncts=1
 1
-6
+38
 1
 Scan items
 Index bound: using items_cat; touched=2
 1
-4
+36
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat = 70
@@ -77,21 +77,21 @@ EXPLAIN SELECT id FROM items WHERE cat = 70
 Filter
 conjuncts=1
 1
-6
+38
 1
 Scan items
 Index bound: using items_cat; touched=2
 1
-4
+36
 
 # params: 70
-# cost: 6
+# cost: 38
 query I nosort
 SELECT id FROM items WHERE cat = $1
 ----
 70
 
-# cost: 6
+# cost: 38
 query I nosort
 SELECT id FROM items WHERE cat = 70
 ----
@@ -119,12 +119,12 @@ EXPLAIN SELECT id FROM items WHERE cat > $1
 Filter
 conjuncts=1
 49
-246
+1814
 1
 Scan items
 Index bound: using items_cat; touched=2
 49
-148
+1716
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat > 500
@@ -133,12 +133,12 @@ EXPLAIN SELECT id FROM items WHERE cat > 500
 Filter
 conjuncts=1
 49
-246
+1814
 1
 Scan items
 Index bound: using items_cat; touched=2
 49
-148
+1716
 
 # A NULL key proves no row.
 # params: NULL
@@ -209,12 +209,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY[$1]
 Filter
 conjuncts=1
 1
-9
+41
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['r7']
@@ -223,12 +223,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> ARRAY['r7']
 Filter
 conjuncts=1
 1
-8
+40
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 # params: 'a'
 query ITTII nosort
@@ -267,12 +267,12 @@ EXPLAIN SELECT id FROM items WHERE $1 = ANY(tags)
 Filter
 conjuncts=1
 1
-8
+40
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE 'r7' = ANY(tags)
@@ -281,21 +281,21 @@ EXPLAIN SELECT id FROM items WHERE 'r7' = ANY(tags)
 Filter
 conjuncts=1
 1
-8
+40
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 # params: 'r7'
-# cost: 10
+# cost: 42
 query I nosort
 SELECT id FROM items WHERE $1 = ANY(tags)
 ----
 7
 
-# cost: 10
+# cost: 42
 query I nosort
 SELECT id FROM items WHERE 'r7' = ANY(tags)
 ----
@@ -340,12 +340,12 @@ EXPLAIN SELECT id FROM items WHERE tags @> $1
 Filter
 conjuncts=1
 1
-8
+40
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE tags @> '{r7}'::text[]
@@ -354,21 +354,21 @@ EXPLAIN SELECT id FROM items WHERE tags @> '{r7}'::text[]
 Filter
 conjuncts=1
 1
-8
+40
 1
 Scan items
 GIN bound: using items_tags; touched=2
 1
-6
+38
 
 # params: ARRAY['r7']
-# cost: 8
+# cost: 40
 query I nosort
 SELECT id FROM items WHERE tags @> $1
 ----
 7
 
-# cost: 8
+# cost: 40
 query I nosort
 SELECT id FROM items WHERE tags @> '{r7}'::text[]
 ----
@@ -462,12 +462,12 @@ EXPLAIN SELECT id FROM items WHERE cat = ANY($1)
 Filter
 conjuncts=1
 2
-15
+79
 1
 Scan items
 Index interval set: using items_cat; intervals=1; arrays=1; touched=2
 2
-7
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM items WHERE cat = ANY('{10,20}'::i32[])
@@ -476,22 +476,22 @@ EXPLAIN SELECT id FROM items WHERE cat = ANY('{10,20}'::i32[])
 Filter
 conjuncts=1
 2
-15
+79
 1
 Scan items
 Index interval set: using items_cat; intervals=1; arrays=1; touched=2
 2
-7
+71
 
 # params: ARRAY[10, 20]
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM items WHERE cat = ANY($1) ORDER BY id
 ----
 10
 20
 
-# cost: 15
+# cost: 79
 query I nosort
 SELECT id FROM items WHERE cat = ANY('{10,20}'::i32[]) ORDER BY id
 ----
@@ -539,17 +539,17 @@ EXPLAIN UPDATE items SET tags = NULL WHERE cat = $1
 Update items
 sets=1
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-5
+37
 2
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
+36
 
 query ITTII nosort
 EXPLAIN UPDATE items SET tags = NULL WHERE cat = 70
@@ -558,17 +558,17 @@ EXPLAIN UPDATE items SET tags = NULL WHERE cat = 70
 Update items
 sets=1
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-5
+37
 2
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
+36
 
 # params: 70
 query ITTII nosort
@@ -578,17 +578,17 @@ EXPLAIN DELETE FROM items WHERE cat = $1
 Delete items
 -
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-5
+37
 2
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
+36
 
 query ITTII nosort
 EXPLAIN DELETE FROM items WHERE cat = 70
@@ -597,17 +597,17 @@ EXPLAIN DELETE FROM items WHERE cat = 70
 Delete items
 -
 1
-5
+37
 1
 Filter
 conjuncts=1
 1
-5
+37
 2
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
+36
 
 # params: 70
 query ITTII nosort
@@ -617,12 +617,12 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = $1)
 Delete items
 -
 10
-31
+63
 1
 Filter
 conjuncts=1
 10
-31
+63
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
@@ -636,12 +636,12 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
 Delete items
 -
 10
-31
+63
 1
 Filter
 conjuncts=1
 10
-31
+63
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
@@ -655,28 +655,28 @@ EXPLAIN ANALYZE DELETE FROM items WHERE cat = $1
 ----
 0
 Analyze
-cost=5 rows=1
+cost=37 rows=1
 1
-5
-5
+37
+37
 1
 Delete items
 -
 1
-5
-5
+37
+37
 2
 Filter
 conjuncts=1
 1
-5
-5
+37
+37
 3
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
-4
+36
+36
 
 statement ok
 INSERT INTO items VALUES (70, 70, ARRAY['a', 'r70']) ON CONFLICT (id) DO UPDATE SET cat = 70, tags = ARRAY['a', 'r70']
@@ -686,28 +686,28 @@ EXPLAIN ANALYZE DELETE FROM items WHERE cat = 70
 ----
 0
 Analyze
-cost=5 rows=1
+cost=37 rows=1
 1
-5
-5
+37
+37
 1
 Delete items
 -
 1
-5
-5
+37
+37
 2
 Filter
 conjuncts=1
 1
-5
-5
+37
+37
 3
 Scan items
 Index bound: using items_cat; touched=1
 1
-4
-4
+36
+36
 
 statement ok
 INSERT INTO items VALUES (70, 70, ARRAY['a', 'r70']) ON CONFLICT (id) DO UPDATE SET cat = 70, tags = ARRAY['a', 'r70']
@@ -722,28 +722,28 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = $1
 ----
 0
 Analyze
-cost=6 rows=1
+cost=38 rows=1
 1
-6
-6
+38
+38
 1
 Insert picked
 -
 1
-6
-6
+38
+38
 2
 Filter
 conjuncts=1
 1
-6
-6
+38
+38
 3
 Scan items
 Index bound: using items_cat; touched=2
 1
-4
-4
+36
+36
 
 statement ok
 DELETE FROM picked
@@ -753,28 +753,28 @@ EXPLAIN ANALYZE INSERT INTO picked SELECT id FROM items WHERE cat = 70
 ----
 0
 Analyze
-cost=6 rows=1
+cost=38 rows=1
 1
-6
-6
+38
+38
 1
 Insert picked
 -
 1
-6
-6
+38
+38
 2
 Filter
 conjuncts=1
 1
-6
-6
+38
+38
 3
 Scan items
 Index bound: using items_cat; touched=2
 1
-4
-4
+36
+36
 
 # --- a LIMIT / OFFSET count parameter: the custom plan carries the bound count ----------------------
 

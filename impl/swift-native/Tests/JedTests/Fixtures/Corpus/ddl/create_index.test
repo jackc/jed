@@ -128,10 +128,15 @@ CREATE TABLE r (id i32 PRIMARY KEY, v i32)
 statement ok
 INSERT INTO r VALUES (1, 5), (2, 5), (3, 6)
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO r SELECT g, NULL FROM generate_series(1001, 1050) g
+
 statement ok
 CREATE INDEX r_v ON r (v)
 
-# cost: 9
+# cost: 73
 query I nosort
 SELECT id FROM r WHERE v = 5 ORDER BY id
 ----

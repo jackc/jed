@@ -96,7 +96,8 @@ internal final class ExplainTree {
                 let prefix = try override?.prefix ?? plan.chosenAccess?.estimate(parameters: parameters, context: context).prefix
                     ?? PlanEstimate.ScanPrefix(scanPages: max(0, node.cost - node.rows),
                         minimumScanPages: Int64(plan.store?.tree.height ?? 0), pointFetchPagesPerRow: 0)
-                let perRow = saturatingAdd(1, prefix.pointFetchPagesPerRow)
+                var perRow = saturatingAdd(1, prefix.pointFetchPagesPerRow)
+                if prefix.pointFetchPagesPerRow > 0 { perRow = saturatingAdd(perRow, ScanCost.indexFetchWeight) }
                 node.rows = pulled
                 node.cost = saturatingAdd(QueryEstimate.multiply(pulled, perRow), prefix.pages(pulling: pulled))
             }

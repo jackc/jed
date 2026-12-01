@@ -15,7 +15,7 @@ internal struct CandidateEstimate {
     let rows: Int64
     let cost: Int64
     private let scanned: Int64, pages: Int64, evaluations: Int64, produced: Int64
-    private let ginEntries: Int64?, gistDescents: Int64?
+    private let ginEntries: Int64?, gistDescents: Int64?, indexFetches: Int64?
     /// Per-unit counts, built on demand for the shared estimator vectors.
     var units: [String: Int64] {
         var units: [String: Int64] = [
@@ -24,6 +24,7 @@ internal struct CandidateEstimate {
         ]
         if let ginEntries { units["gin_entry"] = ginEntries }
         if let gistDescents { units["gist_descent"] = gistDescents }
+        if let indexFetches { units["index_fetch"] = indexFetches }
         return units
     }
     let tieKey: String
@@ -43,6 +44,7 @@ internal struct CandidateEstimate {
     private static let producedWeight = weights["row_produced"] ?? 0
     private static let ginWeight = weights["gin_entry"] ?? 0
     private static let gistWeight = weights["gist_descent"] ?? 0
+    private static let fetchWeight = weights["index_fetch"] ?? 0
 
     init(kind: Kind, indexName: String = "", scanRows: Int64, outputRows: Int64,
          accessPages: Int64, tableHeight: Int64, filterNodes: Int64 = 0,
@@ -59,6 +61,9 @@ internal struct CandidateEstimate {
         let work = max(0, accessWork)
         if kind == .gin { total = saturatingAdd(total, QueryEstimate.multiply(work, Self.ginWeight)) }
         if kind == .gist { total = saturatingAdd(total, QueryEstimate.multiply(work, Self.gistWeight)) }
+        // One index_fetch per table row a secondary hit fetches (estimator.md §7).
+        if kind.fetchesTable { total = saturatingAdd(total, QueryEstimate.multiply(scanned, Self.fetchWeight)) }
+        indexFetches = kind.fetchesTable ? scanned : nil
         self.rows = output; cost = total
         self.scanned = scanned; self.pages = pages; self.evaluations = evaluations; self.produced = produced
         ginEntries = kind == .gin ? work : nil; gistDescents = kind == .gist ? work : nil

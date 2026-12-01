@@ -222,6 +222,11 @@ INSERT INTO rki VALUES (1, 100), (2, 200), (3, 100)
 statement ok
 UPDATE rki SET id = 50 WHERE id = 1
 
+# Filler rows with a NULL tag: no predicate below admits them. They make the table large enough that the
+# index bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO rki SELECT g, NULL FROM generate_series(1001, 1050) g
+
 query II nosort
 SELECT id, tag FROM rki WHERE tag = 100 ORDER BY id
 ----

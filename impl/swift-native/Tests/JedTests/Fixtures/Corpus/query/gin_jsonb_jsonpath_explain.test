@@ -16,6 +16,12 @@ CREATE INDEX d_doc_gin ON d USING gin (doc)
 statement ok
 INSERT INTO d SELECT g::i32, jsonb_build_object('k', g % 9, 's', 'v' || (g % 4), 'g' || (g % 5), true) FROM generate_series(1, 200) AS g
 
+# Filler rows with NULL tags/doc: they carry no index terms and no predicate below admits them.
+# They make the table large enough that the GIN bound's point fetches beat a full scan, including
+# under the post-ANALYZE term-frequency estimates (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g::i32, NULL FROM generate_series(1001, 1800) AS g
+
 query ITT nosort
 EXPLAIN (COSTS false) SELECT id FROM d WHERE doc @@ '$.k == 3'
 ----
@@ -100,13 +106,13 @@ EXPLAIN SELECT id FROM d WHERE doc @@ '$.k == 3 && $.s == "v1"'
 0
 Filter
 conjuncts=1
-2
-11
+10
+381
 1
 Scan d
 GIN bound: using d_doc_gin; touched=2
-2
-7
+10
+361
 
 statement ok
 ANALYZE d
@@ -117,13 +123,13 @@ EXPLAIN SELECT id FROM d WHERE doc @@ '$.k == 3 && $.s == "v1"'
 0
 Filter
 conjuncts=1
-6
-141
+1
+137
 1
 Scan d
 GIN bound: using d_doc_gin; touched=2
-6
-129
+1
+135
 
 query ITTII nosort
 EXPLAIN SELECT id FROM d WHERE doc @@ '$.k == 3 || $.k == 4'
@@ -131,10 +137,10 @@ EXPLAIN SELECT id FROM d WHERE doc @@ '$.k == 3 || $.k == 4'
 0
 Filter
 conjuncts=1
-44
-265
+10
+459
 1
 Scan d
 GIN bound: using d_doc_gin; touched=2
-44
-177
+10
+439

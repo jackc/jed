@@ -35,9 +35,14 @@ INSERT INTO iv VALUES
   (9, '{1 day,24:00:00}'),
   (10, '{-1 mon +30 days}')
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO iv SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # = ANY: 1 mon, 30 days and 720:00:00 share one span term, so each spelling finds all three
 # spellings → ids 1, 2, 3, 7
-# cost: 25
+# cost: 153
 query I nosort
 SELECT id FROM iv WHERE '1 mon'::interval = ANY(v) ORDER BY id
 ----
@@ -46,7 +51,7 @@ SELECT id FROM iv WHERE '1 mon'::interval = ANY(v) ORDER BY id
 3
 7
 
-# cost: 25
+# cost: 153
 query I nosort
 SELECT id FROM iv WHERE '30 days'::interval = ANY(v) ORDER BY id
 ----
@@ -55,7 +60,7 @@ SELECT id FROM iv WHERE '30 days'::interval = ANY(v) ORDER BY id
 3
 7
 
-# cost: 25
+# cost: 153
 query I nosort
 SELECT id FROM iv WHERE '720 hours'::interval = ANY(v) ORDER BY id
 ----
@@ -78,14 +83,14 @@ SELECT id, v FROM iv WHERE '43200 minutes'::interval = ANY(v) ORDER BY id
 {"1 mon","30 days"}
 
 # = ANY: -1 mon +30 days has span 0, so it is the zero interval's term → id 10
-# cost: 7
+# cost: 39
 query I nosort
 SELECT id FROM iv WHERE '00:00:00'::interval = ANY(v) ORDER BY id
 ----
 10
 
 # = ANY: a one-microsecond span is its own term → id 8
-# cost: 8
+# cost: 40
 query I nosort
 SELECT id FROM iv WHERE '0.000001 seconds'::interval = ANY(v) ORDER BY id
 ----
@@ -98,7 +103,7 @@ SELECT id FROM iv WHERE NULL::interval = ANY(v) ORDER BY id
 ----
 
 # @> (contains): a span-equal spelling of each query element → ids 1, 2, 3, 7
-# cost: 21
+# cost: 149
 query I nosort
 SELECT id FROM iv WHERE v @> '{30 days}'::interval[] ORDER BY id
 ----
@@ -108,14 +113,14 @@ SELECT id FROM iv WHERE v @> '{30 days}'::interval[] ORDER BY id
 7
 
 # @> with two elements (the two-posting-list intersection): 720 hours and 48 hours → id 1
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM iv WHERE v @> '{720 hours,48 hours}'::interval[] ORDER BY id
 ----
 1
 
 # @> with 1 day spelled as 24 hours: row 9's {1 day,24:00:00} (one term) → id 9
-# cost: 6
+# cost: 38
 query I nosort
 SELECT id FROM iv WHERE v @> '{24 hours}'::interval[] ORDER BY id
 ----
@@ -128,7 +133,7 @@ SELECT id FROM iv WHERE v @> '{2 mon}'::interval[] ORDER BY id
 ----
 
 # && (overlaps): 360 days is 1 year's span, -24 hours is -1 day's → ids 4, 8 (the posting-list union)
-# cost: 12
+# cost: 76
 query I nosort
 SELECT id FROM iv WHERE v && '{360 days,-24 hours}'::interval[] ORDER BY id
 ----
@@ -137,7 +142,7 @@ SELECT id FROM iv WHERE v && '{360 days,-24 hours}'::interval[] ORDER BY id
 
 # = (exact array equality): element-wise interval =, so {30 days} equals the stored {30 days} and
 # {720:00:00} but not the two-element {1 mon,30 days} → ids 2, 3
-# cost: 19
+# cost: 147
 query I nosort
 SELECT id FROM iv WHERE v = '{30 days}'::interval[] ORDER BY id
 ----
@@ -145,7 +150,7 @@ SELECT id FROM iv WHERE v = '{30 days}'::interval[] ORDER BY id
 3
 
 # = in another spelling of row 7, element by element → id 7
-# cost: 18
+# cost: 146
 query I nosort
 SELECT id FROM iv WHERE v = '{720:00:00,1 mon}'::interval[] ORDER BY id
 ----
@@ -153,7 +158,7 @@ SELECT id FROM iv WHERE v = '{720:00:00,1 mon}'::interval[] ORDER BY id
 
 # GIN-bounded DELETE: remove every row holding a span-equal 1 mon → ids 1, 2, 3, 7; the index is
 # maintained (a probe after the delete finds that span in no surviving row)
-# cost: 21
+# cost: 149
 statement ok
 DELETE FROM iv WHERE '30 days'::interval = ANY(v)
 
@@ -163,7 +168,7 @@ SELECT id FROM iv WHERE '1 mon'::interval = ANY(v) ORDER BY id
 ----
 
 query I nosort
-SELECT id FROM iv ORDER BY id
+SELECT id FROM iv WHERE id < 1000 ORDER BY id
 ----
 4
 5
@@ -188,11 +193,16 @@ INSERT INTO jv VALUES
   (5, '{}'),
   (6, NULL)
 
+# Filler rows with NULL arrays: no GIN entries, and no predicate below admits them. They make the
+# table large enough that the GIN bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO jv SELECT g, NULL FROM generate_series(1001, 1060) g
+
 statement ok
 CREATE INDEX jv_w_gin ON jv USING gin (w)
 
 # = ANY: 1 day spelled in hours → ids 1, 2
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM jv WHERE '24 hours'::interval = ANY(w) ORDER BY id
 ----
@@ -200,7 +210,7 @@ SELECT id FROM jv WHERE '24 hours'::interval = ANY(w) ORDER BY id
 2
 
 # = ANY: -2 years is -720 days' span → ids 3, 4
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM jv WHERE '-720 days'::interval = ANY(w) ORDER BY id
 ----
@@ -208,14 +218,14 @@ SELECT id FROM jv WHERE '-720 days'::interval = ANY(w) ORDER BY id
 4
 
 # @> across spellings: {30 days, 86400 seconds} → id 1
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM jv WHERE w @> '{30 days,86400 seconds}'::interval[] ORDER BY id
 ----
 1
 
 # && (overlaps): 1 day (ids 1, 2) or the zero span (row 4's 1 mon -30 days) → ids 1, 2, 4
-# cost: 17
+# cost: 113
 query I nosort
 SELECT id FROM jv WHERE w && '{1 day,0 seconds}'::interval[] ORDER BY id
 ----
@@ -224,7 +234,7 @@ SELECT id FROM jv WHERE w && '{1 day,0 seconds}'::interval[] ORDER BY id
 4
 
 # GIN-bounded UPDATE: rewrite the rows holding a 1-day span; the entry set moves with the new value
-# cost: 9
+# cost: 73
 statement ok
 UPDATE jv SET w = '{3 days}' WHERE w @> '{1440 minutes}'::interval[]
 
@@ -233,7 +243,7 @@ query I nosort
 SELECT id FROM jv WHERE '1 day'::interval = ANY(w) ORDER BY id
 ----
 
-# cost: 13
+# cost: 77
 query I nosort
 SELECT id FROM jv WHERE '72 hours'::interval = ANY(w) ORDER BY id
 ----

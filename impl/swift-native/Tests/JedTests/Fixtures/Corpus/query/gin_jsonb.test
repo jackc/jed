@@ -51,10 +51,15 @@ INSERT INTO d VALUES
   (18, jsonb_build_object('big', (repeat('9', 300) || '1')::decimal)),
   (19, jsonb_build_object('big', (repeat('9', 300) || '2')::decimal))
 
+# Filler rows no predicate below admits: they make the table large enough that the index
+# bound's point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL FROM generate_series(1001, 1060) g
+
 # ---- @> -------------------------------------------------------------------------------------
 
 # a top-level member value: only row 1 has a = 1 (row 3's 1.50 is a different number)
-# cost: 25
+# cost: 121
 query I nosort
 SELECT id FROM d WHERE doc @> '{"a": 1}' ORDER BY id
 ----
@@ -77,7 +82,7 @@ SELECT id FROM d WHERE doc @> '{"tags": ["red"]}' ORDER BY id
 # below the top level a value matches only a value of the same kind: rows 1 and 2 hold an ARRAY
 # under "tags", so only row 12's string matches (an array's "red" is a KEY term, a member value's
 # "red" a STRING term, so the gather already separates them)
-# cost: 9
+# cost: 41
 query I nosort
 SELECT id FROM d WHERE doc @> '{"tags": "red"}' ORDER BY id
 ----
@@ -145,7 +150,7 @@ SELECT id FROM d WHERE '{"b": "x"}' <@ doc ORDER BY id
 1
 
 # a term-less Q falls back to the full scan: {} is contained by every object, [] by every array
-# cost: 52
+# cost: 172
 query I nosort
 SELECT id FROM d WHERE doc @> '{}' ORDER BY id
 ----
@@ -190,7 +195,7 @@ SELECT id FROM d WHERE doc @> jsonb_build_object('big', (repeat('9', 300) || '1'
 # ---- ? / ?| / ?& ----------------------------------------------------------------------------
 
 # a top-level object key (row 5's nested {"a": 1} is not top-level)
-# cost: 29
+# cost: 221
 query I nosort
 SELECT id FROM d WHERE doc ? 'a' ORDER BY id
 ----
@@ -232,7 +237,7 @@ SELECT id FROM d WHERE doc ? (repeat('k', 128) || 'aa') ORDER BY id
 ----
 14
 
-# cost: 43
+# cost: 299
 query I nosort
 SELECT id FROM d WHERE doc ?| '{a,red}' ORDER BY id
 ----
@@ -258,7 +263,7 @@ query I nosort
 SELECT id FROM d WHERE doc ?| '{NULL}' ORDER BY id
 ----
 
-# cost: 21
+# cost: 117
 query I nosort
 SELECT id FROM d WHERE doc ?& '{a,b}' ORDER BY id
 ----
@@ -280,7 +285,7 @@ SELECT id FROM d WHERE doc ?& '{a,missing}' ORDER BY id
 ----
 
 # no non-NULL key: every non-NULL document (the full-scan fallback)
-# cost: 57
+# cost: 177
 query I nosort
 SELECT id FROM d WHERE doc ?& '{}' ORDER BY id
 ----
@@ -355,7 +360,7 @@ SELECT id FROM d WHERE doc ? 'tags' ORDER BY id
 1
 112
 
-# cost: 23
+# cost: 183
 statement ok
 DELETE FROM d WHERE doc ?| '{red,x}'
 
@@ -387,7 +392,7 @@ SELECT id FROM d WHERE doc @> '{}' ORDER BY id
 statement ok
 DROP INDEX d_doc_gin
 
-# cost: 15
+# cost: 75
 statement ok
 CREATE INDEX d_doc_gin ON d USING gin (doc)
 
