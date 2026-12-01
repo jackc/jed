@@ -382,6 +382,42 @@ quirk, unlike `exp`/`pow`). `ln`/`log10` of a **subnormal** are ordinary finite 
 (`ln(1e-320) ≈ -736.8`); a core whose libm reads the exponent field directly pre-normalizes
 the operand (`suites/expr/float_subnormal_log.test`, `float_pow_domain.test`).
 
+**The range traps of `exp` are decided by the operand — in-contract.** The exemption above covers
+the *value* of a transcendental, never whether the call returns a row or an error: that outcome
+is fixed by the exact `e^x` (§3, "a non-zero exact result that rounds to exactly 0"), and for
+`exp` it is a plain comparison on the operand. For a finite `x`:
+
+| operand | outcome |
+|---|---|
+| `x > 709.782712893384` (binary64 `0x40862E42FEFA39EF`) | `22003` overflow — the exact result rounds past the largest finite binary64 |
+| `x < -745.1332191019411` (binary64 `0xC0874910D52D3051`) | `22003` underflow — the exact result is below `2^-1075` and rounds to `0` |
+| anything between, both bounds included | a non-zero finite value (`exp(-745)` is the smallest subnormal, `5e-324`) |
+
+These two doubles are the whole rule, and every core and every CPU architecture must agree on it
+(`suites/expr/float_exp_range.test`, `float_underflow.test`). They are not knife edges: at the
+two doubles on either side of each bound the exact result is at least `1.4e-14` (relative) away
+from the rounding tie, some fifty times the error of any libm in use, so a core that tests its
+libm's result for `0` / `±Infinity` agrees with the table **provided its libm scales correctly
+into the subnormal range and up to the top binade**. A core whose libm does not must take the
+comparison from the table and compute the edge results another way. Go is that core: its
+assembly `math.Exp` returns `0` where the result is `5e-324` across
+`-745.1332191019411 ≤ x < -744.7277…` on arm64 (the subnormal scaling drops the implicit
+mantissa bit; riscv64 and loong64 carry the same assembly), and on amd64 returns `+Infinity` from
+`x = 709.436139303104`, well below the overflow bound (both measured on Go 1.27.4). Left alone,
+the Go core would raise `22003` for `exp(-745)` on arm64 and for `exp(709.5)` on amd64 where the
+other cores return a row. The Go core therefore compares the operand
+against the two bounds and computes the two edge bands (`x > 709`, `x < -708`) as
+`exp(x/2) · exp(x/2)` — the halving is exact, `exp(x/2)` is far inside the normal range, and the
+one multiply rounds once to the result — so it never trusts the library's scaling at either end.
+Only the low bits of the value stay under the `float-transcendental` exemption.
+
+`pow` has no such operand-only test (the boundary is a curve in `(x, y)`, and deciding it exactly
+would take a correctly rounded `pow`), so its overflow/underflow trap is taken on the value the
+core's libm returns. When the exact power lies within libm error of a range boundary, the
+row-or-error outcome can therefore follow the libm: this is the control-flow promotion of the
+exempted value, recorded on the `float-control-flow` ledger entry, and corpus entries stay off
+that edge (`pow(2, -1074)` and `pow(2, -1075)` are exact powers of two, safe in every core).
+
 **Numeric transcendentals have LANDED** ([decimal.md §8](decimal.md)). PostgreSQL also offers
 `sqrt`/`ln`/`exp`/`power(numeric,numeric)`/`log(numeric)`/`log(b, x)` over `numeric` (PG has no
 float two-arg `log`). These must be **byte-identical across cores** (decimal is in-contract, §5 —

@@ -868,14 +868,9 @@ func evalFloatFunc(fn scalarFunc, vals []Value, result scalarType) (Value, error
 		}
 		return Float64Value(math.Sqrt(x)), nil
 	case sfExp:
-		r := math.Exp(x)
-		if isFinite(x) {
-			if math.IsInf(r, 0) {
-				return Value{}, overflowFloatErr(result) // exp(710) overflows → 22003
-			}
-			if r == 0 {
-				return Value{}, underflowFloatErr() // exp(-746) underflows to 0 → 22003 (PG dexp)
-			}
+		r, err := floatExp(x, result)
+		if err != nil {
+			return Value{}, err
 		}
 		return Float64Value(r), nil
 	case sfLn:
@@ -980,6 +975,45 @@ func evalFloatFunc(fn scalarFunc, vals []Value, result scalarType) (Value, error
 	default:
 		panic("BUG: evalFloatFunc on a non-float scalar function")
 	}
+}
+
+// The operands at which exp leaves the binary64 range (float.md §8). The exact e^x rounds past
+// the largest finite binary64 exactly when x > expOverflowAbove, and rounds to zero exactly when
+// x < expUnderflowBelow (the largest binary64 below ln 2^-1075); every operand between them,
+// bounds included, has a non-zero finite result.
+const (
+	expOverflowAbove  = 7.09782712893383973096e+02  // bits 0x40862E42FEFA39EF
+	expUnderflowBelow = -7.45133219101941108420e+02 // bits 0xC0874910D52D3051
+)
+
+// floatExp is exp over binary64 with PostgreSQL's dexp range traps (float.md §8): 22003 overflow
+// and 22003 underflow, DECIDED FROM THE OPERAND so the row-or-error outcome is the same on every
+// CPU architecture. Go's assembly math.Exp cannot be trusted at either end of the range (both
+// measured on go1.27.4): on arm64 its subnormal scaling drops the implicit mantissa bit and returns
+// 0 where the result is the smallest subnormal (-745.1332191019411 ≤ x < -744.7277…, so exp(-745)
+// came out as an underflow; riscv64 and loong64 carry the same assembly), and on amd64 it returns
+// +Inf once round(x·log2 e) reaches 1024 (x ≥ 709.436139303104, so exp(709.5) came out as an
+// overflow). So the two edge bands are computed as exp(x/2)·exp(x/2): the halving is exact,
+// exp(x/2) is deep in the normal range, and the single multiply rounds once to the result (a
+// subnormal included). At the bounds the exact result is ≥ 1.4e-14 (relative) from the rounding
+// tie, far beyond the few-ULP error of that product, so the value is never 0 or ±Inf for an
+// operand the comparison let through. No a·b+c here, so nothing for the compiler to fuse
+// (float.md §5). A non-finite operand propagates: exp(+Inf) = +Inf, exp(-Inf) = 0, NaN.
+func floatExp(x float64, result scalarType) (float64, error) {
+	if !isFinite(x) {
+		return math.Exp(x), nil
+	}
+	if x > expOverflowAbove {
+		return 0, overflowFloatErr(result) // exp(710) → 22003
+	}
+	if x < expUnderflowBelow {
+		return 0, underflowFloatErr() // exp(-746) → 22003 (PG dexp)
+	}
+	if x > 709 || x < -708 {
+		h := math.Exp(x * 0.5)
+		return h * h, nil
+	}
+	return math.Exp(x), nil
 }
 
 // logF64 is math.Log with a subnormal operand pre-normalized: Go's amd64 assembly log reads the

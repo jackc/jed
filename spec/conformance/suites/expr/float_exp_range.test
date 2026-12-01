@@ -1,0 +1,64 @@
+# exp's range traps are decided by the OPERAND (spec/design/float.md §8): for a finite x,
+#   x >  709.782712893384   (binary64 0x40862E42FEFA39EF)  -> 22003 overflow
+#   x < -745.1332191019411  (binary64 0xC0874910D52D3051)  -> 22003 underflow
+#   anything between, both bounds included                  -> a NON-ZERO finite value
+# so a row-or-error outcome never depends on a core's libm or on the CPU architecture. Each bound
+# is pinned by the two adjacent doubles around it. The `R` tag's tolerant compare cannot tell
+# 5e-324 from 0 (its tolerance is relative to max(|a|, |b|, 1)), so the "non-zero" half of the rule
+# is pinned separately by a comparison. The band just inside each bound is where a library's
+# scaling is weakest: Go's arm64 assembly exp returned 0 for -745.1332191019411 <= x < -744.7277,
+# and its amd64 assembly returned +Infinity from x = 709.436139303104 (both measured, Go 1.27.4).
+# requires: query.constant_folding, query.select, query.select_no_from, cast.operator, expr.comparison_value, types.f64, types.f32, error.overflow_trap, resource.cost_metering
+
+# --- the underflow bound -----------------------------------------------------------------
+# the largest double below the bound: the exact result is under 2^-1075 and rounds to 0
+statement error 22003
+SELECT exp(-745.1332191019412::float8)
+
+# the bound itself and the band above it are the smallest subnormal, 5e-324
+# cost: 5
+query RRRR nosort
+SELECT exp(-745.1332191019411::float8), exp(-744.8::float8), exp(-744.5::float8), exp(-708.5::float8)
+----
+5e-324
+5e-324
+5e-324
+2.006132305331306e-308
+
+# ... and not a zero the R compare would let through
+# cost: 7
+query BBB nosort
+SELECT exp(-745.1332191019411::float8) > 0::float8, exp(-745.0::float8) > 0::float8, exp(-744.8::float8) = 5e-324::float8
+----
+true
+true
+true
+
+# --- the overflow bound ------------------------------------------------------------------
+# the smallest double above the bound
+statement error 22003
+SELECT exp(709.7827128933841::float8)
+
+# the bound itself and the band below it are finite
+# cost: 5
+query RRRR nosort
+SELECT exp(709.782712893384::float8), exp(709.5::float8), exp(709.44::float8), exp(709.0::float8)
+----
+1.7976931348622732e+308
+1.3549863193146328e+308
+1.2760780590224528e+308
+8.218407461554972e+307
+
+# --- an f32 operand widens exactly to f64 and takes the same bounds ----------------------------
+# cost: 3
+query RR nosort
+SELECT exp(-745::float4), exp(709.5::float4)
+----
+5e-324
+1.3549863193146328e+308
+
+statement error 22003
+SELECT exp(-746::float4)
+
+statement error 22003
+SELECT exp(710::float4)
