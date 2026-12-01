@@ -245,7 +245,12 @@ import {
   utf8Length,
   valueBytes,
 } from "./memsize.ts";
-import { collectColumnStatisticsSteps, type ColumnStatistics, termEligible } from "./statistics.ts";
+import {
+  collectColumnStatisticsSteps,
+  type ColumnStatistics,
+  type StatisticsValue,
+  termEligible,
+} from "./statistics.ts";
 import {
   andSelectivity,
   addPlanEstimates,
@@ -284,6 +289,7 @@ import {
   SELECTIVITY_MATCH,
   SELECTIVITY_NULL_TEST,
   SELECTIVITY_PAIRED_RANGE,
+  STATISTICS_INTERPOLATION_SCALE,
   STATISTICS_NDV_SCALE_DENOMINATOR,
   STATISTICS_NDV_SCALE_NUMERATOR,
   ACCESS_GIN_CONTAINS,
@@ -31447,9 +31453,105 @@ type CurrentColumnStatistics = {
   ndv: bigint | null;
   averageWidth: bigint | null;
   mcv: { key: Uint8Array; rows: bigint }[];
-  histogram: Uint8Array[];
+  // The bounds share the snapshot's immutable fact, like the MCV keys.
+  histogram: StatisticsValue[];
+  // Whether the column type interpolates within a bucket (statistics.md §6.2).
+  interpolates: boolean;
   completeMcv: boolean;
 };
+
+// A plan-time comparison operand converted to the column's type: its statistics key and the typed
+// value §6.2's within-bucket interpolation measures.
+type StatisticsProbe = { key: Uint8Array; value: Value };
+
+// Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
+function statisticsInterpolates(ty: Type): boolean {
+  return (
+    ty.kind === "scalar" &&
+    (ty.scalar === "i16" ||
+      ty.scalar === "i32" ||
+      ty.scalar === "i64" ||
+      ty.scalar === "date" ||
+      ty.scalar === "timestamp" ||
+      ty.scalar === "timestamptz" ||
+      ty.scalar === "decimal")
+  );
+}
+
+function statisticsPosition(value: Value): bigint | null {
+  switch (value.kind) {
+    case "int":
+      return value.int;
+    case "date":
+      return value.days;
+    case "timestamp":
+    case "timestamptz":
+      return value.micros;
+    default:
+      return null;
+  }
+}
+
+// floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2), or null when the values are
+// not one interpolating family.
+function statisticsBucketOffset(lo: Value, v: Value, hi: Value): bigint | null {
+  const scale = STATISTICS_INTERPOLATION_SCALE;
+  const clamp = (q: bigint): bigint => (q < 0n ? 0n : q > scale ? scale : q);
+  if (lo.kind === "decimal" && v.kind === "decimal" && hi.kind === "decimal") {
+    const offset = v.dec.addUncapped(lo.dec.negate());
+    const width = hi.dec.addUncapped(lo.dec.negate());
+    if (width.isZero() || width.neg || offset.neg) return null;
+    // The exact floor: subtract the remainder, then the division has an integer quotient.
+    const scaled = Decimal.fromBigInt(scale).mulExact(offset);
+    const remainder = scaled.rem(width);
+    const quotient = scaled.addUncapped(remainder.negate()).div(width).toBigIntRound();
+    return quotient === null ? null : clamp(quotient);
+  }
+  const low = statisticsPosition(lo);
+  const probe = statisticsPosition(v);
+  const high = statisticsPosition(hi);
+  if (low === null || probe === null || high === null) return null;
+  const offset = probe - low;
+  const width = high - low;
+  if (width <= 0n || offset < 0n) return null;
+  return clamp((scale * offset) / width);
+}
+
+// The probe's histogram position in units of 1/((bound_count - 1) × S) (statistics.md §6.2): the
+// step ordinal for a type without a numeric distance, interpolated within the bucket otherwise.
+function statisticsHistogramCdf(
+  current: CurrentColumnStatistics,
+  probe: StatisticsProbe,
+  inclusive: boolean,
+): bigint {
+  const scale = STATISTICS_INTERPOLATION_SCALE;
+  const bounds = current.histogram.length;
+  let below = 0;
+  const histogram = current.histogram;
+  while (below < bounds && compareBytes(histogram[below]!.key, probe.key) < 0) below++;
+  let through = below;
+  while (through < bounds && compareBytes(histogram[through]!.key, probe.key) === 0) through++;
+  if (!current.interpolates) return BigInt(inclusive ? through : below) * scale;
+  if (below < through) return BigInt(inclusive ? through - 1 : below) * scale;
+  if (below === 0) return 0n;
+  if (below === bounds) return BigInt(bounds - 1) * scale;
+  const offset = statisticsBucketOffset(histogram[below - 1]!.value, probe.value, histogram[below]!.value) ?? scale;
+  return BigInt(below - 1) * scale + offset;
+}
+
+// The histogram's share of residual across span histogram-position units (statistics.md §6).
+function statisticsHistogramRows(
+  current: CurrentColumnStatistics,
+  residual: bigint,
+  span: bigint,
+): bigint {
+  const rows = statisticsScale(
+    residual,
+    span < 0n ? 0n : span,
+    BigInt(current.histogram.length - 1) * STATISTICS_INTERPOLATION_SCALE,
+  );
+  return rows > residual ? residual : rows;
+}
 
 function statisticsSelectivity(rows: bigint, population: bigint): Selectivity {
   if (rows <= 0n || population <= 0n) return { kind: "zero" };
@@ -31512,7 +31614,8 @@ function currentColumnStatistics(
     ndv,
     averageWidth,
     mcv,
-    histogram: fact.histogram.map((bound) => bound.key),
+    histogram: fact.histogram,
+    interpolates: statisticsInterpolates(rel.table.columns[column]!.type),
     completeMcv:
       !fact.stale &&
       BigInt(fact.sampleRows) === fact.analyzedRows &&
@@ -31614,15 +31717,25 @@ function statisticsValueKey(
   column: number,
   engine: Engine,
 ): Uint8Array | null {
+  return statisticsValueProbe(value, rel, column, engine)?.key ?? null;
+}
+
+function statisticsValueProbe(
+  value: Value,
+  rel: ScopeRel,
+  column: number,
+  engine: Engine,
+): StatisticsProbe | null {
   const declared = rel.table.columns[column]!;
   const keyValue = statisticsKeyValue(value, declared.type);
   if (keyValue === null) return null;
   try {
-    return encodeTypedKey(
+    const key = encodeTypedKey(
       declared.type,
       keyValue,
       engine.estimatorCollation(rel.db, rel.table.name, declared),
     );
+    return { key, value: keyValue };
   } catch {
     return null;
   }
@@ -31634,9 +31747,18 @@ function statisticsLiteralKey(
   column: number,
   engine: Engine,
 ): Uint8Array | null {
+  return statisticsLiteralProbe(literal, rel, column, engine)?.key ?? null;
+}
+
+function statisticsLiteralProbe(
+  literal: RExpr,
+  rel: ScopeRel,
+  column: number,
+  engine: Engine,
+): StatisticsProbe | null {
   const constant = estimatorValue(literal);
   const value = constant === null ? null : statisticsConstantValue(constant);
-  return value === null ? null : statisticsValueKey(value, rel, column, engine);
+  return value === null ? null : statisticsValueProbe(value, rel, column, engine);
 }
 
 // statisticsLiteralRows is the rows a column comparison with a non-NULL plan-time literal admits
@@ -31655,8 +31777,8 @@ function statisticsLiteralRows(
     const blind = statisticsValueBlindRows(current, op, rel, column);
     if (blind !== null) return blind;
   }
-  const key = statisticsLiteralKey(literal, rel, column, engine);
-  if (key !== null) return statisticsComparisonRows(current, op, key);
+  const probe = statisticsLiteralProbe(literal, rel, column, engine);
+  if (probe !== null) return statisticsComparisonRows(current, op, probe);
   if (!param || (op !== "eq" && op !== "ne") || current.ndv === null) return null;
   const equality = statisticsScale(current.nonnullRows, 1n, current.ndv < 1n ? 1n : current.ndv);
   return op === "ne" ? current.nonnullRows - equality : equality;
@@ -31749,9 +31871,10 @@ function statisticsKeySatisfies(order: number, op: BinaryOp): boolean {
 
 function statisticsLessRows(
   current: CurrentColumnStatistics,
-  key: Uint8Array,
+  probe: StatisticsProbe,
   inclusive: boolean,
 ): bigint {
+  const key = probe.key;
   const op: BinaryOp = inclusive ? "le" : "lt";
   let mcvRows = 0n;
   let allMcvRows = 0n;
@@ -31764,19 +31887,11 @@ function statisticsLessRows(
   const residual = current.nonnullRows - allMcvRows;
   let histogramRows: bigint;
   if (current.histogram.length >= 2) {
-    let ordinal = 0;
-    while (
-      ordinal < current.histogram.length &&
-      (compareBytes(current.histogram[ordinal]!, key) < 0 ||
-        (inclusive && compareBytes(current.histogram[ordinal]!, key) === 0))
-    )
-      ordinal++;
-    histogramRows = statisticsScale(
+    histogramRows = statisticsHistogramRows(
+      current,
       residual,
-      BigInt(ordinal),
-      BigInt(current.histogram.length - 1),
+      statisticsHistogramCdf(current, probe, inclusive),
     );
-    if (histogramRows > residual) histogramRows = residual;
   } else {
     histogramRows = statisticsScale(
       residual,
@@ -31791,21 +31906,21 @@ function statisticsLessRows(
 function statisticsComparisonRows(
   current: CurrentColumnStatistics,
   op: BinaryOp,
-  key: Uint8Array,
+  probe: StatisticsProbe,
 ): bigint {
   switch (op) {
     case "eq":
-      return statisticsEqualityRows(current, key);
+      return statisticsEqualityRows(current, probe.key);
     case "ne":
-      return current.nonnullRows - statisticsEqualityRows(current, key);
+      return current.nonnullRows - statisticsEqualityRows(current, probe.key);
     case "lt":
-      return statisticsLessRows(current, key, false);
+      return statisticsLessRows(current, probe, false);
     case "le":
-      return statisticsLessRows(current, key, true);
+      return statisticsLessRows(current, probe, true);
     case "gt":
-      return current.nonnullRows - statisticsLessRows(current, key, true);
+      return current.nonnullRows - statisticsLessRows(current, probe, true);
     case "ge":
-      return current.nonnullRows - statisticsLessRows(current, key, false);
+      return current.nonnullRows - statisticsLessRows(current, probe, false);
     default:
       return 0n;
   }
@@ -31825,9 +31940,9 @@ function statisticsBoundSourceSelectivity(
     const blind = statisticsValueBlindRows(current, op, rel, column);
     if (blind !== null) return statisticsSelectivity(blind, current.rows);
   }
-  const key = statisticsLiteralKey(source, rel, column, engine);
-  if (key !== null)
-    return statisticsSelectivity(statisticsComparisonRows(current, op, key), current.rows);
+  const probe = statisticsLiteralProbe(source, rel, column, engine);
+  if (probe !== null)
+    return statisticsSelectivity(statisticsComparisonRows(current, op, probe), current.rows);
   // An unbound parameter or a runtime outer/sibling column: the generic estimate.
   if (source.kind === "param" || source.kind === "column" || source.kind === "outerColumn") {
     if (op !== "eq" || current.ndv === null) return null;
@@ -31858,9 +31973,11 @@ function statisticsBoundTermsSelectivity(
       : statisticsBoundSourceSelectivity(rel, column, term.op, term.src, engine);
   }
   const current = currentColumnStatistics(engine, rel, column);
-  const lowerKey = statisticsLiteralKey(lower.src, rel, column, engine);
-  const upperKey = statisticsLiteralKey(upper.src, rel, column, engine);
-  if (current === null || lowerKey === null || upperKey === null) return null;
+  const lowerProbe = statisticsLiteralProbe(lower.src, rel, column, engine);
+  const upperProbe = statisticsLiteralProbe(upper.src, rel, column, engine);
+  if (current === null || lowerProbe === null || upperProbe === null) return null;
+  const lowerKey = lowerProbe.key;
+  const upperKey = upperProbe.key;
   let mcvRows = 0n;
   let allMcvRows = 0n;
   for (const entry of current.mcv) {
@@ -31875,26 +31992,10 @@ function statisticsBoundTermsSelectivity(
   const residual = current.nonnullRows - allMcvRows;
   let histogramRows: bigint;
   if (current.histogram.length >= 2) {
-    let lowerOrdinal = 0;
-    while (
-      lowerOrdinal < current.histogram.length &&
-      (compareBytes(current.histogram[lowerOrdinal]!, lowerKey) < 0 ||
-        (lower.op === "gt" && compareBytes(current.histogram[lowerOrdinal]!, lowerKey) === 0))
-    )
-      lowerOrdinal++;
-    let upperOrdinal = 0;
-    while (
-      upperOrdinal < current.histogram.length &&
-      (compareBytes(current.histogram[upperOrdinal]!, upperKey) < 0 ||
-        (upper.op === "le" && compareBytes(current.histogram[upperOrdinal]!, upperKey) === 0))
-    )
-      upperOrdinal++;
-    histogramRows = statisticsScale(
-      residual,
-      BigInt(Math.max(0, upperOrdinal - lowerOrdinal)),
-      BigInt(current.histogram.length - 1),
-    );
-    if (histogramRows > residual) histogramRows = residual;
+    const span =
+      statisticsHistogramCdf(current, upperProbe, upper.op === "le") -
+      statisticsHistogramCdf(current, lowerProbe, lower.op === "gt");
+    histogramRows = statisticsHistogramRows(current, residual, span);
   } else {
     histogramRows = statisticsScale(
       residual,
@@ -32456,10 +32557,12 @@ function statisticsPairedRangeSelectivity(
   const upper = lower === a ? b : a;
   if ((lower.op !== "gt" && lower.op !== "ge") || (upper.op !== "lt" && upper.op !== "le"))
     return null;
-  const lowerKey = statisticsLiteralKey(lower.literal, rel, a.column, engine);
-  const upperKey = statisticsLiteralKey(upper.literal, rel, a.column, engine);
+  const lowerProbe = statisticsLiteralProbe(lower.literal, rel, a.column, engine);
+  const upperProbe = statisticsLiteralProbe(upper.literal, rel, a.column, engine);
   const current = currentColumnStatistics(engine, rel, a.column);
-  if (lowerKey === null || upperKey === null || current === null) return null;
+  if (lowerProbe === null || upperProbe === null || current === null) return null;
+  const lowerKey = lowerProbe.key;
+  const upperKey = upperProbe.key;
   let mcvRows = 0n;
   let allMcvRows = 0n;
   for (const entry of current.mcv) {
@@ -32474,26 +32577,10 @@ function statisticsPairedRangeSelectivity(
   const residual = current.nonnullRows - allMcvRows;
   let histogramRows: bigint;
   if (current.histogram.length >= 2) {
-    let lowerOrdinal = 0;
-    while (
-      lowerOrdinal < current.histogram.length &&
-      (compareBytes(current.histogram[lowerOrdinal]!, lowerKey) < 0 ||
-        (lower.op === "gt" && compareBytes(current.histogram[lowerOrdinal]!, lowerKey) === 0))
-    )
-      lowerOrdinal++;
-    let upperOrdinal = 0;
-    while (
-      upperOrdinal < current.histogram.length &&
-      (compareBytes(current.histogram[upperOrdinal]!, upperKey) < 0 ||
-        (upper.op === "le" && compareBytes(current.histogram[upperOrdinal]!, upperKey) === 0))
-    )
-      upperOrdinal++;
-    histogramRows = statisticsScale(
-      residual,
-      BigInt(Math.max(0, upperOrdinal - lowerOrdinal)),
-      BigInt(current.histogram.length - 1),
-    );
-    if (histogramRows > residual) histogramRows = residual;
+    const span =
+      statisticsHistogramCdf(current, upperProbe, upper.op === "le") -
+      statisticsHistogramCdf(current, lowerProbe, lower.op === "gt");
+    histogramRows = statisticsHistogramRows(current, residual, span);
   } else {
     histogramRows = statisticsScale(
       residual,

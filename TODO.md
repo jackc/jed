@@ -194,8 +194,10 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     key there. _(size: S)_
   - [ ] _follow-on:_ statistics quality — pattern selectivity, extended/multi-column correlation,
     configurable targets, MCV-aware join skew, automatic analyze, distribution facts for
-    composite/array/json/jsonb, GIN term statistics for `<@`, and an element-count
-    histogram (PostgreSQL's `elem_count_histogram`) for array `=`.
+    composite/array/json/jsonb, GIN term statistics for `<@`, an element-count
+    histogram (PostgreSQL's `elem_count_histogram`) for array `=`, and within-bucket histogram
+    interpolation for `f32`/`f64` and `interval` (integers, dates, timestamps, and decimals
+    interpolate; [statistics.md §6.2](spec/design/statistics.md)).
   - [ ] _follow-on:_ broader physical search — costed outer/barrier shapes, bushy trees, parallel
     plan search, or adaptive runtime re-planning; each requires a bounded deterministic contract.
   - [ ] _follow-on:_ price PK point descents like secondary-index fetches. `index_fetch`

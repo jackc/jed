@@ -20,6 +20,7 @@ const (
 	statisticsKMVHashes                 = 4096
 	statisticsMCVEntries                = 100
 	statisticsHistogramBounds           = 101
+	statisticsInterpolationScale        = 1000000
 	statisticsMaxValueBytes             = 128
 	statisticsNDVScaleNumerator         = 1
 	statisticsNDVScaleDenominator       = 10

@@ -2,7 +2,7 @@
 # cardinality (spec/design/statistics.md §§5–6). Low-cardinality NDV stays fixed; key-like NDV scales
 # proportionally to the current non-NULL population. These deterministic integer estimates and plan
 # choices are jed-owned and cross-core checked.
-# requires: harness.params, maintenance.analyze, introspect.statistics, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.distinct, query.join_inner, query.table_alias, query.qualified_column, query.explain, query.order_by, expr.arithmetic, expr.between, cast.explicit, types.i32, types.i64, resource.cost_metering
+# requires: harness.params, maintenance.analyze, introspect.statistics, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.set_returning, query.where_eq, query.comparison_order, query.aggregates, query.group_by, query.distinct, query.join_inner, query.table_alias, query.qualified_column, query.explain, query.order_by, expr.arithmetic, expr.between, cast.explicit, types.i32, types.i64, types.text, types.decimal, types.date, types.timestamp, types.interval, expr.date_arithmetic, expr.timestamp_arithmetic, expr.interval_arithmetic, resource.cost_metering
 
 # --- fixed versus proportional NDV under retained stale facts -----------------------------------
 
@@ -174,8 +174,9 @@ FROM jed_statistics WHERE table_name = 'p9_histogram'
 0
 101
 
-# Step-CDF one-sided and paired-range estimates use the stored 101 bounds without within-bucket
-# interpolation. The paired form is evaluated once rather than multiplying two inequalities.
+# One-sided and paired-range estimates read the stored 101 bounds. 52 is itself a bound, so `< 52`
+# stops before it (statistics.md §6.2); 26 and 76 fall inside buckets and interpolate. The paired
+# form is evaluated once rather than multiplying two inequalities.
 query ITTII nosort
 EXPLAIN SELECT id FROM p9_histogram WHERE v < 52
 ----
@@ -196,13 +197,289 @@ EXPLAIN SELECT id FROM p9_histogram WHERE v BETWEEN 26 AND 76
 0
 Filter
 conjuncts=2
-53
-462
+51
+460
 1
 Scan p9_histogram
 Full scan; touched=2
 102
 103
+
+# --- within-bucket interpolation (statistics.md §6.2) ---------------------------------------------
+
+# An orders-shaped table: 100,000 rows over customer ids 1..10,000, each id exactly ten times. Every
+# bucket of the bounded sample's histogram spans about 100 ids, so a step CDF estimated any range
+# inside one bucket at zero rows and placed a one-sided bound at its bucket's upper edge. Integer
+# columns interpolate within the bucket instead; each estimate is commented with its true count.
+
+statement ok
+CREATE TABLE p9_orders (id i32 PRIMARY KEY, customer_id i32)
+
+statement ok
+INSERT INTO p9_orders
+SELECT CAST(g AS i32), CAST((g * 7919) % 10000 + 1 AS i32)
+FROM generate_series(1, 100000) AS g
+
+statement ok
+CREATE INDEX p9_orders_customer ON p9_orders (customer_id)
+
+statement ok
+ANALYZE p9_orders (customer_id)
+
+query IIIII nosort
+SELECT analyzed_rows, distinct_count, sample_rows, mcv_count, histogram_count
+FROM jed_statistics WHERE table_name = 'p9_orders'
+----
+100000
+10172
+30000
+100
+101
+
+# 1,010 rows match (the step CDF: 1,000).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id BETWEEN 4000 AND 4100
+----
+0
+Filter
+conjuncts=2
+992
+38690
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+992
+34722
+
+# 60 rows match; the step CDF estimated zero.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id BETWEEN 4000 AND 4005
+----
+0
+Filter
+conjuncts=2
+49
+1913
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+49
+1717
+
+# 1,010 rows match (the step CDF: 975).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id >= 9900
+----
+0
+Filter
+conjuncts=1
+1004
+37150
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+1004
+35142
+
+# 50 rows match, all inside the last bucket; the step CDF estimated zero.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id > 9995
+----
+0
+Filter
+conjuncts=1
+50
+1852
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+50
+1752
+
+# 1,000 rows match; the step CDF placed the bound at its bucket's upper edge (2,040).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id <= 100
+----
+0
+Filter
+conjuncts=1
+1094
+40480
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+1094
+38292
+
+# 490 rows match, inside the first bucket (the step CDF: 1,040).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id < 50
+----
+0
+Filter
+conjuncts=1
+562
+20796
+1
+Scan p9_orders
+Index bound: using p9_orders_customer; touched=2
+562
+19672
+
+# 49,990 rows match (the step CDF: 50,953): the wide range keeps the full scan.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_orders WHERE customer_id < 5000
+----
+0
+Filter
+conjuncts=1
+50068
+250120
+1
+Scan p9_orders
+Full scan; touched=2
+100000
+100052
+
+# date, timestamp and decimal interpolate by their exact numeric distance; text has none and keeps
+# the step CDF. Each column holds 1,000 distinct values, so a complete-population bucket spans ten.
+
+statement ok
+CREATE TABLE p9_kinds (id i32 PRIMARY KEY, d date, ts timestamp, n decimal, t text)
+
+statement ok
+INSERT INTO p9_kinds
+SELECT CAST(g AS i32), DATE '2026-01-01' + CAST(g AS i32),
+       TIMESTAMP '2026-01-01 00:00:00' + g * INTERVAL '1 hour', CAST(g AS decimal) / 100,
+       CAST(g + 10000 AS text)
+FROM generate_series(1, 1000) AS g
+
+statement ok
+ANALYZE p9_kinds
+
+# 4 rows match (the step CDF: 0).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_kinds WHERE d BETWEEN DATE '2027-05-01' AND DATE '2027-05-04'
+----
+0
+Filter
+conjuncts=2
+3
+4009
+1
+Scan p9_kinds
+Full scan; touched=2
+1000
+1006
+
+# 4 rows match (the step CDF: 10).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_kinds
+WHERE ts >= TIMESTAMP '2026-02-11 03:30:00' AND ts < TIMESTAMP '2026-02-11 08:00:00'
+----
+0
+Filter
+conjuncts=2
+5
+4011
+1
+Scan p9_kinds
+Full scan; touched=2
+1000
+1006
+
+# 3 rows match (the step CDF: 0); the decimal quotient is an exact floor.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_kinds WHERE n BETWEEN 5.005 AND 5.035
+----
+0
+Filter
+conjuncts=2
+3
+4009
+1
+Scan p9_kinds
+Full scan; touched=2
+1000
+1006
+
+# 5 rows match (the step CDF: 10).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_kinds WHERE n < 0.055
+----
+0
+Filter
+conjuncts=1
+5
+2011
+1
+Scan p9_kinds
+Full scan; touched=2
+1000
+1006
+
+# 3 rows match, but text has no numeric distance: the step CDF still estimates zero.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_kinds WHERE t BETWEEN '10502' AND '10504'
+----
+0
+Filter
+conjuncts=2
+0
+4006
+1
+Scan p9_kinds
+Full scan; touched=2
+1000
+1006
+
+# The ±infinity sentinels are a timestamp's extreme i64 values, so a bucket ending at one spans
+# nearly 2^64 microseconds and needs the 128-bit product. A finite probe in that bucket sits near its
+# finite end.
+
+statement ok
+CREATE TABLE p9_infinite (id i32 PRIMARY KEY, ts timestamp)
+
+statement ok
+INSERT INTO p9_infinite
+SELECT CAST(g AS i32),
+       CASE WHEN g = 0 THEN TIMESTAMP '-infinity'
+            WHEN g = 1001 THEN TIMESTAMP 'infinity'
+            ELSE TIMESTAMP '2026-01-01 00:00:00' + g * INTERVAL '1 hour' END
+FROM generate_series(0, 1001) AS g
+
+statement ok
+ANALYZE p9_infinite
+
+# 5 rows match, in the last bucket, which ends at infinity (the step CDF: 0).
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_infinite WHERE ts > TIMESTAMP '2026-02-11 12:30:00'
+----
+0
+Filter
+conjuncts=1
+10
+2017
+1
+Scan p9_infinite
+Full scan; touched=2
+1002
+1005
+
+# 4 rows match, in the first bucket, which starts at -infinity: the probe sits at its upper end.
+query ITTII nosort
+EXPLAIN SELECT id FROM p9_infinite WHERE ts < TIMESTAMP '2026-01-01 03:30:00'
+----
+0
+Filter
+conjuncts=1
+11
+2018
+1
+Scan p9_infinite
+Full scan; touched=2
+1002
+1005
 
 # --- bounded sample and KMV cap ----------------------------------------------------------------
 

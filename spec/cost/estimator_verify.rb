@@ -71,6 +71,7 @@ def main
   expect_equal(data, "statistics_kmv_hashes", 4_096)
   expect_equal(data, "statistics_mcv_entries", 100)
   expect_equal(data, "statistics_histogram_bounds", 101)
+  expect_equal(data, "statistics_interpolation_scale", 1_000_000)
   expect_equal(data, "statistics_max_value_bytes", 128)
   expect_equal(data, "statistics_ndv_scale_numerator", 1)
   expect_equal(data, "statistics_ndv_scale_denominator", 10)

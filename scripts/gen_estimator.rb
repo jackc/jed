@@ -62,6 +62,7 @@ def rust_file(data, units)
     pub const STATISTICS_KMV_HASHES: usize = #{data.fetch('statistics_kmv_hashes')};
     pub const STATISTICS_MCV_ENTRIES: usize = #{data.fetch('statistics_mcv_entries')};
     pub const STATISTICS_HISTOGRAM_BOUNDS: usize = #{data.fetch('statistics_histogram_bounds')};
+    pub const STATISTICS_INTERPOLATION_SCALE: i64 = #{data.fetch('statistics_interpolation_scale')};
     pub const STATISTICS_MAX_VALUE_BYTES: usize = #{data.fetch('statistics_max_value_bytes')};
     pub const STATISTICS_NDV_SCALE_NUMERATOR: i64 = #{data.fetch('statistics_ndv_scale_numerator')};
     pub const STATISTICS_NDV_SCALE_DENOMINATOR: i64 = #{data.fetch('statistics_ndv_scale_denominator')};
@@ -124,6 +125,7 @@ def go_file(data, units)
     \tstatisticsKMVHashes           = #{data.fetch('statistics_kmv_hashes')}
     \tstatisticsMCVEntries          = #{data.fetch('statistics_mcv_entries')}
     \tstatisticsHistogramBounds     = #{data.fetch('statistics_histogram_bounds')}
+    \tstatisticsInterpolationScale  = #{data.fetch('statistics_interpolation_scale')}
     \tstatisticsMaxValueBytes       = #{data.fetch('statistics_max_value_bytes')}
     \tstatisticsNDVScaleNumerator   = #{data.fetch('statistics_ndv_scale_numerator')}
     \tstatisticsNDVScaleDenominator = #{data.fetch('statistics_ndv_scale_denominator')}
@@ -185,6 +187,7 @@ def ts_file(data, units)
     export const STATISTICS_KMV_HASHES = #{data.fetch('statistics_kmv_hashes')};
     export const STATISTICS_MCV_ENTRIES = #{data.fetch('statistics_mcv_entries')};
     export const STATISTICS_HISTOGRAM_BOUNDS = #{data.fetch('statistics_histogram_bounds')};
+    export const STATISTICS_INTERPOLATION_SCALE = #{data.fetch('statistics_interpolation_scale')}n;
     export const STATISTICS_MAX_VALUE_BYTES = #{data.fetch('statistics_max_value_bytes')};
     export const STATISTICS_NDV_SCALE_NUMERATOR = #{data.fetch('statistics_ndv_scale_numerator')}n;
     export const STATISTICS_NDV_SCALE_DENOMINATOR = #{data.fetch('statistics_ndv_scale_denominator')}n;

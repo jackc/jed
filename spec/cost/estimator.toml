@@ -43,6 +43,9 @@ statistics_sample_rows = 30000
 statistics_kmv_hashes = 4096
 statistics_mcv_entries = 100
 statistics_histogram_bounds = 101
+# Within-bucket histogram interpolation (statistics.md §6.2): a probe's position inside a bucket is
+# an exact floor in units of 1/S of that bucket, for the types with a numeric distance.
+statistics_interpolation_scale = 1000000
 statistics_max_value_bytes = 128
 statistics_ndv_scale_numerator = 1
 statistics_ndv_scale_denominator = 10

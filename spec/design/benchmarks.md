@@ -1109,6 +1109,26 @@ removes, with variable weights so merges overflow and split back, plus interleav
 misses. `remove_reuses_only_unique_dirty_paths` proves the alias guard and the clean-node guard by
 node identity. The same transient for Go and TypeScript is a separate follow-on in TODO.md.
 
+**Within-bucket histogram interpolation (2026-12-01).** [statistics.md §6.2](statistics.md) places
+an integer, date, timestamp, or decimal range bound inside its histogram bucket instead of at the
+bucket's edge. Two alternating base/after rounds (base `cf4f1018a`) over the `statistics_*` and
+`custom_plan_*` lanes on all three native harnesses agreed on every checksum. Those lanes are
+equality and GIN predicates, which interpolation does not touch; they stayed within round-to-round
+spread. The new lane `statistics_range_interpolated` is a range whose estimate moves across the
+full-scan/index boundary: `k < 520` matches 5,190 of 100,000 rows; the step CDF estimated about
+5,900 and chose the full scan, while interpolation estimates about 5,260 and chooses the secondary
+index (p50 ms, both rounds):
+
+| Core | base (full scan) | after (index) |
+|---|---:|---:|
+| Rust | 3.79 / 3.62 | 2.21 / 2.24 |
+| TypeScript | 9.00 / 9.21 | 5.23 / 5.32 |
+| Go | 2.39 / 2.47 | 3.11 / 3.19 |
+
+The estimate is right in every core; the plan it buys is not uniformly faster. Go's full scan is the
+fastest of the three, so at 5% selectivity its index plan loses about 30%. That is a cost-model
+calibration question for the index-fetch unit, not an estimate error. Linux x86-64, Node 26.10.0.
+
 ## 1. Purpose and non-goals
 
 The benchmark suite answers two questions, continuously:

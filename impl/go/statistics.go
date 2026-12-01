@@ -7,6 +7,7 @@ import (
 	"container/heap"
 	"math"
 	"math/big"
+	"math/bits"
 	"sort"
 )
 
@@ -138,8 +139,120 @@ type currentColumnStatistics struct {
 	ndv                         *int64
 	averageWidth                *int64
 	mcv                         []currentStatisticsMCV
-	histogram                   [][]byte
-	completeMCV                 bool
+	// histogram shares the snapshot's immutable fact, like the MCV keys.
+	histogram []statisticsValue
+	// interpolates reports whether the column type interpolates within a bucket (statistics.md §6.2).
+	interpolates bool
+	completeMCV  bool
+}
+
+// statisticsProbe is a plan-time comparison operand converted to the column's type: its statistics
+// key and the typed value §6.2's within-bucket interpolation measures.
+type statisticsProbe struct {
+	key   []byte
+	value Value
+}
+
+// statisticsInterpolates reports whether a column type has the numeric distance statistics.md §6.2
+// interpolates over.
+func statisticsInterpolates(ty dataType) bool {
+	scalar, ok := ty.AsScalar()
+	if !ok {
+		return false
+	}
+	switch scalar {
+	case scalarInt16, scalarInt32, scalarInt64, scalarDate, scalarTimestamp, scalarTimestamptz, scalarDecimal:
+		return true
+	}
+	return false
+}
+
+// statisticsBucketOffset is floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2),
+// or false when the values are not one interpolating family.
+func statisticsBucketOffset(lo, v, hi Value) (int64, bool) {
+	scale := int64(statisticsInterpolationScale)
+	if lo.kind == ValDecimal && v.kind == ValDecimal && hi.kind == ValDecimal {
+		low := *lo.decimal()
+		offset := v.decimal().sub(low)
+		width := hi.decimal().sub(low)
+		if width.IsZero() || width.neg || offset.neg {
+			return 0, false
+		}
+		// The exact floor: subtract the remainder, then the division has an integer quotient.
+		scaled := decimalFromInt64(scale).mulExact(offset)
+		remainder, err := scaled.rem(width)
+		if err != nil {
+			return 0, false
+		}
+		quotient, err := scaled.sub(remainder).div(width)
+		if err != nil {
+			return 0, false
+		}
+		q, ok := quotient.toInt64Round()
+		if !ok {
+			return 0, false
+		}
+		return min(max(q, 0), scale), true
+	}
+	position := func(value Value) bool {
+		switch value.kind {
+		case ValInt, ValDate, ValTimestamp, ValTimestamptz:
+			return true
+		}
+		return false
+	}
+	if !position(lo) || !position(v) || !position(hi) {
+		return 0, false
+	}
+	if hi.num <= lo.num || v.num < lo.num || v.num >= hi.num {
+		return 0, false
+	}
+	// lo <= v < hi, so both differences fit a uint64 and the 128-bit product's quotient is below S.
+	offset := uint64(v.num) - uint64(lo.num)
+	width := uint64(hi.num) - uint64(lo.num)
+	high, low := bits.Mul64(offset, uint64(scale))
+	q, _ := bits.Div64(high, low, width)
+	return int64(q), true
+}
+
+// statisticsHistogramCDF is the probe's histogram position in units of 1/((bound_count - 1) × S)
+// (statistics.md §6.2): the step ordinal for a type without a numeric distance, interpolated within
+// the bucket otherwise.
+func statisticsHistogramCDF(current *currentColumnStatistics, probe statisticsProbe, inclusive bool) int64 {
+	scale := int64(statisticsInterpolationScale)
+	bounds := len(current.histogram)
+	below := sort.Search(bounds, func(i int) bool { return bytes.Compare(current.histogram[i].Key, probe.key) >= 0 })
+	through := sort.Search(bounds, func(i int) bool { return bytes.Compare(current.histogram[i].Key, probe.key) > 0 })
+	if !current.interpolates {
+		if inclusive {
+			return int64(through) * scale
+		}
+		return int64(below) * scale
+	}
+	if below < through {
+		if inclusive {
+			return int64(through-1) * scale
+		}
+		return int64(below) * scale
+	}
+	if below == 0 {
+		return 0
+	}
+	if below == bounds {
+		return int64(bounds-1) * scale
+	}
+	offset, ok := statisticsBucketOffset(current.histogram[below-1].Value, probe.value, current.histogram[below].Value)
+	if !ok {
+		offset = scale
+	}
+	return int64(below-1)*scale + offset
+}
+
+// statisticsHistogramRows is the histogram's share of residual across span histogram-position units
+// (statistics.md §6).
+func statisticsHistogramRows(current *currentColumnStatistics, residual, span int64) int64 {
+	rows := statisticsScale(residual, max(span, 0), int64(len(current.histogram)-1)*statisticsInterpolationScale)
+	return min(rows, residual)
 }
 
 type currentStatisticsMCV struct {
@@ -225,13 +338,10 @@ func (db *engine) currentColumnStatistics(rel scopeRel, column int) *currentColu
 		mcv = append(mcv, currentStatisticsMCV{key: entry.Value.Key, rows: scaled})
 		sampledMCVRows += uint64(entry.Frequency)
 	}
-	histogram := make([][]byte, len(fact.Histogram))
-	for i := range fact.Histogram {
-		histogram[i] = fact.Histogram[i].Key
-	}
 	return &currentColumnStatistics{
 		rows: rows, nullRows: nullRows, nonnullRows: nonnullRows, ndv: ndv,
-		averageWidth: averageWidth, mcv: mcv, histogram: histogram,
+		averageWidth: averageWidth, mcv: mcv, histogram: fact.Histogram,
+		interpolates: statisticsInterpolates(rel.table.Columns[column].Type),
 		completeMCV: !fact.Stale && int64(fact.SampleRows) == fact.AnalyzedRows &&
 			sampledMCVRows == uint64(fact.SampleNonNullRows),
 	}
@@ -468,29 +578,39 @@ func statisticsComparison(expr *rExpr, rel scopeRel) (int, binaryOp, *rExpr, boo
 }
 
 func (db *engine) statisticsValueKey(value Value, rel scopeRel, column int) ([]byte, bool) {
+	probe, ok := db.statisticsValueProbe(value, rel, column)
+	return probe.key, ok
+}
+
+func (db *engine) statisticsValueProbe(value Value, rel scopeRel, column int) (statisticsProbe, bool) {
 	declared := rel.table.Columns[column]
 	value, ok := statisticsKeyValue(value, declared.Type)
 	if !ok {
-		return nil, false
+		return statisticsProbe{}, false
 	}
 	var coll *compiledCollation
 	if declared.Collation != "" {
 		coll = db.relationSnap(rel.db, rel.table.Name).resolveCollation(declared.Collation)
 	}
 	key, err := encodeTypedKey(declared.Type, value, coll)
-	return key, err == nil
+	return statisticsProbe{key: key, value: value}, err == nil
 }
 
 func (db *engine) statisticsLiteralKey(literal *rExpr, rel scopeRel, column int) ([]byte, bool) {
+	probe, ok := db.statisticsLiteralProbe(literal, rel, column)
+	return probe.key, ok
+}
+
+func (db *engine) statisticsLiteralProbe(literal *rExpr, rel scopeRel, column int) (statisticsProbe, bool) {
 	c := estimatorValue(literal)
 	if c == nil {
-		return nil, false
+		return statisticsProbe{}, false
 	}
 	value, err := rExprConstToValue(c)
 	if err != nil {
-		return nil, false
+		return statisticsProbe{}, false
 	}
-	return db.statisticsValueKey(value, rel, column)
+	return db.statisticsValueProbe(value, rel, column)
 }
 
 // statisticsLiteralRows is the rows a column comparison with a non-NULL plan-time literal admits
@@ -503,8 +623,8 @@ func (db *engine) statisticsLiteralRows(current *currentColumnStatistics, op bin
 			return rows, true
 		}
 	}
-	if key, ok := db.statisticsLiteralKey(literal, rel, column); ok {
-		return statisticsComparisonRows(current, op, key), true
+	if probe, ok := db.statisticsLiteralProbe(literal, rel, column); ok {
+		return statisticsComparisonRows(current, op, probe), true
 	}
 	if !param || op != opEq && op != opNe || current.ndv == nil {
 		return 0, false
@@ -610,7 +730,8 @@ func statisticsKeySatisfies(order int, op binaryOp) bool {
 	return false
 }
 
-func statisticsLessRows(current *currentColumnStatistics, key []byte, inclusive bool) int64 {
+func statisticsLessRows(current *currentColumnStatistics, probe statisticsProbe, inclusive bool) int64 {
+	key := probe.key
 	op := opLt
 	if inclusive {
 		op = opLe
@@ -628,14 +749,7 @@ func statisticsLessRows(current *currentColumnStatistics, key []byte, inclusive 
 	residual := current.nonnullRows - allMCVRows
 	histogramRows := int64(0)
 	if len(current.histogram) >= 2 {
-		ordinal := sort.Search(len(current.histogram), func(i int) bool {
-			cmp := bytes.Compare(current.histogram[i], key)
-			return cmp > 0 || (!inclusive && cmp == 0)
-		})
-		histogramRows = statisticsScale(residual, int64(ordinal), int64(len(current.histogram)-1))
-		if histogramRows > residual {
-			histogramRows = residual
-		}
+		histogramRows = statisticsHistogramRows(current, residual, statisticsHistogramCDF(current, probe, inclusive))
 	} else {
 		histogramRows = statisticsScale(residual, selectivityInequality.numerator, selectivityInequality.denominator)
 	}
@@ -646,20 +760,20 @@ func statisticsLessRows(current *currentColumnStatistics, key []byte, inclusive 
 	return rows
 }
 
-func statisticsComparisonRows(current *currentColumnStatistics, op binaryOp, key []byte) int64 {
+func statisticsComparisonRows(current *currentColumnStatistics, op binaryOp, probe statisticsProbe) int64 {
 	switch op {
 	case opEq:
-		return statisticsEqualityRows(current, key)
+		return statisticsEqualityRows(current, probe.key)
 	case opNe:
-		return current.nonnullRows - statisticsEqualityRows(current, key)
+		return current.nonnullRows - statisticsEqualityRows(current, probe.key)
 	case opLt:
-		return statisticsLessRows(current, key, false)
+		return statisticsLessRows(current, probe, false)
 	case opLe:
-		return statisticsLessRows(current, key, true)
+		return statisticsLessRows(current, probe, true)
 	case opGt:
-		return current.nonnullRows - statisticsLessRows(current, key, true)
+		return current.nonnullRows - statisticsLessRows(current, probe, true)
 	case opGe:
-		return current.nonnullRows - statisticsLessRows(current, key, false)
+		return current.nonnullRows - statisticsLessRows(current, probe, false)
 	}
 	return 0
 }
@@ -677,7 +791,7 @@ func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op 
 			return statisticsSelectivity(rows, current.rows), true
 		}
 	}
-	key, ok := db.statisticsLiteralKey(source, rel, column)
+	probe, ok := db.statisticsLiteralProbe(source, rel, column)
 	if !ok {
 		// An unbound parameter or a runtime outer/sibling column: the generic estimate.
 		if source.kind != reParam && source.kind != reColumn && source.kind != reOuterColumn ||
@@ -686,7 +800,7 @@ func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op 
 		}
 		return statisticsSelectivity(statisticsScale(current.nonnullRows, 1, max64(1, *current.ndv)), current.rows), true
 	}
-	return statisticsSelectivity(statisticsComparisonRows(current, op, key), current.rows), true
+	return statisticsSelectivity(statisticsComparisonRows(current, op, probe), current.rows), true
 }
 
 func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, terms []boundTerm) (selectivityExpr, bool) {
@@ -714,8 +828,9 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 		return db.statisticsBoundSourceSelectivity(rel, column, term.op, term.src)
 	}
 	current := db.currentColumnStatistics(rel, column)
-	lowerKey, lowerOK := db.statisticsLiteralKey(lower.src, rel, column)
-	upperKey, upperOK := db.statisticsLiteralKey(upper.src, rel, column)
+	lowerProbe, lowerOK := db.statisticsLiteralProbe(lower.src, rel, column)
+	upperProbe, upperOK := db.statisticsLiteralProbe(upper.src, rel, column)
+	lowerKey, upperKey := lowerProbe.key, upperProbe.key
 	if current == nil || !lowerOK || !upperOK {
 		return selectivityExpr{}, false
 	}
@@ -733,22 +848,9 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 	residual := current.nonnullRows - allMCVRows
 	histogramRows := int64(0)
 	if len(current.histogram) >= 2 {
-		lowerOrdinal := sort.Search(len(current.histogram), func(i int) bool {
-			cmp := bytes.Compare(current.histogram[i], lowerKey)
-			return cmp > 0 || (lower.op == opGe && cmp == 0)
-		})
-		upperOrdinal := sort.Search(len(current.histogram), func(i int) bool {
-			cmp := bytes.Compare(current.histogram[i], upperKey)
-			return cmp > 0 || (upper.op == opLt && cmp == 0)
-		})
-		span := upperOrdinal - lowerOrdinal
-		if span < 0 {
-			span = 0
-		}
-		histogramRows = statisticsScale(residual, int64(span), int64(len(current.histogram)-1))
-		if histogramRows > residual {
-			histogramRows = residual
-		}
+		span := statisticsHistogramCDF(current, upperProbe, upper.op == opLe) -
+			statisticsHistogramCDF(current, lowerProbe, lower.op == opGt)
+		histogramRows = statisticsHistogramRows(current, residual, span)
 	} else {
 		histogramRows = statisticsScale(residual, selectivityPairedRange.numerator, selectivityPairedRange.denominator)
 	}
@@ -1081,8 +1183,9 @@ func (db *engine) statisticsPairedRangeSelectivity(lhs, rhs *rExpr, rel scopeRel
 	if lowerOp != opGt && lowerOp != opGe || upperOp != opLt && upperOp != opLe {
 		return selectivityExpr{}, false
 	}
-	lower, lowerOK := db.statisticsLiteralKey(lowerLiteral, rel, aColumn)
-	upper, upperOK := db.statisticsLiteralKey(upperLiteral, rel, aColumn)
+	lowerProbe, lowerOK := db.statisticsLiteralProbe(lowerLiteral, rel, aColumn)
+	upperProbe, upperOK := db.statisticsLiteralProbe(upperLiteral, rel, aColumn)
+	lower, upper := lowerProbe.key, upperProbe.key
 	current := db.currentColumnStatistics(rel, aColumn)
 	if !lowerOK || !upperOK || current == nil {
 		return selectivityExpr{}, false
@@ -1101,22 +1204,9 @@ func (db *engine) statisticsPairedRangeSelectivity(lhs, rhs *rExpr, rel scopeRel
 	residual := current.nonnullRows - allMCVRows
 	histogramRows := int64(0)
 	if len(current.histogram) >= 2 {
-		lowerOrdinal := sort.Search(len(current.histogram), func(i int) bool {
-			cmp := bytes.Compare(current.histogram[i], lower)
-			return cmp > 0 || (lowerOp == opGe && cmp == 0)
-		})
-		upperOrdinal := sort.Search(len(current.histogram), func(i int) bool {
-			cmp := bytes.Compare(current.histogram[i], upper)
-			return cmp > 0 || (upperOp == opLt && cmp == 0)
-		})
-		span := upperOrdinal - lowerOrdinal
-		if span < 0 {
-			span = 0
-		}
-		histogramRows = statisticsScale(residual, int64(span), int64(len(current.histogram)-1))
-		if histogramRows > residual {
-			histogramRows = residual
-		}
+		span := statisticsHistogramCDF(current, upperProbe, upperOp == opLe) -
+			statisticsHistogramCDF(current, lowerProbe, lowerOp == opGt)
+		histogramRows = statisticsHistogramRows(current, residual, span)
 	} else {
 		histogramRows = statisticsScale(residual, selectivityPairedRange.numerator, selectivityPairedRange.denominator)
 	}

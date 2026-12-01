@@ -56,6 +56,12 @@ produce the same facts, estimates, plan, and execution cost in Rust, Go, and Typ
 Distribution statistics cover canonically ordered scalar and range columns. Composite, array,
 `json`, and `jsonb` columns still receive NULL and width facts, but no distinct/MCV/histogram facts.
 
+Each histogram bucket holds about 1% of the non-MCV rows. For integer, `date`, `timestamp`,
+`timestamptz`, and `decimal` columns a range bound inside a bucket is placed by its numeric distance
+between the bucket's bounds, so `customer_id BETWEEN 4000 AND 4005` estimates a few dozen rows rather
+than zero or a whole bucket. That arithmetic is exact integer arithmetic, so every core gives the same
+estimate. Other types count whole buckets.
+
 ## GIN term statistics
 
 An array column whose elements a GIN index accepts, and a `jsonb` column, get a different kind of

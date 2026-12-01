@@ -3,9 +3,9 @@
 use super::*;
 use crate::estimator_constants::{
     SELECTIVITY_INEQUALITY, SELECTIVITY_PAIRED_RANGE, STATISTICS_HISTOGRAM_BOUNDS,
-    STATISTICS_KMV_HASHES, STATISTICS_MAX_VALUE_BYTES, STATISTICS_MCV_ENTRIES,
-    STATISTICS_NDV_SCALE_DENOMINATOR, STATISTICS_NDV_SCALE_NUMERATOR, STATISTICS_SAMPLE_ROWS,
-    STATISTICS_TERM_BUCKET_WIDTH, STATISTICS_TERM_ENTRIES,
+    STATISTICS_INTERPOLATION_SCALE, STATISTICS_KMV_HASHES, STATISTICS_MAX_VALUE_BYTES,
+    STATISTICS_MCV_ENTRIES, STATISTICS_NDV_SCALE_DENOMINATOR, STATISTICS_NDV_SCALE_NUMERATOR,
+    STATISTICS_SAMPLE_ROWS, STATISTICS_TERM_BUCKET_WIDTH, STATISTICS_TERM_ENTRIES,
 };
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -296,8 +296,109 @@ pub(crate) struct CurrentColumnStatistics<'a> {
     // The keys borrow the snapshot's immutable fact: planning reads them on every estimate, so a
     // copy per call dominated the planning of a statement over analyzed columns.
     mcv: Vec<(&'a [u8], i64)>,
-    histogram: Vec<&'a [u8]>,
+    histogram: &'a [StatisticsValue],
+    // Whether the column type interpolates within a bucket (statistics.md §6.2).
+    interpolates: bool,
     complete_mcv: bool,
+}
+
+/// A plan-time comparison operand converted to the column's type: its statistics key and the
+/// typed value §6.2's within-bucket interpolation measures.
+pub(crate) struct StatisticsProbe {
+    key: Vec<u8>,
+    value: Value,
+}
+
+/// Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
+fn statistics_interpolates(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Scalar(
+            ScalarType::Int16
+                | ScalarType::Int32
+                | ScalarType::Int64
+                | ScalarType::Date
+                | ScalarType::Timestamp
+                | ScalarType::Timestamptz
+                | ScalarType::Decimal
+        )
+    )
+}
+
+/// `floor(S × (v - lo) / (hi - lo))` for `lo < v < hi` (statistics.md §6.2), or `None` when the
+/// values are not one interpolating family.
+fn statistics_bucket_offset(lo: &Value, v: &Value, hi: &Value) -> Option<i64> {
+    fn position(value: &Value) -> Option<i64> {
+        match value {
+            Value::Int(v) | Value::Timestamp(v) | Value::Timestamptz(v) => Some(*v),
+            Value::Date(v) => Some(i64::from(*v)),
+            _ => None,
+        }
+    }
+    let scale = STATISTICS_INTERPOLATION_SCALE;
+    if let (Value::Decimal(lo), Value::Decimal(v), Value::Decimal(hi)) = (lo, v, hi) {
+        let offset = v.add_uncapped(&lo.neg());
+        let width = hi.add_uncapped(&lo.neg());
+        if width.is_zero() || width.is_negative() || offset.is_negative() {
+            return None;
+        }
+        // The exact floor: subtract the remainder, then the division has an integer quotient.
+        let scaled = Decimal::from_i64(scale).mul_exact(&offset);
+        let remainder = scaled.rem(&width).ok()?;
+        let quotient = scaled.add_uncapped(&remainder.neg()).div(&width).ok()?;
+        return quotient.to_i64_round().map(|q| q.clamp(0, scale));
+    }
+    let (lo, v, hi) = (position(lo)?, position(v)?, position(hi)?);
+    let offset = i128::from(v) - i128::from(lo);
+    let width = i128::from(hi) - i128::from(lo);
+    if width <= 0 || offset < 0 {
+        return None;
+    }
+    Some((i128::from(scale) * offset / width).clamp(0, i128::from(scale)) as i64)
+}
+
+/// The probe's histogram position in units of `1 / ((bound_count - 1) × S)` (statistics.md §6.2):
+/// the step ordinal for a type without a numeric distance, interpolated within the bucket otherwise.
+fn statistics_histogram_cdf(
+    current: &CurrentColumnStatistics,
+    probe: &StatisticsProbe,
+    inclusive: bool,
+) -> i64 {
+    let scale = STATISTICS_INTERPOLATION_SCALE;
+    let key = probe.key.as_slice();
+    let histogram = current.histogram;
+    let below = histogram.partition_point(|bound| bound.key.as_slice() < key);
+    let through = histogram.partition_point(|bound| bound.key.as_slice() <= key);
+    if !current.interpolates {
+        return (if inclusive { through } else { below }) as i64 * scale;
+    }
+    let bounds = histogram.len();
+    if below < through {
+        return (if inclusive { through - 1 } else { below }) as i64 * scale;
+    }
+    if below == 0 {
+        return 0;
+    }
+    if below == bounds {
+        return (bounds as i64 - 1) * scale;
+    }
+    let offset = statistics_bucket_offset(
+        &histogram[below - 1].value,
+        &probe.value,
+        &histogram[below].value,
+    )
+    .unwrap_or(scale);
+    (below as i64 - 1) * scale + offset
+}
+
+/// The histogram's share of `residual` across `span` histogram-position units (statistics.md §6).
+fn statistics_histogram_rows(current: &CurrentColumnStatistics, residual: i64, span: i64) -> i64 {
+    statistics_scale(
+        residual,
+        span.max(0),
+        (current.histogram.len() as i64 - 1) * STATISTICS_INTERPOLATION_SCALE,
+    )
+    .min(residual)
 }
 
 fn statistics_fraction(rows: i64, population: i64) -> crate::estimator::Selectivity {
@@ -389,11 +490,8 @@ pub(crate) fn current_column_statistics<'a>(
         ndv,
         average_width,
         mcv,
-        histogram: fact
-            .histogram
-            .iter()
-            .map(|bound| bound.key.as_slice())
-            .collect(),
+        histogram: &fact.histogram,
+        interpolates: statistics_interpolates(&rel.table.columns[column].ty),
         complete_mcv,
     })
 }
@@ -641,7 +739,7 @@ fn statistics_literal_key(
     rel: &ScopeRel<'_>,
     column: usize,
     catalog: &Engine,
-) -> Option<Vec<u8>> {
+) -> Option<StatisticsProbe> {
     let literal = estimator_value(literal)?;
     let value = statistics_key_value(
         rexpr_const_to_value(&literal).ok()?,
@@ -655,7 +753,8 @@ fn statistics_literal_key(
         .collation
         .as_deref()
         .and_then(|name| snap.resolve_collation(name));
-    encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()
+    let key = encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()?;
+    Some(StatisticsProbe { key, value })
 }
 
 fn statistics_value_key(
@@ -663,14 +762,15 @@ fn statistics_value_key(
     rel: &ScopeRel<'_>,
     column: usize,
     catalog: &Engine,
-) -> Option<Vec<u8>> {
+) -> Option<StatisticsProbe> {
     let value = statistics_key_value(value.clone(), &rel.table.columns[column].ty)?;
     let snap = catalog.relation_snap(rel.db.as_deref(), &rel.table.name);
     let collation = rel.table.columns[column]
         .collation
         .as_deref()
         .and_then(|name| snap.resolve_collation(name));
-    encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()
+    let key = encode_typed_key(&rel.table.columns[column].ty, &value, collation.as_deref()).ok()?;
+    Some(StatisticsProbe { key, value })
 }
 
 /// Adapt a comparison literal to the column's stored-key family. Resolved numeric comparisons
@@ -746,8 +846,13 @@ fn statistics_key_satisfies(order: std::cmp::Ordering, op: CmpOp) -> bool {
     }
 }
 
-fn statistics_less_rows(current: &CurrentColumnStatistics, key: &[u8], inclusive: bool) -> i64 {
+fn statistics_less_rows(
+    current: &CurrentColumnStatistics,
+    probe: &StatisticsProbe,
+    inclusive: bool,
+) -> i64 {
     let op = if inclusive { CmpOp::Le } else { CmpOp::Lt };
+    let key = probe.key.as_slice();
     let mcv_rows = current.mcv.iter().fold(0i64, |sum, (candidate, rows)| {
         if statistics_key_satisfies((*candidate).cmp(key), op) {
             sum.saturating_add(*rows)
@@ -762,10 +867,11 @@ fn statistics_less_rows(current: &CurrentColumnStatistics, key: &[u8], inclusive
         .min(current.nonnull_rows);
     let residual = current.nonnull_rows - all_mcv_rows;
     let histogram_rows = if current.histogram.len() >= 2 {
-        let ordinal = current
-            .histogram
-            .partition_point(|bound| (*bound) < key || (inclusive && (*bound) == key));
-        statistics_scale(residual, ordinal as i64, current.histogram.len() as i64 - 1).min(residual)
+        statistics_histogram_rows(
+            current,
+            residual,
+            statistics_histogram_cdf(current, probe, inclusive),
+        )
     } else {
         statistics_scale(
             residual,
@@ -778,20 +884,24 @@ fn statistics_less_rows(current: &CurrentColumnStatistics, key: &[u8], inclusive
         .min(current.nonnull_rows)
 }
 
-fn statistics_comparison_rows(current: &CurrentColumnStatistics, op: CmpOp, key: &[u8]) -> i64 {
+fn statistics_comparison_rows(
+    current: &CurrentColumnStatistics,
+    op: CmpOp,
+    probe: &StatisticsProbe,
+) -> i64 {
     match op {
-        CmpOp::Eq => statistics_equality_rows(current, key),
+        CmpOp::Eq => statistics_equality_rows(current, &probe.key),
         CmpOp::Ne => current
             .nonnull_rows
-            .saturating_sub(statistics_equality_rows(current, key)),
-        CmpOp::Lt => statistics_less_rows(current, key, false),
-        CmpOp::Le => statistics_less_rows(current, key, true),
+            .saturating_sub(statistics_equality_rows(current, &probe.key)),
+        CmpOp::Lt => statistics_less_rows(current, probe, false),
+        CmpOp::Le => statistics_less_rows(current, probe, true),
         CmpOp::Gt => current
             .nonnull_rows
-            .saturating_sub(statistics_less_rows(current, key, true)),
+            .saturating_sub(statistics_less_rows(current, probe, true)),
         CmpOp::Ge => current
             .nonnull_rows
-            .saturating_sub(statistics_less_rows(current, key, false)),
+            .saturating_sub(statistics_less_rows(current, probe, false)),
     }
 }
 
@@ -874,11 +984,11 @@ pub(crate) fn statistics_bound_terms_selectivity(
             statistics_bound_value(&*estimator_bound_value(&lower.src, key_type)?, key_type)?;
         let upper_value =
             statistics_bound_value(&*estimator_bound_value(&upper.src, key_type)?, key_type)?;
-        let lower_key = statistics_value_key(&lower_value, rel, column, catalog)?;
-        let upper_key = statistics_value_key(&upper_value, rel, column, catalog)?;
+        let lower_probe = statistics_value_key(&lower_value, rel, column, catalog)?;
+        let upper_probe = statistics_value_key(&upper_value, rel, column, catalog)?;
         let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
-            if statistics_key_satisfies((*key).cmp(&lower_key), lower.op)
-                && statistics_key_satisfies((*key).cmp(&upper_key), upper.op)
+            if statistics_key_satisfies((*key).cmp(lower_probe.key.as_slice()), lower.op)
+                && statistics_key_satisfies((*key).cmp(upper_probe.key.as_slice()), upper.op)
             {
                 sum.saturating_add(*rows)
             } else {
@@ -892,20 +1002,9 @@ pub(crate) fn statistics_bound_terms_selectivity(
             .min(current.nonnull_rows);
         let residual = current.nonnull_rows - all_mcv_rows;
         let histogram_rows = if current.histogram.len() >= 2 {
-            let lower_ordinal = current.histogram.partition_point(|bound| {
-                (*bound) < lower_key.as_slice()
-                    || (lower.op == CmpOp::Gt && (*bound) == lower_key.as_slice())
-            });
-            let upper_ordinal = current.histogram.partition_point(|bound| {
-                (*bound) < upper_key.as_slice()
-                    || (upper.op == CmpOp::Le && (*bound) == upper_key.as_slice())
-            });
-            statistics_scale(
-                residual,
-                upper_ordinal.saturating_sub(lower_ordinal) as i64,
-                current.histogram.len() as i64 - 1,
-            )
-            .min(residual)
+            let span = statistics_histogram_cdf(&current, &upper_probe, upper.op == CmpOp::Le)
+                - statistics_histogram_cdf(&current, &lower_probe, lower.op == CmpOp::Gt);
+            statistics_histogram_rows(&current, residual, span)
         } else {
             statistics_scale(
                 residual,
@@ -949,9 +1048,9 @@ pub(crate) fn statistics_leaf_selectivity(
             return None;
         }
         let current = current_column_statistics(rel, column, catalog)?;
-        let key = statistics_value_key(&Value::Bool(true), rel, column, catalog)?;
+        let probe = statistics_value_key(&Value::Bool(true), rel, column, catalog)?;
         return Some(statistics_fraction(
-            statistics_equality_rows(&current, &key),
+            statistics_equality_rows(&current, &probe.key),
             current.rows,
         ));
     }
@@ -969,11 +1068,11 @@ pub(crate) fn statistics_leaf_selectivity(
                 has_null = true;
                 continue;
             }
-            if let Some(key) = statistics_value_key(value, rel, column, catalog)
-                && seen.insert(key.clone())
+            if let Some(probe) = statistics_value_key(value, rel, column, catalog)
+                && seen.insert(probe.key.clone())
             {
                 rows = rows
-                    .saturating_add(statistics_equality_rows(&current, &key))
+                    .saturating_add(statistics_equality_rows(&current, &probe.key))
                     .min(current.nonnull_rows);
             }
         }
@@ -1051,10 +1150,10 @@ fn statistics_array_equality_rows<'a>(
             has_null = true;
             continue;
         }
-        if let Some(key) = statistics_literal_key(&elem, rel, column, catalog) {
-            if !seen.contains(&key) {
-                rows = sat_add(rows, statistics_equality_rows(&current, &key));
-                seen.insert(key);
+        if let Some(probe) = statistics_literal_key(&elem, rel, column, catalog) {
+            if !seen.contains(&probe.key) {
+                rows = sat_add(rows, statistics_equality_rows(&current, &probe.key));
+                seen.insert(probe.key);
             }
         } else {
             let ndv = current.ndv?;
@@ -1162,10 +1261,10 @@ pub(crate) fn statistics_equality_disjunction_selectivity(
     for literal in literals {
         if estimator_is_null(literal) {
             has_null = true;
-        } else if let Some(key) = statistics_literal_key(literal, rel, column, catalog) {
-            if seen.insert(key.clone()) {
+        } else if let Some(probe) = statistics_literal_key(literal, rel, column, catalog) {
+            if seen.insert(probe.key.clone()) {
                 matched = matched
-                    .saturating_add(statistics_equality_rows(&current, &key))
+                    .saturating_add(statistics_equality_rows(&current, &probe.key))
                     .min(current.nonnull_rows);
             }
         } else if matches!(literal, RExpr::Param(_)) {
@@ -1284,11 +1383,11 @@ pub(crate) fn statistics_negated_leaf_selectivity(
             return None;
         }
         let current = current_column_statistics(rel, column, catalog)?;
-        let key = statistics_value_key(&Value::Bool(true), rel, column, catalog)?;
+        let probe = statistics_value_key(&Value::Bool(true), rel, column, catalog)?;
         return Some(statistics_fraction(
             current
                 .nonnull_rows
-                .saturating_sub(statistics_equality_rows(&current, &key)),
+                .saturating_sub(statistics_equality_rows(&current, &probe.key)),
             current.rows,
         ));
     }
@@ -1320,8 +1419,8 @@ pub(crate) fn statistics_paired_range_selectivity(
     let upper = statistics_literal_key(upper_literal, rel, a_column, catalog)?;
     let current = current_column_statistics(rel, a_column, catalog)?;
     let mcv_rows = current.mcv.iter().fold(0i64, |sum, (key, rows)| {
-        if statistics_key_satisfies((*key).cmp(&lower), lower_op)
-            && statistics_key_satisfies((*key).cmp(&upper), upper_op)
+        if statistics_key_satisfies((*key).cmp(lower.key.as_slice()), lower_op)
+            && statistics_key_satisfies((*key).cmp(upper.key.as_slice()), upper_op)
         {
             sum.saturating_add(*rows)
         } else {
@@ -1335,18 +1434,9 @@ pub(crate) fn statistics_paired_range_selectivity(
         .min(current.nonnull_rows);
     let residual = current.nonnull_rows - all_mcv_rows;
     let histogram_rows = if current.histogram.len() >= 2 {
-        let lower_ordinal = current.histogram.partition_point(|bound| {
-            (*bound) < lower.as_slice() || (lower_op == CmpOp::Gt && (*bound) == lower.as_slice())
-        });
-        let upper_ordinal = current.histogram.partition_point(|bound| {
-            (*bound) < upper.as_slice() || (upper_op == CmpOp::Le && (*bound) == upper.as_slice())
-        });
-        statistics_scale(
-            residual,
-            upper_ordinal.saturating_sub(lower_ordinal) as i64,
-            current.histogram.len() as i64 - 1,
-        )
-        .min(residual)
+        let span = statistics_histogram_cdf(&current, &upper, upper_op == CmpOp::Le)
+            - statistics_histogram_cdf(&current, &lower, lower_op == CmpOp::Gt);
+        statistics_histogram_rows(&current, residual, span)
     } else {
         statistics_scale(
             residual,

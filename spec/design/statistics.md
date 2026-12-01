@@ -100,6 +100,7 @@ The canonical constants are:
 | KMV retained distinct hashes | 4,096 |
 | MCV entries | 100 |
 | histogram bounds | 101 |
+| within-bucket interpolation scale `S` | 1,000,000 |
 | maximum retained value body and comparison key | 128 bytes each |
 | proportional-NDV threshold | strictly greater than `1/10` of analyzed non-NULL rows |
 | most-common GIN terms | 100 |
@@ -343,12 +344,13 @@ fallback remains authoritative.
   first; one no column value can equal adds none.
 - `col <> ALL(array)` over the same arrays: `current_nonnull` minus the `= ANY` rows, or zero when
   the array is NULL or holds a known NULL element (`<> ALL` is then never TRUE).
-- Inequality: add scaled MCV rows satisfying the operator. For histogram residual mass, find the
-  lower-bound (`<`) or upper-bound (`<=`) insertion ordinal among the stored bounds and scale by
-  `ordinal / (bound_count - 1)`, capped to residual mass. `>`/`>=` are the non-NULL complements.
-  There is intentionally no type-specific within-bucket interpolation.
-- A paired range/BETWEEN computes the upper step CDF minus the lower step CDF once, plus MCVs inside
-  the interval; it does not multiply two independent inequalities.
+- Inequality: add scaled MCV rows satisfying the operator. The histogram's share of the residual
+  (non-MCV, non-NULL) mass is `scale_ceil(residual, cdf(v, op) / ((bound_count - 1) × S))`, capped
+  to the residual, with `cdf` of §6.2. With no histogram the residual takes the shared inequality
+  default. `>`/`>=` are the non-NULL complements of `<=`/`<`.
+- A paired range/BETWEEN computes `max(0, cdf(upper, upper_op) - cdf(lower, lower_complement))` once
+  over the same denominator, plus MCVs inside the interval; it does not multiply two independent
+  inequalities. The lower bound's complement is `<=` for `>` and `<` for `>=`.
 - Bare boolean uses its TRUE MCV when present, otherwise NDV average; pattern/regex and opaque
   predicates retain shared defaults.
 
@@ -403,6 +405,52 @@ ceil(left_nonnull × right_nonnull / max(left_ndv, right_ndv))
 with saturation. MCV-to-MCV join skew is deferred. GROUP BY/DISTINCT over bare columns uses the
 product of each column's `current_ndv + (current_null > 0 ? 1 : 0)`, capped by input rows; any other
 expression keeps `default_distinct_values`. Multi-column dependency statistics are deferred.
+
+### 6.2 Histogram position
+
+`cdf(v, op)` places a probe `v` among the `B = bound_count` stored bounds `bound(0..B-1)`, in units
+of `1 / ((B - 1) × S)` of the histogram mass, where `S` is the interpolation scale of §3. With
+`below` the number of bounds whose comparison key is less than `v`'s and `through` the number whose
+key is at most `v`'s:
+
+```text
+step(v, <)  = below   × S
+step(v, <=) = through × S
+```
+
+That step function is the rule for every type without a numeric distance (text, bytea, uuid,
+boolean, interval, floats, ranges). It cannot tell where in a bucket a value falls: one bucket holds
+`1 / (B - 1)` of the histogram mass, so a range strictly inside one bucket estimates to zero, and a
+one-sided bound is placed at its bucket's upper edge.
+
+The **interpolating types** — `i16`, `i32`, `i64`, `date`, `timestamp`, `timestamptz` and
+`decimal` — treat each bucket as uniform over its numeric interval, PostgreSQL's
+`ineq_histogram_selectivity` with exact integer arithmetic in place of its `double` conversion:
+
+```text
+if below < through:              -- v equals bound(below) .. bound(through - 1)
+    cdf(v, <)  = below × S
+    cdf(v, <=) = (through - 1) × S
+elif below = 0:          cdf = 0
+elif below = B:          cdf = (B - 1) × S
+else:                            -- lo = bound(below - 1) < v < hi = bound(below)
+    cdf = (below - 1) × S + floor(S × (v - lo) / (hi - lo))
+```
+
+A run of equal bounds keeps the mass it sampled: `<` stops before the run and `<=` passes through it.
+A probe below the first bound or above the last has no histogram mass on that side.
+
+The distance is exact. Integers, `date` (days), and the timestamps (microseconds) take their stored
+`i64` value, so `v - lo` and `hi - lo` are below `2^64` and the product below `2^84`; cores use a
+128-bit or wider temporary (Rust `i128`, Go `math/big`, TypeScript `bigint`). The `±infinity`
+sentinels are the type's extreme integers and need no special case: a bucket ending at one is wide,
+so a finite probe in it sits near its finite end. A `decimal` takes the exact decimal differences
+`d = v - lo` and `w = hi - lo` and computes `floor(S × d / w)` without rounding, as
+`(S × d - (S × d) mod w) / w`. Because `lo < v < hi`, the quotient is in `[0, S)`.
+
+`S` is fixed spec data, so estimates are identical in every core and do not depend on the bucket
+width's magnitude. One unit of `S` is a millionth of one bucket, well below a row for any table the
+estimator sees.
 
 ## 7. Persistence — format version 29 (GIN terms: v42)
 
@@ -475,4 +523,5 @@ relations. Typed MCV/histogram arrays stay internal in the current surface.
 - Benchmarks: uniform and skewed distributions before/after ANALYZE with identical checksums.
 
 PostgreSQL is the SQL-result/surface oracle for the supported command form. The deterministic sample,
-integer estimator, `jed_statistics`, persisted stale bit, and plan choices are jed-owned contracts.
+integer estimator (including §6.2's interpolation), `jed_statistics`, persisted stale bit, and plan
+choices are jed-owned contracts.

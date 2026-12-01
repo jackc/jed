@@ -940,7 +940,9 @@ complete formulas. The estimator-facing summary is:
 - low analyzed NDV (at most 10% of analyzed non-NULL rows) stays fixed, while higher NDV scales
   proportionally and clamps to current non-NULL rows;
 - a known literal — including a bound parameter in its custom plan (§6.1) — may match MCV or the
-  step histogram; an unbound parameter may use average NDV density but never a value bucket;
+  histogram, interpolated within a bucket for integer, date, timestamp, and decimal columns
+  ([statistics.md §6.2](statistics.md)); an unbound parameter may use average NDV density but never
+  a value bucket;
 - eligible equality joins use both inputs' non-NULL rows and maximum NDV; simple-column GROUP BY /
   DISTINCT uses the product of per-column NDVs plus a NULL group; and
 - average canonical key width replaces the variable-width hash fallback where present.
