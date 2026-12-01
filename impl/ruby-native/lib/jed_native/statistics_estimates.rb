@@ -202,17 +202,55 @@ module JedNative
       end
       histogram = facts[:histogram]
       mass = if histogram.length >= 2
-        position = histogram.bsearch_index do |item|
-          comparison = statistics_fact_key(stored, ordinal, item) <=> key
-          include_equal ? comparison.positive? : comparison >= 0
-        end || histogram.length
-        [distribution[:residual], estimate_scale(distribution[:residual], position, histogram.length - 1)].min
+        cdf = statistics_histogram_cdf(stored, ordinal, histogram, value, key, include_equal)
+        statistics_histogram_rows(distribution[:residual], cdf, histogram.length)
       else
         0
       end
       lower = [nonnull, mcv_rows + mass].min
       %w[> >=].include?(operator) ? nonnull - lower : lower
     end
+
+    INTERPOLATING_TYPES = %w[i16 i32 i64 date timestamp timestamptz decimal].freeze
+
+    def statistics_histogram_rows(residual, span, bounds)
+      scale = EstimatorData::STATISTICS_INTERPOLATION_SCALE
+      [residual, estimate_scale(residual, [span, 0].max, (bounds - 1) * scale)].min
+    end
+
+    # cdf(v, op) of statistics.md §6.2, in units of 1 / ((B - 1) × S) of the
+    # histogram mass: the step position, interpolated within a bucket for the
+    # types with an exact numeric distance.
+    def statistics_histogram_cdf(stored, ordinal, histogram, value, key, inclusive)
+      scale = EstimatorData::STATISTICS_INTERPOLATION_SCALE
+      bounds = histogram.length
+      below = histogram.bsearch_index { |item| statistics_fact_key(stored, ordinal, item) >= key } || bounds
+      through = histogram.bsearch_index { |item| statistics_fact_key(stored, ordinal, item) > key } || bounds
+      type = Types.normalize(stored[:columns][ordinal][:type])
+      return (inclusive ? through : below) * scale unless INTERPOLATING_TYPES.include?(type)
+      return (inclusive ? through - 1 : below) * scale if below < through
+      return 0 if below.zero?
+      return (bounds - 1) * scale if below == bounds
+      offset = statistics_bucket_offset(type, histogram[below - 1], statistics_value(type, value), histogram[below], scale)
+      (below - 1) * scale + (offset || scale)
+    end
+
+    # floor(S × (v - lo) / (hi - lo)), exactly. Dates and timestamps compare
+    # by their stored integers, whose ±infinity sentinels are the extremes.
+    def statistics_bucket_offset(type, low, value, high, scale)
+      if type == 'decimal'
+        low, value, high = [low, value, high].map { |item| Decimal.parse(item) }
+        offset = statistics_rational(value) - statistics_rational(low)
+        width = statistics_rational(high) - statistics_rational(low)
+        return nil if width <= 0 || offset.negative?
+        return (scale * offset / width).floor.clamp(0, scale)
+      end
+      return nil unless [low, value, high].all? { |item| item.is_a?(Integer) }
+      return nil if high <= low || value < low || value >= high
+      scale * (value - low) / (high - low)
+    end
+
+    def statistics_rational(decimal) = Rational(decimal.coefficient, 10**decimal.scale)
 
     def estimate_paired_range(rows, operand, comparisons)
       stored = @native_estimate_table
@@ -235,15 +273,10 @@ module JedNative
       end
       histogram = distribution[:fact][:histogram]
       if histogram.length >= 2
-        first = histogram.bsearch_index do |value|
-          key = statistics_fact_key(stored, operand.value, value)
-          low_inclusive ? key >= low_key : key > low_key
-        end || histogram.length
-        last = histogram.bsearch_index do |value|
-          key = statistics_fact_key(stored, operand.value, value)
-          high_inclusive ? key > high_key : key >= high_key
-        end || histogram.length
-        selected += [distribution[:residual], estimate_scale(distribution[:residual], [last - first, 0].max, histogram.length - 1)].min
+        # cdf(upper, upper_op) - cdf(lower, lower complement) (statistics.md §6.1).
+        span = statistics_histogram_cdf(stored, operand.value, histogram, high_value, high_key, high_inclusive) -
+               statistics_histogram_cdf(stored, operand.value, histogram, low_value, low_key, !low_inclusive)
+        selected += statistics_histogram_rows(distribution[:residual], span, histogram.length)
       else
         selected += estimate_scale(distribution[:residual], 1, 200)
       end

@@ -1,9 +1,11 @@
 # Parity update (2026-12-01)
 
 The maintainer requested this refresh against supported-core source revision
-`cc38ecbc0` (format v56). The work started at `6b2ffb613` and was rebased onto
-`cc38ecbc0`, which adds the `index_fetch` cost unit, and then onto `e78b0983f`, which
-adds the `BETWEEN` conjunct-order corpus files on top of it. The previous semantic baseline was `3e5962f9a` (format
+`26998b644` (format v56). The work started at `6b2ffb613` and was rebased onto
+`cc38ecbc0` (the `index_fetch` cost unit), then onto `e78b0983f` (the `BETWEEN`
+conjunct-order corpus files), and finally onto `26998b644`: master's
+`17fbe87a2`, `cf4f1018a` and `5529f4deb` (histogram interpolation) with those
+`BETWEEN` files on top. The previous semantic baseline was `3e5962f9a` (format
 v53, recorded by the [November 13 report](PARITY_UPDATE_2026-11-13.md)); that report
 and the historical performance measurements remain unchanged. Ruby remains an
 opt-in experiment, outside the Rust/Go/TypeScript differential set and automatic
@@ -73,6 +75,13 @@ SQL:
   for every group; it had been one call, 600 units low over 600 rows. Both the
   interpreted and the compiled-aggregate paths are covered (`expr/between_conjunct_order`
   and its EXPLAIN file pass with compilation `auto` and `immediate`).
+- Histogram interpolation (`5529f4deb`, statistics.md §6.2): a range probe inside a
+  histogram bucket sits at `floor(S × (v − lo) / (hi − lo))` of that bucket, `S` =
+  1,000,000 from `spec/cost/estimator.toml` (now generated into `EstimatorData`), for
+  `i16`/`i32`/`i64`, `date`, `timestamp`, `timestamptz` and `decimal`. Integers, dates and
+  timestamps use their stored integers (±infinity are the extreme sentinels) with
+  Ruby's exact Integer arithmetic; `decimal` uses an exact rational floor. Every other
+  type keeps the step CDF; a paired range is `cdf(upper) − cdf(lower complement)`.
 - A plan-time fold uses a private meter: it reaches neither a cursor session's
   lifetime account nor a host batch's capture. Host tests that relied on a constant
   `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
@@ -106,6 +115,14 @@ files pass 37 / 37 records in memory and disk mode under both APIs, with runtime
 compilation `auto` and `immediate`. The disk and encrypted runs above were not
 repeated on this revision; the `BETWEEN` change is confined to the parser's tree for
 an aggregate subject.
+
+On `26998b644` (781 files), the full memory corpus passes 22,626 / 22,626 under the
+`execute` API and 22,626 / 22,626 under `query` (2 shared skips each, no timeouts, no
+failures), with `JED_NATIVE_FILE_TIMEOUT=600` and `JED_NATIVE_MEMORY_BYTES=2147483648`:
+the grown `statistics_estimates_p9.test` (a 100,000-row orders table) peaks at about
+700 MB of worker RSS and exceeds the runner's default 512 MiB worker bound. All 78
+host-test files pass. Disk, encrypted and process runs were not repeated on this
+revision; the change is confined to the estimator's histogram position.
 
 Before the refresh, every failing record and file was a new or changed corpus
 entry or a v56 fixture the v53 reader rejected; the one exception is the disk-only

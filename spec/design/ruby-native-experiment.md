@@ -46,10 +46,11 @@ incremental reclamation and sibling-leaf redistribution. It preserves experiment
 status and the historical benchmark evidence.
 
 The explicitly requested [December 1 refresh](../../impl/ruby-native/PARITY_UPDATE_2026-12-01.md)
-tracks `cc38ecbc0`: format v56 (the catalog tree, with v54 leaf exception regions and
+tracks `26998b644`: format v56 (the catalog tree, with v54 leaf exception regions and
 v55 generated-column flags), stored generated columns, plan-time constant folding,
 typed literals with a modifier, `generate_series(numeric, …)`, GROUP BY expression
-terms, the `index_fetch` cost unit and the encryption review fixes. Folded literals the runtime-compilation emitter
+terms, the `index_fetch` cost unit, within-bucket histogram interpolation, the
+aggregate `BETWEEN` subject and the encryption review fixes. Folded literals the runtime-compilation emitter
 does not embed keep the interpreted path. It preserves experimental status and the
 historical benchmark evidence.
 
