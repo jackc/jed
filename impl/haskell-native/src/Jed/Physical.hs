@@ -231,7 +231,7 @@ scanFor ph =
    in case (phOrder ph, cBound (phCand ph)) of
         (OrdIndex ix, BFull) ->
           let u = eUnits est
-           in est {eUnits = u {uPage = satAddE (fromIntegral (scanPageCount (ixTree ix))) (satMulE (eRows est) (fromIntegral (treeHeight (tblRows t))))}}
+           in est {eUnits = u {uPage = satAddE (fromIntegral (scanPageCount (ixTree ix))) (satMulE (eRows est) (fromIntegral (treeHeight (tblRows t)))), uFetch = eRows est}}
         _ -> est
 
 -- | A base relation's Scan node for a selected candidate (no streaming cap).
@@ -269,7 +269,12 @@ estimatePipeline ph sh =
               | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet] && not (isFullBound (phCand ph)) = uPage u - min (uPage u) (satMulE delta height)
               | OrdIndex ix <- phOrder ph, isFullBound (phCand ph) = satAddE (clampPages cap (fromIntegral (scanPageCount (ixTree ix))) (fromIntegral (treeHeight (ixTree ix)))) (satMulE cap height)
               | otherwise = min (uPage u) (clampPages cap (fromIntegral (scanPageCount (tblRows t))) height)
-         in if cap == old then e else e {eRows = cap, eUnits = u {uRow = cap, uPage = pages}}
+            -- a streaming prefix fetches only the rows it reads (estimator.md §7)
+            fetches
+              | cKind (phCand ph) `elem` [AkBtree, AkGin, AkGist, AkIndexSet] && not (isFullBound (phCand ph)) = min cap (uFetch u)
+              | OrdIndex _ <- phOrder ph, isFullBound (phCand ph) = cap
+              | otherwise = uFetch u
+         in if cap == old then e else e {eRows = cap, eUnits = u {uRow = cap, uPage = pages, uFetch = fetches}}
       isFullBound c = case cBound c of
         BFull -> True
         _ -> False

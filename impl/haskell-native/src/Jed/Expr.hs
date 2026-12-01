@@ -110,6 +110,7 @@ data ColStat = ColStat
   , stComplete :: Bool
   , stType :: SqlType
   , stCollated :: Bool
+  , stCollation :: String -- ^ the column's effective collation (its comparison keys are its sort keys)
   , stRel :: [Name] -- ^ the owning relation's label (equality joins need two different relations)
   , stTerms :: Maybe TermFacts -- ^ a term-eligible column's GIN term facts (statistics.md §4.5)
   }

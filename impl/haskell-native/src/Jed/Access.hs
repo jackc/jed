@@ -682,7 +682,7 @@ estimatorSpecs = concatMap expand
       SpecArray arr ts -> case literalValueOf arr of
         Just v | isNull v -> []
         Just v -> [Term "=" (constExpr e) : ts | e <- arrElems (arrOf v)]
-        Nothing -> replicate (fromIntegral defaultArrayElements) (Term "=" (constExpr (vBool True)) {- an unknown, non-NULL point -} : ts)
+        Nothing -> replicate (fromIntegral defaultArrayElements) (Term "=" unknownPoint : ts)
 
 isZeroSel :: Sel -> Bool
 isZeroSel s = case s of
@@ -857,7 +857,9 @@ estimateCandidates t ixPreds cands wh produces =
               Just (_, _, p) -> p
               Nothing -> if cKind c == AkFull then nodes else clampPages (estSel s nodes) nodes height
             pages = if usesIndexFetch (cKind c) then satAddE access (satMulE scanRows tHeight) else access
-            units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries}
+            -- one index_fetch per table row a secondary-index candidate point-fetches (cost.md §3)
+            fetches = if usesIndexFetch (cKind c) then scanRows else 0
+            units = noUnits {uPage = pages, uRow = scanRows, uOps = satMulE scanRows filterNodes, uProduced = if produces then outRows else 0, uOther = ginEntries, uFetch = fetches}
       ]
 
 -- | The selected scan's own node estimate: access work and row reads only; rows are scan rows,
@@ -1243,11 +1245,14 @@ runAccess m t c = case cBound c of
         pure (treeEntries tree)
       Just keys -> do
         let fetches = [(pointPageCount tree k, treeGet tree k) | k <- keys]
-        block (sum (map fst fetches))
+        blockFetch (sum (map fst fetches)) (length fetches)
         pure (catMaybes (map snd fetches))
     tree = tblRows t
-    block n = do
-      chargeN m (fromIntegral n * costPageRead)
+    block n = blockFetch n 0
+    -- the up-front block: page reads plus one index_fetch per table row a secondary-index hit
+    -- point-fetches (cost.md §3 "index_fetch"), charged together
+    blockFetch n f = do
+      chargeN m (fromIntegral n * costPageRead + fromIntegral f * costIndexFetch)
       guard m
     tableInterval iv = case iv of
       Just i | not (intervalEmpty i) -> do
@@ -1260,7 +1265,7 @@ runAccess m t c = case cBound c of
           parts = [(rangePageCount itree lo hi, treeRange itree lo hi) | iv <- ivs, let (lo, hi) = boundOf iv]
           keys = [storageKeyOf ix (eKey e) | e <- concatMap snd parts]
           fetches = [(pointPageCount tree k, treeGet tree k) | k <- keys]
-      block (sum (map fst parts) + sum (map fst fetches))
+      blockFetch (sum (map fst parts) + sum (map fst fetches)) (length fetches)
       pure (catMaybes (map snd fetches))
 
 -- | The streaming (LIMIT short-circuit) form: a contiguous bound charges its page block up front;
@@ -1329,7 +1334,7 @@ streamAccess m t c rev sink = case cBound c of
       Just keys -> do
         let go [] = pure ()
             go (k : ks) = do
-              block (pointPageCount (tblRows t) k)
+              fetchBlock (pointPageCount (tblRows t) k)
               case treeGet (tblRows t) k of
                 Nothing -> go ks
                 Just row -> do
@@ -1340,6 +1345,10 @@ streamAccess m t c rev sink = case cBound c of
     block n = do
       chargeN m (fromIntegral n * costPageRead)
       guard m
+    -- a streamed row's point-lookup block: its page reads and its index_fetch (cost.md §3)
+    fetchBlock n = do
+      chargeN m (fromIntegral n * costPageRead + costIndexFetch)
+      guard m
     each [] = pure True
     each (e : es) = do
       continue <- sink e
@@ -1349,7 +1358,7 @@ streamAccess m t c rev sink = case cBound c of
         go [] = pure True
         go (e : es) = do
           let k = storageKeyOf ix (eKey e)
-          block (pointPageCount (tblRows t) k)
+          fetchBlock (pointPageCount (tblRows t) k)
           case treeGet (tblRows t) k of
             Nothing -> go es
             Just row -> do
@@ -1392,7 +1401,7 @@ walkIndex m t ix sink = do
   let go [] = pure ()
       go (e : es) = do
         let k = storageKeyOf ix (eKey e)
-        chargeN m (fromIntegral (pointPageCount (tblRows t) k) * costPageRead)
+        chargeN m (fromIntegral (pointPageCount (tblRows t) k) * costPageRead + costIndexFetch)
         guard m
         case treeGet (tblRows t) k of
           Nothing -> go es

@@ -23,7 +23,7 @@ import Jed.Error
 import Jed.FileImage
 import Jed.Storage.Cell (Cell (..), Row (..))
 import Jed.Storage.Leaf (Entry (..), decodeLeaf, indexCodec, tableCodec)
-import Jed.Storage.Tree (emptyTree, treePut)
+import Jed.Storage.Tree (Tree (..), emptyTree, treeEntries, treePut)
 import Jed.Types
 import Jed.Ast (Expr (Unparsed), Statement (SUnparsed))
 import Jed.Parser (parseExpression, parseStatement)
@@ -99,6 +99,18 @@ openImage env bytes = do
       skewedColls = [ccoName c | ECollation c <- es, ccoName c `elem` map fst (envCollations env), ccoUnicode c /= loadedUnicodeVersion]
       skewedTables = [ctbName t | t <- tables, any (\c -> maybe False (`elem` skewedColls) (ccCollation c)) (ctbColumns t)]
   writeCommitted db snap2 {snSkewed = skewedTables}
+  -- the image's trees keep its page size: their nodes split at its capacity, so a fixture's tables
+  -- grow and are costed as the file's would (format.md "Page model"). Trees created later use this
+  -- core's default page size (FINDINGS 43).
+  when (imPageSize im /= 8192) $ do
+    snap3 <- readCommitted db
+    let resize tr = foldM treePut (emptyTree (imPageSize im) (tCodec tr)) (treeEntries tr)
+        resizeTable tb = do
+          rows <- resize (tblRows tb)
+          ixs <- mapM (\ix -> (\x -> ix {ixTree = x}) <$> resize (ixTree ix)) (tblIndexes tb)
+          pure tb {tblRows = rows, tblIndexes = ixs}
+    tbs <- either throwIO pure (mapM (\tb -> if tblTemp tb then Right tb else resizeTable tb) (snTables snap3))
+    writeCommitted db snap3 {snTables = tbs}
   pure db
   where
     patchSeq snap s = case M.lookup (csName s) (snSequences snap) of

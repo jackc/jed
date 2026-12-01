@@ -320,16 +320,19 @@ keyedGather m child fk tuples = case reversePath child fk of
     let tbl = tblRows child
         probes = [p | t <- tuples, Just p <- [reversePrefix child fk path t]]
         parts = case path of
-          ViaPk -> [(rangePageCount tbl lo hi, treeRange tbl lo hi) | p <- probes, let (lo, hi) = prefixBounds p]
+          ViaPk -> [(rangePageCount tbl lo hi, 0, treeRange tbl lo hi) | p <- probes, let (lo, hi) = prefixBounds p]
           ViaIndex ix ->
-            [ (rangePageCount (ixTree ix) lo hi + sum (map fst fetched), [e | (_, Just e) <- fetched])
+            [ (rangePageCount (ixTree ix) lo hi + sum (map fst fetched), length fetched, [e | (_, Just e) <- fetched])
             | p <- probes
             , let (lo, hi) = prefixBounds p
             , let keys = [indexEntryStorageKey ix (eKey e) | e <- treeRange (ixTree ix) lo hi]
             , let fetched = [(pointPageCount tbl key, treeGet tbl key) | key <- keys]
             ]
-    chargePages m (sum (map fst parts))
-    let uniq = M.elems (M.fromList [(eKey e, e) | e <- concatMap snd parts])
+    -- the gather's block: its page reads, and one index_fetch per child row a child index hit
+    -- point-fetches (cost.md §3 "index_fetch")
+    chargeN m (fromIntegral (sum [n | (n, _, _) <- parts]) * costPageRead + fromIntegral (sum [f | (_, f, _) <- parts]) * costIndexFetch)
+    guard m
+    let uniq = M.elems (M.fromList [(eKey e, e) | (_, _, es) <- parts, e <- es])
     pure uniq
 
 fkInsertViolation :: Name -> Name -> SqlError

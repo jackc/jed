@@ -94,6 +94,9 @@ costSortKey = 1
 costHashKey :: Int64
 costHashKey = 1
 
+costIndexFetch :: Int64
+costIndexFetch = 32
+
 memoryRow :: Int64
 memoryRow = 32
 

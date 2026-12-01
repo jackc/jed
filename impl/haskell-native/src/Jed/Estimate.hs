@@ -49,6 +49,7 @@ module Jed.Estimate
   , windowRows
   , clampPages
   , boundsContradict
+  , unknownPoint
   , structEq
   , defaultDistinctValues
   , defaultSrfRows
@@ -61,9 +62,10 @@ import Data.IORef (IORef)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe, isJust)
 import Jed.Decimal (Decimal (..), decFromInteger)
-import Jed.Encoding (encodeKey)
+import Jed.Encoding (collateKey, encodeKey)
 import Jed.Compare (compareValues)
 import Jed.Expr
+import Jed.Gen.Costs (costIndexFetch)
 import Jed.Gin (ginQuery, ginTermEstimate)
 import Jed.Types
 import Jed.Value
@@ -446,12 +448,11 @@ statKeyValue cs v
     decFromInt = decFromInteger
 
 statLiteralKey :: ColStat -> Expression -> Maybe B.ByteString
-statLiteralKey cs lit
-  | stCollated cs = Nothing
-  | otherwise = do
-      v <- literalValueOf lit
-      kv <- statKeyValue cs v
-      either (const Nothing) Just (encodeKey kv)
+statLiteralKey cs lit = do
+  v <- literalValueOf lit
+  kv <- statKeyValue cs v
+  -- a collated column's facts are keyed by its sort keys (statistics.md §4.1)
+  either (const Nothing) Just (collateKey (stCollation cs) kv >>= encodeKey)
 
 statEqualityRows :: ColStat -> B.ByteString -> Int64
 statEqualityRows cs key = case lookup key (stMcv cs) of
@@ -708,6 +709,11 @@ statBoundSourceSel :: ColStat -> String -> Expression -> Maybe Sel
 statBoundSourceSel cs op src
   | estIsNull src = Just SZero
   | isParamE src, Just r <- statValueBlind cs op = Just (statSel r (stRows cs))
+  -- an estimator element of unknown value adds the unbound-parameter equality rows
+  -- (statistics.md §6 `col = ANY(array)`)
+  | isUnknownPoint src && op == "=" = do
+      d <- stNdv cs
+      Just (statSel (scaleS (stNonNull cs) 1 (max 1 d)) (stRows cs))
   | Just key <- statLiteralKey cs src = Just (statSel (statComparisonRows cs op key) (stRows cs))
   | (isParamE src || isColOrOuter src) && op == "=" = do
       d <- stNdv cs
@@ -718,6 +724,14 @@ statBoundSourceSel cs op src
       NColumn _ -> True
       NOuter _ -> True
       _ -> False
+
+-- | An array estimator element of unknown value (estimator.md §7: an unknown array stands for
+-- default_array_elements non-NULL points).
+unknownPoint :: Expression
+unknownPoint = (constExpr (vBool True)) {exSpell = Just "$unknown-point"}
+
+isUnknownPoint :: Expression -> Bool
+isUnknownPoint e = exSpell e == Just "$unknown-point"
 
 -- | Bound terms (op, source) on one column refined by facts (Go statisticsBoundTermsSelectivity).
 statBoundTermsSel :: ColStat -> [(String, Expression)] -> Maybe Sel
@@ -789,20 +803,23 @@ opNodesList = foldr (satAddE . opNodes) 0
 -- Unit vectors ---------------------------------------------------------------------------------
 
 -- | Estimated unit counts; every schedule weight is 1, so cost is their saturated sum.
-data Units = Units {uPage :: !Int64, uRow :: !Int64, uOps :: !Int64, uProduced :: !Int64, uOther :: !Int64}
+-- | Estimated units. Every field is already in cost units except 'uFetch', the count of table rows
+-- point-fetched after a secondary-index hit, weighted by index_fetch (cost.md §3 "index_fetch") so a
+-- streaming cap can clamp the count (estimator.md §7).
+data Units = Units {uPage :: !Int64, uRow :: !Int64, uOps :: !Int64, uProduced :: !Int64, uOther :: !Int64, uFetch :: !Int64}
   deriving (Show)
 
 noUnits :: Units
-noUnits = Units 0 0 0 0 0
+noUnits = Units 0 0 0 0 0 0
 
 unitsCost :: Units -> Int64
-unitsCost (Units a b c d o) = foldl satAddE 0 [a, b, c, d, o]
+unitsCost (Units a b c d o f) = foldl satAddE 0 [a, b, c, d, o, satMulE f costIndexFetch]
 
 addUnits :: Units -> Units -> Units
-addUnits (Units a b c d o) (Units a' b' c' d' o') = Units (satAddE a a') (satAddE b b') (satAddE c c') (satAddE d d') (satAddE o o')
+addUnits (Units a b c d o f) (Units a' b' c' d' o' f') = Units (satAddE a a') (satAddE b b') (satAddE c c') (satAddE d d') (satAddE o o') (satAddE f f')
 
 repeatUnits :: Int64 -> Units -> Units
-repeatUnits n (Units a b c d o) = Units (satMulE a n) (satMulE b n) (satMulE c n) (satMulE d n) (satMulE o n)
+repeatUnits n (Units a b c d o f) = Units (satMulE a n) (satMulE b n) (satMulE c n) (satMulE d n) (satMulE o n) (satMulE f n)
 
 -- | One node's estimate: rows delivered, logical rows, cumulative units (§8.3).
 data Est = Est {eRows :: !Int64, eLogical :: !Int64, eUnits :: !Units}

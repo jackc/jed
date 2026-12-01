@@ -20,7 +20,7 @@ import qualified Data.Set as S
 import Data.Word (Word64)
 import Jed.Catalog
 import Jed.Casts (throwR)
-import Jed.Encoding (encodeBody, encodeKey)
+import Jed.Encoding (collateKey, encodeBody, encodeKey)
 import Jed.Gen.Costs
 import Jed.Gin (valueTerms, elementTerm)
 import Jed.Meter
@@ -66,6 +66,7 @@ collectColumn m rowValues t col = do
       ty = colType (tblColumns t !! col)
       eligible = distributionEligible ty
       termsOn = termEligible ty
+      coll = colCollation (tblColumns t !! col)
   chargeN m (fromIntegral (scanPageCount tree) * costPageRead)
   let step (st@(analyzed, nulls, width, sample, kmv, overflow, tc)) e = do
         guard m
@@ -81,7 +82,8 @@ collectColumn m rowValues t col = do
             pure (analyzed', nulls + 1, width, retain sample (prio, ordinal) (Sample False False Nothing), kmv, overflow, tc)
           else do
             body <- throwR (encodeBody v)
-            key <- if eligible then throwR (encodeKey v) else pure B.empty
+            -- the comparison key under the column's effective collation (statistics.md §4.1)
+            key <- if eligible then throwR (collateKey coll v >>= encodeKey) else pure B.empty
             let w = if eligible then B.length key else B.length body
                 width' = satAdd width (fromIntegral w)
             chargeN m (costStatisticsValue * fromIntegral (max 1 w))

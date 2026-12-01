@@ -321,6 +321,7 @@ columnStat t i = do
           , stComplete = not (csStale f) && fromIntegral (csSampleRows f) == csAnalyzed f && sampled == fromIntegral (csSampleNonNull f)
           , stType = colType c
           , stCollated = colCollation c /= "C" && collatable (colType c)
+          , stCollation = colCollation c
           , stRel = [tblName t]
           , stTerms = fmap (\ts -> TermFacts (csAnalyzed f) (tsOccurrences ts) (tsUntracked ts) (tsEntries ts) (csStale f)) (csTerms f)
           }
