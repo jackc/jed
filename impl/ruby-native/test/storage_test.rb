@@ -10,7 +10,7 @@ require_relative '../lib/jed_native/storage'
 module RubyStorageTest
   FIXTURES = File.expand_path('../../../spec/fileformat/fixtures', __dir__)
   REJECTED = %w[cow_invalid_free_list.jed malformed_decimal_group.jed malformed_fk_type.jed
-                malformed_interior_cycle.jed malformed_leaf_directory.jed malformed_missing_type.jed
+                malformed_generated_flags.jed malformed_interior_cycle.jed malformed_leaf_directory.jed malformed_missing_type.jed
                 malformed_overflow_cycle.jed malformed_row_count.jed malformed_wrong_tree_leaf.jed].freeze
 
   def self.assert(value, message = 'assertion failed')
@@ -51,7 +51,7 @@ module RubyStorageTest
         raise "#{name}: #{exception.message}" unless REJECTED.include?(name)
       end
     end
-    assert(accepted == 112, "expected 112 readable fixtures, got #{accepted}")
+    assert(accepted == 113, "expected 113 readable fixtures, got #{accepted}")
   end
 
   def self.golden_encode
@@ -84,7 +84,7 @@ module RubyStorageTest
       assert(expected == actual, "encoded bytes differ from #{File.basename(path)}")
       count += 1
     end
-    assert(count == 71, "expected 68 byte comparisons, got #{count}")
+    assert(count == 72, "expected 72 byte comparisons, got #{count}")
   end
 
   def self.durable_recovery
@@ -339,7 +339,7 @@ module RubyStorageTest
       public_send(name)
       puts "ruby-native storage: #{name} passed"
     end
-    puts "ruby-native storage: #{tests.length} tests passed (112 shared images, 71 byte-exact encodes)"
+    puts "ruby-native storage: #{tests.length} tests passed (113 shared images, 72 byte-exact encodes)"
   end
 
   def self.temporal_containers_reopen

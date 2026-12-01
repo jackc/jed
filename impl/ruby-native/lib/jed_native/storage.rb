@@ -18,6 +18,22 @@ module JedNative
     @path_mutex = Mutex.new
     PAGE_SIZES = (8..16).map { |exponent| 1 << exponent }.freeze
 
+    # A rewrite's or backup's temp file (api.md §2.6, encrypted.md §12): whatever is at the name is
+    # removed first, the file is created exclusively (never through a symlink, never by truncating a
+    # file someone else made), and a rewrite's permission bits (the database's) are set before a byte
+    # is written. A backup's takes the platform's default bits for a new file (mode nil).
+    def self.open_temporary(path, mode = nil)
+      begin
+        File.unlink(path)
+      rescue Errno::ENOENT
+        nil
+      end
+      File.open(path, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, mode || 0o666) do |file|
+        file.chmod(mode) if mode
+        yield file
+      end
+    end
+
     def self.path_mutex
       if @registry_pid != Process.pid
         inherited = OPEN_PATHS.values
@@ -98,6 +114,16 @@ module JedNative
       if @service_remote
         service_open_client
         return
+      end
+      # A writable open removes the temp file a crashed rewrite left (api.md §2.6; after a crashed
+      # decrypt it is the database in plaintext, encrypted.md §12), before it writes anything else.
+      # Best effort: the removal becomes durable with the directory's next sync.
+      unless @read_only
+        begin
+          File.unlink("#{@path}.jedtmp")
+        rescue Errno::ENOENT, Errno::EISDIR, Errno::EPERM, Errno::EACCES
+          nil
+        end
       end
       if create
         raise Error.new("25006", "cannot create a read-only database") if @read_only
@@ -190,8 +216,8 @@ module JedNative
           retired.merge(@meta[:manifest_pages] || [])
         else
           # A foreign commit forgets the owner's auxiliary retirement inventory.
-          # Those pages are leaks recovered by the shared backstop threshold.
-          retired.subtract(@snapshot[:catalog_ids] || [])
+          # Those pages are leaks recovered by the shared backstop threshold. The catalog tree (v56)
+          # is one more B-tree in the orphan walk, so its replaced nodes are listed.
           visit_gist = lambda do |node|
             next unless node
             retired.delete(node[:page])
@@ -412,7 +438,7 @@ module JedNative
         end
         entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
       end
-      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: plan.live_pages, catalog_layout: plan.catalog_layout, catalog_ids: plan.catalog_ids, foreign_commit: false)
+      snapshot.merge(tables: tables, meta: @meta, free_pages: @free_pages, live_pages: plan.live_pages, catalog_tree: PagedRows.new(LeafPool.new(reader, image, @page_size, FileFormat::CATALOG_POOL_LEAVES, private_cache: true), plan.root, FileFormat::CATALOG_COLS, nil).tree, catalog_entries: plan.catalog_entries, foreign_commit: false)
     end
 
     def reclamation_due?
@@ -434,7 +460,7 @@ module JedNative
       allowed = allowed.select { |page| @durability_floor_free.include?(page) } unless @durability_pending.empty?
       @durability_deferred_free = @free_pages - allowed
       CommitPlan.new(@codec, snapshot, @page_size, PageAllocator.new(@meta.fetch(:page_count), allowed),
-                     page_ids: @page_ids || {}.compare_by_identity, overflow_ids: @overflow_ids || {}.compare_by_identity, previous: @snapshot, force_catalog: @synchronous == :off)
+                     page_ids: @page_ids || {}.compare_by_identity, overflow_ids: @overflow_ids || {}.compare_by_identity, previous: @snapshot, force_page: @synchronous == :off, committed_free: @free_pages)
     rescue NotImplementedError => error
       raise Error.new('0A000', error.message)
     rescue Error

@@ -36,10 +36,12 @@ module JedNative
   # pending write actually retains them.
   class LeafPool
     attr_reader :codec, :image, :page_size, :fetch_page
-    def initialize(codec, image, page_size, limit)
+    # `private_cache`: decode into a cache of this pool's own, not the image's shared one (the catalog
+    # tree's leaves are not left in the buffer pool by a load — catalog-tree.md §3.4).
+    def initialize(codec, image, page_size, limit, private_cache: false)
       @codec, @image, @page_size = codec, image, page_size
       @fetch_page = method(:page)
-      @fallback_cache = DecodedLeafCache.new(limit) unless image.respond_to?(:decoded_leaf_cache)
+      @fallback_cache = DecodedLeafCache.new(limit) if private_cache || !image.respond_to?(:decoded_leaf_cache)
     end
 
     def page(index)

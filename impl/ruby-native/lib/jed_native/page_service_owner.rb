@@ -197,6 +197,10 @@ module JedNative
       raise Error.new('08P01', 'invalid pinned page read') unless count && indices.length.between?(1, max_read_pages) && indices.all? { |page| page.between?(2, count - 1) }
       file = @storage.instance_variable_get(:@file)
       indices.map do |page|
+        # An encrypted database's key block is answered from the owner's held copy, never the bytes at
+        # pages 2 and 3, so a copy altered at rest reaches no client (encrypted.md §5, §14).
+        next @codec.crypto.key_block_page(@page_size) if @codec.encrypted? && page < Crypto::FIRST_BODY
+
         bytes = file.pread(@page_size, page * @page_size)
         raise Error.new('58030', 'short database read') unless bytes.bytesize == @page_size
         bytes
@@ -429,6 +433,12 @@ module JedNative
         meta_bytes, txid = fields.values_at(:meta, :txid)
         high = meta_bytes.byteslice(24, 4).unpack1('N')
         raise Error.new('08P01', 'invalid commit generation') unless txid == @base[:txid] + 1 && high >= @base[:page_count]
+        # The meta must name this file's variant (spec/pageservice/README.md §3.5): its suite byte is
+        # zero for a plaintext file and the file's suite for an encrypted one.
+        suite = meta_bytes.getbyte(6)
+        unless @codec.encrypted? ? suite == Crypto::SUITE : suite.zero?
+          raise Error.new('08P01', 'the commit meta names the other file variant')
+        end
         image = PageBuffer.new(@page_size, high)
         image[0, @page_size] = meta_bytes
         manifest = fields[:manifest_pages]
@@ -460,7 +470,7 @@ module JedNative
         pages.each do |page, bytes|
           expected = @delta[:expected][page]
           # An encrypted body page is ciphertext, checked by its manifest identity alone.
-          plain_ok = @codec.encrypted? || bytes.getbyte(0).between?(1, 7) && @codec.page_crc(bytes) == bytes.byteslice(12, 4).unpack1('N')
+          plain_ok = @codec.encrypted? || bytes.getbyte(0).between?(2, 7) && @codec.page_crc(bytes) == bytes.byteslice(12, 4).unpack1('N')
           unless expected && @delta[:received].add?(page) && bytes.bytesize == @page_size && plain_ok && @codec.listed_crc(bytes) == expected
             raise Error.new('08P01', 'commit page identity mismatch')
           end

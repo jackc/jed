@@ -22,7 +22,9 @@ module JedNative
       @live_pages = state ? state.fetch(:live_pages) : Set[2]
       @last_written = []
       @live_at_compaction = @page_count - @free.length
-      @catalog_pages = 1
+      reader = codec.reader
+      @catalog = reader.load_catalog_tree(LeafPool.new(reader, image, page_size, @page_count), @root)
+      @catalog = { tree: @catalog[:tree], entries: @catalog[:entries].to_h }
       @page_ids, @overflow_ids = {}.compare_by_identity, {}.compare_by_identity
       @version = state&.dig(:meta, :txid) || 0
       @state = state || { tables: [], types: [], sequences: [], views: [], collations: [] }
@@ -38,8 +40,9 @@ module JedNative
           @live_at_compaction = reached.length
           plan = build(state)
         end
-        catalog = plan.pages.pages.count { |_, bytes| bytes.getbyte(0) == FileFormat::PAGE_CATALOG }
-        unless fits?(plan, limit) || !stages_rows && catalog <= @catalog_pages
+        # The repair exemption (memory.md §8.3): no record version staged and no catalog entry added or
+        # lengthened, judged against the committed catalog.
+        unless fits?(plan, limit) || !stages_rows && !plan.catalog_grew
           raise Error.new('54P06', 'database storage limit exceeded')
         end
       end
@@ -52,7 +55,7 @@ module JedNative
       @root = plan.root
       @live_pages, @last_written = plan.live_pages, plan.pages.pages.keys
       @page_ids, @overflow_ids = plan.adopt, plan.overflow_ids
-      @catalog_pages = plan.pages.pages.count { |_, bytes| bytes.getbyte(0) == FileFormat::PAGE_CATALOG }
+      @catalog = { tree: plan.catalog_tree, entries: plan.catalog_entries }
       @state = state
       @version += 1
       unlisted = @page_count - @free.length
@@ -66,7 +69,7 @@ module JedNative
     private
 
     def build(state)
-      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids)
+      CommitPlan.new(@codec, state, @page_size, PageAllocator.new(@page_count, reuse_allowed? ? @free : []), page_ids: @page_ids, overflow_ids: @overflow_ids, catalog: @catalog)
     end
 
     def reuse_allowed? = !@reuse_allowed_provider || @reuse_allowed_provider.call

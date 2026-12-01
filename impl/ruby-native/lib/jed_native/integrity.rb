@@ -5,7 +5,7 @@ require 'set'
 module JedNative
   # The integrity check (spec/design/integrity-check.md): a host-API walk of one database's pinned
   # generation that reports structured findings instead of failing on the first problem. It reads the
-  # catalog chain, every table and index tree, overflow chains and the free list, and checks the
+  # catalog tree, every table and index tree, overflow chains and the free list, and checks the
   # invariants between them; `full` probes each index for the entries its table derives, and
   # `constraints` re-checks the declared constraints against the stored rows.
   #
@@ -172,80 +172,68 @@ module JedNative
         end
         block = @image.byteslice(index * @ps, @ps)
         # An encrypted body page is ciphertext: its manifest identity alone checks it.
-        next if @codec.listed_crc(block) == expected && (@codec.encrypted? || (1..7).cover?(block.getbyte(0)) &&
+        next if @codec.listed_crc(block) == expected && (@codec.encrypted? || (2..7).cover?(block.getbyte(0)) &&
                 @codec.page_crc(block) == block.byteslice(12, 4).unpack1('N'))
 
         add('manifest_page_mismatch', page: index, detail: "page #{index} no longer carries its recorded identity")
       end
     end
 
-    # The stored catalog chain: its pages are reached first. A page that fails to verify or decode is
+    # The stored catalog tree (v56): its nodes, and the overflow pages of its entries' bodies, are
+    # reached first, each read from the device. A page that fails to verify or decode is
     # catalog_page_corrupt, and no table can then be walked (the generation is damaged).
     def load_catalog
-      types, sequences, collations, tables, statistics, expected = [], [], [], [], [], {}
       ctypes = {}
       @codec.instance_variable_set(:@ctypes, ctypes)
-      page = @meta[:root_page]
-      while page != 0
-        unless page >= @first && page < @meta[:page_count] && !@reached.include?(page)
-          @damaged = true
-          add('catalog_page_corrupt', page: page, detail: "catalog chain names page #{page}")
-          return nil
-        end
-        @reached << page
+      cols = FileFormat::CATALOG_COLS
+      entries = []
+      current = @meta[:root_page]
+      claim = lambda do |page|
         current = page
-        begin
-          pg = read_page(page)
-          raise 'expected a catalog page' unless pg[:type] == FileFormat::PAGE_CATALOG && (pg[:flags] & ~1).zero?
-
-          nxt = pg[:next_page]
-          payload = pg[:payload]
-          if pg[:flags] & 1 == 1
-            payload = payload.dup
-            loop do
-              raise 'a continued catalog entry ends the chain' if nxt.zero?
-
-              current = nxt
-              raise "catalog chain names page #{nxt}" unless nxt >= @first && nxt < @meta[:page_count] && @reached.add?(nxt)
-
-              cp = read_page(nxt)
-              payload << cp[:payload]
-              nxt = cp[:next_page]
-              break if (cp[:flags] & 1).zero?
-            end
-          end
-          pos = 0
-          pg[:item_count].times do
-            kb, pos = @codec.take(payload, pos, 1)
-            case kb.getbyte(0)
-            when 0
-              entry, pos = @codec.decode_table_entry(payload, pos)
-              tables << entry
-            when 1
-              ct, pos = @codec.decode_composite_type_entry(payload, pos)
-              types << ct
-              ctypes[ct[:name]] = ct[:fields]
-            when 2
-              s, pos = @codec.decode_sequence_entry(payload, pos)
-              sequences << s
-            when 3
-              c, pos = @codec.decode_collation_entry(payload, pos)
-              collations << c
-            when 4 then pos = @codec.decode_statistics_entry(payload, pos, tables, statistics, expected)
-            when 5 then _view, pos = @codec.decode_view_entry(payload, pos)
-            else raise 'unknown catalog entry kind'
-            end
-          end
-        rescue Error, StandardError => error
-          raise unless catalog_error?(error)
-
-          @damaged = true
-          add('catalog_page_corrupt', page: current, detail: error.message)
-          return nil
-        end
-        page = nxt
+        raise "catalog tree names page #{page}" unless page >= @first && page < @meta[:page_count] && @reached.add?(page)
       end
-      { types: types, sequences: sequences, collations: collations, tables: tables }
+      fetch = lambda do |page|
+        claim.call(page)
+        read_page(page)
+      end
+      walk = lambda do |page|
+        claim.call(page)
+        pg = read_page(page)
+        case pg[:type]
+        when FileFormat::PAGE_LEAF
+          keys, regions = @codec.parse_pax_leaf(pg[:payload], pg[:item_count], cols)
+          keys.each_with_index do |key, slot|
+            body = @codec.leaf_value(regions[0], cols[0], slot, fetch)
+            raise 'a catalog entry has no body' if body.nil?
+
+            entries << [key.b, body.b]
+          end
+        when FileFormat::PAGE_INTERIOR
+          children = Array.new(pg[:item_count] + 1) { |slot| pg[:payload].byteslice(slot * 4, 4).unpack1('N') }
+          children.each do |child|
+            walk.call(child)
+            current = page
+          end
+        else
+          raise "expected a catalog tree node, got page type #{pg[:type]}"
+        end
+      end
+      begin
+        raise 'the catalog has no root page' if current.zero?
+
+        walk.call(current)
+        entries.each_cons(2) { |x, y| raise 'catalog keys are not ascending' unless (x[0] <=> y[0]) == -1 }
+        current = @meta[:root_page]
+        catalog = @codec.decode_catalog(entries)
+      rescue Error, StandardError => error
+        raise unless catalog_error?(error)
+
+        @damaged = true
+        add('catalog_page_corrupt', page: current, detail: error.message)
+        return nil
+      end
+      catalog[:types].each { |ct| ctypes[ct[:name]] = ct[:fields] }
+      { types: catalog[:types], sequences: catalog[:sequences], collations: catalog[:collations], tables: catalog[:tables] }
     end
 
     # A failure decoding stored bytes is a finding. This core's decoders report malformed bytes with

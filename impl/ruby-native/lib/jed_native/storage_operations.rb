@@ -84,7 +84,7 @@ module JedNative
       page_size = engine.send(:storage_page_size)
       state = engine.export_storage
       codec = engine.send(:statistics_codec)
-      File.open(temporary, File::WRONLY | File::CREAT | File::TRUNC | File::NOFOLLOW, 0o600) do |file|
+      Storage.open_temporary(temporary) do |file|
         meta = PhysicalImage.new(codec, page_size).write(state, current_logical_version + 1) do |page, bytes|
           written = 0
           while written < bytes.bytesize

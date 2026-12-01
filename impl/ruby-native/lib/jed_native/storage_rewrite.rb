@@ -22,11 +22,9 @@ module JedNative
         @sink.call(3, block)
       end
       @codec.instance_variable_set(:@ctypes, snapshot.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
-      entries = []
-      snapshot.fetch(:types, []).sort_by { |type| type[:name].b }.each { |type| entries << "\x01".b + @codec.composite_type_entry_bytes(type) }
-      snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }.each { |sequence| entries << "\x02".b + @codec.sequence_entry_bytes(sequence) }
-      snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }.each { |collation| entries << "\x03".b + @codec.collation_entry_bytes(collation) }
       tables = snapshot.fetch(:tables, []).sort_by { |table| table[:name].b }
+      data_roots = []
+      index_roots = []
       tables.each do |table|
         tree = table[:physical_tree] || table.dig(:tree_profile, :tree)
         raise Error.new('XX001', 'nonempty table has no physical tree') if !tree && (table[:row_count] || table[:rows].length).positive?
@@ -41,14 +39,18 @@ module JedNative
             write_tree(index[:physical_tree] || index.dig(:tree_profile, :tree))
           end
         end
-        entries << "\x00".b + @codec.table_entry_bytes(table, root, roots, table[:row_count] || table[:rows].length)
+        data_roots << root
+        index_roots << roots
       end
-      tables.each { |table| entries.concat(@codec.statistics_entries(table)) }
-      snapshot.fetch(:views, []).sort_by { |view| view[:name].b }.each { |view| entries << "\x05".b + @codec.view_entry_bytes(view) }
-      catalog = @codec.catalog_layout(entries, @codec.chain_capacity(@capacity))
-      root = @next_page
-      ids = catalog.map { allocate }
-      @codec.catalog_out(self, @page_size, ids, catalog)
+      # v56: the catalog tree of a from-scratch image is built by putting every entry, in ascending
+      # key order, into an empty tree (format.md *Catalog*), and written post-order after every other
+      # tree (and sealed so, when encrypted, after the roots its state entries bind).
+      records = @codec.catalog_records(snapshot.fetch(:types, []).sort_by { |type| type[:name].b },
+                                       snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b },
+                                       snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b },
+                                       tables, data_roots, index_roots,
+                                       snapshot.fetch(:views, []).sort_by { |view| view[:name].b })
+      root = write_tree(@codec.build_catalog_tree(records, @capacity))
       meta = { txid: txid, root_page: root, page_count: @next_page, live: @next_page - @codec.first_body, free_head: 0, protected: [], slot: txid & 1 }
       self.class.meta_pages(@codec, @page_size, meta).each { |page, bytes| @sink.call(page, bytes) }
       meta
@@ -229,8 +231,7 @@ module JedNative
       temporary = "#{destination}.jedtmp"
       published = false
       begin
-        flags = File::WRONLY | File::CREAT | File::TRUNC | File::NOFOLLOW
-        File.open(temporary, flags, 0o600) do |output|
+        Storage.open_temporary(temporary) do |output|
           if form == :compacted
             meta = PhysicalImage.new(image_writer(current_key_block), @page_size, source_image: source_image, source_codec: codec).write(snapshot, selected_meta[:txid] + 1) do |page, bytes|
               write_at(output, bytes, page * @page_size)
@@ -293,14 +294,17 @@ module JedNative
       @codec.reader(crypto: @codec.crypto.fork(key_block || @codec.crypto.key_block))
     end
 
-    # The file's selected key-block copy, read from pages 2 and 3 (a page client that unlocked before
-    # a credential change copies the current pair — encrypted.md §13).
+    # The key-block copy a backup or compacted image carries (encrypted.md §5, §13): an owner's held
+    # copy, never the bytes at pages 2 and 3, so a copy altered at rest under a running owner reaches
+    # no backup. A page client reads pages 2 and 3 through the service, which answers with the owner's
+    # held copy, and selects by §5 (a client that unlocked before a credential change copies the
+    # current pair).
     def current_key_block
       return nil unless @codec.encrypted?
 
       return KeyBlock.select(*@service_remote.read_pages([2, 3])) if @service_remote
 
-      KeyBlock.select(*[2, 3].map { |page| @file.pread(@page_size, page * @page_size) })
+      @codec.crypto.key_block
     end
 
     def compact_file
@@ -309,7 +313,7 @@ module JedNative
       writer = image_writer
       begin
         mode = @file.stat.mode & 0o7777
-        File.open(temporary, File::WRONLY | File::CREAT | File::TRUNC | File::NOFOLLOW, mode) do |output|
+        Storage.open_temporary(temporary, mode) do |output|
           output.chmod(mode)
           meta = physical_scratch(writer: writer) { |page, bytes| write_at(output, bytes, page * @page_size) }
           output.truncate(meta[:page_count] * @page_size)

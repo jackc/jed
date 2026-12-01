@@ -10,17 +10,17 @@ require_relative "stored_value"
 require_relative "crypto"
 
 module JedNative
-  # Experimental v53 codec. Adapted from the independently handwritten Ruby
+  # Experimental v56 codec. Adapted from the independently handwritten Ruby
   # format verifier; the verifier remains separate and is never loaded here.
   # Instances hold their own composite catalog and decode reachability state.
   class FileFormat
     include PersistentTrees
     MAGIC = "JEDB".b
-    VERSION = 53
+    VERSION = 56
     PAGE_HEADER = 16 # v7: the 12-byte v6 header (page_type/item_count/next_page) + a 4-byte per-page crc32 at offset 12
     ROOT_PAGE = 2  # the catalog root of a *fresh empty* db; relocatable thereafter (meta.root_page)
     TXID = 1
-    PAGE_CATALOG = 1
+    PAGE_CATALOG = 1 # retired in v56 (through v55 a catalog chain page); reading one is XX001
     PAGE_LEAF = 2
     PAGE_INTERIOR = 3
     PAGE_OVERFLOW = 4 # an out-of-line value slab, chained by next_page (large-values.md §12)
@@ -72,10 +72,24 @@ module JedNative
     end
 
     def col(name, type, pk: false, not_null: nil, precision: nil, scale: nil, varchar_len: nil,
-            default: :none, default_expr: nil, identity: nil, collation: nil, temporal: nil)
+            default: :none, default_expr: nil, identity: nil, collation: nil, temporal: nil,
+            generated: false)
       { name: name, type: type, pk: pk, not_null: not_null.nil? ? pk : not_null,
         precision: precision, scale: scale, varchar_len: varchar_len, default: default,
-        default_expr: default_expr, identity: identity, collation: collation, temporal: temporal }
+        default_expr: default_expr, identity: identity, collation: collation, temporal: temporal,
+        generated: generated }
+    end
+
+    # A stored generated column's generation text (v55, generated-columns.md §6): `generated: true`
+    # with the text in `default_expr`, or (the reference's spelling) the text in `generated`.
+    def generated_text(c)
+      g = c[:generated]
+      return nil unless g
+
+      text = g.is_a?(String) ? g : c[:default_expr]
+      raise "a generated column has no generation text" unless text
+
+      text
     end
 
     # A timestamp / interval typmod (v43, spec/design/timestamp.md §8, interval.md §6.1): `fields` is the
@@ -412,7 +426,7 @@ module JedNative
       end
     end
 
-    CHAIN_TYPES = [1, 4, 7].freeze
+    CHAIN_TYPES = [4, 7].freeze # v56: page_type 1 (the catalog chain) is retired
 
     # A body page's stored bytes in the encrypted layout (encrypted.md §4): header with a zero CRC,
     # a chain page's successor tag leading the payload, zero fill, sealed under the page key.
@@ -441,13 +455,6 @@ module JedNative
       end
     end
 
-    # Sealed catalog pages for layout at ids, last page first (each needs its successor's tag).
-    def catalog_out(pages, ps, ids, layout)
-      (layout.length - 1).downto(0) do |index|
-        page = layout[index]
-        page_out(pages, ps, ids[index], PAGE_CATALOG, page[:count], page[:payload], ids[index + 1] || 0, page[:continued] ? 1 : 0)
-      end
-    end
 
     # The field list of the composite type named `type` (case-insensitive), or nil for a scalar type.
     def composite_fields(type) = @ctypes[type.to_s]
@@ -777,10 +784,14 @@ module JedNative
         if composite_fields(c[:type])
           out << [14].pack("C")
           cflags = c[:not_null] ? 0b10 : 0
-          cflags |= 0b1000 if c[:default_expr]
+          gtext = generated_text(c)
+          cflags |= 0b1000 if c[:default_expr] || gtext
+          # bit7 is_generated (v55): the generation expression takes the expr-text slot.
+          cflags |= 0b1000_0000 if gtext
           out << [cflags].pack("C")
           out << length16(c[:type]) << c[:type].b
-          out << length16(c[:default_expr]) << c[:default_expr].b if c[:default_expr]
+          text = gtext || c[:default_expr]
+          out << length16(text) << text.b if text
           next
         end
         # An array column (v10): type_code 15, flags, then the element-type descriptor
@@ -791,8 +802,12 @@ module JedNative
           out << [15].pack("C")
           aflags = c[:not_null] ? 0b10 : 0
           aflags |= 0b100_0000 if c[:collation]
+          # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
+          gtext = generated_text(c)
+          aflags |= 0b1000_1000 if gtext
           out << [aflags].pack("C")
           push_array_element_type(out, elem)
+          out << length16(gtext) << gtext.b if gtext
           out << length16(c[:collation]) << c[:collation].b if c[:collation]
           next
         end
@@ -800,13 +815,17 @@ module JedNative
         # code (spec/design/ranges.md §3). Range columns carry no default this slice (bits 2/3 = 0).
         if (relem = range_elem(c[:type]))
           out << [17].pack("C")
-          out << [c[:not_null] ? 0b10 : 0].pack("C")
+          gtext = generated_text(c)
+          # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
+          out << [(c[:not_null] ? 0b10 : 0) | (gtext ? 0b1000_1000 : 0)].pack("C")
           out << [TYPECODE.fetch(relem)].pack("C")
+          out << length16(gtext) << gtext.b if gtext
           next
         end
         out << [TYPECODE.fetch(c[:type])].pack("C")
+        gtext = generated_text(c)
         has_default = c[:default] != :none
-        has_default_expr = !c[:default_expr].nil?
+        has_default_expr = !c[:default_expr].nil? || !gtext.nil?
         # bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is the
         # single authority; the bit is reserved, written 0 (format.md).
         flags = 0
@@ -823,6 +842,8 @@ module JedNative
         # bit6 has_collation (v17) — a text column with a non-C effective collation (collation.md §5);
         # the name is appended last.
         flags |= 0b100_0000 if c[:collation]
+        # bit7 is_generated (v55) — a stored generated column, always with bit3 (generated-columns.md §6).
+        flags |= 0b1000_0000 if gtext
         out << [flags].pack("C")
         # A decimal column appends its typmod (precision, scale) — only for type_code 6, so
         # non-decimal entries are byte-unchanged. precision 0 = unconstrained numeric.
@@ -839,7 +860,8 @@ module JedNative
         if has_default
           out << encode_value(c[:type], c[:default])
         elsif has_default_expr
-          out << length16(c[:default_expr]) << c[:default_expr].b
+          text = gtext || c[:default_expr]
+          out << length16(text) << text.b
         end
         # The effective collation name (v17, flags bit6) — last in the per-column entry (collation.md §5).
         out << length16(c[:collation]) << c[:collation].b if c[:collation]
@@ -892,8 +914,10 @@ module JedNative
 
         # v13: index_kind byte (0 = btree, 1 = GIN); v20: 2 = GiST (gist.md §8).
         out << [{ "gin" => 1, "gist" => 2 }.fetch(ix[:kind], 0)].pack("C")
-        out << pointer(index_roots[k])
-        # v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_root_page.
+        # v56: a table definition entry carries no roots (they live in its table state entry). The
+        # engine's internal round trip (`index_roots` given) still carries them here.
+        out << pointer(index_roots[k]) if index_roots
+        # v27: a partial index's predicate canonical text (u16 len + UTF-8) after index_kind.
         out << length16(ix[:predicate]) << ix[:predicate].b if ix[:predicate]
         # v31: the host-function dependency list (extensibility.md §8.1) after the predicate — only when
         # bit2 is set. Already in ascending (name, arg-type codes) order (a fixture writes them sorted).
@@ -939,12 +963,101 @@ module JedNative
           out << u16(col) << [{ "&&" => 0, "=" => 1 }.fetch(op)].pack("C")
         end
       end
+      return out if root_data_page.nil? # v56: a table definition entry carries no state
+
       out << pointer(root_data_page)
       raise "row_count must fit nonnegative i64" unless row_count.between?(0, (1 << 63) - 1)
       raise "root_data_page/row_count invariant violated" unless root_data_page.zero? == row_count.zero?
 
       out << [row_count].pack("q>")
       out
+    end
+
+    # --- v56: the catalog tree (format.md *Catalog*, catalog-tree.md) ---------------------------------
+    #
+    # The catalog is a table-shaped B+tree: a record's key is the entry's key, used as it is, and its
+    # one value column is the entry's body (a `bytea`, never NULL). A v56 body is the v55 entry
+    # without the fields its key carries.
+    CAT_DATABASE = 0
+    CAT_TYPE = 1
+    CAT_SEQUENCE = 2
+    CAT_COLLATION = 3
+    CAT_TABLE = 4
+    CAT_STATE = 5
+    CAT_STATS = 6
+    CAT_VIEW = 7
+    CATALOG_COLS = [{ name: "body", type: "bytea", tree_fixed_key: false }.freeze].freeze
+    CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: CATALOG_COLS, pk_order: [] }.freeze
+    DATABASE_KEY = "\x00".b.freeze
+    CATALOG_POOL_LEAVES = 16 # decoded catalog leaves a catalog pool keeps (its own, never the shared pool)
+
+    # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
+    # (encoding.md §2.4); the database entry has neither a name nor a suffix.
+    def cat_key(group, name = nil, suffix = "".b)
+      [group].pack("C") + (name ? enc_terminated(name.b) : "".b) + suffix
+    end
+
+    # A v55 entry that leads with `u16 name_len ‖ name`, without them.
+    def strip_entry_name(entry) = entry.byteslice((2 + entry.unpack1("n"))..)
+
+    # A table state entry's body: root_data_page, row_count, then one index_root_page per index of the
+    # definition, in the definition's index order. No count: it is the definition's.
+    def table_state_body(root_data_page, row_count, index_roots)
+      raise "row_count must fit nonnegative i64" unless row_count.between?(0, (1 << 63) - 1)
+      raise "root_data_page/row_count invariant violated" unless root_data_page.zero? == row_count.zero?
+
+      pointer(root_data_page) + [row_count].pack("q>") + index_roots.map { |r| pointer(r) }.join.b
+    end
+
+    # One v55 statistics entry (entry_kind 4, stats_kind, table name, column ordinal, then an item's
+    # ordinal) as a v56 [key, body]: the key carries all of those, item_ordinal 0 for a summary.
+    def statistics_record(entry)
+      kind = entry.getbyte(1)
+      nl = entry.byteslice(2, 2).unpack1("n")
+      name = entry.byteslice(4, nl)
+      pos = 4 + nl
+      column = entry.byteslice(pos, 2)
+      pos += 2
+      ordinal = u16(0)
+      unless kind.zero?
+        ordinal = entry.byteslice(pos, 2)
+        pos += 2
+      end
+      [cat_key(CAT_STATS, name, column + [kind].pack("C") + ordinal), entry.byteslice(pos..)]
+    end
+
+    # Every entry of a catalog as [key, body], in ascending key order. `tables` carry their roots in
+    # parallel arrays (`root_data[i]`, `index_roots[i]`).
+    def catalog_records(types, sequences, collations, tables, root_data, index_roots, views)
+      recs = [[DATABASE_KEY, "".b]]
+      types.each { |ct| recs << [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))] }
+      sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
+      collations.each do |c|
+        e = collation_entry_bytes(c) # flags, then the name
+        recs << [cat_key(CAT_COLLATION, c[:name]), e.byteslice(0, 1) + strip_entry_name(e.byteslice(1..))]
+      end
+      tables.each_with_index do |t, ti|
+        recs << [cat_key(CAT_TABLE, t[:name]), strip_entry_name(table_entry_bytes(t, nil, nil, nil))]
+        recs << [cat_key(CAT_STATE, t[:name]),
+                 table_state_body(root_data[ti], t[:row_count] || t[:rows].length, index_roots[ti])]
+        statistics_entries(t).each { |e| recs << statistics_record(e) }
+      end
+      views.each { |v| recs << [cat_key(CAT_VIEW, v[:name]), strip_entry_name(view_entry_bytes(v))] }
+      recs.sort_by!(&:first)
+      recs.each_cons(2) { |a, b| raise "duplicate catalog key #{a[0].unpack1('H*')}" if a[0] == b[0] }
+      recs
+    end
+
+    # A catalog record plan for the catalog tree.
+    def catalog_record(key, body, cap)
+      forms, comps, size = plan_record(CATALOG_TABLE, key, [body], cap)
+      { key: key, row: [body], table: CATALOG_TABLE, forms: forms, comps: comps, size: size, pointer_tag: cap_tag(cap) }
+    end
+
+    # The catalog tree of a from-scratch image: every entry put in ascending key order into an empty
+    # tree (format.md *Catalog*, "A from-scratch image").
+    def build_catalog_tree(records, cap)
+      build_tree(records.map { |key, body| [key, catalog_record(key, body, cap)] }, cap)
     end
 
     # Serialize one table's v29 kind-4 column-statistics groups. The caller already emits tables in name
@@ -1830,6 +1943,7 @@ module JedNative
     LEAF_KEY_PREFIX = 2
     REGION_PLAIN = 0
     REGION_OFFSETS = 1
+    REGION_OFFSETS_EXC = 6 # base plus offsets with up to 16 values stored whole (format v54)
     REGION_DICT = 2
     REGION_PACKED = 4
 
@@ -1899,19 +2013,56 @@ module JedNative
       n * l > l + 2 ? lo.byteslice(0, l) : "".b
     end
 
-    # Kind 1 (base plus offsets) over a fixed-width region's slots (nil = NULL): [saving, base, bw].
+    def offset_width(d)
+      if d.zero? then 0
+      elsif d < (1 << 8) then 1
+      elsif d < (1 << 16) then 2
+      elsif d < (1 << 32) then 4
+      else 8
+      end
+    end
+
+    # The most values a kind 6 region stores whole (format.md "Leaf node", v54).
+    PFOR_MAX_EXC = 16
+
+    # Kind 1 or kind 6 over a base-plus-offsets column's slots (nil = NULL): [saving, base, bw, exc].
+    # exc is nil for kind 1, else the rows kind 6 stores whole, ascending. A kind 6 layout is a width
+    # narrower than kind 1's and a base among the present values; its exceptions are the present values
+    # outside [base, base + 2^(8*bw) - 1], at most 16. The least size (E + 1)(w + 2) + N*bw wins, the
+    # narrower width and then the lower base on a tie, and kind 6 is taken only when it saves more than
+    # kind 1 (format.md "Leaf node").
     def offsets_plan(n, w, slots)
       present = slots.compact.map { |s| be_uint(s) }
       base = present.min || 0
-      d = (present.max || 0) - base
-      bw = if d.zero? then 0
-           elsif d < (1 << 8) then 1
-           elsif d < (1 << 16) then 2
-           elsif d < (1 << 32) then 4
-           else 8
-           end
+      bw = [offset_width((present.max || 0) - base), w].min
       saving = bw < w ? n * (w - bw) - (w + 1) : 0
-      [[saving, 0].max, base, bw]
+      saving = [saving, 0].max
+      return [saving, base, bw, nil] if bw.zero?
+
+      sorted = present.sort
+      best = nil
+      [0, 1, 2, 4].each do |xbw|
+        break if xbw >= bw
+
+        r = xbw.zero? ? 0 : (1 << (8 * xbw)) - 1
+        sorted.each_with_index do |b, j|
+          next if j.positive? && sorted[j - 1] == b
+          break if j > PFOR_MAX_EXC
+
+          e = j + (sorted.size - (sorted.bsearch_index { |v| v > b + r } || sorted.size))
+          next if e > PFOR_MAX_EXC
+
+          size = (e + 1) * (w + 2) + n * xbw
+          best = [size, xbw, b] if best.nil? || size < best[0]
+        end
+      end
+      if best && n * w - best[0] > saving
+        _, xbw, xb = best
+        r = xbw.zero? ? 0 : (1 << (8 * xbw)) - 1
+        rows = slots.each_index.select { |i| slots[i] && !be_uint(slots[i]).between?(xb, xb + r) }
+        return [n * w - best[0], xb, xbw, rows]
+      end
+      [saving, base, bw, nil]
     end
 
     # Kind 2 (dictionary) over a string region's spans ("" = NULL): [saving, entries, codes]. Two values
@@ -1984,8 +2135,17 @@ module JedNative
         vals.each_with_index { |v, i| bitmap[i / 8] |= (0x80 >> (i % 8)) if v.nil? }
         bitmap = bitmap.pack("C*")
         plain = [REGION_PLAIN].pack("C") + bitmap + vals.map { |v| v || ("\x00".b * w) }.join.b
-        saving, base, bw = offset_col?(c) ? offsets_plan(n, w, vals) : [0]
+        saving, base, bw, exc = offset_col?(c) ? offsets_plan(n, w, vals) : [0]
         return [plain, 0] unless saving.positive?
+
+        if exc
+          out = [REGION_OFFSETS_EXC].pack("C") + bitmap + be_bytes(base, w) + [bw, exc.size].pack("CC")
+          exc.each { |row| out << u16(row) }
+          exc.each { |row| out << vals[row] }
+          excset = exc.to_set
+          vals.each_with_index { |v, i| out << be_bytes(v.nil? || excset.include?(i) ? 0 : be_uint(v) - base, bw) }
+          return [out, saving]
+        end
 
         out = [REGION_OFFSETS].pack("C") + bitmap + be_bytes(base, w) + [bw].pack("C")
         vals.each { |v| out << be_bytes(v.nil? ? 0 : be_uint(v) - base, bw) }
@@ -2337,36 +2497,6 @@ module JedNative
       payload
     end
 
-    # Lay catalog entries out on pages of capacity `cap` (format.md *Catalog*, v48): packed greedily,
-    # each wholly on one page, except that an entry longer than `cap` starts a fresh page and spans as
-    # many pages as it needs — the first with item_count 1, the rest 0, every page of the run but the
-    # last flagged `continued` (header byte 1 bit0); the entry after it starts a fresh page.
-    def catalog_layout(entries, cap)
-      out = []
-      cur = { count: 0, continued: false, payload: +"".b }
-      entries.each do |e|
-        if e.bytesize > cap
-          if cur[:count].positive?
-            out << cur
-            cur = { count: 0, continued: false, payload: +"".b }
-          end
-          chunks = (0...e.bytesize).step(cap).map { |o| e.byteslice(o, cap) }
-          chunks.each_with_index do |c, i|
-            out << { count: i.zero? ? 1 : 0, continued: i + 1 < chunks.size, payload: c.b }
-          end
-          next
-        end
-        if cur[:count].positive? && cur[:payload].bytesize + e.bytesize > cap
-          out << cur
-          cur = { count: 0, continued: false, payload: +"".b }
-        end
-        cur[:count] += 1
-        cur[:payload] << e
-      end
-      out << cur if cur[:count].positive? || out.empty?
-      out
-    end
-
     def pack(sizes, cap)
       groups = []
       cur = []
@@ -2700,7 +2830,7 @@ module JedNative
 
     # A from-scratch image (format.md "Allocation & incremental commit"): the special case where
     # every node is dirty — data B-trees post-order (per table, name order) from page 2, then the
-    # catalog chain, then both meta slots at txid 1.
+    # catalog tree built from its entries (v56), then both meta slots at txid 1.
     def build_pages(types, sequences, tables, page_size, collations = [], start_page: nil, views: [], txid: TXID)
       @stamp_txid = txid
       raise ArgumentError, "invalid page size" unless valid_page_size?(page_size)
@@ -2754,20 +2884,13 @@ module JedNative
       # Catalog entries are kind-tagged: composite-type entries (kind 1, name order) first, then
       # sequence entries (kind 2, name order, v12), then collation snapshots (kind 3, name order, v17),
       # then table entries (kind 0) — format.md.
-      cat_root = next_index
-      cat_entries = []
-      sorted_types.each { |ct| cat_entries << ("\x01".b + composite_type_entry_bytes(ct)) }
-      sorted_seqs.each { |s| cat_entries << ("\x02".b + sequence_entry_bytes(s)) }
-      sorted_colls.each { |c| cat_entries << ("\x03".b + collation_entry_bytes(c)) }
-      sorted.each_with_index do |t, ti|
-        cat_entries << ("\x00".b + table_entry_bytes(t, root_data[ti], index_roots[ti], t[:row_count] || t[:rows].length))
-      end
-      sorted.each { |t| cat_entries.concat(statistics_entries(t)) }
-      # View entries (kind 5, v38) come last, in view-name byte order (format.md *View entry*).
-      views.sort_by { |v| v[:name] }.each { |v| cat_entries << ("\x05".b + view_entry_bytes(v)) }
-      cat_layout = catalog_layout(cat_entries, chain_capacity(cap))
-      page_count = cat_root + cat_layout.size
-      catalog_out(data_pages, ps, (cat_root...page_count).to_a, cat_layout)
+      # v56: the catalog tree follows every table and index tree. Its table state entries carry their
+      # roots (and, encrypted, their tags, so those roots are sealed first — encrypted.md §7). It is
+      # built by putting every entry in ascending key order into an empty tree and serialized, and
+      # sealed, post-order like any tree.
+      records = catalog_records(sorted_types, sorted_seqs, sorted_colls, sorted, root_data, index_roots,
+                                views.sort_by { |v| v[:name] })
+      cat_root, page_count = serialize_tree(build_catalog_tree(records, cap), next_index, cap, data_pages)
 
       image = PageBuffer.new(ps, page_count)
       if @crypto
@@ -2917,7 +3040,7 @@ module JedNative
         block = image.byteslice(index * ps, ps)
         # An encrypted body page is ciphertext: its manifest identity alone checks it (encrypted.md §6).
         next listed_crc(block) == expected if @crypto
-        (1..7).cover?(block.getbyte(0)) && page_crc(block) == block.byteslice(12, 4).unpack1("N") &&
+        (2..7).cover?(block.getbyte(0)) && page_crc(block) == block.byteslice(12, 4).unpack1("N") &&
           listed_crc(block) == expected && stamp_in_window?(block.byteslice(2, 2).unpack1("n"), floor, meta[:txid])
       end
       meta[:protected] = ids + chain
@@ -2984,6 +3107,7 @@ module JedNative
       p = image.byteslice(off, ps)
       # Verify the per-page checksum (v7) before trusting any header field (format.md *Page header*).
       raise "page checksum mismatch (corrupted page)" unless page_crc(p) == p.byteslice(12, 4).unpack1("N")
+      raise "reserved page flags set" unless p.getbyte(1).zero? # v56: on every page type
       @reached << index if @reached
       { type: p.getbyte(0), flags: p.getbyte(1), item_count: p.byteslice(4, 4).unpack1("N"),
         next_page: p.byteslice(8, 4).unpack1("N"), payload: p.getbyte(0) == PAGE_INTERIOR ? resolve_interior(p.byteslice(PAGE_HEADER, ps - PAGE_HEADER), index, p.byteslice(4, 4).unpack1("N")) : p.byteslice(PAGE_HEADER, ps - PAGE_HEADER) }
@@ -2996,6 +3120,7 @@ module JedNative
       raise "page index below the first body page" if index < Crypto::FIRST_BODY
       plain = @crypto.open_body(index, stored, @crypto.tag(index))
       type, flags, reserved, item_count, next_page = plain.unpack("CCnNN")
+      raise "reserved page flags set" unless flags.zero? # v56: on every page type
       payload = plain.byteslice(PAGE_HEADER, ps - PAGE_HEADER - Crypto::RESERVE)
       if CHAIN_TYPES.include?(type)
         payload = payload.byteslice(read_pointer_tag(payload, 0, next_page)..)
@@ -3080,7 +3205,14 @@ module JedNative
       [{ name: name, fields: fields }, pos]
     end
 
-    def decode_table_entry(buf, pos)
+    # The v55 is_generated rules for a container column entry (generated-columns.md §6): bit7 requires
+    # bit3, and bits 2, 4 and 5 are never set on a composite, array or range column.
+    def check_container_generated_flags(flags)
+      raise "invalid container column flags" if (flags & 0b11_0100) != 0
+      raise "is_generated set without default_is_expr" if (flags & 0b1000_0000) != 0 && (flags & 0b1000).zero?
+    end
+
+    def decode_table_entry(buf, pos, state: true)
       name, pos = take_str(buf, pos)
       col_count, pos = take(buf, pos, 2)
       columns = []
@@ -3094,8 +3226,9 @@ module JedNative
           cflags, pos = take(buf, pos, 1)
           cf = cflags.getbyte(0)
           raise "reserved flag bit0 set (retired primary_key bit — v5)" if (cf & 0b01) != 0
-          raise "invalid composite column flags (v44)" if (cf & ~0b1010 & 0xff) != 0
+          raise "invalid composite column flags (v44)" if (cf & ~0b1000_1010 & 0xff) != 0
 
+          check_container_generated_flags(cf)
           tname, pos = take_str(buf, pos)
           cdefault_expr = nil
           if (cf & 0b1000) != 0
@@ -3105,7 +3238,8 @@ module JedNative
           end
           columns << { name: cname, type: tname, pk: false, not_null: (cf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
-                       default_expr: cdefault_expr, identity: nil, collation: nil, temporal: nil }
+                       default_expr: cdefault_expr, identity: nil, collation: nil, temporal: nil,
+                       generated: (cf & 0b1000_0000) != 0 }
           next
         end
         # An array column (v10, type_code 15): flags, then the element-type descriptor
@@ -3115,7 +3249,12 @@ module JedNative
           af = aflags.getbyte(0)
           raise "reserved flag bit0 set (retired primary_key bit — v5)" if (af & 0b01) != 0
 
+          check_container_generated_flags(af)
+          raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
+
           elem_type, pos = read_array_element_type(buf, pos)
+          agenerated = nil
+          agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
           # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
           collation = nil
           if (af & 0b100_0000) != 0
@@ -3127,7 +3266,8 @@ module JedNative
           end
           columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
-                       default_expr: nil, identity: nil, collation: collation, temporal: nil }
+                       default_expr: agenerated, identity: nil, collation: collation, temporal: nil,
+                       generated: !agenerated.nil? }
           next
         end
         # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
@@ -3137,18 +3277,28 @@ module JedNative
           rf = rflags.getbyte(0)
           raise "reserved flag bit0 set (retired primary_key bit — v5)" if (rf & 0b01) != 0
 
+          check_container_generated_flags(rf)
+          raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
+                                                ((rf & 0b1000) != 0 && (rf & 0b1000_0000).zero?)
+
           ecb, pos = take(buf, pos, 1)
           elem_type = CODETYPE.fetch(ecb.getbyte(0))
           rname = RANGE_ELEM.key(elem_type) or raise "type code is not a valid range element subtype"
+          rgenerated = nil
+          rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
           columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                        precision: nil, scale: nil, varchar_len: nil, default: :none,
-                       default_expr: nil, identity: nil, collation: nil, temporal: nil }
+                       default_expr: rgenerated, identity: nil, collation: nil, temporal: nil,
+                       generated: !rgenerated.nil? }
           next
         end
         flags, pos = take(buf, pos, 1)
         f = flags.getbyte(0)
         raise "reserved flag bit0 set (retired primary_key bit — v5)" if (f & 0b01) != 0
-        raise "reserved column flag bit7 set" if (f & 0b1000_0000) != 0 # bit6 = has_collation (v17)
+        # bit7 is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §6).
+        if (f & 0b1000_0000) != 0 && ((f & 0b1000).zero? || (f & 0b1_0100) != 0)
+          raise "invalid is_generated column flags"
+        end
         # bit4 is_identity + bit5 identity_always (v15) — identity_always meaningful only with bit4.
         raise "identity_always set without is_identity" if (f & 0b11_0000) == 0b10_0000
         identity = if (f & 0b1_0000) != 0
@@ -3196,7 +3346,7 @@ module JedNative
         columns << { name: cname, type: type, pk: false, not_null: (f & 0b10) != 0,
                      precision: precision, scale: scale, varchar_len: varchar_len, default: default,
                      default_expr: default_expr, identity: identity, collation: collation,
-                     temporal: tm }
+                     temporal: tm, generated: (f & 0b1000_0000) != 0 }
       end
       # The primary key (v5): member ordinals in KEY order; pk membership marks the columns.
       pk = []
@@ -3250,9 +3400,12 @@ module JedNative
         raise "a gin index cannot be partial (v27)" if has_predicate && kb.getbyte(0) == 1
         has_host_deps = (fb.getbyte(0) & 0b100) != 0
         raise "a non-btree index cannot have host-function dependencies (v31)" if has_host_deps && kb.getbyte(0) != 0 && !(kb.getbyte(0) == 2 && has_predicate)
-        rb, pos = take(buf, pos, 4)
-        index_root = rb.unpack1("N")
-        pos = read_pointer_tag(buf, pos, index_root)
+        index_root = nil
+        if state # v56: a definition entry carries no roots
+          rb, pos = take(buf, pos, 4)
+          index_root = rb.unpack1("N")
+          pos = read_pointer_tag(buf, pos, index_root)
+        end
         # v27: the partial-index predicate canonical text follows index_root_page when bit1 is set.
         predicate = nil
         if has_predicate
@@ -3339,15 +3492,30 @@ module JedNative
         end
         exclusions << { name: ename, index: iname, elements: elements }
       end
-      root, pos = take(buf, pos, 4)
-      pos = read_pointer_tag(buf, pos, root.unpack1("N"))
+      root = nil
+      row_count = nil
+      if state
+        root, pos = read_state_head(buf, pos)
+        row_count = root[1]
+        root = root[0]
+      end
+
+      [{ name: name, columns: columns, pk: pk, checks: checks, indexes: indexes, fks: fks,
+         exclusions: exclusions, root_data_page: root, row_count: row_count }, pos]
+    end
+
+    # root_data_page (with its tag) and row_count, the head of a table's state (v56: of its table
+    # state entry). Returns [[root, row_count], pos].
+    def read_state_head(buf, pos)
+      rb, pos = take(buf, pos, 4)
+      root = rb.unpack1("N")
+      pos = read_pointer_tag(buf, pos, root)
       count_raw, pos = take(buf, pos, 8)
       row_count = count_raw.unpack1("q>")
       raise "negative table row_count" if row_count.negative?
-      raise "root_data_page/row_count invariant violated" unless root.unpack1("N").zero? == row_count.zero?
+      raise "root_data_page/row_count invariant violated" unless root.zero? == row_count.zero?
 
-      [{ name: name, columns: columns, pk: pk, checks: checks, indexes: indexes, fks: fks,
-         exclusions: exclusions, root_data_page: root.unpack1("N"), row_count: row_count }, pos]
+      [[root, row_count], pos]
     end
 
     # Read one value via the value codec (inverse of encode_value): a presence tag, then — when
@@ -3770,6 +3938,39 @@ module JedNative
               be_bytes(v, w)
             end.join.b
             { width: w, bitmap: bitmap, body: body }
+          when REGION_OFFSETS_EXC
+            raise "base-plus-offsets region on a column it does not apply to" unless offset_col?(c)
+            raise "exception region extent mismatch" if rest.bytesize < w + 2
+
+            base = be_uint(rest.byteslice(0, w))
+            bw = rest.getbyte(w)
+            e = rest.getbyte(w + 1)
+            raise "exception region offset width is invalid" unless [0, 1, 2, 4].include?(bw) && bw < w
+            raise "exception region count is invalid" unless e.between?(1, PFOR_MAX_EXC)
+
+            offs = w + 2 + e * (w + 2)
+            raise "exception region extent mismatch" unless rest.bytesize == offs + n * bw
+
+            rows = (0...e).map { |k| rest.byteslice(w + 2 + 2 * k, 2).unpack1("n") }
+            raise "exception rows are not strictly ascending" unless rows.each_cons(2).all? { |a, b| a < b }
+
+            exc = {}
+            rows.each_with_index do |row, k|
+              raise "exception row is out of range or NULL" if row >= n || null.call(row)
+              raise "exception row's offset is not zero" unless be_uint(rest.byteslice(offs + row * bw, bw)).zero?
+
+              exc[row] = rest.byteslice(w + 2 + 2 * e + k * w, w)
+            end
+            body = (0...n).map do |i|
+              next "\x00".b * w if null.call(i)
+              next exc[i] if exc.key?(i)
+
+              v = base + be_uint(rest.byteslice(offs + i * bw, bw))
+              raise "base-plus-offsets value overflows its width" if v >= (1 << (8 * w))
+
+              be_bytes(v, w)
+            end.join.b
+            { width: w, bitmap: bitmap, body: body }
           else
             raise "invalid region kind #{kind} for a fixed-width column"
           end
@@ -4123,111 +4324,50 @@ module JedNative
       @remap = meta[:remap] || {}
       free_pages = validate_free_list!(image, ps, meta)
       pool = LeafPool.new(self, image, ps, image.respond_to?(:cache_pages) ? image.cache_pages : meta[:page_count]) if lazy
-      # Every page the decode reads from the catalog root is live (v34): the catalog chain, each tree
-      # and GiST node, and each overflow page. The meta's count must equal that reachable set.
+      # Every page the decode reads from the catalog root is live (v34): the catalog tree's nodes,
+      # each tree and GiST node, and each overflow page (a catalog body's included). The meta's
+      # count must equal that reachable set.
       @reached = Set.new
       @claimed = Set.new
-      types = []
-      sequences = []
-      collations = []
-      tables = []
-      views = []
-      statistics = []
-      statistics_expected = {}
       # Composite types in scope for the recursive value codec; populated as the (types-first) catalog
       # is read, so every composite a table row references is registered before its rows are decoded.
       @ctypes = {}
-      cat = meta[:root_page]
-      seen_catalog = Set.new
-      while cat != 0
-        raise "catalog chain revisits a page" unless seen_catalog.add?(cat)
-        pg = read_page(image, ps, cat)
-        raise "expected a catalog page" unless pg[:type] == PAGE_CATALOG && (pg[:flags] & ~1).zero?
-
-        # A catalog entry longer than a page continues on the following chain pages (v48).
-        nxt = pg[:next_page]
-        payload = pg[:payload]
-        if pg[:flags] & 1 == 1
-          raise "a continued catalog page holds other entries" unless pg[:item_count] == 1
-
-          payload = payload.dup
-          loop do
-            raise "a continued catalog entry ends the chain" if nxt.zero?
-
-            raise "catalog continuation revisits a page" unless seen_catalog.add?(nxt)
-            cp = read_page(image, ps, nxt)
-            raise "bad catalog continuation page" unless cp[:type] == PAGE_CATALOG && cp[:item_count].zero? &&
-                                                            (cp[:flags] & ~1).zero?
-
-            payload << cp[:payload]
-            nxt = cp[:next_page]
-            break if (cp[:flags] & 1).zero?
-          end
-        end
-
-        pos = 0
-        pg[:item_count].times do
-          kb, pos = take(payload, pos, 1) # entry_kind: 0 table, 1 composite, 2 sequence, 3 collation
-          kind = kb.getbyte(0)
-          if kind == 1
-            ct, pos = decode_composite_type_entry(payload, pos)
-            types << ct
-            @ctypes[ct[:name]] = ct[:fields]
-            next
-          end
-          if kind == 2
-            s, pos = decode_sequence_entry(payload, pos)
-            sequences << s
-            next
-          end
-          if kind == 3
-            c, pos = decode_collation_entry(payload, pos)
-            collations << c
-            next
-          end
-          if kind == 4
-            pos = decode_statistics_entry(payload, pos, tables, statistics, statistics_expected)
-            next
-          end
-          if kind == 5
-            v, pos = decode_view_entry(payload, pos)
-            views << v
-            next
-          end
-          raise "unknown catalog entry kind #{kind}" unless kind.zero?
-
-          entry, pos = decode_table_entry(payload, pos)
-          entry[:columns] = leaf_columns(entry[:columns], entry[:pk])
-          entry[:columns].each { |c| c[:tree_fixed_key] = tree_fixed_key?(entry) }
-          if lazy
-            rows = PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
-            entry[:indexes].each do |index|
-              if index[:kind] == 'gist'
-                operations = index[:cols].all? { |column| column.is_a?(Integer) } ? gist_opclasses_for(entry, index) : nil
-                index[:gist_profile] = read_gist_tree(image, ps, index[:root_page], operations)
-              else
-                index_rows = PagedRows.new(pool, index[:root_page], [], nil)
-                index[:tree_profile] = index_rows.profile
-              end
-            end
-            tables << entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
-            next
-          end
-          storage_keys = []
-          profile = {}
-          rows = read_tree_rows(image, ps, entry[:root_data_page], entry[:columns], storage_keys, profile)
-          raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
-          entry[:indexes].each do |ix|
-            if ix[:kind] == "gist"
-              read_gist_keys(image, ps, ix[:root_page])
+      catalog_pool = LeafPool.new(self, image, ps, CATALOG_POOL_LEAVES, private_cache: true)
+      catalog = load_catalog_tree(catalog_pool, meta[:root_page])
+      decoded = decode_catalog(catalog[:entries])
+      types, sequences, collations, views = decoded.values_at(:types, :sequences, :collations, :views)
+      statistics, statistics_expected = decoded.values_at(:statistics, :expected)
+      tables = []
+      decoded[:tables].each do |entry|
+        entry[:columns] = leaf_columns(entry[:columns], entry[:pk])
+        entry[:columns].each { |c| c[:tree_fixed_key] = tree_fixed_key?(entry) }
+        if lazy
+          rows = PagedRows.new(pool, entry[:root_data_page], entry[:columns], entry[:row_count])
+          entry[:indexes].each do |index|
+            if index[:kind] == 'gist'
+              operations = index[:cols].all? { |column| column.is_a?(Integer) } ? gist_opclasses_for(entry, index) : nil
+              index[:gist_profile] = read_gist_tree(image, ps, index[:root_page], operations)
             else
-              ix[:tree_profile] = {}
-              read_tree_keys(image, ps, ix[:root_page], ix[:tree_profile])
+              index_rows = PagedRows.new(pool, index[:root_page], [], nil)
+              index[:tree_profile] = index_rows.profile
             end
           end
-          tables << entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: storage_keys, tree_profile: profile)
+          tables << entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: rows.keys, tree_profile: rows.profile)
+          next
         end
-        cat = nxt
+        storage_keys = []
+        profile = {}
+        rows = read_tree_rows(image, ps, entry[:root_data_page], entry[:columns], storage_keys, profile)
+        raise "persisted row_count does not match decoded rows" unless entry[:row_count] == rows.length
+        entry[:indexes].each do |ix|
+          if ix[:kind] == "gist"
+            read_gist_keys(image, ps, ix[:root_page])
+          else
+            ix[:tree_profile] = {}
+            read_tree_keys(image, ps, ix[:root_page], ix[:tree_profile])
+          end
+        end
+        tables << entry.merge(pk_order: entry[:pk], rows: rows, storage_keys: storage_keys, tree_profile: profile)
       end
       validate_catalog(types, tables)
       statistics_expected.each do |(table, column), (mcv_count, histogram_count, term_count)|
@@ -4245,8 +4385,159 @@ module JedNative
       raise "a free-list page is reachable" unless (free_pages & reached.to_a).empty?
       { types: types, sequences: sequences, collations: collations, tables: tables,
         statistics: statistics, views: views, meta: meta, free_pages: free_pages,
-        catalog_ids: seen_catalog.to_a,
+        catalog_tree: catalog[:tree], catalog_entries: catalog[:entries].to_h,
         live_pages: paged ? DeferredLivePages.new(reached, tables) : reached.to_a }
+    end
+
+    # --- v56: reading the catalog tree (format.md *Catalog*) ------------------------------------------
+
+    # The catalog tree rooted at `root`, read through `pool`: its entries as [[key, body], ...] in
+    # ascending key order, and the tree itself (page-identified nodes) for the next commit's edits.
+    # Every node and every overflow page of a body is read, so all of them are reached.
+    def load_catalog_tree(pool, root)
+      raise "the catalog has no root page" if root.zero?
+
+      rows = PagedRows.new(pool, root, CATALOG_COLS, nil)
+      entries = []
+      rows.each_entry do |key, row|
+        body = row[0]
+        raise "a catalog entry has no body" if body.nil?
+
+        entries << [key.b.freeze, body.b.freeze]
+      end
+      entries.each_cons(2) { |a, b| raise "catalog keys are not ascending" unless (a[0] <=> b[0]) == -1 }
+      { tree: rows.tree, entries: entries }
+    end
+
+    # A catalog key as [group, name (nil for the database entry), suffix]. The name is recovered by
+    # undoing the text-terminated-escape encoding; a malformed key is corruption.
+    def split_catalog_key(key)
+      group = key.getbyte(0) or raise "empty catalog key"
+      raise "unknown catalog group #{group}" if group > CAT_VIEW
+
+      if group == CAT_DATABASE
+        raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
+
+        return [group, nil, "".b]
+      end
+      name = +"".b
+      i = 1
+      loop do
+        b = key.getbyte(i) or raise "unterminated catalog key"
+        if b.zero?
+          case key.getbyte(i + 1)
+          when 0x01
+            i += 2
+            break
+          when 0xFF
+            name << 0
+            i += 2
+          else raise "malformed catalog key"
+          end
+        else
+          name << b
+          i += 1
+        end
+      end
+      suffix = key.byteslice(i..)
+      raise "catalog key suffix of #{suffix.bytesize} bytes in group #{group}" unless suffix.bytesize == (group == CAT_STATS ? 5 : 0)
+      raise "catalog name is not valid UTF-8" unless name.dup.force_encoding("UTF-8").valid_encoding?
+
+      [group, name, suffix]
+    end
+
+    # Decode the catalog's entries (as load_catalog_tree returns them) into its objects. Each v56 body
+    # is given back the fields its key carries and handed to the entry's decoder, which must consume
+    # it whole. A table's definition is joined with its state entry: root_data_page, row_count, and
+    # each index's root_page. Statistics resolve after the tables. Sets @ctypes from the types.
+    def decode_catalog(entries)
+      types = []
+      sequences = []
+      collations = []
+      tables = []
+      views = []
+      statistics = []
+      expected = {}
+      states = {}
+      stats = []
+      database = false
+      whole = lambda do |what, buf, pos|
+        raise "trailing bytes in a #{what} entry" unless pos == buf.bytesize
+      end
+      @ctypes ||= {}
+      entries.each do |key, body|
+        group, name, suffix = split_catalog_key(key)
+        named = name && (u16(name.bytesize) + name)
+        case group
+        when CAT_DATABASE
+          raise "the database entry has a body" unless body.empty?
+
+          database = true
+        when CAT_TYPE
+          buf = named + body
+          ct, pos = decode_composite_type_entry(buf, 0)
+          whole.call("composite type", buf, pos)
+          types << ct
+          @ctypes[ct[:name]] = ct[:fields]
+        when CAT_SEQUENCE
+          buf = named + body
+          sq, pos = decode_sequence_entry(buf, 0)
+          whole.call("sequence", buf, pos)
+          sequences << sq
+        when CAT_COLLATION
+          raise "empty collation entry" if body.empty?
+
+          buf = body.byteslice(0, 1) + named + body.byteslice(1..)
+          c, pos = decode_collation_entry(buf, 0)
+          whole.call("collation", buf, pos)
+          collations << c
+        when CAT_TABLE
+          buf = named + body
+          entry, pos = decode_table_entry(buf, 0, state: false)
+          whole.call("table definition", buf, pos)
+          tables << entry
+        when CAT_STATE
+          states[name] = body
+        when CAT_STATS
+          stats << [name, suffix, body]
+        when CAT_VIEW
+          buf = named + body
+          v, pos = decode_view_entry(buf, 0)
+          whole.call("view", buf, pos)
+          views << v
+        end
+      end
+      raise "the catalog has no database entry" unless database
+      # Every table definition has exactly one state entry, and the reverse.
+      unless tables.map { |t| t[:name].b }.sort == states.keys.sort
+        raise "table definitions and table state entries do not pair"
+      end
+
+      tables.each do |t|
+        st = states.fetch(t[:name].b)
+        (root, row_count), pos = read_state_head(st, 0)
+        t[:indexes].each do |ix|
+          rb, pos = take(st, pos, 4)
+          ix[:root_page] = rb.unpack1("N")
+          pos = read_pointer_tag(st, pos, ix[:root_page])
+        end
+        raise "a table state entry has the wrong length" unless pos == st.bytesize
+
+        t[:root_data_page] = root
+        t[:row_count] = row_count
+      end
+      stats.each do |name, suffix, body|
+        column = suffix.byteslice(0, 2)
+        kind = suffix.getbyte(2)
+        ordinal = suffix.byteslice(3, 2)
+        raise "a statistics summary's item_ordinal is not 0" if kind.zero? && ordinal != u16(0)
+
+        buf = [kind].pack("C") + u16(name.bytesize) + name + column + (kind.zero? ? "".b : ordinal) + body
+        pos = decode_statistics_entry(buf, 0, tables, statistics, expected)
+        whole.call("statistics", buf, pos)
+      end
+      { types: types, sequences: sequences, collations: collations, tables: tables,
+        statistics: statistics, expected: expected, views: views }
     end
 
     def validate_catalog(types, tables)

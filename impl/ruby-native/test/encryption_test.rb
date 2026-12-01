@@ -141,8 +141,8 @@ module RubyEncryptionTest
                                      'CREATE INDEX t_r ON t USING gist (r)', 'CREATE INDEX t_v ON t (v)'] +
                                     (1..150).map { |a| "INSERT INTO t VALUES (#{a}, #{a * 3}, i32range(#{a}, #{a + 5}))" },
                                     'SELECT count(*) FILTER (WHERE r && i32range(40, 44)), count(*) FILTER (WHERE v = 300), sum(v) FROM t'],
-    'encrypted_catalog.jed' => [(0...30).map { |i| format('CREATE TABLE t%02d (id i32 PRIMARY KEY, a text, b i64)', i) },
-                                'SELECT count(*) FROM t29']
+    'encrypted_catalog.jed' => [(0...96).map { |i| format('CREATE TABLE t%02d (id i32 PRIMARY KEY, a text, b%02d i64)', i, i) },
+                                'SELECT count(*) FROM t95']
   }.freeze
 
   # The cross-core contract as the Go/Rust tests state it: the logical database built by SQL in an

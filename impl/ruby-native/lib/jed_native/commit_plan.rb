@@ -25,26 +25,37 @@ module JedNative
   # Encoding is a preparation step: neither the file nor a node's committed page
   # identity changes until every page and manifest has been validated and synced.
   class CommitPlan
-    attr_reader :pages, :root, :live, :allocator, :assignments, :live_pages, :overflow_ids, :table_catalog, :remap, :catalog_layout, :catalog_ids
+    attr_reader :pages, :root, :live, :allocator, :assignments, :live_pages, :overflow_ids, :table_catalog, :remap,
+                :catalog_tree, :catalog_entries, :catalog_grew
 
-    def initialize(codec, snapshot, page_size, allocator, page_ids: {}.compare_by_identity, overflow_ids: {}.compare_by_identity, previous: nil, force_catalog: false)
+    # `catalog` is the committed catalog tree and its entries ({ tree:, entries: key => body }); it
+    # defaults to `previous`'s. `force_page`: the commit must write a page (a relaxed commit, or a
+    # page client's), so with no tree page to write it puts the database entry (format.md *Catalog*,
+    # *Commit* step 2). `committed_free` is the committed free list, against which the migration page
+    # is chosen (format.md *Deferral* step 1); it defaults to the allocator's list.
+    def initialize(codec, snapshot, page_size, allocator, page_ids: {}.compare_by_identity, overflow_ids: {}.compare_by_identity,
+                   previous: nil, force_page: false, catalog: nil, committed_free: nil)
       @codec, @page_size, @allocator = codec, page_size, allocator
       @retained, @forced = {}.compare_by_identity, {}.compare_by_identity
       @remap = {}
-      @migration = previous && !allocator.free.empty? && !allocator.free.include?(allocator.high_water - 1) ? allocator.high_water - 1 : 0
+      committed_free ||= allocator.free
+      @migration = previous && !committed_free.empty? && !committed_free.include?(allocator.high_water - 1) ? allocator.high_water - 1 : 0
       @page_ids, @next_page_ids = page_ids, {}.compare_by_identity
       @old_overflow_ids, @overflow_ids = overflow_ids, {}.compare_by_identity
       @live_pages = Set.new
       @capacity = codec.payload_capacity(page_size)
       @body, @assignments, @live = {}, [], 0
+      catalog ||= previous && previous[:catalog_tree] ? { tree: previous[:catalog_tree], entries: previous[:catalog_entries] } : nil
       @codec.instance_variable_set(:@ctypes, snapshot.fetch(:types, []).to_h { |type| [type[:name], type[:fields]] })
-      entries = []
-      snapshot.fetch(:types, []).sort_by { |type| type[:name].b }.each { |type| entries << "\x01".b + @codec.composite_type_entry_bytes(type) }
-      snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }.each { |sequence| entries << "\x02".b + @codec.sequence_entry_bytes(sequence) }
-      snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }.each { |collation| entries << "\x03".b + @codec.collation_entry_bytes(collation) }
+      types = snapshot.fetch(:types, []).sort_by { |type| type[:name].b }
+      sequences = snapshot.fetch(:sequences, []).sort_by { |sequence| sequence[:name].b }
+      collations = snapshot.fetch(:collations, []).sort_by { |collation| collation[:name].b }
+      views = snapshot.fetch(:views, []).sort_by { |view| view[:name].b }
       tables = snapshot.fetch(:tables, []).sort_by { |table| table[:name].b }
       @table_catalog = []
-      prepare_deferral(tables) if previous
+      prepare_deferral(tables, catalog && catalog[:tree]) if previous
+      data_roots = []
+      index_roots = []
       tables.each do |table|
         tree = table.key?(:physical_tree) ? table[:physical_tree] : fresh_table_tree(table)
         data_root = write_tree(tree)
@@ -58,6 +69,8 @@ module JedNative
             write_tree(tree)
           end
         end
+        data_roots << data_root
+        index_roots << roots
         encoded = @codec.table_entry_bytes(table, data_root, roots, table[:row_count] || table[:rows].length)
         metadata, = @codec.decode_table_entry(encoded, 0)
         metadata[:columns] = @codec.leaf_table_cols(metadata)
@@ -65,19 +78,14 @@ module JedNative
         metadata[:columns].each { |c| c[:tree_fixed_key] = fixed_key }
         metadata[:statistics] = table[:statistics] if table[:statistics]
         @table_catalog << metadata
-        entries << "\x00".b + encoded
       end
-      tables.each { |table| entries.concat(@codec.statistics_entries(table)) }
-      snapshot.fetch(:views, []).sort_by { |view| view[:name].b }.each { |view| entries << "\x05".b + @codec.view_entry_bytes(view) }
-      catalog = @codec.catalog_layout(entries, @codec.chain_capacity(@capacity))
-      keep_catalog = previous && previous[:catalog_layout] == catalog && previous[:catalog_ids]&.first != @migration &&
-                     !(force_catalog && @body.empty?)
-      ids = keep_catalog ? previous[:catalog_ids] : catalog.map { @allocator.allocate }
-      @catalog_layout, @catalog_ids = catalog, ids
-      @root = ids.first
-      @codec.catalog_out(@body, @page_size, ids, catalog) unless keep_catalog
-      @live_pages.merge(ids)
-      @live += catalog.length
+      # v56: the catalog tree is edited once every other tree is allocated, since its table state
+      # entries hold their roots (format.md *Catalog*, *Commit*), then planned and written last.
+      records = @codec.catalog_records(types, sequences, collations, tables, data_roots, index_roots, views)
+      @catalog_entries = records.to_h
+      @catalog_tree = edit_catalog(catalog, records, force_page)
+      plan_catalog(catalog && catalog[:tree]) if previous
+      @root = write_tree(@catalog_tree)
       @pages = PageBuffer.new(page_size, @allocator.high_water, compact: true)
       @body.each { |page, descriptor| @codec.write_descriptor(@pages, @page_size, page, descriptor) }
       @remap = (codec.remap || {}).select { |(parent, _), (page, _)| @live_pages.include?(parent) && @live_pages.include?(page) } unless @fold
@@ -119,9 +127,136 @@ module JedNative
 
     private
 
+    def page_of(node) = @page_ids[node] || node[:page]
+
+    # Commit steps 1–2 of format.md *Catalog*: delete each committed key the new catalog lacks and put
+    # each entry whose body bytes differ, together in ascending key order; then, when the commit must
+    # write a page and has no tree page to write, put the database entry unchanged. With no committed
+    # catalog (a fresh store) the tree is built from scratch.
+    def edit_catalog(catalog, records, force_page)
+      unless catalog
+        @catalog_grew = true
+        return @codec.build_catalog_tree(records, @capacity)
+      end
+      old = catalog[:entries]
+      wanted = @catalog_entries
+      ops = []
+      (old.keys | wanted.keys).sort.each do |key|
+        body = wanted[key]
+        if body.nil?
+          ops << [key, nil]
+        elsif old[key] != body
+          ops << [key, body]
+        end
+      end
+      # The storage limit's repair exemption (memory.md §8.3): the edits add no entry and lengthen no body.
+      @catalog_grew = ops.any? { |key, body| body && (old[key].nil? || body.bytesize > old[key].bytesize) }
+      tree = catalog[:tree]
+      ops.each do |key, body|
+        tree = if body.nil?
+                 @codec.delete_tree_key(tree, key, @capacity)
+               else
+                 @codec.grow_root(@codec.put_tree_key(tree, key, @codec.catalog_record(key, body, @capacity), @capacity), @capacity)
+               end
+      end
+      if force_page && ops.empty? && @body.empty?
+        record = @codec.catalog_record(FileFormat::DATABASE_KEY, old.fetch(FileFormat::DATABASE_KEY), @capacity)
+        tree = @codec.grow_root(@codec.put_tree_key(tree, FileFormat::DATABASE_KEY, record, @capacity), @capacity)
+      end
+      tree
+    end
+
+    # format.md *Deferral* steps 5–7: the catalog tree is planned after its edit. Step 5 writes the
+    # clean catalog node at the migration page M fresh when a lower page can take it; step 6 retains
+    # the catalog's dirty interiors by the ordinary rule; step 7 retains none of them when that would
+    # take the remap list past its capacity.
+    def plan_catalog(committed)
+      migrate_catalog
+      return if @fold
+
+      retained = {}.compare_by_identity
+      kept = Set.new
+      visit = lambda do |node|
+        next if node.nil? || node[:children].empty?
+        if (page = page_of(node))
+          kept.add(page)
+        else
+          origin = node[:origin]
+          if origin && origin[:keys] == node[:keys]
+            old_page = page_of(origin)
+            if old_page && old_page != @migration
+              retained[node] = old_page
+              kept.add(old_page)
+            end
+          end
+        end
+        node[:children].each { |child| visit.call(child) }
+      end
+      visit.call(@catalog_tree)
+      # The committed catalog interiors this commit retires: their entries leave E.
+      retired = Set.new
+      walk = lambda do |node|
+        next if node.nil? || node[:children].empty?
+        page = page_of(node)
+        retired.add(page) if page && !kept.include?(page)
+        node[:children].each { |child| walk.call(child) }
+      end
+      walk.call(committed)
+      keys = @deferral_keys.reject { |parent, _| retired.include?(parent) }.to_set
+      retained.each do |node, parent|
+        node[:children].each_with_index do |child, slot|
+          old = node[:origin][:children][slot]
+          page = page_of(child) || retained[child]
+          keys.add([parent, slot]) if page.nil? || page != page_of(old)
+        end
+      end
+      return if keys.length > @codec.remap_capacity(@page_size)
+
+      @retained.merge!(retained)
+    end
+
+    # Step 5: the clean catalog node at M, when the allocator's next page is below M, is written fresh
+    # with its content unchanged. An interior is copied as a node that replaces no page (it is not
+    # retained); a leaf has its first entry put with the record it holds. Each ancestor is a copy that
+    # may still keep its page.
+    def migrate_catalog
+      m = @migration
+      return if m.zero? || @catalog_tree.nil?
+      following = @allocator.remaining.first || @allocator.high_water
+      return unless following < m
+
+      leaf = nil
+      move = lambda do |node|
+        if page_of(node) == m
+          if node[:children].empty?
+            leaf = node
+            return nil
+          end
+          return { keys: node[:keys], recs: [], children: node[:children] }
+        end
+        node[:children].each_with_index do |child, slot|
+          copy = move.call(child)
+          return nil if leaf
+          next unless copy
+
+          children = node[:children].dup
+          children[slot] = copy
+          return { keys: node[:keys], recs: [], children: children, origin: node[:origin] || (node if node[:page]) }
+        end
+        nil
+      end
+      copy = move.call(@catalog_tree)
+      if copy
+        @catalog_tree = copy
+      elsif leaf
+        key, record = leaf[:keys][0], leaf[:recs][0]
+        @catalog_tree = @codec.grow_root(@codec.put_tree_key(@catalog_tree, key, record, @capacity), @capacity)
+      end
+    end
+
     # Decide retention and the exact entry count before allocating. Origins
     # name the persisted one-for-one predecessor, never a chain of edits.
-    def prepare_deferral(tables)
+    def prepare_deferral(tables, catalog_root)
       roots = tables.flat_map do |table|
         [table[:physical_tree]] + table.fetch(:indexes, []).reject { |index| index[:kind] == 'gist' }.map { |index| index[:physical_tree] }
       end.compact
@@ -138,6 +273,8 @@ module JedNative
         node[:children].each { |child| visit.call(child) }
       end
       roots.each { |root| visit.call(root) }
+      # v56: the catalog tree is not yet edited; the entries its committed interiors key stay in E.
+      visit.call(catalog_root) if catalog_root
       keys = (@codec.remap || {}).keys.select { |parent, _| parents.include?(parent) }.to_set
       @retained.each do |node, parent|
         node[:children].each_with_index do |child, slot|
@@ -147,6 +284,7 @@ module JedNative
           keys.add([parent, slot]) if page.nil? || page != old_page
         end
       end
+      @deferral_keys = keys
       return if keys.length <= @codec.remap_capacity(@page_size)
       @fold = true
       @retained.clear
@@ -160,6 +298,7 @@ module JedNative
         changed
       end
       roots.each { |root| force.call(root) }
+      force.call(catalog_root) if catalog_root
     end
 
     def fresh_table_tree(table)

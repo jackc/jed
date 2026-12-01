@@ -133,7 +133,7 @@ module JedNative
       renamed = false
       begin
         mode = @file.stat.mode & 0o7777
-        File.open(temporary, File::WRONLY | File::CREAT | File::TRUNC | File::NOFOLLOW, mode) do |output|
+        Storage.open_temporary(temporary, mode) do |output|
           output.chmod(mode)
           image.pages.keys.sort.each { |page| write_at(output, image.pages.fetch(page), page * @page_size) }
           output.truncate(image.page_count * @page_size)

@@ -210,7 +210,9 @@ module JedNative
       allocator = PageAllocator.new(base[:page_count], @grant ? @storage.instance_variable_get(:@free_pages) : [])
       plan = CommitPlan.new(@codec, snapshot, @page_size, allocator,
                             page_ids: @storage.instance_variable_get(:@page_ids) || {}.compare_by_identity,
-                            overflow_ids: @storage.instance_variable_get(:@overflow_ids) || {}.compare_by_identity, previous: @storage.instance_variable_get(:@snapshot))
+                            overflow_ids: @storage.instance_variable_get(:@overflow_ids) || {}.compare_by_identity, previous: @storage.instance_variable_get(:@snapshot),
+                            # A page client's commit must list a page (catalog-tree.md §13.1).
+                            force_page: true, committed_free: @storage.instance_variable_get(:@free_pages))
       maximum = @storage.instance_variable_get(:@max_storage_bytes)
       raise Error.new('54P06', 'database storage limit exceeded') if maximum.positive? && plan.live > base[:live] && plan.live * @page_size > maximum
       txid, slot = base[:txid] + 1, (base[:slot] || base[:txid] & 1) ^ 1
