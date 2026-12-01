@@ -148,7 +148,8 @@ final class TableQueryPlan implements QueryPlan {
                         long secondaryCost = gin != null ? gin.cost() : gist != null ? gist.cost() : secondary.cost();
                         if (orders.isEmpty()) {
                             long estimatedRows = gin != null ? gin.rows() : gist != null ? gist.rows() : secondary.rows();
-                            long indexRows = Math.min(estimatedRows, pulled);
+                            // The prefix cap is taken within the candidate's own estimated rows (estimator.md).
+                            long indexRows = requiredRows(predicateSyntax, estimatedRows, wanted, constants);
                             long indexPages = Math.max(0, (gin != null ? gin.pages() : gist != null ? gist.pages() : secondary.pages()) - PlanEstimate.mul(estimatedRows, table.rows().structuralFacts().height()));
                             if (gin != null || gist != null) indexPages = PlanEstimate.add(indexPages, gin != null ? gin.entries() : gist.entries());
                             secondaryCost = PlanEstimate.add(indexPages, PlanEstimate.mul(indexRows, table.rows().structuralFacts().height() + 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicateSyntax)));
@@ -169,6 +170,8 @@ final class TableQueryPlan implements QueryPlan {
         StatisticsEstimate statistics = new StatisticsEstimate(table, sourceNames, sourceAlias, constants, environment.meter());
         List<String> unique = table.primaryKey().length == 1 ? List.of(sourceNames.get(table.primaryKey()[0])) : List.of();
         if (wanted == 0) return 0;
+        // A filter's selectivity folds its conjuncts in their §3.0 evaluation order (estimator.md §7.1).
+        predicate = predicate == null ? null : FilterRules.ordered(predicate, environment.resolver().queryEnvironment());
         if (statistics.rows(predicate, maximum, unique) < wanted) return maximum;
         long low = 0, high = maximum;
         while (low < high) { long middle = low + (high - low) / 2; if (statistics.rows(predicate, middle, unique) >= wanted) high = middle; else low = middle + 1; }
@@ -194,7 +197,7 @@ final class TableQueryPlan implements QueryPlan {
             ScalarPlan.Resolver constants = environment.resolver().excludeLocal(sourceNames, sourceAlias);
             long n = table.rows().size(); var facts = table.rows().structuralFacts();
             long wanted = PlanEstimate.add(TableExplanation.boundEstimate(querySyntax.limit(), Long.MAX_VALUE, constants, environment.meter()), TableExplanation.boundEstimate(querySyntax.offset(), 0, constants, environment.meter()));
-            long scans = requiredRows(predicateSyntax, n, wanted, constants);
+            long scans;
             long operations = PlanEstimate.operations(predicateSyntax, constants, environment.meter());
             IndexAccess.Selection existing = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), null, constants);
             long blocking = existing == null ? PlanEstimate.add(facts.nodeCount(), PlanEstimate.mul(n, 1 + operations)) : existing.cost();
@@ -209,8 +212,12 @@ final class TableQueryPlan implements QueryPlan {
             IndexAccess.Selection bound = IndexAccess.select(table, sourceNames, sourceAlias, predicateSyntax, environment.meter(), index, constants);
             if (bound == null && limit == null) return Long.MAX_VALUE;
             long pages;
+            // A streaming OFFSET + LIMIT prefix caps the walk at the least input count, within the
+            // bound's estimated rows (the table for an unbounded walk), whose filter estimate reaches
+            // it; when the estimate over those rows does not, every one is fetched.
+            scans = requiredRows(predicateSyntax, bound == null ? n : bound.rows(), wanted, constants);
             if (bound == null) pages = index.entries().structuralFacts().nodeCount();
-            else { scans = Math.min(scans, bound.rows()); pages = Math.max(0, bound.pages() - PlanEstimate.mul(bound.rows(), facts.height())); }
+            else pages = Math.max(0, bound.pages() - PlanEstimate.mul(bound.rows(), facts.height()));
             long ordered = PlanEstimate.add(pages, PlanEstimate.mul(scans, facts.height() + 1 + Costs.INDEX_FETCH + operations));
             // Candidates are considered in (kind, index name) order and a later one must be strictly
             // cheaper (as the other cores do): an eager bound on an index whose name sorts before the
@@ -222,7 +229,7 @@ final class TableQueryPlan implements QueryPlan {
         catch (SqlException unsupported) { if (unsupported.sqlState().equals("0A000")) return Long.MAX_VALUE; throw unsupported; }
     }
     @Override public PlanNode explain(boolean verbose) {
-        return TableExplanation.describe(querySyntax, table, sourceNames, sourceAlias, projectedSyntaxMetadata, bindingMetadata, resolver, environment.meter(), sort, distinct, reverse, verbose, true, true, distinctOn, orderedIndex, hostAttachment);
+        return TableExplanation.describe(querySyntax, table, sourceNames, sourceAlias, projectedSyntaxMetadata, bindingMetadata, resolver, environment.meter(), sort, distinct, reverse, verbose, true, true, distinctOn, orderedIndex, hostAttachment, storageOrder);
     }
     @Override public List<String> names() { return List.copyOf(labels); }
     @Override public List<CollationDerivation> collations() { return projections.stream().map(ScalarPlan.Expression::collation).toList(); }

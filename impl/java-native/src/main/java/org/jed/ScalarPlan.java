@@ -576,16 +576,20 @@ final class ScalarPlan implements QueryPlan {
                     if (expression.type() != SqlType.BOOLEAN) throw SqlException.typeMismatch("logical operator requires boolean");
                     expressions.add(expression);
                 }
+                // planner.md §3.0 sorts the resolved AND chain, in which a BETWEEN is two comparisons.
+                List<SqlParser.Expr> split = FilterRules.orderTerms(syntax);
                 List<Integer> order = new ArrayList<>();
-                for (int i = 0; i < terms.size(); i++) order.add(i);
-                order.sort(java.util.Comparator.<Integer>comparingInt(i -> FilterRules.correlated(terms.get(i), environment) ? 1 : 0)
-                    .thenComparingLong(i -> FilterRules.nodes(terms.get(i), environment)));
+                for (int i = 0; i < split.size(); i++) order.add(i);
+                order.sort(java.util.Comparator.<Integer>comparingInt(i -> FilterRules.correlated(split.get(i), environment) ? 1 : 0)
+                    .thenComparingLong(i -> FilterRules.nodes(split.get(i), environment)));
                 boolean changed = false;
                 for (int i = 0; i < order.size(); i++) changed |= order.get(i) != i;
+                List<Expression> chain = new ArrayList<>();
+                if (changed) for (SqlParser.Expr term : split) chain.add(split.size() == terms.size() ? expressions.get(chain.size()) : predicate(term));
                 if (changed) return new Expression(SqlType.BOOLEAN, meter -> {
-                    meter.charge((expressions.size() - 1L) * Costs.OPERATOR_EVAL); meter.guard();
+                    meter.charge((chain.size() - 1L) * Costs.OPERATOR_EVAL); meter.guard();
                     for (int index : order) {
-                        SqlValue value = expressions.get(index).run(meter);
+                        SqlValue value = chain.get(index).run(meter);
                         if (value.isNull() || !value.asBoolean()) return value;
                     }
                     return SqlValue.ofBoolean(true);

@@ -57,14 +57,17 @@ final class PlanEstimate {
         return count;
     }
     static long rows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
+        return orderedRows(syntax, n, uniqueColumns);
+    }
+    private static long orderedRows(SqlParser.Expr syntax, long n, List<String> uniqueColumns) {
         if (syntax == null || n == 0) return n; syntax = DefaultExpression.unwrap(syntax);
         if (syntax instanceof SqlParser.Literal literal && literal.kind() == Lexer.Kind.WORD) return literal.text().equals("true") ? n : 0;
         if (syntax instanceof SqlParser.Unary unary && (unary.op().equals("is null") || unary.op().equals("is not null"))) {
             long nulls = scale(n, EstimatorFacts.NULL_TEST); return unary.op().equals("is null") ? nulls : n - nulls;
         }
-        if (syntax instanceof SqlParser.Unary unary && unary.op().equals("not")) return n - rows(unary.value(), n, uniqueColumns);
+        if (syntax instanceof SqlParser.Unary unary && unary.op().equals("not")) return n - orderedRows(unary.value(), n, uniqueColumns);
         if (syntax instanceof SqlParser.Binary binary) {
-            if (binary.op().equals("or")) return Math.min(n, add(rows(binary.left(), n, uniqueColumns), rows(binary.right(), n, uniqueColumns)));
+            if (binary.op().equals("or")) return Math.min(n, add(orderedRows(binary.left(), n, uniqueColumns), orderedRows(binary.right(), n, uniqueColumns)));
             if (binary.op().equals("and")) {
                 List<SqlParser.Expr> terms = FilterRules.terms(syntax); List<SqlParser.Expr> consumed = new ArrayList<>(); long count = n;
                 for (SqlParser.Expr term : terms) {
@@ -76,7 +79,7 @@ final class PlanEstimate {
                     if (term instanceof SqlParser.Binary upper && List.of("<", "<=").contains(upper.op())) {
                         for (SqlParser.Expr candidate : terms) if (candidate instanceof SqlParser.Binary lower && List.of(">", ">=").contains(lower.op()) && lower.left().equals(upper.left())) { consumed.add(candidate); paired = true; break; }
                     }
-                    count = paired ? scale(count, EstimatorFacts.PAIRED_RANGE) : rows(term, count, uniqueColumns);
+                    count = paired ? scale(count, EstimatorFacts.PAIRED_RANGE) : orderedRows(term, count, uniqueColumns);
                 }
                 return count;
             }
@@ -95,13 +98,13 @@ final class PlanEstimate {
         if (syntax instanceof SqlParser.Between between) return between.negated() ? Math.min(n, mul(scale(n, EstimatorFacts.INEQUALITY), 2)) : scale(n, EstimatorFacts.PAIRED_RANGE);
         if (syntax instanceof SqlParser.In in && in.query() == null) {
             long count = 0; List<SqlParser.Expr> seen = new ArrayList<>();
-            for (SqlParser.Expr item : in.values()) { if (nullLiteral(item)) { if (in.negated()) return 0; continue; } if (seen.contains(item)) continue; seen.add(item); count = Math.min(n, add(count, rows(new SqlParser.Binary("=", in.subject(), item), n, uniqueColumns))); }
+            for (SqlParser.Expr item : in.values()) { if (nullLiteral(item)) { if (in.negated()) return 0; continue; } if (seen.contains(item)) continue; seen.add(item); count = Math.min(n, add(count, orderedRows(new SqlParser.Binary("=", in.subject(), item), n, uniqueColumns))); }
             return in.negated() ? n - count : count;
         }
         if (syntax instanceof SqlParser.Quantified quantified && quantified.operator().equals("=") && !quantified.quantifier().equals("all") && arrayOperand(quantified.array())) {
             long count = 0;
             List<SqlParser.Expr> items = quantified.array() instanceof SqlParser.ArrayConstructor array ? array.values() : java.util.Collections.nCopies((int)EstimatorFacts.DEFAULT_ARRAY_ELEMENTS, new SqlParser.Parameter(1));
-            for (SqlParser.Expr item : items) count = Math.min(n, add(count, rows(new SqlParser.Binary("=", quantified.subject(), item), n, uniqueColumns)));
+            for (SqlParser.Expr item : items) count = Math.min(n, add(count, orderedRows(new SqlParser.Binary("=", quantified.subject(), item), n, uniqueColumns)));
             return count;
         }
         return scale(n, syntax instanceof SqlParser.Name ? EstimatorFacts.BOOLEAN : EstimatorFacts.OPAQUE);

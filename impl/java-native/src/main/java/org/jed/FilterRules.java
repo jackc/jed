@@ -14,6 +14,31 @@ final class FilterRules {
         if (expression instanceof SqlParser.Binary b && b.op().equals("and")) { flatten(b.left(), terms); flatten(b.right(), terms); }
         else if (expression != null) terms.add(expression);
     }
+    /**
+     * The conjuncts planner.md §3.0 sorts: the AND chain of the resolved tree, where a positive
+     * BETWEEN is the AND of its two comparisons (grammar.md §21's desugar).
+     */
+    static List<SqlParser.Expr> orderTerms(SqlParser.Expr expression) {
+        List<SqlParser.Expr> terms = new ArrayList<>();
+        for (SqlParser.Expr term : terms(expression)) {
+            SqlParser.Expr unwrapped = DefaultExpression.unwrap(term);
+            if (unwrapped instanceof SqlParser.Between between && !between.negated()) {
+                terms.add(new SqlParser.Binary(">=", between.subject(), between.lower()));
+                terms.add(new SqlParser.Binary("<=", between.subject(), between.upper()));
+            } else terms.add(term);
+        }
+        return terms;
+    }
+    /** The planner.md §3.0 evaluation order of a top-level AND chain, rebuilt left-deep (or unchanged). */
+    static SqlParser.Expr ordered(SqlParser.Expr expression, QueryEnvironment environment) {
+        if (!(DefaultExpression.unwrap(expression) instanceof SqlParser.Binary binary && binary.op().equals("and"))) return expression;
+        List<SqlParser.Expr> split = orderTerms(DefaultExpression.unwrap(expression));
+        List<SqlParser.Expr> sorted = new ArrayList<>(split);
+        sorted.sort(java.util.Comparator.<SqlParser.Expr>comparingInt(term -> correlated(term, environment) ? 1 : 0).thenComparingLong(term -> nodes(term, environment)));
+        SqlParser.Expr result = null;
+        for (SqlParser.Expr term : sorted) result = and(result, term);
+        return result;
+    }
     static SqlParser.Expr and(SqlParser.Expr a, SqlParser.Expr b) { return a == null ? b : b == null ? a : new SqlParser.Binary("and", a, b); }
     static boolean safe(SqlParser.Expr expression) { return safe(expression, null); }
     static boolean safe(SqlParser.Expr expression, ScalarPlan.Resolver resolver) {
