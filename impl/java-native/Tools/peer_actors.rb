@@ -73,7 +73,7 @@ module JavaPeerActors
         cache = File.join(JavaNativeTasks::DEV, "go-cache")
         FileUtils.mkdir_p(cache)
         env = { "GOPROXY" => "off", "GOSUMDB" => "off", "GOTOOLCHAIN" => "local", "GOCACHE" => cache }
-        command = kind == :simulation ? ["go", "test", "-c", "-trimpath", "-o", actor, "."] : ["go", "build", "-trimpath", "-o", actor, "./cmd/#{kind == :process ? 'process_actor' : 'conformance'}"]
+        command = kind == :simulation ? ["go", "test", "-tags", "jedtooling", "-c", "-trimpath", "-o", actor, "."] : ["go", "build", "-tags", "jedtooling", "-trimpath", "-o", actor, "./cmd/#{kind == :process ? 'process_actor' : 'conformance'}"]
         abort "Offline pinned Go #{kind} actor build failed" unless system(env, *command, chdir: File.join(root, "impl/go"))
         version, status = Open3.capture2("go", "version")
         abort "Cannot identify Go toolchain" unless status.success?
