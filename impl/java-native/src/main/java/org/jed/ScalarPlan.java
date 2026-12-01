@@ -952,7 +952,7 @@ final class ScalarPlan implements QueryPlan {
         if (a.type() == SqlType.BOOLEAN) return Boolean.compare(a.asBoolean(), b.asBoolean());
         if (a.type() == SqlType.UUID) return a.asUuid().compareTo(b.asUuid());
         if (a.type() == SqlType.DATE) return Integer.compare(a.asDate(), b.asDate());
-        if (a.type() == SqlType.INTERVAL) return a.asInterval().compareTo(b.asInterval());
+        if (a.type().kind() == SqlType.Kind.INTERVAL) return a.asInterval().compareTo(b.asInterval());
         if (a.type().kind() == SqlType.Kind.TIMESTAMP || a.type().kind() == SqlType.Kind.TIMESTAMPTZ) return Long.compare(a.asTimestamp(), b.asTimestamp());
         if (a.type().kind() == SqlType.Kind.TEXT) {
             String x = a.asText(), y = b.asText();

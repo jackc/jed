@@ -20,6 +20,7 @@ final class TableFunctionPlan implements RelationPlan {
     private JsonNode document;
     private boolean initialized, finished;
     private long current, stop, step;
+    private Decimal decimalCurrent, decimalStop, decimalStep;
     private List<SqlValue> elements;
     private int element;
     TableFunctionPlan(SqlParser.TableFunction syntax, QueryEnvironment environment) {
@@ -41,14 +42,16 @@ final class TableFunctionPlan implements RelationPlan {
         if (regex) { regexInvocation = RegexFunctions.invocation(syntax.call(), resolver); type = regexInvocation.type; }
         else if (path) { arguments.addAll(JsonPathFunctions.arguments(syntax.call(), resolver)); type = SqlType.JSONB; }
         else if (function.equals("generate_series")) {
-            SqlType promoted = null;
+            SqlType promoted = null; boolean numeric = false;
             for (SqlParser.Expr arg : syntax.call().args()) {
                 var value = resolver.resolve(arg, null); arguments.add(value);
                 if (value.type() == SqlType.UNKNOWN) continue;
-                if (!value.type().isInteger()) throw new SqlException("42883", "generate_series requires integer arguments");
+                // functions.md §10: any decimal argument selects the numeric overload; floats have none.
+                if (value.type().kind() == SqlType.Kind.DECIMAL) { numeric = true; continue; }
+                if (!value.type().isInteger()) throw new SqlException("42883", "generate_series requires integer or numeric arguments");
                 promoted = promoted == null ? value.type() : ScalarPlan.common(promoted, value.type());
             }
-            type = promoted == null ? SqlType.I64 : promoted;
+            type = numeric ? SqlType.DECIMAL : promoted == null ? SqlType.I64 : promoted;
         } else if (function.equals("unnest")) {
             var value = resolver.resolve(syntax.call().args().getFirst(), null); arguments.add(value);
             if (value.type() == SqlType.UNKNOWN) throw new SqlException("42P18", "could not determine array element type");
@@ -82,8 +85,20 @@ final class TableFunctionPlan implements RelationPlan {
     @Override public PlanNode explain(boolean verbose) {
         long count = EstimatorFacts.DEFAULT_SRF_ROWS;
         if (function.equals("generate_series")) {
-            Long first = integer(0), last = integer(1);
-            Long stride = callMetadata.args().size() == 2 ? 1L : integer(2);
+            Long first, last, stride;
+            if (type.kind() == SqlType.Kind.DECIMAL) {
+                // estimator.md §7.2: the bounds and step at their largest scale, exact when every unscaled integer fits i64.
+                Decimal[] values = new Decimal[] {decimal(0), decimal(1), callMetadata.args().size() == 2 ? Decimal.of(1) : decimal(2)};
+                Long[] unscaled = new Long[3];
+                if (values[0] != null && values[1] != null && values[2] != null) {
+                    int scale = Math.max(values[0].scale(), Math.max(values[1].scale(), values[2].scale()));
+                    for (int i = 0; i < 3; i++) unscaled[i] = unscaled(values[i], scale);
+                }
+                first = unscaled[0]; last = unscaled[1]; stride = unscaled[2];
+            } else {
+                first = integer(0); last = integer(1);
+                stride = callMetadata.args().size() == 2 ? 1L : integer(2);
+            }
             if (first != null && last != null && stride != null && stride != 0) {
                 if (stride > 0 ? first > last : first < last) count = 0;
                 else { long difference = stride > 0 ? last - first : first - last; long quotient = Long.divideUnsigned(difference, stride > 0 ? stride : -stride); count = quotient < 0 ? Long.MAX_VALUE : PlanEstimate.add(quotient, 1); }
@@ -100,6 +115,23 @@ final class TableFunctionPlan implements RelationPlan {
         try { SqlValue value = planningMeter.unmetered(() -> expression.run(planningMeter)); return value.isNull() || !value.type().isInteger() ? null : value.asInteger(); }
         catch (SqlException failure) { if (failure.sqlState().equals("42P02")) return null; throw failure; }
     }
+    private Decimal decimal(int index) {
+        if (!StatisticsEstimate.literalSyntax(callMetadata.args().get(index))) return null;
+        ScalarPlan.Expression expression = arguments.get(index);
+        if (!expression.constant()) return null;
+        try {
+            SqlValue value = planningMeter.unmetered(() -> expression.run(planningMeter));
+            if (value.isNull()) return null;
+            if (value.type().isInteger()) return Decimal.of(value.asInteger());
+            return value.type().kind() == SqlType.Kind.DECIMAL ? value.asDecimal() : null;
+        } catch (SqlException failure) { if (failure.sqlState().equals("42P02")) return null; throw failure; }
+    }
+    private static Long unscaled(Decimal value, int scale) {
+        String digits = value.coefficientDigits();
+        if (scale - value.scale() > 19 || digits.length() + scale - value.scale() > 19) return null;
+        try { return Long.parseLong((value.negative() ? "-" : "") + digits + "0".repeat(scale - value.scale())); }
+        catch (NumberFormatException overflow) { return null; }
+    }
     @Override public List<ScalarPlan.Binding> bindings() { return bindings; }
     @Override public List<String> names() { return bindings.stream().map(ScalarPlan.Binding::name).toList(); }
     @Override public List<SqlType> types() { return bindings.stream().map(ScalarPlan.Binding::type).toList(); }
@@ -112,6 +144,9 @@ final class TableFunctionPlan implements RelationPlan {
         if (values.stream().anyMatch(SqlValue::isNull)) { finished = true; return; }
         if (path) {
             pathItems = JsonPathEval.evaluateRows(values.get(1).asJsonPath(), values.get(0).asJsonb(), values.get(2).asJsonb(), values.get(3).asBoolean(), meter).items();
+        } else if (function.equals("generate_series") && type.kind() == SqlType.Kind.DECIMAL) {
+            decimalCurrent = promote(values.get(0)); decimalStop = promote(values.get(1)); decimalStep = values.size() == 3 ? promote(values.get(2)) : Decimal.of(1);
+            if (decimalStep.isZero()) throw new SqlException("22023", "step size cannot equal zero");
         } else if (function.equals("generate_series")) {
             current = values.get(0).asInteger(); stop = values.get(1).asInteger(); step = values.size() == 3 ? values.get(2).asInteger() : 1;
             if (step == 0) throw new SqlException("22023", "step size cannot be equal to zero");
@@ -134,6 +169,17 @@ final class TableFunctionPlan implements RelationPlan {
         if (path) {
             if (element == pathItems.size()) { finished = true; return null; }
             value = SqlValue.ofJsonb(pathItems.get(element++));
+        } else if (function.equals("generate_series") && type.kind() == SqlType.Kind.DECIMAL) {
+            // functions.md §10: compare charge, guard, generated_row, the row, add charge.
+            ScalarPlan.decimalWork("compare", decimalCurrent, decimalStop, meter);
+            int order = decimalCurrent.compareTo(decimalStop);
+            if (decimalStep.negative() ? order < 0 : order > 0) { finished = true; return null; }
+            meter.charge(Costs.GENERATED_ROW); meter.guard();
+            value = SqlValue.ofDecimal(decimalCurrent);
+            ScalarPlan.decimalWork("+", decimalCurrent, decimalStep, meter);
+            try { decimalCurrent = decimalCurrent.add(decimalStep); }
+            catch (SqlException overflow) { if (!overflow.sqlState().equals("22003")) throw overflow; finished = true; }
+            return new Row(names(), List.of(value));
         } else if (function.equals("generate_series")) {
             value = SqlValue.ofInteger(type, current);
             try {
@@ -150,6 +196,7 @@ final class TableFunctionPlan implements RelationPlan {
         for (int i = 0; i < bindings.size(); i++) fields.add(value.isNull() ? SqlValue.nullValue(bindings.get(i).type()) : binaryCoerce(value.asComposite().get(i), bindings.get(i).type()));
         return new Row(names(), fields);
     }
+    private static Decimal promote(SqlValue value) { return value.type().isInteger() ? Decimal.of(value.asInteger()) : value.asDecimal(); }
     private Row nextJson(CostMeter meter) {
         int size = each || keys ? document.members().size() : document.elements().size();
         if (element == size) { finished = true; return null; }

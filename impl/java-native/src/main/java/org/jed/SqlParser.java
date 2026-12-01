@@ -1324,7 +1324,19 @@ final class SqlParser {
         }
         if (token.kind() == Lexer.Kind.PARAMETER) { at++; return new Parameter(Integer.parseInt(token.text())); }
         if (token.kind() == Lexer.Kind.WORD || token.kind() == Lexer.Kind.NAME) {
+            int nameAt = at;
             String name = identifier();
+            // type(p[, s]) '…' is CAST('…' AS type(p[, s])) (grammar.md §36), recognized by the
+            // lookahead name ( integer [, integer] ) string; any other name( is a call.
+            if (is("(") && tokens.get(Math.min(at + 1, tokens.size() - 1)).kind() == Lexer.Kind.INTEGER
+                    && (ahead(2, ")") && tokens.get(Math.min(at + 3, tokens.size() - 1)).kind() == Lexer.Kind.STRING
+                        || ahead(2, ",") && tokens.get(Math.min(at + 3, tokens.size() - 1)).kind() == Lexer.Kind.INTEGER && ahead(4, ")")
+                            && tokens.get(Math.min(at + 5, tokens.size() - 1)).kind() == Lexer.Kind.STRING)) {
+                at = nameAt;
+                TypeName target = typeName();
+                Lexer.Token value = tokens.get(at++);
+                return new Cast(new Literal(value.kind(), value.text()), target);
+            }
             if (token.kind() == Lexer.Kind.WORD && name.equals("timestamp") && (is("with") || is("without"))) {
                 boolean with = take("with"); if (!with) expect("without"); expect("time"); expect("zone");
                 if (peek().kind() != Lexer.Kind.STRING) throw syntax("timestamp typed literal requires string");
