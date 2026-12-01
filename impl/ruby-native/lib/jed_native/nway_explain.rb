@@ -39,7 +39,7 @@ module JedNative
       plan[:steps].each_with_index do |step, index|
         detail = step[:kind].to_s.sub('_outer', '')
         detail += "; keys=#{step[:keys].length}" if step[:algorithm] == :hash
-        expressions = step[:ons].map { |ast| plan_compile(ast, plan[:scope]) }
+        expressions = step[:ons].map { |ast| fold_constants(plan_compile(ast, plan[:scope])) }
         unless expressions.empty?
           detail += if @explain_options[:verbose]
             '; on=' + expressions.map { |expression| plan_expression(expression) }.join(' and ')
@@ -66,7 +66,7 @@ module JedNative
 
     def join_plan_output(node, statement, scope, ordered)
       projections = expand_stars(statement[:columns], scope)
-      outputs = projections.map { |projection| plan_compile(projection[:expr], scope) }
+      outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], scope)) }
       group_nodes = resolve_group_nodes(statement, scope)
       groups = group_nodes.map { |expression| plan_compile(expression, scope) }
       calls = outputs.flat_map { |expression| expression_nodes(expression) }.select { |expression| expression.kind == :call && Functions.aggregate?(expression.value) }.uniq { |expression| [expression.value, expression.args] }

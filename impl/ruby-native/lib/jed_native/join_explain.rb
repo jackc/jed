@@ -72,7 +72,7 @@ module JedNative
         node = plan_node('Filter', detail, estimate_predicate(node.rows, expression), node.cost + node.rows * expression_work(expression), [node], :filter)
       end
       projections = expand_stars(statement[:columns], original_scope)
-      outputs = projections.map { |projection| plan_compile(projection[:expr], original_scope) }
+      outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], original_scope)) }
       raise Error.new('0A000', 'grouped join EXPLAIN requires aggregate plan frames') if outputs.any? { |expression| aggregate_expr?(expression) } || !(statement[:group_by] || []).empty?
       orders = statement[:order_by] || []
       unless orders.empty? || plan[:ordered]

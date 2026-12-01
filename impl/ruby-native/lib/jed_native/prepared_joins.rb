@@ -64,7 +64,7 @@ module JedNative
         # Children finish before their parent's contextual checks. Reuse runs
         # the same checks at this compile call against the current binding.
         [[left, right], [right, left]].each do |constant, other|
-          next unless constant.kind == :param && !%i[literal param].include?(other.kind)
+          next unless constant.kind == :param && !constant.extra&.dig(:explicit_cast) && !%i[literal param].include?(other.kind)
           next unless comparison || numeric.include?(constant.type) && numeric.include?(other.type)
           next unless contextual_parameter_cast?(constant, other.type)
           check = [constant.value, other.type].freeze

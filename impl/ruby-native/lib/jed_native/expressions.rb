@@ -75,7 +75,7 @@ module JedNative
       return if %w[-> ->> #> #>> ? ?| ?& ||].include?(op)
       comparison = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].include?(op)
       [[left, right], [right, left]].each do |constant, other|
-        next unless constant.kind == :param || constant.kind == :literal && constant.extra&.dig(:untyped)
+        next unless constant.kind == :param && !constant.extra&.dig(:explicit_cast) || constant.kind == :literal && constant.extra&.dig(:untyped)
         next if %i[literal param].include?(other.kind)
         numeric = %w[i16 i32 i64 f32 f64 decimal]
         next unless comparison || numeric.include?(constant.type) && numeric.include?(other.type)

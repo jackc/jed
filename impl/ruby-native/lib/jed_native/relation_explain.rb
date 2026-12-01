@@ -150,7 +150,7 @@ module JedNative
       scope = prefix + columns
       on = edge[:on] && plan_filter(edge[:on], scope)
       original = source[:native_original_on] || edge[:on]
-      gate = original && plan_compile(original, scope)
+      gate = original && fold_constants(plan_compile(original, scope))
       kind = edge[:kind]
       lateral = lateral_source_dependency?(source, prefix)
       index = !lateral && join_index_plan(Relation.new(columns: prefix, rows: []), source, kind, edge[:on], edge[:using], choose: false)

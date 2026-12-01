@@ -148,7 +148,7 @@ module JedNative
       work = super
       if expression.is_a?(Expression) && expression.kind == :quantified
         source = expression.args[1]
-        known = source.kind == :array || plan_constant(source).is_a?(Array)
+        known = source.kind == :array || %i[literal param].include?(source.kind) && plan_constant(source).is_a?(Array)
         work += estimate_array_elements(source).length if known
       end
       work

@@ -30,7 +30,7 @@ module JedNative
         end
       end
       projections = expand_stars(statement[:columns], scope)
-      expressions = projections.map { |item| compile(item[:expr], scope) }
+      expressions = projections.map { |item| fold_constants(compile(item[:expr], scope)) }
       columns = projections.zip(expressions).map { |item, expression| { name: item[:alias] || expression_name(item[:expr]), type: expression.type } }
       nodes = resolve_group_nodes(statement, scope)
       aggregate_nodes = spill_query_shape(statement)[1]

@@ -262,7 +262,7 @@ module JedNative
         source = statement[:from].first
         scope = table_columns(stored, source[:alias] || source[:name])
         projections = expand_stars(statement[:columns], scope)
-        expressions = projections.map { |entry| compile(entry[:expr], scope) }
+        expressions = projections.map { |entry| fold_constants(compile(entry[:expr], scope)) }
         columns = projections.zip(expressions).map { |entry, expression| { name: entry[:alias] || expression_name(entry[:expr]), type: expression.type } }
         predicate = compile_filter(statement[:where], scope)
         parameters = []
@@ -394,7 +394,7 @@ module JedNative
     def resolve_select_plan(statement, source, stored, types)
       columns = stored ? table_columns(stored, source[:alias] || source[:name]) : []
       projections = expand_stars(statement[:columns], columns)
-      expressions = projections.map { |p| compile(p[:expr], columns) }
+      expressions = projections.map { |p| fold_constants(compile(p[:expr], columns)) }
       outputs = projections.zip(expressions).map { |p, e| { name: p[:alias] || expression_name(p[:expr]), type: e.type } }
       predicate = compile_filter(statement[:where], columns)
       orders = (statement[:order_by] || []).map do |order|

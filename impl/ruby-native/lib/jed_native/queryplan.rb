@@ -214,7 +214,7 @@ module JedNative
     # A WHERE, ON, HAVING, or pushed filter renders in its cost-ordered
     # evaluation order (planner.md §3.0).
     def plan_filter(node, columns)
-      order_filter_conjuncts(plan_compile(node, columns))
+      order_filter_conjuncts(fold_constants(plan_compile(node, columns)))
     end
 
     def plan_compile(node, columns)
@@ -248,7 +248,7 @@ module JedNative
       end
       columns = stored ? table_columns(stored, source[:alias] || source[:name]) : []
       projections = expand_stars(statement[:columns], columns)
-      outputs = projections.map { |projection| plan_compile(projection[:expr], columns) }
+      outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], columns)) }
       predicate = statement[:where] && plan_filter(statement[:where], columns)
       raise Error.new('42804', 'WHERE requires boolean') if predicate && !%w[boolean unknown].include?(predicate.type)
       node = stored ? plan_scan(stored, predicate, statement) : plan_node('Result', '-', 1, 0, [], :scan)
@@ -410,7 +410,10 @@ module JedNative
     def plan_constant(expression)
       return :unknown unless expression
       return expression.value if expression.kind == :literal
-      return @params[expression.value] if expression.kind == :param && expression.value < @params.length
+      if expression.kind == :param && expression.value < @params.length
+        value = @params[expression.value]
+        return expression.extra&.dig(:explicit_cast) ? cast_value(value, expression.type) : value
+      end
       if expression.kind == :cast && expression.args.first.kind == :literal
         return cast_value(expression.args.first.value, expression.type)
       end

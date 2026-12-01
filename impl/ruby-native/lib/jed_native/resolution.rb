@@ -4,6 +4,9 @@ module JedNative
   module Resolution
     COMPARISONS = %w[= <> != < <= > >= is\ distinct\ from is\ not\ distinct\ from].freeze
     FLOAT_OPERATORS = (COMPARISONS + %w[+ - * / % ^]).freeze
+    # Numeric and boolean targets keep a run-time cast node over the typed
+    # parameter; these targets type the parameter with no node (api.md §5).
+    PARAMETER_CAST_TYPES = %w[text bytea uuid json jsonb date timestamp timestamptz interval].freeze
 
     def compile(node, columns)
       if node[:kind] == :in && !node[:query]
@@ -35,6 +38,14 @@ module JedNative
         end
         if expression.type == 'jsonpath' && !%w[text jsonpath null unknown].include?(arg.type)
           raise Error.new('42846', 'cannot cast source type to jsonpath')
+        end
+        # A bare parameter cast to a scalar type takes that type (api.md §5):
+        # the bound value converts once at bind, so no cast node runs per row.
+        if arg.kind == :param && node[:expr].is_a?(Hash) && node[:expr][:kind] == :param &&
+           PARAMETER_CAST_TYPES.include?(expression.type) && !expression.extra&.dig(:type_mod) &&
+           arg.value.is_a?(Integer) && @params && arg.value < @params.length
+          cast_value(@params[arg.value], expression.type)
+          return Expression.new(kind: :param, type: expression.type, value: arg.value, extra: { context_type: true, explicit_cast: true })
         end
         if arg.kind == :literal && arg.value.is_a?(String) && (expression.type != 'jsonpath' || node[:expr][:kind] == :literal)
           value = cast_value(arg.value, expression.type, source_type: arg.type)

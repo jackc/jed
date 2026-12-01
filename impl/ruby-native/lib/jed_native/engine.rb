@@ -731,7 +731,7 @@ module JedNative
         end
         profile_checkpoint(:filter) if @explain_profile_frames
         projections = expand_stars(stmt[:columns] || stmt[:projections], rel.columns)
-        compiled = projections.map { |p| compile(p[:expr], rel.columns) }
+        compiled = projections.map { |p| fold_constants(compile(p[:expr], rel.columns)) }
         group_nodes = respond_to?(:resolve_group_nodes) ? resolve_group_nodes(stmt, rel.columns) : (stmt[:group_by] || [])
         grouped = !group_nodes.empty? || !!stmt[:having] || compiled.any? { |e| aggregate_expr?(e) } || contains_aggregate?(stmt[:windows]) ||
                   (distinct_on || []).any? { |key| contains_aggregate?(key) }
@@ -1445,7 +1445,7 @@ module JedNative
       return nil unless node
       expression = compile(node, columns)
       raise Error.new('42804', 'predicate must be boolean') unless %w[boolean unknown null].include?(expression.type)
-      expression
+      fold_constants(expression)
     end
 
     def compile(node, columns)

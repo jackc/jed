@@ -103,6 +103,7 @@ require_relative 'jed_native/paged_access'
 require_relative 'jed_native/paged_deltas'
 require_relative 'jed_native/gin_queries'
 require_relative 'jed_native/join_edges'
+require_relative 'jed_native/constant_folding'
 
 module JedNative
   Engine.prepend(RecordShapes)

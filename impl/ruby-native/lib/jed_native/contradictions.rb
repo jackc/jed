@@ -8,7 +8,7 @@ module JedNative
         outer = @outer.flat_map(&:first)
         columns = query_input_columns(statement, @ctes.transform_values(&:columns), outer, ParameterBindings.new(self, nil))
         columns = columns.take(columns.length - outer.length)
-        @native_explain_contradiction ||= where_contradiction?(plan_compile(statement[:where], columns))
+        @native_explain_contradiction ||= where_contradiction?(fold_constants(plan_compile(statement[:where], columns)))
       end
       node = super
       if @native_explain_contradiction && statement[:where]
@@ -26,7 +26,7 @@ module JedNative
       previous = @native_explain_contradiction
       if %i[update delete].include?(statement[:kind]) && statement[:where]
         columns = table_columns(table(statement[:table]), statement[:alias] || statement[:table])
-        @native_explain_contradiction = where_contradiction?(plan_compile(statement[:where], columns))
+        @native_explain_contradiction = where_contradiction?(fold_constants(plan_compile(statement[:where], columns)))
       end
       node = super
       if @native_explain_contradiction
@@ -114,7 +114,11 @@ module JedNative
     def contradiction_literal(expression)
       return [false, nil] if expression.extra&.dig(:subquery_origin)
       return [true, expression.value] if expression.kind == :literal
-      return [true, @params[expression.value]] if expression.kind == :param && expression.value < @params.length
+      if expression.kind == :param && expression.value < @params.length
+        value = @params[expression.value]
+        value = cast_value(value, expression.type) if expression.extra&.dig(:explicit_cast)
+        return [true, value]
+      end
       [false, nil]
     end
 

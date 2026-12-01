@@ -257,7 +257,7 @@ module JedNative
 
     def join_plan_output(node, statement, scope, ordered)
       projections = expand_stars(statement[:columns], scope)
-      outputs = projections.map { |projection| plan_compile(projection[:expr], scope) }
+      outputs = projections.map { |projection| fold_constants(plan_compile(projection[:expr], scope)) }
       group_nodes = resolve_group_nodes(statement, scope)
       sets = expand_grouping_sets(group_nodes)
       groups = sets.flatten(1).uniq.map { |expression| plan_compile(expression, scope) }

@@ -116,9 +116,10 @@ module JedNative
         Expression.new(kind: :query_value, type: type, value: query,
                        extra: { scope: columns, query_kind: kind, row_value: !!row_fields, negated: node[:negated] })
       else
+        before = @cost
         relation = hoisted_query(query)
         value = query_expression_value(kind, relation, type, !!row_fields, node[:negated])
-        Expression.new(kind: :literal, type: type, value: value, extra: { subquery_origin: true })
+        Expression.new(kind: :literal, type: type, value: value, extra: { subquery_origin: true, subquery_cost: @cost - before })
       end
     end
 
