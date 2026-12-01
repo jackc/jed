@@ -30,7 +30,7 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
             if (partial is not null && !bound.Value.Scan.Empty) count = Estimate.Rows(table, context.Catalog, accessPredicate);
             if (index.Unique && bound.Value.Equalities == keys.Length) count = Math.Min(count, 1);
             var reads = count == 0 ? 0 : bound.Value.Predicate is null ? tree.NodeCount : index.Unique && bound.Value.Equalities == keys.Length ? tree.Height : Math.Clamp(Estimate.Rows(table, context.Catalog, accessPredicate, tree.NodeCount), tree.Height, tree.NodeCount);
-            var cost = Estimate.Add(reads, Estimate.Multiply(count, Estimate.Add(primary.Height + 1L, PredicatePlan.Nodes(filter))));
+            var cost = Estimate.Add(reads, Estimate.Multiply(count, Estimate.Add(primary.Height + 1L + Costs.IndexFetch, PredicatePlan.Nodes(filter))));
             yield return new(index, tree, bound.Value.Scan, count, reads, cost, bound.Value.Predicate);
         }
     }
@@ -139,7 +139,7 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
         await foreach (var entry in Tree.ScanRangeAsync(Scan.Lower, Scan.LowerInclusive, Scan.Upper, Scan.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
         {
             var key = StatementExecution.IndexStorageKey(table, Index, entry.Key, catalog);
-            meter.Charge(primary.Height); meter.Checkpoint(token);
+            meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);
             var record = await primary.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("secondary index names a missing row");
             meter.Charge(primary.ValueReadUnits(record, touched)); meter.Charge(Costs.StorageRowRead); meter.Checkpoint(token);
             yield return record;
@@ -160,7 +160,7 @@ internal sealed record SecondaryAccess(CatalogIndex Index, StorageTree Tree, Tab
         await foreach (var entry in Tree.ScanRangeAsync(Scan.Lower, true, Scan.Upper, false, cancellationToken: token).ConfigureAwait(false))
         {
             var key = StatementExecution.IndexStorageKey(table, Index, entry.Key, catalog);
-            meter.Charge(primary.Height); meter.Checkpoint(token);
+            meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);
             var record = await primary.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("secondary index names a missing row");
             meter.Charge(primary.ValueReadUnits(record, touched)); records.TryAdd(key, record);
         }

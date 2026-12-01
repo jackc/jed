@@ -53,7 +53,7 @@ internal sealed record GistAccess(CatalogIndex Index, SqlValue Query, byte Strat
         var keys = gist.Probe([Query], [Strategy], meter);
         foreach (var key in reverse ? keys.Reverse() : keys)
         {
-            meter.Charge(primary.Height); meter.Checkpoint(token);
+            meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);
             var row = await primary.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("GiST index names a missing row");
             meter.Charge(primary.ValueReadUnits(row, touched)); meter.Charge(Costs.StorageRowRead); meter.Checkpoint(token);
             yield return row;

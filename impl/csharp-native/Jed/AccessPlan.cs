@@ -76,7 +76,7 @@ internal sealed record AccessPlan(AccessKind Kind, long EstimatedRows, long Esti
             var nodeCount = tree.NodeCount;
             var pages = rows == 0 ? 0 : Math.Clamp(access.Strategy != 1 ? Estimate.Fraction(nodeCount, "matching") : Estimate.Rows(table, storage.Catalog, access.Predicate, nodeCount), height, nodeCount);
             var descents = pages;
-            var cost = Estimate.Add(Estimate.Add(pages, descents), Estimate.Multiply(rows, Estimate.Add(tree.Height + 1L, filter is null ? 0 : PredicatePlan.Nodes(filter))));
+            var cost = Estimate.Add(Estimate.Add(pages, descents), Estimate.Multiply(rows, Estimate.Add(tree.Height + 1L + Costs.IndexFetch, filter is null ? 0 : PredicatePlan.Nodes(filter))));
             yield return new(AccessKind.Gist, rows, pages, descents, cost, access.Predicate, access.Index, Gist: access);
         }
         foreach (var access in GinAccess.Candidates(table, tree, filter, storage, meter))

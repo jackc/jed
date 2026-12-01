@@ -38,7 +38,7 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
                     pages = stats is null || arms.Any(arm => arm.Unbound || arm.Fallback) || totalEntries == 0 ? Estimate.Fraction(tree.NodeCount, "matching") : Estimate.Scale(tree.NodeCount, entries, totalEntries);
                     pages = Math.Clamp(pages, tree.Height, tree.NodeCount);
                 }
-                var cost = Estimate.Add(Estimate.Add(pages, entries), Estimate.Multiply(rows, Estimate.Add(primary.Height + 1L, PredicatePlan.Nodes(filter))));
+                var cost = Estimate.Add(Estimate.Add(pages, entries), Estimate.Multiply(rows, Estimate.Add(primary.Height + 1L + Costs.IndexFetch, PredicatePlan.Nodes(filter))));
                 yield return new(index, tree, column, arms.Select(arm => arm.Tagged(index, slot)).ToArray(), rows, entries, pages, cost);
             }
         }
@@ -85,7 +85,7 @@ internal sealed record GinAccess(CatalogIndex Index, StorageTree Tree, int Colum
         foreach (var arm in Arms) candidates.UnionWith(await GinGather.Run(Tree, arm, meter, token).ConfigureAwait(false));
         foreach (var key in reverse ? candidates.Reverse() : candidates)
         {
-            meter.Charge(primary.Height); meter.Checkpoint(token);
+            meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);
             var record = await primary.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("GIN posting names a missing row");
             meter.Charge(primary.ValueReadUnits(record, touched)); meter.Charge(Costs.StorageRowRead); meter.Checkpoint(token);
             yield return record;

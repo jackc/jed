@@ -59,7 +59,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
                     if (!PredicatePlan.Slots(term).Overlaps(constrained)) count = Estimate.Rows(count, term);
             }
             pages = count == 0 ? 0 : Math.Clamp(KeySetEstimate.Rows(table, storage.Catalog, filter, keys, index.Unique, tree.NodeCount), tree.Height, tree.NodeCount);
-            var cost = Estimate.Add(pages, Estimate.Multiply(count, Estimate.Add(primary.Height + 1L, PredicatePlan.Nodes(filter))));
+            var cost = Estimate.Add(pages, Estimate.Multiply(count, Estimate.Add(primary.Height + 1L + Costs.IndexFetch, PredicatePlan.Nodes(filter))));
             yield return new(index, tree, canonical, count, pages, cost, filter);
         }
     }
@@ -129,7 +129,7 @@ internal sealed record IndexSetAccess(CatalogIndex Index, StorageTree Tree, Tabl
             await foreach (var entry in Tree.ScanRangeAsync(range.Lower, range.LowerInclusive, range.Upper, range.UpperInclusive, cancellationToken: token).ConfigureAwait(false))
             {
                 var key = StatementExecution.IndexStorageKey(table, Index, entry.Key, catalog);
-                meter.Charge(primary.Height); meter.Checkpoint(token);
+                meter.Charge(primary.Height + Costs.IndexFetch); meter.Checkpoint(token);
                 var record = await primary.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("index interval names a missing row");
                 meter.Charge(primary.ValueReadUnits(record, touched));
                 if (streaming) { meter.Charge(Costs.StorageRowRead); meter.Checkpoint(token); yield return record; }

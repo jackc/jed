@@ -60,7 +60,9 @@ internal sealed record MergePlanning(AccessPlan Probe, HashJoinPlan? Hash, Expla
             var access = AccessPlan.Select(table, tree, viewFilter, storage, meter);
             final = ExplainPlanning.Scan(table, access, viewFilter, touched, false, meter, storage.Catalog, tree.Height);
             if (viewFilter is not null) finalFilter = new("Filter", ExplainPlanning.Predicate(viewFilter, meter.Explain.Verbose),
-                Estimate.Rows(table, storage.Catalog, viewFilter, access.EstimatedRows), access.EstimatedCost, final);
+                // The complete predicate applies once to the table's logical rows,
+                // capped by the rows the scan delivers (estimator.md §8, Filter).
+                Math.Min(access.EstimatedRows, Estimate.Rows(table, storage.Catalog, viewFilter)), access.EstimatedCost, final);
         }
         var tail = finalFilter ?? final;
         var root = new ExplainNode("Merge " + table.Name, "when=" + clauses, Estimate.Add(sourceRows, tail?.EstimatedRows ?? 0),

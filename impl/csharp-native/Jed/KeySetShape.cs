@@ -52,7 +52,7 @@ internal sealed record KeySetShape(Resolved[] Keys, long Intervals, long Arrays,
         {
             var rows = KeySetEstimate.Rows(table, storage.Catalog, filter, columns, unique, table.RowCount);
             var pages = rows == 0 ? 0 : Math.Clamp(KeySetEstimate.Rows(table, storage.Catalog, filter, columns, unique, accessTree.NodeCount), accessTree.Height, accessTree.NodeCount);
-            var cost = Estimate.Add(pages, Estimate.Multiply(rows, (index is null ? 1L : tree.Height + 1L) + PredicatePlan.Nodes(filter)));
+            var cost = Estimate.Add(pages, Estimate.Multiply(rows, (index is null ? 1L : tree.Height + 1L + Costs.IndexFetch) + PredicatePlan.Nodes(filter)));
             return new(index is null ? AccessKind.PrimaryIntervals : AccessKind.IndexIntervals, rows, pages, 0, cost, filter, index, Ranges: []);
         }
     }

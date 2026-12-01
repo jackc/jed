@@ -99,7 +99,7 @@ internal static partial class StatementExecution
                 if (access.Index is not null)
                 {
                     var key = IndexStorageKey(child, access.Index, entry.Key, pending.Catalog);
-                    meter.Charge(await source.CountRangePagesAsync(key, true, key, true, token).ConfigureAwait(false)); meter.Checkpoint();
+                    meter.Charge(await source.CountRangePagesAsync(key, true, key, true, token).ConfigureAwait(false) + Costs.IndexFetch); meter.Checkpoint();
                     record = await source.FindAsync(key, token).ConfigureAwait(false) ?? throw StorageFormat.Corrupt("secondary index row is absent");
                 }
                 records.TryAdd(record.Key, record);

@@ -282,7 +282,7 @@ internal static class ExplainPlanning
             var pages = pulled == 0 ? 0 : access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals
                 ? Math.Min(access.EstimatedPages, Math.Max(input.ScanHeight, pulled))
                 : access.EstimatedPages;
-            var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? input.ScanHeight + 1L : 1;
+            var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? input.ScanHeight + 1L + Costs.IndexFetch : 1;
             input.EstimatedRows = pulled;
             input.EstimatedCost = Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), Estimate.Multiply(pulled, fetch));
         }

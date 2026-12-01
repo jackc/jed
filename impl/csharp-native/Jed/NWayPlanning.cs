@@ -167,7 +167,7 @@ internal static class NWayPlanning
                         var remaining = on is null ? null : PredicatePlan.Combine(PredicatePlan.Conjuncts(on).Where(term => !inl.Bounds.Any(bound => Resolve.Equivalent(bound, term))));
                         var rows = Estimate.Rows(Estimate.Multiply(outerRows, innerRows), remaining);
                         var metadata = new PreparedRelation(combinedColumns, source.Rows, EstimatedRows: rows);
-                        var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? inl.Source.Tree.Height + 1L : 1;
+                        var fetch = access.Kind is AccessKind.Btree or AccessKind.IndexIntervals or AccessKind.Gin or AccessKind.Gist ? inl.Source.Tree.Height + 1L + Costs.IndexFetch : 1;
                         var nodes = (on is null ? 0 : PredicatePlan.Nodes(on)) + (inl.Source.Filter is null ? 0 : PredicatePlan.Nodes(inl.Source.Filter));
                         var work = Estimate.Multiply(outerRows, Estimate.Add(Estimate.Add(access.EstimatedPages, access.EstimatedEntries), Estimate.Multiply(access.EstimatedRows, fetch + nodes)));
                         var cost = Estimate.Add(previous.Cost, work);

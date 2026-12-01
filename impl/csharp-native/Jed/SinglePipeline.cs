@@ -62,7 +62,7 @@ internal sealed record SinglePipeline(AccessPlan Access, SelectPlan Plan, bool O
             if (streaming && access.Kind is AccessKind.Full or AccessKind.Primary or AccessKind.PrimaryIntervals && pulled != 0)
                 pages = Math.Min(pages, Math.Clamp(pulled, tree.Height, Math.Max(tree.Height, tree.NodeCount)));
             if (pulled == 0) pages = 0;
-            var fetch = access.Kind is AccessKind.Btree or AccessKind.Gin or AccessKind.Gist or AccessKind.IndexIntervals ? tree.Height + 1L : 1;
+            var fetch = access.Kind is AccessKind.Btree or AccessKind.Gin or AccessKind.Gist or AccessKind.IndexIntervals ? tree.Height + 1L + Costs.IndexFetch : 1;
             var cost = Estimate.Add(Estimate.Add(pages, access.EstimatedEntries), Estimate.Multiply(pulled, Estimate.Add(fetch, filterNodes)));
             if (!naturallyOrdered) cost = Estimate.Add(cost, Estimate.Multiply(matched, order.Aggregate(0L, (count, key) => Estimate.Add(count, PredicatePlan.Nodes(key.Expression)))));
             cost = Estimate.Add(cost, Estimate.Multiply(output, projection));

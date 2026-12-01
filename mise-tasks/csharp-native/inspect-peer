@@ -18,8 +18,8 @@ File.write(source, <<~'GO')
   )
   func main() {
     input, err := os.ReadFile(os.Args[1]); if err != nil { panic(err) }
-    db, err := jed.CreateDatabase(jed.CreateOptions{}); if err != nil { panic(err) }; defer db.Close()
-    session := db.Session(jed.SessionOptions{}); defer session.Close()
+    db, err := jed.Create(jed.CreateOptions{}); if err != nil { panic(err) }; defer db.Close()
+    session, err := db.Session(jed.SessionOptions{}); if err != nil { panic(err) }; defer session.Close()
     for _, sql := range strings.Split(strings.TrimSpace(string(input)), "\n\n") {
       fmt.Println(sql)
       rows, err := session.Query(context.Background(), sql)
