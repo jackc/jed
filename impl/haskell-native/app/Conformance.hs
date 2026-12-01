@@ -34,7 +34,7 @@ data FileResult = FileResult {frPassed :: Int, frTotal :: Int, frOk :: Bool, frI
 runFiles :: Bool -> [FilePath] -> IO Bool
 runFiles verbose files = do
   results <- forM files $ \f -> do
-    r <- timeout 30000000 (runFile verbose f `catch` \(e :: SomeException) -> do
+    r <- timeout 120000000 (runFile verbose f `catch` \(e :: SomeException) -> do
       putStrLn ("FAIL " ++ f ++ ": harness error: " ++ take 300 (show e))
       pure (FileResult 0 1 False False))
     case r of

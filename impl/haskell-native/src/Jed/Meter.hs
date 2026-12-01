@@ -11,6 +11,7 @@ module Jed.Meter
   , operation
   , chargeN
   , unmetered
+  , metered
   , scalarInput
   , scalarOutput
   , scalarReserve
@@ -323,6 +324,15 @@ unmetered :: Meter -> IO a -> IO a
 unmetered m act = do
   modifyIORef' (mUnmetered m) (+ 1)
   act `finally` modifyIORef' (mUnmetered m) (subtract 1)
+
+-- | Run with charges counted even inside an 'unmetered' region: an uncorrelated subquery that
+-- unmetered work (an ordered-set or hypothetical-set direct argument at finalize) runs on first use
+-- still charges the statement (cost.md "Subqueries").
+metered :: Meter -> IO a -> IO a
+metered m act = do
+  saved <- readIORef (mUnmetered m)
+  writeIORef (mUnmetered m) 0
+  act `finally` writeIORef (mUnmetered m) saved
 
 scalarInput :: Meter -> Int64 -> IO ()
 scalarInput m bytes = chargeN m (satMul bytes costScalarByte)

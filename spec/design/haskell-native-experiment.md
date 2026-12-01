@@ -21,6 +21,31 @@ evaluation is the one property no current core has.
   page service — then an independent review. Evaluator findings settle before storage builds on
   them.
 
+### Refresh to `637bd3e7a`, 2026-12-01 (second pass)
+
+Also explicitly requested. The experiment branch was rebased onto master `637bd3e7a` without
+conflicts; git dropped the branch's copies of `cc38ecbc0` and `e78b0983f`, which had landed on master
+as `cf4f1018a` and `26998b644`. The rebase combined two changes that had never met: the branch's
+run-on-first-use initplans (`b9d066e67`) and master's fold in every clause (`637bd3e7a`). Every core
+then lost a subquery's cost when it first ran in an ordered-set or hypothetical-set direct argument
+(FINDINGS 54). That was fixed in Rust, Go and TS (`e1bdfdbe8`), and cost.md "Subqueries" was
+reconciled with first use. What changed in the Haskell core:
+
+- **Histogram interpolation** (`5529f4deb`, statistics.md §6.2): the inequality and paired-range
+  estimates place a probe within its bucket, `floor(S × (v - lo) / (hi - lo))` with
+  `S = 1,000,000`, for `i16`/`i32`/`i64`, `date`, the timestamps and `decimal`, computed exactly
+  with `Rational`. Other types keep the step CDF. The column facts carry the bounds' typed values
+  next to their keys, and the regenerated `Jed.Gen.Estimator` carries `S`.
+- **Every clause** (`637bd3e7a`): an expression `ORDER BY` key's uncorrelated subquery now runs
+  once, on first use, like one anywhere else (FINDINGS 32). The other clauses already did.
+- **Unmetered first use** (FINDINGS 54): an initplan's run counts its charges even inside an
+  `unmetered` region.
+- **Harness:** the per-file timeout went from 30 s to 120 s. `query/statistics_estimates_p9.test`
+  grew with `5529f4deb` and needs about 35 s here. The harness's per-record handler had caught the
+  timeout and reported it as three failing records.
+
+Result: 779 of 779 applicable corpus files pass in memory mode (22,573 records).
+
 ### Refresh to `cc38ecbc0` (format v56, `index_fetch`) and `e78b0983f`, 2026-12-01
 
 An explicitly requested, best-effort refresh: the core is an experiment, not a supported core, so

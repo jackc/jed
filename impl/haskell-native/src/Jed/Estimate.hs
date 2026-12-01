@@ -66,6 +66,7 @@ import Jed.Encoding (collateKey, encodeKey)
 import Jed.Compare (compareValues)
 import Jed.Expr
 import Jed.Gen.Costs (costIndexFetch)
+import Jed.Gen.Estimator (estStatisticsInterpolationScale)
 import Jed.Gin (ginQuery, ginTermEstimate)
 import Jed.Types
 import Jed.Value
@@ -448,11 +449,19 @@ statKeyValue cs v
     decFromInt = decFromInteger
 
 statLiteralKey :: ColStat -> Expression -> Maybe B.ByteString
-statLiteralKey cs lit = do
+statLiteralKey cs lit = fst <$> statLiteralProbe cs lit
+
+-- | A plan-time comparison operand converted to the column's type: its statistics key and the typed
+-- value statistics.md §6.2's within-bucket interpolation measures.
+type Probe = (B.ByteString, Value)
+
+statLiteralProbe :: ColStat -> Expression -> Maybe Probe
+statLiteralProbe cs lit = do
   v <- literalValueOf lit
   kv <- statKeyValue cs v
   -- a collated column's facts are keyed by its sort keys (statistics.md §4.1)
-  either (const Nothing) Just (collateKey (stCollation cs) kv >>= encodeKey)
+  key <- either (const Nothing) Just (collateKey (stCollation cs) kv >>= encodeKey)
+  Just (key, kv)
 
 statEqualityRows :: ColStat -> B.ByteString -> Int64
 statEqualityRows cs key = case lookup key (stMcv cs) of
@@ -474,12 +483,54 @@ satisfies o op = case op of
   ">=" -> o /= LT
   _ -> False
 
--- | Histogram insertion ordinal: the first bound greater than the key (or equal, when strict).
-histOrdinal :: [B.ByteString] -> B.ByteString -> Bool -> Int
-histOrdinal hs key strictEq = length (takeWhile (\h -> not (h > key || (strictEq && h == key))) hs)
+-- | The interpolation scale S of statistics.md §3: one bucket is S units of histogram position.
+interpScale :: Int64
+interpScale = fromInteger estStatisticsInterpolationScale
 
-statLessRows :: ColStat -> B.ByteString -> Bool -> Int64
-statLessRows cs key inclusive =
+-- | Whether a column type has the numeric distance statistics.md §6.2 interpolates over.
+interpolates :: SqlType -> Bool
+interpolates t = tKind t `elem` [KI16, KI32, KI64, KDate, KTimestamp, KTimestamptz, KDecimal]
+
+-- | floor(S × (v - lo) / (hi - lo)) for lo < v < hi (statistics.md §6.2), exact; Nothing when the
+-- three are not one interpolating family.
+bucketOffset :: Value -> Value -> Value -> Maybe Int64
+bucketOffset lo v hi = do
+  (l, x, h) <- case (vDatum lo, vDatum v, vDatum hi) of
+    (DInt a, DInt b, DInt c) -> Just (toRational a, toRational b, toRational c)
+    (DDate a, DDate b, DDate c) -> Just (toRational a, toRational b, toRational c)
+    (DTs a, DTs b, DTs c) -> Just (toRational a, toRational b, toRational c)
+    (DDec a, DDec b, DDec c) -> Just (decRational a, decRational b, decRational c)
+    _ -> Nothing
+  if h <= l || x < l || x >= h
+    then Nothing
+    else Just (max 0 (min interpScale (fromInteger (floor (toRational interpScale * (x - l) / (h - l))))))
+  where
+    decRational (Decimal c s) = if s >= 0 then fromInteger c / fromInteger (10 ^ s) else fromInteger (c * 10 ^ negate s)
+
+-- | The probe's histogram position in units of 1/((bound_count - 1) × S) (statistics.md §6.2): the
+-- step ordinal for a type without a numeric distance, interpolated within the bucket otherwise.
+histCdf :: ColStat -> Probe -> Bool -> Int64
+histCdf cs (key, v) inclusive
+  | not (interpolates (stType cs)) = (if inclusive then through else below) * interpScale
+  | below < through = (if inclusive then through - 1 else below) * interpScale
+  | below == 0 = 0
+  | below == n = (n - 1) * interpScale
+  | otherwise =
+      let vals = stHistVals cs
+          off = fromMaybe interpScale (bucketOffset (vals !! fromIntegral (below - 1)) v (vals !! fromIntegral below))
+       in (below - 1) * interpScale + off
+  where
+    hs = stHist cs
+    n = fromIntegral (length hs) :: Int64
+    below = fromIntegral (length (takeWhile (< key) hs))
+    through = fromIntegral (length (takeWhile (<= key) hs))
+
+-- | The histogram's share of residual across span histogram-position units (statistics.md §6).
+histRowsFor :: ColStat -> Int64 -> Int64 -> Int64
+histRowsFor cs residual span = min residual (scaleS residual (max 0 span) ((fromIntegral (length (stHist cs)) - 1) * interpScale))
+
+statLessRows :: ColStat -> Probe -> Bool -> Int64
+statLessRows cs probe@(key, _) inclusive =
   let op = if inclusive then "<=" else "<"
       allMcv = min (stNonNull cs) (foldl satAddS 0 (map snd (stMcv cs)))
       mcvRows = foldl satAddS 0 [r | (k, r) <- stMcv cs, satisfies (compare k key) op]
@@ -487,18 +538,18 @@ statLessRows cs key inclusive =
       hs = stHist cs
       histRows =
         if length hs >= 2
-          then min residual (scaleS residual (fromIntegral (histOrdinal hs key (not inclusive))) (fromIntegral (length hs - 1)))
+          then histRowsFor cs residual (histCdf cs probe inclusive)
           else scaleS residual (fst fracInequality) (snd fracInequality)
    in min (stNonNull cs) (satAddS mcvRows histRows)
 
-statComparisonRows :: ColStat -> String -> B.ByteString -> Int64
-statComparisonRows cs op key = case op of
+statComparisonRows :: ColStat -> String -> Probe -> Int64
+statComparisonRows cs op probe@(key, _) = case op of
   "=" -> statEqualityRows cs key
   "<>" -> stNonNull cs - statEqualityRows cs key
-  "<" -> statLessRows cs key False
-  "<=" -> statLessRows cs key True
-  ">" -> stNonNull cs - statLessRows cs key True
-  ">=" -> stNonNull cs - statLessRows cs key False
+  "<" -> statLessRows cs probe False
+  "<=" -> statLessRows cs probe True
+  ">" -> stNonNull cs - statLessRows cs probe True
+  ">=" -> stNonNull cs - statLessRows cs probe False
   _ -> 0
 
 -- | An equality estimate no non-NULL value can change (estimator.md §6.1).
@@ -513,7 +564,7 @@ statValueBlind cs op
 statLiteralRows :: ColStat -> String -> Expression -> Maybe Int64
 statLiteralRows cs op lit
   | isParamE lit, Just r <- statValueBlind cs op = Just r
-  | Just key <- statLiteralKey cs lit = Just (statComparisonRows cs op key)
+  | Just probe <- statLiteralProbe cs lit = Just (statComparisonRows cs op probe)
   | not (isParamE lit) || op `notElem` ["=", "<>"] = Nothing
   | otherwise = do
       d <- stNdv cs
@@ -667,28 +718,23 @@ rangePair a b = do
         _ -> Nothing
       _ -> Nothing
 
-statPairedRows :: ColStat -> (String, B.ByteString) -> (String, B.ByteString) -> Int64
-statPairedRows cs (lop, lk) (uop, uk) =
+statPairedRows :: ColStat -> (String, Probe) -> (String, Probe) -> Int64
+statPairedRows cs (lop, lp@(lk, _)) (uop, up@(uk, _)) =
   let allMcv = min (stNonNull cs) (foldl satAddS 0 (map snd (stMcv cs)))
       mcvRows = foldl satAddS 0 [r | (k, r) <- stMcv cs, satisfies (compare k lk) lop, satisfies (compare k uk) uop]
       residual = stNonNull cs - allMcv
       hs = stHist cs
       histRows =
         if length hs >= 2
-          then
-            let lo = histOrdinalGe hs lk (lop == ">=")
-                hi = histOrdinalGe hs uk (uop == "<")
-             in min residual (scaleS residual (fromIntegral (max 0 (hi - lo))) (fromIntegral (length hs - 1)))
+          then histRowsFor cs residual (histCdf cs up (uop == "<=") - histCdf cs lp (lop == ">"))
           else scaleS residual (fst fracPairedRange) (snd fracPairedRange)
    in min (stNonNull cs) (satAddS mcvRows histRows)
-  where
-    histOrdinalGe hs key eqCounts = length (takeWhile (\h -> not (h > key || (eqCounts && h == key))) hs)
 
 statPairedRange :: Expression -> Expression -> Maybe Sel
 statPairedRange a b = do
   (cs, (lop, ll), (uop, ul)) <- rangePair a b
-  lk <- statLiteralKey cs ll
-  uk <- statLiteralKey cs ul
+  lk <- statLiteralProbe cs ll
+  uk <- statLiteralProbe cs ul
   Just (statSel (statPairedRows cs (lop, lk) (uop, uk)) (stRows cs))
 
 statNegatedPaired :: Expression -> Expression -> Maybe Sel
@@ -699,8 +745,8 @@ statNegatedPaired a b = do
     (True, False) -> statBoundSourceSel cs (if uop == "<=" then ">" else ">=") ul
     (False, True) -> statBoundSourceSel cs (if lop == ">=" then "<" else "<=") ll
     _ -> do
-      lk <- statLiteralKey cs ll
-      uk <- statLiteralKey cs ul
+      lk <- statLiteralProbe cs ll
+      uk <- statLiteralProbe cs ul
       let positive = statPairedRows cs (lop, lk) (uop, uk)
       Just (statSel (stNonNull cs - positive) (stRows cs))
 
@@ -714,7 +760,7 @@ statBoundSourceSel cs op src
   | isUnknownPoint src && op == "=" = do
       d <- stNdv cs
       Just (statSel (scaleS (stNonNull cs) 1 (max 1 d)) (stRows cs))
-  | Just key <- statLiteralKey cs src = Just (statSel (statComparisonRows cs op key) (stRows cs))
+  | Just probe <- statLiteralProbe cs src = Just (statSel (statComparisonRows cs op probe) (stRows cs))
   | (isParamE src || isColOrOuter src) && op == "=" = do
       d <- stNdv cs
       Just (statSel (scaleS (stNonNull cs) 1 (max 1 d)) (stRows cs))
@@ -743,8 +789,8 @@ statBoundTermsSel cs terms
           upper = lastMay [t | t@(o, _) <- terms, o `elem` ["<", "<="]]
        in case (lower, upper) of
             (Just (lo, ls), Just (uo, us)) -> do
-              lk <- statLiteralKey cs ls
-              uk <- statLiteralKey cs us
+              lk <- statLiteralProbe cs ls
+              uk <- statLiteralProbe cs us
               Just (statSel (statPairedRows cs (lo, lk) (uo, uk)) (stRows cs))
             (Just (o, s1), Nothing) -> statBoundSourceSel cs o s1
             (Nothing, Just (o, s1)) -> statBoundSourceSel cs o s1

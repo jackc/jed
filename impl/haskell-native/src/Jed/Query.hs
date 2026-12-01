@@ -187,7 +187,7 @@ initOnce ctx act = do
     case kept of
       Just v -> pure v
       Nothing -> do
-        v <- act m
+        v <- metered m (act m)
         writeIORef cell (Just v)
         modifyIORef' (qcRan ctx) (writeIORef cell Nothing :)
         pure v
@@ -829,7 +829,7 @@ arraySubquery ctx r st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = tArray (head (plTypes p))
@@ -855,7 +855,7 @@ quantSubquery ctx r op lhs quant st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   x <- resolve r lhs (Just (head (plTypes p)))
@@ -903,7 +903,7 @@ rowBody ctx r lhs st = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) < n) $ throwIO (sqlError "42601" "subquery has too few columns")
   when (length (plTypes p) > n) $ throwIO (sqlError "42601" "subquery has too many columns")
@@ -988,7 +988,7 @@ subqueryExpr ctx r st isExists = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
       correlated = trulyCorrelated || perRowOnly
   unless isExists $ when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery must return only one column")
   let t = if isExists then tBool else head (plTypes p)
@@ -1020,7 +1020,7 @@ membershipExpr ctx r subj st neg = do
   let p = p0 {plRun = \m sink -> runInits bctx m >> plRun p0 m sink}
   trulyCorrelated <- readIORef corrRef
   -- an uncorrelated subquery that runs per row still plans and estimates as one (FINDINGS.md 32/35)
-  let perRowOnly = not trulyCorrelated && (rPerRowSubqueries r || qcPerRowSubqueries ctx)
+  let perRowOnly = not trulyCorrelated && qcPerRowSubqueries ctx
       correlated = trulyCorrelated || perRowOnly
   when (length (plTypes p) /= 1) $ throwIO (sqlError "42601" "subquery has too many columns")
   s <- resolve r subj (Just (head (plTypes p)))
@@ -2475,10 +2475,9 @@ planPlain ctx sel rel frame r items names wh jp lim off = do
   when distinct $ forM_ projections $ \p -> either throwIO pure (requireComparable (exType p)) >> sortTarget p
   orderSyntax0 <- orderKeyExprs pr items names (selOrder sel)
   orderKeys0 <- forM orderSyntax0 $ \k -> do
-    -- a subquery in an expression key re-runs per sorted row: ORDER BY keys are not an initplan
-    -- fold site (FINDINGS.md)
-    let pr' = if k `elem` map itemExpr items then pr else pr {rPerRowSubqueries = True}
-    e <- resolve pr' (subW k) Nothing
+    -- an uncorrelated subquery in an expression key runs at most once, on first use, like one in any
+    -- other clause (cost.md "Subqueries", 637bd3e7a; FINDINGS.md 32)
+    e <- resolve pr (subW k) Nothing
     either throwIO pure (requireComparable (exType e))
     sortTarget e
     pure e

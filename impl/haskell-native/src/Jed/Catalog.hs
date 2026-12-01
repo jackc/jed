@@ -318,6 +318,7 @@ columnStat t i = do
           , stWidth = averageWidth f
           , stMcv = reverse mcvRev
           , stHist = map snd (csHistogram f)
+          , stHistVals = map fst (csHistogram f)
           , stComplete = not (csStale f) && fromIntegral (csSampleRows f) == csAnalyzed f && sampled == fromIntegral (csSampleNonNull f)
           , stType = colType c
           , stCollated = colCollation c /= "C" && collatable (colType c)

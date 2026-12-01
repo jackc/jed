@@ -41,6 +41,9 @@ estStatisticsMcvEntries = 100
 estStatisticsHistogramBounds :: Integer
 estStatisticsHistogramBounds = 101
 
+estStatisticsInterpolationScale :: Integer
+estStatisticsInterpolationScale = 1000000
+
 estStatisticsMaxValueBytes :: Integer
 estStatisticsMaxValueBytes = 128
 
