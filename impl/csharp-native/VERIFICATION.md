@@ -22,6 +22,14 @@ Independent pinned Go matches all **689 encrypted files and 2,831 cost/EXPLAIN
 events** (transcript SHA-256
 `2806b7a969747780fb75c0d643cbd593a7c3f6eaa81751ab69aede335c8ffb76`).
 
+- **Supplements (2026-12-01, `e78b0983f`):** `baseline.json` lists
+  `expr/between_conjunct_order.test` and `expr/between_conjunct_order_explain.test`,
+  added one commit after `cc38ecbc0`, so `conformance --all` runs 781 files. With the
+  source digest `bc823507a91066426e607758c405f1b236596279d89b3bdeb3449bf5c66fe07b`
+  (only `baseline.json` changed) both pass in memory and reopened-file modes (27 and
+  10 records), and the encrypted `--all` run passes 691 files (20,313 records, 0
+  failures, 90 exclusions); pinned Go matches all 691 files and 2,852 events, the two
+  supplements run from a separate corpus snapshot.
 - **Host suite:** `csharp-native:test` passes all 66 check groups, including every
   shared v56 plaintext/encrypted fixture (catalog entries re-encode byte for byte,
   catalog leaves and kind-6 leaves re-encode, 28 complete from-scratch images, the
