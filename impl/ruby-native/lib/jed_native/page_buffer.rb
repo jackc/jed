@@ -219,6 +219,26 @@ module JedNative
       end
       out
     end
+
+    # A view of the same file that reads the device and bypasses the page cache: the integrity check
+    # reads the catalog tree's nodes this way on every check (integrity-check.md §5.1).
+    def device = DeviceImage.new(@file, @bytesize)
+  end
+
+  class DeviceImage
+    attr_reader :bytesize
+    def initialize(file, bytesize)
+      @file, @bytesize = file, bytesize
+    end
+
+    def byteslice(offset, length)
+      return nil if offset.negative? || offset > @bytesize
+
+      bytes = @file.pread([length, @bytesize - offset].min, offset)
+      raise IOError, 'short database page read' unless bytes.bytesize == [length, @bytesize - offset].min
+
+      bytes
+    end
   end
 
   # Commit preparation reads new pages from its private body and clean pages

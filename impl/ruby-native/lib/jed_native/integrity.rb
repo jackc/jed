@@ -186,6 +186,7 @@ module JedNative
       ctypes = {}
       @codec.instance_variable_set(:@ctypes, ctypes)
       cols = FileFormat::CATALOG_COLS
+      device = @image.respond_to?(:device) ? @image.device : @image
       entries = []
       current = @meta[:root_page]
       claim = lambda do |page|
@@ -194,11 +195,11 @@ module JedNative
       end
       fetch = lambda do |page|
         claim.call(page)
-        read_page(page)
+        @codec.read_page(device, @ps, page)
       end
       walk = lambda do |page|
         claim.call(page)
-        pg = read_page(page)
+        pg = @codec.read_page(device, @ps, page)
         case pg[:type]
         when FileFormat::PAGE_LEAF
           keys, regions = @codec.parse_pax_leaf(pg[:payload], pg[:item_count], cols)
