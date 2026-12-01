@@ -120,7 +120,9 @@ On `26998b644` (781 files), the full memory corpus passes 22,626 / 22,626 under 
 `execute` API and 22,626 / 22,626 under `query` (2 shared skips each, no timeouts, no
 failures), with `JED_NATIVE_FILE_TIMEOUT=600` and `JED_NATIVE_MEMORY_BYTES=2147483648`:
 the grown `statistics_estimates_p9.test` (a 100,000-row orders table) peaks at about
-700 MB of worker RSS and exceeds the runner's default 512 MiB worker bound. All 78
+700 MB of worker RSS and exceeded the runner's 512 MiB per-worker cap of the time. The
+runner's default cap (`JED_NATIVE_MEMORY_BYTES`) is now 1 GiB, so that file passes
+without an override: 66 / 66 records under `execute` (peak RSS 680 MB) and 66 / 66 under `query` (635 MB). All 78
 host-test files pass. Disk, encrypted and process runs were not repeated on this
 revision; the change is confined to the estimator's histogram position.
 

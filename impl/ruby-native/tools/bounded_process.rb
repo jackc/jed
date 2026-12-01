@@ -10,7 +10,9 @@ module JedNativeTools
   # deadline enforced outside the engine. A watchdog survives the supervisor's
   # abrupt death and closes the entire worker process group.
   module BoundedProcess
-    DEFAULT_MEMORY_BYTES = 512 * 1024 * 1024
+    # 1 GiB: query/statistics_estimates_p9.test (a 100,000-row orders table)
+    # peaks near 700 MB of worker RSS; the cap still stops a runaway worker.
+    DEFAULT_MEMORY_BYTES = 1024 * 1024 * 1024
     OUTPUT_BYTES = 8 * 1024 * 1024
     TAIL_BYTES = 64 * 1024
     PAGE_BYTES = Etc.sysconf(Etc::SC_PAGESIZE)

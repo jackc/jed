@@ -285,9 +285,10 @@ mixed query-memory routing is rejected. `Rows#rows` remains an engine-owned,
 budgeted collector with separate host tests. The
 [cursor conformance correction](CURSOR_CONFORMANCE_FIX.md) records the adapter
 fix and the buffered-result and gathered-column accounting defects it exposed.
-Each corpus file runs in a separate child, sequentially, with a 512 MiB sampled
-process-group RSS ceiling, a hard 1 GiB address-space ceiling, and a 10-second
-deadline. The larger address-space ceiling accommodates Ruby's unused virtual
+Each corpus file runs in a separate child, sequentially, with a 1 GiB sampled
+process-group RSS ceiling (512 MiB until the December 1 refresh, raised because
+`query/statistics_estimates_p9.test` builds a 100,000-row table and peaks near
+700 MB), a hard address-space ceiling of twice that, and a 10-second deadline. The larger address-space ceiling accommodates Ruby's unused virtual
 reservations. `JED_NATIVE_MEMORY_BYTES`, `JED_NATIVE_ADDRESS_SPACE_BYTES`, and
 `JED_NATIVE_FILE_TIMEOUT` explicitly override those positive limits;
 `RUBY_NATIVE_ADDRESS_SPACE_BYTES` is also accepted for benchmark tooling. Timeouts,
