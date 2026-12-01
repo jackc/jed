@@ -1,6 +1,6 @@
 [tools]
 biome = "2.5.15"
-go = "1.27.1"
+go = "1.27.4"
 node = "26.10.0"
 rust = "1.99.0"
 "go:github.com/go-critic/go-critic/cmd/gocritic" = "latest"
