@@ -953,9 +953,9 @@ func evalFloatFunc(fn scalarFunc, vals []Value, result scalarType) (Value, error
 		return Float64Value(math.Atan2(x, vals[1].asF64())), nil
 	case sfSinh:
 		// sinh/cosh overflow to ±Inf with NO trap (PG-faithful, unlike exp/pow). NaN propagates.
-		return Float64Value(math.Sinh(x)), nil
+		return Float64Value(floatSinh(x)), nil
 	case sfCosh:
-		return Float64Value(math.Cosh(x)), nil
+		return Float64Value(floatCosh(x)), nil
 	case sfTanh:
 		return Float64Value(math.Tanh(x)), nil
 	case sfAsinh:
@@ -1014,6 +1014,43 @@ func floatExp(x float64, result scalarType) (float64, error) {
 		return h * h, nil
 	}
 	return math.Exp(x), nil
+}
+
+// The largest |x| at which sinh and cosh are finite (float.md §8): the exact e^|x|/2 rounds past
+// the largest finite binary64 exactly when |x| exceeds it.
+const sinhCoshOverflowAbove = 7.10475860073943863426e+02 // bits 0x408633CE8FB9F87D
+
+// hyperbolicTop is e^ax/2 for 709 < ax, which is sinh(ax) and cosh(ax) to the last bit there (the
+// e^-ax term is below 2^-2000 of it): +Inf above sinhCoshOverflowAbove, else a finite value. Go's
+// math.Sinh and math.Cosh compute Exp(ax)·0.5, which is +Inf as soon as e^ax alone overflows — at
+// 709.782712893384, and on amd64 at 709.436139303104 where its assembly Exp gives up (floatExp) —
+// half a binade before the function does. So the band is computed as (exp(ax/2)/2)·exp(ax/2):
+// the halvings are exact, exp(ax/2) is deep in the normal range, and the one multiply rounds once.
+// At the bound the exact result is ≥ 3.5e-14 (relative) from the overflow threshold, far beyond
+// the few-ULP error of that product. No a·b+c here, so nothing to fuse (float.md §5).
+func hyperbolicTop(ax float64) float64 {
+	if ax > sinhCoshOverflowAbove {
+		return math.Inf(1)
+	}
+	w := math.Exp(ax * 0.5)
+	return (0.5 * w) * w
+}
+
+// floatSinh is sinh with its finite-or-infinite outcome decided from the operand (float.md §8).
+// NaN fails the comparison and propagates through math.Sinh; ±Inf returns ±Inf.
+func floatSinh(x float64) float64 {
+	if ax := math.Abs(x); ax > 709 {
+		return math.Copysign(hyperbolicTop(ax), x)
+	}
+	return math.Sinh(x)
+}
+
+// floatCosh is cosh with its finite-or-infinite outcome decided from the operand (float.md §8).
+func floatCosh(x float64) float64 {
+	if ax := math.Abs(x); ax > 709 {
+		return hyperbolicTop(ax)
+	}
+	return math.Cosh(x)
 }
 
 // logF64 is math.Log with a subnormal operand pre-normalized: Go's amd64 assembly log reads the

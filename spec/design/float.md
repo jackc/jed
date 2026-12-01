@@ -411,6 +411,26 @@ against the two bounds and computes the two edge bands (`x > 709`, `x < -708`) a
 one multiply rounds once to the result — so it never trusts the library's scaling at either end.
 Only the low bits of the value stay under the `float-transcendental` exemption.
 
+**`sinh` / `cosh`: finite or infinite is decided by the operand — in-contract.** They do not trap
+(above), but whether the result is finite is no more a last-bit matter than a trap is, and it is
+the same kind of comparison. For a finite `x`:
+
+| operand | outcome |
+|---|---|
+| `\|x\| ≤ 710.4758600739439` (binary64 `0x408633CE8FB9F87D`) | a finite value |
+| `\|x\| > 710.4758600739439` | `±Infinity` (`sinh` takes the sign of `x`, `cosh` is `+Infinity`) |
+
+The bound is where the exact `e^|x| / 2` rounds past the largest finite binary64 — `ln 2` above
+`exp`'s own overflow bound, so for `709.782712893384 < |x| ≤ 710.4758600739439` these two are
+finite although `exp(|x|)` is not. At the doubles on either side of the bound the exact result is
+at least `3.5e-14` (relative) from the overflow threshold, so a core whose libm computes the
+band without overflowing early agrees (`suites/expr/float_hyperbolic_range.test`). Go's does not:
+`math.Sinh` and `math.Cosh` compute `Exp(|x|) · 0.5`, which is infinite as soon as `Exp` is
+(`sinh(710)` came out `+Infinity` on arm64 and amd64, Go 1.27.4; on amd64 the band starts where
+its `Exp` gives up, `709.436139303104`). The Go core therefore takes the comparison from the
+table and computes `|x| > 709` as `(exp(|x|/2) / 2) · exp(|x|/2)`. Only the low bits of the value
+stay under the `float-transcendental` exemption.
+
 `pow` has no such operand-only test (the boundary is a curve in `(x, y)`, and deciding it exactly
 would take a correctly rounded `pow`), so its overflow/underflow trap is taken on the value the
 core's libm returns. When the exact power lies within libm error of a range boundary, the
