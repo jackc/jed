@@ -1,18 +1,25 @@
 # Native Swift core experiment
 
-Approved 2026-11-05; explicitly refreshed 2026-11-13 to supported-core revision
-`32feb48fd961598c2d7e60f0de284ba619a74ab0`. The pinned inventory now contains 764 SQL
-files, 121 database fixtures and 19 saved simulation regressions, including the
-v51 numeric slots and v52 compact leaves. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
+Approved 2026-11-05; explicitly refreshed 2026-12-01 to supported-core revision
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`. The pinned inventory now contains 779 SQL
+files, 123 database fixtures and 20 saved simulation regressions, including the
+v54 exception regions, v55 generated columns and the v56 catalog tree. [VERIFICATION.md](../../impl/swift-native/VERIFICATION.md)
 records current Linux evidence and its limits. Older implementation checkpoints and
 [BENCHMARKS.md](../../impl/swift-native/BENCHMARKS.md) retain their original actors;
 the refresh does not claim their measured performance.
 
-The explicitly requested 2026-11-13 Swift refresh completed Linux acceptance against
-`32feb48fd961598c2d7e60f0de284ba619a74ab0` (v53, 764 SQL files, 121 byte fixtures).
-Acceptance is tracked in `impl/swift-native/VERIFICATION.md`; previous v52
-verification and historical benchmarks apply only to their recorded actors.
-Swift remains opt-in and experimental.
+The explicitly requested 2026-12-01 Swift refresh targets
+`6b2ffb6132bcea8111b869e8c88a0675bca59f6d` (v56, 779 SQL files, 123 byte fixtures).
+It implements format v54 (leaf region kind 6), v55 (stored generated columns) and v56
+(the copy-on-write catalog tree, with its second deferral step, migration-page rule,
+relaxed/page-client put and entry-based repair exemption), plan-time constant folding,
+`type(p[, s]) '…'` literals, numeric `generate_series`, one-expression GROUP BY terms,
+operand-decided `exp`/`sinh`/`cosh`, the statistics hash finalizer, expression keys and
+HAVING on the columnar aggregate lane, and the encryption-review fixes. Its Linux
+evidence (native suite and the whole SQL corpus in memory/auto and disk modes) is in
+`impl/swift-native/VERIFICATION.md`; the four-core matrices of the v53 refresh were not
+rerun, and earlier verification and historical benchmarks apply only to their recorded
+actors. Swift remains opt-in and experimental.
 
 The language-neutral specification and shared corpus define behavior. Existing cores
 provide implementation patterns, never authority over the spec. Ruby's frozen surface
@@ -41,7 +48,7 @@ capabilities and fixtures. The [host/tool matrix](swift-native-host-matrix.md) i
 embedding APIs, cursor and accounting boundaries, test adapters, process tests,
 simulation and interchange. Together they are the completion checklist. Future TODO
 features remain unsupported. Missing implementation is a failure, never a silent skip
-or a changed expected answer. The current file contract is v53, including encryption
+or a changed expected answer. The current file contract is v56, including encryption
 and relaxed durability; historical milestone descriptions do not narrow this target.
 
 Completion requires all applicable shared suites and byte fixtures, bidirectional

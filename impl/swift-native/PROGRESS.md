@@ -1,5 +1,58 @@
 # Swift experiment progress
 
+## Authorized v56 refresh (2026-12-01)
+
+Target: `6b2ffb6132bcea8111b869e8c88a0675bca59f6d`. The mechanical snapshot now contains 779 SQL
+files, 123 database fixtures, 20 saved regressions, 22 generated profiles and 32 process
+scenarios (input fingerprint
+`e57f1b7335649d62737db7c03ce684a34f8731d2247793dc315eef7bff2cf4b9`). The previous semantic
+refresh was v53 at `32feb48fd`; the 2026-12-01 repair of the interop transports (`25ba2e538`)
+changed no engine source.
+
+Measured before any engine change, on the regenerated snapshot (debug XCTest, `--all-sql`,
+auto mode): 688 of 779 files passed; 66 files had SQL failures (394 of 22,111 executed
+records) and 25 files were adapter-blocked because the v53 reader could not open the v56
+fixtures.
+
+Engine work, implemented from format.md, catalog-tree.md, generated-columns.md, planner.md §3.7,
+memory.md §5.4 and the other changed design docs:
+
+- **v54** leaf region kind 6 (base plus offsets with up to 16 exceptions), measured from the
+  sorted present values and chosen over kind 1 by the larger saving; decoded in place.
+- **v55** column flag bit 7 `is_generated` with the generation text in the expression slot, for
+  scalar, composite, array and range columns, with the XX001 combinations.
+- **v56** catalog tree: keyed entries (`group ‖ name_key ‖ suffix`), bodies without their key
+  fields, separate table state entries and the database entry. A commit diffs the committed
+  entries against the new catalog and puts/deletes only changed entries in key order, takes the
+  database-entry put for relaxed batches and page clients that would write no page, moves a clean
+  catalog node at the migration page when a lower page is allocatable, and plans the catalog
+  tree's interiors in the second deferral step (retention, dropped parents, fallback). Load,
+  integrity check (catalog nodes read from the device), backup, reachability, orphan listing,
+  from-scratch images and the storage-limit repair exemption (entries added or lengthened) use
+  the tree; page type 1 and every page flag are XX001.
+- Plan-time constant folding; `type(p[, s]) '…'` typed literals; `generate_series(numeric…)` and
+  its estimate; GROUP BY terms as one expression; operand-decided `exp`/`sinh`/`cosh`; the
+  splitmix64 finalizer on the statistics hash; expression keys and HAVING on the columnar
+  aggregate lane; integer-widened columns in the contradiction proof.
+- Stored generated columns: parse/admission errors, INSERT/UPDATE/ON CONFLICT/MERGE/view/FK-action
+  computation and the 428C9 rules, ADD COLUMN backfill, DROP EXPRESSION, SET/DROP DEFAULT,
+  ALTER TYPE and DROP COLUMN dependencies, RENAME rewriting, FK action limits,
+  `jed_columns.generation_expression` and the EXECUTE preflight.
+- Encryption review: backups and page-client reads of pages 2–3 use the owner's held key block;
+  the seeded key entropy is reachable only through the `JedTooling` SPI; a writable open removes
+  a stale `.jedtmp`, and rewrites copy only the nine permission bits. Page clients keep no free
+  page the file does not list and end a write transaction whose revocation a read reports.
+- Uncorrelated initplans are constants for columnar lane admission
+  (`resource/query_memory_aggregate_expression.test`, added by the C# refresh).
+
+Host tests were aligned with v56 (catalog reads through `CatalogTree`, synthetic body pages of a
+live type, refreshed inventory counts, the corrected KMV regression copy, the FROM-less harness
+folding like the planner and comparing `R` values with the corpus tolerance) and the simulator's
+integrity walk follows the catalog tree. Interchange, simulation-sweep and benchmark adapters are
+repinned to the new inventory; no benchmark was run.
+
+Results are recorded in [VERIFICATION.md](VERIFICATION.md).
+
 ## Authorized v53 refresh (2026-11-13, complete)
 
 Target: `32feb48fd961598c2d7e60f0de284ba619a74ab0`. The mechanical snapshot contains 764 SQL files,

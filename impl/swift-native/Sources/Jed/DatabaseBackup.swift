@@ -20,11 +20,16 @@ internal enum BackupImage {
             throw JedError("0A000", "page-identical backup requires a file database")
         }
         let keyBlock: KeyBlock?
-        if meta.encrypted {
-            // The held copy, never the bytes at pages 2 and 3: a copy planted at
-            // rest under a running owner must not reach a backup (encrypted.md §5).
+        if meta.encrypted && !pager.isRemote {
+            // An owner writes its held copy, never the bytes at pages 2 and 3: a
+            // copy planted at rest under it must not reach a backup (encrypted.md §5).
             guard let held = pager.selectedKeyBlock else { throw JedError("58030", "encrypted backup has no held key block") }
             keyBlock = held
+        } else if meta.encrypted {
+            // A page client reads pages 2-3, which its owner answers from the
+            // copy it holds: the file's current key block (encrypted.md §13).
+            let page2 = try pager.readStored(2), page3 = try pager.readStored(3)
+            keyBlock = try KeyBlock.select(page2: page2, page3: page3, pageSize: codec.pageSize).block
         } else { keyBlock = nil }
         func emit(_ page: StoredPage) throws { try source.pin.checkRole(); try sink(page) }
         if form == .compacted {

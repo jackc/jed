@@ -1,11 +1,24 @@
 # Swift native experiment: embedding and harness acceptance matrix
 
-## Authorized refresh (2026-11-13)
+## Authorized refresh (2026-12-01)
 
-The current semantic target is **`32feb48fd961598c2d7e60f0de284ba619a74ab0`**, superseding the
-original November 5 target. The mechanical snapshot pins **764 SQL files**, **121
-byte fixtures**, **19 simulation regressions**, 22 simulation profiles and the
-unchanged 31 process scenarios. Format v53 adds deferred interiors, narrow CRC-32 manifests and page stamps; incremental
+The current semantic target is **`6b2ffb6132bcea8111b869e8c88a0675bca59f6d`**, superseding the
+2026-11-13 target `32feb48fd961598c2d7e60f0de284ba619a74ab0` and the original November 5
+target. The mechanical snapshot pins **779 SQL files**, **123 byte fixtures**, **20 simulation
+regressions**, 22 simulation profiles and 32 process scenarios. Format v56 makes the catalog a
+copy-on-write B+tree of keyed entries (separate table state entries, an always-present database
+entry, a second deferral step for its interiors and the migration-page rule); v55 adds stored
+generated columns (column flag bit 7); v54 adds the base-plus-offsets region with exceptions
+(kind 6). SQL additions include plan-time constant folding, `type(p[, s]) '…'` literals,
+`generate_series(numeric…)`, one-expression GROUP BY terms, operand-decided `exp`/`sinh`/`cosh`,
+the statistics hash finalizer and expression keys/HAVING on the columnar aggregate lane. The
+encryption review's owner key-block, tooling-only seeded entropy, rewrite temp-file and page-client
+rules are included.
+
+### Earlier refresh (2026-11-13)
+
+That refresh targeted `32feb48fd961598c2d7e60f0de284ba619a74ab0` (764 SQL files, 121 byte
+fixtures, 19 simulation regressions, 31 process scenarios). Format v53 adds deferred interiors, narrow CRC-32 manifests and page stamps; incremental
 reclamation and sibling leaf redistribution are included. Earlier format v52 includes fixed numeric slots, key-column
 elision, narrow directories, shared key prefixes, offset/dictionary/array regions,
 and multi-way leaf splits. SQL additions include timestamp aliases, LIMIT/OFFSET

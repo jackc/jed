@@ -121,7 +121,7 @@ module SwiftSimulationSweep
     FileUtils.mkdir_p(output)
     abort "output directory must be empty" unless Dir.empty?(output)
     paths = if ENV["usage_regress"] == "true"
-      Dir[File.join(REGRESS_ROOT, "*.sim")].sort.tap { abort "frozen regression inventory is not 19" unless _1.length == 19 }
+      Dir[File.join(REGRESS_ROOT, "*.sim")].sort.tap { abort "frozen regression inventory is not 20" unless _1.length == 20 }
     else
       directory = File.join(output, "traces"); FileUtils.mkdir_p(directory)
       profiles.product(seeds).map do |profile, seed|
