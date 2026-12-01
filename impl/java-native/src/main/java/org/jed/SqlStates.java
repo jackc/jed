@@ -1,4 +1,4 @@
-// Generated data from 3e5962f9affc06c768df1688765162a65a893848.
+// Generated data from 6b2ffb6132bcea8111b869e8c88a0675bca59f6d.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -87,6 +87,7 @@ public final class SqlStates {
     public static final String INVALID_RECURSION = "42P19";
     public static final String UNDEFINED_PARAMETER = "42P02";
     public static final String INVALID_OBJECT_DEFINITION = "42P17";
+    public static final String INVALID_COLUMN_DEFINITION = "42611";
     public static final String WINDOWING_ERROR = "42P20";
     public static final String COLLATION_MISMATCH = "42P21";
     public static final String INDETERMINATE_COLLATION = "42P22";

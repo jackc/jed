@@ -1,4 +1,4 @@
-// Generated data from 3e5962f9affc06c768df1688765162a65a893848.
+// Generated data from 6b2ffb6132bcea8111b869e8c88a0675bca59f6d.
 // Regenerate only with mise run java-native:codegen.
 package org.jed;
 
@@ -8,6 +8,8 @@ public final class SetReturningCatalog {
     public static final java.util.List<Fact> FACTS = java.util.List.of(
         new Fact("generate_series", 2, java.util.List.of("integer", "integer"), "set_of_promoted", "generate_series", "function"),
         new Fact("generate_series", 3, java.util.List.of("integer", "integer", "integer"), "set_of_promoted", "generate_series", "function"),
+        new Fact("generate_series", 2, java.util.List.of("decimal", "decimal"), "decimal", "generate_series", "function"),
+        new Fact("generate_series", 3, java.util.List.of("decimal", "decimal", "decimal"), "decimal", "generate_series", "function"),
         new Fact("unnest", 1, java.util.List.of("anyarray"), "set_of_element", "unnest", "function"),
         new Fact("jsonb_array_elements", 1, java.util.List.of("jsonb"), "jsonb", "value", "out_param"),
         new Fact("jsonb_array_elements_text", 1, java.util.List.of("jsonb"), "text", "value", "out_param"),

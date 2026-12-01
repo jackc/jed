@@ -197,6 +197,24 @@ final class TableLeafCodec implements LeafCodec {
         long delta = largest - smallest;
         int offsetWidth = delta == 0 ? 0 : Long.compareUnsigned(delta, 255) <= 0 ? 1 : Long.compareUnsigned(delta, 65535) <= 0 ? 2 : Long.compareUnsigned(delta, 0xffffffffL) <= 0 ? 4 : 8;
         boolean compressed = offsettable && offsetWidth < width && (long) count * (width - offsetWidth) > width + 1;
+        long kind1Saving = compressed ? (long) count * (width - offsetWidth) - (width + 1) : 0;
+        Exceptions exceptions = offsettable && any ? exceptions(cells, width, Math.min(offsetWidth, width)) : null;
+        long kind6Saving = exceptions == null ? 0 : (long) count * (width - exceptions.offsetWidth) - (long) (exceptions.rows.length + 1) * (width + 2);
+        if (kind6Saving > 0 && kind6Saving > kind1Saving) {
+            int size = 1 + (count + 7) / 8 + count * width - (int) kind6Saving;
+            if (sizing) return Region.measured(size);
+            Encoding.Sink out = new Encoding.Sink(); out.u8(6); out.raw(bitmap);
+            out.unsigned(exceptions.base, width); out.u8(exceptions.offsetWidth); out.u8(exceptions.rows.length);
+            for (int row : exceptions.rows) out.u16(row);
+            for (int row : exceptions.rows) out.raw(cells[row]);
+            int next = 0;
+            for (int i = 0; i < count; i++) {
+                boolean excepted = next < exceptions.rows.length && exceptions.rows[next] == i;
+                if (excepted) next++;
+                out.unsigned(cells[i] == null || excepted ? 0 : new Encoding.Reader(cells[i]).unsigned(width) - exceptions.base, exceptions.offsetWidth);
+            }
+            return Region.encoded(out.bytes());
+        }
         int size = 1 + (count + 7) / 8 + (compressed ? width + 1 + count * offsetWidth : count * width);
         if (sizing) return Region.measured(size);
         Encoding.Sink out = new Encoding.Sink(); out.u8(compressed ? 1 : 0); out.raw(bitmap);
@@ -205,6 +223,51 @@ final class TableLeafCodec implements LeafCodec {
             for (byte[] cell : cells) out.unsigned(cell == null ? 0 : new Encoding.Reader(cell).unsigned(width) - smallest, offsetWidth);
         } else for (byte[] cell : cells) out.raw(cell == null ? new byte[width] : cell);
         return Region.encoded(out.bytes());
+    }
+
+    private record Exceptions(long base, int offsetWidth, int[] rows) { }
+    private static final int MAX_EXCEPTIONS = 16;
+
+    /** v54 kind 6: the admissible layout of least size, narrower width then lower base on a tie. */
+    private static Exceptions exceptions(byte[][] cells, int width, int kind1Width) {
+        int present = 0;
+        for (byte[] cell : cells) if (cell != null) present++;
+        long[] sorted = new long[present]; int at = 0;
+        for (byte[] cell : cells) if (cell != null) sorted[at++] = new Encoding.Reader(cell).unsigned(width);
+        // Unsigned sort: flip the sign bit, sort signed, flip back.
+        for (int i = 0; i < present; i++) sorted[i] ^= Long.MIN_VALUE;
+        Arrays.sort(sorted);
+        for (int i = 0; i < present; i++) sorted[i] ^= Long.MIN_VALUE;
+        long bestSize = Long.MAX_VALUE, bestBase = 0; int bestWidth = -1, bestCount = 0;
+        for (int offsetWidth : new int[] {0, 1, 2, 4}) {
+            if (offsetWidth >= kind1Width || offsetWidth >= width) continue;
+            long span = offsetWidth == 0 ? 0 : offsetWidth == 4 ? 0xffffffffL : (1L << (8 * offsetWidth)) - 1;
+            for (int first = 0; first < present && first <= MAX_EXCEPTIONS; first++) {
+                if (first > 0 && sorted[first] == sorted[first - 1]) continue;
+                long base = sorted[first], end = base + span;
+                if (Long.compareUnsigned(end, base) < 0) end = -1L;
+                int last = upperBound(sorted, end);
+                int excepted = first + (present - last);
+                if (excepted < 1 || excepted > MAX_EXCEPTIONS) continue;
+                long size = (long) (excepted + 1) * (width + 2) + (long) cells.length * offsetWidth;
+                if (size < bestSize) { bestSize = size; bestBase = base; bestWidth = offsetWidth; bestCount = excepted; }
+            }
+        }
+        if (bestWidth < 0) return null;
+        long end = bestBase + (bestWidth == 0 ? 0 : bestWidth == 4 ? 0xffffffffL : (1L << (8 * bestWidth)) - 1);
+        if (Long.compareUnsigned(end, bestBase) < 0) end = -1L;
+        int[] rows = new int[bestCount]; int k = 0;
+        for (int i = 0; i < cells.length; i++) if (cells[i] != null) {
+            long value = new Encoding.Reader(cells[i]).unsigned(width);
+            if (Long.compareUnsigned(value, bestBase) < 0 || Long.compareUnsigned(value, end) > 0) rows[k++] = i;
+        }
+        if (k != bestCount) throw new IllegalStateException("kind 6 exception count");
+        return new Exceptions(bestBase, bestWidth, rows);
+    }
+    private static int upperBound(long[] sorted, long value) {
+        int low = 0, high = sorted.length;
+        while (low < high) { int mid = (low + high) >>> 1; if (Long.compareUnsigned(sorted[mid], value) <= 0) low = mid + 1; else high = mid; }
+        return low;
     }
 
     private static Region variableRegion(SqlType type, byte[][] cells, boolean sizing) {
@@ -340,15 +403,29 @@ final class TableLeafCodec implements LeafCodec {
         int kind = in.u8(), count = rows.length, width = Encoding.fixedWidth(type);
         if (width != 0) {
             boolean offsettable = switch (type.kind()) { case I16, I32, I64, DATE, TIMESTAMP, TIMESTAMPTZ, DECIMAL -> true; default -> false; };
-            if (kind != 0 && !(kind == 1 && offsettable)) throw Encoding.corrupt("invalid fixed region kind");
+            if (kind != 0 && !((kind == 1 || kind == 6) && offsettable)) throw Encoding.corrupt("invalid fixed region kind");
             byte[] bitmap = in.raw((count + 7) / 8);
-            long base = kind == 1 ? in.unsigned(width) : 0;
-            int offsetWidth = kind == 1 ? in.u8() : width;
-            if (kind == 1 && (offsetWidth != 0 && offsetWidth != 1 && offsetWidth != 2 && offsetWidth != 4 || offsetWidth >= width)) throw Encoding.corrupt("invalid base-offset width");
+            long base = kind != 0 ? in.unsigned(width) : 0;
+            int offsetWidth = kind != 0 ? in.u8() : width;
+            if (kind != 0 && (offsetWidth != 0 && offsetWidth != 1 && offsetWidth != 2 && offsetWidth != 4 || offsetWidth >= width)) throw Encoding.corrupt("invalid base-offset width");
+            int exceptionCount = kind == 6 ? in.u8() : 0;
+            if (kind == 6 && (exceptionCount < 1 || exceptionCount > MAX_EXCEPTIONS)) throw Encoding.corrupt("invalid exception count");
+            int[] exceptionRows = new int[exceptionCount];
+            for (int k = 0; k < exceptionCount; k++) {
+                exceptionRows[k] = in.u16();
+                if (exceptionRows[k] >= count || k > 0 && exceptionRows[k] <= exceptionRows[k - 1]
+                    || (bitmap[exceptionRows[k] / 8] & (128 >>> (exceptionRows[k] % 8))) != 0) throw Encoding.corrupt("invalid exception row");
+            }
+            byte[][] exceptionBodies = new byte[exceptionCount][];
+            for (int k = 0; k < exceptionCount; k++) exceptionBodies[k] = in.raw(width);
+            int nextException = 0;
             for (int i = 0; i < count; i++) {
                 byte[] body;
                 if (kind == 0) body = in.raw(width);
-                else {
+                else if (nextException < exceptionCount && exceptionRows[nextException] == i) {
+                    if (in.unsigned(offsetWidth) != 0) throw Encoding.corrupt("nonzero exception offset");
+                    body = exceptionBodies[nextException++];
+                } else {
                     long offset = in.unsigned(offsetWidth), value = base + offset;
                     if (Long.compareUnsigned(value, base) < 0 || width < 8 && value >>> (width * 8) != 0) throw Encoding.corrupt("base-offset overflow");
                     Encoding.Sink sink = new Encoding.Sink(); sink.unsigned(value, width); body = sink.bytes();
