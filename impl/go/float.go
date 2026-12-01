@@ -999,6 +999,10 @@ const (
 // tie, far beyond the few-ULP error of that product, so the value is never 0 or ±Inf for an
 // operand the comparison let through. No a·b+c here, so nothing for the compiler to fuse
 // (float.md §5). A non-finite operand propagates: exp(+Inf) = +Inf, exp(-Inf) = 0, NaN.
+//
+// Upstream: golang/go#83460 (arm64) and golang/go#81995 (amd64), both open on 2026-12-01. The
+// operand comparison is jed's rule and stays; the edge-band product is the workaround, and can go
+// only once the pinned Go carries both fixes on every architecture.
 func floatExp(x float64, result scalarType) (float64, error) {
 	if !isFinite(x) {
 		return math.Exp(x), nil
@@ -1028,6 +1032,8 @@ const sinhCoshOverflowAbove = 7.10475860073943863426e+02 // bits 0x408633CE8FB9F
 // the halvings are exact, exp(ax/2) is deep in the normal range, and the one multiply rounds once.
 // At the bound the exact result is ≥ 3.5e-14 (relative) from the overflow threshold, far beyond
 // the few-ULP error of that product. No a·b+c here, so nothing to fuse (float.md §5).
+//
+// Upstream: golang/go#83480 (premature overflow in Sinh and Cosh), open on 2026-12-01.
 func hyperbolicTop(ax float64) float64 {
 	if ax > sinhCoshOverflowAbove {
 		return math.Inf(1)

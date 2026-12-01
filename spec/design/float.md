@@ -409,6 +409,11 @@ other cores return a row. The Go core therefore compares the operand
 against the two bounds and computes the two edge bands (`x > 709`, `x < -708`) as
 `exp(x/2) · exp(x/2)` — the halving is exact, `exp(x/2)` is far inside the normal range, and the
 one multiply rounds once to the result — so it never trusts the library's scaling at either end.
+Both faults are reported upstream and were open on 2026-12-01:
+[golang/go#83460](https://github.com/golang/go/issues/83460) (arm64) and
+[golang/go#81995](https://github.com/golang/go/issues/81995) (amd64). The operand comparison is
+the rule and stays whatever Go does; the edge-band product is the workaround, and may be dropped
+only once the pinned Go carries both fixes on every architecture.
 Only the low bits of the value stay under the `float-transcendental` exemption.
 
 **`sinh` / `cosh`: finite or infinite is decided by the operand — in-contract.** They do not trap
@@ -427,9 +432,11 @@ at least `3.5e-14` (relative) from the overflow threshold, so a core whose libm 
 band without overflowing early agrees (`suites/expr/float_hyperbolic_range.test`). Go's does not:
 `math.Sinh` and `math.Cosh` compute `Exp(|x|) · 0.5`, which is infinite as soon as `Exp` is
 (`sinh(710)` came out `+Infinity` on arm64 and amd64, Go 1.27.4; on amd64 the band starts where
-its `Exp` gives up, `709.436139303104`). The Go core therefore takes the comparison from the
-table and computes `|x| > 709` as `(exp(|x|/2) / 2) · exp(|x|/2)`. Only the low bits of the value
-stay under the `float-transcendental` exemption.
+its `Exp` gives up, `709.436139303104`; reported upstream as
+[golang/go#83480](https://github.com/golang/go/issues/83480), open on 2026-12-01). The Go core
+therefore takes the comparison from the table and computes `|x| > 709` as
+`(exp(|x|/2) / 2) · exp(|x|/2)`. Only the low bits of the value stay under the
+`float-transcendental` exemption.
 
 `pow` has no such operand-only test (the boundary is a curve in `(x, y)`, and deciding it exactly
 would take a correctly rounded `pow`), so its overflow/underflow trap is taken on the value the
