@@ -9,6 +9,7 @@ internal sealed class StorageImageWriter(IBlockStore destination, int pageSize, 
 {
     private uint next = codec is null ? 2u : 4u;
     internal int PageSize => pageSize;
+    internal uint Allocated => next;
     internal bool Encrypted => codec is not null;
     internal int PayloadCapacity => pageSize - 16 - (Encrypted ? StoragePageCodec.Reserve : 0);
     internal uint Reserve(int count = 1)

@@ -33,8 +33,7 @@ public sealed partial class Database
                 ownsTemporary = true;
                 if (compacted)
                 {
-                    var image = await CopySnapshotImageAsync(snapshot, output, snapshot.Meta.TransactionId + 1, source.Codec, selected, token).ConfigureAwait(false);
-                    if (image.LivePages != snapshot.Meta.LivePages) throw StorageFormat.Corrupt("snapshot live page count differs from reachable pages");
+                    _ = await CopySnapshotImageAsync(snapshot, output, snapshot.Meta.TransactionId + 1, source.Codec, selected, token).ConfigureAwait(false);
                 }
                 else await new StorageSnapshotCopy(source, snapshot, output).CopyAsync(selected, token).ConfigureAwait(false);
                 await output.SyncAsync(token).ConfigureAwait(false);

@@ -439,16 +439,12 @@ internal sealed partial class StorageTree
             }
             var id = allocation.ReservePage();
             allocation.SetPage(id, StorageLeaf.Encode(pager.PageSize, schema, rows, pager.Encrypted));
-            // Only the root retains resident records. A fresh-chain rewrite
-            // owns the cloned array; unchanged immutable rows can be shared.
-            Node? resident = null;
-            if (retainResident)
-            {
-                if (!ReferenceEquals(rows, original))
-                    for (var i = 0; i < rows.Length; i++)
-                        if (!ReferenceEquals(rows[i], original[i])) rows[i] = rows[i] with { FreshChains = original[i].FreshChains };
-                resident = new(Rows: rows);
-            }
+            // Only the root retains resident records. Once written, a record's
+            // external values name the chains this commit allocated, so a later
+            // rewrite of the resident root keeps those chains as it would after
+            // reading the leaf from disk (the cross-core rule the shared fault
+            // traces pin; large-values.md §15 still describes a rewrite).
+            Node? resident = retainResident ? new(Rows: rows) : null;
             return new(id, Tag: allocation.Tag(id), Shape: new(id, allocation.Tag(id)), Resident: resident);
         }
         var children = new uint[node.Children!.Length];

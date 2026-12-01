@@ -64,9 +64,15 @@ public sealed partial class Database
             tables.Add(table with { Root = copied.Page, RootTag = copied.Tag, Indexes = indexes.ToArray() });
         }
         var catalog = snapshot.Catalog with { Tables = tables.ToArray() };
+        var catalogStart = output.Allocated;
         var catalogRoot = await output.CatalogAsync(catalog, token).ConfigureAwait(false);
+        var imageCatalogPages = output.Allocated - catalogStart;
         var image = await output.FinishAsync(catalogRoot, transactionId, selectedKeyBlock, token).ConfigureAwait(false);
-        if (image.LivePages != snapshot.Meta.LivePages) throw StorageFormat.Corrupt("snapshot live page count differs from reachable pages");
+        // v56: the image rebuilds the catalog tree from its entries, so only its
+        // catalog pages may differ in number from the snapshot's edited tree.
+        var snapshotCatalogPages = await CatalogTree.Committed(pager, snapshot).CountPagesAsync(token).ConfigureAwait(false);
+        if (image.LivePages != snapshot.Meta.LivePages - snapshotCatalogPages + imageCatalogPages)
+            throw StorageFormat.Corrupt("snapshot live page count differs from reachable pages");
         return image;
     }
 }
