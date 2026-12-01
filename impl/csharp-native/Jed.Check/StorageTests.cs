@@ -23,7 +23,7 @@ internal static class StorageTests
         var empty = await File.ReadAllBytesAsync(Path.Combine(fixtureRoot, "empty_db.jed"));
         var expectedMeta = new StorageMeta(256, 1, 2, 3, 0, 1);
         Corpus.Equal(true, StorageFormat.EncodeMeta(expectedMeta).AsSpan().SequenceEqual(empty.AsSpan(0, 256)), "bootstrap meta exact golden");
-        Corpus.Equal(true, StorageFormat.EncodePage(256, new(1, 0, 0, 0, 1), []).AsSpan().SequenceEqual(empty.AsSpan(512, 256)), "empty catalog exact golden");
+        Corpus.Equal(true, CatalogTree.EmptyRootPage(256, false, 1).AsSpan().SequenceEqual(empty.AsSpan(512, 256)), "empty catalog exact golden");
         await using (var memory = new MemoryBlockStore(empty))
         {
             var recovered = await StorageRecovery.OpenAsync(memory);
@@ -87,7 +87,7 @@ internal static class StorageTests
         await Execute(session, "ALTER TABLE indexed ADD extra i32 DEFAULT 7, ALTER extra SET DEFAULT 9");
         using var current = database.Pin();
         var table = current.Snapshot.Catalog.Tables.Single(); var index = table.Indexes!.Single();
-        long live = current.Snapshot.Catalog.Pages.Length + await database.Tree(table, null, current.Snapshot).CountPagesAsync() +
+        long live = await database.CatalogTreeOf(current.Snapshot).CountPagesAsync() + await database.Tree(table, null, current.Snapshot).CountPagesAsync() +
             await database.IndexTree(index, null, current.Snapshot).CountPagesAsync();
         Corpus.Equal((uint)live, current.Snapshot.Meta.LivePages, "index nodes included in exact live-page delta");
         keys.Clear();
@@ -108,24 +108,20 @@ internal static class StorageTests
             if (name.StartsWith("encrypted_", StringComparison.Ordinal) || name == "cow_invalid_free_list.jed") continue;
             await using var device = new FileBlockStore(fixture, FileMode.Open, readOnly: true);
             var before = await StorageRecovery.OpenAsync(device); var pager = new StoragePager(device, before.Meta.PageSize);
-            if (name is "malformed_missing_type.jed" or "malformed_fk_type.jed")
+            if (name is "malformed_missing_type.jed" or "malformed_fk_type.jed" or "malformed_generated_flags.jed")
             { await Corrupt(async () => { _ = await Catalog.ReadAsync(pager, before.Meta); }); continue; }
             Catalog catalog;
             try { catalog = await Catalog.ReadAsync(pager, before.Meta); }
             catch (Exception error) { throw new InvalidDataException($"catalog read {name}", error); }
-            var allocation = new StorageAllocation(before); var encoded = catalog.Serialize(allocation);
-            var plan = allocation.Prepare(encoded.Root, before.Meta.LivePages);
-            Corpus.Equal(catalog.Pages.Length, encoded.PageCount, $"catalog canonical page count {name}");
-            for (var i = 0; i < encoded.Pages.Length; i++)
-            {
-                var original = await pager.ReadPageAsync(catalog.Pages[i]);
-                var copied = plan.Body.Single(page => page.Page == encoded.Pages[i]).Bytes;
-                Corpus.Equal(true, original.Span[..2].SequenceEqual(copied.AsSpan(0, 2)) && original.Span[4..8].SequenceEqual(copied.AsSpan(4, 4)) && original.Span[16..].SequenceEqual(copied.AsSpan(16)),
-                    $"catalog canonical metadata bytes {name} page {i}");
-            }
+            // v56: every stored entry (key and body) re-encodes byte for byte.
+            var stored = catalog.TreeEntries!; var encoded = catalog.Entries(false);
+            Corpus.Equal(stored.Length, encoded.Count, $"catalog entry count {name}");
+            for (var i = 0; i < stored.Length; i++)
+                Corpus.Equal(Convert.ToHexString(stored[i].Key) + ":" + Convert.ToHexString(stored[i].Body),
+                    Convert.ToHexString(encoded[i].Key) + ":" + Convert.ToHexString(encoded[i].Body), $"catalog canonical entry {name} {i}");
             count++;
         }
-        Console.WriteLine($"PASS catalogs: {count} shared plaintext fixtures decode/re-encode exact entry bytes, all v52 catalog kinds and continuations");
+        Console.WriteLine($"PASS catalogs: {count} shared plaintext fixtures decode/re-encode exact entry bytes, every v56 catalog group, key and table state");
     }
 
     private static async Task Device(IBlockStore store)
@@ -157,16 +153,16 @@ internal static class StorageTests
         await using var store = new MemoryBlockStore();
         await store.SetLengthAsync(5 * 256);
         for (uint id = 2; id < 5; id++)
-            await store.WriteAsync(id * 256, StorageFormat.EncodePage(256, new(1, 0, id, 0), []));
+            await store.WriteAsync(id * 256, StorageFormat.EncodePage(256, new(4, 0, id, 0), []));
         var pager = new StoragePager(store, 256, 256);
         var retained = await pager.ReadPageAsync(2);
         _ = await pager.ReadPageAsync(3); _ = await pager.ReadPageAsync(4);
         Corpus.Equal(1, pager.ResidentPages, "cache page budget");
         Corpus.Equal(2u, StorageFormat.ParsePage(retained.Span).Count, "evicted buffer remains owned by reader");
         pager.Invalidate(4);
-        await store.WriteAsync(4 * 256, StorageFormat.EncodePage(256, new(1, 0, 99, 0), []));
+        await store.WriteAsync(4 * 256, StorageFormat.EncodePage(256, new(4, 0, 99, 0), []));
         Corpus.Equal(99u, StorageFormat.ParsePage((await pager.ReadPageAsync(4)).Span).Count, "reuse invalidation");
-        var damaged = StorageFormat.EncodePage(256, new(1, 0, 0, 0), []); damaged[20] = 1;
+        var damaged = StorageFormat.EncodePage(256, new(4, 0, 0, 0), []); damaged[20] = 1;
         pager.Invalidate(4); await store.WriteAsync(4 * 256, damaged);
         await Corrupt(async () => { _ = await pager.ReadPageAsync(4); });
     }
@@ -201,7 +197,8 @@ internal static class StorageTests
                 var page = image.AsMemory(at, size);
                 if (page.Span[0] != 2) continue;
                 var matched = false;
-                foreach (var schema in schemas)
+                // v56: catalog leaves are table-tree leaves of the catalog's own schema.
+                foreach (var schema in schemas.Append(CatalogTree.Schema))
                 {
                     try
                     {
@@ -242,10 +239,15 @@ internal static class StorageTests
 
     private static async Task Trees(byte[] emptyImage, string fixtureRoot)
     {
-        await using var device = new MemoryBlockStore(emptyImage);
+        // multiway_split.jed (v54) is written at page size 512 so an edited
+        // leaf can hold kind 6 exceptions beside enough rows.
+        await using var device = new MemoryBlockStore();
+        var bootstrap = StorageFormat.EncodeMeta(new StorageMeta(512, 1, 2, 3, 0, 1));
+        await device.WriteAsync(0, bootstrap); await device.WriteAsync(512, bootstrap);
+        await device.WriteAsync(1024, CatalogTree.EmptyRootPage(512, false, 1));
         var before = await StorageRecovery.OpenAsync(device);
-        var pager = new StoragePager(device, 256, 256);
-        var schema = new StorageLeafSchema([new(4, 0, Integer: true), new(8, Integer: true)], 4);
+        var pager = new StoragePager(device, 512, 512);
+        var schema = new StorageLeafSchema([new(4, 0, Integer: true), new(8, Integer: true), new(8, Integer: true)], 4);
         var tree = new StorageTree(pager, schema);
         static byte[] Integer(long value, int width)
         {
@@ -254,28 +256,32 @@ internal static class StorageTests
             for (var i = width - 1; i >= 0; i--) { bytes[i] = (byte)(bits & 255); bits >>= 8; }
             bytes[0] ^= 128; return bytes;
         }
-        static StorageRecord Row(int key, long value)
+        static StorageRecord Row(int key, long v, long x)
         {
-            var bytes = Integer(key, 4); return new(bytes, [bytes, Integer(value, 8)]);
+            var bytes = Integer(key, 4); return new(bytes, [bytes, Integer(v, 8), Integer(x, 8)]);
         }
-        for (var i = 1; i <= 600; i++) if (i != 400) tree = await tree.UpsertAsync(Row(i, 7));
+        const long T = 4000000000000;
+        for (var i = 1; i <= 600; i++)
+            if (i != 160)
+                tree = await tree.UpsertAsync(Row(i, i is >= 2 and <= 17 ? T : i is >= 115 and <= 130 ? -T : 7,
+                    i is >= 90 and <= 105 ? T : i is >= 175 and <= 190 ? -T : 7));
         var snapshot = tree;
-        tree = await tree.UpsertAsync(Row(60, 4000000000000));
-        tree = await tree.UpsertAsync(Row(400, -4000000000000));
+        tree = await tree.UpsertAsync(Row(60, 2 * T, 2 * T));
+        tree = await tree.UpsertAsync(Row(160, -2 * T, -2 * T));
         Corpus.Equal("8000000000000007", Convert.ToHexString((await snapshot.FindAsync(Integer(60, 4)))!.Cells[1]!), "immutable snapshot before replacement");
         var allocation = new StorageAllocation(before);
         var root = await tree.SerializeAsync(allocation);
-        var catalog = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var catalog = allocation.AddPage(StorageFormat.EncodePage(512, new(4, 0, 0, 0), []));
         var plan = allocation.Prepare(catalog, (uint)(tree.PageDelta + 1));
         var expectedLeaves = new List<string>();
         var golden = await File.ReadAllBytesAsync(Path.Combine(fixtureRoot, "multiway_split.jed"));
-        for (var at = 512; at < golden.Length; at += 256)
+        for (var at = 1024; at < golden.Length; at += 512)
         {
             if (golden[at] != 2) continue;
             try
             {
-                _ = StorageLeaf.Parse(golden.AsMemory(at, 256), schema);
-                var expected = golden.AsSpan(at, 256).ToArray();
+                _ = StorageLeaf.Parse(golden.AsMemory(at, 512), schema);
+                var expected = golden.AsSpan(at, 512).ToArray();
                 // The fixture is a bootstrap image; these same leaf boundaries
                 // are being persisted by the second commit in this history.
                 StorageFormat.Stamp(expected, plan.Meta.TransactionId);
@@ -292,7 +298,7 @@ internal static class StorageTests
         Corpus.Equal(600, rows.Count, "paged tree scan count");
         Corpus.Equal(true, logicalPages > 2, "scan charges each logical node");
         Corpus.Equal(1, pager.ResidentPages, "scan evicts within one-page cache");
-        Corpus.Equal(true, (await tree.FindAsync(Integer(400, 4)))!.Cells[1]!.AsSpan().SequenceEqual(Integer(-4000000000000, 8)), "paged multiway replacement value");
+        Corpus.Equal(true, (await tree.FindAsync(Integer(160, 4)))!.Cells[1]!.AsSpan().SequenceEqual(Integer(-2 * T, 8)), "paged multiway replacement value");
         var readSnapshot = tree;
         // Deterministic permutation exercises both sibling preferences, merge
         // overflow, balanced re-split and repeated root collapse.
@@ -317,11 +323,12 @@ internal static class StorageTests
         foreach (var name in new[] { "tall_tree.jed", "max_sep_table.jed", "compact_leaf_table.jed", "multiway_split.jed" })
         {
             var image = await File.ReadAllBytesAsync(Path.Combine(fixtureRoot, name));
-            for (var at = 512; at < image.Length; at += 256)
+            var size = checked((int)BinaryPrimitives.ReadUInt32BigEndian(image.AsSpan(8)));
+            for (var at = 2 * size; at < image.Length; at += size)
                 if (image[at] == 3)
                 {
-                    var page = image.AsSpan(at, 256);
-                    var encoded = StorageInterior.Parse(page, (uint)(image.Length / 256)).Encode(256);
+                    var page = image.AsSpan(at, size);
+                    var encoded = StorageInterior.Parse(page, (uint)(image.Length / size)).Encode(size);
                     StorageFormat.Stamp(encoded, BinaryPrimitives.ReadUInt16BigEndian(page[2..]));
                     Corpus.Equal(true, encoded.AsSpan().SequenceEqual(page), "interior golden re-encoding");
                     interiors++;
@@ -339,7 +346,7 @@ internal static class StorageTests
         // canonical monotone serializer keeps the resulting empty second chunk.
         before = before with { Meta = before.Meta with { PageCount = 66 }, FreePages = new(Enumerable.Range(3, 63).Select(value => (uint)value)) };
         var allocation = new StorageAllocation(before, eagerReclaim: false);
-        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         var plan = allocation.Prepare(root, 1);
         Corpus.Equal(2, plan.FreeListPages.Count, "free-list boundary retains allocated chunks");
         Corpus.Equal(true, plan.Body.Any(page => StorageFormat.ParsePage(page.Bytes) is { Type: 7, Count: 0 }), "empty free-list tail encoded");
@@ -362,7 +369,7 @@ internal static class StorageTests
         StorageCommitPlan Plan()
         {
             var allocation = new StorageAllocation(writer.Current, eagerReclaim: false);
-            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
             allocation.CollectUnreachable(new HashSet<uint> { root }, default);
             return allocation.Prepare(root, 1, truncate: true);
         }
@@ -377,8 +384,8 @@ internal static class StorageTests
         Corpus.Equal((uint)(first.Body.Length + second.Body.Length), second.Meta.ManifestEntries, "manifest includes prior batch body writes");
         Corpus.Equal(false, second.FreePages.Overlaps(firstIds), "pending body pages excluded from persisted free list");
         var orphanAllocation = new StorageAllocation(writer.Current, eagerReclaim: false);
-        var orphanRoot = orphanAllocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
-        var orphan = orphanAllocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var orphanRoot = orphanAllocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
+        var orphan = orphanAllocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         orphanAllocation.CollectUnreachable(new HashSet<uint> { orphanRoot }, default);
         var orphanPlan = orphanAllocation.Prepare(orphanRoot, 1);
         Corpus.Equal(2U, orphanPlan.LastReclamationLive!.Value, "current orphan writes count toward reclamation threshold");
@@ -409,7 +416,7 @@ internal static class StorageTests
             await using var capped = new RecordingStore(image) { FailSync = fail };
             var initial = await StorageRecovery.OpenAsync(capped); var cappedPager = new StoragePager(capped, 256);
             var cappedWriter = new StorageCommitter(cappedPager, initial); var allocation = new StorageAllocation(initial);
-            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
             for (var i = 1; i < StorageFormat.InlineCapacity(256); i++) allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
             await cappedWriter.CommitAsync(allocation.Prepare(root, 1), synchronous: false);
             Corpus.Equal(2UL, cappedWriter.Current.Meta.TransactionId, "cap flush failure cannot fail published commit");
@@ -433,7 +440,7 @@ internal static class StorageTests
         var before = await StorageRecovery.OpenAsync(device);
         var writer = new StorageCommitter(new StoragePager(device, 256), before);
         var allocation = new StorageAllocation(before);
-        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         // Dirty orphans are intentional: even an unreferenced body write must
         // remain protected until another generation succeeds.
         for (var i = 0; i < 49; i++) allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), [(byte)i]));
@@ -453,7 +460,7 @@ internal static class StorageTests
         // durable BEFORE its next body write, including before its growth.
         writer = new StorageCommitter(new StoragePager(device, 256), reopened);
         allocation = new StorageAllocation(reopened);
-        root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         foreach (var id in reopened.ProtectedPages) allocation.Reclaim(id);
         allocation.Reclaim(2);
         plan = allocation.Prepare(root, 1);
@@ -466,7 +473,7 @@ internal static class StorageTests
         Corpus.Equal(true, reopened.FreePages.Contains(2), "orphan pages persisted for next generation");
         Corpus.Equal(false, reopened.FreePages.Overlaps(reopened.ProtectedPages), "dependencies excluded from free list");
         allocation = new StorageAllocation(writer.Current);
-        root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         Corpus.Equal(2u, root, "lowest safe free id reused");
         plan = allocation.Prepare(root, 1);
         device.FailSync = true;
@@ -504,7 +511,7 @@ internal static class StorageTests
         var before = await StorageRecovery.OpenAsync(store);
         var writer = new StorageCommitter(new StoragePager(store, 256), before);
         var allocation = new StorageAllocation(before);
-        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         var plan = allocation.Prepare(root, 1);
         await writer.CommitAsync(plan);
         Corpus.Equal(67L * 256, await store.GetLengthAsync(), "commit uses geometric physical reserve");
@@ -524,7 +531,7 @@ internal static class StorageTests
             await using var store = new RecordingStore(image) { FailResize = fail };
             var writer = new StorageCommitter(new StoragePager(store, 256), before);
             var allocation = new StorageAllocation(before, eagerReclaim: false);
-            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+            var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
             var plan = allocation.Prepare(root, 1, truncate: true);
             Corpus.Equal(4u, plan.Meta.PageCount, "only previously free tail trimmed");
             await writer.CommitAsync(plan);
@@ -572,14 +579,14 @@ internal static class StorageTests
     {
         await using var device = new DelayedStore();
         await device.SetLengthAsync(3 * 256);
-        await device.WriteAsync(512, StorageFormat.EncodePage(256, new(1, 0, 1, 0), []));
+        await device.WriteAsync(512, StorageFormat.EncodePage(256, new(4, 0, 1, 0), []));
         var pager = new StoragePager(device, 256, 256);
         var first = pager.ReadPageAsync(2).AsTask();
         await device.Started.Task;
         var sameFlight = pager.ReadPageAsync(2).AsTask();
         Corpus.Equal(1, device.Reads, "same-page misses single-flight");
         pager.Invalidate(2);
-        await device.WriteAsync(512, StorageFormat.EncodePage(256, new(1, 0, 2, 0), []));
+        await device.WriteAsync(512, StorageFormat.EncodePage(256, new(4, 0, 2, 0), []));
         var newest = await pager.ReadPageAsync(2);
         Corpus.Equal(2u, StorageFormat.ParsePage(newest.Span).Count, "invalidation detaches old flight");
         device.Release.SetResult();

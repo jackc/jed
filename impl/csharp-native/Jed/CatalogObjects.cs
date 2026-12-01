@@ -24,15 +24,18 @@ internal sealed class CatalogBuilder
     internal readonly List<CatalogView> Views = [];
 }
 
+// v56 catalog entries are (key, body) records of the catalog tree. A body is
+// the v55 entry without its kind and name (and a statistic's key fields);
+// the loader receives those from the decoded key (format.md *Catalog*).
 internal static class CatalogObjectCodec
 {
-    internal static void Read(byte kind, ref WireReader reader, CatalogBuilder builder)
+    internal static void Read(byte group, string name, ref WireReader reader, CatalogBuilder builder)
     {
-        switch (kind)
+        switch (group)
         {
             case 1:
             {
-                var name = CatalogTableCodec.Name(ref reader); var fields = new CatalogField[reader.U16()];
+                var fields = new CatalogField[reader.U16()];
                 if (fields.Length == 0) throw StorageFormat.Corrupt("empty composite type");
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 for (var i = 0; i < fields.Length; i++)
@@ -48,7 +51,6 @@ internal static class CatalogObjectCodec
             }
             case 2:
             {
-                var name = CatalogTableCodec.Name(ref reader);
                 var increment = Signed(ref reader); var minimum = Signed(ref reader); var maximum = Signed(ref reader);
                 var start = Signed(ref reader); var cache = Signed(ref reader); var last = Signed(ref reader); var flags = reader.Byte();
                 if ((flags & ~7) != 0 || increment == 0 || minimum > maximum || start < minimum || start > maximum ||
@@ -61,12 +63,11 @@ internal static class CatalogObjectCodec
             case 3:
             {
                 var flags = reader.Byte(); if ((flags & ~1) != 0) throw StorageFormat.Corrupt("invalid collation flags");
-                builder.Collations.Add(new(CatalogTableCodec.Name(ref reader), reader.String(), reader.String(), reader.String(), (flags & 1) != 0)); break;
+                builder.Collations.Add(new(name, reader.String(), reader.String(), reader.String(), (flags & 1) != 0)); break;
             }
-            case 4: builder.Statistics.Add(ReadStatistic(ref reader)); break;
-            case 5:
+            case 7:
             {
-                var name = CatalogTableCodec.Name(ref reader); var columns = new CatalogViewColumn[reader.U16()];
+                var columns = new CatalogViewColumn[reader.U16()];
                 if (columns.Length == 0) throw StorageFormat.Corrupt("view has no columns");
                 var names = new HashSet<string>(StringComparer.Ordinal);
                 for (var i = 0; i < columns.Length; i++)
@@ -92,15 +93,17 @@ internal static class CatalogObjectCodec
                 if (check > 2 || (viewFlags & ~3) != 0) throw StorageFormat.Corrupt("invalid view options");
                 builder.Views.Add(new(name, columns, definition, dependencies, check, (viewFlags & 1) != 0, (viewFlags & 2) != 0)); break;
             }
-            default: throw StorageFormat.Corrupt("unknown catalog entry kind");
+            default: throw StorageFormat.Corrupt("unknown catalog entry group");
         }
+        reader.Finish();
     }
 
-    internal static IEnumerable<byte[]> Entries(Catalog catalog, bool encrypted = false)
+    internal static List<CatalogEntry> Entries(Catalog catalog, bool encrypted = false)
     {
-        foreach (var composite in (catalog.Types ?? []).OrderBy(type => type.Name, Utf8NameComparer.Instance))
+        var entries = new List<CatalogEntry> { new(CatalogTree.DatabaseKey, []) };
+        foreach (var composite in catalog.Types ?? [])
         {
-            var writer = new WireWriter(); writer.Byte(1); writer.String(composite.Name); CatalogTableCodec.Count(writer, composite.Fields.Length);
+            var writer = new WireWriter(); CatalogTableCodec.Count(writer, composite.Fields.Length);
             foreach (var field in composite.Fields)
             {
                 writer.String(field.Name); var code = StoredValues.TypeCode(field.Type.Type); writer.Byte(code);
@@ -108,29 +111,33 @@ internal static class CatalogObjectCodec
                 writer.Byte(field.NotNull ? (byte)1 : (byte)0);
                 if (code is not (14 or 15 or 17)) CatalogTableCodec.WriteType(writer, field.Type, field.IntervalFields);
             }
-            yield return writer.ToArray();
+            entries.Add(new(CatalogTree.Key(1, composite.Name), writer.ToArray()));
         }
-        foreach (var sequence in (catalog.Sequences ?? []).OrderBy(sequence => sequence.Name, Utf8NameComparer.Instance))
+        foreach (var sequence in catalog.Sequences ?? [])
         {
-            var writer = new WireWriter(); writer.Byte(2); writer.String(sequence.Name);
+            var writer = new WireWriter();
             foreach (var value in new[] { sequence.Increment, sequence.Minimum, sequence.Maximum, sequence.Start, sequence.Cache, sequence.LastValue })
                 writer.U64(unchecked((ulong)value));
             writer.Byte((byte)((sequence.Cycle ? 1 : 0) | (sequence.IsCalled ? 2 : 0) | (sequence.OwnerTable is not null ? 4 : 0)));
             if (sequence.OwnerTable is not null) { writer.String(sequence.OwnerTable); CatalogTableCodec.Count(writer, sequence.OwnerColumn); }
-            yield return writer.ToArray();
+            entries.Add(new(CatalogTree.Key(2, sequence.Name), writer.ToArray()));
         }
-        foreach (var collation in (catalog.Collations ?? []).OrderBy(collation => collation.Name, Utf8NameComparer.Instance))
+        foreach (var collation in catalog.Collations ?? [])
         {
-            var writer = new WireWriter(); writer.Byte(3); writer.Byte(collation.IsDefault ? (byte)1 : (byte)0);
-            writer.String(collation.Name); writer.String(collation.UnicodeVersion); writer.String(collation.CldrVersion); writer.String(collation.Description);
-            yield return writer.ToArray();
+            var writer = new WireWriter(); writer.Byte(collation.IsDefault ? (byte)1 : (byte)0);
+            writer.String(collation.UnicodeVersion); writer.String(collation.CldrVersion); writer.String(collation.Description);
+            entries.Add(new(CatalogTree.Key(3, collation.Name), writer.ToArray()));
         }
-        foreach (var table in catalog.Tables.OrderBy(table => table.Name, Utf8NameComparer.Instance)) yield return CatalogTableCodec.Write(table, encrypted);
-        foreach (var statistic in (catalog.Statistics ?? []).OrderBy(item => item.Table, Utf8NameComparer.Instance).ThenBy(item => item.Column).ThenBy(item => item.Kind).ThenBy(item => item.ItemOrdinal))
-            yield return WriteStatistic(statistic);
-        foreach (var view in (catalog.Views ?? []).OrderBy(view => view.Name, Utf8NameComparer.Instance))
+        foreach (var table in catalog.Tables)
         {
-            var writer = new WireWriter(); writer.Byte(5); writer.String(view.Name); CatalogTableCodec.Count(writer, view.Columns.Length);
+            entries.Add(new(CatalogTree.Key(4, table.Name), CatalogTableCodec.Write(table)));
+            entries.Add(new(CatalogTree.Key(5, table.Name), CatalogTableCodec.WriteState(table, encrypted)));
+        }
+        foreach (var statistic in catalog.Statistics ?? [])
+            entries.Add(new(CatalogTree.Key(6, statistic.Table, statistic.Column, statistic.Kind, statistic.ItemOrdinal), WriteStatistic(statistic)));
+        foreach (var view in catalog.Views ?? [])
+        {
+            var writer = new WireWriter(); CatalogTableCodec.Count(writer, view.Columns.Length);
             foreach (var column in view.Columns)
             {
                 writer.String(column.Name); writer.Byte(column.DefaultExpression is null ? (byte)0 : (byte)1);
@@ -143,16 +150,22 @@ internal static class CatalogObjectCodec
                 foreach (var column in dependency.Columns.Order(Utf8NameComparer.Instance)) writer.String(column);
             }
             writer.Byte(view.CheckOption); writer.Byte((byte)((view.SecurityBarrier ? 1 : 0) | (view.SecurityInvoker ? 2 : 0)));
-            yield return writer.ToArray();
+            entries.Add(new(CatalogTree.Key(7, view.Name), writer.ToArray()));
         }
+        // Keys are unique per group (names are unique), so key order is total.
+        entries.Sort(static (left, right) => left.Key.AsSpan().SequenceCompareTo(right.Key));
+        for (var i = 1; i < entries.Count; i++)
+            if (entries[i - 1].Key.AsSpan().SequenceEqual(entries[i].Key)) throw StorageFormat.Corrupt("duplicate catalog entry key");
+        return entries;
     }
 
-    private static CatalogStatistic ReadStatistic(ref WireReader reader)
+    internal static CatalogStatistic ReadStatistic(string table, int column, byte kind, int item, ref WireReader reader)
     {
-        var kind = reader.Byte(); var table = CatalogTableCodec.Name(ref reader); var column = reader.U16();
         if (kind > 3) throw StorageFormat.Corrupt("unknown statistic kind");
+        CatalogStatistic result;
         if (kind == 0)
         {
+            if (item != 0) throw StorageFormat.Corrupt("statistic summary has an item ordinal");
             var flags = reader.Byte(); var analyzed = Nonnegative(ref reader); var nulls = Nonnegative(ref reader);
             var width = Nonnegative(ref reader); var distinct = Nonnegative(ref reader); var sample = reader.U32(); var nonnull = reader.U32();
             var mcv = reader.U16(); var histogram = reader.U16();
@@ -161,19 +174,24 @@ internal static class CatalogObjectCodec
             if ((flags & ~7) != 0 || nulls > analyzed || distinct > analyzed - nulls || (flags & 2) == 0 && (distinct != 0 || mcv != 0 || histogram != 0) ||
                 sample > Math.Min(analyzed, 30000) || nonnull > sample || mcv > 100 || histogram is 1 or > 101 || terms > 100 || untracked > analyzed - nulls)
                 throw StorageFormat.Corrupt("invalid statistic summary");
-            return new(kind, table, column, flags, analyzed, nulls, width, distinct, sample, nonnull, mcv, histogram, occurrences, untracked, terms);
+            result = new(kind, table, column, flags, analyzed, nulls, width, distinct, sample, nonnull, mcv, histogram, occurrences, untracked, terms);
         }
-        var ordinal = reader.U16(); var frequency = kind == 1 ? reader.U32() : 0;
-        var rows = kind == 3 ? Nonnegative(ref reader) : 0;
-        var length = reader.U16(); if (length is < 1 or > 128) throw StorageFormat.Corrupt("invalid statistic value length");
-        var value = reader.Bytes(length).ToArray();
-        if (kind != 3 && value[0] != 0) throw StorageFormat.Corrupt("statistic value is not nonnull inline");
-        return new(kind, table, column, ItemOrdinal: ordinal, SampleFrequency: frequency, RowCount: rows, Value: value);
+        else
+        {
+            var frequency = kind == 1 ? reader.U32() : 0;
+            var rows = kind == 3 ? Nonnegative(ref reader) : 0;
+            var length = reader.U16(); if (length is < 1 or > 128) throw StorageFormat.Corrupt("invalid statistic value length");
+            var value = reader.Bytes(length).ToArray();
+            if (kind != 3 && value[0] != 0) throw StorageFormat.Corrupt("statistic value is not nonnull inline");
+            result = new(kind, table, column, ItemOrdinal: item, SampleFrequency: frequency, RowCount: rows, Value: value);
+        }
+        reader.Finish();
+        return result;
     }
 
     private static byte[] WriteStatistic(CatalogStatistic item)
     {
-        var writer = new WireWriter(); writer.Byte(4); writer.Byte(item.Kind); writer.String(item.Table); CatalogTableCodec.Count(writer, item.Column);
+        var writer = new WireWriter();
         if (item.Kind == 0)
         {
             writer.Byte(item.Flags);
@@ -183,7 +201,6 @@ internal static class CatalogObjectCodec
         }
         else
         {
-            CatalogTableCodec.Count(writer, item.ItemOrdinal);
             if (item.Kind == 1) writer.U32(item.SampleFrequency);
             if (item.Kind == 3) writer.U64((ulong)item.RowCount);
             CatalogTableCodec.Count(writer, item.Value!.Length); writer.Bytes(item.Value);

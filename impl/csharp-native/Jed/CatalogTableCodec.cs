@@ -2,9 +2,11 @@ namespace Jed;
 
 internal static class CatalogTableCodec
 {
-    internal static CatalogTable Read(ref WireReader reader, StorageMeta meta, bool encrypted = false)
+    // v56: a table definition body (format.md *Table definition entry*). Its
+    // name comes from the entry key; roots and the row count are state.
+    internal static CatalogTable Read(string name, ref WireReader reader)
     {
-        var name = Name(ref reader); var columnCount = reader.U16();
+        var columnCount = reader.U16();
         if (columnCount == 0) throw StorageFormat.Corrupt("table has no columns");
         var columns = new CatalogColumn[columnCount]; var names = new HashSet<string>(StringComparer.Ordinal);
         for (var i = 0; i < columns.Length; i++)
@@ -47,12 +49,9 @@ internal static class CatalogTableCodec
                 else if (ordinal < columnCount) keys[k] = new(ordinal);
                 else throw StorageFormat.Corrupt("index column out of bounds");
             }
-            var flags = reader.Byte(); var kind = reader.Byte(); var root = reader.U32();
-            var rootTag = encrypted ? reader.Bytes(16).ToArray() : [];
-            if (encrypted && (root == 0 ? !StorageFormat.IsZero(rootTag) : root < 4)) throw StorageFormat.Corrupt("invalid bound index root");
+            var flags = reader.Byte(); var kind = reader.Byte();
             if ((flags & 192) != 0 || kind > 2 || (kind != 0 && ((flags & 61) != 0 || keys.Any(key => key.Expression is not null))) ||
-                ((flags & 32) != 0 && (flags & 1) == 0) || (kind == 1 && (flags & 2) != 0) ||
-                (root != 0 && !StorageFormat.BodyPointer(root, meta.PageCount))) throw StorageFormat.Corrupt("invalid index metadata");
+                ((flags & 32) != 0 && (flags & 1) == 0) || (kind == 1 && (flags & 2) != 0)) throw StorageFormat.Corrupt("invalid index metadata");
             var predicate = (flags & 2) != 0 ? reader.String() : null;
             var hosts = (flags & 4) != 0 ? HostDependencies(ref reader) : null;
             CatalogTimezoneDependency[]? zones = null; var dynamic = false;
@@ -79,7 +78,7 @@ internal static class CatalogTableCodec
                 }
                 if (!nonzero) throw StorageFormat.Corrupt("redundant default index options");
             }
-            indexes[i] = new(indexName, keys, kind, root, (flags & 1) != 0, (flags & 32) != 0, predicate, hosts, zones, dynamic) { RootTag = rootTag };
+            indexes[i] = new(indexName, keys, kind, 0, (flags & 1) != 0, (flags & 32) != 0, predicate, hosts, zones, dynamic);
         }
         var foreignKeys = new CatalogForeignKey[reader.U16()];
         for (var i = 0; i < foreignKeys.Length; i++)
@@ -110,17 +109,48 @@ internal static class CatalogTableCodec
         foreach (var index in indexes)
             if (index.Kind == 2 && index.Predicate is not null && !exclusions.Any(exclusion => exclusion.Index == index.Name))
                 throw StorageFormat.Corrupt("partial GiST index has no exclusion");
+        reader.Finish();
+        return new(name, columns, primaryKey, 0, 0, checks, indexes, foreignKeys, exclusions);
+    }
+
+    // v56 table state entry: root_data_page [tag] row_count, then one root
+    // [tag] per index in the definition's index order. No count is stored.
+    internal static CatalogTable ReadState(CatalogTable table, ReadOnlySpan<byte> body, StorageMeta meta, bool encrypted)
+    {
+        var indexes = (table.Indexes ?? []).ToArray(); var pointer = encrypted ? 20 : 4;
+        if (body.Length != 8 + pointer * (1 + indexes.Length)) throw StorageFormat.Corrupt("invalid table state length");
+        var reader = new WireReader(body);
         var rootPage = reader.U32(); var tableTag = encrypted ? reader.Bytes(16).ToArray() : []; var rawCount = reader.U64();
         if (encrypted && (rootPage == 0 ? !StorageFormat.IsZero(tableTag) : rootPage < 4)) throw StorageFormat.Corrupt("invalid bound table root");
         if (rawCount > long.MaxValue || (rootPage == 0) != (rawCount == 0) ||
             (rootPage != 0 && !StorageFormat.BodyPointer(rootPage, meta.PageCount)) || rawCount > (ulong)meta.PageCount * (uint)(meta.PageSize - 16))
             throw StorageFormat.Corrupt("invalid table root or row count");
-        return new(name, columns, primaryKey, rootPage, (long)rawCount, checks, indexes, foreignKeys, exclusions) { RootTag = tableTag };
+        for (var i = 0; i < indexes.Length; i++)
+        {
+            var root = reader.U32(); var rootTag = encrypted ? reader.Bytes(16).ToArray() : [];
+            if (encrypted && (root == 0 ? !StorageFormat.IsZero(rootTag) : root < 4)) throw StorageFormat.Corrupt("invalid bound index root");
+            if (root != 0 && !StorageFormat.BodyPointer(root, meta.PageCount)) throw StorageFormat.Corrupt("invalid index metadata");
+            indexes[i] = indexes[i] with { Root = root, RootTag = rootTag };
+        }
+        reader.Finish();
+        return table with { Root = rootPage, RowCount = (long)rawCount, RootTag = tableTag, Indexes = table.Indexes is null ? null : indexes };
     }
 
-    internal static byte[] Write(CatalogTable table, bool encrypted = false)
+    internal static byte[] WriteState(CatalogTable table, bool encrypted)
     {
-        var writer = new WireWriter(); writer.Byte(0); writer.String(table.Name); Count(writer, table.Columns.Length);
+        var writer = new WireWriter();
+        writer.U32(table.Root); if (encrypted) WriteTag(writer, table.Root, table.RootTag.Span);
+        writer.U64(checked((ulong)table.RowCount));
+        foreach (var index in (table.Indexes ?? []).OrderBy(index => index.Name, Utf8NameComparer.Instance))
+        {
+            writer.U32(index.Root); if (encrypted) WriteTag(writer, index.Root, index.RootTag.Span);
+        }
+        return writer.ToArray();
+    }
+
+    internal static byte[] Write(CatalogTable table)
+    {
+        var writer = new WireWriter(); Count(writer, table.Columns.Length);
         foreach (var column in table.Columns)
         {
             writer.String(column.Name); var code = StoredValues.TypeCode(column.Type.Type); writer.Byte(code);
@@ -149,8 +179,7 @@ internal static class CatalogTableCodec
             }
             var flags = (index.Unique ? 1 : 0) | (index.Predicate is not null ? 2 : 0) | ((index.HostDependencies?.Length ?? 0) > 0 ? 4 : 0) |
                 (index.TimezoneDependencies is not null ? 8 : 0) | (index.Keys.Any(key => key.Options != 0) ? 16 : 0) | (index.IsConstraint ? 32 : 0);
-            writer.Byte((byte)flags); writer.Byte(index.Kind); writer.U32(index.Root);
-            if (encrypted) WriteTag(writer, index.Root, index.RootTag.Span);
+            writer.Byte((byte)flags); writer.Byte(index.Kind);
             if (index.Predicate is { } predicate) writer.String(predicate);
             if ((flags & 4) != 0) HostDependencies(writer, index.HostDependencies!);
             if (index.TimezoneDependencies is { } zones)
@@ -173,8 +202,7 @@ internal static class CatalogTableCodec
             writer.String(exclusion.Name); writer.String(exclusion.Index); Count(writer, exclusion.Columns.Length);
             for (var i = 0; i < exclusion.Columns.Length; i++) { Count(writer, exclusion.Columns[i]); writer.Byte(exclusion.Operators[i]); }
         }
-        writer.U32(table.Root); if (encrypted) WriteTag(writer, table.Root, table.RootTag.Span);
-        writer.U64(checked((ulong)table.RowCount)); return writer.ToArray();
+        return writer.ToArray();
     }
     private static void WriteTag(WireWriter writer, uint page, ReadOnlySpan<byte> tag)
     {

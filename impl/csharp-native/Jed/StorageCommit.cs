@@ -94,6 +94,8 @@ internal sealed class StorageAllocation
     internal StorageDeferral? Deferral { get; set; }
     internal bool RequireBodyWrite { get; init; }
     internal int WrittenPages => body.Count;
+    // The page the allocator would hand out next (format.md *Deferral* step 5).
+    internal uint NextPage => safe.Count > 0 ? safe.Min : high;
     internal int PageSize => before.Meta.PageSize;
     internal bool Encrypted => codec is not null;
     internal int PayloadCapacity => PageSize - 16 - (Encrypted ? StoragePageCodec.Reserve : 0);

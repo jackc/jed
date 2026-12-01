@@ -16,6 +16,9 @@ internal static class DatabaseDomainCommitTests
         // is deliberately admissible under the storage repair exemption.
         var growth = new CatalogTable("growth", [new("n", new(SqlType.I32), NotNull: true)], [0], RowCount: 1);
         second.Catalog = second.Catalog with { Tables = [growth] };
+        // v56: a commit that changes no catalog entry writes no page, so the
+        // earlier domain stages a definition of its own.
+        first.Catalog = first.Catalog with { Tables = [new CatalogTable("staged", [new("n", new(SqlType.I32), NotNull: true)], [0])] };
         second.Trees[growth.Name] = await later.Tree(growth, null, second.Before).UpsertAsync(growth.EncodeRow([SqlValue.Integer(1, SqlType.I32)]));
         var scope = new DatabaseDomains([new("main", main, first.Before, first), new("z", later, second.Before, second)]);
         try

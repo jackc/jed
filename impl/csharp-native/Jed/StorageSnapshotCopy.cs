@@ -81,16 +81,8 @@ internal sealed class StorageSnapshotCopy(StoragePager source, DatabaseSnapshot 
 
     internal async ValueTask<HashSet<uint>> ReachableAsync(CancellationToken token)
     {
-        var reference = new StoragePageReference(snapshot.Meta.Root, snapshot.Encrypted?.RootTag ?? default);
-        while (reference.Page != 0)
-        {
-            var page = await ReadAsync(reference, true, token).ConfigureAwait(false);
-            var header = StorageFormat.ParsePage(page.Span, verifyChecksum: !Encrypted);
-            if (header.Type != 1) throw StorageFormat.Corrupt("snapshot catalog names another page kind");
-            var tag = Encrypted ? page.Slice(16, 16).ToArray() : default;
-            if (Encrypted && header.Next == 0 && !StorageFormat.IsZero(tag)) throw StorageFormat.Corrupt("nonzero snapshot catalog tail tag");
-            reference = new(header.Next, tag);
-        }
+        if (snapshot.Meta.Root == 0) throw StorageFormat.Corrupt("snapshot has no catalog root");
+        await TreeAsync(new(snapshot.Meta.Root, snapshot.Encrypted?.RootTag ?? default), CatalogTree.Schema, 0, token).ConfigureAwait(false);
         foreach (var table in snapshot.Catalog.Tables)
         {
             await TreeAsync(new(table.Root, table.RootTag), table.LeafSchema(), 0, token).ConfigureAwait(false);

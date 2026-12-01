@@ -38,15 +38,25 @@ internal static class StorageV53Tests
                     await DatabaseFileTests.Exec(session, "INSERT INTO t SELECT g, g*7 FROM generate_series(1,50) g");
                     await DatabaseFileTests.Exec(session, "ANALYZE t");
                     var before = database.CommittedStorageForTesting();
+                    List<uint> beforePages, afterPages;
+                    await using (var pin = await database.PinAsync()) beforePages = await database.CatalogTreeOf(pin.Snapshot).PagesAsync();
                     await DatabaseFileTests.Exec(session, "ANALYZE t");
                     var after = database.CommittedStorageForTesting();
+                    await using (var pin = await database.PinAsync()) afterPages = await database.CatalogTreeOf(pin.Snapshot).PagesAsync();
                     Corpus.Equal(before.Meta.TransactionId + 1, after.Meta.TransactionId, "repeated ANALYZE publishes its transaction");
-                    Corpus.Equal(synchronous == Synchronous.On, before.Meta.Root == after.Meta.Root,
-                        "unchanged catalog is retained except when a relaxed commit needs body writes");
+                    // v56: a commit that changes no entry writes no catalog page,
+                    // except the relaxed batch's put of the database entry.
+                    // A durable commit may still move the clean catalog node at
+                    // the migration page onto a lower free page (step 5).
+                    var written = afterPages.Except(beforePages).ToArray(); var top = before.Meta.PageCount - 1;
                     if (synchronous == Synchronous.On)
-                        Corpus.Equal(false, after.ProtectedPages.Contains(after.Meta.Root), "durable catalog-only commit retains root outside new manifest");
+                        Corpus.Equal(true, written.Length == 0 || written.Length == 1 && beforePages.Contains(top) && !afterPages.Contains(top) && written[0] < top,
+                            "unchanged catalog writes no page except the migration move");
+                    else Corpus.Equal(true, written.Length > 0, "relaxed catalog-only commit puts the database entry");
+                    if (synchronous == Synchronous.On)
+                        Corpus.Equal(false, written.Length == 0 && after.ProtectedPages.Contains(after.Meta.Root), "durable catalog-only commit retains root outside new manifest");
                     else
-                        Corpus.Equal(true, after.ProtectedPages.Contains(after.Meta.Root), "relaxed catalog-only commit writes a manifest-covered root");
+                        Corpus.Equal(true, written.All(after.ProtectedPages.Contains), "relaxed catalog-only commit writes manifest-covered catalog nodes");
                     await DatabaseFileTests.Exec(session, "CREATE TABLE ranges (id i64 PRIMARY KEY, r i32range)");
                     await DatabaseFileTests.Exec(session, "CREATE INDEX ranges_r ON ranges USING gist (r)");
                     await DatabaseFileTests.Exec(session, "INSERT INTO ranges VALUES (1, i32range(1,4)), (2, i32range(5,9))");
@@ -76,10 +86,10 @@ internal static class StorageV53Tests
         var before = new StorageMeta(256, 1, 2, 3, 0, 1);
         var meta = StorageFormat.EncodeMeta(before);
         await store.WriteAsync(0, meta); await store.WriteAsync(256, meta);
-        await store.WriteAsync(512, StorageFormat.EncodePage(256, new(1, 0, 0, 0, 1), []));
+        await store.WriteAsync(512, StorageFormat.EncodePage(256, new(4, 0, 0, 0, 1), []));
         var recovered = await StorageRecovery.OpenAsync(store);
         var allocation = new StorageAllocation(recovered);
-        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         var plan = allocation.Prepare(root, 1);
         await new StorageCommitter(new StoragePager(store, 256), recovered).CommitAsync(plan);
         var stale = plan.Body.Single(page => page.Page == root).Bytes.ToArray();

@@ -70,7 +70,7 @@ public sealed partial class Database
             }
             tables.Add(table with { Root = root.Page, RootTag = root.Tag, Shape = null, Indexes = indexes.ToArray() });
         }
-        var catalog = snapshot.Catalog with { Tables = tables.ToArray(), Pages = [] };
+        var catalog = snapshot.Catalog with { Tables = tables.ToArray() };
         var catalogRoot = await output.CatalogAsync(catalog, token).ConfigureAwait(false);
         var image = await output.FinishAsync(catalogRoot, checked(snapshot.Meta.TransactionId + 1), block, token).ConfigureAwait(false);
         if (MaxStorageBytes > 0 && (ulong)image.LivePages * (uint)image.PageSize > (ulong)MaxStorageBytes)

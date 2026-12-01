@@ -72,7 +72,7 @@ public sealed partial class Database : IAsyncDisposable
         {
         await store.WriteAsync(0, bytes, cancellationToken).ConfigureAwait(false);
         await store.WriteAsync(pageSize, bytes, cancellationToken).ConfigureAwait(false);
-        await store.WriteAsync(2L * pageSize, StorageFormat.EncodePage(pageSize, new(1, 0, 0, 0, 1), []), cancellationToken).ConfigureAwait(false);
+        await store.WriteAsync(2L * pageSize, CatalogTree.EmptyRootPage(pageSize, false, 1), cancellationToken).ConfigureAwait(false);
         return await OpenStoreAsync(store, cancellationToken, ephemeral: true, environment: environment).ConfigureAwait(false);
         }
         catch { await store.DisposeAsync().ConfigureAwait(false); throw; }
@@ -206,6 +206,7 @@ public sealed partial class Database : IAsyncDisposable
             new(snapshot.Pager ?? pager, table.LeafSchema(), table.Root, snapshot.Meta.PageCount, table.RootTag, table.Shape, table.ResidentRoot);
         return pending is null ? result : result.WithPendingTracking(pending.TrackMemory);
     }
+    internal StorageTree CatalogTreeOf(DatabaseSnapshot snapshot) => CatalogTree.Committed(pager, snapshot);
     internal StorageTree IndexTree(CatalogIndex index, PendingDatabase? pending, DatabaseSnapshot snapshot)
     {
         if (index.Domain is { } domain) return domain.Database.IndexTree(index with { Domain = null }, domain.Pending, domain.Snapshot);
@@ -277,13 +278,17 @@ public sealed partial class Database : IAsyncDisposable
         }
         if (pending.FileWrite is { } remote) reuse = remote.Granted;
         var allocation = new StorageAllocation(beforeStorage, reuse, (pending.Before.Pager ?? pager).Codec,
-            eagerReclaim: pending.FileWrite is null) { RequireBodyWrite = !SynchronousCommits };
+            eagerReclaim: pending.FileWrite is null) { RequireBodyWrite = !SynchronousCommits || pending.FileWrite is not null };
         var ordinaryTrees = pending.Catalog.Tables.Select(table => Tree(table, pending, pending.Before))
             .Concat(pending.Catalog.Tables.SelectMany(table => table.Indexes ?? []).Where(index => index.Kind != 2)
                 .Select(index => IndexTree(index, pending, pending.Before))).ToArray();
         allocation.Deferral = StorageTree.PlanDeferral(ordinaryTrees, beforeStorage, pending.RetiredPages);
+        // v56: the catalog tree is planned in a second step (format.md
+        // *Deferral* steps 5-7); a fold of the first step covers it too.
+        var catalogTree = CatalogTree.Committed(pager, pending.Before);
         if (allocation.Deferral is null)
         {
+            catalogTree = catalogTree.FoldRemap(beforeStorage.Meta.Remap);
             foreach (var table in pending.Catalog.Tables)
             {
                 pending.Trees[table.Name] = Tree(table, pending, pending.Before).FoldRemap(beforeStorage.Meta.Remap);
@@ -331,19 +336,35 @@ public sealed partial class Database : IAsyncDisposable
             tables.Add(table with { Indexes = indexes.ToArray() });
         }
         var catalog = pending.Catalog with { Tables = tables.ToArray(), Scope = null };
-        var encoded = catalog.Serialize(allocation); delta += encoded.PageDelta;
+        var entries = catalog.Entries(allocation.Encrypted);
+        var committedEntries = pending.Before.Catalog.TreeEntries ?? (await CatalogTree.ReadAsync(pending.Before.Pager ?? pager, pending.Before.Meta,
+            pending.Before.Encrypted?.RootTag ?? default, cancellationToken).ConfigureAwait(false)).Entries;
+        (catalogTree, var catalogGrew) = await CatalogTree.EditAsync(catalogTree, committedEntries, entries, cancellationToken).ConfigureAwait(false);
+        // Step 2: a relaxed or page-client commit must write at least one page.
+        if (allocation.RequireBodyWrite && allocation.WrittenPages == 0 && !catalogTree.IsDirty)
+            catalogTree = await catalogTree.UpsertAsync(CatalogTree.Record(entries[0]), cancellationToken).ConfigureAwait(false);
+        // Step 5: a clean catalog node at the migration page moves when a lower page can take it.
+        var migration = StorageTree.MigrationPage(beforeStorage);
+        if (migration != 0 && allocation.NextPage < migration)
+            catalogTree = await catalogTree.RewriteCleanNodeAsync(migration, cancellationToken).ConfigureAwait(false);
+        // Steps 6-7: the catalog's own retention, or its fallback.
+        if (allocation.Deferral is { } catalogDeferral) catalogTree.PlanCatalogRetention(catalogDeferral, beforeStorage);
+        delta += catalogTree.PageDelta;
+        var catalogRoot = await catalogTree.SerializeBoundAsync(allocation, cancellationToken).ConfigureAwait(false);
+        if (catalogRoot.Page == 0) throw new InvalidOperationException("catalog tree has no root");
+        catalog = catalog with { TreeShape = catalogTree.SerializedShape, TreeEntries = entries.ToArray() };
         var live = checked((uint)(beforeStorage.Meta.LivePages + delta));
         if (!ephemeral && pending.FileWrite is null && canReclaim && beforeStorage.ReclamationDue)
         {
             var plannedMeta = new StorageMeta(allocation.PageSize, checked(beforeStorage.Meta.TransactionId + 1),
-                encoded.Root, allocation.PageCount, 0, live) { Remap = allocation.Deferral?.Entries ?? [] };
-            var plannedSnapshot = new DatabaseSnapshot(catalog with { Pages = encoded.Pages }, plannedMeta)
+                catalogRoot.Page, allocation.PageCount, 0, live) { Remap = allocation.Deferral?.Entries ?? [] };
+            var plannedSnapshot = new DatabaseSnapshot(catalog, plannedMeta)
             { Encrypted = allocation.PlannedEncryption(plannedMeta) };
             var reachable = await new StorageSnapshotCopy(allocation.ReadView(pending.Before.Pager ?? pager), plannedSnapshot)
                 .ReachableAsync(cancellationToken).ConfigureAwait(false);
             allocation.CollectUnreachable(reachable, cancellationToken);
         }
-        var plan = ephemeral ? allocation.PrepareMemory(encoded.Root, live) : allocation.Prepare(encoded.Root, live, truncate: pending.FileWrite is null);
+        var plan = ephemeral ? allocation.PrepareMemory(catalogRoot.Page, live) : allocation.Prepare(catalogRoot.Page, live, truncate: pending.FileWrite is null);
         if (name != "temp" && MaxStorageBytes > 0)
         {
             var grows = fileState is null ? plan.Meta.PageCount > plan.Before.Meta.PageCount : plan.Meta.LivePages > plan.Before.Meta.LivePages;
@@ -352,11 +373,14 @@ public sealed partial class Database : IAsyncDisposable
             {
                 if (fileState is null && !compacted && await ReclaimMemoryOrphansAsync(pending, cancellationToken).ConfigureAwait(false))
                     return await PrepareCommitAsync(pending, name, cancellationToken, compacted: true).ConfigureAwait(false);
-                var repair = pending.PendingBytes == 0 && encoded.Pages.Length <= pending.Before.Catalog.Pages.Length;
+                // v56: the exemption admits a commit whose catalog edits add no
+                // entry and lengthen no body (memory.md §8.3), judged against the
+                // committed catalog so a replanned commit is judged the same.
+                var repair = pending.PendingBytes == 0 && !catalogGrew;
                 if (!repair) throw new SqlException(SqlStates.StorageLimitExceeded, $"storage of database \"{name}\" exceeded the limit of {MaxStorageBytes} bytes");
             }
         }
-        return new(pending, catalog with { Pages = encoded.Pages, CommittedChunks = encoded.Chunks }, plan with { DeadlineMicroseconds = deadline });
+        return new(pending, catalog, plan with { DeadlineMicroseconds = deadline });
     }
     private void AdoptPreparedCommit(PreparedCommit prepared)
     {

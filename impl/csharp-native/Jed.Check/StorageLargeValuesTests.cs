@@ -44,7 +44,7 @@ internal static class StorageLargeValuesTests
                         Corpus.Equal(Convert.ToHexString(expected ?? []), Convert.ToHexString(actual ?? []), name + " exact planned stored cell");
                     }
                 }
-                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(snapshot.Snapshot.Catalog.Pages.Length + await tree.CountPagesAsync())), name + " reachable live pages");
+                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(await database.CatalogTreeOf(snapshot.Snapshot).CountPagesAsync() + await tree.CountPagesAsync())), name + " reachable live pages");
             }
             await using var session = database.CreateSession();
             await DatabaseFileTests.Exec(session, "INSERT INTO t VALUES (5, 'another', NULL)");
@@ -53,13 +53,13 @@ internal static class StorageLargeValuesTests
                 var table = snapshot.Snapshot.Catalog.Tables.Single(); var tree = database.Tree(table, null, snapshot.Snapshot);
                 var first = await tree.FindAsync(KeyEncoding.Integer(1, 4));
                 if (originalHead != 0) Corpus.Equal(originalHead, BinaryPrimitives.ReadUInt32BigEndian(first!.Cells[1]!.AsSpan(1)), "unchanged row retains overflow chain");
-                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(snapshot.Snapshot.Catalog.Pages.Length + await tree.CountPagesAsync())), "COW live pages include retained chains");
+                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(await database.CatalogTreeOf(snapshot.Snapshot).CountPagesAsync() + await tree.CountPagesAsync())), "COW live pages include retained chains");
             }
             await DatabaseFileTests.Exec(session, "DELETE FROM t WHERE id=1");
             using (var snapshot = database.Pin())
             {
                 var table = snapshot.Snapshot.Catalog.Tables.Single(); var tree = database.Tree(table, null, snapshot.Snapshot);
-                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(snapshot.Snapshot.Catalog.Pages.Length + await tree.CountPagesAsync())), "deleting spilled row retires complete chain");
+                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(await database.CatalogTreeOf(snapshot.Snapshot).CountPagesAsync() + await tree.CountPagesAsync())), "deleting spilled row retires complete chain");
             }
             var replacement = originalValues!; replacement[0] = SqlValue.Integer(6, SqlType.I32);
             await session.ExecuteAsync(session.Prepare("INSERT INTO t VALUES ($1, $2, $3)"), replacement);
@@ -71,7 +71,7 @@ internal static class StorageLargeValuesTests
                 var record = await tree.FindAsync(KeyEncoding.Integer(6, 4));
                 freshHead = StorageLargeValues.External(record!.Cells[1]) ? BinaryPrimitives.ReadUInt32BigEndian(record.Cells[1]!.AsSpan(1)) : 0;
                 residentPayload = record.FreshChains?[1] is not null;
-                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(snapshot.Snapshot.Catalog.Pages.Length + await tree.CountPagesAsync())), "fresh chain exact live-page count");
+                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(await database.CatalogTreeOf(snapshot.Snapshot).CountPagesAsync() + await tree.CountPagesAsync())), "fresh chain exact live-page count");
             }
             await DatabaseFileTests.Exec(session, "UPDATE t SET id=9 WHERE id=6");
             using (var snapshot = database.Pin())
@@ -84,7 +84,7 @@ internal static class StorageLargeValuesTests
                     if (residentPayload) Corpus.Equal(false, freshHead == nextHead, "single-leaf resident payload rewrites its chain on rekey");
                     else Corpus.Equal(freshHead, nextHead, "deferred unassigned chain survives rekey and cancels its retirement");
                 }
-                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(snapshot.Snapshot.Catalog.Pages.Length + await tree.CountPagesAsync())), "rekey exact live-page count");
+                Corpus.Equal(snapshot.Snapshot.Meta.LivePages, checked((uint)(await database.CatalogTreeOf(snapshot.Snapshot).CountPagesAsync() + await tree.CountPagesAsync())), "rekey exact live-page count");
             }
         }
         await using (var store = new MemoryBlockStore(await File.ReadAllBytesAsync(Path.Combine(fixtures, "malformed_overflow_cycle.jed"))))

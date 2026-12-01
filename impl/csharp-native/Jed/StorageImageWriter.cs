@@ -25,19 +25,35 @@ internal sealed class StorageImageWriter(IBlockStore destination, int pageSize, 
         await destination.WriteAsync((long)id * pageSize, stored, token).ConfigureAwait(false);
         return new(id, Encrypted ? stored.AsMemory(pageSize - 16).ToArray() : default);
     }
+    // v56: a from-scratch image builds its catalog tree by putting every entry,
+    // in ascending key order, into an empty tree and writing every node of it
+    // post-order (format.md *Catalog*, *A from-scratch image*).
     internal async ValueTask<StoragePageReference> CatalogAsync(Catalog catalog, CancellationToken token)
     {
-        var chunks = catalog.ImageChunks(PayloadCapacity - (Encrypted ? 16 : 0), Encrypted);
-        var first = Reserve(chunks.Count); var successor = new StoragePageReference(0, new byte[16]);
-        for (var i = chunks.Count - 1; i >= 0; i--)
+        await using var scratch = new MemoryBlockStore();
+        var tree = new StorageTree(new StoragePager(scratch, pageSize, codec: codec), CatalogTree.Schema);
+        foreach (var entry in catalog.Entries(Encrypted))
+            tree = await tree.UpsertAsync(CatalogTree.Record(entry), token).ConfigureAwait(false);
+        return await tree.WriteImageAsync(this, token).ConfigureAwait(false);
+    }
+
+    // A fresh value's chain: its pages are reserved together and sealed last page first.
+    internal async ValueTask<byte[]> WriteChainAsync(byte[] pointer, byte[] payload, CancellationToken token)
+    {
+        var capacity = PayloadCapacity - (Encrypted ? 16 : 0);
+        var count = checked((int)StorageLargeValues.Slabs(payload.Length, capacity));
+        var first = Reserve(count); var successor = new StoragePageReference(0, new byte[16]);
+        for (var i = count - 1; i >= 0; i--)
         {
-            var chunk = chunks[i]; var payload = new byte[chunk.Payload.Length + (Encrypted ? 16 : 0)];
-            if (Encrypted) successor.Tag.Span.CopyTo(payload);
-            chunk.Payload.CopyTo(payload, Encrypted ? 16 : 0);
-            successor = await WriteAsync(first + (uint)i, StorageFormat.EncodePage(pageSize,
-                new(1, chunk.Flags, chunk.Count, successor.Page), payload), token).ConfigureAwait(false);
+            var length = Math.Min(capacity, payload.Length - i * capacity);
+            var body = new byte[length + (Encrypted ? 16 : 0)];
+            if (Encrypted) successor.Tag.Span.CopyTo(body);
+            payload.AsSpan(i * capacity, length).CopyTo(body.AsSpan(Encrypted ? 16 : 0));
+            successor = await WriteAsync(first + (uint)i, StorageFormat.EncodePage(pageSize, new(4, 0, (uint)length, successor.Page), body), token).ConfigureAwait(false);
         }
-        return successor;
+        var written = pointer.ToArray(); BinaryPrimitives.WriteUInt32BigEndian(written.AsSpan(1), first);
+        if (Encrypted) successor.Tag.Span.CopyTo(written.AsSpan(written.Length - 16));
+        return written;
     }
     internal async ValueTask<StorageMeta> FinishAsync(StoragePageReference root, ulong transactionId,
         StorageKeyBlock? keyBlock, CancellationToken token)
@@ -88,6 +104,40 @@ internal sealed class StorageImageWriter(IBlockStore destination, int pageSize, 
 
 internal sealed partial class StorageTree
 {
+    // Writes a tree built wholly in memory (every node dirty) into an image:
+    // a leaf's page first, then its records' fresh chains, then the leaf.
+    internal async ValueTask<StoragePageReference> WriteImageAsync(StorageImageWriter output, CancellationToken token)
+    {
+        if (output.PageSize != pager.PageSize || output.Encrypted != pager.Encrypted) throw new ArgumentException("image write requires the same page layout");
+        async ValueTask<StoragePageReference> Write(Ref reference)
+        {
+            token.ThrowIfCancellationRequested();
+            if (reference.Dirty is not { } node) throw new InvalidOperationException("image tree has a stored node");
+            if (node.IsLeaf)
+            {
+                var id = output.Reserve(); var rows = node.Records().ToArray();
+                for (var r = 0; r < rows.Length; r++)
+                {
+                    if (rows[r].FreshChains is not { } fresh) continue;
+                    var cells = rows[r].Cells.ToArray();
+                    for (var column = 0; column < cells.Length; column++)
+                        if (fresh[column] is { } payload) cells[column] = await output.WriteChainAsync(cells[column]!, payload, token).ConfigureAwait(false);
+                    rows[r] = new(rows[r].Key, cells) { Prepared = true };
+                }
+                return await output.WriteAsync(id, StorageLeaf.Encode(pager.PageSize, schema, rows, pager.Encrypted), token).ConfigureAwait(false);
+            }
+            var children = new uint[node.Children!.Length]; var tags = pager.Encrypted ? new byte[children.Length][] : null;
+            for (var i = 0; i < children.Length; i++)
+            {
+                var child = await Write(node.Children[i]).ConfigureAwait(false); children[i] = child.Page;
+                if (tags is not null) tags[i] = child.Tag.ToArray();
+            }
+            return await output.WriteAsync(output.Reserve(), new StorageInterior(children, node.Keys!) { Tags = tags }
+                .Encode(pager.PageSize, pager.Encrypted), token).ConfigureAwait(false);
+        }
+        return root is null ? new(0, pager.Encrypted ? new byte[16] : default) : await Write(root).ConfigureAwait(false);
+    }
+
     internal async ValueTask<StoragePageReference> CopyImageAsync(StorageImageWriter output, CancellationToken token)
     {
         if (output.PageSize != pager.PageSize || output.Encrypted != pager.Encrypted) throw new ArgumentException("image copy requires the same page layout");

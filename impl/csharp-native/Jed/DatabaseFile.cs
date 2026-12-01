@@ -201,7 +201,7 @@ public sealed partial class Database
             {
                 ownsTemporary = true;
                 var pages = options.Credential is null
-                    ? new[] { StorageFormat.EncodeMeta(new(pageSize, 1, 2, 3, 0, 1)), StorageFormat.EncodeMeta(new(pageSize, 1, 2, 3, 0, 1)), StorageFormat.EncodePage(pageSize, new(1, 0, 0, 0, 1), []) }
+                    ? new[] { StorageFormat.EncodeMeta(new(pageSize, 1, 2, 3, 0, 1)), StorageFormat.EncodeMeta(new(pageSize, 1, 2, 3, 0, 1)), CatalogTree.EmptyRootPage(pageSize, false, 1) }
                     : CreateEncryptedImage(pageSize, options);
                 for (var page = 0; page < pages.Length; page++) await store.WriteAsync((long)page * pageSize, pages[page], token).ConfigureAwait(false);
                 await store.SyncAsync(token).ConfigureAwait(false);

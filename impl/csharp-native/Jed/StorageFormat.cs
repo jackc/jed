@@ -15,7 +15,7 @@ internal static class StorageFormat
 {
     // Pinned semantic baseline's format version; never follow a supported-core
     // prototype or a later version implicitly.
-    internal const ushort Version = 53;
+    internal const ushort Version = 56;
     internal const int HeaderSize = 16;
     internal const int DefaultPageSize = 8192;
     private static readonly uint[] Crc32Table = BuildCrc32Table();
@@ -57,8 +57,9 @@ internal static class StorageFormat
     {
         if (!ValidPageSize(page.Length)) throw Corrupt("invalid body page size");
         var type = page[0]; var flags = page[1];
-        if (type < 1 || type > 8 ||
-            (type == 1 ? (flags & ~1) != 0 : flags != 0)) throw Corrupt("invalid body page header");
+        // v56 retires page_type 1 (the catalog chain) and its continued flag;
+        // a set page_flags bit is XX001 on every page type.
+        if (type < 2 || type > 8 || flags != 0) throw Corrupt("invalid body page header");
         if (verifyChecksum && BinaryPrimitives.ReadUInt32BigEndian(page[12..]) != PageChecksum(page)) throw Corrupt("body page checksum mismatch");
         if (!verifyChecksum && !IsZero(page[12..16])) throw Corrupt("decrypted body page carries a checksum");
         var next = BinaryPrimitives.ReadUInt32BigEndian(page[8..]);

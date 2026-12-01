@@ -40,7 +40,7 @@ internal static class SimulationStorageChecks
             var stack = new Stack<StorageTreeShape>(); stack.Push(shape!);
             while (stack.TryPop(out var node)) { Page(node.Page); foreach (var child in node.Children) stack.Push(child); }
         }
-        foreach (var page in snapshot.Catalog.Pages) Page(page);
+        foreach (var page in await database.CatalogTreeOf(snapshot).PagesAsync()) Page(page);
         await using var session = database.CreateSession();
         var meter = new Meter(session, 0, default);
         foreach (var table in snapshot.Catalog.Tables)

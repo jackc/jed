@@ -63,7 +63,7 @@ public sealed partial class Database
             }
             tables.Add(table with { Root = copied.Page, RootTag = copied.Tag, Indexes = indexes.ToArray() });
         }
-        var catalog = snapshot.Catalog with { Tables = tables.ToArray(), Pages = [] };
+        var catalog = snapshot.Catalog with { Tables = tables.ToArray() };
         var catalogRoot = await output.CatalogAsync(catalog, token).ConfigureAwait(false);
         var image = await output.FinishAsync(catalogRoot, transactionId, selectedKeyBlock, token).ConfigureAwait(false);
         if (image.LivePages != snapshot.Meta.LivePages) throw StorageFormat.Corrupt("snapshot live page count differs from reachable pages");

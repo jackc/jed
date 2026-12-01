@@ -55,7 +55,7 @@ internal static class DatabaseTests
         {
             await Exec(writer, "UPDATE accounts SET balance=balance+1 WHERE id=2");
             using var current = database.Pin();
-            long live = current.Snapshot.Catalog.Pages.Length;
+            long live = await database.CatalogTreeOf(current.Snapshot).CountPagesAsync();
             foreach (var table in current.Snapshot.Catalog.Tables)
                 live += await database.Tree(table, null, current.Snapshot).CountPagesAsync();
             Corpus.Equal((uint)live, current.Snapshot.Meta.LivePages, "live pages equal reachable catalog and tree nodes after retirement/reuse");

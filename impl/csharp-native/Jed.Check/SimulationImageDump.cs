@@ -59,6 +59,7 @@ internal static class SimulationImageDump
             foreach (var child in shape.Children) Shape(writer, child);
             writer.WriteEndArray(); writer.WriteEndObject();
         }
+        var catalogPages = await database.CatalogTreeOf(snapshot).PagesAsync();
         using var output = new MemoryStream();
         using (var writer = new Utf8JsonWriter(output))
         {
@@ -66,7 +67,7 @@ internal static class SimulationImageDump
             writer.WriteNumber("live", snapshot.Meta.LivePages); writer.WriteStartArray("free");
             foreach (var page in state.FreePages) writer.WriteNumberValue(page);
             writer.WriteEndArray(); writer.WriteStartArray("catalogPages");
-            foreach (var page in snapshot.Catalog.Pages) writer.WriteNumberValue(page);
+            foreach (var page in catalogPages) writer.WriteNumberValue(page);
             writer.WriteEndArray(); writer.WriteStartArray("tables");
             foreach (var table in snapshot.Catalog.Tables)
             {

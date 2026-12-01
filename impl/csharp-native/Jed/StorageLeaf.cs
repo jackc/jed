@@ -707,7 +707,7 @@ internal sealed partial class StorageLeaf
             for (var i = 0; i < count; i++)
             {
                 if (cells[i] is not { } value || !layout.Excepts(ReadUnsigned(value))) continue;
-                result[at + k * 2] = (byte)(i >> 8); result[at + k * 2 + 1] = (byte)i;
+                BinaryPrimitives.WriteUInt16BigEndian(result.AsSpan(at + k * 2), checked((ushort)i));
                 value.CopyTo(result, at + layout.Exceptions * 2 + k * width);
                 k++;
             }

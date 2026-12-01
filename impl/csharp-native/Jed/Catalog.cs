@@ -94,17 +94,15 @@ internal sealed record CatalogTable(string Name, CatalogColumn[] Columns, int[] 
     }
 }
 
-internal sealed record CatalogWrite(uint Root, int PageCount, uint[] Pages, int PageDelta)
-{
-    internal List<(byte[] Payload, uint Count, byte Flags)>? Chunks { get; init; }
-    internal ReadOnlyMemory<byte> RootTag { get; init; }
-}
-internal sealed partial record Catalog(CatalogTable[] Tables, uint[] Pages, CatalogComposite[]? Types = null,
+internal sealed partial record Catalog(CatalogTable[] Tables, CatalogComposite[]? Types = null,
     CatalogSequence[]? Sequences = null, CatalogCollation[]? Collations = null,
     CatalogStatistic[]? Statistics = null, CatalogView[]? Views = null)
 {
-    internal List<(byte[] Payload, uint Count, byte Flags)>? CommittedChunks { get; init; }
-    internal Catalog() : this([], []) { }
+    // v56: the committed catalog tree's retained interior shape and its
+    // entries, which a commit diffs against (format.md *Catalog*, *Commit*).
+    internal StorageTreeShape? TreeShape { get; init; }
+    internal CatalogEntry[]? TreeEntries { get; init; }
+    internal Catalog() : this([]) { }
 
     internal SqlType? NamedType(string name)
     {
@@ -141,115 +139,21 @@ internal sealed partial record Catalog(CatalogTable[] Tables, uint[] Pages, Cata
     internal static ValueTask<Catalog> ReadAsync(StoragePager pager, StorageEncryptedMeta meta, CancellationToken cancellationToken = default) => ReadAsync(pager, meta.Header, meta.RootTag, cancellationToken);
     private static async ValueTask<Catalog> ReadAsync(StoragePager pager, StorageMeta meta, ReadOnlyMemory<byte> rootTag, CancellationToken cancellationToken)
     {
-        var builder = new CatalogBuilder(); var pages = new List<uint>(); var seen = new HashSet<uint>();
-        var id = meta.Root; var tag = rootTag; var payloadOffset = pager.Encrypted ? 32 : 16;
-        var payloadLength = pager.PayloadCapacity - (pager.Encrypted ? 16 : 0);
-        async ValueTask<(ReadOnlyMemory<byte> Bytes, StoragePageHeader Header)> Read(uint index)
-        {
-            if (!StorageFormat.BodyPointer(index, meta.PageCount) || !seen.Add(index)) throw StorageFormat.Corrupt("invalid catalog chain");
-            var bytes = await pager.ReadPageAsync(new StoragePageReference(index, tag), cancellationToken).ConfigureAwait(false);
-            var header = StorageFormat.ParsePage(bytes.Span, verifyChecksum: !pager.Encrypted);
-            if (header.Type != 1) throw StorageFormat.Corrupt("catalog chain points at noncatalog page");
-            if (pager.Encrypted)
-            {
-                tag = bytes.Slice(16, 16);
-                if (header.Next == 0 && !StorageFormat.IsZero(tag.Span)) throw StorageFormat.Corrupt("null catalog successor has a tag");
-            }
-            pages.Add(index); return (bytes, header);
-        }
-        while (id != 0)
-        {
-            var (bytes, header) = await Read(id).ConfigureAwait(false); id = header.Next;
-            if ((header.Flags & 1) == 0) { ParseEntries(bytes.Span.Slice(payloadOffset, payloadLength), header.Count, meta, builder, pager.Encrypted); continue; }
-            if (header.Count != 1) throw StorageFormat.Corrupt("continued catalog entry has wrong count");
-            using var entry = new MemoryStream(); entry.Write(bytes.Span.Slice(payloadOffset, payloadLength));
-            do
-            {
-                if (id == 0) throw StorageFormat.Corrupt("unfinished catalog continuation");
-                (bytes, header) = await Read(id).ConfigureAwait(false); id = header.Next;
-                if (header.Count != 0) throw StorageFormat.Corrupt("catalog continuation starts another entry");
-                entry.Write(bytes.Span.Slice(payloadOffset, payloadLength));
-            } while ((header.Flags & 1) != 0);
-            ParseEntries(entry.GetBuffer().AsSpan(0, (int)entry.Length), 1, meta, builder, pager.Encrypted);
-        }
-        if (pages.Count == 0) throw StorageFormat.Corrupt("missing catalog chain");
-        var catalog = new Catalog(builder.Tables.ToArray(), pages.ToArray(), builder.Types.ToArray(),
-            builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray());
+        var (shape, entries) = await CatalogTree.ReadAsync(pager, meta, rootTag, cancellationToken).ConfigureAwait(false);
+        var builder = CatalogTree.Parse(entries, meta, pager.Encrypted);
+        var catalog = new Catalog(builder.Tables.ToArray(), builder.Types.ToArray(),
+            builder.Sequences.ToArray(), builder.Collations.ToArray(), builder.Statistics.ToArray(), builder.Views.ToArray())
+        { TreeShape = shape, TreeEntries = entries };
         catalog.Validate();
         try { return catalog.BindTypes(); }
         catch (SqlException error) when (error.SqlState == SqlStates.ProgramLimitExceeded) { throw StorageFormat.Corrupt("composite nesting exceeds format limit"); }
     }
 
-    private static void ParseEntries(ReadOnlySpan<byte> payload, uint count, StorageMeta meta, CatalogBuilder builder, bool encrypted)
-    {
-        if (count > payload.Length) throw StorageFormat.Corrupt("catalog item count out of bounds");
-        var reader = new WireReader(payload);
-        for (uint i = 0; i < count; i++)
-        {
-            var kind = reader.Byte();
-            if (kind == 0) builder.Tables.Add(CatalogTableCodec.Read(ref reader, meta, encrypted));
-            else CatalogObjectCodec.Read(kind, ref reader, builder);
-        }
-        if (!StorageFormat.IsZero(reader.Bytes(reader.Remaining))) throw StorageFormat.Corrupt("nonzero catalog padding");
-    }
-
-    internal CatalogWrite Serialize(StorageAllocation allocation)
-    {
-        var chunks = ImageChunks(allocation.PayloadCapacity - (allocation.Encrypted ? 16 : 0), allocation.Encrypted);
-        if (allocation.Deferral is { } deferral && (!allocation.RequireBodyWrite || allocation.WrittenPages > 0) && Pages.Length > 0 &&
-            Pages[0] != deferral.Migration && CommittedChunks is { } previous && previous.Count == chunks.Count &&
-            chunks.Select((chunk, i) => chunk.Count == previous[i].Count && chunk.Flags == previous[i].Flags &&
-                chunk.Payload.AsSpan().SequenceEqual(previous[i].Payload)).All(equal => equal))
-            return new(Pages[0], Pages.Length, Pages, 0) { RootTag = allocation.Tag(Pages[0]), Chunks = chunks };
-        foreach (var page in Pages) allocation.ReclaimWholesale(page);
-        var ids = new uint[chunks.Count];
-        for (var i = 0; i < ids.Length; i++) ids[i] = allocation.ReservePage();
-        for (var i = ids.Length - 1; i >= 0; i--)
-        {
-            var chunk = chunks[i];
-            var payload = chunk.Payload;
-            if (allocation.Encrypted)
-            {
-                payload = new byte[16 + chunk.Payload.Length];
-                if (i + 1 < ids.Length) allocation.Tag(ids[i + 1]).Span.CopyTo(payload);
-                chunk.Payload.CopyTo(payload, 16);
-            }
-            allocation.SetPage(ids[i], StorageFormat.EncodePage(allocation.PageSize,
-                new(1, chunk.Flags, chunk.Count, i + 1 < ids.Length ? ids[i + 1] : 0), payload));
-        }
-        return new(ids[0], ids.Length, ids, ids.Length - Pages.Length) { RootTag = allocation.Tag(ids[0]), Chunks = chunks };
-    }
-
-    internal List<(byte[] Payload, uint Count, byte Flags)> ImageChunks(int capacity, bool encrypted)
+    // The entries of this catalog in key order; validation precedes encoding.
+    internal List<CatalogEntry> Entries(bool encrypted)
     {
         Validate();
-        var chunks = new List<(byte[] Payload, uint Count, byte Flags)>();
-        using var current = new MemoryStream(); uint count = 0;
-        void Flush()
-        {
-            if (count == 0) return;
-            chunks.Add((current.ToArray(), count, 0)); current.SetLength(0); count = 0;
-        }
-        foreach (var entry in CatalogObjectCodec.Entries(this, encrypted))
-        {
-            if (entry.Length > capacity)
-            {
-                Flush();
-                for (var at = 0; at < entry.Length; at += capacity)
-                {
-                    var n = Math.Min(capacity, entry.Length - at);
-                    chunks.Add((entry.AsSpan(at, n).ToArray(), at == 0 ? 1u : 0u, (byte)(at + n < entry.Length ? 1 : 0)));
-                }
-            }
-            else
-            {
-                if (current.Length + entry.Length > capacity) Flush();
-                current.Write(entry); count++;
-            }
-        }
-        Flush();
-        if (chunks.Count == 0) chunks.Add(([], 0, 0));
-        return chunks;
+        return CatalogObjectCodec.Entries(this, encrypted);
     }
 
     private void Validate()

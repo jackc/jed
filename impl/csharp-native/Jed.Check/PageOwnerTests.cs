@@ -8,7 +8,7 @@ internal static class PageOwnerTests
         const int size = 256;
         var initial = new StorageMeta(size, 1, 2, 3, 0, 1);
         var rawMeta = StorageFormat.EncodeMeta(initial);
-        var rawRoot = StorageFormat.EncodePage(size, new(1, 0, 0, 0), []);
+        var rawRoot = StorageFormat.EncodePage(size, new(4, 0, 0, 0), []);
         var recovered = new StorageRecovered(initial, 1, 1, [], [], []);
         var allocation = new StorageAllocation(recovered);
         var root = allocation.AddPage(rawRoot); var plan = allocation.Prepare(root, 1);

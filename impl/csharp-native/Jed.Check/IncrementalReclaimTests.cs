@@ -56,7 +56,7 @@ internal static class IncrementalReclaimTests
         { Batch = new(4, [], [new(3, 0)], null) };
         var allocation = new StorageAllocation(before);
         allocation.Reclaim(3); allocation.Reclaim(4);
-        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var root = allocation.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         var plan = allocation.Prepare(root, 1);
         Corpus.Equal(true, plan.HeldOrphans.SetEquals([3u]), "pending orphan remains held outside persisted free list");
         Corpus.Equal(true, plan.FreePages.Contains(4) && !plan.FreePages.Contains(3), "only pre-batch orphan is listed");
@@ -64,7 +64,7 @@ internal static class IncrementalReclaimTests
         { HeldOrphans = plan.HeldOrphans };
         var next = new StorageAllocation(flushed);
         next.Reclaim(root);
-        var nextRoot = next.AddPage(StorageFormat.EncodePage(256, new(1, 0, 0, 0), []));
+        var nextRoot = next.AddPage(StorageFormat.EncodePage(256, new(4, 0, 0, 0), []));
         var after = next.Prepare(nextRoot, 1);
         Corpus.Equal(true, nextRoot != 3 && after.FreePages.Contains(3), "first post-flush commit lists held orphan without reusing it");
         Corpus.Equal(0, after.HeldOrphans.Count, "post-flush plan drains held orphan set");
