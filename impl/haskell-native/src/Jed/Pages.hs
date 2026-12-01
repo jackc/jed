@@ -6,7 +6,8 @@
 -- This core keeps its trees in memory and writes no pages, so it models the commit planner by
 -- counts. A commit writes every tree node that changed since the last commit (copy-on-write: the
 -- path an edit rebuilt), a fresh overflow chain for each newly stored out-of-line value, the whole
--- R-tree of every GiST index, and the catalog chain. Its page ids come from the free list first,
+-- R-tree of every GiST index, and the catalog tree's dirty nodes (format v56: the entries a commit
+-- puts or deletes, catalog-tree.md). Its page ids come from the free list first,
 -- then the high-water. The ids themselves are unobservable: the high-water, the free-list length and
 -- the live-page count depend only on how many pages each commit takes. A node is "changed" when the
 -- committed version does not share it — tracked by object identity, since an edit here rebuilds
@@ -25,7 +26,8 @@ import qualified Data.ByteString as B
 import Data.Int (Int64)
 import Data.IORef
 import qualified Data.IntMap.Strict as IM
-import Data.List (sort)
+import Data.List (sort, sortOn)
+import qualified Data.Set as S
 import qualified Data.Map.Strict as M
 import Jed.Ast (Name)
 import Jed.Catalog
@@ -50,7 +52,6 @@ data Domain = Domain
   , dFree :: !Int -- ^ the free-list length
   , dLiveAt :: !Int -- ^ the reachable page count at the last compaction (the trigger basis)
   , dSeen :: Seen -- ^ every node and stored value a commit has given a page
-  , dLastCat :: !Int -- ^ the catalog pages the last commit wrote
   , dCommitted :: !Bool -- ^ a commit has run (before one, nothing is orphaned)
   , dLimit :: !Int64 -- ^ max_storage_bytes; <= 0 unlimited
   }
@@ -65,9 +66,9 @@ compactMinPages, compactGrowth :: Int
 compactMinPages = 16
 compactGrowth = 2
 
--- | An empty image: two meta slots and one catalog page.
+-- | An empty image: two meta slots and the catalog tree's one leaf (the database entry).
 freshDomain :: Domain
-freshDomain = Domain 3 0 1 IM.empty 0 False 0
+freshDomain = Domain 3 0 1 IM.empty False 0
 
 newPageModel :: IO PageModel
 newPageModel = newIORef M.empty
@@ -187,45 +188,136 @@ domainTrees ts = concat [tblRows t : [ixTree ix | ix <- sortIx (tblIndexes t), i
 domainGist :: M.Map Name Table -> Int
 domainGist ts = sum [gistPages ix | t <- M.elems ts, ix <- tblIndexes t, ixKind ix == 2]
 
--- | The live pages of a committed domain: every tree, every GiST R-tree, the catalog chain.
-livePages :: String -> Snapshot -> Int
-livePages d s = let ts = domainTables d s in sum (map treePages (domainTrees ts)) + domainGist ts + catalogPages d s
+-- | The live pages of a committed domain: every tree, every GiST R-tree, the catalog tree.
+livePages :: String -> Snapshot -> IO Int
+livePages d s = do
+  let ts = domainTables d s
+  cat <- catalogPages d s
+  pure (sum (map treePages (domainTrees ts)) + domainGist ts + cat)
 
 -- Catalog ----------------------------------------------------------------------------------------
 
--- | The catalog chain's page count (format.md "Catalog"): entries packed into chain pages, an entry
--- larger than a page spanning several. Entry sizes follow the catalog record layout.
-catalogPages :: String -> Snapshot -> Int
-catalogPages d s =
+-- | A catalog entry's key (format.md "Catalog", v56): group, name, and the statistics suffix.
+-- Ordered as the tree orders them (a name's code points order as its UTF-8 bytes do).
+data CatKey = CatKey !Int Name [Int]
+  deriving (Eq, Ord)
+
+-- | One catalog entry as this model sees it: its key, its estimated record bytes (the key plus the
+-- body), a textual fingerprint and the identities of the objects it records. An entry changed when
+-- its fingerprint or any identity differs from the committed one.
+data CatRec = CatRec {crKey :: CatKey, crBody :: Int, crText :: String, crIds :: [SN]}
+
+-- | The catalog entries of a domain, in key order. Body sizes follow the entry layouts of
+-- format.md (estimated where a field's length is not tracked, e.g. a CHECK's text).
+catalogEntries :: String -> Snapshot -> IO [CatRec]
+catalogEntries d s = do
   let ts = M.elems (domainTables d s)
       main = d == "main"
-      entries =
-        (if main then [1 + str n + 64 | n <- M.keys (snTypes s)] else [])
-          ++ map tableEntry ts
-          ++ (if main then [1 + str (vName' n) + str (show (length n)) + 64 | n <- M.keys (snViews s)] else [])
-          ++ (if main then [1 + str n + 8 * 6 + 4 | n <- M.keys (snSequences s)] else [])
-          ++ concat [[1 + str (tblName t) + 2 + 40 | _ <- M.elems (tblStats t)] | t <- ts]
-      cap = fromIntegral (chainCapacity pageSize)
-   in layout cap entries
+      base t = maybe (tblName t) snd (splitAttachKey (tblName t))
+      str x = 2 + length x
+  types <- if main then forM (M.toList (snTypes s)) (\(n, ty) -> CatRec (CatKey 1 n []) 64 "" . pure <$> nameOf ty) else pure []
+  seqs <- if main then forM (M.toList (snSequences s)) (\(n, q) -> CatRec (CatKey 2 n []) (8 * 6 + 1 + 4) "" . pure <$> nameOf q) else pure []
+  defs <- forM ts $ \t -> do
+    let body =
+          2
+            + sum [str (colName c) + 2 + 4 + maybe 0 (const 16) (colDefault c) + (if colCollation c /= "C" then str (colCollation c) else 0) | c <- tblColumns t]
+            + 2 + 2 * length (tblPrimaryKey t)
+            + 2 + sum [str (chkName c) + length (chkText c) + 3 | c <- tblChecks t]
+            + 2 + sum [str (ixName ix) + 2 + 2 * length (ixKeys ix) + 1 + 1 | ix <- tblIndexes t]
+            + 2 + sum [str (fkName f) + 2 + 2 * length (fkLocal f) + str (fkParent f) + 2 + 2 * length (fkReferenced f) + 1 | f <- tblForeignKeys t]
+            + 2
+        text =
+          show [(colName c, show (colType c), colCollation c, isJustDefault c) | c <- tblColumns t]
+            ++ show (tblPrimaryKey t, map chkName (tblChecks t), [(ixName ix, length (ixKeys ix)) | ix <- tblIndexes t], map fkName (tblForeignKeys t))
+    pure (CatRec (CatKey 4 (base t) []) body text [])
+  states <- forM ts $ \t -> do
+    roots <- mapM treeId (tblRows t : map ixTree (tblIndexes t))
+    pure (CatRec (CatKey 5 (base t) []) (12 + 4 * length (tblIndexes t)) (show (tCount (tblRows t))) roots)
+  stats <- fmap concat . forM ts $ \t -> do
+    sid <- nameOf (tblStats t)
+    pure
+      [ CatRec (CatKey 6 (base t) [o, kind, item]) size "" [sid]
+      | (o, cs) <- M.toList (tblStats t)
+      , (kind, item, size) <-
+          (0, 0, 41 + maybe 0 (const 18) (csTerms cs))
+            : [(1, i, 7 + B.length k) | (i, (_, k, _)) <- zip [0 ..] (csMcv cs)]
+            ++ [(2, i, 3 + B.length k) | (i, (_, k)) <- zip [0 ..] (csHistogram cs)]
+            ++ [(3, i, 10 + B.length term) | (i, (term, _)) <- zip [0 ..] (maybe [] tsEntries (csTerms cs))]
+      ]
+  views <- if main then forM (M.toList (snViews s)) (\(n, v) -> CatRec (CatKey 7 n []) (2 + sum [str c + 1 | c <- map vcName (viewColumns v)] + 4 + length (viewDefinition v) + 2 + sum [3 + str dn + 2 | (_, dn) <- viewDeps v] + 2) "" . pure <$> nameOf v) else pure []
+  pure (CatRec (CatKey 0 "" []) 0 "" [] : types ++ seqs ++ sortOn crKey (defs ++ states) ++ stats ++ views)
   where
-    str x = 2 + length x
-    vName' = id
-    tableEntry t =
-      1 + str (baseName (tblName t)) + 2
-        + sum [str (colName c) + 2 + 4 + maybe 0 (const 16) (colDefault c) + (if colCollation c /= "C" then str (colCollation c) else 0) | c <- tblColumns t]
-        + 2 + 2 * length (tblPrimaryKey t)
-        + 2 + sum [str (chkName c) + 64 + 1 | c <- tblChecks t]
-        + 2 + sum [str (ixName ix) + 2 + 2 * length (ixKeys ix) + 1 + 1 + 4 | ix <- tblIndexes t]
-        + 2 + sum [str (fkName f) + 2 + 2 * length (fkLocal f) + str (fkParent f) + 2 + 2 * length (fkReferenced f) + 1 | f <- tblForeignKeys t]
-        + 2 + 4 + 8
-    baseName n = maybe n snd (splitAttachKey n)
-    layout cap es = go es (0 :: Int) (0 :: Int) (0 :: Int)
-      where
-        go [] pages _ items = pages + (if items > 0 || pages == 0 then 1 else 0)
-        go (e : rest) pages cur items
-          | e > cap = go rest (pages + (if items > 0 then 1 else 0) + (e + cap - 1) `div` cap) 0 0
-          | items > 0 && cur + e > cap = go rest (pages + 1) e 1
-          | otherwise = go rest pages (cur + e) (items + 1)
+    isJustDefault c = maybe False (const True) (colDefault c)
+    treeId tr = case tRoot tr of
+      Nothing -> nameOf ()
+      Just n -> nameOf n
+
+-- | The record bytes an entry stores in its leaf, and the overflow pages of a body past the record
+-- target (format.md "Large values", K = 1).
+catRecordSize :: CatRec -> (Int, Int)
+catRecordSize r =
+  let CatKey _ n sfx = crKey r
+      key = 1 + (if null n && null sfx then 0 else length n + 2) + (if null sfx then 0 else 5)
+      body = crBody r
+      target = (pageSize - 16 - 12 - 16) `div` 2
+      cap = fromIntegral (chainCapacity pageSize)
+   in if body > target then (key + 4 + 20, (body + cap - 1) `div` cap) else (key + 4 + body, 0)
+
+-- | Pack the entries into leaves in key order: each entry's leaf index, and the leaf count.
+catalogLeaves :: [CatRec] -> ([Int], Int)
+catalogLeaves rs = go rs 0 0 []
+  where
+    cap = pageSize - 16 - 8
+    go [] leaf _ acc = (reverse acc, leaf + 1)
+    go (r : rest) leaf cur acc =
+      let (sz, _) = catRecordSize r
+       in if cur > 0 && cur + sz > cap then go rest (leaf + 1) sz (leaf + 1 : acc) else go rest leaf (cur + sz) (leaf : acc)
+
+-- | The catalog tree's live pages: its leaves, one interior level per ~400 leaves above one leaf,
+-- and the overflow pages of out-of-line bodies.
+catalogPagesOf :: [CatRec] -> Int
+catalogPagesOf rs =
+  let (_, leaves) = catalogLeaves rs
+   in leaves + interiorsOver leaves + sum (map (snd . catRecordSize) rs)
+
+interiorsOver :: Int -> Int
+interiorsOver leaves
+  | leaves <= 1 = 0
+  | otherwise = let up = (leaves + 399) `div` 400 in up + interiorsOver up
+
+catalogPages :: String -> Snapshot -> IO Int
+catalogPages d s = catalogPagesOf <$> catalogEntries d s
+
+-- | A commit's catalog edit (format.md "Catalog", Commit): it puts every entry that is new or
+-- changed and deletes every committed key the new catalog lacks, writing each catalog leaf one of
+-- them lands in (a deleted key, the leaf its neighbour now holds) and the interiors above them,
+-- plus a changed out-of-line body's chain. Returns the pages written and whether the edits add an
+-- entry or lengthen a body (memory.md §8.3's repair-exemption clause, v56).
+catalogWritten :: String -> Snapshot -> Snapshot -> IO (Int, Bool)
+catalogWritten d old new = do
+  olds <- catalogEntries d old
+  news <- catalogEntries d new
+  let oldMap = M.fromList [(crKey r, r) | r <- olds]
+      newKeys = S.fromList (map crKey news)
+      (leafOf, leaves) = catalogLeaves news
+      changed r = case M.lookup (crKey r) oldMap of
+        Nothing -> True
+        Just o -> crText o /= crText r || crBody o /= crBody r || length (crIds o) /= length (crIds r) || not (and (zipWith eqSN (crIds o) (crIds r)))
+      dirtyPut = [(l, r) | (l, r) <- zip leafOf news, changed r]
+      -- a deleted key's leaf: the leaf of the last surviving key before it
+      keyed = zip (map crKey news) leafOf
+      deletedLeaves = [maybe 0 snd (lastBefore k keyed) | k <- M.keys oldMap, not (S.member k newKeys)]
+      dirtyLeaves = S.fromList (map fst dirtyPut ++ deletedLeaves)
+      chains = sum [snd (catRecordSize r) | (_, r) <- dirtyPut]
+      written = if S.null dirtyLeaves then 0 else S.size dirtyLeaves + (if leaves > 1 then levels leaves else 0) + chains
+      grows = or [maybe True (\o -> crBody r > crBody o) (M.lookup (crKey r) oldMap) | r <- news]
+  pure (written, grows)
+  where
+    eqSN (SN a) (SN b) = eqStableName a b
+    lastBefore k xs = case takeWhile ((< k) . fst) xs of
+      [] -> Nothing
+      ys -> Just (last ys)
+    levels n = if n <= 1 then 0 else 1 + levels ((n + 399) `div` 400)
 
 -- The commit --------------------------------------------------------------------------------------
 
@@ -234,7 +326,6 @@ data Plan = Plan
   , plState :: Domain -- ^ after any forced compaction
   , plHw :: Int
   , plFree :: Int
-  , plCat :: Int
   , plNames :: [SN]
   }
 
@@ -259,7 +350,7 @@ commitPages ref old new = do
         adopted <- forM [p | Right p <- plans] $ \p -> do
           let st = plState p
               seen1 = foldl insertSN (dSeen st) (plNames p)
-              st1 = st {dHw = plHw p, dFree = plFree p, dLastCat = plCat p, dCommitted = True, dSeen = seen1}
+              st1 = st {dHw = plHw p, dFree = plFree p, dCommitted = True, dSeen = seen1}
           st2 <- maybeCompact (plDomain p) new st1
           pure (plDomain p, st2)
         modifyIORef' ref (\m -> foldl (\acc (d, st) -> M.insert d st acc) m adopted)
@@ -270,9 +361,10 @@ planOne old new (model, acc)
   | otherwise = \d -> do
       let st0 = M.findWithDefault freshDomain d model
           ts = domainTables d new
-          cat = catalogPages d new
           stagesRows = sum [tblStaged t | t <- M.elems ts] /= 0
       counted <- mapM (dirtyTree (dSeen st0)) (domainTrees ts)
+      (cat, catGrows) <- catalogWritten d old new
+      liveOld <- livePages d old
       let needed = sum (map fst counted) + domainGist ts + cat
           names = concatMap snd counted
           planWith st = let took = min (dFree st) needed in (dHw st + needed - took, dFree st - took)
@@ -280,21 +372,23 @@ planOne old new (model, acc)
           (hw1, free1) = planWith st0
       tracePages ("PAGES plan " ++ d ++ " hw " ++ show (dHw st0) ++ " free " ++ show (dFree st0) ++ " -> hw " ++ show hw1 ++ " freeRem " ++ show free1 ++ " written " ++ show needed ++ " cat " ++ show cat ++ " limit " ++ show (dLimit st0))
       if fits st0 hw1
-        then pure (model, acc ++ [Right (Plan d st0 hw1 free1 cat names)])
+        then pure (model, acc ++ [Right (Plan d st0 hw1 free1 names)])
         else do
           -- a forced compaction of the committed snapshot, then a re-plan
           let st1 =
                 if dCommitted st0
                   then
-                    let live = livePages d old
+                    let live = liveOld
                         free = dHw st0 - firstBody - live
                      in if free > dFree st0 then st0 {dFree = free, dLiveAt = live} else st0
                   else st0
               (hw2, free2) = planWith st1
               model' = M.insert d st1 model
-          tracePages ("PAGES forced reached " ++ show (livePages d old) ++ " free " ++ show (dFree st1) ++ " (had " ++ show (dFree st0) ++ ")")
-          if fits st1 hw2 || (not stagesRows && cat <= dLastCat st1)
-            then pure (model', acc ++ [Right (Plan d st1 hw2 free2 cat names)])
+          tracePages ("PAGES forced reached " ++ show liveOld ++ " free " ++ show (dFree st1) ++ " (had " ++ show (dFree st0) ++ ")")
+          -- the repair exemption: no staged record version, and (v56) catalog edits that add no
+          -- entry and lengthen no body
+          if fits st1 hw2 || (not stagesRows && not catGrows)
+            then pure (model', acc ++ [Right (Plan d st1 hw2 free2 names)])
             else pure (model', acc ++ [Left d])
   where
     isLeft' (Left _) = True
@@ -309,7 +403,7 @@ maybeCompact d s st = do
   if unlisted > compactMinPages && unlisted > compactGrowth * dLiveAt st
     then do
       let ts = domainTables d s
-          live = livePages d s
+      live <- livePages d s
       names <- concat <$> mapM treeNames (domainTrees ts)
       tracePages ("PAGES compact reached " ++ show live ++ " free " ++ show (dHw st - firstBody - live) ++ " hw " ++ show (dHw st))
       pure st {dFree = dHw st - firstBody - live, dLiveAt = live, dSeen = foldl insertSN IM.empty names}
