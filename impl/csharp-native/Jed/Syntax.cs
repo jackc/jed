@@ -196,10 +196,24 @@ internal sealed partial class Parser
         if (Eat("("))
         {
             nesting++; Depth(nesting);
-            if (Is("select") || Is("values") || Is("with")) left = Node("subquery", "") with { Query = Select() };
+            if (Is("select") || Is("values") || Is("with"))
+            {
+                // The subquery's token text is its structural identity: two written
+                // copies of one subquery match (cost.md "Subqueries"), two different
+                // subqueries never do.
+                var previous = capturedTokens; var capture = new List<Token>(); capturedTokens = capture;
+                SelectSyntax query;
+                try
+                {
+                    query = Select();
+                    if (Is("union") || Is("except") || Is("intersect")) query = QueryTail(SetQueryTail(query, 0));
+                }
+                finally { capturedTokens = previous; previous?.AddRange(capture); }
+                left = Node("subquery", "query:" + string.Join("\u0001", capture.Select(item => (int)item.Kind + ":" + item.Text))) with { Query = query };
+            }
             else left = Expr();
             if (left.Op == "subquery" && (Is("union") || Is("except") || Is("intersect")))
-                left = left with { Query = QueryTail(SetQueryTail(left.Query!, 0)) };
+                left = left with { Text = "", Query = QueryTail(SetQueryTail(left.Query!, 0)) };
             fieldBase = true;
             if (Eat(","))
             {

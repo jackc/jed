@@ -49,7 +49,9 @@ internal sealed partial class Parser
             expanded = expanded.SelectMany(prefix => term.Select(suffix => prefix.Concat(suffix).ToArray())).ToList();
         } while (Eat(","));
         var keys = new List<Expression>();
-        static bool Same(Expression a, Expression b) => a.Op == b.Op && a.Text == b.Text && a.Args.Length == b.Args.Length && a.Args.Zip(b.Args).All(pair => Same(pair.First, pair.Second));
+        // Two written subqueries are two subqueries (cost.md "Subqueries"): never one key.
+        static bool Same(Expression a, Expression b) => ReferenceEquals(a, b) || a.Op == b.Op && a.Text == b.Text && a.Query is null && b.Query is null &&
+            a.Args.Length == b.Args.Length && a.Args.Zip(b.Args).All(pair => Same(pair.First, pair.Second));
         var sets = expanded.Select(group => group.Select(expression =>
         {
             var slot = keys.FindIndex(key => Same(key, expression));

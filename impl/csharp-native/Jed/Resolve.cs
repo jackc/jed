@@ -112,7 +112,9 @@ if (item.Alias is not null) throw Errors.Syntax("star expansion cannot have an a
         foreach (var field in type.Fields) RequireOrderable(field.Type);
     }
     internal static bool Equivalent(Resolved left, Resolved right) => left.Op == right.Op && left.Type == right.Type &&
-        left.Slot == right.Slot && left.Outer == right.Outer && left.Collation == right.Collation && ReferenceEquals(left.Subquery, right.Subquery) && left.Text == right.Text && (left.Op != "constant" || left.Constant.ToString() == right.Constant.ToString()) &&
+        left.Slot == right.Slot && left.Outer == right.Outer && left.Collation == right.Collation &&
+        (ReferenceEquals(left.Subquery, right.Subquery) || left.Op == "initplan" && left.Text.Length != 0 && left.Subquery is { IsCorrelated: false } && right.Subquery is { IsCorrelated: false }) &&
+        left.Text == right.Text && (left.Op != "constant" || left.Constant.ToString() == right.Constant.ToString()) &&
         left.Args.Length == right.Args.Length && left.Args.Zip(right.Args).All(pair => Equivalent(pair.First, pair.Second));
 
     internal static Expression Bind(Expression expression, BoundColumn[] columns)

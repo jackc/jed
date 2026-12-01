@@ -82,7 +82,8 @@ internal static class SubqueryExecution
             if (expression.Op != "exists" && source.Columns.Length != arity) throw Errors.Syntax("subquery column count does not match operand");
             var mode = expression.Op == "exists" ? "exists" : expression.Op == "subquery_set" ? "set" : "scalar";
             var cell = new SubqueryCell(source, mode, frame, referenced.ToArray(), meter, rowValued); cells.Add(cell);
-            return expression with { Op = "initplan", Binding = new(cell.IsCorrelated ? "correlated" : "initplan", mode == "exists" ? SqlType.Boolean : cell.RowType, default, [], Subquery: cell,
+            return expression with { Op = "initplan", Binding = new(cell.IsCorrelated ? "correlated" : "initplan", mode == "exists" ? SqlType.Boolean : cell.RowType, default, [],
+                Text: expression.Text.StartsWith("query:", StringComparison.Ordinal) ? expression.Text : "", Subquery: cell,
                 Collation: mode != "exists" && !rowValued && source.Columns.Length == 1 ? source.Columns[0].Collation?.Implicit() : null), Query = null };
         }
         if (expression.Args.Length == 2 && expression.Args[0].Op == "row" && expression.Args[1].Query is not null &&
@@ -105,7 +106,23 @@ internal static class SubqueryExecution
         Catalog catalog, Meter meter, CancellationToken cancellationToken, QueryScope? scope, List<SubqueryCell> cells)
     {
         Expression BindExpression(Expression expression) => Bind(expression, frame, database, snapshot, pending, catalog, meter, cancellationToken, scope, cells);
-        Expression BindOrder(Expression expression)
+        // Every clause's uncorrelated subqueries fold once at plan setup, an ORDER BY
+        // key's included, initialized in cost.md "Subqueries"'s order: WHERE, HAVING,
+        // GROUP BY keys, window keys, the select list (aggregates and window calls),
+        // DISTINCT ON and ORDER BY keys.
+        var filter = query.Filter is null ? null : BindExpression(query.Filter);
+        var having = query.Having is null ? null : BindExpression(query.Having);
+        var groupBy = query.GroupBy?.Select(BindExpression).ToArray();
+        var windows = query.Windows?.ToDictionary(pair => pair.Key, pair => pair.Value with
+        {
+            Partition = pair.Value.Partition.Select(BindExpression).ToArray(),
+            Order = pair.Value.Order.Select(key => key with { Expression = BindExpression(key.Expression) }).ToArray()
+        }, StringComparer.Ordinal);
+        var items = query.Items.Select(item => item with { Expression = BindExpression(item.Expression) }).ToArray();
+        var distinctOn = query.DistinctOn?.Select(BindExpression).ToArray();
+        // A VALUES body's ORDER BY is outside the plan-setup fold: its scalar
+        // subquery still runs per row, as in the supported cores.
+        Expression BindValuesOrder(Expression expression)
         {
             Resolved PerRow(Resolved value)
             {
@@ -120,20 +137,8 @@ internal static class SubqueryExecution
             Expression Visit(Expression node) => node with { Binding = node.Binding is null ? null : PerRow(node.Binding), Args = node.Args.Select(Visit).ToArray() };
             return Visit(BindExpression(expression));
         }
-        return query with
-        {
-            DistinctOn = query.DistinctOn?.Select(BindExpression).ToArray(),
-            Items = query.Items.Select(item => item with { Expression = BindExpression(item.Expression) }).ToArray(),
-            Windows = query.Windows?.ToDictionary(pair => pair.Key, pair => pair.Value with
-            {
-                Partition = pair.Value.Partition.Select(BindExpression).ToArray(),
-                Order = pair.Value.Order.Select(key => key with { Expression = BindExpression(key.Expression) }).ToArray()
-            }, StringComparer.Ordinal),
-
-            Filter = query.Filter is null ? null : BindExpression(query.Filter),
-            Order = query.Order?.Select(order => order with { Expression = BindOrder(order.Expression) }).ToArray(),
-            GroupBy = query.GroupBy?.Select(BindExpression).ToArray(), Having = query.Having is null ? null : BindExpression(query.Having)
-        };
+        var order = query.Order?.Select(key => key with { Expression = query.ValuesQuery ? BindValuesOrder(key.Expression) : BindExpression(key.Expression) }).ToArray();
+        return query with { DistinctOn = distinctOn, Items = items, Windows = windows, Filter = filter, Order = order, GroupBy = groupBy, Having = having };
     }
     internal static async IAsyncEnumerable<SqlValue[]> Initialized(Func<ValueTask> initialize, IAsyncEnumerable<SqlValue[]> source,
         [EnumeratorCancellation] CancellationToken cancellationToken)

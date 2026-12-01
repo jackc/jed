@@ -448,6 +448,16 @@ var columns = left.Columns.Select((column, index) => column with { Type = Resolv
             plan = Resolve.Select(query, input.Columns.Concat(scope?.OuterColumns ?? []).ToArray());
             preparedInput = input;
         }
+        // A select-list or HAVING expression matching a GROUP BY key, or a DISTINCT ON key
+        // matching an ORDER BY key, reads the first copy (cost.md "Subqueries"): the
+        // matched copy's uncorrelated subquery never runs.
+        if (subqueries.Any(cell => !cell.IsCorrelated) && plan.Windows?.Plans.Any(window => window.Frame is not null) != true)
+        {
+            var reachable = new HashSet<SubqueryCell>(ReferenceEqualityComparer.Instance);
+            void Reach(Resolved node) { if (node.Subquery is { } cell) reachable.Add(cell); foreach (var argument in node.Args) Reach(argument); }
+            _ = PlanTransform.Map(plan, expression => { Reach(expression); return expression; });
+            subqueries.RemoveAll(cell => !cell.IsCorrelated && !reachable.Contains(cell));
+        }
         if (derived) foreach (var subquery in subqueries) subquery.DeferMembership();
         if (derived && query.ValuesQuery && query.Order is not { Length: > 0 } && query.Limit is null && query.Offset == 0) plan = plan with { ChargeRows = false };
 
