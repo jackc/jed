@@ -1,7 +1,8 @@
 # Parity update (2026-12-01)
 
 The maintainer requested this refresh against supported-core source revision
-`6b2ffb613` (format v56). The previous semantic baseline was `3e5962f9a` (format
+`cc38ecbc0` (format v56). The work started at `6b2ffb613` and was rebased onto
+`cc38ecbc0`, which adds the `index_fetch` cost unit. The previous semantic baseline was `3e5962f9a` (format
 v53, recorded by the [November 13 report](PARITY_UPDATE_2026-11-13.md)); that report
 and the historical performance measurements remain unchanged. Ruby remains an
 opt-in experiment, outside the Rust/Go/TypeScript differential set and automatic
@@ -49,6 +50,12 @@ SQL:
   each produced row before guarding its output expressions, as the eager row path
   does. This fixes a disk-only `max_cost` boundary in
   `aggregates/lane_key_having.test` that failed at the baseline too.
+- `index_fetch` (cost.md §3, weight 32, generated from `spec/cost/schedule.toml`):
+  charged with the `page_read` of every table row point-fetched after a secondary
+  B-tree, GIN or GiST hit (eager and interval gathers, the ordered index walk, keyed
+  FK child gathers) and counted by the estimator for every index-fetching
+  candidate, including the GIN statistics estimate. A boolean `FALSE` GIN query
+  element is no longer dropped; `'{f}'` containment had fallen back to a full scan.
 - A plan-time fold uses a private meter: it reaches neither a cursor session's
   lifetime account nor a host batch's capture. Host tests that relied on a constant
   `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
@@ -63,13 +70,17 @@ The inventory is 779 SQL files, 123 database fixtures, 78 opt-in host-test files
 32 process scenarios. Verification uses interpreter Ruby 4.0.7 on Linux; the corpus
 runs were split by suite across parallel workers.
 
-| Audit | Before (unchanged core) | After |
+| Audit | Before (unchanged core, `6b2ffb613` corpus) | After (`cc38ecbc0` corpus) |
 |---|---:|---:|
-| Memory SQL/concurrency corpus | 21,786 / 22,171 (25 files failed whole) | 22,378 / 22,378 |
-| Plaintext disk corpus | 19,653 / 20,037 | 20,138 / 20,138 |
-| Encrypted disk corpus | 19,844 / 20,002 | 20,103 / 20,103 |
+| Memory SQL/concurrency corpus | 21,786 / 22,171 (25 files failed whole) | 22,564 / 22,564 |
+| Plaintext disk corpus | 19,653 / 20,037 | 20,311 / 20,311 |
+| Encrypted disk corpus | 19,844 / 20,002 | 20,276 / 20,276 |
 | Host/storage test files | — | 78 / 78 |
-| Ruby/Go/Rust process pairings | — | 288 / 288 |
+| Ruby/Go/Rust process pairings (160 with Ruby) | — | 288 / 288 |
+
+Against the `cc38ecbc0` corpus before `index_fetch` was implemented, the memory corpus
+passed 22,079 / 22,564; the 485 failures were the re-pinned costs and the
+index-path choices the new unit changes.
 
 Before the refresh, every failing record and file was a new or changed corpus
 entry or a v56 fixture the v53 reader rejected; the one exception is the disk-only
@@ -86,8 +97,8 @@ three SQL histories of 259, 412 and 920 statements through the Go and Ruby proce
 actors and finds the files page-for-page identical, covering multi-level catalogs,
 drops, migration of the top page, table and catalog deferral and reclamation.
 `synchronous = off` is left out because its flush batching depends on wall-clock
-time. The process corpus ran once on the storage refresh, before the SQL-layer
-changes, with the actors built offline from cached dependencies.
+time. The process corpus ran on the final source, with the Go and Rust actors rebuilt
+at `cc38ecbc0` offline from cached dependencies.
 
 No dependency was added, the PostgreSQL oracle was not rerun, and no benchmark or
 performance claim is made; benchmark evidence remains historical.
