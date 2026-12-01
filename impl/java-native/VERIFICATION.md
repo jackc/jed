@@ -14,15 +14,18 @@ The pin then moved to `cc38ecbc0a754477f5c62777b5366dd8964d1069`, which adds the
 | Encrypted file | 613 passed, 76 failed, 90 inapplicable; 17,967 records | 689 passed, 0 failed, 90 inapplicable; 20,276 records, independent Go cost/EXPLAIN assertions |
 
 The stable acceptance task passes **all 14 of 14 gates** on source
-`989cf6df295493da2dbd50d6b9f371d6254149498b00d4cdf6bb9e60fa1d194c` (report in
+`d1113bfda729321ac34fc6e3828882819537d03c5c94c71635d8b9189c6525cb`, which includes the
+LIMIT-cap and conjunct-order alignment of [PROGRESS.md](PROGRESS.md) (an earlier source,
+`989cf6df…`, passed the same 14 gates before it; report in
 [evidence/refresh-2026-12-01/acceptance-cc38ecbc0.json](evidence/refresh-2026-12-01/acceptance-cc38ecbc0.json)):
 the three SQL inventories above, the host suite, threaded stress (16,000 checks), 32
 scenarios × 16 Java/Go/Rust/TypeScript pairings (512 passed), 20 saved traces (exact)
 and 66 generated (57 exact, 9 intrinsic), and the review SQL and four review traces.
 `java-native:codegen --check` passes. The last failure to close was
 `query/order_by_index_key_order.test:235`, a tie-break between the index-ordered walk
-and an eager bound plus top-k sort; [PROGRESS.md](PROGRESS.md) records it and the
-estimator spec gap behind it. The JDK 28 variants were not rerun at `cc38ecbc0`.
+and an eager bound plus top-k sort; [PROGRESS.md](PROGRESS.md) records it, the estimator
+spec gap behind it, and the Go-peer probes (43 runtime costs, 21 EXPLAINs) that the
+final source matches exactly. The JDK 28 variants were not rerun at `cc38ecbc0`.
 The table below is the earlier acceptance at `6b2ffb613`.
 
 ### At `6b2ffb613`

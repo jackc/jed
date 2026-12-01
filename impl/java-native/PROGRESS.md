@@ -88,8 +88,22 @@ but does not spell out the cap for a *bounded* index-ordered walk under a residu
 the other cores take the least input count, within the bound's estimated rows, whose
 filter-selectivity estimate reaches `OFFSET + LIMIT` (so the cap applies only when that
 estimate over the bound's rows reaches it), and they consider candidates in (kind, index
-name) order with a later candidate required to be strictly cheaper. The Java walk keeps
-its table-wide cap, which agrees on every corpus case, and now applies the tie rule.
+name) order with a later candidate required to be strictly cheaper. Java now computes
+the cap exactly that way, for the bounded index-ordered walk, the LIMIT-pulled secondary
+candidate and EXPLAIN (its earlier table-wide search capped by the bound agreed only
+while the estimate is monotone), and applies the tie rule.
+
+Probing the cap against the pinned Go peer found two more pre-existing divergences, both
+now fixed. EXPLAIN of a LIMIT-pulled storage-order scan described the secondary index the
+executor had rejected, not the capped scan it ran. And planner.md §3.0 sorts the
+*resolved* AND chain, in which a positive `BETWEEN` is two comparisons (grammar.md §21's
+desugar), while Java sorted the `BETWEEN` as one three-node conjunct, so
+`a BETWEEN 5 AND 9 AND b = 3` ran `b = 3` first and cost less than in the other cores;
+the LIMIT cap also folds the filter's selectivities in that §3.0 order. That `BETWEEN`
+counts as two conjuncts in the sort is likewise only implicit in the spec. After the fixes
+43 runtime-cost probes and 21 EXPLAIN probes (bounds whose filtered estimate does and does
+not reach the target, `LIMIT`/`OFFSET` variants, `BETWEEN` in reordered chains) equal Go's
+exactly, and the stable acceptance passes again (source `d1113bfd…`).
 
 ## Completed frozen experiment
 

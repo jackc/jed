@@ -8,19 +8,19 @@
     "platform": "linux-x64",
     "supplemental_corpus": []
   },
-  "source_sha256": "989cf6df295493da2dbd50d6b9f371d6254149498b00d4cdf6bb9e60fa1d194c",
+  "source_sha256": "d1113bfda729321ac34fc6e3828882819537d03c5c94c71635d8b9189c6525cb",
   "actors": {
     "stable": {
-      "path": "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+      "path": "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
       "identity": {
-        "source_sha256": "989cf6df295493da2dbd50d6b9f371d6254149498b00d4cdf6bb9e60fa1d194c",
+        "source_sha256": "d1113bfda729321ac34fc6e3828882819537d03c5c94c71635d8b9189c6525cb",
         "source_snapshot": "sources",
         "variant": "stable",
         "runtime": "openjdk 25.0.5 2026-10-20 LTS\nOpenJDK Runtime Environment Temurin-25.0.5+8 (build 25.0.5+8-LTS)\nOpenJDK 64-Bit Server VM Temurin-25.0.5+8 (build 25.0.5+8-LTS, mixed mode, sharing)",
         "release": 25,
         "preview": false,
         "dependency_sha256": "2af190b300cbb0b35e248ccf5f4a06b6072030aeb3da7a98ec73abe5b4cb371f",
-        "jar_sha256": "5dda3408bff182403786abbd9e2c92b4089d1ecbf29c20b6beba3d1ba951c83d"
+        "jar_sha256": "98948363013781a16b90a28ec6b457c6e22d5b75ab92ee11e1d8b980a719b2ee"
       }
     }
   },
@@ -30,7 +30,7 @@
       "check": "host",
       "pass": true,
       "exit_status": 0,
-      "seconds": 5.428244730923325,
+      "seconds": 5.72858816687949,
       "command": [
         "mise",
         "run",
@@ -38,17 +38,17 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd"
       ],
       "log": "stable-host.log",
-      "log_sha256": "1462ac74d2abd462d58763d4321e812df7858805bf5f52df8d80a1fceac47b97"
+      "log_sha256": "932417774c0c912af80a1c405fb4864cd4b9740674bbcc831f99a567a4708a13"
     },
     {
       "variant": "stable",
       "check": "memory",
       "pass": true,
       "exit_status": 0,
-      "seconds": 97.06418115319684,
+      "seconds": 98.38520274986513,
       "command": [
         "mise",
         "run",
@@ -56,18 +56,18 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--all"
       ],
       "log": "stable-memory.log",
-      "log_sha256": "b94e8ae8206e50cb59ab1a9745745c9960af0871721795fdf1ca7e484460a8cd"
+      "log_sha256": "5c6a51a4c8a45e14ed8edb93af88b416f585451a1ed27375fc6fc72bb2f97171"
     },
     {
       "variant": "stable",
       "check": "plain",
       "pass": true,
       "exit_status": 0,
-      "seconds": 99.88757129292935,
+      "seconds": 100.40673418506049,
       "command": [
         "mise",
         "run",
@@ -75,19 +75,19 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--all",
         "--disk"
       ],
       "log": "stable-plain.log",
-      "log_sha256": "302b21af1b982f7e780c906fb4bd17bb9c4b3363a24c72f79835bc7ef70369f6"
+      "log_sha256": "ef9b38ffa920dd92310e0fa527267f53abbafa85058427b3c83f83de827c1106"
     },
     {
       "variant": "stable",
       "check": "encrypted",
       "pass": true,
       "exit_status": 0,
-      "seconds": 102.09898095298558,
+      "seconds": 102.64719158713706,
       "command": [
         "mise",
         "run",
@@ -95,19 +95,19 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--all",
         "--encrypted"
       ],
       "log": "stable-encrypted.log",
-      "log_sha256": "b926223e006bf80607a6db13bcadf2a760330e3353e3cc8aecffb4931f1926f4"
+      "log_sha256": "0714e6105d84dfcf9dc238a87de88494e5870cfcd5ad0df20d79d0a9517cb427"
     },
     {
       "variant": "stable",
       "check": "stress",
       "pass": true,
       "exit_status": 0,
-      "seconds": 7.240559611003846,
+      "seconds": 3.8218697318807244,
       "command": [
         "mise",
         "run",
@@ -115,17 +115,17 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd"
       ],
       "log": "stable-stress.log",
-      "log_sha256": "17ee26d3b6d60ac7cd0b976070ed07ca16e7c889bb4db66afbda5909dad04105"
+      "log_sha256": "97039b841b6c636f236e0f6ead4d2022ffeee0e1ecf1c7bf18cf47ce1730dcf5"
     },
     {
       "variant": "stable",
       "check": "process",
       "pass": true,
       "exit_status": 0,
-      "seconds": 72.31920472998172,
+      "seconds": 73.73238768707961,
       "command": [
         "mise",
         "run",
@@ -133,21 +133,21 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--cores",
         "java-native,go,rust,node",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-process"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-process"
       ],
       "log": "stable-process.log",
-      "log_sha256": "1b88860be561821fe8667d9031dc2552b5da0c517ed99fa64f2966899a9b7fff"
+      "log_sha256": "e2fa5cc042829bd6213a5e7fe457e6700e0e175a028a51b1d0e0af71957d7cbc"
     },
     {
       "variant": "stable",
       "check": "saved",
       "pass": true,
       "exit_status": 0,
-      "seconds": 20.638642898062244,
+      "seconds": 15.939117868896574,
       "command": [
         "mise",
         "run",
@@ -155,20 +155,20 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--regress",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-saved"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-saved"
       ],
       "log": "stable-saved.log",
-      "log_sha256": "cec47b543eb1f441f227bc475dbd1dc2ea11e4efe927c43c90c5fa7acf06c77e"
+      "log_sha256": "53a48c0aed65fb328bd70ed4b9bd767280fff933ed404dc7c40e3f3574de4c04"
     },
     {
       "variant": "stable",
       "check": "seeded",
       "pass": true,
       "exit_status": 0,
-      "seconds": 100.68560434086248,
+      "seconds": 106.31017281394452,
       "command": [
         "mise",
         "run",
@@ -176,21 +176,21 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--seeds",
         "1..3",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-seeded"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-seeded"
       ],
       "log": "stable-seeded.log",
-      "log_sha256": "d2327b8adcea6246b48ec2f09903a6b79cf15dea6218311b34a6f8c9337d84e3"
+      "log_sha256": "72404f982c90aec8ee78a61d0c979f9a7bf750d2a6ed94e8ba689dc2bd9e803f"
     },
     {
       "variant": "stable",
       "check": "review",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.3730645920149982,
+      "seconds": 0.3782486158888787,
       "command": [
         "mise",
         "run",
@@ -198,19 +198,19 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--files",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/planner.test"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/planner.test"
       ],
       "log": "stable-review.log",
-      "log_sha256": "58e271a30fc9343dd971283036136009392e4b1191a2be19e9c1fb7e30581b8a"
+      "log_sha256": "aff263cd0989df951824e9fab676f7bd727b1ead00b64fceb7e2331fd3692755"
     },
     {
       "variant": "stable",
       "check": "review-plain",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.4413907998241484,
+      "seconds": 0.44112240988761187,
       "command": [
         "mise",
         "run",
@@ -218,20 +218,20 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--disk",
         "--files",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/planner.test"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/planner.test"
       ],
       "log": "stable-review-plain.log",
-      "log_sha256": "0d3a2648c9f7174c03840d0cd95157622a9faa05e3b7858eb43bc5418584388a"
+      "log_sha256": "8930ee3547840814aa7e177bf79a1ac1cbba878bf676a0eeb6c65235f104a3f8"
     },
     {
       "variant": "stable",
       "check": "review-analyze-empty-relaxed",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.4316730201244354,
+      "seconds": 0.5042219939641654,
       "command": [
         "mise",
         "run",
@@ -239,22 +239,22 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--file",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/analyze-empty-relaxed.sim",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/analyze-empty-relaxed.sim",
         "--peer",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-review-analyze-empty-relaxed"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-review-analyze-empty-relaxed"
       ],
       "log": "stable-review-analyze-empty-relaxed.log",
-      "log_sha256": "9149fcc6132af9297168543e77e5e628fc35d901ec64499adc21df390a594da6"
+      "log_sha256": "d51d4adcfe1975cb7892251e1177b5a6f6c3c6c946a67f5d4f9ba76d9ec829ac"
     },
     {
       "variant": "stable",
       "check": "review-analyze-empty",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.40968890488147736,
+      "seconds": 0.3687382829375565,
       "command": [
         "mise",
         "run",
@@ -262,22 +262,22 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--file",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/analyze-empty.sim",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/analyze-empty.sim",
         "--peer",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-review-analyze-empty"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-review-analyze-empty"
       ],
       "log": "stable-review-analyze-empty.log",
-      "log_sha256": "bde5f8ad8b51cbc177134c86f95c88fe925aaf4a1b1419e2b3e3267313753d58"
+      "log_sha256": "238f41c7448525fff6d8940fbd49f34359e274ad88f4e0bac148438c4adf569f"
     },
     {
       "variant": "stable",
       "check": "review-index-maintenance",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.9492925640661269,
+      "seconds": 1.0230185990221798,
       "command": [
         "mise",
         "run",
@@ -285,22 +285,22 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--file",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/index-maintenance.sim",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/index-maintenance.sim",
         "--peer",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-review-index-maintenance"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-review-index-maintenance"
       ],
       "log": "stable-review-index-maintenance.log",
-      "log_sha256": "58661bb1d292c25704943836c55922b420a8c4d1c2ea570f34d27e7534f27084"
+      "log_sha256": "5a1c22d36edc8c4636cdcdb07cd0701d48390043e3b1a3eab28c2a809fb96bd3"
     },
     {
       "variant": "stable",
       "check": "review-repeated-analyze",
       "pass": true,
       "exit_status": 0,
-      "seconds": 0.35074699902907014,
+      "seconds": 0.3833766689058393,
       "command": [
         "mise",
         "run",
@@ -308,15 +308,15 @@
         "--variant",
         "stable",
         "--actor",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2393484-m6plsb",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/actors/stable-20261201-2554288-4t9sqd",
         "--file",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/source/impl/java-native/src/test/resources/review/repeated-analyze.sim",
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/source/impl/java-native/src/test/resources/review/repeated-analyze.sim",
         "--peer",
         "--evidence-dir",
-        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38/stable-review-repeated-analyze"
+        "/home/jack/dev/jed/.claude/worktrees/agent-a92bafc25dc1ede73/.dev/java-native/acceptance-refresh-cc38b/stable-review-repeated-analyze"
       ],
       "log": "stable-review-repeated-analyze.log",
-      "log_sha256": "58ab4269d1772d7528bf65535244aa990aede31c19cf63b828ea59206d006596"
+      "log_sha256": "f820089f1fe261f10ebcb1cfb30bf781e9d730a7f5762d1da61b5ebc65777b5b"
     }
   ],
   "expected_checks": 14,
