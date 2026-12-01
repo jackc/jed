@@ -96,8 +96,12 @@ final class TableLeafCodec implements LeafCodec {
         List<PersistentTree.Entry> committed = new ArrayList<>(entries.size());
         for (var entry : entries) {
             StoredRow row = StoredRow.of(entry, types);
-            // A chain allocated by this commit's serialization is not in the staged cell.
-            for (StoredRow.Cell cell : row.cells) if (cell.external() && cell.firstPage == 0) return null;
+            // As the other cores do (Go storage.go demoteCleanLeaves): a root whose rows still hold a
+            // reference to an existing overflow chain is re-read from the page just written, so every
+            // external value, including one this commit wrote, becomes a reference that a later
+            // rewrite keeps. A root of resident values stays resident, and a later rewrite of its leaf
+            // writes each of them to a fresh chain.
+            for (StoredRow.Cell cell : row.cells) if (cell.external() && cell.firstPage != 0) return null;
             committed.add(new PersistentTree.Entry(entry.key(), new StoredRow(row.cells)));
         }
         return committed;

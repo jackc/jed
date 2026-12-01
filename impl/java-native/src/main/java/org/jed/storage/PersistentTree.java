@@ -151,8 +151,7 @@ public final class PersistentTree {
             Node resident = before.root.dirty != null && before.root.dirty.leaf() ? before.root.dirty : before.root.residentRootLeaf;
             if (resident != null) {
                 List<Entry> rows = codec.committedRecords(resident.rows);
-                // A value the commit just moved to an overflow chain is known only from the written
-                // leaf; keeping the staged cell would make a later rewrite allocate a second chain.
+                // The codec asks for the written leaf when the rows reference existing chains.
                 if (rows == null) { Pager.Page page = pager.readBody(root.page, root.tag); rows = codec.decode(page.buffer().slice(16, capacity), (int) page.header().count()); }
                 root.residentRootLeaf = new Node(rows);
             }
