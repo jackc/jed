@@ -1,0 +1,63 @@
+# EXPLAIN of BETWEEN in the conjunct order (spec/design/planner.md §3.0, grammar.md §21): a positive
+# BETWEEN is two conjuncts, `x >= lo` and `x <= hi`, each weighed on its own, so EXPLAIN (VERBOSE)
+# shows them in the sorted filter chain. The executed costs are in between_conjunct_order.test.
+# EXPLAIN is jed-owned output (cross-core checked, not oracle-comparable).
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_key_order, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.set_returning, query.explain, maintenance.analyze, expr.between, types.i32, types.text
+
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, a i32, b i32, pad text)
+
+# 600 rows: a in 0..49 (NULL every 97th row), b in 0..12 (NULL every 31st row).
+statement ok
+INSERT INTO o SELECT i, CASE WHEN i % 97 = 0 THEN NULL ELSE i % 50 END, CASE WHEN i % 31 = 0 THEN NULL ELSE i % 13 END, 'p' FROM generate_series(1, 600) AS i
+
+statement ok
+CREATE INDEX o_a_desc ON o (a DESC)
+
+statement ok
+CREATE INDEX o_ab ON o (a NULLS FIRST, b DESC)
+
+# Filler rows (negative ids, a = 25, NULL b) outside every predicate below, so the index bounds'
+# fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO o SELECT -i, 25, NULL, 'p' FROM generate_series(1, 600) AS i
+
+statement ok
+ANALYZE o
+
+# An unindexed table: every predicate below is a filter over a full scan.
+statement ok
+CREATE TABLE f (id i32 PRIMARY KEY, a i32, b i32, pad text)
+
+statement ok
+INSERT INTO f SELECT i, i % 50, i % 13, CASE WHEN i % 7 = 0 THEN 'q' ELSE 'p' END FROM generate_series(1, 600) AS i
+
+# EXPLAIN shows the sorted chain, the BETWEEN as its two comparisons.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM f WHERE pad = 'p' AND a BETWEEN 5 AND 9 AND b = 3
+----
+0
+Filter
+filter=(((#3 = 'p') and ((#1 >= 5) and (#1 <= 9))) and (#2 = 3)); output=[#0]
+1
+4802
+1
+Scan f
+Full scan; touched=4
+600
+601
+
+# EXPLAIN of the bounded case.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM o WHERE id + id * 2 > 5 AND b BETWEEN 2 AND 3 AND a = 4
+----
+0
+Filter
+filter=((((#2 >= 2) and (#2 <= 3)) and (#1 = 4)) and ((#0 + (#0 * 2)) > 5)); output=[#0]
+1
+47
+1
+Scan o
+Index bound: using o_ab; touched=3
+1
+37

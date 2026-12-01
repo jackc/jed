@@ -89,6 +89,9 @@ and **stable-sorted** by a two-part key, ascending:
 Ties keep source order, and an already-ordered chain is left exactly as written; a reordered chain is
 rebuilt left-deep. The key reads the resolved tree only (a parameter's value only through the
 custom-plan frame, as the estimator does), so the order is deterministic and identical on every core.
+Because the tree is the resolved one, a positive `x BETWEEN lo AND hi` is already `x >= lo AND x <= hi`
+([grammar.md](grammar.md) §21): its two comparisons are two conjuncts, each keyed on its own, while
+`NOT BETWEEN` (a `NOT` over that AND) is one (pinned by `expr/between_conjunct_order.test`).
 
 This is PostgreSQL's `order_qual_clauses`, which sorts a scan's, join's, or aggregate's quals by
 `cost_qual_eval`, with jed's own per-row cost estimate in place of PostgreSQL's `procost` sums. Its

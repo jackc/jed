@@ -1727,7 +1727,11 @@ comparison-level (precedence 35) postfix slot as `IN` (§20). `NOT BETWEEN` is t
 - **Cost** ([cost.md](cost.md) §3): the desugared `And(Ge, Le)` is three interior nodes (1
   `and` + 2 `compare`), but the short-circuit `AND` skips the `<=` (and its `hi` bound) when
   `x >= lo` is FALSE; **the LHS is evaluated up to twice** (once per bound compared — the
-  desugar consequence). Output name for a bare `SELECT x BETWEEN …` is `?column?` (§8).
+  desugar consequence). An aggregate LHS (`HAVING count(*) BETWEEN 2 AND 20`, or a grouped select
+  list) is likewise two aggregate calls, each accumulated and charged exactly as the written-out
+  `count(*) >= 2 AND count(*) <= 20`. A positive BETWEEN is two conjuncts in the filter order of
+  [planner.md](planner.md) §3.0; `NOT BETWEEN` is one. Output name for a bare
+  `SELECT x BETWEEN …` is `?column?` (§8).
 
 ## 22. `LIKE` / `NOT LIKE`
 
