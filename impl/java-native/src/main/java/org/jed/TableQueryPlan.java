@@ -151,7 +151,7 @@ final class TableQueryPlan implements QueryPlan {
                             long indexRows = Math.min(estimatedRows, pulled);
                             long indexPages = Math.max(0, (gin != null ? gin.pages() : gist != null ? gist.pages() : secondary.pages()) - PlanEstimate.mul(estimatedRows, table.rows().structuralFacts().height()));
                             if (gin != null || gist != null) indexPages = PlanEstimate.add(indexPages, gin != null ? gin.entries() : gist.entries());
-                            secondaryCost = PlanEstimate.add(indexPages, PlanEstimate.mul(indexRows, table.rows().structuralFacts().height() + 1 + PlanEstimate.operations(predicateSyntax)));
+                            secondaryCost = PlanEstimate.add(indexPages, PlanEstimate.mul(indexRows, table.rows().structuralFacts().height() + 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicateSyntax)));
                         }
                         forceStorage = fullCost <= secondaryCost;
                     }
@@ -211,7 +211,7 @@ final class TableQueryPlan implements QueryPlan {
             long pages;
             if (bound == null) pages = index.entries().structuralFacts().nodeCount();
             else { scans = Math.min(scans, bound.rows()); pages = Math.max(0, bound.pages() - PlanEstimate.mul(bound.rows(), facts.height())); }
-            long ordered = PlanEstimate.add(pages, PlanEstimate.mul(scans, facts.height() + 1 + operations));
+            long ordered = PlanEstimate.add(pages, PlanEstimate.mul(scans, facts.height() + 1 + Costs.INDEX_FETCH + operations));
             return ordered <= blocking ? ordered : Long.MAX_VALUE;
         } catch (IOException failure) { throw Engine.storageError(failure); }
         catch (SqlException unsupported) { if (unsupported.sqlState().equals("0A000")) return Long.MAX_VALUE; throw unsupported; }

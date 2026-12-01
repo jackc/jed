@@ -88,7 +88,8 @@ final class TableExplanation {
                 if (orderedIndex == null) pages = Math.min(pages, Math.max(facts.height(), scanRows));
             }
             if (scanRows == 0) pages = 0;
-            PlanNode node = new PlanNode("Scan " + table.name(), detail, scanRows, PlanEstimate.add(extra, PlanEstimate.add(pages, PlanEstimate.mul(scanRows, Costs.STORAGE_ROW_READ))), List.of(), "streaming");
+            boolean fetches = orderedIndex != null || rank == 1 || rank == 2 || rank == 3 || rank == 5;
+            PlanNode node = new PlanNode("Scan " + table.name(), detail, scanRows, PlanEstimate.add(extra, PlanEstimate.add(pages, PlanEstimate.mul(scanRows, fetches ? Costs.STORAGE_ROW_READ + Costs.INDEX_FETCH : Costs.STORAGE_ROW_READ))), List.of(), "streaming");
             if (query.where() != null) node = node.wrap("Filter", (verbose ? "filter=" + printer.print(orderedPredicate(query.where(), resolver.queryEnvironment())) : "conjuncts=" + PlanEstimate.conjuncts(query.where())) + (contradiction ? "; contradiction" : ""), Math.min(filtered, scanRows), PlanEstimate.add(PlanEstimate.mul(scanRows, PlanEstimate.operations(query.where(), resolver, meter)), resolver.queryEnvironment() == null ? 0 : resolver.queryEnvironment().hiddenEstimate(query.where(), scanRows)));
             if (distinct) node = node.wrap("Distinct", "", statistics.groups(projections, node.rows()), 0);
             List<SqlParser.Order> orderTerms = distinctOn == null ? query.order() : distinctOn.order;

@@ -75,7 +75,7 @@ final class IndexAccess {
                 SqlParser.Expr partial = WindowSyntax.map(normalize(index.predicate(), table.columns().stream().map(Engine.Column::name).toList(), table.name()), node -> node instanceof SqlParser.ColumnSlot slot ? new SqlParser.Name(List.of(alias, names.get(slot.index()))) : node);
                 long rows = PlanEstimate.rows(partial, n, List.of());
                 long pages = PlanEstimate.add(index.entries().structuralFacts().nodeCount(), PlanEstimate.mul(rows, tableFacts.height()));
-                long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter)));
+                long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
                 if (candidates != null) candidates.add(new Selection(index, null, rows, pages, cost));
                 if (preferred != null && selected == null || cost < best || cost == best && earlier(index, null, selected)) {
                     selected = new Selection(index, null, rows, pages, cost); best = cost;
@@ -87,7 +87,7 @@ final class IndexAccess {
             long rows = partialRows(index, access, names, alias, table, statistics.rows(access, n, unique)); var facts = index.entries().structuralFacts();
             long pages = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), partialRows(index, access, names, alias, table, statistics.rows(access, facts.nodeCount(), unique))));
             pages = PlanEstimate.add(pages, PlanEstimate.mul(rows, tableFacts.height()));
-            long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter)));
+            long cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
             if (candidates != null) candidates.add(new Selection(index, access, rows, pages, cost));
             if (preferred != null && selected == null || cost < best || cost == best && earlier(index, access, selected)) { selected = new Selection(index, access, rows, pages, cost); best = cost; }
         }

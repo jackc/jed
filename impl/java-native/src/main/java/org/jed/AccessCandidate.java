@@ -9,7 +9,9 @@ record AccessCandidate(int kind, Engine.Index index, SqlParser.Expr predicate, l
     static final int PK = 0, BTREE = 1, GIST = 2, GIN = 3, PK_SET = 4, INDEX_SET = 5, FULL = 6;
     String name() { return index == null ? "" : index.name(); }
     boolean storageOrder() { return kind != BTREE && kind != INDEX_SET; }
-    long scanCost() { return PlanEstimate.add(extra, PlanEstimate.add(pages, rows)); }
+    /** Secondary B-tree, GIN and GiST candidates point-fetch each row (cost.md §3 "index_fetch"). */
+    boolean fetches() { return kind == BTREE || kind == INDEX_SET || kind == GIN || kind == GIST; }
+    long scanCost() { return PlanEstimate.add(extra, PlanEstimate.add(pages, PlanEstimate.mul(rows, fetches() ? 1 + Costs.INDEX_FETCH : 1))); }
     static int compare(AccessCandidate a, AccessCandidate b) {
         int kind = Integer.compare(a.kind(), b.kind()); return kind != 0 ? kind : SqlText.compare(a.name(), b.name());
     }

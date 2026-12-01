@@ -247,19 +247,19 @@ final class TableRelation implements RelationPlan {
                 if (candidate.kind().equals("Index")) {
                     IndexAccess.Selection selected = IndexAccess.inventory(table, names(), syntax.alias() == null ? table.name() : syntax.alias(), FilterRules.and(accessFilter(), candidate.access()), environment.meter(), candidate.estimates(), false).stream()
                         .filter(value -> value.index().equals(candidate.index()) && IndexAccess.interval(value.predicate()) == IndexAccess.interval(candidate.access())).findFirst().orElse(null);
-                    if (selected != null) { rows = selected.rows(); cost = PlanEstimate.add(selected.pages(), rows); detail = "Index-nested-loop " + TableExplanation.indexDetail(selected, names()); }
+                    if (selected != null) { rows = selected.rows(); cost = PlanEstimate.add(selected.pages(), PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH)); detail = "Index-nested-loop " + TableExplanation.indexDetail(selected, names()); }
                 } else if (candidate.kind().equals("GIN")) {
                     var tree = candidate.index().entries().structuralFacts();
                     rows = PlanEstimate.scale(table.rows().size(), EstimatorFacts.MATCHING);
                     long pages = rows == 0 ? 0 : Math.min(tree.nodeCount(), Math.max(tree.height(), PlanEstimate.scale(tree.nodeCount(), EstimatorFacts.MATCHING)));
-                    cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 2 + facts.height()));
+                    cost = PlanEstimate.add(pages, PlanEstimate.mul(rows, 2 + Costs.INDEX_FETCH + facts.height()));
                 } else {
                     var tree = table.rows().structuralFacts();
                     EstimatorFacts.Fraction fraction = candidate.index().keys().getFirst().type().kind() == SqlType.Kind.RANGE ? EstimatorFacts.MATCHING : EstimatorFacts.EQUALITY;
                     rows = PlanEstimate.scale(table.rows().size(), fraction);
                     long pages = rows == 0 ? 0 : Math.min(tree.nodeCount(), Math.max(tree.height(), PlanEstimate.scale(tree.nodeCount(), fraction)));
                     long descents = pages;
-                    cost = PlanEstimate.add(PlanEstimate.add(pages, descents), PlanEstimate.mul(rows, 1 + facts.height()));
+                    cost = PlanEstimate.add(PlanEstimate.add(pages, descents), PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + facts.height()));
                 }
             }
             if (count != 0) detail += "; touched=" + count;

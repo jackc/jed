@@ -25,7 +25,7 @@ final class GistEstimate {
             long rows = PlanEstimate.scale(table.rows().size(), fraction);
             long entries = rows == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), PlanEstimate.scale(facts.nodeCount(), fraction)));
             long pages = PlanEstimate.add(entries, PlanEstimate.mul(rows, table.rows().structuralFacts().height()));
-            long cost = PlanEstimate.add(entries, PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + PlanEstimate.operations(predicate, constants, meter))));
+            long cost = PlanEstimate.add(entries, PlanEstimate.add(pages, PlanEstimate.mul(rows, 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter))));
             if (cost < incumbent || selected == null && allowTie && cost == incumbent) { selected = new Selection(bound, rows, pages, entries, cost); incumbent = cost; }
         }
         return selected;

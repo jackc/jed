@@ -27,7 +27,7 @@ final class GinEstimate {
             long n = table.rows().size(); long fallback = PlanEstimate.scale(n, EstimatorFacts.MATCHING); Terms terms = known ? terms(table, bound) : new Terms(fallback, fallback, 0, false); var facts = index.entries().structuralFacts();
             long pages = terms.rows() == 0 ? 0 : Math.min(facts.nodeCount(), Math.max(facts.height(), terms.statistics() && terms.totalEntries() > 0 ? StatisticsEstimate.scale(facts.nodeCount(), terms.entries(), terms.totalEntries()) : PlanEstimate.scale(facts.nodeCount(), EstimatorFacts.MATCHING)));
             pages = PlanEstimate.add(pages, PlanEstimate.mul(terms.rows(), table.rows().height()));
-            long scan = PlanEstimate.add(pages, PlanEstimate.add(terms.entries(), terms.rows()));
+            long scan = PlanEstimate.add(pages, PlanEstimate.add(terms.entries(), PlanEstimate.mul(terms.rows(), 1 + Costs.INDEX_FETCH)));
             long cost = PlanEstimate.add(scan, PlanEstimate.mul(terms.rows(), PlanEstimate.operations(predicate, constants, meter)));
             if (cost < incumbent || best == null && allowTie && cost == incumbent) { best = new Selection(bound, terms.rows(), pages, terms.entries(), scan, cost); incumbent = cost; }
         }

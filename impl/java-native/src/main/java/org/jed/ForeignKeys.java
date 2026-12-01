@@ -335,7 +335,7 @@ final class ForeignKeys {
                                     if (storageKey[offset++] != nullTag) offset += Encoding.fixedWidth(part.type());
                                 }
                                 storageKey = Arrays.copyOfRange(storageKey, offset, storageKey.length);
-                                meter.charge(child.rows().pointPageCount(storageKey) * Costs.PAGE_READ); meter.guard(); entry = child.rows().getEntry(storageKey);
+                                meter.charge(child.rows().pointPageCount(storageKey) * Costs.PAGE_READ + Costs.INDEX_FETCH); meter.guard(); entry = child.rows().getEntry(storageKey);
                                 if (entry == null) throw new SqlException("XX001", "index refers to missing row");
                             }
                             StoredRow.ReadCost cost = Encoding.readCost(entry, child.types(), touched, child.rows().layout());

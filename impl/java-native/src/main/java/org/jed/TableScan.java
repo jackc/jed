@@ -129,7 +129,7 @@ final class TableScan implements AutoCloseable {
         }
         if (key == null && !storageOrder && !table.indexes().isEmpty()) {
             IndexAccess.Bound bound = IndexAccess.find(table, names, alias == null ? table.name() : alias, predicate, constants, meter, null, allowPartialFull);
-            long incumbent = bound == null ? PlanEstimate.add(table.rows().structuralFacts().nodeCount(), PlanEstimate.mul(table.rows().size(), 1 + PlanEstimate.operations(predicate, constants, meter))) : PlanEstimate.add(bound.pages(), PlanEstimate.mul(bound.rows(), 1 + PlanEstimate.operations(predicate, constants, meter)));
+            long incumbent = bound == null ? PlanEstimate.add(table.rows().structuralFacts().nodeCount(), PlanEstimate.mul(table.rows().size(), 1 + PlanEstimate.operations(predicate, constants, meter))) : PlanEstimate.add(bound.pages(), PlanEstimate.mul(bound.rows(), 1 + Costs.INDEX_FETCH + PlanEstimate.operations(predicate, constants, meter)));
             if (primary != null && primary.cost() <= incumbent) { bound = null; incumbent = primary.cost(); }
             GistEstimate.Selection gist = GistEstimate.select(table, names, alias == null ? table.name() : alias, predicate, constants, meter, incumbent, bound == null && primary == null);
             if (gist != null) incumbent = gist.cost();
@@ -307,7 +307,8 @@ final class TableScan implements AutoCloseable {
         if (ginKeys != null) {
             if (ginAt == ginKeys.size()) { done = true; return null; }
             byte[] key = ginKeys.get(ginAt++);
-            meter.charge(table.rows().pointPageCount(key) * Costs.PAGE_READ); meter.guard();
+            // cost.md §3 "index_fetch": one per table row point-looked-up after a GIN or GiST hit.
+            meter.charge(table.rows().pointPageCount(key) * Costs.PAGE_READ + Costs.INDEX_FETCH); meter.guard();
             PersistentTree.Entry entry = table.rows().getEntry(key);
             if (entry == null) throw new org.jed.storage.CorruptStorageException("GIN posting names a missing row");
             if (ginTouched != null) charge(entry, ginTouched, meter);
@@ -348,7 +349,7 @@ final class TableScan implements AutoCloseable {
                 PersistentTree.Entry entry = indexCursor.next();
                 if (entry != null) {
                     byte[] rowKey = IndexKeyReader.primaryKey(entry.key(), indexBound.index().keys());
-                    if (!prepass) { meter.charge(table.rows().pointPageCount(rowKey) * Costs.PAGE_READ); meter.guard(); }
+                    if (!prepass) { meter.charge(table.rows().pointPageCount(rowKey) * Costs.PAGE_READ + Costs.INDEX_FETCH); meter.guard(); }
                     PersistentTree.Entry row = table.rows().getEntry(rowKey);
                     if (row != null && ginTouched != null) charge(row, ginTouched, meter);
                     return row;

@@ -93,6 +93,10 @@ final class StatisticsEstimate {
                 if (array != null) {
                     if (array.isNull()) return 0;
                     if (array.type().kind() == SqlType.Kind.ARRAY) items = array.asArray().elements().stream().map(value -> (SqlParser.Expr)new SqlParser.StoredValue(value)).toList();
+                } else if (fact(q.subject()) != null) {
+                    // An array known only at execution (an outer column) estimates as default_array_elements
+                    // unknown points (estimator.md §4), each priced by the column's statistics.
+                    items = java.util.Collections.nCopies((int) EstimatorFacts.DEFAULT_ARRAY_ELEMENTS, q.array());
                 }
             }
             if (items != null) {
