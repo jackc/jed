@@ -8,6 +8,9 @@ internal sealed record CatalogColumn(string Name, TypeSpec Type, bool NotNull = 
 {
     internal Collation? CollationData { get; init; }
     internal bool CollationSkew { get; init; }
+    // generated-columns.md §6: a stored generated column's canonical expression text.
+    // It is not a default; no default-applying path reads it.
+    internal string? Generated { get; init; }
 }
 internal sealed record CatalogHostDependency(string Name, byte[] Arguments, byte Result, string Component, uint Version);
 internal sealed record CatalogCheck(string Name, string Expression, CatalogHostDependency[]? HostDependencies = null);

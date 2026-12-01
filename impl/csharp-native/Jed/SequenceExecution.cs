@@ -124,6 +124,12 @@ internal static partial class StatementExecution
         var serialType = definition.Type switch { "serial" or "serial4" => "i32", "bigserial" or "serial8" => "i64", "smallserial" or "serial2" => "i16", _ => null };
         if (serialType is not null && (definition.Default is not null || definition.Identity)) throw Errors.Syntax("multiple defaults or identities");
         var type = SqlTypes.ParseSpec(serialType ?? definition.Type, pending.Catalog.NamedType);
+        if (definition.Generated is not null)
+        {
+            if (serialType is not null) throw Errors.Syntax($"both default and generation expression specified for column \"{definition.Name}\"");
+            return ColumnCollation(pending, new(definition.Name, type, definition.NotNull), definition.Collation, meter) with
+                { IntervalFields = type.IntervalFields, Generated = definition.GeneratedText ?? throw new InvalidOperationException("missing generation text") };
+        }
         if (serialType is null && !definition.Identity) return WithDefault(ColumnCollation(pending, new(definition.Name, type, definition.NotNull), definition.Collation, meter), definition.Default, definition.DefaultText, meter, pending.Catalog);
         if (definition.Collation is not null) throw Errors.Type("COLLATE requires text or text[]");
         if (!type.Type.IsInteger()) throw new SqlException(SqlStates.InvalidParameterValue, "identity column type must be integer");

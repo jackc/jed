@@ -146,6 +146,7 @@ internal static partial class StatementExecution
                 if (slots.Distinct().Count() != slots.Length) throw new SqlException(SqlStates.DuplicateColumn, "column specified more than once");
                 var readState = context?.Read ?? pending.Fork();
                 var inputBinder = new SubqueryBinder([], database, pending.Before, readState, readState.Catalog, meter, cancellationToken, context?.Scope);
+                ValidateGeneratedInsertTargets(table, slots, insert.Values, insert.Source is not null, insert.ViewDefaults);
                 var input = insert.Values.Select(row => row.Select(value => value.Op == "default" ? value : inputBinder.Bind(value)).ToArray()).ToArray();
                 if (insert.Source is not null)
                 {
@@ -189,8 +190,10 @@ internal static partial class StatementExecution
                         var declaration = table.Columns[column];
                         var useDefault = supplied < 0 || supplied >= expressions.Length || expressions[supplied].Op == "default" || declaration.Identity && insert.Overriding == "user";
                         if (!useDefault && declaration.IdentityAlways && insert.Overriding != "system") throw new SqlException(SqlStates.GeneratedAlways, "explicit value for GENERATED ALWAYS identity");
-                        values[column] = useDefault ? InsertDefault(insert, column, declaration, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], declaration.Type, meter, pending.Catalog).ConfigureAwait(false);
+                        values[column] = declaration.Generated is not null ? SqlValue.Null(declaration.Type.Type) :
+                            useDefault ? InsertDefault(insert, column, declaration, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], declaration.Type, meter, pending.Catalog).ConfigureAwait(false);
                     }
+                    Generate(table, values, meter, pending.Catalog);
                     Validate(table, values, meter, pending.Catalog); inserted.Add(values);
                     var encoded = tree.PrepareRecord(table.EncodeRow(values, checked(++nextRow)), meter);
                     exclusionRows.Add((encoded, values));
@@ -264,7 +267,8 @@ internal static partial class StatementExecution
         if (targets is not null && targets.Select(t => t.Slot).Distinct().Count() != targets.Length) throw new SqlException(SqlStates.DuplicateColumn, "column assigned twice");
         if (targets is not null)
             foreach (var target in targets)
-                if (target.Value.Op != "default" && table.Columns[target.Slot].IdentityAlways) throw new SqlException(SqlStates.GeneratedAlways, "explicit update of GENERATED ALWAYS identity");
+                if (target.Value.Op != "default" && table.Columns[target.Slot].Generated is not null) throw GeneratedUpdate(table.Columns[target.Slot].Name);
+                else if (target.Value.Op != "default" && table.Columns[target.Slot].IdentityAlways) throw new SqlException(SqlStates.GeneratedAlways, "explicit update of GENERATED ALWAYS identity");
                 else if (target.Value.Op != "default") Assignable(Resolve.Expr(AssignmentLiteral(Resolve.Bind(target.Value, columns), table.Columns[target.Slot].Type), table.Columns[target.Slot].Type.Type).Type, table.Columns[target.Slot].Type.Type);
         var returnBinder = new SubqueryBinder(viewBinding?.Returning ?? ReturningColumns(table, aliases), database, pending.Before, readState, readState.Catalog, meter, cancellationToken, context?.Scope);
         var returning = Returning(table, items, pending.Catalog, meter, returnBinder, aliases);
@@ -305,6 +309,9 @@ internal static partial class StatementExecution
             foreach (var child in node.Args) Touch(child);
         }
         Touch(filter); foreach (var projection in returning) Touch(projection.Expression);
+        var recomputed = targets is null ? [] : RecomputedColumns(table, targets.Where(target => table.Columns[target.Slot].Generated is null).Select(target => target.Slot).ToArray());
+        foreach (var ordinal in recomputed)
+            Touch(Resolve.Expr(Resolve.Bind(Resolve.BindTypes(StoredExpression(table.Columns[ordinal].Generated!), pending.Catalog, meter.Temporal), Columns(table)), table.Columns[ordinal].Type.Type));
         foreach (var target in targets ?? []) if (target.Value.Op != "default")
             Touch(Resolve.Expr(AssignmentLiteral(Resolve.Bind(target.Value, columns), table.Columns[target.Slot].Type), table.Columns[target.Slot].Type.Type));
         var sourceRecords = access.Records(table, scanTree, storage, meter, touched, cancellationToken);
@@ -319,9 +326,12 @@ internal static partial class StatementExecution
             var values = original.ToArray();
             if (targets is not null)
                 foreach (var target in targets.OrderBy(target => target.Slot))
+                {
+                    if (table.Columns[target.Slot].Generated is not null) continue; // SET g = DEFAULT changes nothing on its own
                     values[target.Slot] = target.Value.Op == "default" ? DefaultValue(table.Columns[target.Slot], meter, pending.Catalog) :
                         await AssignAsync(target.Value, table.Columns[target.Slot].Type, columns, original, meter, pending.Catalog).ConfigureAwait(false);
-            if (targets is not null) Validate(table, values, meter, pending.Catalog);
+                }
+            if (targets is not null) { GenerateColumns(table, values, meter, pending.Catalog, recomputed); Validate(table, values, meter, pending.Catalog); }
             storedRows.Add(Convert.ToHexString(record.Key), record);
             changes.Add((materialized, values));
         }

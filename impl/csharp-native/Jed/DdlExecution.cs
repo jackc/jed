@@ -133,6 +133,8 @@ internal static partial class StatementExecution
         var definitions = create.Constraints ?? [];
         if (create.PrimaryKey.Length != 0) definitions = [new("primary", null, create.PrimaryKey), .. definitions];
         var table = new CatalogTable(create.Name, columns.ToArray(), []);
+        for (var i = 0; i < create.Columns.Length; i++)
+            if (create.Columns[i].Generated is { } generation) ValidateGeneration(pending.Catalog, table, i, generation, meter);
         table = AddDefinitions(pending.Catalog, table, definitions, meter);
         Put(pending, table); return new([], []);
     }
@@ -255,6 +257,7 @@ internal static partial class StatementExecution
                         if (!ForeignKeyTypes(table.Columns[ordinals[i]].Type.Type, parent.Columns[referenced[i]].Type.Type)) throw Errors.Type("foreign key types must agree");
                     if (!SameColumns(referenced, parent.PrimaryKey) && !(parent.Indexes ?? []).Concat(parent.Name == table.Name ? indexes : []).Any(index => index.Unique && index.Predicate is null && index.Keys.All(k => k.Expression is null) && SameColumns(index.Keys.Select(k => k.Column), referenced)))
                         throw new SqlException(SqlStates.InvalidForeignKey, "foreign key target is not unique");
+                    ValidateGeneratedForeignKey(table, ordinals, definition.OnDelete, definition.OnUpdate);
                     foreignKeys.Add(new(name, ordinals, parent.Name, referenced, definition.OnDelete, definition.OnUpdate, definition.MatchFull)); break;
                 default: throw Errors.Unsupported("constraint kind");
             }

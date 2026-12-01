@@ -1,6 +1,10 @@
 namespace Jed;
 
-internal sealed record ColumnSyntax(string Name, string Type, bool NotNull, bool PrimaryKey, Expression? Default, string? DefaultText = null, bool Identity = false, bool IdentityAlways = false, SequenceOptions? Sequence = null, string? Collation = null);
+internal sealed record ColumnSyntax(string Name, string Type, bool NotNull, bool PrimaryKey, Expression? Default, string? DefaultText = null, bool Identity = false, bool IdentityAlways = false, SequenceOptions? Sequence = null, string? Collation = null)
+{
+    internal Expression? Generated { get; init; }
+    internal string? GeneratedText { get; init; }
+}
 internal sealed record CreateTableSyntax(string Name, ColumnSyntax[] Columns, string[] PrimaryKey, bool IfNotExists, ConstraintSyntax[]? Constraints = null, bool Temporary = false, byte OnCommit = 0) : StatementSyntax;
 internal sealed record DropTablesSyntax(string[] Names, bool IfExists, bool Cascade = false) : StatementSyntax;
 internal sealed record DropTableSyntax(string Name, bool IfExists, bool Cascade = false) : StatementSyntax;

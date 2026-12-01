@@ -155,6 +155,7 @@ internal sealed class PrivilegeDiscovery(Catalog catalog, Action<string, TablePr
         }
         if (statement is DeleteSyntax) return;
         foreach (var check in table!.Checks ?? []) Stored(check.Expression, visible, depth);
+        foreach (var column in table.Columns) if (column.Generated is { } generation) Stored(generation, visible, depth);
         var assignedDefaults = statement switch
         {
             UpdateSyntax update => update.Assignments.Where(item => item.Value.Op == "default").Select(item => item.Column).ToHashSet(StringComparer.Ordinal),

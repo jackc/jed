@@ -127,17 +127,38 @@ internal sealed partial class Parser
     {
         var name = Name(); var type = TypeName(); var notNull = false; var primary = false;
         Expression? value = null; string? defaultText = null; var identity = false; var always = false; SequenceOptions? sequence = null; string? collation = null;
+        Expression? generated = null; string? generatedText = null;
         while (true)
         {
             if (Eat("collate")) { if (collation is not null) throw Errors.Syntax("multiple column collations"); collation = Name(); }
             else if (Eat("not")) { Expect("null"); notNull = true; }
             else if (Eat("null")) { }
-            else if (Eat("default")) { if (value is not null || identity) throw Errors.Syntax("multiple column defaults"); (value, defaultText) = CapturedExpression(); }
+            else if (Eat("default"))
+            {
+                if (generated is not null) throw Errors.Syntax($"both default and generation expression specified for column \"{name}\"");
+                if (value is not null || identity) throw Errors.Syntax("multiple column defaults");
+                (value, defaultText) = CapturedExpression();
+            }
             else if (Eat("generated"))
             {
+                var generatedAlways = Eat("always"); if (!generatedAlways) { Expect("by"); Expect("default"); }
+                Expect("as");
+                if (Is("("))
+                {
+                    // generated-columns.md §1: GENERATED ALWAYS AS (expr) STORED.
+                    if (!generatedAlways) throw Errors.Syntax("for a generated column, GENERATED ALWAYS must be specified");
+                    Expect("("); var (expression, text) = CapturedExpression(); Expect(")");
+                    if (Eat("virtual") || !Eat("stored")) throw new SqlException(SqlStates.FeatureNotSupported, "virtual generated columns are not supported");
+                    if (generated is not null) throw Errors.Syntax($"multiple generation clauses specified for column \"{name}\"");
+                    if (value is not null) throw Errors.Syntax($"both default and generation expression specified for column \"{name}\"");
+                    if (identity) throw Errors.Syntax($"both identity and generation expression specified for column \"{name}\"");
+                    generated = expression; generatedText = text;
+                    continue;
+                }
+                if (generated is not null) throw Errors.Syntax($"both identity and generation expression specified for column \"{name}\"");
                 if (identity || value is not null) throw Errors.Syntax("multiple column defaults or identities");
-                identity = true; always = Eat("always"); if (!always) { Expect("by"); Expect("default"); }
-                Expect("as"); Expect("identity");
+                identity = true; always = generatedAlways;
+                Expect("identity");
                 if (Eat("(")) { sequence = ReadSequenceOptions(false, true); Expect(")"); }
             }
             else if (Is("primary"))
@@ -147,7 +168,7 @@ internal sealed partial class Parser
             else if (Is("check") || Is("unique") || Is("constraint") || Is("references")) constraints.Add(ReadConstraint(name));
             else break;
         }
-        return new(name, type, notNull, false, value, defaultText, identity, always, sequence, collation);
+        return new(name, type, notNull, false, value, defaultText, identity, always, sequence, collation) { Generated = generated, GeneratedText = generatedText };
     }
     private ConstraintSyntax ReadConstraint(string? column)
     {
@@ -234,6 +255,11 @@ internal sealed partial class Parser
         {
             if (Eat("not")) { Expect("null"); return new AlterTableSyntax(table, "not_null", target); }
             if (Eat("data")) return AlterType(table, target);
+            if (Is("expression") && Peek().Text == "as")
+            {
+                Take(); Expect("as"); Expect("("); var (generation, generationText) = CapturedExpression(); Expect(")");
+                return new AlterTableSyntax(table, "set_expression", target, Expression: generation, Text: generationText);
+            }
             if (!Is("default")) return IdentityChanges(table, target, true);
             Expect("default"); var (expression, text) = CapturedExpression(); return new AlterTableSyntax(table, "default", target, Expression: expression, Text: text);
         }
@@ -241,6 +267,7 @@ internal sealed partial class Parser
         {
             if (Eat("not")) { Expect("null"); return new AlterTableSyntax(table, "nullable", target); }
             if (Eat("identity")) { var optional = Eat("if"); if (optional) Expect("exists"); return new AlterTableSyntax(table, "drop_identity", target, IfExists: optional); }
+            if (Eat("expression")) { var optional = Eat("if"); if (optional) Expect("exists"); return new AlterTableSyntax(table, "drop_expression", target, IfExists: optional); }
             Expect("default"); return new AlterTableSyntax(table, "drop_default", target);
         }
         return AlterType(table, target);

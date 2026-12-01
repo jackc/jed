@@ -15,6 +15,13 @@ internal static partial class StatementExecution
                 tokens[i] = new(TokenKind.QuotedName, after);
         return string.Join(' ', tokens.Select(Parser.RenderToken));
     }
+    private static SqlValue GeneratedValue(CatalogColumn column, Resolved expression, SqlValue[] row, Meter meter)
+    {
+        var value = Resolve.Cast(Evaluate.Expr(expression, meter, row: row), column.Type.Type);
+        if (!value.IsNull && column.Type.Type == SqlType.Text && column.Type.Length is { } length && value.AsText().EnumerateRunes().Skip(length).Any(rune => rune.Value != 32))
+            throw new SqlException(SqlStates.StringDataRightTruncation, "value exceeds varchar length");
+        return Resolve.ApplyModifier(value, column.Type);
+    }
     private static async ValueTask<StatementResult> AlterFrame(Database database, PendingDatabase pending, AlterTableSyntax[] actions, Meter meter, CancellationToken token)
     {
         if (actions[0].TableIfExists && !RelationExists(pending.Catalog, actions[0].Table)) return new([], []);
@@ -37,6 +44,10 @@ internal static partial class StatementExecution
         if (!pending.Catalog.Tables.Any(table => table.Name == actions[0].Table) && RelationExists(pending.Catalog, actions[0].Table))
             throw new SqlException(SqlStates.WrongObjectType, "ALTER TABLE target is not a table");
         var original = Table(pending.Catalog, actions[0].Table);
+        actions = actions.SelectMany(action => action.Operation == "drop_column" && action.Cascade
+            ? original.Columns.Where(column => column.Name != action.Column && column.Generated is { } text && ExpressionUses(text, action.Column!))
+                .Select(column => action with { Column = column.Name }).Append(action)
+            : [action]).ToArray();
         if (actions.Any(action => action.Operation is "type" or "drop_column" or "rename" or "rename_column"))
             foreach (var index in original.Indexes ?? []) ParseIndexDefinitions(index); var table = original;
         var removedIndexNames = new HashSet<string>(StringComparer.Ordinal);
@@ -55,6 +66,17 @@ internal static partial class StatementExecution
             }
             switch (action.Operation)
             {
+                case "default" or "drop_default" when columns[ordinal].Generated is not null:
+                    throw Errors.Syntax($"column \"{columns[ordinal].Name}\" of relation \"{table.Name}\" is a generated column");
+                case "set_expression":
+                    throw Errors.Unsupported("ALTER COLUMN SET EXPRESSION");
+                case "drop_expression":
+                    if (columns[ordinal].Generated is null)
+                    {
+                        if (action.IfExists) continue;
+                        throw new SqlException(SqlStates.ObjectNotInPrerequisiteState, $"column \"{columns[ordinal].Name}\" of relation \"{table.Name}\" is not a generated column");
+                    }
+                    columns[ordinal] = columns[ordinal] with { Generated = null }; table = table with { Columns = columns }; break;
                 case "default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = WithDefault(columns[ordinal], action.Expression, action.Text, meter, pending.Catalog); table = table with { Columns = columns }; break;
                 case "drop_default": if (columns[ordinal].Identity) throw Errors.Syntax("identity column default is owned"); columns[ordinal] = columns[ordinal] with { Default = null, DefaultExpression = null }; table = table with { Columns = columns }; break;
                 case "nullable":
@@ -103,7 +125,17 @@ internal static partial class StatementExecution
                         throw new SqlException(SqlStates.DuplicateColumn, "column already exists");
                     }
                     var column = CreateColumn(pending, table.Name, columns.Length, definition, meter, actions.SelectMany(action => action.AddedConstraints ?? []).Where(constraint => constraint.Kind == "unique" && constraint.Name is not null).Select(constraint => constraint.Name!));
-                    rowSteps.Add(new("add", columns.Length, Added: column));
+                    Resolved? generation = null;
+                    if (definition.Generated is { } generatedSyntax)
+                    {
+                        // generated-columns.md §4.1: backfill each existing row; a column added
+                        // earlier in this statement is not readable this slice.
+                        var widened = table with { Columns = [.. columns, column] };
+                        var addedNow = values.Where(value => value.Original < 0).Select(value => value.Added!.Name).ToHashSet(StringComparer.Ordinal);
+                        ValidateGeneration(pending.Catalog, widened, columns.Length, generatedSyntax, meter, addedNow);
+                        generation = Resolve.Expr(Resolve.Bind(Resolve.BindTypes(generatedSyntax, pending.Catalog, meter.Temporal), Columns(widened)), column.Type.Type);
+                    }
+                    rowSteps.Add(new("add", columns.Length, Added: column, Expression: generation));
                     values.Add(new(-1, column)); table = table with { Columns = [.. columns, column] };
                     table = AddDefinitions(pending.Catalog, table, action.AddedConstraints ?? [], meter); rewrite = true; break;
                 }
@@ -111,6 +143,9 @@ internal static partial class StatementExecution
                 {
                     if (table.PrimaryKey.Contains(ordinal)) throw Errors.Unsupported("dropping primary key member");
                     var name = columns[ordinal].Name;
+                    var dependents = columns.Where((column, index) => index != ordinal && column.Generated is { } text && ExpressionUses(text, name)).Select(column => column.Name).ToArray();
+                    if (dependents.Length != 0 && !action.Cascade)
+                        throw new SqlException(SqlStates.DependentObjectsStillExist, $"cannot drop column {name} of table {table.Name} because other objects depend on it");
                     DropDependentViews(pending, table.Name, 0, action.Cascade, name);
                     foreach (var owned in (pending.Catalog.Sequences ?? []).Where(sequence => sequence.OwnerTable == table.Name && sequence.OwnerColumn == ordinal).ToArray())
                         DropDependentViews(pending, owned.Name, 2, action.Cascade);
@@ -156,6 +191,13 @@ internal static partial class StatementExecution
                 case "type":
                     WritableCheckDependencies(table, pending.Catalog, meter);
                 {
+                    if (columns[ordinal].Generated is not null)
+                    {
+                        if (action.Expression is not null) throw new SqlException(SqlStates.InvalidColumnDefinition, "cannot specify USING when altering type of generated column");
+                        throw Errors.Unsupported("ALTER COLUMN TYPE of a generated column");
+                    }
+                    if (columns.Any(column => column.Generated is { } text && ExpressionUses(text, columns[ordinal].Name)))
+                        throw new SqlException(SqlStates.FeatureNotSupported, "cannot alter type of a column used by a generated column");
                     retypedColumns.Add(columns[ordinal].Name);
                     var type = SqlTypes.ParseSpec(action.Name!, pending.Catalog.NamedType);
                     if (columns[ordinal].Identity)
@@ -247,6 +289,8 @@ internal static partial class StatementExecution
                     if (columns.Any(column => column.Name == action.Name)) throw new SqlException(SqlStates.DuplicateColumn, "column already exists");
                     RenameViews(pending, table.Name, table.Name, 0, columns.Select(column => column.Name).ToArray(), ordinal, action.Name!);
                     var old = columns[ordinal].Name; columns[ordinal] = columns[ordinal] with { Name = action.Name! };
+                    for (var i = 0; i < columns.Length; i++)
+                        if (columns[i].Generated is { } generationText) columns[i] = columns[i] with { Generated = RenameExpression(generationText, old, action.Name!) };
                     table = table with { Columns = columns,
                         Checks = (table.Checks ?? []).Select(check => check with { Expression = RenameExpression(check.Expression, old, action.Name!) }).ToArray(),
                         Indexes = (table.Indexes ?? []).Select(index => index with { Predicate = index.Predicate is null ? null : RenameExpression(index.Predicate, old, action.Name!),
@@ -323,7 +367,7 @@ internal static partial class StatementExecution
                 var row = original.DecodeRow(await source.MaterializeRecordAsync(record, token).ConfigureAwait(false));
                 foreach (var step in rowSteps)
                 {
-                    if (step.Operation == "add") row = [.. row, DefaultValue(step.Added!, meter, pending.Catalog)];
+                    if (step.Operation == "add") row = [.. row, step.Expression is { } generation ? GeneratedValue(step.Added!, generation, row, meter) : DefaultValue(step.Added!, meter, pending.Catalog)];
                     else if (step.Operation == "drop") row = row.Where((_, ordinal) => ordinal != step.Ordinal).ToArray();
                     else
                     {

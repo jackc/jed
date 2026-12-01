@@ -134,6 +134,7 @@ internal static partial class StatementExecution
             foreach (var assignment in assignments)
             {
                 if (assignment.Value.Op == "default") continue;
+                if (table.Columns[assignment.Slot].Generated is not null) throw GeneratedUpdate(table.Columns[assignment.Slot].Name);
                 if (table.Columns[assignment.Slot].IdentityAlways) throw new SqlException(SqlStates.GeneratedAlways, "explicit identity update");
                 Assignable(Resolve.Expr(AssignmentLiteral(Resolve.Bind(assignment.Value, columns), table.Columns[assignment.Slot].Type), table.Columns[assignment.Slot].Type.Type).Type, table.Columns[assignment.Slot].Type.Type);
             }
@@ -159,8 +160,10 @@ internal static partial class StatementExecution
                 var supplied = Array.IndexOf(slots, i); var column = table.Columns[i];
                 var useDefault = supplied < 0 || supplied >= expressions.Length || expressions[supplied].Op == "default" || column.Identity && insert.Overriding == "user";
                 if (!useDefault && column.IdentityAlways && insert.Overriding != "system") throw new SqlException(SqlStates.GeneratedAlways, "explicit identity value");
-                values[i] = useDefault ? InsertDefault(insert, i, column, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], column.Type, meter, pending.Catalog).ConfigureAwait(false);
+                values[i] = column.Generated is not null ? SqlValue.Null(column.Type.Type) :
+                    useDefault ? InsertDefault(insert, i, column, meter, pending.Catalog) : await InsertValueAsync(expressions[supplied], column.Type, meter, pending.Catalog).ConfigureAwait(false);
             }
+            Generate(table, values, meter, pending.Catalog);
             Validate(table, values, meter, pending.Catalog);
             var record = table.EncodeRow(values, checked(rowid + 1));
             StorageRecord? existing = null; var conflictsWithPlanned = false;
@@ -194,8 +197,12 @@ internal static partial class StatementExecution
             if (!await QueryExecution.KeepsAsync(filter, scope, meter).ConfigureAwait(false)) continue;
             var after = before.ToArray();
             foreach (var assignment in assignments.OrderBy(assignment => assignment.Slot))
+            {
+                if (table.Columns[assignment.Slot].Generated is not null) continue;
                 after[assignment.Slot] = assignment.Value.Op == "default" ? DefaultValue(table.Columns[assignment.Slot], meter, pending.Catalog) :
                     await AssignAsync(assignment.Value, table.Columns[assignment.Slot].Type, columns, scope, meter, pending.Catalog).ConfigureAwait(false);
+            }
+            Generate(table, after, meter, pending.Catalog, assignments.Where(assignment => table.Columns[assignment.Slot].Generated is null).Select(assignment => assignment.Slot).ToArray());
             Validate(table, after, meter, pending.Catalog); await ValidateViewChecks(insert.ViewChecks, after, meter).ConfigureAwait(false);
             var encoded = table.EncodeRow(after, table.PrimaryKey.Length == 0 ? KeyEncoding.ReadInteger(existing!.Key) : 0);
             updated.Add(Convert.ToHexString(existing!.Key)); planned.Add(new(existing, encoded, after, null));

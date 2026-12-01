@@ -86,6 +86,7 @@ internal static partial class StatementExecution
             {
                 var (slot, expression) = assignments[i]; if (expression.Op == "default") continue;
                 var declaration = table.Columns[slot];
+                if (declaration.Generated is not null) throw clause.Action == "insert" ? NotGeneratedDefault(declaration.Name) : GeneratedUpdate(declaration.Name);
                 if (declaration.IdentityAlways && !(clause.Action == "insert" && clause.Overriding is "system" or "user"))
                     throw new SqlException(SqlStates.GeneratedAlways, "explicit value for GENERATED ALWAYS identity");
                 Ambiguous(expression, clause.Match == "matched");
@@ -182,10 +183,17 @@ internal static partial class StatementExecution
                                 if (assigned < 0 && original is not null) continue;
                                 var expression = assigned < 0 ? null : clause.Assignments[assigned].Value;
                                 var declaration = table.Columns[i];
+                                if (declaration.Generated is not null)
+                                {
+                                    if (clause.Syntax.Action == "insert" && view is not null && view.Defaults.ContainsKey(i)) throw NotGeneratedDefault(declaration.Name);
+                                    if (original is null) values[i] = SqlValue.Null(declaration.Type.Type);
+                                    continue;
+                                }
                                 values[i] = expression is null || expression.Op == "default" || declaration.Identity && clause.Syntax.Overriding == "user"
                                     ? clause.Syntax.Action == "insert" && view is not null && view.Defaults.TryGetValue(i, out var viewDefault) ? Assign(viewDefault, declaration.Type, [], [], meter, pending.Catalog) : DefaultValue(declaration, meter, pending.Catalog)
                                     : await AssignAsync(expression, declaration.Type, clause.Columns, combined, meter, pending.Catalog).ConfigureAwait(false);
                             }
+                            Generate(table, values, meter, pending.Catalog, original is null ? null : clause.Assignments.Where(item => table.Columns[item.Slot].Generated is null).Select(item => item.Slot).ToArray());
                             Validate(table, values, meter, pending.Catalog);
                             if (view is not null) await ValidateViewChecks(view.Checks.Select(check => new Expression("bound", "", [], Binding: check)).ToArray(), values, meter).ConfigureAwait(false);
                         }

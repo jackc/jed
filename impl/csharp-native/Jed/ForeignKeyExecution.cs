@@ -72,6 +72,7 @@ internal static partial class StatementExecution
                                 throw new SqlException(SqlStates.StringDataRightTruncation, "referential value exceeds varchar length");
                             replacement[column] = Resolve.ApplyModifier(value, declaration.Type);
                         }
+                        Generate(child, replacement, meter, pending.Catalog, foreign.Columns);
                         Validate(child, replacement, meter, pending.Catalog);
                     }
                     replacements.Add((materialized, replacement));

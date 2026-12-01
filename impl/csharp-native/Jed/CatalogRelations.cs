@@ -23,7 +23,7 @@ internal static class CatalogRelations
         var columns = name switch
         {
             "jed_tables" => Schema(("name", text, false)),
-            "jed_columns" => Schema(("table_name", text, false), ("name", text, false), ("ordinal", integer, false), ("type", text, false), ("not_null", boolean, false), ("pk_ordinal", integer, true), ("column_default", text, true), ("identity_generation", text, true)),
+            "jed_columns" => Schema(("table_name", text, false), ("name", text, false), ("ordinal", integer, false), ("type", text, false), ("not_null", boolean, false), ("pk_ordinal", integer, true), ("column_default", text, true), ("identity_generation", text, true), ("generation_expression", text, true)),
             "jed_indexes" => Schema(("name", text, false), ("table_name", text, false), ("columns", texts, false), ("is_unique", boolean, false), ("method", text, false), ("predicate", text, true), ("descending", bools, false), ("nulls_first", bools, false)),
             "jed_constraints" => Schema(("name", text, false), ("table_name", text, false), ("type", text, false), ("columns", texts, true), ("expression", text, true), ("ref_table", text, true), ("ref_columns", texts, true), ("operators", texts, true), ("match_type", text, true)),
             "jed_sequences" => Schema(("name", text, false), ("start_value", wide, false), ("min_value", wide, false), ("max_value", wide, false), ("increment_by", wide, false), ("cycle", boolean, false), ("cache_size", wide, false), ("last_value", wide, true), ("owned_by_table", text, true), ("owned_by_column", text, true)),
@@ -88,14 +88,14 @@ internal static class CatalogRelations
                     for (var i = 0; i < table.Columns.Length; i++)
                     {
                         var column = table.Columns[i]; var pk = Array.IndexOf(table.PrimaryKey, i);
-                        yield return [T(table.Name), T(column.Name), I(i + 1), T(TypeName(column.Type, column.IntervalFields)), B(column.NotNull || pk >= 0), pk < 0 ? SqlValue.Null(SqlType.I32) : I(pk + 1), T(Default(column)), T(column.Identity ? column.IdentityAlways ? "ALWAYS" : "BY DEFAULT" : null)];
+                        yield return [T(table.Name), T(column.Name), I(i + 1), T(TypeName(column.Type, column.IntervalFields)), B(column.NotNull || pk >= 0), pk < 0 ? SqlValue.Null(SqlType.I32) : I(pk + 1), T(Default(column)), T(column.Identity ? column.IdentityAlways ? "ALWAYS" : "BY DEFAULT" : null), T(column.Generated)];
                     }
                 foreach (var view in (catalog.Views ?? []).OrderBy(view => view.Name, Utf8NameComparer.Instance))
                 {
                     var query = StatementExecution.ViewQuery(view);
                     var output = RelationExecution.Query(query, context.Database, context.Snapshot, context.Pending, catalog, meter, token);
                     for (var i = 0; i < output.Columns.Length; i++)
-                        yield return [T(view.Name), T(view.Columns[i].Name), I(i + 1), T(TypeName(StatementExecution.CatalogQueryColumnType(query, output.Columns[i], i, catalog))), B(false), SqlValue.Null(SqlType.I32), T(view.Columns[i].DefaultExpression), T(null)];
+                        yield return [T(view.Name), T(view.Columns[i].Name), I(i + 1), T(TypeName(StatementExecution.CatalogQueryColumnType(query, output.Columns[i], i, catalog))), B(false), SqlValue.Null(SqlType.I32), T(view.Columns[i].DefaultExpression), T(null), T(null)];
                 }
                 break;
             case "jed_indexes":
