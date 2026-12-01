@@ -56,6 +56,15 @@ SQL:
   FK child gathers) and counted by the estimator for every index-fetching
   candidate, including the GIN statistics estimate. A boolean `FALSE` GIN query
   element is no longer dropped; `'{f}'` containment had fallen back to a full scan.
+- A grouped statement's own result now takes the cursor's projection schedule under
+  every host API: its rows are sorted, then each produced row accrues before its
+  output expressions are evaluated at guarded points. Under the materializing
+  `execute` API this path used to project before the sort, so an `ORDER BY` alias of
+  a correlated subquery ran the subquery once instead of twice
+  (`subquery/correlated_grouped.test:85`, cost 64 instead of 118) and a ceiling equal
+  to the cost completed (`aggregates/lane_key_having.test:197`). Both failed at the
+  baseline too, under `execute` only. Nested and data-modifying statements keep their
+  former schedule.
 - A plan-time fold uses a private meter: it reaches neither a cursor session's
   lifetime account nor a host batch's capture. Host tests that relied on a constant
   `OR FALSE` or an unbound `1 + 2` now use an operand folding cannot remove.
@@ -68,9 +77,10 @@ supported forms and costs are unchanged.
 
 The inventory is 779 SQL files, 123 database fixtures, 78 opt-in host-test files and
 32 process scenarios. Verification uses interpreter Ruby 4.0.7 on Linux; the corpus
-runs were split by suite across parallel workers.
+runs were split by suite across parallel workers, each with a 600 s per-file timeout,
+and every mode ran once under each host API with identical counts.
 
-| Audit | Before (unchanged core, `6b2ffb613` corpus) | After (`cc38ecbc0` corpus) |
+| Audit | Before (unchanged core, `6b2ffb613` corpus, `query` API) | After (`cc38ecbc0` corpus; `execute` and `query` APIs each) |
 |---|---:|---:|
 | Memory SQL/concurrency corpus | 21,786 / 22,171 (25 files failed whole) | 22,564 / 22,564 |
 | Plaintext disk corpus | 19,653 / 20,037 | 20,311 / 20,311 |
@@ -103,16 +113,21 @@ at `cc38ecbc0` offline from cached dependencies.
 No dependency was added, the PostgreSQL oracle was not rerun, and no benchmark or
 performance claim is made; benchmark evidence remains historical.
 
-Reproduction:
+Reproduction. The runner's default per-file timeout (`JED_NATIVE_FILE_TIMEOUT`, 10 s)
+times out about seven heavy files on this machine (`index_key_set`, `inl_key_set`,
+`inl_key_set_explain`, `statistics_estimates_p9`, `statistics_gin_terms`,
+`leaf_multiway_split`, `decimal_fixed_width`), so every run below sets 600 s. Each
+mode runs under both host APIs (`JED_NATIVE_QUERY_API=execute`, the default, and
+`query`), whose cost and errors must agree:
 
 ```sh
-JED_NATIVE_QUERY_API=query JED_NATIVE_FILE_TIMEOUT=300 \
-  mise run ruby-native:conformance
-JED_NATIVE_QUERY_API=query JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
-  JED_NATIVE_FILE_TIMEOUT=600 mise run ruby-native:conformance
-JED_NATIVE_QUERY_API=query JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
-  JED_NATIVE_ENCRYPTED=1 JED_NATIVE_FILE_TIMEOUT=600 \
-  mise run ruby-native:conformance
+for api in execute query; do
+  JED_NATIVE_QUERY_API=$api JED_NATIVE_FILE_TIMEOUT=600 mise run ruby-native:conformance
+  JED_NATIVE_QUERY_API=$api JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
+    JED_NATIVE_FILE_TIMEOUT=600 mise run ruby-native:conformance
+  JED_NATIVE_QUERY_API=$api JED_NATIVE_STORAGE=disk JED_NATIVE_LOCKING=exclusive \
+    JED_NATIVE_ENCRYPTED=1 JED_NATIVE_FILE_TIMEOUT=600 mise run ruby-native:conformance
+done
 JED_NATIVE_TIMEOUT=600 mise run ruby-native:test
 mise run ruby-native:process:build
 mise run ruby-native:process:rust-build
