@@ -626,7 +626,10 @@ function compileDecCmp(
   if ((lc === null) === (rc === null)) return null;
   const col = (lc ?? rc)!;
   const t = colTypes[col]!;
+  // The 16-byte slot and a negative scale take the general comparison (their slot integer is not a
+  // safe-integer coefficient at the value's own scale).
   if (t.kind !== "scalar" || t.fixedDec === undefined) return null;
+  if (t.fixedDec.width === 16 || t.fixedDec.scale < 0) return null;
   const ke = lc !== null ? e.rhs : e.lhs;
   const constant = (x: RExpr): boolean =>
     x.kind === "constInt" ||

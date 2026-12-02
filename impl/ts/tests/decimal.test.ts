@@ -269,3 +269,39 @@ test("decimal encodeKey is order-preserving and byte-exact", () => {
     assert.deepEqual([...dec(s).encodeKey()], w, `encodeKey(${s})`);
   }
 });
+
+// The 16-byte slot's word conversion (format v61; spec/design/decimal.md §6a) against a bigint oracle
+// (bigint stays test-only): the unscaled integer at the column scale — negative scales included — goes
+// to four 32-bit magnitude words and back, and a value not at its scale's rounding is refused.
+test("decimal 16-byte slot words round-trip", () => {
+  const toWords = (m: bigint): number[] =>
+    [0, 1, 2, 3].map((k) => Number((m >> BigInt(32 * k)) & 0xffffffffn));
+  const cases: [string, number, bigint][] = [
+    ["0", 0, 0n],
+    ["1", 0, 1n],
+    ["-99999999999999999999999999999999999999", 0, 10n ** 38n - 1n],
+    ["18446744073709551616", 0, 1n << 64n],
+    ["79228162514264337593543950336", 0, 1n << 96n],
+    ["-9999999999999999999999999999.9999999999", 10, 10n ** 38n - 1n],
+    ["0.00012", 5, 12n],
+    ["12300", -2, 123n],
+    ["-9999999999999999999999999000", -3, 10n ** 25n - 1n],
+    ["170141183460469231731687303715884105727", 0, (1n << 127n) - 1n],
+  ];
+  for (const [s, scale, mag] of cases) {
+    const d = dec(s);
+    const out = [0, 0, 0, 0];
+    assert.ok(d.unscaledWords4(scale, out), s);
+    assert.deepEqual(out, toWords(mag), s);
+    const back = Decimal.fromUnscaledWords4(d.neg, out, scale);
+    assert.equal(back.render(), d.render(), s);
+  }
+  const out = [0, 0, 0, 0];
+  assert.ok(!dec("1.5").unscaledWords4(0, out), "more fractional digits than the scale");
+  assert.ok(!dec("12345").unscaledWords4(-2, out), "not a multiple of 10^2");
+  assert.ok(!dec("1.0").unscaledWords4(-2, out), "a negative scale reads a scale-0 integer");
+  assert.ok(!dec("340282366920938463463374607431768211456").unscaledWords4(0, out), "2^128");
+  // A negative scale reads back as the integer at scale 0.
+  assert.equal(Decimal.fromUnscaledWords4(true, [5, 0, 0, 0], -1000).scale, 0);
+  assert.equal(Decimal.fromUnscaledNumber(-123, -2).render(), "-12300");
+});

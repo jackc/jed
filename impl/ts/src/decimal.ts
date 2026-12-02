@@ -506,10 +506,12 @@ export class Decimal {
   // coerceToTypmod coerces into numeric(precision, scale): round to scale (half away), then
   // trap 22003 if the integer-part digits exceed precision-scale (spec/design/decimal.md §2).
   coerceToTypmod(precision: number, scale: number): Decimal {
-    const rounded = this.roundToScale(scale);
-    const sig = rounded.precision();
-    const intDigits = sig > scale ? sig - scale : 0;
-    if (intDigits > precision - scale) throw overflow();
+    // A negative scale rounds left of the point (display scale 0) and leaves |scale| trailing zeros
+    // after the unscaled integer; the scale may also exceed the precision (PostgreSQL 15+).
+    const rounded = scale >= 0 ? this.roundToScale(scale) : this.roundPlaces(scale);
+    const zeros = scale >= 0 ? 0 : -scale;
+    // |value × 10^scale| < 10^precision; zero always fits.
+    if (!rounded.isZero() && rounded.precision() > precision + zeros) throw overflow();
     return rounded;
   }
 
@@ -936,6 +938,7 @@ export class Decimal {
   static fromUnscaledNumber(m: number, scale: number): Decimal {
     const neg = m < 0;
     if (neg) m = -m;
+    if (scale < 0) return Decimal.fromParts(neg, 0, magMulPow10(safeLimbs(m), -scale));
     return new Decimal(m === 0 ? false : neg, scale, safeLimbs(m));
   }
 
@@ -960,7 +963,64 @@ export class Decimal {
     const ql = Math.floor(t / BASE);
     const limbs = safeLimbs(qh * 4294967296 + ql);
     limbs.unshift(t - ql * BASE);
+    if (scale < 0) return Decimal.fromParts(neg, 0, magMulPow10(limbs, -scale));
     return Decimal.fromParts(neg, scale, limbs);
+  }
+
+  // fromUnscaledWords4 is the value of a 16-byte slot (format v61): magnitude given as four
+  // unsigned 32-bit words, least significant first, read at column scale `scale` (display scale
+  // max(scale, 0); a negative scale appends |scale| zeros). Repeated short division by the limb base
+  // takes the limbs: each partial dividend r·2^32 + word stays below 10^4·2^32 < 2^53.
+  static fromUnscaledWords4(neg: boolean, words: number[], scale: number): Decimal {
+    const w = words.slice();
+    const limbs: number[] = [];
+    while (w[0] !== 0 || w[1] !== 0 || w[2] !== 0 || w[3] !== 0) {
+      let r = 0;
+      for (let i = 3; i >= 0; i--) {
+        const t = r * 4294967296 + w[i]!;
+        const q = Math.floor(t / BASE);
+        r = t - q * BASE;
+        w[i] = q;
+      }
+      limbs.push(r);
+    }
+    if (scale < 0) return Decimal.fromParts(neg, 0, magMulPow10(limbs, -scale));
+    return Decimal.fromParts(neg, scale, limbs);
+  }
+
+  // unscaledLimbs is the magnitude of this value's unscaled integer at column scale `scale` —
+  // |this| × 10^scale — as base-10^4 limbs, or null when the value is not already at that scale's
+  // rounding: more than max(scale, 0) fractional digits, or (a negative scale) an integer that is
+  // not a multiple of 10^|scale|.
+  private unscaledLimbs(scale: number): number[] | null {
+    if (scale >= 0) {
+      if (this.scale === scale) return this.limbs;
+      if (this.scale > scale) return null;
+      return this.roundToScale(scale).limbs; // raising the scale only appends zeros (exact)
+    }
+    if (this.scale !== 0) return null;
+    const [q, r] = magDivMod(this.limbs, magPow10(-scale));
+    return r.length === 0 ? q : null;
+  }
+
+  // unscaledWords4 writes the magnitude of the unscaled integer at column scale `scale` into out as
+  // four unsigned 32-bit words, least significant first, for a 16-byte slot (format v61). False
+  // when unscaledLimbs refuses the value or the magnitude is 2^128 or more.
+  unscaledWords4(scale: number, out: number[]): boolean {
+    const limbs = this.unscaledLimbs(scale);
+    if (limbs === null || limbs.length > 10) return false; // 10^40 > 2^128
+    out[0] = out[1] = out[2] = out[3] = 0;
+    for (let i = limbs.length - 1; i >= 0; i--) {
+      // out = out · 10^4 + limb, word by word: each t < 2^32·10^4 + 10^4, exact.
+      let carry = limbs[i]!;
+      for (let k = 0; k < 4; k++) {
+        const t = out[k]! * BASE + carry;
+        carry = Math.floor(t / 4294967296);
+        out[k] = t - carry * 4294967296;
+      }
+      if (carry !== 0) return false;
+    }
+    return true;
   }
 
   // unscaledWords writes the value's unscaled integer magnitude at display scale `scale` — |this| ×
@@ -968,12 +1028,8 @@ export class Decimal {
   // numeric(p,s) slot. False when the value has more than `scale` fractional digits or the magnitude
   // is 2^64 or more: a value store-coercion has not brought to the column's typmod.
   unscaledWords(scale: number, out: { hi: number; lo: number }): boolean {
-    let limbs = this.limbs;
-    if (this.scale !== scale) {
-      if (this.scale > scale) return false;
-      limbs = this.roundToScale(scale).limbs; // raising the scale only appends zeros (exact)
-    }
-    if (limbs.length > 5) return false; // 10^20 > 2^64
+    const limbs = this.unscaledLimbs(scale);
+    if (limbs === null || limbs.length > 5) return false; // 10^20 > 2^64
     let hi = 0;
     let lo = 0;
     for (let i = limbs.length - 1; i >= 0; i--) {

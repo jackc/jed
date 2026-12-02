@@ -284,14 +284,14 @@ test("a fixed-width decimal slot widens a lower-scale value exactly and refuses 
 });
 
 test("a numeric(p,s) column stores fixed-width slots and reads the values back", () => {
-  // p <= 4, <= 9, <= 18 take 2-, 4- and 8-byte slots; p = 19 and an unconstrained column keep the
-  // variable-width codec.
+  // p <= 4, <= 9, <= 18, <= 38 take 2-, 4-, 8- and 16-byte slots (16 since format v61); p = 39 and an
+  // unconstrained column keep the variable-width codec.
   assert.deepEqual(
-    [1, 4, 5, 9, 10, 18, 19, 38].map((p) => fixedDecimalWidth(p)),
-    [2, 2, 4, 4, 8, 8, null, null],
+    [1, 4, 5, 9, 10, 18, 19, 38, 39].map((p) => fixedDecimalWidth(p)),
+    [2, 2, 4, 4, 8, 8, 16, 16, null],
   );
   // Through a file, reopened, so the rows come off packed leaves. The third value of each row is
-  // stored three ways: an 8-byte slot, numeric(19,2) (variable-width), and unconstrained.
+  // stored three ways: an 8-byte slot, numeric(19,2) (a 16-byte slot), and unconstrained.
   const rows: [string, string, string, string][] = [
     ["99.99", "999999999", "999999999999.999999", "1000000000000.00"],
     ["-99.99", "-999999999", "-999999999999.999999", "-1000000000000.00"],

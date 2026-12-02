@@ -27651,7 +27651,9 @@ export class Engine {
       const scalar = typeAsScalar(col.type);
       // A decimal with a declared precision has a bounded size too.
       if (scalar === "decimal" && col.decimal !== null) {
-        decimalBytes += MEMORY_DECIMAL_GROUP * Math.ceil(col.decimal.precision / 4);
+        // p digits, plus the |s| trailing zeros a negative scale keeps (spill.md, decimal.md §2).
+        decimalBytes +=
+          MEMORY_DECIMAL_GROUP * Math.ceil((col.decimal.precision + Math.max(0, -col.decimal.scale)) / 4);
         continue;
       }
       if (!fixed.has(scalar!)) return false;
@@ -28820,7 +28822,12 @@ export class Engine {
           if ((spec.plan !== "sumDecimal" && spec.plan !== "avg") || opKind[s] !== 3) return -1;
           const ty = colTypes[opCol[s]!]!;
           if (ty.kind !== "scalar") return -1;
-          return ty.fixedDec !== undefined ? ty.fixedDec.scale : isInteger(ty.scalar) ? 0 : -1;
+          // A 16-byte slot or a negative scale folds through the general path (its unscaled integer
+          // is not the fold's safe-integer coefficient).
+          if (ty.fixedDec !== undefined) {
+            return ty.fixedDec.width === 16 || ty.fixedDec.scale < 0 ? -1 : ty.fixedDec.scale;
+          }
+          return isInteger(ty.scalar) ? 0 : -1;
         });
         let decWork = 0;
         const decimalWorkUnits = COSTS.decimalWork;

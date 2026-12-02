@@ -772,6 +772,43 @@ function decimalFixedTableDB(): Engine {
   return db;
 }
 
+// decimalWideTableDB: v61 wide and signed-scale numeric(p,s) (spec/fileformat/verify.rb
+// DECIMAL_WIDE_TABLE): 16-byte slots at ±(10^38 − 1) and the 2^63/2^64 edges, negative and
+// above-precision scales in slots, a variable-width numeric(39,2), and signed-scale typmods on a
+// composite field, an array element and a domain. Integer literals past i64 are written as decimals.
+function decimalWideTableDB(): Engine {
+  const db = goldenDb();
+  db.pageSize = goldenPageSizeOf("decimal_wide_table.jed");
+  run(db, "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])");
+  run(db, "CREATE DOMAIN dw AS numeric(20,-1)");
+  run(
+    db,
+    "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(38,0), b numeric(38,10), d numeric(25,-3), " +
+      "h numeric(3,-2), f numeric(2,5), v numeric(39,2))",
+  );
+  run(db, "CREATE TABLE u (id i32 PRIMARY KEY, x c, g dw)");
+  const n38 = "9".repeat(38);
+  const b = `${"9".repeat(28)}.${"9".repeat(10)}`;
+  const d = `${"9".repeat(25)}000.0`;
+  const v = `${"9".repeat(37)}.99`;
+  run(
+    db,
+    `INSERT INTO t VALUES (1, ${n38}.0, ${b}, ${d}, 99900, 0.00099, ${v}), ` +
+      `(2, -${n38}.0, -${b}, -${d}, -99900, -0.00099, -${v}), (3, 0, 0, 0, 0, 0, 0), ` +
+      "(4, 1, 0.0000000001, 1000, 100, 0.00001, 0.01), (5, NULL, NULL, NULL, NULL, NULL, NULL), " +
+      "(6, 18446744073709551616.0, -9223372036854775808.5, -18446744073709551615000.0, -100, " +
+      "-0.00001, 1.5), " +
+      "(7, -9223372036854775809.0, 18446744073709551615.0000000001, 9223372036854775807000.0, NULL, " +
+      "0, NULL)",
+  );
+  run(
+    db,
+    "INSERT INTO u VALUES (1, ROW(12345, ARRAY[12345, NULL]), 123456789012345678904.0), " +
+      "(2, NULL, NULL)",
+  );
+  return db;
+}
+
 // compactLeafTableDB exercises every v52 leaf form (format.md "Leaf node"). Table t: a fixed-key tree
 // whose two leading primary-key columns are elided, a long shared key prefix, a dictionary column
 // (status), base-plus-offsets over a fixed-width numeric slot and a timestamp, packed integer arrays
@@ -780,8 +817,12 @@ function decimalFixedTableDB(): Engine {
 // width 0), and all-NULL columns. Rows are inserted in key order, one statement each.
 // goldenPageSizeOf is a plaintext golden's page size: GOLDEN_PAGE_SIZE but for multiway_split.jed,
 // whose edited leaves must hold 32 values stored whole beside enough rows (spec/fileformat/verify.rb).
+// decimal_wide_table.jed's 16-byte slots and 39-digit decimals make rows wider than a 256-byte page
+// admits.
 function goldenPageSizeOf(name: string): number {
-  return name === "multiway_split.jed" ? 512 : GOLDEN_PAGE_SIZE;
+  if (name === "multiway_split.jed") return 512;
+  if (name === "decimal_wide_table.jed") return 1024;
+  return GOLDEN_PAGE_SIZE;
 }
 
 // multiwaySplitDB is a tree shaped by single-row edits that take the multi-way leaf split
@@ -1479,6 +1520,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "bool_pk_table.jed", build: boolPkTableDB },
     { name: "decimal_table.jed", build: decimalTableDB },
     { name: "decimal_fixed_table.jed", build: decimalFixedTableDB },
+    { name: "decimal_wide_table.jed", build: decimalWideTableDB },
     { name: "compact_leaf_table.jed", build: compactLeafTableDB },
     { name: "multiway_split.jed", build: multiwaySplitDB },
     { name: "bytea_table.jed", build: byteaTableDB },
@@ -1575,6 +1617,8 @@ test("read goldens reproduces rows", () => {
     { name: "bool_pk_table.jed", build: boolPkTableDB, table: "t" },
     { name: "decimal_table.jed", build: decimalTableDB, table: "t" },
     { name: "decimal_fixed_table.jed", build: decimalFixedTableDB, table: "t" },
+    { name: "decimal_wide_table.jed", build: decimalWideTableDB, table: "t" },
+    { name: "decimal_wide_table.jed", build: decimalWideTableDB, table: "u" },
     { name: "compact_leaf_table.jed", build: compactLeafTableDB, table: "t" },
     { name: "compact_leaf_table.jed", build: compactLeafTableDB, table: "u" },
     { name: "multiway_split.jed", build: multiwaySplitDB, table: "a" },
@@ -2189,7 +2233,7 @@ function patchedArrayTypmodImage(pattern: number[], replacement: number[]): Uint
 }
 
 // An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
-// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+// decimal precision above 1000 or an i16 scale outside ±1000 (v61), a timestamp precision above 6, an
 // unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
 // composite's array field.
 test("array element typmod corruption is rejected", () => {
@@ -2206,8 +2250,13 @@ test("array element typmod corruption is rejected", () => {
     ],
     [
       n,
-      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x00, 0x06],
-      "a decimal element scale above its precision",
+      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x03, 0xe9],
+      "a decimal element scale above 1000",
+    ],
+    [
+      n,
+      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0xfc, 0x17],
+      "a decimal element scale below -1000",
     ],
     // Column `ts timestamp(2)[]`: element code 9, precision.
     [[...ts, 0x02], [...ts, 0x07], "a timestamp element precision above 6"],
@@ -2217,8 +2266,8 @@ test("array element typmod corruption is rejected", () => {
     // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
     [
       [...xs, 0x01, 0x00],
-      [...xs, 0x05, 0x00],
-      "a composite array field's element scale above its precision",
+      [...xs.slice(0, -1), 0xfc, 0x17, 0x00],
+      "a composite array field's element scale below -1000",
     ],
   ];
   for (const [pattern, replacement, what] of cases) {

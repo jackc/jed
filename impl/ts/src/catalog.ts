@@ -579,9 +579,10 @@ export function seqDataTypeForScalar(s: ScalarType): SeqDataType | undefined {
 // discriminated union (keyed on `kind`, like Type/Value), with free-function helpers — never
 // methods on the union (CLAUDE.md §10).
 export type ColType =
-  // `fixedDec` marks a TABLE COLUMN declared numeric(p,s) with p <= 18 (spec/fileformat/format.md
-  // v51, spec/design/decimal.md §6a): a decimal whose leaf slot is the value's unscaled integer in
-  // `width` bytes at the fixed display scale `scale`, instead of the variable-width decimal codec.
+  // `fixedDec` marks a TABLE COLUMN declared numeric(p,s) with p <= 38 (spec/fileformat/format.md
+  // v51/v61, spec/design/decimal.md §6a): a decimal whose leaf slot is the value's unscaled integer
+  // in `width` bytes, read at display scale max(scale, 0), instead of the variable-width decimal
+  // codec.
   // The type is a decimal everywhere but the leaf slot — `scalar` stays "decimal", so keys,
   // comparison, coercion, and rendering are the scalar's. Set only by storeColType for a top-level
   // column; a decimal field, element, or range bound never carries it.
@@ -628,19 +629,20 @@ export function colTypeMentionsEnum(ct: ColType, name: string): boolean {
 }
 
 // FixedDec is the fixed-width stored form of a numeric(p,s) column (format.md "Fixed-width column
-// slot"): the slot width in bytes and the scale the slot's unscaled integer is read at.
-export type FixedDec = { width: 2 | 4 | 8; scale: number };
+// slot"): the slot width in bytes and the column scale (-1000..1000) the slot's unscaled integer is
+// read at.
+export type FixedDec = { width: 2 | 4 | 8 | 16; scale: number };
 
 // fixedDecimalWidth is the slot width of a numeric(p,s) column's fixed-width stored form, or null
-// when the column keeps the variable-width codec (p >= 19): 2 bytes for p <= 4, 4 for p <= 9, 8 for
-// p <= 18.
-export function fixedDecimalWidth(precision: number): 2 | 4 | 8 | null {
-  if (precision < 1 || precision > 18) return null;
-  return precision <= 4 ? 2 : precision <= 9 ? 4 : 8;
+// when the column keeps the variable-width codec (p >= 39): 2 bytes for p <= 4, 4 for p <= 9, 8 for
+// p <= 18, 16 for p <= 38 (format v61).
+export function fixedDecimalWidth(precision: number): 2 | 4 | 8 | 16 | null {
+  if (precision < 1 || precision > 38) return null;
+  return precision <= 4 ? 2 : precision <= 9 ? 4 : precision <= 18 ? 8 : 16;
 }
 
 // storeColType is the resolved STORED type of a table column: resolveColType of its declared type,
-// except that a numeric(p,s) column with p <= 18 carries the fixed-width marker. This is the type a
+// except that a numeric(p,s) column with p <= 38 carries the fixed-width marker. This is the type a
 // table's store and leaf codec hold; a type resolved for a cast, an element, or a field goes through
 // resolveColType, which never yields the fixed form.
 export function storeColType(

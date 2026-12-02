@@ -1936,11 +1936,11 @@ class Parser {
   private parseTypeMod(): TypeMod | null {
     if (this.peek().kind !== "lparen") return null;
     this.advance(); // "("
-    const precision = this.expectTypmodInt();
+    const precision = this.expectSignedTypmodInt();
     let scale: bigint | null = null;
     if (this.peek().kind === "comma") {
       this.advance();
-      scale = this.expectTypmodInt();
+      scale = this.expectSignedTypmodInt();
     }
     this.expect("rparen");
     return { precision, scale, intervalFields: 0 };
@@ -2026,6 +2026,18 @@ class Parser {
     const t = this.advance();
     if (t.kind !== "int") throw engineError("syntax_error", "expected an integer type modifier");
     return t.int!;
+  }
+
+  // expectSignedTypmodInt is a parenthesized type modifier's argument: an integer with an optional
+  // leading `-`, folded into the constant as PostgreSQL's doNegate does (`numeric(3, -2)` —
+  // grammar.md §14). Only a numeric typmod admits the negative value; resolve refuses it elsewhere
+  // (42601).
+  private expectSignedTypmodInt(): bigint {
+    if (this.peek().kind === "minus") {
+      this.advance();
+      return -this.expectTypmodInt();
+    }
+    return this.expectTypmodInt();
   }
 
   // parseDropTable parses `DROP TABLE [IF EXISTS] <name> [, …] [CASCADE | RESTRICT]`.
@@ -6301,11 +6313,15 @@ class Parser {
     if (!isIdentKind(this.peek().kind) || kw === "null" || kw === "true" || kw === "false")
       return false;
     const kind = (i: number) => this.tokens[this.pos + i]?.kind;
-    if (kind(1) !== "lparen" || kind(2) !== "int") return false;
-    let i = 3;
+    // An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the index past it.
+    const intAt = (i: number): number =>
+      kind(i) === "int" ? i + 1 : kind(i) === "minus" && kind(i + 1) === "int" ? i + 2 : -1;
+    if (kind(1) !== "lparen") return false;
+    let i = intAt(2);
+    if (i < 0) return false;
     if (kind(i) === "comma") {
-      if (kind(i + 1) !== "int") return false;
-      i += 2;
+      i = intAt(i + 1);
+      if (i < 0) return false;
     }
     return kind(i) === "rparen" && kind(i + 1) === "str";
   }
