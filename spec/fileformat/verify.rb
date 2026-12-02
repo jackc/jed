@@ -51,7 +51,7 @@ VERSION = 62 # v62: virtual generated columns — column flags bit0 generated_vi
 # flag are retired, and a set page_flags bit is XX001 on every page. A from-scratch image builds the
 # catalog tree by putting every entry in ascending key order into an empty tree.
 # v55: stored generated columns — column flags bit7 is_generated, always with bit3, the
-# generation expression in the expr-text slot (format.md, generated-columns.md §6). v54: a base-plus-offsets region may store up to 16 values whole as exceptions (region kind 6,
+# generation expression in the expr-text slot (format.md, generated-columns.md §9). v54: a base-plus-offsets region may store up to 16 values whole as exceptions (region kind 6,
 # format.md "Leaf node"; leaf-write-cost.md §8–§9). v53: deferred interior pages, narrow commit-manifest entries and the page stamp (format.md
 # "Version scope", deferred-interior.md §9, manifest-crc32.md). v52: the compact leaf (format.md "Leaf node", leaf-structural.md) — a leaf payload leads with a
 # flags byte and every leaf directory entry is a u16; a table column that is a leading key-derivable
@@ -1298,7 +1298,7 @@ DEFAULT_EXPR_TABLE = {
   rows: []
 }.freeze
 
-# Stored generated columns (v55, generated-columns.md §6): column flags bit7 is_generated with bit3,
+# Stored generated columns (v55, generated-columns.md §9): column flags bit7 is_generated with bit3,
 # the generation text in the expr-text slot — a scalar (after the typmod), a NOT NULL text column
 # (after the varchar length), an array (after the element descriptor) and a range (likewise). EMPTY
 # table: the catalog bytes are the cross-core proof; computation is covered by the corpus.
@@ -2564,7 +2564,7 @@ MALFORMED_FIXTURES = [
     tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("home", "ghost")], rows: [] }],
     malformed: :drop_types },
   # A stored generated column that is also an identity column: flags bit7 is_generated with bit4
-  # is_identity, which v55 forbids (generated-columns.md §6).
+  # is_identity, which v55 forbids (generated-columns.md §9).
   { file: "malformed_generated_flags.jed", page_size: 256,
     tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("a", "i32"),
                                     col("g", "i32", not_null: true, identity: :always,
@@ -6057,7 +6057,7 @@ def read_host_deps(buf, pos)
   [deps, pos]
 end
 
-# The v55 is_generated rules for a container column entry (generated-columns.md §6): bit7 requires
+# The v55 is_generated rules for a container column entry (generated-columns.md §9): bit7 requires
 # bit3, and bits 2, 4 and 5 are never set on a composite, array or range column.
 def check_container_generated_flags(flags)
   raise "invalid container column flags" if (flags & 0b11_0100) != 0

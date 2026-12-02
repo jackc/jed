@@ -155,12 +155,16 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **`ALTER TABLE`.** → [alter.md](spec/design/alter.md)
   - [ ] _follow-on:_ the CLI dump writes neither standalone sequences nor a `serial` column's owned
     sequence, so a replayed `serial` default names a missing sequence (cli.md §3).
-- [x] **Stored generated columns** (format v55). → [generated-columns.md](spec/design/generated-columns.md)
-  - [ ] _follow-on:_ `VIRTUAL` generated columns (PostgreSQL 18's default).
-  - [ ] _follow-on:_ `ALTER COLUMN … SET EXPRESSION`, `ALTER COLUMN … TYPE` on a generated column,
-    and a generated `ADD COLUMN` over a column added by the same statement.
+- [x] **Generated columns**, stored (format v55) and virtual (format v62), with `SET EXPRESSION` and
+  `ALTER TYPE`. → [generated-columns.md](spec/design/generated-columns.md)
   - [ ] _follow-on:_ host functions and timezone-dependent expressions in a generation expression
     (each needs a persisted dependency list, as indexes have).
+  - [ ] _follow-on:_ carry a virtual column's value through an outer join, lifting the `0A000` for a
+    NULL-extendable relation with no `NOT NULL` column and a non-null-propagating expression
+    ([generated-columns.md §5.3](spec/design/generated-columns.md)).
+  - [ ] _follow-on:_ a `USING` / `NATURAL` join on a virtual column; `SET EXPRESSION` on a stored
+    column a foreign key references; a correlated reference to a virtual column of a grouped outer
+    query under PostgreSQL's grouping rule ([generated-columns.md §12](spec/design/generated-columns.md)).
 - [x] **Temporary tables.** → [temp-tables.md](spec/design/temp-tables.md)
   - [ ] _follow-on:_ a host-configurable spill directory (shared with the external sort, so WASI/OPFS
     hosts can offer one); moving a shrunken spilled domain back into RAM.

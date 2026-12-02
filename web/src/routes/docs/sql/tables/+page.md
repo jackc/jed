@@ -444,17 +444,22 @@ to right, and rolls back with the statement or transaction.
 
 <span id="generated-columns"></span>
 
-## Generated columns — `GENERATED ALWAYS AS (…) STORED`
+## Generated columns — `GENERATED ALWAYS AS (…)`
 
-A stored generated column holds a value computed from the other columns of its row. jed computes it
-on every `INSERT` and recomputes it when an `UPDATE` changes a column it reads; it is stored like any
-other column, so it can be indexed, keyed, and checked:
+A generated column holds a value computed from the other columns of its row. It comes in two kinds,
+as in PostgreSQL 18:
+
+- **`STORED`** — computed on every `INSERT`, recomputed when an `UPDATE` changes a column it reads,
+  and stored like any other column, so it can be indexed, keyed, and checked.
+- **`VIRTUAL`** — never stored. Every reference reads the expression over the same row, so it costs
+  no space and is always current. `VIRTUAL` is the default when neither keyword is written.
 
 ```sql
 CREATE TABLE line (
   qty   i32 NOT NULL,
   price numeric(10,2) NOT NULL,
-  total numeric(12,2) GENERATED ALWAYS AS (qty * price) STORED
+  total numeric(12,2) GENERATED ALWAYS AS (qty * price) STORED,
+  tax   numeric(12,2) GENERATED ALWAYS AS (qty * price * 0.08)   -- VIRTUAL
 );
 INSERT INTO line (qty, price) VALUES (3, 2.50);
 UPDATE line SET qty = 4;
@@ -466,15 +471,21 @@ SELECT * FROM line;
   clock, a sequence, or the session (`42P17`, `0A000`, `42803`, `42P20`).
 - You cannot write a generated column: an explicit value in `INSERT` or `UPDATE` is `428C9`, whatever
   the `OVERRIDING` clause. `DEFAULT` is allowed and changes nothing.
-- An `UPDATE`, `ON CONFLICT DO UPDATE`, `MERGE`, or a foreign-key action recomputes the generated
-  columns that read a column it assigns, before `NOT NULL` and `CHECK` are enforced.
-- `ALTER TABLE … ADD COLUMN … GENERATED ALWAYS AS (…) STORED` fills existing rows, and
-  `ALTER COLUMN … DROP EXPRESSION` turns the column into an ordinary one that keeps its values.
-  Dropping a column a generated column reads needs `CASCADE`, which drops the generated column too.
-- jed has only `STORED` generated columns. PostgreSQL 18 also has `VIRTUAL` ones, computed on read,
-  and makes them the default when neither keyword is written; in jed both `VIRTUAL` and the bare form
-  are `0A000`. `ALTER COLUMN … SET EXPRESSION` and changing a generated column's type are not
-  supported yet.
+- An `UPDATE`, `ON CONFLICT DO UPDATE`, `MERGE`, or a foreign-key action recomputes the stored
+  generated columns that read a column it assigns, before `NOT NULL` and `CHECK` are enforced.
+- A virtual column reads as its expression everywhere a query names it: in `WHERE`, `ORDER BY`,
+  `GROUP BY`, joins, views, `RETURNING`, and `CREATE TABLE … AS`. An expression index on the same
+  expression serves a filter on it, and a query that does not read it never computes it. On the
+  `NULL` side of an outer join it reads `NULL`.
+- A virtual column may be `NOT NULL` and carry or appear in a `CHECK`; both are checked by computing
+  it on every write. It cannot be a `PRIMARY KEY`, `UNIQUE`, `EXCLUDE`, or `FOREIGN KEY` member or be
+  indexed, and its type cannot be a domain, an enum, or a composite type (`0A000`).
+- `ALTER TABLE … ADD COLUMN … GENERATED ALWAYS AS (…)` fills existing rows (and may read a column the
+  same statement adds). `ALTER COLUMN … SET EXPRESSION AS (…)` replaces the expression, rewriting a
+  stored column. `ALTER COLUMN … TYPE` keeps the expression. `ALTER COLUMN … DROP EXPRESSION` turns a
+  stored column into an ordinary one that keeps its values. Dropping a column a generated column
+  reads needs `CASCADE`, which drops the generated column too.
+- `jed_columns.generation_expression` and `generation_kind` (`STORED` / `VIRTUAL`) show both.
 
 ## Upsert with `ON CONFLICT`
 

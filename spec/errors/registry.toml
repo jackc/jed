@@ -684,7 +684,7 @@ class = "syntax error or access rule violation"
 template = "functions in index expression must be marked IMMUTABLE"
 
 # 42611 invalid_column_definition — ALTER COLUMN … TYPE … USING on a stored generated column
-# (spec/design/generated-columns.md §4.3): "cannot specify USING when altering type of generated
+# (spec/design/generated-columns.md §6.4): "cannot specify USING when altering type of generated
 # column", with PostgreSQL's Detail naming the column as a structured field. Code and message match
 # PostgreSQL.
 [[error]]

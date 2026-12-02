@@ -12,18 +12,26 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 61.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 62.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
   and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)). Formats 57–60 add enum types,
   domains, array element typmods and `char(n)`. Format 61 stores a `numeric(p,s)` scale as a signed
-  value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot.
+  value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot. Format 62
+  marks virtual generated columns.
+- **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
+  column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
+  statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
 
 ### Added
 
-- **Stored generated columns:** `GENERATED ALWAYS AS (expr) STORED`
-  ([generated-columns.md](spec/design/generated-columns.md)).
+- **Generated columns:** `GENERATED ALWAYS AS (expr) STORED`, and virtual ones
+  (`GENERATED ALWAYS AS (expr) [VIRTUAL]`), which are never stored and read as their expression,
+  with PostgreSQL 18's rules: no keys, indexes or foreign keys on a virtual column, and no domain or
+  user-defined type in it. `ALTER COLUMN … SET EXPRESSION`, `ALTER COLUMN … TYPE` of a generated
+  column, and a generated `ADD COLUMN` over a column the same statement adds. `jed_columns` gains
+  `generation_kind` ([generated-columns.md](spec/design/generated-columns.md)).
 - **Enum types:** `CREATE TYPE … AS ENUM`, `ALTER TYPE … ADD VALUE`, and `enum_first`, `enum_last`
   and `enum_range` ([enum.md](spec/design/enum.md)).
 - **Domains:** `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`, with `NOT NULL` and `CHECK`
