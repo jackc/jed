@@ -1501,6 +1501,7 @@ pub(crate) fn validate_varchar_typmod(tm: &TypeMod) -> Result<u32> {
 /// Validate a length type modifier for `varchar` or `char` (`kind` names it in the message, as
 /// PostgreSQL does): `1 <= n <= 10485760`, else 22023; a second modifier is 42601.
 pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
+    reject_negative_typmod(tm)?;
     if tm.scale.is_some() {
         return Err(EngineError::new(
             SqlState::SyntaxError,
@@ -1514,7 +1515,7 @@ pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
             format!("length for type {kind} must be at least 1"),
         ));
     }
-    if n > MAX_VARCHAR_LEN as u64 {
+    if n > i64::from(MAX_VARCHAR_LEN) {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
             format!("length for type {kind} cannot exceed {MAX_VARCHAR_LEN}"),
@@ -1525,9 +1526,11 @@ pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
 
 /// Validate a `timestamp(p)` / `timestamptz(p)` / interval type modifier (spec/design/timestamp.md
 /// §8, interval.md §6.1). A precision above 6 is reduced to 6, as PostgreSQL does (it also warns;
-/// jed has no warning channel). A second modifier (`timestamp(3, 1)`) is 42601. The parser attaches
-/// a field qualifier only to `interval`, and never a negative precision (42601 there).
+/// jed has no warning channel). A second modifier (`timestamp(3, 1)`) is 42601, as is a negative
+/// precision (PostgreSQL's dedicated `TIMESTAMP '(' Iconst ')'` / interval productions take no sign).
+/// The parser attaches a field qualifier only to `interval`.
 pub(crate) fn validate_temporal_typmod(tm: &TypeMod) -> Result<TemporalTypmod> {
+    reject_negative_typmod(tm)?;
     if tm.scale.is_some() {
         return Err(EngineError::new(
             SqlState::SyntaxError,
@@ -1538,30 +1541,44 @@ pub(crate) fn validate_temporal_typmod(tm: &TypeMod) -> Result<TemporalTypmod> {
         fields: tm.interval_fields,
         precision: tm
             .precision
-            .map(|p| p.min(u64::from(crate::timestamp::MAX_TIMESTAMP_PRECISION)) as u8),
+            .map(|p| p.min(i64::from(crate::timestamp::MAX_TIMESTAMP_PRECISION)) as u8),
     })
 }
 
-/// Validate a decimal `numeric(p[,s])` type modifier: `1 <= p <= 1000`, `0 <= s <= p`; else
-/// trap 22023 (spec/design/decimal.md §2). `numeric(p)` means scale 0.
+/// A negative modifier is the `numeric` typmod's alone (grammar.md §14): on any other type it is
+/// the syntax error PostgreSQL's unsigned `Iconst` productions raise.
+fn reject_negative_typmod(tm: &TypeMod) -> Result<()> {
+    if tm.precision.is_some_and(|v| v < 0) || tm.scale.is_some_and(|v| v < 0) {
+        return Err(EngineError::new(
+            SqlState::SyntaxError,
+            "syntax error at or near \"-\"".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Validate a decimal `numeric(p[,s])` type modifier: `1 <= p <= 1000` and
+/// `-1000 <= s <= 1000`, independently (PostgreSQL 15+); else trap 22023 with PostgreSQL's
+/// message (spec/design/decimal.md §2). `numeric(p)` means scale 0.
 pub(crate) fn validate_decimal_typmod(tm: &TypeMod) -> Result<DecimalTypmod> {
+    let max = i64::from(MAX_PRECISION);
     let p = tm.precision.unwrap_or(0);
-    if p < 1 || p > MAX_PRECISION as u64 {
+    if !(1..=max).contains(&p) {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
-            format!("NUMERIC precision {p} must be between 1 and {MAX_PRECISION}"),
+            format!("NUMERIC precision {p} must be between 1 and {max}"),
         ));
     }
     let s = tm.scale.unwrap_or(0);
-    if s > p || s > MAX_SCALE as u64 {
+    if !(-max..=max).contains(&s) {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
-            format!("NUMERIC scale {s} must be between 0 and precision {p}"),
+            format!("NUMERIC scale {s} must be between {} and {max}", -max),
         ));
     }
     Ok(DecimalTypmod {
         precision: p as u16,
-        scale: s as u16,
+        scale: s as i16,
     })
 }
 
@@ -1852,17 +1869,17 @@ pub(crate) fn resolve_row_to_composite(
 fn field_cast_target(f: &CompositeField) -> (String, Option<TypeMod>) {
     let type_mod = match (f.decimal, f.varchar_len, f.temporal) {
         (Some(t), _, _) if t.precision > 0 => Some(TypeMod {
-            precision: Some(u64::from(t.precision)),
-            scale: Some(u64::from(t.scale)),
+            precision: Some(i64::from(t.precision)),
+            scale: Some(i64::from(t.scale)),
             interval_fields: 0,
         }),
         (_, Some(n), _) => Some(TypeMod {
-            precision: Some(u64::from(n)),
+            precision: Some(i64::from(n)),
             scale: None,
             interval_fields: 0,
         }),
         (_, _, Some(t)) => Some(TypeMod {
-            precision: t.precision.map(u64::from),
+            precision: t.precision.map(i64::from),
             scale: None,
             interval_fields: t.fields,
         }),
@@ -2098,7 +2115,7 @@ pub(crate) fn coerce_string_literal(
         ScalarType::Decimal => {
             let d = parse_decimal_literal(s)?;
             let d = match typmod {
-                Some(tm) => d.coerce_to_typmod(tm.precision as u32, tm.scale as u32)?,
+                Some(tm) => d.coerce_to_typmod(u32::from(tm.precision), i32::from(tm.scale))?,
                 None => d.check_cap()?,
             };
             (RExpr::ConstDecimal(d), ResolvedType::Decimal)

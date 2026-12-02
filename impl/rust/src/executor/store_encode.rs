@@ -557,7 +557,7 @@ pub(crate) fn adjust_interval_typmod(iv: Interval, tm: Option<TemporalTypmod>) -
 /// (spec/design/decimal.md §2).
 pub(crate) fn coerce_decimal(d: Decimal, typmod: Option<DecimalTypmod>) -> Result<Decimal> {
     match typmod {
-        Some(t) => d.coerce_to_typmod(t.precision as u32, t.scale as u32),
+        Some(t) => d.coerce_to_typmod(u32::from(t.precision), i32::from(t.scale)),
         None => d.check_cap(),
     }
 }

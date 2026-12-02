@@ -126,7 +126,9 @@ fn fixed_key_width(ty: &ColType) -> Option<usize> {
     }
 }
 
-/// Whether a stored fixed-width column's value body is the sign-flipped big-endian integer body.
+/// Whether a stored fixed-width column takes base plus offsets: its value body is the sign-flipped
+/// big-endian integer body of at most 8 bytes. The 16-byte decimal slot (format v61) is always a
+/// plain region.
 pub(super) fn for_eligible(ty: &ColType) -> bool {
     matches!(
         ty,
@@ -137,7 +139,7 @@ pub(super) fn for_eligible(ty: &ColType) -> bool {
                 | ScalarType::Timestamp
                 | ScalarType::Timestamptz
                 | ScalarType::Date
-        ) | ColType::FixedDecimal { .. }
+        ) | ColType::FixedDecimal { width: 2 | 4 | 8, .. }
     )
 }
 
@@ -379,7 +381,8 @@ pub(super) fn for_slot(ty: &ColType, w: usize, v: &Value) -> u64 {
         (_, Value::Timestamp(m) | Value::Timestamptz(m)) => *m,
         (_, Value::Date(d)) => *d as i64,
         (ColType::FixedDecimal { scale, .. }, Value::Decimal(d)) => d
-            .unscaled_i64(*scale as u32)
+            .unscaled_i128(i32::from(*scale))
+            .and_then(|u| i64::try_from(u).ok())
             .expect("BUG: a decimal outside its column's typmod reached the leaf codec"),
         (_, other) => panic!("BUG: {other:?} stored in an integer-bodied column"),
     };

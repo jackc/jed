@@ -460,11 +460,12 @@ impl ScalarType {
 
 /// A decimal column's type modifier — `numeric(precision, scale)`. `precision >= 1`; an
 /// unconstrained `numeric` column carries `None` (spec/design/decimal.md §2). Validated at
-/// resolve (1 <= precision <= 1000, 0 <= scale <= precision; else 22023).
+/// resolve (1 <= precision <= 1000, -1000 <= scale <= 1000; else 22023).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct DecimalTypmod {
     pub precision: u16,
-    pub scale: u16,
+    /// `-1000 ..= 1000`, independent of the precision (PostgreSQL 15+; decimal.md §2).
+    pub scale: i16,
 }
 
 /// A `timestamp(p)` / `timestamptz(p)` / interval type modifier (spec/design/timestamp.md §8,

@@ -1937,15 +1937,25 @@ impl Parser {
         {
             return false;
         }
-        if !matches!(tok(1), Some(Token::LParen)) || !matches!(tok(2), Some(Token::Int(_))) {
+        // An argument is an integer, optionally negated (`numeric(3, -2) '…'`).
+        let int_at = |i: usize| -> Option<usize> {
+            match tok(i) {
+                Some(Token::Int(_)) => Some(i + 1),
+                Some(Token::Minus) if matches!(tok(i + 1), Some(Token::Int(_))) => Some(i + 2),
+                _ => None,
+            }
+        };
+        if !matches!(tok(1), Some(Token::LParen)) {
             return false;
         }
-        let mut i = 3;
+        let Some(mut i) = int_at(2) else {
+            return false;
+        };
         if matches!(tok(i), Some(Token::Comma)) {
-            if !matches!(tok(i + 1), Some(Token::Int(_))) {
+            let Some(next) = int_at(i + 1) else {
                 return false;
-            }
-            i += 2;
+            };
+            i = next;
         }
         matches!(tok(i), Some(Token::RParen)) && matches!(tok(i + 1), Some(Token::Str(_)))
     }
@@ -1955,10 +1965,10 @@ impl Parser {
             return Ok(None);
         }
         self.bump(); // '('
-        let precision = self.expect_typmod_int()?;
+        let precision = self.expect_signed_typmod_int()?;
         let scale = if matches!(self.peek(), Token::Comma) {
             self.bump();
-            Some(self.expect_typmod_int()?)
+            Some(self.expect_signed_typmod_int()?)
         } else {
             None
         };
@@ -2064,13 +2074,24 @@ impl Parser {
         }))
     }
 
-    fn expect_typmod_int(&mut self) -> Result<u64> {
+    fn expect_typmod_int(&mut self) -> Result<i64> {
         match self.advance() {
-            Token::Int(m) => Ok(m),
+            Token::Int(m) => Ok(i64::try_from(m).unwrap_or(i64::MAX)),
             other => Err(syntax(format!(
                 "expected an integer type modifier, found {other:?}"
             ))),
         }
+    }
+
+    /// A parenthesized type modifier's argument: an integer with an optional leading `-`, folded
+    /// into the constant as PostgreSQL's `doNegate` does (`numeric(3, -2)` — grammar.md §14). Only
+    /// a `numeric` typmod admits the negative value; resolve refuses it elsewhere (42601).
+    fn expect_signed_typmod_int(&mut self) -> Result<i64> {
+        if matches!(self.peek(), Token::Minus) {
+            self.bump();
+            return Ok(-self.expect_typmod_int()?);
+        }
+        self.expect_typmod_int()
     }
 
     /// `DROP TABLE [IF EXISTS] <name> [, …] [CASCADE | RESTRICT]`. Removes the named

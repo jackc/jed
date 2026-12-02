@@ -822,14 +822,19 @@ impl Decimal {
         Decimal::from_parts(self.neg, 0, q)
     }
 
-    /// Coerce into `numeric(precision, scale)`: round to `scale` (half away), then trap 22003
-    /// if the integer-part digits exceed `precision - scale` (spec/design/decimal.md §2).
-    pub fn coerce_to_typmod(&self, precision: u32, scale: u32) -> Result<Decimal> {
-        let rounded = self.round_to_scale(scale);
-        // Integer-part digit count = sig digits beyond the scale (0 for a value < 1 or zero).
-        let sig = rounded.precision();
-        let int_digits = sig.saturating_sub(scale);
-        if int_digits > precision - scale {
+    /// Coerce into `numeric(precision, scale)`: round to `scale` (half away; a negative scale
+    /// rounds left of the point and leaves display scale 0), then trap 22003 unless the unscaled
+    /// integer `|value × 10^scale|` is below `10^precision` (spec/design/decimal.md §2). The scale
+    /// may be negative or exceed the precision (PostgreSQL 15+).
+    pub fn coerce_to_typmod(&self, precision: u32, scale: i32) -> Result<Decimal> {
+        let (rounded, zeros) = if scale >= 0 {
+            (self.round_to_scale(scale as u32), 0)
+        } else {
+            (self.round_places(i64::from(scale))?, scale.unsigned_abs())
+        };
+        // The rounded coefficient is the unscaled integer followed by `zeros` zeros (a negative
+        // scale); zero always fits.
+        if !rounded.is_zero() && rounded.precision() > precision + zeros {
             return Err(overflow());
         }
         Ok(rounded)
@@ -895,10 +900,60 @@ impl Decimal {
     }
 
     /// The value whose unscaled integer at display scale `scale` is `u` — the inverse of
-    /// [`unscaled_i64`](Self::unscaled_i64), the load path for a fixed-width `numeric(p,s)` slot.
+    /// [`unscaled_i64`](Self::unscaled_i64).
     #[inline]
     pub(crate) fn from_unscaled_i64(u: i64, scale: u32) -> Decimal {
         Decimal::from_small(u < 0, scale, u.unsigned_abs() as u128)
+    }
+
+    /// A fixed-width `numeric(p,s)` slot's integer (spec/fileformat/format.md "Fixed-width column
+    /// slot"): the value's unscaled integer `self × 10^scale` for a column scale that may be
+    /// negative. `None` when the value is not already at that scale's rounding — more than
+    /// `max(scale, 0)` fractional digits, or for a negative scale an integer that is not a multiple
+    /// of `10^|scale|` — or when the integer is outside `i128`: a value store-coercion has not
+    /// brought to the column's typmod.
+    pub(crate) fn unscaled_i128(&self, scale: i32) -> Option<i128> {
+        let m = self.small()?;
+        let m = if scale >= 0 {
+            match (scale as u32).checked_sub(self.scale)? {
+                0 => m,
+                up => small_scale_up(m, up)?,
+            }
+        } else {
+            if self.scale != 0 {
+                return None;
+            }
+            match POW10_U128.get(scale.unsigned_abs() as usize) {
+                Some(&pow) => {
+                    let (q, r) = small_divmod(m, pow);
+                    if r != 0 {
+                        return None;
+                    }
+                    q
+                }
+                // 10^39 exceeds every inline magnitude: only zero is a multiple of it.
+                None if m == 0 => 0,
+                None => return None,
+            }
+        };
+        let v = i128::try_from(m).ok()?;
+        Some(if self.neg { -v } else { v })
+    }
+
+    /// The value whose unscaled integer at column scale `scale` is `u`, at display scale
+    /// `max(scale, 0)` — the inverse of [`unscaled_i128`](Self::unscaled_i128), the load path for
+    /// a fixed-width `numeric(p,s)` slot (a negative scale reads the integer `u · 10^|scale|`).
+    pub(crate) fn from_unscaled_i128(u: i128, scale: i32) -> Decimal {
+        let (neg, m) = (u < 0, u.unsigned_abs());
+        if scale >= 0 {
+            return Decimal::from_small(neg, scale as u32, m);
+        }
+        let k = scale.unsigned_abs();
+        if let Some(up) = small_scale_up(m, k) {
+            return Decimal::from_small(neg, 0, up);
+        }
+        let limbs = Decimal::from_small(false, 0, m).limbs().to_vec();
+        Decimal::from_parts(neg, 0, mag_mul_pow10(&limbs, k))
     }
 
     /// The order-preserving KEY body for a decimal (method `decimal-order-preserving`,

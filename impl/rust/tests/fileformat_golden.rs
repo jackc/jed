@@ -18,10 +18,11 @@ const GOLDEN_PAGE_SIZE: u32 = 256;
 /// A plaintext golden's page size: [`GOLDEN_PAGE_SIZE`] but for `multiway_split.jed`, whose edited
 /// leaves must hold 32 values stored whole beside enough rows (spec/fileformat/verify.rb).
 fn golden_page_size_of(name: &str) -> u32 {
-    if name == "multiway_split.jed" {
-        512
-    } else {
-        GOLDEN_PAGE_SIZE
+    match name {
+        "multiway_split.jed" => 512,
+        // Its 16-byte slots and 39-digit decimals make rows wider than a 256-byte page admits.
+        "decimal_wide_table.jed" => 1024,
+        _ => GOLDEN_PAGE_SIZE,
     }
 }
 
@@ -1936,6 +1937,50 @@ fn bpchar_table_db() -> Session {
     db
 }
 
+/// v61 wide and signed-scale `numeric(p,s)` (spec/fileformat/verify.rb DECIMAL_WIDE_TABLE): 16-byte
+/// slots at ±(10^38 − 1) and the 2^63/2^64 edges, negative and above-precision scales in slots, a
+/// variable-width numeric(39,2), and signed-scale typmods on a composite field, an array element and
+/// a domain. Integer literals past i64 are written as decimals (`.0`).
+fn decimal_wide_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: 1024,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])");
+    run(&mut db, "CREATE DOMAIN dw AS numeric(20,-1)");
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(38,0), b numeric(38,10), d numeric(25,-3), \
+         h numeric(3,-2), f numeric(2,5), v numeric(39,2))",
+    );
+    run(&mut db, "CREATE TABLE u (id i32 PRIMARY KEY, x c, g dw)");
+    let n38 = "9".repeat(38);
+    let b = format!("{}.{}", "9".repeat(28), "9".repeat(10));
+    let d = format!("{}000.0", "9".repeat(25));
+    let v = format!("{}.99", "9".repeat(37));
+    run(
+        &mut db,
+        &format!(
+            "INSERT INTO t VALUES (1, {n38}.0, {b}, {d}, 99900, 0.00099, {v}), \
+             (2, -{n38}.0, -{b}, -{d}, -99900, -0.00099, -{v}), (3, 0, 0, 0, 0, 0, 0), \
+             (4, 1, 0.0000000001, 1000, 100, 0.00001, 0.01), (5, NULL, NULL, NULL, NULL, NULL, NULL), \
+             (6, 18446744073709551616.0, -9223372036854775808.5, -18446744073709551615000.0, -100, \
+              -0.00001, 1.5), \
+             (7, -9223372036854775809.0, 18446744073709551615.0000000001, 9223372036854775807000.0, NULL, \
+              0, NULL)"
+        ),
+    );
+    run(
+        &mut db,
+        "INSERT INTO u VALUES (1, ROW(12345, ARRAY[12345, NULL]), 123456789012345678904.0), \
+         (2, NULL, NULL)",
+    );
+    db
+}
+
 fn array_typmod_table_db() -> Session {
     let mut db = Database::create(CreateOptions {
         environment: golden_env(),
@@ -2516,6 +2561,7 @@ fn write_matches_goldens() {
         ("bool_pk_table.jed", bool_pk_table_db),
         ("decimal_table.jed", decimal_table_db),
         ("decimal_fixed_table.jed", decimal_fixed_table_db),
+        ("decimal_wide_table.jed", decimal_wide_table_db),
         ("compact_leaf_table.jed", compact_leaf_table_db),
         ("multiway_split.jed", multiway_split_db),
         ("bytea_table.jed", bytea_table_db),
@@ -3056,14 +3102,14 @@ fn patched_array_typmod_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
 }
 
 /// An array element descriptor whose typmod is out of range is `XX001` at load (format.md v59): a
-/// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+/// decimal precision above 1000 or an `i16` scale outside ±1000 (v61), a timestamp precision above 6, an
 /// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
 /// composite's array field.
 #[test]
 fn array_element_typmod_corruption_is_rejected() {
     // Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
     let n = b"\x00\x01n\x0f\x00\x06\x00\x05\x00\x02";
-    let cases: [(&[u8], &[u8], &str); 6] = [
+    let cases: [(&[u8], &[u8], &str); 7] = [
         (
             n,
             b"\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02",
@@ -3071,8 +3117,13 @@ fn array_element_typmod_corruption_is_rejected() {
         ),
         (
             n,
-            b"\x00\x01n\x0f\x00\x06\x00\x05\x00\x06",
-            "a decimal element scale above its precision",
+            b"\x00\x01n\x0f\x00\x06\x00\x05\x03\xe9",
+            "a decimal element scale above 1000",
+        ),
+        (
+            n,
+            b"\x00\x01n\x0f\x00\x06\x00\x05\xfc\x17",
+            "a decimal element scale below -1000",
         ),
         // Column `ts timestamp(2)[]`: element code 9, precision.
         (
@@ -3094,8 +3145,8 @@ fn array_element_typmod_corruption_is_rejected() {
         // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
         (
             b"\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00",
-            b"\x00\x02xs\x0f\x06\x00\x04\x00\x05\x00",
-            "a composite array field's element scale above its precision",
+            b"\x00\x02xs\x0f\x06\x00\x04\xfc\x17\x00",
+            "a composite array field's element scale below -1000",
         ),
     ];
     for (pattern, replacement, what) in cases {

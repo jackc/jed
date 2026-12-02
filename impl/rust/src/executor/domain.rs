@@ -31,17 +31,17 @@ pub(crate) fn type_target(
 ) -> (String, Option<TypeMod>) {
     let type_mod = match (decimal, varchar_len, temporal) {
         (Some(t), _, _) if t.precision > 0 => Some(TypeMod {
-            precision: Some(u64::from(t.precision)),
-            scale: Some(u64::from(t.scale)),
+            precision: Some(i64::from(t.precision)),
+            scale: Some(i64::from(t.scale)),
             interval_fields: 0,
         }),
         (_, Some(n), _) => Some(TypeMod {
-            precision: Some(u64::from(n)),
+            precision: Some(i64::from(n)),
             scale: None,
             interval_fields: 0,
         }),
         (_, _, Some(t)) => Some(TypeMod {
-            precision: t.precision.map(u64::from),
+            precision: t.precision.map(i64::from),
             scale: None,
             interval_fields: t.fields,
         }),

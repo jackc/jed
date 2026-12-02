@@ -1671,7 +1671,8 @@ impl Engine {
             return false;
         };
         // A decimal with a declared precision has a bounded size too, so its rows are budgeted like
-        // the fixed-width ones, plus its largest digit-group payload (memory.md §6.4).
+        // the fixed-width ones, plus its largest digit-group payload (spill.md): `p` digits, and the
+        // `|s|` trailing zeros a negative scale keeps (decimal.md §2).
         let mut decimal_bytes = 0usize;
         if table.columns.iter().enumerate().any(|(i, col)| {
             if !plan.rel_masks[0][i] {
@@ -1679,7 +1680,8 @@ impl Engine {
             }
             if let (Type::Scalar(ScalarType::Decimal), Some(typmod)) = (&col.ty, &col.decimal) {
                 decimal_bytes += crate::costs::MEMORY_DECIMAL_GROUP as usize
-                    * (typmod.precision as usize).div_ceil(4);
+                    * (typmod.precision as usize + (-i32::from(typmod.scale)).max(0) as usize)
+                        .div_ceil(4);
                 return false;
             }
             !matches!(

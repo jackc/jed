@@ -833,8 +833,10 @@ pub enum GeneratedKind {
 /// `Some` for every other type modifier.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct TypeMod {
-    pub precision: Option<u64>,
-    pub scale: Option<u64>,
+    /// Signed: a `numeric` typmod may carry a leading `-` (grammar.md §14); a negative value on any
+    /// other type is refused at resolve (42601).
+    pub precision: Option<i64>,
+    pub scale: Option<i64>,
     /// The interval field qualifier's code (1..=13), or 0 for none.
     pub interval_fields: u8,
 }

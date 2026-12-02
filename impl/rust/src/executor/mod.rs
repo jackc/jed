@@ -32,7 +32,7 @@ pub(crate) use crate::collation::{self, Collation};
 pub(crate) use crate::cost::{Lifetime, Meter};
 pub(crate) use crate::costs::COSTS;
 pub(crate) use crate::date::parse_date;
-pub(crate) use crate::decimal::{self, Decimal, MAX_PRECISION, MAX_SCALE};
+pub(crate) use crate::decimal::{self, Decimal, MAX_PRECISION};
 pub(crate) use crate::encoding::{KeyOrder, encode_bool, encode_int, encode_terminated};
 pub(crate) use crate::error::{EngineError, Result, SqlState};
 pub(crate) use crate::interval::{self, Interval, parse_interval};
