@@ -2957,7 +2957,7 @@ class Parser {
             }
             edit = { column, action: { kind: "dropIdentity", ifExists } };
           } else if (this.peekKeyword() === "expression") {
-            // `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §4.2).
+            // `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §6.2).
             this.advance();
             let ifExists = false;
             if (this.peekKeyword() === "if") {

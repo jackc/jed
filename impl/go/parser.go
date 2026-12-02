@@ -3913,7 +3913,7 @@ func (p *parser) parseAlterTable() (*alterTable, error) {
 						a.IfExists = true
 					}
 				} else if p.peekKeyword() == "expression" {
-					// `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §4.2).
+					// `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §6.2).
 					p.advance()
 					a.Kind = alterDropExpression
 					if p.peekKeyword() == "if" {

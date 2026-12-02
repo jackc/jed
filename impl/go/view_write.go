@@ -663,6 +663,10 @@ func resolveLayerRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, res
 		if r.level == 0 {
 			return collectColumn(s, ag, idx, name)
 		}
+		// A virtual base column reads as its expansion (generated-columns.md §5.1).
+		if isVirtualAt(anc, idx) {
+			return resolveVirtualColumn(s, ag, r.level, idx, name)
+		}
 		return &rExpr{kind: reOuterColumn, level: r.level, index: idx},
 			resolvedTypeOfCol(anc.columnAt(idx).Type, s.catalog.readSnap()), nil
 	}

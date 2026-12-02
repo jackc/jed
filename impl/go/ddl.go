@@ -2586,7 +2586,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 			}
 			if a.DropColumn != nil {
 				ci := table.ColumnIndex(a.DropColumn.Name)
-				// A generated column reading this one is a dependent (generated-columns.md §4.4):
+				// A generated column reading this one is a dependent (generated-columns.md §6.6):
 				// 2BP01 under RESTRICT; under CASCADE each such column is dropped first (requeued
 				// ahead of this drop), so no stored expression is left naming the removed column.
 				if ci >= 0 && !slices.Contains(table.PK, ci) {

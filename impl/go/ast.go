@@ -181,7 +181,7 @@ const (
 	// alterDropIdentity drops the owned sequence and the synthesized default; the column stays
 	// NOT NULL (alter.md §2.8).
 	alterDropIdentity
-	// alterDropExpression is `DROP EXPRESSION [IF EXISTS]` (spec/design/generated-columns.md §4.2):
+	// alterDropExpression is `DROP EXPRESSION [IF EXISTS]` (spec/design/generated-columns.md §6.2):
 	// turn a stored generated column into an ordinary column that keeps its values (55000 on a
 	// non-generated column unless IF EXISTS, which rides IfExists).
 	alterDropExpression

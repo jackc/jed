@@ -1057,7 +1057,7 @@ export type AlterColumnAction = {
     // `DROP IDENTITY [IF EXISTS]` (alter.md §2.8): drop the owned sequence and the synthesized
     // default; the column stays NOT NULL.
     | { kind: "dropIdentity"; ifExists: boolean }
-    // `DROP EXPRESSION [IF EXISTS]` (spec/design/generated-columns.md §4.2): turn a stored
+    // `DROP EXPRESSION [IF EXISTS]` (spec/design/generated-columns.md §6.2): turn a stored
     // generated column into an ordinary column that keeps its values (55000 on a non-generated
     // column unless IF EXISTS).
     | { kind: "dropExpression"; ifExists: boolean }

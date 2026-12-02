@@ -10137,7 +10137,7 @@ function readStoredExpr(buf: Uint8Array, cur: Cursor): DefaultExpr {
 }
 
 // containerGeneratedFlag applies the v55 is_generated flag rules for a container column
-// (generated-columns.md §6): bit7 requires bit3, and bits 2, 4 and 5 are never set on such a
+// (generated-columns.md §9): bit7 requires bit3, and bits 2, 4 and 5 are never set on such a
 // column; returns whether it is set.
 function containerGeneratedFlag(flags: number): boolean {
   if ((flags & 0b11_0100) !== 0) {

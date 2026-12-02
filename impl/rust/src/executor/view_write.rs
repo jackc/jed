@@ -708,6 +708,9 @@ pub(crate) fn resolve_layer_ref(
             let idx = r.offset + i;
             if level == 0 {
                 collect_column(scope, agg, idx, name)
+            } else if is_virtual_at(anc, idx) {
+                // A virtual base column reads as its expansion (generated-columns.md §5.1).
+                resolve_virtual_column(scope, agg, level, idx, name)
             } else {
                 let ty = resolved_type_of_col(&anc.column_at(idx).ty, scope.catalog);
                 Ok((RExpr::OuterColumn { level, index: idx }, ty))

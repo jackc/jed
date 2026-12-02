@@ -9550,7 +9550,7 @@ export class Engine {
   // resolveGeneratedExprs resolves the generation expressions a write statement computes, one slot
   // per column (null for an ordinary column, or a generated one need leaves out). Each resolves
   // against the table's own columns, as admitted. An unparsable stored expression is XX003
-  // (generated-columns.md §6) — only for a column the statement computes.
+  // (generated-columns.md §9) — only for a column the statement computes.
   private resolveGeneratedExprs(
     table: Table,
     need: readonly boolean[] | null,
@@ -10269,7 +10269,7 @@ export class Engine {
                 "feature_not_supported",
                 "dropping a primary-key column is not supported yet",
               );
-            // A generated column reading this one is a dependent (generated-columns.md §4.4): 2BP01
+            // A generated column reading this one is a dependent (generated-columns.md §6.6): 2BP01
             // under RESTRICT; under CASCADE each such column is dropped first (requeued ahead of
             // this drop), so no stored expression is left naming the removed column.
             const genDeps = generatedDependents(table, ci);

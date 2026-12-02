@@ -402,3 +402,31 @@ query T nosort
 SELECT row_to_json(t) FROM t WHERE a = 1
 ----
 {"a":1,"b":2,"c":"x"}
+
+# a correlated subquery in a write through a view reads the base virtual column's expansion
+statement ok
+CREATE TABLE lt (k int PRIMARY KEY, a int, b int GENERATED ALWAYS AS (a * 2))
+
+statement ok
+CREATE VIEW lv AS SELECT k, a, b FROM lt
+
+statement ok
+CREATE TABLE lu (x int)
+
+statement ok
+INSERT INTO lt (k, a) VALUES (1, 5), (2, 6), (3, 7)
+
+statement ok
+INSERT INTO lu VALUES (10), (14)
+
+statement ok
+UPDATE lv SET a = a + 100 WHERE EXISTS (SELECT 1 FROM lu WHERE lu.x = lv.b)
+
+statement ok
+DELETE FROM lv WHERE EXISTS (SELECT 1 FROM lu WHERE lu.x = lv.b - 200)
+
+query II nosort
+SELECT k, a FROM lt ORDER BY k
+----
+2
+6

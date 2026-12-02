@@ -568,6 +568,8 @@ export function resolveLayerRef(
   if (f.kind === "base") {
     const idx = rel.offset + f.index;
     if (r.level === 0) return collectColumn(scope, ag, idx, name);
+    // A virtual base column reads as its expansion (generated-columns.md §5.1).
+    if (isVirtualAt(anc, idx)) return resolveVirtualColumn(scope, ag, r.level, idx, name);
     return {
       node: { kind: "outerColumn", level: r.level, index: idx },
       type: resolvedTypeOfCol(anc.columnAt(idx).type, scope.catalog),

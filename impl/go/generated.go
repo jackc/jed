@@ -240,7 +240,7 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 // resolveGeneratedExprs resolves the generation expressions a write statement computes, one slot
 // per column (nil for an ordinary column, or a generated one need leaves out). Each resolves
 // against the table's own columns, as admitted. An unparsable stored expression is XX003
-// (generated-columns.md §6) — only for a column the statement computes.
+// (generated-columns.md §9) — only for a column the statement computes.
 func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *paramTypes) ([]*rExpr, error) {
 	out := make([]*rExpr, len(table.Columns))
 	s := singleScope(db, rawGeneratedTable(table))
