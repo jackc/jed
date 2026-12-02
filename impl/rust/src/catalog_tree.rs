@@ -54,6 +54,8 @@ pub(crate) const CAT_GROUP_STATS: u8 = 6;
 pub(crate) const CAT_GROUP_VIEW: u8 = 7;
 /// The enum-type entries (format v57, spec/design/enum.md §4).
 pub(crate) const CAT_GROUP_ENUM: u8 = 8;
+/// The domain entries (format v58, spec/design/domain.md §7).
+pub(crate) const CAT_GROUP_DOMAIN: u8 = 9;
 
 /// One catalog entry, or one edit of the tree: `body` `None` deletes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -362,6 +364,12 @@ impl Snapshot {
                 enum_type_entry_body(e),
             ));
         }
+        for d in self.domains_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_DOMAIN, &d.name),
+                crate::format::domain_entry_body(d),
+            ));
+        }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
@@ -441,6 +449,21 @@ impl Snapshot {
                     for name in old.enums.keys() {
                         if !maps.enums.contains_key(name) {
                             let (key, want) = one(CAT_GROUP_ENUM, name, None);
+                            candidate(&key, want)?;
+                        }
+                    }
+                }
+                if !Arc::ptr_eq(&old.domains, &maps.domains) {
+                    for (name, d) in maps.domains.iter() {
+                        if old.domains.get(name) != Some(d) {
+                            let body = crate::format::domain_entry_body(d);
+                            let (key, want) = one(CAT_GROUP_DOMAIN, name, Some(&body));
+                            candidate(&key, want)?;
+                        }
+                    }
+                    for name in old.domains.keys() {
+                        if !maps.domains.contains_key(name) {
+                            let (key, want) = one(CAT_GROUP_DOMAIN, name, None);
                             candidate(&key, want)?;
                         }
                     }
@@ -835,7 +858,11 @@ pub(crate) fn load_catalog_tree(
     let (enums, rest): (Vec<CatEntry>, Vec<CatEntry>) = entries
         .into_iter()
         .partition(|e| e.key.first() == Some(&CAT_GROUP_ENUM));
-    for e in enums.into_iter().chain(rest) {
+    // The domains (group 9) follow the enums, before any type or table that names one (v58).
+    let (domains, rest): (Vec<CatEntry>, Vec<CatEntry>) = rest
+        .into_iter()
+        .partition(|e| e.key.first() == Some(&CAT_GROUP_DOMAIN));
+    for e in enums.into_iter().chain(domains).chain(rest) {
         let (group, name, suffix) = cat_split_key(&e.key)?;
         let body = e.body.expect("a scanned entry has a body");
         let mut named = Vec::new();
@@ -890,6 +917,11 @@ pub(crate) fn load_catalog_tree(
                 }
                 p.extend_from_slice(&body);
             }
+            CAT_GROUP_DOMAIN => {
+                p.push(7);
+                p.extend_from_slice(&named);
+                p.extend_from_slice(&body);
+            }
             CAT_GROUP_ENUM => {
                 p.push(6);
                 p.extend_from_slice(&named);
@@ -912,14 +944,14 @@ pub(crate) fn load_catalog_tree(
 }
 
 /// Split a catalog key (format.md *Catalog*, *Keys*) into its group, the name its `name_key` encodes
-/// (empty for the database entry) and its suffix. A group above 8, a malformed or unterminated
+/// (empty for the database entry) and its suffix. A group above 9, a malformed or unterminated
 /// `name_key`, a suffix of the wrong length for the group, or a name that is not valid UTF-8 is
 /// corruption.
 pub(crate) fn cat_split_key(key: &[u8]) -> Result<(u8, String, &[u8])> {
     let Some(&group) = key.first() else {
         return Err(corrupt("empty catalog key"));
     };
-    if group > CAT_GROUP_ENUM {
+    if group > CAT_GROUP_DOMAIN {
         return Err(corrupt("unknown catalog entry group"));
     }
     if group == CAT_GROUP_DATABASE {

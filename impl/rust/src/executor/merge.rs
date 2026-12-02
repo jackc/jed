@@ -784,6 +784,7 @@ impl Engine {
                 not_null: col.not_null,
                 source,
                 col_type,
+                domain: scope.catalog.column_domain_plan(col)?,
             });
         }
         Ok(plans)
@@ -1014,6 +1015,9 @@ impl Engine {
                     for a in assigns {
                         let raw = a.source.eval(eval_row, &env, meter)?;
                         if a.not_null && matches!(raw, Value::Null) {
+                            if let Some(p) = &a.domain {
+                                self.apply_domain_plan(p, &Value::Null, &env, meter)?;
+                            }
                             null_col.get_or_insert(a.idx);
                             new_row[a.idx] = Value::Null;
                             continue;
@@ -1021,6 +1025,9 @@ impl Engine {
                         new_row[a.idx] = a
                             .check(raw, &self.input_zone())
                             .map_err(|e| e.with_table(&relation))?;
+                        if let Some(p) = &a.domain {
+                            self.apply_domain_plan(p, &new_row[a.idx], &env, meter)?;
+                        }
                     }
                     // Recompute generated columns reading a SET target, before NOT NULL
                     // (generated-columns.md §3.2).

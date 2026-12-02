@@ -372,6 +372,8 @@ impl Engine {
                 )
                 .map_err(|e| assignment_hint(e.with_table(relation)))?
             };
+            // A generated column of a domain type checks its computed value (domain.md §4).
+            self.enforce_column_domain(col, &row[i], rng, meter)?;
         }
         Ok(())
     }

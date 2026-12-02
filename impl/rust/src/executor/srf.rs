@@ -419,6 +419,7 @@ impl Engine {
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated: None,
             });
         }
@@ -478,6 +479,17 @@ impl Engine {
                 ));
             }
         };
+        // Filling a composite with domain-typed fields would skip their checks: a follow-on
+        // (spec/design/domain.md §4).
+        if ctype.fields.iter().any(|f| f.domain.is_some()) {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!(
+                    "{name} of a composite type with domain-typed fields ({}) is not supported yet",
+                    ctype.name
+                ),
+            ));
+        }
         let columns: Vec<Column> = ctype
             .fields
             .iter()
@@ -495,6 +507,7 @@ impl Engine {
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated: None,
             })
             .collect();
@@ -991,6 +1004,7 @@ impl Engine {
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated: None,
             });
         }
@@ -1051,6 +1065,26 @@ impl Engine {
                 return Ok(Type::Range(Box::new(Type::Scalar(
                     crate::range::element_scalar(rdesc),
                 ))));
+            }
+            // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
+            if self.read_snap().domain(n).is_some() {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!("a domain ({n}) in a column definition list is not supported yet"),
+                ));
+            }
+            // A composite with domain-typed fields would be filled without the domain checks.
+            if self
+                .read_snap()
+                .composite_type(n)
+                .is_some_and(|ct| ct.fields.iter().any(|f| f.domain.is_some()))
+            {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "a composite type with domain-typed fields ({n}) in a column definition list is not supported yet"
+                    ),
+                ));
             }
             match self.read_snap().user_type(n) {
                 Some(ut) => Ok(ut),
@@ -1169,12 +1203,7 @@ impl Engine {
                     Value::Text(t.name.clone()),
                     Value::Text(c.name.clone()),
                     Value::Int(i as i64 + 1),
-                    Value::Text(catalog_type_text(
-                        &c.ty,
-                        c.decimal.as_ref(),
-                        c.varchar_len,
-                        c.temporal,
-                    )),
+                    Value::Text(c.type_text()),
                     Value::Bool(c.not_null || c.primary_key),
                     pk_ordinal,
                     c.default_text().map_or(Value::Null, Value::Text),
@@ -1403,12 +1432,12 @@ impl Engine {
                     Value::Text(ty.name.clone()),
                     Value::Text(f.name.clone()),
                     Value::Int(i as i64 + 1),
-                    Value::Text(catalog_type_text(
-                        &f.ty,
-                        f.decimal.as_ref(),
-                        f.varchar_len,
-                        f.temporal,
-                    )),
+                    Value::Text(match &f.domain {
+                        Some(d) => d.type_text(),
+                        None => {
+                            catalog_type_text(&f.ty, f.decimal.as_ref(), f.varchar_len, f.temporal)
+                        }
+                    }),
                     Value::Bool(f.not_null),
                 ]);
             }

@@ -186,7 +186,7 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // bit is corruption on every page type.
 // v57: enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is
 // persisted, and the enum value body `sort_key_len u8 ‖ sort key` (spec/design/enum.md §4).
-pub(crate) const FORMAT_VERSION: u16 = 57;
+pub(crate) const FORMAT_VERSION: u16 = 58;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -617,6 +617,24 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type) {
         }
         Type::Record(_) => unreachable!("an anonymous record is never stored (composite.md §1)"),
     }
+}
+
+/// Append `code ‖ u16 name_len ‖ name` — a by-name type reference (composite 14, enum 21, domain 22).
+fn push_named_type(out: &mut Vec<u8>, code: u8, name: &str) {
+    out.push(code);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+}
+
+/// Decode an array element descriptor that may name a **domain** (code 22, v58 — domain.md §7):
+/// `Ok((placeholder, Some(name)))` for a domain element, whose erased type the loader fills in.
+fn read_array_element_decl(buf: &[u8], pos: &mut usize) -> Result<(Type, Option<String>)> {
+    if buf.get(*pos) == Some(&22) {
+        *pos += 1;
+        let name = read_string(buf, pos)?;
+        return Ok((Type::Scalar(ScalarType::Int32), Some(name)));
+    }
+    Ok((read_array_element_type(buf, pos)?, None))
 }
 
 /// Decode an array column's element type descriptor (inverse of [`push_array_element_type`]).
@@ -3439,6 +3457,8 @@ impl Engine {
         // table resolves its column types as it is registered, so the types it reaches must be
         // known-present and acyclic first (composite.md §3).
         let mut types_checked = true;
+        // The domain entries (v58) read so far, erased together before the first entry after them.
+        let mut pending_domains: Vec<crate::catalog::DomainType> = Vec::new();
         // The catalog tree is read whole and handed to the entry loop below as one run of entries,
         // each body given back the fields its key carries (`load_catalog_tree`); a table's roots and
         // row count come from its state entry.
@@ -3455,6 +3475,15 @@ impl Engine {
             // Each catalog entry is kind-tagged (v9): 1 = a composite-type entry (registered
             // now; its nested refs are validated after the full walk), 0 = a table entry.
             let kind = read_u8(payload, &mut pos)?;
+            if kind == 7 {
+                // A domain entry (v58): collected, then erased together once every domain is read
+                // (they lead the stream after the enums, before any type or table names one).
+                pending_domains.push(decode_domain_entry(payload, &mut pos)?);
+                continue;
+            }
+            if kind != 6 && !pending_domains.is_empty() {
+                resolve_loaded_domains(&mut snap, std::mem::take(&mut pending_domains))?;
+            }
             if kind == 6 {
                 // An enum-type entry (v57): self-contained; loaded before every other entry, so
                 // each table and composite field that names one resolves it.
@@ -3463,7 +3492,14 @@ impl Engine {
                 continue;
             }
             if kind == 1 {
-                let ct = decode_composite_type_entry(payload, &mut pos)?;
+                let mut ct = decode_composite_type_entry(payload, &mut pos)?;
+                if snap.domain(&ct.name).is_some() {
+                    return Err(corrupt(&format!(
+                        "type {} is both a composite and a domain",
+                        ct.name
+                    )));
+                }
+                erase_loaded_fields(&snap, &mut ct)?;
                 if snap.enum_type(&ct.name).is_some() {
                     return Err(corrupt(&format!(
                         "type {} is both a composite and an enum type",
@@ -3504,7 +3540,8 @@ impl Engine {
             if kind != 0 {
                 return Err(corrupt("unknown catalog entry kind"));
             }
-            let table = decode_table_entry(payload, &mut pos)?;
+            let mut table = decode_table_entry(payload, &mut pos)?;
+            erase_loaded_columns(&snap, &mut table)?;
             // The table's roots and row count are its state entry's (format.md *Table state
             // entry*).
             let st = tree_cat
@@ -3654,8 +3691,30 @@ impl Engine {
 
         // Two-pass: validate the composite-type catalog (existence + acyclicity) — XX001 on a bad
         // reference (spec/design/composite.md §3).
+        if !pending_domains.is_empty() {
+            resolve_loaded_domains(&mut snap, std::mem::take(&mut pending_domains))?;
+        }
         snap.validate_composite_types()?;
         validate_loaded_references(&snap)?;
+        // Every domain's erased base names an existing composite / enum (domain.md §7).
+        for d in snap.domains_sorted() {
+            if let Some(r) = d.ty.composite_ref()
+                && snap.composite_type(&r.name).is_none()
+            {
+                return Err(corrupt(&format!(
+                    "domain {} names unknown type {}",
+                    d.name, r.name
+                )));
+            }
+            if let Some(r) = d.ty.enum_ref()
+                && snap.enum_type(&r.name).is_none()
+            {
+                return Err(corrupt(&format!(
+                    "domain {} names unknown enum {}",
+                    d.name, r.name
+                )));
+            }
+        }
         // Views (v38): structural checks only — the bodies are parsed, never planned (views.md §3).
         install_views(&mut snap, loaded_views)?;
         // Build each GiST index's resident R-tree from its eager-loaded leaf store (gist.md §4.1).
@@ -5430,6 +5489,10 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
         out.extend_from_slice(cn);
         // bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is the
         // single authority; the bit is reserved, written 0 (spec/fileformat/format.md).
+        if let Some(du) = &col.domain {
+            push_domain_column(&mut out, col, du);
+            continue;
+        }
         match &col.ty {
             Type::Composite(_) | Type::Enum(_) => {
                 // A composite column (v9): type_code 14, then flags, then the type name in the
@@ -7635,6 +7698,16 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
         let fname = f.name.as_bytes();
         out.extend_from_slice(&(fname.len() as u16).to_be_bytes());
         out.extend_from_slice(fname);
+        if let Some(du) = &f.domain {
+            // A domain-typed field (v58): code 22 + name, or an array of a domain (15, 22 + name);
+            // the domain carries the typmod, so none follows the flags.
+            if du.element {
+                out.push(15);
+            }
+            push_named_type(&mut out, 22, &du.name);
+            out.push(if f.not_null { 0b1 } else { 0 });
+            continue;
+        }
         match &f.ty {
             Type::Composite(r) => {
                 out.push(14);
@@ -7703,7 +7776,22 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
     for _ in 0..field_count {
         let fname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
-        let (ty, mut decimal) = if tc == 14 {
+        let mut domain: Option<crate::catalog::DomainUse> = None;
+        let (ty, mut decimal) = if tc == 22 {
+            // A domain-typed field (v58): the loader fills in the erased type (domain.md §7).
+            domain = Some(crate::catalog::DomainUse {
+                name: read_string(buf, pos)?,
+                element: false,
+            });
+            (Type::Scalar(ScalarType::Int32), None)
+        } else if tc == 15 && buf.get(*pos) == Some(&22) {
+            let (_, name) = read_array_element_decl(buf, pos)?;
+            domain = Some(crate::catalog::DomainUse {
+                name: name.expect("a code-22 element names a domain"),
+                element: true,
+            });
+            (Type::Scalar(ScalarType::Int32), None)
+        } else if tc == 14 {
             let tn = read_string(buf, pos)?;
             (
                 Type::Composite(crate::types::CompositeRef { name: tn }),
@@ -7733,7 +7821,7 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         let not_null = flags & 0b1 != 0;
         let mut varchar_len: Option<u32> = None;
         let mut temporal: Option<TemporalTypmod> = None;
-        if let Type::Scalar(s) = &ty {
+        if let (Type::Scalar(s), None) = (&ty, &domain) {
             if s.is_decimal() {
                 decimal = read_decimal_typmod(buf, pos)?;
             }
@@ -7752,6 +7840,7 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
             varchar_len,
             temporal,
             not_null,
+            domain,
         });
     }
     Ok(CompositeType { name, fields })
@@ -8015,7 +8104,7 @@ fn install_views(snap: &mut Snapshot, views: Vec<crate::catalog::ViewDef>) -> Re
                     }
                 }
                 ViewDepKind::Type => {
-                    if snap.user_type(&d.name).is_none() {
+                    if !snap.type_name_taken(&d.name) {
                         return Err(corrupt("a view depends on a missing type"));
                     }
                 }
@@ -8349,6 +8438,403 @@ fn push_generated_text(out: &mut Vec<u8>, col: &Column) {
 
 /// Read a stored expression's text and parse it, keeping text this binary cannot parse
 /// (spec/design/unparsable-definitions.md).
+/// A domain column's entry (v58, format.md *Domain entry*): a `Direct` use is type code 22, the
+/// flags, the domain's name, then the expression default (or generation expression) text and the
+/// collation name; an element use is an array column (15) whose element descriptor is 22 + name.
+fn push_domain_column(out: &mut Vec<u8>, col: &Column, du: &crate::catalog::DomainUse) {
+    let mut flags = if col.not_null { 0b10u8 } else { 0 };
+    if col.default_expr.is_some() && !du.element {
+        flags |= 0b1000;
+    }
+    if col.collation.is_some() {
+        flags |= 0b100_0000;
+    }
+    if col.generated.is_some() {
+        flags |= 0b1000_1000;
+    }
+    if du.element {
+        out.push(15);
+        out.push(flags);
+        push_named_type(out, 22, &du.name);
+        push_generated_text(out, col);
+    } else {
+        out.push(22);
+        out.push(flags);
+        let n = du.name.as_bytes();
+        out.extend_from_slice(&(n.len() as u16).to_be_bytes());
+        out.extend_from_slice(n);
+        if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
+            let et = de.expr_text.as_bytes();
+            out.extend_from_slice(&(et.len() as u16).to_be_bytes());
+            out.extend_from_slice(et);
+        }
+    }
+    if let Some(coll) = &col.collation {
+        let cb = coll.as_bytes();
+        out.extend_from_slice(&(cb.len() as u16).to_be_bytes());
+        out.extend_from_slice(cb);
+    }
+}
+
+/// Decode a code-22 domain column (inverse of [`push_domain_column`]'s `Direct` form). Its type is a
+/// placeholder until the loader erases the domain (domain.md §7). Flags: bit1, bit3 (+ text), bit6
+/// (+ collation), bit7 with bit3; any other bit is `XX001`.
+fn decode_domain_column(buf: &[u8], pos: &mut usize, cname: String) -> Result<Column> {
+    let flags = read_u8(buf, pos)?;
+    if flags & !0b1100_1010 != 0 {
+        return Err(corrupt("invalid domain column flags"));
+    }
+    let is_generated = container_generated_flag(flags)?;
+    let name = read_string(buf, pos)?;
+    let mut default_expr = if flags & 0b1000 != 0 {
+        Some(read_stored_expr(buf, pos)?)
+    } else {
+        None
+    };
+    let generated = if is_generated {
+        default_expr.take()
+    } else {
+        None
+    };
+    let collation = if flags & 0b100_0000 != 0 {
+        Some(read_string(buf, pos)?)
+    } else {
+        None
+    };
+    Ok(Column {
+        name: cname,
+        ty: Type::Scalar(ScalarType::Int32),
+        decimal: None,
+        varchar_len: None,
+        temporal: None,
+        primary_key: false,
+        not_null: flags & 0b10 != 0,
+        default: None,
+        default_expr,
+        identity: None,
+        collation,
+        no_collation: false,
+        collation_conflict: false,
+        domain: Some(crate::catalog::DomainUse {
+            name,
+            element: false,
+        }),
+        generated,
+    })
+}
+
+/// A domain entry's body (format.md *Domain entry*, v58): the base type descriptor, the flags, the
+/// NOT NULL name, default text and collation as flagged, then the checks in name order.
+pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
+    let mut out = Vec::new();
+    let put_str = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u16).to_be_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    match &d.base_domain {
+        Some(u) if u.element => {
+            out.push(15);
+            push_named_type(&mut out, 22, &u.name);
+        }
+        Some(u) => push_named_type(&mut out, 22, &u.name),
+        None => match &d.ty {
+            Type::Scalar(s) => {
+                out.push(type_code_for_scalar(*s));
+                if s.is_decimal() {
+                    let (p, sc) = match d.decimal {
+                        Some(t) => (t.precision, t.scale),
+                        None => (0u16, 0u16),
+                    };
+                    out.extend_from_slice(&p.to_be_bytes());
+                    out.extend_from_slice(&sc.to_be_bytes());
+                }
+                if s.is_text() {
+                    out.extend_from_slice(&d.varchar_len.unwrap_or(0).to_be_bytes());
+                }
+                push_temporal_typmod(&mut out, *s, d.temporal);
+            }
+            Type::Composite(r) => push_named_type(&mut out, 14, &r.name),
+            Type::Enum(r) => push_named_type(&mut out, 21, &r.name),
+            Type::Array(elem) => {
+                out.push(15);
+                push_array_element_type(&mut out, elem);
+            }
+            Type::Range(elem) => {
+                out.push(17);
+                push_range_element_type(&mut out, elem);
+            }
+            Type::Record(_) => unreachable!("a domain is never over an anonymous record"),
+        },
+    }
+    let mut flags = 0u8;
+    if d.not_null.is_some() {
+        flags |= 0b1;
+    }
+    if d.default.is_some() {
+        flags |= 0b10;
+    }
+    if d.collation.is_some() {
+        flags |= 0b100;
+    }
+    out.push(flags);
+    if let Some(n) = &d.not_null {
+        put_str(&mut out, n);
+    }
+    if let Some(de) = &d.default {
+        put_str(&mut out, &de.expr_text);
+    }
+    if let Some(c) = &d.collation {
+        put_str(&mut out, c);
+    }
+    out.extend_from_slice(&(d.checks.len() as u16).to_be_bytes());
+    for c in &d.checks {
+        put_str(&mut out, &c.name);
+        out.push(u8::from(c.not_valid));
+        put_str(&mut out, &c.expr_text);
+    }
+    out
+}
+
+/// Decode a domain entry (the loader's kind-7 stream entry: the name, then the body). The erased
+/// base of a domain over a domain is a placeholder until [`resolve_loaded_domains`] fills it in.
+fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::DomainType> {
+    let name = read_string(buf, pos)?;
+    let code = read_u8(buf, pos)?;
+    let mut base_domain = None;
+    let mut decimal = None;
+    let mut varchar_len = None;
+    let mut temporal = None;
+    let ty = match code {
+        22 => {
+            base_domain = Some(crate::catalog::DomainUse {
+                name: read_string(buf, pos)?,
+                element: false,
+            });
+            Type::Scalar(ScalarType::Int32)
+        }
+        14 => Type::Composite(crate::types::CompositeRef {
+            name: read_string(buf, pos)?,
+        }),
+        21 => Type::Enum(crate::types::EnumRef {
+            name: read_string(buf, pos)?,
+        }),
+        15 => match read_array_element_decl(buf, pos)? {
+            (_, Some(n)) => {
+                base_domain = Some(crate::catalog::DomainUse {
+                    name: n,
+                    element: true,
+                });
+                Type::Scalar(ScalarType::Int32)
+            }
+            (elem, None) => Type::Array(Box::new(elem)),
+        },
+        17 => Type::Range(Box::new(read_range_element_type(buf, pos)?)),
+        _ => {
+            let s = scalar_for_type_code(code)
+                .ok_or_else(|| corrupt("unknown domain base type code"))?;
+            if s.is_decimal() {
+                decimal = read_decimal_typmod(buf, pos)?;
+            }
+            if s.is_text() {
+                let n = read_u32(buf, pos)?;
+                varchar_len = (n != 0).then_some(n);
+            }
+            temporal = read_temporal_typmod(buf, pos, s)?;
+            Type::Scalar(s)
+        }
+    };
+    let flags = read_u8(buf, pos)?;
+    if flags & !0b111 != 0 {
+        return Err(corrupt("reserved domain flag set"));
+    }
+    let not_null = if flags & 0b1 != 0 {
+        Some(read_string(buf, pos)?)
+    } else {
+        None
+    };
+    let default = if flags & 0b10 != 0 {
+        Some(read_stored_expr(buf, pos)?)
+    } else {
+        None
+    };
+    let collation = if flags & 0b100 != 0 {
+        Some(read_string(buf, pos)?)
+    } else {
+        None
+    };
+    let count = read_u16(buf, pos)? as usize;
+    let mut checks: Vec<crate::catalog::DomainCheck> = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let cname = read_string(buf, pos)?;
+        let cflags = read_u8(buf, pos)?;
+        if cflags & !0b1 != 0 {
+            return Err(corrupt("reserved domain check flag set"));
+        }
+        let e = read_stored_expr(buf, pos)?;
+        if checks
+            .last()
+            .is_some_and(|p| p.name.as_bytes() >= cname.as_bytes())
+        {
+            return Err(corrupt("domain check names are not strictly ascending"));
+        }
+        if not_null.as_deref() == Some(cname.as_str()) {
+            return Err(corrupt("a domain check has the NOT NULL constraint's name"));
+        }
+        checks.push(crate::catalog::DomainCheck {
+            name: cname,
+            expr_text: e.expr_text,
+            expr: e.expr,
+            unparsed: e.unparsed,
+            not_valid: cflags & 0b1 != 0,
+        });
+    }
+    Ok(crate::catalog::DomainType {
+        name,
+        ty,
+        decimal,
+        varchar_len,
+        temporal,
+        base_domain,
+        collation,
+        not_null,
+        default,
+        checks,
+    })
+}
+
+/// Erase every loaded domain's base (domain.md §7): follow each chain of domain bases to its
+/// innermost non-domain type, in dependency order. A dangling base name, a cycle, an element use of
+/// a domain over an array or with a typmod, a collation on a non-collatable base, or a name shared
+/// with an enum is `XX001`. The resolved domains are registered in `snap`.
+fn resolve_loaded_domains(
+    snap: &mut Snapshot,
+    pending: Vec<crate::catalog::DomainType>,
+) -> Result<()> {
+    let mut raw: HashMap<String, crate::catalog::DomainType> = HashMap::new();
+    for d in pending {
+        if snap.enum_type(&d.name).is_some() {
+            return Err(corrupt(&format!(
+                "type {} is both an enum and a domain",
+                d.name
+            )));
+        }
+        raw.insert(d.name.clone(), d);
+    }
+    let mut names: Vec<String> = raw.keys().cloned().collect();
+    names.sort();
+    let mut done: HashMap<String, crate::catalog::DomainType> = HashMap::new();
+    fn erase(
+        name: &str,
+        raw: &HashMap<String, crate::catalog::DomainType>,
+        done: &mut HashMap<String, crate::catalog::DomainType>,
+        depth: usize,
+    ) -> Result<()> {
+        if done.contains_key(name) {
+            return Ok(());
+        }
+        if depth > raw.len() {
+            return Err(corrupt("a cycle of domain bases"));
+        }
+        let mut d = raw
+            .get(name)
+            .cloned()
+            .ok_or_else(|| corrupt(&format!("domain base {name} names no domain")))?;
+        if let Some(u) = d.base_domain.clone() {
+            erase(&u.name, raw, done, depth + 1)?;
+            let b = &done[&u.name];
+            if u.element {
+                if b.ty.is_array()
+                    || b.decimal.is_some()
+                    || b.varchar_len.is_some()
+                    || b.temporal.is_some()
+                {
+                    return Err(corrupt("an array of a domain over an array or a typmod"));
+                }
+                d.ty = Type::Array(Box::new(b.ty.clone()));
+            } else {
+                d.ty = b.ty.clone();
+                d.decimal = b.decimal;
+                d.varchar_len = b.varchar_len;
+                d.temporal = b.temporal;
+            }
+        }
+        if d.collation.is_some() && !d.ty.is_collatable() {
+            return Err(corrupt(
+                "a collation on a domain whose base is not collatable",
+            ));
+        }
+        done.insert(name.to_string(), d);
+        Ok(())
+    }
+    for n in &names {
+        erase(n, &raw, &mut done, 0)?;
+    }
+    for n in names {
+        let d = done.remove(&n).expect("every domain was erased");
+        snap.put_domain(d);
+    }
+    Ok(())
+}
+
+/// Erase a loaded declaration's domain use (domain.md §7): a column's or field's placeholder type
+/// becomes the domain's erased base and typmods. A name that is no domain, or an element use of a
+/// domain over an array or with a typmod, is `XX001`.
+fn erase_loaded_decl(
+    snap: &Snapshot,
+    du: &crate::catalog::DomainUse,
+) -> Result<(
+    Type,
+    Option<DecimalTypmod>,
+    Option<u32>,
+    Option<TemporalTypmod>,
+)> {
+    let d = snap
+        .domain(&du.name)
+        .ok_or_else(|| corrupt(&format!("type code 22 names no domain {}", du.name)))?;
+    if du.element {
+        if d.ty.is_array() || d.decimal.is_some() || d.varchar_len.is_some() || d.temporal.is_some()
+        {
+            return Err(corrupt("an array of a domain over an array or a typmod"));
+        }
+        return Ok((Type::Array(Box::new(d.ty.clone())), None, None, None));
+    }
+    Ok((d.ty.clone(), d.decimal, d.varchar_len, d.temporal))
+}
+
+/// Erase the domain uses of a loaded composite type's fields.
+fn erase_loaded_fields(snap: &Snapshot, ct: &mut CompositeType) -> Result<()> {
+    for f in &mut ct.fields {
+        if let Some(du) = &f.domain {
+            let (ty, dec, vl, tm) = erase_loaded_decl(snap, du)?;
+            f.ty = ty;
+            f.decimal = dec;
+            f.varchar_len = vl;
+            f.temporal = tm;
+        }
+    }
+    Ok(())
+}
+
+/// Erase the domain uses of a loaded table's columns; a column collation on a base that is not
+/// collatable is `XX001`.
+fn erase_loaded_columns(snap: &Snapshot, t: &mut Table) -> Result<()> {
+    for c in &mut t.columns {
+        if let Some(du) = &c.domain {
+            let (ty, dec, vl, tm) = erase_loaded_decl(snap, du)?;
+            if c.collation.is_some() && !ty.is_collatable() {
+                return Err(corrupt(
+                    "has_collation set on a domain column whose base is not text",
+                ));
+            }
+            c.ty = ty;
+            c.decimal = dec;
+            c.varchar_len = vl;
+            c.temporal = tm;
+        }
+    }
+    Ok(())
+}
+
 fn read_stored_expr(buf: &[u8], pos: &mut usize) -> Result<DefaultExpr> {
     let expr_text = read_string(buf, pos)?;
     let (expr, unparsed) = parse_stored_expression(&expr_text);
@@ -8381,6 +8867,10 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
     for _ in 0..col_count {
         let cname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
+        if tc == 22 {
+            columns.push(decode_domain_column(buf, pos, cname)?);
+            continue;
+        }
         if tc == 14 || tc == 21 {
             // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
             // (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
@@ -8427,6 +8917,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated,
             });
             continue;
@@ -8441,16 +8932,17 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             if container_generated_flag(flags)? != (flags & 0b1000 != 0) {
                 return Err(corrupt("default_is_expr set on an array column"));
             }
-            let elem = read_array_element_type(buf, pos)?;
+            let (elem, elem_domain) = read_array_element_decl(buf, pos)?;
             let generated = if flags & 0b1000_0000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
             } else {
                 None
             };
             // bit6 has_collation (v36): a text[] column's non-`C` collation name follows the
-            // element descriptor; the bit on any other element type is corrupt (array.md §3).
+            // element descriptor; the bit on any other element type is corrupt (array.md §3). An
+            // array of a domain is checked when the loader erases it (domain.md §7).
             let collation = if flags & 0b100_0000 != 0 {
-                if !elem.is_text() {
+                if elem_domain.is_none() && !elem.is_text() {
                     return Err(corrupt("has_collation set on a non-text array column"));
                 }
                 Some(read_string(buf, pos)?)
@@ -8471,6 +8963,10 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation,
                 no_collation: false,
                 collation_conflict: false,
+                domain: elem_domain.map(|name| crate::catalog::DomainUse {
+                    name,
+                    element: true,
+                }),
                 generated,
             });
             continue;
@@ -8506,6 +9002,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated,
             });
             continue;
@@ -8602,6 +9099,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             collation,
             no_collation: false,
             collation_conflict: false,
+            domain: None,
             generated,
         });
     }

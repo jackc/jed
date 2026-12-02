@@ -18,6 +18,10 @@ pub enum Statement {
     /// `ALTER TYPE name ADD VALUE …` (spec/design/enum.md §1.1).
     AlterType(AlterType),
     DropType(DropType),
+    /// `CREATE DOMAIN` / `ALTER DOMAIN` / `DROP DOMAIN` (spec/design/domain.md).
+    CreateDomain(CreateDomain),
+    AlterDomain(AlterDomain),
+    DropDomain(DropDomain),
     CreateSequence(CreateSequence),
     AlterSequence(AlterSequence),
     DropSequence(DropSequence),
@@ -537,6 +541,68 @@ pub struct DropType {
     pub name: String,
     pub if_exists: bool,
     /// `CASCADE`: also drop the views that depend on the type (views.md §6.1).
+    pub cascade: bool,
+}
+
+/// `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL | NULL | CHECK
+/// (expr)]…` (spec/design/domain.md §1). The parser rejects the purely syntactic conflicts (NULL with
+/// NOT NULL, a repeated NOT NULL / DEFAULT / COLLATE); everything else is validated at execution.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CreateDomain {
+    pub name: String,
+    /// The base type name as a column definition carries it (`i32`, `posint`, `posint[]`).
+    pub type_name: String,
+    pub type_pos: SrcPos,
+    pub type_mod: Option<TypeMod>,
+    pub collation: Option<String>,
+    pub default: Option<DefaultDef>,
+    /// `Some(name)` when `NOT NULL` was given (`name` its `CONSTRAINT` name, if any).
+    pub not_null: Option<Option<String>>,
+    /// The `CHECK`s in declaration order.
+    pub checks: Vec<CheckDef>,
+}
+
+/// One `ALTER DOMAIN` action (spec/design/domain.md §5).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum AlterDomainAction {
+    SetDefault(DefaultDef),
+    DropDefault,
+    SetNotNull,
+    DropNotNull,
+    /// `ADD [CONSTRAINT n] NOT NULL [NOT VALID]`.
+    AddNotNull {
+        name: Option<String>,
+        not_valid: bool,
+    },
+    /// `ADD [CONSTRAINT n] CHECK (expr) [NOT VALID]`.
+    AddCheck {
+        check: CheckDef,
+        not_valid: bool,
+    },
+    DropConstraint {
+        name: String,
+        if_exists: bool,
+    },
+    ValidateConstraint(String),
+    RenameConstraint {
+        from: String,
+        to: String,
+    },
+    RenameTo(String),
+}
+
+/// `ALTER DOMAIN name action` (spec/design/domain.md §5).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AlterDomain {
+    pub name: String,
+    pub action: AlterDomainAction,
+}
+
+/// `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (spec/design/domain.md §6).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DropDomain {
+    pub names: Vec<String>,
+    pub if_exists: bool,
     pub cascade: bool,
 }
 

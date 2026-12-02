@@ -85,6 +85,7 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
         collation: None,
         no_collation: false,
         collation_conflict: false,
+        domain: None,
         generated: None,
     };
     let col = |name: &str, ty: ScalarType, not_null: bool| mk_col(name, Type::Scalar(ty), not_null);
@@ -278,6 +279,7 @@ pub(crate) fn srf_table(func_name: &str, alias: Option<&str>, col_ty: Type) -> B
             collation: None,
             no_collation: false,
             collation_conflict: false,
+            domain: None,
             generated: None,
         }],
         pk: Vec::new(),
@@ -368,6 +370,7 @@ pub(crate) fn srf_table_cols(
                 collation: None,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated: None,
             })
             .collect(),

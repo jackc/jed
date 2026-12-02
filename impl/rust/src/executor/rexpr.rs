@@ -967,6 +967,16 @@ pub(crate) enum RExpr {
         inner: Box<RExpr>,
         to: Option<ColType>,
     },
+    /// A value assigned to a domain-typed target by a cast (spec/design/domain.md §4): `inner` is the
+    /// conversion to the domain's erased base, then the check `plan` runs on its value. `label` is
+    /// the domain's declared type text (`posint`, `posint[]`) for a domain cast — one
+    /// `operator_eval`, rendered `cast(inner as label)` — or `None` for the plan a cast to a
+    /// composite type with domain-typed fields runs, which renders and charges as `inner` alone.
+    DomainCoerce {
+        inner: Box<RExpr>,
+        plan: std::sync::Arc<DomainPlan>,
+        label: Option<String>,
+    },
     Neg {
         operand: Box<RExpr>,
         result: ScalarType,

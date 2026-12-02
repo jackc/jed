@@ -212,6 +212,7 @@ impl Engine {
                 collation,
                 no_collation: false,
                 collation_conflict: false,
+                domain: None,
                 generated: None,
             });
         }

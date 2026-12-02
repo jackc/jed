@@ -630,7 +630,7 @@ defaults, which `mixed.toml` restates):
 | `reuse-under-pins` | Readers held across many small commits, so reclamation and reuse run around pinned snapshots |
 | `large-values` | Overflow chains, LZ4-compressed records, `UPDATE`s that grow and shrink values, and `update_narrow` `UPDATE`s that assign only a fixed-width column, so the rewrite keeps every chain (large-values.md §15); half the traces relaxed |
 | `big-commits` | Transactions dirtying hundreds of pages: manifest overflow, free-list/manifest planning retries |
-| `ddl-churn` | `CREATE`/`DROP`/`ALTER` of tables and indexes, `REINDEX`, sequences, catalog growth; an enum type with `mood` / `mood[]` columns and `ALTER TYPE … ADD VALUE` under faults (the `enum` knob, enum.md) |
+| `ddl-churn` | `CREATE`/`DROP`/`ALTER` of tables and indexes, `REINDEX`, sequences, catalog growth; an enum type with `mood` / `mood[]` columns and `ALTER TYPE … ADD VALUE` under faults (the `enum` knob, enum.md); a `posint` domain with `posint` / `posint[]` columns and `ALTER DOMAIN` under faults (the `domain` knob, domain.md) |
 | `crash-storm` | Repeated process and power crashes |
 | `stabilization` | Process crashes that leave complete unsynced generations, then a faulted next commit |
 | `resource` | Tiny caches, spill, storage and query-memory limits, `read_error`, `enospc` |

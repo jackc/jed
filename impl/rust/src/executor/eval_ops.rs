@@ -2649,4 +2649,6 @@ pub(crate) struct AssignPlan {
     /// A composite column's value (a same-typed expression, a `ROW(…)` coerced field-by-field, or
     /// its `DEFAULT`) is re-coerced field-by-field here (composite.md §12).
     pub(crate) col_type: Option<ColType>,
+    /// The column's domain check plan (spec/design/domain.md §4), applied after `check`.
+    pub(crate) domain: Option<std::sync::Arc<DomainPlan>>,
 }

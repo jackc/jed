@@ -1868,6 +1868,47 @@ fn composite_key_table_db() -> Session {
     db
 }
 
+/// Domains (format v58, spec/design/domain.md §7): a domain PRIMARY KEY over a domain, a domain column
+/// with an expression DEFAULT, a varchar(5) domain with a "C" collation, an array of a domain, a
+/// domain over an array of a domain, and a composite with domain-typed fields.
+fn domain_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
+    run(
+        &mut db,
+        "CREATE DOMAIN small AS posint NOT NULL DEFAULT 1 CONSTRAINT lt100 CHECK (VALUE < 100)",
+    );
+    run(
+        &mut db,
+        "ALTER DOMAIN small ADD CONSTRAINT nv CHECK (VALUE <> 50) NOT VALID",
+    );
+    run(&mut db, "CREATE DOMAIN code AS varchar(5) COLLATE \"C\"");
+    run(
+        &mut db,
+        "CREATE DOMAIN posints AS posint[] CHECK (cardinality(VALUE) < 4)",
+    );
+    run(&mut db, "CREATE TYPE pt AS (x posint, ys posint[])");
+    run(
+        &mut db,
+        "CREATE TABLE t (id small PRIMARY KEY, n posint DEFAULT 5, c code, ps posint[], arr posints, p pt)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (1, 2, 'ab', '{1,2}', '{3}', ROW(4, '{5}'))",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (2, NULL, NULL, NULL, NULL, NULL)",
+    );
+    db
+}
+
 /// Enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[] column, a composite
 /// with an enum field, and an enum column with an expression DEFAULT. `meh` is added BEFORE 'ok', so
 /// its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -2442,6 +2483,7 @@ fn write_matches_goldens() {
         ("temporal_typmod_table.jed", temporal_typmod_table_db),
         ("composite_key_table.jed", composite_key_table_db),
         ("enum_table.jed", enum_table_db),
+        ("domain_table.jed", domain_table_db),
         ("nested_composite_table.jed", nested_composite_table_db),
         ("sequence_table.jed", sequence_table_db),
         ("serial_table.jed", serial_table_db),
@@ -2795,6 +2837,62 @@ fn enum_entry_corruption_is_rejected() {
     assert_enum_image_rejected(&patched_enum_image(&[(3, 3)]), "trailing enum entry bytes");
     // The unpatched fixture still loads, so each rejection is the patch's doing.
     assert!(Database::from_image(&patched_enum_image(&[]), golden_env()).is_ok());
+}
+
+/// `domain_table.jed` with the bytes `find` (located once) patched at `patch` offsets relative to
+/// it, and the page checksum refreshed.
+fn patched_domain_image(find: &[u8], patch: &[(usize, u8)]) -> Vec<u8> {
+    let mut image = fixture("domain_table.jed");
+    let at = image
+        .windows(find.len())
+        .position(|bytes| bytes == find)
+        .expect("locate the patched bytes");
+    for &(offset, byte) in patch {
+        image[at + offset] = byte;
+    }
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    image
+}
+
+/// The `posint` domain entry body (format.md *Domain entry*): base `i32` (code 2), flags 0, one
+/// check `posint_check` (flags 0, text `value > 0`).
+const POSINT_ENTRY: &[u8] = b"\x02\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0";
+/// The `small` domain entry body's head: base domain `posint` (code 22), flags (not_null, default).
+const SMALL_ENTRY_HEAD: &[u8] = b"\x16\x00\x06posint\x03\x00\x0esmall_not_null";
+/// Column `id`'s entry: code 22, flags (not_null), the domain name `small`.
+const ID_COLUMN: &[u8] = b"\x02id\x16\x02\x00\x05small";
+
+/// A corrupt domain entry, or a type code 22 that names no domain, is `XX001` at load (format.md
+/// *Domain entry*).
+#[test]
+fn domain_entry_corruption_is_rejected() {
+    let rejected = |image: Vec<u8>, what: &str| match Database::from_image(&image, golden_env()) {
+        Ok(_) => panic!("{what} must be rejected"),
+        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+    };
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(1, 0x08)]),
+        "a reserved domain flag",
+    );
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(18, 0x02)]),
+        "a reserved domain check flag",
+    );
+    rejected(
+        patched_domain_image(POSINT_ENTRY, &[(0, 0x63)]),
+        "an unknown domain base type code",
+    );
+    rejected(
+        patched_domain_image(SMALL_ENTRY_HEAD, &[(8, b'x')]),
+        "a domain base naming no domain",
+    );
+    rejected(
+        patched_domain_image(ID_COLUMN, &[(7, b'x')]),
+        "a column type code 22 naming no domain",
+    );
+    // The unpatched fixture still loads, so each rejection is the patch's doing.
+    assert!(Database::from_image(&patched_domain_image(POSINT_ENTRY, &[]), golden_env()).is_ok());
 }
 
 /// A stored enum value whose sort key names no label of its type is `XX001` when it is read

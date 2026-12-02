@@ -42,6 +42,7 @@ module SimGen
     "conversion" => 0,   # S13: the permille chance a rekey decrypts its database instead
     "gist" => 0,         # S13: i32range columns with GiST indexes, for the GiST child pointer
     "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
+    "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -61,7 +62,8 @@ module SimGen
       "crash_power" => 1, "crash_process" => 1, "compact" => 0, "backup" => 0,
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
       "attach" => 0, "corrupt" => 0, "temp_table" => 0, "temp_insert" => 0, "temp_read" => 0,
-      "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0
+      "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0,
+      "domain_alter" => 0
     },
     "values" => {
       "short" => 10, "long_compressible" => 3, "long_incompressible" => 3, "null" => 2, "uuid" => 1,
@@ -238,6 +240,10 @@ module SimGen
       if @p["enum"].positive?
         @txdb = "main"
         on("CREATE TYPE mood AS ENUM (#{ENUM_LABELS.map { |l| "'#{l}'" }.join(', ')})")
+      end
+      if @p["domain"].positive?
+        @txdb = "main"
+        on("CREATE DOMAIN posint AS i32 CHECK (VALUE >= 0)")
       end
       create_table
       insert
@@ -734,6 +740,7 @@ module SimGen
       when "sequence" then sequence
       when "invalid" then invalid
       when "enum_label" then enum_label
+      when "domain_alter" then domain_alter
       end
     end
 
@@ -791,6 +798,8 @@ module SimGen
       types = @p["gist"].positive? ? %w[i32 i64 text text bytea i32range] : %w[i32 i64 text text bytea]
       # An enum column lives in main only: an attached database has no `mood` type.
       types += %w[mood mood[]] if @p["enum"].positive? && db == "main"
+      # A domain column likewise lives in main only (domain.md §1).
+      types += %w[posint posint[]] if @p["domain"].positive? && db == "main"
       n.times do |i|
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
@@ -817,7 +826,7 @@ module SimGen
     # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -886,6 +895,24 @@ module SimGen
                  else " AFTER '#{@rng.pick(ENUM_LABELS)}'"
                  end
       on("ALTER TYPE mood ADD VALUE IF NOT EXISTS '#{label}'#{position}")
+    end
+
+    # ALTER DOMAIN (domain.md §5), rewriting the domain's catalog entry under faults: a check every
+    # generated value satisfies (added NOT VALID, or validated by a scan of the posint columns), a
+    # check dropped, the default set or dropped. IF EXISTS / fresh names keep each statement valid
+    # whether or not a faulted commit landed. ALTER DOMAIN writes main's catalog.
+    def domain_alter
+      return unless @p["domain"].positive?
+      return if @txdb && @txdb != "main"
+
+      @txdb = "main"
+      case @rng.range(0, 3)
+      when 0
+        on("ALTER DOMAIN posint ADD CONSTRAINT #{fresh('dc')} CHECK (VALUE < 1000000)#{@rng.chance(500) ? ' NOT VALID' : ''}")
+      when 1 then on("ALTER DOMAIN posint DROP CONSTRAINT IF EXISTS dc#{@rng.range(1, [@next['dc'], 1].max)}")
+      when 2 then on("ALTER DOMAIN posint SET DEFAULT #{@rng.range(0, 999)}")
+      else on("ALTER DOMAIN posint DROP DEFAULT")
+      end
     end
 
     def invalid
@@ -981,6 +1008,8 @@ module SimGen
       when "i32range" then range_expr(x)
       when "mood" then enum_expr(x)
       when "mood[]" then "ARRAY[#{enum_expr(x)}, #{enum_expr("(#{x} + 1)")}]"
+      when "posint" then "(#{x} * #{@rng.range(1, 97)} + #{@rng.range(0, 50)}) % 1000"
+      when "posint[]" then "ARRAY[(#{x} % 1000)::posint, NULL]"
       end
     end
 
@@ -1000,6 +1029,8 @@ module SimGen
       when "i32range" then range_expr("id")
       when "mood" then enum_expr("id")
       when "mood[]" then "ARRAY[#{enum_expr('id')}]"
+      when "posint" then @rng.chance(500) ? "(#{name} + 1) % 1000" : "(id * #{@rng.range(1, 97)}) % 1000"
+      when "posint[]" then "ARRAY[(id % 1000)::posint]"
       end
     end
 

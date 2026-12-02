@@ -1852,7 +1852,7 @@ impl Engine {
             return Ok(());
         }
         match e {
-            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } => {
+            RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } => {
                 self.fold_uncorrelated_in_rexpr(inner, bound, ctes, cost)
             }
             RExpr::Neg { operand, .. } => {

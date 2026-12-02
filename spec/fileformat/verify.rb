@@ -27,7 +27,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 57 # v57: enum types (format.md *Enum-type entry*, ../design/enum.md §4) — catalog group 8,
+VERSION = 58 # v58: domains (format.md *Domain entry*, ../design/domain.md §7) — catalog group 9, type
+# code 22 + the domain's name wherever a type is persisted (a column, a composite field, an array
+# element, a domain's base); a domain adds no value bytes, so its values are its erased base's.
+# v57: enum types (format.md *Enum-type entry*, ../design/enum.md §4) — catalog group 8,
 # type code 21 + the enum's name wherever a type is persisted (a column, a composite field, an array
 # element), and the enum value body `sort_key_len u8 ‖ sort key`; a file with no enum is v56's bytes.
 # v56: the catalog is a B+tree (format.md *Catalog*, catalog-tree.md) — one more table-shaped
@@ -581,6 +584,45 @@ end
 # A composite (row) type definition (`CREATE TYPE name AS (...)`): a name + ordered field list.
 def ctype(name, fields) = { name: name, fields: fields }
 
+# A domain (v58, ../design/domain.md): a name, its declared base (a scalar, composite, enum, range,
+# array, another domain `d`, or `d[]`) with the base's typmod, the NOT NULL constraint's name, the
+# default's text, the collation, and the checks as [name, text, not_valid] in name order.
+def dtype(name, base, not_null: nil, default: nil, collation: nil, checks: [], precision: nil,
+          scale: nil, varchar_len: nil, temporal: nil)
+  { name: name, base: base, domain: true, not_null: not_null, default: default, collation: collation,
+    checks: checks.sort_by(&:first), precision: precision, scale: scale, varchar_len: varchar_len,
+    temporal: temporal }
+end
+
+# The domains in scope (v58), keyed by name.
+$dtypes = {}
+
+# The erasure of a declared type string (domain.md §2): [erased type, typmod hash] for a domain `d`
+# or `d[]`, else nil.
+def erase_domain_decl(type, dtypes = $dtypes)
+  element = type.end_with?("[]")
+  name = element ? type.delete_suffix("[]") : type
+  d = dtypes[name] or return nil
+  base, tm = erase_domain_decl(d[:base], dtypes) ||
+             [d[:base], { precision: d[:precision], scale: d[:scale], varchar_len: d[:varchar_len],
+                          temporal: d[:temporal] }]
+  return ["#{base}[]", { precision: nil, scale: nil, varchar_len: nil, temporal: nil }] if element
+
+  [base, tm]
+end
+
+# A column or field hash with its domain erased: the erased type and typmods, and `domain:` the
+# declared type string. Unchanged when the type is no domain.
+def erase_domain_member(m, dtypes = $dtypes)
+  erased, tm = erase_domain_decl(m[:type], dtypes)
+  return m unless erased
+
+  m.merge(tm).merge(type: erased, domain: m[:type])
+end
+
+# The domains of a fixture's type list, keyed by name.
+def domain_map(types) = (types || []).select { |t| t[:domain] }.to_h { |t| [t[:name], t] }
+
 # An enum type (../design/enum.md): its labels as [label, sort key bytes] pairs in sort-key order.
 # `etype` assigns CREATE TYPE … AS ENUM's keys — [0x80], then after(previous) per label (§3);
 # `add:` inserts later labels as ALTER TYPE … ADD VALUE does: [label, :before|:after|nil, neighbor].
@@ -693,6 +735,32 @@ ENUM_TABLE = {
                                   col("note", "mood_note"), col("d", "mood", default_expr: "'ok'")],
              rows: [["sad", %w[ok meh], ["happy", 1], "ok"], ["meh", nil, [nil, 2], nil],
                     ["ok", [], nil, "sad"], ["happy", ["happy", nil, "sad"], ["ok", nil], "happy"]] }]
+}.freeze
+
+# Domains (v58, ../design/domain.md): a domain PRIMARY KEY over a domain (keys as its base, i32), a
+# domain column with an expression DEFAULT, a varchar(5) domain with an explicit "C" collation, an
+# array of a domain (15 + 22 + name), a domain over an array of a domain, and a composite with a
+# domain field and an array-of-domain field. `small` copies no default (posint has none) and carries
+# a NOT VALID check. The cores build this via
+#   CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+#   CREATE DOMAIN small AS posint NOT NULL DEFAULT 1 CONSTRAINT lt100 CHECK (VALUE < 100)
+#   ALTER DOMAIN small ADD CONSTRAINT nv CHECK (VALUE <> 50) NOT VALID
+#   CREATE DOMAIN code AS varchar(5) COLLATE "C"
+#   CREATE DOMAIN posints AS posint[] CHECK (cardinality(VALUE) < 4)
+#   CREATE TYPE pt AS (x posint, ys posint[])
+#   CREATE TABLE t (id small PRIMARY KEY, n posint DEFAULT 5, c code, ps posint[], arr posints, p pt)
+#   INSERT (1, 2, 'ab', '{1,2}', '{3}', ROW(4, '{5}')); (2, NULL, NULL, NULL, NULL, NULL)
+DOMAIN_TABLE = {
+  types: [dtype("posint", "i32", checks: [["posint_check", "value > 0", false]]),
+          dtype("small", "posint", not_null: "small_not_null", default: "1",
+                                   checks: [["lt100", "value < 100", false], ["nv", "value <> 50", true]]),
+          dtype("code", "text", varchar_len: 5, collation: "C"),
+          dtype("posints", "posint[]", checks: [["posints_check", "cardinality ( value ) < 4", false]]),
+          ctype("pt", [field("x", "posint"), field("ys", "posint[]")])],
+  tables: [{ name: "t", columns: [col("id", "small", pk: true), col("n", "posint", default_expr: "5"),
+                                  col("c", "code"), col("ps", "posint[]"), col("arr", "posints"),
+                                  col("p", "pt")],
+             rows: [[1, 2, "ab", [1, 2], [3], [4, [5]]], [2, nil, nil, nil, nil, nil]] }]
 }.freeze
 
 # Nested composite types (a field whose type is another composite — persisted by NAME) used by a
@@ -2506,6 +2574,7 @@ FIXTURES = ([
   { file: "composite_key_table.jed", page_size: 256,
     types: COMPOSITE_KEY_TABLE[:types], tables: COMPOSITE_KEY_TABLE[:tables] },
   { file: "enum_table.jed", page_size: 256, types: ENUM_TABLE[:types], tables: ENUM_TABLE[:tables] },
+  { file: "domain_table.jed", page_size: 256, types: DOMAIN_TABLE[:types], tables: DOMAIN_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
     types: ARRAY_COMPOSITE_TABLE[:types], tables: ARRAY_COMPOSITE_TABLE[:tables] },
   { file: "composite_array_field_table.jed", page_size: 256,
@@ -3110,6 +3179,10 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
   out << u16(table[:columns].size)
   table[:columns].each do |c|
     out << u16(c[:name].bytesize) << c[:name].b
+    if c[:domain]
+      out << domain_column_bytes(c)
+      next
+    end
     # A composite column (v9): type_code 14, flags, then the type NAME in the typmod slot
     # (spec/design/composite.md §3). A composite DEFAULT is always an expression default (v44, flags
     # bit3): its expr-text follows the type name. Bit2 (a constant default) is never set.
@@ -3317,6 +3390,7 @@ CAT_STATE = 5
 CAT_STATS = 6
 CAT_VIEW = 7
 CAT_ENUM = 8
+CAT_DOMAIN = 9
 CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
 
 # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
@@ -3363,6 +3437,8 @@ def catalog_records(types, sequences, collations, tables, root_data, index_roots
     types.each do |ct|
       recs << if ct[:labels]
                 [cat_key(CAT_ENUM, ct[:name]), enum_type_entry_body(ct)]
+              elsif ct[:domain]
+                [cat_key(CAT_DOMAIN, ct[:name]), domain_entry_body(ct)]
               else
                 [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))]
               end
@@ -3515,6 +3591,15 @@ def composite_type_entry_bytes(ct)
   out << u16(ct[:fields].size)
   ct[:fields].each do |f|
     out << u16(f[:name].bytesize) << f[:name].b
+    if f[:domain]
+      # A domain-typed field (v58): code 22 + name (15 first for an array of a domain), then the
+      # flags; the domain carries any typmod.
+      out << [15].pack("C") if f[:domain].end_with?("[]")
+      dn = f[:domain].delete_suffix("[]")
+      out << [22].pack("C") << u16(dn.bytesize) << dn.b
+      out << [f[:not_null] ? 1 : 0].pack("C")
+      next
+    end
     if (elem = array_elem(f[:type]))
       # An array-typed field (spec/design/array.md §12): type_code 15 + the inline element-type
       # descriptor (§3), before the flags byte — mirroring where a nested-composite name sits.
@@ -5201,7 +5286,10 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
   $stamp_txid = $enc ? $enc[:txid] : txid
   # Composite types in scope for the recursive value codec, keyed by lowercased name (§4), and the
   # enum types (v57) by name.
-  $ctypes = types.reject { |t| t[:labels] }.to_h { |t| [t[:name], t[:fields]] }
+  $dtypes = domain_map(types)
+  types = types.map { |t| t[:fields] ? t.merge(fields: t[:fields].map { |f| erase_domain_member(f) }) : t }
+  tables = tables.map { |t| t.merge(columns: t[:columns].map { |c| erase_domain_member(c) }) }
+  $ctypes = types.reject { |t| t[:labels] || t[:domain] }.to_h { |t| [t[:name], t[:fields]] }
   $etypes = types.select { |t| t[:labels] }.to_h { |t| [t[:name], t[:labels]] }
   sorted = tables.sort_by { |t| t[:name] }
   sorted_types = types.sort_by { |t| t[:name] }
@@ -5992,6 +6080,133 @@ end
 
 # Decode a composite-type catalog entry's body (inverse of composite_type_entry_bytes); the caller
 # has consumed the entry_kind byte. A nested-composite field stores the referenced type's NAME.
+# A domain column's entry bytes (v58, format.md *Domain entry*): a direct use is type_code 22, flags
+# (bit1 not_null, bit3 + text, bit6 + collation, bit7 generated), the name, the expression text and
+# the collation; an element use (`d[]`) is an array column whose element descriptor is 22 + name.
+def domain_column_bytes(c)
+  out = +"".b
+  flags = c[:not_null] ? 0b10 : 0
+  flags |= 0b100_0000 if c[:collation]
+  flags |= 0b1000_1000 if c[:generated]
+  dn = c[:domain].delete_suffix("[]")
+  if c[:domain].end_with?("[]")
+    out << [15, flags, 22].pack("CCC") << u16(dn.bytesize) << dn.b
+    out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
+  else
+    flags |= 0b1000 if c[:default_expr]
+    out << [22, flags].pack("CC") << u16(dn.bytesize) << dn.b
+    text = c[:default_expr] || c[:generated]
+    out << u16(text.bytesize) << text.b if text
+  end
+  out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
+  out
+end
+
+# A domain entry's BODY (format.md *Domain entry*, v58): the base type descriptor (code 22 + name for
+# a domain base, 15 + 22 + name for an array of one, else a column's type code and typmod slot), the
+# flags (bit0 not_null, bit1 has_default, bit2 has_collation), the NOT NULL name, default text and
+# collation as flagged, then check_count u16 and per check name, flags (bit0 not_valid), text.
+def domain_entry_body(d)
+  out = +"".b
+  base = d[:base]
+  bname = base.delete_suffix("[]")
+  if $dtypes.key?(bname)
+    out << [15].pack("C") if base.end_with?("[]")
+    out << [22].pack("C") << u16(bname.bytesize) << bname.b
+  elsif (elem = array_elem(base))
+    out << [15].pack("C")
+    push_array_element_type(out, elem)
+  elsif (relem = range_elem(base))
+    out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
+  elsif enum_labels(base)
+    out << [21].pack("C") << u16(base.bytesize) << base.b
+  elsif composite_fields(base)
+    out << [14].pack("C") << u16(base.bytesize) << base.b
+  else
+    out << [TYPECODE.fetch(base)].pack("C")
+    out << u16(d[:precision] || 0) << u16(d[:scale] || 0) if base == "decimal"
+    out << u32(d[:varchar_len] || 0) if base == "text"
+    out << temporal_typmod_bytes(base, d[:temporal])
+  end
+  flags = (d[:not_null] ? 1 : 0) | (d[:default] ? 2 : 0) | (d[:collation] ? 4 : 0)
+  out << [flags].pack("C")
+  out << u16(d[:not_null].bytesize) << d[:not_null].b if d[:not_null]
+  out << u16(d[:default].bytesize) << d[:default].b if d[:default]
+  out << u16(d[:collation].bytesize) << d[:collation].b if d[:collation]
+  out << u16(d[:checks].size)
+  d[:checks].each do |cname, text, not_valid|
+    out << u16(cname.bytesize) << cname.b << [not_valid ? 1 : 0].pack("C") << u16(text.bytesize) << text.b
+  end
+  out
+end
+
+# Decode a domain entry (inverse of domain_entry_body), validating the flags, the check order, and
+# that no check takes the NOT NULL constraint's name.
+def decode_domain_entry(name, buf, pos)
+  str = lambda do |p|
+    l, p = take(buf, p, 2)
+    v, p = take(buf, p, l.unpack1("n"))
+    [v.force_encoding("UTF-8"), p]
+  end
+  cb, pos = take(buf, pos, 1)
+  code = cb.getbyte(0)
+  precision = scale = varchar_len = tm = nil
+  case code
+  when 22, 14, 21
+    base, pos = str.call(pos)
+  when 15
+    if buf.getbyte(pos) == 22
+      pos += 1
+      bn, pos = str.call(pos)
+      base = "#{bn}[]"
+    else
+      elem, pos = read_array_element_type(buf, pos)
+      base = "#{elem}[]"
+    end
+  when 17
+    ecb, pos = take(buf, pos, 1)
+    base = RANGE_ELEM.key(CODETYPE.fetch(ecb.getbyte(0))) or raise "invalid domain range base"
+  else
+    base = CODETYPE.fetch(code)
+    if base == "decimal"
+      pb, pos = take(buf, pos, 2)
+      sb, pos = take(buf, pos, 2)
+      p = pb.unpack1("n")
+      precision = p.zero? ? nil : p
+      scale = p.zero? ? nil : sb.unpack1("n")
+    end
+    if base == "text"
+      vb, pos = take(buf, pos, 4)
+      varchar_len = vb.unpack1("N").zero? ? nil : vb.unpack1("N")
+    end
+    tm, pos = decode_temporal_typmod(base, buf, pos)
+  end
+  fb, pos = take(buf, pos, 1)
+  flags = fb.getbyte(0)
+  raise "reserved domain flag set" if (flags & ~0b111) != 0
+
+  not_null = default = collation = nil
+  not_null, pos = str.call(pos) if (flags & 1) != 0
+  default, pos = str.call(pos) if (flags & 2) != 0
+  collation, pos = str.call(pos) if (flags & 4) != 0
+  nb, pos = take(buf, pos, 2)
+  checks = []
+  nb.unpack1("n").times do
+    cname, pos = str.call(pos)
+    cf, pos = take(buf, pos, 1)
+    raise "reserved domain check flag set" if (cf.getbyte(0) & ~1) != 0
+
+    text, pos = str.call(pos)
+    raise "domain check names are not strictly ascending" if checks.any? && checks.last[0].b >= cname.b
+    raise "a domain check has the NOT NULL constraint's name" if cname == not_null
+
+    checks << [cname, text, cf.getbyte(0) == 1]
+  end
+  [dtype(name.dup.force_encoding("UTF-8"), base, not_null: not_null, default: default,
+         collation: collation, checks: checks, precision: precision, scale: scale,
+         varchar_len: varchar_len, temporal: tm), pos]
+end
+
 def decode_composite_type_entry(buf, pos)
   nl, pos = take(buf, pos, 2)
   name, pos = take(buf, pos, nl.unpack1("n"))
@@ -6002,12 +6217,19 @@ def decode_composite_type_entry(buf, pos)
     fname, pos = take(buf, pos, fnl.unpack1("n"))
     tcb, pos = take(buf, pos, 1)
     code = tcb.getbyte(0)
+    domain = nil
     precision = nil
     scale = nil
-    if code == 14 || code == 21 # a nested composite (v9) or an enum (v57), by name
+    if code == 14 || code == 21 || code == 22 # a nested composite (v9), enum (v57), or domain (v58)
       tnl, pos = take(buf, pos, 2)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
       type = tname
+      domain = tname if code == 22
+    elsif code == 15 && buf.getbyte(pos) == 22
+      tnl, pos = take(buf, pos + 1, 2)
+      tname, pos = take(buf, pos, tnl.unpack1("n"))
+      type = "#{tname}[]"
+      domain = type
     elsif code == 15
       # An array-typed field (spec/design/array.md §12): the element-type descriptor (inverse of
       # the code-15 branch above), then (below) the flags byte. The type string carries the "[]".
@@ -6025,21 +6247,22 @@ def decode_composite_type_entry(buf, pos)
     raise "reserved composite field flag set" if (fl.getbyte(0) & ~0b1) != 0
 
     not_null = (fl.getbyte(0) & 1) != 0
-    if type == "decimal"
+    if type == "decimal" && !domain
       pb, pos = take(buf, pos, 2)
       sb, pos = take(buf, pos, 2)
       p = pb.unpack1("n")
       precision = p.zero? ? nil : p
       scale = p.zero? ? nil : sb.unpack1("n")
     end
-    if type == "text"
+    if type == "text" && !domain
       vb, pos = take(buf, pos, 4)
       n = vb.unpack1("N")
       varchar_len = n.zero? ? nil : n
     end
-    tm, pos = decode_temporal_typmod(type, buf, pos)
+    tm = nil
+    tm, pos = decode_temporal_typmod(type, buf, pos) unless domain
     fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
-                varchar_len: varchar_len, temporal: tm }
+                varchar_len: varchar_len, temporal: tm }.merge(domain ? { domain: domain } : {})
   end
   [{ name: name, fields: fields }, pos]
 end
@@ -6053,6 +6276,25 @@ def decode_table_entry(buf, pos, state: true)
     cnl, pos = take(buf, pos, 2)
     cname, pos = take(buf, pos, cnl.unpack1("n"))
     tc, pos = take(buf, pos, 1)
+    if tc.getbyte(0) == 22
+      # A domain column (v58): flags, the domain's name, the expression text, the collation.
+      df, pos = take(buf, pos, 1)
+      f = df.getbyte(0)
+      raise "invalid domain column flags" if (f & ~0b1100_1010 & 0xff) != 0
+
+      check_container_generated_flags(f)
+      dname, pos = take_str(buf, pos)
+      text = nil
+      text, pos = take_str(buf, pos) if (f & 0b1000) != 0
+      dcoll = nil
+      dcoll, pos = take_str(buf, pos) if (f & 0b100_0000) != 0
+      gen = (f & 0b1000_0000) != 0 ? text : nil
+      columns << { name: cname, type: dname, pk: false, not_null: (f & 0b10) != 0,
+                   precision: nil, scale: nil, varchar_len: nil, default: :none,
+                   default_expr: gen ? nil : text, identity: nil, collation: dcoll, temporal: nil,
+                   domain: dname }.merge(gen ? { generated: gen } : {})
+      next
+    end
     # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
     # (spec/design/composite.md §3), then (v44, flags bit3) the expression DEFAULT's text. Only
     # bit1 (not_null) and bit3 (default_is_expr) may be set.
@@ -6088,13 +6330,15 @@ def decode_table_entry(buf, pos, state: true)
       check_container_generated_flags(af)
       raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
 
-      elem_type, pos = read_array_element_type(buf, pos)
+      elem_domain = buf.getbyte(pos) == 22
+      pos += 1 if elem_domain
+      elem_type, pos = elem_domain ? take_str(buf, pos) : read_array_element_type(buf, pos)
       agenerated = nil
       agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
       # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
       collation = nil
       if (af & 0b100_0000) != 0
-        raise "has_collation set on a non-text array column (v36)" unless elem_type == "text"
+        raise "has_collation set on a non-text array column (v36)" unless elem_type == "text" || elem_domain
 
         cl, pos = take(buf, pos, 2)
         cb, pos = take(buf, pos, cl.unpack1("n"))
@@ -6102,7 +6346,9 @@ def decode_table_entry(buf, pos, state: true)
       end
       columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
-                   default_expr: nil, identity: nil, collation: collation, temporal: nil }.merge(agenerated ? { generated: agenerated } : {})
+                   default_expr: nil, identity: nil, collation: collation, temporal: nil }
+                 .merge(agenerated ? { generated: agenerated } : {})
+                 .merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
       next
     end
     # A range column (v15, type_code 17): flags, then the element-type descriptor — one scalar code
@@ -6392,7 +6638,7 @@ end
 # undoing the text-terminated-escape encoding; a malformed key is corruption.
 def split_catalog_key(key)
   group = key.getbyte(0) or raise "empty catalog key"
-  raise "unknown catalog group #{group}" if group > CAT_ENUM
+  raise "unknown catalog group #{group}" if group > CAT_DOMAIN
 
   if group == CAT_DATABASE
     raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -6444,6 +6690,7 @@ def decode_catalog(entries)
   end
   $ctypes ||= {}
   $etypes ||= {}
+  domains = {}
   entries.each do |key, body|
     group, name, suffix = split_catalog_key(key)
     named = name && (u16(name.bytesize) + name)
@@ -6491,6 +6738,13 @@ def decode_catalog(entries)
       v, pos = decode_view_entry(buf, 0)
       whole.call("view", buf, pos)
       views << v
+    when CAT_DOMAIN
+      dt, pos = decode_domain_entry(name, body, 0)
+      whole.call("domain", body, pos)
+      raise "type #{dt[:name]} is both a domain and another type" if $ctypes.key?(dt[:name]) || $etypes.key?(dt[:name])
+
+      types << dt
+      domains[dt[:name]] = dt
     when CAT_ENUM
       et, pos = decode_enum_type_entry(name, body, 0)
       whole.call("enum type", body, pos)
@@ -6501,6 +6755,34 @@ def decode_catalog(entries)
     end
   end
   raise "the catalog has no database entry" unless database
+
+  # Erase every domain use (v58): the domains read last (group 9), the tables and fields before.
+  $dtypes = domains
+  domains.each_key do |dn|
+    seen = []
+    cur = dn
+    while (d = domains[cur])
+      raise "a cycle of domain bases" if seen.include?(cur)
+
+      seen << cur
+      cur = d[:base].delete_suffix("[]")
+    end
+  end
+  check_domain = lambda do |m|
+    erased = erase_domain_decl(m[:domain]) or raise "type code 22 names no domain #{m[:domain]}"
+    raise "an array of a domain over an array" if m[:domain].end_with?("[]") && erased[0].end_with?("[][]")
+
+    m.merge(erased[1]).merge(type: erased[0])
+  end
+  types.each do |t|
+    next unless t[:fields]
+
+    t[:fields] = t[:fields].map { |f| f[:domain] ? check_domain.call(f) : f }
+    $ctypes[t[:name]] = t[:fields]
+  end
+  tables.each do |t|
+    t[:columns] = t[:columns].map { |c| c[:domain] ? check_domain.call(c) : c }
+  end
 
   # Every table definition has exactly one state entry, and the reverse.
   unless tables.map { |t| t[:name].b }.sort == states.keys.sort
@@ -7412,22 +7694,27 @@ end
 def expected_types(fx)
   # The composite types (group 1) decode before the enum types (group 8), each group in name order.
   types = fx[:types] || []
-  composites = types.reject { |t| t[:labels] }.sort_by { |t| t[:name] }
+  dmap = domain_map(types)
+  composites = types.reject { |t| t[:labels] || t[:domain] }.sort_by { |t| t[:name] }
   enums = types.select { |t| t[:labels] }.sort_by { |t| t[:name] }.map { |t| { name: t[:name], labels: t[:labels] } }
+  domains = types.select { |t| t[:domain] }.sort_by { |t| t[:name] }
   composites.map do |t|
     { name: t[:name],
       fields: t[:fields].map do |f|
+        f = erase_domain_member(f, dmap)
         { name: f[:name], type: f[:type], not_null: f[:not_null] || false,
           precision: f[:precision], scale: f[:scale], varchar_len: f[:varchar_len],
-          temporal: f[:temporal] }
+          temporal: f[:temporal] }.merge(f[:domain] ? { domain: f[:domain] } : {})
       end }
-  end + enums
+  end + enums + domains
 end
 
 # The logical content a fixture should decode to (torn fixtures decode to the
 # underlying pk_table content via the valid slot).
 def expected_tables(fx)
+  dmap = domain_map(fx[:types])
   fx[:tables].sort_by { |t| t[:name] }.map do |t|
+    t = t.merge(columns: t[:columns].map { |c| erase_domain_member(c, dmap) })
     { name: t[:name],
       columns: t[:columns].map do |c|
         { name: c[:name], type: c[:type], pk: c[:pk], not_null: c[:not_null],
@@ -7435,6 +7722,7 @@ def expected_tables(fx)
           default: c[:default], default_expr: c[:default_expr], identity: c[:identity],
           collation: c[:collation], temporal: c[:temporal] }
           .merge(c[:generated] ? { generated: c[:generated] } : {})
+          .merge(c[:domain] ? { domain: c[:domain] } : {})
       end,
       pk: pk_order(t),
       checks: (t[:checks] || []).map { |ck| { name: ck[:name], expr: ck[:expr], host_deps: ck[:host_deps] || [] } },

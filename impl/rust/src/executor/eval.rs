@@ -495,6 +495,16 @@ impl RExpr {
                     ),
                 }
             }),
+            // A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's
+            // check plan. A domain cast is one `operator_eval`; the plan charges only its checks.
+            RExpr::DomainCoerce { inner, plan, label } => outline(|| {
+                let v = inner.eval(row, env, m)?;
+                if label.is_some() {
+                    m.charge(COSTS.operator_eval);
+                }
+                env.exec.apply_domain_plan(plan, &v, env, m)?;
+                Ok(v)
+            }),
             RExpr::Neg { operand, result } => outline(|| {
                 m.charge(operator_cost("neg"));
                 match operand.eval(row, env, m)? {

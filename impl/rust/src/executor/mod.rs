@@ -59,7 +59,10 @@ pub(crate) use std::sync::LazyLock;
 // references stay unqualified, exactly as when this was one file.
 mod window;
 pub(crate) use window::*;
+mod domain;
+pub(crate) use domain::*;
 mod access_path;
+mod domain_ddl;
 pub(crate) use access_path::{GinQuery, gin_query_terms, index_store_bound_entries};
 mod aggregate;
 pub(crate) use aggregate::{
@@ -436,6 +439,9 @@ pub struct Snapshot {
     /// User-defined enum types, keyed by exact name (spec/design/enum.md). The type namespace is
     /// shared with `types`: a name is in at most one of the two maps.
     enums: std::sync::Arc<crate::catalog::EnumMap>,
+    /// Domains, keyed by exact name (spec/design/domain.md). The type namespace is shared with
+    /// `types` and `enums`: a name is in at most one of the three maps.
+    domains: std::sync::Arc<HashMap<String, crate::catalog::DomainType>>,
     stores: std::sync::Arc<HashMap<String, TableStore>>,
     /// Each secondary index's B-tree (spec/design/indexes.md §3): a `TableStore` with ZERO
     /// value columns (entry keys only — the on-disk empty-payload record), keyed by the
@@ -505,6 +511,7 @@ pub(crate) struct CatalogMaps {
     pub(crate) tables: std::sync::Arc<HashMap<String, Table>>,
     pub(crate) types: std::sync::Arc<HashMap<String, CompositeType>>,
     pub(crate) enums: std::sync::Arc<crate::catalog::EnumMap>,
+    pub(crate) domains: std::sync::Arc<HashMap<String, crate::catalog::DomainType>>,
     pub(crate) sequences: std::sync::Arc<HashMap<String, SequenceDef>>,
     pub(crate) views: std::sync::Arc<HashMap<String, ViewDef>>,
     pub(crate) collations: std::sync::Arc<HashMap<String, std::sync::Arc<Collation>>>,
@@ -701,6 +708,10 @@ pub struct Engine {
     /// The FROM relations hidden from the derived bodies being planned right now, innermost last
     /// (spec/design/error-fields.md §11.8). Read only to build a hint.
     pub(crate) unseen_frames: std::cell::RefCell<Vec<UnseenFrame>>,
+    /// The statement-scoped cache of column domain check plans (spec/design/domain.md §3).
+    pub(crate) domain_plans: std::cell::RefCell<DomainPlanCache>,
+    /// How deeply domain check plans are being built right now (`MAX_DOMAIN_PLAN_DEPTH`).
+    pub(crate) domain_plan_depth: std::cell::Cell<usize>,
 }
 
 /// A view body's output columns: names, types, collation derivations, and typmods.

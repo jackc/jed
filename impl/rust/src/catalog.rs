@@ -77,6 +77,70 @@ pub struct Column {
     /// indeterminate body expression — spec/design/collation.md §1): it yields to any neighbour's
     /// collation, but consuming it alone (a bare ORDER BY) is 42P22. Never persisted.
     pub collation_conflict: bool,
+    /// The domain the column was declared with (spec/design/domain.md §2): `ty` and the typmod
+    /// fields are then the domain's erased base, and this records the domain use whose constraints
+    /// every assignment checks. `None` for a column of a non-domain type.
+    pub domain: Option<DomainUse>,
+}
+
+/// A **domain use** at a declaration site (spec/design/domain.md §2): the column, composite field,
+/// or domain base was declared `name` (`element == false`) or `name[]` (`element == true`).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DomainUse {
+    pub name: String,
+    pub element: bool,
+}
+
+impl DomainUse {
+    /// The declared type text — the domain's name, `[]` appended for an element use.
+    pub fn type_text(&self) -> String {
+        if self.element {
+            format!("{}[]", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+/// One `CHECK` of a domain (spec/design/domain.md §1): its name, persisted text, the parsed
+/// expression (resolved against a one-column `value` scope when applied), and whether it was added
+/// `NOT VALID`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DomainCheck {
+    pub name: String,
+    pub expr_text: String,
+    pub expr: Expr,
+    /// Stored text this binary's parser rejects (unparsable-definitions.md): applying is `XX003`.
+    pub unparsed: bool,
+    pub not_valid: bool,
+}
+
+/// A **domain** (spec/design/domain.md): a named base type plus constraints. `ty` and the typmod
+/// fields are the **erased** base (the innermost non-domain type); `base_domain` records the
+/// declared base when it is itself a domain or an array of one.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DomainType {
+    pub name: String,
+    pub ty: Type,
+    pub decimal: Option<DecimalTypmod>,
+    pub varchar_len: Option<u32>,
+    pub temporal: Option<TemporalTypmod>,
+    pub base_domain: Option<DomainUse>,
+    /// The domain's collation (its own `COLLATE`, else its base domain's at CREATE); `Some("C")` is
+    /// an explicit `C`. `None`: no collation of its own (a column takes the database default).
+    pub collation: Option<String>,
+    /// The `NOT NULL` constraint's name, when the domain is `NOT NULL`.
+    pub not_null: Option<String>,
+    pub default: Option<DefaultExpr>,
+    /// The checks in ascending byte order of the name.
+    pub checks: Vec<DomainCheck>,
+}
+
+impl DomainType {
+    /// Whether `name` is taken by one of this domain's constraints (its checks or its NOT NULL).
+    pub fn has_constraint(&self, name: &str) -> bool {
+        self.not_null.as_deref() == Some(name) || self.checks.iter().any(|c| c.name == name)
+    }
 }
 
 impl Column {
@@ -99,6 +163,9 @@ impl Column {
     /// composite's name, a range's canonical id. It re-parses to the same declared type, so a tool
     /// (the CLI's dump) can write it back into `CREATE TABLE`.
     pub fn type_text(&self) -> String {
+        if let Some(d) = &self.domain {
+            return d.type_text();
+        }
         catalog_type_text(
             &self.ty,
             self.decimal.as_ref(),
@@ -259,6 +326,24 @@ pub struct IndexKeyExpr {
     /// is a placeholder and `expr_text` is kept verbatim. The index is skipped by reads and refuses
     /// writes.
     pub unparsed: bool,
+}
+
+impl IndexDef {
+    /// The persisted expression texts of the index — its expression keys and partial predicate.
+    pub fn stored_texts(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = self
+            .keys
+            .iter()
+            .filter_map(|k| match k {
+                IndexKey::Expr(e) => Some(e.expr_text.as_str()),
+                IndexKey::Column(_) => None,
+            })
+            .collect();
+        if let Some(p) = &self.predicate {
+            out.push(p.expr_text.as_str());
+        }
+        out
+    }
 }
 
 impl IndexKey {
@@ -467,6 +552,8 @@ pub struct CompositeField {
     pub temporal: Option<TemporalTypmod>,
     /// Whether the field was declared `NOT NULL`.
     pub not_null: bool,
+    /// The domain the field was declared with (spec/design/domain.md §2), else `None`.
+    pub domain: Option<DomainUse>,
 }
 
 /// A **sequence** (spec/design/sequences.md): a named, persisted, monotonic i64 generator —
@@ -928,7 +1015,7 @@ impl Table {
 // text the parser rejects, marked unparsed with its text verbatim. Only a statement that needs the
 // parsed form fails, with XX003, before it reads or writes a row.
 
-fn unparsable_error(detail: String) -> crate::error::EngineError {
+pub(crate) fn unparsable_error(detail: String) -> crate::error::EngineError {
     crate::error::EngineError::new(
         crate::sqlstate::SqlState::UnparsableStoredDefinition,
         format!("stored definition does not parse in this version of jed: {detail}"),

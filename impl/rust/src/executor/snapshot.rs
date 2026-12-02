@@ -117,6 +117,7 @@ impl Snapshot {
             tables: std::sync::Arc::clone(&self.tables),
             types: std::sync::Arc::clone(&self.types),
             enums: std::sync::Arc::clone(&self.enums),
+            domains: std::sync::Arc::clone(&self.domains),
             sequences: std::sync::Arc::clone(&self.sequences),
             views: std::sync::Arc::clone(&self.views),
             collations: std::sync::Arc::clone(&self.collations),
@@ -252,6 +253,41 @@ impl Snapshot {
                 name: e.name.clone(),
             })
         })
+    }
+
+    /// The domain named `name` (exact), if any (spec/design/domain.md).
+    pub(crate) fn domain(&self, name: &str) -> Option<&crate::catalog::DomainType> {
+        self.domains.get(name)
+    }
+
+    /// Whether any user-defined type (composite, enum, or domain) is named `name` — the shared
+    /// type namespace.
+    pub(crate) fn type_name_taken(&self, name: &str) -> bool {
+        self.user_type(name).is_some() || self.domains.contains_key(name)
+    }
+
+    /// Register (or replace, for `ALTER DOMAIN`) a domain. A schema change.
+    pub(crate) fn put_domain(&mut self, d: crate::catalog::DomainType) {
+        self.bump_cat_gen();
+        std::sync::Arc::make_mut(&mut self.domains).insert(d.name.clone(), d);
+    }
+
+    /// Remove a domain (DROP DOMAIN). The caller has checked there are no dependents.
+    pub(crate) fn remove_domain(&mut self, key: &str) {
+        self.bump_cat_gen();
+        std::sync::Arc::make_mut(&mut self.domains).remove(key);
+    }
+
+    /// All domains in ascending name byte order (no map-iteration leak, CLAUDE.md §8).
+    pub(crate) fn domains_sorted(&self) -> Vec<&crate::catalog::DomainType> {
+        let mut keys: Vec<&String> = self.domains.keys().collect();
+        keys.sort();
+        keys.into_iter().map(|k| &self.domains[k]).collect()
+    }
+
+    /// The shared domain map (the catalog writer and the loader's validation).
+    pub(crate) fn domain_map(&self) -> &HashMap<String, crate::catalog::DomainType> {
+        &self.domains
     }
 
     /// Register (or replace, for `ADD VALUE`) an enum type. A schema change: bumps the catalog
@@ -770,6 +806,12 @@ impl Snapshot {
                 }
             }
         }
+        // A domain over the type (or an array of it) — its innermost base (domain.md §6).
+        for d in self.domains_sorted() {
+            if d.base_domain.is_none() && d.ty.user_type_name() == Some(key.as_str()) {
+                return Some(format!("type {}", d.name));
+            }
+        }
         None
     }
 
@@ -1031,6 +1073,13 @@ impl Snapshot {
         std::sync::Arc::make_mut(&mut self.stores).insert(key.clone(), st);
         std::sync::Arc::make_mut(&mut self.estimator_revisions).remove(&key);
         std::sync::Arc::make_mut(&mut self.tables).insert(key, table);
+    }
+
+    /// Replace a table's definition, keeping its store — a change no stored byte depends on (an
+    /// `ALTER DOMAIN … RENAME TO` updating a column's domain name, domain.md §5).
+    pub(crate) fn replace_table_def(&mut self, table: Table) {
+        self.bump_cat_gen();
+        std::sync::Arc::make_mut(&mut self.tables).insert(table.name.to_string(), table);
     }
 
     /// Remove a table's definition, its store, and its indexes' stores (DROP TABLE — the

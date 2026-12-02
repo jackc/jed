@@ -676,6 +676,7 @@ impl Engine {
     /// Dispatch one parsed statement to its executor. The autocommit transaction handling
     /// (capture / durable commit / rollback-on-error) lives in `execute_stmt_params`.
     pub(crate) fn dispatch_stmt(&mut self, stmt: Statement, params: &[Value]) -> Result<Outcome> {
+        self.domain_plans.borrow_mut().clear();
         self.dispatch_stmt_cached(stmt, params, None, false)
     }
 
@@ -797,6 +798,18 @@ impl Engine {
             Statement::AlterType(at) => {
                 reject_params_for_ddl(params)?;
                 self.execute_alter_type(at)
+            }
+            Statement::CreateDomain(cd) => {
+                reject_params_for_ddl(params)?;
+                self.execute_create_domain(cd)
+            }
+            Statement::AlterDomain(ad) => {
+                reject_params_for_ddl(params)?;
+                self.execute_alter_domain(ad)
+            }
+            Statement::DropDomain(dd) => {
+                reject_params_for_ddl(params)?;
+                self.execute_drop_domain(dd)
             }
             Statement::CreateSequence(cs) => {
                 reject_params_for_ddl(params)?;
@@ -1035,6 +1048,20 @@ impl Engine {
             // default + the NOT NULL force) happens in the default-classification block and the
             // column push below; here we only resolve the underlying integer type. `serial[]` is NOT
             // a serial column (it falls to the array branch as an unknown element type — §12.1).
+            // A domain-typed column is its erased base plus the domain use (domain.md §2).
+            let erased = self.read_snap().erase_decl(&def.type_name, &def.type_mod)?;
+            let erased_def;
+            let def = match &erased {
+                Some(e) => {
+                    erased_def = crate::ast::ColumnDef {
+                        type_name: e.type_name.clone(),
+                        type_mod: e.type_mod.clone(),
+                        ..def.clone()
+                    };
+                    &erased_def
+                }
+                None => def,
+            };
             let serial_kind = serial_pseudo_type(&def.type_name);
             // Resolve the column type: a built-in scalar, or a user-defined composite referenced by
             // name (spec/design/composite.md §3). An unknown name is 42704. A composite column
@@ -1187,7 +1214,7 @@ impl Engine {
                 // IDENTITY type gate: the declared column type must be smallint/integer/bigint
                 // (sequences.md §13.1). serial's type is the pseudo-type (always integer), so this
                 // only bites an identity column written on a non-integer type.
-                if def.identity.is_some() && !ty.is_integer() {
+                if def.identity.is_some() && (!ty.is_integer() || erased.is_some()) {
                     return Err(EngineError::new(
                         SqlState::InvalidParameterValue,
                         "identity column type must be smallint, integer, or bigint".to_string(),
@@ -1291,6 +1318,13 @@ impl Engine {
                     }),
                     identity_kind,
                 )
+            } else if erased.is_some() {
+                // A domain column's DEFAULT is always an expression default (domain.md §7): applied
+                // and checked per row, never pre-coerced at CREATE TABLE.
+                match &def.default {
+                    Some(d) => (None, self.build_domain_default(&ty, &def.name, d)?, None),
+                    None => (None, None, None),
+                }
             } else if ty.is_composite() || ty.is_enum() {
                 // An enum column's DEFAULT is likewise always an expression default (enum.md §4).
                 // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) —
@@ -1402,6 +1436,8 @@ impl Engine {
                 } else {
                     Some(name.clone())
                 }
+            } else if let Some(dc) = erased.as_ref().and_then(|e| e.collation.as_deref()) {
+                (dc != "C").then(|| dc.to_string())
             } else if ty.is_collatable() {
                 self.read_snap().default_collation().map(str::to_string)
             } else {
@@ -1426,6 +1462,7 @@ impl Engine {
                 collation,
                 no_collation: false,
                 collation_conflict: false,
+                domain: erased.as_ref().map(|e| e.domain.clone()),
                 generated: def.generated.as_ref().map(generated_expr_of),
             });
         }
@@ -2006,8 +2043,9 @@ impl Engine {
             // collation catalog). Plain scalar / array / range / decimal columns with PK / NOT NULL /
             // DEFAULT / CHECK / UNIQUE and secondary btree indexes are fully supported.
             for c in &table.columns {
-                // An enum type lives in the main catalog too (enum.md §1).
-                if c.ty.is_composite() || c.ty.enum_ref().is_some() {
+                // An enum type lives in the main catalog too (enum.md §1), as does a domain
+                // (domain.md §1).
+                if c.ty.is_composite() || c.ty.enum_ref().is_some() || c.domain.is_some() {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         "a composite-typed column on an attached-database table is not supported yet",
@@ -3761,7 +3799,9 @@ impl Engine {
                                     ),
                                 ));
                             }
-                            if table.columns[ci].identity.is_some() && !target.ty.is_integer() {
+                            if table.columns[ci].identity.is_some()
+                                && (!target.ty.is_integer() || target.domain.is_some())
+                            {
                                 return Err(EngineError::new(
                                     SqlState::InvalidParameterValue,
                                     "identity column type must be smallint, integer, or bigint"
@@ -3807,13 +3847,21 @@ impl Engine {
                                     on_commit: crate::catalog::OnCommit::PreserveRows,
                                     scalar_func: false,
                                 };
+                                // A domain target converts the constant to its erased base: the
+                                // domain's constraints apply when the default is applied, not now
+                                // (domain.md §4).
+                                let (default_type, default_mod) =
+                                    match self.read_snap().erase_decl(&type_name, &type_mod)? {
+                                        Some(er) => (er.type_name, er.type_mod),
+                                        None => (type_name.clone(), type_mod),
+                                    };
                                 let default_cast = Expr::Cast {
                                     inner: Box::new(Expr::Column(
                                         old_column.name.clone(),
                                         SrcPos::NONE,
                                     )),
-                                    type_name: type_name.clone(),
-                                    type_mod,
+                                    type_name: default_type,
+                                    type_mod: default_mod,
                                     pos: SrcPos::NONE,
                                     cast_pos: SrcPos::NONE,
                                     type_pos: SrcPos::NONE,
@@ -3837,10 +3885,10 @@ impl Engine {
                                 let mut default_meter = self.session.new_meter();
                                 let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
-                                if target.ty.is_enum() {
-                                    // An enum column keeps no constant default: the converted
-                                    // value becomes the expression default of its label's literal
-                                    // (enum.md §4), and NULL no default at all.
+                                if target.ty.is_enum() || target.domain.is_some() {
+                                    // An enum or domain column keeps no constant default: the
+                                    // converted value becomes the expression default of its literal
+                                    // (enum.md §4, domain.md §7), and NULL no default at all.
                                     if !matches!(converted, Value::Null) {
                                         let expr_text = converted.sql_literal();
                                         let expr = crate::parser::parse_expression(&expr_text)?;
@@ -4140,14 +4188,17 @@ impl Engine {
                                     self.eval_default(column, default.as_ref(), &rng, &mut meter)?
                                 }
                             };
-                            row.push(coerce_for_store(
+                            let value = coerce_for_store(
                                 value,
                                 col_type,
                                 Typmod::of_column(column),
                                 column.not_null,
                                 &column.name,
                                 &self.input_zone(),
-                            )?);
+                            )?;
+                            // Each existing row's new value is checked (domain.md §4).
+                            self.enforce_column_domain(column, &value, &rng, &mut meter)?;
+                            row.push(value);
                         }
                         RowStep::Drop(column) => {
                             row.remove(*column);
@@ -4626,11 +4677,77 @@ impl Engine {
         })
     }
 
+    /// The DEFAULT of a domain-typed column, or of a domain itself (spec/design/domain.md §1): always
+    /// an expression default over the erased base `ty`, validated as a column expression default and
+    /// applied (then checked) per row. A bare `DEFAULT NULL` is no default; a DEFAULT on an array or
+    /// range base is `0A000`, as on an array or range column.
+    pub(crate) fn build_domain_default(
+        &self,
+        ty: &Type,
+        name: &str,
+        def: &DefaultDef,
+    ) -> Result<Option<DefaultExpr>> {
+        if is_bare_null_default(def) {
+            return Ok(None);
+        }
+        match ty {
+            Type::Composite(_) | Type::Enum(_) => {
+                Ok(Some(self.build_container_default(ty, name, def)?))
+            }
+            Type::Scalar(sty) => {
+                // A bare literal converts now, as a constant default does — its conversion error
+                // (`'x'` for an integer is 22P02) is the DDL's; the text is still what persists.
+                if let Expr::Literal(lit, _) = &def.expr
+                    && !(sty.is_date()
+                        && matches!(lit, Literal::Text(t) if crate::date::date_clock_is_relative(t)))
+                {
+                    store_value(
+                        literal_to_value_for(lit, *sty)?,
+                        *sty,
+                        Typmod::NONE,
+                        false,
+                        name,
+                        &self.input_zone(),
+                    )
+                    .map_err(assignment_hint)?;
+                }
+                reject_default_structure(&def.expr)?;
+                let scope = Scope::empty(self);
+                let (_, rt) = resolve(
+                    &scope,
+                    &def.expr,
+                    Some(*sty),
+                    &mut AggCtx::Forbidden,
+                    &mut ParamTypes::default(),
+                )?;
+                if !rt.assignable_to(*sty) {
+                    return Err(assignment_error(format!(
+                        "column {name} is of type {} but default expression is of type {}",
+                        sty.canonical_name(),
+                        rt.type_name()
+                    )));
+                }
+                Ok(Some(DefaultExpr {
+                    expr_text: def.text.clone(),
+                    expr: def.expr.clone(),
+                    unparsed: false,
+                }))
+            }
+            _ => Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "a DEFAULT on an array- or range-typed column is not supported yet",
+            )),
+        }
+    }
+
     pub(crate) fn build_alter_default(
         &self,
         col: &Column,
         def: &DefaultDef,
     ) -> Result<(Option<Value>, Option<DefaultExpr>)> {
+        if col.domain.is_some() {
+            return Ok((None, self.build_domain_default(&col.ty, &col.name, def)?));
+        }
         let Type::Scalar(sty) = &col.ty else {
             // A bare `DEFAULT NULL` on a container column is the same as no default (PostgreSQL
             // stores none for it); a composite column takes an expression default (composite.md
@@ -4709,6 +4826,20 @@ impl Engine {
         temp_scope: bool,
         attachment_scope: bool,
     ) -> Result<Column> {
+        // A domain-typed column is its erased base plus the domain use (domain.md §2).
+        let erased = self.read_snap().erase_decl(&def.type_name, &def.type_mod)?;
+        let erased_def;
+        let def = match &erased {
+            Some(e) => {
+                erased_def = crate::ast::ColumnDef {
+                    type_name: e.type_name.clone(),
+                    type_mod: e.type_mod.clone(),
+                    ..def.clone()
+                };
+                &erased_def
+            }
+            None => def,
+        };
         let serial_kind = serial_pseudo_type(&def.type_name);
         let mut temporal: Option<TemporalTypmod> = None;
         let (ty, decimal, varchar_len): (Type, Option<DecimalTypmod>, Option<u32>) =
@@ -4794,6 +4925,8 @@ impl Engine {
             } else {
                 Some(name.clone())
             }
+        } else if let Some(dc) = erased.as_ref().and_then(|e| e.collation.as_deref()) {
+            (dc != "C").then(|| dc.to_string())
         } else if ty.is_collatable() {
             self.read_snap().default_collation().map(str::to_string)
         } else {
@@ -4805,7 +4938,11 @@ impl Engine {
                 "COLLATE on a temporary-table column is not yet supported",
             ));
         }
-        if attachment_scope && (ty.is_composite() || ty.enum_ref().is_some() || collation.is_some())
+        if attachment_scope
+            && (ty.is_composite()
+                || ty.enum_ref().is_some()
+                || erased.is_some()
+                || collation.is_some())
         {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -4830,6 +4967,7 @@ impl Engine {
             collation,
             no_collation: false,
             collation_conflict: false,
+            domain: erased.as_ref().map(|e| e.domain.clone()),
             generated: def.generated.as_ref().map(generated_expr_of),
         };
         if let Some(g) = &def.generated {
@@ -4871,7 +5009,7 @@ impl Engine {
                     "a serial / IDENTITY column on an attached-database table is not supported yet",
                 ));
             }
-            if def.identity.is_some() && !col.ty.is_integer() {
+            if def.identity.is_some() && (!col.ty.is_integer() || col.domain.is_some()) {
                 return Err(EngineError::new(
                     SqlState::InvalidParameterValue,
                     "identity column type must be smallint, integer, or bigint",
@@ -4951,6 +5089,10 @@ impl Engine {
                     IdentityKind::ByDefault
                 }
             });
+        } else if col.domain.is_some() {
+            if let Some(default) = &def.default {
+                col.default_expr = self.build_domain_default(&col.ty, &col.name, default)?;
+            }
         } else if col.ty.is_array() || col.ty.is_range() {
             // A bare `DEFAULT NULL` is the same as no default (see `create_table`).
             if def
@@ -5391,7 +5533,13 @@ impl Engine {
                 out.push(generated[i].take());
                 continue;
             }
-            match &col.default_expr {
+            // A column with no default of its own takes its domain's (domain.md §4).
+            let domain_default = if col.default_expr.is_none() && col.default.is_none() {
+                self.column_domain_default(col)
+            } else {
+                None
+            };
+            match col.default_expr.as_ref().or(domain_default.as_ref()) {
                 Some(de) if de.unparsed => {
                     return Err(unparsable_default_error(&table.name, &col.name));
                 }
@@ -6409,7 +6557,7 @@ impl Engine {
     pub(crate) fn execute_create_type(&mut self, ct: CreateType) -> Result<Outcome> {
         check_reserved_name("type", &ct.name)?;
         // The type namespace is shared by composite and enum types (enum.md §1).
-        if self.read_snap().user_type(&ct.name).is_some() {
+        if self.read_snap().type_name_taken(&ct.name) {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type {} already exists", ct.name),
@@ -6426,6 +6574,20 @@ impl Engine {
                     format!("attribute {} specified more than once", f.name),
                 ));
             }
+            // A domain-typed field is its erased base plus the domain use (domain.md §2).
+            let erased = self.read_snap().erase_decl(&f.type_name, &f.type_mod)?;
+            let erased_def;
+            let f = match &erased {
+                Some(e) => {
+                    erased_def = crate::ast::TypeFieldDef {
+                        type_name: e.type_name.clone(),
+                        type_mod: e.type_mod.clone(),
+                        ..f.clone()
+                    };
+                    &erased_def
+                }
+                None => f,
+            };
             let mut ftemporal: Option<TemporalTypmod> = None;
             let (fty, fdecimal, fvarchar): (Type, Option<DecimalTypmod>, Option<u32>) =
                 if let Some(base) = f.type_name.strip_suffix("[]") {
@@ -6488,6 +6650,7 @@ impl Engine {
                 varchar_len: fvarchar,
                 temporal: ftemporal,
                 not_null: f.not_null,
+                domain: erased.map(|e| e.domain),
             });
         }
         // Bound composite-type nesting depth (CLAUDE.md §13; cost.md §7b). A chain of CREATE TYPEs
@@ -6556,6 +6719,12 @@ impl Engine {
             rows_affected: None,
         };
         let et = match self.read_snap().user_type(&at.name) {
+            None if self.read_snap().domain(&at.name).is_some() => {
+                return Err(EngineError::new(
+                    SqlState::WrongObjectType,
+                    format!("\"{}\" is not an enum", at.name),
+                ));
+            }
             None => {
                 return Err(EngineError::new(
                     SqlState::UndefinedObject,
@@ -6622,6 +6791,14 @@ impl Engine {
     /// this slice): a missing type is 42704 unless `IF EXISTS`; if any table column or composite
     /// field still references the type, 2BP01; otherwise remove it from the catalog.
     pub(crate) fn execute_drop_type(&mut self, dt: DropType) -> Result<Outcome> {
+        // DROP TYPE drops a domain too (PostgreSQL; domain.md §6).
+        if self.read_snap().domain(&dt.name).is_some() {
+            return self.execute_drop_domain(crate::ast::DropDomain {
+                names: vec![dt.name],
+                if_exists: dt.if_exists,
+                cascade: dt.cascade,
+            });
+        }
         if self.read_snap().user_type(&dt.name).is_none() {
             if dt.if_exists {
                 return Ok(Outcome::Statement {

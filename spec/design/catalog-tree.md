@@ -113,6 +113,7 @@ minus the fields its key now carries.
 | 6 statistics | table name, `column_ordinal`, `stats_kind`, `item_ordinal` | as today |
 | 7 view | name | as today |
 | 8 enum type | name | the enum's labels and sort keys (format v57, [enum.md](enum.md) §4) |
+| 9 domain | name | the domain's base, constraints, default and collation (format v58, [domain.md](domain.md) §7) |
 
 **The database entry** (§7 decision 4) is always present, from the image `create` writes onward. Its
 key is the single byte `00` and its body is empty; a missing database entry, a second key in group

@@ -2029,6 +2029,7 @@ impl Engine {
                         not_null: col.not_null,
                         source,
                         col_type,
+                        domain: scope.catalog.column_domain_plan(col)?,
                     });
                 }
                 let filter = match filter {
@@ -2348,6 +2349,9 @@ impl Engine {
                                     let raw = ap.source.eval(&combined, &env, meter)?;
                                     // NOT NULL over the complete new row (error-fields.md §9.5).
                                     if ap.not_null && matches!(raw, Value::Null) {
+                                        if let Some(p) = &ap.domain {
+                                            self.apply_domain_plan(p, &Value::Null, &env, meter)?;
+                                        }
                                         null_col.get_or_insert(ap.idx);
                                         new_row[ap.idx] = Value::Null;
                                         continue;
@@ -2355,6 +2359,9 @@ impl Engine {
                                     new_row[ap.idx] = ap
                                         .check(raw, &self.input_zone())
                                         .map_err(|e| e.with_table(&relation))?;
+                                    if let Some(p) = &ap.domain {
+                                        self.apply_domain_plan(p, &new_row[ap.idx], &env, meter)?;
+                                    }
                                 }
                                 // Recompute generated columns reading a SET target, before NOT
                                 // NULL (generated-columns.md §3.2).
@@ -3052,27 +3059,30 @@ impl Engine {
                 None => self.eval_default(col, default_exprs[i].as_ref(), rng, meter)?,
             };
             if col.not_null && matches!(candidate, Value::Null) {
+                // The domain check is part of the value's assignment, before the column's own
+                // NOT NULL (domain.md §4).
+                self.enforce_column_domain(col, &Value::Null, rng, meter)?;
                 null_col.get_or_insert(i);
                 row.push(Value::Null);
                 continue;
             }
-            row.push(
-                coerce_for_store(
-                    candidate,
-                    &col_types[i],
-                    Typmod::of_column(col),
-                    col.not_null,
-                    &col.name,
-                    &self.input_zone(),
-                )
-                .map_err(|e| {
-                    let e = assignment_hint(e.with_table(relation));
-                    match provided[i] {
-                        Some(p) => e.at_slot(p),
-                        None => e,
-                    }
-                })?,
-            );
+            let v = coerce_for_store(
+                candidate,
+                &col_types[i],
+                Typmod::of_column(col),
+                col.not_null,
+                &col.name,
+                &self.input_zone(),
+            )
+            .map_err(|e| {
+                let e = assignment_hint(e.with_table(relation));
+                match provided[i] {
+                    Some(p) => e.at_slot(p),
+                    None => e,
+                }
+            })?;
+            self.enforce_column_domain(col, &v, rng, meter)?;
+            row.push(v);
         }
         if has_generated {
             self.compute_generated(
@@ -4288,6 +4298,7 @@ impl Engine {
                     not_null: col.not_null,
                     source,
                     col_type,
+                    domain: scope.catalog.column_domain_plan(col)?,
                 });
                 continue;
             }
@@ -4313,6 +4324,7 @@ impl Engine {
                         not_null: col.not_null,
                         source,
                         col_type: None,
+                        domain: scope.catalog.column_domain_plan(col)?,
                     });
                 }
                 Type::Composite(_)
@@ -4340,6 +4352,7 @@ impl Engine {
                         not_null: col.not_null,
                         source,
                         col_type: Some(ct),
+                        domain: scope.catalog.column_domain_plan(col)?,
                     });
                 }
             }
@@ -4587,6 +4600,9 @@ impl Engine {
                 }
                 // NOT NULL over the complete new row, after every assignment (error-fields.md §9.5).
                 if plan.not_null && matches!(raw, Value::Null) {
+                    if let Some(p) = &plan.domain {
+                        self.apply_domain_plan(p, &Value::Null, &env, &mut meter)?;
+                    }
                     null_col.get_or_insert(plan.idx);
                     new_row[plan.idx] = Value::Null;
                     continue;
@@ -4594,6 +4610,9 @@ impl Engine {
                 new_row[plan.idx] = plan
                     .check(raw, &self.input_zone())
                     .map_err(|e| e.with_table(&relation))?;
+                if let Some(p) = &plan.domain {
+                    self.apply_domain_plan(p, &new_row[plan.idx], &env, &mut meter)?;
+                }
             }
             // Recompute the generated columns over the assigned row, before NOT NULL
             // (generated-columns.md §3.1 step 2); a NULL into NOT NULL joins the row-wide check.

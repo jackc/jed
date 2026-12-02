@@ -250,7 +250,7 @@ name (`i32`, `text`, `boolean`, `decimal`, `f64`, `jsonb`, …) with the **typmo
 leaf** — `varchar(10)`, `decimal(8,2)`, and PostgreSQL's `format_type` modifier spelling for the
 temporal typmods: `timestamp(3)`, `timestamptz(0)`, `interval day to second(3)`, `interval(2)`,
 `interval year` (timestamp.md §8, interval.md §6.1; pinned in
-`suites/introspection/temporal_typmod.test`); a composite renders **its name as created**; a range its
+`suites/introspection/temporal_typmod.test`); a composite (and an enum) renders **its name as created**, a domain-typed column its domain's name (`posint`, `posint[]` — domain.md §9); a range its
 canonical id from ranges.toml (`i32range`, `numrange`, …); an array appends `[]` to its element's
 rendering (`i32[]`, `addr[]` — and when the element-typmod narrowing lifts, `varchar(5)[]`).
 

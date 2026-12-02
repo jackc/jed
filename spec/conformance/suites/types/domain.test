@@ -288,10 +288,10 @@ statement ok
 CREATE TABLE g (a i32, b posint GENERATED ALWAYS AS (a * 2) STORED)
 
 statement ok
-INSERT INTO g VALUES (1)
+INSERT INTO g (a) VALUES (1)
 
 statement error 23514
-INSERT INTO g VALUES (-1)
+INSERT INTO g (a) VALUES (-1)
 
 statement error 23514
 UPDATE g SET a = -3
@@ -358,6 +358,30 @@ ALTER TABLE tt ALTER COLUMN a TYPE posint
 
 statement error 23514
 INSERT INTO tt VALUES (0)
+
+# A constant default converts to the domain's base at ALTER COLUMN TYPE; the domain's check runs
+# when the default is applied.
+statement ok
+CREATE TABLE tdef (id i32, a i32 DEFAULT -3, b i32 DEFAULT 4)
+
+statement ok
+ALTER TABLE tdef ALTER COLUMN a TYPE posint, ALTER COLUMN b TYPE posint
+
+statement error 23514
+INSERT INTO tdef (id) VALUES (1)
+
+statement ok
+ALTER TABLE tdef ALTER COLUMN a SET DEFAULT 6
+
+statement ok
+INSERT INTO tdef (id) VALUES (2)
+
+query III nosort
+SELECT id, a, b FROM tdef
+----
+2
+6
+4
 
 # --- composite fields ---
 

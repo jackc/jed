@@ -5,18 +5,18 @@
 //! error rather than panicking, so the harness reports "not yet" cleanly.
 
 use crate::ast::{
-    AlterColumnAction, AlterColumnKind, AlterConstraintDef, AlterSeqAction, AlterSequence,
-    AlterTable, AlterTableAction, AlterTableEdit, AlterType, AlterView, AlterViewAction, Analyze,
-    Assignment, BinaryOp, CheckDef, ColumnDef, ConflictAction, ConflictColumn, ConflictTarget,
-    CreateIndex, CreateSequence, CreateTable, CreateTableAs, CreateType, CreateView, Cte, CteBody,
-    DefaultDef, Delete, DropIndex, DropSequence, DropTable, DropType, DropView, ExcludeDef, Expr,
-    ForeignKeyDef, GroupItem, IdentitySpec, IndexKeyElem, IndexKeyOrderSpec, IndexPredicate,
-    Insert, InsertSource, InsertValue, JoinClause, JoinKind, JsonBehavior, JsonOnBehavior,
-    JsonPassing, JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict,
-    OrderKey, Overriding, QueryExpr, RefAction, Reindex, ReindexKind, ReturningClause, SavepointOp,
-    Select, SelectItem, SelectItems, SeqOptions, SetOp, SetOpKind, SrcPos, StarPos, Statement,
-    SubscriptSpec, TableRef, TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update,
-    WindowDef, WithExpr, WithQuery,
+    AlterColumnAction, AlterColumnKind, AlterConstraintDef, AlterDomain, AlterDomainAction,
+    AlterSeqAction, AlterSequence, AlterTable, AlterTableAction, AlterTableEdit, AlterType,
+    AlterView, AlterViewAction, Analyze, Assignment, BinaryOp, CheckDef, ColumnDef, ConflictAction,
+    ConflictColumn, ConflictTarget, CreateDomain, CreateIndex, CreateSequence, CreateTable,
+    CreateTableAs, CreateType, CreateView, Cte, CteBody, DefaultDef, Delete, DropDomain, DropIndex,
+    DropSequence, DropTable, DropType, DropView, ExcludeDef, Expr, ForeignKeyDef, GroupItem,
+    IdentitySpec, IndexKeyElem, IndexKeyOrderSpec, IndexPredicate, Insert, InsertSource,
+    InsertValue, JoinClause, JoinKind, JsonBehavior, JsonOnBehavior, JsonPassing,
+    JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict, OrderKey, Overriding,
+    QueryExpr, RefAction, Reindex, ReindexKind, ReturningClause, SavepointOp, Select, SelectItem,
+    SelectItems, SeqOptions, SetOp, SetOpKind, SrcPos, StarPos, Statement, SubscriptSpec, TableRef,
+    TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update, WindowDef, WithExpr, WithQuery,
 };
 use crate::ast::{CheckOption, FrameBound, FrameExclusion, FrameMode, WindowFrame, WindowOrderKey};
 use crate::ast::{CycleClause, RowCount, SearchClause, ViewEdit, ViewOption};
@@ -252,6 +252,16 @@ impl Parser {
             // precedent — composite.md §1).
             Some("create") if self.peek_keyword_at(1).as_deref() == Some("type") => {
                 Ok(Statement::CreateType(self.parse_create_type()?))
+            }
+            // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
+            Some("create") if self.peek_keyword_at(1).as_deref() == Some("domain") => {
+                Ok(Statement::CreateDomain(self.parse_create_domain()?))
+            }
+            Some("alter") if self.peek_keyword_at(1).as_deref() == Some("domain") => {
+                Ok(Statement::AlterDomain(self.parse_alter_domain()?))
+            }
+            Some("drop") if self.peek_keyword_at(1).as_deref() == Some("domain") => {
+                Ok(Statement::DropDomain(self.parse_drop_domain()?))
             }
             // CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md §44).
             Some("create") if self.peek_keyword_at(1).as_deref() == Some("sequence") => {
@@ -2310,6 +2320,291 @@ impl Parser {
             name,
             fields,
             enum_labels: None,
+        })
+    }
+
+    /// `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL | NULL | CHECK
+    /// (expr)]…` (spec/design/domain.md §1). The options are order-free. NULL with NOT NULL and a
+    /// repeated DEFAULT / COLLATE are 42601, NOT NULL twice 42P17 — PostgreSQL's `DefineDomain`.
+    fn parse_create_domain(&mut self) -> Result<CreateDomain> {
+        self.expect_keyword("create")?;
+        self.expect_keyword("domain")?;
+        let name = self.expect_identifier()?;
+        if self.peek_keyword().as_deref() == Some("as") {
+            self.bump();
+        }
+        let type_pos = self.here();
+        let mut base_type = self.expect_type_name()?;
+        let type_mod = self.parse_type_mod_for(&mut base_type)?;
+        let type_name = if self.consume_array_brackets()? {
+            format!("{base_type}[]")
+        } else {
+            base_type
+        };
+        let mut collation: Option<String> = None;
+        let mut default: Option<DefaultDef> = None;
+        let mut not_null: Option<Option<String>> = None;
+        let mut saw_null = false;
+        let mut checks: Vec<CheckDef> = Vec::new();
+        loop {
+            match self.peek_keyword().as_deref() {
+                Some("collate") => {
+                    self.bump();
+                    if collation.is_some() {
+                        return Err(syntax("multiple COLLATE clauses not allowed"));
+                    }
+                    collation = Some(self.expect_collation_name()?);
+                }
+                Some("default") => {
+                    self.bump();
+                    if default.is_some() {
+                        return Err(syntax("multiple default expressions"));
+                    }
+                    let start = self.pos;
+                    let expr = self.parse_expr()?;
+                    let text = render_tokens(&self.tokens[start..self.pos]);
+                    default = Some(DefaultDef { expr, text });
+                }
+                Some("constraint" | "not" | "null" | "check") => {
+                    let cname = if self.peek_keyword().as_deref() == Some("constraint") {
+                        self.bump();
+                        Some(self.expect_identifier()?)
+                    } else {
+                        None
+                    };
+                    match self.peek_keyword().as_deref() {
+                        Some("not") => {
+                            self.bump();
+                            self.expect_keyword("null")?;
+                            if saw_null {
+                                return Err(syntax("conflicting NULL/NOT NULL constraints"));
+                            }
+                            if not_null.is_some() {
+                                return Err(EngineError::new(
+                                    SqlState::InvalidObjectDefinition,
+                                    "redundant NOT NULL constraint definition",
+                                ));
+                            }
+                            not_null = Some(cname);
+                        }
+                        Some("null") => {
+                            self.bump();
+                            if not_null.is_some() {
+                                return Err(syntax("conflicting NULL/NOT NULL constraints"));
+                            }
+                            saw_null = true;
+                        }
+                        Some("check") => {
+                            self.bump();
+                            self.expect(&Token::LParen)?;
+                            let start = self.pos;
+                            let expr = self.parse_expr()?;
+                            let text = render_tokens(&self.tokens[start..self.pos]);
+                            self.expect(&Token::RParen)?;
+                            checks.push(CheckDef {
+                                name: cname,
+                                expr,
+                                text,
+                            });
+                        }
+                        other => {
+                            return Err(syntax(format!(
+                                "expected NOT NULL, NULL, or CHECK, found {other:?}"
+                            )));
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        Ok(CreateDomain {
+            name,
+            type_name,
+            type_pos,
+            type_mod,
+            collation,
+            default,
+            not_null,
+            checks,
+        })
+    }
+
+    /// `ALTER DOMAIN name action` (spec/design/domain.md §5). `OWNER TO` and `SET SCHEMA` are 0A000.
+    fn parse_alter_domain(&mut self) -> Result<AlterDomain> {
+        self.expect_keyword("alter")?;
+        self.expect_keyword("domain")?;
+        let name = self.expect_identifier()?;
+        let unsupported = || {
+            EngineError::new(
+                SqlState::FeatureNotSupported,
+                "this form of ALTER DOMAIN is not supported",
+            )
+        };
+        let action = match self.peek_keyword().as_deref() {
+            Some("set") => {
+                self.bump();
+                match self.peek_keyword().as_deref() {
+                    Some("default") => {
+                        self.bump();
+                        let start = self.pos;
+                        let expr = self.parse_expr()?;
+                        let text = render_tokens(&self.tokens[start..self.pos]);
+                        AlterDomainAction::SetDefault(DefaultDef { expr, text })
+                    }
+                    Some("not") => {
+                        self.bump();
+                        self.expect_keyword("null")?;
+                        AlterDomainAction::SetNotNull
+                    }
+                    Some("schema") => return Err(unsupported()),
+                    other => {
+                        return Err(syntax(format!(
+                            "expected DEFAULT or NOT NULL after SET, found {other:?}"
+                        )));
+                    }
+                }
+            }
+            Some("drop") => {
+                self.bump();
+                match self.peek_keyword().as_deref() {
+                    Some("default") => {
+                        self.bump();
+                        AlterDomainAction::DropDefault
+                    }
+                    Some("not") => {
+                        self.bump();
+                        self.expect_keyword("null")?;
+                        AlterDomainAction::DropNotNull
+                    }
+                    Some("constraint") => {
+                        self.bump();
+                        let if_exists = self.peek_keyword().as_deref() == Some("if")
+                            && self.peek_keyword_at(1).as_deref() == Some("exists");
+                        if if_exists {
+                            self.bump();
+                            self.bump();
+                        }
+                        let cname = self.expect_identifier()?;
+                        if matches!(self.peek_keyword().as_deref(), Some("cascade" | "restrict")) {
+                            self.bump();
+                        }
+                        AlterDomainAction::DropConstraint {
+                            name: cname,
+                            if_exists,
+                        }
+                    }
+                    other => {
+                        return Err(syntax(format!(
+                            "expected DEFAULT, NOT NULL, or CONSTRAINT after DROP, found {other:?}"
+                        )));
+                    }
+                }
+            }
+            Some("add") => {
+                self.bump();
+                let cname = if self.peek_keyword().as_deref() == Some("constraint") {
+                    self.bump();
+                    Some(self.expect_identifier()?)
+                } else {
+                    None
+                };
+                let is_not_null = match self.peek_keyword().as_deref() {
+                    Some("not") => {
+                        self.bump();
+                        self.expect_keyword("null")?;
+                        true
+                    }
+                    Some("check") => false,
+                    other => {
+                        return Err(syntax(format!(
+                            "expected NOT NULL or CHECK after ADD, found {other:?}"
+                        )));
+                    }
+                };
+                let check = if is_not_null {
+                    None
+                } else {
+                    self.expect_keyword("check")?;
+                    self.expect(&Token::LParen)?;
+                    let start = self.pos;
+                    let expr = self.parse_expr()?;
+                    let text = render_tokens(&self.tokens[start..self.pos]);
+                    self.expect(&Token::RParen)?;
+                    Some(CheckDef {
+                        name: cname.clone(),
+                        expr,
+                        text,
+                    })
+                };
+                let not_valid = self.peek_keyword().as_deref() == Some("not")
+                    && self.peek_keyword_at(1).as_deref() == Some("valid");
+                if not_valid {
+                    self.bump();
+                    self.bump();
+                }
+                match check {
+                    Some(check) => AlterDomainAction::AddCheck { check, not_valid },
+                    None => AlterDomainAction::AddNotNull {
+                        name: cname,
+                        not_valid,
+                    },
+                }
+            }
+            Some("validate") => {
+                self.bump();
+                self.expect_keyword("constraint")?;
+                AlterDomainAction::ValidateConstraint(self.expect_identifier()?)
+            }
+            Some("rename") => {
+                self.bump();
+                if self.peek_keyword().as_deref() == Some("constraint") {
+                    self.bump();
+                    let from = self.expect_identifier()?;
+                    self.expect_keyword("to")?;
+                    let to = self.expect_identifier()?;
+                    AlterDomainAction::RenameConstraint { from, to }
+                } else {
+                    self.expect_keyword("to")?;
+                    AlterDomainAction::RenameTo(self.expect_identifier()?)
+                }
+            }
+            Some("owner") => return Err(unsupported()),
+            other => {
+                return Err(syntax(format!("unexpected ALTER DOMAIN action {other:?}")));
+            }
+        };
+        Ok(AlterDomain { name, action })
+    }
+
+    /// `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (spec/design/domain.md §6).
+    fn parse_drop_domain(&mut self) -> Result<DropDomain> {
+        self.expect_keyword("drop")?;
+        self.expect_keyword("domain")?;
+        let if_exists = self.peek_keyword().as_deref() == Some("if");
+        if if_exists {
+            self.bump();
+            self.expect_keyword("exists")?;
+        }
+        let mut names = vec![self.expect_identifier()?];
+        while matches!(self.peek(), Token::Comma) {
+            self.bump();
+            names.push(self.expect_identifier()?);
+        }
+        let cascade = match self.peek_keyword().as_deref() {
+            Some("restrict") => {
+                self.bump();
+                false
+            }
+            Some("cascade") => {
+                self.bump();
+                true
+            }
+            _ => false,
+        };
+        Ok(DropDomain {
+            names,
+            if_exists,
+            cascade,
         })
     }
 
@@ -8140,6 +8435,18 @@ pub fn parse_view_definition_at(text: &str, positions: &[u32]) -> Result<(QueryE
 /// Re-render a token slice as the persisted check-expression text: each token rendered by
 /// the closed table in spec/fileformat/format.md "Check-expression text", joined with
 /// single spaces. A byte contract — identical across every core (CLAUDE.md §8).
+/// Whether stored expression `text` contains an identifier token spelled `name` — a bare word (the
+/// lexer folds it) or a quoted identifier. Text that does not lex names nothing. The conservative
+/// scan `ALTER DOMAIN … RENAME TO` refuses on (spec/design/domain.md §5).
+pub fn text_names_identifier(text: &str, name: &str) -> bool {
+    match crate::lexer::lex(text) {
+        Ok(tokens) => tokens
+            .iter()
+            .any(|t| matches!(t, Token::Word(w) | Token::QuotedIdent(w) if w == name)),
+        Err(_) => false,
+    }
+}
+
 pub fn render_tokens(tokens: &[Token]) -> String {
     let parts: Vec<String> = tokens.iter().map(render_token).collect();
     parts.join(" ")

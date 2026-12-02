@@ -68,6 +68,8 @@ impl Engine {
             view_expansions: std::cell::Cell::new(0),
             view_columns: std::cell::RefCell::new(HashMap::new()),
             unseen_frames: std::cell::RefCell::new(Vec::new()),
+            domain_plans: std::cell::RefCell::new(DomainPlanCache::default()),
+            domain_plan_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -114,6 +116,8 @@ impl Engine {
             view_expansions: std::cell::Cell::new(0),
             view_columns: std::cell::RefCell::new(HashMap::new()),
             unseen_frames: std::cell::RefCell::new(Vec::new()),
+            domain_plans: std::cell::RefCell::new(DomainPlanCache::default()),
+            domain_plan_depth: std::cell::Cell::new(0),
         }
     }
 
