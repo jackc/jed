@@ -2243,6 +2243,109 @@ fn view_table_db() -> Session {
     db
 }
 
+/// The `matview_table.jed` golden (format_version 63, spec/design/materialized-views.md §5): a
+/// populated materialized view with a unique index, an unpopulated one, and a view over the first
+/// (a `dep_kind 1` dependency). Must match the Ruby reference's MATVIEW_TABLE.
+fn matview_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL)",
+    );
+    run(
+        &mut db,
+        "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 1",
+    );
+    run(&mut db, "CREATE UNIQUE INDEX mv_a ON mv (a)");
+    run(
+        &mut db,
+        "CREATE MATERIALIZED VIEW mz AS SELECT * FROM t WITH NO DATA",
+    );
+    run(&mut db, "CREATE VIEW w AS SELECT a FROM mv");
+    db
+}
+
+/// Loading `matview_table.jed` restores both materialized views: the rows, the populated state,
+/// the index, and the view over one (materialized-views.md §5).
+#[test]
+fn matview_golden_reads_back() {
+    let mut db = Database::from_image(&fixture("matview_table.jed"), golden_env())
+        .unwrap_or_else(|e| panic!("load matview_table.jed: {}", e.message))
+        .session(SessionOptions::default());
+    let text = |s: &str| Value::Text(s.to_string());
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT name, definition, populated FROM jed_matviews ORDER BY name"
+        ),
+        vec![
+            vec![
+                text("mv"),
+                text("select a , b from t where a > 1"),
+                Value::Bool(true)
+            ],
+            vec![
+                text("mz"),
+                text("select \"t\" . \"a\" , \"t\" . \"b\" from t"),
+                Value::Bool(false)
+            ],
+        ]
+    );
+    assert_eq!(
+        query_rows(&mut db, "SELECT a FROM w ORDER BY a"),
+        vec![vec![Value::Int(2)], vec![Value::Int(3)]]
+    );
+    assert_eq!(
+        db.query_outcome("SELECT * FROM mz", &[])
+            .unwrap_err()
+            .code(),
+        "55000"
+    );
+    assert_eq!(
+        query_rows(
+            &mut db,
+            "SELECT name FROM jed_indexes WHERE table_name = 'mv'"
+        ),
+        vec![vec![text("mv_a")]]
+    );
+    run(&mut db, "REFRESH MATERIALIZED VIEW mz");
+    assert_eq!(
+        query_rows(&mut db, "SELECT count(*) FROM mz"),
+        vec![vec![Value::Int(3)]]
+    );
+}
+
+/// A view entry flagged `populated` but not `materialized` is corruption (`XX001`, format.md *A
+/// materialized view*).
+#[test]
+fn matview_populated_without_materialized_is_rejected() {
+    let mut image = fixture("matview_table.jed");
+    // mz's entry ends with its definition, its one dependency (kind 0, "t", columns "a" and "b"),
+    // check_option 0, and view_flags 4 (materialized, unpopulated).
+    let ends = b"select \"t\" . \"a\" , \"t\" . \"b\" from t";
+    let def_at = image
+        .windows(ends.len())
+        .position(|bytes| bytes == ends)
+        .expect("locate mz's definition");
+    let flags_at = def_at + ends.len() + 2 + 1 + 3 + 2 + 3 + 3 + 1;
+    assert_eq!(image[flags_at], 4);
+    image[flags_at] = 8;
+    let page_start = flags_at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    let error = match Database::from_image(&image, golden_env()) {
+        Ok(_) => panic!("a populated view that is not materialized must be rejected"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code(), "XX001");
+}
+
 /// The `view_options_table.jed` golden (format_version 48, spec/design/views.md §6/§16): column
 /// defaults, the view flags byte, sequence and type dependencies, and a view entry spanning catalog
 /// pages.
@@ -2641,6 +2744,7 @@ fn write_matches_goldens() {
         ("serial_table.jed", serial_table_db),
         ("identity_table.jed", identity_table_db),
         ("view_table.jed", view_table_db),
+        ("matview_table.jed", matview_table_db),
         ("view_options_table.jed", view_options_table_db),
         ("array_table.jed", array_table_db),
         ("range_table.jed", range_table_db),
@@ -2790,6 +2894,7 @@ fn read_goldens_reproduces_rows() {
         ("serial_table.jed", serial_table_db, "t"),
         ("identity_table.jed", identity_table_db, "t"),
         ("view_table.jed", view_table_db, "t"),
+        ("matview_table.jed", matview_table_db, "mv"),
         ("view_options_table.jed", view_options_table_db, "t"),
         ("tall_tree.jed", tall_tree_db, "t"),
         ("max_sep_table.jed", max_sep_table_db, "m"),

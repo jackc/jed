@@ -19,7 +19,7 @@ use crate::ast::{
     TableRefPos, TypeFieldDef, TypeMod, UnaryOp, UniqueDef, Update, WindowDef, WithExpr, WithQuery,
 };
 use crate::ast::{CheckOption, FrameBound, FrameExclusion, FrameMode, WindowFrame, WindowOrderKey};
-use crate::ast::{CycleClause, RowCount, SearchClause, ViewEdit, ViewOption};
+use crate::ast::{CycleClause, RefreshMatView, RowCount, SearchClause, ViewEdit, ViewOption};
 use crate::ast::{GeneratedDef, GeneratedKind};
 use crate::ast::{Merge, MergeAction, MergeClause, MergeMatch, MergeValue};
 use crate::decimal::Decimal;
@@ -270,10 +270,20 @@ impl Parser {
             // CREATE VIEW (views.md §1, grammar.md §54) — VIEW is recognized positionally, so
             // `CREATE TABLE view (…)` still names a table. The deferred forms are recognized by their
             // keyword sequence and refused with 0A000 before the body is parsed (§12).
-            Some("create") if self.at_deferred_create_view() => Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "this form of CREATE VIEW is not supported",
-            )),
+            // CREATE [UNLOGGED] MATERIALIZED VIEW (materialized-views.md §1): MATERIALIZED is
+            // recognized positionally; UNLOGGED is PostgreSQL's 0A000.
+            Some("create")
+                if self.peek_keyword_at(1).as_deref() == Some("unlogged")
+                    && self.peek_keyword_at(2).as_deref() == Some("materialized") =>
+            {
+                Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "materialized views cannot be unlogged",
+                ))
+            }
+            Some("create") if self.at_create_matview() => {
+                Ok(Statement::CreateView(self.parse_create_matview()?))
+            }
             Some("create") if self.at_create_view() => {
                 Ok(Statement::CreateView(self.parse_create_view()?))
             }
@@ -290,6 +300,14 @@ impl Parser {
             Some("drop") if self.peek_keyword_at(1).as_deref() == Some("view") => {
                 Ok(Statement::DropView(self.parse_drop_view()?))
             }
+            Some("drop")
+                if self.peek_keyword_at(1).as_deref() == Some("materialized")
+                    && self.peek_keyword_at(2).as_deref() == Some("view") =>
+            {
+                Ok(Statement::DropView(self.parse_drop_view()?))
+            }
+            // REFRESH MATERIALIZED VIEW (materialized-views.md §3.2).
+            Some("refresh") => Ok(Statement::RefreshMatView(self.parse_refresh_matview()?)),
             Some("drop") => Ok(Statement::DropTable(self.parse_drop_table()?)),
             // ALTER SEQUENCE — the only ALTER statement this slice (sequences.md §4). A 2-token
             // lookahead recognizes it; any other `ALTER …` (TABLE, SYSTEM, …) is not a statement
@@ -304,6 +322,12 @@ impl Parser {
             }
             // ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
             Some("alter") if self.peek_keyword_at(1).as_deref() == Some("view") => {
+                Ok(Statement::AlterView(self.parse_alter_view()?))
+            }
+            Some("alter")
+                if self.peek_keyword_at(1).as_deref() == Some("materialized")
+                    && self.peek_keyword_at(2).as_deref() == Some("view") =>
+            {
                 Ok(Statement::AlterView(self.parse_alter_view()?))
             }
             Some("alter") if self.peek_keyword_at(1).as_deref() == Some("table") => {
@@ -430,11 +454,111 @@ impl Parser {
         Ok(())
     }
 
-    /// Whether the statement is the deferred `CREATE MATERIALIZED VIEW` (views.md §12), recognized
-    /// by keyword sequence so it fails 0A000, not 42601.
-    fn at_deferred_create_view(&self) -> bool {
+    /// Whether the statement is `CREATE MATERIALIZED VIEW` (materialized-views.md §1).
+    fn at_create_matview(&self) -> bool {
         self.peek_keyword_at(1).as_deref() == Some("materialized")
             && self.peek_keyword_at(2).as_deref() == Some("view")
+    }
+
+    /// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [db.]name [(col, …)] AS subquery_expr [WITH [NO]
+    /// DATA]` (materialized-views.md §1, grammar.md §61). The body is captured as a view body is
+    /// (views.md §1); a trailing `WITH [NO] DATA` is cut off before it, as `CREATE TABLE … AS` cuts
+    /// it. `WITH ( … )` storage parameters, `USING`, and `TABLESPACE` are syntax errors.
+    fn parse_create_matview(&mut self) -> Result<CreateView> {
+        self.expect_keyword("create")?;
+        self.expect_keyword("materialized")?;
+        self.expect_keyword("view")?;
+        let if_not_exists = if self.peek_keyword().as_deref() == Some("if")
+            && self.peek_keyword_at(1).as_deref() == Some("not")
+        {
+            self.parse_if_not_exists()?
+        } else {
+            false
+        };
+        let (db, name) = self.parse_qualified_table_name()?;
+        let columns = if matches!(self.peek(), Token::LParen) {
+            self.bump();
+            let mut cols = vec![self.expect_identifier()?];
+            while matches!(self.peek(), Token::Comma) {
+                self.bump();
+                cols.push(self.expect_identifier()?);
+            }
+            self.expect(&Token::RParen)?;
+            Some(cols)
+        } else {
+            None
+        };
+        self.expect_keyword("as")?;
+        let trailing = self.trailing_with_data();
+        if let Some((at, _)) = trailing {
+            self.tokens[at] = Token::Eof;
+        }
+        let start = self.pos;
+        (self.into_ok, self.into_top, self.into_view) = (true, true, true);
+        self.parse_subquery()?;
+        (self.into_ok, self.into_top, self.into_view) = (false, false, false);
+        let end = self.pos;
+        if let Some((at, _)) = trailing
+            && end != at
+        {
+            return Err(syntax(format!(
+                "unexpected trailing input: {:?}",
+                self.peek()
+            )));
+        }
+        let body_positions = self
+            .positions
+            .get(start..=end)
+            .map_or_else(Vec::new, <[u32]>::to_vec);
+        let body = render_tokens(&self.tokens[start..end]);
+        Ok(CreateView {
+            name,
+            db,
+            or_replace: false,
+            if_not_exists,
+            columns,
+            body,
+            body_positions,
+            check_option: None,
+            temporary: false,
+            options: Vec::new(),
+            materialized: true,
+            with_data: trailing.is_none_or(|(_, with_data)| with_data),
+        })
+    }
+
+    /// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+    /// (materialized-views.md §3.2).
+    fn parse_refresh_matview(&mut self) -> Result<RefreshMatView> {
+        self.expect_keyword("refresh")?;
+        self.expect_keyword("materialized")?;
+        self.expect_keyword("view")?;
+        // CONCURRENTLY here is always the option, as in PostgreSQL (where it is reserved); a view
+        // named "concurrently" is written quoted.
+        let concurrently = self.peek_keyword().as_deref() == Some("concurrently");
+        if concurrently {
+            self.bump();
+        }
+        let (db, name) = self.parse_qualified_table_name()?;
+        let with_data = if self.peek_keyword().as_deref() == Some("with") {
+            self.bump();
+            if self.peek_keyword().as_deref() == Some("no") {
+                self.bump();
+                self.expect_keyword("data")?;
+                false
+            } else {
+                self.expect_keyword("data")?;
+                true
+            }
+        } else {
+            true
+        };
+        Ok(RefreshMatView {
+            name,
+            db,
+            concurrently,
+            with_data,
+        })
     }
 
     /// Whether the statement is `CREATE [OR REPLACE] [TEMP | TEMPORARY] [RECURSIVE] VIEW` (views.md
@@ -582,6 +706,8 @@ impl Parser {
             check_option,
             temporary,
             options,
+            materialized: false,
+            with_data: true,
         })
     }
 
@@ -659,6 +785,10 @@ impl Parser {
     /// 0A000.
     fn parse_alter_view(&mut self) -> Result<AlterView> {
         self.expect_keyword("alter")?;
+        let materialized = self.peek_keyword().as_deref() == Some("materialized");
+        if materialized {
+            self.bump();
+        }
         self.expect_keyword("view")?;
         let if_exists = self.peek_keyword().as_deref() == Some("if");
         if if_exists {
@@ -666,6 +796,14 @@ impl Parser {
             self.expect_keyword("exists")?;
         }
         let (db, name) = self.parse_qualified_table_name()?;
+        if materialized && self.peek_keyword().as_deref() != Some("rename") {
+            // PostgreSQL's other ALTER MATERIALIZED VIEW actions change objects jed does not have
+            // (materialized-views.md §9).
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "this form of ALTER MATERIALIZED VIEW is not supported",
+            ));
+        }
         if self.peek_keyword().as_deref() != Some("rename") {
             let mut edits = vec![self.parse_view_edit()?];
             while matches!(self.peek(), Token::Comma) {
@@ -677,6 +815,7 @@ impl Parser {
                 db,
                 if_exists,
                 action: AlterViewAction::Edits(edits),
+                materialized,
             });
         }
         self.bump(); // RENAME
@@ -697,6 +836,7 @@ impl Parser {
             db,
             if_exists,
             action,
+            materialized,
         })
     }
 
@@ -757,6 +897,10 @@ impl Parser {
     /// two-token lookahead, so `DROP VIEW if` drops a view named `if`.
     fn parse_drop_view(&mut self) -> Result<DropView> {
         self.expect_keyword("drop")?;
+        let materialized = self.peek_keyword().as_deref() == Some("materialized");
+        if materialized {
+            self.bump();
+        }
         self.expect_keyword("view")?;
         let if_exists = self.peek_keyword().as_deref() == Some("if")
             && self.peek_keyword_at(1).as_deref() == Some("exists");
@@ -784,6 +928,7 @@ impl Parser {
             names,
             if_exists,
             cascade,
+            materialized,
         })
     }
 
@@ -1098,6 +1243,10 @@ impl Parser {
             Some("merge") => Ok(Statement::Merge(self.parse_merge()?)),
             // `EXPLAIN CREATE TABLE … AS` (create-table-as.md §7); the column-definition form has no
             // plan to render.
+            // `EXPLAIN CREATE MATERIALIZED VIEW` renders its body's plan (materialized-views.md §7).
+            Some("create") if self.at_create_matview() => {
+                Ok(Statement::CreateView(self.parse_create_matview()?))
+            }
             Some("create") if !self.at_create_view() => {
                 let ct = self.parse_create_table()?;
                 if ct.as_query.is_none() {

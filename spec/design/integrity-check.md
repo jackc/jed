@@ -133,7 +133,9 @@ the generation that snapshot reads:
 ### 3.2 Trees and pages (both levels)
 
 For each table (in the order of §4) and then each of its indexes, the walk marks every page it
-reaches in one reachability bitmap (§5.4), catalog pages first. Before reading a page:
+reaches in one reachability bitmap (§5.4), catalog pages first. A materialized view's table half and
+its indexes are a table's here and in §3.4 ([materialized-views.md](materialized-views.md) §5;
+fixtures `matview_clean`, `matview_index_entry_dropped`). Before reading a page:
 
 - it lies in the body range (`[2, page_count)`, `[4, page_count)` in an encrypted file), else
   `page_out_of_range`;

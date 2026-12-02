@@ -1225,6 +1225,24 @@ impl Engine {
         // before execution resolves/evaluates them, so a revoked function cannot be invoked through
         // them (session.md §5.3).
         self.collect_catalog_expr_privs(stmt, &mut req);
+        // REFRESH runs the stored body: EXECUTE on the functions it calls, and on those of the
+        // views it reads (materialized-views.md §8). Its relations are read with the creator's
+        // authority and are not checked.
+        if let Statement::RefreshMatView(rm) = stmt
+            && matches!(rm.db.as_deref(), None | Some("main"))
+            && let Some(body) = self.matview(&rm.name).and_then(|v| v.body.clone())
+        {
+            let mut inner = PrivReq::default();
+            collect_query_privs(&body, &mut inner, &HashSet::new());
+            let mut functions = std::mem::take(&mut inner.functions);
+            let mut through = PrivReq {
+                relations: inner.relations,
+                ..PrivReq::default()
+            };
+            self.collect_view_function_privs(&mut through);
+            functions.extend(through.functions);
+            req.functions.extend(functions);
+        }
         // REINDEX INDEX reads its owning table's rows: SELECT on that table (indexes.md §10).
         if let Statement::Reindex(rx) = stmt
             && rx.kind == ReindexKind::Index
@@ -1573,7 +1591,8 @@ impl Engine {
             ));
         }
         self.check_lifetime_admission()?;
-        self.check_privileges(stmt)
+        self.check_privileges(stmt)?;
+        self.check_matviews_populated(stmt)
     }
 
     /// Abort an open, failable block (spec/design/transactions.md §6) — the block-abort a lazy read

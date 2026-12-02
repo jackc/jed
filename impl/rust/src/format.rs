@@ -194,7 +194,7 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // display scale `max(s, 0)` (spec/design/decimal.md §2, §6a).
 // v62: virtual generated columns — column flags bit0 `generated_virtual`, only with bit7, on a
 // scalar, array or range column entry (spec/design/generated-columns.md §9).
-pub(crate) const FORMAT_VERSION: u16 = 62;
+pub(crate) const FORMAT_VERSION: u16 = 63;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -8079,7 +8079,12 @@ pub(crate) fn view_entry_bytes(v: &crate::catalog::ViewDef) -> Vec<u8> {
         Some(crate::ast::CheckOption::Local) => 1,
         Some(crate::ast::CheckOption::Cascaded) => 2,
     });
-    out.push(u8::from(v.security_barrier) | (u8::from(v.security_invoker) << 1));
+    out.push(
+        u8::from(v.security_barrier)
+            | (u8::from(v.security_invoker) << 1)
+            | (u8::from(v.materialized) << 2)
+            | (u8::from(v.populated) << 3),
+    );
     out
 }
 
@@ -8153,8 +8158,19 @@ fn decode_view_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::View
         _ => return Err(corrupt("unknown view check option")),
     };
     let flags = read_u8(buf, pos)?;
-    if flags & !0b11 != 0 {
+    if flags & !0b1111 != 0 {
         return Err(corrupt("unknown view flags"));
+    }
+    // A materialized view (v63, materialized-views.md §5): `populated` only with `materialized`,
+    // and no view option, check option, or column default.
+    let materialized = flags & 4 != 0;
+    if flags & 8 != 0 && !materialized {
+        return Err(corrupt("a populated view that is not materialized"));
+    }
+    if materialized
+        && (flags & 3 != 0 || check_option.is_some() || defaults.iter().any(Option::is_some))
+    {
+        return Err(corrupt("a materialized view with a view option or default"));
     }
     // A definition this binary cannot parse — typically newer syntax — is kept, unparsed, rather than
     // failing the load (spec/design/unparsable-definitions.md): every use of the view is XX003.
@@ -8173,7 +8189,50 @@ fn decode_view_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::View
         defaults,
         security_barrier: flags & 1 != 0,
         security_invoker: flags & 2 != 0,
+        materialized,
+        populated: flags & 8 != 0,
     })
+}
+
+/// The table half of a materialized view (format.md *A materialized view*, v63): it exists, its
+/// columns match the view's output names, it carries no constraint, key, or column flag other than
+/// a collation, and an unpopulated view's table holds no row. Any violation is XX001.
+fn check_matview_table(snap: &Snapshot, v: &crate::catalog::ViewDef) -> Result<()> {
+    let table = snap
+        .table(&v.name)
+        .ok_or_else(|| corrupt("a materialized view has no table"))?;
+    if table.columns.len() != v.columns.len()
+        || table
+            .columns
+            .iter()
+            .zip(&v.columns)
+            .any(|(c, n)| &c.name != n)
+    {
+        return Err(corrupt(
+            "a materialized view's columns differ from its table's",
+        ));
+    }
+    let flagged = table.columns.iter().any(|c| {
+        c.primary_key
+            || c.not_null
+            || c.default.is_some()
+            || c.identity.is_some()
+            || c.generated.is_some()
+            || c.generated_virtual
+            || c.domain.is_some()
+    });
+    if flagged
+        || !table.pk.is_empty()
+        || !table.checks.is_empty()
+        || !table.foreign_keys.is_empty()
+        || !table.exclusions.is_empty()
+    {
+        return Err(corrupt("a materialized view's table has a constraint"));
+    }
+    if !v.populated && snap.store(&v.name).count().is_some_and(|n| n != 0) {
+        return Err(corrupt("an unpopulated materialized view holds rows"));
+    }
+    Ok(())
 }
 
 /// A `u32`-length-prefixed UTF-8 string (a view definition or column default).
@@ -8210,8 +8269,11 @@ fn install_views(snap: &mut Snapshot, views: Vec<crate::catalog::ViewDef>) -> Re
                 return Err(corrupt("empty or duplicate view column name"));
             }
         }
-        if snap.table(&v.name).is_some() || snap.sequence(&v.name).is_some() {
+        if (snap.table(&v.name).is_some() && !v.materialized) || snap.sequence(&v.name).is_some() {
             return Err(corrupt("a view name collides with another relation"));
+        }
+        if v.materialized {
+            check_matview_table(snap, v)?;
         }
         for (i, d) in v.deps.iter().enumerate() {
             if i > 0 {
@@ -8224,6 +8286,11 @@ fn install_views(snap: &mut Snapshot, views: Vec<crate::catalog::ViewDef>) -> Re
             }
             match d.kind {
                 ViewDepKind::Table => {
+                    if views.iter().any(|w| w.materialized && w.name == d.name) {
+                        return Err(corrupt(
+                            "a view records a table dependency on a materialized view",
+                        ));
+                    }
                     let table = snap
                         .table(&d.name)
                         .ok_or_else(|| corrupt("a view depends on a missing table"))?;

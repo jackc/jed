@@ -1221,6 +1221,39 @@ impl Snapshot {
         true
     }
 
+    /// Empty a materialized view's table half for a refresh (materialized-views.md §3.1): every row
+    /// and index entry goes, the synthetic rowid counter restarts at 0, and the statistics are
+    /// marked stale as after any write.
+    pub(crate) fn empty_matview_table(&mut self, name: &str) {
+        self.bump_cat_gen();
+        let index_names: Vec<String> = self.tables[name]
+            .indexes
+            .iter()
+            .map(|ix| ix.name.clone())
+            .collect();
+        let stores = std::sync::Arc::make_mut(&mut self.stores);
+        let store = stores.get_mut(name).expect("a table has a store");
+        *store = store.emptied();
+        let index_stores = std::sync::Arc::make_mut(&mut self.index_stores);
+        for ix in &index_names {
+            let store = index_stores.get_mut(ix).expect("an index has a store");
+            *store = store.truncated();
+        }
+        self.mark_statistics_stale(name);
+    }
+
+    /// A materialized view of this database (materialized-views.md §5): the view entry flagged
+    /// `materialized`, whose rows live in the same-named table.
+    pub(crate) fn matview(&self, name: &str) -> Option<&ViewDef> {
+        self.views.get(name).filter(|v| v.materialized)
+    }
+
+    /// Whether this database holds an unpopulated materialized view (the fast path of the `55000`
+    /// admission gate, materialized-views.md §4).
+    pub(crate) fn has_unpopulated_matview(&self) -> bool {
+        self.views.values().any(|v| v.materialized && !v.populated)
+    }
+
     /// The store of a secondary index (panics if absent — callers resolve the index first).
     pub(crate) fn index_store(&self, name_key: &str) -> &TableStore {
         self.index_stores

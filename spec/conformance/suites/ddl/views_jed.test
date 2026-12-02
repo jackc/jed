@@ -80,9 +80,6 @@ DROP VIEW tabs
 
 # --- deferred forms are recognized and refused with 0A000 -------------------------------------------
 
-statement error 0A000
-CREATE MATERIALIZED VIEW mv AS SELECT a FROM t
-
 # ALTER VIEW … OWNER TO and SET SCHEMA: jed has no owners or schemas
 statement error 0A000
 ALTER VIEW v OWNER TO someone

@@ -31,6 +31,8 @@ pub enum Statement {
     DropView(DropView),
     /// `ALTER VIEW … RENAME` (spec/design/views.md §7.1).
     AlterView(AlterView),
+    /// `REFRESH MATERIALIZED VIEW` (spec/design/materialized-views.md §3.2).
+    RefreshMatView(RefreshMatView),
     Insert(Insert),
     Select(Select),
     /// A set operation (`UNION`/`INTERSECT`/`EXCEPT`) combining two query expressions
@@ -688,6 +690,20 @@ pub struct CreateView {
     pub temporary: bool,
     /// The `WITH ( name [= value], … )` view options after the name (views.md §16), unvalidated.
     pub options: Vec<ViewOption>,
+    /// `CREATE MATERIALIZED VIEW` (spec/design/materialized-views.md §2).
+    pub materialized: bool,
+    /// A materialized view's trailing `WITH [NO] DATA` (`true` for `WITH DATA` or none).
+    pub with_data: bool,
+}
+
+/// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+/// (spec/design/materialized-views.md §3.2).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct RefreshMatView {
+    pub name: String,
+    pub db: Option<String>,
+    pub concurrently: bool,
+    pub with_data: bool,
 }
 
 /// One `name [= value]` entry of a view option list (spec/design/views.md §16). The name is folded
@@ -714,6 +730,8 @@ pub struct DropView {
     pub names: Vec<(Option<String>, String)>,
     pub if_exists: bool,
     pub cascade: bool,
+    /// `DROP MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+    pub materialized: bool,
 }
 
 /// `ALTER VIEW [IF EXISTS] [db.]name RENAME …` (spec/design/views.md §7.1). `ALTER TABLE v RENAME …`
@@ -724,6 +742,8 @@ pub struct AlterView {
     pub db: Option<String>,
     pub if_exists: bool,
     pub action: AlterViewAction,
+    /// `ALTER MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+    pub materialized: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

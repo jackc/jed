@@ -1,0 +1,283 @@
+# CREATE / DROP MATERIALIZED VIEW (spec/design/materialized-views.md): a view whose rows are stored.
+# Reading one reads the stored rows, so a change to what its body reads shows only after a refresh;
+# WITH NO DATA creates it unpopulated, and reading it is then 55000 (§4). It refuses DML (42809),
+# is not an updatable base for a view (55000), is the wrong kind for DROP TABLE / DROP VIEW / ALTER
+# VIEW / CREATE OR REPLACE VIEW / a FOREIGN KEY parent (42809), and validates its body as CREATE
+# TABLE … AS does (§2). Every record here is PostgreSQL-oracle-checked; jed-only behavior lives in
+# matview_jed.test.
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.create_table_as, ddl.primary_key, ddl.drop_table, ddl.foreign_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_star, query.where_eq, query.order_by, query.aggregates, query.cte, query.cte_data_modifying, maintenance.analyze, types.i32, types.i64, types.text
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b text)
+
+statement ok
+INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL)
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 1
+
+query IT nosort
+SELECT * FROM mv ORDER BY a
+----
+2
+y
+3
+NULL
+
+# the rows are stored: a change to t shows only after a refresh
+statement ok
+INSERT INTO t VALUES (4, 'w')
+
+query I nosort
+SELECT count(*) FROM mv
+----
+2
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query IT nosort
+SELECT a, b FROM mv ORDER BY a
+----
+2
+y
+3
+NULL
+4
+w
+
+statement ok
+DELETE FROM t WHERE a = 4
+
+# --- WITH NO DATA: unpopulated until refreshed (§4) ------------------------------------------------
+
+statement ok
+CREATE MATERIALIZED VIEW mz AS SELECT * FROM t WITH NO DATA
+
+statement error 55000
+SELECT * FROM mz
+
+statement error 55000
+SELECT count(*) FROM t WHERE a IN (SELECT a FROM mz)
+
+# a view over it can be created, and fails when read
+statement ok
+CREATE VIEW vz AS SELECT * FROM mz
+
+statement error 55000
+SELECT * FROM vz
+
+statement ok
+CREATE TABLE ct AS SELECT * FROM mz WITH NO DATA
+
+statement error 55000
+CREATE TABLE ct2 AS SELECT * FROM mz
+
+statement ok
+CREATE MATERIALIZED VIEW m2 AS SELECT * FROM mz WITH NO DATA
+
+statement error 55000
+CREATE MATERIALIZED VIEW m3 AS SELECT * FROM mz
+
+# ANALYZE gathers statistics over the empty rows
+statement ok
+ANALYZE mz
+
+statement ok
+REFRESH MATERIALIZED VIEW mz
+
+query IT nosort
+SELECT * FROM vz ORDER BY a
+----
+1
+x
+2
+y
+3
+NULL
+
+statement error 55000
+SELECT * FROM m2
+
+statement ok
+REFRESH MATERIALIZED VIEW m2
+
+query I nosort
+SELECT count(*) FROM m2
+----
+3
+
+# --- a materialized view refuses writes (§6) -------------------------------------------------------
+
+statement error 42809
+INSERT INTO mv VALUES (9, 'z')
+
+statement error 42809
+UPDATE mv SET b = 'q'
+
+statement error 42809
+DELETE FROM mv
+
+statement error 42809
+WITH d AS (DELETE FROM mv RETURNING a) SELECT count(*) FROM d
+
+# a view over it is not automatically updatable
+statement ok
+CREATE VIEW vmv AS SELECT a, b FROM mv
+
+statement error 55000
+INSERT INTO vmv VALUES (9, 'z')
+
+statement error 55000
+UPDATE vmv SET b = 'q'
+
+statement error 55000
+DELETE FROM vmv
+
+# --- the wrong object kind (§6) ---------------------------------------------------------------------
+
+statement error 42809
+DROP TABLE mv
+
+statement error 42809
+DROP TABLE IF EXISTS mv
+
+statement error 42809
+DROP VIEW mv
+
+statement error 42809
+DROP MATERIALIZED VIEW t
+
+statement error 42809
+DROP MATERIALIZED VIEW vmv
+
+statement error 42809
+DROP MATERIALIZED VIEW IF EXISTS t
+
+statement error 42P01
+DROP MATERIALIZED VIEW nosuch
+
+statement ok
+DROP MATERIALIZED VIEW IF EXISTS nosuch
+
+statement error 42809
+ALTER VIEW mv RENAME TO mv2
+
+statement error 42809
+ALTER MATERIALIZED VIEW t RENAME TO t2
+
+statement error 42809
+ALTER MATERIALIZED VIEW IF EXISTS t RENAME TO t2
+
+statement ok
+ALTER MATERIALIZED VIEW IF EXISTS nosuch RENAME TO t2
+
+statement error 42809
+ALTER TABLE mv ADD COLUMN c i32
+
+statement error 42809
+CREATE OR REPLACE VIEW mv AS SELECT 1 AS a
+
+statement error 42809
+CREATE TABLE f (x i32 REFERENCES mv (a))
+
+# --- CREATE validation (§2) -------------------------------------------------------------------------
+
+statement error 0A000
+CREATE MATERIALIZED VIEW md AS WITH x AS (INSERT INTO t VALUES (10, 'w') RETURNING a) SELECT a FROM x
+
+statement error 42P02
+CREATE MATERIALIZED VIEW mp AS SELECT $1
+
+statement error 0A000
+CREATE UNLOGGED MATERIALIZED VIEW mu AS SELECT 1 AS one
+
+statement error 42601
+CREATE TEMP MATERIALIZED VIEW mu AS SELECT 1 AS one
+
+statement error 42601
+CREATE OR REPLACE MATERIALIZED VIEW mu AS SELECT 1 AS one
+
+# IF NOT EXISTS decides after the body is analyzed
+statement error 42703
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT nosuch FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT 1 AS one
+
+statement error 42P07
+CREATE MATERIALIZED VIEW mv AS SELECT 1 AS one
+
+statement error 42P07
+CREATE MATERIALIZED VIEW t AS SELECT 1 AS one
+
+statement error 42601
+CREATE MATERIALIZED VIEW mc (x, y, z) AS SELECT a, b FROM t
+
+statement error 42701
+CREATE MATERIALIZED VIEW mc (x, x) AS SELECT a, b FROM t
+
+statement error 42P16
+CREATE MATERIALIZED VIEW mc AS SELECT ROW(1, 2) AS r
+
+statement error 42601
+CREATE MATERIALIZED VIEW mc WITH (fillfactor = 50) AS SELECT a FROM t
+
+# a shorter column list renames the leading columns
+statement ok
+CREATE MATERIALIZED VIEW mc (x) AS SELECT a, b FROM t
+
+query IT nosort
+SELECT x, b FROM mc ORDER BY x
+----
+1
+x
+2
+y
+3
+NULL
+
+# the body's own ORDER BY and LIMIT
+statement ok
+CREATE MATERIALIZED VIEW ml AS SELECT a FROM t ORDER BY a DESC LIMIT 2
+
+query I nosort
+SELECT a FROM ml ORDER BY a
+----
+2
+3
+
+# --- dependencies (§9): DROP TABLE is refused while a materialized view reads it --------------------
+
+statement error 2BP01
+DROP TABLE t
+
+statement error 2BP01
+DROP MATERIALIZED VIEW mv
+
+statement error 2BP01
+DROP MATERIALIZED VIEW mz
+
+statement ok
+DROP MATERIALIZED VIEW mv CASCADE
+
+statement error 42P01
+SELECT * FROM vmv
+
+statement ok
+DROP MATERIALIZED VIEW ml, mc
+
+statement ok
+DROP TABLE t CASCADE
+
+statement error 42P01
+SELECT * FROM mz
+
+statement error 42P01
+SELECT * FROM m2
+
+statement error 42P01
+SELECT * FROM vz
+
+statement ok
+DROP TABLE ct

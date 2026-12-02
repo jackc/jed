@@ -20,6 +20,7 @@ pub(crate) fn catalog_rel_kind(name: &str) -> Option<SrfKind> {
         "jed_types" => Some(SrfKind::JedTypes),
         "jed_type_fields" => Some(SrfKind::JedTypeFields),
         "jed_views" => Some(SrfKind::JedViews),
+        "jed_matviews" => Some(SrfKind::JedMatviews),
         _ => None,
     }
 }
@@ -235,6 +236,15 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
                 col("check_option", ScalarType::Text, true),
                 col("security_barrier", ScalarType::Bool, true),
                 col("security_invoker", ScalarType::Bool, true),
+            ],
+        ),
+        SrfKind::JedMatviews => table(
+            "jed_matviews",
+            vec![
+                col("name", ScalarType::Text, true),
+                col("definition", ScalarType::Text, true),
+                text_arr("columns", true),
+                col("populated", ScalarType::Bool, true),
             ],
         ),
         _ => unreachable!("only catalog-relation kinds reach catalog_rel_table"),

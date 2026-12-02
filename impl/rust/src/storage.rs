@@ -268,6 +268,16 @@ impl TableStore {
         }
     }
 
+    /// An empty store with this store's shape and paging whose synthetic rowid counter restarts at
+    /// 0 — a materialized view's table half emptied for a refresh (materialized-views.md §3.1),
+    /// PostgreSQL's new heap.
+    pub(crate) fn emptied(&self) -> TableStore {
+        TableStore {
+            next_rowid: 0,
+            ..self.truncated()
+        }
+    }
+
     /// Attach this database's shared paging context (the demand-paged file load, format.rs): the
     /// store's `OnDisk` leaves now fault through the pool. One pool per database, shared by every
     /// store and snapshot.

@@ -213,12 +213,19 @@ impl Engine {
                 tref.name
             )));
         }
+        // A materialized view's table half is a view dependency, with no columns
+        // (materialized-views.md §5).
+        let kind = if !temp && self.matview(&table.name).is_some() {
+            ViewDepKind::View
+        } else {
+            ViewDepKind::Table
+        };
         if let Some(trace) = self.view_trace.borrow_mut().as_mut() {
             trace.reads_temp |= temp;
             trace.items.insert(
                 tref.pos.name,
                 TraceItem {
-                    kind: ViewDepKind::Table,
+                    kind,
                     name: table.name.clone(),
                     pos: tref.pos,
                 },
@@ -611,7 +618,14 @@ impl Engine {
         if self.is_temp_view(name) {
             self.temp_working_mut().remove_view(name);
         } else {
-            self.working_mut().remove_view(name);
+            // A materialized view goes with its table half: rows, indexes, and statistics
+            // (materialized-views.md §9).
+            let materialized = self.read_snap().matview(name).is_some();
+            let w = self.working_mut();
+            w.remove_view(name);
+            if materialized {
+                w.remove_table(name);
+            }
         }
     }
 
@@ -657,18 +671,7 @@ impl Engine {
         // 4. Plan the body in the isolated view scope. A `$N` is 42P02 where the resolver meets it;
         //    one consumed by a special-cased form (a parameter CAST) is caught on the tokens right
         //    after planning.
-        let tokens = crate::lexer::lex(&cv.body)?;
-        let (body, depth) = parse_view_definition_at(&cv.body, &cv.body_positions)?;
-        let (plan, trace) = self.trace_view_body(&body)?;
-        if let Some(n) = tokens.iter().find_map(|t| match t {
-            Token::Param(n) => Some(*n),
-            _ => None,
-        }) {
-            return Err(EngineError::new(
-                SqlState::UndefinedParameter,
-                format!("there is no parameter ${n}"),
-            ));
-        }
+        let (tokens, body, depth, plan, trace) = self.plan_new_view_body(&cv)?;
         // The `WITH ( … )` options (§16.2, 22023), merged with a trailing check option.
         let options = parse_view_options(&cv.options)?;
         let check_option = match (options.check_option, cv.check_option) {
@@ -694,32 +697,8 @@ impl Engine {
             super::create_table_as::reject_pseudo_type(name, rt)?;
         }
         // 6. Freeze every expanded `*` and verify the expanded text plans to the same output.
-        let (definition, body, depth, trace) = if trace.stars.is_empty() {
-            // The stored body carries no positions: they point into this statement, not into the
-            // view's later uses (spec/design/error-fields.md §10.1).
-            let body = if cv.body_positions.is_empty() {
-                body
-            } else {
-                parse_view_definition(&cv.body)?.0
-            };
-            (cv.body.clone(), body, depth, trace)
-        } else {
-            let frozen = freeze_stars(&tokens, &trace)?;
-            let (refrozen, depth) = parse_view_definition(&frozen).map_err(|_| {
-                view_not_supported("a view's * expansion cannot be written by name")
-            })?;
-            let (plan2, trace2) = self.trace_view_body(&refrozen).map_err(|_| {
-                view_not_supported("a view's * expansion cannot be written by name")
-            })?;
-            if plan2.column_names() != body_names.as_slice()
-                || plan2.column_types() != body_types.as_slice()
-            {
-                return Err(view_not_supported(
-                    "a view's * expansion cannot be written by name",
-                ));
-            }
-            (frozen, refrozen, depth, trace2)
-        };
+        let (definition, body, depth, trace) =
+            self.freeze_new_view_body(&cv, &tokens, body, depth, trace, &plan)?;
         let deps = self.trace_dependencies(&trace, &body_types);
         // A body that reads a temporary relation makes the view temporary, as in PostgreSQL (§10).
         temporary |= trace.reads_temp;
@@ -734,7 +713,11 @@ impl Engine {
                     format!("relation \"{}\" already exists", cv.name),
                 ));
             }
-            let Some(old) = self.visible_view(&cv.name).cloned() else {
+            let Some(old) = self
+                .visible_view(&cv.name)
+                .filter(|v| !v.materialized)
+                .cloned()
+            else {
                 return Err(not_a_view(&cv.name));
             };
             // A temporary view stays temporary under OR REPLACE; a persistent view cannot be
@@ -781,6 +764,8 @@ impl Engine {
             defaults,
             security_barrier: options.security_barrier.unwrap_or(false),
             security_invoker: options.security_invoker.unwrap_or(false),
+            materialized: false,
+            populated: false,
         };
         self.put_view_scoped(def, temporary);
         // 11. The views that read a replaced view are re-validated against the replacement (§8).
@@ -791,6 +776,68 @@ impl Engine {
             cost: 0,
             rows_affected: None,
         })
+    }
+
+    /// Step 4 of `CREATE VIEW` (views.md §1.1), shared with `CREATE MATERIALIZED VIEW`
+    /// (materialized-views.md §2 step 3): lex and parse the captured body, then plan it in the
+    /// isolated view scope with a dependency trace. A `$N` is 42P02 where the resolver meets it; one
+    /// consumed by a special-cased form (a parameter CAST) is caught on the tokens right after.
+    pub(crate) fn plan_new_view_body(
+        &self,
+        cv: &CreateView,
+    ) -> Result<(Vec<Token>, QueryExpr, usize, QueryPlan, ViewTrace)> {
+        let tokens = crate::lexer::lex(&cv.body)?;
+        let (body, depth) = parse_view_definition_at(&cv.body, &cv.body_positions)?;
+        let (plan, trace) = self.trace_view_body(&body)?;
+        if let Some(n) = tokens.iter().find_map(|t| match t {
+            Token::Param(n) => Some(*n),
+            _ => None,
+        }) {
+            return Err(EngineError::new(
+                SqlState::UndefinedParameter,
+                format!("there is no parameter ${n}"),
+            ));
+        }
+        Ok((tokens, body, depth, plan, trace))
+    }
+
+    /// Step 6 of `CREATE VIEW` (views.md §5), shared with `CREATE MATERIALIZED VIEW`: freeze every
+    /// expanded `*` and verify the frozen text plans to the same output names and types. Returns
+    /// the stored definition, its parsed body (without statement positions), its depth, and the
+    /// trace to take the dependencies from.
+    pub(crate) fn freeze_new_view_body(
+        &self,
+        cv: &CreateView,
+        tokens: &[Token],
+        body: QueryExpr,
+        depth: usize,
+        trace: ViewTrace,
+        plan: &QueryPlan,
+    ) -> Result<(String, QueryExpr, usize, ViewTrace)> {
+        if trace.stars.is_empty() {
+            // The stored body carries no positions: they point into this statement, not into the
+            // view's later uses (spec/design/error-fields.md §10.1).
+            let body = if cv.body_positions.is_empty() {
+                body
+            } else {
+                parse_view_definition(&cv.body)?.0
+            };
+            return Ok((cv.body.clone(), body, depth, trace));
+        }
+        let frozen = freeze_stars(tokens, &trace)?;
+        let (refrozen, depth) = parse_view_definition(&frozen)
+            .map_err(|_| view_not_supported("a view's * expansion cannot be written by name"))?;
+        let (plan2, trace2) = self
+            .trace_view_body(&refrozen)
+            .map_err(|_| view_not_supported("a view's * expansion cannot be written by name"))?;
+        if plan2.column_names() != plan.column_names()
+            || plan2.column_types() != plan.column_types()
+        {
+            return Err(view_not_supported(
+                "a view's * expansion cannot be written by name",
+            ));
+        }
+        Ok((frozen, refrozen, depth, trace2))
     }
 
     /// The owner check of a view (views.md §9): the session needs `SELECT` on every persistent
@@ -1008,6 +1055,9 @@ impl Engine {
             add(ViewDepKind::Type, name);
         }
         for (table, ordinal) in &trace.columns {
+            if self.matview(table).is_some() && !self.is_temp_table(table) {
+                continue;
+            }
             let Some(name) = self
                 .table(table)
                 .and_then(|t| t.columns.get(*ordinal))
@@ -1094,6 +1144,26 @@ impl Engine {
             if targets.contains(name) {
                 continue;
             }
+            let matview = self.matview(name).is_some();
+            if dv.materialized {
+                if matview {
+                    targets.push(name.clone());
+                    continue;
+                }
+                if is_catalog_rel_name(name) || self.relation_exists(name) {
+                    return Err(not_a_matview(name, Some(self.drop_hint_for(name))));
+                }
+                if dv.if_exists {
+                    continue;
+                }
+                return Err(EngineError::new(
+                    SqlState::UndefinedTable,
+                    format!("materialized view \"{name}\" does not exist"),
+                ));
+            }
+            if matview {
+                return Err(not_a_view(name).hinted(error_hint::DROP_MATVIEW_INSTEAD));
+            }
             if self.is_view(name) {
                 targets.push(name.clone());
                 continue;
@@ -1130,8 +1200,11 @@ impl Engine {
             return Err(EngineError::new(
                 SqlState::DependentObjectsStillExist,
                 format!(
-                    "cannot drop view {} because view {} depends on it",
-                    dep.name, dependent.name
+                    "cannot drop {} {} because {} {} depends on it",
+                    self.view_kind_word(&dep.name),
+                    dep.name,
+                    self.view_kind_word(&dependent.name),
+                    dependent.name
                 ),
             )
             .hinted(error_hint::DROP_CASCADE));
@@ -1183,8 +1256,9 @@ impl Engine {
             return Err(EngineError::new(
                 SqlState::DependentObjectsStillExist,
                 format!(
-                    "cannot drop {} because view {view} depends on it",
-                    describe(dep)
+                    "cannot drop {} because {} {view} depends on it",
+                    describe(dep),
+                    self.view_kind_word(view)
                 ),
             )
             .hinted(error_hint::DROP_CASCADE));
@@ -1771,6 +1845,17 @@ impl Engine {
             }
         }
         .cloned();
+        // ALTER MATERIALIZED VIEW names materialized views only, ALTER VIEW plain views only
+        // (materialized-views.md §6), neither suppressed by IF EXISTS.
+        if let Some(v) = &view
+            && v.materialized != av.materialized
+        {
+            return Err(if av.materialized {
+                not_a_matview(&av.name, None)
+            } else {
+                not_a_view(&av.name)
+            });
+        }
         // 2. The name: a view, else 42809 for another relation, else 42P01 (IF EXISTS: no-op).
         let Some(view) = view else {
             // Another relation of the named database (the session's whole namespace when bare).
@@ -1790,7 +1875,11 @@ impl Engine {
                 None => self.relation_exists(&av.name),
             };
             if is_catalog_rel_name(&av.name) || other {
-                return Err(not_a_view(&av.name));
+                return Err(if av.materialized {
+                    not_a_matview(&av.name, None)
+                } else {
+                    not_a_view(&av.name)
+                });
             }
             if av.if_exists {
                 return done;
@@ -1804,7 +1893,14 @@ impl Engine {
         // 3. The new name or the column.
         let change = match av.action {
             AlterViewAction::RenameTo(new) => {
-                check_reserved_name("view", &new)?;
+                check_reserved_name(
+                    if view.materialized {
+                        "materialized view"
+                    } else {
+                        "view"
+                    },
+                    &new,
+                )?;
                 if is_catalog_rel_name(&new) || self.relation_exists(&new) {
                     return Err(EngineError::new(
                         SqlState::DuplicateTable,
@@ -1841,10 +1937,17 @@ impl Engine {
         //    re-validate them (5).
         let plan =
             self.prepare_dependents(ViewDepKind::View, &view.name, view.columns.clone(), true)?;
+        if view.materialized {
+            self.rename_matview_table(&view, &change)?;
+        }
         let mut renamed = view.clone();
         match &change {
             ViewAlterChange::RenameRelation(new) => {
-                self.remove_view_scoped(&view.name);
+                if view.materialized {
+                    self.working_mut().remove_view(&view.name);
+                } else {
+                    self.remove_view_scoped(&view.name);
+                }
                 renamed.name = new.clone();
             }
             ViewAlterChange::RenameColumn { ordinal, new } => {

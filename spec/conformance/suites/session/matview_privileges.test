@@ -1,0 +1,120 @@
+# Materialized-view privileges under the host session envelope (spec/design/materialized-views.md §8,
+# session.md §5.3): CREATE needs allow_ddl plus SELECT on what the body reads and EXECUTE on what it
+# calls, WITH NO DATA too (the owner check is fixed at creation); reading needs SELECT on the view
+# alone; REFRESH needs allow_ddl and EXECUTE on the body's functions, not SELECT on what the body
+# reads (it reads with the creator's authority); DROP / ALTER / CREATE INDEX need allow_ddl. jed's
+# session envelope has no PostgreSQL counterpart, so this is cross-core-checked, not oracle-checked.
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.order_by, func.abs, types.i32, session.privileges, session.allow_ddl
+
+statement ok
+CREATE TABLE t (a i32 PRIMARY KEY, b i32)
+
+statement ok
+INSERT INTO t VALUES (1, -1), (2, -2)
+
+# --- allow_ddl ---------------------------------------------------------------------------------------
+
+# allow_ddl: off
+statement error 42501
+CREATE MATERIALIZED VIEW mv AS SELECT a FROM t
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT a, abs(b) AS m FROM t
+
+# allow_ddl: off
+statement error 42501
+REFRESH MATERIALIZED VIEW mv
+
+# allow_ddl: off
+statement error 42501
+DROP MATERIALIZED VIEW mv
+
+# allow_ddl: off
+statement error 42501
+ALTER MATERIALIZED VIEW mv RENAME TO mv2
+
+# allow_ddl: off
+statement error 42501
+CREATE INDEX mv_a ON mv (a)
+
+# --- CREATE checks SELECT and EXECUTE on the body, under WITH NO DATA too -----------------------------
+
+# default_privileges: NONE
+statement error 42501
+CREATE MATERIALIZED VIEW m2 AS SELECT a FROM t
+
+# default_privileges: NONE
+statement error 42501
+CREATE MATERIALIZED VIEW m2 AS SELECT a FROM t WITH NO DATA
+
+# revoke: EXECUTE ON abs
+statement error 42501
+CREATE MATERIALIZED VIEW m2 AS SELECT abs(a) AS m FROM t WITH NO DATA
+
+# default_privileges: NONE
+# grant: SELECT ON t
+statement ok
+CREATE MATERIALIZED VIEW m2 AS SELECT a FROM t WITH NO DATA
+
+# --- reading needs SELECT on the view alone -----------------------------------------------------------
+
+# default_privileges: NONE
+statement error 42501
+SELECT * FROM mv
+
+# default_privileges: NONE
+# grant: SELECT ON mv
+query II nosort
+SELECT a, m FROM mv ORDER BY a
+----
+1
+1
+2
+2
+
+# reading does not run the body, so its functions are not checked
+# revoke: EXECUTE ON abs
+query I nosort
+SELECT count(*) FROM mv
+----
+2
+
+# a view over it: the view is enough
+statement ok
+CREATE VIEW v AS SELECT a FROM mv
+
+# default_privileges: NONE
+# grant: SELECT ON v
+query I nosort
+SELECT count(*) FROM v
+----
+2
+
+# --- REFRESH: allow_ddl and EXECUTE on the body's functions, not SELECT on what it reads -------------
+
+# default_privileges: NONE
+# revoke: EXECUTE ON abs
+statement error 42501
+REFRESH MATERIALIZED VIEW mv
+
+# revoke: EXECUTE ON abs
+statement error 42501
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+# default_privileges: NONE
+# grant: EXECUTE ON abs
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+# default_privileges: NONE
+statement ok
+REFRESH MATERIALIZED VIEW m2
+
+statement ok
+DROP VIEW v
+
+statement ok
+DROP MATERIALIZED VIEW mv, m2
+
+statement ok
+DROP TABLE t

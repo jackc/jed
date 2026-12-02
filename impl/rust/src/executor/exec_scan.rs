@@ -2233,6 +2233,7 @@ impl Engine {
                     SrfKind::JedTypes => self.jed_types_rows(srf, meter),
                     SrfKind::JedTypeFields => self.jed_type_fields_rows(srf, meter),
                     SrfKind::JedViews => self.jed_views_rows(srf, meter),
+                    SrfKind::JedMatviews => self.jed_matviews_rows(srf, meter),
                 }?;
                 for row in &rows {
                     meter.admit_row_masked(row, mask)?;

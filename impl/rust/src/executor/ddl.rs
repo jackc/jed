@@ -241,6 +241,7 @@ impl Engine {
                     return Ok((t, true));
                 }
                 if let Some(t) = self.read_snap().table(name) {
+                    reject_matview_parent(self.read_snap(), name)?;
                     return Ok((t, false));
                 }
                 Err(fk_parent_missing(self.read_snap(), name))
@@ -250,7 +251,10 @@ impl Engine {
                 None => Err(fk_parent_missing(self.temp_read_snap(), name)),
             },
             Some("main") => match self.read_snap().table(name) {
-                Some(t) => Ok((t, false)),
+                Some(t) => {
+                    reject_matview_parent(self.read_snap(), name)?;
+                    Ok((t, false))
+                }
                 None => Err(fk_parent_missing(self.read_snap(), name)),
             },
             Some(q) => {
@@ -267,6 +271,17 @@ impl Engine {
             }
         }
     }
+}
+
+/// A materialized view's table half is not a FOREIGN KEY parent (materialized-views.md §6, 42809).
+fn reject_matview_parent(snap: &Snapshot, name: &str) -> Result<()> {
+    if snap.matview(name).is_some() {
+        return Err(EngineError::new(
+            SqlState::WrongObjectType,
+            format!("referenced relation \"{name}\" is not a table"),
+        ));
+    }
+    Ok(())
 }
 
 /// The error for a FOREIGN KEY parent that is not a table of the parent's database: a view is the
@@ -702,6 +717,9 @@ impl Engine {
         // common path pays nothing. The physical access-mode gate (`25006`) is checked earlier in
         // `execute_stmt_params`, so it wins when both apply.
         self.check_privileges(&stmt)?;
+        // A statement that reads an unpopulated materialized view is 55000 before it runs
+        // (materialized-views.md §4).
+        self.check_matviews_populated(&stmt)?;
         let out = self.dispatch_stmt_body_cached(stmt, params, insert_cache, allow_insert_fill);
         // Keep each GiST index's resident R-tree current: after a statement that mutated the main
         // image, rebuild it from the (now-updated) leaf store so the next read descends a fresh tree
@@ -823,9 +841,17 @@ impl Engine {
                 reject_params_for_ddl(params)?;
                 self.execute_alter_sequence(als)
             }
+            Statement::CreateView(cv) if cv.materialized => {
+                reject_params_for_ddl(params)?;
+                self.execute_create_matview(cv)
+            }
             Statement::CreateView(cv) => {
                 reject_params_for_ddl(params)?;
                 self.execute_create_view(cv)
+            }
+            Statement::RefreshMatView(rm) => {
+                reject_params_for_ddl(params)?;
+                self.execute_refresh_matview(rm)
             }
             Statement::DropView(dv) => {
                 reject_params_for_ddl(params)?;
@@ -2237,6 +2263,40 @@ impl Engine {
             })?,
         }
         .clone();
+        // A materialized view (materialized-views.md §6, §9): its renames are ALTER MATERIALIZED
+        // VIEW's, which rename the table half through this function with `matview_fill` set; every
+        // other action is the wrong object kind.
+        if !self.matview_fill.get()
+            && !temp_scope
+            && matches!(at.db.as_deref(), None | Some("main"))
+            && snap.matview(&at.name).is_some()
+        {
+            let action = match at.action {
+                AlterTableAction::RenameTable(new) => AlterViewAction::RenameTo(new),
+                AlterTableAction::RenameColumn { old, new } => {
+                    AlterViewAction::RenameColumn { old, new }
+                }
+                _ => {
+                    return Err(EngineError::new(
+                        SqlState::WrongObjectType,
+                        format!(
+                            "ALTER action cannot be performed on relation \"{}\"",
+                            at.name
+                        ),
+                    )
+                    .with_detail(Some(
+                        "This operation is not supported for materialized views.".to_string(),
+                    )));
+                }
+            };
+            return self.execute_alter_view(AlterView {
+                name: at.name,
+                db: at.db,
+                if_exists: at.if_exists,
+                action,
+                materialized: true,
+            });
+        }
         let Some(original_ref) = snap.table(&at.name) else {
             // A view: its renames are the view renames (views.md §7.1); every other action is the
             // wrong object kind (42809, views.md §2).
@@ -2273,6 +2333,7 @@ impl Engine {
                         db: at.db,
                         if_exists: at.if_exists,
                         action,
+                        materialized: false,
                     });
                 }
                 return Err(EngineError::new(
@@ -5917,6 +5978,12 @@ impl Engine {
             // most one scope, so this is just "where it lives" (temp-tables.md §3).
             let scope = if self.is_temp_table(name) {
                 Scope::Temp
+            } else if self.read_snap().matview(name).is_some() {
+                return Err(EngineError::new(
+                    SqlState::WrongObjectType,
+                    format!("\"{name}\" is not a table"),
+                )
+                .hinted(error_hint::DROP_MATVIEW_INSTEAD));
             } else if self.read_snap().table(name).is_some() {
                 Scope::Persistent
             } else {

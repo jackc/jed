@@ -237,12 +237,16 @@ impl Engine {
         let view = match db {
             None => {
                 if self.table(name).is_some() {
+                    if !self.is_temp_table(name) {
+                        self.reject_matview_write(name)?;
+                    }
                     return Ok(None);
                 }
                 self.visible_view(name)
             }
             Some("main") => {
                 if self.read_snap().table(name).is_some() {
+                    self.reject_matview_write(name)?;
                     return Ok(None);
                 }
                 self.read_snap().view(name)
@@ -306,6 +310,10 @@ impl Engine {
             return None;
         }
         if self.table(&tref.name).is_none() && self.visible_view(&tref.name).is_none() {
+            return None;
+        }
+        // A materialized view is not an updatable base (materialized-views.md §6).
+        if !self.is_temp_table(&tref.name) && self.matview(&tref.name).is_some() {
             return None;
         }
         if check_cols {

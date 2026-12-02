@@ -128,7 +128,7 @@ impl Engine {
     /// list's names over the query's output names, the output types (an untyped NULL is `text`), the
     /// typmods the outputs keep, and each text column's collation. A table column has no
     /// constraint, default, or key.
-    fn ctas_columns(
+    pub(crate) fn ctas_columns(
         &self,
         ct: &CreateTable,
         cta: &CreateTableAs,

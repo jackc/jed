@@ -2260,3 +2260,14 @@ reason = "DROP DOMAIN … CASCADE drops dependent views only and is 0A000 while 
 file = "types/bpchar.test"
 sql = "SELECT 'a'::char(3) = 'a '::varchar, 'a'::char(3) = 'a'::varchar(3)"
 reason = "jed's varchar is text (types.md §15), so bpchar = varchar compares as text (only the bpchar side stripped): 'a'::char(3) = 'a '::varchar is false. PostgreSQL resolves bpchar = varchar to bpchar = bpchar and returns true. Documented in bpchar.md §5/§10."
+
+# --- Materialized views (spec/design/materialized-views.md §13) ---------------------------------
+[[override]]
+file = "ddl/matview.test"
+sql = "CREATE MATERIALIZED VIEW mc WITH (fillfactor = 50) AS SELECT a FROM t"
+reason = "jed has no storage parameters, access methods, or tablespaces, so CREATE MATERIALIZED VIEW's WITH ( … ), USING, and TABLESPACE clauses are 42601, as they are for CREATE TABLE (materialized-views.md §13). PostgreSQL accepts the heap reloption."
+
+[[override]]
+file = "ddl/matview_alter.test"
+sql = "ALTER VIEW mv RENAME COLUMN a TO x"
+reason = "ALTER VIEW names plain views only in jed (views.md §12, materialized-views.md §6): naming a materialized view is 42809 for every action, as PostgreSQL's ALTER VIEW mv RENAME TO already is. PostgreSQL's RENAME COLUMN accepts any relation kind under ALTER VIEW and renames the column."

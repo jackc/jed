@@ -1,0 +1,131 @@
+# Materialized views on disk (spec/design/materialized-views.md §5, format.md *A materialized view*,
+# format_version 63): the view entry (materialized, populated) and its table half reload together, so
+# the rows, the populated state, the indexes, and the statistics survive a reopen; a refresh replaces
+# the table half's tree and the old pages are reclaimed; a refresh WITH NO DATA leaves an empty,
+# unpopulated view that still reads as 55000 after a reopen. Runs in memory and on disk (where every
+# record reopens the file).
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.order_by, query.aggregates, query.set_returning, maintenance.analyze, introspect.statistics, cast.operator, expr.text_concat, expr.arithmetic, types.i32, types.i64, types.text
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, g i32, label text)
+
+statement ok
+INSERT INTO t SELECT n::i32, (n % 7)::i32, repeat('x', 40) || n::text FROM generate_series(1, 3000) AS n
+
+statement ok
+CREATE MATERIALIZED VIEW mv AS SELECT id, g, label FROM t WHERE g <> 0
+
+statement ok
+CREATE INDEX mv_g ON mv (g)
+
+statement ok
+CREATE MATERIALIZED VIEW mz AS SELECT g, count(*) AS n FROM t GROUP BY g WITH NO DATA
+
+statement ok
+CREATE VIEW v AS SELECT g, count(*) AS n FROM mv GROUP BY g
+
+statement ok
+ANALYZE mv
+
+query II nosort
+SELECT count(*), sum(id) FROM mv
+----
+2572
+3858858
+
+query II nosort
+SELECT g, n FROM v ORDER BY g
+----
+1
+429
+2
+429
+3
+429
+4
+429
+5
+428
+6
+428
+
+statement error 55000
+SELECT * FROM mz
+
+query I nosort
+SELECT count(*) FROM jed_statistics WHERE table_name = 'mv'
+----
+3
+
+# a refresh replaces the rows; the old tree is reclaimed and the index is rebuilt
+statement ok
+DELETE FROM t WHERE id > 1000
+
+statement ok
+UPDATE t SET g = 1 WHERE id <= 10
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query II nosort
+SELECT count(*), sum(id) FROM mv
+----
+859
+429436
+
+query I nosort
+SELECT count(*) FROM mv WHERE g = 1
+----
+151
+
+statement ok
+REFRESH MATERIALIZED VIEW mz
+
+query II nosort
+SELECT g, n FROM mz ORDER BY g
+----
+0
+141
+1
+151
+2
+141
+3
+141
+4
+142
+5
+142
+6
+142
+
+statement ok
+REFRESH MATERIALIZED VIEW mv WITH NO DATA
+
+statement error 55000
+SELECT count(*) FROM v
+
+statement ok
+REFRESH MATERIALIZED VIEW mv
+
+query I nosort
+SELECT count(*) FROM v
+----
+6
+
+statement ok
+ALTER MATERIALIZED VIEW mv RENAME TO mv2
+
+query I nosort
+SELECT count(*) FROM mv2 WHERE g = 1
+----
+151
+
+statement ok
+DROP MATERIALIZED VIEW mv2 CASCADE
+
+statement ok
+DROP MATERIALIZED VIEW mz
+
+statement ok
+DROP TABLE t

@@ -40,6 +40,24 @@ pub(crate) const INDETERMINATE_COLLATION: &str =
 /// accepts `CASCADE` (`reportDependentObjects`, `dependency.c`).
 pub(crate) const DROP_CASCADE: &str = "Use DROP ... CASCADE to drop the dependent objects too.";
 
+/// `55000` — reading an unpopulated materialized view (`ExecCheckPlanOutput` / `heap_beginscan`
+/// callers, materialized-views.md §4).
+pub(crate) const MATVIEW_NOT_POPULATED: &str = "Use the REFRESH MATERIALIZED VIEW command.";
+
+/// `55000` — `REFRESH … CONCURRENTLY` without a qualifying unique index (`matview.c`).
+pub(crate) const MATVIEW_CONCURRENT_INDEX: &str =
+    "Create a unique index with no WHERE clause on one or more columns of the materialized view.";
+
+/// `42809` — `DROP TABLE` / `DROP VIEW` naming a materialized view (`DropErrorMsgWrongType`).
+pub(crate) const DROP_MATVIEW_INSTEAD: &str =
+    "Use DROP MATERIALIZED VIEW to remove a materialized view.";
+
+/// `42809` — `DROP MATERIALIZED VIEW` naming a table / view (`DropErrorMsgWrongType`).
+pub(crate) const DROP_TABLE_INSTEAD: &str = "Use DROP TABLE to remove a table.";
+pub(crate) const DROP_VIEW_INSTEAD: &str = "Use DROP VIEW to remove a view.";
+pub(crate) const DROP_INDEX_INSTEAD: &str = "Use DROP INDEX to remove an index.";
+pub(crate) const DROP_SEQUENCE_INSTEAD: &str = "Use DROP SEQUENCE to remove a sequence.";
+
 /// `2BP01` — dropping an index a constraint owns (`findDependentObjects`, `dependency.c`).
 pub(crate) fn drop_owner_instead(constraint: &str, table: &str) -> String {
     format!("You can drop constraint {constraint} on table {table} instead.")

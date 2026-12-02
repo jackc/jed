@@ -114,6 +114,18 @@ impl Engine {
                     Some(Statement::CreateTable(ct)),
                 )
             }
+            // `EXPLAIN CREATE MATERIALIZED VIEW` (materialized-views.md §7) renders its body's plan
+            // after the checks before anything is created; only ANALYZE creates it.
+            Statement::CreateView(cv) if cv.materialized => {
+                let Some(body) = self.matview_prepared_body(&cv)? else {
+                    let cv = Statement::CreateView(cv);
+                    return self.explain_outcome(Vec::new(), analyze, costs, lane, &cv);
+                };
+                (
+                    super::create_table_as::ctas_query_statement(&body),
+                    Some(Statement::CreateView(cv)),
+                )
+            }
             inner => (inner, None),
         };
         // Bound values make EXPLAIN show the custom plan (estimator.md §6.1): a probe pass types

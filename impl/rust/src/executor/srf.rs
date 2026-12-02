@@ -1167,6 +1167,10 @@ impl Engine {
         };
         let mut out: Vec<Row> = Vec::new();
         for t in snap.tables_sorted() {
+            // A materialized view is listed by jed_matviews, not here (introspection.md §5.5).
+            if snap.matview(&t.name).is_some() {
+                continue;
+            }
             meter.checkpoint()?;
             meter.charge(COSTS.generated_row);
             out.push(vec![Value::Text(t.name.clone())]);
@@ -1229,7 +1233,8 @@ impl Engine {
         // Views live in the main database and the session's temporary domain; an attached
         // database's views are not readable (views.md §10), so their columns are not listed.
         if matches!(srf.introspect_scope.as_str(), "main" | "temp") {
-            for v in snap.views_sorted() {
+            // A materialized view's columns are its table half's, listed above.
+            for v in snap.views_sorted().into_iter().filter(|v| !v.materialized) {
                 let types = self.view_column_types(v)?;
                 for (i, (name, ty)) in v.columns.iter().zip(types).enumerate() {
                     let default = v.defaults.get(i).cloned().flatten();
@@ -1321,7 +1326,7 @@ impl Engine {
             ));
         };
         let mut out: Vec<Row> = Vec::new();
-        for v in snap.views_sorted() {
+        for v in snap.views_sorted().into_iter().filter(|v| !v.materialized) {
             meter.checkpoint()?;
             meter.charge(COSTS.generated_row);
             let cols: Vec<Value> = v.columns.iter().map(|c| Value::Text(c.clone())).collect();
@@ -1339,6 +1344,31 @@ impl Engine {
                 ),
                 Value::Bool(v.security_barrier),
                 Value::Bool(v.security_invoker),
+            ]);
+        }
+        Ok(out)
+    }
+
+    /// Generate the rows of the `jed_matviews` catalog relation (introspection.md §5.5): one row
+    /// per materialized view of the scope's snapshot, in ascending name byte order — the stored
+    /// definition, the column names, and whether it is populated. Cost mirrors jed_tables_rows.
+    pub(crate) fn jed_matviews_rows(&self, srf: &SrfPlan, meter: &mut Meter) -> Result<Vec<Row>> {
+        let Some(snap) = self.snap_for_scope(&srf.introspect_scope) else {
+            return Err(EngineError::new(
+                SqlState::UndefinedTable,
+                format!("database \"{}\" is not attached", srf.introspect_scope),
+            ));
+        };
+        let mut out: Vec<Row> = Vec::new();
+        for v in snap.views_sorted().into_iter().filter(|v| v.materialized) {
+            meter.checkpoint()?;
+            meter.charge(COSTS.generated_row);
+            let cols: Vec<Value> = v.columns.iter().map(|c| Value::Text(c.clone())).collect();
+            out.push(vec![
+                Value::Text(v.name.clone()),
+                Value::Text(v.definition.clone()),
+                Value::Array(ArrayVal::one_dim(cols)),
+                Value::Bool(v.populated),
             ]);
         }
         Ok(out)

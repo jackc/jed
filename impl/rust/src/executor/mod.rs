@@ -146,6 +146,8 @@ mod statistics;
 pub(crate) use statistics::*;
 mod views;
 pub(crate) use views::*;
+mod matviews;
+pub(crate) use matviews::not_a_matview;
 mod view_write;
 pub(crate) use view_write::*;
 mod row_json;
@@ -684,6 +686,9 @@ pub struct Engine {
     pub(crate) view_trace: std::cell::RefCell<Option<ViewTrace>>,
     /// How many view references are being expanded inside one another right now (views.md §4.1).
     pub(crate) view_depth: std::cell::Cell<usize>,
+    /// Set while a materialized view's fill runs its internal `INSERT` (materialized-views.md
+    /// §3.1): the one write a materialized view's table half admits.
+    pub(crate) matview_fill: std::cell::Cell<bool>,
     /// The nesting depth, within the statement, at which the text being planned starts: 0 for the
     /// statement, else the depth of the view body being expanded (views.md §4.1).
     pub(crate) view_base: std::cell::Cell<usize>,

@@ -492,7 +492,9 @@ metadata authority. A host that wants ANALYZE without general DDL can run it thr
 trusted session; splitting a maintenance capability is deferred. **`REINDEX`** follows the same rule
 ([indexes.md](indexes.md) §10): `INDEX`/`TABLE` need `allow_ddl` and `SELECT` on the target table (an
 index's owning table), `DATABASE`/`SYSTEM` need only `allow_ddl`, and a temporary target is not moved
-to `allow_temp_ddl`.
+to `allow_temp_ddl`. **`REFRESH MATERIALIZED VIEW`** is maintenance too: it needs `allow_ddl` and `EXECUTE` on the
+functions the stored body calls, but not `SELECT` on what the body reads, which was checked when the
+materialized view was created ([materialized-views.md](materialized-views.md) §8).
 
 The capability envelope governs the **SQL surface** only. Privileged **host-API** maintenance ops —
 building the environment (loading Unicode data, [environment.md](environment.md)), `db.set_default_collation`, and `db.upgrade_collations()` (the COLLATION

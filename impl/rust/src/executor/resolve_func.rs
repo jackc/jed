@@ -3827,6 +3827,7 @@ pub(crate) fn stmt_is_write(stmt: &Statement) -> bool {
             | Statement::CreateView(_)
             | Statement::DropView(_)
             | Statement::AlterView(_)
+            | Statement::RefreshMatView(_)
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_)
@@ -4133,9 +4134,22 @@ pub(crate) fn collect_stmt_privs(stmt: &Statement, req: &mut PrivReq) {
         | Statement::DropSequence(_)
         | Statement::AlterSequence(_)
         | Statement::AlterTable(_)
-        | Statement::CreateView(_)
         | Statement::DropView(_)
         | Statement::AlterView(_) => req.is_ddl = true,
+        // A materialized view's body is read with the creator's authority at every refresh, so
+        // CREATE checks SELECT and EXECUTE on what it names — under WITH NO DATA too
+        // (materialized-views.md §8). A plain view checks its owner privileges after planning.
+        Statement::CreateView(cv) => {
+            req.is_ddl = true;
+            if cv.materialized
+                && let Ok((body, _)) = crate::parser::parse_view_definition(&cv.body)
+            {
+                collect_query_privs(&body, req, &locals);
+            }
+        }
+        // REFRESH is maintenance (`allow_ddl`); the EXECUTE on its stored body's functions is
+        // added by `check_privileges`, which can read the catalog (materialized-views.md §8).
+        Statement::RefreshMatView(_) => req.is_ddl = true,
         Statement::Insert(ins) => collect_insert_privs(ins, req, &locals),
         Statement::Select(sel) => collect_select_privs(sel, req, &locals),
         Statement::SetOp(so) => collect_setop_privs(so, req, &locals),
@@ -4685,9 +4699,13 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
         Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::DropSequence(_) => "DROP SEQUENCE",
+        Statement::CreateView(cv) if cv.materialized => "CREATE MATERIALIZED VIEW",
         Statement::CreateView(_) => "CREATE VIEW",
+        Statement::DropView(dv) if dv.materialized => "DROP MATERIALIZED VIEW",
         Statement::DropView(_) => "DROP VIEW",
+        Statement::AlterView(av) if av.materialized => "ALTER MATERIALIZED VIEW",
         Statement::AlterView(_) => "ALTER VIEW",
+        Statement::RefreshMatView(_) => "REFRESH MATERIALIZED VIEW",
         Statement::Insert(_) => "INSERT",
         Statement::Update(_) => "UPDATE",
         Statement::Delete(_) => "DELETE",

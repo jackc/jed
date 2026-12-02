@@ -194,7 +194,7 @@ error surface.
 - **`Position`** — no longer deferred; specified in §10.
 - **`Hint`** — no longer deferred; specified in §11: the two suggestion families, the LATERAL hints
   (§11.8, with their Details), PostgreSQL's fixed sentences for the conditions jed shares
-  (§11.4–§11.7), and the collation, identity-column, and dependent-object hints (§11.9).
+  (§11.4–§11.7), and the collation, identity-column, dependent-object, and materialized-view hints (§11.9).
 - **`DatabaseName`** — no longer deferred; specified in §12.
 - **Still open:** PostgreSQL's input-syntax Details for malformed `json` / array / range literals
   ("The input string ended unexpectedly.", "Unexpected end of input."), the `numeric field overflow`
@@ -711,7 +711,7 @@ The walk is built only on the error path from names already resolved, so it is u
 deterministic. The shared fixture ([../errors/position_cases.txt](../errors/position_cases.txt))
 pins every form against PostgreSQL 18.
 
-### 11.9 Collation, identity-column, and dependent-object hints
+### 11.9 Collation, identity-column, dependent-object, and materialized-view hints
 
 PostgreSQL's fixed sentences for three more conditions jed shares, byte-for-byte (constant text, so
 cross-core identical, unmetered, and changing no code, cost, or abort point):
@@ -725,6 +725,11 @@ cross-core identical, unmetered, and changing no code, cost, or abort point):
 | an UPDATE (or `DO UPDATE`) of such a column to anything but `DEFAULT` | `428C9` | | `Column "{column}" is an identity column defined as GENERATED ALWAYS.` |
 | a `DROP TABLE`, `DROP VIEW`, `ALTER TABLE … DROP COLUMN`, `DROP CONSTRAINT`, or `DROP PRIMARY KEY` that other objects depend on, without `CASCADE` | `2BP01` | `Use DROP ... CASCADE to drop the dependent objects too.` | |
 | a `DROP INDEX` of the index an `EXCLUDE` constraint owns | `2BP01` | `You can drop constraint {name} on table {table} instead.` | |
+| a read of an unpopulated materialized view ([materialized-views.md](materialized-views.md) §4) | `55000` | `Use the REFRESH MATERIALIZED VIEW command.` | |
+| `REFRESH MATERIALIZED VIEW CONCURRENTLY` with no qualifying unique index (materialized-views.md §3.2) | `55000` | `Create a unique index with no WHERE clause on one or more columns of the materialized view.` | |
+| `DROP TABLE` or `DROP VIEW` naming a materialized view (materialized-views.md §6) | `42809` | `Use DROP MATERIALIZED VIEW to remove a materialized view.` | |
+| `DROP MATERIALIZED VIEW` naming a table, view, index, or sequence | `42809` | `Use DROP TABLE to remove a table.` / `Use DROP VIEW to remove a view.` / `Use DROP INDEX to remove an index.` / `Use DROP SEQUENCE to remove a sequence.` | |
+| an `ALTER TABLE` action other than a rename on a materialized view | `42809` | | `This operation is not supported for materialized views.` |
 
 Two different **explicit** collations (`42P21`) carry no hint, as in PostgreSQL.
 

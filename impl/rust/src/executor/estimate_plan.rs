@@ -513,8 +513,14 @@ impl Engine {
                     .len()
                     .min(MAX_ESTIMATE as usize) as i64;
             }
-            SrfKind::JedViews => {
-                return snap.views_sorted().len().min(MAX_ESTIMATE as usize) as i64;
+            SrfKind::JedViews | SrfKind::JedMatviews => {
+                let materialized = srf.kind == SrfKind::JedMatviews;
+                return snap
+                    .views_sorted()
+                    .into_iter()
+                    .filter(|v| v.materialized == materialized)
+                    .count()
+                    .min(MAX_ESTIMATE as usize) as i64;
             }
             SrfKind::JedTypeFields => {
                 return snap
@@ -531,6 +537,7 @@ impl Engine {
         {
             snap.views_sorted()
                 .into_iter()
+                .filter(|view| !view.materialized)
                 .fold(0, |rows, view| sat_add(rows, view.columns.len() as i64))
         } else {
             0
@@ -539,6 +546,8 @@ impl Engine {
             .into_iter()
             .fold(view_rows, |rows, table| {
                 let count = match srf.kind {
+                    // A materialized view's table half is not a jed_tables row (§5.5).
+                    SrfKind::JedTables if snap.matview(&table.name).is_some() => 0,
                     SrfKind::JedTables => 1,
                     SrfKind::JedColumns => table.columns.len(),
                     SrfKind::JedIndexes => table.indexes.len(),

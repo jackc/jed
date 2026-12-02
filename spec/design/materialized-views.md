@@ -78,8 +78,9 @@ ALTER MATERIALIZED VIEW [IF EXISTS] [main.]name RENAME [COLUMN] col TO new_col
    a data-modifying `WITH` is **`0A000`** *materialized views must not use data-modifying statements
    in WITH*; a temporary table, view, or sequence read by the body is **`0A000`** *materialized views
    must not use temporary tables or views* (a view would have become temporary, views.md §10; a
-   materialized view cannot); a `$N` is **`0A000`** *materialized views may not be defined using bound
-   parameters*. An attached relation is `0A000` as for a view, and a constant `nextval` argument naming
+   materialized view cannot). A `$N` is **`42P02`** *there is no parameter $N*, as for a view
+   (views.md §4) and as PostgreSQL's simple protocol says; binding parameters to the statement is
+   `42601`, as for all DDL but `CREATE TABLE … AS` (api.md §5). An attached relation is `0A000` as for a view, and a constant `nextval` argument naming
    no sequence `42P01` (views.md §6.2).
 4. **A taken name** in the relation namespace: a silent no-op under `IF NOT EXISTS` (nothing below
    runs; nothing is created or filled, and the cost is 0), else **`42P07`** *relation "mv" already
@@ -149,8 +150,8 @@ In order:
 5. **`WITH DATA`**: a materialized view the body reads that is unpopulated is `55000` (§4), then the
    fill (§3.1).
 
-The statement reports no row count, as in PostgreSQL. `EXPLAIN REFRESH …` is `42601`: PostgreSQL has
-no plan for it ("utility statements have no plan structure").
+The statement reports no row count, as in PostgreSQL. `EXPLAIN REFRESH …` is `42601`: there is no
+plan to render (PostgreSQL returns the one row *Utility statements have no plan structure*; §13).
 
 **What `CONCURRENTLY` means here.** PostgreSQL's concurrent refresh exists so that readers are not
 locked out while the view is rebuilt: it computes the new rows into a temporary table, diffs them
@@ -251,9 +252,8 @@ old rows remain. `DROP INDEX` and `REINDEX` work as on a table. Constraints cann
 (`ALTER TABLE mv ADD …` is `42809`, §6), so a materialized view has no `UNIQUE` constraint, primary
 key, or exclusion constraint.
 
-**Statistics.** `ANALYZE mv` collects the table half's statistics ([statistics.md](statistics.md)),
-and a bare `ANALYZE` includes every materialized view, as in PostgreSQL. An unpopulated view analyzes
-as an empty table. Each fill marks them stale. `jed_statistics` lists them.
+**Statistics.** `ANALYZE mv` collects the table half's statistics ([statistics.md](statistics.md)).
+An unpopulated view analyzes as an empty table. Each fill marks them stale. `jed_statistics` lists them.
 
 **Reading and `EXPLAIN`.** A `FROM mv` reference reads the table half: access-path selection,
 estimates (from its statistics or exact row count), join planning, and cost are a table's, and
@@ -358,10 +358,12 @@ with their stored types (no planning), `not_null = false`, and no default; its i
 
 **The CLI dump** ([cli.md](cli.md)) emits each materialized view among the views, in dependency order
 (a view or materialized view after everything it reads; ties in name byte order), as
-`CREATE MATERIALIZED VIEW <name> (<columns>) AS <definition> WITH DATA;` (or `WITH NO DATA;` for an
-unpopulated one), followed by its indexes. Like PostgreSQL's `pg_dump`, which ends a restore with
-`REFRESH MATERIALIZED VIEW`, the dump does not carry the stored rows: a restore recomputes them from
-the restored tables, so a view that was stale when dumped is fresh after the restore.
+`CREATE MATERIALIZED VIEW <name> (<columns>) AS <definition> WITH NO DATA;` followed by its indexes;
+after every view, each populated materialized view is refreshed, in the same order
+(`REFRESH MATERIALIZED VIEW <name>;`). This is `pg_dump`'s shape: the dump does not carry the stored
+rows, so a restore recomputes them from the restored tables, and a view that was stale when dumped
+is fresh after the restore. A populated materialized view whose body reads an unpopulated one cannot
+be restored this way (its refresh is `55000`), as with `pg_dump`.
 
 ## 11. Simulation
 
@@ -401,6 +403,7 @@ Recorded divergences from PostgreSQL (CLAUDE.md §1):
 | `ALTER VIEW mv RENAME COLUMN …` is `42809`; PostgreSQL renames the column | `ALTER VIEW` names views only (views.md §12) |
 | `CREATE MATERIALIZED VIEW IF NOT EXISTS` and the `DROP … CASCADE` of one emit no notice | jed has no notice channel |
 | The CLI dump recomputes the rows rather than carrying them | as `pg_dump` does (§10) |
+| `EXPLAIN REFRESH MATERIALIZED VIEW` is `42601`; PostgreSQL returns one row, *Utility statements have no plan structure* | jed's `EXPLAIN` takes only statements with a plan (§3.2) |
 
 Deferred follow-ons, none foreclosed:
 
