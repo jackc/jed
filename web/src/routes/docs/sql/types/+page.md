@@ -71,6 +71,20 @@
   'ok'::varchar(8)              AS within_limit,
   'jedi'::character varying(3)  AS two_word;`;
 
+	const bpcharDemo = `CREATE TABLE codes (code char(4) PRIMARY KEY, label text);
+INSERT INTO codes VALUES ('ab', 'padded'), ('xyz  ', 'spaces cut');
+SELECT
+  concat('[', code, ']')       AS stored,
+  octet_length(code)           AS bytes,
+  length(code)                 AS chars,
+  code = 'ab'                  AS ignores_padding,
+  code || '!'                  AS concat_strips
+FROM codes ORDER BY code;`;
+
+	const bpcharErrorDemo = `CREATE TABLE codes (code char(4) PRIMARY KEY);
+INSERT INTO codes VALUES ('ab');
+INSERT INTO codes VALUES ('ab  ');`;
+
 	const precisionDemo = `SELECT
   '2024-01-15 10:30:45.678'::timestamp(1)   AS rounded,
   '2024-01-15 10:30:45.5'::timestamp(0)     AS half_rounds_up,
@@ -493,6 +507,28 @@ Storing into a `varchar(n)` **column** is stricter: an over-length value raises 
 truncated to `n` (the SQL-standard trailing-space rule). `UPDATE` re-checks the length the same way.
 The limit lives on the value, not the type: a `varchar(4)` and an unbounded `text` are the same type
 underneath, with the same collation, comparison, and key encoding.
+
+## char(n) blank-padded strings
+
+`char(n)` (also `character(n)` and `nchar(n)`; a bare `char` is `char(1)`) is PostgreSQL's
+**blank-padded** string type, `bpchar`. A stored value is padded with spaces to exactly `n` code
+points, and **trailing spaces never matter**: comparison, `DISTINCT`, `GROUP BY`, `ORDER BY`, keys,
+and joins all ignore them, so `'ab'` and `'ab  '` are the same key. `length` ignores the padding,
+`octet_length` counts it, and `||` (like every `text` function) strips it first:
+
+<LiveSql demo="bpcharDemo" query={bpcharDemo} rows={2} />
+
+Storing a value longer than `n` raises `22001` unless the excess is all spaces; an explicit
+`::char(n)` cast pads or cuts instead. A key collision is a padding-blind duplicate:
+
+<LiveSql demo="bpcharErrorDemo" query={bpcharErrorDemo} rows={1} />
+
+`bpchar` with no length keeps whatever it is given, padding included. Casting to `text` or
+`varchar` strips the trailing spaces; `LIKE` and the regex operators match the **padded** value, as
+in PostgreSQL. `char(n)` works as an array element (`char(3)[]`), a composite field, and a domain
+base, and keeps its length through `CREATE TABLE … AS` and views. One difference from PostgreSQL:
+jed's `varchar` is `text`, so comparing a `char(n)` with a `varchar` value compares as text (the
+`varchar` side's trailing spaces count).
 
 ## Timestamp precision and interval fields
 

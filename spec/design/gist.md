@@ -282,7 +282,7 @@ for the constraint case.
 
 **GX2 ships the FIXED-WIDTH keyables first** — the integers, `boolean`, `uuid`, `date`, `timestamp`,
 `timestamptz` (exactly GIN's `is_gin_element_type` set) — whose key encoding is collation-free and
-infallible. The **variable-width / collation-sensitive** keyables — `text`, `bytea`, `decimal`,
+infallible. The **variable-width / collation-sensitive** keyables — `text`, `bpchar`, `bytea`, `decimal`,
 `interval` — are a deferred follow-on (§11): a column of one is `0A000` ("not supported yet", on the
 roadmap), the GIN element-staging precedent. A column with no GiST opclass at all (`float` / `json` /
 `array` / composite / `jsonpath`) is `42704` ("no default operator class", PG's wording).

@@ -840,7 +840,7 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   btree operator class; jed covers every scalar key type: the integers, `boolean`, `uuid`, `date`,
   `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` (§3).
   Arrays of composite, `jsonb`, and other non-scalar elements are `0A000` (PG builds, jed `0A000`),
-  oracle-override-ledgered.
+  oracle-override-ledgered, and so is `bpchar[]` ([bpchar.md](bpchar.md), a TODO follow-on).
 - **`text[]`, `bytea[]`, and `decimal[]` terms are cut at 128 bytes** (§4.2, §4.3) — PG keeps the
   whole element. Lossy and rechecked; unobservable in results.
 - **Multi-column GIN** matches PostgreSQL's surface (§4.4), with two plan narrowings: conjuncts on

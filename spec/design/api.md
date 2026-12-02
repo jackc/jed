@@ -1227,7 +1227,10 @@ finite instant.
 Rich container types (composite/array/range/json) map to the engine value type for now; a richer
 native mapping is a follow-on. An **enum** value ([enum.md](enum.md)) is the engine's enum value — its
 label with the label's sort key (Rust `Value::Enum`, Go `ValEnum`, TS `{ kind: "enum", e }`); `Scan` / `FromValue` into a string destination
-reads its label, and a bound text value in an enum context is read by `enum_in`.
+reads its label, and a bound text value in an enum context is read by `enum_in`. A **bpchar** value
+([bpchar.md](bpchar.md)) is its padded string (Rust `Value::Bpchar`, Go `ValBpchar`, TS
+`{ kind: "bpchar", text }`); `Scan` / `FromValue` into a string destination reads that string, and a
+bound text value in a bpchar context is the bpchar of the same string.
 A **domain**-typed column ([domain.md](domain.md)) reports and returns its base type's values —
 the domain is erased from result types — and a bound value assigned to it is checked against the
 domain's constraints like any assigned value.

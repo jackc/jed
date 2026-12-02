@@ -49,15 +49,18 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## The type system (§4)
 
-- [x] **`text` + collation, `varchar(n)`.** → [types.md §11/§15](spec/design/types.md), [collation.md](spec/design/collation.md)
-  - [ ] _follow-on:_ `char(n)` / `character(n)` (blank-padded).
+- [x] **`text` + collation, `varchar(n)`, `char(n)`.** → [types.md §11/§15](spec/design/types.md), [collation.md](spec/design/collation.md), [bpchar.md](spec/design/bpchar.md)
+  - [ ] _follow-on:_ GIN over `bpchar[]` (`0A000` today — [gin.md](spec/design/gin.md) element
+    subset): the term is the text term of the stripped element, as the B-tree key is.
 - [x] **Array element typmods.** → [array.md §13](spec/design/array.md)
-  - [ ] _follow-on:_ `ALTER COLUMN … TYPE varchar(n)` / `varchar(n)[]` without `USING` converts by the
-    explicit cast, cutting an over-long value; PostgreSQL converts by assignment and raises `22001`
-    ([array.md §10.12](spec/design/array.md), [alter.md §3.3](spec/design/alter.md)). Scalar and array alike.
-  - [ ] _follow-on:_ the composite text literal (`'(…)'::t`, `record_in`) applies a `varchar(n)`
-    field's typmod — or a `varchar(n)[]` field's, per element — by the explicit-cast rule and cuts;
-    PostgreSQL reads each field by its type's input with the typmod and raises `22001`.
+  - [ ] _follow-on:_ `ALTER COLUMN … TYPE varchar(n)` / `varchar(n)[]` / `char(n)` / `char(n)[]`
+    without `USING` converts by the explicit cast, cutting an over-long value; PostgreSQL converts by
+    assignment and raises `22001` ([array.md §10.12](spec/design/array.md), [alter.md §3.3](spec/design/alter.md),
+    [bpchar.md §10](spec/design/bpchar.md)). Scalar and array alike.
+  - [ ] _follow-on:_ the composite text literal (`'(…)'::t`, `record_in`) applies a `varchar(n)` or
+    `char(n)` field's typmod — or a `varchar(n)[]` / `char(n)[]` field's, per element — by the
+    explicit-cast rule and cuts; PostgreSQL reads each field by its type's input with the typmod and
+    raises `22001`.
   - [ ] _follow-on:_ the `T[n]`, `T ARRAY` and `T ARRAY[n]` type spellings (`42601` today,
     [array.md §1](spec/design/array.md)) and the `ARRAY(subquery)` constructor.
 - [x] **Exact `decimal`.** → [decimal.md](spec/design/decimal.md)

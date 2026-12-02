@@ -95,6 +95,18 @@ test('the types page autoruns the varchar(n) truncation demo', async ({ page }) 
   await expect(rows).not.toContainText('jedi');
 });
 
+test('the types page runs the char(n) demos', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // char(4) pads to four code points; length ignores the padding, octet_length counts it; || strips.
+  const rows = livePanel(page, 'bpcharDemo').getByTestId('result-rows');
+  await expect(rows).toContainText('[ab  ]');
+  await expect(rows).toContainText('[xyz ]');
+  await expect(rows).toContainText('ab!');
+  await expect(rows.getByRole('cell', { name: '4', exact: true }).first()).toBeVisible();
+  // 'ab  ' is the key 'ab' already holds.
+  await expect(livePanel(page, 'bpcharErrorDemo').getByTestId('error-code')).toHaveText('23505');
+});
+
 test('the types page autoruns the timestamp precision / interval fields demo', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // timestamp(1) rounds .678 to .7; timestamp(0) rounds .5 up (after 2000); interval HOUR cuts to
