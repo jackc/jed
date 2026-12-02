@@ -1,19 +1,21 @@
 package jed
 
-// PROTOTYPE (spec/design/leaf-write-cost.md §3): how a dirty leaf's parallel arrays — keys, vals,
-// weights and, for a lazy leaf, lazy — take an inserted or removed row. No byte, result or cost
+// How a dirty leaf's parallel arrays — keys, vals, weights and, for a lazy leaf, lazy — take an
+// inserted or removed row (spec/design/leaf-write-cost.md §3, §3.3). No byte, result or cost
 // changes; the arrays are in-memory only. JED_LEAF_EDIT selects:
 //
-//   - unset / "tail" (the default): shift the rows after the edited one, as always.
-//   - "short": shift whichever side of the edited row is shorter. Removing from the front side moves
-//     the slice start forward; inserting there uses headroom the leaf keeps before its first row.
-//   - "gap": a movable gap. The arrays hold logical rows plus a run of empty slots at gapAt; an edit
-//     moves the gap to the edited row (copying only the rows between) and then grows or shrinks it,
-//     so consecutive edits at nearby positions copy almost nothing. The hot paths (search, the row
-//     and key accessors, the in-place edits, the size facts) read through the gap; every other site
-//     that indexes the arrays closes it first (closeGap). A gap lives only in a node its active
-//     generation owns, and the generation closes all of them when it is frozen, so no other
-//     reader ever sees one.
+//   - unset / "short" (the default): shift whichever side of the edited row is shorter. Removing from
+//     the front side moves the slice start forward; inserting there uses headroom the leaf keeps
+//     before its first row (frontRoom), allocated only by the leaf itself, so nothing before a slice
+//     it adopted is ever written.
+//   - "tail": shift the rows after the edited one (the form before 2026-12-01; for comparison).
+//   - "gap" (PROTOTYPE): a movable gap. The arrays hold logical rows plus a run of empty slots at
+//     gapAt; an edit moves the gap to the edited row (copying only the rows between) and then grows or
+//     shrinks it, so consecutive edits at nearby positions copy almost nothing. The hot paths (search,
+//     the row and key accessors, the in-place edits, the size facts) read through the gap; every other
+//     site that indexes the arrays closes it first (closeGap). A gap lives only in a node its active
+//     generation owns, and the generation closes all of them when it is frozen, so no other reader
+//     ever sees one.
 
 import (
 	"math"
@@ -28,12 +30,12 @@ const (
 
 var leafEditMode = func() int {
 	switch os.Getenv("JED_LEAF_EDIT") {
-	case "short":
-		return leafEditShort
+	case "tail":
+		return leafEditTail
 	case "gap":
 		return leafEditGap
 	}
-	return leafEditTail
+	return leafEditShort
 }()
 
 // leafEditStats counts the array slots edits moved (JED_LEAF_EDIT_STATS: tests and the design note).

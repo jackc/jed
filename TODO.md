@@ -290,13 +290,11 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   - [ ] _follow-on:_ an integrity fixture with a stored primary-key column (a `text` key), so `row_key_not_primary_key` is produced again; the v52 fixtures' integer keys are elided and cannot disagree with their rows. _(size: S)_
   - [ ] _follow-on:_ have the integrity check verify the content-dependent choices (the stored prefix is the longest one; each region has its smallest kind). _(size: S)_
   - [ ] _follow-on:_ fixed-length keys for index trees whose key columns are all `NOT NULL` (needs `ALTER TABLE … DROP NOT NULL` to rebuild the index), and a shared prefix in interior pages (leaf-structural.md §5, §7).
-  - [ ] _decide (maintainer):_ **shifting a dirty leaf's arrays on insert/remove** (#4, measured in
-    Go behind default-off switches): the recommendation is to port the shorter-side shift (cascade
-    −29%, range delete −8%, contained in the edit helpers), not the movable gap (cascade −47% but
-    insert +12%, touching every site that indexes a dirty leaf). (#5 landed as format v54.)
-    Re-measured at v56 (§3.1): cascade 2.16× v51 (short 1.63×, gap 1.31×), range delete 2.31×.
-    Shifting is still the cascade's lever; range deletes are bound by merging and rebuilding leaves.
-    → [leaf-write-cost.md](spec/design/leaf-write-cost.md) _(size: S)_
+  - [ ] _decide (maintainer):_ **the shorter-side shift in Rust and TS** (#4). Go shifts the shorter
+    side of a dirty leaf's arrays by default since 2026-12-01 (cascade −24%, every other delete
+    −1% to −5%, no write benchmark slower; no byte change). Profile the Rust and TS cascade first and
+    port only if shifting is as large a share as in Go (34%); the movable gap is not recommended.
+    → [leaf-write-cost.md §3.3, §6](spec/design/leaf-write-cost.md) _(size: S)_
   - [ ] _follow-on:_ drift compression for base-plus-offsets columns, only if wanted — fixed blocks
     with exceptions on top are the better option measured (−19%, constant-time reads in place) but
     re-measure the column on every insert/delete and make a right half's size non-monotone in the

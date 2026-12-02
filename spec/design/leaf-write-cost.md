@@ -1,7 +1,9 @@
 # Write costs on dense leaves
 
-**Status: #5 landed as format v54 (§8), one exception per column per leaf; #4 awaits a decision
-(§6), re-measured at v56 in §3.1; removals that keep the kind 6 facts landed in all three cores (§3.2).** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
+**Status: #5 landed as format v54 (§8), one exception per column per leaf. #4: re-measured at v56
+(§3.1); removals that keep the kind 6 facts landed in all three cores (§3.2); the shorter-side shift
+is Go's default (§3.3), Rust and TS not yet decided (§6).** The other prototypes are Go only, every
+switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
 the follow-on is format v54, with regenerated goldens in all three cores and the Ruby reference
@@ -75,7 +77,7 @@ partly empty).
 ## 3. Phase A (#4): the edit path
 
 Two prototypes behind `JED_LEAF_EDIT` (`impl/go/leaf_edit.go`), with no change to bytes, results
-or costs:
+or costs (`short` has been the default since §3.3):
 
 - **`short`**: shift whichever side of the edited row is shorter. A removal on the front side
   shifts the front rows up and starts the slices one slot later. An insertion on the front side
@@ -228,6 +230,38 @@ brackets; every checksum matched). Rust: seven rounds of `bench-jed`. TS: five r
 
 TS gains the most, including 7% on the cascade where Go and Rust gain nothing; the TS rescan was not
 profiled to say why. A first Rust run on a machine at load average 40 was discarded.
+
+### 3.3 The shorter-side shift is Go's default (2026-12-01)
+
+`JED_LEAF_EDIT` now defaults to `short` (§3): a dirty leaf's insert or remove shifts whichever side of
+the row is shorter. `JED_LEAF_EDIT=tail` restores the old shift for comparison, and `gap` stays a
+prototype. A front-side insert writes only into headroom the leaf allocated itself (`frontRoom`): a
+slice the leaf adopted starts its record at its own first element, no code copies a node with its
+edit record, and a split clones both halves, so no other node's rows are ever written. Bytes,
+results and costs are unchanged: the four `TestLeafEditModes` workloads commit files that hash
+identically to master's, and the Go suite (with and without `JED_LEAF_LAZY=check`), the corpus in
+both modes and a race-detector pass over the edit, lazy-leaf, insert and delete tests pass.
+
+Seven alternated rounds on master `722f7279f`, the same binary run as `tail` (master's edit path)
+and as the new default, with v51 for scale. Load average 1.2 (ms, median, spread in brackets; every
+checksum matched).
+
+| benchmark | v51 | tail | short (default) | change |
+|---|---|---|---|---|
+| `fk_cascade_delete_indexed` | 1.600 | 3.423 (1.03) | 2.593 (1.03) | −24% |
+| `fk_cascade_delete_unindexed` | 20.342 | 24.365 (1.11) | 23.225 (1.08) | −5% |
+| `delete_range_rollback` | 7.641 | 15.072 (1.02) | 14.353 (1.01) | −5% |
+| `delete_rollback_serial` | 3.120 | 4.220 (1.02) | 4.013 (1.07) | −5% |
+| `delete_insert_churn` | 4.332 | 5.900 (1.03) | 5.649 (1.04) | −4% |
+| `delete_rollback_random` | 13.390 | 11.294 (1.03) | 11.125 (1.03) | −1% |
+| `insert_rollback` | 2.862 | 3.907 (1.04) | 3.923 (1.08) | 0% |
+| `large_value_insert_rollback` | 2.654 | 2.754 (1.13) | 2.824 (1.11) | +3%, within spread |
+| `secondary_pointset_delete` | 1.319 | 1.317 (1.02) | 1.304 (1.02) | −1% |
+| `secondary_update` | 0.212 | 0.115 (1.03) | 0.114 (1.04) | −1% |
+| `gin_delete` | 0.623 | 1.169 (1.02) | 1.162 (1.03) | −1% |
+| `update_untouched_large_rollback` | 0.018 | 0.013 (1.11) | 0.013 (1.08) | 0% |
+
+The cascade goes from 2.14× v51 to 1.62×. No write benchmark measured slows beyond its spread.
 
 ## 4. Phase B (#5): when one value widens a column
 
@@ -516,7 +550,8 @@ rows.
 
 ## 6. Recommendation
 
-**#4: port the shorter side; do not port the gap.**
+**#4: port the shorter side; do not port the gap.** Go took the shorter side as its default on
+2026-12-01 (§3.3); Rust and TS still shift the tail.
 
 - The gap is the larger gain on one shape (cascades and similar runs of nearby deletes, −47%), is
   12% slower on random inserts, and a port touches every site that indexes a dirty leaf in three
@@ -578,11 +613,12 @@ the size of its page" (leaf-structural.md §12), now with a measurement. No form
 
 ## 7. The prototypes
 
-All off by default; the corpus, goldens and `mise run test` pass with them off.
+All off by default (the shorter-side shift, the default edit path since §3.3, is listed by its
+opt-out `tail`); the corpus, goldens and `mise run test` pass with them off.
 
 | switch | file | changes bytes? | what it does |
 |---|---|---|---|
-| `JED_LEAF_EDIT=short` | `leaf_edit.go` | no | shift the shorter side |
+| `JED_LEAF_EDIT=tail` | `leaf_edit.go` | no | shift the tail, as before the shorter side became the default (§3.3) |
 | `JED_LEAF_EDIT=gap` | `leaf_edit.go` | no | movable gap |
 | `JED_LEAF_EDIT_STATS=1` | `leaf_edit.go` | no | count the slots edits move (tests) |
 | `JED_LEAF_SLACK=d` | `leaf_slack.go` | yes (split points) | slack C/d on right-edge splits |
