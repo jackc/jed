@@ -33,6 +33,7 @@ binary floats `f32`/`f64`:
 | `interval` | — | — | span of months/days/micros, 128-bit canonical ([interval.md](interval.md)) |
 | `f32` | `real` | 32 | IEEE 754 binary32 ([float.md](float.md)) |
 | `f64` | `double precision` | 64 | IEEE 754 binary64 ([float.md](float.md)) |
+| `bpchar` | `char(n)`, `character(n)`, `nchar(n)` (keywords; bare = length 1) | — | blank-padded UTF-8, trailing spaces insignificant ([bpchar.md](bpchar.md)) |
 
 The integers are signed, two's-complement. **`text`** is the first storable non-integer
 scalar — a variable-width UTF-8 string with one defined collation, `C` (byte / code-point
@@ -890,8 +891,10 @@ value is already truncated/checked before it reaches the codec).
 
 **Deferred sub-features** (relaxable, each its own follow-on):
 
-- **`char(n)` / `character(n)`** — the blank-padded fixed-length string type is deferred (a
-  different storage/compare model); only `varchar(n)` (variable length, max `n`) is implemented.
+- **`char(n)` / `character(n)`** ✅ — the blank-padded type is its own scalar, `bpchar`
+  ([bpchar.md](bpchar.md)): its trailing spaces are insignificant to comparison, so it cannot be a
+  typmod on `text`. It reuses this section's length typmod (the same validation and slot) with its own
+  assignment rule (pad to `n`).
 - **`varchar(n)[]`** ✅ — an array of length-limited text applies both rules above to every element
   ([array.md](array.md) §13), as `numeric(p,s)[]`, `timestamp(p)[]` and `interval(p)[]` do theirs.
 

@@ -184,6 +184,25 @@ storable = true
 encoding = { method = "text-terminated-escape" }
 collation = "C"
 
+# --- bpchar: the blank-padded character type (char(n) / character(n)) ------------
+# PostgreSQL's `character(n)` — a string whose TRAILING SPACES ARE INSIGNIFICANT
+# (../design/bpchar.md). STORABLE (on-disk type code 23, format_version 60): every value and
+# leaf byte rule is text's; a char(n) value is padded to exactly n code points on assignment.
+# Comparison, equality, hashing and keys use the value with its trailing U+0020 spaces
+# stripped, under the column's collation. The KEY encoding is the text key of the stripped
+# value (bpchar-trimmed-terminated-escape, encoding.md §2.18). Its own family: bpchar × text
+# promotes the bpchar side to text (compare.toml). No aliases here: `char` / `character` /
+# `nchar` / `national char[acter]` are type-grammar KEYWORDS meaning bpchar(1) (a quoted
+# "char" names no type — bpchar.md §1), so only the canonical id is an identifier name.
+[[type]]
+id = "bpchar"
+btree_opclass = "bpchar_ops"
+aliases = []
+family = "bpchar"
+storable = true
+encoding = { method = "bpchar-trimmed-terminated-escape" }
+collation = "C"
+
 # --- decimal: the exact arbitrary-precision numeric (CLAUDE.md §4) ------------
 # An EXACT base-10 numeric: value = (-1)^sign * coefficient * 10^(-scale), held as a
 # hand-rolled sign + base-10^9 limb coefficient + scale (no binary float anywhere —

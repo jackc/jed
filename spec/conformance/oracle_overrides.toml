@@ -2255,3 +2255,13 @@ reason = "jed persists stored expressions (CHECK, DEFAULT, view bodies, …) as 
 file = "ddl/domain_ddl.test"
 sql = "DROP DOMAIN d3 CASCADE"
 reason = "DROP DOMAIN … CASCADE drops dependent views only and is 0A000 while a table column, composite field, or domain uses the domain — the rule DROP TYPE … CASCADE has for every user-defined type (composite.md §7). PostgreSQL drops the dependent column (spec/design/domain.md §6, §8.4)."
+
+# --- bpchar vs varchar (spec/design/bpchar.md §5, §10 item 1): jed's varchar is text with a typmod
+# (types.md §15), so a bpchar compared with a varchar value is the bpchar × text comparison — the
+# bpchar side stripped, the varchar side not. PostgreSQL's varchar is its own type, and its operator
+# resolution picks bpchar = bpchar for that pair (varchar → bpchar is an implicit cast), so the
+# varchar side's trailing spaces are insignificant there.
+[[override]]
+file = "types/bpchar.test"
+sql = "SELECT 'a'::char(3) = 'a '::varchar, 'a'::char(3) = 'a'::varchar(3)"
+reason = "jed's varchar is text (types.md §15), so bpchar = varchar compares as text (only the bpchar side stripped): 'a'::char(3) = 'a '::varchar is false. PostgreSQL resolves bpchar = varchar to bpchar = bpchar and returns true. Documented in bpchar.md §5/§10."

@@ -539,6 +539,7 @@ alter_sequence_option ::= sequence_option | "RESTART" ("WITH"? signed_integer)?
  *   i16 | smallint | int2 | i32 | int | integer | int4 | i64 | bigint | int8
  *   f32 | real | float4 | f64 | "double precision" | float | float8
  *   text | varchar | "character varying" | string
+ *   bpchar | char | character | nchar | national char[acter]   (../design/bpchar.md §1)
  *   boolean | bool
  *   decimal | numeric | dec
  *   bytea
@@ -582,8 +583,14 @@ interval_second ::= "second" ("(" integer ")")?
  * literal, JSON RETURNING, a JSON_TABLE column, CREATE SEQUENCE … AS) reads type_word. A
  * precision typmod sits between "timestamp" and the zone words, PostgreSQL's
  * TIMESTAMP '(' Iconst ')' opt_timezone. ../design/grammar.md §14. */
-type_word      ::= "character" "varying" | "double" "precision"
+type_word      ::= char_word "varying"? | "double" "precision"
                  | "timestamp" time_zone_words | identifier
+/* The blank-padded character type (../design/bpchar.md §1). char_word is a sequence of BARE keywords
+ * (a quoted "char" / "character" is an ordinary identifier naming no type, 42704). Without
+ * "varying" it is `bpchar` with length 1 unless a "(" n ")" modifier follows; with "varying" it is
+ * varchar — text (../design/types.md §15). The identifier `bpchar` (quoted or not) is the unbounded
+ * type, `bpchar(n)` = char(n). */
+char_word      ::= "character" | "char" | "nchar" | "national" ("character" | "char")
 time_zone_words ::= ("with" | "without") "time" "zone"
 
 /* --- DML ----------------------------------------------------------------- */

@@ -1,0 +1,114 @@
+# bpchar under a loaded collation (spec/design/bpchar.md §4): a char(n) / bpchar column takes a
+# COLLATE clause like text, compares and sorts its values with the trailing spaces stripped under
+# that collation, and keys them by the collation's sort key of the stripped value — so 'a' and
+# 'a  ' are one key and the key order is the collation order. COLLATE on a bpchar expression works
+# too, and a bpchar[] column takes a collation.
+#
+# The vendored `unicode` collation is the CLDR-DUCET root: a < A < b < B. jed-specific (the
+# dev-root collation has no PostgreSQL oracle twin), cross-core-checked.
+# Format + the `requires` gate: ../../../design/conformance.md.
+# requires: dml.insert_on_conflict, dml.insert_on_conflict_decorations, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.unique, dml.insert, dml.insert_multi_row, query.select, query.order_by, query.where_eq, query.distinct, query.aggregates, expr.collate, ddl.collate_column, types.array, types.i32, types.text, types.bpchar
+
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE b (id i32 PRIMARY KEY, s char(3) COLLATE "unicode", u bpchar COLLATE "unicode")
+
+statement ok
+INSERT INTO b VALUES (1, 'b', 'b '), (2, 'A', 'A'), (3, 'a', 'a   '), (4, 'B', 'B')
+
+query I nosort
+SELECT id FROM b ORDER BY s, id
+----
+3
+2
+1
+4
+
+query I nosort
+SELECT id FROM b ORDER BY u DESC, id
+----
+4
+1
+2
+3
+
+query I nosort
+SELECT id FROM b WHERE s < 'b' ORDER BY id
+----
+2
+3
+
+query B nosort
+SELECT 'a'::char(3) COLLATE "unicode" < 'B'::char(3) COLLATE "unicode"
+----
+true
+
+query B nosort
+SELECT 'a'::char(3) < 'B'::char(3)
+----
+false
+
+query TT nosort
+SELECT concat(min(u), '|'), concat(max(s), '|') FROM b
+----
+a   |
+B  |
+
+query I nosort
+SELECT count(DISTINCT u) FROM b
+----
+4
+
+# a collated bpchar key: the stripped value's sort key, so 'a' and 'a  ' collide and the order is
+# the collation's
+statement ok
+CREATE TABLE k (s bpchar COLLATE "unicode" PRIMARY KEY)
+
+statement ok
+INSERT INTO k VALUES ('b'), ('A'), ('a  ')
+
+statement error 23505
+INSERT INTO k VALUES ('a')
+
+query T nosort
+SELECT concat(s, '|') FROM k ORDER BY s
+----
+a  |
+A|
+b|
+
+statement ok
+CREATE TABLE ki (id i32 PRIMARY KEY, s char(2) COLLATE "unicode" UNIQUE)
+
+statement ok
+INSERT INTO ki VALUES (1, 'B'), (2, 'a')
+
+statement error 23505
+INSERT INTO ki VALUES (3, 'a ')
+
+# an ON CONFLICT target's COLLATE decoration matches a bpchar key frozen under it (upsert.md §2)
+statement ok
+INSERT INTO ki VALUES (3, 'a ') ON CONFLICT (s COLLATE "unicode") DO UPDATE SET id = 20
+
+statement error 42P10
+INSERT INTO ki VALUES (4, 'a') ON CONFLICT (s COLLATE "C") DO NOTHING
+
+query I nosort
+SELECT id FROM ki ORDER BY s
+----
+20
+1
+
+# a bpchar[] column takes a collation, element-wise
+statement ok
+CREATE TABLE ba (id i32 PRIMARY KEY, v char(2)[] COLLATE "unicode")
+
+statement ok
+INSERT INTO ba VALUES (1, '{B}'), (2, '{a}')
+
+query I nosort
+SELECT id FROM ba ORDER BY v
+----
+2
+1

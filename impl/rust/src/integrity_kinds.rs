@@ -56,7 +56,7 @@ pub const INDEX_ENTRY_COUNT_MISMATCH: &str = "index_entry_count_mismatch";
 pub const INDEX_ENTRY_ERROR: &str = "index_entry_error";
 /// A NOT NULL column holds NULL. object is the table.
 pub const NOT_NULL_VIOLATION: &str = "not_null_violation";
-/// A value exceeds its column's typmod (varchar length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table.
+/// A value exceeds its column's typmod (varchar length, char(n) length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table.
 pub const TYPMOD_VIOLATION: &str = "typmod_violation";
 /// A row does not satisfy a CHECK constraint. object is the constraint.
 pub const CHECK_VIOLATION: &str = "check_violation";

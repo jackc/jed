@@ -308,7 +308,7 @@ collation is deterministic):
   filter also drops).
 
 Every argument above needs the conjunct to give one answer for every member of an equality class.
-Comparisons, null tests, LIKE over text, and every function and cast classified `traps = false` with
+Comparisons, null tests, LIKE over text (not over a `bpchar` subject, which reads the padding — [bpchar.md](bpchar.md) §7), and every function and cast classified `traps = false` with
 `preserves_equality = true` do: equal arguments give equal results. A cast classified
 `preserves_equality = false` does not: `decimal` and the floats have equal values that render
 differently (`1.5 = 1.50`, `-0 = 0`), so `x::text = '1.50'` can separate rows `DISTINCT`, a grouping,

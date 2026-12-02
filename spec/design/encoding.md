@@ -849,6 +849,25 @@ not its declaration position, so `ALTER TYPE … ADD VALUE` never changes an exi
 **Status — EXERCISED** (`format_version` 57). Vectors, including the `key_between` sort-key
 assignment table, are in [../encoding/enum.toml](../encoding/enum.toml).
 
+### 2.18 Bpchar — `bpchar-trimmed-terminated-escape`
+
+A `bpchar` value ([bpchar.md](bpchar.md)) keys by the **§2.4 text key of the value with its trailing
+U+0020 spaces stripped**:
+
+```
+body = text-terminated-escape(rtrim_spaces(value))
+```
+
+so `'a'` and `'a  '` are one key (a `UNIQUE` / `PRIMARY KEY` conflict, `23505`), and the B-tree order
+is the bpchar order — the stripped strings' order, which is not the padded bytes' order (`'a  '` keys
+before `'a\t'` although `a␠␠` > `a\t␠` bytewise). A column with a non-`C` collation keys by §2.12
+over the stripped value (sort key ‖ the stripped value's §2.4 trailer). The body is §2.4's, so it is
+prefix-free and composes as a nullable slot, an ordered slot, a key member, a composite field and an
+array element exactly as text does. The key does not recover the value's padding; the row always
+stores it (a bpchar key column is never elided — format.md *Elided key columns*).
+
+**Status — EXERCISED** (`format_version` 60). Vectors in [../encoding/bpchar.toml](../encoding/bpchar.toml).
+
 ## 3. Where this is used today
 
 The bare integer rule is exercised by every stored key. The on-disk **value codec**

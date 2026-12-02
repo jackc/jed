@@ -24,6 +24,13 @@ strategy = "max-rank"
 family = "text"
 strategy = "none"
 
+# bpchar (../design/bpchar.md) has a single type with no promotion tower (strategy = "none"):
+# two bpchar operands compare their values with trailing spaces stripped. Its CROSS-family
+# reconciliation with text is the `via = "promote-to-text"` comparable rule below.
+[[promotion]]
+family = "bpchar"
+strategy = "none"
+
 # boolean likewise has no promotion tower — one boolean type, so two boolean operands
 # need no reconciliation (strategy = "none"). Required so the catalog's referential
 # check sees a promotion rule for the boolean family (catalog.toml).
@@ -105,6 +112,29 @@ via = "promote"          # promote both to the common type, then compare as inte
 left_family = "text"
 right_family = "text"
 via = "none"
+
+# bpchar × bpchar (../design/bpchar.md §4): compare the two values with their trailing U+0020
+# spaces stripped, under the derived collation — so 'a'::char(3) = 'a     '::bpchar.
+[[comparable]]
+left_family = "bpchar"
+right_family = "bpchar"
+via = "none"
+
+# bpchar × text and text × bpchar (bpchar.md §5): the bpchar operand converts to text by the
+# implicit bpchar -> text cast (trailing spaces stripped), then both compare as text —
+# PostgreSQL's texteq for a bpchar against a text value. A bare string literal against a bpchar
+# never reaches this rule: it adapts to bpchar (the bpchar × bpchar rule). jed's varchar IS text,
+# so bpchar × varchar takes this rule too, where PostgreSQL compares as bpchar (a ledgered
+# divergence, bpchar.md §5).
+[[comparable]]
+left_family = "bpchar"
+right_family = "text"
+via = "promote-to-text"
+
+[[comparable]]
+left_family = "text"
+right_family = "bpchar"
+via = "promote-to-text"
 
 # boolean × boolean only. via = "none": both operands are already boolean, no
 # promotion; compare by value (false < true). A mixed pair (boolean × integer,
@@ -236,6 +266,14 @@ from = "f32"
 to = "f64"
 cost = 1
 
+# bpchar -> text (../design/bpchar.md §7): a bpchar argument to a text-only function is stripped
+# of its trailing spaces by the implicit cast, PostgreSQL's text(bpchar). A function with its own
+# bpchar row (length, octet_length, …) matches that row exactly instead.
+[[arg_coercion]]
+from = "bpchar"
+to = "text"
+cost = 3
+
 # an integer constant narrower than its i64 default, admitted only when its value fits
 [[arg_coercion]]
 from = "integer_literal"
@@ -296,6 +334,8 @@ integer = "numeric-ascending"
 # "text-terminated-escape") reproduces exactly this order in raw bytes, so stored
 # byte order == logical order, as for integers.
 text = "codepoint-ascending"
+# bpchar orders as text over the value with its trailing spaces stripped (bpchar.md §4).
+bpchar = "codepoint-ascending-trimmed"
 # boolean orders false < true — the `bool-byte` encoding (0x00 false < 0x01 true) is
 # this order in raw bytes. NULL sorts last in ascending order, as for every type
 # (null_ordering below). PostgreSQL orders booleans the same way (false < true).

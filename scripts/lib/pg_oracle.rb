@@ -58,7 +58,7 @@ class PgOracle
     "smallint" => "I", "integer" => "I", "bigint" => "I",
     "boolean" => "B", "numeric" => "D",
     "double precision" => "R", "real" => "R", # the float types' tolerant render tag (float.md §9)
-    "text" => "T", "character varying" => "T", "uuid" => "T", "bytea" => "T",
+    "text" => "T", "character varying" => "T", "character" => "T", "bpchar" => "T", "uuid" => "T", "bytea" => "T",
     "timestamp without time zone" => "T", "timestamp with time zone" => "T",
     "interval" => "T", "date" => "T",
     # Range types render as text (range_out). jed's i32range/i64range alias int4range/int8range, so

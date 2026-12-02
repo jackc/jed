@@ -884,7 +884,8 @@ to declare no `errors` and to be `immutable`. The classified functions are the t
 kernels cannot fail — `length`, `char_length`, `character_length`, `octet_length`, `bit_length`,
 `lower`, `upper`, `btrim`, `ltrim`, `rtrim`, `reverse`, `strpos`, `position`, `starts_with`, `ascii`,
 `initcap`, `md5` — all `preserves_equality = true` (text and bytea equality is byte identity, and
-equal ranges have equal bounds). The amplifiers (`replace`, `repeat`, the pads), the growth kernels,
+equal ranges have equal bounds) except `octet_length`, whose `bpchar` row counts the padding that
+`bpchar` equality ignores (`'a'::bpchar = 'a  '::bpchar`, [bpchar.md](bpchar.md) §7). The amplifiers (`replace`, `repeat`, the pads), the growth kernels,
 and everything that can raise stay unclassified.
 
 Casts carry the same two fields in [../types/casts.toml](../types/casts.toml), per `(from, to)` row:

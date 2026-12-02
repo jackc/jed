@@ -1,0 +1,36 @@
+# Order-preserving key-encoding vectors for `bpchar` -- method `bpchar-trimmed-terminated-escape`
+# (../design/encoding.md S2.18, ../design/bpchar.md S4). The key of a bpchar value is the `text`
+# key (S2.4 text-terminated-escape) of the value with its trailing U+0020 spaces STRIPPED, so
+# values that differ only in trailing spaces are one key, and the key order is the bpchar order
+# (the stripped strings' order), not the padded bytes' order. Verified by verify.rb (encode +
+# byte-exactness + order; a key is never decoded -- the row keeps the padded value).
+#
+# PURE ASCII, as text.toml: non-ASCII code points are \u escapes. Groups are in ascending logical
+# order; cases with EQUAL keys are adjacent and carry identical bytes.
+
+schema_version = 1
+
+# --- bare bpchar key body (the PRIMARY KEY form) -----------------------------
+[[bare]]
+type = "bpchar"
+cases = [
+  { value = "",          bytes = "0001" }, # empty: just the terminator
+  { value = "   ",       bytes = "0001" }, # all spaces strips to empty: the SAME key as ''
+  { value = "a",         bytes = "610001" },
+  { value = "a  ",       bytes = "610001" }, # char(3) 'a': padding stripped, equal to 'a'
+  { value = "a\u0009",   bytes = "61090001" }, # a TAB is not stripped; 'a' < 'a\t' though 'a  ' > 'a\t ' bytewise
+  { value = "a\u0009 ",  bytes = "61090001" },
+  { value = "a b",       bytes = "6120620001" }, # an interior space is kept
+  { value = "ab",        bytes = "61620001" },
+  { value = "é  ",  bytes = "c3a90001" }, # U+00E9, 2-byte UTF-8, padded
+]
+
+# --- nullable bpchar slot (the secondary-index / composite-member form) ------
+[[nullable]]
+type = "bpchar"
+cases = [
+  { value = "",    bytes = "000001" },
+  { value = "a  ", bytes = "00610001" },
+  { value = "b",   bytes = "00620001" },
+  { null = true,   bytes = "01" },        # NULL sorts last
+]

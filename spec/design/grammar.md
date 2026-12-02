@@ -338,6 +338,15 @@ after the type word (so `SELECT interval '1' day` is a qualified literal, not an
 PostgreSQL) and stay non-reserved everywhere else. This mirrors §6's standing split: the grammar stays small and
 permissive about *shape*, the type system enforces *meaning*.
 
+**The character-type keywords** ([bpchar.md](bpchar.md) §1). PostgreSQL's `CHARACTER`, `CHAR`,
+`NCHAR` and `NATIONAL CHAR[ACTER]` are keywords of the type grammar, recognized only as bare words:
+followed by `VARYING` they name `varchar` (text, [types.md](types.md) §15); otherwise `bpchar`, with
+length 1 when no `(n)` follows — so the parser, not the catalog, supplies the default length, and a
+quoted `"char"` stays an identifier naming no type (`42704`). The identifier `bpchar` is the unbounded
+type. These spellings work in every type position. The typed literal is the exception PostgreSQL's
+`ConstCharacter` makes: `character 'x'` with no length is the unbounded `bpchar`, while `char(3) 'x'`
+keeps its length.
+
 ## 7. Growth rule
 
 The grammar grows **one production at a time, spec-first**. When a feature lands it

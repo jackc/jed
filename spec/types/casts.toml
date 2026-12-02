@@ -699,3 +699,226 @@ to = "jsonpath"
 mode = "explicit"
 on_overflow = "trap"
 overflow_error = "42601"
+
+# --- bpchar (../design/bpchar.md §6) ----------------------------------------------------------------
+# bpchar <-> text: IMPLICIT both ways, as PostgreSQL. bpchar -> text strips the trailing U+0020
+# spaces (PostgreSQL text(bpchar) — rtrim1); text -> bpchar keeps the value, and a bpchar(n) target
+# then pads (assignment: 22001 past n unless the excess is spaces; explicit: cut) — the length
+# coercion, like a varchar(n) target (bpchar.md §3). A varchar target is text: bpchar -> varchar(n)
+# strips, then applies varchar(n). The typmod is what can trap 22001, so the resolver drops the
+# traps classification for a bounded target, as for numeric(p,s).
+[[cast]]
+from = "bpchar"
+to = "text"
+mode = "implicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "text"
+to = "bpchar"
+mode = "implicit"
+traps = false
+preserves_equality = true
+
+# Every scalar with an explicit scalar -> text cast has an EXPLICIT scalar -> bpchar cast: its text
+# rendering (the same text the -> text cast yields), then the explicit length coercion (pad / cut).
+# Oracle-checked (suites/types/bpchar.test): 1.5::char(5) = 1.5 followed by two spaces.
+
+[[cast]]
+from = "uuid"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "i16"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "i32"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "i64"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "decimal"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = false
+
+[[cast]]
+from = "f32"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = false
+
+[[cast]]
+from = "f64"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = false
+
+[[cast]]
+from = "boolean"
+to = "bpchar"
+mode = "explicit"
+traps = false
+preserves_equality = true
+
+[[cast]]
+from = "bytea"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "timestamp"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "timestamptz"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "date"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "interval"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "json"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "jsonb"
+to = "bpchar"
+mode = "explicit"
+
+[[cast]]
+from = "jsonpath"
+to = "bpchar"
+mode = "explicit"
+
+# Every runtime text -> T cast has an EXPLICIT bpchar -> T cast: T's text input over the PADDED
+# string — PostgreSQL's I/O conversion, which hands bpcharout's padded text to T's input function.
+# So '12'::char(5)::int is 12 (integer input skips trailing white space), 'ab'::char(4)::bytea is
+# \x61622020, and a uuid in a char(40) traps 22P02 (uuid input rejects the padding). The traps match
+# the text -> T row.
+
+[[cast]]
+from = "bpchar"
+to = "uuid"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22P02"
+
+[[cast]]
+from = "bpchar"
+to = "i16"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "i32"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "i64"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "decimal"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "f32"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "f64"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22003"
+
+[[cast]]
+from = "bpchar"
+to = "boolean"
+mode = "explicit"
+
+[[cast]]
+from = "bpchar"
+to = "date"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "bpchar"
+to = "timestamp"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "bpchar"
+to = "timestamptz"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "bpchar"
+to = "interval"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22008"
+
+[[cast]]
+from = "bpchar"
+to = "bytea"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "22P02"
+
+[[cast]]
+from = "bpchar"
+to = "jsonpath"
+mode = "explicit"
+on_overflow = "trap"
+overflow_error = "42601"

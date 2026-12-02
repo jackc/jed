@@ -496,8 +496,17 @@ end
 # Verify one variable-width terminated-escape fixture file (text.toml / bytea.toml): the same
 # three invariants as the fixed-width path, minus round-trip (a key is never decoded back to a
 # value). Returns the number of vectors checked.
-def check_terminated_file(filename)
+def check_terminated_file(filename, strip: false)
   data = TomlRB.load_file(File.join(__dir__, filename))
+  # bpchar.toml (encoding.md §2.18): the key is the text key of the value with its trailing U+0020
+  # spaces stripped.
+  if strip
+    data.each_value do |groups|
+      next unless groups.is_a?(Array)
+
+      groups.each { |g| g["cases"].each { |c| c["value"] = c["value"].sub(/ +\z/, "") if c.key?("value") } }
+    end
+  end
   checked = 0
 
   (data["bare"] || []).each do |group|
@@ -509,7 +518,7 @@ def check_terminated_file(filename)
       rows << [terminated_label(c), [want].pack("H*").b]
       checked += 1
     end
-    check_order("bare #{group['type']}", rows)
+    check_order("bare #{group['type']}", rows, allow_equal: strip)
   end
 
   (data["nullable"] || []).each do |group|
@@ -521,7 +530,7 @@ def check_terminated_file(filename)
       rows << [terminated_label(c), [want].pack("H*").b]
       checked += 1
     end
-    check_order("nullable #{group['type']}", rows)
+    check_order("nullable #{group['type']}", rows, allow_equal: strip)
   end
 
   (data["descending"] || []).each do |group|
@@ -547,9 +556,9 @@ def fail!(msg)
 end
 
 # rows: array of [human_label, bytes] in listed order; must be strictly increasing.
-def check_order(label, rows)
+def check_order(label, rows, allow_equal: false)
   rows.each_cons(2) do |(ph, pb), (h, b)|
-    next if pb < b
+    next if pb < b || (allow_equal && pb == b)
 
     fail!("#{label}: order not strictly increasing at #{ph.inspect} -> #{h.inspect} " \
           "(#{hex(pb)} !< #{hex(b)})")
@@ -1018,6 +1027,8 @@ def main
   # their values are not fixed-WIDTH, so they take the dedicated terminated-escape path.
   checked += check_terminated_file("text.toml")
   checked += check_terminated_file("bytea.toml")
+  # bpchar (§2.18): the text rule over the value with its trailing spaces stripped.
+  checked += check_terminated_file("bpchar.toml", strip: true)
 
   # Decimal: the variable-width decimal-order-preserving rule (§2.5) — its own file, its own
   # value→bytes derivation (mantissa pairs + i32 exponent), not the WIDTH/terminated paths.

@@ -4242,7 +4242,7 @@ result         = "i32"
 null           = "propagates"
 errors         = []
 traps          = false
-preserves_equality = true
+preserves_equality = false
 
 # octet_length(bytea) → int — the number of bytes (string-functions.md §4).
 [[operator]]
@@ -4256,7 +4256,67 @@ result         = "i32"
 null           = "propagates"
 errors         = []
 traps          = false
+preserves_equality = false
+
+# The bpchar rows (../design/bpchar.md §7) — PostgreSQL's own bpchar overloads. length /
+# char_length / character_length (bpcharlen) count the code points of the value with its trailing
+# spaces STRIPPED: length('ab'::char(5)) = 2. octet_length (bpcharoctetlen) counts the bytes of the
+# PADDED value: octet_length('a'::char(3)) = 3 — so octet_length separates equal bpchar values
+# ('a'::bpchar = 'a  '::bpchar), and every octet_length row is preserves_equality = false (the field
+# is name-level, functions.md §15). Every other string function takes text, so a bpchar
+# argument reaches its text row through the bpchar -> text argument coercion (compare.toml), stripped.
+
+[[operator]]
+volatility     = "immutable"
+name           = "length"
+kind           = "function"
+arity          = 1
+arg_families   = ["bpchar"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+errors         = []
+traps          = false
 preserves_equality = true
+
+[[operator]]
+volatility     = "immutable"
+name           = "char_length"
+kind           = "function"
+arity          = 1
+arg_families   = ["bpchar"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+errors         = []
+traps          = false
+preserves_equality = true
+
+[[operator]]
+volatility     = "immutable"
+name           = "character_length"
+kind           = "function"
+arity          = 1
+arg_families   = ["bpchar"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+errors         = []
+traps          = false
+preserves_equality = true
+
+[[operator]]
+volatility     = "immutable"
+name           = "octet_length"
+kind           = "function"
+arity          = 1
+arg_families   = ["bpchar"]
+arg_resolution = "none"
+result         = "i32"
+null           = "propagates"
+errors         = []
+traps          = false
+preserves_equality = false
 
 # bit_length(text) → int — the number of BITS in the UTF-8 encoding = octet_length × 8.
 # bit_length('héllo') = 48.
