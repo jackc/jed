@@ -1600,6 +1600,7 @@ impl Engine {
                 ResolvedType::Bool | ResolvedType::Null => {}
                 ResolvedType::Int(_)
                 | ResolvedType::Text
+                | ResolvedType::Bpchar
                 | ResolvedType::Decimal
                 | ResolvedType::Bytea
                 | ResolvedType::Uuid

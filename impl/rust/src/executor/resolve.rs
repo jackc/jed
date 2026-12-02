@@ -352,7 +352,7 @@ fn resolve_comparison(
             (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
                 (widen_float_to_f64(rl, &lt), widen_float_to_f64(rr, &rt))
             }
-            _ => (rl, rr),
+            _ => promote_bpchar_text(rl, &lt, rr, &rt),
         };
         let cop = match op {
             BinaryOp::Eq => CmpOp::Eq,
@@ -748,7 +748,7 @@ pub(crate) fn resolve_json_has_key(
     let rarg = match kind {
         HasKeyKind::One => {
             // `?` takes a single text key.
-            let (r, t) = resolve(scope, rhs, Some(ScalarType::Text), agg, params)?;
+            let (r, t) = text_operand(resolve(scope, rhs, Some(ScalarType::Text), agg, params)?);
             match t {
                 ResolvedType::Text | ResolvedType::Null => r,
                 _ => {
@@ -885,7 +885,12 @@ fn resolve_text_concat(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    let text_like = |t: &ResolvedType| matches!(t, ResolvedType::Text | ResolvedType::Null);
+    let text_like = |t: &ResolvedType| {
+        matches!(
+            t,
+            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Null
+        )
+    };
     if !text_like(&l.ty) && !text_like(&r.ty) {
         return Err(EngineError::new(
             SqlState::UndefinedFunction,
@@ -1056,7 +1061,7 @@ pub(crate) fn resolve_jsonb_set_insert(
     if lax {
         let treatment = match &slots[4] {
             Some(e) => {
-                let (t, tt) = resolve(scope, e, Some(ScalarType::Text), agg, params)?;
+                let (t, tt) = text_operand(resolve(scope, e, Some(ScalarType::Text), agg, params)?);
                 if !matches!(tt, ResolvedType::Text | ResolvedType::Null) {
                     return Err(no_func_overload(name));
                 }
@@ -2149,7 +2154,18 @@ pub(crate) fn resolve_text_operand_pair(
     let lhs_param = matches!(lhs, Expr::Param(_, _));
     let rhs_param = matches!(rhs, Expr::Param(_, _));
     if !lhs_param && !rhs_param {
-        return resolve_operand_pair(scope, lhs, rhs, agg, params);
+        let (rl, lt, rr, rt) = resolve_operand_pair(scope, lhs, rhs, agg, params)?;
+        // A string literal beside a bpchar operand stays text: the pattern of a bpchar LIKE /
+        // regex is text, PostgreSQL's bpcharlike(bpchar, text) (bpchar.md §7).
+        let as_text = |e: &Expr, node: RExpr, t: ResolvedType| match e {
+            Expr::Literal(Literal::Text(s), _) if t == ResolvedType::Bpchar => {
+                (RExpr::ConstText(s.clone()), ResolvedType::Text)
+            }
+            _ => (node, t),
+        };
+        let (rl, lt) = as_text(lhs, rl, lt);
+        let (rr, rt) = as_text(rhs, rr, rt);
+        return Ok((rl, lt, rr, rt));
     }
     let text = Some(ScalarType::Text);
     let (rl, lt) = resolve(scope, lhs, if lhs_param { text } else { None }, agg, params)?;
@@ -2181,6 +2197,8 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Bytea => Some(ScalarType::Bytea),
         ResolvedType::Uuid => Some(ScalarType::Uuid),
         ResolvedType::Text => Some(ScalarType::Text),
+        // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
+        ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
         // A json/jsonb sibling offers its type so a string literal parses as that type.
@@ -2332,6 +2350,7 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         // is routed before this) — int/decimal × float is a 42804, the strict island (float.md §6).
         ResolvedType::Bool
         | ResolvedType::Text
+        | ResolvedType::Bpchar
         | ResolvedType::Bytea
         | ResolvedType::Uuid
         | ResolvedType::Timestamp
@@ -2477,6 +2496,14 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (Date, _) | (_, Date) => Err(type_error(
             "cannot compare a date value with a value of a different type",
         )),
+        // bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side
+        // promoted to text — compare.toml `promote-to-text`, bpchar.md §5), or a bare NULL. Any
+        // other family is a 42804.
+        (ResolvedType::Bpchar, ResolvedType::Bpchar | Text | Null)
+        | (Text | Null, ResolvedType::Bpchar) => Ok(()),
+        (ResolvedType::Bpchar, _) | (_, ResolvedType::Bpchar) => Err(type_error(
+            "cannot compare a bpchar value with a value of a different type",
+        )),
         // Boolean compares only with boolean (or NULL); boolean with a number/text/bytea is a mismatch.
         (Bool, Int(_))
         | (Int(_), Bool)
@@ -2518,6 +2545,72 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         // bytea/bytea, uuid/uuid) and any pairing with a bare NULL literal are comparable.
         _ => Ok(()),
     }
+}
+
+/// A `bpchar × text` comparison compares as text (spec/design/bpchar.md §5, compare.toml
+/// `promote-to-text`): the bpchar operand takes the implicit bpchar → text cast, which strips its
+/// trailing spaces. Any other pair is returned unchanged.
+pub(crate) fn promote_bpchar_text(
+    rl: RExpr,
+    lt: &ResolvedType,
+    rr: RExpr,
+    rt: &ResolvedType,
+) -> (RExpr, RExpr) {
+    let to_text = |e: RExpr| RExpr::Cast {
+        inner: Box::new(e),
+        target: ScalarType::Text,
+        typmod: None,
+        varchar_len: None,
+        trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
+        temporal: None,
+    };
+    match (lt, rt) {
+        (ResolvedType::Bpchar, ResolvedType::Text) => (to_text(rl), rr),
+        (ResolvedType::Text, ResolvedType::Bpchar) => (rl, to_text(rr)),
+        _ => (rl, rr),
+    }
+}
+
+/// The implicit bpchar → text cast over a resolved bpchar operand (bpchar.md §6): a text-only
+/// operator or function reads the value with its trailing spaces stripped.
+pub(crate) fn bpchar_to_text(e: RExpr) -> RExpr {
+    RExpr::Cast {
+        inner: Box::new(e),
+        target: ScalarType::Text,
+        typmod: None,
+        varchar_len: None,
+        trap: cast_trap_class(&ResolvedType::Bpchar, ScalarType::Text, None),
+        temporal: None,
+    }
+}
+
+/// A resolved operand of a text-only operator or function as text: a bpchar operand through
+/// [`bpchar_to_text`], anything else unchanged.
+pub(crate) fn text_operand((e, t): (RExpr, ResolvedType)) -> (RExpr, ResolvedType) {
+    if t == ResolvedType::Bpchar {
+        (bpchar_to_text(e), ResolvedType::Text)
+    } else {
+        (e, t)
+    }
+}
+
+/// The subject of LIKE / ILIKE / SIMILAR TO / a regex match over a bpchar value (bpchar.md §7): the
+/// PADDED value is matched, so the node passes it through an identity bpchar cast classified as
+/// lossy — the match can separate equal bpchar values ('a' = 'a  '), so the planner must not push
+/// the predicate into a body that matches rows (planner.md §3.2). Any other subject is unchanged.
+pub(crate) fn match_subject((e, t): (RExpr, ResolvedType)) -> (RExpr, ResolvedType) {
+    if t != ResolvedType::Bpchar {
+        return (e, t);
+    }
+    let node = RExpr::Cast {
+        inner: Box::new(e),
+        target: ScalarType::Bpchar,
+        typmod: None,
+        varchar_len: None,
+        trap: TrapClass::NoneLossy,
+        temporal: None,
+    };
+    (node, ResolvedType::Text)
 }
 
 /// The `ScalarType` of an integer-typed resolved expression, or `None` for a NULL

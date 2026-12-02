@@ -95,11 +95,38 @@ pub(crate) fn store_value(
                 )))
             }
         }
+        // A bpchar value (spec/design/bpchar.md §3/§6): into a bpchar column it takes the char(n)
+        // assignment rule; into a text / varchar column it is stripped (the implicit bpchar → text
+        // cast), then the varchar rule applies. Any other column is 42804.
+        Value::Bpchar(s) => {
+            if col_ty.is_bpchar() {
+                Ok(Value::Bpchar(coerce_bpchar_store(
+                    s,
+                    varchar_len,
+                    col_name,
+                )?))
+            } else if col_ty.is_text() {
+                let s = crate::value::bpchar_trim(&s).to_string();
+                Ok(Value::Text(coerce_varchar_store(s, varchar_len, col_name)?))
+            } else {
+                Err(type_error(format!(
+                    "cannot store a bpchar value in {} column {col_name}",
+                    col_ty.canonical_name()
+                )))
+            }
+        }
         Value::Text(s) => {
             if col_ty.is_text() {
                 // A `varchar(n)` column enforces its length on store (assignment semantics):
                 // over-length traps 22001, unless the excess is all spaces (truncate) — §15.
                 Ok(Value::Text(coerce_varchar_store(s, varchar_len, col_name)?))
+            } else if col_ty.is_bpchar() {
+                // text → bpchar keeps the value; a char(n) column pads it (bpchar.md §3).
+                Ok(Value::Bpchar(coerce_bpchar_store(
+                    s,
+                    varchar_len,
+                    col_name,
+                )?))
             } else if col_ty.is_bytea() {
                 // A string literal adapts to a bytea column, decoding its hex or escape
                 // input form (types.md §6/§13); malformed input traps 22P02.
@@ -556,6 +583,11 @@ pub(crate) fn cast_array_typmod(v: Value, tm: Typmod) -> Result<Value> {
                 Some(n) => Value::Text(truncate_to_chars(&s, n as usize)),
                 None => Value::Text(s),
             },
+            // A char(n) element pads or cuts to n (bpchar.md §3, explicit rule).
+            Value::Bpchar(s) => match tm.varchar_len {
+                Some(n) => Value::Bpchar(bpchar_cast_to_len(&s, n as usize)),
+                None => Value::Bpchar(s),
+            },
             Value::Timestamp(m) => Value::Timestamp(adjust_timestamp_typmod(m, tm.temporal)?),
             Value::Timestamptz(m) => Value::Timestamptz(adjust_timestamp_typmod(m, tm.temporal)?),
             Value::Interval(iv) => Value::Interval(adjust_interval_typmod(iv, tm.temporal)?),
@@ -576,6 +608,50 @@ pub(crate) fn truncate_to_chars(s: &str, n: usize) -> String {
     match s.char_indices().nth(n) {
         Some((byte_idx, _)) => s[..byte_idx].to_string(),
         None => s.to_string(),
+    }
+}
+
+/// Pad or cut a bpchar value to exactly `n` code points — the explicit `::char(n)` cast rule
+/// (spec/design/bpchar.md §3): a shorter value gains trailing spaces, a longer one is cut.
+pub(crate) fn bpchar_cast_to_len(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((byte_idx, _)) => s[..byte_idx].to_string(),
+        None => pad_to_chars(s, n),
+    }
+}
+
+/// `s` followed by spaces up to `n` code points (unchanged when it already has `n` or more).
+fn pad_to_chars(s: &str, n: usize) -> String {
+    let len = s.chars().count();
+    if len >= n {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + (n - len));
+    out.push_str(s);
+    out.extend(std::iter::repeat_n(' ', n - len));
+    out
+}
+
+/// Coerce a value into a `char(n)` column/field for STORAGE — the assignment rule (bpchar.md §3):
+/// shorter than `n` pads with spaces; longer traps `22001` unless every excess code point is a
+/// space, then it is cut to `n`. `None` (an unbounded `bpchar`) stores the value unchanged.
+pub(crate) fn coerce_bpchar_store(s: String, len: Option<u32>, col_name: &str) -> Result<String> {
+    let Some(n) = len else {
+        return Ok(s);
+    };
+    let n = n as usize;
+    let Some((cut, _)) = s.char_indices().nth(n) else {
+        return Ok(pad_to_chars(&s, n));
+    };
+    if s[cut..].chars().all(|c| c == ' ') {
+        Ok(s[..cut].to_string())
+    } else {
+        Err(EngineError::new(
+            SqlState::StringDataRightTruncation,
+            format!("value too long for type character({n}) in column {col_name}"),
+        )
+        .with_data_type(format!("bpchar({n})"))
+        .with_column(col_name))
     }
 }
 
@@ -829,8 +905,16 @@ pub(crate) fn cast_array_element(
     env: &EvalEnv,
     m: &mut Meter,
 ) -> Result<Value> {
+    // A bpchar element (bpchar.md §6): to text strips, to bpchar keeps, to any other type reads
+    // its padded string.
+    let v = match v {
+        Value::Bpchar(s) if target.is_text() => Value::Text(crate::value::bpchar_trim(&s).into()),
+        Value::Bpchar(s) if !target.is_bpchar() => Value::Text(s),
+        v => v,
+    };
     match v {
         v if target.is_text() => Ok(Value::Text(scalar_to_text(v, env, m)?)),
+        v if target.is_bpchar() => Ok(Value::Bpchar(scalar_to_text(v, env, m)?)),
         Value::Int(n) => {
             if target.is_bool() {
                 Ok(Value::Bool(n != 0))
@@ -898,7 +982,7 @@ pub(crate) fn cast_array_element(
 pub(crate) fn scalar_to_text(v: Value, env: &EvalEnv, m: &mut Meter) -> Result<String> {
     use crate::timestamp::{NEG_INFINITY, POS_INFINITY};
     match v {
-        Value::Text(s) | Value::Json(s) | Value::JsonPath(s) => Ok(s),
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) | Value::JsonPath(s) => Ok(s),
         Value::Timestamptz(mc) => {
             if mc != NEG_INFINITY && mc != POS_INFINITY {
                 m.charge(COSTS.timezone);
@@ -920,8 +1004,8 @@ pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
     if numeric(from) && numeric(to) {
         return true; // numeric ↔ numeric (int/decimal/float in any combination)
     }
-    if from.is_text() && (numeric(to) || to.is_bool() || to.is_uuid()) {
-        return true; // text → numeric / boolean / uuid (the runtime text + uuid cast slices)
+    if from.is_text_like() && (numeric(to) || to.is_bool() || to.is_uuid()) {
+        return true; // text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
     }
     if from.is_bool() && to == ScalarType::Int32 {
         return true; // boolean → i32 (the boolean cast slice — i32 only)
@@ -929,8 +1013,9 @@ pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
     if from == ScalarType::Int32 && to.is_bool() {
         return true; // i32 → boolean
     }
-    if to.is_text() {
-        return true; // any scalar → text (each type's output form — the scalar text cast)
+    if to.is_text_like() {
+        // any scalar → text / bpchar (each type's output form — the scalar text cast; bpchar.md §6)
+        return true;
     }
     if from.is_uuid() && to.is_bytea() {
         return true; // uuid → bytea (the uuid cast slice)
@@ -1054,6 +1139,7 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstInt(n) => Value::Int(*n),
         RExpr::ConstBool(b) => Value::Bool(*b),
         RExpr::ConstText(s) => Value::Text(s.clone()),
+        RExpr::ConstBpchar(s) => Value::Bpchar(s.clone()),
         RExpr::ConstDecimal(d) => Value::Decimal(d.clone()),
         RExpr::ConstFloat32(f) => Value::Float32(*f),
         RExpr::ConstFloat64(f) => Value::Float64(*f),

@@ -322,6 +322,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
@@ -525,6 +526,7 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Float(_) => Some("float"),
         ResolvedType::Bool => Some("boolean"),
         ResolvedType::Text => Some("text"),
+        ResolvedType::Bpchar => Some("bpchar"),
         ResolvedType::Bytea => Some("bytea"),
         ResolvedType::Uuid => Some("uuid"),
         ResolvedType::Timestamp => Some("timestamp"),
@@ -899,6 +901,7 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Decimal => ScalarType::Decimal,
         ResolvedType::Bool => ScalarType::Bool,
         ResolvedType::Text => ScalarType::Text,
+        ResolvedType::Bpchar => ScalarType::Bpchar,
         ResolvedType::Bytea => ScalarType::Bytea,
         ResolvedType::Uuid => ScalarType::Uuid,
         ResolvedType::Timestamp => ScalarType::Timestamp,
@@ -1148,6 +1151,7 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
         ResolvedType::Text => Some(ScalarType::Text),
+        ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Bytea => Some(ScalarType::Bytea),
         ResolvedType::Uuid => Some(ScalarType::Uuid),
@@ -1212,6 +1216,12 @@ pub(crate) fn resolve_array_func(
                 re_resolve(scope, a, Some(s), first, agg, params)?
             }
             _ => first.into_pair(),
+        };
+        // A text slot reads a bpchar argument stripped (bpchar.md §7).
+        let (r, t) = if *slot == "text" {
+            text_operand((r, t))
+        } else {
+            (r, t)
         };
         rargs.push(r);
         tys.push(t);
@@ -1320,7 +1330,13 @@ pub(crate) fn resolve_lower_upper(
     if args.len() != 1 {
         return Err(no_func_overload(name));
     }
-    let (r, t) = resolve(scope, &args[0], Some(ScalarType::Text), agg, params)?;
+    let (r, t) = text_operand(resolve(
+        scope,
+        &args[0],
+        Some(ScalarType::Text),
+        agg,
+        params,
+    )?);
     match t {
         ResolvedType::Text | ResolvedType::Null => Ok((
             RExpr::Casing {
@@ -1356,7 +1372,13 @@ pub(crate) fn resolve_timezone(
     }
     // args[0] = zone (text), args[1] = value (timestamp/timestamptz). The AT TIME ZONE desugar puts
     // the zone first, matching PostgreSQL's `timezone(text, timestamptz)` signature.
-    let (zone_r, zone_t) = resolve(scope, &args[0], Some(ScalarType::Text), agg, params)?;
+    let (zone_r, zone_t) = text_operand(resolve(
+        scope,
+        &args[0],
+        Some(ScalarType::Text),
+        agg,
+        params,
+    )?);
     let (value_r, value_t) = resolve(scope, &args[1], None, agg, params)?;
     // A non-text zone, or a non-timestamp value, is `42883` — PG resolves AT TIME ZONE via function
     // overload (`timezone(text, timestamptz)` / `timezone(text, timestamp)`), so any other arg pair
@@ -1394,7 +1416,13 @@ pub(crate) fn resolve_date_trunc(
     if args.len() != 2 && args.len() != 3 {
         return Err(no_func_overload("date_trunc"));
     }
-    let (unit_r, unit_t) = resolve(scope, &args[0], Some(ScalarType::Text), agg, params)?;
+    let (unit_r, unit_t) = text_operand(resolve(
+        scope,
+        &args[0],
+        Some(ScalarType::Text),
+        agg,
+        params,
+    )?);
     let (value_r, value_t) = resolve(scope, &args[1], None, agg, params)?;
     if !matches!(unit_t, ResolvedType::Text | ResolvedType::Null) {
         return Err(no_func_overload("date_trunc"));
@@ -1409,7 +1437,13 @@ pub(crate) fn resolve_date_trunc(
         if !matches!(result, ResolvedType::Timestamptz) {
             return Err(no_func_overload("date_trunc"));
         }
-        let (zone_r, zone_t) = resolve(scope, &args[2], Some(ScalarType::Text), agg, params)?;
+        let (zone_r, zone_t) = text_operand(resolve(
+            scope,
+            &args[2],
+            Some(ScalarType::Text),
+            agg,
+            params,
+        )?);
         if !matches!(zone_t, ResolvedType::Text | ResolvedType::Null) {
             return Err(no_func_overload("date_trunc"));
         }
@@ -1566,6 +1600,17 @@ pub(crate) fn resolve_agg_args(
     }
     let literals = bare_string_literals(args);
     let mut desc = select_aggregate_overload(name, &tys, None)?;
+    // No overload takes a bpchar argument as written: read each through the implicit bpchar → text
+    // cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
+    if desc.is_none() && tys.contains(&ResolvedType::Bpchar) {
+        for (r, t) in rargs.iter_mut().zip(tys.iter_mut()) {
+            if *t == ResolvedType::Bpchar {
+                *r = bpchar_to_text(std::mem::replace(r, RExpr::ConstNull));
+                *t = ResolvedType::Text;
+            }
+        }
+        desc = select_aggregate_overload(name, &tys, None)?;
+    }
     if desc.is_none() && literals.is_some() {
         desc = select_aggregate_overload(name, &tys, literals.as_deref())?;
     }

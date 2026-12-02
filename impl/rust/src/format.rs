@@ -186,7 +186,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // bit is corruption on every page type.
 // v57: enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is
 // persisted, and the enum value body `sort_key_len u8 ‖ sort key` (spec/design/enum.md §4).
-pub(crate) const FORMAT_VERSION: u16 = 59;
+// v60: `bpchar` — type code 23 wherever a type is persisted, with text's `u32` typmod slot and every
+// text byte rule (spec/design/bpchar.md §8).
+pub(crate) const FORMAT_VERSION: u16 = 60;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -586,6 +588,8 @@ pub(crate) fn type_code_for_scalar(ty: ScalarType) -> u8 {
         // `jsonpath` reserves type code 20, but is literal-only this slice (no storable column), so
         // this code is never written to disk yet — a storable jsonpath column is a P1a follow-on.
         ScalarType::JsonPath => 20,
+        // `bpchar` (spec/design/bpchar.md §8, format v60): a text-shaped body and typmod slot.
+        ScalarType::Bpchar => 23,
     }
 }
 
@@ -604,7 +608,7 @@ fn push_scalar_typmod(out: &mut Vec<u8>, s: ScalarType, tm: TypmodParts) {
         out.extend_from_slice(&p.to_be_bytes());
         out.extend_from_slice(&sc.to_be_bytes());
     }
-    if s.is_text() {
+    if s.is_text_like() {
         out.extend_from_slice(&vlen.unwrap_or(0).to_be_bytes());
     }
     push_temporal_typmod(out, s, temporal);
@@ -617,7 +621,7 @@ fn read_scalar_typmod(buf: &[u8], pos: &mut usize, s: ScalarType) -> Result<Typm
     } else {
         None
     };
-    let vlen = if s.is_text() {
+    let vlen = if s.is_text_like() {
         let n = read_u32(buf, pos)?;
         (n != 0).then_some(n)
     } else {
@@ -755,6 +759,7 @@ fn scalar_for_type_code(code: u8) -> Option<ScalarType> {
         19 => Some(ScalarType::Jsonb),
         // `jsonpath` reserves code 20 (non-storable this slice, so never actually decoded off disk).
         20 => Some(ScalarType::JsonPath),
+        23 => Some(ScalarType::Bpchar),
         _ => None,
     }
 }
@@ -1260,7 +1265,7 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         // A date stores its i32 day count via the same fixed-width (4-byte) order-preserving
         // codec as i32 (the sentinels are ordinary extreme values; spec/design/date.md).
         Value::Date(d) => encode_nullable(ty, Some(*d as i64)),
-        Value::Text(s) => {
+        Value::Text(s) | Value::Bpchar(s) => {
             let bytes = s.as_bytes();
             let mut out = Vec::with_capacity(3 + bytes.len());
             out.push(0x00); // present
@@ -1380,7 +1385,7 @@ fn is_spillable(ty: &ColType) -> bool {
         // json/jsonb are variable-length document bodies that ride the same overflow + LZ4 path
         // as text/bytea when a record exceeds RECORD_MAX (spec/design/json.md §2/§4).
         ColType::Scalar(s) => {
-            s.is_text() || s.is_bytea() || s.is_decimal() || s.is_json() || s.is_jsonb()
+            s.is_text_like() || s.is_bytea() || s.is_decimal() || s.is_json() || s.is_jsonb()
         }
         // A fixed-width decimal slot never leaves its leaf (format.md v51).
         ColType::FixedDecimal { .. } => false,
@@ -1445,6 +1450,7 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
             // jsonpath is not storable as a column (type code 20 is reserved — a value reaching
             // the codec panics there); classed variable defensively.
             ScalarType::Text
+            | ScalarType::Bpchar
             | ScalarType::Decimal
             | ScalarType::Bytea
             | ScalarType::Json
@@ -1524,7 +1530,9 @@ fn value_facts(ty: &ColType, v: &Value) -> (usize, usize) {
         }
         // A leaf stores an inline text / bytea / json value as a tag and its bytes (format.md
         // "Leaf node"); the payload is the bytes: no encoding is needed to size them.
-        Value::Text(s) | Value::Json(s) if string_payload(ty) => (1 + s.len(), s.len()),
+        Value::Text(s) | Value::Bpchar(s) | Value::Json(s) if string_payload(ty) => {
+            (1 + s.len(), s.len())
+        }
         Value::Bytea(b) if string_payload(ty) => (1 + b.len(), b.len()),
         v => {
             let inline = encode_value(ty, v).len();
@@ -1957,7 +1965,7 @@ pub(crate) fn record_compress_units(
 /// decimal body (`flags | scale | ndigits | groups`) for `decimal`. Only spillable types reach here.
 fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
     match (ty, v) {
-        (ColType::Scalar(_), Value::Text(s)) => s.as_bytes().to_vec(),
+        (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s)) => s.as_bytes().to_vec(),
         (ColType::Scalar(_), Value::Bytea(b)) => b.clone(),
         // json's payload is the verbatim UTF-8 (no length prefix — the chain tracks its own length,
         // exactly like text); jsonb's payload is the tagged-node tree body (spec/design/json.md §4/§2).
@@ -1987,7 +1995,9 @@ fn value_payload(ty: &ColType, v: &Value) -> Vec<u8> {
 /// `json` body — and built otherwise, so a large string is read in place rather than copied.
 fn payload_bytes<'v>(ty: &ColType, v: &'v Value) -> Cow<'v, [u8]> {
     match (ty, v) {
-        (ColType::Scalar(_), Value::Text(s) | Value::Json(s)) => Cow::Borrowed(s.as_bytes()),
+        (ColType::Scalar(_), Value::Text(s) | Value::Bpchar(s) | Value::Json(s)) => {
+            Cow::Borrowed(s.as_bytes())
+        }
         (ColType::Scalar(_), Value::Bytea(b)) => Cow::Borrowed(b),
         _ => Cow::Owned(value_payload(ty, v)),
     }
@@ -2001,6 +2011,10 @@ fn value_from_payload(ty: &ColType, payload: Vec<u8>) -> Result<Value> {
         ColType::Scalar(s) if s.is_text() => {
             let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 text value"))?;
             Ok(Value::Text(str))
+        }
+        ColType::Scalar(s) if s.is_bpchar() => {
+            let str = String::from_utf8(payload).map_err(|_| corrupt("non-UTF-8 text value"))?;
+            Ok(Value::Bpchar(str))
         }
         ColType::Scalar(s) if s.is_bytea() => Ok(Value::Bytea(payload)),
         ColType::Scalar(s) if s.is_json() => {
@@ -5673,7 +5687,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                 }
                 // A text column appends its `varchar(n)` max length — only for type_code 4 (v22).
                 // `0` = unbounded, so a plain `text` column carries `0`. spec/design/types.md §15.
-                if s.is_text() {
+                if s.is_text_like() {
                     out.extend_from_slice(&col.varchar_len.unwrap_or(0).to_be_bytes());
                 }
                 // A timestamp / timestamptz / interval column appends its precision / qualifier
@@ -7813,7 +7827,7 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
                 out.extend_from_slice(&sc.to_be_bytes());
             }
             // A text field appends its `varchar(n)` max length (v22); `0` = unbounded — §15.
-            if s.is_text() {
+            if s.is_text_like() {
                 out.extend_from_slice(&f.varchar_len.unwrap_or(0).to_be_bytes());
             }
             // A timestamp / timestamptz / interval field appends its typmod (v43).
@@ -7891,7 +7905,7 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
                 decimal = read_decimal_typmod(buf, pos)?;
             }
             // A text field carries its `varchar(n)` max length (v22); `0` = unbounded — §15.
-            if s.is_text() {
+            if s.is_text_like() {
                 let n = read_u32(buf, pos)?;
                 varchar_len = if n == 0 { None } else { Some(n) };
             }
@@ -8616,7 +8630,7 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
                     out.extend_from_slice(&p.to_be_bytes());
                     out.extend_from_slice(&sc.to_be_bytes());
                 }
-                if s.is_text() {
+                if s.is_text_like() {
                     out.extend_from_slice(&d.varchar_len.unwrap_or(0).to_be_bytes());
                 }
                 push_temporal_typmod(&mut out, *s, d.temporal);
@@ -8706,7 +8720,7 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
             if s.is_decimal() {
                 decimal = read_decimal_typmod(buf, pos)?;
             }
-            if s.is_text() {
+            if s.is_text_like() {
                 let n = read_u32(buf, pos)?;
                 varchar_len = (n != 0).then_some(n);
             }
@@ -9016,7 +9030,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             // element descriptor; the bit on any other element type is corrupt (array.md §3). An
             // array of a domain is checked when the loader erases it (domain.md §7).
             let collation = if flags & 0b100_0000 != 0 {
-                if elem_domain.is_none() && !elem.is_text() {
+                if elem_domain.is_none() && !elem.is_text_like() {
                     return Err(corrupt("has_collation set on a non-text array column"));
                 }
                 Some(read_string(buf, pos)?)
@@ -9114,7 +9128,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             None
         };
         // A text column carries its `varchar(n)` max length (v22); 0 = unbounded (types.md §15).
-        let varchar_len = if ty.is_text() {
+        let varchar_len = if ty.is_text_like() {
             let n = read_u32(buf, pos)?;
             if n == 0 { None } else { Some(n) }
         } else {
@@ -9769,7 +9783,7 @@ fn read_inline_scalar(
         // `jsonpath` reserves a type code but has no value codec; a catalog naming it for a column,
         // field, or element is corrupt.
         ScalarType::JsonPath => Err(corrupt("a stored body holds a jsonpath value")),
-        ScalarType::Text => {
+        ScalarType::Text | ScalarType::Bpchar => {
             let len = read_u16(buf, pos)? as usize;
             let bytes = take(buf, pos, len)?;
             if !mode.constructs() {
@@ -9777,7 +9791,11 @@ fn read_inline_scalar(
             }
             let s =
                 String::from_utf8(bytes.to_vec()).map_err(|_| corrupt("non-UTF-8 text value"))?;
-            Ok(Value::Text(s))
+            Ok(if ty.is_bpchar() {
+                Value::Bpchar(s)
+            } else {
+                Value::Text(s)
+            })
         }
         ScalarType::Bool => {
             // Fixed-width (1 byte) — decoded eagerly even on the lazy path (§6); the validity check is

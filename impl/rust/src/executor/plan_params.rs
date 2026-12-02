@@ -104,6 +104,7 @@ pub(crate) fn value_const(v: &Value) -> Option<RExpr> {
         Value::Float32(f) => RExpr::ConstFloat32(*f),
         Value::Float64(f) => RExpr::ConstFloat64(*f),
         Value::Text(s) => RExpr::ConstText(s.clone()),
+        Value::Bpchar(s) => RExpr::ConstBpchar(s.clone()),
         Value::Decimal(d) => RExpr::ConstDecimal(d.clone()),
         Value::Bytea(b) => RExpr::ConstBytea(b.clone()),
         Value::Uuid(u) => RExpr::ConstUuid(*u),

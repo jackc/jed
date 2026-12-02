@@ -1912,6 +1912,30 @@ fn domain_table_db() -> Session {
 /// Array element typmods (format v59, spec/design/array.md §13): every element descriptor carries
 /// its scalar's typmod slot — on array columns, a composite's array field, and a domain's array base;
 /// a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
+/// v60 `bpchar` (spec/design/bpchar.md §8): a `char(4)` PRIMARY KEY (the key strips the padding,
+/// the row keeps it), a `char(3)` column, an unbounded `bpchar`, a `char(2)[]` and a composite with a
+/// `char(3)` field. Must match `spec/fileformat/verify.rb`'s `BPCHAR_TABLE`.
+fn bpchar_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TYPE pc AS (f char(3), g bpchar)");
+    run(
+        &mut db,
+        "CREATE TABLE t (code char(4) PRIMARY KEY, c character(3), b bpchar, tags char(2)[], p pc)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('zz', 'abc', NULL, '{}', ROW(NULL, NULL)), \
+         ('a', 'x', 'free  ', '{a,bc}', ROW('ab', 'y ')), ('b c', NULL, 'y', NULL, NULL)",
+    );
+    db
+}
+
 fn array_typmod_table_db() -> Session {
     let mut db = Database::create(CreateOptions {
         environment: golden_env(),
@@ -2537,6 +2561,7 @@ fn write_matches_goldens() {
         ("enum_table.jed", enum_table_db),
         ("domain_table.jed", domain_table_db),
         ("array_typmod_table.jed", array_typmod_table_db),
+        ("bpchar_table.jed", bpchar_table_db),
         ("nested_composite_table.jed", nested_composite_table_db),
         ("sequence_table.jed", sequence_table_db),
         ("serial_table.jed", serial_table_db),
@@ -2962,6 +2987,57 @@ fn enum_value_with_unknown_sort_key_is_rejected() {
         .query_outcome("SELECT m, ms, note, d FROM t", &[])
         .expect_err("a stored enum value naming no label must be rejected");
     assert_eq!(error.code(), "XX001", "{}", error.message);
+}
+
+/// `bpchar_table.jed` with the bytes at `pattern` replaced by `replacement` and the page checksum
+/// refreshed.
+fn patched_bpchar_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
+    assert_eq!(pattern.len(), replacement.len());
+    let mut image = fixture("bpchar_table.jed");
+    let at = image
+        .windows(pattern.len())
+        .position(|bytes| bytes == pattern)
+        .expect("locate the patched bytes");
+    image[at..at + pattern.len()].copy_from_slice(replacement);
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    image
+}
+
+/// A corrupt bpchar entry is `XX001` (format.md v60): a column or composite field whose type code
+/// 23 becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails
+/// the read, as a text value does.
+#[test]
+fn bpchar_entry_corruption_is_rejected() {
+    for (pattern, replacement, what) in [
+        (
+            &b"\x00\x01b\x17"[..],
+            &b"\x00\x01b\x18"[..],
+            "a column type code 24",
+        ),
+        (
+            &b"\x00\x01f\x17"[..],
+            &b"\x00\x01f\x18"[..],
+            "a field type code 24",
+        ),
+    ] {
+        match Database::from_image(&patched_bpchar_image(pattern, replacement), golden_env()) {
+            Ok(_) => panic!("{what} must be rejected"),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        }
+    }
+    let mut db = Database::from_image(&patched_bpchar_image(b"free", b"\xffree"), golden_env())
+        .unwrap_or_else(|e| panic!("the catalog is intact: {}", e.message))
+        .session(SessionOptions::default());
+    let error = db
+        .query_outcome("SELECT b FROM t", &[])
+        .expect_err("a non-UTF-8 bpchar value must be rejected");
+    assert_eq!(error.code(), "XX001", "{}", error.message);
+    // The unpatched fixture loads and reads, so each rejection is the patch's doing.
+    let mut db = Database::from_image(&fixture("bpchar_table.jed"), golden_env())
+        .unwrap()
+        .session(SessionOptions::default());
+    assert!(db.query_outcome("SELECT b FROM t", &[]).is_ok());
 }
 
 /// `array_typmod_table.jed` with the bytes at `pattern` (a unique run inside a catalog entry)

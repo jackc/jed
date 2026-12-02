@@ -523,7 +523,7 @@ pub(crate) fn resolve_regex_func(
             require_int_or_null(&t, name)?;
             rargs.push(r);
         } else {
-            let (r, t) = resolve(scope, a, Some(ScalarType::Text), agg, params)?;
+            let (r, t) = text_operand(resolve(scope, a, Some(ScalarType::Text), agg, params)?);
             require_text_or_null(&t)?;
             rargs.push(r);
         }
@@ -643,7 +643,7 @@ pub(crate) fn resolve_array_text_func(
             rargs.push(r);
             continue;
         }
-        let (r, t) = resolve(scope, a, Some(ScalarType::Text), agg, params)?;
+        let (r, t) = text_operand(resolve(scope, a, Some(ScalarType::Text), agg, params)?);
         if !matches!(t, ResolvedType::Text | ResolvedType::Null) {
             return Err(no_func_overload(name));
         }
@@ -1311,6 +1311,12 @@ fn resolve_coerced_call(
             let (r, t) = resolve(scope, &args[i], Some(to), agg, params)?;
             rargs[i] = r;
             tys[i] = t;
+        } else if tys[i] == ResolvedType::Bpchar && to.is_text() {
+            // bpchar → text strips the trailing spaces (bpchar.md §7), so unlike the numeric
+            // coercions it is a real cast node ahead of the call (charged as a cast).
+            let arg = std::mem::replace(&mut rargs[i], RExpr::ConstNull);
+            rargs[i] = cast_to_text(arg, ResolvedType::Bpchar, ScalarType::Text, None, params)?;
+            tys[i] = ResolvedType::Text;
         } else {
             tys[i] = resolved_type_of(to);
         }
@@ -1492,6 +1498,11 @@ pub(crate) fn resolve_variadic_func(
                 None
             };
             let (r, t) = resolve(scope, a, hint, agg, params)?;
+            let (r, t) = if i + 1 < k && desc.arg_families[i] == "text" {
+                text_operand((r, t))
+            } else {
+                (r, t)
+            };
             if i + 1 == k {
                 // the variadic (array) operand
                 match &t {
@@ -1531,11 +1542,17 @@ pub(crate) fn resolve_variadic_func(
             } else {
                 None
             };
-            let (r, t) = resolve(scope, a, hint, agg, params)?;
             let slot = if i < k - 1 {
                 desc.arg_families[i]
             } else {
                 var_family
+            };
+            let (r, t) = resolve(scope, a, hint, agg, params)?;
+            // A text slot reads a bpchar argument stripped (bpchar.md §7); an "any" slot keeps it.
+            let (r, t) = if slot == "text" {
+                text_operand((r, t))
+            } else {
+                (r, t)
             };
             if !(if i < k - 1 {
                 fixed_slot_matches(slot, &t)
@@ -1976,6 +1993,7 @@ pub(crate) fn resolve_boolean_filter(
         }
         ResolvedType::Int(_)
         | ResolvedType::Text
+        | ResolvedType::Bpchar
         | ResolvedType::Decimal
         | ResolvedType::Bytea
         | ResolvedType::Uuid
@@ -2413,7 +2431,7 @@ pub(crate) fn bind_params_with_labels(
 
 fn check_host_param_text(v: &Value) -> Result<()> {
     match v {
-        Value::Text(s) => crate::lexer::check_text_encoding(s)?,
+        Value::Text(s) | Value::Bpchar(s) => crate::lexer::check_text_encoding(s)?,
         Value::Array(a) => {
             for element in &a.elements {
                 check_host_param_text(element)?;
@@ -3133,6 +3151,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstInt(n) => n.to_string(),
         RExpr::ConstBool(b) => b.to_string(),
         RExpr::ConstText(s) => quote_explain_text(s),
+        RExpr::ConstBpchar(s) => format!("{}::bpchar", quote_explain_text(s)),
         RExpr::ConstDecimal(d) => d.render(),
         RExpr::ConstFloat32(f) => Value::Float32(*f).render(),
         RExpr::ConstFloat64(f) => Value::Float64(*f).render(),
@@ -4725,6 +4744,8 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
 pub(crate) fn resolved_type_of(ty: ScalarType) -> ResolvedType {
     if ty.is_text() {
         ResolvedType::Text
+    } else if ty.is_bpchar() {
+        ResolvedType::Bpchar
     } else if ty.is_bool() {
         ResolvedType::Bool
     } else if ty.is_decimal() {
@@ -5315,6 +5336,7 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         ResolvedType::Interval => ScalarType::Interval, // -interval (interval.md §5)
         ResolvedType::Bool
         | ResolvedType::Text
+        | ResolvedType::Bpchar
         | ResolvedType::Bytea
         | ResolvedType::Uuid
         | ResolvedType::Timestamp
@@ -5854,6 +5876,11 @@ fn resolve_node(
                     ),
                     ResolvedType::JsonPath,
                 )),
+                // A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the
+                // unbounded bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
+                Some(ScalarType::Bpchar) => {
+                    Ok((RExpr::ConstBpchar(s.clone()), ResolvedType::Bpchar))
+                }
                 _ => Ok((RExpr::ConstText(s.clone()), ResolvedType::Text)),
             }
         }),
@@ -6504,7 +6531,7 @@ fn resolve_node(
                                 to_rt,
                             ))
                         }
-                        ResolvedType::Text => {
+                        ResolvedType::Text | ResolvedType::Bpchar => {
                             // The runtime text → date / timestamp / timestamptz casts (date.md §6,
                             // types.md §5): a NON-literal text source (a string LITERAL operand was folded
                             // by `coerce_string_literal` above) parses per row via the literal's own parser
@@ -6545,7 +6572,10 @@ fn resolve_node(
                     let to_rt = resolved_type_of(target);
                     return match ity {
                         ResolvedType::Null => Ok((rinner, to_rt)),
-                        ResolvedType::Text | ResolvedType::Json | ResolvedType::Jsonb => Ok((
+                        ResolvedType::Text
+                        | ResolvedType::Bpchar
+                        | ResolvedType::Json
+                        | ResolvedType::Jsonb => Ok((
                             RExpr::Cast {
                                 inner: Box::new(rinner),
                                 target,
@@ -6573,6 +6603,18 @@ fn resolve_node(
                 // text_col VALUES (1)` / `text_col = 1` stay 42804. A `varchar(n)` length truncates the
                 // rendered text (types.md §15). `$1::text` declares the parameter as text, like every
                 // other cast target (api.md §5). Composite and range sources stay 0A000.
+                // Casting TO bpchar (bpchar.md §6): text and bpchar keep their value; any scalar with a
+                // text cast renders through it; then the char(n) length pads or cuts. `$1::char(n)`
+                // declares the parameter as bpchar.
+                if target.is_bpchar() {
+                    let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                        resolve(scope, inner, Some(ScalarType::Bpchar), agg, params)?
+                    } else {
+                        resolve(scope, inner, None, agg, params)?
+                    };
+                    let cast = cast_to_bpchar(rinner, ity, varchar_len, params)?;
+                    return Ok((cast, ResolvedType::Bpchar));
+                }
                 if target.is_text() {
                     let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
                         resolve(scope, inner, Some(ScalarType::Text), agg, params)?
@@ -6602,7 +6644,7 @@ fn resolve_node(
                         ResolvedType::Null | ResolvedType::Bytea => {
                             Ok((rinner, ResolvedType::Bytea))
                         }
-                        ResolvedType::Text | ResolvedType::Uuid => Ok((
+                        ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Uuid => Ok((
                             RExpr::Cast {
                                 inner: Box::new(rinner),
                                 target,
@@ -6636,7 +6678,7 @@ fn resolve_node(
                     let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
                     return match ity {
                         ResolvedType::Null | ResolvedType::Uuid => Ok((rinner, ResolvedType::Uuid)),
-                        ResolvedType::Text | ResolvedType::Bytea => Ok((
+                        ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Bytea => Ok((
                             RExpr::Cast {
                                 inner: Box::new(rinner),
                                 target,
@@ -6673,7 +6715,7 @@ fn resolve_node(
                         ResolvedType::Null | ResolvedType::JsonPath => {
                             Ok((rinner, ResolvedType::JsonPath))
                         }
-                        ResolvedType::Text => Ok((
+                        ResolvedType::Text | ResolvedType::Bpchar => Ok((
                             RExpr::Cast {
                                 inner: Box::new(rinner),
                                 target,
@@ -6707,7 +6749,7 @@ fn resolve_node(
                         ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
                         // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast
                         // both parses and scales.
-                        ResolvedType::Text => {
+                        ResolvedType::Text | ResolvedType::Bpchar => {
                             params.nonimmutable = true;
                             Ok((
                                 RExpr::Cast {
@@ -6765,6 +6807,7 @@ fn resolve_node(
                         ResolvedType::Int(ScalarType::Int32)
                         | ResolvedType::Bool
                         | ResolvedType::Text
+                        | ResolvedType::Bpchar
                         | ResolvedType::Null => Ok((
                             RExpr::Cast {
                                 inner: Box::new(rinner),
@@ -6822,7 +6865,8 @@ fn resolve_node(
                     // the per-row string via the same parse functions the literal form uses (22P02 /
                     // 22003 per row). A string LITERAL operand was already folded above, so this `Text`
                     // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
-                    ResolvedType::Text => {}
+                    // A bpchar source reads its padded string the same way (bpchar.md §6).
+                    ResolvedType::Text | ResolvedType::Bpchar => {}
                     // Casting FROM bytea is likewise deferred (0A000).
                     // Casting FROM bytea is likewise deferred (0A000).
                     ResolvedType::Bytea => {
@@ -7001,7 +7045,13 @@ fn resolve_node(
         } => outline(|| {
             // JSON(text) parses a character string to a `json` value (verbatim). The operand must be
             // text (a bare string literal stays text); a non-text operand → 42804.
-            let (rop, ty) = resolve(scope, operand, Some(ScalarType::Text), agg, params)?;
+            let (rop, ty) = text_operand(resolve(
+                scope,
+                operand,
+                Some(ScalarType::Text),
+                agg,
+                params,
+            )?);
             match ty {
                 ResolvedType::Text | ResolvedType::Null => {}
                 _ => {
@@ -7105,7 +7155,7 @@ fn resolve_node(
                 (ResolvedType::Float(a), ResolvedType::Float(b)) if a != b => {
                     (widen_float_to_f64(rl, &lt), widen_float_to_f64(rr, &rt))
                 }
-                _ => (rl, rr),
+                _ => promote_bpchar_text(rl, &lt, rr, &rt),
             };
             Ok((
                 RExpr::Distinct {
@@ -7206,9 +7256,29 @@ fn resolve_node(
             // long, and resolving it recursively would use native stack per element (cost.md
             // §7). The LHS is evaluated once per element (the OR-chain model — a documented cost
             // consequence, cost.md §3).
+            // A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
+            // select_common_type over the operand and the list, the left operand first), so a text
+            // element is read as bpchar rather than comparing as text (bpchar.md §5).
+            let bpchar_lhs = !is_adaptable_operand(lhs)
+                && resolve(scope, lhs, None, agg, params)?.1 == ResolvedType::Bpchar;
             let mut folded: Option<RExpr> = None;
             for elem in list {
-                let eq = binary_expr(BinaryOp::Eq, (**lhs).clone(), elem.clone(), *pos);
+                let elem = if bpchar_lhs
+                    && !is_adaptable_operand(elem)
+                    && resolve(scope, elem, None, agg, params)?.1 == ResolvedType::Text
+                {
+                    Expr::Cast {
+                        inner: Box::new(elem.clone()),
+                        type_name: "bpchar".to_string(),
+                        type_mod: None,
+                        pos: SrcPos::NONE,
+                        cast_pos: SrcPos::NONE,
+                        type_pos: SrcPos::NONE,
+                    }
+                } else {
+                    elem.clone()
+                };
+                let eq = binary_expr(BinaryOp::Eq, (**lhs).clone(), elem, *pos);
                 let (req, _) = resolve(scope, &eq, None, agg, params)?;
                 folded = Some(match folded {
                     None => req,
@@ -7257,6 +7327,9 @@ fn resolve_node(
             // operand is 42804. We do NOT use classify_comparable here — it would wrongly accept
             // bytea×bytea, which LIKE does not define.
             let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
+            // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+            let (rl, lt) = match_subject((rl, lt));
+            let (rr, rt) = text_operand((rr, rt));
             require_text_or_null(&lt)?;
             require_text_or_null(&rt)?;
             Ok((
@@ -7279,7 +7352,9 @@ fn resolve_node(
         } => outline(|| {
             // ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand
             // typing as LIKE: resolve the pair, require both text (or a bare NULL); non-text 42804.
-            let (rl, lt, mut rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
+            let (rl, lt, rr, rt) = resolve_text_operand_pair(scope, lhs, rhs, agg, params)?;
+            let (rl, lt) = match_subject((rl, lt));
+            let (mut rr, rt) = text_operand((rr, rt));
             require_text_or_null(&lt)?;
             require_text_or_null(&rt)?;
             // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated
@@ -7392,6 +7467,18 @@ fn resolve_node(
                 nodes.push(&mut rels);
                 adapt_literals_to_enum(&exprs, &mut nodes, &mut result_types)?;
             }
+            // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
+            // (transformCaseExpr — bpchar.md §5).
+            if result_types.contains(&ResolvedType::Bpchar) {
+                let null = Expr::Literal(Literal::Null, SrcPos::NONE);
+                let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
+                exprs.push(els.as_deref().unwrap_or(&null));
+                let mut nodes: Vec<&mut RExpr> = arms.iter_mut().map(|(_, r)| r).collect();
+                nodes.push(&mut rels);
+                let last = result_types.len() - 1;
+                let order: Vec<usize> = std::iter::once(last).chain(0..last).collect();
+                adapt_bpchar_arms(&exprs, &mut nodes, &mut result_types, &order)?;
+            }
             // Unify the THEN/ELSE result types into the CASE's common type (the render type).
             let unified = unify_case_types(&result_types, "CASE result types must be compatible")
                 .map_err(|e| {
@@ -7453,6 +7540,13 @@ fn resolve_node(
                 &mut rargs.iter_mut().collect::<Vec<_>>(),
                 &mut arg_types,
             )?;
+            let order: Vec<usize> = (0..args.len()).collect();
+            adapt_bpchar_arms(
+                &exprs,
+                &mut rargs.iter_mut().collect::<Vec<_>>(),
+                &mut arg_types,
+                &order,
+            )?;
             let unified = unify_case_types(&arg_types, "COALESCE types must be compatible")
                 .map_err(|e| {
                     let exprs: Vec<&Expr> = args.iter().collect();
@@ -7504,6 +7598,13 @@ fn resolve_node(
                 &exprs,
                 &mut rargs.iter_mut().collect::<Vec<_>>(),
                 &mut arg_types,
+            )?;
+            let order: Vec<usize> = (0..args.len()).collect();
+            adapt_bpchar_arms(
+                &exprs,
+                &mut rargs.iter_mut().collect::<Vec<_>>(),
+                &mut arg_types,
+                &order,
             )?;
             let unified = unify_case_types(
                 &arg_types,
@@ -8091,7 +8192,7 @@ fn composite_cast_domain_plan(
 
 fn cast_target_collatable(type_name: &str) -> bool {
     let base = type_name.strip_suffix("[]").unwrap_or(type_name);
-    ScalarType::from_name(base).is_some_and(|t| t.is_text())
+    ScalarType::from_name(base).is_some_and(|t| t.is_text_like())
 }
 
 /// The common collation of one set-operation / VALUES output column (spec/design/collation.md §1
@@ -8237,8 +8338,8 @@ pub(crate) fn collated_array_cmp(
             (Value::Null, Value::Null) => continue,
             (Value::Null, _) => return Ok(Ordering::Greater), // NULL sorts last
             (_, Value::Null) => return Ok(Ordering::Less),
-            (Value::Text(xs), Value::Text(ys)) => (xs, ys),
-            _ => unreachable!("a collated array comparison is over text[] values"),
+            _ => crate::value::string_pair(x, y)
+                .expect("a collated array comparison is over text[] / bpchar[] values"),
         };
         if let Some(m) = meter.as_deref_mut() {
             m.charge(COSTS.collate * (xs.chars().count() as i64 + ys.chars().count() as i64));
@@ -8258,6 +8359,11 @@ pub(crate) fn collated_array_cmp(
 pub(crate) fn collation_sort_key(coll: &Collation, v: &Value) -> Result<Option<Vec<u8>>> {
     match v {
         Value::Text(s) => Ok(Some(collation::sort_key(coll, s)?)),
+        // A bpchar sorts by its stripped value (bpchar.md §4).
+        Value::Bpchar(s) => Ok(Some(collation::sort_key(
+            coll,
+            crate::value::bpchar_trim(s),
+        )?)),
         Value::Array(a) => Ok(Some(encode_array_key(ScalarType::Text, a, Some(coll))?)),
         _ => Ok(None),
     }
@@ -8271,7 +8377,10 @@ pub(crate) fn collated_or_value_cmp(
     b: &Value,
 ) -> Result<std::cmp::Ordering> {
     match (coll, a, b) {
-        (Some(c), Value::Text(x), Value::Text(y)) => collated_cmp(c, x, y),
+        (Some(c), Value::Text(_) | Value::Bpchar(_), Value::Text(_) | Value::Bpchar(_)) => {
+            let (x, y) = crate::value::string_pair(a, b).expect("text / bpchar pair");
+            collated_cmp(c, x, y)
+        }
         (Some(c), Value::Array(x), Value::Array(y)) => collated_array_cmp(c, x, y, None),
         _ => Ok(value_cmp(a, b)),
     }
@@ -8316,6 +8425,8 @@ pub(crate) fn cast_to_text(
             Some(_) => cast(rinner),
             None => rinner,
         }),
+        // bpchar → text strips the trailing spaces (bpchar.md §6).
+        ResolvedType::Bpchar => Ok(cast(rinner)),
         // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index
         // expression), as PG's timestamptz_out is.
         ResolvedType::Timestamptz => {
@@ -8379,6 +8490,35 @@ pub(crate) fn cast_to_text(
                 Some(_) => cast(node),
                 None => node,
             })
+        }
+    }
+}
+
+/// Convert a resolved operand of type `ity` to `bpchar` with the `char(n)` length `len` (the explicit
+/// cast — spec/design/bpchar.md §6): a bpchar or text value keeps its string, any other scalar with a
+/// text cast renders through [`cast_to_text`], then the length pads or cuts at eval.
+pub(crate) fn cast_to_bpchar(
+    rinner: RExpr,
+    ity: ResolvedType,
+    len: Option<u32>,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    let to_bpchar = |inner: RExpr, from: &ResolvedType| RExpr::Cast {
+        inner: Box::new(inner),
+        target: ScalarType::Bpchar,
+        typmod: None,
+        varchar_len: len,
+        trap: cast_trap_class(from, ScalarType::Bpchar, None),
+        temporal: None,
+    };
+    match ity {
+        ResolvedType::Null => Ok(rinner),
+        ResolvedType::Bpchar if len.is_none() => Ok(rinner),
+        ResolvedType::Bpchar | ResolvedType::Text => Ok(to_bpchar(rinner, &ity)),
+        _ => {
+            let from = ity.clone();
+            let text = cast_to_text(rinner, ity, ScalarType::Text, None, params)?;
+            Ok(to_bpchar(text, &from))
         }
     }
 }

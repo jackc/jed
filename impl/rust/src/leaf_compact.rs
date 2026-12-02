@@ -74,7 +74,7 @@ pub(crate) struct LeafShape {
 
 /// Whether a column's content payload is a resident value's string body verbatim.
 pub(crate) fn string_payload(ty: &ColType) -> bool {
-    matches!(ty, ColType::Scalar(s) if s.is_text() || s.is_bytea() || s.is_json())
+    matches!(ty, ColType::Scalar(s) if s.is_text_like() || s.is_bytea() || s.is_json())
 }
 
 /// The element width of an `i16[]` / `i32[]` / `i64[]` column, or 0.

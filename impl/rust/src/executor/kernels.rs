@@ -995,6 +995,11 @@ pub(crate) fn operator_cost(name: &str) -> i64 {
 pub(crate) fn varlen_compare_work(a: &Value, b: &Value) -> i64 {
     let n = match (a, b) {
         (Value::Text(x), Value::Text(y)) => x.chars().count().min(y.chars().count()),
+        // A bpchar pair compares its stripped values (bpchar.md §11).
+        (Value::Bpchar(x), Value::Bpchar(y)) => {
+            let (x, y) = (crate::value::bpchar_trim(x), crate::value::bpchar_trim(y));
+            x.chars().count().min(y.chars().count())
+        }
         (Value::Bytea(x), Value::Bytea(y)) => x.len().min(y.len()),
         _ => return 1,
     };
@@ -1182,13 +1187,8 @@ pub(crate) fn quantified_membership(
         // A collated ORDERING comparison of two text (or text[]) values sorts by the collation
         // (spec/design/collation.md §1 "IN / ANY / ALL"), charging `collate` per code point like
         // `RExpr::Compare`.
-        let collated = match (collation, op, lv, e) {
-            (
-                Some(c),
-                CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge,
-                Value::Text(x),
-                Value::Text(y),
-            ) => {
+        let collated = match (collation, op, crate::value::string_pair(lv, e), lv, e) {
+            (Some(c), CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge, Some((x, y)), _, _) => {
                 m.charge(COSTS.collate * (x.chars().count() as i64 + y.chars().count() as i64));
                 m.guard()?;
                 let ord = collated_cmp(c, x, y)?;
@@ -1209,6 +1209,7 @@ pub(crate) fn quantified_membership(
             (
                 Some(c),
                 CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge,
+                _,
                 Value::Array(x),
                 Value::Array(y),
             ) => {
@@ -1307,26 +1308,27 @@ pub(crate) fn width_bucket_array(
         let mid = (left + right) / 2;
         let t = &arr.elements[mid];
         m.charge(COSTS.operator_eval);
-        let ord = if let (Some(c), Value::Text(x), Value::Text(y)) = (collation, operand, t) {
-            m.charge(COSTS.collate * (x.chars().count() as i64 + y.chars().count() as i64));
-            m.guard()?;
-            collated_cmp(c, x, y)?
-        } else {
-            m.charge(COSTS.decimal_work * ((decimal_cmp_work(operand, t) - 1) as i64));
-            m.charge(COSTS.varlen_compare * (varlen_compare_work(operand, t) - 1));
-            m.guard()?;
-            match (operand, t) {
-                (Value::Int(x), Value::Decimal(y)) => Decimal::from_i64(*x).cmp_value(y),
-                (Value::Decimal(x), Value::Int(y)) => x.cmp_value(&Decimal::from_i64(*y)),
-                (Value::Float32(x), Value::Float64(y)) => {
-                    crate::value::total_cmp_f64(*x as f64, *y)
+        let ord =
+            if let (Some(c), Some((x, y))) = (collation, crate::value::string_pair(operand, t)) {
+                m.charge(COSTS.collate * (x.chars().count() as i64 + y.chars().count() as i64));
+                m.guard()?;
+                collated_cmp(c, x, y)?
+            } else {
+                m.charge(COSTS.decimal_work * ((decimal_cmp_work(operand, t) - 1) as i64));
+                m.charge(COSTS.varlen_compare * (varlen_compare_work(operand, t) - 1));
+                m.guard()?;
+                match (operand, t) {
+                    (Value::Int(x), Value::Decimal(y)) => Decimal::from_i64(*x).cmp_value(y),
+                    (Value::Decimal(x), Value::Int(y)) => x.cmp_value(&Decimal::from_i64(*y)),
+                    (Value::Float32(x), Value::Float64(y)) => {
+                        crate::value::total_cmp_f64(*x as f64, *y)
+                    }
+                    (Value::Float64(x), Value::Float32(y)) => {
+                        crate::value::total_cmp_f64(*x, *y as f64)
+                    }
+                    _ => value_cmp(operand, t),
                 }
-                (Value::Float64(x), Value::Float32(y)) => {
-                    crate::value::total_cmp_f64(*x, *y as f64)
-                }
-                _ => value_cmp(operand, t),
-            }
-        };
+            };
         if ord == std::cmp::Ordering::Less {
             right = mid;
         } else {

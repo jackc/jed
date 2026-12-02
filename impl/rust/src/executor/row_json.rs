@@ -46,7 +46,7 @@ pub(crate) fn datum_to_json(
         // A number is its exact text (jed's decimal is always finite, so never a quoted NaN).
         Value::Int(n) => out.push_str(&n.to_string()),
         Value::Decimal(d) => out.push_str(&d.render()),
-        Value::Text(s) => json::write_json_string(s, out),
+        Value::Text(s) | Value::Bpchar(s) => json::write_json_string(s, out),
         // An enum is a JSON string of its label (spec/design/enum.md §2).
         Value::Enum(e) => json::write_json_string(&e.label, out),
         // json embeds its text verbatim; jsonb its canonical (spaced) output.
@@ -153,7 +153,7 @@ pub(crate) fn datum_to_jsonb(
         Value::Bool(b) => JsonNode::Bool(*b),
         Value::Int(n) => JsonNode::Number(Decimal::from_i64(*n)),
         Value::Decimal(d) => JsonNode::Number(d.clone()),
-        Value::Text(s) => JsonNode::String(s.clone()),
+        Value::Text(s) | Value::Bpchar(s) => JsonNode::String(s.clone()),
         Value::Enum(e) => JsonNode::String(e.label.clone()),
         Value::Json(s) => json::jsonb_in(s)?,
         Value::Jsonb(n) => n.clone(),
@@ -237,7 +237,7 @@ pub(crate) fn json_key_text(v: &Value, zone: &crate::timezone::ZoneRef) -> Resul
         Value::Enum(e) => e.label.clone(),
         Value::Int(n) => n.to_string(),
         Value::Decimal(d) => d.render(),
-        Value::Text(s) => s.clone(),
+        Value::Text(s) | Value::Bpchar(s) => s.clone(),
         Value::Date(d) => crate::date::render_date(*d),
         Value::Timestamp(m) => crate::timestamp::render_timestamp_xsd(*m),
         Value::Timestamptz(m) => crate::timestamp::render_timestamptz_xsd_in(*m, zone)?,

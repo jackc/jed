@@ -228,8 +228,8 @@ impl KeySlot {
     /// of a non-`C` text key. `None` for a type with no key encoding.
     pub(crate) fn for_scalar(ty: ScalarType, collated: bool) -> Option<KeySlot> {
         Some(KeySlot::asc(match ty {
-            ScalarType::Text if collated => KeySlotKind::Collated,
-            ScalarType::Text | ScalarType::Bytea => KeySlotKind::Terminated,
+            ScalarType::Text | ScalarType::Bpchar if collated => KeySlotKind::Collated,
+            ScalarType::Text | ScalarType::Bpchar | ScalarType::Bytea => KeySlotKind::Terminated,
             ScalarType::Decimal => KeySlotKind::Decimal,
             ScalarType::Interval => KeySlotKind::Fixed(16),
             ScalarType::Json | ScalarType::Jsonb | ScalarType::JsonPath => return None,
@@ -1078,6 +1078,7 @@ pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
         RExpr::ConstInt(_)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
+            | RExpr::ConstBpchar(_)
             | RExpr::ConstDecimal(_)
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)
@@ -1363,7 +1364,7 @@ fn estimator_bound_src_cmp(
 fn estimator_bound_terms_contradict(a: &BoundTerm, b: &BoundTerm, key_type: ScalarType) -> bool {
     use std::cmp::Ordering;
     // Text range order may be collated; equality remains byte identity.
-    if key_type.is_text() && (a.op != CmpOp::Eq || b.op != CmpOp::Eq) {
+    if key_type.is_text_like() && (a.op != CmpOp::Eq || b.op != CmpOp::Eq) {
         return false;
     }
     if a.op == CmpOp::Eq {
@@ -2156,6 +2157,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
@@ -2452,6 +2454,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
@@ -4608,6 +4611,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
@@ -4768,6 +4772,7 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Int(st) | ResolvedType::Float(st) => Type::Scalar(*st),
         ResolvedType::Bool => Type::Scalar(ScalarType::Bool),
         ResolvedType::Text => Type::Scalar(ScalarType::Text),
+        ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
         ResolvedType::Bytea => Type::Scalar(ScalarType::Bytea),
         ResolvedType::Uuid => Type::Scalar(ScalarType::Uuid),
@@ -5152,7 +5157,7 @@ pub(crate) fn is_gist_scalar_type(ty: &Type) -> bool {
 /// `bytea`, `decimal`, `interval`. A column of one of these is `0A000` ("not supported yet"), not
 /// `42704` (it is on the roadmap, like each GIN element type before it).
 pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
-    ty.is_text() || ty.is_bytea() || ty.is_decimal() || ty.is_interval()
+    ty.is_text_like() || ty.is_bytea() || ty.is_decimal() || ty.is_interval()
 }
 
 /// A GIN index's entry keys for one row (spec/design/gin.md §4): one entry per DISTINCT non-NULL
@@ -5450,6 +5455,14 @@ pub(crate) fn encode_key_value(
             Some(c) => collation::sort_key(c, s)?,
             None => encode_terminated(s.as_bytes()),
         },
+        // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
+        Value::Bpchar(s) => {
+            let s = crate::value::bpchar_trim(s);
+            match coll {
+                Some(c) => collation::sort_key(c, s)?,
+                None => encode_terminated(s.as_bytes()),
+            }
+        }
         Value::Bytea(b) => encode_terminated(b),
         Value::Decimal(d) => d.encode_key(),
         Value::Interval(iv) => iv.encode_key(),
@@ -5632,7 +5645,7 @@ pub(crate) fn is_array_keyable(ty: &Type) -> bool {
 pub(crate) fn is_keyable_scalar(ty: &Type) -> bool {
     ty.is_integer()
         || ty.is_bool()
-        || ty.is_text()
+        || ty.is_text_like()
         || ty.is_bytea()
         || ty.is_decimal()
         || ty.is_uuid()
@@ -6361,6 +6374,10 @@ pub(crate) fn const_source(
         RExpr::ConstTimestamptz(m) if pk_type.is_timestamptz() => Some(BoundSrc::Timestamp(*m)),
         RExpr::ConstDate(d) if pk_type.is_date() => Some(BoundSrc::Date(*d)),
         RExpr::ConstText(s) if pk_type.is_text() => Some(BoundSrc::Text(s.clone())),
+        // A bpchar key holds the stripped value, so the probe is the stripped string (§2.18).
+        RExpr::ConstBpchar(s) if pk_type.is_bpchar() => {
+            Some(BoundSrc::Text(crate::value::bpchar_trim(s).to_string()))
+        }
         RExpr::ConstBytea(b) if pk_type.is_bytea() => Some(BoundSrc::Bytea(b.clone())),
         RExpr::ConstDecimal(d) if pk_type.is_decimal() => Some(BoundSrc::Decimal(d.clone())),
         RExpr::ConstFloat32(v) if pk_type == ScalarType::Float32 => Some(BoundSrc::Float32(*v)),
@@ -7255,6 +7272,7 @@ pub(crate) fn encode_value_key(pk_ty: ScalarType, v: &Value, coll: Option<&Colla
         Value::Timestamp(m) | Value::Timestamptz(m) => BoundKey::Key(encode_int(pk_ty, *m)),
         Value::Date(d) => BoundKey::Key(encode_int(pk_ty, *d as i64)),
         Value::Text(s) => encode_text_bound(s, coll),
+        Value::Bpchar(s) => encode_text_bound(crate::value::bpchar_trim(s), coll),
         Value::Bytea(b) => BoundKey::Key(encode_terminated(b)),
         Value::Decimal(d) => BoundKey::Key(d.encode_key()),
         Value::Interval(iv) => BoundKey::Key(iv.encode_key()),
@@ -7604,6 +7622,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)

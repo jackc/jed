@@ -260,6 +260,7 @@ pub(crate) fn typmod_type_name(ty: &ResolvedType, typmod: Typmod) -> String {
     match (ty, typmod.decimal, typmod.varchar_len) {
         (ResolvedType::Decimal, Some(d), _) => format!("decimal({},{})", d.precision, d.scale),
         (ResolvedType::Text, _, Some(n)) => format!("varchar({n})"),
+        (ResolvedType::Bpchar, _, Some(n)) => format!("bpchar({n})"),
         _ => ty.type_name(),
     }
 }
@@ -770,6 +771,7 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         ResolvedType::Int(s) | ResolvedType::Float(s) => Type::Scalar(*s),
         ResolvedType::Bool => Type::Scalar(ScalarType::Bool),
         ResolvedType::Text | ResolvedType::Null => Type::Scalar(ScalarType::Text),
+        ResolvedType::Bpchar => Type::Scalar(ScalarType::Bpchar),
         ResolvedType::Decimal => Type::Scalar(ScalarType::Decimal),
         ResolvedType::Bytea => Type::Scalar(ScalarType::Bytea),
         ResolvedType::Uuid => Type::Scalar(ScalarType::Uuid),

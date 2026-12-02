@@ -65,6 +65,11 @@ pub enum ScalarType {
     /// opclass — `42883`), and literal-only this slice (a `jsonpath` COLUMN is `0A000`, like a
     /// J0-stage json column). The stored value is the canonical normalized source text.
     JsonPath,
+    /// The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
+    /// A text-shaped value (the same codec, leaf layout and length typmod slot as `Text`, on-disk
+    /// type code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The
+    /// `char(n)` length lives in the column's `varchar_len`, as `varchar(n)`'s does.
+    Bpchar,
 }
 
 impl ScalarType {
@@ -88,6 +93,7 @@ impl ScalarType {
             ScalarType::Json => "json",
             ScalarType::Jsonb => "jsonb",
             ScalarType::JsonPath => "jsonpath",
+            ScalarType::Bpchar => "bpchar",
         }
     }
 
@@ -112,6 +118,7 @@ impl ScalarType {
             ScalarType::Float64 => "float8_ops",
             ScalarType::Date => "date_ops",
             ScalarType::Jsonb => "jsonb_ops",
+            ScalarType::Bpchar => "bpchar_ops",
             ScalarType::Json | ScalarType::JsonPath => return None,
         })
     }
@@ -149,6 +156,10 @@ impl ScalarType {
             "json" => Some(ScalarType::Json),
             "jsonb" => Some(ScalarType::Jsonb),
             "jsonpath" => Some(ScalarType::JsonPath),
+            // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
+            // spellings are type-grammar keywords the parser turns into `bpchar` with a length, so
+            // a quoted "char" reaches here as an unknown name.
+            "bpchar" => Some(ScalarType::Bpchar),
             _ => None,
         }
     }
@@ -156,6 +167,18 @@ impl ScalarType {
     /// Whether this is the variable-width `text` type (vs. a fixed-width integer).
     pub fn is_text(self) -> bool {
         matches!(self, ScalarType::Text)
+    }
+
+    /// Whether this is the blank-padded `bpchar` type (spec/design/bpchar.md).
+    pub fn is_bpchar(self) -> bool {
+        matches!(self, ScalarType::Bpchar)
+    }
+
+    /// Whether this type stores a `text`-shaped value — `text` or `bpchar`: the same value codec,
+    /// leaf regions, large-value forms and length typmod slot (spec/fileformat/format.md v60). Only
+    /// the key and the comparison differ (bpchar.md §4).
+    pub fn is_text_like(self) -> bool {
+        matches!(self, ScalarType::Text | ScalarType::Bpchar)
     }
 
     /// Whether this is the `boolean` type.
@@ -221,6 +244,7 @@ impl ScalarType {
                 | ScalarType::Int32
                 | ScalarType::Int64
                 | ScalarType::Text
+                | ScalarType::Bpchar
                 | ScalarType::Bool
                 | ScalarType::Decimal
                 | ScalarType::Bytea
@@ -282,6 +306,7 @@ impl ScalarType {
             ScalarType::Float32 => 4,
             ScalarType::Float64 => 8,
             ScalarType::Text
+            | ScalarType::Bpchar
             | ScalarType::Decimal
             | ScalarType::Bytea
             | ScalarType::Interval
@@ -304,6 +329,7 @@ impl ScalarType {
         !matches!(
             self,
             ScalarType::Text
+                | ScalarType::Bpchar
                 | ScalarType::Decimal
                 | ScalarType::Bytea
                 | ScalarType::Interval
@@ -320,6 +346,7 @@ impl ScalarType {
             ScalarType::Int32 => i32::MIN as i64,
             ScalarType::Int64 => i64::MIN,
             ScalarType::Text
+            | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
             | ScalarType::Bytea
@@ -347,6 +374,7 @@ impl ScalarType {
             ScalarType::Int32 => i32::MAX as i64,
             ScalarType::Int64 => i64::MAX,
             ScalarType::Text
+            | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
             | ScalarType::Bytea
@@ -381,6 +409,7 @@ impl ScalarType {
             ScalarType::Float32 => 1,
             ScalarType::Float64 => 2,
             ScalarType::Text
+            | ScalarType::Bpchar
             | ScalarType::Bool
             | ScalarType::Decimal
             | ScalarType::Bytea
@@ -405,7 +434,7 @@ impl ScalarType {
     }
 
     /// All types, for exhaustive iteration in tests.
-    pub fn all() -> [ScalarType; 17] {
+    pub fn all() -> [ScalarType; 18] {
         [
             ScalarType::Int16,
             ScalarType::Int32,
@@ -424,6 +453,7 @@ impl ScalarType {
             ScalarType::Json,
             ScalarType::Jsonb,
             ScalarType::JsonPath,
+            ScalarType::Bpchar,
         ]
     }
 }
@@ -647,12 +677,16 @@ impl Type {
     pub fn is_text(&self) -> bool {
         matches!(self, Type::Scalar(s) if s.is_text())
     }
-    /// Whether this type carries a collation (spec/design/collation.md §1): text, or an array of
-    /// text (an array of a collatable type is itself collatable, PostgreSQL's rule).
+    /// Whether this is `text` or `bpchar` — a text-shaped scalar (spec/design/bpchar.md §8).
+    pub fn is_text_like(&self) -> bool {
+        matches!(self, Type::Scalar(s) if s.is_text_like())
+    }
+    /// Whether this type carries a collation (spec/design/collation.md §1): text or bpchar, or an
+    /// array of either (an array of a collatable type is itself collatable, PostgreSQL's rule).
     pub fn is_collatable(&self) -> bool {
         match self {
-            Type::Array(e) => e.is_text(),
-            _ => self.is_text(),
+            Type::Array(e) => e.is_text_like(),
+            _ => self.is_text_like(),
         }
     }
     pub fn is_bytea(&self) -> bool {

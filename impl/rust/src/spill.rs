@@ -537,6 +537,10 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             w.write_all(&[3])?;
             write_bytes(w, s.as_bytes())
         }
+        Value::Bpchar(s) => {
+            w.write_all(&[24])?;
+            write_bytes(w, s.as_bytes())
+        }
         Value::Decimal(d) => {
             w.write_all(&[4])?;
             let (neg, scale, groups) = d.to_codec();
@@ -758,6 +762,10 @@ fn read_value<R: Read>(r: &mut R) -> io::Result<Value> {
         1 => Value::Int(read_i64(r)?),
         2 => Value::Bool(read_u8(r)? != 0),
         3 => Value::Text(
+            String::from_utf8(read_bytes(r)?)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad utf-8 in spill"))?,
+        ),
+        24 => Value::Bpchar(
             String::from_utf8(read_bytes(r)?)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad utf-8 in spill"))?,
         ),

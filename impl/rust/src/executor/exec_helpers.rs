@@ -961,6 +961,7 @@ pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
         Value::Int(n) => RExpr::ConstInt(*n),
         Value::Bool(b) => RExpr::ConstBool(*b),
         Value::Text(s) => RExpr::ConstText(s.clone()),
+        Value::Bpchar(s) => RExpr::ConstBpchar(s.clone()),
         Value::Decimal(d) => RExpr::ConstDecimal(d.clone()),
         Value::Float32(f) => RExpr::ConstFloat32(*f),
         Value::Float64(f) => RExpr::ConstFloat64(*f),
@@ -1214,6 +1215,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)
@@ -1418,6 +1420,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::ConstInt(_)
         | RExpr::ConstBool(_)
         | RExpr::ConstText(_)
+        | RExpr::ConstBpchar(_)
         | RExpr::ConstDecimal(_)
         | RExpr::ConstFloat32(_)
         | RExpr::ConstFloat64(_)

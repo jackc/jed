@@ -427,6 +427,7 @@ pub(crate) fn value_matches_result(v: &Value, ty: ScalarType) -> bool {
         Value::Float32(_) => ty == ScalarType::Float32,
         Value::Float64(_) => ty == ScalarType::Float64,
         Value::Text(_) => ty == ScalarType::Text,
+        Value::Bpchar(_) => ty == ScalarType::Bpchar,
         Value::Decimal(_) => ty == ScalarType::Decimal,
         Value::Bytea(_) => ty == ScalarType::Bytea,
         Value::Uuid(_) => ty == ScalarType::Uuid,

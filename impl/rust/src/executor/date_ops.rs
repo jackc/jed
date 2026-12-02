@@ -28,6 +28,11 @@ pub(crate) fn eval_date_convert(
         }
     };
     let is_inf = |mc: i64| mc == TS_POS || mc == TS_NEG;
+    // A bpchar source reads its padded string, as a text one (bpchar.md §6).
+    let v = match v {
+        Value::Bpchar(s) => Value::Text(s),
+        v => v,
+    };
     match (v, to) {
         // text -> date (the runtime text → date cast, date.md §6): the per-row string runs the
         // SAME parse_date the literal form folds at resolve — 22007 malformed / 22008 out of

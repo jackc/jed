@@ -37,6 +37,7 @@ fn resolved_scalar_name(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Decimal => "decimal",
         ResolvedType::Bool => "boolean",
         ResolvedType::Text => "text",
+        ResolvedType::Bpchar => "bpchar",
         ResolvedType::Uuid => "uuid",
         _ => return None,
     })

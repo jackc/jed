@@ -831,6 +831,9 @@ pub(crate) fn common_type(a: &ResolvedType, b: &ResolvedType) -> Option<Resolved
         (Composite(x), Composite(y)) if x.name.is_none() && y.name.is_none() => {
             common_record(x, y).map(Composite)
         }
+        // bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
+        // select_common_type — bpchar.md §5).
+        (Bpchar, Text) | (Text, Bpchar) => Some(a.clone()),
         _ if a == b => Some(a.clone()),
         _ => None,
     }
@@ -898,6 +901,55 @@ pub(crate) fn adapt_literals_to_enum(
             *nodes[i] = RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
             types[i] = ResolvedType::Enum(t.clone());
         }
+    }
+    Ok(())
+}
+
+/// Unify bpchar and text arms of a CASE / COALESCE / GREATEST / LEAST (spec/design/bpchar.md §5):
+/// when the arms are all text / bpchar / NULL and at least one is bpchar, the common type is the
+/// type of the FIRST arm in `order` that is not a bare string literal (PostgreSQL's
+/// `select_common_type`: an unknown literal is skipped, and the two types cast implicitly both ways,
+/// so the first one never switches). Each arm then converts to it: a bpchar arm to text is stripped,
+/// a text value to bpchar is retyped, a string literal becomes a bpchar constant. Any other arm set
+/// is left alone.
+pub(crate) fn adapt_bpchar_arms(
+    exprs: &[&Expr],
+    nodes: &mut [&mut RExpr],
+    types: &mut [ResolvedType],
+    order: &[usize],
+) -> Result<()> {
+    let text_like = |t: &ResolvedType| {
+        matches!(
+            t,
+            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Null
+        )
+    };
+    if !types.contains(&ResolvedType::Bpchar) || !types.iter().all(text_like) {
+        return Ok(());
+    }
+    let literal = |i: usize| matches!(exprs[i], Expr::Literal(Literal::Text(_), _));
+    let target = order
+        .iter()
+        .find(|&&i| types[i] != ResolvedType::Null && !literal(i))
+        .map_or(ResolvedType::Bpchar, |&i| types[i].clone());
+    for i in 0..types.len() {
+        if types[i] == ResolvedType::Null || types[i] == target {
+            continue;
+        }
+        let node = std::mem::replace(&mut *nodes[i], RExpr::ConstNull);
+        *nodes[i] = match (&target, node) {
+            (ResolvedType::Bpchar, RExpr::ConstText(s)) => RExpr::ConstBpchar(s),
+            (ResolvedType::Bpchar, node) => RExpr::Cast {
+                inner: Box::new(node),
+                target: ScalarType::Bpchar,
+                typmod: None,
+                varchar_len: None,
+                trap: cast_trap_class(&ResolvedType::Text, ScalarType::Bpchar, None),
+                temporal: None,
+            },
+            (_, node) => bpchar_to_text(node),
+        };
+        types[i] = target.clone();
     }
     Ok(())
 }
@@ -970,6 +1022,7 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Int(s) | ResolvedType::Float(s) => Some(*s),
         ResolvedType::Bool => Some(ScalarType::Bool),
         ResolvedType::Text => Some(ScalarType::Text),
+        ResolvedType::Bpchar => Some(ScalarType::Bpchar),
         ResolvedType::Decimal => Some(ScalarType::Decimal),
         ResolvedType::Bytea => Some(ScalarType::Bytea),
         ResolvedType::Uuid => Some(ScalarType::Uuid),
@@ -1033,6 +1086,11 @@ pub(crate) fn widen_to_unified(v: Value, to: &ResolvedType) -> Value {
     match (to, v) {
         (ResolvedType::Decimal, Value::Int(n)) => Value::Decimal(Decimal::from_i64(n)),
         (ResolvedType::Float(ScalarType::Float64), Value::Float32(f)) => Value::Float64(f as f64),
+        // bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
+        (ResolvedType::Bpchar, Value::Text(s)) => Value::Bpchar(s),
+        (ResolvedType::Text, Value::Bpchar(s)) => {
+            Value::Text(crate::value::bpchar_trim(&s).to_string())
+        }
         (_, v) => v,
     }
 }
@@ -1063,6 +1121,8 @@ pub(crate) fn coerce_setop_rows(
                     ResolvedType::Float(ScalarType::Float32),
                     ResolvedType::Float(ScalarType::Float64)
                 )
+                | (ResolvedType::Text, ResolvedType::Bpchar)
+                | (ResolvedType::Bpchar, ResolvedType::Text)
         );
         if widens {
             for row in rows.iter_mut() {
@@ -1255,6 +1315,7 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         ResolvedType::Bool | ResolvedType::Null => Ok(()),
         ResolvedType::Int(_)
         | ResolvedType::Text
+        | ResolvedType::Bpchar
         | ResolvedType::Decimal
         | ResolvedType::Bytea
         | ResolvedType::Uuid
@@ -1378,11 +1439,17 @@ pub(crate) fn resolve_type_and_typmod(
                         ..Typmod::NONE
                     },
                 ))
-            } else if ty.is_text() {
+            } else if ty.is_text_like() {
+                // `varchar(n)` and `char(n)` share the length typmod (types.md §15, bpchar.md §1).
+                let n = if ty.is_bpchar() {
+                    validate_length_typmod(tm, "char")?
+                } else {
+                    validate_varchar_typmod(tm)?
+                };
                 Ok((
                     ty,
                     Typmod {
-                        varchar_len: Some(validate_varchar_typmod(tm)?),
+                        varchar_len: Some(n),
                         ..Typmod::NONE
                     },
                 ))
@@ -1428,23 +1495,29 @@ pub(crate) fn array_element_typmod(elem: &Type, type_mod: &Option<TypeMod>) -> R
 /// else trap 22023 (spec/design/types.md §15). A scale (`varchar(n, m)`) is a syntax error here —
 /// `varchar` takes a single length argument.
 pub(crate) fn validate_varchar_typmod(tm: &TypeMod) -> Result<u32> {
+    validate_length_typmod(tm, "varchar")
+}
+
+/// Validate a length type modifier for `varchar` or `char` (`kind` names it in the message, as
+/// PostgreSQL does): `1 <= n <= 10485760`, else 22023; a second modifier is 42601.
+pub(crate) fn validate_length_typmod(tm: &TypeMod, kind: &str) -> Result<u32> {
     if tm.scale.is_some() {
         return Err(EngineError::new(
             SqlState::SyntaxError,
-            "varchar takes exactly one type modifier (a length)".to_string(),
+            format!("{kind} takes exactly one type modifier (a length)"),
         ));
     }
     let n = tm.precision.unwrap_or(0);
     if n < 1 {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
-            "length for type varchar must be at least 1".to_string(),
+            format!("length for type {kind} must be at least 1"),
         ));
     }
     if n > MAX_VARCHAR_LEN as u64 {
         return Err(EngineError::new(
             SqlState::InvalidParameterValue,
-            format!("length for type varchar cannot exceed {MAX_VARCHAR_LEN}"),
+            format!("length for type {kind} cannot exceed {MAX_VARCHAR_LEN}"),
         ));
     }
     Ok(n as u32)
@@ -2012,6 +2085,15 @@ pub(crate) fn coerce_string_literal(
             }),
             ResolvedType::Text,
         ),
+        // `char(n) 'x'` / `'x'::char(n)` pads or cuts to n (the explicit-cast rule, bpchar.md §3);
+        // an unbounded `bpchar` keeps the string.
+        ScalarType::Bpchar => (
+            RExpr::ConstBpchar(match varchar_len {
+                Some(n) => bpchar_cast_to_len(s, n as usize),
+                None => s.to_string(),
+            }),
+            ResolvedType::Bpchar,
+        ),
         ScalarType::Bool => (RExpr::ConstBool(parse_bool_literal(s)?), ResolvedType::Bool),
         ScalarType::Decimal => {
             let d = parse_decimal_literal(s)?;
@@ -2511,14 +2593,14 @@ fn column_btree_opclass(ty: &Type) -> Option<&'static str> {
 }
 
 /// Whether a column's index keys satisfy an inference element's decorations (upsert.md §2): a
-/// `COLLATE` needs a collatable column (text / text[]) frozen under that collation, an operator
-/// class needs the column type's default class. Every jed key over a column shares the column's
+/// `COLLATE` needs a collatable column (text / bpchar, or an array of either) frozen under that
+/// collation, an operator class needs the column type's default class. Every jed key over a column shares the column's
 /// collation and class, so this depends on the column alone.
 fn conflict_decorations_hold(col: &Column, c: &ConflictColumn) -> bool {
     if let Some(coll) = &c.collation {
         let collatable = match &col.ty {
-            Type::Scalar(ScalarType::Text) => true,
-            Type::Array(e) => matches!(**e, Type::Scalar(ScalarType::Text)),
+            Type::Scalar(ScalarType::Text | ScalarType::Bpchar) => true,
+            Type::Array(e) => matches!(**e, Type::Scalar(ScalarType::Text | ScalarType::Bpchar)),
             _ => false,
         };
         if !collatable || col.collation.as_deref().unwrap_or("C") != coll.as_str() {

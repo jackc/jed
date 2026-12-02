@@ -413,6 +413,7 @@ fn constant_operand(e: &RExpr, env: &EvalEnv) -> Option<(Value, i64)> {
         matches!(
             e,
             RExpr::ConstText(_)
+                | RExpr::ConstBpchar(_)
                 | RExpr::ConstBytea(_)
                 | RExpr::ConstInt(_)
                 | RExpr::ConstNull

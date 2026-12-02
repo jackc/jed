@@ -133,6 +133,7 @@ impl RExpr {
             RExpr::ConstInt(n) => Ok(Value::Int(*n)),
             RExpr::ConstBool(b) => Ok(Value::Bool(*b)),
             RExpr::ConstText(s) => Ok(Value::Text(s.clone())),
+            RExpr::ConstBpchar(s) => Ok(Value::Bpchar(s.clone())),
             RExpr::ConstDecimal(d) => Ok(Value::Decimal(d.clone())),
             RExpr::ConstFloat32(f) => Ok(Value::Float32(*f)),
             RExpr::ConstFloat64(f) => Ok(Value::Float64(*f)),
@@ -167,8 +168,29 @@ impl RExpr {
                 ..
             } => outline(|| {
                 m.charge(COSTS.operator_eval);
-                let out = match inner.eval(row, env, m)? {
+                // A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its
+                // trailing spaces; to bpchar it keeps its value (the length coercion below); to any
+                // other type it is read as its PADDED string, PostgreSQL's I/O cast.
+                let src = match inner.eval(row, env, m)? {
+                    Value::Bpchar(s) if target.is_text() => {
+                        Value::Text(crate::value::bpchar_trim(&s).to_string())
+                    }
+                    Value::Bpchar(s) if !target.is_bpchar() => Value::Text(s),
+                    v => v,
+                };
+                let out = match src {
                     Value::Null => Ok(Value::Null),
+                    // Any scalar → bpchar (bpchar.md §6): its text form, padded or cut below.
+                    Value::Bpchar(s) => Ok(Value::Bpchar(s)),
+                    Value::Text(s) if target.is_bpchar() => Ok(Value::Bpchar(s)),
+                    v if target.is_bpchar() => {
+                        let grows = matches!(v, Value::Bytea(_) | Value::Jsonb(_));
+                        let out = Value::Bpchar(scalar_to_text(v, env, m)?);
+                        if grows && !rexpr_is_constant(inner) {
+                            charge_output(m, &out)?;
+                        }
+                        Ok(out)
+                    }
                     // Any scalar → text (casts.toml, types.md §5): the type's own output form,
                     // timestamptz in the session zone. Rendering bytea (hex) and jsonb (escapes) can
                     // grow the value, so those two are growth kernels (cost.md §8.1), charged for the
@@ -366,6 +388,10 @@ impl RExpr {
                     (Some(n), Value::Text(s)) => {
                         Ok(Value::Text(truncate_to_chars(&s, *n as usize)))
                     }
+                    // A `char(n)` target pads or cuts to exactly n (bpchar.md §3, explicit rule).
+                    (Some(n), Value::Bpchar(s)) => {
+                        Ok(Value::Bpchar(bpchar_cast_to_len(&s, *n as usize)))
+                    }
                     (_, v) => Ok(v),
                 }
             }),
@@ -540,7 +566,9 @@ impl RExpr {
                     Value::Float32(f) => Ok(Value::Float32(-f)),
                     Value::Float64(f) => Ok(Value::Float64(-f)),
                     Value::Bool(_) => unreachable!("resolver rejects a boolean unary minus"),
-                    Value::Text(_) => unreachable!("resolver rejects a text unary minus"),
+                    Value::Text(_) | Value::Bpchar(_) => {
+                        unreachable!("resolver rejects a text unary minus")
+                    }
                     Value::Bytea(_) => unreachable!("resolver rejects a bytea unary minus"),
                     Value::Uuid(_) => unreachable!("resolver rejects a uuid unary minus"),
                     Value::Timestamp(_) | Value::Timestamptz(_) => {
@@ -713,7 +741,8 @@ impl RExpr {
                 // path and charge no collate. A NULL operand makes the result Unknown (no sort key).
                 if let (Some(coll), CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge) = (collation, op)
                 {
-                    if let (Value::Text(x), Value::Text(y)) = (&a, &b) {
+                    // A bpchar operand compares its stripped value (bpchar.md §4).
+                    if let Some((x, y)) = crate::value::string_pair(&a, &b) {
                         m.charge(
                             COSTS.collate * (x.chars().count() as i64 + y.chars().count() as i64),
                         );
@@ -1392,8 +1421,9 @@ impl RExpr {
                 if matches!(subject, Value::Null) || matches!(pattern, Value::Null) {
                     return Ok(Value::Null);
                 }
+                // A bpchar subject matches its PADDED value (PostgreSQL's bpcharlike, bpchar.md §7).
                 let (s, p) = match (&subject, &pattern) {
-                    (Value::Text(s), Value::Text(p)) => (s.as_str(), p.as_str()),
+                    (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => (s.as_str(), p.as_str()),
                     _ => unreachable!("resolver requires text LIKE operands"),
                 };
                 // ILIKE: simple-lowercase both sides under the engine casing regime (collation.md
@@ -1428,7 +1458,7 @@ impl RExpr {
                     return Ok(Value::Null);
                 }
                 let (s, p) = match (&subject, &pattern) {
-                    (Value::Text(s), Value::Text(p)) => (s.as_str(), p.as_str()),
+                    (Value::Text(s) | Value::Bpchar(s), Value::Text(p)) => (s.as_str(), p.as_str()),
                     _ => unreachable!("resolver requires text regex operands"),
                 };
                 // ~* (insensitive): simple-lowercase under the engine casing regime (collation.md
@@ -2031,8 +2061,8 @@ impl RExpr {
                     match &best {
                         None => best = Some(v),
                         Some(cur) => {
-                            let ord = if let (Some(coll), Value::Text(a), Value::Text(b)) =
-                                (collation, &v, cur)
+                            let ord = if let (Some(coll), Some((a, b))) =
+                                (collation, crate::value::string_pair(&v, cur))
                             {
                                 m.charge(
                                     COSTS.collate * (a.chars().count() + b.chars().count()) as i64,
@@ -2923,13 +2953,18 @@ impl RExpr {
                     // Over bytea, length is the byte count (string-functions.md §4).
                     ScalarFunc::Length => match &vals[0] {
                         Value::Text(s) => Ok(Value::Int(s.chars().count() as i64)),
+                        // length(bpchar) ignores the trailing spaces (bpchar.md §7).
+                        Value::Bpchar(s) => Ok(Value::Int(
+                            crate::value::bpchar_trim(s).chars().count() as i64,
+                        )),
                         Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
                         _ => unreachable!("resolver restricts length to text/bytea"),
                     },
                     // octet_length(text) → i32 — the UTF-8 byte count (`len()` of the String's
                     // bytes), distinct from length's code-point count (string-functions.md §3).
                     ScalarFunc::OctetLength => match &vals[0] {
-                        Value::Text(s) => Ok(Value::Int(s.len() as i64)),
+                        // octet_length(bpchar) counts the padding (bpchar.md §7).
+                        Value::Text(s) | Value::Bpchar(s) => Ok(Value::Int(s.len() as i64)),
                         Value::Bytea(b) => Ok(Value::Int(b.len() as i64)),
                         _ => unreachable!("resolver restricts octet_length to text/bytea"),
                     },
@@ -3932,6 +3967,7 @@ fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
         Value::Null => true,
         Value::Decimal(_) => s.is_decimal(),
         Value::Text(_) => s.is_text(),
+        Value::Bpchar(_) => s.is_bpchar(),
         Value::Timestamp(_) => s.is_timestamp(),
         Value::Timestamptz(_) => s.is_timestamptz(),
         Value::Interval(_) => s.is_interval(),

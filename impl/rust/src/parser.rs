@@ -1977,6 +1977,11 @@ impl Parser {
     /// ZONE` (PostgreSQL's `TIMESTAMP '(' Iconst ')' opt_timezone`) renames `base_type` to the
     /// two-word alias (spec/design/grammar.md §14).
     fn parse_type_mod_for(&mut self, base_type: &mut String) -> Result<Option<TypeMod>> {
+        // `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
+        if base_type == CHAR_KW {
+            *base_type = "bpchar".to_string();
+            return Ok(Some(self.parse_type_mod()?.unwrap_or(CHAR_DEFAULT_MOD)));
+        }
         if base_type == "interval"
             && let Some(tm) = self.parse_interval_qualifier()?
         {
@@ -2711,7 +2716,7 @@ impl Parser {
             return Ok(None);
         }
         self.bump(); // RETURNING
-        let ty = self.expect_type_name()?;
+        let ty = bpchar_name(self.expect_type_name()?);
         self.skip_format_json();
         Ok(Some(ty))
     }
@@ -3072,7 +3077,7 @@ impl Parser {
             Some("as") => {
                 self.dup_check(seq.data_type.is_some(), "AS")?;
                 self.bump();
-                seq.data_type = Some(self.expect_type_name()?);
+                seq.data_type = Some(bpchar_name(self.expect_type_name()?));
             }
             Some("increment") => {
                 self.dup_check(seq.increment.is_some(), "INCREMENT")?;
@@ -5419,7 +5424,7 @@ impl Parser {
             return Ok(JtColumn::Ordinality { name });
         }
         // `name type …` — parse the type name + optional `[]`.
-        let type_name = self.expect_type_name()?;
+        let type_name = bpchar_name(self.expect_type_name()?);
         let array = if matches!(self.peek(), Token::LBracket) {
             self.bump();
             self.expect(&Token::RBracket)?;
@@ -7382,6 +7387,29 @@ impl Parser {
         // name otherwise (`SELECT interval FROM t`). `true`/`false`/`null` are excluded: they are
         // their own value literals (handled below), not type names. The type name is resolved (and
         // the string coerced to it) at resolve time; an unknown type is 42704 there.
+        // `char 'x'` / `character 'x'` / `national character 'x'` — the blank-padded typed literal.
+        // With no length it is UNBOUNDED, `CAST('x' AS bpchar)` — PostgreSQL's ConstCharacter rule
+        // (bpchar.md §1), unlike `'x'::char`, which is char(1).
+        if let Some(n) = self.peek_char_keyword()
+            && matches!(self.tokens.get(self.pos + n), Some(Token::Str(_)))
+        {
+            let type_pos = self.here();
+            for _ in 0..n {
+                self.bump();
+            }
+            let pos = self.here();
+            let Token::Str(text) = self.advance() else {
+                unreachable!("peeked a string literal after the char keyword");
+            };
+            return Ok(Expr::Cast {
+                inner: Box::new(Expr::Literal(Literal::Text(text), pos)),
+                type_name: "bpchar".to_string(),
+                type_mod: None,
+                pos,
+                cast_pos: type_pos,
+                type_pos,
+            });
+        }
         if is_ident(self.peek())
             && matches!(self.tokens.get(self.pos + 1), Some(Token::Str(_)))
             && !matches!(self.peek(), Token::Word(w) if matches!(w.as_str(), "null" | "true" | "false"))
@@ -7425,7 +7453,12 @@ impl Parser {
         if self.at_typmod_literal() {
             return outline(|| {
                 let type_pos = self.here();
-                let type_name = self.expect_identifier()?;
+                let is_char = self.peek_char_keyword() == Some(1);
+                let mut type_name = self.expect_identifier()?;
+                if is_char {
+                    // `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
+                    type_name = "bpchar".to_string();
+                }
                 let type_mod = self.parse_type_mod()?;
                 let pos = self.here();
                 if let Token::Str(text) = self.advance() {
@@ -7439,6 +7472,25 @@ impl Parser {
                     });
                 }
                 unreachable!("peeked a string literal after the type modifier");
+            });
+        }
+        // `char varying 'x'` / `nchar varying 'x'` / `national char[acter] varying 'x'` — varchar
+        // typed literals (bpchar.md §1), read by `expect_type_name`.
+        if let Some(n) = self.peek_char_keyword()
+            && self.peek_keyword_at(n) == Some("varying")
+            && matches!(self.tokens.get(self.pos + n + 1), Some(Token::Str(_)))
+        {
+            let type_pos = self.here();
+            let type_name = self.expect_type_name()?;
+            let pos = self.here();
+            let Token::Str(text) = self.advance() else {
+                unreachable!("peeked a string literal after the type name");
+            };
+            return Ok(Expr::TypedLiteral {
+                type_name,
+                text,
+                pos,
+                type_pos,
             });
         }
         // Multi-word typed literals (types.md §2/§15, grammar.md §14).
@@ -8339,6 +8391,20 @@ impl Parser {
     /// Also accepts the bare keyword pair DOUBLE PRECISION as the f64 alias (types.md §2), and
     /// `TIMESTAMP WITH|WITHOUT TIME ZONE` as the timestamptz / timestamp aliases (four bare words).
     fn expect_type_name(&mut self) -> Result<String> {
+        // The character-type keywords (spec/design/bpchar.md §1, grammar.md §6): `char`,
+        // `character`, `nchar`, `national char[acter]` — bare words only — then `varying` names
+        // varchar; otherwise the blank-padded type, returned as the internal marker `CHAR_KW` so
+        // `parse_type_mod_for` can supply the default length 1.
+        if let Some(n) = self.peek_char_keyword() {
+            for _ in 0..n {
+                self.bump();
+            }
+            if self.peek_keyword() == Some("varying") {
+                self.bump(); // VARYING
+                return Ok("character varying".to_string());
+            }
+            return Ok(CHAR_KW.to_string());
+        }
         if self.peek_keyword().as_deref() == Some("double")
             && self.peek_keyword_at(1).as_deref() == Some("precision")
         {
@@ -8361,6 +8427,18 @@ impl Parser {
             return Ok(timestamp_alias(with).to_string());
         }
         self.expect_identifier()
+    }
+
+    /// The length of the character-type keyword sequence at the cursor (bpchar.md §1): `char`,
+    /// `character` or `nchar` (1), or `national char` / `national character` (2) — bare words only.
+    fn peek_char_keyword(&self) -> Option<usize> {
+        match self.peek_keyword() {
+            Some("char" | "character" | "nchar") => Some(1),
+            Some("national") if matches!(self.peek_keyword_at(1), Some("char" | "character")) => {
+                Some(2)
+            }
+            _ => None,
+        }
     }
 
     /// Consume the current token, requiring it to be an identifier — a bare word (folded) or a
@@ -9067,6 +9145,29 @@ pub(crate) fn recursive_view_wrapper(name: &str, cols: &[String]) -> (Vec<Token>
     list(&mut suffix);
     suffix.extend([Token::Word("from".into()), quoted(name)]);
     (prefix, suffix)
+}
+
+/// The internal type-name marker `expect_type_name` returns for the bare character-type keywords
+/// (`char`, `character`, `nchar`, `national char[acter]` — spec/design/bpchar.md §1). It holds a NUL,
+/// which no SQL text can contain (types.md §11), so no identifier can collide with it;
+/// `parse_type_mod_for` turns it into `bpchar` with the default length 1.
+const CHAR_KW: &str = "\u{0}char";
+
+/// `char` / `character` without a length: `char(1)` (bpchar.md §1).
+const CHAR_DEFAULT_MOD: TypeMod = TypeMod {
+    precision: Some(1),
+    scale: None,
+    interval_fields: 0,
+};
+
+/// A type name from `expect_type_name` at a position that takes no type modifier: the character
+/// keyword marker becomes the unbounded `bpchar`.
+fn bpchar_name(name: String) -> String {
+    if name == CHAR_KW {
+        "bpchar".to_string()
+    } else {
+        name
+    }
 }
 
 /// The catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names (spec/types/scalars.toml).

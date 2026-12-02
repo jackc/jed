@@ -40,6 +40,11 @@ pub enum Value {
     /// semantics as `Float32`, at binary64 width.
     Float64(f64),
     Text(String),
+    /// A **bpchar** value — `char(n)` / `bpchar` (spec/design/bpchar.md §2): the string WITH its
+    /// padding (a `char(n)` value is exactly `n` code points). Equality, hashing and ordering use
+    /// the value with its trailing U+0020 spaces stripped ([`bpchar_trim`]), so every generic path
+    /// (DISTINCT, GROUP BY, sort, hash join, min/max) gets the bpchar rule; render shows the padding.
+    Bpchar(String),
     /// An exact base-10 decimal (spec/design/decimal.md). Its `PartialEq`/`Eq`/`Hash` are
     /// **value-canonical** (`1.5 == 1.50`), so DISTINCT/GROUP BY over decimals compare by
     /// value while `render` still preserves the display scale.
@@ -580,6 +585,7 @@ impl PartialEq for Value {
             (Value::Float32(a), Value::Float32(b)) => canon_f32_bits(*a) == canon_f32_bits(*b),
             (Value::Float64(a), Value::Float64(b)) => canon_f64_bits(*a) == canon_f64_bits(*b),
             (Value::Text(a), Value::Text(b)) => a == b,
+            (Value::Bpchar(a), Value::Bpchar(b)) => bpchar_trim(a) == bpchar_trim(b),
             (Value::Decimal(a), Value::Decimal(b)) => a == b,
             (Value::Bytea(a), Value::Bytea(b)) => a == b,
             (Value::Uuid(a), Value::Uuid(b)) => a == b,
@@ -634,6 +640,7 @@ impl std::hash::Hash for Value {
             Value::Float32(f) => canon_f32_bits(*f).hash(state),
             Value::Float64(f) => canon_f64_bits(*f).hash(state),
             Value::Text(s) => s.hash(state),
+            Value::Bpchar(s) => bpchar_trim(s).hash(state),
             Value::Decimal(d) => d.hash(state),
             Value::Bytea(b) => b.hash(state),
             Value::Uuid(u) => u.hash(state),
@@ -665,6 +672,35 @@ impl std::hash::Hash for Value {
                 panic!("BUG: an unfetched value reached a dedup or grouping key")
             }
         }
+    }
+}
+
+/// A bpchar value with its trailing U+0020 spaces removed — the string bpchar equality, hashing,
+/// ordering and keys use (spec/design/bpchar.md §2/§4). Only the ASCII space is stripped: a tab,
+/// newline or no-break space is significant.
+pub fn bpchar_trim(s: &str) -> &str {
+    s.trim_end_matches(' ')
+}
+
+/// The pair of strings two text / bpchar values compare as ([`string_view`]), or `None` when either
+/// is another kind — the collated comparison paths' text test (bpchar.md §4).
+pub fn string_pair<'a>(a: &'a Value, b: &'a Value) -> Option<(&'a str, &'a str)> {
+    match (a, b) {
+        (Value::Text(_) | Value::Bpchar(_), Value::Text(_) | Value::Bpchar(_)) => {
+            Some((string_view(a), string_view(b)))
+        }
+        _ => None,
+    }
+}
+
+/// The string a text or bpchar value compares as — a text value's own string, a bpchar value's
+/// stripped one (bpchar.md §4/§5) — or `""` for any other value (never reached: callers match
+/// text/bpchar first).
+pub fn string_view(v: &Value) -> &str {
+    match v {
+        Value::Text(s) => s,
+        Value::Bpchar(s) => bpchar_trim(s),
+        _ => "",
     }
 }
 
@@ -742,6 +778,8 @@ impl Value {
             Value::Float32(f) => render_float_pg(f64::from(*f), true),
             Value::Float64(f) => render_float_pg(*f, false),
             Value::Text(s) => s.clone(),
+            // A bpchar renders with its padding (bpchar.md §2).
+            Value::Bpchar(s) => s.clone(),
             // Decimal renders as its canonical base-10 string, preserving display scale
             // (the `D` tag — spec/design/decimal.md §6).
             Value::Decimal(d) => d.render(),
@@ -867,6 +905,10 @@ impl Value {
         }
         match (self, other) {
             (Value::Text(a), Value::Text(b)) => bool3(a.as_bytes() == b.as_bytes()),
+            (Value::Bpchar(a), Value::Bpchar(b)) => bool3(bpchar_trim(a) == bpchar_trim(b)),
+            // A bpchar meets text as text: only the bpchar side is stripped (bpchar.md §5).
+            (Value::Bpchar(a), Value::Text(b)) => bool3(bpchar_trim(a) == b.as_str()),
+            (Value::Text(a), Value::Bpchar(b)) => bool3(a.as_str() == bpchar_trim(b)),
             (Value::Bool(a), Value::Bool(b)) => bool3(a == b),
             // Floats compare by the PG TOTAL order (spec/design/float.md §3): `-0 = +0` and
             // `NaN = NaN` (so `NaN = NaN` is TRUE in jed). Same-width only — the resolver
@@ -937,6 +979,9 @@ impl Value {
         }
         match (self, other) {
             (Value::Text(a), Value::Text(b)) => bool3(a.as_bytes() < b.as_bytes()),
+            (Value::Bpchar(_) | Value::Text(_), Value::Bpchar(_) | Value::Text(_)) => {
+                bool3(string_view(self).as_bytes() < string_view(other).as_bytes())
+            }
             (Value::Bool(a), Value::Bool(b)) => bool3(a < b),
             (Value::Float32(a), Value::Float32(b)) => {
                 bool3(total_cmp_f32(*a, *b) == std::cmp::Ordering::Less)
@@ -986,6 +1031,9 @@ impl Value {
         }
         match (self, other) {
             (Value::Text(a), Value::Text(b)) => bool3(a.as_bytes() > b.as_bytes()),
+            (Value::Bpchar(_) | Value::Text(_), Value::Bpchar(_) | Value::Text(_)) => {
+                bool3(string_view(self).as_bytes() > string_view(other).as_bytes())
+            }
             (Value::Bool(a), Value::Bool(b)) => bool3(a > b),
             (Value::Float32(a), Value::Float32(b)) => {
                 bool3(total_cmp_f32(*a, *b) == std::cmp::Ordering::Greater)

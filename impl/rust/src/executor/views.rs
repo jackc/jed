@@ -1213,6 +1213,7 @@ pub(crate) fn view_column_type_text(t: &ResolvedType, tm: Typmod) -> String {
     match (t, tm.varchar_len, tm.decimal) {
         (ResolvedType::Null, _, _) => "text".to_string(),
         (ResolvedType::Text, Some(n), _) => format!("varchar({n})"),
+        (ResolvedType::Bpchar, Some(n), _) => format!("bpchar({n})"),
         (ResolvedType::Decimal, _, Some(d)) => format!("decimal({},{})", d.precision, d.scale),
         (t, _, _) => t.type_name(),
     }

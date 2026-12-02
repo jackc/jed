@@ -375,6 +375,9 @@ class IntegrityCheck
     case type
     when "text"
       c[:varchar_len].nil? || v.length <= c[:varchar_len]
+    when "bpchar"
+      # A char(n) value is exactly n characters (the coercion pads or cuts — bpchar.md §8).
+      c[:varchar_len].nil? || v.length == c[:varchar_len]
     when "decimal"
       return true if c[:precision].nil?
 
@@ -472,7 +475,7 @@ class IntegrityCheck
       end
     end
     case type
-    when "text", "bytea"
+    when "text", "bpchar", "bytea"
       flip = desc ? 0xFF : 0
       loop do
         b = buf.getbyte(pos) ^ flip

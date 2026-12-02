@@ -44,6 +44,7 @@ module SimGen
     "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
     "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
+    "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -236,6 +237,10 @@ module SimGen
 
     # The `array_typmod` knob's column types (array.md §13).
     ARRAY_TYPMOD_TYPES = %w[decimal(5,2)[] varchar(8)[]].freeze
+
+    # The `bpchar` knob's column types (bpchar.md): a padded char(n), an unbounded bpchar that may
+    # hold a large value, and a char(n)[] with its element typmod.
+    BPCHAR_TYPES = %w[char(12) bpchar char(4)[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -806,6 +811,7 @@ module SimGen
       types += %w[posint posint[]] if @p["domain"].positive? && db == "main"
       # Array element typmods (array.md §13) need no catalog object, so any database may hold them.
       types += ARRAY_TYPMOD_TYPES if @p["array_typmod"].positive?
+      types += BPCHAR_TYPES if @p["bpchar"].positive?
       n.times do |i|
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
@@ -832,7 +838,7 @@ module SimGen
     # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12)].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -856,7 +862,8 @@ module SimGen
       t = pick_table or return
       return if t.cols.length >= 7
 
-      type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []))
+      type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []) +
+                       (@p["bpchar"].positive? ? BPCHAR_TYPES : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       t.cols << [name, type, :plain]
       on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{type}")
@@ -1021,6 +1028,12 @@ module SimGen
       when "decimal(5,2)[]" then "ARRAY[(#{x} % 1000) / 7.0, NULL, #{x} % 997]"
       when "varchar(8)[]"
         @rng.chance(500) ? "ARRAY[md5(#{x}::text), NULL]::varchar(8)[]" : "ARRAY[substr(md5(#{x}::text), 1, 8)]"
+      # A char(12) value is padded on assignment, or cut by the explicit cast (bpchar.md §3); a
+      # bpchar keeps its padding and may be large; a char(4)[] pads each element.
+      when "char(12)"
+        @rng.chance(500) ? "md5(#{x}::text)::char(12)" : "substr(md5(#{x}::text), 1, 1 + #{x} % 12)"
+      when "bpchar" then "(#{text_expr(x)} || '  ')::bpchar"
+      when "char(4)[]" then "ARRAY[substr(md5(#{x}::text), 1, 2), NULL]::char(4)[]"
       end
     end
 
@@ -1044,6 +1057,9 @@ module SimGen
       when "posint[]" then "ARRAY[(id % 1000)::posint]"
       when "decimal(5,2)[]" then "ARRAY[(id * #{@rng.range(1, 97)} % 1000) / 3.0]"
       when "varchar(8)[]" then "ARRAY[md5(id::text), 'x']::varchar(8)[]"
+      when "char(12)" then "substr(md5(id::text), 1, 1 + id % 12)"
+      when "bpchar" then "(#{text_expr('id')} || ' ')::bpchar"
+      when "char(4)[]" then "ARRAY['x', substr(md5(id::text), 1, 4)]::char(4)[]"
       end
     end
 

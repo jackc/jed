@@ -10,7 +10,9 @@ use super::*;
 /// text or text[] key, else `sort_key` per payload byte.
 pub(crate) fn charge_sort_key(m: &mut Meter, v: &Value, coll: Option<&Collation>) -> Result<()> {
     let units = match (coll, v) {
-        (Some(_), Value::Text(_) | Value::Array(_)) => COSTS.collate * collated_code_points(v),
+        (Some(_), Value::Text(_) | Value::Bpchar(_) | Value::Array(_)) => {
+            COSTS.collate * collated_code_points(v)
+        }
         _ => COSTS.sort_key * crate::memsize::payload_bytes(v),
     };
     if units == 0 {
@@ -38,11 +40,14 @@ pub(crate) fn charge_sort_keys(m: &mut Meter, row: &[Value], order: &[SortKey]) 
 fn collated_code_points(v: &Value) -> i64 {
     match v {
         Value::Text(s) => s.chars().count() as i64,
+        // A bpchar's sort key is built from its stripped value (bpchar.md §4).
+        Value::Bpchar(s) => crate::value::bpchar_trim(s).chars().count() as i64,
         Value::Array(a) => a
             .elements
             .iter()
             .map(|e| match e {
                 Value::Text(s) => s.chars().count() as i64,
+                Value::Bpchar(s) => crate::value::bpchar_trim(s).chars().count() as i64,
                 _ => 0,
             })
             .sum(),

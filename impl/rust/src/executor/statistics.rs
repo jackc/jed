@@ -793,6 +793,7 @@ fn statistics_key_value(value: Value, ty: &Type) -> Option<Value> {
                         Value::Int(_)
                     )
                     | (ScalarType::Text, Value::Text(_))
+                    | (ScalarType::Bpchar, Value::Bpchar(_))
                     | (ScalarType::Decimal, Value::Decimal(_))
                     | (ScalarType::Bytea, Value::Bytea(_))
                     | (ScalarType::Uuid, Value::Uuid(_))

@@ -217,7 +217,7 @@ impl Engine {
             {
                 charge_sort_key(meter, &row[*column], coll.as_deref())?;
                 let key = match (coll, &row[*column]) {
-                    (Some(coll), v @ (Value::Text(_) | Value::Array(_))) => {
+                    (Some(coll), v @ (Value::Text(_) | Value::Bpchar(_) | Value::Array(_))) => {
                         Value::Bytea(collation_sort_key(coll, v)?.expect("a non-NULL key"))
                     }
                     _ => row[*column].clone(),

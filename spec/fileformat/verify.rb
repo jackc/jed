@@ -27,7 +27,8 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 59 # v59: array element typmods (format.md, ../design/array.md §13) — after a scalar element
+VERSION = 60 # v60: bpchar — type code 23, a text-shaped body and typmod slot whose key strips
+# trailing spaces (format.md, ../design/bpchar.md §8). v59: array element typmods (format.md, ../design/array.md §13) — after a scalar element
 # code that takes one (4 text, 6 decimal, 9/10 timestamp/tz, 11 interval) every array element
 # descriptor (an array column, an array-typed composite field, a domain's array base) carries the
 # bytes a column of that scalar writes in its typmod slot, its "none" value when unconstrained.
@@ -490,8 +491,12 @@ WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "timestamp" => 8, "timestamptz" =>
           "date" => 4 }.freeze
 TYPECODE = { "i16" => 1, "i32" => 2, "i64" => 3, "text" => 4, "boolean" => 5, "decimal" => 6,
              "bytea" => 7, "uuid" => 8, "timestamp" => 9, "timestamptz" => 10, "interval" => 11,
-             "f64" => 12, "f32" => 13, "date" => 16, "json" => 18, "jsonb" => 19 }.freeze
+             "f64" => 12, "f32" => 13, "date" => 16, "json" => 18, "jsonb" => 19,
+             "bpchar" => 23 }.freeze
 CODETYPE = TYPECODE.invert.freeze
+# The text-shaped scalars: `bpchar` (code 23, v60) takes every byte rule of `text` (code 4) — the
+# u32 typmod slot, the value codec, the leaf tag, large values — except the key (format.md v60).
+TEXT_LIKE = %w[text bpchar].freeze
 
 # An array (T[]) column type is the element type's string with a trailing "[]" (spec/design/array.md
 # §2 — structural, no catalog object). `array_elem("i32[]")` => "i32"; nil for a non-array type.
@@ -787,6 +792,24 @@ DOMAIN_TABLE = {
 #   INSERT INTO u VALUES (1, '{"2024-01-01 12:00:00.125"}', '{"2024-01-01 12:00:00.5+00"}',
 #                         '{"1 day 02:03:04.56"}'), (2, NULL, NULL, NULL)
 #   INSERT INTO w VALUES (1, ROW('{1.25,NULL}'), '{1.25}', '{"ab  ",cd}'), (2, NULL, NULL, NULL)
+# v60 bpchar (format.md, ../design/bpchar.md §8): a char(4) PRIMARY KEY whose stored key strips the
+# padding (encoding.md §2.18) while the row keeps it, a char(3) column, an unbounded bpchar column
+# (code 23 with varchar_max_len 0), a char(2)[] column (the element typmod in the descriptor), and a
+# composite type with a char(3) field. Values are stored padded, exactly as the cores' INSERTs leave
+# them: 'b c ' keys before 'zz  ' and after 'a   ' (key "a" < "b c" < "zz").
+BPCHAR_TABLE = {
+  types: [ctype("pc", [field("f", "bpchar", varchar_len: 3), field("g", "bpchar")])],
+  tables: [{ name: "t",
+             columns: [col("code", "bpchar", pk: true, varchar_len: 4),
+                       col("c", "bpchar", varchar_len: 3),
+                       col("b", "bpchar"),
+                       col("tags", "bpchar[]", varchar_len: 2),
+                       col("p", "pc")],
+             rows: [["a   ", "x  ", "free  ", ["a ", "bc"], ["ab ", "y "]],
+                    ["b c ", nil, "y", nil, nil],
+                    ["zz  ", "abc", nil, [], [nil, nil]]] }]
+}.freeze
+
 ARRAY_TYPMOD_TABLE = {
   types: [ctype("c", [field("xs", "decimal[]", precision: 4, scale: 1)]),
           dtype("dn", "decimal", precision: 3, scale: 1),
@@ -2627,6 +2650,7 @@ FIXTURES = ([
   { file: "domain_table.jed", page_size: 256, types: DOMAIN_TABLE[:types], tables: DOMAIN_TABLE[:tables] },
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
+  { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
     types: ARRAY_COMPOSITE_TABLE[:types], tables: ARRAY_COMPOSITE_TABLE[:tables] },
   { file: "composite_array_field_table.jed", page_size: 256,
@@ -2848,12 +2872,14 @@ def key_body(type, v, collation = nil)
   # enum-sortkey-terminated (encoding.md §2.17): the label's sort key, then 0x00.
   return enum_sort_key(type, v) + "\x00".b if enum_labels(type)
 
-  return collated_sort_key(collation, v) if collation && type == "text"
+  # A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
+  v = v.sub(/ +\z/, "") if type == "bpchar"
+  return collated_sort_key(collation, v) if collation && TEXT_LIKE.include?(type)
 
   case type
   when "uuid" then uuid_to_bytes(v)
   when "boolean" then (v ? "\x01".b : "\x00".b)
-  when "text" then enc_terminated(v.b)
+  when "text", "bpchar" then enc_terminated(v.b)
   when "bytea" then enc_terminated(v.b)
   when "decimal" then encode_decimal_key(v)
   when "interval" then encode_interval_key(v)
@@ -2932,7 +2958,7 @@ def encode_value(type, v)
   end
 
   case type
-  when "text", "bytea", "json"
+  when "text", "bpchar", "bytea", "json"
     # json stores the verbatim text body, length-prefixed exactly like text (spec/design/json.md §4).
     bytes = v.b
     "\x00".b + u16(bytes.bytesize) + bytes
@@ -3138,7 +3164,7 @@ end
 def scalar_typmod_bytes(type, tm)
   out = +"".b
   out << u16(tm[:precision] || 0) << u16(tm[:scale] || 0) if type == "decimal"
-  out << u32(tm[:varchar_len] || 0) if type == "text"
+  out << u32(tm[:varchar_len] || 0) if TEXT_LIKE.include?(type)
   out << temporal_typmod_bytes(type, tm[:temporal])
   out
 end
@@ -3156,7 +3182,7 @@ def decode_scalar_typmod(type, buf, pos)
     precision = p.zero? ? nil : p
     scale = p.zero? ? nil : s
   end
-  if type == "text"
+  if TEXT_LIKE.include?(type)
     vb, pos = take(buf, pos, 4)
     n = vb.unpack1("N")
     varchar_len = n.zero? ? nil : n
@@ -3343,7 +3369,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     out << u16(c[:precision] || 0) << u16(c[:scale] || 0) if c[:type] == "decimal"
     # A text column appends its varchar(n) max length (u32) — only for type_code 4 (v22). 0 =
     # unbounded (spec/design/types.md §15).
-    out << u32(c[:varchar_len] || 0) if c[:type] == "text"
+    out << u32(c[:varchar_len] || 0) if TEXT_LIKE.include?(c[:type])
     # A timestamp/timestamptz/interval column appends its precision / qualifier typmod (v43).
     out << temporal_typmod_bytes(c[:type], c[:temporal])
     # A column with a constant DEFAULT (flags bit2) appends its pre-evaluated default value via
@@ -3708,7 +3734,7 @@ def composite_type_entry_bytes(ct)
     out << [f[:not_null] ? 1 : 0].pack("C")
     out << u16(f[:precision] || 0) << u16(f[:scale] || 0) if f[:type] == "decimal"
     # A text field appends its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-    out << u32(f[:varchar_len] || 0) if f[:type] == "text"
+    out << u32(f[:varchar_len] || 0) if TEXT_LIKE.include?(f[:type])
     # A timestamp/timestamptz/interval field appends its typmod (v43).
     out << temporal_typmod_bytes(f[:type], f[:temporal])
   end
@@ -4432,7 +4458,7 @@ end
 # --- out-of-line large values (large-values.md §12) -------------------------
 
 # A fixed-width `numeric(p,s)` column (v51) is not spillable: its value is a slot, not a codec body.
-def spillable?(col) = %w[text bytea json].include?(col[:type]) || (col[:type] == "decimal" && !fixed_decimal_width(col))
+def spillable?(col) = %w[text bpchar bytea json].include?(col[:type]) || (col[:type] == "decimal" && !fixed_decimal_width(col))
 # RECORD_MAX(K) = (C − max(12, 12+16K))/2 (format.md "Why the record cap"): the value is KEPT from
 # v23 (bplus-reshape.md §4.2), re-derived leaf-only — the v52 worst-case two-record leaf overhead
 # (all-variable with a key directory, 7+7K) stays under the reserve, and savings only lower a payload.
@@ -4490,7 +4516,7 @@ end
 # its bytes, and its region may be a dictionary (kind 2); a key-derivable primary-key column in the
 # leading run of its key is elided; a fixed-key table tree stores its key length once; an offset
 # column's region may be base plus offsets (kind 1); an integer-array column's may be packed (kind 4).
-STRING_TYPES = %w[text bytea json].freeze
+STRING_TYPES = %w[text bpchar bytea json].freeze
 KEY_DERIVABLE_TYPES = %w[i16 i32 i64 date timestamp timestamptz boolean uuid].freeze
 FIXED_KEY_TYPES = (KEY_DERIVABLE_TYPES + %w[f32 f64 interval]).freeze
 OFFSET_TYPES = %w[i16 i32 i64 date timestamp timestamptz].freeze
@@ -4848,7 +4874,7 @@ end
 # UTF-8 / raw bytes for text/bytea, the decimal body for decimal (large-values.md §12).
 def value_payload(type, v)
   case type
-  when "text", "bytea", "json" then v.b
+  when "text", "bpchar", "bytea", "json" then v.b
   when "decimal" then encode_decimal(v) # the body (no presence tag)
   else raise "only spillable values are externalized"
   end
@@ -6214,7 +6240,7 @@ def domain_entry_body(d)
   else
     out << [TYPECODE.fetch(base)].pack("C")
     out << u16(d[:precision] || 0) << u16(d[:scale] || 0) if base == "decimal"
-    out << u32(d[:varchar_len] || 0) if base == "text"
+    out << u32(d[:varchar_len] || 0) if TEXT_LIKE.include?(base)
     out << temporal_typmod_bytes(base, d[:temporal])
   end
   flags = (d[:not_null] ? 1 : 0) | (d[:default] ? 2 : 0) | (d[:collation] ? 4 : 0)
@@ -6265,7 +6291,7 @@ def decode_domain_entry(name, buf, pos)
       precision = p.zero? ? nil : p
       scale = p.zero? ? nil : sb.unpack1("n")
     end
-    if base == "text"
+    if TEXT_LIKE.include?(base)
       vb, pos = take(buf, pos, 4)
       varchar_len = vb.unpack1("N").zero? ? nil : vb.unpack1("N")
     end
@@ -6344,7 +6370,7 @@ def decode_composite_type_entry(buf, pos)
       precision = p.zero? ? nil : p
       scale = p.zero? ? nil : sb.unpack1("n")
     end
-    if type == "text" && !domain
+    if TEXT_LIKE.include?(type) && !domain
       vb, pos = take(buf, pos, 4)
       n = vb.unpack1("N")
       varchar_len = n.zero? ? nil : n
@@ -6435,7 +6461,7 @@ def decode_table_entry(buf, pos, state: true)
       # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
       collation = nil
       if (af & 0b100_0000) != 0
-        raise "has_collation set on a non-text array column (v36)" unless elem_type == "text" || elem_domain
+        raise "has_collation set on a non-text array column (v36)" unless TEXT_LIKE.include?(elem_type) || elem_domain
 
         cl, pos = take(buf, pos, 2)
         cb, pos = take(buf, pos, cl.unpack1("n"))
@@ -6495,7 +6521,7 @@ def decode_table_entry(buf, pos, state: true)
       scale = p.zero? ? nil : sb.unpack1("n")
     end
     # A text column carries its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
-    if type == "text"
+    if TEXT_LIKE.include?(type)
       vb, pos = take(buf, pos, 4)
       n = vb.unpack1("N")
       varchar_len = n.zero? ? nil : n
@@ -6934,7 +6960,7 @@ end
 # Reconstruct a value from the P(v) content gathered from its overflow chain (large-values.md §12).
 def value_from_payload(type, payload)
   case type
-  when "text" then payload.dup.force_encoding("UTF-8")
+  when "text", "bpchar" then payload.dup.force_encoding("UTF-8")
   when "bytea" then payload.dup.force_encoding("ASCII-8BIT")
   when "json" then payload.dup.force_encoding("UTF-8")
   when "jsonb" then decode_jsonb_body(payload, 0).first
@@ -7035,7 +7061,7 @@ def decode_value(type, buf, pos, fetch = nil)
   end
 
   case type
-  when "text"
+  when "text", "bpchar"
     len, pos = take(buf, pos, 2)
     sb, pos = take(buf, pos, len.unpack1("n"))
     [sb.dup.force_encoding("UTF-8"), pos]

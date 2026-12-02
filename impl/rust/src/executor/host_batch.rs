@@ -63,6 +63,7 @@ fn trivially_evaluable(e: &RExpr) -> bool {
             | RExpr::ConstInt(_)
             | RExpr::ConstBool(_)
             | RExpr::ConstText(_)
+            | RExpr::ConstBpchar(_)
             | RExpr::ConstDecimal(_)
             | RExpr::ConstFloat32(_)
             | RExpr::ConstFloat64(_)

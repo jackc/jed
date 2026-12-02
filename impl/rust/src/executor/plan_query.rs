@@ -1257,6 +1257,13 @@ impl Engine {
                     {
                         return Ok(r.clone());
                     }
+                    // A string-literal column facing a bpchar one adapts to bpchar (an unknown
+                    // literal is skipped by select_common_type — bpchar.md §5).
+                    (ResolvedType::Text, ResolvedType::Bpchar)
+                        if output_column_is_string_literal(&so.lhs, i) =>
+                    {
+                        return Ok(r.clone());
+                    }
                     _ => {}
                 }
                 unify_setop_column(l, r, so.op)
@@ -1437,6 +1444,15 @@ impl Engine {
                 col_typmods[ci].push(derive_typmod(&scope, val));
                 if ri == 0 {
                     col_types.push(ty);
+                } else if ty == ResolvedType::Bpchar
+                    && col_types[ci] == ResolvedType::Text
+                    && rows[..ri].iter().all(|r| {
+                        matches!(r[ci], Expr::Literal(Literal::Text(_) | Literal::Null, _))
+                    })
+                {
+                    // Bare string literals before the first bpchar row are unknown-typed, so the
+                    // column is bpchar (select_common_type skips them — bpchar.md §5).
+                    col_types[ci] = ResolvedType::Bpchar;
                 } else {
                     col_types[ci] = unify_values_column(&col_types[ci], &ty)
                         .map_err(|e| e.with_position(val.location().0))?;

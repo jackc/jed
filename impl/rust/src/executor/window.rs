@@ -1496,6 +1496,12 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Int(x), Value::Int(y)) => x.cmp(y),
         (Value::Decimal(x), Value::Decimal(y)) => x.cmp_value(y),
         (Value::Text(x), Value::Text(y)) => x.as_bytes().cmp(y.as_bytes()),
+        // bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
+        (Value::Bpchar(_) | Value::Text(_), Value::Bpchar(_) | Value::Text(_)) => {
+            crate::value::string_view(a)
+                .as_bytes()
+                .cmp(crate::value::string_view(b).as_bytes())
+        }
         (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
         // Floats order by the PG total order (NaN largest, -0 = +0; spec/design/float.md §3).
         (Value::Float32(x), Value::Float32(y)) => crate::value::total_cmp_f32(*x, *y),
@@ -1599,6 +1605,7 @@ pub(crate) fn family_rank(v: &Value) -> u8 {
         Value::Jsonb(_) => 16,
         Value::JsonPath(_) => 17,
         Value::Enum(_) => 18,
+        Value::Bpchar(_) => 19,
         // Poisoned (large-values.md §14): ORDER BY slots are in the touched set, so a sort
         // key is always resolved before it reaches the comparator.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),

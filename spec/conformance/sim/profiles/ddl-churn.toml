@@ -10,6 +10,7 @@ max_tables = 5
 enum = 1
 domain = 1
 array_typmod = 1
+bpchar = 1
 
 [weights]
 create_table = 6

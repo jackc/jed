@@ -200,6 +200,10 @@ pub(crate) fn catalog_type_text(
         Type::Scalar(ScalarType::Text) if vlen.is_some() => {
             format!("varchar({})", vlen.unwrap())
         }
+        // `bpchar(3)` — the canonical id with its length (bpchar.md §9); unbounded is `bpchar`.
+        Type::Scalar(ScalarType::Bpchar) if vlen.is_some() => {
+            format!("bpchar({})", vlen.unwrap())
+        }
         Type::Scalar(ScalarType::Decimal) if dec.is_some() => {
             let d = dec.unwrap();
             format!("decimal({},{})", d.precision, d.scale)

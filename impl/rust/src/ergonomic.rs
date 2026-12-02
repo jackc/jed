@@ -288,6 +288,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Float32(_) => "f32",
         Value::Float64(_) => "f64",
         Value::Text(_) => "text",
+        Value::Bpchar(_) => "bpchar",
         Value::Decimal(_) => "decimal",
         Value::Bytea(_) => "bytea",
         Value::Uuid(_) => "uuid",
@@ -357,7 +358,8 @@ impl FromValue for bool {
 impl FromValue for String {
     fn from_value(v: &Value) -> Result<String> {
         match v {
-            Value::Text(s) => Ok(s.clone()),
+            // A bpchar reads as its padded string (spec/design/bpchar.md §2).
+            Value::Text(s) | Value::Bpchar(s) => Ok(s.clone()),
             // An enum reads as its label (spec/design/api.md §11.2).
             Value::Enum(e) => Ok(e.label.clone()),
             Value::Null => Err(EngineError::new(

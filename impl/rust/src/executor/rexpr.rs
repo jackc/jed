@@ -69,6 +69,10 @@ pub(crate) enum ResolvedType {
     /// A user-defined enum type (spec/design/enum.md), carrying its label table as of the
     /// statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
     Enum(std::sync::Arc<crate::enum_type::EnumType>),
+    /// The blank-padded `bpchar` family (spec/design/bpchar.md): compares with trailing spaces
+    /// stripped; meets `Text` by the implicit bpchar → text cast (§5). The `char(n)` length is a
+    /// typmod carried beside the type, as `varchar(n)`'s is.
+    Bpchar,
 }
 
 /// The resolved shape of a composite type — its (optional) name and resolved field list. The
@@ -95,8 +99,8 @@ impl ResolvedType {
     /// Whether this type carries a collation (spec/design/collation.md §1): text or text[].
     pub(crate) fn collatable(&self) -> bool {
         match self {
-            ResolvedType::Text => true,
-            ResolvedType::Array(e) => matches!(**e, ResolvedType::Text),
+            ResolvedType::Text | ResolvedType::Bpchar => true,
+            ResolvedType::Array(e) => matches!(**e, ResolvedType::Text | ResolvedType::Bpchar),
             _ => false,
         }
     }
@@ -108,6 +112,7 @@ impl ResolvedType {
             ResolvedType::Int(st) => st.canonical_name().to_string(),
             ResolvedType::Bool => "boolean".to_string(),
             ResolvedType::Text => "text".to_string(),
+            ResolvedType::Bpchar => "bpchar".to_string(),
             ResolvedType::Decimal => "decimal".to_string(),
             ResolvedType::Bytea => "bytea".to_string(),
             ResolvedType::Uuid => "uuid".to_string(),
@@ -161,7 +166,8 @@ impl ResolvedType {
             ResolvedType::Int(_) => col_ty.is_integer() || col_ty.is_decimal(),
             ResolvedType::Decimal => col_ty.is_decimal(),
             ResolvedType::Bool => col_ty.is_bool(),
-            ResolvedType::Text => col_ty.is_text(),
+            // text and bpchar assign to each other (the implicit casts, bpchar.md §6).
+            ResolvedType::Text | ResolvedType::Bpchar => col_ty.is_text_like(),
             ResolvedType::Bytea => col_ty.is_bytea(),
             ResolvedType::Uuid => col_ty.is_uuid(),
             ResolvedType::Json => col_ty.is_json(),
@@ -854,6 +860,9 @@ pub(crate) enum RExpr {
     ConstInt(i64),
     ConstBool(bool),
     ConstText(String),
+    /// A `bpchar` constant — the value with its padding (spec/design/bpchar.md §2): a string literal
+    /// adapted to bpchar, or a folded `'x'::char(n)`.
+    ConstBpchar(String),
     ConstDecimal(Decimal),
     /// A `f32` / `f64` constant (a typed float literal, an adapted decimal/int literal
     /// in a float context, or a folded subquery value — spec/design/float.md §4).

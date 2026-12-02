@@ -16,6 +16,7 @@ attached_writes = 0              # the chance a write transaction or a new table
 enum = 0                         # 1: a `mood` enum type at bootstrap, `mood` / `mood[]` columns, ADD VALUE
 domain = 0                       # 1: a `posint` domain at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
 array_typmod = 0                 # 1: `decimal(5,2)[]` / `varchar(8)[]` columns (array element typmods), also via ADD COLUMN
+bpchar = 0                       # 1: `char(12)` / `bpchar` / `char(4)[]` columns (bpchar), also via ADD COLUMN and indexed
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.
