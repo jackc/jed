@@ -416,6 +416,7 @@ query surfaces (CLAUDE.md §13). jed adds it as a sixth structured field.
 | a set of expressions with no common type: `CASE` results, `COALESCE`, `GREATEST` / `LEAST`, `ARRAY[…]` elements, a `VALUES` column, a set-operation column | `42804` | the location of the first expression that does not unify with those before it, in PostgreSQL's order: a `CASE`'s `ELSE` result first, then its `THEN` results; a set operation's right operand's column |
 | a value of the wrong type for its column: an `INSERT … VALUES` expression, an `INSERT … SELECT` column, an `UPDATE … SET` / `DO UPDATE SET` value | `42804` | the value's location |
 | a string literal converted at resolve time: cast (`'abc'::int`, `CAST('abc' AS int)`), typed (`int 'abc'`), or adapting to its context (`uuid_col = 'x'`, `UPDATE … SET range_col = '[1,'`) | any input error (`22P02`, `22003`, `22007`, …) | the literal |
+| an `INSERT … SELECT` bare string literal adapting to its string-native column ([grammar.md](grammar.md) §24), converted when the statement is analyzed | a string literal's input error (`22P02`, `22007`, `22008`) | the literal |
 | an `INSERT … VALUES` literal slot, converted when the row is stored | `42804`; a string literal's input error (class 22 except `22001`) | the literal |
 | an unknown type name: a cast target, a typed literal, a `CREATE TABLE` / `ADD COLUMN` column type | `42704` | the type name |
 | a cast between types with no conversion | jed's `42804` (PostgreSQL's `42846`); a composite cast `42846` | the `::`, or the `CAST` keyword |

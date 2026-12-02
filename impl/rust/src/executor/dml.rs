@@ -677,6 +677,29 @@ impl Engine {
                     }
                 }
                 let mut plan = self.plan_query(&source, None, ctx.bindings, &mut ptypes)?;
+                // A bare string literal that adapts to its string-native target column converts
+                // when the statement is analyzed, as PostgreSQL's does: a malformed one raises its
+                // input error at the literal before the source runs, even over a zero-row source
+                // (grammar.md §24).
+                for (i, col) in columns.iter().enumerate() {
+                    let Type::Scalar(st) = col.ty else { continue };
+                    if !super::string_literal_adapts_to(st) {
+                        continue;
+                    }
+                    if let Some((text, loc)) = provided[i]
+                        .and_then(|p| super::plan_query::output_column_string_literal(&source, p))
+                    {
+                        store_value(
+                            Value::Text(text.to_string()),
+                            st,
+                            Typmod::of_column(col),
+                            false,
+                            &col.name,
+                            &self.input_zone(),
+                        )
+                        .map_err(|e| e.with_position(loc))?;
+                    }
+                }
                 let ret = match &returning {
                     Some(items) => Some(self.resolve_returning(
                         db.as_deref(),

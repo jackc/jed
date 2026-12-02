@@ -1985,8 +1985,10 @@ else NULL.
 **A bare string literal in the select list adapts.** PostgreSQL leaves a string literal `unknown`
 until it meets the target column, so `INSERT INTO t (d) SELECT '2024-01-01'` stores a date and
 `INSERT INTO t (u) SELECT id, '…'` a uuid. jed admits such a literal into a uuid, bytea, date,
-timestamp, timestamptz, or interval column, the per-row store parsing it (`22P02` / `22007` /
-`22008` on malformed input) — under the same conditions PostgreSQL leaves it untyped: the item of a
+timestamp, timestamptz, or interval column, converting it when the statement is analyzed, as
+PostgreSQL does: a malformed literal raises its input error (`22P02` / `22007` / `22008`) at the
+literal after the source is planned and before it runs, so even a zero-row source reports it, and
+a source row that would trap never gets there first — under the same conditions PostgreSQL leaves it untyped: the item of a
 plain `SELECT` list (WHERE, GROUP BY / ORDER BY on other columns, LIMIT, a nested WITH, an alias,
 and parentheses are all fine). A set operation, a `VALUES` query, `SELECT DISTINCT`, a derived table
 or CTE column, or an ORDER BY / GROUP BY key that names the item by ordinal or alias resolves the

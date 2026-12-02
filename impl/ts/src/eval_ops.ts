@@ -1171,6 +1171,15 @@ export function outputColumnIsStringLiteral(q: QueryExpr, i: number): boolean {
   return item !== undefined && item.expr.kind === "literal" && item.expr.literal.kind === "text";
 }
 
+// outputColumnStringLiteral returns the text of output column i of an INSERT ... SELECT source when
+// it is a bare string literal that the target column types (spec/design/grammar.md §24), or undefined.
+export function outputColumnStringLiteral(q: QueryExpr, i: number): string | undefined {
+  const item = outputColumnUnknownItem(q, i);
+  return item !== undefined && item.expr.kind === "literal" && item.expr.literal.kind === "text"
+    ? item.expr.literal.text
+    : undefined;
+}
+
 // outputColumnParam returns the 1-based number of the bare parameter of output column i of an
 // INSERT ... SELECT source that the target column types (spec/design/api.md §5), or undefined — the
 // same positions where a string literal adapts (outputColumnUnknownItem).
@@ -1255,8 +1264,8 @@ export function astDeepEqual(a: unknown, b: unknown): boolean {
 }
 
 // stringLiteralAdaptsTo reports whether a bare string literal projected by an INSERT ... SELECT
-// source adapts to a colTy column: the string-native types, whose input the per-row store parses
-// (22P02/22007/22008 on malformed input). PostgreSQL leaves such a literal `unknown` until it meets
+// source adapts to a colTy column: the string-native types, whose input converts when the statement
+// is analyzed (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets
 // the target column (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 export function stringLiteralAdaptsTo(colTy: ScalarType): boolean {
   return (

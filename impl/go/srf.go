@@ -1753,7 +1753,12 @@ func (db *engine) jsonSrfRows(sp *srfPlan, env *evalEnv, m *costMeter) ([]stored
 			return nil, err
 		}
 		m.Charge(costs.GeneratedRow)
-		row, err := jsonRecordRow(&node, sp.recordCols, base, env, m)
+		// A json document's members convert from their source text (json-table.md §2).
+		verbatim := ""
+		if arg.kind == ValJSON {
+			verbatim = arg.str()
+		}
+		row, err := jsonRecordRow(&node, verbatim, sp.recordCols, base, env, m)
 		if err != nil {
 			return nil, err
 		}
@@ -1769,7 +1774,7 @@ func (db *engine) jsonSrfRows(sp *srfPlan, env *evalEnv, m *costMeter) ([]stored
 				return nil, err
 			}
 			m.Charge(costs.GeneratedRow)
-			row, err := jsonRecordRow(&node.Arr[i], sp.recordCols, base, env, m)
+			row, err := jsonRecordRow(&node.Arr[i], "", sp.recordCols, base, env, m)
 			if err != nil {
 				return nil, err
 			}
@@ -1833,9 +1838,17 @@ func (db *engine) jsonSrfRows(sp *srfPlan, env *evalEnv, m *costMeter) ([]stored
 // forms) or SQL NULL (`base` nil, the `_to_record` forms); a non-object node → 22023. A `json`
 // document keeps duplicate keys, and the LAST one wins, as PostgreSQL's hash of the object does
 // (json-table.md §2). The base row is never modified.
-func jsonRecordRow(node *JSONNode, cols []catColumn, base storedRow, env *evalEnv, m *costMeter) (storedRow, error) {
+//
+// verbatim is the object's own text when the document is `json` ("" for jsonb): each member then
+// converts from its source text, as PostgreSQL's json populate path does (json-table.md §2): a string
+// member de-escaped, any other member its exact sub-text (a container keeps its whitespace and key
+// order, a number its spelling).
+func jsonRecordRow(node *JSONNode, verbatim string, cols []catColumn, base storedRow, env *evalEnv, m *costMeter) (storedRow, error) {
 	if node.Kind != JObject {
 		return nil, newError(InvalidParameterValue, "argument of json_to_record must be a JSON object")
+	}
+	if verbatim != "" {
+		return jsonRecordRowVerbatim(verbatim, cols, base, env, m)
 	}
 	row := make(storedRow, 0, len(cols))
 	for ci := range cols {
@@ -1866,6 +1879,78 @@ func jsonRecordRow(node *JSONNode, cols []catColumn, base storedRow, env *evalEn
 		row = append(row, v)
 	}
 	return row, nil
+}
+
+// jsonRecordRowVerbatim is jsonRecordRow over a `json` object's text: each declared column takes the
+// last member of its name, converted from that member's source sub-text (coerceJSONMemberVerbatim).
+func jsonRecordRowVerbatim(text string, cols []catColumn, base storedRow, env *evalEnv, m *costMeter) (storedRow, error) {
+	members, err := verbatimObjectMembers(text)
+	if err != nil {
+		return nil, err
+	}
+	row := make(storedRow, 0, len(cols))
+	for ci := range cols {
+		col := &cols[ci]
+		sub, found := "", false
+		for _, mem := range members {
+			if mem.key == col.Name {
+				sub, found = mem.value, true // last wins
+			}
+		}
+		if !found {
+			if base != nil {
+				row = append(row, base[ci])
+			} else {
+				row = append(row, NullValue())
+			}
+			continue
+		}
+		v, err := coerceJSONMemberVerbatim(sub, col.Type, columnTypmod(col), env, m)
+		if err != nil {
+			return nil, err
+		}
+		row = append(row, v)
+	}
+	return row, nil
+}
+
+// coerceJSONMemberVerbatim coerces a `json` document's member to a record column's type from its
+// source sub-text (json-table.md §2, PostgreSQL's populate_scalar over json): a JSON null → SQL NULL;
+// a `jsonb` column parses the sub-text; a `json` column takes it verbatim, except that a string member
+// is re-quoted from its de-escaped content; every other scalar coerces the `->>`-style text (a string
+// de-escaped, anything else the sub-text) through the cast machinery.
+func coerceJSONMemberVerbatim(sub string, colTy dataType, tm typmod, env *evalEnv, m *costMeter) (Value, error) {
+	text, ok, err := verbatimToText(sub)
+	if err != nil {
+		return Value{}, err
+	}
+	if !ok {
+		return NullValue(), nil
+	}
+	if _, ok := colTy.AsScalar(); !ok {
+		return Value{}, newError(FeatureNotSupported, "a composite/array record column is not supported yet")
+	}
+	st := colTy.ScalarTy()
+	switch {
+	case st == scalarJsonb:
+		node, err := jsonbIn(sub)
+		if err != nil {
+			return Value{}, err
+		}
+		return JSONBValue(node), nil
+	case st == scalarJson:
+		if sub[0] == '"' {
+			node := JSONNode{Kind: JString, S: text}
+			return JSONValue(jsonbOut(&node)), nil
+		}
+		return JSONValue(sub), nil
+	default:
+		rexpr, _, err := coerceStringLiteral(text, st, tm, env.exec.inputZone())
+		if err != nil {
+			return Value{}, err
+		}
+		return rexpr.eval(nil, env, m)
+	}
 }
 
 // coerceJSONMember coerces a JSON member node to a record column's type (R1, the JSON_VALUE scalar
@@ -2474,7 +2559,7 @@ func jsonRecordsetRowsVerbatim(sp *srfPlan, text string, base storedRow, env *ev
 			return nil, err
 		}
 		m.Charge(costs.GeneratedRow)
-		row, err := jsonRecordRow(&e, sp.recordCols, base, env, m)
+		row, err := jsonRecordRow(&e, sub, sp.recordCols, base, env, m)
 		if err != nil {
 			return nil, err
 		}

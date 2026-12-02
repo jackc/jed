@@ -1587,6 +1587,15 @@ pub(crate) fn output_column_is_string_literal(q: &QueryExpr, i: usize) -> bool {
         .is_some_and(|item| matches!(item.expr, Expr::Literal(Literal::Text(_), _)))
 }
 
+/// The text and location of output column `i` of an `INSERT ... SELECT` source when it is a bare
+/// string literal that the target column types (spec/design/grammar.md §24).
+pub(crate) fn output_column_string_literal(q: &QueryExpr, i: usize) -> Option<(&str, u32)> {
+    match &output_column_unknown_item(q, i)?.expr {
+        Expr::Literal(Literal::Text(s), loc) => Some((s.as_str(), loc.0)),
+        _ => None,
+    }
+}
+
 /// The bare parameter (its 1-based number) of output column `i` of an `INSERT ... SELECT` source
 /// that the target column types (spec/design/api.md §5) — the same positions where a string literal
 /// adapts ([`output_column_unknown_item`]).

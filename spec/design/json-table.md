@@ -76,7 +76,17 @@ the column type (the `JSON_VALUE` scalar-coercion path,
 [json-sql-functions.md §5.2](json-sql-functions.md)); a JSON `null` member → SQL NULL; an
 extra member is ignored. A `json` document keeps duplicate keys and the **last** one wins
 (PostgreSQL hashes the object; `jsonb` is already canonical), and only the winning member is
-coerced. The `_to_*` forms take the shape from the C0 `AS (…)` list, and a missing member →
+coerced.
+
+**A `json` document's members convert from their source text**, as PostgreSQL's json populate path
+does: `json` is the type that keeps its text, so a member is never re-rendered. A string member is
+its de-escaped content; any other member is its exact sub-text (a container keeps its whitespace
+and key order, a number its spelling — `1e2` stays `1e2`, so it is not an integer's input text). A
+`json` column takes that sub-text verbatim, except that a string member is re-quoted from its
+de-escaped content; a `jsonb` column parses it (inner duplicate keys collapse); every other column
+type reads the text through its input function. A `jsonb` document has no source text: a container
+member is its canonical rendering and a number is `numeric` (`1e2` is `100`)
+(`spec/conformance/suites/json/json_record.test`). The `_to_*` forms take the shape from the C0 `AS (…)` list, and a missing member →
 SQL NULL. The `populate_*` forms take the shape from the composite type of the first argument —
 leaning on the existing `Type::Composite(catalog-ref)` facility rather than the col-def list —
 and its **value is the base row**, as in PostgreSQL: a missing member keeps the base field

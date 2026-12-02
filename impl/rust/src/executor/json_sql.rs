@@ -10,8 +10,14 @@ use super::*;
 /// populate forms) or SQL NULL (`None`, the `_to_record` forms); a non-object node → `22023`. A
 /// `json` document keeps duplicate keys, and the LAST one wins, as PostgreSQL's hash of the object
 /// does (json-table.md §2). The base row is never modified.
+///
+/// `verbatim` is the object's own text when the document is `json`: each member then converts from
+/// its source text, as PostgreSQL's json populate path does (json-table.md §2): a string member
+/// de-escaped, any other member its exact sub-text (a container keeps its whitespace and key order,
+/// a number its spelling).
 pub(crate) fn json_record_row(
     node: &JsonNode,
+    verbatim: Option<&str>,
     cols: &[Column],
     base: Option<&Row>,
     env: &EvalEnv,
@@ -26,6 +32,28 @@ pub(crate) fn json_record_row(
             ));
         }
     };
+    if let Some(text) = verbatim {
+        let subs = json::verbatim_object_members(text)?;
+        let mut row = Vec::with_capacity(cols.len());
+        for (ci, col) in cols.iter().enumerate() {
+            let sub = subs
+                .iter()
+                .rev() // last wins
+                .find(|(k, _)| k == &col.name)
+                .map(|(_, s)| *s);
+            let val = match sub {
+                None => match base {
+                    Some(b) => b[ci].clone(),
+                    None => Value::Null,
+                },
+                Some(s) => {
+                    coerce_json_member_verbatim(s, &col.ty, Typmod::of_column(col), env, meter)?
+                }
+            };
+            row.push(val);
+        }
+        return Ok(row);
+    }
     let mut row = Vec::with_capacity(cols.len());
     for (ci, col) in cols.iter().enumerate() {
         let member = members
@@ -636,6 +664,42 @@ pub(crate) fn eval_json_sql_result(
             }
             Ok(out)
         }
+    }
+}
+
+/// Coerce a `json` document's member to a record column's type from its source sub-text
+/// (json-table.md §2, PostgreSQL's `populate_scalar` over json): a JSON `null` → SQL NULL; a `jsonb`
+/// column parses the sub-text; a `json` column takes it verbatim, except that a string member is
+/// re-quoted from its de-escaped content; every other scalar coerces the `->>`-style text (a string
+/// de-escaped, anything else the sub-text) through the cast machinery.
+fn coerce_json_member_verbatim(
+    sub: &str,
+    col_ty: &Type,
+    tm: Typmod,
+    env: &EvalEnv,
+    meter: &mut Meter,
+) -> Result<Value> {
+    let text = match json::verbatim_to_text(sub)? {
+        None => return Ok(Value::Null),
+        Some(t) => t,
+    };
+    match col_ty {
+        Type::Scalar(ScalarType::Jsonb) => Ok(Value::Jsonb(json::jsonb_in(sub)?)),
+        Type::Scalar(ScalarType::Json) => {
+            if sub.starts_with('"') {
+                Ok(Value::Json(json::jsonb_out(&JsonNode::String(text))))
+            } else {
+                Ok(Value::Json(sub.to_string()))
+            }
+        }
+        Type::Scalar(st) => {
+            let (rexpr, _) = coerce_string_literal(&text, *st, tm, &env.exec.input_zone())?;
+            rexpr.eval(&[], env, meter)
+        }
+        _ => Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            "a composite/array record column is not supported yet",
+        )),
     }
 }
 

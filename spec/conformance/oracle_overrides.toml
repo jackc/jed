@@ -812,6 +812,11 @@ sql = '''INSERT INTO t VALUES (8, '\xzz')'''
 reason = "jed: malformed bytea hex input (non-hex digit) is 22P02. PostgreSQL reports 22023 invalid_parameter_value. jed owns its bytea-input error surface; a code divergence."
 
 [[override]]
+file = "dml/text_storage_assign.test"
+sql = '''INSERT INTO dst (id, b) SELECT id, '\xzz' FROM src WHERE id < 0'''
+reason = "jed: malformed bytea hex input (non-hex digit) is 22P02. PostgreSQL reports 22023 invalid_parameter_value. jed owns its bytea-input error surface; a code divergence (types.md, bytea input)."
+
+[[override]]
 file = "types/bytea.test"
 sql = '''SELECT id FROM t WHERE b = '\xgg' '''
 reason = "jed: malformed bytea hex input (non-hex digit) is 22P02. PostgreSQL reports 22023 invalid_parameter_value. jed owns its bytea-input error surface; a code divergence."

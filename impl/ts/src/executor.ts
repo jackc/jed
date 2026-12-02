@@ -617,6 +617,7 @@ import {
   checkTextDepth as jsonCheckTextDepth,
   jsonCompactOut,
   jsonbDistinctKey,
+  jsonbIn,
   jsonbOut,
   makeObject as jsonMakeObject,
   nodeToText,
@@ -701,6 +702,7 @@ import {
   exprLocation,
   orderKeyLocation,
   outputColumnIsStringLiteral,
+  outputColumnStringLiteral,
   outputColumnLocation,
   outputColumnParam,
   requireAssignable,
@@ -13863,6 +13865,30 @@ export class Engine {
         if (nn !== undefined) ptypes.noteCol(nn - 1, this.colTypeOf(table.columns[i]!.type));
       }
       const plan = this.planQuery(ins.source.query, null, ctx.bindings, ptypes);
+      // A bare string literal that adapts to its string-native target column converts when the
+      // statement is analyzed, as PostgreSQL's does: a malformed one raises its input error at the
+      // literal before the source runs, even over a zero-row source (grammar.md §24).
+      for (let i = 0; i < n; i++) {
+        const p = provided[i]!;
+        const col = table.columns[i]!;
+        if (p < 0 || col.type.kind !== "scalar" || !stringLiteralAdaptsTo(col.type.scalar)) continue;
+        const lit = outputColumnStringLiteral(ins.source.query, p);
+        if (lit === undefined) continue;
+        try {
+          storeValue(
+            textValue(lit),
+            col.type.scalar,
+            col.decimal,
+            col.varcharLen,
+            col.temporal,
+            false,
+            col.name,
+            this.inputZone(),
+          );
+        } catch (err) {
+          throw positionedAt(err, outputColumnLocation(ins.source.query, p));
+        }
+      }
       const ret =
         ins.returning !== null
           ? this.resolveReturning(table, ins.returning, false, ctx.bindings, ptypes, vw, ins.alias)
@@ -24947,12 +24973,14 @@ export class Engine {
             if (shouldCooperate()) yield COOPERATE;
             meter.guard();
             meter.charge(COSTS.generatedRow);
-            out.push(jsonRecordRow(e, cols, base, env, meter));
+            out.push(jsonRecordRow(e, null, cols, base, env, meter));
           }
         } else {
           meter.guard();
           meter.charge(COSTS.generatedRow);
-          out.push(jsonRecordRow(node, cols, base, env, meter));
+          // A json document's members convert from their source text (json-table.md §2).
+          const verbatim = arg.kind === "json" ? arg.text : null;
+          out.push(jsonRecordRow(node, verbatim, cols, base, env, meter));
         }
         break;
       }
@@ -42030,8 +42058,14 @@ export function srfTableCols(
 // row's field (`base`, the populate forms) or SQL NULL (`base` null, the `_to_record` forms); a
 // non-object node → 22023. A `json` document keeps duplicate keys, and the LAST one wins, as
 // PostgreSQL's hash of the object does (json-table.md §2). The base row is never modified.
+//
+// `verbatim` is the object's own text when the document is `json` (null for jsonb): each member then
+// converts from its source text, as PostgreSQL's json populate path does (json-table.md §2): a string
+// member de-escaped, any other member its exact sub-text (a container keeps its whitespace and key
+// order, a number its spelling).
 export function jsonRecordRow(
   node: JsonNode,
+  verbatim: string | null,
   cols: Column[],
   base: Row | null,
   env: EvalEnv,
@@ -42042,6 +42076,14 @@ export function jsonRecordRow(
       "invalid_parameter_value",
       "argument of json_to_record must be a JSON object",
     );
+  }
+  if (verbatim !== null) {
+    const subs = verbatimObjectMembers(verbatim);
+    return cols.map((col, ci) => {
+      const sub = subs.findLast((m) => m.key === col.name)?.value; // last wins
+      if (sub === undefined) return base === null ? nullValue() : base[ci]!;
+      return coerceJsonMemberVerbatim(sub, col.type, typmodOfColumn(col), env, meter);
+    });
   }
   const row: Value[] = [];
   cols.forEach((col, ci) => {
@@ -42055,6 +42097,42 @@ export function jsonRecordRow(
     }
   });
   return row;
+}
+
+// coerceJsonMemberVerbatim coerces a `json` document's member to a record column's type from its
+// source sub-text (json-table.md §2, PostgreSQL's populate_scalar over json): a JSON null → SQL NULL;
+// a `jsonb` column parses the sub-text; a `json` column takes it verbatim, except that a string member
+// is re-quoted from its de-escaped content; every other scalar coerces the `->>`-style text (a string
+// de-escaped, anything else the sub-text) through the cast machinery.
+function coerceJsonMemberVerbatim(
+  sub: string,
+  colTy: Type,
+  tm: Typmod,
+  env: EvalEnv,
+  meter: Meter,
+): Value {
+  const text = verbatimToText(sub);
+  if (text === null) return nullValue();
+  if (colTy.kind !== "scalar") {
+    throw engineError(
+      "feature_not_supported",
+      "a composite/array record column is not supported yet",
+    );
+  }
+  const st = colTy.scalar;
+  if (st === "jsonb") return jsonbValue(jsonbIn(sub));
+  if (st === "json") {
+    return jsonValue(sub.startsWith('"') ? jsonbOut({ kind: "string", value: text }) : sub);
+  }
+  const { node: rexpr } = coerceStringLiteral(
+    text,
+    st,
+    tm.decimal,
+    tm.varcharLen,
+    tm.temporal,
+    env.exec.inputZone(),
+  );
+  return evalExpr(rexpr, [], env, meter);
 }
 
 // coerceJsonMember coerces a JSON member node to a record column's type (R1, the JSON_VALUE scalar
@@ -50217,7 +50295,7 @@ function jsonRecordsetRowsVerbatim(
     const e = parsePreservingJsonUnlessRoot(sub, "[");
     meter.guard();
     meter.charge(COSTS.generatedRow);
-    out.push(jsonRecordRow(e, cols, base, env, meter));
+    out.push(jsonRecordRow(e, sub, cols, base, env, meter));
   }
   return out;
 }

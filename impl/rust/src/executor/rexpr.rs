@@ -175,8 +175,8 @@ impl ResolvedType {
 }
 
 /// Whether a bare string literal projected by an `INSERT ... SELECT` source adapts to a `col_ty`
-/// column: the string-native types, whose input the per-row store parses (22P02/22007/22008 on
-/// malformed input). PostgreSQL leaves such a literal `unknown` until it meets the target column
+/// column: the string-native types, whose input converts when the statement is analyzed
+/// (22P02/22007/22008 on malformed input, before the source runs). PostgreSQL leaves such a literal `unknown` until it meets the target column
 /// (spec/design/grammar.md §24); a numeric or boolean target still rejects it (42804).
 pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
     col_ty.is_uuid()

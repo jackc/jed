@@ -1893,6 +1893,7 @@ impl Engine {
                         meter.charge(COSTS.generated_row);
                         out.push(json_record_row(
                             e,
+                            None,
                             &srf.record_cols,
                             base.as_ref(),
                             env,
@@ -1902,8 +1903,14 @@ impl Engine {
                 } else {
                     meter.checkpoint()?;
                     meter.charge(COSTS.generated_row);
+                    // A `json` document's members convert from their source text (json-table.md §2).
+                    let verbatim = match &arg {
+                        Value::Json(text) => Some(text.as_str()),
+                        _ => None,
+                    };
                     out.push(json_record_row(
                         &node,
+                        verbatim,
                         &srf.record_cols,
                         base.as_ref(),
                         env,
@@ -2008,7 +2015,14 @@ fn json_recordset_rows_verbatim(
         let e = json::parse_preserving_unless_root(sub, b'[')?;
         meter.checkpoint()?;
         meter.charge(COSTS.generated_row);
-        out.push(json_record_row(&e, &srf.record_cols, base, env, meter)?);
+        out.push(json_record_row(
+            &e,
+            Some(sub),
+            &srf.record_cols,
+            base,
+            env,
+            meter,
+        )?);
     }
     Ok(out)
 }

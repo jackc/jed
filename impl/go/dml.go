@@ -1416,6 +1416,26 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		if err != nil {
 			return outcome{}, err
 		}
+		// A bare string literal that adapts to its string-native target column converts when the
+		// statement is analyzed, as PostgreSQL's does: a malformed one raises its input error at the
+		// literal before the source runs, even over a zero-row source (grammar.md §24).
+		for i := range table.Columns {
+			col := &table.Columns[i]
+			p := provided[i]
+			if p < 0 {
+				continue
+			}
+			if _, ok := col.Type.AsScalar(); !ok || !stringLiteralAdaptsTo(col.Type.ScalarTy()) {
+				continue
+			}
+			if !outputColumnIsStringLiteral(*ins.Query, p) {
+				continue
+			}
+			lit := outputColumnUnknownItem(*ins.Query, p).Expr.Literal.Str
+			if _, err := storeValue(TextValue(lit), col.Type.ScalarTy(), columnTypmod(col), false, col.Name, db.inputZone()); err != nil {
+				return outcome{}, positionError(err, outputColumnLocation(*ins.Query, p))
+			}
+		}
 		var retNodes []*rExpr
 		var retNames []string
 		var retTypes []string
