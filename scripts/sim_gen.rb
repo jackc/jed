@@ -67,7 +67,7 @@ module SimGen
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
       "attach" => 0, "corrupt" => 0, "temp_table" => 0, "temp_insert" => 0, "temp_read" => 0,
       "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0,
-      "domain_alter" => 0
+      "domain_alter" => 0, "matview" => 0
     },
     "values" => {
       "short" => 10, "long_compressible" => 3, "long_incompressible" => 3, "null" => 2, "uuid" => 1,
@@ -147,16 +147,24 @@ module SimGen
   # One table in the model. cols are [name, type, role]; role :key marks the immutable i64 column
   # derived from id (safe under a UNIQUE index); role :generated a generated column (type holds its
   # whole declaration), which no write names. orig is how many cols CREATE TABLE declared.
-  Table = Struct.new(:name, :cols, :orig, :next_id, :indexes, :maybe, keyword_init: true) do
+  # matviews are the materialized views over the table (materialized-views.md), name => MatView: each
+  # reads this table alone, so a DROP TABLE … CASCADE drops them with it.
+  Table = Struct.new(:name, :cols, :orig, :next_id, :indexes, :maybe, :matviews, keyword_init: true) do
     def deep_dup
       Table.new(name: name, cols: cols.map(&:dup), orig: orig, next_id: next_id,
-                indexes: indexes.transform_values(&:dup), maybe: maybe)
+                indexes: indexes.transform_values(&:dup), maybe: maybe,
+                matviews: (matviews || {}).transform_values(&:dup))
     end
 
     def same?(other)
-      cols == other.cols && indexes == other.indexes && next_id == other.next_id && maybe == other.maybe
+      cols == other.cols && indexes == other.indexes && next_id == other.next_id && maybe == other.maybe &&
+        (matviews || {}) == (other.matviews || {})
     end
   end
+
+  # A materialized view in the model: its body shape (MATVIEW_SHAPES), whether it is populated, and
+  # whether it has its unique index (which REFRESH … CONCURRENTLY needs).
+  MatView = Struct.new(:shape, :populated, :unique, keyword_init: true)
 
   class Generator
     def initialize(profile, seed, steps: nil)
@@ -322,7 +330,7 @@ module SimGen
       return if @readers.length >= @p["max_readers"]
 
       sid = fresh("r")
-      @readers[sid] = @committed.keys.sort
+      @readers[sid] = @committed.keys.sort + readable_matviews(@committed)
       emit("open #{sid} read#{in_process(sid)}")
     end
 
@@ -721,6 +729,7 @@ module SimGen
         if c && w
           c.cols.each { |col| base.cols << col.dup unless base.cols.any? { |b| b[0] == col[0] } }
           c.indexes.each { |n, d| base.indexes[n] ||= d.dup }
+          (c.matviews || {}).each { |n, m| (base.matviews ||= {})[n] ||= m.dup }
           base.next_id = [c.next_id, w.next_id].max
         end
         base.maybe = true
@@ -758,6 +767,7 @@ module SimGen
       when "invalid" then invalid
       when "enum_label" then enum_label
       when "domain_alter" then domain_alter
+      when "matview" then matview
       end
     end
 
@@ -790,6 +800,14 @@ module SimGen
         on("ALTER TABLE #{t.name} ADD COLUMN IF NOT EXISTS #{name} #{type}")
       end
       t.indexes.sort.each { |n, (col, unique, gist)| on(index_sql(n, t.name, col, unique, gist)) }
+      # A materialized view of an uncertain table may or may not exist, and may be unpopulated: it is
+      # re-created if missing, its index likewise, and refreshed so it is populated for certain.
+      (t.matviews || {}).sort.each do |name, m|
+        on("CREATE MATERIALIZED VIEW IF NOT EXISTS #{name} AS #{matview_body(m.shape, t.name)}")
+        on(matview_index_sql(name, m.shape)) if m.unique
+        on("REFRESH MATERIALIZED VIEW #{name}")
+        m.populated = true
+      end
       t.maybe = false
     end
 
@@ -827,7 +845,8 @@ module SimGen
       end
       # A generated column (generated-columns.md): its slot is computed (stored) or NULL (virtual).
       cols << ["g#{n + 1}", generated_decl, :generated] if @p["generated"].positive? && @rng.chance(600)
-      t = Table.new(name: name, cols: cols, orig: cols.length, next_id: 1, indexes: {}, maybe: false)
+      t = Table.new(name: name, cols: cols, orig: cols.length, next_id: 1, indexes: {}, maybe: false,
+                    matviews: {})
       @working[name] = t
       on("CREATE TABLE #{name} (#{column_defs(cols)})")
     end
@@ -843,7 +862,59 @@ module SimGen
       @txdb = "main"
       @working.delete(t.name)
       @freed = true
-      on("DROP TABLE IF EXISTS #{t.name}")
+      # CASCADE drops the table's materialized views with it (the only objects that depend on it).
+      on("DROP TABLE IF EXISTS #{t.name}#{@p.dig('weights', 'matview').positive? ? ' CASCADE' : ''}")
+    end
+
+    # Materialized views (materialized-views.md, format v63) over one main table: create (with or
+    # without data), refresh (with or without data, CONCURRENTLY once it has its unique index and is
+    # populated), index, analyze, and drop, interleaved with the DML on the table. A fill empties the
+    # table half's trees and refills them, so commits reclaim the old pages.
+    MATVIEW_SHAPES = %w[filter group].freeze
+
+    def matview_body(shape, table)
+      case shape
+      when "filter" then "SELECT id, id % 7 AS g FROM #{table} WHERE id % 3 <> 0"
+      else "SELECT id % 5 AS k, count(*) AS n, max(id) AS top FROM #{table} GROUP BY 1"
+      end
+    end
+
+    def matview_index_sql(name, shape)
+      "CREATE UNIQUE INDEX IF NOT EXISTS #{name}_u ON #{name} (#{shape == 'filter' ? 'id' : 'k'})"
+    end
+
+    def matview
+      t = pick_table(only_main: true) or return
+      t.matviews ||= {}
+      if t.matviews.empty? || (t.matviews.length < 2 && @rng.chance(250))
+        name = fresh("mv")
+        shape = @rng.pick(MATVIEW_SHAPES)
+        data = @rng.chance(800)
+        t.matviews[name] = MatView.new(shape: shape, populated: data, unique: false)
+        return on("CREATE MATERIALIZED VIEW #{name} AS #{matview_body(shape, t.name)}#{data ? '' : ' WITH NO DATA'}")
+      end
+      name = @rng.pick(t.matviews.keys.sort)
+      m = t.matviews[name]
+      case @rng.range(0, 9)
+      when 0..3
+        concurrently = m.populated && m.unique && @rng.chance(400) ? " CONCURRENTLY" : ""
+        m.populated = true
+        on("REFRESH MATERIALIZED VIEW#{concurrently} #{name}")
+      when 4
+        m.populated = false
+        on("REFRESH MATERIALIZED VIEW #{name} WITH NO DATA")
+      when 5, 6
+        return on("ANALYZE #{name}") if m.unique
+
+        m.unique = true
+        on(matview_index_sql(name, m.shape).sub(" IF NOT EXISTS", ""))
+      when 7
+        on("ANALYZE #{name}")
+      else
+        t.matviews.delete(name)
+        @freed = true
+        on("DROP MATERIALIZED VIEW #{name}")
+      end
     end
 
     # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
@@ -1144,8 +1215,21 @@ module SimGen
 
     # --- reads ----------------------------------------------------------------------------------
 
+    # The populated materialized views of tables whose state the model knows (reading an unpopulated one
+    # is 55000, which would abort a write block the model thinks is healthy).
+    def readable_matviews(tables)
+      tables.values.reject(&:maybe).flat_map do |t|
+        (t.matviews || {}).select { |_, m| m.populated }.keys
+      end.sort
+    end
+
     def read_query
       if @writer && !@aborted && (@readers.empty? || @rng.chance(300))
+        mvs = @txdb.nil? || @txdb == "main" ? readable_matviews(@working) : []
+        if !mvs.empty? && @rng.chance(250)
+          @txdb = "main"
+          return read_on(@writer, read_sql(@rng.pick(mvs)))
+        end
         t = pick_table or return
         read_on(@writer, read_sql(t.name))
         return
@@ -1168,6 +1252,10 @@ module SimGen
 
     # The last two shapes sort and group on a non-key expression, so a small work_mem spills them.
     def read_sql(table)
+      if table.start_with?("mv")
+        # Both materialized-view shapes lead with a unique column.
+        return @rng.chance(500) ? "SELECT count(*), sum(1) FROM #{table}" : "SELECT * FROM #{table} ORDER BY 1 LIMIT #{@rng.range(1, 10)}"
+      end
       case @rng.range(0, 5)
       when 0 then "SELECT count(*), sum(id) FROM #{table}"
       when 1 then "SELECT * FROM #{table} WHERE id = #{@rng.range(1, 300)}"

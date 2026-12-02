@@ -5,9 +5,10 @@
 # Array columns with element typmods carry them in the table entry's element descriptors (array.md §13).
 # Wide and signed-scale numeric columns store 16-byte and negative-scale slots and i16 typmods
 # (decimal.md §2, §6a). Generated columns over id are stored (computed) or virtual (a NULL slot), and
-# never written (generated-columns.md).
+# never written (generated-columns.md). Materialized views over a table are created, refreshed (with
+# and without data, CONCURRENTLY), indexed, analyzed, and dropped (materialized-views.md).
 
-description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN"
+description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
 max_tables = 5
 enum = 1
@@ -28,3 +29,4 @@ analyze = 2
 reindex = 3
 enum_label = 3
 domain_alter = 3
+matview = 4

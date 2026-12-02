@@ -55,6 +55,7 @@ temp_insert = 0
 temp_read = 0
 enum_label = 0                  # ALTER TYPE mood ADD VALUE (under the `enum` knob)
 domain_alter = 0                # ALTER DOMAIN posint … (under the `domain` knob)
+matview = 0                     # CREATE / REFRESH [CONCURRENTLY] / index / ANALYZE / DROP of materialized views over a main table
 
 # Value shapes for text/bytea columns (relative weights).
 [values]

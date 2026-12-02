@@ -367,11 +367,14 @@ be restored this way (its refresh is `55000`), as with `pg_dump`.
 
 ## 11. Simulation
 
-The simulation generator ([simulation-testing.md](simulation-testing.md)) creates, refreshes (with
-and without data, and `CONCURRENTLY` once a unique index exists), indexes, and drops materialized views
-over the generated tables, interleaved with the DML on those tables, so the commit path, crash
-recovery, reclamation of refreshed trees, and the image checker see materialized views; the live
-checker compares a populated view's rows with its body's after each refresh.
+The simulation generator ([simulation-testing.md](simulation-testing.md) §9, the `matview` weight of
+the `ddl-churn` profile) creates (with and without data), refreshes (with and without data, and
+`CONCURRENTLY` once a unique index exists and the view is populated), indexes, analyzes, reads, and
+drops materialized views over the generated tables, interleaved with the DML on those tables, and a
+table's `DROP TABLE … CASCADE` drops its materialized views with it. So the commit path, crash
+recovery, the reclamation of refreshed trees, and the image checker (which walks a table half and its
+indexes as a table's, §5) all see materialized views, and the cores' transcripts of every read of one
+must agree.
 
 ## 12. Determinism
 
