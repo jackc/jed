@@ -1734,6 +1734,7 @@ export function checkRecursiveColumnTypes(
 // typmodTypeName is a resolved type's name with its typmod applied (`decimal(10,2)`, `varchar(5)`),
 // as a column of it would be declared.
 function typmodTypeName(ty: ResolvedType, typmod: Typmod): string {
+  if (ty.kind === "array") return `${typmodTypeName(ty.elem, typmod)}[]`;
   if (ty.kind === "decimal" && typmod.decimal !== null) {
     return `decimal(${typmod.decimal.precision},${typmod.decimal.scale})`;
   }

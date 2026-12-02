@@ -17,6 +17,7 @@
 //
 // It is unmetered, like compaction: no session cost or memory account is charged.
 
+import type { DecimalTypmod, TemporalTypmod } from "./types.ts";
 import { NO_TAG, capFirstBody, type Cap } from "./cap.ts";
 import type {
   CheckConstraint,
@@ -1329,7 +1330,8 @@ class Checker {
 
   // columnPass reports, per row and column in ordinal order, a NULL in a NOT NULL or primary-key
   // column (not_null_violation) and a value its column's write-time typmod coercion would raise on or
-  // change (typmod_violation). Top-level scalar columns only (§8).
+  // change (typmod_violation) — a scalar against its column's typmod, and inside an array or a
+  // composite each element or field against its own (§3.4).
   private *columnPass(table: Table): Steps<void> {
     const colTypes = this.target.snap.stores.get(table.name)!.columnTypes();
     const pk = new Set(table.pk);
@@ -1866,40 +1868,68 @@ function keyTypeBodyLen(
   }
 }
 
-// typmodViolated reports whether a stored non-NULL value of a top-level scalar column would raise, or
-// change its stored bytes, under the column's write-time typmod coercion (§3.4): varchar(n),
-// decimal(p, s), timestamp(p) / timestamptz(p), and an interval qualifier or precision. Typmods inside
-// containers are a follow-on (§8).
+// typmodViolated reports whether a stored non-NULL value of a column would raise, or change its
+// stored bytes, under the column's write-time typmod coercion (§3.4): varchar(n), decimal(p, s),
+// timestamp(p) / timestamptz(p), and an interval qualifier or precision — on a scalar, on each element
+// of an array (its element typmod), and on each field of a composite (the field's).
 function typmodViolated(col: Column, ct: ColType, v: Value): boolean {
-  if (ct.kind !== "scalar") return false;
+  return !valueTypmodHolds(ct, col.decimal, col.varcharLen, col.temporal, v, col.name);
+}
+
+// valueTypmodHolds is typmodViolated's negation over one value of type ct with the given typmod,
+// descending into array elements and composite fields; a NULL holds (a NOT NULL field is not this
+// check's).
+function valueTypmodHolds(
+  ct: ColType,
+  decimal: DecimalTypmod | null,
+  varcharLen: number | null,
+  temporal: TemporalTypmod | null,
+  v: Value,
+  name: string,
+): boolean {
+  if (v.kind === "null") return true;
+  if (ct.kind === "array" && v.kind === "array") {
+    return v.elements.every((e) =>
+      valueTypmodHolds(ct.elem, decimal, varcharLen, temporal, e, name),
+    );
+  }
+  if (ct.kind === "composite" && v.kind === "composite") {
+    return ct.fields.every((f, i) => {
+      const fv = v.fields[i];
+      return (
+        fv === undefined || valueTypmodHolds(f.type, f.typmod, f.varcharLen, f.temporal, fv, f.name)
+      );
+    });
+  }
+  if (ct.kind !== "scalar") return true;
   let out: Value;
   try {
     switch (v.kind) {
       case "text":
-        if (col.varcharLen === null) return false;
-        out = textValue(coerceVarcharStore(v.text, col.varcharLen, col.name));
+        if (varcharLen === null) return true;
+        out = textValue(coerceVarcharStore(v.text, varcharLen, name));
         break;
       case "decimal":
-        if (col.decimal === null) return false;
-        out = decimalValue(coerceDecimal(v.dec, col.decimal));
+        if (decimal === null) return true;
+        out = decimalValue(coerceDecimal(v.dec, decimal));
         break;
       case "timestamp":
       case "timestamptz":
-        if (col.temporal === null) return false;
-        out = { ...v, micros: adjustTimestampTypmod(v.micros, col.temporal) };
+        if (temporal === null) return true;
+        out = { ...v, micros: adjustTimestampTypmod(v.micros, temporal) };
         break;
       case "interval":
-        if (col.temporal === null) return false;
-        out = intervalValue(adjustIntervalTypmod(v.iv, col.temporal));
+        if (temporal === null) return true;
+        out = intervalValue(adjustIntervalTypmod(v.iv, temporal));
         break;
       default:
-        return false;
+        return true;
     }
   } catch (e) {
     if (evalFatal(e)) throw e;
-    return true;
+    return false;
   }
-  return compareBytes(encodeValue(ct, v), encodeValue(ct, out)) !== 0;
+  return compareBytes(encodeValue(ct, v), encodeValue(ct, out)) === 0;
 }
 
 // evalFatal reports whether an error deriving a row's index entries ends the check instead of being

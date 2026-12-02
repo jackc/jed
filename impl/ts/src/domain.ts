@@ -77,7 +77,8 @@ function isBuiltinTypeName(name: string): boolean {
 
 // eraseDecl erases a declared type name naming a domain, or an array of one (domain.md §2). null
 // when the name is no domain. A modifier on a domain is 42601; `d[]` of a domain whose base is an
-// array or carries a modifier is 0A000.
+// array is 0A000, and of one whose base carries a modifier takes it as the array's element typmod
+// (array.md §13).
 export function eraseDecl(
   snap: Snapshot,
   typeName: string,
@@ -90,25 +91,18 @@ export function eraseDecl(
   if (d === undefined) return null;
   if (element) {
     if (typeMod !== null) {
+      throw engineError("syntax_error", `type modifier is not allowed for type "${d.name}"`);
+    }
+    if (d.type.kind === "array") {
       throw engineError(
         "feature_not_supported",
-        "a type modifier on an array type is not supported yet",
+        `an array of domain ${d.name} is not supported (its base is an array)`,
       );
     }
-    if (
-      d.type.kind === "array" ||
-      d.decimal !== null ||
-      d.varcharLen !== null ||
-      d.temporal !== null
-    ) {
-      throw engineError(
-        "feature_not_supported",
-        `an array of domain ${d.name} is not supported (its base is an array or has a type modifier)`,
-      );
-    }
+    const et = typeTarget(d.type, d.decimal, d.varcharLen, d.temporal);
     return {
-      typeName: typeCanonicalName(d.type) + "[]",
-      typeMod: null,
+      typeName: et.typeName + "[]",
+      typeMod: et.typeMod,
       domain: { name: d.name, element: true },
       collation: d.collation,
     };

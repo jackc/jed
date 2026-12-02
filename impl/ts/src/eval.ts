@@ -11,6 +11,7 @@ import type {
   ScalarFuncName,
 } from "./executor.ts";
 import type { Row } from "./storage.ts";
+import type { ColType } from "./catalog.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
 import type { ThreeValued, Value } from "./value.ts";
 import { codePointCount } from "./memsize.ts";
@@ -64,6 +65,7 @@ import { parseNameText } from "./parser.ts";
 import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
+  castArrayTypmod,
   floatInputOutOfRange,
   floatUnderflow,
 } from "./store.ts";
@@ -943,6 +945,40 @@ function evalArrayCastNode(
 }
 
 function applyArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): Value {
+  // A typmod'd target (`…::numeric(5,2)[]`) coerces each converted element under the explicit-cast
+  // rule (spec/design/array.md §13).
+  const converted = convertArrayCast(e, v, env, m);
+  return e.typmod === null ? converted : castArrayTypmod(converted, e.typmod);
+}
+
+// arrayHasScalarElems reports whether every present element of `a` already holds the scalar target
+// element type of an array cast — the identity cast to a typmod'd target (decimal[] →
+// decimal(5,2)[], array.md §13), whose elements need only the typmod. Only the typmod-bearing
+// element types qualify.
+function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
+  if (toElem === null || toElem.kind !== "scalar") return false;
+  const s = toElem.scalar;
+  return a.every((el) => {
+    switch (el.kind) {
+      case "null":
+        return true;
+      case "decimal":
+        return isDecimal(s);
+      case "text":
+        return isText(s);
+      case "timestamp":
+        return s === "timestamp";
+      case "timestamptz":
+        return s === "timestamptz";
+      case "interval":
+        return s === "interval";
+      default:
+        return false;
+    }
+  });
+}
+
+function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): Value {
   if (v.kind === "null") return nullValue();
   if (e.toElem === null) {
     // array → text: render via array_out (PG-byte-exact §7). A timestamptz at any depth renders
@@ -964,6 +1000,9 @@ function applyArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): V
     return coerceStringToArray(v.text, e.toElem, env.exec.inputZone());
   }
   if (v.kind !== "array") throw new Error("an arrayCast operand is text or array (resolver-gated)");
+  // the identity cast to a typmod'd target: the elements already have the target element type, so
+  // only the typmod applies (in applyArrayCast).
+  if (e.typmod !== null && arrayHasScalarElems(v.elements, e.toElem)) return v;
   // element-wise text[] → enum[]: each present element through enum_in (spec/design/enum.md §2).
   if (e.toElem.kind === "enum") {
     const t = e.toElem.t;
@@ -973,9 +1012,9 @@ function applyArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): V
     return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
   }
   // element-wise array → other-element-array: every non-null element through the scalar element
-  // cast (an array type takes no typmod, so a decimal target is unconstrained — typmod null);
-  // the shape (dims/lbounds) is preserved and a NULL element stays NULL. The target element is
-  // always a scalar (a same-element array is the identity, returned with no arrayCast node).
+  // cast (unconstrained here — a target element typmod applies after, in applyArrayCast); the shape
+  // (dims/lbounds) is preserved and a NULL element stays NULL. The target element is always a
+  // scalar (a same-element array is the identity: no node, or the typmod-only arm above).
   if (e.toElem.kind !== "scalar") {
     throw new Error("an array→array element cast has a scalar target element");
   }

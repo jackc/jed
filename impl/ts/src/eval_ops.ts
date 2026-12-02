@@ -43,7 +43,8 @@ import {
   rtName,
 } from "./executor.ts";
 import { classifyComparable } from "./kernels.ts";
-import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
+import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
+import { typeCanonicalName } from "./types.ts";
 import { MAX_TIMESTAMP_PRECISION } from "./timestamp.ts";
 import {
   finalizeRange,
@@ -1435,6 +1436,27 @@ export function resolveTypeAndTypmod(
   throw engineError(
     "feature_not_supported",
     "a type modifier is not supported for type " + canonicalName(ty),
+  );
+}
+
+// arrayElementTypmod is the element typmod of an array declaration `elem[]` written with typeMod
+// (spec/design/array.md §13): a scalar element's typmod, validated exactly as the scalar's (22023;
+// 0A000 on a scalar that takes none); a typmod on a composite or enum element is 0A000.
+export function arrayElementTypmod(
+  elem: Type,
+  typeMod: TypeMod | null,
+): { decimal: DecimalTypmod | null; varcharLen: number | null; temporal: TemporalTypmod | null } {
+  if (typeMod === null) return { decimal: null, varcharLen: null, temporal: null };
+  if (elem.kind === "scalar") {
+    const [, decimal, varcharLen, temporal] = resolveTypeAndTypmod(
+      canonicalName(elem.scalar),
+      typeMod,
+    );
+    return { decimal, varcharLen, temporal };
+  }
+  throw engineError(
+    "feature_not_supported",
+    "a type modifier is not supported for type " + typeCanonicalName(elem),
   );
 }
 

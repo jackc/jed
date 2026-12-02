@@ -21,6 +21,7 @@ import {
 import {
   adjustTimestampTypmod,
   assignmentError,
+  castArrayTypmod,
   coerceStringToArray,
   floatUnderflow,
   overflow,
@@ -937,9 +938,10 @@ export function coerceStringToComposite(
     } else if (f.type.kind === "array") {
       // An array-typed field (spec/design/array.md §12): the token is an array text literal,
       // coerced through array_in against the element type — the same path a bare `'{…}'::T[]` cast
-      // uses, one level down. Folds to a constant array.
+      // uses, one level down, with the field's element typmod applied as a scalar field's is
+      // (array.md §13). Folds to a constant array.
       const elemCol = db.colTypeOf(f.type.elem);
-      const val = coerceStringToArray(tok, elemCol, iz);
+      const val = castArrayTypmod(coerceStringToArray(tok, elemCol, iz), f);
       nodes.push(valueToRExpr(val));
       fieldTypes.push({ name: f.name, type: resolvedTypeOfCol(f.type, db) });
     } else if (f.type.kind === "range") {

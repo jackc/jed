@@ -263,6 +263,39 @@ export function coerceDecimal(d: Decimal, typmod: DecimalTypmod | null): Decimal
   return typmod !== null ? d.coerceToTypmod(typmod.precision, typmod.scale) : d.checkCap();
 }
 
+// castArrayTypmod applies an array's element typmod to every non-NULL element under the
+// EXPLICIT-CAST rule (spec/design/array.md §13): a decimal rounds to numeric(p,s) (22003 past p), a
+// text cuts to varchar(n) code points (never 22001), a timestamp rounds and an interval is cut and
+// rounded. The shape and NULL elements are kept; a non-array value (NULL) passes through.
+export function castArrayTypmod(
+  v: Value,
+  tm: {
+    decimal: DecimalTypmod | null;
+    varcharLen: number | null;
+    temporal: TemporalTypmod | null;
+  },
+): Value {
+  if (tm.decimal === null && tm.varcharLen === null && tm.temporal === null) return v;
+  if (v.kind !== "array") return v;
+  const elements = v.elements.map((e): Value => {
+    switch (e.kind) {
+      case "decimal":
+        return tm.decimal !== null ? decimalValue(coerceDecimal(e.dec, tm.decimal)) : e;
+      case "text":
+        return tm.varcharLen !== null ? textValue(truncateToChars(e.text, tm.varcharLen)) : e;
+      case "timestamp":
+        return { kind: "timestamp", micros: adjustTimestampTypmod(e.micros, tm.temporal) };
+      case "timestamptz":
+        return { kind: "timestamptz", micros: adjustTimestampTypmod(e.micros, tm.temporal) };
+      case "interval":
+        return { kind: "interval", iv: adjustIntervalTypmod(e.iv, tm.temporal) };
+      default:
+        return e;
+    }
+  });
+  return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
+}
+
 // truncateToChars truncates a text value to at most n code points (the explicit varchar(n) cast
 // rule — spec/design/types.md §15). JS strings are UTF-16, so the [...s] code-point iterator is
 // used, NOT s.slice, which would split astral characters mid-surrogate.
@@ -323,7 +356,9 @@ export function coerceForStore(
 ): Value {
   if (ty.kind === "scalar")
     return storeValue(v, ty.scalar, typmod, varcharLen, temporal, notNull, colName, iz);
-  if (ty.kind === "array") return storeArray(v, ty.elem, notNull, colName, iz);
+  if (ty.kind === "array") {
+    return storeArray(v, ty.elem, typmod, varcharLen, temporal, notNull, colName, iz);
+  }
   if (ty.kind === "range") return storeRange(v, ty.elem, notNull, colName, iz);
   if (ty.kind === "enum") return storeEnum(v, ty.t, notNull, colName);
   return storeComposite(v, ty.name, ty.fields, notNull, colName, iz);
@@ -379,11 +414,15 @@ export function storeRange(
 }
 
 // storeArray coerces a value into an ARRAY column (spec/design/array.md §4): NULL honours NOT NULL
-// (23502); an array value coerces each element to the declared element type via coerceForStore (a
-// NULL element is allowed — array elements are nullable). Any other value is a 42804.
+// (23502); an array value coerces each element to the declared element type and the array's element
+// typmod (array.md §13 — the assignment rule) via coerceForStore (a NULL element is allowed — array
+// elements are nullable). Any other value is a 42804.
 export function storeArray(
   v: Value,
   elem: ColType,
+  typmod: DecimalTypmod | null,
+  varcharLen: number | null,
+  temporal: TemporalTypmod | null,
   notNull: boolean,
   colName: string,
   iz: InputZone,
@@ -397,10 +436,10 @@ export function storeArray(
   if (v.kind !== "array") {
     throw typeError("cannot store a non-array value in array column " + colName);
   }
-  // Elements are nullable; the element typmod is unconstrained this slice (numeric(p,s)[] deferred).
-  // The shape (dims/lbounds) is preserved.
+  // Elements are nullable and take the array's element typmod. The shape (dims/lbounds) is
+  // preserved.
   const out = v.elements.map((el) =>
-    coerceForStore(el, elem, null, null, null, false, colName, iz),
+    coerceForStore(el, elem, typmod, varcharLen, temporal, false, colName, iz),
   );
   return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements: out };
 }
@@ -660,7 +699,14 @@ export function coerceRecordTextToValue(
     const f = ct.fields[i]!;
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
     if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
-    if (f.type.kind === "array") return coerceStringToArray(tok, f.type.elem, iz);
+    // An array field applies its element typmod under the explicit-cast rule (array.md §13).
+    if (f.type.kind === "array") {
+      return castArrayTypmod(coerceStringToArray(tok, f.type.elem, iz), {
+        decimal: f.typmod,
+        varcharLen: f.varcharLen,
+        temporal: f.temporal,
+      });
+    }
     // A range-typed field: the token is a range text literal (range_in).
     if (f.type.kind === "range") {
       if (f.type.elem.kind !== "scalar") throw new Error("a range element is always a scalar");

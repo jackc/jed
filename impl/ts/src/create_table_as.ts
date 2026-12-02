@@ -66,7 +66,11 @@ export function ctasColumns(
   });
   return types.map((rt, i) => {
     const ty = ctasColumnType(names[i]!, rt);
-    const typmod = ty.kind === "scalar" ? typmods[i]! : TYPMOD_NONE;
+    // A scalar's typmod, or an array's element typmod (array.md §13).
+    const typmod =
+      ty.kind === "scalar" || (ty.kind === "array" && ty.elem.kind === "scalar")
+        ? typmods[i]!
+        : TYPMOD_NONE;
     let collation: string | null = null;
     if (typeIsCollatable(ty)) {
       const d = derivs[i]!;

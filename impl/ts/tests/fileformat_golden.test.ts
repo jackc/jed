@@ -1185,6 +1185,37 @@ function domainTableDB(): Engine {
   return db;
 }
 
+// arrayTypmodTableDB: array element typmods (format v59, spec/design/array.md §13): every element
+// descriptor carries its scalar's typmod slot — on array columns, a composite's array field, and a
+// domain's array base; a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
+function arrayTypmodTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TYPE c AS (xs decimal(4,1)[])");
+  run(db, "CREATE DOMAIN dn AS decimal(3,1)");
+  run(db, "CREATE DOMAIN da AS varchar(2)[]");
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[])");
+  run(db, "CREATE TABLE z (id i32 PRIMARY KEY, p decimal[], s text[])");
+  run(
+    db,
+    "CREATE TABLE u (id i32 PRIMARY KEY, ts timestamp(2)[], tz timestamptz(0)[], " +
+      "iv interval day to second(1)[])",
+  );
+  run(db, "CREATE TABLE w (id i32 PRIMARY KEY, x c, a dn[], b da)");
+  run(db, "INSERT INTO t VALUES (1, '{{1.25,NULL},{3,4.5}}', '{ab,\"xyz  \"}'), (2, NULL, NULL)");
+  run(db, "INSERT INTO z VALUES (1, '{1.5}', '{a}'), (2, NULL, NULL)");
+  run(
+    db,
+    "INSERT INTO u VALUES (1, '{\"2024-01-01 12:00:00.125\"}', " +
+      "'{\"2024-01-01 12:00:00.5+00\"}', '{\"1 day 02:03:04.56\"}'), (2, NULL, NULL, NULL)",
+  );
+  run(
+    db,
+    "INSERT INTO w VALUES (1, ROW('{1.25,NULL}'), '{1.25}', '{\"ab  \",cd}'), " +
+      "(2, NULL, NULL, NULL)",
+  );
+  return db;
+}
+
 // enumTableDB: enum types (format v57, spec/design/enum.md) — an enum PRIMARY KEY, an enum[] column,
 // a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is added
 // BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1474,6 +1505,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "composite_key_table.jed", build: compositeKeyTableDB },
     { name: "enum_table.jed", build: enumTableDB },
     { name: "domain_table.jed", build: domainTableDB },
+    { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
     { name: "nested_composite_table.jed", build: nestedCompositeTableDB },
     { name: "sequence_table.jed", build: sequenceTableDB },
     { name: "serial_table.jed", build: serialTableDB },
@@ -2088,4 +2120,59 @@ test("enum value with unknown sort key is rejected", () => {
     () => rows(db, "SELECT m, ms, note, d FROM t"),
     (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
   );
+});
+
+// array_typmod_table.jed with the bytes at `pattern` (a unique run inside a catalog entry) replaced by
+// `replacement` and the page checksum refreshed.
+function patchedArrayTypmodImage(pattern: number[], replacement: number[]): Uint8Array {
+  assert.equal(pattern.length, replacement.length);
+  const image = fixture("array_typmod_table.jed");
+  const at = findBytes(image, Uint8Array.from(pattern));
+  image.set(replacement, at);
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
+// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
+// composite's array field.
+test("array element typmod corruption is rejected", () => {
+  // Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
+  const n = [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x00, 0x02];
+  const ts = [0x00, 0x02, ...ascii("ts"), 0x0f, 0x00, 0x09];
+  const iv = [0x00, 0x02, ...ascii("iv"), 0x0f, 0x00, 0x0b];
+  const xs = [0x00, 0x02, ...ascii("xs"), 0x0f, 0x06, 0x00, 0x04, 0x00];
+  const cases: [number[], number[], string][] = [
+    [
+      n,
+      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x03, 0xe9, 0x00, 0x02],
+      "a decimal element precision above 1000",
+    ],
+    [
+      n,
+      [0x00, 0x01, ...ascii("n"), 0x0f, 0x00, 0x06, 0x00, 0x05, 0x00, 0x06],
+      "a decimal element scale above its precision",
+    ],
+    // Column `ts timestamp(2)[]`: element code 9, precision.
+    [[...ts, 0x02], [...ts, 0x07], "a timestamp element precision above 6"],
+    // Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
+    [[...iv, 0x0a, 0x01], [...iv, 0x0e, 0x01], "an unknown interval element qualifier"],
+    [[...iv, 0x0a, 0x01], [...iv, 0x01, 0x01], "an interval element precision without SECOND"],
+    // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
+    [
+      [...xs, 0x01, 0x00],
+      [...xs, 0x05, 0x00],
+      "a composite array field's element scale above its precision",
+    ],
+  ];
+  for (const [pattern, replacement, what] of cases) {
+    assert.throws(
+      () => loadEngine(patchedArrayTypmodImage(pattern, replacement), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  // The unpatched fixture loads, so each rejection is the patch's doing.
+  loadEngine(patchedArrayTypmodImage(n, n), GOLDEN_ENV);
 });

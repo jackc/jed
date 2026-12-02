@@ -862,6 +862,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // assignment traps 22001 (trailing-space exception truncates); an explicit ::varchar(n) cast
   // truncates. format_version 22 (text column/field u32 varchar_max_len typmod slot).
   "types.varchar_length",
+  "types.array_typmod",
   // timestamp(p) / timestamptz(p) precision typmods (spec/design/timestamp.md §8): stored and
   // cast values round to p fractional digits. format_version 43 (the temporal typmod slot).
   "types.timestamp_precision",

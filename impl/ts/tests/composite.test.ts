@@ -256,10 +256,16 @@ test("DROP TYPE is blocked by an array-typed column dependent", () => {
   );
 });
 
+// A type modifier on an array field whose element type takes none is rejected (0A000), like an
+// array column's (spec/design/array.md §13); `decimal(10,2)[]` is the element typmod.
 test("array field errors: typmod 0A000, unknown element 42704", () => {
   const db = memDb().session();
   assert.equal(
-    errCode(() => run(db, "CREATE TYPE t AS (xs decimal(10,2)[])")),
+    errCode(() => run(db, "CREATE TYPE t AS (xs i32(5)[])")),
+    "0A000",
+  );
+  assert.equal(
+    errCode(() => run(db, "CREATE TYPE t AS (xs uuid(1)[])")),
     "0A000",
   );
   assert.equal(

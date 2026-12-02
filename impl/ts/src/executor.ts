@@ -736,6 +736,7 @@ import {
   requireAssignable,
   resolveSetopOrderKey,
   resolveTypeAndTypmod,
+  arrayElementTypmod,
   scalarForParamHint,
   setopName,
   requireSetopEquality,
@@ -7922,27 +7923,27 @@ export class Engine {
       } else if (def.typeName.endsWith("[]")) {
         // An array column (spec/design/array.md §3). The element type is a scalar or a
         // previously-defined composite (array-of-composite, §12 AC1 — element_type_code 14 + name);
-        // a nested-array element and an array typmod (numeric(p,s)[]) stay deferred (0A000).
+        // a nested-array element stays deferred (0A000). The declaration's typmod is the element's
+        // (numeric(p,s)[], array.md §13).
         const base = def.typeName.slice(0, -2);
-        if (def.typeMod !== null) {
-          throw engineError(
-            "feature_not_supported",
-            "a type modifier on an array type is not supported yet",
-          );
-        }
         const elemScalar = scalarTypeFromName(base);
         // A composite or enum element (composite.md §12, enum.md §1).
         const baseUser = this.readSnap().userType(base);
+        let elem: Type;
         if (elemScalar !== undefined) {
-          colType = arrayT(scalarT(elemScalar));
+          elem = scalarT(elemScalar);
         } else if (baseUser !== null) {
-          colType = arrayT(baseUser);
+          elem = baseUser;
         } else {
           throw engineError("undefined_object", "type does not exist: " + base).withPosition(
             def.typeLoc,
           );
         }
-        decimal = null;
+        const etm = arrayElementTypmod(elem, def.typeMod);
+        colType = arrayT(elem);
+        decimal = etm.decimal;
+        varcharLen = etm.varcharLen;
+        temporal = etm.temporal;
       } else if (rangeByName(def.typeName) !== undefined) {
         // A range column (spec/design/ranges.md §3): structural like array, the element carried
         // inline. A range takes no typmod (numrange(10,2) is not a thing — the element is the
@@ -11566,20 +11567,22 @@ export class Engine {
         throw engineError("syntax_error", `type modifier is not allowed for type ${def.typeName}`);
       type = scalarT(serialKind);
     } else if (def.typeName.endsWith("[]")) {
-      if (def.typeMod !== null)
-        throw engineError(
-          "feature_not_supported",
-          "a type modifier on an array type is not supported yet",
-        );
       const base = def.typeName.slice(0, -2);
       const scalar = scalarTypeFromName(base),
         userElem = this.readSnap().userType(base);
-      if (scalar !== undefined) type = arrayT(scalarT(scalar));
-      else if (userElem !== null) type = arrayT(userElem);
+      let elem: Type;
+      if (scalar !== undefined) elem = scalarT(scalar);
+      else if (userElem !== null) elem = userElem;
       else
         throw engineError("undefined_object", `type does not exist: ${base}`).withPosition(
           def.typeLoc,
         );
+      // The declaration's typmod is the element's (array.md §13).
+      const etm = arrayElementTypmod(elem, def.typeMod);
+      type = arrayT(elem);
+      decimal = etm.decimal;
+      varcharLen = etm.varcharLen;
+      temporal = etm.temporal;
     } else if (rangeByName(def.typeName) !== undefined) {
       if (def.typeMod !== null)
         throw engineError(
@@ -12694,24 +12697,24 @@ export class Engine {
       if (f.typeName.endsWith("[]")) {
         // An array-typed field (spec/design/array.md §12 — the mirror of an array-of-composite
         // element). The element is a scalar or a previously-defined composite (element_type_code
-        // 14 + name on disk); a nested-array element and an array typmod stay deferred (0A000),
-        // exactly as for an array column.
+        // 14 + name on disk); a nested-array element stays deferred (0A000), exactly as for an
+        // array column. The declaration's typmod is the element's (array.md §13).
         const base = f.typeName.slice(0, -2);
-        if (f.typeMod !== null) {
-          throw engineError(
-            "feature_not_supported",
-            "a type modifier on an array type is not supported yet",
-          );
-        }
         const elemScalar = scalarTypeFromName(base);
         const baseUser = this.readSnap().userType(base);
+        let elem: Type;
         if (elemScalar !== undefined) {
-          fty = arrayT(scalarT(elemScalar));
+          elem = scalarT(elemScalar);
         } else if (baseUser !== null) {
-          fty = arrayT(baseUser);
+          elem = baseUser;
         } else {
           throw engineError("undefined_object", "type does not exist: " + base);
         }
+        const etm = arrayElementTypmod(elem, f.typeMod);
+        fty = arrayT(elem);
+        fdecimal = etm.decimal;
+        fvarchar = etm.varcharLen;
+        ftemporal = etm.temporal;
       } else if (scalarTypeFromName(f.typeName) !== undefined) {
         const [s, d, vl, tm] = resolveTypeAndTypmod(f.typeName, f.typeMod);
         fty = scalarT(s);
@@ -12835,12 +12838,6 @@ export class Engine {
     const none = { decimal: null, varcharLen: null, temporal: null };
     if (name.endsWith("[]")) {
       const base = name.slice(0, -2);
-      if (typeMod !== null) {
-        throw engineError(
-          "feature_not_supported",
-          "a type modifier on an array type is not supported yet",
-        );
-      }
       const sc = scalarTypeFromName(base);
       let elem: Type;
       if (sc !== undefined) elem = scalarT(sc);
@@ -12849,7 +12846,8 @@ export class Engine {
         if (u === null) throw missing(name);
         elem = u;
       }
-      return { type: arrayT(elem), ...none };
+      // The declaration's typmod is the element's (array.md §13).
+      return { type: arrayT(elem), ...arrayElementTypmod(elem, typeMod) };
     }
     const rd = rangeByName(name);
     if (rd !== undefined) {
@@ -41928,7 +41926,11 @@ export type RExpr =
   // text (array_out per row), and element-wise array → other-element-array (each element through the
   // scalar cast). `toElem` is the target element ColType for the two array-producing casts and null
   // for array → text; the eval branches on the runtime value (text vs array).
-  | { kind: "arrayCast"; toElem: ColType | null; operand: RExpr }
+  //
+  // `typmod` is the target's element typmod (`…::numeric(5,2)[]`, spec/design/array.md §13), applied
+  // to every element of the converted array under the explicit-cast rule; null for an unconstrained
+  // target and for array → text.
+  | { kind: "arrayCast"; toElem: ColType | null; operand: RExpr; typmod: Typmod | null }
   // A runtime cast that INVOLVES a composite type (spec/design/composite.md §8): text → composite
   // (record_in per row, `to` = the composite's ColType) and composite → text (record_out per row,
   // `to` = null). The eval branches on the runtime value (text vs composite). A `ROW(…)::type` cast
@@ -50066,7 +50068,12 @@ export function coerceCompatibleArg(
   if (slot === "anycompatible") {
     return { kind: "cast", target, typmod: null, varcharLen: null, temporal: null, operand: r };
   }
-  return { kind: "arrayCast", toElem: { kind: "scalar", scalar: target }, operand: r };
+  return {
+    kind: "arrayCast",
+    toElem: { kind: "scalar", scalar: target },
+    operand: r,
+    typmod: null,
+  };
 }
 
 // resolvedTypeEqual reports structural equality of two resolved types (the unification check):

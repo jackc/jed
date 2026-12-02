@@ -88,6 +88,7 @@ import {
   OPERATOR_NO_MATCH_PREFIX,
 } from "./error_hint.ts";
 import {
+  arrayElementTypmod,
   exprEqual,
   exprLocation,
   mismatchLocation,
@@ -98,7 +99,7 @@ import {
 } from "./eval_ops.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
-import { coerceStringToArray, overflow, typeError } from "./store.ts";
+import { castArrayTypmod, coerceStringToArray, overflow, typeError } from "./store.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
@@ -1945,31 +1946,34 @@ function resolveCastExpr(
   // element-wise array→array) is a documented 0A000 narrowing.
   if (e.typeName.endsWith("[]")) {
     const base = e.typeName.slice(0, -2);
-    if (e.typeMod !== null) {
-      throw engineError(
-        "feature_not_supported",
-        "a type modifier on an array type is not supported yet",
-      );
-    }
     const elemScalar = scalarTypeFromName(base);
     const baseUser = scope.catalog.userType(base);
     let elemCol: ColType;
     let elemRt: ResolvedType;
+    let elemTy: Type;
     if (elemScalar !== undefined) {
       elemCol = { kind: "scalar", scalar: elemScalar };
       elemRt = resolvedTypeOf(elemScalar);
+      elemTy = { kind: "scalar", scalar: elemScalar };
     } else if (baseUser !== null) {
       scope.catalog.traceType(base);
       elemCol = scope.catalog.colTypeOf(baseUser);
       elemRt = resolvedTypeOfCol(baseUser, scope.catalog);
+      elemTy = baseUser;
     } else {
       throw engineError("undefined_object", "type does not exist: " + base);
     }
+    // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to every element of
+    // the converted value under the explicit-cast rule.
+    const etm = arrayElementTypmod(elemTy, e.typeMod);
+    const typmod = typmodEqual(etm, TYPMOD_NONE) ? null : etm;
     if (e.inner.kind === "literal" && e.inner.literal.kind === "text") {
       const text = e.inner.literal.text;
       const col = elemCol;
       const val = atPosition(e.inner.loc, () =>
-        foldInSessionZone(scope, params, (iz) => coerceStringToArray(text, col, iz)),
+        foldInSessionZone(scope, params, (iz) =>
+          castArrayTypmod(coerceStringToArray(text, col, iz), etm),
+        ),
       );
       return {
         node: valueToRExpr(val),
@@ -1982,15 +1986,21 @@ function resolveCastExpr(
         type: { kind: "array", elem: elemRt },
       };
     }
-    // A bind parameter cast to an array type takes that type (api.md §5).
+    // A bind parameter cast to an array type takes that type (api.md §5), and a typmod'd target
+    // coerces its elements.
     if (e.inner.kind === "param") {
-      return resolveParamNode(
+      const p = resolveParamNode(
         scope,
         e.inner,
         { kind: "array", elem: elemCol },
         { kind: "array", elem: elemRt },
         params,
       );
+      if (typmod === null) return p;
+      return {
+        node: { kind: "arrayCast", toElem: elemCol, operand: p.node, typmod },
+        type: p.type,
+      };
     }
     // A runtime (non-literal) operand: the two follow-on array-producing casts (array.md §7).
     // A text expression coerces per row via array_in (runtime text→T[]); an array of the SAME
@@ -2004,13 +2014,19 @@ function resolveCastExpr(
     }
     if (inner.type.kind === "text") {
       return {
-        node: { kind: "arrayCast", toElem: elemCol, operand: inner.node },
+        node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
         type: resultType,
       };
     }
     if (inner.type.kind === "array") {
+      // The identity cast — same element type — is no node, unless the target has a typmod to
+      // apply to each element.
       if (resolvedTypeEqual(inner.type.elem, elemRt)) {
-        return { node: inner.node, type: resultType }; // identity cast — same element type
+        if (typmod === null) return { node: inner.node, type: resultType };
+        return {
+          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
+          type: resultType,
+        };
       }
       // Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label per
       // element) — the enum casts one level down (enum.md §2); stable. Any other pair with an enum
@@ -2024,7 +2040,7 @@ function resolveCastExpr(
         if (!ok) throw enumCastError(inner.type, `${base}[]`);
         params.nonimmutable = true;
         return {
-          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node },
+          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
           type: resultType,
         };
       }
@@ -2033,7 +2049,7 @@ function resolveCastExpr(
         // timestamptz elements render in the session zone (STABLE).
         params.nonimmutable ||= srcS === "timestamptz" && isText(elemCol.scalar);
         return {
-          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node },
+          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node, typmod },
           type: resultType,
         };
       }
@@ -3228,8 +3244,8 @@ export function combineDerivs(scope: Scope, args: Expr[]): Deriv {
 // Typmod is a query output column's type modifier (spec/design/create-table-as.md §2): the
 // numeric(p,s) precision and scale, the varchar(n) length, or the timestamp precision / interval
 // qualifier and precision, that a `CREATE TABLE … AS` column keeps. All null is no typmod. Only a
-// decimal, text, timestamp, timestamptz, or interval scalar carries one; an array's element typmod
-// is not tracked (an array column cannot declare one — array.md §12).
+// decimal, text, timestamp, timestamptz, or interval scalar carries one; for an array of one it is
+// the element's typmod (array.md §13).
 export type Typmod = {
   decimal: DecimalTypmod | null;
   varcharLen: number | null;
@@ -3285,15 +3301,23 @@ export function deriveTypmod(scope: Scope, e: Expr): Typmod {
       return columnTypmod(scope, () => scope.resolveQualified(e.qualifier, e.name));
     case "collate":
       return deriveTypmod(scope, e.inner);
+    // A cast to T(m) or T(m)[] has m (for an array, its element typmod — array.md §13).
     case "cast": {
-      if (e.typeMod === null || e.typeName.endsWith("[]")) return TYPMOD_NONE;
+      if (e.typeMod === null) return TYPMOD_NONE;
+      const base = e.typeName.endsWith("[]") ? e.typeName.slice(0, -2) : e.typeName;
       try {
-        const [, decimal, varcharLen, temporal] = resolveTypeAndTypmod(e.typeName, e.typeMod);
+        const [, decimal, varcharLen, temporal] = resolveTypeAndTypmod(base, e.typeMod);
         return { decimal, varcharLen, temporal };
       } catch {
         return TYPMOD_NONE;
       }
     }
+    // An element or slice of an array keeps the array's element typmod, and ARRAY[…] the typmod
+    // every element has (PostgreSQL's exprTypmod — array.md §13).
+    case "subscript":
+      return deriveTypmod(scope, e.base);
+    case "array":
+      return commonTypmod(e.elements.map((x) => deriveTypmod(scope, x)));
     case "case":
       // CASE without an ELSE can yield a NULL of no typmod (PostgreSQL returns none).
       if (e.els === null) return TYPMOD_NONE;
@@ -5656,7 +5680,7 @@ export function castToText(
     // type renders in the session zone, so the cast is then STABLE (timezones.md §9.5).
     case "array":
       params.nonimmutable ||= containsTimestamptz(t.elem);
-      return { kind: "arrayCast", toElem: null, operand: node };
+      return { kind: "arrayCast", toElem: null, operand: node, typmod: null };
     // composite → text (spec/design/composite.md §8): record_out renders (…) per row. Explicit
     // only, like the array cast; a timestamptz anywhere in the type renders in the session zone, so
     // the cast is then STABLE. An anonymous ROW(…) renders the same way. A varchar(n) length wraps
