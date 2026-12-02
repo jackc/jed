@@ -117,6 +117,13 @@
   (ARRAY[1, 2, 3]::i32[])::i64[]             AS widen_elements,
   (ARRAY[1.7, 2.2, -2.5]::numeric[])::i32[]  AS round_elements;`;
 
+	const arrayTypmodDemo = `CREATE TABLE prices (id i32 PRIMARY KEY, amounts numeric(6,2)[], tags varchar(4)[]);
+INSERT INTO prices VALUES (1, '{1.005,20,NULL}', ARRAY['new', 'sale  ']);
+SELECT amounts, tags, '{abcdef,xy}'::varchar(3)[] AS cut FROM prices;`;
+
+	const arrayTypmodErrorDemo = `CREATE TABLE prices (id i32 PRIMARY KEY, tags varchar(4)[]);
+INSERT INTO prices VALUES (1, '{new,clearance}');`;
+
 	const arrayTextDemo = `SELECT
   array_to_string(ARRAY['a', NULL, 'c'], ', ')       AS skip_nulls,
   array_to_string(ARRAY['a', NULL, 'c'], ', ', '-')  AS null_as_dash,
@@ -586,6 +593,21 @@ Concatenation and the array builders and search functions (`||`, `array_append`,
 own, as in PostgreSQL: the result's element type is the common type of the arguments. So
 `ARRAY[1::i32] || 9000000000::i64` is an `i64[]` and `ARRAY[1, 2] || 2.5` a `numeric[]`. A float
 never meets an integer or `numeric` implicitly, so mixing those is still an error (`42883`).
+
+An array type may carry its element's modifier — `numeric(6,2)[]`, `varchar(4)[]`, `timestamp(3)[]`,
+`interval day to second(2)[]` — and every element follows it, as in PostgreSQL: numbers are rounded to
+the scale, timestamps and intervals rounded and cut. A `varchar(n)` element is cut by an explicit cast
+but, stored in a column, must fit (or be over only by trailing spaces). `NULL` elements stay `NULL`, and
+the array keeps its shape:
+
+<LiveSql demo="arrayTypmodDemo" query={arrayTypmodDemo} rows={1} />
+
+<LiveSql demo="arrayTypmodErrorDemo" query={arrayTypmodErrorDemo} rows={1} />
+
+The modifier shows in `jed_columns` (`numeric(6,2)[]` reads back as `decimal(6,2)[]`) and is kept by
+`CREATE TABLE … AS` from a column, an element or slice of one, an `ARRAY[…]` of typed values, or a
+cast. An array of a domain with a modifier (`CREATE DOMAIN price AS numeric(6,2)`; `price[]`) rounds
+each element before checking it.
 
 Beside an array, a bare string literal needs no cast, as in PostgreSQL: `xs = '{1,2}'`,
 `tags @> '{a}'`, and `xs || '{3}'` read the literal as the other operand's array type, and

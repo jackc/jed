@@ -51,11 +51,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [x] **`text` + collation, `varchar(n)`.** → [types.md §11/§15](spec/design/types.md), [collation.md](spec/design/collation.md)
   - [ ] _follow-on:_ `char(n)` / `character(n)` (blank-padded).
-- [ ] **Array element typmods** — `numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`,
-  `interval(p)[]` (all `0A000` today; PostgreSQL applies the typmod to every element on assignment
-  and cast). One `format_version` bump for all four ([array.md §3](spec/design/array.md)): the
-  element descriptor carries the typmod, plus per-element coercion at every typmod site, the
-  `jed_columns` rendering, and composite-field and `CREATE TABLE … AS` arrays. _(size: L)_
+- [x] **Array element typmods.** → [array.md §13](spec/design/array.md)
+  - [ ] _follow-on:_ `ALTER COLUMN … TYPE varchar(n)` / `varchar(n)[]` without `USING` converts by the
+    explicit cast, cutting an over-long value; PostgreSQL converts by assignment and raises `22001`
+    ([array.md §10.12](spec/design/array.md), [alter.md §3.3](spec/design/alter.md)). Scalar and array alike.
+  - [ ] _follow-on:_ the composite text literal (`'(…)'::t`, `record_in`) applies a `varchar(n)`
+    field's typmod — or a `varchar(n)[]` field's, per element — by the explicit-cast rule and cuts;
+    PostgreSQL reads each field by its type's input with the typmod and raises `22001`.
+  - [ ] _follow-on:_ the `T[n]`, `T ARRAY` and `T ARRAY[n]` type spellings (`42601` today,
+    [array.md §1](spec/design/array.md)) and the `ARRAY(subquery)` constructor.
 - [x] **Exact `decimal`.** → [decimal.md](spec/design/decimal.md)
   - [ ] _follow-on:_ negative and `s > p` scale typmods (must keep the fixed-width slot rule
     `|value × 10^s| < 10^p`).
@@ -112,8 +116,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `ALTER DOMAIN … RENAME TO` while a view or stored expression names the domain —
     rewrite those texts instead of refusing (`0A000` today — [domain.md §5](spec/design/domain.md)).
     `DROP DOMAIN` dependencies from stored expressions are the composite follow-on above.
-  - [ ] _follow-on:_ an array of a domain whose base is an array or carries a type modifier
-    (`0A000` today), with array element typmods and nested-array domains ([domain.md §2](spec/design/domain.md)).
+  - [ ] _follow-on:_ an array of a domain whose base is an array (`0A000` today), with nested-array
+    domains ([domain.md §2](spec/design/domain.md)).
   - [ ] _follow-on:_ `jed_types` rows for domains and enums, with their `kind`
     ([introspection.md §5.3](spec/design/introspection.md)).
 
@@ -157,7 +161,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **Temporary tables.** → [temp-tables.md](spec/design/temp-tables.md)
   - [ ] _follow-on:_ a host-configurable spill directory (shared with the external sort, so WASI/OPFS
     hosts can offer one); moving a shrunken spilled domain back into RAM.
-- [x] **`CREATE TABLE … AS`.** → [create-table-as.md](spec/design/create-table-as.md) (element typmods: *Array element typmods* above)
 - [x] **Views.** → [views.md](spec/design/views.md)
   - [ ] _follow-on:_ materialized views; views in or over attached databases ([views.md §12](spec/design/views.md)).
 
@@ -300,7 +303,7 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     resolvers (array, range-constructor, json-set); a parameter typed by an earlier occurrence still
     counts as unknown in a later function argument.
 - [x] **Integrity check + `jed check`.** → [integrity-check.md](spec/design/integrity-check.md)
-  - [ ] _follow-on:_ check exclusion constraints and typmods inside arrays/composites (§8).
+  - [ ] _follow-on:_ check exclusion constraints and composite fields' `NOT NULL` (§8).
   - [ ] _follow-on:_ re-check domain `NOT NULL` / `CHECK` constraints in the `constraints` pass
     ([domain.md §9](spec/design/domain.md), §8).
   - [ ] _follow-on:_ an in-memory attachment's commits share one version, so the check cannot detect

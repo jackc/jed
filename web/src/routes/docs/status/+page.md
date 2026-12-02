@@ -65,7 +65,8 @@ jed implements a broad surface, but notable gaps remain. As representative (not 
 - A public online-backup API/CLI command, automatic file-format upgrades, replication, and an
   outside audit of the encryption (the project's own review is done).
 
-Temporary and recursive views, keyable composites with keyable fields, enum types, domains, `to_char` / `to_timestamp`,
+Temporary and recursive views, keyable composites with keyable fields, enum types, domains, typed
+arrays (`numeric(p,s)[]`, `varchar(n)[]`), `to_char` / `to_timestamp`,
 file compaction, and automatic truncation of trailing free pages **are implemented**. See
 [types](../sql/types/), [views](../sql/views/), [resource limits](../api/resource-limits/), and
 [database maintenance](../api/opening-a-database/#reclaiming-space-compaction).

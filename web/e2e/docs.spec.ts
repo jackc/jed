@@ -22,6 +22,19 @@ test('the types page shows the integer overflow trap (22003)', async ({ page }) 
   await expect(overflowPanel.getByTestId('error-code')).toHaveText('22003');
 });
 
+test('the types page runs the array typmod demos', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // Each element takes the element typmod: rounded numerics, a trailing-space cut, an explicit cut.
+  const rows = livePanel(page, 'arrayTypmodDemo').getByTestId('result-rows');
+  await expect(rows.getByRole('cell', { name: '{1.01,20.00,NULL}', exact: true })).toBeVisible();
+  await expect(rows.getByRole('cell', { name: '{new,sale}', exact: true })).toBeVisible();
+  await expect(rows.getByRole('cell', { name: '{abc,xy}', exact: true })).toBeVisible();
+  // Storing an over-long varchar(n) element is 22001.
+  await expect(livePanel(page, 'arrayTypmodErrorDemo').getByTestId('error-code')).toHaveText(
+    '22001'
+  );
+});
+
 test('the types page runs the domain demos', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // A domain is its base type in expressions; its column default applies when the column has none.

@@ -60,9 +60,9 @@ SELECT * FROM t WHERE xs = ARRAY[40, 50]
   **except another array** (PG-faithful: multidimensionality is a value property, *not*
   array-of-array; §2). An unknown element type is `42704`.
 - **Type-name spellings.** The canonical spelling is **`T[]`** (the element's canonical name +
-  `[]`). PostgreSQL's other spellings are accepted and **normalize** to it, their size/dimension
-  decorations being documentation-only (PG-faithful): `T[n]` (the `n` ignored), `T[][]` (a
-  multidim declaration — same type), and the SQL-standard `T ARRAY` / `T ARRAY[n]`. The resolved
+  `[]`). `T[][]` (a multidim declaration — same type) normalizes to it, as in PostgreSQL.
+  PostgreSQL's other spellings, whose size decorations are documentation-only — `T[n]` and the
+  SQL-standard `T ARRAY` / `T ARRAY[n]` — are not parsed yet (`42601`; a follow-on in TODO.md). The resolved
   type always **renders** and reports (`# types:`) as `T[]` regardless of any value's
   dimensionality — one canonical name per type (determinism, [types.md §2](types.md)).
 - **Two constructors, both PG.** `ARRAY[e1, e2, …]` (the expression constructor — elements are
