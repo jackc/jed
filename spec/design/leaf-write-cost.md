@@ -1,7 +1,7 @@
 # Write costs on dense leaves
 
 **Status: #5 landed as format v54 (§8), one exception per column per leaf; #4 awaits a decision
-(§6).** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
+(§6), re-measured at v56 in §3.1.** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
 the follow-on is format v54, with regenerated goldens in all three cores and the Ruby reference
@@ -128,6 +128,46 @@ churn; gap −46.7% cascade, +11.9% insert, −6.8% range, −2.1% churn.
   changing the leaf vectors' type reaches every reader that wants a contiguous slice; an offset
   into a `Vec` is the contained alternative. TS arrays would need the same offset. Not measured
   outside Go.
+
+### 3.1 Re-measured at format v56 (2026-12-01)
+
+Same method as §1, except seven rounds instead of nine. The revisions were v51 `80092e7b3` and
+master `34794ccd8` (format v56), with the prototypes run from the master binary through
+`JED_LEAF_EDIT`. Every checksum matched, the spread was at most 1.12 in every cell except one
+(`short` churn, 2.14, from a single outlier), and the load average was 0.7–1.7. A run on
+`bde07563f` (v55) agreed with these numbers within 3%.
+
+| benchmark | v51 | master | short | gap |
+|---|---|---|---|---|
+| `fk_cascade_delete_indexed` | 1.603 | 3.468 (2.16×) | 2.620 (1.63×) | **2.096** (1.31×) |
+| `insert_rollback` | 2.858 | 3.777 (1.32×) | 3.819 (1.34×) | 4.155 (1.45×) |
+| `delete_range_rollback` | 7.532 | 17.385 (2.31×) | 16.354 (2.17×) | 16.255 (2.16×) |
+| `delete_insert_churn` | 4.331 | 6.176 (1.43×) | 6.046 (1.40×) | 5.988 (1.38×) |
+
+Since v53 (§3) the regressions against v51 grew: the cascade from 1.68× to 2.16×, the range delete
+from 1.47× to 2.31×, and churn from 1.17× to 1.43×. The edit modes save about what they saved
+before: on the cascade, short −24% and gap −40%. Gap is still 10% slower on inserts. Shifting is no
+longer the main cause.
+
+A CPU profile of the same workloads (the cascade and range-delete workloads of
+`TestLeafEditModes`, rolled back, on master in tail mode and on v51) shows where the rest went:
+
+- **Cascade:** the shift in `editRemove` is 35% of the time, mostly `typedslicecopy`. Another 25% is
+  `rebalanceChild → underfull → payloadAtMost → contentSaving → lazySaving → forRangeOf`. After
+  every remove from a lazy leaf, `payloadAtMost` measures the whole leaf's content-dependent
+  savings again, including the v54 exception accumulator (`pforAcc.addSlow`, 13%). Its early exit,
+  which compares against the stale size facts' upper bound, requires `n.packed == nil`, so a lazy
+  leaf never takes it. In v51 `underfull` was the O(n) `totalWeight` sum: 9%.
+- **Range delete:** shifting is now small (`editRemove` 7%). `underfull`'s re-measure is 21%, merges
+  and leaf rebuilds (`mergeAt`, `buildLeaf`, `leafSizes.refresh`) are about 29%, and split-point
+  sizing is 8%.
+
+**Revised reading of #4.** The shorter side remains the cheap, contained gain for the shifting
+share, and the gap is still not worth converting every site in three cores. The larger lever on
+deletes now is the per-remove re-measure in `underfull`: a cheap lower bound on a lazy leaf's
+encoded size, or size facts kept up to date under removal, would let most removes skip the
+rescan. Either must give `underfull` exactly the answer it gives today, because the merge decision
+sets the tree shape and the file's bytes. That fix has not been prototyped.
 
 ## 4. Phase B (#5): when one value widens a column
 

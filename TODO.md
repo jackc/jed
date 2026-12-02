@@ -294,7 +294,14 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     Go behind default-off switches): the recommendation is to port the shorter-side shift (cascade
     −29%, range delete −8%, contained in the edit helpers), not the movable gap (cascade −47% but
     insert +12%, touching every site that indexes a dirty leaf). (#5 landed as format v54.)
+    Re-measured at v56 (§3.1): cascade 2.16× v51 (short 1.63×, gap 1.31×), range delete 2.31×;
+    shifting is now the smaller share, and `underfull` re-measuring a lazy leaf's whole content
+    saving after every remove is 21–25% of delete time.
     → [leaf-write-cost.md](spec/design/leaf-write-cost.md) _(size: S)_
+  - [ ] _follow-on:_ let `underfull` skip re-measuring a lazy leaf's content saving after each
+    remove (a cheap lower bound on its encoded size, or size facts kept up to date under removal),
+    with the merge decision unchanged ([leaf-write-cost.md §3.1](spec/design/leaf-write-cost.md)).
+    _(size: M)_
   - [ ] _follow-on:_ drift compression for base-plus-offsets columns, only if wanted — fixed blocks
     with exceptions on top are the better option measured (−19%, constant-time reads in place) but
     re-measure the column on every insert/delete and make a right half's size non-monotone in the
