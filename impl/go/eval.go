@@ -877,6 +877,10 @@ func commonType(a, b resolvedType) (resolvedType, bool) {
 		return resolvedType{kind: rtArray, elem: &elem}, true
 	case isAnonymousRecord(a) && isAnonymousRecord(b):
 		return commonRecord(a, b)
+	case (a.kind == rtBpchar && b.kind == rtText) || (a.kind == rtText && b.kind == rtBpchar):
+		// bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
+		// select_common_type — bpchar.md §5).
+		return a, true
 	case resolvedTypeEqual(a, b):
 		return a, true
 	default:
@@ -1060,8 +1064,13 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 		}
 		return ty, typmod{Decimal: d}, nil
 	}
-	if ty.IsText() {
-		vl, err := validateVarcharTypmod(tm)
+	if ty.IsTextLike() {
+		// varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
+		kind := "varchar"
+		if ty.IsBpchar() {
+			kind = "char"
+		}
+		vl, err := validateLengthTypmod(tm, kind)
 		if err != nil {
 			return 0, typmod{}, err
 		}
@@ -1124,16 +1133,22 @@ func validateTemporalTypmod(tm *typeMod) (*temporalTypmod, error) {
 // varchar ceiling), else trap 22023 (spec/design/types.md §15). A scale (varchar(n,m)) is a
 // syntax error — varchar takes a single length argument.
 func validateVarcharTypmod(tm *typeMod) (*uint32, error) {
+	return validateLengthTypmod(tm, "varchar")
+}
+
+// validateLengthTypmod validates a length type modifier for varchar or char (kind names it in the
+// message, as PostgreSQL does): 1 <= n <= 10485760, else 22023; a second modifier is 42601.
+func validateLengthTypmod(tm *typeMod, kind string) (*uint32, error) {
 	if tm.Scale != nil {
-		return nil, newError(SyntaxError, "varchar takes exactly one type modifier (a length)")
+		return nil, newError(SyntaxError, kind+" takes exactly one type modifier (a length)")
 	}
 	n := typeModPrecision(tm)
 	if n < 1 {
-		return nil, newError(InvalidParameterValue, "length for type varchar must be at least 1")
+		return nil, newError(InvalidParameterValue, "length for type "+kind+" must be at least 1")
 	}
 	if n > maxVarcharLen {
 		return nil, newError(InvalidParameterValue,
-			fmt.Sprintf("length for type varchar cannot exceed %d", maxVarcharLen))
+			fmt.Sprintf("length for type %s cannot exceed %d", kind, maxVarcharLen))
 	}
 	v := uint32(n)
 	return &v, nil
@@ -1197,6 +1212,10 @@ func evalDateConvert(v Value, to scalarType, env *evalEnv, m *costMeter) (Value,
 		}
 	}
 	isInf := func(mc int64) bool { return mc == posInfinity || mc == negInfinity }
+	// A bpchar source reads its padded string, as a text one (bpchar.md §6).
+	if v.kind == ValBpchar {
+		v = TextValue(v.str())
+	}
 	zoneCharge := func() (zoneRef, error) {
 		zr := env.exec.session.timeZone
 		m.Charge(costs.Timezone)
@@ -1484,6 +1503,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return BoolValue(e.cBool), nil
 	case reConstText:
 		return TextValue(e.cText), nil
+	case reConstBpchar:
+		return bpcharValue(e.cText), nil
 	case reConstDecimal:
 		return DecimalValue(e.cDec), nil
 	case reConstBytea:
@@ -1538,6 +1559,17 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return NullValue(), nil
 		}
+		// A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its trailing
+		// spaces; to bpchar it keeps its value (the length coercion below); to any other type it is
+		// read as its PADDED string, PostgreSQL's I/O cast.
+		if v.kind == ValBpchar {
+			switch {
+			case e.result.IsText():
+				v = TextValue(bpcharTrim(v.str()))
+			case !e.result.IsBpchar():
+				v = TextValue(v.str())
+			}
+		}
 		if e.result.IsJsonPath() {
 			// text → jsonpath (casts.toml): the per-row text compiles through the literal's own parser
 			// (42601 malformed) and yields the canonical path text, as PostgreSQL's jsonpath_in; the
@@ -1549,7 +1581,15 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return JSONPathValue(jp.Render()), nil
 		}
 		var out Value
-		if e.result.IsText() {
+		if e.result.IsBpchar() {
+			// Any scalar → bpchar (bpchar.md §6): text and bpchar keep their string, any other scalar
+			// renders its text form; padded or cut below.
+			s, err := scalarToText(v, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			out = bpcharValue(s)
+		} else if e.result.IsText() {
 			// Any scalar → text (casts.toml, types.md §5): the type's own output form, timestamptz in
 			// the session zone.
 			s, err := scalarToText(v, env, m)
@@ -1565,7 +1605,7 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		}
 		// Rendering bytea (hex) or jsonb (escapes) to text, and jsonb to json, is a growth kernel
 		// (cost.md §8.1). The full render is charged, before any varchar(n) truncation below.
-		if (v.kind == ValJSONB || v.kind == ValBytea) && (out.kind == ValText || out.kind == ValJSON) && !rexprIsConstant(e.operand) {
+		if (v.kind == ValJSONB || v.kind == ValBytea) && (out.kind == ValText || out.kind == ValBpchar || out.kind == ValJSON) && !rexprIsConstant(e.operand) {
 			if err := chargeOutput(m, out); err != nil {
 				return Value{}, err
 			}
@@ -1574,6 +1614,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// explicit-cast rule, spec/design/types.md §15) — applied after any *→text conversion.
 		if e.varchar != nil && out.kind == ValText {
 			return TextValue(truncateToChars(out.str(), int(*e.varchar))), nil
+		}
+		// A char(n) target pads or cuts to exactly n (bpchar.md §3, explicit rule).
+		if e.varchar != nil && out.kind == ValBpchar {
+			return bpcharValue(bpcharCastToLen(out.str(), int(*e.varchar))), nil
 		}
 		return out, nil
 	case reDomainCoerce:
@@ -1841,12 +1885,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		// collation (§7), so they take the plain path and charge no collate. A NULL operand makes the
 		// result Unknown (no sort key).
 		if e.collation != nil && (e.op == opLt || e.op == opGt || e.op == opLe || e.op == opGe) {
-			if a.kind == ValText && b.kind == ValText {
-				m.Charge(costs.Collate * int64(utf8.RuneCountInString(a.str())+utf8.RuneCountInString(b.str())))
+			// A bpchar operand compares its stripped value (bpchar.md §4).
+			if x, y, ok := stringPair(a, b); ok {
+				m.Charge(costs.Collate * int64(utf8.RuneCountInString(x)+utf8.RuneCountInString(y)))
 				if err := m.Guard(); err != nil {
 					return Value{}, err
 				}
-				c, err := collatedCmp(e.collation, a.str(), b.str())
+				c, err := collatedCmp(e.collation, x, y)
 				if err != nil {
 					return Value{}, err
 				}
@@ -2829,12 +2874,12 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 				continue
 			}
 			var c int
-			if e.collation != nil && v.kind == ValText {
-				m.Charge(costs.Collate * int64(utf8.RuneCountInString(v.str())+utf8.RuneCountInString(best.str())))
+			if x, y, ok := stringPair(v, best); e.collation != nil && ok {
+				m.Charge(costs.Collate * int64(utf8.RuneCountInString(x)+utf8.RuneCountInString(y)))
 				if err := m.Guard(); err != nil {
 					return Value{}, err
 				}
-				if c, err = collatedCmp(e.collation, v.str(), best.str()); err != nil {
+				if c, err = collatedCmp(e.collation, x, y); err != nil {
 					return Value{}, err
 				}
 			} else if e.collation != nil && v.kind == ValArray {
@@ -3391,6 +3436,10 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// bytea, length is the byte count (string-functions.md §4).
 			if vals[0].kind == ValBytea {
 				return IntValue(int64(len(vals[0].str()))), nil
+			}
+			// length(bpchar) ignores the trailing spaces (bpchar.md §7).
+			if vals[0].kind == ValBpchar {
+				return IntValue(int64(utf8.RuneCountInString(bpcharTrim(vals[0].str())))), nil
 			}
 			return IntValue(int64(utf8.RuneCountInString(vals[0].str()))), nil
 		case sfOctetLength:
@@ -4905,7 +4954,7 @@ func evalArith(op binaryOp, x, y int64, result scalarType) (Value, error) {
 // element-wise T[] → text[] cast.
 func scalarToText(v Value, env *evalEnv, m *costMeter) (string, error) {
 	switch v.kind {
-	case ValText, ValJSON, ValJSONPath:
+	case ValText, ValBpchar, ValJSON, ValJSONPath:
 		return v.str(), nil
 	case ValTimestamptz:
 		if v.num != negInfinity && v.num != posInfinity {
@@ -5231,6 +5280,12 @@ func varlenCompareWork(a, b Value) int64 {
 		if m := utf8.RuneCountInString(b.str()); m < n {
 			n = m
 		}
+	case a.kind == ValBpchar && b.kind == ValBpchar:
+		// A bpchar pair compares its stripped values (bpchar.md §11).
+		n = utf8.RuneCountInString(bpcharTrim(a.str()))
+		if m := utf8.RuneCountInString(bpcharTrim(b.str())); m < n {
+			n = m
+		}
 	case a.kind == ValBytea && b.kind == ValBytea:
 		n = len(a.str())
 		if len(b.str()) < n {
@@ -5495,6 +5550,24 @@ func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, 
 		// The element cast runs the SAME scalar conversion the scalar cast does, to the
 		// unconstrained target (the caller applies the element typmod afterwards). The resolver
 		// gate (scalarPairCastable) guarantees the (element, target) pair is admitted.
+		// A bpchar element (bpchar.md §6): to text strips, to bpchar keeps, to any other type reads
+		// its padded string.
+		if el.kind == ValBpchar {
+			switch {
+			case scalar.IsText():
+				el = TextValue(bpcharTrim(el.str()))
+			case !scalar.IsBpchar():
+				el = TextValue(el.str())
+			}
+		}
+		if scalar.IsBpchar() {
+			s, err := scalarToText(el, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			newElems[i] = bpcharValue(s)
+			continue
+		}
 		if scalar.IsText() {
 			grows = grows || el.kind == ValBytea
 			s, err := scalarToText(el, env, m)
@@ -5541,6 +5614,8 @@ func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
 			ok = sc.IsDecimal()
 		case ValText:
 			ok = sc.IsText()
+		case ValBpchar:
+			ok = sc.IsBpchar()
 		case ValTimestamp:
 			ok = sc.IsTimestamp()
 		case ValTimestamptz:

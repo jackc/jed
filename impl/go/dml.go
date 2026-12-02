@@ -195,6 +195,8 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarBool), true
 	case rtText:
 		return scalarT(scalarText), true
+	case rtBpchar:
+		return scalarT(scalarBpchar), true
 	case rtDecimal:
 		return scalarT(scalarDecimal), true
 	case rtBytea:
@@ -496,7 +498,7 @@ func isGistScalarType(ty dataType) bool {
 // but defers this slice (gist.md §6/§11): the VARIABLE-width / collation-sensitive keyables — text,
 // bytea, decimal, interval. A column of one of these is 0A000 ("not supported yet"), not 42704.
 func isGistDeferredScalarType(ty dataType) bool {
-	return ty.IsText() || ty.IsBytea() || ty.IsDecimal() || ty.IsInterval()
+	return ty.IsTextLike() || ty.IsBytea() || ty.IsDecimal() || ty.IsInterval()
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per
@@ -842,7 +844,7 @@ func columnBtreeOpclass(t dataType) string {
 }
 
 // conflictDecorationsHold reports whether a column's index keys satisfy an inference element's
-// decorations (upsert.md §2): a COLLATE needs a collatable column (text / text[]) frozen under that
+// decorations (upsert.md §2): a COLLATE needs a collatable column (text / bpchar, or an array of either) frozen under that
 // collation, an operator class needs the column type's default class. Every jed key over a column
 // shares the column's collation and class, so this depends on the column alone.
 func conflictDecorationsHold(col *catColumn, c conflictColumn) bool {
@@ -851,7 +853,7 @@ func conflictDecorationsHold(col *catColumn, c conflictColumn) bool {
 		if t.IsArray() {
 			t = *t.Array
 		}
-		collatable := t.isScalar() && t.Scalar == scalarText
+		collatable := t.isScalar() && (t.Scalar == scalarText || t.Scalar == scalarBpchar)
 		effective := col.Collation
 		if effective == "" {
 			effective = "C"

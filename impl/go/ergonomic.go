@@ -415,7 +415,8 @@ func (r *Rows) Text(col int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if v.kind != ValText {
+	// A bpchar reads as its padded string (spec/design/bpchar.md §2).
+	if v.kind != ValText && v.kind != ValBpchar {
 		return "", typeErr(v, "text")
 	}
 	return v.str(), nil
@@ -803,7 +804,7 @@ func assignValue(v Value, dest any) error {
 			*d = v.enumLabel().Label
 			break
 		}
-		if v.kind != ValText {
+		if v.kind != ValText && v.kind != ValBpchar {
 			return typeErr(v, "string")
 		}
 		*d = v.str()
@@ -875,7 +876,7 @@ func valueToAny(v Value) any {
 		return v.num
 	case ValBool:
 		return v.boolVal()
-	case ValText:
+	case ValText, ValBpchar:
 		return v.str()
 	case ValBytea:
 		return []byte(v.str())
@@ -1016,6 +1017,8 @@ func kindName(k ValueKind) string {
 		return "bool"
 	case ValText:
 		return "text"
+	case ValBpchar:
+		return "bpchar"
 	case ValDecimal:
 		return "decimal"
 	case ValBytea:

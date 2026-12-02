@@ -1147,7 +1147,7 @@ func bindParamsWithLabels(supplied []Value, types []colType, labels []string, iz
 // the same way; this covers a Value a host builds itself.
 func checkHostParam(v Value) error {
 	switch v.kind {
-	case ValText:
+	case ValText, ValBpchar:
 		_, err := decodeUTF8Text(v.str())
 		return err
 	case ValArray:
@@ -1265,6 +1265,8 @@ func resolvedTypeOf(ty scalarType) resolvedType {
 	switch {
 	case ty.IsText():
 		return resolvedType{kind: rtText}
+	case ty.IsBpchar():
+		return resolvedType{kind: rtBpchar}
 	case ty.IsBool():
 		return resolvedType{kind: rtBool}
 	case ty.IsDecimal():
@@ -2782,6 +2784,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 					return nil, resolvedType{}, err
 				}
 				return &rExpr{kind: reConstJsonPath, cText: jp.Render()}, resolvedType{kind: rtJsonPath}, nil
+			case ctx != nil && ctx.IsBpchar():
+				// A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the
+				// unbounded bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
+				return &rExpr{kind: reConstBpchar, cText: e.Literal.Str}, resolvedType{kind: rtBpchar}, nil
 			}
 			return &rExpr{kind: reConstText, cText: e.Literal.Str}, resolvedType{kind: rtText}, nil
 		case literalDecimal:
@@ -3271,7 +3277,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			switch ity.kind {
 			case rtNull:
 				return rinner, toRt, nil
-			case rtText, rtJson, rtJsonb:
+			case rtText, rtBpchar, rtJson, rtJsonb:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
 			case rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
@@ -3288,6 +3294,25 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// text_col = 1 stay 42804. A varchar(n) length truncates the rendered text (types.md §15).
 		// `$1::text` declares the parameter as text, like every other cast target (api.md §5).
 		// A composite renders via record_out; a range source stays 0A000.
+		// Casting TO bpchar (bpchar.md §6): text and bpchar keep their value; any scalar with a text
+		// cast renders through it; then the char(n) length pads or cuts. `$1::char(n)` declares the
+		// parameter as bpchar.
+		if target.IsBpchar() {
+			var innerCtx *scalarType
+			if e.Cast.Inner.Kind == exprParam {
+				t := scalarBpchar
+				innerCtx = &t
+			}
+			rinner, ity, err := resolve(s, e.Cast.Inner, innerCtx, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			cast, err := castToBpchar(rinner, ity, varcharLen, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			return cast, resolvedType{kind: rtBpchar}, nil
+		}
 		if target.IsText() {
 			var innerCtx *scalarType
 			if e.Cast.Inner.Kind == exprParam {
@@ -3328,7 +3353,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			switch ity.kind {
 			case rtNull, rtBytea:
 				return rinner, resolvedType{kind: rtBytea}, nil
-			case rtText, rtUuid:
+			case rtText, rtBpchar, rtUuid:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtBytea}, nil
 			case rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
@@ -3357,7 +3382,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			switch ity.kind {
 			case rtNull, rtUuid:
 				return rinner, resolvedType{kind: rtUuid}, nil
-			case rtText, rtBytea:
+			case rtText, rtBpchar, rtBytea:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtUuid}, nil
 			case rtEnum:
 				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
@@ -3386,7 +3411,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			switch ity.kind {
 			case rtNull, rtJsonPath:
 				return rinner, resolvedType{kind: rtJsonPath}, nil
-			case rtText:
+			case rtText, rtBpchar:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtJsonPath}, nil
 			default:
 				return nil, resolvedType{}, newError(CannotCoerce, "cannot cast type "+rtName(ity)+" to jsonpath")
@@ -3422,7 +3447,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			case ity.kind == rtTimestamp || ity.kind == rtTimestamptz || ity.kind == rtDate:
 				params.nonimmutable = params.nonimmutable || ity.kind == rtTimestamptz || target == scalarTimestamptz
 				return scale(&rExpr{kind: reDateConvert, operand: inner, result: target}), toRt, nil
-			case ity.kind == rtText:
+			case ity.kind == rtText || ity.kind == rtBpchar:
 				// The runtime text → date / timestamp / timestamptz casts (date.md §6, types.md §5):
 				// a NON-literal text source (a string LITERAL operand was already folded by the
 				// literal-adaptation path above) parses per row via the literal's own parser
@@ -3460,7 +3485,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return rinner, resolvedType{kind: rtInterval}, nil
 			case rtInterval:
 				return scale(rinner), resolvedType{kind: rtInterval}, nil
-			case rtText:
+			case rtText, rtBpchar:
 				// A qualified target cuts the parsed text (interval.md §6.1), so the one reCast both
 				// parses and scales.
 				params.nonimmutable = true
@@ -3503,7 +3528,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			// parses the per-row string via the same parseBoolLiteral (PG boolin) the 't'::boolean
 			// literal uses. A string LITERAL operand was already coerced above, so a text source
 			// here is non-literal (a column / expression).
-			if (ity.kind == rtInt && ity.intTy == scalarInt32) || ity.kind == rtNull || ity.kind == rtBool || ity.kind == rtText {
+			if (ity.kind == rtInt && ity.intTy == scalarInt32) || ity.kind == rtNull || ity.kind == rtBool || ity.kind == rtText || ity.kind == rtBpchar {
 				return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)},
 					resolvedType{kind: rtBool}, nil
 			}
@@ -3624,6 +3649,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		rop, ty = textOperand(rop, ty)
 		switch ty.kind {
 		case rtText, rtNull:
 			// ok
@@ -3657,6 +3683,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
+		rl, rr = promoteBpcharText(rl, lt, rr, rt)
 		return &rExpr{kind: reDistinct, lhs: rl, rhs: rr, negated: e.IsDistinct.Negated},
 			resolvedType{kind: rtBool}, nil
 	case exprIn:
@@ -3681,8 +3708,28 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// not resolved as one tree: it is as deep as the list is long, and resolving it
 		// recursively would use native stack per element (cost.md §7). The LHS is evaluated once
 		// per element (the OR-chain model — a documented cost consequence, cost.md §3).
+		// A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
+		// select_common_type over the operand and the list, the left operand first), so a text
+		// element is read as bpchar rather than comparing as text (bpchar.md §5).
+		bpcharLhs := false
+		if !isAdaptableOperand(e.In.Lhs) {
+			_, lt, err := resolve(s, e.In.Lhs, nil, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			bpcharLhs = lt.kind == rtBpchar
+		}
 		var folded *rExpr
 		for _, elem := range e.In.List {
+			if bpcharLhs && !isAdaptableOperand(elem) {
+				_, et, err := resolve(s, elem, nil, ag, params)
+				if err != nil {
+					return nil, resolvedType{}, err
+				}
+				if et.kind == rtText {
+					elem = exprNode{Kind: exprCast, Cast: &castExpr{Inner: elem, TypeName: "bpchar"}}
+				}
+			}
 			eq, _, err := resolve(s, newBinaryExpr(opEq, e.In.Lhs, elem, e.Pos), nil, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
@@ -3719,6 +3766,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		// A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+		rl, lt = matchSubject(rl, lt)
+		rr, rt = textOperand(rr, rt)
 		if err := requireTextOrNull(lt); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -3734,6 +3784,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		rl, lt = matchSubject(rl, lt)
+		rr, rt = textOperand(rr, rt)
 		if err := requireTextOrNull(lt); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -3848,6 +3900,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err := adaptLiteralsToEnum(exprs, nodes, resultTypes); err != nil {
 				return nil, resolvedType{}, err
 			}
+			// bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first
+			// (transformCaseExpr — bpchar.md §5).
+			last := len(resultTypes) - 1
+			order := make([]int, 0, len(resultTypes))
+			order = append(order, last)
+			for i := 0; i < last; i++ {
+				order = append(order, i)
+			}
+			adaptBpcharArms(exprs, nodes, resultTypes, order)
 		}
 		unified, err := unifyCaseTypes(resultTypes, "CASE result types must be compatible")
 		if err != nil {
@@ -3904,6 +3965,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err := adaptLiteralsToEnum(e.Coalesce, argNodePtrs(args), argTypes); err != nil {
 			return nil, resolvedType{}, err
 		}
+		adaptBpcharArms(e.Coalesce, argNodePtrs(args), argTypes, identityOrder(len(args)))
 		unified, err := unifyCaseTypes(argTypes, "COALESCE types must be compatible")
 		if err != nil {
 			return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.Coalesce, caseTypesUnify))
@@ -3948,6 +4010,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		if err := adaptLiteralsToEnum(e.GreatestLeast, argNodePtrs(args), argTypes); err != nil {
 			return nil, resolvedType{}, err
 		}
+		adaptBpcharArms(e.GreatestLeast, argNodePtrs(args), argTypes, identityOrder(len(args)))
 		unified, err := unifyCaseTypes(argTypes, strings.ToUpper(name)+" types must be compatible")
 		if err != nil {
 			return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.GreatestLeast, caseTypesUnify))
@@ -4604,7 +4667,7 @@ func domainCastCollatable(s *scope, name string) bool {
 
 func castTargetCollatable(name string) bool {
 	t, ok := scalarTypeFromName(strings.TrimSuffix(name, "[]"))
-	return ok && t.IsText()
+	return ok && t.IsTextLike()
 }
 
 // commonCollation is the common collation of one set-operation / VALUES output column
@@ -4772,13 +4835,15 @@ func collatedArrayCmp(coll *compiledCollation, a, b *ArrayVal, m *costMeter) (in
 		case yn:
 			return -1, nil
 		}
+		// A bpchar element compares its stripped value (bpchar.md §4).
+		xs, ys := x.stringView(), y.stringView()
 		if m != nil {
-			m.Charge(costs.Collate * int64(utf8.RuneCountInString(x.str())+utf8.RuneCountInString(y.str())))
+			m.Charge(costs.Collate * int64(utf8.RuneCountInString(xs)+utf8.RuneCountInString(ys)))
 			if err := m.Guard(); err != nil {
 				return 0, err
 			}
 		}
-		c, err := collatedCmp(coll, x.str(), y.str())
+		c, err := collatedCmp(coll, xs, ys)
 		if err != nil {
 			return 0, err
 		}
@@ -4796,6 +4861,9 @@ func collationSortKey(coll *compiledCollation, v Value) ([]byte, error) {
 	switch v.kind {
 	case ValText:
 		return sortKey(coll, v.str())
+	case ValBpchar:
+		// A bpchar sorts by its stripped value (bpchar.md §4).
+		return sortKey(coll, bpcharTrim(v.str()))
 	case ValArray:
 		return encodeArrayKey(scalarText, v.arrayVal(), coll)
 	default:
@@ -4807,7 +4875,7 @@ func collationSortKey(coll *compiledCollation, v Value) ([]byte, error) {
 // text[] (collatedValueCmp, unmetered), else by the value order — the min/max fold and the
 // hypothetical-set key comparison.
 func collatedOrValueCmp(coll *compiledCollation, a, b Value) (int, error) {
-	if coll != nil && ((a.kind == ValText && b.kind == ValText) || (a.kind == ValArray && b.kind == ValArray)) {
+	if coll != nil && ((a.isStringKind() && b.isStringKind()) || (a.kind == ValArray && b.kind == ValArray)) {
 		return collatedValueCmp(coll, a, b, nil)
 	}
 	return valueCmp(a, b), nil
@@ -4820,7 +4888,8 @@ func collatedValueCmp(coll *compiledCollation, a, b Value, m *costMeter) (int, e
 	if a.kind == ValArray {
 		return collatedArrayCmp(coll, a.arrayVal(), b.arrayVal(), m)
 	}
-	return collatedCmp(coll, a.str(), b.str())
+	// A bpchar operand compares its stripped value (bpchar.md §4).
+	return collatedCmp(coll, a.stringView(), b.stringView())
 }
 
 func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
@@ -5018,6 +5087,7 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 			return nil, resolvedType{}, err
 		}
 		rl, rr = widenMixedFloatPair(rl, lt, rr, rt)
+		rl, rr = promoteBpcharText(rl, lt, rr, rt)
 		// Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
 		// text[]×text[] comparison is collatable; a COLLATE on a non-collatable operand was already
 		// rejected 42804 at the Collate node. Each operand's derivation (explicit COLLATE / implicit column collation / none)
@@ -5142,7 +5212,21 @@ func resolveBinary(s *scope, b *binaryExpr, ag *aggCtx, params *paramTypes) (*rE
 func resolveTextOperandPair(s *scope, lhs, rhs exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, *rExpr, resolvedType, error) {
 	lhsParam, rhsParam := lhs.Kind == exprParam, rhs.Kind == exprParam
 	if !lhsParam && !rhsParam {
-		return resolveOperandPair(s, lhs, rhs, ag, params)
+		rl, lt, rr, rt, err := resolveOperandPair(s, lhs, rhs, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		// A string literal beside a bpchar operand stays text: the pattern of a bpchar LIKE / regex
+		// is text, PostgreSQL's bpcharlike(bpchar, text) (bpchar.md §7).
+		asText := func(e exprNode, node *rExpr, t resolvedType) (*rExpr, resolvedType) {
+			if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText && t.kind == rtBpchar {
+				return &rExpr{kind: reConstText, cText: e.Literal.Str}, resolvedType{kind: rtText}
+			}
+			return node, t
+		}
+		rl, lt = asText(lhs, rl, lt)
+		rr, rt = asText(rhs, rr, rt)
+		return rl, lt, rr, rt, nil
 	}
 	text := scalarText
 	hint := func(isParam bool) *scalarType {
@@ -5379,6 +5463,10 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 			return cast, nil
 		}
 		return rinner, nil
+	case rtBpchar:
+		// bpchar → text strips the trailing spaces (bpchar.md §6).
+		cast.trap = castTrapClass(ity, scalarText, nil)
+		return cast, nil
 	case rtTimestamptz:
 		// timestamptz → text reads the session zone, so it is STABLE (42P17 in an index
 		// expression), as PG's timestamptz_out is.
@@ -5421,6 +5509,127 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 	}
 }
 
+// castToBpchar converts a resolved operand of type ity to bpchar with the char(n) length length (the
+// explicit cast — spec/design/bpchar.md §6): a bpchar or text value keeps its string, any other scalar
+// with a text cast renders through castToText, then the length pads or cuts at eval.
+func castToBpchar(rinner *rExpr, ity resolvedType, length *uint32, params *paramTypes) (*rExpr, error) {
+	toBpchar := func(inner *rExpr, from resolvedType) *rExpr {
+		return &rExpr{
+			kind: reCast, operand: inner, result: scalarBpchar, varchar: length,
+			trap: castTrapClass(from, scalarBpchar, nil),
+		}
+	}
+	switch {
+	case ity.kind == rtNull:
+		return rinner, nil
+	case ity.kind == rtBpchar && length == nil:
+		return rinner, nil
+	case ity.kind == rtBpchar || ity.kind == rtText:
+		return toBpchar(rinner, ity), nil
+	}
+	text, err := castToText(rinner, ity, scalarText, nil, params)
+	if err != nil {
+		return nil, err
+	}
+	return toBpchar(text, ity), nil
+}
+
+// bpcharToText is the implicit bpchar → text cast over a resolved bpchar operand (bpchar.md §6): a
+// text-only operator or function reads the value with its trailing spaces stripped.
+func bpcharToText(e *rExpr) *rExpr {
+	return &rExpr{
+		kind: reCast, operand: e, result: scalarText,
+		trap: castTrapClass(resolvedType{kind: rtBpchar}, scalarText, nil),
+	}
+}
+
+// textOperand is a resolved operand of a text-only operator or function as text: a bpchar operand
+// through bpcharToText, anything else unchanged.
+func textOperand(e *rExpr, t resolvedType) (*rExpr, resolvedType) {
+	if t.kind == rtBpchar {
+		return bpcharToText(e), resolvedType{kind: rtText}
+	}
+	return e, t
+}
+
+// matchSubject is the subject of LIKE / ILIKE / SIMILAR TO / a regex match over a bpchar value
+// (bpchar.md §7): the PADDED value is matched, so the node passes it through an identity bpchar cast
+// classified as lossy — the match can separate equal bpchar values ('a' = 'a  '), so the planner
+// must not push the predicate into a body that matches rows (planner.md §3.2). Any other subject is
+// unchanged.
+func matchSubject(e *rExpr, t resolvedType) (*rExpr, resolvedType) {
+	if t.kind != rtBpchar {
+		return e, t
+	}
+	return &rExpr{kind: reCast, operand: e, result: scalarBpchar, trap: trapNoneLossy},
+		resolvedType{kind: rtText}
+}
+
+// promoteBpcharText makes a bpchar × text comparison compare as text (spec/design/bpchar.md §5,
+// compare.toml promote-to-text): the bpchar operand takes the implicit bpchar → text cast, which
+// strips its trailing spaces. Any other pair is returned unchanged.
+func promoteBpcharText(rl *rExpr, lt resolvedType, rr *rExpr, rt resolvedType) (*rExpr, *rExpr) {
+	switch {
+	case lt.kind == rtBpchar && rt.kind == rtText:
+		return bpcharToText(rl), rr
+	case lt.kind == rtText && rt.kind == rtBpchar:
+		return rl, bpcharToText(rr)
+	}
+	return rl, rr
+}
+
+// adaptBpcharArms unifies the bpchar and text arms of a CASE / COALESCE / GREATEST / LEAST
+// (spec/design/bpchar.md §5): when the arms are all text / bpchar / NULL and at least one is bpchar,
+// the common type is the type of the FIRST arm in order that is not a bare string literal
+// (PostgreSQL's select_common_type: an unknown literal is skipped, and the two types cast implicitly
+// both ways, so the first one never switches). Each arm then converts to it: a bpchar arm to text is
+// stripped, a text value to bpchar is retyped, a string literal becomes a bpchar constant. Any other
+// arm set is left alone. exprs, nodes and types are parallel.
+func adaptBpcharArms(exprs []exprNode, nodes []**rExpr, types []resolvedType, order []int) {
+	hasBpchar := false
+	for _, t := range types {
+		switch t.kind {
+		case rtBpchar:
+			hasBpchar = true
+		case rtText, rtNull:
+		default:
+			return
+		}
+	}
+	if !hasBpchar {
+		return
+	}
+	literal := func(i int) bool {
+		e := exprs[i]
+		return e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText
+	}
+	target := rtBpchar
+	for _, i := range order {
+		if types[i].kind != rtNull && !literal(i) {
+			target = types[i].kind
+			break
+		}
+	}
+	for i := range types {
+		if types[i].kind == rtNull || types[i].kind == target {
+			continue
+		}
+		node := *nodes[i]
+		switch {
+		case target == rtBpchar && node.kind == reConstText:
+			*nodes[i] = &rExpr{kind: reConstBpchar, cText: node.cText}
+		case target == rtBpchar:
+			*nodes[i] = &rExpr{
+				kind: reCast, operand: node, result: scalarBpchar,
+				trap: castTrapClass(resolvedType{kind: rtText}, scalarBpchar, nil),
+			}
+		default:
+			*nodes[i] = bpcharToText(node)
+		}
+		types[i] = resolvedType{kind: target}
+	}
+}
+
 // adaptLiteralsToEnum is PostgreSQL's unknown-literal rule for an enum in a unified expression list —
 // CASE results, COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of
 // the list is of an enum type, each bare string literal of the list reads as that enum (enum_in, 22P02
@@ -5448,6 +5657,15 @@ func adaptLiteralsToEnum(exprs []exprNode, nodes []**rExpr, types []resolvedType
 		}
 	}
 	return nil
+}
+
+// identityOrder is 0, 1, …, n-1 — the scan order of a COALESCE / GREATEST / LEAST argument list.
+func identityOrder(n int) []int {
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
 }
 
 // argNodePtrs is a pointer to each node of args, for an in-place rewrite.

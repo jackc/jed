@@ -3497,9 +3497,9 @@ func asBoundTerm(e *rExpr, key keyMatch, pkType scalarType, colColl string, sibl
 	isKey := func(x *rExpr) bool { return key.matches(x) }
 	switch {
 	case isKey(e.lhs) && isConstSource(e.rhs, pkType, siblingColumns):
-		return boundTerm{op: e.op, src: e.rhs}, true
+		return boundTerm{op: e.op, src: boundSource(e.rhs)}, true
 	case isKey(e.rhs) && isConstSource(e.lhs, pkType, siblingColumns):
-		return boundTerm{op: flipCompare(e.op), src: e.lhs}, true
+		return boundTerm{op: flipCompare(e.op), src: boundSource(e.lhs)}, true
 	}
 	return boundTerm{}, false
 }
@@ -3536,6 +3536,8 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType.IsDate()
 	case reConstText:
 		return pkType.IsText()
+	case reConstBpchar:
+		return pkType.IsBpchar()
 	case reConstBytea:
 		return pkType.IsBytea()
 	case reConstDecimal:
@@ -3548,6 +3550,16 @@ func isConstSource(e *rExpr, pkType scalarType, siblingColumns columnRanges) boo
 		return pkType == scalarFloat64
 	}
 	return false
+}
+
+// boundSource is a bound term's source as the key encodes it: a bpchar constant is the text
+// constant of its stripped value, since a bpchar key holds the stripped string (encoding.md §2.18,
+// spec/design/bpchar.md §4); any other source is unchanged.
+func boundSource(e *rExpr) *rExpr {
+	if e.kind == reConstBpchar {
+		return &rExpr{kind: reConstText, cText: bpcharTrim(e.cText)}
+	}
+	return e
 }
 
 // flipCompare swaps a comparison's sense (for `const <op> pk` ⇒ `pk <flipped> const`). Eq is
@@ -3705,6 +3717,9 @@ func encodeBoundKey(pkType scalarType, src *rExpr, params []Value, outer []store
 		return encodeInt(pkType, src.cInt), false, true
 	case reConstText:
 		return encodeTextBound(src.cText, coll)
+	case reConstBpchar:
+		// A bpchar key holds the stripped value (encoding.md §2.18).
+		return encodeTextBound(bpcharTrim(src.cText), coll)
 	case reConstBytea:
 		return encodeTerminated(src.cBytea), false, true
 	case reConstDecimal:
@@ -3780,6 +3795,9 @@ func encodeValueKey(pkType scalarType, v Value, coll *compiledCollation) (key []
 		return []byte(v.str()), false, true
 	case pkType.IsText():
 		return encodeTextBound(v.str(), coll)
+	case pkType.IsBpchar():
+		// A bpchar key holds the stripped value (encoding.md §2.18).
+		return encodeTextBound(v.stringView(), coll)
 	case pkType.IsBytea():
 		return encodeTerminated([]byte(v.str())), false, true
 	case pkType.IsDecimal():

@@ -42,6 +42,8 @@ func argFamily(t resolvedType) string {
 		return "boolean"
 	case rtText:
 		return "text"
+	case rtBpchar:
+		return "bpchar"
 	case rtBytea:
 		return "bytea"
 	case rtUuid:
@@ -697,6 +699,8 @@ func resolvedToScalar(t resolvedType) (scalarType, bool) {
 		return scalarBool, true
 	case rtText:
 		return scalarText, true
+	case rtBpchar:
+		return scalarBpchar, true
 	case rtDecimal:
 		return scalarDecimal, true
 	case rtBytea:
@@ -730,14 +734,15 @@ func scalarPairCastable(from, to scalarType) bool {
 	switch {
 	case numeric(from) && numeric(to):
 		return true
-	case from.IsText() && (numeric(to) || to.IsBool() || to.IsUuid()):
+	case from.IsTextLike() && (numeric(to) || to.IsBool() || to.IsUuid()):
+		// text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
 		return true
 	case from.IsBool() && to == scalarInt32:
 		return true
 	case from == scalarInt32 && to.IsBool():
 		return true
-	case to.IsText():
-		return true // any scalar → text (each type's output form)
+	case to.IsTextLike():
+		return true // any scalar → text / bpchar (each type's output form — bpchar.md §6)
 	case from.IsUuid() && to.IsBytea():
 		return true
 	case from.IsBytea() && to.IsUuid():
@@ -923,6 +928,8 @@ func elemScalarHint(t resolvedType) (scalarType, bool) {
 		return scalarDecimal, true
 	case rtText:
 		return scalarText, true
+	case rtBpchar:
+		return scalarBpchar, true
 	case rtBool:
 		return scalarBool, true
 	case rtBytea:
@@ -991,6 +998,7 @@ func resolveArrayTextFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramT
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		r, t = textOperand(r, t)
 		if t.kind != rtText && t.kind != rtNull {
 			return nil, resolvedType{}, noFuncOverload(name)
 		}
@@ -1061,6 +1069,10 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			rargs[j], tys[j] = r, t
 		} else {
 			rargs[j], tys[j] = firsts[j].node, firsts[j].ty
+		}
+		// A text slot reads a bpchar argument stripped (bpchar.md §7).
+		if slots[j] == "text" {
+			rargs[j], tys[j] = textOperand(rargs[j], tys[j])
 		}
 	}
 	elem, matched := matchPoly(slots, tys)
@@ -1177,6 +1189,7 @@ func resolveRegexFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		r, t = textOperand(r, t)
 		if err := requireTextOrNull(t); err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -1306,6 +1319,7 @@ func resolveLowerUpper(s *scope, name string, fc *funcCallExpr, ag *aggCtx, para
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	r, t = textOperand(r, t)
 	switch t.kind {
 	case rtText, rtNull:
 		return &rExpr{kind: reCasing, operand: r, casingUpper: name == "upper"}, resolvedType{kind: rtText}, nil
@@ -1330,6 +1344,7 @@ func resolveTimezone(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	zoneR, zoneT = textOperand(zoneR, zoneT)
 	valueR, valueT, err := resolve(s, *fc.Args[1], nil, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
@@ -1369,6 +1384,7 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
+	unitR, unitT = textOperand(unitR, unitT)
 	valueR, valueT, err := resolve(s, *fc.Args[1], nil, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
@@ -1392,6 +1408,7 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		zoneR, zoneT = textOperand(zoneR, zoneT)
 		if zoneT.kind != rtText && zoneT.kind != rtNull {
 			return nil, resolvedType{}, noFuncOverload("date_trunc")
 		}
@@ -2387,6 +2404,7 @@ func resolveJSONHasKey(s *scope, kind hasKeyKind, lhs, rhs exprNode, ag *aggCtx,
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
+		r, t = textOperand(r, t)
 		switch t.kind {
 		case rtText, rtNull:
 			rarg = r
@@ -2490,7 +2508,7 @@ func resolveByteaConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCt
 // explicit text cast (castToText), so a timestamptz operand makes the expression STABLE and a
 // composite or range operand is 0A000. Neither operand text-like is 42883.
 func resolveTextConcat(s *scope, lhs, rhs exprNode, fl, fr firstPass, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
-	textLike := func(t resolvedType) bool { return t.kind == rtText || t.kind == rtNull }
+	textLike := func(t resolvedType) bool { return t.kind == rtText || t.kind == rtBpchar || t.kind == rtNull }
 	if !textLike(fl.ty) && !textLike(fr.ty) {
 		return nil, resolvedType{}, newError(UndefinedFunction,
 			fmt.Sprintf("operator does not exist: %s || %s", rtName(fl.ty), rtName(fr.ty)))
@@ -3112,6 +3130,7 @@ func resolveJSONSetInsert(s *scope, name string, mode pathSetMode, fc *funcCallE
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
+			t, tt = textOperand(t, tt)
 			if tt.kind != rtText && tt.kind != rtNull {
 				return nil, resolvedType{}, noFuncOverload(name)
 			}
@@ -4456,6 +4475,14 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 				return nil, resolvedType{}, false, err
 			}
 			rargs[i], ctys[i] = r, t
+		} else if tys[i].kind == rtBpchar && to.IsText() {
+			// bpchar → text strips the trailing spaces (bpchar.md §7), so unlike the numeric
+			// coercions it is a real cast node ahead of the call (charged as a cast).
+			r, err := castToText(rargs[i], tys[i], scalarText, nil, params)
+			if err != nil {
+				return nil, resolvedType{}, false, err
+			}
+			rargs[i], ctys[i] = r, resolvedType{kind: rtText}
 		} else {
 			ctys[i] = resolvedTypeOf(to)
 		}
@@ -4603,6 +4630,9 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
+			if i+1 < k && desc.ArgFamilies[i] == "text" {
+				r, t = textOperand(r, t)
+			}
 			if i+1 == k {
 				// the variadic (array) operand
 				if t.kind != rtArray {
@@ -4641,6 +4671,14 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 			r, t, err := resolve(s, *a, hint, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
+			}
+			slot := varFamily
+			if i < k-1 {
+				slot = desc.ArgFamilies[i]
+			}
+			// A text slot reads a bpchar argument stripped (bpchar.md §7); an "any" slot keeps it.
+			if slot == "text" {
+				r, t = textOperand(r, t)
 			}
 			ok := familyMatches(varFamily, t)
 			if i < k-1 {

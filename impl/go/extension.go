@@ -430,6 +430,8 @@ func valueMatchesResult(v Value, ty scalarType) bool {
 		return ty == scalarFloat64
 	case ValText:
 		return ty == scalarText
+	case ValBpchar:
+		return ty == scalarBpchar
 	case ValDecimal:
 		return ty == scalarDecimal
 	case ValBytea:

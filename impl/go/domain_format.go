@@ -121,7 +121,7 @@ func domainEntryBody(d *domainType) []byte {
 			out = appendU16(out, p)
 			out = appendU16(out, sc)
 		}
-		if s.IsText() {
+		if s.IsTextLike() {
 			var n uint32
 			if d.VarcharLen != nil {
 				n = *d.VarcharLen
@@ -233,7 +233,7 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 				d.Decimal = &decimalTypmod{Precision: p, Scale: sc}
 			}
 		}
-		if s.IsText() {
+		if s.IsTextLike() {
 			n, err := readU32(buf, pos)
 			if err != nil {
 				return nil, err

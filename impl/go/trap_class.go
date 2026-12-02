@@ -40,6 +40,8 @@ func resolvedScalarName(t resolvedType) string {
 		return "boolean"
 	case rtText:
 		return "text"
+	case rtBpchar:
+		return "bpchar"
 	case rtUuid:
 		return "uuid"
 	default:

@@ -1164,6 +1164,18 @@ func arrayTypmodTableDB(t *testing.T) *Session {
 	return db
 }
 
+// bpcharTableDB exercises bpchar (format v60, spec/design/bpchar.md §8): a char(4) PRIMARY KEY (the
+// key strips the padding, the row keeps it), a char(3) column, an unbounded bpchar, a char(2)[] and a
+// composite with a char(3) field. Must match spec/fileformat/verify.rb's BPCHAR_TABLE.
+func bpcharTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE pc AS (f char(3), g bpchar)")
+	run(t, db, "CREATE TABLE t (code char(4) PRIMARY KEY, c character(3), b bpchar, tags char(2)[], p pc)")
+	run(t, db, "INSERT INTO t VALUES ('zz', 'abc', NULL, '{}', ROW(NULL, NULL)), "+
+		"('a', 'x', 'free  ', '{a,bc}', ROW('ab', 'y ')), ('b c', NULL, 'y', NULL, NULL)")
+	return db
+}
+
 // enumTableDB exercises enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[]
 // column, a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is
 // added BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1431,6 +1443,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"enum_table.jed", enumTableDB},
 		{"domain_table.jed", domainTableDB},
 		{"array_typmod_table.jed", arrayTypmodTableDB},
+		{"bpchar_table.jed", bpcharTableDB},
 		{"nested_composite_table.jed", nestedCompositeTableDB},
 		{"array_table.jed", arrayTableDB},
 		{"range_table.jed", rangeTableDB},
@@ -2233,6 +2246,58 @@ func TestEnumValueWithUnknownSortKeyIsRejected(t *testing.T) {
 	}
 	if code := paramErrCode(t, loaded, "SELECT m, ms, note, d FROM t"); code != "XX001" {
 		t.Fatalf("stored enum value naming no label: want XX001, got %s", code)
+	}
+}
+
+// patchedBpcharImage is bpchar_table.jed with the bytes at pattern replaced by replacement and the
+// page checksum refreshed.
+func patchedBpcharImage(t *testing.T, pattern, replacement []byte) []byte {
+	t.Helper()
+	if len(pattern) != len(replacement) {
+		t.Fatal("a patch keeps the length")
+	}
+	image := fixture(t, "bpchar_table.jed")
+	at := bytes.Index(image, pattern)
+	if at < 0 {
+		t.Fatal("locate the patched bytes")
+	}
+	copy(image[at:], replacement)
+	refreshGoldenPageCRC(image, at)
+	return image
+}
+
+// A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
+// becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails the
+// read, as a text value does.
+func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
+	cases := []struct {
+		pattern, replacement []byte
+		what                 string
+	}{
+		{[]byte("\x00\x01b\x17"), []byte("\x00\x01b\x18"), "a column type code 24"},
+		{[]byte("\x00\x01f\x17"), []byte("\x00\x01f\x18"), "a field type code 24"},
+	}
+	for _, c := range cases {
+		_, err := loadEngine(patchedBpcharImage(t, c.pattern, c.replacement), goldenEnv())
+		var ee *EngineError
+		if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
+	}
+	loaded, err := loadEngine(patchedBpcharImage(t, []byte("free"), []byte("\xffree")), goldenEnv())
+	if err != nil {
+		t.Fatalf("the catalog is intact: %v", err)
+	}
+	if code := paramErrCode(t, loaded, "SELECT b FROM t"); code != "XX001" {
+		t.Fatalf("a non-UTF-8 bpchar value: want XX001, got %s", code)
+	}
+	// The unpatched fixture loads and reads, so each rejection is the patch's doing.
+	intact, err := loadEngine(fixture(t, "bpchar_table.jed"), goldenEnv())
+	if err != nil {
+		t.Fatalf("the unpatched fixture must load: %v", err)
+	}
+	if _, err := queryOutcome(intact, "SELECT b FROM t", nil); err != nil {
+		t.Fatalf("the unpatched fixture must read: %v", err)
 	}
 }
 

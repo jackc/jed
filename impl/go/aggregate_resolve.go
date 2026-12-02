@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Aggregate- and window-function resolution (spec/design/aggregates.md). This file resolves the
@@ -1308,6 +1309,16 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 	}
 	literals := bareStringLiterals(fc.Args)
 	desc, err := selectAggregateOverload(name, tys, nil)
+	// No overload takes a bpchar argument as written: read each through the implicit bpchar → text
+	// cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
+	if err == nil && desc == nil && slices.ContainsFunc(tys, func(t resolvedType) bool { return t.kind == rtBpchar }) {
+		for i := range tys {
+			if tys[i].kind == rtBpchar {
+				args[i], tys[i] = bpcharToText(args[i]), resolvedType{kind: rtText}
+			}
+		}
+		desc, err = selectAggregateOverload(name, tys, nil)
+	}
 	if err == nil && desc == nil && literals != nil {
 		desc, err = selectAggregateOverload(name, tys, literals)
 	}

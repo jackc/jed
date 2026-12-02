@@ -144,7 +144,7 @@ func hashJoinLeaf(expr *rExpr) bool {
 	case reColumn, reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea,
 		reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval,
 		reConstFloat32, reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull,
-		reConstArray, reConstRange, reConstEnum:
+		reConstArray, reConstRange, reConstEnum, reConstBpchar:
 		return true
 	default:
 		return false

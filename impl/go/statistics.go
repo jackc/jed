@@ -678,6 +678,7 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	ok := (ty.Scalar.IsInteger() && value.kind == ValInt) ||
 		(ty.Scalar == scalarBool && value.kind == ValBool) ||
 		(ty.Scalar == scalarText && value.kind == ValText) ||
+		(ty.Scalar == scalarBpchar && value.kind == ValBpchar) ||
 		(ty.Scalar == scalarDecimal && value.kind == ValDecimal) ||
 		(ty.Scalar == scalarBytea && value.kind == ValBytea) ||
 		(ty.Scalar == scalarUuid && value.kind == ValUUID) ||
@@ -782,7 +783,27 @@ func statisticsComparisonRows(current *currentColumnStatistics, op binaryOp, pro
 	return 0
 }
 
-func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op binaryOp, source *rExpr) (selectivityExpr, bool) {
+// statisticsKeySourceProbe is statisticsLiteralProbe for a key's scan-bound source: its plan-time
+// value is the constant the key encodes, so a bpchar value is its stripped text (boundSource,
+// encoding.md §2.18), which keys no bpchar statistics, as in the Rust core. converted reports that
+// conversion; the caller then takes no generic estimate either.
+func (db *engine) statisticsKeySourceProbe(source *rExpr, rel scopeRel, column int) (probe statisticsProbe, ok, converted bool) {
+	c := estimatorValue(source)
+	if c == nil || c.kind != reConstBpchar {
+		probe, ok = db.statisticsLiteralProbe(source, rel, column)
+		return probe, ok, false
+	}
+	value, err := rExprConstToValue(boundSource(c))
+	if err != nil {
+		return statisticsProbe{}, false, true
+	}
+	probe, ok = db.statisticsValueProbe(value, rel, column)
+	return probe, ok, true
+}
+
+// statisticsBoundSourceSelectivity is the selectivity of `column op source` for a key's scan-bound
+// source (keySource, read through statisticsKeySourceProbe) or a conjunct's literal.
+func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op binaryOp, source *rExpr, keySource bool) (selectivityExpr, bool) {
 	current := db.currentColumnStatistics(rel, column)
 	if current == nil {
 		return selectivityExpr{}, false
@@ -795,7 +816,17 @@ func (db *engine) statisticsBoundSourceSelectivity(rel scopeRel, column int, op 
 			return statisticsSelectivity(rows, current.rows), true
 		}
 	}
-	probe, ok := db.statisticsLiteralProbe(source, rel, column)
+	var probe statisticsProbe
+	var ok bool
+	if keySource {
+		var converted bool
+		probe, ok, converted = db.statisticsKeySourceProbe(source, rel, column)
+		if converted && !ok {
+			return selectivityExpr{}, false
+		}
+	} else {
+		probe, ok = db.statisticsLiteralProbe(source, rel, column)
+	}
 	if !ok {
 		// An unbound parameter or a runtime outer/sibling column: the generic estimate.
 		if source.kind != reParam && source.kind != reColumn && source.kind != reOuterColumn ||
@@ -813,7 +844,7 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 	}
 	for _, term := range terms {
 		if term.op == opEq {
-			return db.statisticsBoundSourceSelectivity(rel, column, opEq, term.src)
+			return db.statisticsBoundSourceSelectivity(rel, column, opEq, term.src, true)
 		}
 	}
 	var lower, upper *boundTerm
@@ -829,11 +860,11 @@ func (db *engine) statisticsBoundTermsSelectivity(rel scopeRel, column int, term
 		if term == nil {
 			term = upper
 		}
-		return db.statisticsBoundSourceSelectivity(rel, column, term.op, term.src)
+		return db.statisticsBoundSourceSelectivity(rel, column, term.op, term.src, true)
 	}
 	current := db.currentColumnStatistics(rel, column)
-	lowerProbe, lowerOK := db.statisticsLiteralProbe(lower.src, rel, column)
-	upperProbe, upperOK := db.statisticsLiteralProbe(upper.src, rel, column)
+	lowerProbe, lowerOK, _ := db.statisticsKeySourceProbe(lower.src, rel, column)
+	upperProbe, upperOK, _ := db.statisticsKeySourceProbe(upper.src, rel, column)
 	lowerKey, upperKey := lowerProbe.key, upperProbe.key
 	if current == nil || !lowerOK || !upperOK {
 		return selectivityExpr{}, false
@@ -1097,13 +1128,13 @@ func (db *engine) statisticsNegatedPairedRangeSelectivity(lhs, rhs *rExpr, rel s
 			if upperOp == opLe {
 				op = opGt
 			}
-			return db.statisticsBoundSourceSelectivity(rel, aColumn, op, upperLiteral)
+			return db.statisticsBoundSourceSelectivity(rel, aColumn, op, upperLiteral, false)
 		}
 		op := opLe
 		if lowerOp == opGe {
 			op = opLt
 		}
-		return db.statisticsBoundSourceSelectivity(rel, aColumn, op, lowerLiteral)
+		return db.statisticsBoundSourceSelectivity(rel, aColumn, op, lowerLiteral, false)
 	}
 	current := db.currentColumnStatistics(rel, aColumn)
 	positive, ok := db.statisticsPairedRangeSelectivity(lhs, rhs, rel)

@@ -94,6 +94,7 @@ var supportedCapabilities = []string{
 	// Enum types — CREATE TYPE … AS ENUM, ALTER TYPE … ADD VALUE, the stable sort key, and the enum
 	// support functions (spec/design/enum.md, format_version 57).
 	"types.enum",
+	"types.bpchar",
 	"types.domain",
 	"func.enum_support",
 	// The bare row constructor (a, b, …) — the implicit-ROW spelling (composite.md §1).

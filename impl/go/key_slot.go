@@ -44,7 +44,7 @@ func (k keySlot) withOrder(o keyOrder) keySlot {
 // sort-key form of a non-C text key. ok=false for a type with no key encoding.
 func keySlotForScalar(ty scalarType, collated bool) (keySlot, bool) {
 	switch ty {
-	case scalarText:
+	case scalarText, scalarBpchar:
 		if collated {
 			return keySlot{kind: keySlotCollated}, true
 		}

@@ -504,6 +504,9 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 	case ValText:
 		_ = w.WriteByte(3)
 		spillWriteBytes(w, []byte(v.str()))
+	case ValBpchar:
+		_ = w.WriteByte(24)
+		spillWriteBytes(w, []byte(v.str()))
 	case ValDecimal:
 		_ = w.WriteByte(4)
 		neg, scale, groups := v.decimal().toCodec()
@@ -726,6 +729,9 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 	case 3:
 		b, err := spillReadBytes(r)
 		return TextValue(string(b)), err
+	case 24:
+		b, err := spillReadBytes(r)
+		return bpcharValue(string(b)), err
 	case 4:
 		neg, err := spillReadU8(r)
 		if err != nil {

@@ -1253,6 +1253,8 @@ func viewColumnTypeText(t resolvedType, tm typmod) string {
 		return "text"
 	case t.kind == rtText && tm.VarcharLen != nil:
 		return fmt.Sprintf("varchar(%d)", *tm.VarcharLen)
+	case t.kind == rtBpchar && tm.VarcharLen != nil:
+		return fmt.Sprintf("bpchar(%d)", *tm.VarcharLen)
 	case t.kind == rtDecimal && tm.Decimal != nil:
 		return fmt.Sprintf("decimal(%d,%d)", tm.Decimal.Precision, tm.Decimal.Scale)
 	case (t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval) && tm.Temporal != nil:

@@ -1040,6 +1040,10 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 	if ty.Scalar == scalarText && vlen != nil {
 		return fmt.Sprintf("varchar(%d)", *vlen)
 	}
+	// `bpchar(3)` — the canonical id with its length (bpchar.md §9); unbounded is `bpchar`.
+	if ty.Scalar == scalarBpchar && vlen != nil {
+		return fmt.Sprintf("bpchar(%d)", *vlen)
+	}
 	if ty.Scalar == scalarDecimal && dec != nil {
 		return fmt.Sprintf("decimal(%d,%d)", dec.Precision, dec.Scale)
 	}

@@ -539,7 +539,7 @@ func flattenEstimatorBoolean(expr *rExpr, kind rExprKind, out *[]*rExpr) {
 
 func estimatorLiteral(expr *rExpr) bool {
 	switch expr.kind {
-	case reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea, reConstUuid, reConstEnum,
+	case reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea, reConstUuid, reConstEnum,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstFloat32,
 		reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull, reConstArray,
 		reConstRange, reParam:
@@ -678,10 +678,13 @@ func estimatorComparisonsContradict(a, b estimatorComparison) bool {
 	if !rexprEqShifted(a.operand, b.operand, 0) {
 		return false
 	}
-	return estimatorBoundsContradict(a.op, a.literal, b.op, b.literal)
+	return estimatorBoundsContradict(a.op, a.literal, b.op, b.literal, false)
 }
 
-func estimatorBoundsContradict(aOp binaryOp, aLiteral *rExpr, bOp binaryOp, bLiteral *rExpr) bool {
+// estimatorBoundsContradict reports whether two comparisons against plan-time literals can never
+// both hold. keySources marks scan-bound sources of a key: a bpchar constant there is the stripped
+// text the key encodes (boundSource, encoding.md §2.18), so it compares as text.
+func estimatorBoundsContradict(aOp binaryOp, aLiteral *rExpr, bOp binaryOp, bLiteral *rExpr, keySources bool) bool {
 	// A runtime source (a sibling/outer column) cannot participate in a plan-time
 	// contradiction. Check both shapes before reading either parameter value: an
 	// unnecessary read would classify the whole prepared query as sensitive.
@@ -691,6 +694,9 @@ func estimatorBoundsContradict(aOp binaryOp, aLiteral *rExpr, bOp binaryOp, bLit
 	aLiteral, bLiteral = estimatorValue(aLiteral), estimatorValue(bLiteral)
 	if aLiteral == nil || bLiteral == nil {
 		return false
+	}
+	if keySources {
+		aLiteral, bLiteral = boundSource(aLiteral), boundSource(bLiteral)
 	}
 	// Text equality is byte identity, but range order may use a derived collation unavailable here.
 	if (aLiteral.kind == reConstText || bLiteral.kind == reConstText) && (aOp != opEq || bOp != opEq) {
@@ -759,7 +765,7 @@ func estimatorEqualitySourcesImpossible(sources []*rExpr, keyType scalarType) bo
 			return true
 		}
 		for _, prior := range sources[:i] {
-			if estimatorBoundsContradict(opEq, prior, opEq, source) {
+			if estimatorBoundsContradict(opEq, prior, opEq, source, true) {
 				return true
 			}
 		}
@@ -782,7 +788,7 @@ func rangeTermsSelectivity(terms []boundTerm, keyType scalarType) selectivityExp
 			return selectivityExpr{kind: selectivityZero}
 		}
 		for _, prior := range terms[:i] {
-			if estimatorBoundsContradict(prior.op, prior.src, term.op, term.src) {
+			if estimatorBoundsContradict(prior.op, prior.src, term.op, term.src, true) {
 				return selectivityExpr{kind: selectivityZero}
 			}
 		}
@@ -1077,7 +1083,7 @@ func (db *engine) statisticsTupleMemberSelectivity(m *tupleMember, rel scopeRel)
 	case m.point:
 		for _, t := range m.clip {
 			if t.op == opEq {
-				if refined, ok := db.statisticsBoundSourceSelectivity(rel, m.column, opEq, t.src); ok {
+				if refined, ok := db.statisticsBoundSourceSelectivity(rel, m.column, opEq, t.src, true); ok {
 					return refined
 				}
 				break
@@ -1322,7 +1328,7 @@ func (db *engine) accessSelectivityWithStatistics(candidate scanCandidate, rel s
 			column := rel.table.ColumnIndex(eq.name)
 			estimate := fractionSelectivity(selectivityEquality)
 			if column >= 0 && len(eq.srcs) > 0 {
-				if refined, ok := db.statisticsBoundSourceSelectivity(rel, column, opEq, eq.srcs[0]); ok {
+				if refined, ok := db.statisticsBoundSourceSelectivity(rel, column, opEq, eq.srcs[0], true); ok {
 					estimate = refined
 				}
 			}
@@ -1355,7 +1361,7 @@ func (db *engine) accessSelectivityWithStatistics(candidate scanCandidate, rel s
 			estimate := fractionSelectivity(selectivityEquality)
 			if position < len(index.Keys) {
 				if column, ok := index.Keys[position].asColumn(); ok && len(eq.srcs) > 0 {
-					if refined, ok := db.statisticsBoundSourceSelectivity(rel, column, opEq, eq.srcs[0]); ok {
+					if refined, ok := db.statisticsBoundSourceSelectivity(rel, column, opEq, eq.srcs[0], true); ok {
 						estimate = refined
 					}
 				}
@@ -1423,7 +1429,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	case reColumn, reOuterColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal,
 		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate,
 		reConstInterval, reConstFloat32, reConstFloat64, reConstJson, reConstJsonb,
-		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum:
+		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum, reConstBpchar:
 		return 0
 	}
 	total := int64(1)

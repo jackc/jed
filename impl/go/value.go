@@ -81,6 +81,10 @@ const (
 	// ValEnum is a value of a user-defined enum type (CREATE TYPE … AS ENUM): its label, ordered by
 	// the type's declaration order. [Value.String] returns the label, and Scan into *string reads it.
 	ValEnum
+	// ValBpchar is a blank-padded character value (char(n), character(n), bpchar): the string with
+	// its padding, so a char(n) value is exactly n code points. Its equality and ordering ignore
+	// trailing spaces ('a' equals 'a  '). Scan produces string, the padded text.
+	ValBpchar
 )
 
 // unfetchedValue is the on-disk form of a lazily-loaded value (spec/design/large-values.md §14,
@@ -172,7 +176,7 @@ type Value struct {
 	// inline Iv (interval) and Str (text/bytea/uuid/json/jsonpath) box into it — a small header
 	// allocation for the string kinds, but the underlying bytes stay shared/zero-copy. The concrete
 	// dynamic type per Kind:
-	//   ValText/ValBytea/ValUUID/ValJSON/ValJSONPath → string    (accessor str())
+	//   ValText/ValBpchar/ValBytea/ValUUID/ValJSON/ValJSONPath → string (accessor str())
 	//   ValDecimal                                    → *Decimal  (accessor decimal())
 	//   ValInterval                                   → Interval  (accessor interval())
 	//   ValComposite                                  → *[]Value  (accessor composite())
@@ -329,6 +333,35 @@ func BoolValue(b bool) Value {
 
 // TextValue returns a text Value. s should be valid UTF-8.
 func TextValue(s string) Value { return Value{kind: ValText, ref: s} }
+
+// bpcharValue returns a bpchar Value holding s WITH its padding (spec/design/bpchar.md §2).
+func bpcharValue(s string) Value { return Value{kind: ValBpchar, ref: s} }
+
+// bpcharTrim is a bpchar string with its trailing U+0020 spaces removed — the string bpchar
+// equality, hashing, ordering and keys use (spec/design/bpchar.md §2/§4). Only the ASCII space is
+// stripped: a tab, newline or no-break space is significant.
+func bpcharTrim(s string) string { return strings.TrimRight(s, " ") }
+
+// isStringKind reports whether v is a text or bpchar value — the kinds stringView reads.
+func (v Value) isStringKind() bool { return v.kind == ValText || v.kind == ValBpchar }
+
+// stringView is the string a text or bpchar value compares as — a text value's own string, a
+// bpchar value's stripped one (bpchar.md §4/§5). Callers check isStringKind first.
+func (v Value) stringView() string {
+	if v.kind == ValBpchar {
+		return bpcharTrim(v.str())
+	}
+	return v.str()
+}
+
+// stringPair is the pair of strings two text / bpchar values compare as (stringView), ok=false when
+// either is another kind — the collated comparison paths' text test (bpchar.md §4).
+func stringPair(a, b Value) (string, string, bool) {
+	if a.isStringKind() && b.isStringKind() {
+		return a.stringView(), b.stringView(), true
+	}
+	return "", "", false
+}
 
 // DecimalValue returns a decimal (numeric) Value.
 func DecimalValue(d Decimal) Value { return Value{kind: ValDecimal, ref: &d} }
@@ -640,6 +673,9 @@ func (v Value) String() string {
 		return "false"
 	case ValText:
 		return v.str()
+	case ValBpchar:
+		// A bpchar renders with its padding (bpchar.md §2).
+		return v.str()
 	case ValDecimal:
 		// Decimal renders as its canonical base-10 string, preserving display scale
 		// (the D tag — spec/design/decimal.md §6).
@@ -819,6 +855,11 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValText && o.kind == ValText {
 		return bool3(v.str() == o.str())
 	}
+	// A bpchar compares its stripped value, and meets text as text: only the bpchar side is
+	// stripped (bpchar.md §4/§5).
+	if v.isStringKind() && o.isStringKind() {
+		return bool3(v.stringView() == o.stringView())
+	}
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(v.boolVal() == o.boolVal())
 	}
@@ -952,6 +993,9 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValText && o.kind == ValText {
 		return bool3(v.str() < o.str())
 	}
+	if v.isStringKind() && o.isStringKind() {
+		return bool3(v.stringView() < o.stringView())
+	}
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(!v.boolVal() && o.boolVal())
 	}
@@ -1021,6 +1065,9 @@ func (v Value) gt3(o Value) threeValued {
 	}
 	if v.kind == ValText && o.kind == ValText {
 		return bool3(v.str() > o.str())
+	}
+	if v.isStringKind() && o.isStringKind() {
+		return bool3(v.stringView() > o.stringView())
 	}
 	if v.kind == ValBool || o.kind == ValBool {
 		return bool3(v.boolVal() && !o.boolVal())

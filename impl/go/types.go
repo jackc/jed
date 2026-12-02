@@ -65,6 +65,12 @@ const (
 	// J0-stage json column). The stored value is the canonical normalized source text. (Named
 	// JsonPathType, not JsonPath, because JsonPath is the compiled-path struct in jsonpath.go.)
 	scalarJsonPath
+	// Bpchar is the blank-padded character type `bpchar` — `char(n)` / `character(n)`
+	// (spec/design/bpchar.md). A text-shaped value (the same codec, leaf layout and length typmod
+	// slot as Text, on-disk type code 23) whose trailing spaces are insignificant to comparison,
+	// hashing and keys. The `char(n)` length lives in the column's varchar length, as `varchar(n)`'s
+	// does.
+	scalarBpchar
 )
 
 // scalarNone is the Scalar field of a non-scalar type that has no other discriminant field set
@@ -117,6 +123,8 @@ func (t scalarType) BtreeOpclass() string {
 		return "date_ops"
 	case scalarJsonb:
 		return "jsonb_ops"
+	case scalarBpchar:
+		return "bpchar_ops"
 	}
 	return ""
 }
@@ -183,6 +191,8 @@ func (t scalarType) CanonicalName() string {
 		return "jsonb"
 	case scalarJsonPath:
 		return "jsonpath"
+	case scalarBpchar:
+		return "bpchar"
 	default:
 		return "?"
 	}
@@ -239,6 +249,11 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 		return scalarJsonb, true
 	case "jsonpath":
 		return scalarJsonPath, true
+	case "bpchar":
+		// The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar`
+		// spellings are type-grammar keywords the parser turns into `bpchar` with a length, so a
+		// quoted "char" reaches here as an unknown name.
+		return scalarBpchar, true
 	default:
 		return 0, false
 	}
@@ -246,6 +261,14 @@ func scalarTypeFromName(name string) (scalarType, bool) {
 
 // IsText reports whether this is the variable-width text type (vs a fixed-width integer).
 func (t scalarType) IsText() bool { return t == scalarText }
+
+// IsBpchar reports whether this is the blank-padded bpchar type (spec/design/bpchar.md).
+func (t scalarType) IsBpchar() bool { return t == scalarBpchar }
+
+// IsTextLike reports whether this type stores a text-shaped value — text or bpchar: the same value
+// codec, leaf regions, large-value forms and length typmod slot (spec/fileformat/format.md v60).
+// Only the key and the comparison differ (bpchar.md §4).
+func (t scalarType) IsTextLike() bool { return t == scalarText || t == scalarBpchar }
 
 // IsBool reports whether this is the boolean type.
 func (t scalarType) IsBool() bool { return t == scalarBool }
@@ -285,7 +308,7 @@ func (t scalarType) IsJsonPath() bool { return t == scalarJsonPath }
 // deferred, §2.13; jsonpath has no key). Used by the composite key gate (§2.15) and the container
 // element gates. Mirrors isKeyableScalarType.
 func (t scalarType) IsKeyable() bool {
-	return t.IsInteger() || t.IsBool() || t.IsText() || t.IsBytea() || t.IsDecimal() ||
+	return t.IsInteger() || t.IsBool() || t.IsTextLike() || t.IsBytea() || t.IsDecimal() ||
 		t.IsUuid() || t.IsTimestamp() || t.IsTimestamptz() || t.IsDate() || t.IsInterval() ||
 		t.IsFloat()
 }
@@ -347,7 +370,7 @@ func (t scalarType) WidthBytes() int {
 // over a variable-width tail it would advance by WidthBytes()==0 and mis-parse the row's key.
 func (t scalarType) IsFixedWidth() bool {
 	switch t {
-	case scalarText, scalarDecimal, scalarBytea, scalarInterval, scalarJson, scalarJsonb, scalarJsonPath:
+	case scalarText, scalarBpchar, scalarDecimal, scalarBytea, scalarInterval, scalarJson, scalarJsonb, scalarJsonPath:
 		return false
 	default:
 		return true
@@ -405,7 +428,7 @@ func (t scalarType) InRange(v int64) bool {
 
 // AllScalarTypes returns every type, for exhaustive iteration in tests.
 func allScalarTypes() []scalarType {
-	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarBytea, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath}
+	return []scalarType{scalarInt16, scalarInt32, scalarInt64, scalarText, scalarBool, scalarDecimal, scalarBytea, scalarUuid, scalarTimestamp, scalarTimestamptz, scalarInterval, scalarFloat32, scalarFloat64, scalarDate, scalarJson, scalarJsonb, scalarJsonPath, scalarBpchar}
 }
 
 // Type is a column / value type: either a built-in ScalarType or a reference to a user-defined
@@ -631,10 +654,17 @@ func (t dataType) IsBool() bool { return t.isScalar() && t.Scalar.IsBool() }
 // IsText reports whether this is the scalar text type (false for a composite/array).
 func (t dataType) IsText() bool { return t.isScalar() && t.Scalar.IsText() }
 
-// IsCollatable reports whether this type carries a collation (spec/design/collation.md §1): text, or
-// an array of text (an array of a collatable type is itself collatable, PostgreSQL's rule).
+// IsBpchar reports whether this is the scalar bpchar type (false for a composite/array).
+func (t dataType) IsBpchar() bool { return t.isScalar() && t.Scalar.IsBpchar() }
+
+// IsTextLike reports whether this is text or bpchar — a text-shaped scalar (spec/design/bpchar.md §8).
+func (t dataType) IsTextLike() bool { return t.isScalar() && t.Scalar.IsTextLike() }
+
+// IsCollatable reports whether this type carries a collation (spec/design/collation.md §1): text or
+// bpchar, or an array of either (an array of a collatable type is itself collatable, PostgreSQL's
+// rule).
 func (t dataType) IsCollatable() bool {
-	return t.IsText() || (t.Array != nil && t.Array.IsText())
+	return t.IsTextLike() || (t.Array != nil && t.Array.IsTextLike())
 }
 
 // IsBytea reports whether this is the scalar bytea type (false for a composite/array).

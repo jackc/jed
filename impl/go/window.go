@@ -1190,7 +1190,7 @@ func windowCollKeys(rows []storedRow, order []orderSlot, charge *stateCharge, me
 			if k.collation == nil {
 				continue
 			}
-			if v := row[k.idx]; v.kind == ValText || v.kind == ValArray {
+			if v := row[k.idx]; v.kind == ValText || v.kind == ValBpchar || v.kind == ValArray {
 				sk, err := collationSortKey(k.collation, v)
 				if err != nil {
 					return nil, err
@@ -1309,7 +1309,7 @@ func collationKeysForRow[R ~[]Value](row R, order []orderSlot, m *costMeter) ([]
 		if k.collation == nil {
 			continue
 		}
-		if v := row[k.idx]; v.kind == ValText || v.kind == ValArray {
+		if v := row[k.idx]; v.kind == ValText || v.kind == ValBpchar || v.kind == ValArray {
 			sk, err := collationSortKey(k.collation, v)
 			if err != nil {
 				return nil, err
@@ -1405,6 +1405,9 @@ func valueCmp(a, b Value) int {
 		return a.decimal().Cmp(*b.decimal())
 	case a.kind == ValText && b.kind == ValText:
 		return strings.Compare(a.str(), b.str())
+	case a.isStringKind() && b.isStringKind():
+		// bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
+		return strings.Compare(a.stringView(), b.stringView())
 	case a.kind == ValBytea && b.kind == ValBytea:
 		// bytea is held in Str (raw bytes); strings.Compare is unsigned byte order.
 		return strings.Compare(a.str(), b.str())
@@ -1546,6 +1549,8 @@ func familyRank(v Value) int {
 		return 17
 	case ValEnum:
 		return 18
+	case ValBpchar:
+		return 19
 	default:
 		return 12
 	}

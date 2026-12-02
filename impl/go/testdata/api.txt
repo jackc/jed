@@ -188,6 +188,7 @@ const UnparsableStoredDefinition SQLState
 const UntranslatableCharacter SQLState
 const ValArray ValueKind
 const ValBool ValueKind
+const ValBpchar ValueKind
 const ValBytea ValueKind
 const ValComposite ValueKind
 const ValDate ValueKind

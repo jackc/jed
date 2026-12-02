@@ -1329,7 +1329,7 @@ func sortOsaVals(vals []Value, collation *compiledCollation, desc bool, meter *c
 	}
 	d := make([]deco, len(vals))
 	for i, v := range vals {
-		if v.kind != ValText && v.kind != ValArray {
+		if v.kind != ValText && v.kind != ValBpchar && v.kind != ValArray {
 			panic("a collated WITHIN GROUP key buffers only text or text[]")
 		}
 		sk, err := collationSortKey(collation, v)
@@ -1436,7 +1436,7 @@ func aggOrderTuple(order *aggOrder, v Value, row storedRow, env *evalEnv, m *cos
 		if err := chargeSortKey(m, kv, order.sorts[i].collation); err != nil {
 			return nil, err
 		}
-		if c := order.sorts[i].collation; c != nil && (kv.kind == ValText || kv.kind == ValArray) {
+		if c := order.sorts[i].collation; c != nil && (kv.kind == ValText || kv.kind == ValBpchar || kv.kind == ValArray) {
 			b, err := collationSortKey(c, kv)
 			if err != nil {
 				return nil, err

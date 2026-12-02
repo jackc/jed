@@ -126,17 +126,17 @@ func TestRuntimeBoundDoesNotReadPlanParameter(t *testing.T) {
 		frame := &planFrame{}
 		parameter := &rExpr{kind: reParam, index: 0, plan: frame}
 		runtime := &rExpr{kind: kind, index: 0}
-		if estimatorBoundsContradict(opEq, parameter, opEq, runtime) || estimatorBoundsContradict(opEq, runtime, opEq, parameter) || frame.sensitive {
+		if estimatorBoundsContradict(opEq, parameter, opEq, runtime, true) || estimatorBoundsContradict(opEq, runtime, opEq, parameter, true) || frame.sensitive {
 			t.Fatal("runtime bound read a parameter value")
 		}
 		other := &rExpr{kind: reParam, index: 1, plan: frame}
-		estimatorBoundsContradict(opEq, parameter, opEq, other)
+		estimatorBoundsContradict(opEq, parameter, opEq, other, true)
 		if !frame.sensitive {
 			t.Fatal("two parameters must remain sensitive")
 		}
 		frame.custom = true
 		frame.values = []Value{IntValue(1), IntValue(2)}
-		if !estimatorBoundsContradict(opEq, parameter, opEq, other) {
+		if !estimatorBoundsContradict(opEq, parameter, opEq, other, true) {
 			t.Fatal("lost bound contradiction")
 		}
 	}

@@ -2697,9 +2697,11 @@ func widthBucketArray(operand, thresholds Value, collation *compiledCollation, m
 		mid := (left + right) / 2
 		t := arr.Elements[mid]
 		m.Charge(costs.OperatorEval)
-		collated := collation != nil && operand.kind == ValText && t.kind == ValText
+		// A bpchar operand compares its stripped value (bpchar.md §4).
+		xs, ys, strs := stringPair(operand, t)
+		collated := collation != nil && strs
 		if collated {
-			m.Charge(costs.Collate * int64(utf8.RuneCountInString(operand.str())+utf8.RuneCountInString(t.str())))
+			m.Charge(costs.Collate * int64(utf8.RuneCountInString(xs)+utf8.RuneCountInString(ys)))
 		} else {
 			m.Charge(costs.DecimalWork * (decimalCmpWork(operand, t) - 1))
 			m.Charge(costs.VarlenCompare * (varlenCompareWork(operand, t) - 1))
@@ -2711,7 +2713,7 @@ func widthBucketArray(operand, thresholds Value, collation *compiledCollation, m
 		switch {
 		case collated:
 			var err error
-			if c, err = collatedCmp(collation, operand.str(), t.str()); err != nil {
+			if c, err = collatedCmp(collation, xs, ys); err != nil {
 				return Value{}, err
 			}
 		case operand.kind == ValInt && t.kind == ValDecimal:
@@ -2760,13 +2762,13 @@ func quantifiedMembership(op binaryOp, all, rowWise bool, lv, av Value, collatio
 			return Value{}, err
 		}
 		var tv threeValued
-		if collation != nil && (op == opLt || op == opGt || op == opLe || op == opGe) &&
-			lv.kind == ValText && e.kind == ValText {
-			m.Charge(costs.Collate * int64(utf8.RuneCountInString(lv.str())+utf8.RuneCountInString(e.str())))
+		if xs, ys, strs := stringPair(lv, e); collation != nil && (op == opLt || op == opGt || op == opLe || op == opGe) &&
+			strs {
+			m.Charge(costs.Collate * int64(utf8.RuneCountInString(xs)+utf8.RuneCountInString(ys)))
 			if err := m.Step(); err != nil {
 				return Value{}, err
 			}
-			c, err := collatedCmp(collation, lv.str(), e.str())
+			c, err := collatedCmp(collation, xs, ys)
 			if err != nil {
 				return Value{}, err
 			}
@@ -2938,6 +2940,8 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstBool, cBool: v.boolVal()}
 	case ValText:
 		return &rExpr{kind: reConstText, cText: v.str()}
+	case ValBpchar:
+		return &rExpr{kind: reConstBpchar, cText: v.str()}
 	case ValDecimal:
 		return &rExpr{kind: reConstDecimal, cDec: *v.decimal()}
 	case ValBytea:
@@ -3147,6 +3151,14 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			b.WriteString(strconv.Itoa(len(v.str())))
 			b.WriteByte(':')
 			b.writeBody(v.str())
+		case ValBpchar:
+			// A bpchar keys its value with the trailing spaces stripped (bpchar.md §2), under a
+			// distinct 'h' tag: 'a' and 'a  ' share a bucket.
+			t := bpcharTrim(v.str())
+			b.WriteByte('h')
+			b.WriteString(strconv.Itoa(len(t)))
+			b.WriteByte(':')
+			b.writeBody(t)
 		case ValDecimal:
 			// Value-canonical key so 1.5 and 1.50 collapse to one DISTINCT bucket
 			// (spec/design/decimal.md §5).

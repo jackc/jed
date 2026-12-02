@@ -455,7 +455,7 @@ func arrayElementSpans(body []byte, elem elemCodec, spans *[][2]int) (anyNull, o
 func constantOperand(e *rExpr, env *evalEnv) (Value, int64, bool) {
 	literal := func(e *rExpr) bool {
 		switch e.kind {
-		case reConstText, reConstBytea, reConstInt, reConstNull, reConstArray, reParam:
+		case reConstText, reConstBpchar, reConstBytea, reConstInt, reConstNull, reConstArray, reParam:
 			return true
 		}
 		return false

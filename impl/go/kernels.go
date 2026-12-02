@@ -1163,7 +1163,7 @@ func widthBucketFloat(op, low, high float64, count int64) (int64, error) {
 // requireNumericOperand requires that an arithmetic operand is numeric (integer or decimal,
 // or NULL); a boolean or text operand is a 42804 type error.
 func requireNumericOperand(t resolvedType) error {
-	if t.kind == rtBool || t.kind == rtText || t.kind == rtBytea || t.kind == rtUuid ||
+	if t.kind == rtBool || t.kind == rtText || t.kind == rtBpchar || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtComposite || t.kind == rtArray ||
 		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum ||
@@ -1367,6 +1367,22 @@ func classifyComparable(lt, rt resolvedType) error {
 		return classifyComparable(*lt.elem, *rt.elem)
 	case arrL || arrR:
 		return typeError("cannot compare an array value with a value of a different type")
+	}
+	// bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side promoted
+	// to text — compare.toml promote-to-text, bpchar.md §5), or a bare NULL. Any other family is a
+	// 42804; a float / interval / timestamp / date / range other side reports its own family's
+	// message below, the Rust core's arm order.
+	if lt.kind == rtBpchar || rt.kind == rtBpchar {
+		other := rt
+		if lt.kind != rtBpchar {
+			other = lt
+		}
+		switch other.kind {
+		case rtBpchar, rtText, rtNull:
+			return nil
+		case rtBool, rtInt, rtDecimal, rtBytea, rtUuid:
+			return typeError("cannot compare a bpchar value with a value of a different type")
+		}
 	}
 	// Boolean compares only with boolean (or NULL); boolean with a number/text is a mismatch.
 	boolL, boolR := lt.kind == rtBool, rt.kind == rtBool
@@ -1957,6 +1973,14 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			cText = truncateToChars(s, int(*varcharLen))
 		}
 		return &rExpr{kind: reConstText, cText: cText}, resolvedType{kind: rtText}, nil
+	case scalarBpchar:
+		// char(n) 'x' / 'x'::char(n) pads or cuts to n (the explicit-cast rule, bpchar.md §3); an
+		// unbounded bpchar keeps the string.
+		cText := s
+		if varcharLen != nil {
+			cText = bpcharCastToLen(s, int(*varcharLen))
+		}
+		return &rExpr{kind: reConstBpchar, cText: cText}, resolvedType{kind: rtBpchar}, nil
 	case scalarBool:
 		v, err := parseBoolLiteral(s)
 		if err != nil {
@@ -2397,7 +2421,7 @@ func promote(a, b resolvedType) scalarType {
 }
 
 func requireBool(t resolvedType, msg string) error {
-	if t.kind == rtInt || t.kind == rtText || t.kind == rtDecimal || t.kind == rtBytea || t.kind == rtUuid ||
+	if t.kind == rtInt || t.kind == rtText || t.kind == rtBpchar || t.kind == rtDecimal || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum {
 		return typeError(msg)

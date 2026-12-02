@@ -57,6 +57,10 @@ const (
 	// rtEnum is a user-defined enum type (spec/design/enum.md): enum carries its label table as of
 	// the statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
 	rtEnum
+	// rtBpchar is the blank-padded bpchar family (spec/design/bpchar.md): compares with trailing
+	// spaces stripped; meets rtText by the implicit bpchar → text cast (§5). The `char(n)` length is
+	// a typmod carried beside the type, as `varchar(n)`'s is.
+	rtBpchar
 )
 
 // isFloatKind reports whether a resolvedType is one of the two float kinds.
@@ -117,9 +121,10 @@ func (t resolvedType) containsTimestamptz() bool {
 }
 
 // collatable reports whether a resolved type carries a collation (spec/design/collation.md §1): text
-// or text[].
+// or bpchar, or an array of either.
 func (t resolvedType) collatable() bool {
-	return t.kind == rtText || (t.kind == rtArray && t.elem != nil && t.elem.kind == rtText)
+	return t.kind == rtText || t.kind == rtBpchar ||
+		(t.kind == rtArray && t.elem != nil && (t.elem.kind == rtText || t.elem.kind == rtBpchar))
 }
 
 func intType(t resolvedType) (scalarType, bool) {
@@ -140,6 +145,8 @@ func resolvedOfColumn(ty scalarType) resolvedType {
 		return resolvedType{kind: rtBool}
 	case ty.IsText():
 		return resolvedType{kind: rtText}
+	case ty.IsBpchar():
+		return resolvedType{kind: rtBpchar}
 	case ty.IsDecimal():
 		return resolvedType{kind: rtDecimal}
 	case ty.IsBytea():
@@ -183,8 +190,9 @@ func assignableTo(t resolvedType, colTy scalarType) bool {
 		return colTy.IsDecimal()
 	case rtBool:
 		return colTy.IsBool()
-	case rtText:
-		return colTy.IsText()
+	case rtText, rtBpchar:
+		// text and bpchar assign to each other (the implicit casts, bpchar.md §6).
+		return colTy.IsTextLike()
 	case rtBytea:
 		return colTy.IsBytea()
 	case rtUuid:
@@ -245,6 +253,8 @@ func rtName(t resolvedType) string {
 		return "boolean"
 	case rtText:
 		return "text"
+	case rtBpchar:
+		return "bpchar"
 	case rtDecimal:
 		return "decimal"
 	case rtBytea:
@@ -336,6 +346,10 @@ func ctxOf(t resolvedType) *scalarType {
 		return &ty
 	case rtText:
 		ty := scalarText
+		return &ty
+	case rtBpchar:
+		// A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
+		ty := scalarBpchar
 		return &ty
 	case rtBool:
 		ty := scalarBool
@@ -663,6 +677,9 @@ const (
 	// reConstEnum is an enum constant (spec/design/enum.md): the shared label entry of its type, held
 	// in cEnum. Outside the fold value domain (planner.md §3.7).
 	reConstEnum
+	// reConstBpchar is a bpchar constant — the value with its padding, held in cText
+	// (spec/design/bpchar.md §2): a string literal adapted to bpchar, or a folded `'x'::char(n)`.
+	reConstBpchar
 	// reEnumFunc is an enum support function — enum_first / enum_last / enum_range
 	// (spec/design/enum.md §6) — over the label table enumTy captured at resolve. Its arguments (in
 	// sargs) supply only their type (and, for the two-argument enum_range, the bounds). Stable,
@@ -1201,7 +1218,7 @@ type rExpr struct {
 	plan     *planFrame
 	cInt     int64           // reConstInt
 	cBool    bool            // reConstBool
-	cText    string          // reConstText
+	cText    string          // reConstText / reConstBpchar
 	cDec     Decimal         // reConstDecimal
 	cBytea   []byte          // reConstBytea
 	cIv      Interval        // reConstInterval

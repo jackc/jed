@@ -129,7 +129,7 @@ func foldOperandsConstant(e *rExpr) bool {
 // foldConstant reports whether e is a constant node in the fold value domain.
 func foldConstant(e *rExpr) bool {
 	switch e.kind {
-	case reConstNull, reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea,
+	case reConstNull, reConstInt, reConstBool, reConstText, reConstBpchar, reConstDecimal, reConstBytea,
 		reConstUuid, reConstFloat32, reConstFloat64:
 		return true
 	case reConstArray:

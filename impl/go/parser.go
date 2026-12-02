@@ -2175,6 +2175,19 @@ func (p *parser) parseTypeMod() (*typeMod, error) {
 // (PostgreSQL's `TIMESTAMP '(' Iconst ')' opt_timezone`) renames *baseType to the two-word alias
 // (spec/design/grammar.md §14).
 func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
+	// `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
+	if *baseType == charKW {
+		*baseType = "bpchar"
+		tm, err := p.parseTypeMod()
+		if err != nil {
+			return nil, err
+		}
+		if tm == nil {
+			one := uint64(1)
+			tm = &typeMod{Precision: &one}
+		}
+		return tm, nil
+	}
 	if *baseType == "interval" {
 		tm, err := p.parseIntervalQualifier()
 		if err != nil {
@@ -2226,6 +2239,36 @@ func (p *parser) atTimestampTimeZone() bool {
 
 // timestampAlias is the catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names
 // (spec/types/scalars.toml).
+// charKW is the internal type-name marker expectTypeName returns for the bare character-type
+// keywords (`char`, `character`, `nchar`, `national char[acter]` — spec/design/bpchar.md §1). It holds
+// a NUL, which no SQL text can contain (types.md §11), so no identifier can collide with it;
+// parseTypeModFor turns it into `bpchar` with the default length 1.
+const charKW = "\x00char"
+
+// bpcharName is a type name from expectTypeName at a position that takes no type modifier: the
+// character keyword marker becomes the unbounded `bpchar`.
+func bpcharName(name string) string {
+	if name == charKW {
+		return "bpchar"
+	}
+	return name
+}
+
+// peekCharKeyword is the length of the character-type keyword sequence at the cursor (bpchar.md
+// §1): `char`, `character` or `nchar` (1), or `national char` / `national character` (2) — bare
+// words only; 0 for none.
+func (p *parser) peekCharKeyword() int {
+	switch p.peekKeyword() {
+	case "char", "character", "nchar":
+		return 1
+	case "national":
+		if w := p.peekKeywordAt(1); w == "char" || w == "character" {
+			return 2
+		}
+	}
+	return 0
+}
+
 func timestampAlias(with bool) string {
 	if with {
 		return "timestamp with time zone"
@@ -3006,6 +3049,7 @@ func (p *parser) parseJSONReturning() (*string, error) {
 	if err != nil {
 		return nil, err
 	}
+	ty = bpcharName(ty)
 	p.skipFormatJSON()
 	return &ty, nil
 }
@@ -3400,7 +3444,7 @@ func (p *parser) parseOneSeqOption(seq *seqOptions) (bool, error) {
 		if err != nil {
 			return false, err
 		}
-		seq.DataType = name
+		seq.DataType = bpcharName(name)
 	case "increment":
 		if err := p.dupCheck(seq.Increment != nil, "INCREMENT"); err != nil {
 			return false, err
@@ -5816,6 +5860,7 @@ func (p *parser) parseJtColumn() (jtColumn, error) {
 	if err != nil {
 		return nil, err
 	}
+	typeName = bpcharName(typeName)
 	array := false
 	if p.peek().Kind == tokLBracket {
 		p.advance()
@@ -7991,6 +8036,19 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	// Recognized only when the next token is a string — a one-token lookahead — so the word stays
 	// usable as a column / function name otherwise. true/false/null are excluded (their own value
 	// literals). The type name is resolved (and the string coerced to it) at resolve; unknown → 42704.
+	// `char 'x'` / `character 'x'` / `national character 'x'` — the blank-padded typed literal. With
+	// no length it is UNBOUNDED, CAST('x' AS bpchar) — PostgreSQL's ConstCharacter rule (bpchar.md
+	// §1), unlike 'x'::char, which is char(1).
+	if n := p.peekCharKeyword(); n > 0 && p.peekKindAt(n) == tokStr {
+		typePos := p.here()
+		for range n {
+			p.advance()
+		}
+		pos := p.here()
+		t := p.advance()
+		lit := exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalText, Str: t.Word}, Pos: pos}
+		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: lit, TypeName: "bpchar", CastPos: typePos, TypePos: typePos}, Pos: pos}, nil
+	}
 	if t0 := p.peek(); isIdentKind(t0.Kind) && !(t0.Kind == tokWord && (t0.Word == "null" || t0.Word == "true" || t0.Word == "false")) && p.peekKindAt(1) == tokStr {
 		typePos := p.here()
 		name := p.advance().Word // the named type (folded or quoted; resolved byte-exactly)
@@ -8018,7 +8076,12 @@ func (p *parser) parsePrimary() (exprNode, error) {
 	// integer [`,` integer] `)` string, so `f(1)` followed by anything else stays a function call.
 	if n := p.typmodLiteralLookahead(); n > 0 {
 		typePos := p.here()
+		isChar := p.peekCharKeyword() == 1
 		name := p.advance().Word
+		if isChar {
+			// `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
+			name = "bpchar"
+		}
 		tm, err := p.parseTypeMod()
 		if err != nil {
 			return exprNode{}, err
@@ -8027,6 +8090,18 @@ func (p *parser) parsePrimary() (exprNode, error) {
 		t := p.advance()
 		lit := exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalText, Str: t.Word}, Pos: pos}
 		return exprNode{Kind: exprCast, Cast: &castExpr{Inner: lit, TypeName: name, TypeMod: tm, CastPos: typePos, TypePos: typePos}, Pos: pos}, nil
+	}
+	// `char varying 'x'` / `nchar varying 'x'` / `national char[acter] varying 'x'` — varchar typed
+	// literals (bpchar.md §1), read by expectTypeName.
+	if n := p.peekCharKeyword(); n > 0 && p.peekKeywordAt(n) == "varying" && p.peekKindAt(n+1) == tokStr {
+		typePos := p.here()
+		name, err := p.expectTypeName()
+		if err != nil {
+			return exprNode{}, err
+		}
+		pos := p.here()
+		t := p.advance()
+		return exprNode{Kind: exprTypedLiteral, TypeLitName: name, TypeLitText: t.Word, TypeLitPos: typePos, Pos: pos}, nil
 	}
 	// Multi-word typed literals (types.md §2/§15, grammar.md §14).
 	if (((p.peekKeyword() == "character" && p.peekKeywordAt(1) == "varying") ||
@@ -9087,6 +9162,20 @@ func (p *parser) expectKeyword(kw string) error {
 // Also accepts the bare keyword pair DOUBLE PRECISION as the f64 alias (types.md §2), and
 // `TIMESTAMP WITH|WITHOUT TIME ZONE` as the timestamptz / timestamp aliases (four bare words).
 func (p *parser) expectTypeName() (string, error) {
+	// The character-type keywords (spec/design/bpchar.md §1, grammar.md §6): `char`, `character`,
+	// `nchar`, `national char[acter]` — bare words only — then `varying` names varchar; otherwise
+	// the blank-padded type, returned as the internal marker charKW so parseTypeModFor can supply
+	// the default length 1.
+	if n := p.peekCharKeyword(); n > 0 {
+		for range n {
+			p.advance()
+		}
+		if p.peekKeyword() == "varying" {
+			p.advance() // VARYING
+			return "character varying", nil
+		}
+		return charKW, nil
+	}
 	if p.peekKeyword() == "double" && p.peekKeywordAt(1) == "precision" {
 		p.advance() // DOUBLE
 		p.advance() // PRECISION

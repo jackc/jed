@@ -6,6 +6,8 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
+	"unicode/utf8"
 )
 
 // Value storage coercion, key encoding, and foreign-key probing — the seam between the
@@ -123,6 +125,25 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return Float64Value(f), nil
 		}
 		return Value{}, typeError("cannot store a decimal value in " + colTy.CanonicalName() + " column " + colName)
+	case ValBpchar:
+		// A bpchar value (spec/design/bpchar.md §3/§6): into a bpchar column it takes the char(n)
+		// assignment rule; into a text / varchar column it is stripped (the implicit bpchar → text
+		// cast), then the varchar rule applies. Any other column is 42804.
+		if colTy.IsBpchar() {
+			s, err := coerceBpcharStore(v.str(), varcharLen, colName)
+			if err != nil {
+				return Value{}, err
+			}
+			return bpcharValue(s), nil
+		}
+		if colTy.IsText() {
+			s, err := coerceVarcharStore(bpcharTrim(v.str()), varcharLen, colName)
+			if err != nil {
+				return Value{}, err
+			}
+			return TextValue(s), nil
+		}
+		return Value{}, typeError("cannot store a bpchar value in " + colTy.CanonicalName() + " column " + colName)
 	case ValText:
 		if colTy.IsText() {
 			// A varchar(n) column enforces its length on store (assignment semantics): over-length
@@ -132,6 +153,14 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 				return Value{}, err
 			}
 			return TextValue(s), nil
+		}
+		if colTy.IsBpchar() {
+			// text → bpchar keeps the value; a char(n) column pads it (bpchar.md §3).
+			s, err := coerceBpcharStore(v.str(), varcharLen, colName)
+			if err != nil {
+				return Value{}, err
+			}
+			return bpcharValue(s), nil
 		}
 		if colTy.IsBytea() {
 			// A string literal adapts to a bytea column, decoding its hex or escape
@@ -503,6 +532,9 @@ func castArrayTypmod(v Value, tm typmod) (Value, error) {
 			out[i] = DecimalValue(d)
 		case el.kind == ValText && tm.VarcharLen != nil:
 			out[i] = TextValue(truncateToChars(el.str(), int(*tm.VarcharLen)))
+		case el.kind == ValBpchar && tm.VarcharLen != nil:
+			// A char(n) element pads or cuts to n (bpchar.md §3, explicit rule).
+			out[i] = bpcharValue(bpcharCastToLen(el.str(), int(*tm.VarcharLen)))
 		case el.kind == ValTimestamp || el.kind == ValTimestamptz:
 			m, err := adjustTimestampTypmod(el.num, tm.Temporal)
 			if err != nil {
@@ -538,6 +570,57 @@ func truncateToChars(s string, n int) string {
 		count++
 	}
 	return s
+}
+
+// bpcharCastToLen pads or cuts a bpchar value to exactly n code points — the explicit `::char(n)`
+// cast rule (spec/design/bpchar.md §3): a shorter value gains trailing spaces, a longer one is cut.
+func bpcharCastToLen(s string, n int) string {
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i]
+		}
+		count++
+	}
+	return padToChars(s, n)
+}
+
+// padToChars is s followed by spaces up to n code points (unchanged when it already has n or more).
+func padToChars(s string, n int) string {
+	l := utf8.RuneCountInString(s)
+	if l >= n {
+		return s
+	}
+	return s + strings.Repeat(" ", n-l)
+}
+
+// coerceBpcharStore coerces a value into a char(n) column/field for STORAGE — the assignment rule
+// (spec/design/bpchar.md §3): shorter than n pads with spaces; longer traps 22001 unless every excess
+// code point is a space, then it is cut to n. A nil length (an unbounded bpchar) stores the value
+// unchanged.
+func coerceBpcharStore(s string, length *uint32, colName string) (string, error) {
+	if length == nil {
+		return s, nil
+	}
+	n := int(*length)
+	count := 0
+	cut := -1
+	for i := range s {
+		if count == n {
+			cut = i
+			break
+		}
+		count++
+	}
+	if cut < 0 {
+		return padToChars(s, n), nil
+	}
+	for _, c := range s[cut:] {
+		if c != ' ' {
+			return "", newError(StringDataRightTruncation, fmt.Sprintf("value too long for type character(%d) in column %s", n, colName)).withDataType(fmt.Sprintf("bpchar(%d)", n)).withColumn(colName)
+		}
+	}
+	return s[:cut], nil
 }
 
 // coerceVarcharStore coerces a text value into a varchar(n) column/field for STORAGE (the
@@ -898,6 +981,8 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return BoolValue(e.cBool), nil
 	case reConstText:
 		return TextValue(e.cText), nil
+	case reConstBpchar:
+		return bpcharValue(e.cText), nil
 	case reConstDecimal:
 		return DecimalValue(e.cDec), nil
 	case reConstBytea:
@@ -1091,6 +1176,9 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		return encodeInt(ty, value.num), nil
 	case ValText:
 		return collatedTextKey(coll, value.str())
+	case ValBpchar:
+		// A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
+		return collatedTextKey(coll, bpcharTrim(value.str()))
 	case ValBytea:
 		return encodeTerminated([]byte(value.str())), nil
 	case ValDecimal:
@@ -1254,7 +1342,7 @@ func encodeCompositeKey(fields []colField, vals []Value) ([]byte, error) {
 // isArrayKeyable. With float keys exercised (§2.8) every scalar is keyable; only the recursive
 // composite container is excluded (it is not a ScalarType).
 func isKeyableScalarType(s scalarType) bool {
-	return s.IsInteger() || s.IsBool() || s.IsText() || s.IsBytea() || s.IsDecimal() ||
+	return s.IsInteger() || s.IsBool() || s.IsTextLike() || s.IsBytea() || s.IsDecimal() ||
 		s.IsUuid() || s.IsTimestamp() || s.IsTimestamptz() || s.IsDate() || s.IsInterval() ||
 		s.IsFloat()
 }

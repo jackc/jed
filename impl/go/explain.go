@@ -1360,6 +1360,9 @@ func renderBoundLit(e *rExpr) string {
 		return e.cDec.String()
 	case reConstText:
 		return quoteExplainText(e.cText)
+	case reConstBpchar:
+		// A bpchar key holds the stripped value, so the bound renders the stripped string (§2.18).
+		return quoteExplainText(bpcharTrim(e.cText))
 	case reConstFloat32:
 		return renderFloatPG(e.cFloat, 32)
 	case reConstFloat64:
@@ -1441,6 +1444,8 @@ func renderRExpr(e *rExpr) string {
 		return "false"
 	case reConstText:
 		return quoteExplainText(e.cText)
+	case reConstBpchar:
+		return quoteExplainText(e.cText) + "::bpchar"
 	case reConstDecimal:
 		return e.cDec.String()
 	case reConstBytea:

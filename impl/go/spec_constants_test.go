@@ -512,6 +512,8 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			return resolvedType{kind: rtTimestamptz}
 		case "text":
 			return resolvedType{kind: rtText}
+		case "bpchar":
+			return resolvedType{kind: rtBpchar}
 		case "bytea":
 			return resolvedType{kind: rtBytea}
 		case "boolean":

@@ -11,7 +11,7 @@ import "unicode/utf8"
 // a collated text or text[] key, else sort_key per payload byte.
 func chargeSortKey(m *costMeter, v Value, coll *compiledCollation) error {
 	var units int64
-	if coll != nil && (v.kind == ValText || v.kind == ValArray) {
+	if coll != nil && (v.kind == ValText || v.kind == ValBpchar || v.kind == ValArray) {
 		units = costs.Collate * collatedCodePoints(v)
 	} else {
 		units = costs.SortKey * memPayloadBytes(v)
@@ -39,13 +39,14 @@ func chargeSortKeys[R ~[]Value](m *costMeter, row R, order []orderSlot) error {
 // a text[]'s non-NULL elements'.
 func collatedCodePoints(v Value) int64 {
 	switch v.kind {
-	case ValText:
-		return int64(utf8.RuneCountInString(v.str()))
+	case ValText, ValBpchar:
+		// A bpchar's sort key is built from its stripped value (bpchar.md §4).
+		return int64(utf8.RuneCountInString(v.stringView()))
 	case ValArray:
 		var n int64
 		for _, e := range v.arrayVal().Elements {
-			if e.kind == ValText {
-				n += int64(utf8.RuneCountInString(e.str()))
+			if e.isStringKind() {
+				n += int64(utf8.RuneCountInString(e.stringView()))
 			}
 		}
 		return n

@@ -1694,6 +1694,8 @@ func typmodTypeName(ty resolvedType, tm typmod) string {
 		return fmt.Sprintf("decimal(%d,%d)", tm.Decimal.Precision, tm.Decimal.Scale)
 	case ty.kind == rtText && tm.VarcharLen != nil:
 		return fmt.Sprintf("varchar(%d)", *tm.VarcharLen)
+	case ty.kind == rtBpchar && tm.VarcharLen != nil:
+		return fmt.Sprintf("bpchar(%d)", *tm.VarcharLen)
 	default:
 		return rtName(ty)
 	}
@@ -1809,6 +1811,8 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 		return scalarT(scalarBool), nil
 	case rtText, rtNull:
 		return scalarT(scalarText), nil
+	case rtBpchar:
+		return scalarT(scalarBpchar), nil
 	case rtDecimal:
 		return scalarT(scalarDecimal), nil
 	case rtBytea:
@@ -2041,6 +2045,12 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 			continue
 		}
 		if l.kind == rtText && r.kind == rtEnum && outputColumnIsStringLiteral(so.Lhs, i) {
+			columnTypes[i] = r
+			continue
+		}
+		// A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is
+		// skipped by select_common_type — bpchar.md §5).
+		if l.kind == rtText && r.kind == rtBpchar && outputColumnIsStringLiteral(so.Lhs, i) {
 			columnTypes[i] = r
 			continue
 		}
@@ -2289,6 +2299,10 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 			colTypmods[ci] = append(colTypmods[ci], deriveTypmod(s, *val))
 			if ri == 0 {
 				colTypes[ci] = ty
+			} else if ty.kind == rtBpchar && colTypes[ci].kind == rtText && allStringLiterals(rows[:ri], ci) {
+				// Bare string literals before the first bpchar row are unknown-typed, so the column is
+				// bpchar (select_common_type skips them — bpchar.md §5).
+				colTypes[ci] = ty
 			} else {
 				u, err := unifyValuesColumn(colTypes[ci], ty)
 				if err != nil {
@@ -2488,6 +2502,18 @@ func requireSetopEquality(t resolvedType) error {
 	return nil
 }
 
+// allStringLiterals reports whether column ci of every row is a bare string literal or NULL.
+func allStringLiterals(rows [][]*exprNode, ci int) bool {
+	for _, r := range rows {
+		v := r[ci]
+		if v.Kind != exprLiteral || v.Literal == nil ||
+			(v.Literal.Kind != literalText && v.Literal.Kind != literalNull) {
+			return false
+		}
+	}
+	return true
+}
+
 // widenToUnified widens one value to a unified column type — the value side of commonType: an
 // integer becomes a decimal (scale 0) and an f32 becomes the exact f64; every other unification is a
 // value no-op (integer-width promotion is free — all integers are i64).
@@ -2497,6 +2523,11 @@ func widenToUnified(v Value, to resolvedType) Value {
 		return DecimalValue(decimalFromInt64(v.num))
 	case to.kind == rtFloat64 && v.kind == ValFloat32:
 		return Float64Value(float64(v.f32()))
+	// bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
+	case to.kind == rtBpchar && v.kind == ValText:
+		return bpcharValue(v.str())
+	case to.kind == rtText && v.kind == ValBpchar:
+		return TextValue(bpcharTrim(v.str()))
 	}
 	return v
 }
@@ -2521,6 +2552,9 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 		return &t
 	case rtText:
 		t := scalarText
+		return &t
+	case rtBpchar:
+		t := scalarBpchar
 		return &t
 	case rtDecimal:
 		t := scalarDecimal
@@ -2577,7 +2611,9 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 			continue
 		}
 		widens := (from[i].kind == rtInt && to[i].kind == rtDecimal) ||
-			(from[i].kind == rtFloat32 && to[i].kind == rtFloat64)
+			(from[i].kind == rtFloat32 && to[i].kind == rtFloat64) ||
+			(from[i].kind == rtText && to[i].kind == rtBpchar) ||
+			(from[i].kind == rtBpchar && to[i].kind == rtText)
 		if !widens {
 			continue
 		}
