@@ -9,7 +9,13 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { setLeafPatchCheck } from "../src/format.ts";
+import {
+  ForPage,
+  type ForRange,
+  forRangeAdd,
+  newForColRange,
+  setLeafPatchCheck,
+} from "../src/format.ts";
 import { forWidth } from "../src/leaf_compact.ts";
 import { PFOR_DEEP, PFOR_MAX_K, PforAcc, pforStats, setPforCap } from "../src/leaf_pfor.ts";
 import { setLeafSizesCheck } from "../src/pmap.ts";
@@ -253,5 +259,107 @@ test("kind 6 regions read back their rows under each exception cap", () => {
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A lazy leaf's 8-byte column is measured from its page slots as (high, low) number pairs
+// (format.ts ForPage), building bigints only for the page's own extremes. The
+// range and the facts must equal adding every value as a bigint, with rows already decoded (added
+// as bigints) mixed in, over NULLs, duplicates, the extremes and negative values.
+test("8-byte page slots measure as their bigints", () => {
+  let seed = 0x9e3779b9;
+  const rnd = (k: number): number => {
+    seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+    return Math.floor(((seed >>> 8) / 0x100_0000) * k);
+  };
+  const MIN = -(1n << 63n);
+  const MAX = (1n << 63n) - 1n;
+  const bias = 1n << 63n;
+  const pick = (base: bigint, spread: number): bigint => {
+    switch (rnd(40)) {
+      case 0:
+        return MIN;
+      case 1:
+        return MAX;
+      case 2:
+        return BigInt(rnd(1 << 30)) * BigInt(rnd(1 << 30)) * (rnd(2) === 0 ? 1n : -1n);
+      case 3:
+        return -1n - BigInt(rnd(1000));
+      default: {
+        const v = base + BigInt(rnd(spread)) - BigInt(spread >> 1);
+        return v < MIN ? MIN : v > MAX ? MAX : v;
+      }
+    }
+  };
+  const same = (a: ForRange, b: ForRange, n: number, what: string): void => {
+    assert.equal(a.any, b.any, what);
+    assert.equal(a.lo, b.lo, what);
+    assert.equal(a.hi, b.hi, what);
+    const x = a.pf!;
+    const y = b.pf!;
+    assert.deepEqual(x.lo, y.lo, what);
+    assert.deepEqual(x.hi, y.hi, what);
+    assert.equal(x.np, y.np, what);
+    assert.equal(x.full, y.full, what);
+    assert.equal(x.skipLo, y.skipLo, what);
+    assert.equal(x.skipHi, y.skipHi, what);
+    assert.equal(x.saving(n, 8), y.saving(n, 8), what);
+    assert.deepEqual(x.plan(n, 8), y.plan(n, 8), what);
+  };
+  const bases = [
+    0n,
+    -5n,
+    1n << 40n,
+    -(1n << 52n),
+    (1n << 53n) + 3n,
+    MIN + 10n,
+    MAX - 10n,
+    -(1n << 62n),
+  ];
+  const spreads = [1, 3, 200, 70000, 1 << 30, 2 ** 52];
+  for (let trial = 0; trial < 600; trial++) {
+    const base = bases[rnd(bases.length)]!;
+    const spread = spreads[rnd(spreads.length)]!;
+    const n = [1, 5, 17, 34, 35, 36, 70, 128, 129, 200, 2000][rnd(11)]!;
+    const deep = rnd(4) === 0;
+    const nullPct = rnd(3) === 0 ? 30 : 2;
+    const decodedPct = rnd(3) === 0 ? 20 : 0;
+    const dupPct = rnd(2) === 0 ? 40 : 0;
+    // The rows in random order, ascending (a column that rises with the key) or descending.
+    const order = rnd(3);
+    const vals: (bigint | null)[] = [];
+    let prev: bigint | null = null;
+    for (let i = 0; i < n; i++) {
+      if (rnd(100) < nullPct) {
+        vals.push(null);
+        continue;
+      }
+      const v: bigint = prev !== null && rnd(100) < dupPct ? prev : pick(base, spread);
+      prev = v;
+      vals.push(v);
+    }
+    if (order !== 0) {
+      const present = vals
+        .filter((v): v is bigint => v !== null)
+        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      if (order === 2) present.reverse();
+      let k = 0;
+      for (let i = 0; i < n; i++) if (vals[i] !== null) vals[i] = present[k++]!;
+    }
+    const old = newForColRange(8, deep);
+    const neu = newForColRange(8, deep);
+    const pg = new ForPage(8, old.pf!.depth);
+    for (const v of vals) {
+      if (v === null) continue;
+      forRangeAdd(old, v);
+      if (rnd(100) < decodedPct) {
+        forRangeAdd(neu, v);
+        continue;
+      }
+      const u = v + bias;
+      pg.add(Number(u >> 32n), Number(u & 0xffff_ffffn));
+    }
+    pg.flush(neu);
+    same(neu, old, n, `trial ${trial}`);
   }
 });

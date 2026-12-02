@@ -176,6 +176,16 @@ export class PforAcc {
     this.setFull();
   }
 
+  // countInside counts k more present values that are among neither the smallest nor the largest
+  // kept: added after a column's extremes (format.ts ForPage), they change only np, and setFull
+  // leaves the window adding them one by one would have.
+  countInside(k: number): void {
+    if (k === 0) return;
+    this.cached = false;
+    this.np += k;
+    this.setFull();
+  }
+
   // setFull sets add's fast path window.
   private setFull(): void {
     this.full = this.np > 2 * this.depth + 1 && this.lo.length > 0 && this.hi.length > 0;

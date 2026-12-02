@@ -1534,7 +1534,7 @@ const ITEM_OWN = 2;
 // hi): a 64-bit span does not fit a number, and bigint arithmetic is too slow for the narrow columns.
 // pf is a base-plus-offsets column's kind 6 size facts (leaf_pfor.ts), null for a packed-array
 // column's element span.
-type ForRange = {
+export type ForRange = {
   lo: bigint;
   hi: bigint;
   nlo: number;
@@ -1550,7 +1550,7 @@ function newForRange(): ForRange {
 // newForColRange is an empty range of a base-plus-offsets column of width w, with its kind 6 facts.
 // deep keeps more of them at each end (PforAcc), for a column measured again because a removal used
 // up its extremes.
-function newForColRange(w: number, deep = false): ForRange {
+export function newForColRange(w: number, deep = false): ForRange {
   return { lo: 0n, hi: 0n, nlo: 0, nhi: 0, any: false, pf: new PforAcc(w > 4, deep) };
 }
 
@@ -1695,7 +1695,7 @@ function spanItem(it: LeafItem, arrW: number, buf: Uint8Array, start: number, en
   }
 }
 
-function forRangeAdd(r: ForRange, v: bigint): void {
+export function forRangeAdd(r: ForRange, v: bigint): void {
   if (r.pf !== null) r.pf.add(v);
   if (!r.any) {
     r.lo = v;
@@ -1705,6 +1705,172 @@ function forRangeAdd(r: ForRange, v: bigint): void {
   }
   if (v < r.lo) r.lo = v;
   else if (v > r.hi) r.hi = v;
+}
+
+// ForPage gathers a wider-than-4-byte base-plus-offsets column's slots read from a page, each as a
+// (high, low 32 bits) number pair, so a row builds no bigint. A slot is the value plus the sign-bit
+// flip. The kind 6 facts (PforAcc) of fresh measurement keep the depth smallest and depth largest
+// values whatever order they arrive in, so the page's rows need only their own depth smallest and
+// largest, kept here as pairs; flush adds those to the facts as bigints (all of the rows when
+// there are at most twice the depth), counts the rest, and folds the least and greatest into the
+// range. The range and the facts come out exactly as adding every row's value would leave them.
+export class ForPage {
+  private readonly d: number;
+  private readonly bias: bigint;
+  // n is the rows added; the first 2·d are kept in raw order.
+  private n: number;
+  private readonly rawH: Uint32Array;
+  private readonly rawL: Uint32Array;
+  // lo is the loN smallest slots, at [ls, ls + loN) of its buffers, and hi the hiN largest, at
+  // [hs, hs + hiN), each ascending. Each buffer holds 4·d, so the window slides instead of shifting
+  // when a new least (lo) or greatest (hi) slot arrives, as every row of a column that falls or
+  // rises with the key does; it moves back to its buffer's far end only when it reaches this end.
+  private loN: number;
+  private ls: number;
+  private readonly loH: Uint32Array;
+  private readonly loL: Uint32Array;
+  private hiN: number;
+  private hs: number;
+  private readonly hiH: Uint32Array;
+  private readonly hiL: Uint32Array;
+
+  constructor(w: number, depth: number) {
+    this.d = depth;
+    this.bias = 1n << BigInt(8 * w - 1);
+    this.n = 0;
+    this.rawH = new Uint32Array(2 * depth);
+    this.rawL = new Uint32Array(2 * depth);
+    this.loN = 0;
+    this.ls = 3 * depth;
+    this.loH = new Uint32Array(4 * depth);
+    this.loL = new Uint32Array(4 * depth);
+    this.hiN = 0;
+    this.hs = 0;
+    this.hiH = new Uint32Array(4 * depth);
+    this.hiL = new Uint32Array(4 * depth);
+  }
+
+  // add adds the slot (h << 32) | l (h below 2^32).
+  add(h: number, l: number): void {
+    const d = this.d;
+    if (this.n < 2 * d) {
+      this.rawH[this.n] = h;
+      this.rawL[this.n] = l;
+    }
+    this.n++;
+    this.addLo(h, l);
+    this.addHi(h, l);
+  }
+
+  private addLo(h: number, l: number): void {
+    const d = this.d;
+    const loH = this.loH;
+    const loL = this.loL;
+    let i: number;
+    if (this.loN < d) {
+      i = this.ls + this.loN++;
+    } else {
+      const last = this.ls + d - 1;
+      if (!(h < loH[last]! || (h === loH[last]! && l < loL[last]!))) return;
+      const first = this.ls;
+      if (h < loH[first]! || (h === loH[first]! && l <= loL[first]!)) {
+        // A new least: the window slides down, dropping its largest.
+        if (first === 0) {
+          loH.copyWithin(3 * d, 0, d);
+          loL.copyWithin(3 * d, 0, d);
+          this.ls = 3 * d;
+        }
+        this.ls--;
+        loH[this.ls] = h;
+        loL[this.ls] = l;
+        return;
+      }
+      i = last; // the largest kept slot drops out
+    }
+    const ls = this.ls;
+    while (i > ls && (loH[i - 1]! > h || (loH[i - 1]! === h && loL[i - 1]! > l))) {
+      loH[i] = loH[i - 1]!;
+      loL[i] = loL[i - 1]!;
+      i--;
+    }
+    loH[i] = h;
+    loL[i] = l;
+  }
+
+  private addHi(h: number, l: number): void {
+    const d = this.d;
+    const hiH = this.hiH;
+    const hiL = this.hiL;
+    if (this.hiN < d) {
+      const hs = this.hs;
+      let j = hs + this.hiN++;
+      while (j > hs && (hiH[j - 1]! > h || (hiH[j - 1]! === h && hiL[j - 1]! > l))) {
+        hiH[j] = hiH[j - 1]!;
+        hiL[j] = hiL[j - 1]!;
+        j--;
+      }
+      hiH[j] = h;
+      hiL[j] = l;
+      return;
+    }
+    const first = this.hs;
+    if (!(h > hiH[first]! || (h === hiH[first]! && l > hiL[first]!))) return;
+    const last = first + d - 1;
+    if (h > hiH[last]! || (h === hiH[last]! && l >= hiL[last]!)) {
+      // A new greatest: the window slides up, dropping its smallest.
+      if (last === 4 * d - 1) {
+        hiH.copyWithin(0, 3 * d, 4 * d);
+        hiL.copyWithin(0, 3 * d, 4 * d);
+        this.hs = 0;
+      }
+      this.hs++;
+      hiH[this.hs + d - 1] = h;
+      hiL[this.hs + d - 1] = l;
+      return;
+    }
+    let j = first; // the smallest kept slot drops out
+    while (j < last && (hiH[j + 1]! < h || (hiH[j + 1]! === h && hiL[j + 1]! < l))) {
+      hiH[j] = hiH[j + 1]!;
+      hiL[j] = hiL[j + 1]!;
+      j++;
+    }
+    hiH[j] = h;
+    hiL[j] = l;
+  }
+
+  private value(h: number, l: number): bigint {
+    return ((BigInt(h) << 32n) | BigInt(l)) - this.bias;
+  }
+
+  // flush adds the gathered rows to range r and its kind 6 facts (of depth d, measured fresh).
+  flush(r: ForRange): void {
+    const n = this.n;
+    if (n === 0) return;
+    const d = this.d;
+    const ls = this.ls;
+    const hs = this.hs;
+    const pf = r.pf;
+    if (pf !== null) {
+      if (n <= 2 * d) {
+        for (let i = 0; i < n; i++) pf.add(this.value(this.rawH[i]!, this.rawL[i]!));
+      } else {
+        for (let i = ls; i < ls + d; i++) pf.add(this.value(this.loH[i]!, this.loL[i]!));
+        for (let i = hs; i < hs + d; i++) pf.add(this.value(this.hiH[i]!, this.hiL[i]!));
+        pf.countInside(n - 2 * d);
+      }
+    }
+    const lo = this.value(this.loH[ls]!, this.loL[ls]!);
+    const top = hs + this.hiN - 1;
+    const hi = this.value(this.hiH[top]!, this.hiL[top]!);
+    if (!r.any) {
+      r.lo = lo;
+      r.hi = hi;
+      r.any = true;
+      return;
+    }
+    if (lo < r.lo) r.lo = lo;
+    if (hi > r.hi) r.hi = hi;
+  }
 }
 
 function forRangeAddN(r: ForRange, v: number): void {
@@ -2278,7 +2444,11 @@ class TableLeafSizer implements LeafSizer {
     let count = 0;
     // A slot is the value plus the sign-bit flip.
     const nbias = w <= 4 ? 2 ** (8 * w - 1) : 0;
-    const bias = 1n << BigInt(8 * w - 1);
+    // An 8-byte slot is read as a (high, low 32 bits) number pair (ForPage), so a row builds no bigint.
+    const hw = w > 4 ? w - 4 : 0;
+    const hmod = 2 ** (8 * hw);
+    const pg = new ForPage(w, r.pf!.depth);
+    const sp: Span = { buf: payload, start: 0, end: 0 };
     for (let i = 0; i < lazy.length; i++) {
       const at = lazy[i]!;
       if (at < 0) {
@@ -2290,11 +2460,23 @@ class TableLeafSizer implements LeafSizer {
         continue;
       }
       if ((payload[reg.bitmap + (at >> 3)]! & (0x80 >> (at % 8))) !== 0) continue;
-      const u = paxFixedU64(payload, d, reg, at);
-      if (w <= 4) forRangeAddN(r, (u as number) - nbias);
-      else forRangeAdd(r, (u as bigint) - bias);
       count++;
+      if (hw !== 0 && reg.lazy === 2 && (reg.pf === null || pfBody(payload, w, reg.pf, at) < 0)) {
+        // The base plus the offset, carried into the high half as paxFixedSpan does.
+        const off = reg.bw === 0 ? 0 : beUintN(payload, reg.offs + at * reg.bw, reg.bw);
+        const l = reg.baseLo + off;
+        if (l < 0x1_0000_0000) pg.add(reg.baseHi, l);
+        else pg.add((reg.baseHi + 1) % hmod, l - 0x1_0000_0000);
+        continue;
+      }
+      paxFixedSpan(payload, d, reg, at, sp, FIXED_SPAN_SCRATCH);
+      if (hw === 0) {
+        forRangeAddN(r, beUintN(sp.buf, sp.start, w) - nbias);
+      } else {
+        pg.add(beUintN(sp.buf, sp.start, hw), beUintN(sp.buf, sp.start + hw, 4));
+      }
     }
+    pg.flush(r);
     f.fors[j] = r;
     f.forCnt[j] = count;
     f.forStale[j] = false;
@@ -8687,15 +8869,6 @@ function pfBody(payload: Uint8Array, w: number, pf: PforRegion, i: number): numb
     return pf.bodies + lo * w;
   }
   return -1;
-}
-
-// paxFixedU64 is present fixed-width value i of a base-plus-offsets or plain integer-like region (at
-// most 8 bytes) read as a big-endian unsigned integer: a number below 2^53 for w ≤ 4, else a bigint.
-function paxFixedU64(payload: Uint8Array, d: PaxDirs, r: FixedRegion, i: number): number | bigint {
-  const w = r.width;
-  const sp: Span = { buf: payload, start: 0, end: 0 };
-  paxFixedSpan(payload, d, r, i, sp, FIXED_SPAN_SCRATCH);
-  return w <= 4 ? beUintN(sp.buf, sp.start, w) : beUint(sp.buf, sp.start, w);
 }
 
 // paxForValue is present value i of a base-plus-offsets region (not one of its exceptions), built from

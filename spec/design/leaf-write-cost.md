@@ -292,6 +292,32 @@ its cascade), but TS measures an 8-byte column through `bigint`: about 120 ns a 
 statement. Measuring such a column without building a `bigint` per row (as the encoder's fast path
 does with `skipLoN` / `skipHiN`) is the TS lever for this benchmark.
 
+**Landed in TS (2026-12-01): the first measurement builds no `bigint` per row.** The encoder's
+skip-window test alone does not help here: the cascade's `parent_id` rises with the key, so nearly
+every row of a copied leaf is a new largest value and still enters the kind 6 facts' kept end. Now
+`forRangeOf` reads each page slot of an 8-byte column as a (high, low 32 bits) number pair: a kind 1
+or kind 6 slot straight from its base and offset, other regions through `paxFixedSpan`. `ForPage`
+keeps the page rows' own 17 (or 64) smallest and largest pairs, in windows that slide instead of
+shifting when a new least or greatest pair arrives. At the end those at most 2 × depth pairs become
+`bigint`s and enter the facts, `PforAcc.countInside` counts the other rows, and the kind 1 span is
+the least and greatest pair. Fresh facts keep the smallest and largest values whatever order they
+arrive in, so the span and the facts are exactly what adding every row gave; a test compares them on
+random 8-byte columns in random, ascending and descending order, with NULLs, duplicates, extremes,
+negative values and decoded rows mixed in. The files the cascade, insert, range-delete and churn
+workloads of `TestLeafEditModes` commit (reproduced in TS, the insert one with its own random values) hash identically to master's, also with
+the kept-size-facts cross-check on. In the cascade profile, `forRangeOf` falls from 390 ms to 98 ms
+(11.9% to 3.4% of the run).
+
+Nine alternated rounds of `bench/ts/src/bench-jed.ts` against `035195aec`, Node 26.10, CPUs 2–5,
+load average 1.8–3.1, on datasets built by `bench-setup --engine jed` (ms, median of each run's mean,
+max/min spread in brackets; every checksum matched):
+
+| benchmark | master | this change | change |
+|---|---|---|---|
+| `fk_cascade_delete_indexed` | 10.294 (1.05) | 7.693 (1.09) | −25% |
+| `delete_range_rollback` | 66.608 (1.03) | 66.205 (1.04) | −1% |
+| `insert_rollback` | 13.283 (1.10) | 13.234 (1.09) | 0% |
+
 ## 4. Phase B (#5): when one value widens a column
 
 Three options, the first two as Go prototypes:

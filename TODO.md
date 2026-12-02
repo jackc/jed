@@ -295,10 +295,6 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     change). Shifting is ≈ 26% of the Rust cascade (Go 34%), so a port should take ≈ 18% off it; TS
     shifts only ≈ 4% and is not worth porting. Rust needs front headroom in its `Vec`s (an offset, or
     `VecDeque`). → [leaf-write-cost.md §3.3–§3.4](spec/design/leaf-write-cost.md) _(size: S)_
-  - [ ] _follow-on:_ measure a lazy leaf's 8-byte base-plus-offsets column in TS without a `bigint`
-    per row. The first measurement of each copied leaf (`measureLazy → forRangeOf`) is 25% of the TS
-    cascade (≈ 120 ns a row; Go 2.6%). No byte or cost change.
-    ([leaf-write-cost.md §3.4](spec/design/leaf-write-cost.md)) _(size: S)_
   - [ ] _follow-on:_ drift compression for base-plus-offsets columns, only if wanted — fixed blocks
     with exceptions on top are the better option measured (−19%, constant-time reads in place) but
     re-measure the column on every insert/delete and make a right half's size non-monotone in the
