@@ -21,15 +21,24 @@
     (async () => {
       try {
         // Runtime URL (only exists in the built site); @vite-ignore so Vite doesn't try to bundle it.
-        pagefind = await import(/* @vite-ignore */ `${base}/pagefind/pagefind.js`);
-        await pagefind.init();
+        const loaded = await import(/* @vite-ignore */ `${base}/pagefind/pagefind.js`);
+        await loaded.init();
+        pagefind = loaded;
       } catch {
         unavailable = true;
+        return;
       }
+      // The box is usable before the runtime has loaded; a query typed meanwhile runs now.
+      if (query.trim() !== '') await run();
     })();
   });
 
+  // Each run takes a ticket; a run that a later keystroke superseded drops its results, so an
+  // earlier, slower search never overwrites a newer one.
+  let latest = 0;
+
   async function run(): Promise<void> {
+    const ticket = ++latest;
     if (pagefind === null || query.trim() === '') {
       results = [];
       open = false;
@@ -38,6 +47,7 @@
     const search = await pagefind.search(query);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const data = await Promise.all(search.results.slice(0, 8).map((r: any) => r.data()));
+    if (ticket !== latest) return;
     results = data.map(
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (d: any): Result => ({ url: d.url, title: d.meta?.title ?? d.url, excerpt: d.excerpt })

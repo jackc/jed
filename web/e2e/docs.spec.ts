@@ -939,6 +939,12 @@ test('the reference pages are generated from the spec', async ({ page }) => {
 });
 
 test('docs search (Pagefind) returns results from the built index', async ({ page }) => {
+  // Hold the Pagefind runtime back so the query is typed before the index has loaded: the box is
+  // enabled at once, and a query typed early must still run once the runtime is ready.
+  await page.route('**/pagefind/pagefind.js', async (route) => {
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    await route.continue();
+  });
   await page.goto('./docs/');
   const input = page.getByTestId('search-input');
   await expect(input).toBeEnabled();
