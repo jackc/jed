@@ -1864,7 +1864,8 @@ func (db *engine) streamingTopKFits(plan *selectPlan, k int64) bool {
 		}
 		ty, scalar := col.Type.AsScalar()
 		if scalar && ty == scalarDecimal && col.Decimal != nil {
-			decimalBytes += memoryDecimalGroup * int64((int(col.Decimal.Precision)+3)/4)
+			// p digits, plus the |s| trailing zeros a negative scale keeps (spill.md, decimal.md §2).
+			decimalBytes += memoryDecimalGroup * int64((int(col.Decimal.Precision)+max(0, -int(col.Decimal.Scale))+3)/4)
 			continue
 		}
 		if !scalar || !topKFixedScalar(ty) {

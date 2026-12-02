@@ -2046,7 +2046,7 @@ func estimateNumericSeriesRows(args []*rExpr) int64 {
 	}
 	var u [3]int64
 	for i, v := range vals {
-		x, ok := v.unscaledInt64(scale)
+		x, ok := v.unscaledInt64(int32(scale))
 		if !ok {
 			return defaultSRFRows
 		}

@@ -2149,14 +2149,14 @@ func (p *parser) parseTypeMod() (*typeMod, error) {
 		return nil, nil
 	}
 	p.advance() // '('
-	precision, err := p.expectTypmodInt()
+	precision, err := p.expectSignedTypmodInt()
 	if err != nil {
 		return nil, err
 	}
-	var scale *uint64
+	var scale *int64
 	if p.peek().Kind == tokComma {
 		p.advance()
-		s, err := p.expectTypmodInt()
+		s, err := p.expectSignedTypmodInt()
 		if err != nil {
 			return nil, err
 		}
@@ -2183,7 +2183,7 @@ func (p *parser) parseTypeModFor(baseType *string) (*typeMod, error) {
 			return nil, err
 		}
 		if tm == nil {
-			one := uint64(1)
+			one := int64(1)
 			tm = &typeMod{Precision: &one}
 		}
 		return tm, nil
@@ -2308,7 +2308,7 @@ func (p *parser) parseIntervalQualifier() (*typeMod, error) {
 	if !ok {
 		return nil, newError(SyntaxError, "invalid interval qualifier: "+name)
 	}
-	var precision *uint64
+	var precision *int64
 	if q.least == "second" && p.peek().Kind == tokLParen {
 		p.advance() // '('
 		v, err := p.expectTypmodInt()
@@ -2323,12 +2323,28 @@ func (p *parser) parseIntervalQualifier() (*typeMod, error) {
 	return &typeMod{Precision: precision, IntervalFields: q.code}, nil
 }
 
-func (p *parser) expectTypmodInt() (uint64, error) {
+func (p *parser) expectTypmodInt() (int64, error) {
 	t := p.advance()
 	if t.Kind != tokInt {
 		return 0, newError(SyntaxError, "expected an integer type modifier")
 	}
-	return t.Int, nil
+	if t.Int > math.MaxInt64 {
+		return math.MaxInt64, nil
+	}
+	return int64(t.Int), nil
+}
+
+// expectSignedTypmodInt is a parenthesized type modifier's argument: an integer with an optional
+// leading '-', folded into the constant as PostgreSQL's doNegate does (`numeric(3, -2)` —
+// grammar.md §14). Only a numeric typmod admits the negative value; resolve refuses it elsewhere
+// (42601).
+func (p *parser) expectSignedTypmodInt() (int64, error) {
+	if p.peek().Kind == tokMinus {
+		p.advance()
+		v, err := p.expectTypmodInt()
+		return -v, err
+	}
+	return p.expectTypmodInt()
 }
 
 // parseDropTable parses `DROP TABLE [IF EXISTS] <name> [, …] [CASCADE | RESTRICT]`.
@@ -9028,15 +9044,27 @@ func (p *parser) typmodLiteralLookahead() int {
 	if !isIdentKind(t0.Kind) || (t0.Kind == tokWord && (t0.Word == "null" || t0.Word == "true" || t0.Word == "false")) {
 		return 0
 	}
-	if p.peekKindAt(1) != tokLParen || p.peekKindAt(2) != tokInt {
+	// An argument is an integer, optionally negated (`numeric(3, -2) '…'`): the offset past it, or 0.
+	intAt := func(i int) int {
+		switch {
+		case p.peekKindAt(i) == tokInt:
+			return i + 1
+		case p.peekKindAt(i) == tokMinus && p.peekKindAt(i+1) == tokInt:
+			return i + 2
+		}
 		return 0
 	}
-	i := 3
+	if p.peekKindAt(1) != tokLParen {
+		return 0
+	}
+	i := intAt(2)
+	if i == 0 {
+		return 0
+	}
 	if p.peekKindAt(i) == tokComma {
-		if p.peekKindAt(i+1) != tokInt {
+		if i = intAt(i + 1); i == 0 {
 			return 0
 		}
-		i += 2
 	}
 	if p.peekKindAt(i) != tokRParen || p.peekKindAt(i+1) != tokStr {
 		return 0

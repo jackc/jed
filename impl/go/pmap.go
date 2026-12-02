@@ -172,7 +172,8 @@ func (n *pnode) smallDecimalAt(i, c int, buf *[2]uint32) (d Decimal, null, ok bo
 		// A fixed-width slot (format.md v51): the unscaled integer at the column's scale, read in
 		// place — a base-plus-offsets value straight from its integer, never through slot bytes.
 		r := &p.dirs.regions[c]
-		if r.width != int(ty.DecSlot) || r.elided {
+		// A 16-byte slot and a negative scale (format v61) read the ordinary way.
+		if r.width != int(ty.DecSlot) || r.elided || ty.DecSlot == 16 || ty.DecScale < 0 {
 			return d, false, false
 		}
 		var u int64

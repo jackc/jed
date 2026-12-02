@@ -477,19 +477,80 @@ func (d Decimal) roundToBound(towardNeg bool) (Decimal, error) {
 	return newDecimal(d.neg, 0, q).checkCap()
 }
 
-// coerceToTypmod coerces into numeric(precision, scale): round to scale (half away), then trap
-// 22003 if the integer-part digits exceed precision-scale (spec/design/decimal.md §2).
-func (d Decimal) coerceToTypmod(precision, scale uint32) (Decimal, error) {
-	rounded := d.roundToScale(scale)
-	sig := rounded.precision()
-	intDigits := uint32(0)
-	if sig > scale {
-		intDigits = sig - scale
+// coerceToTypmod coerces into numeric(precision, scale): round to scale (half away; a negative scale
+// rounds left of the point and leaves display scale 0), then trap 22003 unless the unscaled integer
+// |d × 10^scale| is below 10^precision (spec/design/decimal.md §2). The scale may be negative or
+// exceed the precision (PostgreSQL 15+).
+func (d Decimal) coerceToTypmod(precision uint32, scale int32) (Decimal, error) {
+	var rounded Decimal
+	zeros := uint32(0)
+	if scale >= 0 {
+		rounded = d.roundToScale(uint32(scale))
+	} else {
+		r, err := d.roundPlaces(int64(scale))
+		if err != nil {
+			return Decimal{}, err
+		}
+		rounded, zeros = r, uint32(-scale)
 	}
-	if intDigits > precision-scale {
+	// The rounded coefficient is the unscaled integer followed by `zeros` zeros; zero always fits.
+	if !rounded.IsZero() && rounded.precision() > precision+zeros {
 		return Decimal{}, decimalOverflow()
 	}
 	return rounded, nil
+}
+
+// unscaledWide is the magnitude of the value's unscaled integer at column scale `scale` — |d| ×
+// 10^scale — as a u128, for a 16-byte numeric(p,s) slot (format v61; the hand-written 128-bit
+// arithmetic of spec/design/decimal.md §6a). ok is false when the value is not already at that
+// scale's rounding — more than max(scale, 0) fractional digits, or (a negative scale) an integer that
+// is not a multiple of 10^|scale| — or the magnitude is 2^128 or more: a value store-coercion has not
+// brought to the column's typmod. neg is the value's sign (false for zero).
+func (d Decimal) unscaledWide(scale int32) (neg bool, m u128, ok bool) {
+	limbs := d.limbs
+	if scale >= 0 {
+		s := uint32(scale)
+		if d.scale > s {
+			return false, u128{}, false
+		}
+		if d.scale < s {
+			limbs = magMulPow10(limbs, s-d.scale)
+		}
+	} else {
+		if d.scale != 0 {
+			return false, u128{}, false
+		}
+		q, r := magDivMod(limbs, magPow10(uint32(-scale)))
+		if len(magTrim(r)) != 0 {
+			return false, u128{}, false
+		}
+		limbs = magTrim(q)
+	}
+	if len(limbs) > 5 { // 10^45 > 2^128
+		return false, u128{}, false
+	}
+	for i := len(limbs) - 1; i >= 0; i-- {
+		// m = m × 10^9 + limb, refusing a carry out of 128 bits.
+		var stepOK bool
+		if m, stepOK = mulU128(m, u128{0, decBase}); !stepOK {
+			return false, u128{}, false
+		}
+		if m, stepOK = addU128(m, u128{0, uint64(limbs[i])}); !stepOK {
+			return false, u128{}, false
+		}
+	}
+	return d.neg, m, true
+}
+
+// decimalFromWide is the value whose unscaled integer at column scale `scale` has magnitude m — the
+// inverse of unscaledWide, the load path for a 16-byte slot — at display scale max(scale, 0): a
+// negative scale reads the integer m × 10^|scale|.
+func decimalFromWide(neg bool, m u128, scale int32) Decimal {
+	limbs := u128ToMag(m)
+	if scale < 0 {
+		return newDecimal(neg, 0, magMulPow10(limbs, uint32(-scale)))
+	}
+	return newDecimal(neg, uint32(scale), limbs)
 }
 
 // toInt64Round rounds to an integer (scale 0, half away) and returns it as i64 if it fits,
@@ -2018,11 +2079,23 @@ func decimalValueInt64(u int64, scale uint32) Value {
 	return DecimalValue(d)
 }
 
-// unscaledInt64 is the value's unscaled integer at display scale `scale` — d × 10^scale — for a
-// fixed-width numeric(p,s) leaf slot. ok is false when the value has more than `scale` fractional
+// unscaledInt64 is the value's unscaled integer at column scale `columnScale` — d × 10^scale, the
+// scale possibly negative — for a fixed-width numeric(p,s) leaf slot of 8 bytes or less. ok is false when the value has more than `scale` fractional
 // digits or the integer is outside int64: a value store-coercion has not brought to the column's
 // typmod.
-func (d Decimal) unscaledInt64(scale uint32) (int64, bool) {
+func (d Decimal) unscaledInt64(columnScale int32) (int64, bool) {
+	if columnScale < 0 {
+		// A negative scale (spec/design/decimal.md §2): the integer divided by 10^|scale|.
+		neg, m, ok := d.unscaledWide(columnScale)
+		if !ok || m.hi != 0 || m.lo > 1<<63 || (m.lo == 1<<63 && !neg) {
+			return 0, false
+		}
+		if neg {
+			return -int64(m.lo), true // m.lo == 1<<63 wraps to MinInt64, the value meant
+		}
+		return int64(m.lo), true
+	}
+	scale := uint32(columnScale)
 	if d.scale > scale || len(d.limbs) > 3 {
 		return 0, false
 	}

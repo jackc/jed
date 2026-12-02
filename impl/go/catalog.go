@@ -710,16 +710,18 @@ type colType struct {
 	// The small fields below share Composite's word, which keeps the struct at 80 bytes. At 88 a
 	// by-value copy of a copy ends in an overlapping 16-byte move that the processor cannot forward
 	// from the store before it, and every per-value type check in a scan paid for it.
-	// DecSlot is the slot width in bytes (2, 4, or 8) when this is a TABLE COLUMN declared
-	// numeric(p,s) with p <= 18 (spec/fileformat/format.md v51, spec/design/decimal.md §6a), else 0:
-	// the column's leaf slot is the value's unscaled integer at the fixed display scale DecScale,
+	// DecSlot is the slot width in bytes (2, 4, 8, or 16) when this is a TABLE COLUMN declared
+	// numeric(p,s) with p <= 38 (spec/fileformat/format.md v51/v61, spec/design/decimal.md §6a), else
+	// 0: the column's leaf slot is the value's unscaled integer at the column scale DecScale (read at
+	// display scale max(DecScale, 0)),
 	// instead of the variable-width decimal codec. Scalar stays scalarDecimal, so it is a decimal
 	// everywhere but the leaf slot — keys, comparison, coercion, and rendering are the scalar's. Set
 	// only by storeColType for a top-level column; a decimal field, element, or range bound never
 	// carries it.
 	DecSlot uint8
-	// DecScale is the display scale a DecSlot column's slot is read at (meaningful only then).
-	DecScale uint16
+	// DecScale is the column scale (-1000..1000) a DecSlot column's slot is read at (meaningful only
+	// then).
+	DecScale int16
 	// keyAt, when nonzero, says this table column is a primary-key member whose value is recoverable
 	// from the row's storage key: its key bytes start at offset keyAt−1 (PROTOTYPE, leaf_narrow.go).
 	// Set only on a table store's column types (markKeyColumns); it is not part of the type.
@@ -779,8 +781,8 @@ func (t colType) valueType() colType {
 }
 
 // fixedDecimalWidth is the slot width of a numeric(p,s) column's fixed-width stored form, or 0 when
-// the column keeps the variable-width codec (p >= 19): 2 bytes for p <= 4, 4 for p <= 9, 8 for
-// p <= 18 (spec/fileformat/format.md "Fixed-width column slot").
+// the column keeps the variable-width codec (p >= 39): 2 bytes for p <= 4, 4 for p <= 9, 8 for
+// p <= 18, 16 for p <= 38 (spec/fileformat/format.md "Fixed-width column slot"; v61 for 16).
 func fixedDecimalWidth(precision uint16) uint8 {
 	switch {
 	case precision >= 1 && precision <= 4:
@@ -789,12 +791,14 @@ func fixedDecimalWidth(precision uint16) uint8 {
 		return 4
 	case precision >= 10 && precision <= 18:
 		return 8
+	case precision >= 19 && precision <= 38:
+		return 16
 	}
 	return 0
 }
 
 // storeColType is the resolved STORED type of a table column: resolveColType of its declared type,
-// except that a numeric(p,s) column with p <= 18 carries its fixed-width slot (DecSlot/DecScale).
+// except that a numeric(p,s) column with p <= 38 carries its fixed-width slot (DecSlot/DecScale).
 // This is the type a table's store and leaf codec hold; a type resolved for a cast, an element, or a
 // field goes through resolveColType, which never yields the fixed form.
 func storeColType(c *catColumn, types map[string]*compositeType, enums map[string]*enumType) colType {

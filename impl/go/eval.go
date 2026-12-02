@@ -1102,7 +1102,7 @@ func arrayElementTypmod(elem dataType, tm *typeMod) (typmod, error) {
 }
 
 // typeModPrecision is a type modifier's precision, 0 when it has none (an interval qualifier).
-func typeModPrecision(tm *typeMod) uint64 {
+func typeModPrecision(tm *typeMod) int64 {
 	if tm.Precision == nil {
 		return 0
 	}
@@ -1112,9 +1112,13 @@ func typeModPrecision(tm *typeMod) uint64 {
 // validateTemporalTypmod validates a timestamp(p) / timestamptz(p) / interval type modifier
 // (spec/design/timestamp.md §8, interval.md §6.1). A precision above 6 is reduced to 6, as
 // PostgreSQL does (it also warns; jed has no warning channel). A second modifier
-// (`timestamp(3, 1)`) is 42601. The parser attaches a field qualifier only to interval, and never a
-// negative precision (42601 there).
+// (`timestamp(3, 1)`) is 42601, as is a negative precision (PostgreSQL's dedicated TIMESTAMP '('
+// Iconst ')' / interval productions take no sign). The parser attaches a field qualifier only to
+// interval.
 func validateTemporalTypmod(tm *typeMod) (*temporalTypmod, error) {
+	if err := rejectNegativeTypmod(tm); err != nil {
+		return nil, err
+	}
 	if tm.Scale != nil {
 		return nil, newError(SyntaxError, "a timestamp or interval takes at most one precision")
 	}
@@ -1139,6 +1143,9 @@ func validateVarcharTypmod(tm *typeMod) (*uint32, error) {
 // validateLengthTypmod validates a length type modifier for varchar or char (kind names it in the
 // message, as PostgreSQL does): 1 <= n <= 10485760, else 22023; a second modifier is 42601.
 func validateLengthTypmod(tm *typeMod, kind string) (*uint32, error) {
+	if err := rejectNegativeTypmod(tm); err != nil {
+		return nil, err
+	}
 	if tm.Scale != nil {
 		return nil, newError(SyntaxError, kind+" takes exactly one type modifier (a length)")
 	}
@@ -1146,7 +1153,7 @@ func validateLengthTypmod(tm *typeMod, kind string) (*uint32, error) {
 	if n < 1 {
 		return nil, newError(InvalidParameterValue, "length for type "+kind+" must be at least 1")
 	}
-	if n > maxVarcharLen {
+	if n > int64(maxVarcharLen) {
 		return nil, newError(InvalidParameterValue,
 			fmt.Sprintf("length for type %s cannot exceed %d", kind, maxVarcharLen))
 	}
@@ -1154,23 +1161,33 @@ func validateLengthTypmod(tm *typeMod, kind string) (*uint32, error) {
 	return &v, nil
 }
 
-// validateDecimalTypmod validates a decimal numeric(p[,s]) type modifier: 1 <= p <= 1000,
-// 0 <= s <= p; else trap 22023 (spec/design/decimal.md §2). numeric(p) means scale 0.
+// rejectNegativeTypmod: a negative modifier is the numeric typmod's alone (grammar.md §14); on any
+// other type it is the syntax error PostgreSQL's unsigned Iconst productions raise.
+func rejectNegativeTypmod(tm *typeMod) error {
+	if (tm.Precision != nil && *tm.Precision < 0) || (tm.Scale != nil && *tm.Scale < 0) {
+		return newError(SyntaxError, `syntax error at or near "-"`)
+	}
+	return nil
+}
+
+// validateDecimalTypmod validates a decimal numeric(p[,s]) type modifier: 1 <= p <= 1000 and
+// -1000 <= s <= 1000, independently (PostgreSQL 15+); else trap 22023 with PostgreSQL's message
+// (spec/design/decimal.md §2). numeric(p) means scale 0.
 func validateDecimalTypmod(tm *typeMod) (*decimalTypmod, error) {
 	p := typeModPrecision(tm)
 	if p < 1 || p > maxPrecision {
 		return nil, newError(InvalidParameterValue,
 			fmt.Sprintf("NUMERIC precision %d must be between 1 and %d", p, maxPrecision))
 	}
-	var s uint64
+	var s int64
 	if tm.Scale != nil {
 		s = *tm.Scale
 	}
-	if s > p || s > maxScale {
+	if s < -maxPrecision || s > maxPrecision {
 		return nil, newError(InvalidParameterValue,
-			fmt.Sprintf("NUMERIC scale %d must be between 0 and precision %d", s, p))
+			fmt.Sprintf("NUMERIC scale %d must be between %d and %d", s, -maxPrecision, maxPrecision))
 	}
-	return &decimalTypmod{Precision: uint16(p), Scale: uint16(s)}, nil
+	return &decimalTypmod{Precision: uint16(p), Scale: int16(s)}, nil
 }
 
 func overflowErr(ty scalarType) error {

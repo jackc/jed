@@ -507,7 +507,7 @@ func storeComposite(v Value, typeName string, fields []colField, notNull bool, c
 // precision-check (22003) for numeric(p,s); for an unconstrained numeric column just cap-check.
 func coerceDecimal(d Decimal, typmod *decimalTypmod) (Decimal, error) {
 	if typmod != nil {
-		return d.coerceToTypmod(uint32(typmod.Precision), uint32(typmod.Scale))
+		return d.coerceToTypmod(uint32(typmod.Precision), int32(typmod.Scale))
 	}
 	return d.checkCap()
 }

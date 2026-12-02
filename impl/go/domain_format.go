@@ -114,12 +114,7 @@ func domainEntryBody(d *domainType) []byte {
 		s := d.Type.Scalar
 		out = append(out, typeCodeForScalar(s))
 		if s.IsDecimal() {
-			var p, sc uint16
-			if d.Decimal != nil {
-				p, sc = d.Decimal.Precision, d.Decimal.Scale
-			}
-			out = appendU16(out, p)
-			out = appendU16(out, sc)
+			out = appendDecimalTypmod(out, d.Decimal)
 		}
 		if s.IsTextLike() {
 			var n uint32
@@ -218,20 +213,14 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 		}
 		d.Type = scalarT(s)
 		if s.IsDecimal() {
-			p, err := readU16(buf, pos)
+			dt, valid, err := readDecimalTypmod(buf, pos)
 			if err != nil {
 				return nil, err
 			}
-			sc, err := readU16(buf, pos)
-			if err != nil {
-				return nil, err
-			}
-			if p != 0 && (p > maxPrecision || sc > p) {
+			if !valid {
 				return nil, domainCorrupt("invalid decimal typmod")
 			}
-			if p != 0 {
-				d.Decimal = &decimalTypmod{Precision: p, Scale: sc}
-			}
+			d.Decimal = dt
 		}
 		if s.IsTextLike() {
 			n, err := readU32(buf, pos)

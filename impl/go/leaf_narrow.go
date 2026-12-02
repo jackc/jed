@@ -208,12 +208,13 @@ type forCol struct {
 	col, w int
 	// dec marks a fixed-width numeric(p,s) column: its slot is the value's unscaled integer at scale.
 	dec   bool
-	scale uint16
+	scale int16
 }
 
-// forEligible reports whether a column's value body is the sign-flipped big-endian integer body (the
-// integers, the date/time instants, and a fixed-width numeric(p,s) slot), so that a range of nearby
-// values has a small difference. A column the leaf does not store (keyAt) is not.
+// forEligible reports whether a column's value body is the sign-flipped big-endian integer body of at
+// most 8 bytes (the integers, the date/time instants, and a 2-, 4- or 8-byte numeric(p,s) slot), so
+// that a range of nearby values has a small difference. The 16-byte decimal slot (format v61) is
+// always a plain region. A column the leaf does not store (keyAt) is not.
 func forEligible(ty colType) bool {
 	if ty.Composite || ty.Elem != nil || ty.RangeElem != nil || ty.keyAt != 0 {
 		return false
@@ -222,7 +223,7 @@ func forEligible(ty colType) bool {
 	case scalarInt16, scalarInt32, scalarInt64, scalarTimestamp, scalarTimestamptz, scalarDate:
 		return true
 	}
-	return ty.DecSlot != 0
+	return ty.DecSlot != 0 && ty.DecSlot != 16
 }
 
 // forSlot is the unsigned image of an eligible column's present value: its value body read as a
@@ -230,7 +231,7 @@ func forEligible(ty colType) bool {
 func forSlot(fc forCol, v Value) uint64 {
 	x := v.num
 	if fc.dec {
-		u, ok := v.decimal().unscaledInt64(uint32(fc.scale))
+		u, ok := v.decimal().unscaledInt64(int32(fc.scale))
 		if !ok {
 			panic("BUG: a decimal outside its column's typmod reached the leaf codec")
 		}

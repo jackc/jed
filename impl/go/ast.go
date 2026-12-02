@@ -866,8 +866,10 @@ const (
 // IntervalFields is its datetime_units.toml code and Precision the optional `SECOND(p)`. Only an
 // interval has no precision, so Precision is non-nil for every other type modifier.
 type typeMod struct {
-	Precision *uint64
-	Scale     *uint64
+	// Signed: a numeric typmod may carry a leading '-' (grammar.md §14); a negative value on any
+	// other type is refused at resolve (42601).
+	Precision *int64
+	Scale     *int64
 	// IntervalFields is the interval field qualifier's code (1..=13), or 0 for none.
 	IntervalFields uint8
 }

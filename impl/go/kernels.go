@@ -1712,15 +1712,15 @@ func fieldCastTarget(f compositeField) (string, *typeMod) {
 	var tm *typeMod
 	switch {
 	case f.Decimal != nil && f.Decimal.Precision > 0:
-		prec, scale := uint64(f.Decimal.Precision), uint64(f.Decimal.Scale)
+		prec, scale := int64(f.Decimal.Precision), int64(f.Decimal.Scale)
 		tm = &typeMod{Precision: &prec, Scale: &scale}
 	case f.VarcharLen != nil:
-		n := uint64(*f.VarcharLen)
+		n := int64(*f.VarcharLen)
 		tm = &typeMod{Precision: &n}
 	case f.Temporal != nil:
 		tm = &typeMod{IntervalFields: f.Temporal.Fields}
 		if f.Temporal.Precision != noTemporalPrecision {
-			p := uint64(f.Temporal.Precision)
+			p := int64(f.Temporal.Precision)
 			tm.Precision = &p
 		}
 	}
@@ -1993,7 +1993,7 @@ func coerceStringLiteral(s string, target scalarType, tm typmod, iz *inputZone) 
 			return nil, resolvedType{}, err
 		}
 		if decTypmod != nil {
-			d, err = d.coerceToTypmod(uint32(decTypmod.Precision), uint32(decTypmod.Scale))
+			d, err = d.coerceToTypmod(uint32(decTypmod.Precision), int32(decTypmod.Scale))
 		} else {
 			d, err = d.checkCap()
 		}

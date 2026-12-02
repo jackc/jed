@@ -81,10 +81,10 @@ const scalarNone scalarType = 0xFF
 
 // DecimalTypmod is a decimal column's numeric(precision, scale) type modifier. Precision >= 1;
 // an unconstrained numeric column carries no typmod (spec/design/decimal.md §2). Validated at
-// resolve (1 <= precision <= 1000, 0 <= scale <= precision; else 22023).
+// resolve (1 <= precision <= 1000, -1000 <= scale <= 1000 independently — PostgreSQL 15+; else 22023).
 type decimalTypmod struct {
 	Precision uint16
-	Scale     uint16
+	Scale     int16
 }
 
 // BtreeOpclass is the PostgreSQL name of the type's default B-tree operator class (btree_opclass in

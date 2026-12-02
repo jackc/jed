@@ -749,9 +749,14 @@ func compactLeafTableDB(t *testing.T) *Session {
 
 // goldenPageSizeOf is a plaintext golden's page size: goldenPageSize but for multiway_split.jed, whose
 // edited leaves must hold 32 values stored whole beside enough rows (spec/fileformat/verify.rb).
+// decimal_wide_table.jed's 16-byte slots and 39-digit decimals make rows wider than a 256-byte page
+// admits.
 func goldenPageSizeOf(name string) uint32 {
-	if name == "multiway_split.jed" {
+	switch name {
+	case "multiway_split.jed":
 		return 512
+	case "decimal_wide_table.jed":
+		return 1024
 	}
 	return goldenPageSize
 }
@@ -1142,6 +1147,30 @@ func domainTableDB(t *testing.T) *Session {
 	return db
 }
 
+// decimalWideTableDB: v61 wide and signed-scale numeric(p,s) (spec/fileformat/verify.rb
+// DECIMAL_WIDE_TABLE): 16-byte slots at ±(10^38 − 1) and the 2^63/2^64 edges, negative and
+// above-precision scales in slots, a variable-width numeric(39,2), and signed-scale typmods on a
+// composite field, an array element and a domain. Integer literals past i64 are written as decimals.
+func decimalWideTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSizeOf("decimal_wide_table.jed"), goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])")
+	run(t, db, "CREATE DOMAIN dw AS numeric(20,-1)")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, a numeric(38,0), b numeric(38,10), d numeric(25,-3), "+
+		"h numeric(3,-2), f numeric(2,5), v numeric(39,2))")
+	run(t, db, "CREATE TABLE u (id i32 PRIMARY KEY, x c, g dw)")
+	n38 := strings.Repeat("9", 38)
+	b := strings.Repeat("9", 28) + "." + strings.Repeat("9", 10)
+	d := strings.Repeat("9", 25) + "000.0"
+	v := strings.Repeat("9", 37) + ".99"
+	run(t, db, "INSERT INTO t VALUES (1, "+n38+".0, "+b+", "+d+", 99900, 0.00099, "+v+"), "+
+		"(2, -"+n38+".0, -"+b+", -"+d+", -99900, -0.00099, -"+v+"), (3, 0, 0, 0, 0, 0, 0), "+
+		"(4, 1, 0.0000000001, 1000, 100, 0.00001, 0.01), (5, NULL, NULL, NULL, NULL, NULL, NULL), "+
+		"(6, 18446744073709551616.0, -9223372036854775808.5, -18446744073709551615000.0, -100, -0.00001, 1.5), "+
+		"(7, -9223372036854775809.0, 18446744073709551615.0000000001, 9223372036854775807000.0, NULL, 0, NULL)")
+	run(t, db, "INSERT INTO u VALUES (1, ROW(12345, ARRAY[12345, NULL]), 123456789012345678904.0), (2, NULL, NULL)")
+	return db
+}
+
 // arrayTypmodTableDB exercises array element typmods (format v59, spec/design/array.md §13): every
 // element descriptor carries its scalar's typmod slot — on array columns, a composite's array field,
 // and a domain's array base; a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
@@ -1398,6 +1427,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"bool_pk_table.jed", boolPKTableDB},
 		{"decimal_table.jed", decimalTableDB},
 		{"decimal_fixed_table.jed", decimalFixedTableDB},
+		{"decimal_wide_table.jed", decimalWideTableDB},
 		{"compact_leaf_table.jed", compactLeafTableDB},
 		{"multiway_split.jed", multiwaySplitDB},
 		{"bytea_table.jed", byteaTableDB},
@@ -1506,6 +1536,8 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"bool_pk_table.jed", boolPKTableDB, "t"},
 		{"decimal_table.jed", decimalTableDB, "t"},
 		{"decimal_fixed_table.jed", decimalFixedTableDB, "t"},
+		{"decimal_wide_table.jed", decimalWideTableDB, "t"},
+		{"decimal_wide_table.jed", decimalWideTableDB, "u"},
 		{"bytea_table.jed", byteaTableDB, "t"},
 		{"text_pk_table.jed", textPKTableDB, "t"},
 		{"bytea_pk_table.jed", byteaPKTableDB, "t"},
@@ -2319,7 +2351,7 @@ func patchedArrayTypmodImage(t *testing.T, pattern, replacement []byte) []byte {
 }
 
 // An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
-// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+// decimal precision above 1000 or an i16 scale outside ±1000 (v61), a timestamp precision above 6, an
 // unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
 // composite's array field.
 func TestArrayElementTypmodCorruptionIsRejected(t *testing.T) {
@@ -2330,14 +2362,15 @@ func TestArrayElementTypmodCorruptionIsRejected(t *testing.T) {
 		what                 string
 	}{
 		{n, []byte("\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02"), "a decimal element precision above 1000"},
-		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\x00\x06"), "a decimal element scale above its precision"},
+		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\x03\xe9"), "a decimal element scale above 1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\xfc\x17"), "a decimal element scale below -1000"},
 		// Column `ts timestamp(2)[]`: element code 9, precision.
 		{[]byte("\x00\x02ts\x0f\x00\x09\x02"), []byte("\x00\x02ts\x0f\x00\x09\x07"), "a timestamp element precision above 6"},
 		// Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
 		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x0e\x01"), "an unknown interval element qualifier"},
 		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x01\x01"), "an interval element precision without SECOND"},
 		// Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
-		{[]byte("\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00"), []byte("\x00\x02xs\x0f\x06\x00\x04\x00\x05\x00"), "a composite array field's element scale above its precision"},
+		{[]byte("\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00"), []byte("\x00\x02xs\x0f\x06\x00\x04\xfc\x17\x00"), "a composite array field's element scale below -1000"},
 	}
 	for _, c := range cases {
 		_, err := loadEngine(patchedArrayTypmodImage(t, c.pattern, c.replacement), goldenEnv())

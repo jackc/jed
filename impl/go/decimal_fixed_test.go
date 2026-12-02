@@ -14,7 +14,7 @@ import (
 
 // A numeric(p,s) column's stored class follows its precision; every other decimal stays variable.
 func TestFixedDecimalColumnClass(t *testing.T) {
-	col := func(p, s uint16) *catColumn {
+	col := func(p uint16, s int16) *catColumn {
 		c := &catColumn{Name: "c", Type: scalarT(scalarDecimal)}
 		if p != 0 {
 			c.Decimal = &decimalTypmod{Precision: p, Scale: s}
@@ -22,10 +22,23 @@ func TestFixedDecimalColumnClass(t *testing.T) {
 		return c
 	}
 	for _, tc := range []struct {
-		p, s  uint16
+		p     uint16
+		s     int16
 		width int
 	}{
-		{0, 0, 0}, {1, 0, 2}, {4, 4, 2}, {5, 0, 4}, {9, 3, 4}, {10, 2, 8}, {18, 18, 8}, {19, 2, 0}, {1000, 0, 0},
+		{0, 0, 0},
+		{1, 0, 2},
+		{4, 4, 2},
+		{5, 0, 4},
+		{9, 3, 4},
+		{10, 2, 8},
+		{18, 18, 8},
+		{19, 2, 16},
+		{38, -10, 16},
+		{3, -2, 2},
+		{2, 5, 2},
+		{39, 2, 0},
+		{1000, 0, 0},
 	} {
 		ct := storeColType(col(tc.p, tc.s), nil, nil)
 		w, fixed := fixedValueWidth(ct)
@@ -66,7 +79,7 @@ func TestFixedDecimalColumnClass(t *testing.T) {
 func TestFixedDecimalSlotCodec(t *testing.T) {
 	for _, tc := range []struct {
 		width uint8
-		scale uint16
+		scale int16
 		in    string
 		slot  []byte
 		out   string
@@ -79,9 +92,29 @@ func TestFixedDecimalSlotCodec(t *testing.T) {
 		{4, 3, "999999.999", []byte{0xBB, 0x9A, 0xC9, 0xFF}, "999999.999"},
 		{8, 6, "-1.5", []byte{0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xE9, 0x1C, 0xA0}, "-1.500000"},
 		{8, 0, "999999999999999999", []byte{0x8D, 0xE0, 0xB6, 0xB3, 0xA7, 0x63, 0xFF, 0xFF}, "999999999999999999"},
+		// v61: a negative scale's slot holds value × 10^s, read back at display scale 0; a scale above
+		// the precision is an ordinary slot.
+		{2, -2, "12300", []byte{0x80, 0x7B}, "12300"},
+		{2, -2, "-100", []byte{0x7F, 0xFF}, "-100"},
+		{2, 5, "-0.00012", []byte{0x7F, 0xF4}, "-0.00012"},
+		{8, -3, "9223372036854775807000", []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, "9223372036854775807000"},
+		// v61: the 16-byte slot is the 128-bit integer body.
+		{16, 0, "0", []byte{0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, "0"},
+		{16, 0, "-1", []byte{0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, "-1"},
+		{16, 0, "18446744073709551616", []byte{0x80, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}, "18446744073709551616"},
+		{16, 2, "999999999999999999999999999999999999", nil, "999999999999999999999999999999999999.00"},
+		{
+			16, 10, "-9999999999999999999999999999.9999999999",
+			[]byte{0x34, 0xC4, 0xB3, 0x57, 0xA5, 0x79, 0x3B, 0x85, 0xF6, 0x75, 0xDD, 0xC0, 0x00, 0x00, 0x00, 0x01},
+			"-9999999999999999999999999999.9999999999",
+		},
+		{16, -3, "-9999999999999999999999999000", nil, "-9999999999999999999999999000"},
 	} {
 		ct := colType{Scalar: scalarDecimal, DecSlot: tc.width, DecScale: tc.scale}
 		enc := encodeValue(ct, DecimalValue(dec(tc.in)))
+		if tc.slot == nil {
+			tc.slot = enc[1:] // the round trip alone is checked; the bytes are the golden's
+		}
 		if enc[0] != 0x00 || !bytes.Equal(enc[1:], tc.slot) {
 			t.Fatalf("%s at numeric slot %d/%d: encoded % x, want 00 % x", tc.in, tc.width, tc.scale, enc, tc.slot)
 		}
@@ -117,13 +150,15 @@ func TestFixedDecimalSlotCodec(t *testing.T) {
 func TestFixedDecimalRejectsUncoercedValues(t *testing.T) {
 	for _, tc := range []struct {
 		in    string
-		scale uint32
+		scale int32
 	}{
 		{"1.234", 2},                             // more fractional digits than the scale
 		{"9223372036854775808", 0},               // one past MaxInt64
 		{"-9223372036854775809", 0},              // one past MinInt64
 		{"922337203685477580.8", 2},              // overflows only once scaled up
 		{"1" + "000000000000000000000000000", 0}, // four limbs
+		{"12345", -2},                            // not a multiple of 10^2
+		{"1.0", -1},                              // a negative scale reads a scale-0 integer
 	} {
 		if u, ok := dec(tc.in).unscaledInt64(tc.scale); ok {
 			t.Fatalf("%s at scale %d: accepted as %d", tc.in, tc.scale, u)

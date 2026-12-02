@@ -566,7 +566,7 @@ func floatToDecimal(f float64, typmod *decimalTypmod) (Value, error) {
 	d := exactDecimalFromFloat64(f)
 	if typmod != nil {
 		var err error
-		d, err = d.coerceToTypmod(uint32(typmod.Precision), uint32(typmod.Scale))
+		d, err = d.coerceToTypmod(uint32(typmod.Precision), int32(typmod.Scale))
 		if err != nil {
 			return Value{}, err
 		}
