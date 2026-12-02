@@ -249,7 +249,7 @@ divergence is deliberate and visible.
   classes) tips it further toward native over time.
 
 None of these is final; each is a per-use-case call recorded when the core is actually
-scheduled (TODO.md Phase 9). The two pivots can disagree — e.g. Swift with hot per-row host
+scheduled. The two pivots can disagree — e.g. Swift with hot per-row host
 functions *and* heavy intra-query parallelism is genuinely torn — so resolve them against the
 specific workload, not in the abstract.
 
@@ -353,7 +353,7 @@ buy with the parallel-porting tax. The economics invert:
   reach core "pass" while subtly wrong in an uncovered area, and you have stopped looking for
   divergence (the differential set catches bugs only *because* three cores run every slice as
   it is written). Mitigation that turns the risk into an asset — run the new core through
-  **generative / differential testing against Rust/Go/TS** (the Phase 8 oracle work, TODO.md),
+  **generative / differential testing against Rust/Go/TS** (the oracle work in TODO.md),
   not just the static `.test` files: generated queries where all four must agree flush out both
   core bugs *and* corpus gaps, so a late core still contributes hardening.
 - **Wraps ship anytime; only native reach cores wait.** A wrapped core inherits behavior,
@@ -485,7 +485,7 @@ The live question is now **goal 2 — language reach**, governed by §2, not §1
 1. **Do not add another core *for the spec*.** A fourth differential core has low marginal
    divergence yield (§3's axes are taken). New languages are now justified by **best
    experience for their users**, not by spec-hardening.
-2. **Java / C# / Swift are reach decisions** (TODO.md Phase 9): native or wrapped per the §2
+2. **Java / C# / Swift are reach decisions** ([TODO.md](../../TODO.md), *More languages*): native or wrapped per the §2
    rule, with **two pivots** — host-function hotness (§2.1) and parallelism (§2.2). Current
    leanings in §2.3 — C# native, Swift wrap, Java conflicted (tilting native on parallelism).
 3. **When to build a native reach core — sequential, on contract maturity (§4.2), not in
@@ -499,7 +499,7 @@ The live question is now **goal 2 — language reach**, governed by §2, not §1
    ecosystem is wanted; decide Node separately under §5.2. The native TS core already covers the JS
    *conformance* voice. The
    **Ruby gem** has begun on this path — slice 1 (the gem + the C-ABI/`fiddle` FFI seam over the
-   safe Rust core) is built; see [ruby.md](ruby.md) and TODO.md Phase 9.
+   safe Rust core) is built; see [ruby.md](ruby.md) and TODO.md.
 5. **Browser build** remains the §5 split: native-TS-for-conformance *and*
    Rust-WASM-for-shipping.
 

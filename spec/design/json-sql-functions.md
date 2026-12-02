@@ -12,10 +12,8 @@
 > (CLAUDE.md §1), pinned against the live `postgres:18` oracle. Catalog rows are data in
 > [../functions/catalog.toml](../functions/catalog.toml).
 
-> **Status: SPEC-FIRST (design ratified, implementation pending).** Implemented by the
-> B-series (builders/processing/SRFs/aggregates) and S-series (SQL/JSON standard syntax)
-> slices (§5), after the `jsonb` foundation ([json.md §12](json.md)) and the `jsonpath`
-> type ([jsonpath.md §9](jsonpath.md)).
+> **Status: landed in all three cores** — every B-series and S-series slice of §7. What remains
+> deferred is `0A000` and ledgered where it is described (§5).
 
 ---
 
@@ -566,7 +564,7 @@ After the `jsonb` foundation ([json.md §12](json.md)) and `jsonpath` ([jsonpath
 - **B4** — aggregates (§4) — depends on B1's duplicate-key kernel (§6.2). Capability
   `func.json_agg`.
 - **S1** — `IS JSON` + `JSON()` / `JSON_SCALAR` / `JSON_SERIALIZE` + the duplicate-key kernel
-  (§5, §6.2). Grammar + simple kernels; no path needed beyond parsing. Capability `func.json_sql`.
+  (§5, §6.2). Grammar + simple kernels; no path needed beyond parsing. Capabilities `expr.is_json` and `func.json_ctor`.
 - **S2** — `JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY` with constant `ON ERROR`/`ON EMPTY`/
   `WRAPPER`/`QUOTES` (§5.2). Depends on P1 ([jsonpath.md](jsonpath.md)).
 - **S3** ✅ — `ON ERROR / ON EMPTY DEFAULT expr` (§5.3). Capability `expr.json_behavior_default`.

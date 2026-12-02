@@ -1910,7 +1910,7 @@ distributed across engines.
 
 v1 began with six benchmarks (point lookup, secondary-index lookup, full-scan aggregate,
 ORDER BY + LIMIT, insert+rollback throughput, durable single-row commits) over two
-datasets (10k / 1M rows). Known gaps, tracked in TODO.md Phase 8:
+datasets (10k / 1M rows). Known gaps (TODO.md, *Benchmark backfill*):
 
 - ✅ a join benchmark — the scratch-built join lanes (`hash_join_equijoin`, `join_inl_topn`, the
   `join_nway_*` family) and `index_nested_loop_join` over `large`;

@@ -7,7 +7,7 @@
 > **exclusion constraint**. This doc is the contract all three cores implement in lockstep
 > (CLAUDE.md §2). Its payoff is `EXCLUDE` constraints (§7); its first opclass is `range_ops`
 > (§5, the [ranges.md §10](ranges.md) deferred follow-on, finally built). The slice ladder
-> (GX0–GX3) is §12; the live backlog is [TODO.md](../../TODO.md) Phase 4.
+> (GX0–GX3) is §12; open follow-ons are in [TODO.md](../../TODO.md).
 >
 > **GX0 (this slice) is spec-only.** It authors this doc, fixes the **determinism decision**
 > (§3 — the load-bearing call, a §8 pre-coding hotspot), defines the **opclass seam** (§2),

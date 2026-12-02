@@ -468,7 +468,7 @@ jed_source_free(*Source)
     Left as String for now (no single obvious native target, unlike decimal/date/time).
   - **Distributable packaging** — a `gem install`-able native gem via **`rb-sys` + precompiled
     platform gems** (or `magnus` for richer Rust ergonomics), replacing the in-repo
-    `mise run ruby:build` step. The TODO Phase 9 entry names this as the packaging approach.
+    `mise run ruby:build` step. The TODO.md Ruby gem entry names this as the packaging approach.
   - **A Ruby conformance runner** — optional, to demonstrate (not establish) the inherited
     corpus pass directly through the gem.
 

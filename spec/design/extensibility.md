@@ -33,7 +33,7 @@
 > (§10), the *general* graded missing-on-reopen verdict (§11, its index-only form landed with step 4),
 > and the host-extension conformance harness (§12). The doc defines
 > the target shape, ties it to the existing determinism/cost/conformance contracts, and records the
-> open forks (§13) for the maintainer. It is the Phase 9 design referenced by [TODO.md](../../TODO.md).
+> open forks (§13) for the maintainer. Its open steps are tracked in [TODO.md](../../TODO.md) (*Host extensions*).
 > When a section is ratified, make the downstream edits in §15 in the same change.
 >
 > **This revision (2026-07-17) reconciles the doc against current reality and an adversarial design
@@ -486,7 +486,7 @@ types climb the **§3 capability ladder** (Storable → Equatable → Ordered �
 which is the **exact staging jed used for its own types** — jed shipped each non-integer type
 storable-first and rejected key use with `0A000` until the order-preserving encoding was ready
 (uuid was the first non-integer `PRIMARY KEY`; text/bytea/decimal/interval later joined —
-[TODO.md](../../TODO.md) Phase 3, [encoding.md](encoding.md)). The on-disk shape:
+[encoding.md](encoding.md)). The on-disk shape:
 
 | Ladder reached | On-disk | Keys/index | Difficulty |
 |---|---|---|---|
@@ -1150,7 +1150,7 @@ When a section here is ratified, update **in the same change** (mirrors [determi
 - **[CLAUDE.md](../../CLAUDE.md)** — §2 (the §2.1 host-function pivot already anticipates this), §8
   (host extensions as a host-owned divergence surface), §13 (host code metered-or-`max_cost = 0`, and
   cost-is-not-a-sandbox). Add a pointer to this doc.
-- **[TODO.md](../../TODO.md)** — the Phase 9 items point here; add the §14 slices (composite-as-key,
+- **[TODO.md](../../TODO.md)** — the host-extension items point here; add the §14 slices (composite-as-key,
   the host-function injection seam, resolved-dependency index persistence, host scalar types tiered
   per §4.3, host opclasses).
 - **[api.md](api.md)** — the `Environment` open/create option carrying host functions (§7, §10/§12), the **`component_id` /

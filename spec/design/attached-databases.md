@@ -24,7 +24,7 @@
 > (reframe temp) resolved at the resolution-funnel level — see §6/§13. Slice 2 (host-API *file* attach +
 > cross-file read + single-durable write) is the first with real cross-file durability: a file attachment
 > commits durably through its own pager, and a tx may write at most one file-backed database (0A000
-> otherwise) until multi-file atomic write (Slice 3) lands.**
+> otherwise). Multi-file atomic write (Slice 3) is designed here but not planned.**
 > This doc fixed the model and the decisions before any code, spec-first (CLAUDE.md §11). The two
 > decisions that were open at first draft are settled (maintainer, 2026-07-03): **attach is host-API
 > only — no SQL attach in any form** (§4), and the **`SHARED TEMP` surface is retired** in favor of a

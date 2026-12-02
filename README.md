@@ -101,10 +101,10 @@ devcontainer, the per-checkout PostgreSQL oracle, and the command set (`mise run
 
 ## Design & internals
 
-- **[CLAUDE.md](CLAUDE.md)** — the Project Design Brief: the standing, load-bearing record
-  of every architectural decision.
 - **[spec/](spec/)** — the **canonical** language-neutral specification and conformance
   corpus. This, not any implementation, is the source of truth (CLAUDE.md §2).
+  [spec/design/README.md](spec/design/README.md) indexes the design docs.
+- **[CLAUDE.md](CLAUDE.md)** — the standing project commitments and working rules.
 - **[TODO.md](TODO.md)** — the forward-work backlog.
 
 ```
@@ -116,9 +116,9 @@ impl/        native cores, one per language, each a downstream consumer of spec/
 web/         the website: static docs + the live in-browser playground
 ```
 
-All three cores agree byte-for-byte (CLAUDE.md §8): the on-disk format round-trip is
-`rust == go == ts == ruby`, and every query result, value, type, error, and execution cost is
-identical across cores. The TS core is native (not a Rust→WASM wrapper) precisely to stress
+All three cores agree byte-for-byte (CLAUDE.md §8): they write identical files, which a
+Ruby reference reader also checks, and every query result, value, type, error, and execution
+cost is identical across cores. The TS core is native (not a Rust→WASM wrapper) precisely to stress
 the spec on dimensions the systems cores hide — exact i64 (`bigint`), UTF-8 names, big-endian
 bytes.
 

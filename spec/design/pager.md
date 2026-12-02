@@ -8,7 +8,7 @@
 > here changes, update [CLAUDE.md](../../CLAUDE.md) §9 and [storage.md](storage.md) §6 in
 > the same edit.
 
-This is the **Phase 6 "Buffer pool / demand paging"** item (TODO.md). It depends on the
+The buffer pool depends on the
 page-backed B-tree + incremental commit (P6.1) and the free-list (P6.2), both landed, and
 on the *logical* `page_read` cost unit (P6.3), which was designed precisely so a cache
 cannot perturb the deterministic cost (§ "Cost" below).

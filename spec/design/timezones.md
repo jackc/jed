@@ -27,15 +27,8 @@
 > contract [cost.md](cost.md); the byte formats this doc's data uses are pinned in
 > [../tz/README.md](../tz/README.md). The grammar of the consumer is [grammar.md §49](grammar.md).
 >
-> **Status: design decided, awaiting review before implementation; nothing built.** Three foundational
-> choices have been made (and supersede the earlier *vendor-into-each-core* proposal this doc used to
-> carry): (1) tz data is **host-loaded**, not compiled into the binary, mirroring collation's Slice-3
-> pivot ([collation.md §2/§9](collation.md)); (2) the delivery vehicle is a **new `JTZ` bundle wrapping
-> standard TZif**, parallel to `JUCD` ([../collation/README.md §5](../collation/README.md)); (3) the
-> first slice ships the **data plumbing + the single `AT TIME ZONE` consumer** to exercise it, not the
-> full conversion surface (§9 lists the deferred remainder). This doc is the contract all three cores
-> will implement in lockstep (CLAUDE.md §2) once the slice is approved; the byte-format details are
-> [../tz/README.md](../tz/README.md). Open decisions are §14.
+> **Status: built in all three cores** (§14). Time-zone data is host-loaded as a `JTZ` bundle wrapping
+> standard TZif ([../tz/README.md](../tz/README.md)), never compiled into the binary or read from the OS.
 
 ---
 
@@ -697,11 +690,11 @@ The build-time half (compiled out of the production engine, the [collation.md §
 pattern), Rust-only like `build_collation_bundle.rs` / `gen_collation_vectors.rs` (the other cores only
 *load* the bundle and *run* the reader):
 
-- **The builder tool** — `impl/rust/src/bin/build_timezone_bundle.rs` (proposed): reads a directory of
+- **The builder tool** — `impl/rust/src/bin/build_timezone_bundle.rs`: reads a directory of
   committed TZif blobs + a links list and packs them into a `JTZ` bundle (presets for a curated
   starter set vs. the full IANA set, §13/§14 — the collation tier/preset analogue). It does **not** run
   `zic`; the TZif bytes are committed source (§13).
-- **The vector generator** — `impl/rust/src/bin/gen_timezone_vectors.rs` (proposed): emits the
+- **The vector generator** — `impl/rust/src/bin/gen_timezone_vectors.rs`: emits the
   `(zone, instant) → (offset, abbrev, dst)` reader vectors and the bundle round-trip vectors, which Go
   and TS cross-confirm.
 

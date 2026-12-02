@@ -55,8 +55,7 @@ are two tools for one job, designed together, sharing one per-value disposition 
 
 This subsystem lifts both ceilings and unblocks several deferred items that depend on
 over-page values: raising `decimal`'s 1000-digit cap ([types.md §12](types.md), gated
-explicitly on "overflow pages / TOAST"), and the headline `json`/`jsonb` and `array` types
-(TODO.md Phase 3).
+explicitly on "overflow pages / TOAST"), and the headline `json`/`jsonb` and `array` types.
 
 ---
 

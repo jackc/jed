@@ -177,7 +177,7 @@ It is filled in by owner class:
 | Q1 | **Rows** — row buffers of statement execution and engine result collectors | implemented |
 | Q2 | **Operator state** — hash-join tables, group/distinct/dedup sets and keys, aggregate accumulators (`json_agg`/`jsonb_agg` and the other JSON aggregates, ordered-set and hypothetical buffers), sort buffers and top-k heaps, window partition state, columnar lanes, spill spools' resident buffers, recursive-CTE dedup sets, and the transient state of §6.8 (collation decorations, window operand caches, merge-heap heads) | implemented (§6) |
 | Q3 | **Pending writes** — the stored bytes a transaction stages, surviving statement boundaries and released at commit/rollback | implemented (§7) |
-| Q4 | **Storage** — database-owned: committed in-memory storage under `max_storage_bytes`; page caches stay under `cache_bytes`, evict-only | Q4a implemented (§8) |
+| Q4 | **Storage** — database-owned: committed in-memory storage under `max_storage_bytes`; page caches stay under `cache_bytes`, evict-only | Q4a and Q4c implemented (§8) |
 
 Q2 operators that can spill charge only their resident portion and release it as
 they spill — when their residency exceeds `work_mem`, and also when the account

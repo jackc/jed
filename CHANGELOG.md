@@ -10,8 +10,32 @@ All notable changes to jed are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading
+
+- **The on-disk format moves from 54 to 56.** There is no automatic migration; see the v0.3.0
+  upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
+  copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
+  in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
+  and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)).
+
+### Added
+
+- **Stored generated columns:** `GENERATED ALWAYS AS (expr) STORED`
+  ([generated-columns.md](spec/design/generated-columns.md)).
+- `generate_series(numeric, numeric[, numeric])`.
+- Typed literals with a type modifier, such as `INTERVAL(2) '1.2345'`.
+
 ### Changed
 
+- **Plan-time constant folding.** Constant subexpressions are evaluated once while planning and
+  charge no cost; folded constants can also bound an index scan ([planner.md §3.7](spec/design/planner.md)).
+- **Uncorrelated subqueries run at most once, on first use**, in every clause of a query (inside a
+  derived-table, view or CTE body they still run with the body). One that no row reaches no longer
+  raises an error or charges cost, as in PostgreSQL.
+- **Strict function calls evaluate every argument** before a NULL argument yields NULL, as in
+  PostgreSQL: `n || (1 / z)::text` with `n` NULL and `z` zero now raises `22012`.
+- **Range estimates interpolate within histogram buckets** for integer, decimal, date and timestamp
+  columns, so plans over analyzed tables may change ([statistics.md §6.2](spec/design/statistics.md)).
 - **Go API (breaking).** The Go package follows Go conventions ([api.md §11.8](spec/design/api.md)):
   - `Open(path, OpenOptions)` replaces `OpenDatabase` and `OpenDatabaseWithOptions`;
     `Create` and `Deserialize` replace `CreateDatabase` and `DeserializeDatabase`.
@@ -32,6 +56,15 @@ All notable changes to jed are documented here. The format follows
   reach a `max_cost` ceiling sooner. The planner now prefers a full scan unless an index admits a
   small share of the table: before this change it chose a secondary-index range up to about 50%
   selectivity, 2–20× slower than the full scan.
+
+### Security
+
+- **The encryption-at-rest review is complete** ([encryption.md §9](spec/design/encryption.md)). It
+  found no flaw in page confidentiality or tamper detection, and fixed four things in every core:
+  an owner uses the key block it holds, never the bytes at rest, for backups and client reads; the
+  seeded test entropy source is unreachable from the embedding APIs; a rewrite's temp file is
+  created exclusively with the database's permissions; and a page-service owner refuses a client
+  commit naming the other file variant (`08P01`).
 
 ## [0.3.0] — 2026-11-14
 

@@ -7,13 +7,10 @@
 > spill files use is [storage.md](storage.md) §2. When a decision here changes, update
 > [CLAUDE.md](../../CLAUDE.md) §9 and [storage.md](storage.md) §6 in the same edit.
 
-This is the **Phase 6 "Streaming + spill-to-disk operators"** item (TODO.md). It depends on
-the paged storage / bounded buffer pool ([pager.md](pager.md), P6.4): the pool already bounds
-the *storage* residency (a table's pages are a cache, not the whole file), but the **executor**
-still copies every scanned row into an in-memory `Vec`/slice and sorts/dedups/aggregates it
-there — a second, unbounded materialization in the executor's heap, above the storage seam,
-exactly the "operator that requires its whole input in RAM" the §1 binding rule forbids. This
-item removes that materialization for the blocking operators, one operator at a time.
+**Status: built in all three cores** for every blocking operator (§8). The buffer pool
+([pager.md](pager.md)) bounds *storage* residency; this doc bounds the *executor's*. Without it a
+sort, dedup, aggregate or hash join copies every scanned row into the heap — the "operator that
+requires its whole input in RAM" CLAUDE.md §9 forbids.
 
 ## 1. What this slice changes, and why
 
@@ -288,7 +285,7 @@ heaps, accumulator collections — is charged by the same account (slice Q2,
 [memory.md](memory.md) §6): each structure charges its resident elements and releases them
 as it spills, so a spilling operator's charge stays within `work_mem` plus one element.
 Rows a materialized relation hands to a spool leave the row account and enter the spool's
-charge. Pending writes (slice Q3) remain outside the account.
+charge. Pending writes (slice Q3) are charged to the same account ([memory.md](memory.md) §7).
 
 A later refinement, also not foreclosed: routing the spill files through a host **storage seam**
 abstraction (storage.md §2) so the browser/OPFS host spills too, rather than the direct stdlib

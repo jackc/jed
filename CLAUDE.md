@@ -6,8 +6,8 @@ PostgreSQL's behavior, and a strict static type system.
 This file holds instructions for working here and the few commitments every change must respect.
 Design decisions live in the spec: **[spec/design/README.md](spec/design/README.md)** indexes every
 subsystem doc, and [TODO.md](TODO.md) is the roadmap. Do not restate a design decision here — link
-to its doc. When a commitment below changes, update this file in the same change. Section numbers
-are cited across the repo (`CLAUDE.md §8`), so keep them stable.
+to its doc. [AGENTS.md](AGENTS.md) mirrors this file: when a commitment below changes, update both
+in the same change. Section numbers are cited across the repo (`CLAUDE.md §8`), so keep them stable.
 
 ---
 

@@ -43,9 +43,8 @@ Once un-fused, **autocommit is just the PostgreSQL default** (§4): each stateme
 transaction that commits on success / rolls back on error, unless inside an explicit
 `BEGIN … COMMIT`. This is what hosts expect (SQLite, MySQL, PG all autocommit by default) and
 what CLAUDE.md §1 selects (the prior "no autocommit" was an undocumented divergence with no
-overriding reason). The remaining job of this slice is to make the pending set **first-class,
-rollback-able, and snapshot-isolated** — the three properties the always-mutate-live model
-lacked.
+overriding reason). This model makes the pending set **first-class, rollback-able, and
+snapshot-isolated** — the three properties the earlier always-mutate-live model lacked.
 
 ## 2. The model: immutable snapshots + a working root
 
@@ -213,8 +212,8 @@ that replaces it for *pages* is Phase 6, and it leans on the §8 watermark.
 ## 4. Modes, control surface, and access modes
 
 > The grammar ([../grammar/grammar.ebnf](../grammar/grammar.ebnf), [grammar.md](grammar.md)),
-> the parsers, and the conformance corpus for the SQL statements **landed in the P5.2 sub-slice**
-> ([TODO.md](../../TODO.md) Phase 5), spec-first as always. This section fixes their semantics;
+> the parsers, and the conformance corpus for the SQL statements **landed in the P5.2 sub-slice**,
+> spec-first as always. This section fixes their semantics;
 > the host-API equivalents are in [api.md](api.md).
 
 ### 4.1 Autocommit (the default)

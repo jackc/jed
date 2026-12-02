@@ -771,6 +771,24 @@ were not compared). The disk-mode corpus was not reached.
   counts that.
 - Everything open in §10 and §10.1 still applies.
 
+### 10.3 Table scope (measured 2026-11-14)
+
+The scope of a symbol table is one leaf, a group of neighbouring leaves (a small table the leaves
+reference, most naturally held by their lowest interior node; never a group of pages a read must
+fetch whole), or the column. On a generated, stationary 145 MB database (`TestSuperBlockExperiment`,
+`impl/go/zz_superblock_test.go`), the saving as a share of all leaf bytes, with a symbol table plus
+dictionary of each scope, was:
+
+| scope | one leaf | 8 leaves | 64 leaves | the column |
+|---|---|---|---|---|
+| saving | 17.0% | 28.7% | 31.8% | 35.5% |
+
+With a symbol table alone, 8 leaves reach about 90% of the column's gain and 64 leaves about 99%. A
+wider scope helps only text and `jsonb`: with v52's encodings a 64 KiB page file is 1.6% larger than
+the 8 KiB one. Still open: column scope against group scope on data that drifts (a column table saved
+nothing there until the per-leaf fallback of §10.2; a group table adapts locally but has no rule yet
+for splits and merges, and no engine found does it), and table generations for a column table.
+
 ## 11. Step 9: typed integer arrays (prototyped)
 
 A column of `i16[]`, `i32[]` or `i64[]` may be written as counts and bit-packed offsets.

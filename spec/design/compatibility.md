@@ -355,7 +355,9 @@ code."
 
 ## 12. Status & open decisions
 
-**Status: design only.** Nothing here is built; the live policy is clean-break exact-version
+**Status: mostly design.** Two instances are built — the collation version-skew verdict and the
+reopen check of host functions behind persisted indexes ([extensibility.md](extensibility.md) §8.1).
+The general manifest is not, and the file policy is otherwise clean-break exact-version
 ([../fileformat/format.md](../fileformat/format.md)). This doc is adopted incrementally as the
 triggering features land.
 

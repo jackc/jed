@@ -357,7 +357,7 @@ transactions.md §1). The commit boundary and durability are **decoupled** (tran
   default `synchronous=on`.
 
 The `Transaction` surface + SQL `BEGIN`/`COMMIT`/`ROLLBACK` (with `READ ONLY`/`READ WRITE` and
-failed-block poisoning) **landed in Phase 5** ([../../TODO.md](../../TODO.md)); their semantics
+failed-block poisoning) have landed; their semantics
 are fixed in transactions.md so this doc stays the shape-of-the-API record.
 
 ### 2.3 Close
@@ -652,7 +652,7 @@ names pointing at the old inode. A rewrite that keeps the page size is the only 
 A host may check one database's storage on a live handle — page verification, tree shape, space
 accounting, index ↔ table agreement, and optionally constraints — and get structured findings back,
 SQLite's `PRAGMA integrity_check`. The call, its options, its report, and the cross-core finding
-contract are in [integrity-check.md](integrity-check.md) (designed, not built).
+contract are in [integrity-check.md](integrity-check.md).
 
 ### 2.8 Database ↔ bytes (`serialize` / `deserialize`)
 

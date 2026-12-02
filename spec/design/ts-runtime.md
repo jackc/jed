@@ -7,8 +7,8 @@
 > execution loops without shared memory. The synchronous core remains internal for conformance
 > and host tooling and drives the same algorithms. Cancellation is best effort. Commit,
 > open/recovery and storage maintenance are continuations too (§11): they await asynchronous
-> page-codec or device stages and run inline over today's synchronous hosts. No production encryption
-> dependency, encrypted format, Rust delivery default or parallel-reader pool is selected.
+> page-codec or device stages and run inline over today's synchronous hosts; the browser's encrypted
+> pages go through WebCrypto. No Rust delivery default or parallel-reader pool is selected.
 > See [cores.md](cores.md), [api.md](api.md), [hosts.md](hosts.md) and
 > [encryption.md](encryption.md) for the surrounding contracts.
 

@@ -43,7 +43,8 @@
 > changes, update [CLAUDE.md](../../CLAUDE.md) §9, [lazy-record.md](lazy-record.md) §12, and
 > [pager.md](pager.md) §3 in the same edit.
 
-**Status: re-designed against PAX (`format_version` 23, column-major leaves); NOT built on master.**
+**Status: built in all three cores (§11 lists the slices).** Designed against PAX (`format_version`
+23, column-major leaves).
 An earlier prototype (`origin/feat/packed-leaf`, Rust S1–S2 + Go/TS ports) was written against the
 **row-major** leaf layout that predated PAX; it used a per-*record* offset index (`rec_off`) and a
 row-major whole-record walk (`decode_record_lazy`). PAX made leaves **column-major** — records are no

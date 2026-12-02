@@ -559,8 +559,10 @@ point-set/range intersection).
   is constant for the scan and readable without evaluation: a bind parameter, a folded array constant
   (a cast literal such as `'{1,2}'::i32[]`), a correlated outer column, or — for an exact element type
   only — a one-dimensional `ARRAY[…]` whose every element is itself a constant key source (a literal,
-  `$N`, or outer column). A promoted `ARRAY[…]` (`ARRAY[1::i32, 3::i32]` against an `i64` key) and a
-  promoted float pair (`f32[]` against an `f64` key) fall back to the scan they had. An uncorrelated
+  `$N`, or outer column). A promoted `ARRAY[…]` is a source only once it folds to an array constant at
+  plan time ([planner.md](planner.md) §3.7; `ARRAY[1::i32, 3::i32]` against an `i64` key does), and a
+  promoted float pair (`f32[]` against an `f64` key) falls back
+  to the scan it had. An uncorrelated
   membership subquery is a source too — `key IN (SELECT …)` or `key = ANY(SELECT …)` whose single
   column is of the key's type or a promoted integer/decimal one (an `IN`, which compares by byte
   identity, only on a key with no collation): the fold runs it once before the scan opens, and its
@@ -2344,8 +2346,7 @@ Other items recorded against the seam:
   override lookup is empty-fast-pathed so the all-default case adds no per-node work. (The per-core
   unit tests — `operator_cost_reflects_catalog` and the catalog cross-checks — pin the data-driven
   lookup the uniform-weight corpus cannot observe.)
-- **Host-defined functions must contribute cost (open requirement).** When host-defined
-  functions land (CLAUDE.md §2; TODO.md Phase 7/9), they are **opaque to the meter** by
+- **Host-defined functions must contribute cost.** Host functions are **opaque to the meter** by
   default — host code does not route through `charge` — which would break both the
   untrusted-query bound (§6/§13: an unmetered call burns unbounded CPU past `max_cost`) and
   the **cross-core cost identity** §8 demands (a wrapped core and a native core must compute
@@ -2360,7 +2361,8 @@ Other items recorded against the seam:
   model). Whichever is chosen, it must be deterministic and cross-core identical — **no
   wall-clock**, no allocation/iteration-order basis (§10, [storage.md](storage.md)). A host
   function supplying none of these is admissible only on a handle with `max_cost = 0`
-  (unlimited), never the untrusted-query surface. Tracked in TODO.md (Phase 7/9).
+  (unlimited), never the untrusted-query surface. Host scalar functions implement (a), a declared
+  per-call `cost` ([extensibility.md](extensibility.md) §4.2, §9).
 
 ## 7. Native-stack safety — the expression nesting-depth limit (landed)
 

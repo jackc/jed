@@ -26,6 +26,11 @@ There is **no reference implementation**. The language-neutral spec and conforma
 canonical; every core is a downstream consumer. Never let one core's code define behavior — change
 the spec, then the cores.
 
+- **Decisions vs compatibility pins** ([spec-tiers.md](spec/design/spec-tiers.md)). A *decision*
+  (results, errors, semantics, the guardrails' guarantees) changes only with a stated reason. A
+  *pin* (charge order, ANALYZE attribution, tie orders, size schedules) exists so cores agree and
+  should change whenever a better approach exists, in all three cores at once. Leave unspecified
+  anything that changes no observable.
 - **The differential set — Rust, Go, TypeScript (`impl/rust`, `impl/go`, `impl/ts`)** — must move
   together: a feature lands in all three, passing the same corpus and producing byte-identical files.
 - **Go is pure Go: no cgo, no FFI.**

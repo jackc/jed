@@ -15,14 +15,9 @@
 > record-returning functions in [json-table.md](json-table.md). PostgreSQL semantics are the
 > default (CLAUDE.md §1), pinned against the live `postgres:18` oracle.
 
-> **Status: SPEC-FIRST (design ratified, implementation pending).** This document, together
-> with [jsonpath.md](jsonpath.md) / [json-sql-functions.md](json-sql-functions.md) /
-> [json-table.md](json-table.md), is the paper design that the J-/P-/S-/B-/R-/T-series
-> vertical slices (§12) implement. No core code or golden fixtures land with this doc; the
-> data-file rows it specifies (the `scalars.toml`/`casts.toml`/`catalog.toml`/`registry.toml`/
-> `manifest.toml` entries) are committed **with their slice**, byte-pinned against real core
-> output, following the range precedent (`ranges.toml` + the `RANGES` table landed with R0's
-> code, not as a doc-only change).
+> **Status: landed in all three cores**, with [jsonpath.md](jsonpath.md),
+> [json-sql-functions.md](json-sql-functions.md) and [json-table.md](json-table.md) (the slices of
+> §12). What remains is `0A000` and listed where it is described.
 
 ---
 

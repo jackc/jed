@@ -21,8 +21,9 @@
 > **S5 added multidimensional values, custom lower bounds, and array slices `a[m:n]`** (`types/array_multidim.test`,
 > `types/array_slice.test`): the codec header's `ndim`/`dims`/`lbounds` is now exercised (the golden's
 > row 4 pins a 2-D value + a custom-lower-bound value, still `format_version` 10 — a pure unlock, §10.7).
-> The decisions in §10 are ratified spec-first; the per-slice delivery is §12. **Remaining:** the §12
-> `0A000` follow-ons (array-of-composite, arrays-in-keys, and the array function/operator surface).
+> The decisions in §10 are ratified; the per-slice delivery is §12. Array-of-composite elements,
+> arrays in keys, and the function/operator surface ([array-functions.md](array-functions.md)) have
+> landed since. Still `0A000`: a composite-element array as a key (§12) and element typmods (§3).
 
 Arrays are the **second user-facing container type** and the axis the composite (row) type
 already cleared the way for. Where composite added a *nominal* arm to the open type system

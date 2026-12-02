@@ -301,7 +301,7 @@ determinism exception (CLAUDE.md §10).
 - **Multirange types** (`int4multirange` etc., PG 14+) — a separate type axis layered over the range
   axis. **A recognized future want** (not yet scheduled): the type lands first (its own value codec /
   canonical merge / `multirange_cmp`), then optionally its **`multirange_ops` GiST opclass** for
-  `&&`/`@>`/… (the GiST follow-on in [TODO.md](../../TODO.md), Phase 4). Nothing here forecloses it.
+  `&&`/`@>`/… (a future GiST opclass in [TODO.md](../../TODO.md)). Nothing here forecloses it.
 - **Custom range types** via `CREATE TYPE … AS RANGE` — jed ships only the six built-ins;
   the structural model would need a nominal escape hatch, deferred.
 - **The `@>`/`<@` with the element on the left** beyond what RF3 ships, `range_agg`,

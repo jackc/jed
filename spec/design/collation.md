@@ -26,93 +26,27 @@
 > [determinism.md §3](determinism.md); the cost contract in [cost.md](cost.md); the
 > data-over-code framing in [extensibility.md §4.1](extensibility.md).
 >
-> **Status: design ratified; slices 1a–1e landed the algorithm, sort-key encoding, and SQL surface
-> in all three cores — under an earlier baked-by-default, host-extracted persistence model now
-> REVISED here.** This doc pivots collation to **vendored-tier + reference-only**: collation data is
-> compiled into each core at an embedder-chosen footprint tier (§13) and the file references it by
-> name + `(unicode_version, cldr_version)` (§5), **never** snapshotting a table. The change brings
-> collation into line with [timezones.md](timezones.md) (vendor a pinned version, reference it in the
-> file) and lets it reuse [compatibility.md](compatibility.md)'s manifest + graded verdict for
-> version skew, in place of the baked / host-reimport machinery slices 1d/1e shipped.
+> **Status: built in all three cores.** Landed: the UCA compiler and executor (§6); the sort-key key
+> encoding ([encoding.md §2.12](encoding.md), §8); the SQL surface — `COLLATE`, per-column collation
+> with default inheritance frozen at `CREATE TABLE`, the per-database default, the derivation rules and
+> their errors (`42704`/`42804`/`42P21`/`42P22`), and the `collate` cost unit; the host-loaded `JUCD`
+> bundle (`LoadUnicodeData`, root sharing, the `build_collation_bundle` presets, §9/§13); the
+> production bundle `spec/collation/fixtures/unicode.jucd` (the DUCET root `unicode`, UCA/UCD 17.0.0 +
+> CLDR 48, and `es`); ASCII-only casing in the bare binary, with full casing from a bundle's property
+> section (§16); collated-index pushdown (§8); the graded version-skew verdict (`XX002`, §12); and
+> `db.upgrade_collations()`. The earlier baked-in-the-file and build-time-vendored models are
+> superseded; their history is in git.
 >
-> **Status update — Slice 3 (host-loaded Unicode-data bundle; THIS revision, proposed).** The
-> vendored-tier model above is **further revised**: collation tables are no longer compiled into
-> the binary at a build-time *tier*. The bare binary is **pure `C` / ASCII** and a host **loads** a
-> **`JUCD` Unicode-data bundle** — one shared DUCET root + per-locale tailoring **deltas** + the
-> Unicode **property/casing** tables (§9/§13) — by handing the engine **bytes** through a
-> privileged, **bytes/reader-based** host call (§4), never a file path, so the engine still does no
-> I/O (the BlockStore principle, [hosts.md](hosts.md)). A self-contained binary is just the *host*
-> sourcing those bytes from a compiled-in asset (`include_bytes!` / `//go:embed` / a bundled TS
-> asset); there is **no build-time embed *mode* in the engine.** This is a **packaging/delivery**
-> change, **not** a semantics change: the `.coll` table, the UCA compiler/executor, the sort-key key
-> encoding, and the metadata-only file reference entry (§5) are all **retained** — only *where the
-> table bytes come from* moves from `include_bytes!` to a host load, so cross-core byte-identity
-> (§8) is unaffected (the same pinned bytes whatever their source). The footprint tiers (§13) become
-> **builder-tool bundle presets** (`casing-only` / non-CJK / everything), and **casing follows
-> collation out of the binary**: the bare binary's `upper`/`lower` fold **ASCII only** (passing
-> non-ASCII through, the SQLite default), full Unicode casing engaging only when a bundle's property
-> section is loaded — so a `C`/ASCII-only database carries **zero Unicode-version surface** (§16).
-> Built as **Slice 3** (§14), in lockstep across the three cores, after this spec lands.
+> **Not built:** full-Unicode `initcap`, `normalize`, and regex over Unicode properties (deferred property
+> sub-tables); implicit weights and the CJK tier-3 root (`0A000`); the broader LDML tailoring features
+> and the sv/da/de tailorings that need them.
 >
-> - **Retained from 1a–1e:** the UCA compiler + executor (§6), the sort-key key encoding
->   ([encoding.md §2.12](encoding.md), §8), and the SQL surface — the `COLLATE` postfix operator,
->   `ORDER BY … COLLATE`, per-column collation with default inheritance frozen at `CREATE TABLE`, the
->   derivation rules and their errors (`42704`/`42804`/`42P21`/`42P22`), and the `collate` cost unit.
-> - **Superseded** (removed at the next format-touching slice): on-disk **baking** — the
->   `format_version` 17 `entry_kind` 3 baked snapshot shrinks to a name+version **reference entry**
->   (§5); the runtime load/import/export lifecycle (`db.ImportCollation` / `ExportCollation` /
->   `LoadHostCollation`); and **the host seam in the running engine** — `ExtractHostCollation` and
->   `CompileCollation` become **build-time tooling** that regenerates the vendored `.coll` set (§9),
->   compiled out of the production engine.
-> - **Landed since (slice 1f):** the **real version-pinned DUCET root** — `unicode`, the CLDR-tailored
->   DUCET (UCA/UCD **17.0.0**, CLDR 48, `spec/collation/17.0.0/root.allkeys`, the table ICU/PostgreSQL
->   use) — and `es` (root + the Spanish `&N<ñ<<<Ñ` tailoring) replace the `dev-*` fixtures in the
->   production set (now shipped as the host-loaded `unicode.jucd`, §9), in all three cores + the Ruby
->   reference (byte-identical `.coll`,
->   oracle-clean against `postgres:18`'s ICU for the covered letters). The `dev-*` fixtures are
->   retained **only** as the small cross-core compiler/sort-key vectors. CJK/implicit-weight ranges
->   (tier-3) raise `0A000`; the embedder-chosen footprint tiers (§13) and the broader tailoring set
->   (sv/da/de — needing the deferred LDML `[before]`/expansion/contraction features) remain follow-ons.
-> - **Landed (Slice 3 — host-loaded `JUCD` bundle):** the **bundle codec** (`JUCD`, §9 /
->   [../collation/README.md §5](../collation/README.md)) with **root-sharing** (the DUCET root once +
->   per-locale sparse deltas merged at load, byte-identical to the full `.coll` — the merge-identity
->   vectors) in all three cores; the **bytes/reader load seam** the environment builder's `LoadUnicodeData` + introspection
->   `db.LoadedCollations` (§4.2); the **builder tool** `build_collation_bundle` (3b — `--preset`
->   non-CJK/everything/casing-only + `--out`, the preset-driven assembler that produces the shippable
->   bundle, §4.1); and the real production bundle `spec/collation/fixtures/unicode.jucd` (root `unicode`
->   + `es`) that the cores LOAD. The compile-time embed (`include_bytes!` / `//go:embed` / base64) is
->   **gone** — the bare binary carries no Unicode data (the SQLite model, §16); embedding is now a host
->   choice (the host hands the same bytes to `LoadUnicodeData`).
-> - **Landed (Slice 3e — casing):** the **ASCII-casing baseline + property section** — `upper(text)`/
->   `lower(text)` (the text overload of the range accessors) and `ILIKE` in all three cores; the
->   property/casing section is populated (UCD 17.0.0 case mappings, [../collation/17.0.0/casing.txt](../collation/17.0.0/casing.txt))
->   and rides `unicode.jucd` + the `casing-only` preset (§16/§13). The bare binary folds ASCII only.
-> - **Landed (Slice 2d — the graded version-skew verdict):** collation is the **first implemented
->   instance** of [compatibility.md](compatibility.md)'s graded open-time verdict (§12/§14). `XX002`
->   (`collation_version_mismatch`) is registered; on open, each referenced collation's file-pinned
->   `(unicode, cldr)` is compared to the loaded bundle's — **same version** reads-writes normally,
->   **different version** leaves the object **read-only** (reads recompute against the loaded table,
->   the heap-scan fallback that is jed's *existing* collated execution path; a write that would mix two
->   orderings in one B-tree is refused `XX002`), and an **entirely absent** referenced collation
->   **refuses the open** `XX002` (was `42704`). No `format_version` bump — the verdict is a pure
->   comparison of data already in the file (§5) + the loaded set.
-> - **Landed since (collated-index pushdown + COLLATION UPGRADE):** a collated PK/index now **pushes
->   down** equality + range bounds, skew-aware (§8); and the **`db.upgrade_collations()`** host op
->   clears a version-skew (rebuilds the skewed collated keys against the loaded version + re-pins),
->   so a skewed table is read-only only until that one explicit call (§12).
-> - **Not yet built (Slice 3 remainder):** `initcap` (word-boundary titlecasing) + `normalize`/regex
->   (deferred property sub-tables); implicit weights / the full CJK tier-3 root; the broader LDML
->   tailoring features (and the sv/da/de tailorings that need them). (The slice-2 "embedder-chosen
->   footprint tiers" are **superseded** by Slice 3's builder-tool bundle presets — §13.)
->
-> Two foundational choices are unchanged: the definition format is the **UCA/CLDR standards** (DUCET
-> `allkeys.txt` + LDML), and the `.coll` **compiled artifact is the one shared cross-core form** every
-> core loads (via the `JUCD` bundle) and reads (`OpenCollation`) — never a per-core compile (§9, the
-> [timezones.md §3.3](timezones.md) compiled-TZif precedent).
+> The definition format is the UCA/CLDR standards (DUCET `allkeys.txt` + LDML), and the compiled
+> `.coll` artifact is the one cross-core form every core loads — never a per-core compile (§9).
 
 Collation is the rule for **ordering and equating** text, layered on the *encoding* (which
-maps characters to bytes — jed commits to UTF-8 everywhere). jed ships exactly one collation
-today, **`C`** (compare raw UTF-8 bytes by `memcmp`, which for UTF-8 equals Unicode code-point
+maps characters to bytes — jed commits to UTF-8 everywhere). The bare binary has exactly one built-in
+collation, **`C`** (compare raw UTF-8 bytes by `memcmp`, which for UTF-8 equals Unicode code-point
 order). `C` is table-free, fixed, built in, and identical on every platform/core/version
 forever — which is *why* it is the right baseline for a no-reference-implementation, byte-exact,
 multi-core engine ([types.md §11](types.md), CLAUDE.md §2/§8). Its price is that it is not

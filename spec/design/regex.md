@@ -1,7 +1,7 @@
 # Regular expressions — design
 
-> Status: **Slice 1 (this doc)** — the engine + the four match operators `~ ~* !~ !~*`.
-> **Slice 2** — the scalar functions `regexp_replace` / `regexp_match`. **Slice 3** — the
+> Status: **landed in all three cores.** Slice 1 — the engine + the four match operators
+> `~ ~* !~ !~*`. **Slice 2** — the scalar functions `regexp_replace` / `regexp_match`. **Slice 3** — the
 > Oracle-compat scalar functions `regexp_count` / `regexp_instr` / `regexp_substr` /
 > `regexp_like` (§8b). **Slice 4** — the set-returning `regexp_matches` /
 > `regexp_split_to_table` and the scalar `regexp_split_to_array` (§8c). That completes PG's

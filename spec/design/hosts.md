@@ -27,24 +27,13 @@ stays in the core pager (per-core, host-independent); the raw byte device is now
 encrypting backing, and a replicating backing each be *an added `BlockStore`*, not a second
 pager.
 
-> **Status.** ✅ The **`BlockStore` extraction has landed** (§7): the file backing is lifted out
-> of the per-core `Pager` into a `FileBlockStore` the pager composes (Rust `blockstore.rs`, Go
-> `blockstore.go`, TS `fileblockstore.ts` — the TS `node:fs` impl was later split out of `blockstore.ts`,
-> which now holds just the browser-clean interface, for the OPFS work below), with the policy — page math, the 1 MiB preallocation chunk,
-> the barrier choice, the fault-injection seam — staying in the host-independent `Pager`. It was a
-> pure refactor: the goldens, the conformance corpus, and the crash-recovery suites are unchanged.
-> The pure **`MemoryBlockStore` host has landed** in all three cores as the first B3 building block, but
-> the in-memory database path **has since been unified** (bplus-reshape.md B3) — it was a separate, fully-resident code path; unifying it
-> onto that byte-buffer `BlockStore` changes observable residency/commit semantics and is the next B3
-> wiring slice (§4 in-memory row). The **OPFS host has since
-> landed in the TS core** (§5): an `OpfsBlockStore` over `FileSystemSyncAccessHandle`, validated by
-> file-host byte parity against the Node `fs` host (the §8 cross-core round-trip, run in Node with a
-> fake sync handle), plus a Web-Worker packaging + async client and a Vite/Playwright e2e harness.
-> Making the TS engine browser-bundle-clean required lifting the remaining `node:*` imports out of its
-> transitive graph behind seams (the Node `fs` `FileBlockStore` split into `fileblockstore.ts`; a
-> `SpillSink` seam with the Node spill backing in `spillfile.ts`; Web Crypto for the entropy default) —
-> the same interface/impl discipline as this `BlockStore` split. It is a TS-only host (Rust/Go have no
-> browser target).
+> **Status: built.** Every host in §4 except the replicating tee exists: `MemoryBlockStore` (which
+> the in-memory database path runs on, bplus-reshape.md B3), the file hosts in Rust, Go and Node, and
+> the TS-only OPFS host (§5), which runs the engine in a Web Worker. Page math, preallocation, the
+> barrier choice and fault injection stay in the host-independent `Pager`. The TS engine is
+> browser-bundle-clean because every `node:*` import sits behind a seam: the Node file host in
+> `fileblockstore.ts` (the interface alone is `blockstore.ts`), the Node spill backing in
+> `spillfile.ts` behind `SpillSink`, and Web Crypto for the entropy default.
 >
 > **A second host-supplied-bytes path (not a `BlockStore`).** Collation / Unicode-casing data follows
 > the same *host supplies bytes, the engine consumes them* principle but is **not** part of this

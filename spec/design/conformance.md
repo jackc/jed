@@ -747,7 +747,7 @@ granularity only — shrinking the data or the failing SQL would change the expe
 the signature, so finer trimming is left to the author. A fixed synthetic case guards the reducer in
 `mise run ci` (`mise run corpus:reduce_selftest`).
 
-Further SQLancer oracles remain open (TODO.md Phase 8): **PQS** (pivoted query synthesis — needs an
+Further SQLancer oracles remain open ([TODO.md](../../TODO.md)): **PQS** (pivoted query synthesis — needs an
 in-harness expression evaluator) and broader NoREC/TLP relations as new optimizations land.
 
 ### Scalar allocation directive
