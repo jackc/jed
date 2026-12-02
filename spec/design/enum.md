@@ -286,6 +286,12 @@ corpus exercises them:
 5. **`ALTER TYPE … RENAME VALUE` is `0A000`** (§1.1).
 6. **No key pushdown** over an enum key (§5) — plan shape only; results are PostgreSQL's.
 
+7. **Two literal-adaptation gaps** (jed is stricter; a follow-on). A bare string literal inside a row
+   constructor compared with enum columns does not adapt — `(m, n) = ('ok', 'sad')` is `42883`,
+   where PostgreSQL reads both as the enums — and neither does a recursive CTE's recursive-term literal
+   facing an enum anchor column (`SELECT 'sad'::mood UNION SELECT 'ok' FROM r` is `42804`). Writing
+   the cast (`'ok'::mood`) works in both.
+
 ## 9. Errors
 
 | Failure | Code |

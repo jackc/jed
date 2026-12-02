@@ -95,6 +95,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     ([enum.md §1.1](spec/design/enum.md)).
   - [ ] _follow-on:_ point-lookup / range / key-set pushdown over an enum key, which today scans and
     filters like a composite key ([enum.md §5](spec/design/enum.md)).
+  - [ ] _follow-on:_ adapt a bare string literal to an enum inside a row constructor
+    (`(m, n) = ('ok', 'sad')`, `42883` today) and in a recursive CTE's recursive term (`42804` today),
+    as PostgreSQL does ([enum.md §8](spec/design/enum.md)).
 - [ ] **Domains** (`CREATE DOMAIN … [DEFAULT] [NOT NULL] [CHECK]`) — a constrained base type, enforced
   at every assignment site and cast. _(size: L)_
 

@@ -1226,7 +1226,7 @@ in the year ±292 277): `Scan` into a `*time.Time` is an error naming the infini
 finite instant.
 Rich container types (composite/array/range/json) map to the engine value type for now; a richer
 native mapping is a follow-on. An **enum** value ([enum.md](enum.md)) is the engine's enum value — its
-label with the label's sort key (Rust `Value::Enum`); `Scan` / `FromValue` into a string destination
+label with the label's sort key (Rust `Value::Enum`, Go `ValEnum`, TS `{ kind: "enum", e }`); `Scan` / `FromValue` into a string destination
 reads its label, and a bound text value in an enum context is read by `enum_in`.
 
 ### 11.3 Iterators, single-row, struct mapping
