@@ -12,12 +12,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 60.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 61.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
   and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)). Formats 57–60 add enum types,
-  domains, array element typmods and `char(n)`.
+  domains, array element typmods and `char(n)`. Format 61 stores a `numeric(p,s)` scale as a signed
+  value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot.
 
 ### Added
 
@@ -32,11 +33,17 @@ All notable changes to jed are documented here. The format follows
   ([array.md §13](spec/design/array.md)).
 - **`char(n)` / `character(n)`** (`bpchar`), the blank-padded character type
   ([bpchar.md](spec/design/bpchar.md)).
+- **Negative and above-precision `numeric` scales**, as in PostgreSQL 15+: `numeric(5,-2)` rounds to
+  hundreds and `numeric(2,5)` holds values below 0.001; the scale ranges from −1000 to 1000 whatever
+  the precision ([decimal.md §2](spec/design/decimal.md)).
 - `generate_series(numeric, numeric[, numeric])`.
 - Typed literals with a type modifier, such as `INTERVAL(2) '1.2345'`.
 
 ### Changed
 
+- **`numeric(p,s)` columns with `19 ≤ p ≤ 38` use a 16-byte fixed-width slot** instead of the
+  variable-length form: scans of such columns run up to about 20% faster in the Rust and Go cores, and a
+  table of typical values is about 15% larger on disk ([decimal.md §6a](spec/design/decimal.md)).
 - **Plan-time constant folding.** Constant subexpressions are evaluated once while planning and
   charge no cost; folded constants can also bound an index scan ([planner.md §3.7](spec/design/planner.md)).
 - **Uncorrelated subqueries run at most once, on first use**, in every clause of a query (inside a

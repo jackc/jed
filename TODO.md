@@ -64,10 +64,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ the `T[n]`, `T ARRAY` and `T ARRAY[n]` type spellings (`42601` today,
     [array.md §1](spec/design/array.md)) and the `ARRAY(subquery)` constructor.
 - [x] **Exact `decimal`.** → [decimal.md](spec/design/decimal.md)
-  - [ ] _follow-on:_ negative and `s > p` scale typmods (must keep the fixed-width slot rule
-    `|value × 10^s| < 10^p`).
-  - [ ] _follow-on:_ a 16-byte fixed-width slot for `19 ≤ p ≤ 38` (needs 128-bit slot arithmetic in
-    every core; [decimal.md §6a](spec/design/decimal.md)).
+  - [ ] _follow-on:_ base plus offsets (region kinds 1 and 6) for the 16-byte `numeric(p,s)` slot of
+    format v61, which is always a plain region today: the offset measure and the in-place region
+    reads are 64-bit in every core, and an 8-byte offset width would need allowing for a 16-byte
+    column ([decimal.md §6a](spec/design/decimal.md), [leaf-structural.md](spec/design/leaf-structural.md)).
   - [ ] _follow-on (TS):_ `decimal_arith_scan` (about 2× Rust/Go) and `decimal_order_by_limit` (about
     4× Rust) ([benchmarks.md §11](spec/design/benchmarks.md)).
   - [ ] _follow-on:_ widen the columnar aggregate lane — non-integer and multi-column keys, `GROUP BY`
