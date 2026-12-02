@@ -179,7 +179,7 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // base-plus-offsets region may store up to 16 values whole as exceptions (region kind 6), taken when
 // it saves more than kind 1 (format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9). v55:
 // stored generated columns — column flags bit7 `is_generated`, always with bit3, and the
-// expression-text slot holds the generation expression (spec/design/generated-columns.md §6).
+// expression-text slot holds the generation expression (spec/design/generated-columns.md §9).
 // v56: the catalog is a copy-on-write B+tree of entries rooted at the meta's `root_page`
 // (format.md *Catalog*; spec/design/catalog-tree.md): `page_type 1` and the `continued` page flag
 // are retired, a table's roots and row count move to a table state entry, and a set `page_flags`
@@ -8994,7 +8994,7 @@ fn read_stored_expr(buf: &[u8], pos: &mut usize) -> Result<DefaultExpr> {
     })
 }
 
-/// The v55 `is_generated` flag rules for a container column (generated-columns.md §6): bit7
+/// The v55 `is_generated` flag rules for a container column (generated-columns.md §9): bit7
 /// requires bit3, and bits 2, 4 and 5 are never set on such a column; returns whether it is set.
 fn container_generated_flag(flags: u8) -> Result<bool> {
     if flags & 0b11_0100 != 0 {

@@ -1436,7 +1436,7 @@ impl Engine {
     /// turn (§4), resolving every reference as the planner does ([`Self::relation_view`]). `visit`
     /// receives the view and its body's collected requirements; returning true stops the walk. Each
     /// view is visited once, so the walk terminates whatever names a body holds.
-    fn walk_read_views(
+    pub(crate) fn walk_read_views(
         &self,
         mut pending: Vec<(Option<String>, String)>,
         mut visit: impl FnMut(&ViewDef, &PrivReq) -> bool,

@@ -3430,7 +3430,7 @@ impl Parser {
                             // The identity option list (alter.md §2.8): `SET GENERATED …`,
                             // `SET <sequence_option>`, `RESTART …`, in any order.
                             Some("restart") => self.parse_alter_identity_options()?,
-                            // `SET EXPRESSION AS ( expr )` (generated-columns.md §4.3).
+                            // `SET EXPRESSION AS ( expr )` (generated-columns.md §6.3).
                             Some("set") if set_target.as_deref() == Some("expression") => {
                                 self.bump();
                                 self.bump();
@@ -3498,7 +3498,7 @@ impl Parser {
                                     };
                                     AlterColumnKind::DropIdentity { if_exists }
                                 } else if self.peek_keyword().as_deref() == Some("expression") {
-                                    // `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §4.2).
+                                    // `DROP EXPRESSION [IF EXISTS]` (generated-columns.md §6.2).
                                     self.bump();
                                     let if_exists = if self.peek_keyword().as_deref() == Some("if")
                                     {

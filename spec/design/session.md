@@ -527,8 +527,9 @@ never runs the query, so it needs nothing on what the query names, and the new t
 relations its body reads are not checked against the reading session (PostgreSQL's default view
 semantics, with the "owner" check done once at `CREATE VIEW`: the creating session needs
 `allow_ddl` and `SELECT` on every relation the body reads). Function `EXECUTE` inside a view body is
-checked against the reading session. So a host can expose some rows or columns of a table through a
-view to a session that has no grant on the table. Writing through an updatable view
+checked against the reading session, and so is `EXECUTE` on the functions a read or written table's
+**virtual generated columns** call ([generated-columns.md §5.6](generated-columns.md)). So a host can
+expose some rows or columns of a table through a view to a session that has no grant on the table. Writing through an updatable view
 ([views.md](views.md) §15.4) is checked like a table: the writer's `INSERT`/`UPDATE`/`DELETE` (and
 `SELECT` when it reads view columns) on the view, nothing on the base relation. A host can thus expose
 a writable subset of a table too.

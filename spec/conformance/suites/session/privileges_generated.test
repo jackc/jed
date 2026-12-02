@@ -1,9 +1,10 @@
-# EXECUTE preflight over stored generation expressions (spec/design/session.md §5.3,
-# generated-columns.md): a function in a write target's generation expression needs EXECUTE, as one
-# in its CHECK does — for every INSERT / UPDATE / upsert of the table, even an UPDATE that recomputes
-# nothing and a write that touches no row. A read needs nothing. jed's session envelope has no
-# PostgreSQL counterpart, so this is cross-core-checked, not oracle-checked.
-# requires: ddl.generated_column, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_column_list, dml.update, dml.insert_on_conflict, query.select, func.abs, types.i32, session.privileges
+# EXECUTE preflight over generation expressions (spec/design/session.md §5.3, generated-columns.md
+# §5.6): a function in a write target's generation expression needs EXECUTE, as one in its CHECK
+# does — for every INSERT / UPDATE / upsert of the table, even an UPDATE that recomputes nothing and a
+# write that touches no row. A read of a stored column needs nothing; a read of a table with a virtual
+# column needs EXECUTE on what its expression calls. jed's session envelope has no PostgreSQL
+# counterpart, so this is cross-core-checked, not oracle-checked.
+# requires: ddl.generated_column, ddl.generated_column_virtual, ddl.create_table, ddl.primary_key, ddl.view, dml.insert, dml.insert_column_list, dml.update, dml.insert_on_conflict, query.select, func.abs, types.i32, session.privileges
 
 statement ok
 CREATE TABLE gp (id i32 PRIMARY KEY, a i32, g i32 GENERATED ALWAYS AS (abs(a)) STORED, c i32)
@@ -29,3 +30,43 @@ SELECT id, g FROM gp
 ----
 1
 3
+
+# A virtual column's functions run when it is read, so a read of its table needs EXECUTE on them —
+# every virtual column of the table counts, referenced or not (generated-columns.md §5.6) — and so
+# does a write, or a read through a view.
+statement ok
+CREATE TABLE vp (id i32 PRIMARY KEY, a i32, v i32 GENERATED ALWAYS AS (abs(a)), c i32)
+
+statement ok
+INSERT INTO vp (id, a) VALUES (1, -3)
+
+statement ok
+CREATE VIEW vpv AS SELECT id, c FROM vp
+
+query I nosort
+SELECT v FROM vp
+----
+3
+
+# revoke: EXECUTE ON abs
+statement error 42501
+SELECT v FROM vp
+
+# revoke: EXECUTE ON abs
+statement error 42501
+SELECT c FROM vp
+
+# revoke: EXECUTE ON abs
+statement error 42501
+SELECT id FROM vpv
+
+# revoke: EXECUTE ON abs
+statement error 42501
+UPDATE vp SET c = 1 WHERE false
+
+# the stored column's table above is unaffected by a read
+# revoke: EXECUTE ON abs
+query I nosort
+SELECT count(*) FROM gp
+----
+1

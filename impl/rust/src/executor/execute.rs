@@ -1217,6 +1217,9 @@ impl Engine {
         collect_stmt_privs(stmt, &mut req);
         // The functions a read view's body calls need the reader's EXECUTE (views.md §9).
         self.collect_view_function_privs(&mut req);
+        // The functions a read or written table's virtual generated columns call need the
+        // statement's EXECUTE, as for a view body (generated-columns.md §5.6).
+        self.collect_virtual_function_privs(&mut req);
         // The catalog expressions a write evaluates — applied column defaults and the target's CHECK
         // constraints — carry no expression tree in the statement. Preflight walks them explicitly,
         // before execution resolves/evaluates them, so a revoked function cannot be invoked through

@@ -292,7 +292,7 @@ impl Engine {
     /// Resolve the generation expressions a write statement computes, one slot per column
     /// (`None` for an ordinary column, or a generated one `need` leaves out). Each resolves
     /// against the table's own columns, as admitted. An unparsable stored expression is `XX003`
-    /// (generated-columns.md §6) — only for a column the statement computes.
+    /// (generated-columns.md §9) — only for a column the statement computes.
     pub(crate) fn resolve_generated_exprs(
         &self,
         table: &Table,
@@ -954,5 +954,50 @@ impl Engine {
             }
         }
         Ok(())
+    }
+}
+
+impl Engine {
+    /// Add the functions called by the virtual generated columns of every table a statement reads
+    /// or writes — directly, or inside a view body it reads (transitively) — to its privilege
+    /// requirements (generated-columns.md §5.6): a reference evaluates the expression, so EXECUTE is
+    /// the statement's, as for a view body. Every virtual column of such a table counts, referenced
+    /// or not, which keeps the check static.
+    pub(crate) fn collect_virtual_function_privs(&self, req: &mut PrivReq) {
+        let mut relations = req.relations.clone();
+        relations.extend(
+            req.tables
+                .iter()
+                .filter(|(_, p)| {
+                    matches!(p, Privilege::Insert | Privilege::Update | Privilege::Delete)
+                })
+                .map(|(name, _)| (None, name.clone())),
+        );
+        let mut through_views = Vec::new();
+        self.walk_read_views(relations.clone(), |_, body| {
+            through_views.extend(body.relations.iter().cloned());
+            false
+        });
+        relations.extend(through_views);
+        let locals = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
+        for (db, name) in relations {
+            let Some(table) = self.table_scoped(db.as_deref(), &name) else {
+                continue;
+            };
+            if !seen.insert(table.name.clone()) {
+                continue;
+            }
+            for g in table
+                .columns
+                .iter()
+                .filter(|c| is_virtual(c))
+                .filter_map(|c| c.generated.as_ref())
+            {
+                if !g.unparsed {
+                    collect_expr_privs(&g.expr, req, &locals);
+                }
+            }
+        }
     }
 }

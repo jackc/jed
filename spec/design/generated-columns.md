@@ -335,6 +335,14 @@ A reference costs its expansion: the expression's own units (`operator_eval` per
 (the `CASE` and the `IS NULL`) for a §5.3 guard, each time it is evaluated. A virtual column adds no
 storage unit: its slot is a stored NULL.
 
+### 5.6 Privileges
+
+A reference evaluates the expression, so the functions it calls need the statement's `EXECUTE` under
+the session envelope ([session.md §5.3](session.md)), as a view body's do. The check is the static
+preflight's: every virtual column of every table the statement reads or writes — directly or inside a
+view body it reads — counts, whether the statement references that column or not. (A stored
+generation expression is checked only for a write, which may compute it.)
+
 ## 6. DDL
 
 ### 6.1 `ALTER TABLE … ADD COLUMN … GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`
