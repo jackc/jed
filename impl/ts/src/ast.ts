@@ -852,6 +852,46 @@ export type TypeFieldDef = {
   notNull: boolean;
 };
 
+// CreateDomain is `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL |
+// NULL | CHECK (expr)]…` (spec/design/domain.md §1). The parser rejects the purely syntactic
+// conflicts; everything else is validated at execution. notNull is the NOT NULL's CONSTRAINT name
+// (null when unnamed), or undefined when NOT NULL was not given.
+export type CreateDomain = {
+  kind: "createDomain";
+  name: string;
+  typeName: string;
+  typeLoc?: SrcLoc;
+  typeMod: TypeMod | null;
+  collation: string | null;
+  default: DefaultDef | null;
+  notNull: string | null | undefined;
+  checks: CheckDef[];
+};
+
+// AlterDomainAction is one ALTER DOMAIN action (spec/design/domain.md §5).
+export type AlterDomainAction =
+  | { kind: "setDefault"; def: DefaultDef }
+  | { kind: "dropDefault" }
+  | { kind: "setNotNull" }
+  | { kind: "dropNotNull" }
+  | { kind: "addNotNull"; name: string | null; notValid: boolean }
+  | { kind: "addCheck"; check: CheckDef; notValid: boolean }
+  | { kind: "dropConstraint"; name: string; ifExists: boolean }
+  | { kind: "validateConstraint"; name: string }
+  | { kind: "renameConstraint"; from: string; to: string }
+  | { kind: "renameTo"; name: string };
+
+// AlterDomain is `ALTER DOMAIN name action` (spec/design/domain.md §5).
+export type AlterDomain = { kind: "alterDomain"; name: string; action: AlterDomainAction };
+
+// DropDomain is `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (domain.md §6).
+export type DropDomain = {
+  kind: "dropDomain";
+  names: string[];
+  ifExists: boolean;
+  cascade: boolean;
+};
+
 // DropType is a `DROP TYPE [IF EXISTS] <name> [RESTRICT]` statement — remove a composite type
 // (spec/design/composite.md §7). RESTRICT (the default and only behavior this slice) fails with
 // 2BP01 if a table column or another composite type still references it; CASCADE is 0A000. A
@@ -1716,6 +1756,9 @@ export type Statement =
   | CreateType
   | AlterType
   | DropType
+  | CreateDomain
+  | AlterDomain
+  | DropDomain
   | CreateSequence
   | AlterSequence
   | AlterTable

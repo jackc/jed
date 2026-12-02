@@ -9,6 +9,7 @@ import type {
   AlterTableEdit,
   Assignment,
   BinaryOp,
+  AlterDomainAction,
   CheckDef,
   CheckOption,
   ViewEdit,
@@ -542,6 +543,8 @@ class Parser {
         // CREATE TYPE — a 2-token lookahead keeps TYPE non-reserved (the CREATE UNIQUE INDEX
         // precedent — composite.md §1).
         if (this.peekKeywordAt(1) === "type") return this.parseCreateType();
+        // CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
+        if (this.peekKeywordAt(1) === "domain") return this.parseCreateDomain();
         // CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md §1).
         if (this.peekKeywordAt(1) === "sequence") return this.parseCreateSequence();
         // CREATE VIEW (views.md §1, grammar.md §54) — VIEW is recognized positionally, so
@@ -555,6 +558,7 @@ class Parser {
       case "drop":
         if (this.peekKeywordAt(1) === "index") return this.parseDropIndex();
         if (this.peekKeywordAt(1) === "type") return this.parseDropType();
+        if (this.peekKeywordAt(1) === "domain") return this.parseDropDomain();
         if (this.peekKeywordAt(1) === "sequence") return this.parseDropSequence();
         if (this.peekKeywordAt(1) === "view") return this.parseDropView();
         return this.parseDropTable();
@@ -568,6 +572,7 @@ class Parser {
         if (this.peekKeywordAt(1) === "table") return this.parseAlterTable();
         // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
         if (this.peekKeywordAt(1) === "type") return this.parseAlterType();
+        if (this.peekKeywordAt(1) === "domain") return this.parseAlterDomain();
         throw engineError("syntax_error", "unexpected keyword 'alter'");
       case "insert":
         return this.parseInsert();
@@ -2224,6 +2229,222 @@ class Parser {
     this.expect("lparen");
     const fields = this.parseFieldDefList();
     return { kind: "createType", name, fields, enumLabels: null };
+  }
+
+  // parseCreateDomain parses `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n]
+  // NOT NULL | NULL | CHECK (expr)]…` (spec/design/domain.md §1). The options are order-free. NULL with
+  // NOT NULL and a repeated DEFAULT / COLLATE are 42601, NOT NULL twice 42P17 — PostgreSQL's
+  // DefineDomain.
+  private parseCreateDomain(): Statement {
+    this.expectKeyword("create");
+    this.expectKeyword("domain");
+    const name = this.expectIdentifier();
+    if (this.peekKeyword() === "as") this.advance();
+    const typeLoc = this.here();
+    const { baseType, typeMod } = this.parseTypeModFor(this.expectTypeName());
+    const typeName = this.consumeArrayBrackets() ? baseType + "[]" : baseType;
+    let collation: string | null = null;
+    let def: DefaultDef | null = null;
+    let notNull: string | null | undefined = undefined;
+    let sawNull = false;
+    const checks: CheckDef[] = [];
+    for (;;) {
+      const w = this.peekKeyword();
+      if (w === "collate") {
+        this.advance();
+        if (collation !== null)
+          throw engineError("syntax_error", "multiple COLLATE clauses not allowed");
+        collation = this.expectCollationName();
+      } else if (w === "default") {
+        this.advance();
+        if (def !== null) throw engineError("syntax_error", "multiple default expressions");
+        const start = this.pos;
+        const expr = this.parseExpr();
+        def = { expr, text: renderTokens(this.tokens.slice(start, this.pos)) };
+      } else if (w === "constraint" || w === "not" || w === "null" || w === "check") {
+        let cname: string | null = null;
+        if (this.peekKeyword() === "constraint") {
+          this.advance();
+          cname = this.expectIdentifier();
+        }
+        const k = this.peekKeyword();
+        if (k === "not") {
+          this.advance();
+          this.expectKeyword("null");
+          if (sawNull) throw engineError("syntax_error", "conflicting NULL/NOT NULL constraints");
+          if (notNull !== undefined) {
+            throw engineError(
+              "invalid_object_definition",
+              "redundant NOT NULL constraint definition",
+            );
+          }
+          notNull = cname;
+        } else if (k === "null") {
+          this.advance();
+          if (notNull !== undefined) {
+            throw engineError("syntax_error", "conflicting NULL/NOT NULL constraints");
+          }
+          sawNull = true;
+        } else if (k === "check") {
+          this.advance();
+          this.expect("lparen");
+          const start = this.pos;
+          const expr = this.parseExpr();
+          const text = renderTokens(this.tokens.slice(start, this.pos));
+          this.expect("rparen");
+          checks.push({ name: cname, expr, text });
+        } else {
+          throw engineError("syntax_error", "expected NOT NULL, NULL, or CHECK");
+        }
+      } else {
+        break;
+      }
+    }
+    return {
+      kind: "createDomain",
+      name,
+      typeName,
+      typeLoc,
+      typeMod,
+      collation,
+      default: def,
+      notNull,
+      checks,
+    };
+  }
+
+  // parseAlterDomain parses `ALTER DOMAIN name action` (spec/design/domain.md §5). OWNER TO and SET
+  // SCHEMA are 0A000.
+  private parseAlterDomain(): Statement {
+    this.expectKeyword("alter");
+    this.expectKeyword("domain");
+    const name = this.expectIdentifier();
+    const unsupported = () =>
+      engineError("feature_not_supported", "this form of ALTER DOMAIN is not supported");
+    let action: AlterDomainAction;
+    const w = this.peekKeyword();
+    if (w === "set") {
+      this.advance();
+      const k = this.peekKeyword();
+      if (k === "default") {
+        this.advance();
+        const start = this.pos;
+        const expr = this.parseExpr();
+        action = {
+          kind: "setDefault",
+          def: { expr, text: renderTokens(this.tokens.slice(start, this.pos)) },
+        };
+      } else if (k === "not") {
+        this.advance();
+        this.expectKeyword("null");
+        action = { kind: "setNotNull" };
+      } else if (k === "schema") {
+        throw unsupported();
+      } else {
+        throw engineError("syntax_error", "expected DEFAULT or NOT NULL after SET");
+      }
+    } else if (w === "drop") {
+      this.advance();
+      const k = this.peekKeyword();
+      if (k === "default") {
+        this.advance();
+        action = { kind: "dropDefault" };
+      } else if (k === "not") {
+        this.advance();
+        this.expectKeyword("null");
+        action = { kind: "dropNotNull" };
+      } else if (k === "constraint") {
+        this.advance();
+        const ifExists = this.peekKeyword() === "if" && this.peekKeywordAt(1) === "exists";
+        if (ifExists) {
+          this.advance();
+          this.advance();
+        }
+        const cname = this.expectIdentifier();
+        const tail = this.peekKeyword();
+        if (tail === "cascade" || tail === "restrict") this.advance();
+        action = { kind: "dropConstraint", name: cname, ifExists };
+      } else {
+        throw engineError("syntax_error", "expected DEFAULT, NOT NULL, or CONSTRAINT after DROP");
+      }
+    } else if (w === "add") {
+      this.advance();
+      let cname: string | null = null;
+      if (this.peekKeyword() === "constraint") {
+        this.advance();
+        cname = this.expectIdentifier();
+      }
+      const k = this.peekKeyword();
+      let check: CheckDef | null = null;
+      if (k === "not") {
+        this.advance();
+        this.expectKeyword("null");
+      } else if (k === "check") {
+        this.advance();
+        this.expect("lparen");
+        const start = this.pos;
+        const expr = this.parseExpr();
+        const text = renderTokens(this.tokens.slice(start, this.pos));
+        this.expect("rparen");
+        check = { name: cname, expr, text };
+      } else {
+        throw engineError("syntax_error", "expected NOT NULL or CHECK after ADD");
+      }
+      const notValid = this.peekKeyword() === "not" && this.peekKeywordAt(1) === "valid";
+      if (notValid) {
+        this.advance();
+        this.advance();
+      }
+      action =
+        check !== null
+          ? { kind: "addCheck", check, notValid }
+          : { kind: "addNotNull", name: cname, notValid };
+    } else if (w === "validate") {
+      this.advance();
+      this.expectKeyword("constraint");
+      action = { kind: "validateConstraint", name: this.expectIdentifier() };
+    } else if (w === "rename") {
+      this.advance();
+      if (this.peekKeyword() === "constraint") {
+        this.advance();
+        const from = this.expectIdentifier();
+        this.expectKeyword("to");
+        action = { kind: "renameConstraint", from, to: this.expectIdentifier() };
+      } else {
+        this.expectKeyword("to");
+        action = { kind: "renameTo", name: this.expectIdentifier() };
+      }
+    } else if (w === "owner") {
+      throw unsupported();
+    } else {
+      throw engineError("syntax_error", "unexpected ALTER DOMAIN action");
+    }
+    return { kind: "alterDomain", name, action };
+  }
+
+  // parseDropDomain parses `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (domain.md §6).
+  private parseDropDomain(): Statement {
+    this.expectKeyword("drop");
+    this.expectKeyword("domain");
+    let ifExists = false;
+    if (this.peekKeyword() === "if") {
+      this.advance();
+      this.expectKeyword("exists");
+      ifExists = true;
+    }
+    const names = [this.expectIdentifier()];
+    while (this.peek().kind === "comma") {
+      this.advance();
+      names.push(this.expectIdentifier());
+    }
+    let cascade = false;
+    const w = this.peekKeyword();
+    if (w === "restrict") this.advance();
+    else if (w === "cascade") {
+      this.advance();
+      cascade = true;
+    }
+    return { kind: "dropDomain", names, ifExists, cascade };
   }
 
   // expectStringLiteral consumes a string literal token (an enum label), or a 42601 naming `what`.
@@ -7187,6 +7408,21 @@ export function parseViewDefinitionAt(
 // renderTokens re-renders a token slice as the persisted check-expression text: each token
 // rendered by the closed table in spec/fileformat/format.md "Check-expression text",
 // joined with single spaces. A byte contract — identical across every core (CLAUDE.md §8).
+// textNamesIdentifier reports whether stored expression `text` contains an identifier token spelled
+// `name` — a bare word (the lexer folds it) or a quoted identifier. Text that does not lex names
+// nothing. The conservative scan `ALTER DOMAIN … RENAME TO` refuses on (spec/design/domain.md §5).
+export function textNamesIdentifier(text: string, name: string): boolean {
+  let tokens: Token[];
+  try {
+    tokens = lex(text);
+  } catch {
+    return false;
+  }
+  return tokens.some(
+    (t) => (t.kind === "word" && t.word === name) || (t.kind === "quotedIdent" && t.str === name),
+  );
+}
+
 export function renderTokens(tokens: Token[]): string {
   return tokens.map(renderToken).join(" ");
 }

@@ -714,6 +714,10 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return evalArrayCastNode(e, row, env, m);
     case "compositeCast":
       return evalCompositeCastNode(e, row, env, m);
+    // A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
+    // plan. A domain cast is one operator_eval; the plan charges only its checks.
+    case "domainCoerce":
+      return evalUnaryOperand(e, e.operand, row, env, m, applyDomainCoerce);
     case "neg":
       return evalNegNode(e, row, env, m);
     case "not": {
@@ -990,6 +994,12 @@ function applyArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): V
     return growthResult(m, [e.operand], out);
   }
   return out;
+}
+
+function applyDomainCoerce(e: Of<"domainCoerce">, v: Value, env: EvalEnv, m: Meter): Value {
+  if (e.label !== null) m.charge(COSTS.operatorEval);
+  env.exec.applyDomainPlan(e.plan, v, env, m);
+  return v;
 }
 
 function evalCompositeCastNode(

@@ -78,7 +78,65 @@ export type Column = {
   // indeterminate body expression — spec/design/collation.md §1): it yields to any neighbour's
   // collation, but consuming it alone (a bare ORDER BY) is 42P22. Never persisted.
   collationConflict?: boolean;
+  // The domain the column was declared with (spec/design/domain.md §2): `type` and the typmod fields
+  // are then the domain's erased base, and this records the domain use whose constraints every
+  // assignment checks. Absent / null for a column of a non-domain type.
+  domain?: DomainUse | null;
 };
+
+// DomainUse is a domain use at a declaration site (spec/design/domain.md §2): the column, composite
+// field, or domain base was declared `name` (element false) or `name[]` (element true).
+export type DomainUse = { name: string; element: boolean };
+
+// domainUseText is the declared type text — the domain's name, `[]` appended for an element use.
+export function domainUseText(u: DomainUse): string {
+  return u.element ? u.name + "[]" : u.name;
+}
+
+// domainUseEqual compares two optional domain uses.
+export function domainUseEqual(
+  a: DomainUse | null | undefined,
+  b: DomainUse | null | undefined,
+): boolean {
+  if (a == null || b == null) return (a == null) === (b == null);
+  return a.name === b.name && a.element === b.element;
+}
+
+// DomainCheck is one CHECK of a domain (spec/design/domain.md §1): its name, persisted text, the
+// parsed expression (resolved against a one-column `value` scope when applied), and whether it was
+// added NOT VALID.
+export type DomainCheck = {
+  name: string;
+  exprText: string;
+  expr: Expr;
+  unparsed?: true;
+  notValid: boolean;
+};
+
+// DomainType is a domain (spec/design/domain.md): a named base type plus constraints. `type` and the
+// typmod fields are the ERASED base (the innermost non-domain type); baseDomain records the declared
+// base when it is itself a domain or an array of one.
+export type DomainType = {
+  name: string;
+  type: Type;
+  decimal: DecimalTypmod | null;
+  varcharLen: number | null;
+  temporal: TemporalTypmod | null;
+  baseDomain: DomainUse | null;
+  // The domain's collation (its own COLLATE, else its base domain's at CREATE); "C" is an explicit
+  // C. null: no collation of its own (a column takes the database default).
+  collation: string | null;
+  // The NOT NULL constraint's name, when the domain is NOT NULL.
+  notNull: string | null;
+  default: DefaultExpr | null;
+  // The checks in ascending byte order of the name.
+  checks: DomainCheck[];
+};
+
+// domainHasConstraint reports whether `name` is taken by one of the domain's constraints.
+export function domainHasConstraint(d: DomainType, name: string): boolean {
+  return d.notNull === name || d.checks.some((c) => c.name === name);
+}
 
 // IdentityKind is the kind of an IDENTITY column (spec/design/sequences.md §13). "always"
 // (GENERATED ALWAYS) rejects an explicit INSERT/UPDATE value (428C9) unless overridden; "byDefault"
@@ -365,6 +423,8 @@ export type CompositeField = {
   temporal: TemporalTypmod | null;
   // Whether the field was declared NOT NULL.
   notNull: boolean;
+  // The domain the field was declared with (spec/design/domain.md §2), else absent / null.
+  domain?: DomainUse | null;
 };
 
 // SequenceDef is a SEQUENCE (spec/design/sequences.md): a named, persisted, monotonic i64

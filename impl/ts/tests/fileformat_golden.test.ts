@@ -1165,6 +1165,26 @@ function compositeKeyTableDB(): Engine {
   return db;
 }
 
+// domainTableDB: domains (format v58, spec/design/domain.md §7) — a domain PRIMARY KEY over a
+// domain, a domain column with an expression DEFAULT, a varchar(5) domain with a "C" collation, an
+// array of a domain, a domain over an array of a domain, and a composite with domain-typed fields.
+function domainTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)");
+  run(db, "CREATE DOMAIN small AS posint NOT NULL DEFAULT 1 CONSTRAINT lt100 CHECK (VALUE < 100)");
+  run(db, "ALTER DOMAIN small ADD CONSTRAINT nv CHECK (VALUE <> 50) NOT VALID");
+  run(db, 'CREATE DOMAIN code AS varchar(5) COLLATE "C"');
+  run(db, "CREATE DOMAIN posints AS posint[] CHECK (cardinality(VALUE) < 4)");
+  run(db, "CREATE TYPE pt AS (x posint, ys posint[])");
+  run(
+    db,
+    "CREATE TABLE t (id small PRIMARY KEY, n posint DEFAULT 5, c code, ps posint[], arr posints, p pt)",
+  );
+  run(db, "INSERT INTO t VALUES (1, 2, 'ab', '{1,2}', '{3}', ROW(4, '{5}'))");
+  run(db, "INSERT INTO t VALUES (2, NULL, NULL, NULL, NULL, NULL)");
+  return db;
+}
+
 // enumTableDB: enum types (format v57, spec/design/enum.md) — an enum PRIMARY KEY, an enum[] column,
 // a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is added
 // BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1453,6 +1473,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "temporal_typmod_table.jed", build: temporalTypmodTableDB },
     { name: "composite_key_table.jed", build: compositeKeyTableDB },
     { name: "enum_table.jed", build: enumTableDB },
+    { name: "domain_table.jed", build: domainTableDB },
     { name: "nested_composite_table.jed", build: nestedCompositeTableDB },
     { name: "sequence_table.jed", build: sequenceTableDB },
     { name: "serial_table.jed", build: serialTableDB },
@@ -1993,6 +2014,68 @@ test("enum entry corruption is rejected", () => {
   }
   // The unpatched fixture still loads, so each rejection is the patch's doing.
   loadEngine(patchedEnumImage([]), GOLDEN_ENV);
+});
+
+// domain_table.jed with the bytes `find` (located once) patched at `patch` offsets relative to it,
+// and the page checksum refreshed.
+function patchedDomainImage(find: Uint8Array, patch: [number, number][]): Uint8Array {
+  const image = fixture("domain_table.jed");
+  const at = findBytes(image, find);
+  assert.ok(at >= 0, "locate the patched bytes");
+  for (const [offset, byte] of patch) image[at + offset] = byte;
+  refreshPageCrc(image, at);
+  return image;
+}
+
+const ascii = (s: string): number[] => [...s].map((c) => c.charCodeAt(0));
+// The posint domain entry body (format.md *Domain entry*): base i32 (code 2), flags 0, one check
+// posint_check (flags 0, text `value > 0`).
+const POSINT_ENTRY = Uint8Array.from([
+  2,
+  0,
+  0,
+  1,
+  0,
+  12,
+  ...ascii("posint_check"),
+  0,
+  0,
+  9,
+  ...ascii("value > 0"),
+]);
+// The small domain entry body's head: base domain posint (code 22), flags (not_null, default).
+const SMALL_ENTRY_HEAD = Uint8Array.from([
+  22,
+  0,
+  6,
+  ...ascii("posint"),
+  3,
+  0,
+  14,
+  ...ascii("small_not_null"),
+]);
+// Column id's entry: code 22, flags (not_null), the domain name small.
+const ID_COLUMN = Uint8Array.from([2, ...ascii("id"), 22, 2, 0, 5, ...ascii("small")]);
+
+// A corrupt domain entry, or a type code 22 that names no domain, is XX001 at load (format.md
+// *Domain entry*).
+test("domain entry corruption is rejected", () => {
+  const cases: [string, Uint8Array, [number, number][]][] = [
+    ["a reserved domain flag", POSINT_ENTRY, [[1, 0x08]]],
+    ["a reserved domain check flag", POSINT_ENTRY, [[18, 0x02]]],
+    ["an unknown domain base type code", POSINT_ENTRY, [[0, 0x63]]],
+    ["a domain base naming no domain", SMALL_ENTRY_HEAD, [[8, 0x78]]],
+    ["a column type code 22 naming no domain", ID_COLUMN, [[7, 0x78]]],
+  ];
+  for (const [what, find, patch] of cases) {
+    assert.throws(
+      () => loadEngine(patchedDomainImage(find, patch), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  // The unpatched fixture still loads, so each rejection is the patch's doing.
+  loadEngine(patchedDomainImage(POSINT_ENTRY, []), GOLDEN_ENV);
 });
 
 // A stored enum value whose sort key names no label of its type is XX001 when it is read

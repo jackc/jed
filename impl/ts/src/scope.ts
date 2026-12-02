@@ -2341,6 +2341,9 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "createType" ||
     stmt.kind === "alterType" ||
     stmt.kind === "dropType" ||
+    stmt.kind === "createDomain" ||
+    stmt.kind === "alterDomain" ||
+    stmt.kind === "dropDomain" ||
     stmt.kind === "createSequence" ||
     stmt.kind === "alterSequence" ||
     stmt.kind === "dropSequence" ||
@@ -2614,6 +2617,9 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
     case "createType":
     case "alterType":
     case "dropType":
+    case "createDomain":
+    case "alterDomain":
+    case "dropDomain":
     case "createSequence":
     case "dropSequence":
     case "alterSequence":
@@ -3068,6 +3074,12 @@ export function stmtKind(stmt: Statement): string {
       return "ALTER TYPE";
     case "dropType":
       return "DROP TYPE";
+    case "createDomain":
+      return "CREATE DOMAIN";
+    case "alterDomain":
+      return "ALTER DOMAIN";
+    case "dropDomain":
+      return "DROP DOMAIN";
     case "createSequence":
       return "CREATE SEQUENCE";
     case "alterSequence":
@@ -3439,6 +3451,10 @@ export function renderRExpr(e: RExpr): string {
       return `cast(${renderRExpr(e.operand)} as ${canonicalName(e.target)})`;
     case "arrayCast":
       return `array_cast(${renderRExpr(e.operand)})`;
+    case "domainCoerce":
+      return e.label !== null
+        ? `cast(${renderRExpr(e.operand)} as ${e.label})`
+        : renderRExpr(e.operand);
     case "compositeCast":
       return `cast(${renderRExpr(e.operand)} as ${e.to !== null && e.to.kind === "composite" ? e.to.name : e.to !== null && e.to.kind === "enum" ? e.to.t.name : "text"})`;
     case "neg":

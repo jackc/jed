@@ -32,6 +32,12 @@ import {
   verifyIndexTimezoneDeps,
 } from "./index_dependencies.ts";
 import type {
+  AlterDomain,
+  CheckDef,
+  CreateDomain,
+  DropDomain,
+  SrcLoc,
+  TypeMod,
   AlterTable,
   AlterSequence,
   Assignment,
@@ -139,6 +145,12 @@ import {
   type CompositeField,
   type CompositeType,
   type DefaultExpr,
+  type DomainCheck,
+  type DomainType,
+  type DomainUse,
+  domainHasConstraint,
+  domainUseEqual,
+  domainUseText,
   type ExclusionConstraint,
   type ExclusionElement,
   type ExclusionOp,
@@ -180,6 +192,7 @@ import {
   indexUnparsed,
   isUnparsableError,
   unparsableCheckError,
+  unparsableDomainCheckError,
   unparsableDefaultError,
   unparsableGeneratedError,
   unparsableIndexError,
@@ -198,6 +211,16 @@ import {
   requireStored,
 } from "./generated.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
+import {
+  type DomainPlan,
+  declContainsDomain,
+  domainCheckError,
+  domainNotNullError,
+  domainReaches,
+  domainValueTable,
+  eraseDecl,
+  typeHasComposite,
+} from "./domain.ts";
 import { Meter, type QueryAccount, queryMemoryPeak, StateCharge } from "./cost.ts";
 import { HostBatch, ReadAhead, readAheadCap } from "./host_batch.ts";
 import { mergeHashJoinPlan, optimizeSelect } from "./optimize.ts";
@@ -426,6 +449,7 @@ import {
   renderTokens,
   rewriteColumnIdentifier,
   rewriteTableQualifier,
+  textNamesIdentifier,
 } from "./parser.ts";
 import { charCount, lex } from "./lexer.ts";
 import {
@@ -2318,6 +2342,13 @@ type FkDeferredCheck =
       temp: boolean;
     };
 export class Engine {
+  // The statement-scoped cache of column domain check plans (spec/design/domain.md §3), valid for one
+  // catalog generation, and how deeply plans are being built right now.
+  domainPlans: { catGen: bigint; entries: Map<string, DomainPlan | null> } = {
+    catGen: -1n,
+    entries: new Map(),
+  };
+  domainPlanDepth = 0;
   commitChanges = { main: false, attached: false };
   // The last committed, immutable state — what fresh readers (and autocommit reads) see.
   committed: Snapshot;
@@ -2780,6 +2811,12 @@ export class Engine {
   }
   setWorkMem(bytes: number): void {
     this.session.workMem = bytes;
+  }
+
+  // typeCatalogSnap is the snapshot whose type catalog (composites, enums, domains) the resolver
+  // reads — readSnap, exposed for the domain cast path (spec/design/domain.md §4).
+  typeCatalogSnap(): Snapshot {
+    return this.readSnap();
   }
 
   // readSnap is the snapshot a read sees: the read pin if one is set (a data-modifying WITH statement
@@ -4892,6 +4929,7 @@ export class Engine {
     insertHolder: InsertCacheHolder | null = null,
     allowInsertFill = false,
   ): Steps<Outcome> {
+    this.clearDomainPlans();
     // Lifetime budget admission (spec/design/session.md §5.4): once the session's cumulative cost has
     // reached lifetime_max_cost, every further statement is rejected 54P02 BEFORE it can accrue —
     // checked ahead of privileges/existence, so an exhausted session runs nothing. A no-op when the
@@ -4995,6 +5033,15 @@ export class Engine {
       case "alterType":
         rejectParamsForDDL(params);
         return this.executeAlterType(stmt);
+      case "createDomain":
+        rejectParamsForDDL(params);
+        return this.executeCreateDomain(stmt);
+      case "alterDomain":
+        rejectParamsForDDL(params);
+        return this.executeAlterDomain(stmt);
+      case "dropDomain":
+        rejectParamsForDDL(params);
+        return this.executeDropDomain(stmt);
       case "createSequence":
         rejectParamsForDDL(params);
         return this.executeCreateSequence(stmt);
@@ -5153,6 +5200,7 @@ export class Engine {
       case "cast":
       case "arrayCast":
       case "compositeCast":
+      case "domainCoerce":
       case "neg":
       case "not":
       case "isNull":
@@ -7833,12 +7881,18 @@ export class Engine {
     // during the column walk and staged into the working snapshot only after the whole CREATE TABLE
     // validates — so a later failure (e.g. a bad CHECK) discards them with the statement.
     const pendingSerials: SequenceDef[] = [];
-    for (const def of ct.columns) {
+    for (const declared of ct.columns) {
       for (const c of columns) {
-        if (c.name === def.name) {
-          throw engineError("duplicate_column", "duplicate column name: " + def.name);
+        if (c.name === declared.name) {
+          throw engineError("duplicate_column", "duplicate column name: " + declared.name);
         }
       }
+      // A domain-typed column is its erased base plus the domain use (domain.md §2).
+      const erased = eraseDecl(this.readSnap(), declared.typeName, declared.typeMod);
+      const def =
+        erased === null
+          ? declared
+          : { ...declared, typeName: erased.typeName, typeMod: erased.typeMod };
       // Resolve the column type: a built-in scalar, or a user-defined composite referenced by name
       // (spec/design/composite.md §3). An unknown name is 42704. A composite column carries no typmod
       // (the composite's fields carry their own); a type modifier written on a composite column is
@@ -7990,7 +8044,7 @@ export class Engine {
         // IDENTITY type gate: the declared column type must be smallint/integer/bigint
         // (sequences.md §13.1). serial's type is the pseudo-type (always integer), so this only
         // bites an identity column written on a non-integer type.
-        if (def.identity !== null && !typeIsInteger(colType)) {
+        if (def.identity !== null && (!typeIsInteger(colType) || erased !== null)) {
           throw engineError(
             "invalid_parameter_value",
             "identity column type must be smallint, integer, or bigint",
@@ -8051,6 +8105,12 @@ export class Engine {
         const exprText = nextvalDefaultText(seqName);
         def_defaultExpr = { exprText, expr: parseExpression(exprText) };
         if (def.identity !== null) identityKind = def.identity.always ? "always" : "byDefault";
+      } else if (erased !== null) {
+        // A domain column's DEFAULT is always an expression default (domain.md §7): applied and
+        // checked per row, never pre-coerced at CREATE TABLE.
+        if (def.default !== null) {
+          def_defaultExpr = this.buildDomainDefault(colType, def.name, def.default);
+        }
       } else if (colType.kind === "composite" || colType.kind === "enum") {
         // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
         // ROW(…), a record_in string, a same-typed expression — validated against the column's
@@ -8118,6 +8178,8 @@ export class Engine {
         }
         resolveCollationName(this, def.collation); // validates loaded; 42704 if not
         if (def.collation !== "C") collation = def.collation;
+      } else if (erased !== null && erased.collation !== null) {
+        collation = erased.collation === "C" ? null : erased.collation;
       } else if (typeIsCollatable(colType)) {
         collation = this.readSnap().defaultCollation;
       }
@@ -8135,6 +8197,7 @@ export class Engine {
         identity: identityKind,
         ...(def.generated ? { generated: generatedExprOf(def.generated) } : {}),
         collation,
+        ...(erased !== null ? { domain: erased.domain } : {}),
       });
     }
 
@@ -8593,8 +8656,8 @@ export class Engine {
       // scalar / array / range / decimal columns with PK / NOT NULL / DEFAULT / CHECK / UNIQUE and
       // secondary btree indexes are fully supported.
       for (const c of table.columns) {
-        // An enum type lives in the main catalog too (enum.md §1).
-        if (c.type.kind === "composite" || enumRefName(c.type) !== null) {
+        // An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
+        if (c.type.kind === "composite" || enumRefName(c.type) !== null || c.domain != null) {
           throw engineError(
             "feature_not_supported",
             "a composite-typed column on an attached-database table is not supported yet",
@@ -8985,23 +9048,19 @@ export class Engine {
     return table.columns.map((col, i) => {
       if (need !== null && !need[i]) return null;
       if (col.generated) return generated[i]!;
-      if (col.defaultExpr === null) return null;
-      if (col.defaultExpr.unparsed) throw unparsableDefaultError(table.name, col.name);
+      // A column with no default of its own takes its domain's (domain.md §4).
+      const de =
+        col.defaultExpr ??
+        (col.default === null ? this.columnDomainDefault(col) : null);
+      if (de === null) return null;
+      if (de.unparsed) throw unparsableDefaultError(table.name, col.name);
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       if (col.type.kind === "scalar") {
-        return resolve(Scope.empty(this), col.defaultExpr.expr, col.type.scalar, forbidden, ptypes)
-          .node;
+        return resolve(Scope.empty(this), de.expr, col.type.scalar, forbidden, ptypes).node;
       }
       // A composite column's default resolves by the container assignment rule it was validated
       // with (a ROW(…) coerces field-by-field).
-      return resolveContainerAssignTy(
-        Scope.empty(this),
-        col.type,
-        col.name,
-        col.defaultExpr.expr,
-        forbidden,
-        ptypes,
-      );
+      return resolveContainerAssignTy(Scope.empty(this), col.type, col.name, de.expr, forbidden, ptypes);
     });
   }
 
@@ -9037,6 +9096,174 @@ export class Engine {
       exec: this,
     };
     return yield* evalExprSteps(defaultRExpr, [], env, meter);
+  }
+
+  // --- Domains (spec/design/domain.md §3–§4) ----------------------------------------------------
+
+  // compileDomainCheck resolves one domain check expression against its domain's `value` scope. Its
+  // volatility and cacheability flow into `params` (a domain cast is immutable when its checks are).
+  compileDomainCheck(d: DomainType, c: DomainCheck, params: ParamTypes): RExpr {
+    if (c.unparsed) throw unparsableDomainCheckError(d.name, c.name);
+    const table = domainValueTable(d, this.readSnap().defaultCollation);
+    const scope = Scope.single(this, table);
+    const sub = new ParamTypes();
+    const node = resolve(
+      scope,
+      c.expr,
+      null,
+      { collecting: false, groupKeys: [], specs: [] },
+      sub,
+    ).node;
+    params.nonimmutable ||= sub.nonimmutable;
+    params.uncacheable ||= sub.uncacheable;
+    return node;
+  }
+
+  // domainPlan builds the check plan of a declaration — a type and its domain use (domain.md §3).
+  // null when nothing in it is a domain. A Direct or element use reads its chain from the main
+  // catalog; with no use, a composite or an array of one plans its domain-typed fields.
+  domainPlan(ty: Type, du: DomainUse | null | undefined, params: ParamTypes): DomainPlan | null {
+    if (this.domainPlanDepth >= MAX_COMPOSITE_DEPTH) {
+      throw engineError(
+        "statement_too_complex",
+        `domain check plans nest more than ${MAX_COMPOSITE_DEPTH} levels deep`,
+      );
+    }
+    this.domainPlanDepth++;
+    try {
+      return this.domainPlanInner(ty, du, params);
+    } finally {
+      this.domainPlanDepth--;
+    }
+  }
+
+  private domainPlanInner(
+    ty: Type,
+    du: DomainUse | null | undefined,
+    params: ParamTypes,
+  ): DomainPlan | null {
+    const snap = this.readSnap();
+    if (du != null && du.element) {
+      const p = this.domainPlan(ty, { name: du.name, element: false }, params);
+      return p === null ? null : { kind: "elements", plan: p };
+    }
+    if (du != null) {
+      const chain: DomainType[] = [];
+      let cur = du.name;
+      for (;;) {
+        const d = snap.domain(cur);
+        if (d === undefined) throw engineError("undefined_object", `type "${cur}" does not exist`);
+        chain.push(d);
+        if (chain.length > snap.domains.size) {
+          throw engineError("data_corrupted", `domain ${du.name} has a cyclic base`);
+        }
+        const b = d.baseDomain;
+        if (b !== null && !b.element) cur = b.name;
+        else break;
+      }
+      const innermost = chain[chain.length - 1]!;
+      const base = this.domainPlan(innermost.type, innermost.baseDomain, params);
+      const notNull = chain.some((d) => d.notNull !== null);
+      const checks: { name: string; node: RExpr }[] = [];
+      for (let i = chain.length - 1; i >= 0; i--) {
+        const d = chain[i]!;
+        for (const c of d.checks) {
+          checks.push({ name: c.name, node: this.compileDomainCheck(d, c, params) });
+        }
+      }
+      return { kind: "domain", name: chain[0]!.name, notNull, checks, base };
+    }
+    if (ty.kind === "composite") {
+      const ct = snap.types.get(ty.name);
+      if (ct === undefined) return null;
+      const fields: { index: number; plan: DomainPlan }[] = [];
+      for (let i = 0; i < ct.fields.length; i++) {
+        const f = ct.fields[i]!;
+        const p = this.domainPlan(f.type, f.domain, params);
+        if (p !== null) fields.push({ index: i, plan: p });
+      }
+      return fields.length > 0 ? { kind: "fields", fields } : null;
+    }
+    if (ty.kind === "array" && typeHasComposite(ty.elem)) {
+      const p = this.domainPlan(ty.elem, null, params);
+      return p === null ? null : { kind: "elements", plan: p };
+    }
+    return null;
+  }
+
+  // declDomainPlan is the check plan of a declaration, from the statement-scoped cache (built on
+  // first use). The fast path — no domain use and no composite in the type — answers without it.
+  declDomainPlan(ty: Type, du: DomainUse | null | undefined): DomainPlan | null {
+    if (du == null && !typeHasComposite(ty)) return null;
+    const gen = this.readSnap().catGen;
+    if (this.domainPlans.catGen !== gen) {
+      this.domainPlans.entries.clear();
+      this.domainPlans.catGen = gen;
+    }
+    const key = JSON.stringify(ty) + "|" + (du == null ? "" : domainUseText(du));
+    const hit = this.domainPlans.entries.get(key);
+    if (hit !== undefined) return hit;
+    const plan = this.domainPlan(ty, du, new ParamTypes());
+    this.domainPlans.entries.set(key, plan);
+    return plan;
+  }
+
+  // clearDomainPlans empties the statement-scoped plan cache (at each statement's dispatch).
+  clearDomainPlans(): void {
+    this.domainPlans.entries.clear();
+  }
+
+  // columnDomainPlan is the check plan of a table column (its declared type and domain use).
+  columnDomainPlan(col: Column): DomainPlan | null {
+    return this.declDomainPlan(col.type, col.domain);
+  }
+
+  // columnDomainDefault is the default a column with none of its own takes from its domain
+  // (domain.md §4): a Direct use's domain default, if any.
+  columnDomainDefault(col: Column): DefaultExpr | null {
+    const du = col.domain;
+    if (du == null || du.element) return null;
+    return this.readSnap().domain(du.name)?.default ?? null;
+  }
+
+  // enforceColumnDomain checks one column's assigned value against its domain plan, if any — the
+  // assignment sites of domain.md §4. `rng` is the statement's seam state.
+  enforceColumnDomain(col: Column, v: Value, rng: StmtRng, meter: Meter): void {
+    const plan = this.columnDomainPlan(col);
+    if (plan === null) return;
+    this.applyDomainPlan(plan, v, this.maintenanceEnv(rng), meter);
+  }
+
+  // applyDomainPlan applies a check plan to a value (domain.md §3). Charges only the check
+  // expressions' own evaluation.
+  applyDomainPlan(plan: DomainPlan, v: Value, env: EvalEnv, m: Meter): void {
+    switch (plan.kind) {
+      case "domain": {
+        if (plan.base !== null && v.kind !== "null") this.applyDomainPlan(plan.base, v, env, m);
+        if (plan.notNull && v.kind === "null") throw domainNotNullError(plan.name);
+        if (plan.checks.length === 0) return;
+        const checkEnv = this.maintenanceEnv(env.rng);
+        const row: Row = [v];
+        for (const c of plan.checks) {
+          const r = evalExpr(c.node, row, checkEnv, m);
+          if (r.kind === "bool" && !r.value) throw domainCheckError(plan.name, c.name);
+        }
+        return;
+      }
+      case "elements":
+        if (v.kind === "array") {
+          for (const e of v.elements) this.applyDomainPlan(plan.plan, e, env, m);
+        }
+        return;
+      case "fields":
+        if (v.kind === "composite") {
+          for (const f of plan.fields) {
+            const fv = v.fields[f.index];
+            if (fv !== undefined) this.applyDomainPlan(f.plan, fv, env, m);
+          }
+        }
+        return;
+    }
   }
 
   // buildInsertRow builds + coerces one INSERT candidate row in column order (constraints.md §7 step
@@ -9087,6 +9314,9 @@ export class Engine {
       const candidate: Value =
         p >= 0 ? values[p]! : yield* this.evalDefaultSteps(col, defaultExprs[i]!, rng, meter);
       if (col.notNull && candidate.kind === "null") {
+        // The domain check is part of the value's assignment, before the column's own NOT NULL
+        // (domain.md §4).
+        this.enforceColumnDomain(col, candidate, rng, meter);
         if (nullCol < 0) nullCol = i;
         row[i] = candidate;
         continue;
@@ -9108,6 +9338,7 @@ export class Engine {
         if (p >= 0 && err instanceof EngineError) err.atSlot(p);
         throw err;
       }
+      this.enforceColumnDomain(col, row[i]!, rng, meter);
     }
     if (hasGenerated) {
       yield* this.computeGeneratedSteps(table.columns, colTypes, defaultExprs, row, rng, meter, table.name);
@@ -9226,22 +9457,24 @@ export class Engine {
       const v = yield* evalExprSteps(rx, row, env, meter);
       if (v.kind === "null") {
         row[i] = v;
-        continue;
+      } else {
+        try {
+          row[i] = coerceForStore(
+            v,
+            colTypes[i]!,
+            col.decimal,
+            col.varcharLen,
+            col.temporal,
+            false,
+            col.name,
+            this.inputZone(),
+          );
+        } catch (e) {
+          throw assignmentHint(stampTable(e, relation));
+        }
       }
-      try {
-        row[i] = coerceForStore(
-          v,
-          colTypes[i]!,
-          col.decimal,
-          col.varcharLen,
-          col.temporal,
-          false,
-          col.name,
-          this.inputZone(),
-        );
-      } catch (e) {
-        throw assignmentHint(stampTable(e, relation));
-      }
+      // A generated column of a domain type checks its computed value (domain.md §4).
+      this.enforceColumnDomain(col, row[i]!, rng, meter);
     }
   }
 
@@ -10595,7 +10828,7 @@ export class Engine {
                   "feature_not_supported",
                   `a ${typeCanonicalName(target.type)} primary key is not supported yet`,
                 );
-              if (col.identity !== null && !typeIsInteger(target.type))
+              if (col.identity !== null && (!typeIsInteger(target.type) || target.domain != null))
                 throw engineError(
                   "invalid_parameter_value",
                   "identity column type must be smallint, integer, or bigint",
@@ -10625,11 +10858,14 @@ export class Engine {
                 identity: oldColumn.identity,
               };
               if (oldColumn.default !== null) {
+                // A domain target converts the constant to its erased base: the domain's
+                // constraints apply when the default is applied, not now (domain.md §4).
+                const er = eraseDecl(this.readSnap(), edit.action.typeName, edit.action.typeMod);
                 const defaultCast: Expr = {
                   kind: "cast",
                   inner: { kind: "column", name: oldColumn.name },
-                  typeName: edit.action.typeName,
-                  typeMod: edit.action.typeMod,
+                  typeName: er === null ? edit.action.typeName : er.typeName,
+                  typeMod: er === null ? edit.action.typeMod : er.typeMod,
                 };
                 const node = resolve(
                   Scope.single(this, {
@@ -10654,9 +10890,10 @@ export class Engine {
                   m,
                 );
                 prepCost += m.accrued;
-                if (target.type.kind === "enum") {
-                  // An enum column keeps no constant default: the converted value becomes the
-                  // expression default of its label's literal (enum.md §4), and NULL no default.
+                if (target.type.kind === "enum" || target.domain != null) {
+                  // An enum or domain column keeps no constant default: the converted value becomes
+                  // the expression default of its literal (enum.md §4, domain.md §7), and NULL no
+                  // default.
                   if (converted.kind !== "null") {
                     const exprText = sqlLiteral(converted);
                     target = {
@@ -10840,18 +11077,19 @@ export class Engine {
               step.column.generated && step.defaultExpr !== null
                 ? yield* evalExprSteps(step.defaultExpr, row, env, meter)
                 : yield* this.evalDefaultSteps(step.column, step.defaultExpr, rng, meter);
-            row.push(
-              coerceForStore(
-                value,
-                step.colType,
-                step.column.decimal,
-                step.column.varcharLen,
-                step.column.temporal,
-                step.column.notNull,
-                step.column.name,
-                this.inputZone(),
-              ),
+            const stored = coerceForStore(
+              value,
+              step.colType,
+              step.column.decimal,
+              step.column.varcharLen,
+              step.column.temporal,
+              step.column.notNull,
+              step.column.name,
+              this.inputZone(),
             );
+            // Each existing row's new value is checked (domain.md §4).
+            this.enforceColumnDomain(step.column, stored, rng, meter);
+            row.push(stored);
           } else if (step.kind === "drop") row.splice(step.column, 1);
           else row[step.column] = yield* evalExprSteps(step.value, row, env, meter);
         }
@@ -11197,7 +11435,56 @@ export class Engine {
     return { exprText: def.text, expr: def.expr };
   }
 
+  // buildDomainDefault is the DEFAULT of a domain-typed column, or of a domain itself
+  // (spec/design/domain.md §1): always an expression default over the erased base `ty`, validated as a
+  // column expression default and applied (then checked) per row. A bare DEFAULT NULL is no default;
+  // a DEFAULT on an array or range base is 0A000, as on an array or range column.
+  buildDomainDefault(ty: Type, name: string, def: DefaultDef): DefaultExpr | null {
+    if (isBareNullDefault(def)) return null;
+    if (ty.kind === "composite" || ty.kind === "enum") {
+      return this.buildContainerDefault(ty, name, def);
+    }
+    if (ty.kind === "scalar") {
+      const sty = ty.scalar;
+      // A bare literal converts now, as a constant default does — its conversion error is the
+      // DDL's; the text is still what persists.
+      if (
+        def.expr.kind === "literal" &&
+        !(
+          sty === "date" &&
+          def.expr.literal.kind === "text" &&
+          dateClockIsRelative(def.expr.literal.text)
+        )
+      ) {
+        const lit = literalToValue(def.expr.literal);
+        withAssignmentHint(() =>
+          storeValue(lit, sty, null, null, null, false, name, this.inputZone()),
+        );
+      }
+      rejectDefaultStructure(def.expr);
+      const { type: rt } = resolve(
+        Scope.empty(this),
+        def.expr,
+        sty,
+        { collecting: false, groupKeys: [], specs: [] },
+        new ParamTypes(),
+      );
+      if (!assignableTo(rt, sty))
+        throw assignmentError(
+          `column ${name} is of type ${canonicalName(sty)} but default expression is of type ${rtName(rt)}`,
+        );
+      return { exprText: def.text, expr: def.expr };
+    }
+    throw engineError(
+      "feature_not_supported",
+      "a DEFAULT on an array- or range-typed column is not supported yet",
+    );
+  }
+
   private buildAlterDefault(col: Column, def: DefaultDef): Column {
+    if (col.domain != null) {
+      return { ...col, default: null, defaultExpr: this.buildDomainDefault(col.type, col.name, def) };
+    }
     const sty = typeAsScalar(col.type);
     // A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores none
     // for it); a composite column takes an expression default (composite.md §12); any other
@@ -11257,12 +11544,18 @@ export class Engine {
 
   private buildAlterAddedColumn(
     table: Table,
-    def: ColumnDef,
+    declared: ColumnDef,
     pending: SequenceDef[],
     reservedRelationNames: string[],
     tempScope: boolean,
     attachmentScope: boolean,
   ): Column {
+    // A domain-typed column is its erased base plus the domain use (domain.md §2).
+    const erased = eraseDecl(this.readSnap(), declared.typeName, declared.typeMod);
+    const def =
+      erased === null
+        ? declared
+        : { ...declared, typeName: erased.typeName, typeMod: erased.typeMod };
     const serialKind = serialPseudoType(def.typeName);
     let type: Type;
     let decimal: DecimalTypmod | null = null;
@@ -11322,6 +11615,8 @@ export class Engine {
         throw typeError(`collations are not supported by type ${typeCanonicalName(type)}`);
       resolveCollationName(this, def.collation);
       if (def.collation !== "C") collation = def.collation;
+    } else if (erased !== null && erased.collation !== null) {
+      collation = erased.collation === "C" ? null : erased.collation;
     } else if (typeIsCollatable(type)) collation = this.readSnap().defaultCollation;
     if (tempScope && collation !== null)
       throw engineError(
@@ -11330,7 +11625,10 @@ export class Engine {
       );
     if (
       attachmentScope &&
-      (type.kind === "composite" || enumRefName(type) !== null || collation !== null)
+      (type.kind === "composite" ||
+        enumRefName(type) !== null ||
+        erased !== null ||
+        collation !== null)
     )
       throw engineError(
         "feature_not_supported",
@@ -11350,6 +11648,7 @@ export class Engine {
       identity: null,
       ...(def.generated ? { generated: generatedExprOf(def.generated) } : {}),
       collation,
+      ...(erased !== null ? { domain: erased.domain } : {}),
     };
     if (def.generated) {
       if (serialKind !== undefined)
@@ -11377,7 +11676,7 @@ export class Engine {
           "feature_not_supported",
           "a serial / IDENTITY column on an attached-database table is not supported yet",
         );
-      if (def.identity !== null && !typeIsInteger(type))
+      if (def.identity !== null && (!typeIsInteger(type) || col.domain != null))
         throw engineError(
           "invalid_parameter_value",
           "identity column type must be smallint, integer, or bigint",
@@ -11415,6 +11714,10 @@ export class Engine {
         defaultExpr: { exprText, expr: parseExpression(exprText) },
         identity: def.identity === null ? null : def.identity.always ? "always" : "byDefault",
       };
+    } else if (col.domain != null) {
+      if (def.default !== null) {
+        col = { ...col, defaultExpr: this.buildDomainDefault(col.type, col.name, def.default) };
+      }
     } else if (type.kind === "array" || type.kind === "range") {
       // A bare DEFAULT NULL is the same as no default (see executeCreateTable).
       if (def.default !== null && !isBareNullDefault(def.default))
@@ -12364,12 +12667,18 @@ export class Engine {
   private executeCreateType(ct: CreateType): Outcome {
     checkReservedName("type", ct.name);
     // The type namespace is shared by composite and enum types (enum.md §1).
-    if (this.readSnap().userType(ct.name) !== null) {
+    if (this.readSnap().typeNameTaken(ct.name)) {
       throw engineError("duplicate_object", "type " + ct.name + " already exists");
     }
     if (ct.enumLabels !== null) return this.executeCreateEnum(ct.name, ct.enumLabels);
     const fields: CompositeField[] = [];
-    for (const f of ct.fields) {
+    for (const declared of ct.fields) {
+      // A domain-typed field is its erased base plus the domain use (domain.md §2).
+      const erased = eraseDecl(this.readSnap(), declared.typeName, declared.typeMod);
+      const f =
+        erased === null
+          ? declared
+          : { ...declared, typeName: erased.typeName, typeMod: erased.typeMod };
       for (const g of fields) {
         if (g.name === f.name) {
           throw engineError(
@@ -12438,6 +12747,7 @@ export class Engine {
         varcharLen: fvarchar,
         temporal: ftemporal,
         notNull: f.notNull,
+        domain: erased === null ? null : erased.domain,
       });
     }
     // Bound composite-type nesting depth (CLAUDE.md §13; cost.md §7b). A chain of CREATE TYPEs each
@@ -12466,6 +12776,15 @@ export class Engine {
   // behavior this slice): a missing type is 42704 unless IF EXISTS; if any table column or composite
   // field still references the type, 2BP01; otherwise remove it from the catalog.
   private executeDropType(dt: DropType): Outcome {
+    // DROP TYPE drops a domain too (PostgreSQL; domain.md §6).
+    if (this.readSnap().domain(dt.name) !== undefined) {
+      return this.executeDropDomain({
+        kind: "dropDomain",
+        names: [dt.name],
+        ifExists: dt.ifExists,
+        cascade: dt.cascade,
+      });
+    }
     if (this.readSnap().userType(dt.name) === null) {
       if (dt.ifExists) return { kind: "statement", cost: 0n, rowsAffected: null };
       throw engineError("undefined_object", "type does not exist: " + dt.name);
@@ -12497,6 +12816,521 @@ export class Engine {
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
+  // --- CREATE / ALTER / DROP DOMAIN (spec/design/domain.md §1, §5, §6) ---------------------------
+
+  // resolvePlainType resolves a declared (non-domain) type name and modifier to its type and typmods,
+  // as a column definition does. An unknown name is 42704.
+  private resolvePlainType(
+    name: string,
+    typeMod: TypeMod | null,
+    loc: SrcLoc | undefined,
+  ): {
+    type: Type;
+    decimal: DecimalTypmod | null;
+    varcharLen: number | null;
+    temporal: TemporalTypmod | null;
+  } {
+    const missing = (n: string) =>
+      engineError("undefined_object", `type "${n}" does not exist`).withPosition(loc);
+    const none = { decimal: null, varcharLen: null, temporal: null };
+    if (name.endsWith("[]")) {
+      const base = name.slice(0, -2);
+      if (typeMod !== null) {
+        throw engineError(
+          "feature_not_supported",
+          "a type modifier on an array type is not supported yet",
+        );
+      }
+      const sc = scalarTypeFromName(base);
+      let elem: Type;
+      if (sc !== undefined) elem = scalarT(sc);
+      else {
+        const u = this.readSnap().userType(base);
+        if (u === null) throw missing(name);
+        elem = u;
+      }
+      return { type: arrayT(elem), ...none };
+    }
+    const rd = rangeByName(name);
+    if (rd !== undefined) {
+      if (typeMod !== null) {
+        throw engineError("feature_not_supported", "a type modifier on a range type is not supported");
+      }
+      return { type: rangeT(scalarT(elementScalar(rd))), ...none };
+    }
+    if (scalarTypeFromName(name) !== undefined) {
+      const [sc, d, vl, tm] = resolveTypeAndTypmod(name, typeMod);
+      return { type: scalarT(sc), decimal: d, varcharLen: vl, temporal: tm };
+    }
+    const u = this.readSnap().userType(name);
+    if (u === null) throw missing(name);
+    if (typeMod !== null) {
+      throw engineError("syntax_error", `type modifier is not allowed for type "${name}"`);
+    }
+    return { type: u, ...none };
+  }
+
+  // validateDomainCheck validates one domain CHECK (domain.md §1) against the domain being defined:
+  // the structural rejections a table check has, resolution in the `value` scope, a boolean result,
+  // and no host function.
+  private validateDomainCheck(d: DomainType, def: CheckDef): void {
+    rejectCheckStructure(def.expr);
+    const table = domainValueTable(d, this.readSnap().defaultCollation);
+    const { node, type } = resolve(
+      Scope.single(this, table),
+      def.expr,
+      null,
+      { collecting: false, groupKeys: [], specs: [] },
+      new ParamTypes(),
+    );
+    if (type.kind !== "bool" && type.kind !== "null") {
+      throw positionedAt(
+        typeError(`argument of CHECK must be type boolean, not type ${rtName(type)}`),
+        exprLocation(def.expr),
+      );
+    }
+    this.rejectDomainHostCalls(node);
+  }
+
+  // rejectDomainHostCalls is 0A000 for a host function call in a domain check or default
+  // (domain.md §1, a follow-on).
+  private rejectDomainHostCalls(node: RExpr): void {
+    if (collectCheckHostDeps(node, this.session.environment.hostFunctions()) !== undefined) {
+      throw engineError(
+        "feature_not_supported",
+        "a host function in a domain check or default is not supported yet",
+      );
+    }
+  }
+
+  // domainDefaultOf is the DEFAULT of a domain (domain.md §1): a column expression default over the
+  // erased base, with no host function.
+  private domainDefaultOf(d: DomainType, def: DefaultDef): DefaultExpr | null {
+    const built = this.buildDomainDefault(d.type, d.name, def);
+    if (built !== null && d.type.kind === "scalar") {
+      const { node } = resolve(
+        Scope.empty(this),
+        def.expr,
+        d.type.scalar,
+        { collecting: false, groupKeys: [], specs: [] },
+        new ParamTypes(),
+      );
+      this.rejectDomainHostCalls(node);
+    }
+    return built;
+  }
+
+  // executeCreateDomain runs CREATE DOMAIN (spec/design/domain.md §1).
+  private executeCreateDomain(cd: CreateDomain): Outcome {
+    checkReservedName("type", cd.name);
+    if (this.readSnap().typeNameTaken(cd.name)) {
+      throw engineError("duplicate_object", `type "${cd.name}" already exists`);
+    }
+    const erased = eraseDecl(this.readSnap(), cd.typeName, cd.typeMod);
+    const base = this.resolvePlainType(
+      erased === null ? cd.typeName : erased.typeName,
+      erased === null ? cd.typeMod : erased.typeMod,
+      cd.typeLoc,
+    );
+    let collation: string | null = null;
+    let inheritedDefault: DefaultExpr | null = null;
+    if (erased !== null) {
+      collation = erased.collation;
+      if (!erased.domain.element) {
+        inheritedDefault = this.readSnap().domain(erased.domain.name)?.default ?? null;
+      }
+    }
+    const d: DomainType = {
+      name: cd.name,
+      type: base.type,
+      decimal: base.decimal,
+      varcharLen: base.varcharLen,
+      temporal: base.temporal,
+      baseDomain: erased === null ? null : erased.domain,
+      collation,
+      notNull: null,
+      default: inheritedDefault,
+      checks: [],
+    };
+    if (cd.collation !== null) {
+      if (!typeIsCollatable(d.type)) {
+        throw typeError(`collations are not supported by type ${typeCanonicalName(d.type)}`);
+      }
+      resolveCollationName(this, cd.collation);
+      d.collation = cd.collation;
+    }
+    if (cd.default !== null) d.default = this.domainDefaultOf(d, cd.default);
+    for (const def of cd.checks) this.validateDomainCheck(d, def);
+    // Naming (domain.md §1): the NOT NULL first, then the checks in declaration order; an explicit
+    // name taken already is 42710, a derived one walks past every taken name.
+    const explicit = cd.checks.flatMap((c) => (c.name === null ? [] : [c.name]));
+    if (cd.notNull !== undefined) {
+      d.notNull =
+        cd.notNull !== null
+          ? cd.notNull
+          : chooseObjectName(cd.name, null, "not_null", (n) => explicit.includes(n));
+    }
+    for (const def of cd.checks) {
+      let name: string;
+      if (def.name !== null) {
+        if (domainHasConstraint(d, def.name)) throw duplicateDomainConstraint(def.name, cd.name);
+        name = def.name;
+      } else {
+        name = chooseObjectName(
+          cd.name,
+          null,
+          "check",
+          (n) => domainHasConstraint(d, n) || explicit.includes(n),
+        );
+      }
+      d.checks.push({ name, exprText: def.text, expr: def.expr, notValid: false });
+    }
+    d.checks.sort((a, b) => compareTextC(a.name, b.name));
+    this.working().putDomain(d);
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // domainForAlter is the domain `name` for ALTER DOMAIN: 42704 when no type has the name, 42809
+  // when a composite or enum does.
+  private domainForAlter(name: string): DomainType {
+    const d = this.readSnap().domain(name);
+    if (d !== undefined) return d;
+    if (this.readSnap().typeNameTaken(name)) {
+      throw engineError("wrong_object_type", `${name} is not a domain`);
+    }
+    throw engineError("undefined_object", `type "${name}" does not exist`);
+  }
+
+  // domainScanTables is the tables (main, then session-temporary) an ALTER DOMAIN scans
+  // (domain.md §5), each with the scope it lives in.
+  private domainScanTables(): [string, Table][] {
+    return [
+      ...this.readSnap().tablesSorted().map((t): [string, Table] => ["main", t]),
+      ...this.tempSnap().tablesSorted().map((t): [string, Table] => ["temp", t]),
+    ];
+  }
+
+  // refuseDomainContainers is 0A000 when a table column holds the domain inside an array or a
+  // composite — the values an ALTER DOMAIN scan cannot reach (domain.md §5).
+  private refuseDomainContainers(name: string): void {
+    const snap = this.readSnap();
+    for (const [, t] of this.domainScanTables()) {
+      for (const c of t.columns) {
+        if (declContainsDomain(snap, c.type, c.domain, name, 0)) {
+          throw engineError(
+            "feature_not_supported",
+            `cannot alter type "${name}" because column "${t.name}.${c.name}" uses it`,
+          );
+        }
+      }
+    }
+  }
+
+  // scanDomainValues scans every stored value of the domain `name` (a column whose Direct use reaches
+  // it), in table, column, and row order; the first value `bad` accepts is the error `fail` builds
+  // (domain.md §5).
+  private scanDomainValues(
+    name: string,
+    meter: Meter,
+    bad: (v: Value) => boolean,
+    fail: (table: string, column: string) => EngineError,
+  ): void {
+    for (const [scope, t] of this.domainScanTables()) {
+      const cols: number[] = [];
+      t.columns.forEach((c, i) => {
+        if (c.domain != null && !c.domain.element && domainReaches(this.readSnap(), c.domain.name, name)) {
+          cols.push(i);
+        }
+      });
+      if (cols.length === 0) continue;
+      const store = this.lkpStoreScoped(scope, t.name);
+      const mask = t.columns.map((_, i) => cols.includes(i));
+      const { entries, pages, slabs } = runSync(store.scanWithUnitsSteps(mask));
+      meter.charge(COSTS.pageRead * BigInt(pages) + COSTS.valueDecompress * BigInt(slabs));
+      for (const i of cols) {
+        for (const e of entries) {
+          meter.guard();
+          meter.charge(COSTS.storageRowRead);
+          const row = store.resolveInlineColumns(e.row.slice());
+          if (bad(row[i]!)) throw fail(t.name, t.columns[i]!.name);
+        }
+      }
+    }
+  }
+
+  // validateDomainCheckRows validates the domain's check `c` over every stored value (domain.md §5):
+  // 23514 on a FALSE.
+  private validateDomainCheckRows(d: DomainType, c: DomainCheck, meter: Meter): void {
+    this.refuseDomainContainers(d.name);
+    const rx = this.compileDomainCheck(d, c, new ParamTypes());
+    const env = this.maintenanceEnv(new StmtRng());
+    this.scanDomainValues(
+      d.name,
+      meter,
+      (v) => {
+        const r = evalExpr(rx, [v], env, meter);
+        return r.kind === "bool" && !r.value;
+      },
+      (t, col) =>
+        engineError(
+          "check_violation",
+          `column "${col}" of table "${t}" contains values that violate the new constraint`,
+        )
+          .withTable(t)
+          .withColumn(col),
+    );
+  }
+
+  // executeAlterDomain runs ALTER DOMAIN (spec/design/domain.md §5).
+  private executeAlterDomain(ad: AlterDomain): Outcome {
+    const done = (cost: bigint): Outcome => ({ kind: "statement", cost, rowsAffected: null });
+    const cur = this.domainForAlter(ad.name);
+    const d: DomainType = { ...cur, checks: [...cur.checks] };
+    const meter = this.session.newMeter();
+    const a = ad.action;
+    switch (a.kind) {
+      case "setDefault":
+        d.default = this.domainDefaultOf(d, a.def);
+        break;
+      case "dropDefault":
+        if (d.default === null) return done(0n);
+        d.default = null;
+        break;
+      case "dropNotNull":
+        if (d.notNull === null) return done(0n);
+        d.notNull = null;
+        break;
+      case "setNotNull":
+      case "addNotNull": {
+        const name = a.kind === "addNotNull" ? a.name : null;
+        if (a.kind === "addNotNull" && a.notValid) {
+          throw engineError(
+            "feature_not_supported",
+            "NOT NULL constraints cannot be marked NOT VALID",
+          );
+        }
+        if (d.notNull !== null) return done(0n);
+        if (name !== null && domainHasConstraint(d, name)) {
+          throw duplicateDomainConstraint(name, d.name);
+        }
+        this.refuseDomainContainers(d.name);
+        this.scanDomainValues(
+          d.name,
+          meter,
+          (v) => v.kind === "null",
+          (t, col) =>
+            engineError("not_null_violation", `column "${col}" of table "${t}" contains null values`)
+              .withTable(t)
+              .withColumn(col),
+        );
+        d.notNull =
+          name ?? chooseObjectName(d.name, null, "not_null", (n) => domainHasConstraint(d, n));
+        break;
+      }
+      case "addCheck": {
+        this.validateDomainCheck(d, a.check);
+        let name: string;
+        if (a.check.name !== null) {
+          if (domainHasConstraint(d, a.check.name)) {
+            throw duplicateDomainConstraint(a.check.name, d.name);
+          }
+          name = a.check.name;
+        } else {
+          name = chooseObjectName(d.name, null, "check", (n) => domainHasConstraint(d, n));
+        }
+        const c: DomainCheck = {
+          name,
+          exprText: a.check.text,
+          expr: a.check.expr,
+          notValid: a.notValid,
+        };
+        if (!a.notValid) this.validateDomainCheckRows(d, c, meter);
+        d.checks.push(c);
+        d.checks.sort((x, y) => compareTextC(x.name, y.name));
+        break;
+      }
+      case "dropConstraint": {
+        const i = d.checks.findIndex((c) => c.name === a.name);
+        if (d.notNull === a.name) d.notNull = null;
+        else if (i >= 0) d.checks.splice(i, 1);
+        else if (a.ifExists) return done(0n);
+        else throw missingDomainConstraint(a.name, d.name);
+        break;
+      }
+      case "validateConstraint": {
+        const i = d.checks.findIndex((c) => c.name === a.name);
+        if (i < 0) {
+          if (d.notNull === a.name) {
+            throw engineError(
+              "wrong_object_type",
+              `constraint "${a.name}" of domain "${d.name}" is not a check constraint`,
+            );
+          }
+          throw missingDomainConstraint(a.name, d.name);
+        }
+        if (!d.checks[i]!.notValid) return done(0n);
+        this.validateDomainCheckRows(d, d.checks[i]!, meter);
+        d.checks[i] = { ...d.checks[i]!, notValid: false };
+        break;
+      }
+      case "renameConstraint": {
+        if (!domainHasConstraint(d, a.from)) throw missingDomainConstraint(a.from, d.name);
+        if (a.from !== a.to && domainHasConstraint(d, a.to)) {
+          throw duplicateDomainConstraint(a.to, d.name);
+        }
+        if (d.notNull === a.from) d.notNull = a.to;
+        else {
+          const i = d.checks.findIndex((c) => c.name === a.from);
+          if (i >= 0) d.checks[i] = { ...d.checks[i]!, name: a.to };
+        }
+        d.checks.sort((x, y) => compareTextC(x.name, y.name));
+        break;
+      }
+      case "renameTo":
+        return this.renameDomain(d, a.name);
+    }
+    this.working().putDomain(d);
+    return done(meter.accrued);
+  }
+
+  // renameDomain runs ALTER DOMAIN d RENAME TO new (domain.md §5): every by-name reference follows;
+  // 0A000 while a view or a stored expression names the domain.
+  private renameDomain(d: DomainType, newName: string): Outcome {
+    checkReservedName("type", newName);
+    if (this.readSnap().typeNameTaken(newName)) {
+      throw engineError("duplicate_object", `type "${newName}" already exists`);
+    }
+    const old = d.name;
+    if (this.viewsDependingOnSet([["type", old]]).length > 0) {
+      throw renameDomainBlocked(old, "a view depends on it");
+    }
+    const what = this.storedTextNaming(old);
+    if (what !== null) throw renameDomainBlocked(old, what);
+    const renameUse = (u: DomainUse | null | undefined): DomainUse | null | undefined =>
+      u != null && u.name === old ? { ...u, name: newName } : u;
+    for (const o of this.readSnap().domainsSorted()) {
+      if (o.name !== old && o.baseDomain !== null && o.baseDomain.name === old) {
+        this.working().putDomain({ ...o, baseDomain: renameUse(o.baseDomain) ?? null });
+      }
+    }
+    for (const ct of this.readSnap().compositeTypesSorted()) {
+      if (ct.fields.some((f) => f.domain != null && f.domain.name === old)) {
+        this.working().putType({
+          ...ct,
+          fields: ct.fields.map((f) => ({ ...f, domain: renameUse(f.domain) })),
+        });
+      }
+    }
+    for (const temp of [false, true]) {
+      const tables = temp ? this.tempSnap().tablesSorted() : this.readSnap().tablesSorted();
+      for (const t of tables) {
+        if (!t.columns.some((c) => c.domain != null && c.domain.name === old)) continue;
+        const nt: Table = { ...t, columns: t.columns.map((c) => ({ ...c, domain: renameUse(c.domain) })) };
+        if (temp) {
+          this.session.tx!.tempWorking.replaceTableDef(nt);
+          this.session.tx!.tempDirty = true;
+        } else {
+          this.working().replaceTableDef(nt);
+        }
+      }
+    }
+    this.working().removeDomain(old);
+    this.working().putDomain({ ...d, name: newName });
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // storedTextNaming is the first stored expression text containing an identifier token spelled
+  // `name` — a table's CHECK, DEFAULT, generation expression, expression index key or partial-index
+  // predicate, or a domain's check or default (domain.md §5) — described for the error, or null.
+  private storedTextNaming(name: string): string | null {
+    const names = (text: string) => textNamesIdentifier(text, name);
+    for (const d of this.readSnap().domainsSorted()) {
+      if ((d.default !== null && names(d.default.exprText)) || d.checks.some((c) => names(c.exprText))) {
+        return `domain ${d.name} names it`;
+      }
+    }
+    for (const snap of [this.readSnap(), this.tempSnap()]) {
+      for (const t of snap.tablesSorted()) {
+        const texts: string[] = [];
+        for (const c of t.columns) {
+          if (c.defaultExpr) texts.push(c.defaultExpr.exprText);
+          if (c.generated) texts.push(c.generated.exprText);
+        }
+        for (const c of t.checks) texts.push(c.exprText);
+        for (const ix of t.indexes) {
+          for (const k of ix.keys) if (k.kind === "expr") texts.push(k.exprText);
+          if (ix.predicate) texts.push(ix.predicate.exprText);
+        }
+        if (texts.some(names)) return `a stored expression of table ${t.name} names it`;
+      }
+    }
+    return null;
+  }
+
+  // domainDependent is the dependent that blocks dropping the domain `name` (domain.md §6), ignoring
+  // any domain in `dropping`: a table column (main or temporary), a composite field, another
+  // domain's base.
+  private domainDependent(name: string, dropping: string[]): string | null {
+    for (const snap of [this.readSnap(), this.tempSnap()]) {
+      for (const t of snap.tablesSorted()) {
+        for (const c of t.columns) {
+          if (c.domain != null && c.domain.name === name) {
+            return `column ${c.name} of table ${t.name}`;
+          }
+        }
+      }
+    }
+    for (const ct of this.readSnap().compositeTypesSorted()) {
+      for (const f of ct.fields) {
+        if (f.domain != null && f.domain.name === name) return `field ${f.name} of type ${ct.name}`;
+      }
+    }
+    for (const o of this.readSnap().domainsSorted()) {
+      if (!dropping.includes(o.name) && o.baseDomain !== null && o.baseDomain.name === name) {
+        return `type ${o.name}`;
+      }
+    }
+    return null;
+  }
+
+  // executeDropDomain runs DROP DOMAIN (spec/design/domain.md §6); DROP TYPE of a domain comes here.
+  private executeDropDomain(dd: DropDomain): Outcome {
+    const names: string[] = [];
+    for (const n of dd.names) {
+      if (this.readSnap().domain(n) === undefined) {
+        if (this.readSnap().typeNameTaken(n)) {
+          throw engineError("wrong_object_type", `"${n}" is not a domain`);
+        }
+        if (dd.ifExists) continue;
+        throw engineError("undefined_object", `type "${n}" does not exist`);
+      }
+      if (!names.includes(n)) names.push(n);
+    }
+    for (const n of names) {
+      const dep = this.domainDependent(n, names);
+      if (dep !== null) {
+        if (dd.cascade) {
+          throw engineError(
+            "feature_not_supported",
+            `DROP DOMAIN ... CASCADE of a domain a column, field, or domain uses is not supported: ${dep}`,
+          );
+        }
+        throw engineError(
+          "dependent_objects_still_exist",
+          `cannot drop type ${n} because other objects depend on it: ${dep}`,
+        );
+      }
+    }
+    const views = this.dropDependentViews(
+      names.map((n): [ViewDepKind, string] => ["type", n]),
+      dd.cascade,
+      (d) => `type ${d.name}`,
+    );
+    for (const v of views) this.removeViewScoped(v);
+    for (const n of names) this.working().removeDomain(n);
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
   // executeCreateEnum runs `CREATE TYPE name AS ENUM (labels…)` (spec/design/enum.md §1): each label
   // is at most 63 bytes (42602) and appears once (42710, checked in declaration order); the labels
   // take the sort keys [0x80], after(…), … (§3).
@@ -12522,6 +13356,9 @@ export class Engine {
   private executeAlterType(at: AlterType): Outcome {
     const done: Outcome = { kind: "statement", cost: 0n, rowsAffected: null };
     const ut = this.readSnap().userType(at.name);
+    if (ut === null && this.readSnap().domain(at.name) !== undefined) {
+      throw engineError("wrong_object_type", `"${at.name}" is not an enum`);
+    }
     if (ut === null) {
       throw engineError("undefined_object", `type "${at.name}" does not exist`);
     }
@@ -15874,12 +16711,15 @@ export class Engine {
           if (ap.notNull && raw.kind === "null") {
             if (nullCol < 0) nullCol = ap.idx;
             newRow[ap.idx] = raw;
-            continue;
+          } else {
+            newRow[ap.idx] = checkAssign(ap, raw, this.inputZone());
           }
-          newRow[ap.idx] = checkAssign(ap, raw, this.inputZone());
         } catch (e) {
           throw stampTable(e, table.name);
         }
+        // The assigned column's domain check (domain.md §4).
+        const dp = this.columnDomainPlan(table.columns[ap.idx]!);
+        if (dp !== null) this.applyDomainPlan(dp, newRow[ap.idx]!, env, meter);
       }
       // Recompute generated columns reading a SET target, before NOT NULL
       // (generated-columns.md §3.2).
@@ -17418,12 +18258,15 @@ export class Engine {
           if (p.notNull && raw.kind === "null") {
             if (nullCol < 0) nullCol = p.idx;
             newRow[p.idx] = raw;
-            continue;
+          } else {
+            newRow[p.idx] = checkAssign(p, raw, this.inputZone());
           }
-          newRow[p.idx] = checkAssign(p, raw, this.inputZone());
         } catch (e) {
           throw stampTable(e, table.name);
         }
+        // The assigned column's domain check (domain.md §4).
+        const dp = this.columnDomainPlan(table.columns[p.idx]!);
+        if (dp !== null) this.applyDomainPlan(dp, newRow[p.idx]!, env, meter);
       }
       // Recompute the generated columns over the assigned row, before NOT NULL
       // (generated-columns.md §3.1 step 2); a NULL into NOT NULL joins the row-wide check.
@@ -18365,12 +19208,15 @@ export class Engine {
           if (a.notNull && raw.kind === "null") {
             if (nullCol < 0) nullCol = a.idx;
             newRow[a.idx] = raw;
-            continue;
+          } else {
+            newRow[a.idx] = checkAssign(a, raw, self.inputZone());
           }
-          newRow[a.idx] = checkAssign(a, raw, self.inputZone());
         } catch (e) {
           throw stampTable(e, relation);
         }
+        // The assigned column's domain check (domain.md §4).
+        const dp = self.columnDomainPlan(table.columns[a.idx]!);
+        if (dp !== null) self.applyDomainPlan(dp, newRow[a.idx]!, env, meter);
       }
       // Recompute generated columns reading a SET target, before NOT NULL
       // (generated-columns.md §3.2).
@@ -24000,6 +24846,14 @@ export class Engine {
     if (ctype === undefined) {
       throw engineError("undefined_object", "composite type no longer exists");
     }
+    // Filling a composite with domain-typed fields would skip their checks: a follow-on
+    // (spec/design/domain.md §4).
+    if (ctype.fields.some((f) => f.domain != null)) {
+      throw engineError(
+        "feature_not_supported",
+        `${name} of a composite type with domain-typed fields (${ctype.name}) is not supported yet`,
+      );
+    }
     const columns: Column[] = ctype.fields.map((f: CompositeField) => ({
       name: f.name,
       type: f.type,
@@ -24415,6 +25269,20 @@ export class Engine {
       }
       const rdesc = rangeByName(n);
       if (rdesc !== undefined) return { kind: "range", elem: scalarT(elementScalar(rdesc)) };
+      // A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
+      if (this.readSnap().domain(n) !== undefined) {
+        throw engineError(
+          "feature_not_supported",
+          `a domain (${n}) in a column definition list is not supported yet`,
+        );
+      }
+      // A composite with domain-typed fields would be filled without the domain checks.
+      if (this.readSnap().types.get(n)?.fields.some((f) => f.domain != null)) {
+        throw engineError(
+          "feature_not_supported",
+          `a composite type with domain-typed fields (${n}) in a column definition list is not supported yet`,
+        );
+      }
       const ut = this.readSnap().userType(n);
       if (ut !== null) return ut;
       throw engineError("undefined_object", "type does not exist: " + n);
@@ -24519,7 +25387,9 @@ export class Engine {
           textValue(t.name),
           textValue(c.name),
           intValue(BigInt(i + 1)),
-          textValue(catalogTypeText(c.type, c.decimal, c.varcharLen, c.temporal)),
+          textValue(
+            c.domain ? domainUseText(c.domain) : catalogTypeText(c.type, c.decimal, c.varcharLen, c.temporal),
+          ),
           boolValue(c.notNull || c.primaryKey),
           k >= 0 ? intValue(BigInt(k + 1)) : nullValue(),
           columnDefault === null ? nullValue() : textValue(columnDefault),
@@ -24696,7 +25566,9 @@ export class Engine {
           textValue(ty.name),
           textValue(f.name),
           intValue(BigInt(i + 1)),
-          textValue(catalogTypeText(f.type, f.decimal, f.varcharLen, f.temporal)),
+          textValue(
+            f.domain ? domainUseText(f.domain) : catalogTypeText(f.type, f.decimal, f.varcharLen, f.temporal),
+          ),
           boolValue(f.notNull),
         ]);
       }
@@ -30790,6 +31662,7 @@ export class Engine {
       case "cast":
       case "arrayCast":
       case "compositeCast":
+      case "domainCoerce":
       case "neg":
       case "not":
       case "isNull":
@@ -34010,6 +34883,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -34132,6 +35006,7 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -35783,6 +36658,9 @@ export function rexprIsConstant(e: RExpr): boolean {
             : rexprIsConstant(s.index),
         )
       );
+    // A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
+    case "domainCoerce":
+      return false;
     case "cast":
     case "arrayCast":
     case "compositeCast":
@@ -39201,6 +40079,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -39788,6 +40667,7 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -40073,6 +40953,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -40532,6 +41413,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -41052,6 +41934,12 @@ export type RExpr =
   // `to` = null). The eval branches on the runtime value (text vs composite). A `ROW(…)::type` cast
   // needs no node — its fields are cast individually.
   | { kind: "compositeCast"; to: ColType | null; operand: RExpr }
+  // A value assigned to a domain-typed target by a cast (spec/design/domain.md §4): `operand` is the
+  // conversion to the domain's erased base, then the check `plan` runs on its value. `label` is the
+  // domain's declared type text (`posint`, `posint[]`) for a domain cast — one operator_eval,
+  // rendered `cast(operand as label)` — or null for the plan a cast to a composite type with
+  // domain-typed fields runs, which renders and charges as `operand` alone.
+  | { kind: "domainCoerce"; operand: RExpr; plan: DomainPlan; label: string | null }
   | { kind: "neg"; result: ScalarType; operand: RExpr }
   | { kind: "not"; operand: RExpr }
   | { kind: "arith"; op: BinaryOp; result: ScalarType; lhs: RExpr; rhs: RExpr }
@@ -50704,6 +51592,21 @@ function pushJsonObjectAggPair(out: string[], i: number, key: string, v: Value):
 // composite-, array-, or range-typed column admits: it is the same as no default (PostgreSQL's
 // AddRelationNewConstraints stores no default for a NULL constant), so it records nothing
 // (composite.md §12).
+function duplicateDomainConstraint(c: string, d: string): EngineError {
+  return engineError("duplicate_object", `constraint "${c}" for domain "${d}" already exists`);
+}
+
+function missingDomainConstraint(c: string, d: string): EngineError {
+  return engineError("undefined_object", `constraint "${c}" of domain "${d}" does not exist`);
+}
+
+function renameDomainBlocked(name: string, why: string): EngineError {
+  return engineError(
+    "feature_not_supported",
+    `cannot rename domain ${name}: ${why} (stored expression text names it)`,
+  );
+}
+
 function isBareNullDefault(def: DefaultDef): boolean {
   return def.expr.kind === "literal" && def.expr.literal.kind === "null";
 }

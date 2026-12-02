@@ -83,3 +83,7 @@ export function assertTableParsed(t: Table, defaults: boolean): void {
     if (indexUnparsed(ix)) throw unparsableIndexError(t.name, ix.name);
   }
 }
+
+export function unparsableDomainCheckError(domain: string, check: string): EngineError {
+  return unparsableError('check constraint "' + check + '" of domain "' + domain + '"');
+}

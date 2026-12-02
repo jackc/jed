@@ -40,7 +40,13 @@ import { compositeRefName, compositeT, enumRefName, enumT, userTypeName } from "
 import type { EnumType } from "./enum_type.ts";
 import type { FkDependent } from "./executor.ts";
 import type { DecimalTypmod, Type } from "./types.ts";
-import { type EnumMap, colTypeMentionsEnum, resolveColType, storeColType } from "./catalog.ts";
+import {
+  type DomainType,
+  type EnumMap,
+  colTypeMentionsEnum,
+  resolveColType,
+  storeColType,
+} from "./catalog.ts";
 import type { PrivilegeSet } from "./privileges.ts";
 import { CAT_STORE_KEY, type CatSync } from "./catalog_tree.ts";
 import { markKeyColumns, tableKeyLen, type TreeRef } from "./format.ts";
@@ -76,6 +82,10 @@ export class Snapshot {
   // namespace is shared with `types`: a name is in at most one of the two maps. EnumType objects are
   // immutable (ADD VALUE replaces one), so clone's shallow copy is safe.
   enums: EnumMap = new Map();
+  // domains holds the domains, keyed by exact name (spec/design/domain.md). The type namespace is
+  // shared with `types` and `enums`. DomainType objects are immutable (ALTER DOMAIN replaces one), so
+  // clone's shallow copy is safe.
+  domains: Map<string, DomainType> = new Map();
   stores: Map<string, TableStore>;
   // indexStores holds each secondary index's B-tree (spec/design/indexes.md §3): a
   // TableStore with ZERO value columns (entry keys only — the on-disk empty-payload
@@ -182,6 +192,7 @@ export class Snapshot {
     c.gistRoots = new Map(this.gistRoots);
     c.views = new Map(this.views);
     c.enums = new Map(this.enums);
+    c.domains = new Map(this.domains);
     c.catGen = this.catGen;
     c.dataGen = this.dataGen;
     c.estimatorIdentity = this.estimatorIdentity;
@@ -503,6 +514,41 @@ export class Snapshot {
     return null;
   }
 
+  // domain is the domain named `name` (exact), if any (spec/design/domain.md).
+  domain(name: string): DomainType | undefined {
+    return this.domains.get(name);
+  }
+
+  // typeNameTaken reports whether any user-defined type (composite, enum, or domain) is named `name`
+  // — the shared type namespace.
+  typeNameTaken(name: string): boolean {
+    return this.userType(name) !== null || this.domains.has(name);
+  }
+
+  // putDomain registers (or replaces, for ALTER DOMAIN) a domain. A schema change.
+  putDomain(d: DomainType): void {
+    this.bumpCatGen();
+    this.domains.set(d.name, d);
+  }
+
+  // removeDomain removes a domain (DROP DOMAIN). The caller has checked there are no dependents.
+  removeDomain(key: string): void {
+    this.bumpCatGen();
+    this.domains.delete(key);
+  }
+
+  // domainsSorted is all domains in ascending name byte order (no map-iteration leak, §8).
+  domainsSorted(): DomainType[] {
+    return [...this.domains.keys()].sort(compareTextC).map((k) => this.domains.get(k)!);
+  }
+
+  // replaceTableDef replaces a table's definition, keeping its store — a change no stored byte
+  // depends on (ALTER DOMAIN … RENAME TO updating a column's domain name, domain.md §5).
+  replaceTableDef(t: Table): void {
+    this.bumpCatGen();
+    this.tables.set(t.name, t);
+  }
+
   // putEnum registers (or replaces, for ADD VALUE) an enum type. A schema change: bumps the catalog
   // generation, so cached plans re-resolve against the new label table.
   putEnum(ty: EnumType): void {
@@ -798,6 +844,12 @@ export class Snapshot {
         if (r !== null && r === key) {
           return `field ${f.name} of type ${ct.name}`;
         }
+      }
+    }
+    // A domain over the type (or an array of it) — its innermost base (domain.md §6).
+    for (const d of this.domainsSorted()) {
+      if (d.baseDomain === null && userTypeName(d.type) === key) {
+        return `type ${d.name}`;
       }
     }
     return null;

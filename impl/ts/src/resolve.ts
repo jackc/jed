@@ -102,6 +102,8 @@ import { coerceStringToArray, overflow, typeError } from "./store.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod, Type } from "./types.ts";
 import { foldConstants } from "./fold.ts";
 import { followLayer } from "./view_write.ts";
+import { type DomainPlan, eraseDecl, isDomainCastTarget } from "./domain.ts";
+import { domainUseText } from "./catalog.ts";
 import {
   classifyComparable,
   coerceStringLiteral,
@@ -1126,8 +1128,27 @@ function resolveNode(
       return resolveParamExpr(scope, e, ctx, params);
     case "funcCall":
       return resolveFuncCallExpr(scope, e, ag, params);
-    case "typedLiteral":
+    case "typedLiteral": {
+      // A domain-typed literal (`posint '5'`), or a composite one whose type has domain-typed fields,
+      // is the equal CAST('…' AS type) (domain.md §4).
+      const ct = scope.catalog.compositeType(e.typeName);
+      if (
+        isDomainCastTarget(scope.catalog.typeCatalogSnap(), e.typeName) ||
+        (ct !== undefined && ct.fields.some((f) => f.domain != null))
+      ) {
+        const cast: Expr = {
+          kind: "cast",
+          inner: { kind: "literal", literal: { kind: "text", text: e.text }, loc: e.loc },
+          typeName: e.typeName,
+          typeMod: null,
+          loc: e.loc,
+          castLoc: e.loc,
+          typeLoc: e.typeLoc,
+        };
+        return resolve(scope, cast, ctx, ag, params);
+      }
       return resolveTypedLiteralExpr(scope, e, params);
+    }
     case "literal":
       return resolveLiteralExpr(scope, e, ctx, params);
     case "scalarSubquery":
@@ -1142,8 +1163,20 @@ function resolveNode(
       return resolveCollateExpr(scope, e, ctx, ag, params);
     case "extract":
       return resolveExtractExpr(scope, e, ag, params);
-    case "cast":
-      return resolveCastExpr(scope, e, ag, params);
+    case "cast": {
+      if (isDomainCastTarget(scope.catalog.typeCatalogSnap(), e.typeName)) {
+        return resolveDomainCast(scope, e, ctx, ag, params);
+      }
+      // A cast to a composite type with domain-typed fields (or an array of one) runs the fields'
+      // domain plan on the converted value (spec/design/domain.md §4).
+      const fieldPlan = compositeCastDomainPlan(scope, e.typeName, params);
+      const r = resolveCastExpr(scope, e, ag, params);
+      if (fieldPlan === null) return r;
+      return {
+        node: { kind: "domainCoerce", operand: r.node, plan: fieldPlan, label: null },
+        type: r.type,
+      };
+    }
     case "unary":
       return resolveUnaryExpr(scope, e, ctx, ag, params);
     case "isNull": {
@@ -1863,6 +1896,42 @@ function resolveExtractExpr(
 // every type but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
 export function enumCastError(from: ResolvedType, to: string): EngineError {
   return engineError("cannot_coerce", `cannot cast type ${rtName(from)} to ${to}`);
+}
+
+// resolveDomainCast resolves a cast to a domain (spec/design/domain.md §4): the cast to its erased
+// base, wrapped in the domain's check plan. A domain cast is immutable when its checks are.
+function resolveDomainCast(
+  scope: Scope,
+  e: Of<"cast">,
+  ctx: ScalarType | null,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const er = eraseDecl(scope.catalog.typeCatalogSnap(), e.typeName, e.typeMod)!;
+  scope.catalog.traceType(er.domain.name);
+  const baseCast: Expr = { ...e, typeName: er.typeName, typeMod: er.typeMod };
+  const { node, type } = resolve(scope, baseCast, ctx, ag, params);
+  const plan = scope.catalog.domainPlan({ kind: "scalar", scalar: "i32" }, er.domain, params)!;
+  return {
+    node: { kind: "domainCoerce", operand: node, plan, label: domainUseText(er.domain) },
+    type,
+  };
+}
+
+// compositeCastDomainPlan is the domain plan a cast to a composite type with domain-typed fields —
+// or an array of one — runs on the converted value (spec/design/domain.md §4), or null.
+function compositeCastDomainPlan(
+  scope: Scope,
+  typeName: string,
+  params: ParamTypes,
+): DomainPlan | null {
+  const array = typeName.endsWith("[]");
+  const base = array ? typeName.slice(0, -2) : typeName;
+  if (scalarTypeFromName(base) !== undefined || scope.catalog.compositeType(base) === undefined) {
+    return null;
+  }
+  const ty: Type = { kind: "composite", name: base };
+  return scope.catalog.domainPlan(array ? { kind: "array", elem: ty } : ty, null, params);
 }
 
 function resolveCastExpr(
@@ -3091,7 +3160,17 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
   // a varchar(n) length coercion is a node of its own (PostgreSQL), so it combines like a function
   // and a conflicted operand yields.
   if (e.kind === "cast") {
-    if (!castTargetCollatable(e.typeName)) return { kind: "none" };
+    const snap = scope.catalog.typeCatalogSnap();
+    let collatable = castTargetCollatable(e.typeName);
+    if (!collatable && isDomainCastTarget(snap, e.typeName)) {
+      try {
+        const er = eraseDecl(snap, e.typeName, null);
+        collatable = er !== null && castTargetCollatable(er.typeName);
+      } catch {
+        collatable = false;
+      }
+    }
+    if (!collatable) return { kind: "none" };
     const d = deriveCollation(scope, e.inner);
     return e.typeMod !== null ? combineDeriv({ kind: "none" }, d) : d;
   }

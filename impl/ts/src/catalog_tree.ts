@@ -18,7 +18,7 @@
 
 import type { Cap } from "./cap.ts";
 import { NO_TAG } from "./cap.ts";
-import type { ColType, CompositeType, SequenceDef, Table, ViewDef } from "./catalog.ts";
+import type { ColType, CompositeType, DomainType, SequenceDef, Table, ViewDef } from "./catalog.ts";
 import type { EnumType } from "./enum_type.ts";
 import type { Collation } from "./collation.ts";
 import { encodeTerminated } from "./encoding.ts";
@@ -29,6 +29,7 @@ import {
   collationEntryBytes,
   compositeTypeEntryBytes,
   enumTypeEntryBody,
+  domainEntryBody,
   type PageAlloc,
   readI64,
   readPointer,
@@ -79,6 +80,8 @@ export const CAT_GROUP_STATS = 6;
 export const CAT_GROUP_VIEW = 7;
 // CAT_GROUP_ENUM is the enum-type entries (format v57, spec/design/enum.md §4).
 export const CAT_GROUP_ENUM = 8;
+// CAT_GROUP_DOMAIN is the domain entries (format v58, spec/design/domain.md §7).
+export const CAT_GROUP_DOMAIN = 9;
 
 // CatEntry is one catalog entry, or one edit of the tree: a null body deletes the key.
 export type CatEntry = { key: Uint8Array; body: Uint8Array | null };
@@ -97,6 +100,8 @@ export type CatSync = {
   types: Map<string, CompositeType>;
   // The enum types (group 8, format v57); copied with types.
   enums: Map<string, EnumType>;
+  // The domains (group 9, format v58); copied with types.
+  domains: Map<string, DomainType>;
   sequences: Map<string, SequenceDef>;
   views: Map<string, ViewDef>;
   collations: Map<string, Collation>;
@@ -293,6 +298,9 @@ export function catAllEntries(
   for (const e of snap.enumTypesSorted()) {
     out.push({ key: catKey(CAT_GROUP_ENUM, e.name), body: enumTypeEntryBody(e) });
   }
+  for (const d of snap.domainsSorted()) {
+    out.push({ key: catKey(CAT_GROUP_DOMAIN, d.name), body: domainEntryBody(d) });
+  }
   return out.sort((a, b) => compareBytes(a.key, b.key));
 }
 
@@ -384,6 +392,7 @@ export function* syncCatalogSteps(
     tables: new Map(),
     types: new Map(),
     enums: new Map(),
+    domains: new Map(),
     sequences: new Map(),
     views: new Map(),
     collations: new Map(),
@@ -412,6 +421,7 @@ export function* syncCatalogSteps(
     // snapshot once one differs. No map of a CatSync is written after the sync is built.
     out.types = sync.types;
     out.enums = sync.enums;
+    out.domains = sync.domains;
     out.sequences = sync.sequences;
     out.views = sync.views;
     out.tables = sync.tables;
@@ -448,6 +458,16 @@ export function* syncCatalogSteps(
     }
     for (const name of sync.enums.keys()) {
       if (!snap.enums.has(name)) yield* one(CAT_GROUP_ENUM, name, null);
+    }
+    // The domains (group 9): ALTER DOMAIN replaces the domain object, so identity finds a change.
+    if (sync.domains.size !== snap.domains.size) typesChanged = true;
+    for (const [name, d] of snap.domains) {
+      if (sync.domains.get(name) === d) continue;
+      typesChanged = true;
+      yield* one(CAT_GROUP_DOMAIN, name, domainEntryBody(d));
+    }
+    for (const name of sync.domains.keys()) {
+      if (!snap.domains.has(name)) yield* one(CAT_GROUP_DOMAIN, name, null);
     }
     let seqsChanged = sync.sequences.size !== snap.sequences.size;
     for (const [name, sq] of snap.sequences) {
@@ -587,6 +607,7 @@ function fillSync(
   if (types) {
     c.types = new Map(snap.types);
     c.enums = new Map(snap.enums);
+    c.domains = new Map(snap.domains);
   }
   if (sequences) c.sequences = new Map(snap.sequences);
   if (views) c.views = new Map(snap.views);
@@ -711,9 +732,11 @@ export function* loadCatalogTreeSteps(
   const state = new Map<string, CatTableState>();
   let length = 0;
   let database = false;
+  // The domains (group 9) follow the enums, before any type or table that names one (v58).
   const ordered = [
     ...entries.filter((e) => e.key[0] === CAT_GROUP_ENUM),
-    ...entries.filter((e) => e.key[0] !== CAT_GROUP_ENUM),
+    ...entries.filter((e) => e.key[0] === CAT_GROUP_DOMAIN),
+    ...entries.filter((e) => e.key[0] !== CAT_GROUP_ENUM && e.key[0] !== CAT_GROUP_DOMAIN),
   ];
   for (const e of ordered) {
     const { group, name, suffix } = catSplitKey(e.key);
@@ -754,6 +777,9 @@ export function* loadCatalogTreeSteps(
       case CAT_GROUP_ENUM:
         entry = join([[6], named, body]);
         break;
+      case CAT_GROUP_DOMAIN:
+        entry = join([[7], named, body]);
+        break;
       default: // CAT_GROUP_VIEW: catSplitKey admits no other group
         entry = join([[5], named, body]);
     }
@@ -779,7 +805,7 @@ export function catSplitKey(key: Uint8Array): {
   };
   if (key.length === 0) bad("empty catalog key");
   const group = key[0]!;
-  if (group > CAT_GROUP_ENUM) bad("unknown catalog entry group");
+  if (group > CAT_GROUP_DOMAIN) bad("unknown catalog entry group");
   if (group === CAT_GROUP_DATABASE) {
     if (key.length !== 1) bad("the catalog's database entry has a key longer than its group");
     return { group, name: "", suffix: EMPTY };
@@ -824,6 +850,7 @@ export function adoptCatalogTree(snap: Snapshot, loaded: CatLoaded): void {
     tables: new Map(),
     types: new Map(),
     enums: new Map(),
+    domains: new Map(),
     sequences: new Map(),
     views: new Map(),
     collations: new Map(),

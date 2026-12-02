@@ -48,6 +48,7 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     case "cast":
     case "arrayCast":
     case "compositeCast":
+    case "domainCoerce":
     case "neg":
     case "not":
     case "isNull":
