@@ -23,7 +23,8 @@
 > row 4 pins a 2-D value + a custom-lower-bound value, still `format_version` 10 — a pure unlock, §10.7).
 > The decisions in §10 are ratified; the per-slice delivery is §12. Array-of-composite elements,
 > arrays in keys, and the function/operator surface ([array-functions.md](array-functions.md)) have
-> landed since. Still `0A000`: a composite-element array as a key (§12) and element typmods (§3).
+> landed since, and element typmods (`numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`,
+> `interval(p)[]`, §13) at `format_version` 59. Still `0A000`: a composite-element array as a key (§12).
 
 Arrays are the **second user-facing container type** and the axis the composite (row) type
 already cleared the way for. Where composite added a *nominal* arm to the open type system
@@ -127,9 +128,14 @@ The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/f
   - then, only when the element code needs it: `name_len u16` + name when the element is a
     composite (code `14`).
   This reuses the existing per-type catalog framing exactly — the same slot a `composite` column's
-  name occupies, one level down. An element **typmod** (`numeric(p,s)[]`, `varchar(n)[]`,
-  `timestamp(p)[]`, `interval(p)[]`) is not stored: declaring one is `0A000`. When it lands, the
-  element's typmod bytes follow its code here, as a scalar column's follow its `type_code`.
+  name occupies, one level down.
+  - **`format_version` 59** — the element **typmod** (§13): after a scalar element code that takes
+    one, the descriptor carries exactly the bytes a column of that scalar type writes in its typmod
+    slot — `4` (text) a `u32 varchar_max_len`, `6` (decimal) `u16 precision ‖ u16 scale`, `9`/`10`
+    (timestamp/timestamptz) a `u8 ts_precision`, `11` (interval) `u8 interval_fields ‖ u8
+    interval_precision`, each with its "none" value (`0`, `0`/`0`, `0xFF`, `0`/`0xFF`) for an
+    unconstrained element. Every descriptor carries them — an array column's, an array-typed
+    composite field's, and a domain base's — so `text[]` and `numeric[]` descriptors grew at v59.
 - **No persisted array-type entry, no array-type id.** Because the type is structural and the
   element descriptor is inline, an array file is self-describing with no extra catalog object —
   *more* portable than composite (which persists a field list) and far simpler than PG (no
@@ -138,7 +144,7 @@ The on-disk shape (full byte layout in [../fileformat/format.md](../fileformat/f
   ([collation.md §1](collation.md)) sets the array entry's `flags` bit6 `has_collation` and appends
   the name (`u16` length + UTF-8) after the element descriptor — a text column's bit and name, one
   level down. The bit on any other array is `XX001`.
-- **`format_version` 10** is a clean break (the v10 reader rejects v9 and earlier, as v5/v6/v9 did).
+- **`format_version` 10** was a clean break (the v10 reader rejects v9 and earlier, as v5/v6/v9 did).
   All existing `.jed` goldens regenerate at the bump (the version byte; array columns appear only in
   new goldens).
 
@@ -506,6 +512,11 @@ corpus lands.
     These cannot live in the PG-clean corpus, so they are per-core unit tests (`cast_array_runtime`);
     the agreeing numeric/text pairs are oracle-clean (`suites/cast/array_casts.test`), no override
     needed.
+12. **`ALTER COLUMN … TYPE T(m)[]` without `USING` converts with the explicit cast (§13)**, as
+    jed converts a scalar column ([alter.md](alter.md) §3.3): a `varchar(n)[]` target cuts an
+    over-long element where PostgreSQL's assignment coercion raises `22001`. The numeric and temporal
+    typmods round identically either way, so only `varchar(n)` differs, for scalar and array alike
+    (a follow-on in TODO.md).
 
 ## 11. Errors
 
@@ -521,7 +532,10 @@ corpus lands.
 | Malformed string / out-of-range element on the runtime `text → T[]` cast (§7) | `22P02` / `22003` (per row) |
 | Element-wise `array → array` cast (§7) between scalar element types with no cast between them (PG reports `42846`) | `42804` datatype_mismatch |
 | A **composite-element** array `PRIMARY KEY`/index/`UNIQUE`/FK (a key-encodable-*scalar*-element array — `float` included — IS a valid key, §8; the array key admits only scalar elements, so array-of-composite stays deferred even though the bare `composite` container is keyable, encoding.md §2.15); nested array (array-of-array); a composite-element `array → array` cast (the composite cast surface stays deferred, §7); a bind parameter into an array type (`$1::T[]`, §4) | `0A000` feature_not_supported |
-| Corrupt array body (bad `ndim`/length/element) | `XX001` data_corrupted |
+| An element outside the array's typmod (§13): `numeric(p,s)` overflow / `varchar(n)` too long on assignment | `22003` / `22001` |
+| An invalid element typmod (`numeric(0)[]`, `varchar(0)[]`, scale > precision) | `22023` invalid_parameter_value |
+| A typmod on an array whose element type takes none (`i32(5)[]`, a composite or enum element) | `0A000` feature_not_supported |
+| Corrupt array body (bad `ndim`/length/element); an element descriptor whose typmod is out of range (a precision above 1000 or 6, a qualifier code above 13) | `XX001` data_corrupted |
 
 `2202E` is registered in [../errors/registry.toml](../errors/registry.toml) (added with the S5
 multidim/slice follow-on); all other codes above already existed.
@@ -641,3 +655,68 @@ any other value-producing path: `array_cat` stacking, `array_append`/`array_prep
 is an open follow-on; until it lands, the on-disk codec's `ndim u8` field can hold `7`+, so a
 malicious or careless query can persist an over-dimension value. (Surfaced 2026-06-18 during the
 conformance test-gap remediation; the literal edge is the only one currently pinned.)
+
+## 13. Element typmods — `numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`, `interval(p)[]`
+
+An array type may carry its element's **type modifier** — every typmod a scalar column takes
+([decimal.md](decimal.md) §2, [types.md](types.md) §15, [timestamp.md](timestamp.md) §8,
+[interval.md](interval.md) §6.1): `numeric(5,2)[]`, `varchar(3)[]`, `timestamp(2)[]`,
+`timestamptz(0)[]`, `interval(1)[]`, `interval day to second(3)[]` (and every spelling those
+types accept: `numeric(5,2)[]`, `character varying(3)[]`). As in PostgreSQL,
+whose array `atttypmod` *is* the element's, the typmod belongs to the declaration, not the value: it
+is applied to **every element** wherever a value is assigned to or cast to the type, and it is
+validated exactly as the scalar typmod is (`22023` for `numeric(0)[]`, `varchar(0)[]`, `scale >
+precision`; a `timestamp(7)[]` precision reduces to 6). A typmod on an element type that takes none
+(`i32(5)[]`, a composite or enum element) is `0A000`, as for the scalar.
+
+**Representation.** A column's, composite field's, or domain's typmod fields (`decimal`,
+`varchar_len`, `temporal`) hold the element's typmod when its type is an array — one typmod per
+declaration, as in PostgreSQL. On disk it rides the element descriptor (§3, `format_version` 59).
+
+**Per-element coercion.** Each non-NULL element goes through the scalar typmod coercion, NULL
+elements stay NULL, and the value's shape (dimensions, lower bounds) is unchanged:
+
+| Context | `numeric(p,s)` | `varchar(n)` | `timestamp(p)` / `timestamptz(p)` | `interval` qualifier / `(p)` |
+|---|---|---|---|---|
+| **Assignment** — INSERT (`VALUES`, `SELECT`, a bound parameter), UPDATE, `ON CONFLICT DO UPDATE`, MERGE, a generated column, a domain default | round to `s`, `22003` past `p` | `22001` unless every excess code point is a space (then cut to `n`) | round to `p` | cut to the qualifier, round to `p` |
+| **Explicit cast** — `'{…}'::T(m)[]`, `expr::T(m)[]`, `CAST(… AS T(m)[])`, the typed literal `T(m)[] '{…}'`, `ALTER COLUMN … TYPE` (§10.12) | as above | silently cut to `n` | as above | as above |
+
+The cast forms are the existing array casts (§7) with the typmod applied after each element's
+conversion: a string literal folds at resolve (an overflow is that statement's error, as for the
+scalar literal), a runtime `text` operand coerces per row through `array_in`, an array of another
+element type converts element-wise, and an array of the **same** element type — the identity cast
+without a typmod — becomes a per-element typmod coercion (`'{1.25}'::decimal[]::decimal(2,1)[]`).
+
+**Where the typmod comes from** (PostgreSQL's `exprTypmod`, the rule [create-table-as.md](create-table-as.md)
+§2 gives for scalars, extended to arrays): a column reference keeps its column's; a cast to `T(m)[]`
+has `m`; an element `a[i]` and a slice `a[m:n]` keep `a`'s (so `a[1]` over a `decimal(5,2)[]` is a
+`decimal(5,2)`); `ARRAY[e1, …]` has the typmod every element has (a `varchar(5)` column's `ARRAY[v]`
+is `varchar(5)[]`; nested `ARRAY[ARRAY[…]]` likewise); `CASE`,
+`COALESCE`, `GREATEST`, `LEAST`, `NULLIF`, a scalar subquery, a set operation or `VALUES` column keep
+it by the scalar rules; an operator or function (`||`, `array_append`, `array_agg`) has none, and
+`unnest(a)`'s column has none. So `CREATE TABLE … AS`, a view's columns, a derived table's columns, and
+the recursive-CTE typmod check ([create-table-as.md](create-table-as.md) §2.1) all see array typmods.
+
+**Rendering.** `jed_columns.type` (and `jed_type_fields`, a view column's type) renders the element's
+typmod before the `[]`: `decimal(5,2)[]`, `varchar(3)[]`, `timestamp(2)[]`, `interval day to
+second(3)[]` ([introspection.md](introspection.md) §5) — PostgreSQL's `format_type` placement with
+jed's canonical names.
+
+**Domains.** An array of a domain whose base carries a typmod (`CREATE DOMAIN d AS numeric(3,1)`;
+`d[]`) erases to the base's array with that typmod, so each element is coerced, then checked
+([domain.md](domain.md) §2). A domain over a typmod'd array (`CREATE DOMAIN da AS numeric(3,1)[]`)
+carries it as its base typmod. An array of a domain whose base is itself an array stays `0A000`.
+
+**Composite fields.** An array-typed composite field takes a typmod (`CREATE TYPE c AS (xs
+numeric(4,1)[])`), applied when a value is stored into the field (a composite column's INSERT/UPDATE,
+`ROW(…)` or `'(…)'` cast to the type), as a scalar field's is ([composite.md](composite.md) §4).
+
+**The integrity check** reports an element outside its array's typmod, and a composite field value
+outside its field's (an array field's elements included), as `typmod_violation`
+([integrity-check.md](integrity-check.md) §3.4).
+
+Errors: `22003` (an element overflows `numeric(p,s)`), `22001` (an element longer than `varchar(n)`
+on assignment), `22008` (an element `timestamp` out of range after rounding), `22023` (an invalid
+typmod), `0A000` (a typmod on an element type that takes none). Corpus: `types/array_typmod.test`
+(oracle-checked) and `introspection/array_typmod.test` (the catalog text, cross-core); capability
+`types.array_typmod`.

@@ -319,8 +319,9 @@ carried beside the column like `numeric(p,s)` and `varchar(n)`
   (`timestamp(3)`, `timestamptz(0)` — [introspection.md](introspection.md) §5).
 - **Not supported** — the multi-word `timestamp(p) with time zone` spelling (jed has no multi-word
   `timestamp … time zone` name at all, grammar.md §36), `current_timestamp(p)` /
-  `localtimestamp(p)` (deferred, [grammar.ebnf](../grammar/grammar.ebnf)), and `timestamp(p)[]` (a
-  typmod on an array type stays `0A000`, the `varchar(n)[]` narrowing — [array.md](array.md) §12).
+  `localtimestamp(p)` (deferred, [grammar.ebnf](../grammar/grammar.ebnf)).
+- **Arrays** — `timestamp(p)[]`, `timestamptz(p)[]` and `interval(p)[]` / a qualified `interval …[]`
+  round (and cut) every element, on assignment and on cast ([array.md](array.md) §13).
 - **On disk** (`format_version` 43, [format.md](../fileformat/format.md)): a `timestamp` /
   `timestamptz` column entry or composite field appends one `u8` precision in its typmod slot,
   `0xFF` for none. The value codec is unchanged — a value is rounded before it is encoded.

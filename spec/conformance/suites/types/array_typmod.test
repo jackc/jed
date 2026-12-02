@@ -1,0 +1,494 @@
+# Array element typmods (spec/design/array.md §13): numeric(p,s)[], varchar(n)[], timestamp(p)[],
+# timestamptz(p)[] and interval[…](p)[] apply the element typmod to every element — on ASSIGNMENT
+# (INSERT VALUES / SELECT, UPDATE, ON CONFLICT DO UPDATE, MERGE, a generated column, ADD COLUMN) and
+# on an EXPLICIT cast ('{…}'::T(m)[], expr::T(m)[], CAST, ALTER COLUMN TYPE … USING). numeric rounds
+# and overflows 22003; varchar(n) is 22001 on assignment unless the excess is all spaces, and cuts on
+# an explicit cast; temporal typmods round/cut. NULL elements stay NULL and a value's shape (dims,
+# lower bounds) is kept. Composite array fields, arrays of a typmod'd domain, a domain over a
+# typmod'd array, and CREATE TABLE … AS (which keeps the typmod through column refs, subscripts,
+# slices, ARRAY[…] and casts — create-table-as.md §2) are covered. All rows
+# oracle-checked against PostgreSQL.
+# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.insert_on_conflict, dml.merge, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, cast.array, types.i32, types.text, types.decimal, types.varchar_length, types.timestamp, types.timestamptz, types.interval, types.timestamp_precision, types.interval_qualifier, types.array, types.array_multidim, types.composite, types.composite_array_field, types.domain, types.array_typmod
+# timezone: UTC
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[], ts timestamp(2)[], tz timestamptz(0)[], iv interval(1)[], q interval day to second(2)[])
+
+# --- assignment: each element takes the typmod; NULL elements stay NULL --------------------------
+
+statement ok
+INSERT INTO t VALUES (1, '{1.234,NULL,2.5}', '{ab,NULL,xyz}', '{"2020-01-01 12:00:00.123456"}', '{"2020-01-01 12:00:00.5+00"}', '{"1 day 00:00:01.55"}', '{"1 day 02:03:04.5678"}')
+
+query TTTTTT nosort
+SELECT n, v, ts, tz, iv, q FROM t WHERE id = 1
+----
+{1.23,NULL,2.50}
+{ab,NULL,xyz}
+{"2020-01-01 12:00:00.12"}
+{"2020-01-01 12:00:01+00"}
+{"1 day 00:00:01.6"}
+{"1 day 02:03:04.57"}
+
+# the ARRAY[…] constructor coerces the same way
+statement ok
+INSERT INTO t (id, n, v) VALUES (2, ARRAY[9.999, -0.005], ARRAY['a', 'bc'])
+
+query TT nosort
+SELECT n, v FROM t WHERE id = 2
+----
+{10.00,-0.01}
+{a,bc}
+
+# multidimensional values and custom lower bounds keep their shape
+statement ok
+INSERT INTO t (id, n) VALUES (3, '{{1.555,2.555},{3,4}}'), (4, '[2:3]={1.555,2.555}')
+
+query IT nosort
+SELECT id, n FROM t WHERE id >= 3 ORDER BY id
+----
+3
+{{1.56,2.56},{3.00,4.00}}
+4
+[2:3]={1.56,2.56}
+
+# --- assignment errors -----------------------------------------------------------------------
+
+# an element past numeric(5,2) overflows
+statement error 22003
+INSERT INTO t (id, n) VALUES (5, '{1,123456}')
+
+statement error 22003
+INSERT INTO t (id, n) VALUES (5, ARRAY[999.999])
+
+# an over-long varchar element is 22001 on assignment
+statement error 22001
+INSERT INTO t (id, v) VALUES (5, '{abcd}')
+
+statement error 22001
+INSERT INTO t (id, v) VALUES (5, ARRAY['ok', 'toolong'])
+
+# … unless the excess is all spaces: then it is cut to n
+statement ok
+INSERT INTO t (id, v) VALUES (5, '{"ab  ","abc  "}')
+
+query T nosort
+SELECT v FROM t WHERE id = 5
+----
+{"ab ",abc}
+
+# a failed statement stored nothing
+query I nosort
+SELECT count(*) FROM t
+----
+5
+
+# --- UPDATE / ON CONFLICT DO UPDATE / MERGE --------------------------------------------------------
+
+statement ok
+UPDATE t SET n = '{7.777}', ts = ARRAY['2021-06-01 00:00:00.999'::timestamp] WHERE id = 2
+
+query TT nosort
+SELECT n, ts FROM t WHERE id = 2
+----
+{7.78}
+{"2021-06-01 00:00:01"}
+
+statement error 22003
+UPDATE t SET n = ARRAY[n[1] * 1000] WHERE id = 2
+
+statement error 22001
+UPDATE t SET v = '{abcdef}' WHERE id = 2
+
+statement ok
+INSERT INTO t (id, n) VALUES (2, '{1}') ON CONFLICT (id) DO UPDATE SET n = '{3.333,4.444}'
+
+query T nosort
+SELECT n FROM t WHERE id = 2
+----
+{3.33,4.44}
+
+statement ok
+INSERT INTO t (id, n) VALUES (2, '{5.555}') ON CONFLICT (id) DO UPDATE SET n = excluded.n
+
+query T nosort
+SELECT n FROM t WHERE id = 2
+----
+{5.56}
+
+statement error 22003
+INSERT INTO t (id, n) VALUES (2, '{1}') ON CONFLICT (id) DO UPDATE SET n = '{1000}'
+
+statement ok
+MERGE INTO t USING (SELECT 2 AS id, 6.666 AS x) s ON t.id = s.id WHEN MATCHED THEN UPDATE SET n = ARRAY[s.x]
+
+statement ok
+MERGE INTO t USING (SELECT 6 AS id) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, n, v) VALUES (s.id, ARRAY[0.125], '{"xy   "}')
+
+query IT nosort
+SELECT id, n FROM t WHERE id IN (2, 6) ORDER BY id
+----
+2
+{6.67}
+6
+{0.13}
+
+query T nosort
+SELECT v FROM t WHERE id = 6
+----
+{"xy "}
+
+statement error 22001
+MERGE INTO t USING (SELECT 7 AS id) s ON t.id = s.id WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, '{long}')
+
+# --- INSERT … SELECT from an unconstrained array -------------------------------------------------
+
+statement ok
+CREATE TABLE src (id i32 PRIMARY KEY, n decimal[], v text[])
+
+statement ok
+INSERT INTO src VALUES (1, '{1.005,2}', '{a,bc}'), (2, '{1}', '{abcd}')
+
+statement ok
+INSERT INTO t (id, n, v) SELECT id + 10, n, v FROM src WHERE id = 1
+
+query TT nosort
+SELECT n, v FROM t WHERE id = 11
+----
+{1.01,2.00}
+{a,bc}
+
+statement error 22001
+INSERT INTO t (id, v) SELECT id + 10, v FROM src WHERE id = 2
+
+# --- explicit casts ------------------------------------------------------------------------------
+
+query T nosort
+SELECT '{1.234,NULL,2.5}'::decimal(5,2)[]
+----
+{1.23,NULL,2.50}
+
+query T nosort
+SELECT CAST(ARRAY[1.5, 2.5] AS decimal(1,0)[])
+----
+{2,3}
+
+# an explicit varchar cast cuts each element, never 22001
+query T nosort
+SELECT '{abcdef,xy,NULL}'::varchar(3)[]
+----
+{abc,xy,NULL}
+
+query T nosort
+SELECT ARRAY['abcdef', 'xy']::varchar(2)[]
+----
+{ab,xy}
+
+statement error 22003
+SELECT '{123456}'::decimal(5,2)[]
+
+statement error 22003
+SELECT CAST(ARRAY[9.5] AS decimal(1,0)[])
+
+# a runtime operand: an unconstrained array of the same element type …
+query IT nosort
+SELECT id, n::decimal(3,1)[] FROM src ORDER BY id
+----
+1
+{1.0,2.0}
+2
+{1.0}
+
+# … of another element type …
+query T nosort
+SELECT ARRAY[1, 2]::decimal(3,1)[]
+----
+{1.0,2.0}
+
+# … and a text value read by array_in
+query T nosort
+SELECT ('{1.25,' || '2.35}')::decimal(2,1)[]
+----
+{1.3,2.4}
+
+query T nosort
+SELECT v::varchar(1)[] FROM src WHERE id = 1
+----
+{a,b}
+
+query T nosort
+SELECT '{"2020-01-01 00:00:00.5"}'::timestamp(0)[]
+----
+{"2020-01-01 00:00:01"}
+
+query T nosort
+SELECT '{"3 days 04:05:06.789"}'::interval day to minute[]
+----
+{"3 days 04:05:00"}
+
+query T nosort
+SELECT '{{1.555,2.555},{3,4}}'::decimal(4,2)[]
+----
+{{1.56,2.56},{3.00,4.00}}
+
+query T nosort
+SELECT '[2:3]={1.555,2.555}'::decimal(4,2)[]
+----
+[2:3]={1.56,2.56}
+
+# a typmod'd array compares by its coerced elements
+query B nosort
+SELECT ARRAY[1.239]::decimal(5,2)[] = '{1.24}'
+----
+true
+
+query D nosort
+SELECT (ARRAY[1.239, 5.0]::decimal(5,2)[])[2]
+----
+5.00
+
+# the other spellings take the typmod too
+query T nosort
+SELECT '{abc}'::character varying(2)[]
+----
+{ab}
+
+statement ok
+CREATE TABLE sp (a numeric(3,1)[], b dec(3,1)[], c character varying(2)[])
+
+statement ok
+INSERT INTO sp VALUES ('{1.25}', '{2.25}', '{"ab "}')
+
+query TTT nosort
+SELECT a, b, c FROM sp
+----
+{1.3}
+{2.3}
+{ab}
+
+# --- typmod validation ---------------------------------------------------------------------------
+
+statement error 22023
+CREATE TABLE bad (a decimal(0)[])
+
+statement error 22023
+CREATE TABLE bad (a varchar(0)[])
+
+statement error 22023
+SELECT '{1}'::decimal(1001,0)[]
+
+# --- generated columns, ADD COLUMN, ALTER COLUMN TYPE ---------------------------------------------
+
+statement ok
+CREATE TABLE g (id i32 PRIMARY KEY, a decimal(3,1)[], gen decimal(3,1)[] GENERATED ALWAYS AS (ARRAY[id + 0.55, NULL]) STORED)
+
+statement ok
+INSERT INTO g (id, a) VALUES (1, '{1.25}')
+
+query TT nosort
+SELECT a, gen FROM g
+----
+{1.3}
+{1.6,NULL}
+
+statement error 22003
+INSERT INTO g (id) VALUES (100)
+
+statement ok
+ALTER TABLE g ADD COLUMN v varchar(2)[]
+
+statement ok
+UPDATE g SET v = '{"ab   "}'
+
+statement error 22001
+UPDATE g SET v = '{abc}'
+
+query T nosort
+SELECT v FROM g
+----
+{ab}
+
+statement ok
+ALTER TABLE g ALTER COLUMN a TYPE decimal(2,0)[]
+
+query T nosort
+SELECT a FROM g
+----
+{1}
+
+statement error 22003
+ALTER TABLE g ALTER COLUMN a TYPE decimal(2,2)[]
+
+statement ok
+CREATE TABLE ac (id i32 PRIMARY KEY, a decimal[], v text[], ts timestamp[])
+
+statement ok
+INSERT INTO ac VALUES (1, '{1.25,NULL}', '{abcde}', '{"2020-01-01 00:00:00.25"}')
+
+statement ok
+ALTER TABLE ac ALTER COLUMN a TYPE decimal(3,1)[], ALTER COLUMN ts TYPE timestamp(1)[]
+
+# an explicit USING cast cuts varchar elements, as PostgreSQL does
+statement ok
+ALTER TABLE ac ALTER COLUMN v TYPE varchar(3)[] USING v::varchar(3)[]
+
+query TTT nosort
+SELECT a, v, ts FROM ac
+----
+{1.3,NULL}
+{abc}
+{"2020-01-01 00:00:00.3"}
+
+# the column now holds its typmod
+statement error 22001
+UPDATE ac SET v = '{abcd}'
+
+# --- composite fields ----------------------------------------------------------------------------
+
+statement ok
+CREATE TYPE c1 AS (n decimal(4,1), xs decimal(4,1)[], ws varchar(2)[])
+
+query T nosort
+SELECT ROW(1.234, '{1.234}', '{abc}')::c1
+----
+(1.2,{1.2},{ab})
+
+query T nosort
+SELECT '(1.234,"{5.555,NULL}","{xy}")'::c1
+----
+(1.2,"{5.6,NULL}",{xy})
+
+statement ok
+CREATE TABLE tc (id i32 PRIMARY KEY, v c1)
+
+statement ok
+INSERT INTO tc VALUES (1, ROW(1.234, '{1.234}', '{ab}')), (2, ROW(1, ARRAY[9.99], NULL))
+
+query IT nosort
+SELECT id, v FROM tc ORDER BY id
+----
+1
+(1.2,{1.2},{ab})
+2
+(1.0,{10.0},)
+
+statement error 22003
+INSERT INTO tc VALUES (3, ROW(1, '{1000}', NULL))
+
+statement error 22001
+INSERT INTO tc VALUES (3, ROW(1, NULL, '{abc}'))
+
+# --- domains --------------------------------------------------------------------------------------
+
+statement ok
+CREATE DOMAIN dn AS decimal(3,1) CHECK (VALUE > 0)
+
+query T nosort
+SELECT '{1.234,5.55}'::dn[]
+----
+{1.2,5.6}
+
+statement ok
+CREATE TABLE dd (id i32 PRIMARY KEY, x dn[])
+
+statement ok
+INSERT INTO dd VALUES (1, '{1.234}'), (2, ARRAY[5.55, NULL])
+
+query IT nosort
+SELECT id, x FROM dd ORDER BY id
+----
+1
+{1.2}
+2
+{5.6,NULL}
+
+statement error 22003
+INSERT INTO dd VALUES (3, '{123.4}')
+
+# the element is rounded before its check: 0.04 rounds to 0.0, which fails VALUE > 0
+statement error 23514
+INSERT INTO dd VALUES (3, '{0.04}')
+
+statement ok
+CREATE DOMAIN da AS varchar(2)[] CHECK (cardinality(VALUE) < 3)
+
+query T nosort
+SELECT '{abc,de}'::da
+----
+{ab,de}
+
+statement ok
+CREATE TABLE dt (id i32 PRIMARY KEY, x da)
+
+statement ok
+INSERT INTO dt VALUES (1, '{"ab  ",cd}')
+
+query T nosort
+SELECT x FROM dt
+----
+{ab,cd}
+
+statement error 22001
+INSERT INTO dt VALUES (2, '{abc}')
+
+statement error 23514
+INSERT INTO dt VALUES (2, '{a,b,c}')
+
+# --- CREATE TABLE … AS keeps the element typmod ---------------------------------------------------
+
+statement ok
+CREATE TABLE s2 (a decimal(5,2)[], vv varchar(5), n decimal(4,1))
+
+statement ok
+INSERT INTO s2 VALUES ('{1.5}', 'abc', 2.5)
+
+statement ok
+CREATE TABLE x AS SELECT a, a[1] AS e, a[1:1] AS sl, ARRAY[vv] AS arrv, (SELECT ARRAY[n] FROM s2) AS sub, '{1}'::decimal(3,1)[] AS castl, coalesce(a, a) AS co, a || a AS cat FROM s2
+
+# a column reference keeps decimal(5,2)[]
+statement error 22003
+INSERT INTO x (a) VALUES ('{1000}')
+
+# a subscript keeps the element's decimal(5,2)
+statement error 22003
+INSERT INTO x (e) VALUES (1000)
+
+statement error 22003
+INSERT INTO x (sl) VALUES ('{1000}')
+
+# ARRAY[varchar(5) column] is varchar(5)[]
+statement error 22001
+INSERT INTO x (arrv) VALUES ('{abcdef}')
+
+# a scalar subquery of ARRAY[decimal(4,1) column] is decimal(4,1)[]
+statement error 22003
+INSERT INTO x (sub) VALUES ('{1000}')
+
+statement error 22003
+INSERT INTO x (castl) VALUES ('{100}')
+
+statement error 22003
+INSERT INTO x (co) VALUES ('{1000}')
+
+# an operator keeps none: a || a is decimal[]
+statement ok
+INSERT INTO x (cat, sub) VALUES ('{1000.12345}', '{1.25}')
+
+query TDTTTTTT nosort
+SELECT a, e, sl, arrv, sub, castl, co, cat FROM x ORDER BY cat
+----
+{1.50}
+1.50
+{1.50}
+{abc}
+{2.5}
+{1.0}
+{1.50}
+{1.50,1.50}
+NULL
+NULL
+NULL
+NULL
+{1.3}
+NULL
+NULL
+{1000.12345}

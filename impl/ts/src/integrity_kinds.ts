@@ -56,7 +56,7 @@ export const IntegrityKind = {
   indexEntryError: "index_entry_error",
   /** A NOT NULL column holds NULL. object is the table. */
   notNullViolation: "not_null_violation",
-  /** A value exceeds its column's typmod (varchar length, numeric precision or scale, temporal precision). object is the table. */
+  /** A value exceeds its column's typmod (varchar length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table. */
   typmodViolation: "typmod_violation",
   /** A row does not satisfy a CHECK constraint. object is the constraint. */
   checkViolation: "check_violation",

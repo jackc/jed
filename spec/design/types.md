@@ -892,9 +892,8 @@ value is already truncated/checked before it reaches the codec).
 
 - **`char(n)` / `character(n)`** — the blank-padded fixed-length string type is deferred (a
   different storage/compare model); only `varchar(n)` (variable length, max `n`) is implemented.
-- **`varchar(n)[]`** — an array of length-limited text. A type modifier on an array type stays
-  `0A000` ("a type modifier on an array type is not supported yet"), the **same** narrowing
-  `numeric(p,s)[]` already carries (§12); plain `text[]` is unaffected.
+- **`varchar(n)[]`** ✅ — an array of length-limited text applies both rules above to every element
+  ([array.md](array.md) §13), as `numeric(p,s)[]`, `timestamp(p)[]` and `interval(p)[]` do theirs.
 
 ## 16. The temporal typmods — `timestamp(p)` and interval qualifiers
 

@@ -220,7 +220,7 @@ kind = "typmod_violation"
 check = "constraints"
 fields = ["object", "key"]
 fresh = true
-description = "A value exceeds its column's typmod (varchar length, numeric precision or scale, temporal precision). object is the table."
+description = "A value exceeds its column's typmod (varchar length, numeric precision or scale, temporal precision), including an array element (the array's element typmod) and a composite field (its field's typmod). object is the table."
 
 [[finding]]
 kind = "check_violation"

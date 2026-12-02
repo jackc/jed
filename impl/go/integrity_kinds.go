@@ -91,7 +91,8 @@ const (
 	// IntegrityNotNullViolation means a NOT NULL column holds NULL. Object is the table.
 	IntegrityNotNullViolation IntegrityKind = "not_null_violation"
 	// IntegrityTypmodViolation means a value exceeds its column's typmod (varchar length, numeric
-	// precision or scale, temporal precision). Object is the table.
+	// precision or scale, temporal precision), including an array element (the array's element
+	// typmod) and a composite field (its field's typmod). Object is the table.
 	IntegrityTypmodViolation IntegrityKind = "typmod_violation"
 	// IntegrityCheckViolation means a row does not satisfy a CHECK constraint. Object is the
 	// constraint.

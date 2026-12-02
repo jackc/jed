@@ -363,7 +363,10 @@ A column a **view** references cannot change type: `0A000` (*cannot alter type o
 a view*), as in PostgreSQL ([views.md](views.md) §6).
 
 The conversion uses jed's explicit cast matrix: without `USING`, the old column value is cast to
-the named target; with `USING`, the expression result is cast to it. Actions apply left-to-right,
+the named target; with `USING`, the expression result is cast to it. A typmod'd array target
+(`numeric(4,1)[]`) coerces each element as that cast does ([array.md](array.md) §13). PostgreSQL
+converts without `USING` by assignment, so a `varchar(n)` (or `varchar(n)[]`) target there raises
+`22001` for a value jed cuts — a divergence recorded in array.md §10.12 and tracked in TODO.md. Actions apply left-to-right,
 so a `USING` expression sees the row shape and types produced by earlier actions in the same
 statement. Existing defaults are converted and retained; an incompatible default aborts the ALTER.
 Every surviving CHECK, UNIQUE, FK, EXCLUDE, expression index, and partial predicate is re-resolved

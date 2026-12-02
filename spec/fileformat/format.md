@@ -17,12 +17,24 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 58)
+## Version scope (`format_version` 59)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **59** — **array element typmods** ([../design/array.md](../design/array.md) §13).
+An **array element type descriptor** — wherever one is persisted: an array column, an array-typed
+composite field, and a domain's array base — now carries, after a scalar element code that takes a
+typmod, exactly the bytes a column of that scalar type writes in its typmod slot: code `4` (text) a
+`u32 varchar_max_len`, `6` (decimal) `u16 precision ‖ u16 scale`, `9`/`10` (timestamp/timestamptz) a
+`u8 ts_precision`, and `11` (interval) `u8 interval_fields ‖ u8 interval_precision`, each holding its
+"none" value for an unconstrained element (*Table definition entry*). The same range checks apply
+(`XX001` otherwise). An array of a domain (`15`, `22` + name) still stores no typmod — the domain's
+erased base carries it, and that base may now carry one. A file with no `text[]`, `decimal[]`,
+`timestamp[]`, `timestamptz[]` or `interval[]` descriptor is byte-identical to v58 apart from the
+version byte and the meta CRC. Readers accept only the exact current version.
 
 `format_version` **58** — **domains** ([../design/domain.md](../design/domain.md) §7). The catalog
 gains **group `9`, the domain entry** (*Domain entry* below), and the *Stable type codes* gain
@@ -782,7 +794,7 @@ Two slots for torn-write-safe publication, with dirty-page validation since v33
 | offset | size | field |
 |---|---|---|
 | 0  | 4 | `magic` = `4A 45 44 42` (ASCII `JEDB`, for the engine `jed`) |
-| 4  | 2 | `format_version` (u16) — current = **`56`** |
+| 4  | 2 | `format_version` (u16) — current = **`59`** |
 | 6  | 2 | reserved (0) |
 | 8  | 4 | `page_size` (u32) |
 | 12 | 8 | `txid` (u64) — commit counter; the highest valid slot wins on open |
@@ -1212,8 +1224,14 @@ bit3) makes that text the generation expression of a stored generated column. An
 
 An **array column** (a structural `T[]` type — `type_code == 15`, **v10**;
 [../design/array.md §3](../design/array.md)) appends, in the typmod slot, an **element type
-descriptor**: a `u8 element_type_code` (the *Stable type codes* table — a scalar `1`–`13`, or `14`
-+ a `u16 name_len` + name for a composite element; a nested-array element `15` is not a jed type).
+descriptor**: a `u8 element_type_code` (the *Stable type codes* table — a scalar `1`–`13`, `16`,
+`18`, `19`, or `14` / `21` / `22` + a `u16 name_len` + name for a composite / enum / domain element;
+a nested-array element `15` is not a jed type), then (**v59**) the element's **typmod**, for the
+scalar codes that take one: `4` a `u32 varchar_max_len`, `6` a `u16 precision` + `u16 scale`, `9` /
+`10` a `u8 ts_precision`, `11` a `u8 interval_fields` + `u8 interval_precision` — the bytes, ranges
+and "none" values of the column entry's `varchar_max_len`, `precision`/`scale`, `ts_precision`, and
+`interval_fields`/`interval_precision` rows below ([../design/array.md §13](../design/array.md)). An
+out-of-range typmod is `XX001`, as on a scalar column.
 The element type is carried **inline** (no array-type catalog object — arrays are structural, not
 nominal), so an array column is self-describing. The entry's `flags` byte is a scalar column's bit1
 `not_null` plus, **new in v36**, bit6 `has_collation` for a `text[]` column with a non-`C`
@@ -1378,7 +1396,7 @@ Its body:
 | &nbsp;&nbsp;`field_type_code` | u8 (the *Stable type codes* table; `14` = a nested composite, `15` = an array-typed field, `17` = a range-typed field — **v41**) |
 | &nbsp;&nbsp;`field_type_name_len` | u16 — **only when `field_type_code == 14`** |
 | &nbsp;&nbsp;`field_type_name` | UTF-8 — **only when `field_type_code == 14`**: the referenced composite type's name |
-| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor (a `u8 element_type_code`, then `14` + `u16 name_len` + name for a composite element) — the same descriptor an array *column* uses (*Table definition entry*), one level down |
+| &nbsp;&nbsp;`field_element_descriptor` | **only when `field_type_code == 15`**: the array element-type descriptor (a `u8 element_type_code`, then `14` + `u16 name_len` + name for a composite element, or — **v59** — the element typmod for codes 4, 6, 9, 10, 11) — the same descriptor an array *column* uses (*Table definition entry*), one level down. An array field's typmod is its element's, so none follows the flags byte |
 | &nbsp;&nbsp;`field_range_element_code` | u8 — **only when `field_type_code == 17`** (**v41**): the range element-type descriptor, one of the six range element codes (`2`, `3`, `6`, `9`, `10`, `16`; any other code is `XX001`) — the same descriptor a range *column* uses. No typmod follows (a `numrange` element is the unconstrained `decimal`) |
 | &nbsp;&nbsp;`field_flags` | u8 — bit0 `not_null` (declared `NOT NULL`); bits 1–7 reserved, written 0 (a set reserved bit is `XX001`) |
 | &nbsp;&nbsp;`precision` | u16 — **only when `field_type_code == 6` (decimal)**; `0` = unconstrained |
@@ -1435,7 +1453,7 @@ body:
 | field | encoding |
 |---|---|
 | `base_type_code` | u8 — the base type (the *Stable type codes*; `22` = another domain) |
-| `base_descriptor` | what a column entry writes in its typmod slot for that code: a decimal's `precision`/`scale`, a text's `varchar_max_len`, a timestamp's `ts_precision`, an interval's `interval_fields` + `interval_precision`, a composite's (`14`), enum's (`21`) or domain's (`22`) `u16 name_len` + name, an array's (`15`) element descriptor (whose element code may be `22` + name), a range's (`17`) element code; nothing for any other scalar |
+| `base_descriptor` | what a column entry writes in its typmod slot for that code: a decimal's `precision`/`scale`, a text's `varchar_max_len`, a timestamp's `ts_precision`, an interval's `interval_fields` + `interval_precision`, a composite's (`14`), enum's (`21`) or domain's (`22`) `u16 name_len` + name, an array's (`15`) element descriptor (whose element code may be `22` + name; v59: with its element typmod), a range's (`17`) element code; nothing for any other scalar |
 | `flags` | u8 — bit0 `not_null`, bit1 `has_default`, bit2 `has_collation`; bits 3–7 reserved, written 0 |
 | `not_null_name_len`, `not_null_name` | u16 + UTF-8 — **only when bit0**: the `NOT NULL` constraint's name |
 | `default_len`, `default` | u16 + UTF-8 — **only when bit1**: the default's expression text (*Check-expression text*) |
@@ -1449,7 +1467,8 @@ body:
 The domain's **erased base** is the innermost non-domain type reached through code-`22` bases, with
 its typmod. A reader rejects as `XX001`: a domain whose name is also a composite or enum type's; a
 base or element name that names no entry of its kind; a cycle of domain bases; a code-`22` array
-element whose domain's erased base is an array or carries a typmod; a collation on a base that is
+element whose domain's erased base is an array (**v59**: a typmod on that base is allowed — it is
+the array's element typmod); a collation on a base that is
 not `text` or `text[]` (directly or through its domains); a `NOT NULL` name equal to a check's name;
 check names not strictly ascending; a set reserved bit; and trailing bytes. A check or default text
 that does not parse is kept and written back verbatim
@@ -2589,6 +2608,7 @@ the interior-node format and the split contract.
 | `max_sep_table.jed` | **degenerate interior fan-out** ([../design/bplus-reshape.md §4.2](../design/bplus-reshape.md)) — a secondary index over near-`RECORD_MAX(0)` text keys, sized so two separators + pointers overflow `C` and the pinned `N = 2 → m = 1` interior split produces a legal **`N = 0` interior node**; pins the minimum-fanout invariant and the degenerate split shape |
 | `text_table.jed` | a text column — the value codec's text branch; empty string, embedded quote, multi-byte + astral chars, a NULL (single leaf) |
 | `temporal_typmod_table.jed` | the v43 temporal typmod slot: `timestamp(3)` / `timestamptz(0)` / `interval day to second(2)` columns (table `t`), `interval year` / `interval(4)` columns (table `u`), and a composite type with `timestamp(1)` / `interval minute` fields used by a column (table `v`); stored values already rounded/cut, beside an all-NULL row |
+| `array_typmod_table.jed` | **v59** array element typmods: table `t` with `decimal(5,2)[]` (a multidimensional value and a NULL element), `varchar(3)[]`, `timestamp(2)[]`, `timestamptz(0)[]`, `interval day to second(1)[]` and unconstrained `decimal[]` / `text[]` columns — each element descriptor followed by its typmod bytes, the unconstrained ones by their "none" values; a composite type `c` whose `xs decimal(4,1)[]` field carries the typmod in its field element descriptor, used by table `u`; a domain `dn` over `decimal(3,1)` used as a `dn[]` column (no typmod stored on the column) and a domain `da` over `varchar(2)[]` (the typmod in the domain's base descriptor), used by table `w`; stored values already coerced, beside an all-NULL row |
 | `varchar_table.jed` | a `varchar(n)` column — the v22 text-column `u32 varchar_max_len` typmod slot (a bounded `varchar(5)` beside an unbounded `text` column, in one catalog); stored values are within-limit text |
 | `bool_table.jed` | a boolean column — the `bool-byte` value branch (single leaf) |
 | `bool_pk_table.jed` | a **boolean PRIMARY KEY** (the second non-integer stored key — the `bool-byte` key, `00`/`01`, no presence tag) + a nullable boolean column; rows in key order (false then true) |

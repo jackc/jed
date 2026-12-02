@@ -1,0 +1,190 @@
+# Array element typmods through the catalog (spec/design/array.md §13): jed_columns and
+# jed_type_fields render the element's typmod before the brackets — PostgreSQL's format_type
+# placement with jed's canonical names (decimal(5,2)[], varchar(3)[], timestamp(2)[],
+# interval day to second(3)[]). CREATE TABLE AS, a derived table and a view keep the typmod a column
+# reference, a subscript or slice, ARRAY[…], a scalar subquery, a typmod cast, or COALESCE carries
+# (PostgreSQL's exprTypmod, create-table-as.md §2); an operator or function keeps none, nor does
+# unnest's column. A recursive CTE checks the typmod. jed-specific catalog text, so CROSS-CORE-checked,
+# NOT PostgreSQL-oracle-checked (the typmods themselves match PostgreSQL's format_type).
+# requires: introspect.columns, introspect.type_fields, ddl.view, ddl.view_replace, ddl.create_table, ddl.create_table_as, ddl.alter_table, dml.insert, query.select, query.order_by, query.union, query.cte, query.cte_recursive, query.derived_table, cast.explicit, func.array, func.unnest, types.i32, types.decimal, types.varchar_length, types.timestamp, types.timestamptz, types.interval, types.timestamp_precision, types.interval_qualifier, types.array, types.composite, types.composite_array_field, types.domain, types.array_typmod
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[], ts timestamp(2)[], tz timestamptz(0)[], iv interval(1)[], q interval day to second(3)[], y interval year[], plain decimal[], s text[], vv varchar(5), dn decimal(4,1))
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal
+----
+1
+i32
+2
+decimal(5,2)[]
+3
+varchar(3)[]
+4
+timestamp(2)[]
+5
+timestamptz(0)[]
+6
+interval(1)[]
+7
+interval day to second(3)[]
+8
+interval year[]
+9
+decimal[]
+10
+text[]
+11
+varchar(5)
+12
+decimal(4,1)
+
+# --- CREATE TABLE AS keeps the element typmod ----------------------------------------------------
+statement ok
+CREATE TABLE c1 AS SELECT n, n[1] AS e, n[1:2] AS sl, ARRAY[vv] AS av, ARRAY[ARRAY[dn, dn]] AS nested, ARRAY[dn, 1.5] AS mixed, (SELECT ARRAY[dn] FROM t LIMIT 1) AS sub, (SELECT n FROM t LIMIT 1) AS ssq, plain::decimal(6,1)[] AS cast1, '{a}'::varchar(2)[] AS cast2, coalesce(n, n) AS co, n || n AS cat, array_append(n, 1.0) AS app, ts, q FROM t
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 'c1' ORDER BY ordinal
+----
+1
+decimal(5,2)[]
+2
+decimal(5,2)
+3
+decimal(5,2)[]
+4
+varchar(5)[]
+5
+decimal(4,1)[]
+6
+decimal[]
+7
+decimal(4,1)[]
+8
+decimal(5,2)[]
+9
+decimal(6,1)[]
+10
+varchar(2)[]
+11
+decimal(5,2)[]
+12
+decimal[]
+13
+decimal[]
+14
+timestamp(2)[]
+15
+interval day to second(3)[]
+
+# unnest's column keeps no typmod (PostgreSQL's too); a set operation keeps one only when every arm agrees
+statement ok
+CREATE TABLE c2 AS SELECT u FROM t, unnest(n) u
+
+statement ok
+CREATE TABLE c3 AS SELECT n AS same, n AS mixed FROM t UNION ALL SELECT n, plain FROM t
+
+statement ok
+CREATE TABLE c4 AS WITH w AS (SELECT n, v FROM t) SELECT w.n, d.v FROM w, (SELECT v FROM t) d
+
+query TIT nosort
+SELECT table_name, ordinal, type FROM jed_columns WHERE table_name IN ('c2', 'c3', 'c4') ORDER BY table_name, ordinal
+----
+c2
+1
+decimal
+c3
+1
+decimal(5,2)[]
+c3
+2
+decimal[]
+c4
+1
+decimal(5,2)[]
+c4
+2
+varchar(3)[]
+
+# a recursive CTE whose recursive term drops the array's typmod is 42804, as for a scalar's
+statement error 42804
+WITH RECURSIVE r(x, k) AS (SELECT n, 1 FROM t UNION ALL SELECT x || x, k + 1 FROM r WHERE k < 2) SELECT k FROM r
+
+# --- ALTER COLUMN TYPE changes the element typmod --------------------------------------------------
+statement ok
+ALTER TABLE t ALTER COLUMN plain TYPE decimal(8,3)[], ALTER COLUMN s TYPE varchar(4)[]
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 't' AND ordinal IN (9, 10) ORDER BY ordinal
+----
+9
+decimal(8,3)[]
+10
+varchar(4)[]
+
+# --- a composite field shows its element typmod ---------------------------------------------------
+statement ok
+CREATE TYPE c AS (xs decimal(4,1)[], ws varchar(2)[], at timestamp(1)[])
+
+query IT nosort
+SELECT ordinal, type FROM jed_type_fields WHERE type_name = 'c' ORDER BY ordinal
+----
+1
+decimal(4,1)[]
+2
+varchar(2)[]
+3
+timestamp(1)[]
+
+# … and a composite field selection keeps it
+statement ok
+CREATE TABLE ct (id i32 PRIMARY KEY, val c)
+
+statement ok
+CREATE TABLE c5 AS SELECT (val).xs, ((val).ws)[1] AS w FROM ct
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 'c5' ORDER BY ordinal
+----
+1
+decimal(4,1)[]
+2
+varchar(2)
+
+# --- a view column shows the typmod its body keeps, and a replacement must keep it ----------------
+statement ok
+CREATE VIEW vt AS SELECT n, v[1] AS v1, plain::decimal(3,1)[] AS p FROM t
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 'vt' ORDER BY ordinal
+----
+1
+decimal(5,2)[]
+2
+varchar(3)
+3
+decimal(3,1)[]
+
+statement error 42P16
+CREATE OR REPLACE VIEW vt AS SELECT n::decimal(6,2)[] AS n, v[1] AS v1, plain::decimal(3,1)[] AS p FROM t
+
+statement ok
+CREATE OR REPLACE VIEW vt AS SELECT n, v[1] AS v1, plain::decimal(3,1)[] AS p, ts FROM t
+
+# --- a domain over a typmod'd array renders by its name; its array of a typmod'd domain likewise ---
+statement ok
+CREATE DOMAIN dnum AS decimal(3,1)
+
+statement ok
+CREATE DOMAIN darr AS varchar(2)[]
+
+statement ok
+CREATE TABLE dt (a dnum[], b darr)
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 'dt' ORDER BY ordinal
+----
+1
+dnum[]
+2
+darr

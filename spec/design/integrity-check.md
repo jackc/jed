@@ -237,8 +237,12 @@ foreign key knows whether the table it references was readable. Per table, in th
    would cut them), `decimal(p, s)` (a scale other than `s`, or more than `p − s` integer digits; a fixed-width slot,
    [decimal.md](decimal.md) §6a, always reads at scale `s`, so only the digit count can fail),
    `timestamp(p)` / `timestamptz(p)` (microseconds not already rounded to `p` digits, half away from
-   zero; infinities are unchanged), and an `interval` field qualifier or precision. Typmods inside
-   arrays and composite fields are a follow-on (§8).
+   zero; infinities are unchanged), and an `interval` field qualifier or precision. The check
+   descends into containers: each non-NULL element of an array column is checked against the
+   array's element typmod ([array.md](array.md) §13), and each non-NULL field of a composite value
+   against its field's typmod (an array field's elements, a nested composite's fields, likewise).
+   One finding per column value, however many elements or fields are out of range. A NULL field of
+   a `NOT NULL` composite field is not reported (§8).
 2. **Named constraints, in name byte order**, ties by kind in the order below:
    - **`CHECK`** (object: the constraint). Each row in storage-key order is evaluated as at write time
      ([constraints.md](constraints.md) §4): FALSE is `check_violation`, an error `check_error`; TRUE
@@ -483,7 +487,7 @@ this file sound?". Attachments are checked by opening them directly. The output 
 ## 8. Follow-ons
 
 - exclusion-constraint re-checking (GiST probe per row);
-- typmods inside arrays and composite fields, and composite fields' `NOT NULL`;
+- composite fields' `NOT NULL`;
 - domain constraints ([domain.md](domain.md)): a domain-typed column's (or field's or element's)
   `NOT NULL` and `CHECK`s, which the `constraints` pass does not re-check today;
 - a metered SQL form, if a use appears;

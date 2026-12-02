@@ -311,7 +311,8 @@ query over the view produces, rendered by the same rules as above with two conse
   `varchar(10)` column reads as `varchar(10)` and to a `decimal(8,2)` one as `decimal(8,2)`, through
   any chain of views, while an expression over them (`price * 2`) has none (`decimal`). This is the
   type `CREATE OR REPLACE VIEW` compares (views.md §1.2) and the one `CREATE TABLE … AS` from the
-  view creates. An array column keeps no element typmod (create-table-as.md §5).
+  view creates. An array keeps its element typmod by the same rule, extended to subscripts, slices
+  and `ARRAY[…]` ([array.md](array.md) §13): `decimal(5,2)[]`, `varchar(3)[]`.
 - **An untyped NULL reads as `text`**, the type a derived-table column of unknown type takes, and
   what PostgreSQL resolves an `unknown` view column to.
 

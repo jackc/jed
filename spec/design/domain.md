@@ -96,9 +96,10 @@ recorded at the declaration site:
 
 - a column, composite field, or domain base declared `d` records `Direct(d)` and takes `d`'s base
   type, type modifier, and (absent its own `COLLATE`) collation;
-- one declared `d[]` records `Element(d)` and takes the array of `d`'s base type. `d[]` is `0A000`
-  when `d`'s base is itself an array (jed has no array-of-array type, array.md §2) or carries a type
-  modifier (array element typmods are a follow-on, types.md §15).
+- one declared `d[]` records `Element(d)` and takes the array of `d`'s base type, with the base's
+  type modifier as the array's element typmod ([array.md](array.md) §13): `d[]` over a
+  `numeric(3,1)` domain rounds each element, then checks it. `d[]` is `0A000` when `d`'s base is
+  itself an array (jed has no array-of-array type, array.md §2).
 
 Values, the value codec, key encodings, comparison, hashing, statistics, `EXPLAIN` types and host
 result types are therefore the base type's, with no new code — a domain column's leaf slot and key
@@ -254,7 +255,7 @@ Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shap
   domain's base is resolved to its erased type (following domain references, a cycle or a dangling
   name being `XX001`), then composite fields and columns resolve their domain references. A reader
   rejects (`XX001`) a domain whose name is also a composite or enum type's, a base code-`22` reference
-  with a typmod, an `Element` use of a domain whose base is an array or carries a typmod, a collation
+  with a typmod, an `Element` use of a domain whose base is an array, a collation
   on a non-collatable base, check names not strictly ascending, a `NOT NULL` name equal to a check's,
   a set reserved flag bit, and trailing bytes. A check or default text that does not parse is kept
   ([unparsable-definitions.md](unparsable-definitions.md)): applying the domain is then `XX003`.
@@ -291,8 +292,8 @@ corpus exercises them:
   domain named inside a stored expression (§6).
 - The integrity check's `constraints` pass re-checking domain constraints against stored values
   ([integrity-check.md](integrity-check.md) §8).
-- An array of a domain whose base is an array or carries a type modifier (§2), with array element
-  typmods and nested arrays.
+- An array of a domain whose base is an array (§2), with nested arrays. (One whose base carries a
+  type modifier landed with array element typmods, [array.md](array.md) §13.)
 - `jed_types` rows for domains (and enums), with a `kind`; today `jed_columns.type` and
   `jed_type_fields.type` render a domain-typed column or field by the domain's name (`posint`,
   `posint[]`).
