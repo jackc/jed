@@ -63,6 +63,7 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [generated-columns.md](generated-columns.md) — stored and virtual generated columns.
 - [sequences.md](sequences.md) — sequences, `serial`, identity columns.
 - [views.md](views.md) — views, including updatable and recursive views.
+- [materialized-views.md](materialized-views.md) — materialized views: stored rows, `REFRESH`, indexes.
 - [alter.md](alter.md) — `ALTER TABLE`.
 - [create-table-as.md](create-table-as.md) — `CREATE TABLE … AS`.
 - [temp-tables.md](temp-tables.md) — session-local temporary tables.

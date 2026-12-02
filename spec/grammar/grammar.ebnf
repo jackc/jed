@@ -65,6 +65,10 @@ sql_statement  ::= create_table
                  | create_view
                  | drop_view
                  | alter_view
+                 | create_materialized_view
+                 | refresh_materialized_view
+                 | drop_materialized_view
+                 | alter_materialized_view
                  | insert
                  | query_statement
                  | update
@@ -95,6 +99,7 @@ explain_option ::= ( "ANALYZE" | "VERBOSE" | "COSTS" | "LANE" ) explain_boolean?
 explain_boolean ::= "TRUE" | "FALSE" | "ON" | "OFF"
 explainable    ::= query_statement | insert | update | delete | merge
                  | "CREATE" table_scope? "TABLE" ("IF" "NOT" "EXISTS")? qualified_table create_table_as
+                 | create_materialized_view
 
 /* Deterministic column-statistics collection (../design/statistics.md). One target per statement;
  * an omitted column list means every declared column. Database-wide/multi-target ANALYZE and PG's
@@ -512,6 +517,22 @@ alter_view     ::= "ALTER" "VIEW" ("IF" "EXISTS")? qualified_table
 view_action    ::= "ALTER" "COLUMN"? identifier ( "SET" "DEFAULT" expr | "DROP" "DEFAULT" )
                  | "SET" view_options
                  | "RESET" "(" identifier ("," identifier)* ")"
+
+/* Materialized views (spec/design/materialized-views.md, grammar.md §61): a view whose rows are
+ * stored. MATERIALIZED is recognized positionally after CREATE, REFRESH, DROP, and ALTER and is not
+ * reserved. The trailing "WITH [NO] DATA" is cut off before the body is parsed, as for CREATE TABLE …
+ * AS. "CREATE UNLOGGED MATERIALIZED VIEW" is 0A000; TEMP / TEMPORARY / OR REPLACE are syntax errors
+ * (42601), as in PostgreSQL. The ALTER MATERIALIZED VIEW actions other than RENAME that PostgreSQL has
+ * are recognized and refused with 0A000. */
+create_materialized_view ::= "CREATE" "MATERIALIZED" "VIEW" ("IF" "NOT" "EXISTS")? qualified_table
+                   ("(" identifier ("," identifier)* ")")? "AS" subquery_expr
+                   ("WITH" "NO"? "DATA")?
+refresh_materialized_view ::= "REFRESH" "MATERIALIZED" "VIEW" "CONCURRENTLY"? qualified_table
+                   ("WITH" "NO"? "DATA")?
+drop_materialized_view ::= "DROP" "MATERIALIZED" "VIEW" ("IF" "EXISTS")? qualified_table
+                   ("," qualified_table)* ("CASCADE" | "RESTRICT")?
+alter_materialized_view ::= "ALTER" "MATERIALIZED" "VIEW" ("IF" "EXISTS")? qualified_table
+                   "RENAME" ( "TO" identifier | "COLUMN"? identifier "TO" identifier )
 
 /* ALTER SEQUENCE [IF EXISTS] name <action> (../design/sequences.md §4/§15). Two action forms:
  *   (a) the order-free option set — the SAME sequence_option list as CREATE (MINUS "AS", which is

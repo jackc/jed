@@ -17,12 +17,22 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 62)
+## Version scope (`format_version` 63)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **63** — **materialized views**
+([../design/materialized-views.md](../design/materialized-views.md) §5). The *View entry*'s
+`view_flags` byte gives **bit 2** a meaning, **`materialized`**, and **bit 3**, **`populated`** (only
+with bit 2). A materialized view is a view entry with bit 2 set plus a *Table definition entry* and a
+*Table state entry* of the same name, which hold its rows, its secondary indexes, and (group `6`) its
+statistics. A dependency on a materialized view is `dep_kind 1` (view). The reader's new `XX001`
+rules are listed under *View entry*. No other bytes change; a file with no materialized view is
+byte-identical to v62 apart from the version byte and the meta CRC. Readers accept only the exact
+current version.
 
 `format_version` **62** — **virtual generated columns**
 ([../design/generated-columns.md](../design/generated-columns.md) §9). The per-column catalog entry's
@@ -1398,13 +1408,13 @@ no B-tree. Its key carries the exact view name. Its body:
 | `def` | `def_len` bytes UTF-8 — the definition: the body's canonical token text (*Check-expression text* below) after `*` expansion and `RENAME` rewrites (views.md §5/§7) |
 | `dep_count` | u16 — the tables, views, sequences, and composite types the body uses (≥ 1 is not required: a body over only CTEs, `VALUES`, functions, or `jed_` relations has none) |
 | per dependency (×`dep_count`): | |
-| &nbsp;&nbsp;`dep_kind` | u8 — `0` = table, `1` = view, `2` = sequence (v48), `3` = composite type (v48); other values `XX001` |
+| &nbsp;&nbsp;`dep_kind` | u8 — `0` = table, `1` = view (a materialized view too, v63), `2` = sequence (v48), `3` = composite type (v48); other values `XX001` |
 | &nbsp;&nbsp;`dep_name_len` | u16 |
 | &nbsp;&nbsp;`dep_name` | UTF-8 — the exact table or view name, in the same database |
 | &nbsp;&nbsp;`dep_col_count` | u16 — `0` for a view, sequence, or type dependency (a non-zero count there is `XX001`); for a table, the number of its referenced columns (may be `0`, e.g. `SELECT count(*) FROM t`) |
 | &nbsp;&nbsp;per referenced column (×`dep_col_count`): `u16` length + UTF-8 | the exact column name |
 | `check_option` | u8 (v39) — `0` = none, `1` = `WITH LOCAL CHECK OPTION`, `2` = `WITH CASCADED CHECK OPTION` (views.md §15.6); other values `XX001` |
-| `view_flags` | u8 (v48) — bit0 `security_barrier`, bit1 `security_invoker` (views.md §16.2); bits 2–7 reserved (`XX001`) |
+| `view_flags` | u8 (v48) — bit0 `security_barrier`, bit1 `security_invoker` (views.md §16.2); **bit2 `materialized`** and **bit3 `populated`** (**v63** — [../design/materialized-views.md](../design/materialized-views.md) §5; bit3 only with bit2); bits 4–7 reserved (`XX001`) |
 
 Dependencies are emitted in ascending byte order of `dep_name`, then `dep_kind` (v48: a composite
 type may share a table's name). Each dependency's columns are emitted in ascending byte order of the column name. Output
@@ -1417,6 +1427,20 @@ duplicate output column name, and a duplicate dependency or column. A `def` that
 application is then `XX003`. The definition is **parsed but not planned** at open (views.md §3). A commit
 writes the retained text and lists back verbatim, so the bytes are stable across create → commit →
 load → commit.
+
+**A materialized view** (`view_flags` bit 2, **v63**) is this entry plus a *Table definition entry*
+and *Table state entry* of the same name — its table half, holding its rows, its secondary indexes, and
+its statistics ([../design/materialized-views.md](../design/materialized-views.md) §5). The reader
+rejects, as `XX001`: bit 3 (`populated`) without bit 2; on a materialized entry, a nonzero
+`check_option`, bit 0 or bit 1 of `view_flags`, or a column with `col_flags` bit 0 (a default); a
+materialized entry with no table definition of its name, or whose output column names differ from that
+table's column names in count or in any position; a table definition that shares a view entry's name
+when that entry is not materialized; a table half with `pk_count`, `check_count`, `fk_count`, or
+`excl_count` nonzero, or a column with a `flags` bit other than bit 6 (`has_collation`); an
+unpopulated materialized view (bit 3 clear) whose *Table state entry* has a nonzero `row_count`; and
+a `dep_kind 0` (table) dependency, in any view entry, that names a materialized view. A view's or
+materialized view's dependency on a materialized view is `dep_kind 1` with no columns, and the
+view-dependency graph (acyclic, as above) includes these edges.
 
 ### Composite-type entry (group `1`, v9)
 

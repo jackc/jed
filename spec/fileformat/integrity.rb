@@ -994,6 +994,19 @@ INTEGRITY_CONSTRAINT_RUNS = [{ level: "quick", max_findings: 100, constraints: t
 
 INTEGRITY_DEFAULT_RUNS = [{ level: "quick", max_findings: 100 }, { level: "full", max_findings: 100 }].freeze
 
+# A materialized view (v63, ../design/materialized-views.md §5) over INTEGRITY_TABLE: its table half
+# `m` holds the same 40 rows under synthetic rowids 0..39 with an index on v, so its trees are several
+# pages deep. The check walks a materialized view's table half and indexes as a table's.
+INTEGRITY_MATVIEW_TABLES = [
+  INTEGRITY_TABLE.merge(indexes: []),
+  { name: "m", columns: [col("id", "i32"), col("v", "i32"), col("note", "text")],
+    indexes: [{ name: "m_v_idx", cols: [1] }], rows: INTEGRITY_TABLE[:rows] }
+].freeze
+INTEGRITY_MATVIEW_VIEWS = [
+  { name: "m", columns: %w[id v note], definition: "select id , v , note from t",
+    deps: [{ kind: 0, name: "t", columns: %w[id note v] }], materialized: true, populated: true }
+].freeze
+
 INTEGRITY_FIXTURES = [
   { name: "clean", damage: nil },
   { name: "leaf_checksum", damage: :leaf_checksum },
@@ -1034,14 +1047,34 @@ INTEGRITY_FIXTURES = [
   { name: "typmod_nested", damage: nil, types: INTEGRITY_TYPMOD_TYPES, tables: INTEGRITY_TYPMOD_TABLES,
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_decimal_scales", damage: nil, types: INTEGRITY_DECIMAL_SCALE_TYPES,
-    tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS }
+    tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "matview_clean", damage: nil, tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS },
+  { name: "matview_index_entry_dropped", damage: :matview_index_entry_dropped,
+    tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS }
 ].freeze
 
-# Table and index root pages by name, from a plaintext from-scratch catalog of tables only.
+# The materialized-view fixtures' damage: the second entry of m_v_idx's second leaf is dropped, so
+# under full the row it derives from is index_entry_missing and the counts disagree.
+def integrity_matview_damage(image, ps, roots, damage)
+  return image if damage.nil?
+  raise "unknown materialized-view integrity damage #{damage}" unless damage == :matview_index_entry_dropped
+
+  index_leaves = integrity_leaves(image, ps, roots["m_v_idx"])
+  raise "the materialized view's index needs several leaves" unless index_leaves.size >= 2
+
+  pg = read_page(image, ps, index_leaves[1])
+  keys, = parse_pax_leaf(pg[:payload], pg[:item_count], [])
+  integrity_write_index_leaf(image, ps, index_leaves[1], keys.dup.tap { |k| k.delete_at(1) })
+  image
+end
+
+# Table and index root pages by name, from a plaintext from-scratch catalog of tables (and the table
+# halves of materialized views).
 def integrity_roots(image, ps)
   roots = {}
   cat = decode_catalog(read_catalog_entries(image, ps, select_meta(image, ps)[:root_page]))
-  raise "integrity fixtures carry only tables" unless (cat[:types] + cat[:sequences] + cat[:views]).empty?
+  raise "integrity fixtures carry only tables" unless (cat[:types] + cat[:sequences]).empty? &&
+                                                      cat[:views].all? { |v| v[:materialized] }
 
   cat[:tables].each do |entry|
     roots[entry[:name]] = entry[:root_data_page]
@@ -1066,11 +1099,13 @@ end
 
 def integrity_fixture_image(fx)
   ps = 256
-  image = build_image(fx[:types] || [], [], fx[:tables] || [fx[:table] || INTEGRITY_TABLE], ps)
+  image = build_image(fx[:types] || [], [], fx[:tables] || [fx[:table] || INTEGRITY_TABLE], ps,
+                      views: fx[:views] || [])
   # A fixture with types is undamaged: its findings are in its stored values.
   return image if fx[:types]
 
   roots = integrity_roots(image, ps)
+  return integrity_matview_damage(image, ps, roots, fx[:damage]) if roots.key?("m")
   return integrity_u_damage(image, ps, roots, fx[:damage]) if roots.key?("u")
   return integrity_constraint_damage(image, ps, roots, fx[:damage]) if roots.key?("p")
 

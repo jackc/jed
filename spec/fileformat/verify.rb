@@ -27,7 +27,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 62 # v62: virtual generated columns — column flags bit0 generated_virtual, only with bit7
+VERSION = 63 # v63: materialized views — view flags bit2 materialized, bit3 populated; a
+# materialized view entry pairs with a table definition and state of its name (format.md *View entry*,
+# ../design/materialized-views.md §5).
+# v62: virtual generated columns — column flags bit0 generated_virtual, only with bit7
 # is_generated, on a scalar, array or range column entry (format.md, generated-columns.md §9).
 # v61: wide and signed-scale numeric(p,s) — a decimal typmod's scale is an i16
 # (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with
@@ -2277,6 +2280,33 @@ VIEW_TABLE = {
   ]
 }.freeze
 
+# MATERIALIZED VIEWS (v63 — ../design/materialized-views.md §5, format.md *View entry*): a populated
+# materialized view `mv` (view flags bits 2 and 3) with a unique index on its table half, whose two
+# rows carry synthetic rowids 0 and 1; an unpopulated one `mz` (bit 2 only) over a frozen `*`, with an
+# empty table half; and a view `w` over `mv`, whose dependency on it is kind 1 (view) with no columns.
+# The cores build this via
+#   CREATE TABLE t (a i32 PRIMARY KEY, b text); INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL);
+#   CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 1;
+#   CREATE UNIQUE INDEX mv_a ON mv (a);
+#   CREATE MATERIALIZED VIEW mz AS SELECT * FROM t WITH NO DATA;
+#   CREATE VIEW w AS SELECT a FROM mv
+MATVIEW_TABLE = {
+  tables: [{ name: "t", columns: [col("a", "i32", pk: true), col("b", "text")],
+             rows: [[1, "x"], [2, "y"], [3, nil]] },
+           { name: "mv", columns: [col("a", "i32"), col("b", "text")],
+             indexes: [{ name: "mv_a", cols: [0], unique: true }],
+             rows: [[2, "y"], [3, nil]] },
+           { name: "mz", columns: [col("a", "i32"), col("b", "text")], rows: [] }],
+  views: [
+    { name: "mv", columns: %w[a b], definition: "select a , b from t where a > 1",
+      deps: [{ kind: 0, name: "t", columns: %w[a b] }], materialized: true, populated: true },
+    { name: "mz", columns: %w[a b], definition: 'select "t" . "a" , "t" . "b" from t',
+      deps: [{ kind: 0, name: "t", columns: %w[a b] }], materialized: true },
+    { name: "w", columns: %w[a], definition: "select a from mv",
+      deps: [{ kind: 1, name: "mv", columns: [] }] }
+  ]
+}.freeze
+
 # VIEW OPTIONS (v48 — spec/design/views.md §6/§16, format.md *View entry* and *Catalog*): pins a
 # view column default (the column flags byte + the u32-length text — a folded constant and an
 # expression), the view flags byte (security_barrier, security_invoker), the sequence (2) and
@@ -2757,6 +2787,8 @@ FIXTURES = ([
   { file: "identity_table.jed", page_size: 256,
     sequences: IDENTITY_TABLE[:sequences], tables: IDENTITY_TABLE[:tables] },
   { file: "view_table.jed", page_size: 256, tables: VIEW_TABLE[:tables], views: VIEW_TABLE[:views] },
+  { file: "matview_table.jed", page_size: 256, tables: MATVIEW_TABLE[:tables],
+    views: MATVIEW_TABLE[:views] },
   { file: "view_options_table.jed", page_size: 256, types: VIEW_OPTIONS_TABLE[:types],
     sequences: VIEW_OPTIONS_TABLE[:sequences], tables: VIEW_OPTIONS_TABLE[:tables],
     views: VIEW_OPTIONS_TABLE[:views] },
@@ -3937,7 +3969,8 @@ def view_entry_bytes(v)
     cols.each { |c| out << str.(c) }
   end
   out << [v[:check_option] || 0].pack("C")
-  out << [(v[:security_barrier] ? 1 : 0) | (v[:security_invoker] ? 2 : 0)].pack("C")
+  out << [(v[:security_barrier] ? 1 : 0) | (v[:security_invoker] ? 2 : 0) |
+          (v[:materialized] ? 4 : 0) | (v[:populated] ? 8 : 0)].pack("C")
   out.b
 end
 
@@ -3987,11 +4020,19 @@ def decode_view_entry(buf, pos)
 
   fl, pos = take(buf, pos, 1)
   flags = fl.getbyte(0)
-  raise "unknown view flags" unless flags & ~3 == 0
+  raise "unknown view flags" unless flags & ~15 == 0
+  # v63: bit2 materialized, bit3 populated (only with bit2); a materialized view has no check option,
+  # view option, or column default (materialized-views.md §5).
+  raise "a populated view that is not materialized" if flags & 12 == 8
+  if flags & 4 != 0
+    raise "a materialized view with a check option" unless check_option.zero?
+    raise "a materialized view with view options" unless flags & 3 == 0
+    raise "a materialized view column with a default" unless defaults.empty?
+  end
 
   [{ name: name, columns: columns, defaults: defaults, definition: definition.force_encoding("UTF-8"),
      deps: deps, check_option: check_option, security_barrier: flags & 1 != 0,
-     security_invoker: flags & 2 != 0 }, pos]
+     security_invoker: flags & 2 != 0, materialized: flags & 4 != 0, populated: flags & 8 != 0 }, pos]
 end
 
 # The view content a fixture should decode to (name-sorted, dependencies and their columns sorted).
@@ -4001,7 +4042,8 @@ def expected_views(fx)
       deps: v[:deps].sort_by { |d| [d[:name].b, d[:kind]] }
                     .map { |d| { kind: d[:kind], name: d[:name], columns: d[:columns].sort } },
       check_option: v[:check_option] || 0, security_barrier: v[:security_barrier] || false,
-      security_invoker: v[:security_invoker] || false }
+      security_invoker: v[:security_invoker] || false, materialized: v[:materialized] || false,
+      populated: v[:populated] || false }
   end
 end
 
@@ -7068,6 +7110,36 @@ def decode_catalog(entries)
 
     t[:root_data_page] = root
     t[:row_count] = row_count
+  end
+  # Materialized views (v63, materialized-views.md §5): each pairs with a table definition of its name
+  # whose columns are its output columns and which carries no constraint; an unpopulated one has no
+  # rows; a table shares a name only with a materialized view; a dependency on one is kind 1.
+  view_by_name = views.to_h { |v| [v[:name].b, v] }
+  tables.each do |t|
+    v = view_by_name[t[:name].b]
+    next unless v
+    raise "a table shares its name with a view that is not materialized" unless v[:materialized]
+  end
+  views.each do |v|
+    v[:deps].each do |d|
+      next unless d[:kind].zero?
+
+      dv = view_by_name[d[:name].b]
+      raise "a table dependency names a materialized view" if dv && dv[:materialized]
+    end
+    next unless v[:materialized]
+
+    t = tables.find { |tb| tb[:name].b == v[:name].b } or raise "a materialized view with no table"
+    raise "a materialized view's columns differ from its table's" unless t[:columns].map { |c| c[:name] } == v[:columns]
+    raise "a materialized view's table has constraints" unless t[:checks].to_a.empty? && t[:fks].to_a.empty? &&
+                                                              t[:exclusions].to_a.empty? &&
+                                                              t[:pk].to_a.empty?
+    t[:columns].each do |c|
+      raise "a materialized view's column has a constraint" if c[:not_null] || c[:default] != :none ||
+                                                               c[:default_expr] || c[:identity] || c[:generated] ||
+                                                               c[:virtual]
+    end
+    raise "an unpopulated materialized view has rows" if !v[:populated] && t[:row_count].positive?
   end
   expected.each do |(table, column), (mcv_count, histogram_count, term_count)|
     item = statistics.find { |s| s[:table] == table && s[:column] == column }

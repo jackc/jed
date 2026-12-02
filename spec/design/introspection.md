@@ -3,9 +3,10 @@
 > How a query (and through it, a host) discovers what a database contains: the decision —
 > **`jed_`-prefixed virtual catalog relations**, scoped per database by the existing qualifier —
 > plus the **`jed_` name reservation** that keeps their namespace clear (§4, **implemented**).
-> Eight relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
-> **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2), and
-> **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3).
+> Ten relations are implemented — **`jed_tables` + `jed_columns`** (slice I1 — §5),
+> **`jed_indexes` + `jed_constraints`** (slice I2 — §5.1), **`jed_statistics`** (P9 — §5.2),
+> **`jed_sequences` + `jed_types` + `jed_type_fields`** (slice I3 — §5.3), **`jed_views`** (§5.4),
+> and **`jed_matviews`** (§5.5).
 > [attached-databases.md](attached-databases.md) §3 owns the qualifier model the scoping rides;
 > [session.md](session.md) owns the privilege gating; [api.md](api.md) §7 owns the host handle —
 > which deliberately exposes **no** introspection convenience (the old `table_names()` was removed
@@ -565,6 +566,25 @@ into quoted references, and `RENAME` rewrites visible. Views are **not** rows of
 (PostgreSQL's `pg_tables`/`pg_views` split); their columns are rows of `jed_columns`, typed by
 planning the body (§5 *View columns*; [views.md](views.md) §3/§11). Corpus: `suites/introspection/jed_views.test` and
 `jed_views_rename.test`.
+
+## 5.5 `jed_matviews` (materialized views) — implemented
+
+```
+jed_matviews(
+  name        text    NOT NULL,  -- the materialized view name (exact, grammar.md §3)
+  definition  text    NOT NULL,  -- the stored canonical definition (views.md §3/§5/§7)
+  columns     text[]  NOT NULL,  -- the column names, in order
+  populated   boolean NOT NULL   -- PostgreSQL's pg_matviews.ispopulated
+)
+```
+
+One row per materialized view of the qualified database ([materialized-views.md](materialized-views.md)
+§10), generated in ascending name byte order, with every §5 gate inherited unchanged. `temp.` lists
+none (a materialized view is never temporary), and neither does an attachment. A materialized view is
+not a row of `jed_tables` or `jed_views` (PostgreSQL's `pg_tables` / `pg_views` / `pg_matviews` split).
+Its columns are rows of `jed_columns` with their **stored** types — no body is planned —
+`not_null = false`, and no default; its indexes are rows of `jed_indexes`, and its statistics of
+`jed_statistics`, as a table's. Corpus: `suites/introspection/jed_matviews.test`.
 
 ## 6. The host API carries no introspection convenience
 

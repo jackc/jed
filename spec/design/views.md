@@ -10,8 +10,8 @@
 > A view with PostgreSQL's simple single-relation shape is **automatically updatable**: `INSERT`,
 > `UPDATE`, and `DELETE` on it write its base relation (§15), and `WITH [CASCADED | LOCAL] CHECK
 > OPTION` keeps those writes inside the view (§15.6). A view may be temporary (§10) or recursive
-> (§17), and its columns may have defaults and the view options (§16); there is no materialized view
-> (§12). `CREATE OR REPLACE VIEW` (§1.2) and view renames (§7.1) redefine a view in place.
+> (§17), and its columns may have defaults and the view options (§16). A **materialized view**, whose
+> rows are stored, is a view entry flagged `materialized` plus a table: [materialized-views.md](materialized-views.md). `CREATE OR REPLACE VIEW` (§1.2) and view renames (§7.1) redefine a view in place.
 
 A view is the fifth kind of database-level catalog object, after tables, composite types, sequences,
 and collation references. It has no storage of its own. Reading a view plans its stored query in
@@ -191,6 +191,11 @@ Statements that name a relation of a specific kind treat a view as the wrong kin
 | `CREATE OR REPLACE VIEW t …` (`t` not a view) | `42809` *"t" is not a view* | same |
 | `ANALYZE v` | a no-op success | PG warns and succeeds |
 | `DROP VIEW t` (`t` a table, index, or sequence) | `42809` *"t" is not a view* | same |
+
+A materialized view is a relation of this namespace too. Its view half answers the view statements
+that name it as the wrong kind (`DROP VIEW mv`, `ALTER VIEW mv`, `CREATE OR REPLACE VIEW mv` are
+`42809`), and its table half answers reads, indexes, and `ANALYZE`
+([materialized-views.md](materialized-views.md) §6).
 
 `55000` (`object_not_in_prerequisite_state`) is PostgreSQL's code for writing to a view that is
 not automatically updatable (§15.1). The rejection happens when the DML target is resolved, before
@@ -700,7 +705,8 @@ jed_views(
 ```
 
 `check_option` uses `information_schema.views.check_option`'s spelling. Views are **not** listed in
-`jed_tables`, which describes stored tables. This is PostgreSQL's `pg_tables` / `pg_views` split.
+`jed_tables`, which describes stored tables, and a materialized view is listed in neither: it has
+`jed_matviews` ([materialized-views.md](materialized-views.md) §10). This is PostgreSQL's `pg_tables` / `pg_views` split.
 Their columns **are** listed in `jed_columns`, as in PostgreSQL's `information_schema.columns`: one
 row per output column, nullable, keyless, with the column's view default (§16.1) as
 `column_default`. A view's column types are not catalog
@@ -758,7 +764,6 @@ Deferred follow-ons, none foreclosed:
 - `INSTEAD OF` behavior for views that are not automatically updatable (jed has no rules, and
   triggers are deferred — [functions.md](functions.md) §13);
 - an updatability column in `jed_views` (PostgreSQL's `information_schema.views.is_updatable`);
-- `CREATE MATERIALIZED VIEW` (`0A000`);
 - views in or over attached databases (`0A000`), including `ALTER TABLE` of an attached table that
   one of its database's views depends on.
 

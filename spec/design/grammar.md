@@ -3924,8 +3924,8 @@ list (`42601`) and wraps the body as `with recursive "name" ( "cols" ) as ( body
 follows the column list (PostgreSQL's position); an option value is a word, a string, a quoted
 identifier, or an integer with an optional sign, validated at execution ([views.md](views.md) §16.2).
 The non-rename `ALTER VIEW` actions are a comma list; `RESET` with a value is `42601`, and `OWNER TO`
-and `SET SCHEMA` are recognized and refused with `0A000`, as is `CREATE MATERIALIZED VIEW`, each
-detected by its keyword sequence. `DROP SEQUENCE` and `DROP TYPE` accept `CASCADE`, which drops the
+and `SET SCHEMA` are recognized and refused with `0A000`, each
+detected by its keyword sequence. `CREATE MATERIALIZED VIEW` and its siblings are §61. `DROP SEQUENCE` and `DROP TYPE` accept `CASCADE`, which drops the
 dependent views ([views.md](views.md) §6.2).
 
 The trailing `WITH [CASCADED | LOCAL] CHECK OPTION` is recognized at the end of the token stream and
@@ -4104,3 +4104,27 @@ In a check, `VALUE` is an ordinary identifier that resolves to the checked value
 `ALTER DOMAIN … OWNER TO` and `… SET SCHEMA` parse and are `0A000`; any other continuation is
 `42601`.
 
+## 61. Materialized views ([materialized-views.md](materialized-views.md))
+
+```
+CREATE MATERIALIZED VIEW [IF NOT EXISTS] [main.]name [( col [, …] )] AS subquery_expr [WITH [NO] DATA]
+REFRESH MATERIALIZED VIEW [CONCURRENTLY] [main.]name [WITH [NO] DATA]
+DROP MATERIALIZED VIEW [IF EXISTS] name [, …] [CASCADE | RESTRICT]
+ALTER MATERIALIZED VIEW [IF EXISTS] [main.]name RENAME TO new_name
+ALTER MATERIALIZED VIEW [IF EXISTS] [main.]name RENAME [COLUMN] col TO new_col
+```
+
+`MATERIALIZED` is recognized **positionally** — after `CREATE`, `DROP`, and `ALTER` when `VIEW`
+follows it, and after `REFRESH` — and is not reserved; `REFRESH` and `CONCURRENTLY` are not reserved
+either. The body is a `subquery_expr`, stored as a view body is (§54): canonical token text with every
+expanded `*` frozen. The trailing `WITH [NO] DATA` is recognized at the end of the token stream and
+cut off before the body is parsed, as for `CREATE TABLE … AS` (§57). `IF NOT EXISTS` and `IF EXISTS`
+are two-token lookaheads. `CREATE UNLOGGED MATERIALIZED VIEW` is recognized and refused with
+`0A000`; `TEMP` / `TEMPORARY` before `MATERIALIZED`, `OR REPLACE`, a `WITH ( … )` storage-parameter
+list, `USING`, and `TABLESPACE` are syntax errors (`42601`). In `ALTER MATERIALIZED VIEW`, the
+actions PostgreSQL has besides `RENAME` (`ALTER [COLUMN] … SET STATISTICS | SET STORAGE | SET
+COMPRESSION`, `SET ( … )`, `RESET ( … )`, `CLUSTER ON`, `SET WITHOUT CLUSTER`, `OWNER TO`, `SET
+SCHEMA`, `SET TABLESPACE`, `SET ACCESS METHOD`, `DEPENDS ON EXTENSION`) are recognized by their first
+words and refused with `0A000`. `EXPLAIN [ANALYZE] CREATE MATERIALIZED VIEW` renders the body's plan
+(materialized-views.md §7); `EXPLAIN REFRESH …` is `42601`. Every error code, the validation order,
+the storage, and the privileges are specified in [materialized-views.md](materialized-views.md).
