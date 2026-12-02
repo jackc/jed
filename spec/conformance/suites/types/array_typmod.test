@@ -8,7 +8,7 @@
 # typmod'd array, and CREATE TABLE … AS (which keeps the typmod through column refs, subscripts,
 # slices, ARRAY[…] and casts — create-table-as.md §2) are covered. All rows
 # oracle-checked against PostgreSQL.
-# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.insert_on_conflict, dml.merge, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, cast.array, types.i32, types.text, types.decimal, types.varchar_length, types.timestamp, types.timestamptz, types.interval, types.timestamp_precision, types.interval_qualifier, types.array, types.array_multidim, types.composite, types.composite_array_field, types.domain, types.array_typmod
+# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.create_table_as, ddl.generated_column, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.insert_on_conflict, dml.merge, query.select, query.select_no_from, query.where_eq, query.order_by, cast.explicit, cast.string_literal, cast.array, types.i32, types.text, types.decimal, types.varchar_length, types.timestamp, types.timestamptz, types.interval, types.timestamp_precision, types.interval_qualifier, types.array, types.array_multidim, types.composite, types.composite_array_field, types.domain, types.array_typmod, harness.params
 # timezone: UTC
 
 statement ok
@@ -234,6 +234,27 @@ query T nosort
 SELECT '[2:3]={1.555,2.555}'::decimal(4,2)[]
 ----
 [2:3]={1.56,2.56}
+
+# a bound parameter cast to a typmod'd array, and one assigned to a typmod'd column
+# params: '{1.234,NULL}'
+# types: decimal[]
+query T nosort
+SELECT $1::decimal(4,2)[]
+----
+{1.23,NULL}
+
+# params: 8, '{"abc  ",x}'
+statement ok
+INSERT INTO t (id, v) VALUES ($1, $2)
+
+query T nosort
+SELECT v FROM t WHERE id = 8
+----
+{abc,x}
+
+# params: 9, ARRAY['toolong']
+statement error 22001
+INSERT INTO t (id, v) VALUES ($1, $2)
 
 # a typmod'd array compares by its coerced elements
 query B nosort
