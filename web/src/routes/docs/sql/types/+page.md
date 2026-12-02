@@ -146,6 +146,21 @@ RETURNING body, raw;`;
   length(('"a' || chr(65279) || 'b"')::jsonb #>> '{}') AS characters,
   ('"' || chr(65279) || '"')::jsonb = to_jsonb(chr(65279)) AS preserved;`;
 
+	const enumDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+CREATE TABLE person (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok');
+INSERT INTO person VALUES ('ann', 'happy'), ('bob', 'sad'), ('cy', 'ok');
+ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+INSERT INTO person VALUES ('dee', 'meh');
+SELECT name, m, m > 'sad' AS above_sad FROM person ORDER BY m;`;
+
+	const enumRangeDemo = `CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+SELECT
+  enum_first(NULL::mood)              AS first,
+  enum_last(NULL::mood)               AS last,
+  enum_range(NULL::mood)              AS every_label,
+  enum_range('ok'::mood, NULL)        AS from_ok,
+  'happy'::mood::text || '!'          AS as_text;`;
+
 	const rowToJsonDemo = `CREATE TYPE addr AS (street text, zip i32);
 SELECT
   row_to_json('(Main,90210)'::addr)                     AS named,
@@ -739,6 +754,32 @@ the gap instead:
 
 Beside a range, a bare string literal is read as that range type, so `during && '[2,6)'` and
 `r = '[1,3)'` need no cast.
+
+## Enum types
+
+`CREATE TYPE name AS ENUM ('label', …)` makes a type whose values are a fixed, ordered set of
+labels, as in PostgreSQL. Values compare and sort in declaration order, not alphabetically, so an
+enum column orders, groups, and serves as a `PRIMARY KEY`, `UNIQUE` column, index key, or foreign
+key. A bare string literal is read as the enum where one is expected (`m > 'sad'`, an `INSERT`
+value, a `DEFAULT`); a string that is no label is `22P02`, and labels are matched exactly, case and
+spaces included.
+
+`ALTER TYPE name ADD VALUE 'label'` appends a label, and `BEFORE 'x'` or `AFTER 'x'` places it next
+to an existing one. Adding a label never rewrites stored rows or index keys, and it can be used at
+once, even in the transaction that added it:
+
+<LiveSql demo="enumDemo" query={enumDemo} rows={4} />
+
+`enum_first`, `enum_last`, and `enum_range` read an enum's labels; they take their argument only
+for its type, so `NULL::mood` is the usual call. A cast to `text` gives the label, and an enum can
+also be an array element (`mood[]`) or a composite field:
+
+<LiveSql demo="enumRangeDemo" query={enumRangeDemo} rows={1} />
+
+A label is at most 63 bytes. An enum compares only with values of its own type: comparing it with
+another enum or a `text` value is `42883`, and casts go only to and from `text`. `DROP TYPE` fails
+with `2BP01` while a column, field, or view uses the type. `ALTER TYPE … RENAME VALUE` is not
+supported yet.
 
 <span id="time-zones"></span>
 
