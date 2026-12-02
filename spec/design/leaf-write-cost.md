@@ -2,7 +2,7 @@
 
 **Status: #5 landed as format v54 (§8), one exception per column per leaf. #4: re-measured at v56
 (§3.1); removals that keep the kind 6 facts landed in all three cores (§3.2); the shorter-side shift
-is Go's default (§3.3), Rust and TS not yet decided (§6).** The other prototypes are Go only, every
+is Go's default (§3.3); profiling (§3.4) favours porting it to Rust, not TS.** The other prototypes are Go only, every
 switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
@@ -262,6 +262,35 @@ checksum matched).
 | `update_untouched_large_rollback` | 0.018 | 0.013 (1.11) | 0.013 (1.08) | 0% |
 
 The cascade goes from 2.14× v51 to 1.62×. No write benchmark measured slows beyond its spread.
+
+### 3.4 How much of the Rust and TS cascade is shifting (2026-12-01)
+
+Profiled on master `4d0f639d9` with the benchmark's own workload: the `fk_cascade_delete_indexed`
+setup, 19 warmup and 1,520 measured rolled-back deletes with uniform windows, in memory, CPUs 2–5.
+`perf` was unavailable (`kernel.perf_event_paranoid` = 4), so Rust's shift was timed with
+`Instant` pairs around every array insert and remove of a leaf (`Vec::insert`/`remove` on keys,
+vals, weights and the lazy index, in place and on the path-copy branch). TS used `node --cpu-prof`,
+plus the same `process.hrtime` timing because V8 charges `splice` to its caller. The patches were
+scratch only. All three cores write identical files, so their trees have the same shape and each
+DELETE shifts at the same sites (3,796 per statement).
+
+| core | DELETE | shifting | timer overhead | share |
+|---|---|---|---|---|
+| Go (`tail`, §3.1) | 3.42 ms | 34% (pprof) | — | 34% |
+| Rust | 2.22 ms | 0.63 ms | ~24 ns per pair, ≈ 0.05–0.09 ms | ≈ 25–27% |
+| TS | 10.4 ms | 0.55 ms | ~38 ns per pair, ≈ 0.15 ms | ≈ 4% |
+
+In absolute terms Rust and TS spend about the same on shifting (0.4–0.6 ms per statement); TS
+spends far more on everything else. The shorter side removed about 70% of Go's shifting (§3.3), so
+it should take roughly 18% off the Rust cascade and roughly 3% off the TS one.
+
+**TS's largest item is not shifting.** In the TS profile, `underfull → payloadAtMost → lazySaving →
+measureLazy → forRangeOf` is 25% of the DELETE. `measureLazy` runs 10.5 times per statement, about
+once for each child leaf the transaction copies (1,963 rows each, one base-plus-offsets column of
+width 8). This is the first measurement of a copied leaf, which Go also does (`newLazySizes`, 2.6% of
+its cascade), but TS measures an 8-byte column through `bigint`: about 120 ns a row, 2.5 ms per
+statement. Measuring such a column without building a `bigint` per row (as the encoder's fast path
+does with `skipLoN` / `skipHiN`) is the TS lever for this benchmark.
 
 ## 4. Phase B (#5): when one value widens a column
 

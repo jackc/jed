@@ -290,11 +290,15 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
   - [ ] _follow-on:_ an integrity fixture with a stored primary-key column (a `text` key), so `row_key_not_primary_key` is produced again; the v52 fixtures' integer keys are elided and cannot disagree with their rows. _(size: S)_
   - [ ] _follow-on:_ have the integrity check verify the content-dependent choices (the stored prefix is the longest one; each region has its smallest kind). _(size: S)_
   - [ ] _follow-on:_ fixed-length keys for index trees whose key columns are all `NOT NULL` (needs `ALTER TABLE … DROP NOT NULL` to rebuild the index), and a shared prefix in interior pages (leaf-structural.md §5, §7).
-  - [ ] _decide (maintainer):_ **the shorter-side shift in Rust and TS** (#4). Go shifts the shorter
-    side of a dirty leaf's arrays by default since 2026-12-01 (cascade −24%, every other delete
-    −1% to −5%, no write benchmark slower; no byte change). Profile the Rust and TS cascade first and
-    port only if shifting is as large a share as in Go (34%); the movable gap is not recommended.
-    → [leaf-write-cost.md §3.3, §6](spec/design/leaf-write-cost.md) _(size: S)_
+  - [ ] _decide (maintainer):_ **the shorter-side shift in Rust** (#4). Go shifts the shorter side of
+    a dirty leaf's arrays by default since 2026-12-01 (cascade −24%, no write benchmark slower, no byte
+    change). Shifting is ≈ 26% of the Rust cascade (Go 34%), so a port should take ≈ 18% off it; TS
+    shifts only ≈ 4% and is not worth porting. Rust needs front headroom in its `Vec`s (an offset, or
+    `VecDeque`). → [leaf-write-cost.md §3.3–§3.4](spec/design/leaf-write-cost.md) _(size: S)_
+  - [ ] _follow-on:_ measure a lazy leaf's 8-byte base-plus-offsets column in TS without a `bigint`
+    per row. The first measurement of each copied leaf (`measureLazy → forRangeOf`) is 25% of the TS
+    cascade (≈ 120 ns a row; Go 2.6%). No byte or cost change.
+    ([leaf-write-cost.md §3.4](spec/design/leaf-write-cost.md)) _(size: S)_
   - [ ] _follow-on:_ drift compression for base-plus-offsets columns, only if wanted — fixed blocks
     with exceptions on top are the better option measured (−19%, constant-time reads in place) but
     re-measure the column on every insert/delete and make a right half's size non-monotone in the
