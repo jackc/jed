@@ -1949,7 +1949,10 @@ fn decimal_wide_table_db() -> Session {
     })
     .unwrap()
     .session(SessionOptions::default());
-    run(&mut db, "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])");
+    run(
+        &mut db,
+        "CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])",
+    );
     run(&mut db, "CREATE DOMAIN dw AS numeric(20,-1)");
     run(
         &mut db,

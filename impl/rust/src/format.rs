@@ -1228,6 +1228,15 @@ fn decode_jsonb_string(buf: &[u8], pos: &mut usize, mode: DecodeMode) -> Result<
     Ok(Some(s))
 }
 
+/// The integer type whose body a 2-, 4- or 8-byte fixed-width decimal slot shares (format.md v51).
+fn fixed_decimal_int(width: u8) -> ScalarType {
+    match width {
+        2 => ScalarType::Int16,
+        4 => ScalarType::Int32,
+        _ => ScalarType::Int64,
+    }
+}
+
 /// A `width`-byte fixed-width decimal slot's body for unscaled integer `u` (format.md v51/v61):
 /// the integer body of that width — big-endian with the sign bit flipped, the `i16`/`i32`/`i64`
 /// bytes and at 16 bytes those of an `i128`. `None` when `u` is outside the width's range.
@@ -1253,6 +1262,14 @@ pub(crate) fn fixed_decimal_unscaled(body: &[u8]) -> i128 {
     }
 }
 
+/// A 16-byte or negative-scale decimal slot's value (format v61), kept out of line so the 2-, 4- and
+/// 8-byte read in [`read_inline_body`] stays small.
+#[cold]
+#[inline(never)]
+fn read_wide_or_signed_slot(body: &[u8], scale: i16) -> Decimal {
+    Decimal::from_unscaled_i128(fixed_decimal_unscaled(body), i32::from(scale))
+}
+
 /// A fixed-width `numeric(p,s)` column's value (spec/fileformat/format.md "Fixed-width column
 /// slot"): the presence tag, then the value's unscaled integer at the column's scale in the integer
 /// body of the slot's width. The leaf writes the body alone; the tag keeps the [`encode_value`]
@@ -1261,6 +1278,16 @@ pub(crate) fn fixed_decimal_unscaled(body: &[u8]) -> i128 {
 fn encode_fixed_decimal(width: u8, scale: i16, v: &Value) -> Vec<u8> {
     match v {
         Value::Null => vec![0x01],
+        // The 2-, 4- and 8-byte slots at a non-negative scale (every pre-v61 slot) keep the integer
+        // codec's own path.
+        Value::Decimal(d) if width <= 8 && scale >= 0 => {
+            let int = fixed_decimal_int(width);
+            let u = d
+                .unscaled_i64(scale as u32)
+                .filter(|&u| int.in_range(u))
+                .expect("BUG: a decimal outside its column's typmod reached the leaf codec");
+            encode_nullable(int, Some(u))
+        }
         Value::Decimal(d) => {
             let body = d
                 .unscaled_i128(i32::from(scale))
@@ -9570,8 +9597,12 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         // A fixed-width decimal slot: the unscaled integer, read at the column's scale
         // (format.md v51). Every bit pattern is a value, as for an integer column.
         ColType::FixedDecimal { width, scale } => {
-            let u = fixed_decimal_unscaled(take(buf, pos, *width as usize)?);
-            Ok(Value::Decimal(Decimal::from_unscaled_i128(u, i32::from(*scale))))
+            let body = take(buf, pos, *width as usize)?;
+            if *width > 8 || *scale < 0 {
+                return Ok(Value::Decimal(read_wide_or_signed_slot(body, *scale)));
+            }
+            let u = decode_int(fixed_decimal_int(*width), body);
+            Ok(Value::Decimal(Decimal::from_unscaled_i64(u, *scale as u32)))
         }
         ColType::Composite { .. } => read_composite_body(ty, buf, pos, mode),
         ColType::Array(elem) => read_array_body(elem, buf, pos, mode),
@@ -10830,15 +10861,50 @@ mod tests {
     fn wide_and_negative_scale_decimal_slots() {
         let n38 = "9".repeat(38);
         for (digits, scale, neg, width, col_scale, u, render) in [
-            (n38.as_str(), 0u32, false, 16u8, 0i16, 10i128.pow(38) - 1, n38.clone()),
-            (n38.as_str(), 10, true, 16, 10, -(10i128.pow(38) - 1), format!("-{}.{}", &n38[..28], &n38[28..])),
-            ("18446744073709551616", 0, true, 16, 0, -(1i128 << 64), "-18446744073709551616".to_string()),
+            (
+                n38.as_str(),
+                0u32,
+                false,
+                16u8,
+                0i16,
+                10i128.pow(38) - 1,
+                n38.clone(),
+            ),
+            (
+                n38.as_str(),
+                10,
+                true,
+                16,
+                10,
+                -(10i128.pow(38) - 1),
+                format!("-{}.{}", &n38[..28], &n38[28..]),
+            ),
+            (
+                "18446744073709551616",
+                0,
+                true,
+                16,
+                0,
+                -(1i128 << 64),
+                "-18446744073709551616".to_string(),
+            ),
             ("12300", 0, false, 2, -2, 123, "12300".to_string()),
             ("12", 5, true, 2, 5, -12, "-0.00012".to_string()),
-            ("9999999999999999999999999000", 0, true, 16, -3, -(10i128.pow(25) - 1), "-9999999999999999999999999000".to_string()),
+            (
+                "9999999999999999999999999000",
+                0,
+                true,
+                16,
+                -3,
+                -(10i128.pow(25) - 1),
+                "-9999999999999999999999999000".to_string(),
+            ),
             ("0", 0, false, 16, -1000, 0, "0".to_string()),
         ] {
-            let ct = ColType::FixedDecimal { width, scale: col_scale };
+            let ct = ColType::FixedDecimal {
+                width,
+                scale: col_scale,
+            };
             assert_eq!(fixed_value_width(&ct), Some(width as usize));
             let v = Value::Decimal(Decimal::from_digits_scale(neg, digits, scale));
             let enc = encode_value(&ct, &v);
@@ -10862,12 +10928,24 @@ mod tests {
         let zero = fixed_decimal_body(16, 0).unwrap();
         assert_eq!(zero[0], 0x80);
         assert!(zero[1..].iter().all(|&b| b == 0));
-        assert_eq!(fixed_decimal_unscaled(&fixed_decimal_body(16, i128::MIN).unwrap()), i128::MIN);
+        assert_eq!(
+            fixed_decimal_unscaled(&fixed_decimal_body(16, i128::MIN).unwrap()),
+            i128::MIN
+        );
         assert_eq!(fixed_decimal_body(2, 1 << 15), None);
-        assert_eq!(fixed_decimal_body(8, i128::from(i64::MIN)).map(|b| b.len()), Some(8));
+        assert_eq!(
+            fixed_decimal_body(8, i128::from(i64::MIN)).map(|b| b.len()),
+            Some(8)
+        );
         // A 16-byte slot is never base plus offsets.
-        assert!(!leaf_compact::for_eligible(&ColType::FixedDecimal { width: 16, scale: 2 }));
-        assert!(leaf_compact::for_eligible(&ColType::FixedDecimal { width: 8, scale: -2 }));
+        assert!(!leaf_compact::for_eligible(&ColType::FixedDecimal {
+            width: 16,
+            scale: 2
+        }));
+        assert!(leaf_compact::for_eligible(&ColType::FixedDecimal {
+            width: 8,
+            scale: -2
+        }));
     }
 
     /// A fixed-width `numeric(p,s)` slot (format.md v51) is the unscaled integer's own integer
@@ -10897,7 +10975,10 @@ mod tests {
             assert!(!is_spillable(&ct));
             let v = dec(digits, scale as u32, neg);
             let enc = encode_value(&ct, &v);
-            assert_eq!(enc[1..], fixed_decimal_body(width, i128::from(u)).unwrap()[..]);
+            assert_eq!(
+                enc[1..],
+                fixed_decimal_body(width, i128::from(u)).unwrap()[..]
+            );
             assert_eq!(enc, encode_value(&ColType::Scalar(int), &Value::Int(u)));
             let mut pos = 1;
             let back = read_inline_body(&ct, &enc, &mut pos, DecodeMode::Construct).unwrap();

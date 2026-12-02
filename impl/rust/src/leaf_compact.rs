@@ -139,7 +139,10 @@ pub(super) fn for_eligible(ty: &ColType) -> bool {
                 | ScalarType::Timestamp
                 | ScalarType::Timestamptz
                 | ScalarType::Date
-        ) | ColType::FixedDecimal { width: 2 | 4 | 8, .. }
+        ) | ColType::FixedDecimal {
+            width: 2 | 4 | 8,
+            ..
+        }
     )
 }
 
@@ -380,10 +383,13 @@ pub(super) fn for_slot(ty: &ColType, w: usize, v: &Value) -> u64 {
         (_, Value::Int(n)) => *n,
         (_, Value::Timestamp(m) | Value::Timestamptz(m)) => *m,
         (_, Value::Date(d)) => *d as i64,
-        (ColType::FixedDecimal { scale, .. }, Value::Decimal(d)) => d
-            .unscaled_i128(i32::from(*scale))
-            .and_then(|u| i64::try_from(u).ok())
-            .expect("BUG: a decimal outside its column's typmod reached the leaf codec"),
+        (ColType::FixedDecimal { scale, .. }, Value::Decimal(d)) => if *scale >= 0 {
+            d.unscaled_i64(*scale as u32)
+        } else {
+            d.unscaled_i128(i32::from(*scale))
+                .and_then(|u| i64::try_from(u).ok())
+        }
+        .expect("BUG: a decimal outside its column's typmod reached the leaf codec"),
         (_, other) => panic!("BUG: {other:?} stored in an integer-bodied column"),
     };
     match w {
