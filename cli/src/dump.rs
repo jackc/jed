@@ -27,9 +27,9 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
             )
         };
         writeln!(out, "{create}")?;
-        // A stored generated column takes no value on replay (it is recomputed from the row —
-        // spec/design/generated-columns.md §5), so such a table dumps and inserts the other columns
-        // by name.
+        // A generated column takes no value on replay (a stored one is recomputed from the row, a
+        // virtual one is never stored — spec/design/generated-columns.md §7), so such a table dumps
+        // and inserts the other columns by name.
         let (select_list, insert_cols) = match &stored_cols {
             Some(cols) => (cols.clone(), format!(" ({cols})")),
             None => ("*".to_string(), String::new()),
@@ -158,10 +158,15 @@ fn create_table_sql(table: &Table) -> String {
         if col.not_null && !col.primary_key {
             line.push_str(" NOT NULL");
         }
-        // A stored generated column writes its persisted generation text (it re-parses on replay;
-        // spec/design/generated-columns.md §5). It has no default.
+        // A generated column writes its persisted generation text (it re-parses on replay;
+        // spec/design/generated-columns.md §7) and its kind. It has no default.
         if let Some(g) = &col.generated {
-            line.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", g.expr_text));
+            let kind = if col.generated_virtual {
+                "VIRTUAL"
+            } else {
+                "STORED"
+            };
+            line.push_str(&format!(" GENERATED ALWAYS AS ({}) {kind}", g.expr_text));
         }
         // The canonical DEFAULT text jed_columns.column_default shows (introspection.md §5): an
         // expression default's persisted expr-text (it re-parses to the same expression on replay),
@@ -198,8 +203,8 @@ fn create_table_sql(table: &Table) -> String {
     )
 }
 
-/// The comma-separated names of `table`'s non-generated columns when it has a stored generated
-/// column, else `None` (the dump then selects and inserts `*`).
+/// The comma-separated names of `table`'s non-generated columns when it has a generated column,
+/// else `None` (the dump then selects and inserts `*`).
 fn stored_column_list(table: &Table) -> Option<String> {
     if table.columns.iter().all(|c| c.generated.is_none()) {
         return None;
@@ -424,15 +429,16 @@ mod tests {
         assert_eq!(dump_to_string(&mut db), "BEGIN;\nCOMMIT;\n");
     }
 
-    // A stored generated column dumps its expression and is left out of the INSERTs, which replay
-    // recomputes (spec/design/generated-columns.md §5): dump → replay → dump is byte-identical.
+    // A generated column dumps its expression and kind and is left out of the INSERTs (replay
+    // recomputes a stored one — spec/design/generated-columns.md §7): dump → replay → dump is
+    // byte-identical.
     #[test]
     fn generated_columns_round_trip() {
         let mut db = jed::Database::create(jed::CreateOptions::default())
             .expect("in-memory create is infallible")
             .session(jed::SessionOptions::default());
         for sql in [
-            "CREATE TABLE g (id i32 PRIMARY KEY, a i32, b i32 NOT NULL GENERATED ALWAYS AS (a * 2) STORED, c text)",
+            "CREATE TABLE g (id i32 PRIMARY KEY, a i32, b i32 NOT NULL GENERATED ALWAYS AS (a * 2) STORED, c text, v i32 GENERATED ALWAYS AS (a + 1))",
             "INSERT INTO g (id, a, c) VALUES (1, 5, 'x'), (2, 7, NULL)",
         ] {
             db.execute(sql, &[]).unwrap();
@@ -446,6 +452,7 @@ mod tests {
              \x20 a i32,\n\
              \x20 b i32 NOT NULL GENERATED ALWAYS AS (a * 2) STORED,\n\
              \x20 c text,\n\
+             \x20 v i32 GENERATED ALWAYS AS (a + 1) VIRTUAL,\n\
              \x20 PRIMARY KEY (id)\n\
              );\n\
              INSERT INTO g (id, a, c) VALUES (1, 5, 'x');\n\
@@ -459,11 +466,16 @@ mod tests {
             replayed.execute(&stmt.sql, &[]).unwrap();
         }
         assert_eq!(dump_to_string(&mut replayed), first);
-        let rows = replayed.query("SELECT b FROM g ORDER BY id", &[]).unwrap();
+        let rows = replayed
+            .query("SELECT b, v FROM g ORDER BY id", &[])
+            .unwrap();
         let bs: Vec<Vec<jed::Value>> = rows.collect::<Result<_, _>>().unwrap();
         assert_eq!(
             bs,
-            vec![vec![jed::Value::Int(10)], vec![jed::Value::Int(14)]]
+            vec![
+                vec![jed::Value::Int(10), jed::Value::Int(6)],
+                vec![jed::Value::Int(14), jed::Value::Int(8)]
+            ]
         );
     }
 

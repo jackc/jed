@@ -720,6 +720,7 @@ pub(crate) fn cte_synthetic_table_cols(
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             };
             let d = body_derivs.map_or(&Deriv::None, |ds| &ds[i]);
             set_synthetic_collation(&mut col, d);

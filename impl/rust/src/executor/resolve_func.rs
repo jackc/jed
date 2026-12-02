@@ -3210,6 +3210,9 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
             };
             format!("cast({} as {target})", render_rexpr(inner))
         }
+        RExpr::AssignCoerce { inner, column, .. } => {
+            format!("assign({} as {column})", render_rexpr(inner))
+        }
         RExpr::DomainCoerce { inner, label, .. } => match label {
             Some(l) => format!("cast({} as {l})", render_rexpr(inner)),
             None => render_rexpr(inner),
@@ -4863,6 +4866,10 @@ pub(crate) fn outer_column_ref(
     ty: ResolvedType,
     name: &str,
 ) -> Result<(RExpr, ResolvedType)> {
+    // A virtual generated column reads as its expansion (generated-columns.md §5).
+    if is_virtual_at(scope.ancestor(level), idx) {
+        return resolve_virtual_column(scope, agg, level, idx, name);
+    }
     let slot = match scope.ancestor(level).grouped_keys.borrow().as_deref() {
         Some(keys) => match keys.iter().position(|&k| k == idx) {
             Some(slot) => slot,

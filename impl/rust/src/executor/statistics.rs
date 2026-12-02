@@ -1523,6 +1523,8 @@ impl Engine {
                 columns.push(column);
             }
         }
+        // A virtual generated column has no stored values to collect (generated-columns.md §8).
+        columns.retain(|&c| !is_virtual(&table.columns[c]));
 
         let store = self
             .store_scoped(analyze.db.as_deref(), &analyze.name)

@@ -4,17 +4,6 @@
 
 use super::*;
 
-/// The `0A000` for a generation clause that is not `STORED` (generated-columns.md §1).
-pub(crate) fn require_stored(def: &crate::ast::GeneratedDef) -> Result<()> {
-    match def.kind {
-        crate::ast::GeneratedKind::Stored => Ok(()),
-        _ => Err(EngineError::new(
-            SqlState::FeatureNotSupported,
-            "virtual generated columns are not supported",
-        )),
-    }
-}
-
 /// The catalog form of a parsed generation clause (its expression and persisted text).
 pub(crate) fn generated_expr_of(def: &crate::ast::GeneratedDef) -> DefaultExpr {
     DefaultExpr {
@@ -214,7 +203,8 @@ impl Engine {
             .as_ref()
             .expect("admit_generated_expr on a generated column");
         reject_generated_structure(&ge.expr)?;
-        let scope = Scope::single(self, table);
+        let raw = raw_generated_table(table);
+        let scope = Scope::single(self, &raw);
         let mut pt = ParamTypes::for_index();
         let (node, rty) = match &col.ty {
             Type::Scalar(s) => {
@@ -254,6 +244,26 @@ impl Engine {
                 "generation expression is not immutable",
             ));
         }
+        // A virtual column may use no user-defined function or type (§2.3 step 5).
+        if is_virtual(col) {
+            if rexpr_calls_host(&node) {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "generation expression uses user-defined function",
+                )
+                .with_detail(Some(
+                    "Virtual generated columns that make use of user-defined functions are not yet supported."
+                        .to_string(),
+                )));
+            }
+            if self.expr_uses_user_type(&ge.expr, &table.columns) {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    "generation expression uses user-defined type",
+                )
+                .with_detail(Some(udt_detail())));
+            }
+        }
         if rexpr_calls_host(&node) {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
@@ -290,13 +300,15 @@ impl Engine {
         params: &mut ParamTypes,
     ) -> Result<Vec<Option<RExpr>>> {
         let mut out = Vec::with_capacity(table.columns.len());
-        let scope = Scope::single(self, table);
+        let raw = raw_generated_table(table);
+        let scope = Scope::single(self, &raw);
         for (i, col) in table.columns.iter().enumerate() {
             let Some(ge) = &col.generated else {
                 out.push(None);
                 continue;
             };
-            if need.is_some_and(|n| !n[i]) {
+            // A write computes a virtual column only to check its NOT NULL (§3.1 step 3).
+            if need.is_some_and(|n| !n[i]) || (is_virtual(col) && !col.not_null) {
                 out.push(None);
                 continue;
             }
@@ -321,12 +333,15 @@ impl Engine {
         Ok(out)
     }
 
-    /// Compute each generated column's resolved expression (`generated[i]`, read only where column
-    /// `i` is generated — a caller may pass the INSERT default slots) over `row` in column order,
-    /// coercing each
-    /// result to its column's type and typmod (generated-columns.md §3.1 step 2). `row` holds the
-    /// built base row; a generated slot is overwritten. `NOT NULL` is the caller's (it runs over
-    /// the complete row afterwards), so a NULL result is stored as is here.
+    /// Compute each stored generated column's resolved expression (`generated[i]`, read only where
+    /// column `i` is generated — a caller may pass the INSERT default slots) over `row` in column
+    /// order, coercing each result to its column's type and typmod (generated-columns.md §3.1 step
+    /// 2). `row` holds the built base row; a stored generated slot is overwritten, a virtual one
+    /// stays NULL. Then the generated columns' `NOT NULL` (§3.1 step 3), in column order, before the
+    /// first base-column violation `null_col` already holds: a stored column's computed value, a
+    /// virtual column's expression evaluated over the row (an error propagates). The first NULL
+    /// joins `null_col`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn compute_generated(
         &self,
         columns: &[Column],
@@ -336,6 +351,7 @@ impl Engine {
         rng: &std::cell::Cell<crate::seam::StmtRng>,
         meter: &mut Meter,
         relation: &str,
+        null_col: &mut Option<usize>,
     ) -> Result<()> {
         if !columns
             .iter()
@@ -355,7 +371,10 @@ impl Engine {
         };
         for (i, g) in generated.iter().enumerate() {
             let col = &columns[i];
-            let Some(rx) = g.as_ref().filter(|_| col.generated.is_some()) else {
+            let Some(rx) = g
+                .as_ref()
+                .filter(|_| col.generated.is_some() && !is_virtual(col))
+            else {
                 continue;
             };
             let v = rx.eval(row, &env, meter)?;
@@ -375,18 +394,63 @@ impl Engine {
             // A generated column of a domain type checks its computed value (domain.md §4).
             self.enforce_column_domain(col, &row[i], rng, meter)?;
         }
+        for (i, g) in generated.iter().enumerate() {
+            let col = &columns[i];
+            if null_col.is_some_and(|c| c <= i) {
+                break;
+            }
+            let Some(rx) = g
+                .as_ref()
+                .filter(|_| col.generated.is_some() && col.not_null)
+            else {
+                continue;
+            };
+            let is_null = if is_virtual(col) {
+                match rx.eval(row, &env, meter)? {
+                    Value::Null => true,
+                    v => {
+                        coerce_for_store(
+                            v,
+                            &col_types[i],
+                            Typmod::of_column(col),
+                            false,
+                            &col.name,
+                            &self.input_zone(),
+                        )
+                        .map_err(|e| assignment_hint(e.with_table(relation)))?;
+                        false
+                    }
+                }
+            } else {
+                matches!(row[i], Value::Null)
+            };
+            if is_null {
+                *null_col = Some(i);
+                break;
+            }
+        }
         Ok(())
     }
 }
 
-/// Which generated columns an UPDATE recomputes (generated-columns.md §3.2): exactly those whose
-/// expression references one of the assigned columns. `assigned[i]` marks column `i` a SET target.
+/// Which generated columns an UPDATE recomputes (generated-columns.md §3.2): exactly the stored ones
+/// whose expression references one of the assigned columns, plus every virtual `NOT NULL` column
+/// (checked, never stored). `assigned[i]` marks column `i` a SET target.
 /// Returns `None` when the table has no generated column the statement touches.
 pub(crate) fn generated_recompute_set(table: &Table, assigned: &[bool]) -> Option<Vec<bool>> {
     let mut need = vec![false; table.columns.len()];
     let mut any = false;
     for (i, col) in table.columns.iter().enumerate() {
         let Some(ge) = &col.generated else { continue };
+        // A virtual NOT NULL column is checked on every updated row (§3.2); a virtual column is
+        // otherwise never computed by a write.
+        if is_virtual(col) {
+            if col.not_null {
+                need[i] = true;
+                any = true;
+            }
+            continue;
+        }
         if check_referenced_columns(&ge.expr, &table.columns)
             .into_iter()
             .any(|r| assigned[r])
@@ -464,5 +528,431 @@ pub(crate) fn insert_targeted_error(col: &Column) -> EngineError {
         generated_insert_error(&col.name)
     } else {
         EngineError::generated_always_insert(&col.name)
+    }
+}
+
+// ============================================================================
+// Virtual generated columns (generated-columns.md §2, §5).
+// ============================================================================
+
+/// Whether `col` is a virtual generated column.
+pub(crate) fn is_virtual(col: &Column) -> bool {
+    col.generated.is_some() && col.generated_virtual
+}
+
+/// Whether flat column `idx` of `scope` is a virtual generated column — a reference to it resolves
+/// to its expansion (generated-columns.md §5.1), never to its (always-NULL) slot.
+pub(crate) fn is_virtual_at(scope: &Scope, idx: usize) -> bool {
+    is_virtual(scope.column_at(idx))
+}
+
+/// `table` with every generated column marked stored: the scope a generation expression is admitted
+/// and computed against resolves a reference to a generated column as the column itself, never as
+/// an expansion (generated-columns.md §2.3 step 2), so a reference is caught by the `42P17` rule
+/// instead of expanding (or recursing, for a self-reference).
+pub(crate) fn raw_generated_table(table: &Table) -> std::borrow::Cow<'_, Table> {
+    if !table.columns.iter().any(is_virtual) {
+        return std::borrow::Cow::Borrowed(table);
+    }
+    let mut t = table.clone();
+    for c in &mut t.columns {
+        c.generated_virtual = false;
+    }
+    std::borrow::Cow::Owned(t)
+}
+
+/// Whether a generation expression is **null-propagating** (generated-columns.md §5.3): NULL
+/// whenever every column it reads is NULL, by a conservative syntactic rule.
+pub(crate) fn null_propagating(e: &Expr) -> bool {
+    match e {
+        Expr::Column(..) | Expr::QualifiedColumn { .. } => true,
+        Expr::Cast { inner, .. } => null_propagating(inner),
+        Expr::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => null_propagating(operand),
+        Expr::Binary { op, lhs, rhs, .. } => {
+            matches!(
+                op,
+                BinaryOp::Add
+                    | BinaryOp::Sub
+                    | BinaryOp::Mul
+                    | BinaryOp::Div
+                    | BinaryOp::Mod
+                    | BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Gt
+                    | BinaryOp::Le
+                    | BinaryOp::Ge
+            ) && (null_propagating(lhs) || null_propagating(rhs))
+        }
+        _ => false,
+    }
+}
+
+/// The `0A000` for a virtual column read on a NULL-extendable relation that the expansion cannot
+/// guard (generated-columns.md §5.3).
+fn virtual_null_extension_error(column: &str) -> EngineError {
+    EngineError::new(
+        SqlState::FeatureNotSupported,
+        format!(
+            "cannot read virtual generated column \"{column}\" of a relation an outer join may NULL-extend"
+        ),
+    )
+    .hinted("Declare a NOT NULL column on the table, or read the column below the join.")
+}
+
+/// The relation of `scope` whose flat range holds `idx` (the first, as [`Scope::column_at`]).
+pub(crate) fn rel_at<'s, 'a>(scope: &'s Scope<'a>, idx: usize) -> &'s ScopeRel<'a> {
+    scope
+        .rels
+        .iter()
+        .find(|r| idx >= r.offset && idx < r.offset + r.table.columns.len())
+        .expect("a resolved flat column index is always in range")
+}
+
+/// The flat index a `GROUP BY` key's canonical AST names when it is a bare or qualified column of
+/// this scope, else `None` — so `GROUP BY t.b` and a select-list `b` name one key (§5.4).
+pub(crate) fn group_key_names(scope: &Scope, e: &Expr) -> Option<usize> {
+    let r = match e {
+        Expr::Column(name, _) => scope.resolve_bare(name).ok()?,
+        Expr::QualifiedColumn {
+            qualifier, name, ..
+        } => scope.resolve_qualified(qualifier, name).ok()?,
+        _ => return None,
+    };
+    match r {
+        Resolved::Local(i) => Some(i),
+        _ => None,
+    }
+}
+
+/// Resolve a reference to the virtual generated column at flat `idx` of the scope `level` hops out
+/// (generated-columns.md §5): its generation expression over the same relation instance, coerced to
+/// the column's type and typmod (§5.2), guarded on a NULL-extendable relation (§5.3), under the
+/// grouping rule (§5.4).
+pub(crate) fn resolve_virtual_column(
+    scope: &Scope,
+    agg: &AggCtx,
+    level: usize,
+    idx: usize,
+    name: &str,
+) -> Result<(RExpr, ResolvedType)> {
+    let anc = scope.ancestor(level);
+    let rel = rel_at(anc, idx);
+    let col = &rel.table.columns[idx - rel.offset];
+    let ge = col
+        .generated
+        .as_ref()
+        .expect("resolve_virtual_column on a generated column");
+    if ge.unparsed {
+        return Err(unparsable_generated_error(&rel.table.name, &col.name));
+    }
+    let col_rt = resolved_type_of_col(&col.ty, scope.catalog);
+    // The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the
+    // column is groupable only through its table's primary key.
+    let mut sub = AggCtx::Forbidden;
+    if level == 0
+        && let AggCtx::Collect {
+            group_keys,
+            group_key_exprs,
+            ..
+        }
+        | AggCtx::GroupedWindow {
+            group_keys,
+            group_key_exprs,
+            ..
+        } = agg
+    {
+        for (p, gk) in group_key_exprs.iter().enumerate() {
+            if let Some((e, ty, _)) = gk
+                && group_key_names(scope, e) == Some(idx)
+            {
+                return Ok((RExpr::Column(p), ty.clone()));
+            }
+        }
+        let pk_grouped = !rel.table.pk.is_empty()
+            && rel.cte.is_none()
+            && rel
+                .table
+                .pk
+                .iter()
+                .all(|&o| group_keys.contains(&(rel.offset + o)));
+        if !pk_grouped {
+            return Err(grouping_error_column(name));
+        }
+        sub = AggCtx::Collect {
+            group_keys: group_keys.clone(),
+            group_key_exprs: group_key_exprs.clone(),
+            specs: Vec::new(),
+            grouping_specs: Vec::new(),
+        };
+    }
+    // The body: the relation alone, at its own offset, under its catalog names.
+    let mut body = Scope::empty(scope.catalog);
+    body.allow_subquery = true;
+    body.parent = anc.parent;
+    body.ctes = anc.ctes;
+    body.grouped_keys = std::cell::RefCell::new(anc.grouped_keys.borrow().clone());
+    body.rels.push(ScopeRel {
+        label: rel.table.name.clone(),
+        table: rel.table,
+        offset: rel.offset,
+        qualifier_only: false,
+        view: None,
+        base: false,
+        cte: None,
+        db: rel.db.clone(),
+        layer: None,
+        nullable: false,
+        row_names: None,
+    });
+    let typmod = Typmod::of_column(col);
+    let col_type = scope.catalog.read_snap().resolve_col_type(&col.ty);
+    let resolve_one = |s: &Scope, e: &Expr, a: &mut AggCtx| -> Result<(RExpr, ResolvedType)> {
+        let mut pt = ParamTypes::default();
+        match &col.ty {
+            Type::Scalar(sc) => resolve(s, e, Some(*sc), a, &mut pt),
+            ty => Ok((
+                resolve_container_assign_ty(s, ty, &col.name, e, a, &mut pt)?,
+                col_rt.clone(),
+            )),
+        }
+    };
+    let guard = if rel.nullable && !null_propagating(&ge.expr) {
+        match rel
+            .table
+            .columns
+            .iter()
+            .find(|c| c.not_null && !is_virtual(c))
+        {
+            Some(c) => Some(Expr::Column(c.name.clone(), SrcPos::NONE)),
+            None => return Err(virtual_null_extension_error(&col.name)),
+        }
+    } else {
+        None
+    };
+    let (node, rty, test) = at_depth(&body, level, &mut |s: &Scope| {
+        let (node, rty) = resolve_one(s, &ge.expr, &mut sub)?;
+        let test = match &guard {
+            Some(g) => {
+                let mut pt = ParamTypes::default();
+                Some(resolve(s, g, None, &mut sub, &mut pt)?.0)
+            }
+            None => None,
+        };
+        Ok((node, rty, test))
+    })?;
+    let node = if rty != col_rt || typmod != Typmod::NONE {
+        RExpr::AssignCoerce {
+            inner: Box::new(node),
+            col_type: Box::new(col_type),
+            typmod,
+            column: col.name.clone(),
+        }
+    } else {
+        node
+    };
+    let node = match test {
+        Some(test) => RExpr::Case {
+            arms: vec![(
+                RExpr::IsNull {
+                    operand: Box::new(test),
+                    negated: false,
+                },
+                RExpr::ConstNull,
+            )],
+            els: Box::new(node),
+            coerce_decimal: false,
+        },
+        None => node,
+    };
+    Ok((node, col_rt))
+}
+
+/// Run `f` in `top` as seen from `level` scopes below it: each intermediate scope has no
+/// relations, so a name binds in `top` as a correlated reference `level` hops out.
+fn at_depth<T>(top: &Scope, level: usize, f: &mut dyn FnMut(&Scope) -> Result<T>) -> Result<T> {
+    if level == 0 {
+        return f(top);
+    }
+    let blank = Scope::blank_child(top);
+    at_depth(&blank, level - 1, f)
+}
+
+/// A qualified reference to the column at flat `idx` (its relation's label and the column's name),
+/// for a key a `*` ordinal names (generated-columns.md §5.4).
+pub(crate) fn virtual_column_ast(scope: &Scope, idx: usize) -> Expr {
+    let rel = rel_at(scope, idx);
+    Expr::QualifiedColumn {
+        qualifier: rel.label.clone(),
+        name: rel.table.columns[idx - rel.offset].name.clone(),
+        pos: SrcPos::NONE,
+    }
+}
+
+/// PostgreSQL's detail for a virtual column's user-defined type (generated-columns.md §2.1).
+fn udt_detail() -> String {
+    "Virtual generated columns that make use of user-defined types are not yet supported."
+        .to_string()
+}
+
+/// Whether a column type is or contains (as an array element) a user-defined type — a composite or
+/// an enum. A domain is the column's `domain` use, checked by the caller.
+fn type_has_user_type(ty: &Type) -> bool {
+    match ty {
+        Type::Composite(_) | Type::Enum(_) => true,
+        Type::Array(e) => type_has_user_type(e),
+        _ => false,
+    }
+}
+
+impl Engine {
+    /// A virtual generated column's type check (generated-columns.md §2.1, PostgreSQL's
+    /// `CheckAttributeType` with its virtual flag): a domain is `0A000`; a composite recurses into
+    /// its fields (by field name), an array into its element; then a composite or enum is `0A000`.
+    pub(crate) fn check_virtual_column_type(
+        &self,
+        name: &str,
+        ty: &Type,
+        domain: Option<&crate::catalog::DomainUse>,
+    ) -> Result<()> {
+        if domain.is_some() {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("virtual generated column \"{name}\" cannot have a domain type"),
+            ));
+        }
+        match ty {
+            Type::Composite(r) => {
+                if let Some(ct) = self.composite_type(&r.name) {
+                    for f in &ct.fields {
+                        self.check_virtual_column_type(&f.name, &f.ty, f.domain.as_ref())?;
+                    }
+                }
+            }
+            Type::Array(e) => self.check_virtual_column_type(name, e, None)?,
+            Type::Range(e) => self.check_virtual_column_type(name, e, None)?,
+            _ => {}
+        }
+        if matches!(ty, Type::Composite(_) | Type::Enum(_)) {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                format!("virtual generated column \"{name}\" cannot have a user-defined type"),
+            )
+            .with_detail(Some(udt_detail())));
+        }
+        Ok(())
+    }
+
+    /// Whether a type name (`mood`, `mood[]`, a domain) names a user-defined type.
+    fn type_name_is_user(&self, name: &str) -> bool {
+        let base = name.trim_end_matches("[]");
+        let snap = self.read_snap();
+        snap.user_type(base).is_some() || snap.domain(base).is_some()
+    }
+
+    /// Whether a virtual generation expression reaches a user-defined type (§2.3 step 5): a
+    /// reference to a column of one (or of a domain), or a cast or typed literal to one.
+    pub(crate) fn expr_uses_user_type(&self, e: &Expr, columns: &[Column]) -> bool {
+        let hit = match e {
+            Expr::Column(name, _) | Expr::QualifiedColumn { name, .. } => columns
+                .iter()
+                .find(|c| &c.name == name)
+                .is_some_and(|c| c.domain.is_some() || type_has_user_type(&c.ty)),
+            Expr::Cast { type_name, .. } | Expr::TypedLiteral { type_name, .. } => {
+                self.type_name_is_user(type_name)
+            }
+            _ => false,
+        };
+        hit || expr_children(e)
+            .into_iter()
+            .any(|c| self.expr_uses_user_type(c, columns))
+    }
+}
+
+/// The `0A000` for persisting a value derived from a virtual generated column
+/// (generated-columns.md §2.2): `what` is `primary keys`, `unique constraints`, `indexes`, or
+/// `foreign key constraints`.
+pub(crate) fn virtual_use_error(what: &str) -> EngineError {
+    EngineError::new(
+        SqlState::FeatureNotSupported,
+        format!("{what} on virtual generated columns are not supported"),
+    )
+}
+
+/// Whether `e` reads a virtual generated column of `columns`.
+pub(crate) fn reads_virtual(e: &Expr, columns: &[Column]) -> bool {
+    check_referenced_columns(e, columns)
+        .into_iter()
+        .any(|i| is_virtual(&columns[i]))
+}
+
+/// A `0A000` refusing an `ALTER COLUMN` form on a virtual generated column, with PostgreSQL's detail
+/// (generated-columns.md §6.2, §6.3).
+pub(crate) fn virtual_alter_error(message: &str, column: &str, table: &str) -> EngineError {
+    EngineError::new(SqlState::FeatureNotSupported, message.to_string()).with_detail(Some(format!(
+        "Column \"{column}\" of relation \"{table}\" is a virtual generated column."
+    )))
+}
+
+impl Engine {
+    /// `ALTER COLUMN … TYPE` of a generated column (generated-columns.md §6.4): its expression must
+    /// coerce to `target`'s type by the assignment rule, else `42804`, PostgreSQL's message.
+    pub(crate) fn check_generated_retype(
+        &self,
+        table: &Table,
+        ci: usize,
+        target: &Column,
+    ) -> Result<()> {
+        let ge = target
+            .generated
+            .as_ref()
+            .expect("check_generated_retype on a generated column");
+        if ge.unparsed {
+            return Err(unparsable_generated_error(&table.name, &target.name));
+        }
+        let mut t = raw_generated_table(table).into_owned();
+        t.columns[ci] = target.clone();
+        t.columns[ci].generated_virtual = false;
+        let scope = Scope::single(self, &t);
+        let mut pt = ParamTypes::for_index();
+        let err = || {
+            assignment_error(format!(
+                "generation expression for column {} cannot be cast automatically to type {}",
+                target.name,
+                target.ty.canonical_name()
+            ))
+            .no_hint()
+        };
+        match &target.ty {
+            Type::Scalar(s) => {
+                let (_, rty) =
+                    resolve(&scope, &ge.expr, Some(*s), &mut AggCtx::Forbidden, &mut pt)?;
+                if !rty.assignable_to(*s) {
+                    return Err(err());
+                }
+            }
+            ty => {
+                resolve_container_assign_ty(
+                    &scope,
+                    ty,
+                    &target.name,
+                    &ge.expr,
+                    &mut AggCtx::Forbidden,
+                    &mut pt,
+                )
+                .map_err(|e| {
+                    if e.state == SqlState::DatatypeMismatch {
+                        err()
+                    } else {
+                        e
+                    }
+                })?;
+            }
+        }
+        Ok(())
     }
 }

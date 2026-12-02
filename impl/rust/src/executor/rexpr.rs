@@ -935,6 +935,16 @@ pub(crate) enum RExpr {
         subscripts: Vec<RSubscript>,
         is_slice: bool,
     },
+    /// A virtual generated column's assignment coercion (spec/design/generated-columns.md §5.2): the
+    /// expansion's value converted to the column's type and typmod exactly as a stored generated
+    /// value is (`coerce_for_store` — `numeric(4,1)` rounds, `varchar(2)` raises `22001`). A NULL
+    /// passes through. One `operator_eval` per node.
+    AssignCoerce {
+        inner: Box<RExpr>,
+        col_type: Box<ColType>,
+        typmod: Typmod,
+        column: String,
+    },
     /// A bind parameter, by 0-based index into the bound-values slice passed to `eval`. Its
     /// static type was inferred from context at resolve (spec/design/api.md §5); the value
     /// is supplied (and coerced to that type) before evaluation.

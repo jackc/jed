@@ -1186,9 +1186,10 @@ impl Engine {
             //   - any other expression is validated (structural pre-walk, then resolved against
             //     an EMPTY scope — a default may not reference a column — then its result type is
             //     checked assignable to the column, 42804) and stored as text for per-row eval.
-            // A stored generated column (generated-columns.md §1): only STORED (0A000), never with
-            // a synthesized `serial` default (42601, like an explicit DEFAULT). Its expression is
-            // admitted once every column exists (below), so a later column is in scope.
+            // A generated column (generated-columns.md §1) never has a synthesized `serial` default
+            // (42601, like an explicit DEFAULT); a virtual one's type is checked here (§2.1). Its
+            // expression is admitted once every column exists (below), so a later column is in
+            // scope.
             if let Some(g) = &def.generated {
                 if serial_kind.is_some() {
                     return Err(EngineError::new(
@@ -1199,7 +1200,14 @@ impl Engine {
                         ),
                     ));
                 }
-                require_stored(g)?;
+                // A virtual column's type check (generated-columns.md §2.1).
+                if g.kind == crate::ast::GeneratedKind::Virtual {
+                    self.check_virtual_column_type(
+                        &def.name,
+                        &ty,
+                        erased.as_ref().map(|e| &e.domain),
+                    )?;
+                }
             }
             // A `serial` pseudo-type OR a `GENERATED … AS IDENTITY` constraint both desugar to an
             // auto-numbered column: an OWNED sequence + a synthesized `DEFAULT nextval(...)` + NOT
@@ -1461,6 +1469,10 @@ impl Engine {
                 collation_conflict: false,
                 domain: erased.as_ref().map(|e| e.domain.clone()),
                 generated: def.generated.as_ref().map(generated_expr_of),
+                generated_virtual: def
+                    .generated
+                    .as_ref()
+                    .is_some_and(|g| g.kind == crate::ast::GeneratedKind::Virtual),
             });
         }
 
@@ -1673,6 +1685,17 @@ impl Engine {
         checks.sort_by_key(|c| c.name.to_string());
         table.checks = checks;
 
+        // Keys on a virtual generated column (generated-columns.md §2.2): after the generation
+        // expressions and CHECKs, as PostgreSQL builds a table's indexes after them.
+        if table.pk.iter().any(|&c| is_virtual(&table.columns[c])) {
+            return Err(virtual_use_error("primary keys"));
+        }
+        if runiques
+            .iter()
+            .any(|(_, cols)| cols.iter().any(|&c| is_virtual(&table.columns[c])))
+        {
+            return Err(virtual_use_error("unique constraints"));
+        }
         // UNIQUE fold + naming (constraints.md §5.2/§5.3, PG-probed). Fold first: a
         // constraint whose member list equals the primary key's (same order) creates
         // nothing; identical lists fold into the first occurrence, the surviving name being
@@ -1882,6 +1905,9 @@ impl Engine {
             let on_delete = fk_action(fk.on_delete, "DELETE")?;
             let on_update = fk_action(fk.on_update, "UPDATE")?;
             check_fk_generated_actions(&table, &local, on_delete, on_update)?;
+            if local.iter().any(|&c| is_virtual(&table.columns[c])) {
+                return Err(virtual_use_error("foreign key constraints"));
+            }
             // 7. The referenced columns must be the parent's PK or a UNIQUE set (§6.2).
             let ref_set = sorted_unique(&refs);
             let matches_unique = (!parent.pk.is_empty() && sorted_unique(&parent.pk) == ref_set)
@@ -1939,6 +1965,14 @@ impl Engine {
         for exc in &ct.excludes {
             let (method, indices, elements) =
                 self.resolve_exclusion_definition(&table, exc.using.as_deref(), &exc.elements)?;
+            if indices.iter().any(|&c| is_virtual(&table.columns[c]))
+                || exc
+                    .predicate
+                    .as_ref()
+                    .is_some_and(|p| reads_virtual(&p.expr, &table.columns))
+            {
+                return Err(virtual_use_error("unique constraints"));
+            }
             // The partial form's predicate (gist.md §7.1), validated as a partial index's.
             let mut host_deps = Vec::new();
             let mut timezone_deps = TimeZoneDeps::default();
@@ -2285,6 +2319,14 @@ impl Engine {
                 column: usize,
                 value: RExpr,
             },
+            /// A stored generated column's new expression over the row (SET EXPRESSION,
+            /// generated-columns.md §6.3), coerced like a computed value (§3.1 step 2).
+            Recompute {
+                column: usize,
+                col: Box<Column>,
+                col_type: ColType,
+                value: RExpr,
+            },
         }
         let mut column_sources: Vec<ColumnSource> = original
             .columns
@@ -2293,6 +2335,10 @@ impl Engine {
             .map(|(i, _)| ColumnSource::Original(i))
             .collect();
         let mut type_changed_columns = vec![false; original.columns.len()];
+        // The end-state ordinals of virtual generated columns whose NOT NULL this statement must
+        // verify by evaluating them over every row (generated-columns.md §4.1): added, given a new
+        // expression or type, or newly NOT NULL. Ordinals are fixed up as columns drop.
+        let mut virtual_nn_checks: Vec<usize> = Vec::new();
         let mut row_steps = Vec::<RowStep>::new();
         let mut type_changed = false;
         let mut prep_cost = 0i64;
@@ -2515,6 +2561,10 @@ impl Engine {
                         )?;
                         table.columns.push(col.clone());
                         let added_primary_key = col.primary_key;
+                        // generated-columns.md §2.2.
+                        if added_primary_key && is_virtual(&col) {
+                            return Err(virtual_use_error("primary keys"));
+                        }
                         if added_primary_key {
                             table.pk = vec![table.columns.len() - 1];
                         }
@@ -2522,33 +2572,25 @@ impl Engine {
                         type_changed_columns.push(false);
                         let added = table.columns.last().unwrap().clone();
                         // A generated ADD COLUMN backfills each row from its expression over the row
-                        // as the earlier actions left it (generated-columns.md §4.1). A column added
-                        // by this statement is not yet a stored column of that row: 0A000.
+                        // as the earlier actions left it — an earlier ADD COLUMN's value included
+                        // (generated-columns.md §6.1). A virtual column's slot is NULL.
                         if added.generated.is_some() {
                             let ci = table.columns.len() - 1;
-                            let ge = added.generated.as_ref().unwrap();
-                            if check_referenced_columns(&ge.expr, &table.columns)
-                                .into_iter()
-                                .any(|r| {
-                                    r != ci && matches!(column_sources[r], ColumnSource::Added)
-                                })
-                            {
-                                return Err(EngineError::new(
-                                    SqlState::FeatureNotSupported,
-                                    "a generation expression over a column added by the same ALTER TABLE is not supported yet",
-                                ));
-                            }
                             self.admit_generated_expr(&table, ci)?;
-                            let mut need = vec![false; table.columns.len()];
-                            need[ci] = true;
-                            let default = self
-                                .resolve_generated_exprs(
+                            let default = if is_virtual(&added) {
+                                virtual_nn_checks.push(ci);
+                                None
+                            } else {
+                                let mut need = vec![false; table.columns.len()];
+                                need[ci] = true;
+                                self.resolve_generated_exprs(
                                     &table,
                                     Some(&need),
                                     &mut ParamTypes::default(),
                                 )?
                                 .pop()
-                                .unwrap();
+                                .unwrap()
+                            };
                             row_steps.push(RowStep::Add {
                                 col_type: snap.resolve_col_type(&added.ty),
                                 column: added,
@@ -2814,6 +2856,12 @@ impl Engine {
                         table.columns.remove(ci);
                         column_sources.remove(ci);
                         type_changed_columns.remove(ci);
+                        virtual_nn_checks.retain(|&c| c != ci);
+                        for c in &mut virtual_nn_checks {
+                            if *c > ci {
+                                *c -= 1;
+                            }
+                        }
                         row_steps.push(RowStep::Drop(ci));
                         for p in &mut table.pk {
                             if *p > ci {
@@ -2933,6 +2981,10 @@ impl Engine {
                                 ));
                             }
                             pk.push(ci);
+                        }
+                        // generated-columns.md §2.2.
+                        if pk.iter().any(|&c| is_virtual(&table.columns[c])) {
+                            return Err(virtual_use_error("primary keys"));
                         }
                         for &ci in &pk {
                             table.columns[ci].primary_key = true;
@@ -3082,6 +3134,10 @@ impl Engine {
                                             ),
                                         ));
                                     }
+                                }
+                                // generated-columns.md §2.2.
+                                if cols.iter().any(|&c| is_virtual(&table.columns[c])) {
+                                    return Err(virtual_use_error("unique constraints"));
                                 }
                                 let name = if let Some(name) = d.name {
                                     check_reserved_name("constraint", &name)?;
@@ -3248,6 +3304,10 @@ impl Engine {
                                     fk_action(d.on_delete, "DELETE")?,
                                     fk_action(d.on_update, "UPDATE")?,
                                 )?;
+                                // generated-columns.md §2.2, after the action rule (PG's order).
+                                if local.iter().any(|&c| is_virtual(&table.columns[c])) {
+                                    return Err(virtual_use_error("foreign key constraints"));
+                                }
                                 for (&li, &ri) in local.iter().zip(&refs) {
                                     if !fk_types_comparable(
                                         &table.columns[li].ty,
@@ -3283,6 +3343,14 @@ impl Engine {
                                     d.using.as_deref(),
                                     &d.elements,
                                 )?;
+                                // generated-columns.md §2.2.
+                                if cols.iter().any(|&c| is_virtual(&table.columns[c]))
+                                    || d.predicate
+                                        .as_ref()
+                                        .is_some_and(|p| reads_virtual(&p.expr, &table.columns))
+                                {
+                                    return Err(virtual_use_error("unique constraints"));
+                                }
                                 // The partial form's predicate (gist.md §7.1), validated as a
                                 // partial index's, against the working table.
                                 let mut host_deps = Vec::new();
@@ -3464,23 +3532,37 @@ impl Engine {
                         AlterColumnKind::SetDefault(_) | AlterColumnKind::DropDefault
                             if table.columns[ci].generated.is_some() =>
                         {
-                            // generated-columns.md §4.3: the expression is not a default.
-                            let hint = if matches!(edit.action, AlterColumnKind::SetDefault(_)) {
-                                "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."
-                            } else {
-                                "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."
-                            };
-                            return Err(EngineError::new(
+                            // generated-columns.md §6.5: the expression is not a default. DROP
+                            // DEFAULT on a virtual column has no hint (DROP EXPRESSION is 0A000).
+                            let err = EngineError::new(
                                 SqlState::SyntaxError,
                                 format!(
                                     "column {} of relation {} is a generated column",
                                     table.columns[ci].name, table.name
                                 ),
-                            )
-                            .hinted(hint));
+                            );
+                            return Err(if matches!(edit.action, AlterColumnKind::SetDefault(_)) {
+                                err.hinted(
+                                    "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.",
+                                )
+                            } else if is_virtual(&table.columns[ci]) {
+                                err.no_hint()
+                            } else {
+                                err.hinted(
+                                    "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.",
+                                )
+                            });
                         }
                         AlterColumnKind::DropExpression { if_exists } => {
-                            // generated-columns.md §4.2: the column keeps its stored values.
+                            // generated-columns.md §6.2: a stored column keeps its stored values; a
+                            // virtual one has none to keep (0A000, IF EXISTS or not).
+                            if is_virtual(&table.columns[ci]) {
+                                return Err(virtual_alter_error(
+                                    "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                                    &table.columns[ci].name,
+                                    &table.name,
+                                ));
+                            }
                             if table.columns[ci].generated.is_none() {
                                 if if_exists {
                                     continue;
@@ -3495,11 +3577,82 @@ impl Engine {
                             }
                             table.columns[ci].generated = None;
                         }
-                        AlterColumnKind::SetExpression => {
-                            return Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "ALTER COLUMN ... SET EXPRESSION is not supported yet",
-                            ));
+                        AlterColumnKind::SetExpression { expr, text } => {
+                            // generated-columns.md §6.3.
+                            if table.columns[ci].generated.is_none() {
+                                return Err(EngineError::new(
+                                    SqlState::ObjectNotInPrerequisiteState,
+                                    format!(
+                                        "column {} of relation {} is not a generated column",
+                                        table.columns[ci].name, table.name
+                                    ),
+                                ));
+                            }
+                            let virtual_col = is_virtual(&table.columns[ci]);
+                            if virtual_col && !table.checks.is_empty() {
+                                return Err(virtual_alter_error(
+                                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+                                    &table.columns[ci].name,
+                                    &table.name,
+                                ));
+                            }
+                            table.columns[ci].generated = Some(DefaultExpr {
+                                expr_text: text,
+                                expr,
+                                unparsed: false,
+                            });
+                            self.admit_generated_expr(&table, ci)?;
+                            if virtual_col {
+                                virtual_nn_checks.push(ci);
+                            } else {
+                                // A foreign key referencing the column would need its children
+                                // re-checked against the new values: a narrowing (§12).
+                                if let ColumnSource::Original(old) = column_sources[ci] {
+                                    let referenced = snap.tables.iter().any(|(_, child)| {
+                                        child.foreign_keys.iter().any(|fk| {
+                                            fk.ref_table == original.name
+                                                && fk.ref_columns.contains(&old)
+                                        })
+                                    });
+                                    if referenced {
+                                        return Err(EngineError::new(
+                                            SqlState::FeatureNotSupported,
+                                            format!(
+                                                "SET EXPRESSION on column {} that a foreign key references is not supported yet",
+                                                table.columns[ci].name
+                                            ),
+                                        ));
+                                    }
+                                }
+                                let mut need = vec![false; table.columns.len()];
+                                need[ci] = true;
+                                let value = self
+                                    .resolve_generated_exprs(
+                                        &table,
+                                        Some(&need),
+                                        &mut ParamTypes::default(),
+                                    )?
+                                    .swap_remove(ci)
+                                    .expect("a stored generated column resolves");
+                                row_steps.push(RowStep::Recompute {
+                                    column: ci,
+                                    col: Box::new(table.columns[ci].clone()),
+                                    col_type: snap.resolve_col_type(&table.columns[ci].ty),
+                                    value,
+                                });
+                                for c in &table.checks {
+                                    added_constraints.insert(c.name.to_string());
+                                }
+                                for i in &table.indexes {
+                                    added_constraints.insert(i.name.to_string());
+                                }
+                                for f in &table.foreign_keys {
+                                    added_constraints.insert(f.name.to_string());
+                                }
+                                for e in &table.exclusions {
+                                    added_constraints.insert(e.name.to_string());
+                                }
+                            }
                         }
                         AlterColumnKind::SetDefault(def) => {
                             if table.columns[ci].identity.is_some() {
@@ -3733,24 +3886,18 @@ impl Engine {
                             type_mod,
                             using,
                         } => {
-                            // generated-columns.md §4.3/§4.4: a generated column's own type is
-                            // 0A000 this slice (42611 with USING, PostgreSQL's rule), and a column a
-                            // generated column reads cannot change type (0A000).
-                            if table.columns[ci].generated.is_some() {
-                                if using.is_some() {
-                                    return Err(EngineError::new(
-                                        SqlState::InvalidColumnDefinition,
-                                        "cannot specify USING when altering type of generated column",
-                                    )
-                                    .with_detail(Some(format!(
-                                        "Column \"{}\" is a generated column.",
-                                        table.columns[ci].name
-                                    ))));
-                                }
+                            // generated-columns.md §6.4/§6.6: a generated column's own type takes no
+                            // USING (42611, PostgreSQL's rule), and a column a generated column reads
+                            // cannot change type (0A000).
+                            if table.columns[ci].generated.is_some() && using.is_some() {
                                 return Err(EngineError::new(
-                                    SqlState::FeatureNotSupported,
-                                    "altering the type of a generated column is not supported yet",
-                                ));
+                                    SqlState::InvalidColumnDefinition,
+                                    "cannot specify USING when altering type of generated column",
+                                )
+                                .with_detail(Some(format!(
+                                    "Column \"{}\" is a generated column.",
+                                    table.columns[ci].name
+                                ))));
                             }
                             if let Some(g) = generated_reader_of(&table, ci) {
                                 return Err(EngineError::new(
@@ -3806,6 +3953,32 @@ impl Engine {
                                         .to_string(),
                                 ));
                             }
+                            // A virtual generated column keeps a NULL slot: its new type passes the
+                            // virtual rule, its expression coerces to it, and its reads see the new
+                            // type (generated-columns.md §6.4).
+                            if is_virtual(&old_column) {
+                                self.check_virtual_column_type(
+                                    &old_column.name,
+                                    &target.ty,
+                                    target.domain.as_ref(),
+                                )?;
+                                target.generated = old_column.generated.clone();
+                                target.generated_virtual = true;
+                                target.not_null = old_column.not_null;
+                                self.check_generated_retype(&table, ci, &target)?;
+                                table.columns[ci] = target;
+                                type_changed_columns[ci] = true;
+                                virtual_nn_checks.push(ci);
+                                // The slot stays NULL, but the leaves re-encode under the new type.
+                                row_steps.push(RowStep::SetType {
+                                    column: ci,
+                                    value: RExpr::ConstNull,
+                                });
+                                for c in &table.checks {
+                                    added_constraints.insert(c.name.to_string());
+                                }
+                                continue;
+                            }
                             let source = using.unwrap_or_else(|| {
                                 Expr::Column(table.columns[ci].name.clone(), SrcPos::NONE)
                             });
@@ -3829,6 +4002,13 @@ impl Engine {
                                     "USING expression is not of type {}",
                                     target.ty.canonical_name()
                                 )));
+                            }
+                            // A stored generated column converts its stored values like any column
+                            // and keeps its expression, which must coerce to the new type
+                            // (generated-columns.md §6.4).
+                            if old_column.generated.is_some() {
+                                target.generated = old_column.generated.clone();
+                                self.check_generated_retype(&table, ci, &target)?;
                             }
                             target.primary_key = table.columns[ci].primary_key;
                             target.not_null = table.columns[ci].not_null;
@@ -4100,9 +4280,12 @@ impl Engine {
 				.iter()
 				.any(|&column| type_changed_columns[column]);
         let table_rewrite_needed = rewrite_needed || !row_steps.is_empty() || pk_rekeyed;
-        let clear_statistics = row_steps
-            .iter()
-            .any(|step| matches!(step, RowStep::Drop(_) | RowStep::SetType { .. }));
+        let clear_statistics = row_steps.iter().any(|step| {
+            matches!(
+                step,
+                RowStep::Drop(_) | RowStep::SetType { .. } | RowStep::Recompute { .. }
+            )
+        });
         let rewrite_col_types: Option<Vec<ColType>> = table_rewrite_needed.then(|| {
             let main = self.read_snap();
             table
@@ -4178,8 +4361,14 @@ impl Engine {
                             col_type,
                             default,
                         } => {
+                            // A virtual generated column's slot is NULL (generated-columns.md
+                            // §6.1); its NOT NULL is verified after the rewrite.
+                            if is_virtual(column) {
+                                row.push(Value::Null);
+                                continue;
+                            }
                             // A generated column's `default` is its expression over the row
-                            // as built so far (generated-columns.md §4.1).
+                            // as built so far (generated-columns.md §6.1).
                             let value = match (&column.generated, default) {
                                 (Some(_), Some(rx)) => rx.eval(row, &env, &mut meter)?,
                                 _ => {
@@ -4204,11 +4393,37 @@ impl Engine {
                         RowStep::SetType { column, value } => {
                             row[*column] = value.eval(row, &env, &mut meter)?;
                         }
+                        RowStep::Recompute {
+                            column,
+                            col,
+                            col_type,
+                            value,
+                        } => {
+                            let v = value.eval(row, &env, &mut meter)?;
+                            let v = if matches!(v, Value::Null) {
+                                Value::Null
+                            } else {
+                                coerce_for_store(
+                                    v,
+                                    col_type,
+                                    Typmod::of_column(col),
+                                    false,
+                                    &col.name,
+                                    &self.input_zone(),
+                                )
+                                .map_err(|e| assignment_hint(e.with_table(&table.name)))?
+                            };
+                            self.enforce_column_domain(col, &v, &rng, &mut meter)?;
+                            row[*column] = v;
+                        }
                     }
                 }
                 let next_row = std::mem::take(row);
                 for (i, value) in next_row.iter().enumerate() {
-                    if table.columns[i].not_null && matches!(value, Value::Null) {
+                    if table.columns[i].not_null
+                        && !is_virtual(&table.columns[i])
+                        && matches!(value, Value::Null)
+                    {
                         return Err(EngineError::not_null_violation(&table.columns[i].name));
                     }
                 }
@@ -4255,6 +4470,13 @@ impl Engine {
                 && !original.columns[*old].not_null
                 && table.columns[i].not_null
             {
+                // A virtual column's NOT NULL reads its expression (generated-columns.md §4.1).
+                if is_virtual(&table.columns[i]) {
+                    if !virtual_nn_checks.contains(&i) {
+                        virtual_nn_checks.push(i);
+                    }
+                    continue;
+                }
                 mask[*old] = true;
                 not_null_names[*old] = Some(table.columns[i].name.clone());
             }
@@ -4272,6 +4494,57 @@ impl Engine {
                         return Err(EngineError::not_null_violation(
                             not_null_names[i].as_deref().unwrap(),
                         ));
+                    }
+                }
+            }
+        }
+        // Virtual generated columns' NOT NULL (generated-columns.md §4.1): evaluated over every row
+        // for a column this statement added, re-expressed, retyped or made NOT NULL, and for every
+        // virtual NOT NULL column when the table is rewritten (PostgreSQL's phase-3 scan).
+        if table_rewrite_needed {
+            for (i, c) in table.columns.iter().enumerate() {
+                if is_virtual(c) && c.not_null && !virtual_nn_checks.contains(&i) {
+                    virtual_nn_checks.push(i);
+                }
+            }
+        }
+        virtual_nn_checks.retain(|&i| table.columns[i].not_null && is_virtual(&table.columns[i]));
+        virtual_nn_checks.sort_unstable();
+        if !virtual_nn_checks.is_empty() {
+            let scope = Scope::single(self, &table);
+            let mut nodes = Vec::with_capacity(virtual_nn_checks.len());
+            for &i in &virtual_nn_checks {
+                let name = table.columns[i].name.clone();
+                nodes.push((i, collect_column(&scope, &AggCtx::Forbidden, i, &name)?.0));
+            }
+            let store = self.store_scoped(at.db.as_deref(), &original.name);
+            let rows = match &rewrite_entries {
+                Some(rows) => rows.clone(),
+                None => {
+                    let all_mask = vec![true; table.columns.len()];
+                    let (rows, pages, slabs) = store.scan_with_units(&all_mask)?;
+                    meter.charge_block(pages, slabs);
+                    rows
+                }
+            };
+            let rng = std::cell::Cell::new(crate::seam::StmtRng::new());
+            let env = EvalEnv {
+                exec: self,
+                params: &[],
+                outer: &[],
+                rng: &rng,
+                ctes: CteCtx::empty(),
+                host_batch: None,
+            };
+            for (_, mut row) in rows {
+                meter.checkpoint()?;
+                if rewrite_entries.is_none() {
+                    meter.charge(COSTS.storage_row_read);
+                }
+                store.resolve_inline_columns(&mut row)?;
+                for (i, node) in &nodes {
+                    if matches!(node.eval(&row, &env, &mut meter)?, Value::Null) {
+                        return Err(EngineError::not_null_violation(&table.columns[*i].name));
                     }
                 }
             }
@@ -4965,6 +5238,10 @@ impl Engine {
             collation_conflict: false,
             domain: erased.as_ref().map(|e| e.domain.clone()),
             generated: def.generated.as_ref().map(generated_expr_of),
+            generated_virtual: def
+                .generated
+                .as_ref()
+                .is_some_and(|g| g.kind == crate::ast::GeneratedKind::Virtual),
         };
         if let Some(g) = &def.generated {
             if serial_kind.is_some() {
@@ -4976,7 +5253,9 @@ impl Engine {
                     ),
                 ));
             }
-            require_stored(g)?;
+            if g.kind == crate::ast::GeneratedKind::Virtual {
+                self.check_virtual_column_type(&col.name, &col.ty, col.domain.as_ref())?;
+            }
         }
         if def.primary_key {
             if !table.pk.is_empty() {
@@ -5961,6 +6240,22 @@ impl Engine {
                 )?)
             }
         };
+        // No index reads a virtual generated column (generated-columns.md §2.2): its key columns,
+        // then its expressions and predicate, as PostgreSQL's DefineIndex checks them.
+        if ci_keys
+            .iter()
+            .any(|k| matches!(k, IndexKey::Column(c) if is_virtual(&table.columns[*c])))
+            || ci_keys.iter().any(|k| match k {
+                IndexKey::Expr(e) => reads_virtual(&e.expr, &table.columns),
+                IndexKey::Column(_) => false,
+            })
+            || ci
+                .predicate
+                .as_ref()
+                .is_some_and(|p| reads_virtual(&p.expr, &table.columns))
+        {
+            return Err(virtual_use_error("indexes"));
+        }
         sort_host_deps(&mut host_deps);
         // `relation_taken` checks the namespace of the target scope: an attachment's OWN snapshot for an
         // attached table (each attached database is an independent namespace, §3), else the temp-aware

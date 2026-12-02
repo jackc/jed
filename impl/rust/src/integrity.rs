@@ -1255,6 +1255,10 @@ impl Checker<'_> {
         let table = ctx.table;
         self.for_each_row(ctx, &mut |c, key, row| {
             for (ci, col) in table.columns.iter().enumerate() {
+                // A virtual generated column's slot is never read (generated-columns.md §9).
+                if col.generated.is_some() && col.generated_virtual {
+                    continue;
+                }
                 let v = &row[ci];
                 if matches!(v, Value::Null) {
                     if col.not_null || col.primary_key {

@@ -216,6 +216,7 @@ impl Engine {
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             });
         }
         Ok(columns)

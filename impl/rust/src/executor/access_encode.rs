@@ -2240,6 +2240,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
+        | RExpr::AssignCoerce { inner, .. }
         | RExpr::DateConvert { inner, .. } => estimator_operator_nodes(Some(inner)),
         RExpr::Neg { operand, .. }
         | RExpr::IsNull { operand, .. }
@@ -2372,6 +2373,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
         | RExpr::DomainCoerce { inner, .. }
+        | RExpr::AssignCoerce { inner, .. }
         | RExpr::DateConvert { inner, .. } => vec![inner],
         RExpr::Neg { operand, .. }
         | RExpr::IsNull { operand, .. }
@@ -4641,7 +4643,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
                     .all(rexpr_is_constant)
         }
         // A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
-        RExpr::DomainCoerce { .. } => false,
+        RExpr::DomainCoerce { .. } | RExpr::AssignCoerce { .. } => false,
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. } => rexpr_is_constant(inner),

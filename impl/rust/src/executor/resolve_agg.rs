@@ -31,6 +31,10 @@ pub(crate) fn resolve_group_term(
         let pos = (*n - 1) as usize;
         return match items {
             // `SELECT *` — the ordinal names the column at that scope position directly.
+            // A virtual generated column groups by its expansion (generated-columns.md §5.4).
+            SelectItems::All(_) if is_virtual_at(scope, pos) => {
+                resolve_group_expr(scope, &virtual_column_ast(scope, pos), params)
+            }
             SelectItems::All(_) => Ok(GroupKeyResolved::Column(pos)),
             SelectItems::Items(its) => resolve_group_expr(scope, &its[pos].expr, params),
         };
@@ -49,6 +53,10 @@ pub(crate) fn resolve_group_named(
 ) -> Result<GroupKeyResolved> {
     match term {
         Expr::Column(name, pos) => match scope.resolve_bare_at(name, *pos) {
+            // A virtual generated column is an expression key (generated-columns.md §5.4).
+            Ok(Resolved::Local(idx)) if is_virtual_at(scope, idx) => {
+                resolve_group_expr(scope, term, params)
+            }
             Ok(Resolved::Local(idx)) => Ok(GroupKeyResolved::Column(idx)),
             // An enclosing-query column is a per-evaluation constant: materialize it as an
             // expression key (query.group_by_correlated, grammar.md §26).
@@ -74,6 +82,9 @@ pub(crate) fn resolve_group_named(
             name,
             pos,
         } => match scope.resolve_qualified_at(qualifier, name, *pos)? {
+            Resolved::Local(idx) if is_virtual_at(scope, idx) => {
+                resolve_group_expr(scope, term, params)
+            }
             Resolved::Local(idx) => Ok(GroupKeyResolved::Column(idx)),
             Resolved::Outer { .. } | Resolved::Layer { .. } => {
                 resolve_group_expr(scope, term, params)
@@ -94,6 +105,7 @@ pub(crate) fn resolve_group_expr(
 ) -> Result<GroupKeyResolved> {
     match e {
         Expr::Column(name, pos) => match scope.resolve_bare_at(name, *pos) {
+            Ok(Resolved::Local(idx)) if is_virtual_at(scope, idx) => {}
             Ok(Resolved::Local(idx)) => return Ok(GroupKeyResolved::Column(idx)),
             // A whole-row reference resolves as a general expression below.
             Err(e) if e.state != SqlState::UndefinedColumn || !scope.is_record_whole_row(name) => {
@@ -106,7 +118,9 @@ pub(crate) fn resolve_group_expr(
             name,
             pos,
         } => {
-            if let Resolved::Local(idx) = scope.resolve_qualified_at(qualifier, name, *pos)? {
+            if let Resolved::Local(idx) = scope.resolve_qualified_at(qualifier, name, *pos)?
+                && !is_virtual_at(scope, idx)
+            {
                 return Ok(GroupKeyResolved::Column(idx));
             }
         }
@@ -201,7 +215,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(lhs, from, target);
             rebase_placeholder_cols(array, from, target);
         }
-        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } => {
+        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } => {
             rebase_placeholder_cols(inner, from, target)
         }
         RExpr::Neg { operand, .. } => rebase_placeholder_cols(operand, from, target),
@@ -2649,10 +2663,17 @@ pub(crate) fn resolve_grouping(
     // GROUPING is meaningful only in a grouped query — `Collect`, or `GroupedWindow` when the query
     // also has window functions (GROUPING SETS + window, aggregates.md §21). Outside one (Forbidden /
     // Window) its arguments cannot be grouping expressions.
-    let group_keys: Vec<usize> = match agg {
-        AggCtx::Collect { group_keys, .. } | AggCtx::GroupedWindow { group_keys, .. } => {
-            group_keys.clone()
+    let (group_keys, group_key_exprs): (Vec<usize>, Vec<Option<GroupKeyExpr>>) = match agg {
+        AggCtx::Collect {
+            group_keys,
+            group_key_exprs,
+            ..
         }
+        | AggCtx::GroupedWindow {
+            group_keys,
+            group_key_exprs,
+            ..
+        } => (group_keys.clone(), group_key_exprs.clone()),
         _ => return Err(grouping_arg_err()),
     };
     // Map each argument (a grouping column) to its master-grouping-column position.
@@ -2672,6 +2693,17 @@ pub(crate) fn resolve_grouping(
             Resolved::Local(idx) => idx,
             Resolved::Outer { .. } | Resolved::Layer { .. } => return Err(grouping_arg_err()),
         };
+        // A virtual generated column's key is the expression key that names it (§5.4).
+        if is_virtual_at(scope, idx) {
+            match group_key_exprs.iter().position(|gk| {
+                gk.as_ref()
+                    .is_some_and(|(e, _, _)| group_key_names(scope, e) == Some(idx))
+            }) {
+                Some(p) => positions.push(p),
+                None => return Err(grouping_arg_err()),
+            }
+            continue;
+        }
         match group_keys.iter().position(|&g| g == idx) {
             Some(p) => positions.push(p),
             None => return Err(grouping_arg_err()),
@@ -2697,6 +2729,10 @@ pub(crate) fn collect_column(
     idx: usize,
     name: &str,
 ) -> Result<(RExpr, ResolvedType)> {
+    // A virtual generated column reads as its expansion (generated-columns.md §5).
+    if is_virtual_at(scope, idx) {
+        return resolve_virtual_column(scope, agg, 0, idx, name);
+    }
     let ty = resolved_type_of_col(&scope.column_at(idx).ty, scope.catalog);
     match agg {
         // Forbidden and Window both read the real input row by flat index (a plain window query's

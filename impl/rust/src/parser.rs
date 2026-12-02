@@ -1828,7 +1828,7 @@ impl Parser {
                                 self.bump();
                                 GeneratedKind::Virtual
                             }
-                            _ => GeneratedKind::Unspecified,
+                            _ => GeneratedKind::Virtual,
                         };
                         if generated.is_some() {
                             return Err(syntax(format!(
@@ -3436,9 +3436,11 @@ impl Parser {
                                 self.bump();
                                 self.expect_keyword("as")?;
                                 self.expect(&Token::LParen)?;
-                                self.parse_expr()?;
+                                let start = self.pos;
+                                let expr = self.parse_expr()?;
+                                let text = render_tokens(&self.tokens[start..self.pos]);
                                 self.expect(&Token::RParen)?;
-                                AlterColumnKind::SetExpression
+                                AlterColumnKind::SetExpression { expr, text }
                             }
                             Some("set")
                                 if !matches!(

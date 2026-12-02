@@ -1119,7 +1119,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         } => {
             rexpr_references_outer(lhs, depth) || rexpr_references_outer(array, depth)
         }
-        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } => {
+        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } => {
             rexpr_references_outer(inner, depth)
         }
         RExpr::Neg { operand, .. } => rexpr_references_outer(operand, depth),
@@ -1311,7 +1311,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
             collect_touched_mode(lhs, depth, touched, direct);
             collect_touched_mode(array, depth, touched, direct);
         }
-        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } => {
+        RExpr::Cast { inner, .. } | RExpr::ArrayCast { inner, .. } | RExpr::CompositeCast { inner, .. } | RExpr::DomainCoerce { inner, .. } | RExpr::AssignCoerce { inner, .. } => {
             collect_touched_mode(inner, depth, touched, direct)
         }
         RExpr::Neg { operand, .. } => collect_touched_mode(operand, depth, touched, direct),

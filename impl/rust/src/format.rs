@@ -192,7 +192,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // independent of the precision) wherever one is persisted, a `numeric(p,s)` column with
 // `19 <= p <= 38` is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at
 // display scale `max(s, 0)` (spec/design/decimal.md §2, §6a).
-pub(crate) const FORMAT_VERSION: u16 = 61;
+// v62: virtual generated columns — column flags bit0 `generated_virtual`, only with bit7, on a
+// scalar, array or range column entry (spec/design/generated-columns.md §9).
+pub(crate) const FORMAT_VERSION: u16 = 62;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -5657,9 +5659,12 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     flags |= 0b100_0000;
                 }
                 // bit7 is_generated + bit3 (v55): the generation expression text follows the
-                // element descriptor, before the collation name.
+                // element descriptor, before the collation name. bit0 generated_virtual (v62).
                 if col.generated.is_some() {
                     flags |= 0b1000_1000;
+                    if col.generated_virtual {
+                        flags |= 0b1;
+                    }
                 }
                 out.push(flags);
                 push_array_element_type(
@@ -5681,9 +5686,12 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                 out.push(17);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
                 // bit7 is_generated + bit3 (v55): the generation expression text follows the
-                // element descriptor.
+                // element descriptor. bit0 generated_virtual (v62).
                 if col.generated.is_some() {
                     flags |= 0b1000_1000;
+                    if col.generated_virtual {
+                        flags |= 0b1;
+                    }
                 }
                 out.push(flags);
                 push_range_element_type(&mut out, elem);
@@ -5719,9 +5727,13 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     flags |= 0b100_0000;
                 }
                 // bit7 is_generated (v55) — a stored generated column, always with bit3: its
-                // generation expression takes the expr-text slot (generated-columns.md §6).
+                // generation expression takes the expr-text slot (generated-columns.md §9). bit0
+                // generated_virtual (v62) — a virtual generated column, only with bit7.
                 if col.generated.is_some() {
                     flags |= 0b1000_1000;
+                    if col.generated_virtual {
+                        flags |= 0b1;
+                    }
                 }
                 out.push(flags);
                 // A decimal column appends its typmod (precision, scale) — only for type_code 6,
@@ -8651,6 +8663,7 @@ fn decode_domain_column(buf: &[u8], pos: &mut usize, cname: String) -> Result<Co
             element: false,
         }),
         generated,
+        generated_virtual: false,
     })
 }
 
@@ -9055,6 +9068,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation_conflict: false,
                 domain: None,
                 generated,
+                generated_virtual: false,
             });
             continue;
         }
@@ -9062,8 +9076,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             // An array column (v10): flags, then the element type descriptor
             // (spec/design/array.md §3). Arrays carry no default this slice.
             let flags = read_u8(buf, pos)?;
-            if flags & 0b01 != 0 {
-                return Err(corrupt("reserved column flag bit0 set"));
+            // bit0 generated_virtual (v62) only with bit7 is_generated.
+            if flags & 0b1000_0001 == 0b1 {
+                return Err(corrupt("generated_virtual set without is_generated"));
             }
             if container_generated_flag(flags)? != (flags & 0b1000 != 0) {
                 return Err(corrupt("default_is_expr set on an array column"));
@@ -9105,6 +9120,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                     element: true,
                 }),
                 generated,
+                generated_virtual: flags & 0b1 != 0,
             });
             continue;
         }
@@ -9112,8 +9128,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             // A range column (v16): flags, then the element type descriptor — one scalar code
             // (spec/design/ranges.md §3). Ranges carry no default this slice (and never identity).
             let flags = read_u8(buf, pos)?;
-            if flags & 0b01 != 0 {
-                return Err(corrupt("reserved column flag bit0 set"));
+            // bit0 generated_virtual (v62) only with bit7 is_generated.
+            if flags & 0b1000_0001 == 0b1 {
+                return Err(corrupt("generated_virtual set without is_generated"));
             }
             if flags & 0b100_0000 != 0 || container_generated_flag(flags)? != (flags & 0b1000 != 0)
             {
@@ -9141,6 +9158,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
                 collation_conflict: false,
                 domain: None,
                 generated,
+                generated_virtual: flags & 0b1 != 0,
             });
             continue;
         }
@@ -9148,9 +9166,10 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
         let flags = read_u8(buf, pos)?;
         // bit0 was the primary_key flag through v4; v5 retired it (the pk list below is the
         // authority) and reserves it as must-be-zero. bit6 is has_collation (v17); bit7 is
-        // is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §6).
-        if flags & 0b01 != 0 {
-            return Err(corrupt("reserved column flag bit0 set"));
+        // is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §9).
+        // v62 gives bit0 back as generated_virtual, valid only with bit7.
+        if flags & 0b1000_0001 == 0b1 {
+            return Err(corrupt("generated_virtual set without is_generated"));
         }
         let is_generated = flags & 0b1000_0000 != 0;
         if is_generated && (flags & 0b1000 == 0 || flags & 0b1_0100 != 0) {
@@ -9238,6 +9257,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             collation_conflict: false,
             domain: None,
             generated,
+            generated_virtual: flags & 0b1 != 0,
         });
     }
     // The primary key (v5): member ordinals in KEY order. Each must name a real column,

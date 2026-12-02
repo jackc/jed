@@ -1040,16 +1040,8 @@ impl Engine {
                             &stmt_rng,
                             meter,
                             &relation,
+                            &mut null_col,
                         )?;
-                        for (i, g) in generated.iter().enumerate() {
-                            if g.is_some()
-                                && table.columns[i].not_null
-                                && matches!(new_row[i], Value::Null)
-                                && null_col.is_none_or(|c| i < c)
-                            {
-                                null_col = Some(i);
-                            }
-                        }
                     }
                     if let Some(ci) = null_col {
                         return Err(self.not_null_row_violation(

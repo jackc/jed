@@ -536,6 +536,27 @@ impl RExpr {
             }),
             // A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's
             // check plan. A domain cast is one `operator_eval`; the plan charges only its checks.
+            // A virtual generated column's assignment coercion (generated-columns.md §5.2): one
+            // `operator_eval`, then the stored-value conversion.
+            RExpr::AssignCoerce {
+                inner,
+                col_type,
+                typmod,
+                column,
+            } => outline(|| {
+                m.charge(COSTS.operator_eval);
+                match inner.eval(row, env, m)? {
+                    Value::Null => Ok(Value::Null),
+                    v => coerce_for_store(
+                        v,
+                        col_type,
+                        *typmod,
+                        false,
+                        column,
+                        &env.exec.input_zone(),
+                    ),
+                }
+            }),
             RExpr::DomainCoerce { inner, plan, label } => outline(|| {
                 let v = inner.eval(row, env, m)?;
                 if label.is_some() {

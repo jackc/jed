@@ -887,7 +887,8 @@ impl<'a> Scope<'a> {
                     cte: None,
                     db: None,
                     layer,
-                    nullable: false,
+                    // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
+                    nullable: true,
                     row_names: None,
                 });
             }
@@ -907,7 +908,7 @@ impl<'a> Scope<'a> {
                     cte: None,
                     db: None,
                     layer,
-                    nullable: false,
+                    nullable: true,
                     row_names: None,
                 });
             }
@@ -1679,7 +1680,9 @@ fn whole_row_record(
         })
         .collect();
     let presence = if nullable {
-        match (0..slots.len()).find(|&j| table.columns[j].not_null) {
+        match (0..slots.len())
+            .find(|&j| table.columns[j].not_null && !is_virtual(&table.columns[j]))
+        {
             Some(j) => Some(Resolved::Local(slots[j])),
             None => {
                 return Err(EngineError::new(

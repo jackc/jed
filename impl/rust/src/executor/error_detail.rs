@@ -162,7 +162,17 @@ impl Engine {
         if !self.detail_visible(relation) {
             return None;
         }
-        let values = self.detail_values(row.iter())?;
+        let mut values = self.detail_values(row.iter())?;
+        // A virtual generated column shows as `virtual`, as in PostgreSQL (generated-columns.md §5).
+        if let Some(t) = self.table_scoped(None, relation)
+            && t.columns.len() == values.len()
+        {
+            for (v, c) in values.iter_mut().zip(&t.columns) {
+                if is_virtual(c) {
+                    *v = "virtual".to_string();
+                }
+            }
+        }
         Some(format!("Failing row contains ({}).", values.join(", ")))
     }
 

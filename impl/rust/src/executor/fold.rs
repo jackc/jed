@@ -53,7 +53,8 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
-        | RExpr::DomainCoerce { inner, .. } => fold_constants(engine, inner),
+        | RExpr::DomainCoerce { inner, .. }
+        | RExpr::AssignCoerce { inner, .. } => fold_constants(engine, inner),
         RExpr::Neg { operand, .. } => fold_constants(engine, operand),
         RExpr::Not(x) => fold_constants(engine, x),
         RExpr::Casing { arg, .. } => fold_constants(engine, arg),

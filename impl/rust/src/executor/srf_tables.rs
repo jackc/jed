@@ -87,6 +87,7 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
         collation_conflict: false,
         domain: None,
         generated: None,
+        generated_virtual: false,
     };
     let col = |name: &str, ty: ScalarType, not_null: bool| mk_col(name, Type::Scalar(ty), not_null);
     // A `text[]` member-list column (introspection.md §5.1 — the indexed / member column names).
@@ -133,9 +134,11 @@ pub(crate) fn catalog_rel_table(kind: SrfKind) -> Box<Table> {
                 col("column_default", ScalarType::Text, false),
                 // 'ALWAYS' / 'BY DEFAULT' for an identity column, else NULL (introspection.md §5).
                 col("identity_generation", ScalarType::Text, false),
-                // A stored generated column's canonical expression text, else NULL
-                // (generated-columns.md §5).
+                // A generated column's canonical expression text, else NULL
+                // (generated-columns.md §7).
                 col("generation_expression", ScalarType::Text, false),
+                // 'STORED' / 'VIRTUAL' for a generated column, else NULL (generated-columns.md §7).
+                col("generation_kind", ScalarType::Text, false),
             ],
         ),
         SrfKind::JedIndexes => table(
@@ -281,6 +284,7 @@ pub(crate) fn srf_table(func_name: &str, alias: Option<&str>, col_ty: Type) -> B
             collation_conflict: false,
             domain: None,
             generated: None,
+            generated_virtual: false,
         }],
         pk: Vec::new(),
         checks: Vec::new(),
@@ -372,6 +376,7 @@ pub(crate) fn srf_table_cols(
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             })
             .collect(),
         pk: Vec::new(),

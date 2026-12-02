@@ -214,8 +214,12 @@ pub enum AlterColumnKind {
     DropExpression {
         if_exists: bool,
     },
-    /// `SET EXPRESSION AS ( expr )` (spec/design/generated-columns.md §4.3) — `0A000` this slice.
-    SetExpression,
+    /// `SET EXPRESSION AS ( expr )` (spec/design/generated-columns.md §6.3): the new generation
+    /// expression and its re-rendered token text (the persisted form).
+    SetExpression {
+        expr: Expr,
+        text: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -807,7 +811,7 @@ pub struct ColumnDef {
 
 /// A column's `GENERATED ALWAYS AS ( expr ) …` clause (spec/design/generated-columns.md §1): the
 /// parsed expression, its re-rendered token text (the persisted form, as a `CHECK` persists), and
-/// which storage keyword followed — `STORED`, `VIRTUAL`, or neither (`0A000` unless `STORED`).
+/// its kind — `STORED`, or `VIRTUAL` (written, or neither keyword: PostgreSQL 18's default).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct GeneratedDef {
     pub expr: Expr,
@@ -819,9 +823,8 @@ pub struct GeneratedDef {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum GeneratedKind {
     Stored,
+    /// `VIRTUAL`, or neither keyword (PostgreSQL 18's default — generated-columns.md §1).
     Virtual,
-    /// Neither keyword — PostgreSQL 18's VIRTUAL default; jed rejects it (`0A000`).
-    Unspecified,
 }
 
 /// A parsed type modifier: a precision and an optional scale, as written

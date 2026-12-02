@@ -56,8 +56,13 @@ pub struct Column {
     /// expression lives here so no default-applying path can mistake it for a default. It resolves
     /// against the table's own columns and is computed per row after the base row is built
     /// (§3.1). Persisted through the expression-default text slot with column flag bit 7
-    /// `is_generated` (format_version 55, §6).
+    /// `is_generated` (format_version 55, §9).
     pub generated: Option<DefaultExpr>,
+    /// Whether the generated column is **virtual** (`GENERATED ALWAYS AS (expr) [VIRTUAL]` —
+    /// generated-columns.md §5): never stored (its row slot is always NULL), every reference resolves
+    /// to its expression. Meaningful only with `generated`. Persisted as column flag bit 0
+    /// `generated_virtual` (format_version 62).
+    pub generated_virtual: bool,
     /// The column's **effective** collation — `None` is `C` (byte / code-point order, the unchanged
     /// fast path), `Some(name)` a loaded non-`C` collation (spec/design/collation.md §1). Frozen at
     /// CREATE TABLE: an explicit `COLLATE "name"` clause, else the per-database default collation as

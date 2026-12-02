@@ -239,6 +239,7 @@ pub(crate) fn domain_value_table(d: &DomainType, default_collation: Option<&str>
             default_expr: None,
             identity: None,
             generated: None,
+            generated_virtual: false,
             collation,
             no_collation: false,
             collation_conflict: false,

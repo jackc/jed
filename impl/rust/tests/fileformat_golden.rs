@@ -1575,6 +1575,30 @@ fn generated_table_db() -> Session {
     db
 }
 
+/// Virtual generated columns (format v62, spec/design/generated-columns.md §9): column flags bit0
+/// `generated_virtual` with bit7 and bit3 on scalar, NOT NULL decimal(6,1), array and range entries,
+/// beside a stored one. Every row stores NULL in every virtual slot.
+fn generated_virtual_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, a i32, \
+         v i32 GENERATED ALWAYS AS (a * 2), \
+         d decimal(6,1) NOT NULL GENERATED ALWAYS AS (coalesce(a, 0) / 3.0) VIRTUAL, \
+         arr i32[] GENERATED ALWAYS AS (ARRAY[a, id]) VIRTUAL, \
+         r i32range GENERATED ALWAYS AS (i32range(a, a + 1)), \
+         s i32 GENERATED ALWAYS AS (a + 1) STORED)",
+    );
+    run(&mut db, "INSERT INTO t (id, a) VALUES (1, 10), (2, NULL)");
+    db
+}
+
 /// A table with a timestamp column — exercises the value codec's i64-instant branch (type
 /// code 8): a positive instant, a pre-1970 negative one, a BC-era one, the ±infinity sentinels,
 /// and a NULL. The literals parse to the same micros the golden stores. The PK stays i32 (a
@@ -2575,6 +2599,7 @@ fn write_matches_goldens() {
         ("default_table.jed", default_table_db),
         ("default_expr_table.jed", default_expr_table_db),
         ("generated_table.jed", generated_table_db),
+        ("generated_virtual_table.jed", generated_virtual_table_db),
         ("timestamp_table.jed", timestamp_table_db),
         ("timestamptz_table.jed", timestamptz_table_db),
         ("interval_table.jed", interval_table_db),

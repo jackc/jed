@@ -949,6 +949,18 @@ impl Engine {
                         )
                     })?;
                             self.trace_rel_column(right_rel, rl);
+                            // A USING / NATURAL join key that is a virtual generated column is a
+                            // narrowing (generated-columns.md §12).
+                            if is_virtual(left.column_at(li))
+                                || is_virtual(&right_rel.table.columns[rl])
+                            {
+                                return Err(EngineError::new(
+                                    SqlState::FeatureNotSupported,
+                                    format!(
+                                        "a USING or NATURAL join on virtual generated column \"{name}\" is not supported yet"
+                                    ),
+                                ));
+                            }
                             let ri = right_rel.offset + rl;
                             let (lq, rq) = (format!("\0l{n}"), format!("\0r{n}"));
                             pair_tables
@@ -1360,7 +1372,7 @@ impl Engine {
                         &mut column_types,
                         &mut column_derivs,
                         &mut column_typmods,
-                    ))
+                    )?)
                 } else {
                     None
                 })
@@ -1693,6 +1705,31 @@ impl Engine {
                                 }
                                 None => column_collation(&scope, r)?,
                             };
+                            // A virtual generated column sorts by its expansion, a materialized key
+                            // (generated-columns.md §5.1), under the grouping rule (§5.4).
+                            if is_virtual_at(&scope, idx) {
+                                let octx = if is_agg {
+                                    AggCtx::Collect {
+                                        group_keys: group_keys.clone(),
+                                        group_key_exprs: group_key_exprs.clone(),
+                                        specs: Vec::new(),
+                                        grouping_specs: Vec::new(),
+                                    }
+                                } else {
+                                    AggCtx::Forbidden
+                                };
+                                let name = scope.column_at(idx).name.clone();
+                                let node = collect_column(&scope, &octx, idx, &name)?.0;
+                                let k = order_exprs.len();
+                                order_exprs.push(node);
+                                order.push(SortKey {
+                                    col: ORDER_EXPR_BASE + k,
+                                    descending: key.descending,
+                                    nulls_first: key.nulls_first,
+                                    collation: coll,
+                                });
+                                return Ok(());
+                            }
                             let slot = if is_agg {
                                 group_keys
                                     .iter()
@@ -2604,7 +2641,8 @@ fn one_column_table(name: &str, column: Column) -> Table {
 
 /// Complete a `join_group` body: after its `*` columns append every slot the star omitted (a
 /// USING/NATURAL copy superseded by a merge), so each inner relation's columns are all present, and
-/// record where each inner label's columns landed. Every star output is a bare column.
+/// record where each inner label's columns landed. Every star output is a bare column, or a virtual
+/// generated column's expansion.
 fn join_group_outputs(
     scope: &Scope,
     projections: &mut Vec<RExpr>,
@@ -2612,13 +2650,24 @@ fn join_group_outputs(
     types: &mut Vec<ResolvedType>,
     derivs: &mut Vec<Deriv>,
     typmods: &mut Vec<Typmod>,
-) -> JoinGroupLayout {
+) -> Result<JoinGroupLayout> {
     // `pos[flat]` is the output position of the scope's flat column `flat`.
     let mut pos: Vec<usize> = vec![usize::MAX; scope.width()];
-    for (p, pr) in projections.iter().enumerate() {
-        if let RExpr::Column(idx) = pr {
-            pos[*idx] = p;
-        }
+    // The flat column behind each star output, in output order. A virtual generated column's output
+    // is its expansion, not a bare column (generated-columns.md §5.1), so the star order says which.
+    let mut flats: Vec<usize> = match &scope.star {
+        Some(star) => star.clone(),
+        None => scope
+            .rels
+            .iter()
+            .filter(|r| !r.qualifier_only)
+            .flat_map(|r| r.offset..r.offset + r.table.columns.len())
+            .filter(|i| !scope.hidden.contains(i))
+            .collect(),
+    };
+    debug_assert_eq!(flats.len(), projections.len());
+    for (p, &idx) in flats.iter().enumerate() {
+        pos[idx] = p;
     }
     let mut group = JoinGroupLayout {
         columns: Vec::new(),
@@ -2635,16 +2684,18 @@ fn join_group_outputs(
         pos[idx] = projections.len();
         group.hidden.push(projections.len());
         let c = scope.column_at(idx);
-        projections.push(RExpr::Column(idx));
+        flats.push(idx);
+        projections.push(if is_virtual(c) {
+            collect_column(scope, &AggCtx::Forbidden, idx, &c.name)?.0
+        } else {
+            RExpr::Column(idx)
+        });
         names.push(c.name.clone());
         types.push(resolved_type_of_col(&c.ty, scope.catalog));
         derivs.push(cat_column_deriv(c));
         typmods.push(Typmod::of_column(c));
     }
-    for pr in projections.iter() {
-        let RExpr::Column(idx) = pr else {
-            unreachable!("a join group's outputs are bare columns")
-        };
+    for idx in &flats {
         let c = scope.column_at(*idx);
         group.columns.push(Column {
             name: c.name.clone(),
@@ -2662,6 +2713,7 @@ fn join_group_outputs(
             collation_conflict: c.collation_conflict,
             domain: c.domain.clone(),
             generated: None,
+            generated_virtual: false,
         });
     }
     for r in &scope.rels {
@@ -2685,7 +2737,7 @@ fn join_group_outputs(
             rel: 0,
         });
     }
-    group
+    Ok(group)
 }
 
 /// The layout of a FROM item's derived body when it is an unaliased parenthesized join, else

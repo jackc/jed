@@ -753,6 +753,7 @@ pub(crate) fn jt_column(name: &str, ty: ScalarType, decimal: Option<DecimalTypmo
         collation_conflict: false,
         domain: None,
         generated: None,
+        generated_virtual: false,
     }
 }
 

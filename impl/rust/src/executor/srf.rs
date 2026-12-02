@@ -421,6 +421,7 @@ impl Engine {
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             });
         }
         let table = Box::new(Table {
@@ -509,6 +510,7 @@ impl Engine {
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             })
             .collect();
         let want = if jsonb {
@@ -1006,6 +1008,7 @@ impl Engine {
                 collation_conflict: false,
                 domain: None,
                 generated: None,
+                generated_virtual: false,
             });
         }
         let mismatch = "function return row and query-specified return row do not match";
@@ -1178,8 +1181,8 @@ impl Engine {
     /// `pk_ordinal` is the 1-based position in the PRIMARY KEY in KEY order (which may differ from
     /// declaration order — constraints.md §3), NULL for a non-member; `column_default` is the
     /// canonical DEFAULT text (`Column::default_text`); `identity_generation` is `ALWAYS` / `BY DEFAULT`
-    /// for an identity column, else NULL; `generation_expression` is a stored generated column's
-    /// canonical expression text, else NULL. The main database's views follow, in
+    /// for an identity column, else NULL; `generation_expression` is a generated column's
+    /// canonical expression text, else NULL, and `generation_kind` its `STORED` / `VIRTUAL`. The main database's views follow, in
     /// (view name, ordinal) order (introspection.md §5): a view column's `type` is the type its
     /// planned body produces, and it is nullable, keyless, and has no default. Cost mirrors
     /// jed_tables_rows.
@@ -1215,6 +1218,11 @@ impl Engine {
                     c.generated
                         .as_ref()
                         .map_or(Value::Null, |g| Value::Text(g.expr_text.clone())),
+                    match (&c.generated, c.generated_virtual) {
+                        (Some(_), true) => Value::Text("VIRTUAL".to_string()),
+                        (Some(_), false) => Value::Text("STORED".to_string()),
+                        (None, _) => Value::Null,
+                    },
                 ]);
             }
         }
@@ -1235,6 +1243,7 @@ impl Engine {
                         Value::Bool(false),
                         Value::Null,
                         default.map_or(Value::Null, |d| Value::Text(d.expr_text)),
+                        Value::Null,
                         Value::Null,
                         Value::Null,
                     ]);
