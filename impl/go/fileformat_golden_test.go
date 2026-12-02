@@ -2080,3 +2080,64 @@ func goldenComparableRows(rows []storedRow) [][]any {
 // goldenEnv is the environment every golden is built and read under: jed's pinned Unicode bundle (the
 // unicode-collated goldens) and tz bundle (the timezone-index golden).
 func goldenEnv() *Environment { return testEnv("unicode", "tz") }
+
+// moodEntry is the `mood` enum-type entry body in enum_table.jed (format.md *Enum-type entry*):
+// label_count u32 = 4, then each label (u8 length + UTF-8) with its sort key (u8 length + bytes), in
+// sort-key order — sad 80, meh 80 80, ok 81, happy 82.
+var moodEntry = []byte("\x00\x00\x00\x04\x03sad\x01\x80\x03meh\x02\x80\x80\x02ok\x01\x81\x05happy\x01\x82")
+
+// patchedEnumImage is enum_table.jed with patch applied to the bytes of its mood entry (offsets
+// relative to moodEntry) and the page checksum refreshed.
+func patchedEnumImage(t *testing.T, patch map[int]byte) []byte {
+	t.Helper()
+	image := fixture(t, "enum_table.jed")
+	at := bytes.Index(image, moodEntry)
+	if at < 0 {
+		t.Fatal("locate the mood enum entry")
+	}
+	for offset, b := range patch {
+		image[at+offset] = b
+	}
+	refreshGoldenPageCRC(image, at)
+	return image
+}
+
+// A corrupt enum-type entry is XX001 at load (format.md *Enum-type entry*): sort keys not strictly
+// ascending, a malformed sort key, a repeated label, and bytes after the last label.
+func TestEnumEntryCorruptionIsRejected(t *testing.T) {
+	cases := []struct {
+		what  string
+		patch map[int]byte
+	}{
+		{"unordered enum sort keys", map[int]byte{21: 0x7f}},               // ok 81 → 7f, below meh's 80 80
+		{"a malformed enum sort key", map[int]byte{29: 0x01}},              // happy 82 → 01: never a last byte
+		{"a repeated enum label", map[int]byte{11: 's', 12: 'a', 13: 'd'}}, // meh → sad
+		{"trailing enum entry bytes", map[int]byte{3: 3}},                  // label_count 4 → 3
+	}
+	for _, c := range cases {
+		_, err := loadEngine(patchedEnumImage(t, c.patch), NewEnvironment())
+		var ee *EngineError
+		if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
+		t.Logf("%s: %v", c.what, err)
+	}
+	// The unpatched fixture still loads, so each rejection is the patch's doing.
+	if _, err := loadEngine(patchedEnumImage(t, nil), NewEnvironment()); err != nil {
+		t.Fatalf("unpatched enum_table.jed: %v", err)
+	}
+}
+
+// A stored enum value whose sort key names no label of its type is XX001 when it is read
+// (format.md *Value codec*, enum): happy's key moves from 82 to 83, a well-formed key no stored
+// value has, so the rows that stored 82 now name nothing. The entry itself is valid, so the load
+// succeeds.
+func TestEnumValueWithUnknownSortKeyIsRejected(t *testing.T) {
+	loaded, err := loadEngine(patchedEnumImage(t, map[int]byte{29: 0x83}), NewEnvironment())
+	if err != nil {
+		t.Fatalf("a well-formed enum entry must load: %v", err)
+	}
+	if code := paramErrCode(t, loaded, "SELECT m, ms, note, d FROM t"); code != "XX001" {
+		t.Fatalf("stored enum value naming no label: want XX001, got %s", code)
+	}
+}

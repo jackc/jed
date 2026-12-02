@@ -1948,3 +1948,61 @@ test("corrupt image is rejected with XX001", () => {
     (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
   );
 });
+
+// The `mood` enum-type entry body in enum_table.jed (format.md *Enum-type entry*): label_count u32 =
+// 4, then each label (u8 length + UTF-8) with its sort key (u8 length + bytes), in sort-key order —
+// sad 80, meh 80 80, ok 81, happy 82.
+const MOOD_ENTRY = Uint8Array.from([
+  0, 0, 0, 4, 3, 0x73, 0x61, 0x64, 1, 0x80, 3, 0x6d, 0x65, 0x68, 2, 0x80, 0x80, 2, 0x6f, 0x6b, 1,
+  0x81, 5, 0x68, 0x61, 0x70, 0x70, 0x79, 1, 0x82,
+]);
+
+// enum_table.jed with `patch` applied to the bytes of its mood entry (offsets relative to
+// MOOD_ENTRY) and the page checksum refreshed.
+function patchedEnumImage(patch: [number, number][]): Uint8Array {
+  const image = fixture("enum_table.jed");
+  const at = findBytes(image, MOOD_ENTRY);
+  assert.ok(at >= 0, "locate the mood enum entry");
+  for (const [offset, byte] of patch) image[at + offset] = byte;
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// A corrupt enum-type entry is XX001 at load (format.md *Enum-type entry*): sort keys not strictly
+// ascending, a malformed sort key, a repeated label, and bytes after the last label.
+test("enum entry corruption is rejected", () => {
+  const cases: [string, [number, number][]][] = [
+    ["unordered enum sort keys", [[21, 0x7f]]], // ok 81 → 7f, below meh's 80 80
+    ["a malformed enum sort key", [[29, 0x01]]], // happy 82 → 01: never a last byte
+    [
+      "a repeated enum label",
+      [
+        [11, 0x73],
+        [12, 0x61],
+        [13, 0x64],
+      ],
+    ], // meh → sad
+    ["trailing enum entry bytes", [[3, 3]]], // label_count 4 → 3
+  ];
+  for (const [what, patch] of cases) {
+    assert.throws(
+      () => loadEngine(patchedEnumImage(patch), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  // The unpatched fixture still loads, so each rejection is the patch's doing.
+  loadEngine(patchedEnumImage([]), GOLDEN_ENV);
+});
+
+// A stored enum value whose sort key names no label of its type is XX001 when it is read
+// (format.md *Value codec*, enum): happy's key moves from 82 to 83, a well-formed key no stored
+// value has, so the rows that stored 82 now name nothing. The entry itself is valid, so the load
+// succeeds.
+test("enum value with unknown sort key is rejected", () => {
+  const db = loadEngine(patchedEnumImage([[29, 0x83]]), GOLDEN_ENV);
+  assert.throws(
+    () => rows(db, "SELECT m, ms, note, d FROM t"),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+  );
+});

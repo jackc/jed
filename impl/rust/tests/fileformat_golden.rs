@@ -2742,3 +2742,73 @@ fn round_trip_at_default_page_size() {
     // Re-serializing the loaded database yields identical bytes (determinism).
     assert_eq!(loaded.to_image(8192, 1).unwrap(), image);
 }
+
+/// The `mood` enum-type entry body in `enum_table.jed` (format.md *Enum-type entry*):
+/// `label_count u32 = 4`, then each label (`u8` length + UTF-8) with its sort key (`u8` length +
+/// bytes), in sort-key order — sad 80, meh 80 80, ok 81, happy 82.
+const MOOD_ENTRY: &[u8] =
+    b"\x00\x00\x00\x04\x03sad\x01\x80\x03meh\x02\x80\x80\x02ok\x01\x81\x05happy\x01\x82";
+
+/// `enum_table.jed` with `patch` applied to the bytes of its `mood` entry (offsets relative to
+/// `MOOD_ENTRY`) and the page checksum refreshed.
+fn patched_enum_image(patch: &[(usize, u8)]) -> Vec<u8> {
+    let mut image = fixture("enum_table.jed");
+    let at = image
+        .windows(MOOD_ENTRY.len())
+        .position(|bytes| bytes == MOOD_ENTRY)
+        .expect("locate the mood enum entry");
+    for &(offset, byte) in patch {
+        image[at + offset] = byte;
+    }
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    image
+}
+
+fn assert_enum_image_rejected(image: &[u8], what: &str) {
+    match Database::from_image(image, golden_env()) {
+        Ok(_) => panic!("{what} must be rejected"),
+        Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+    }
+}
+
+/// A corrupt enum-type entry is `XX001` at load (format.md *Enum-type entry*): sort keys not
+/// strictly ascending, a malformed sort key, a repeated label, and bytes after the last label.
+#[test]
+fn enum_entry_corruption_is_rejected() {
+    // ok's key 81 → 7f: below meh's 80 80, so the keys are no longer ascending.
+    assert_enum_image_rejected(
+        &patched_enum_image(&[(21, 0x7f)]),
+        "unordered enum sort keys",
+    );
+    // happy's key 82 → 01: a sort key never ends in 0x01 (enum.md §3).
+    assert_enum_image_rejected(
+        &patched_enum_image(&[(29, 0x01)]),
+        "a malformed enum sort key",
+    );
+    // meh → sad: two equal labels.
+    assert_enum_image_rejected(
+        &patched_enum_image(&[(11, b's'), (12, b'a'), (13, b'd')]),
+        "a repeated enum label",
+    );
+    // label_count 4 → 3: happy's bytes trail the last counted label.
+    assert_enum_image_rejected(&patched_enum_image(&[(3, 3)]), "trailing enum entry bytes");
+    // The unpatched fixture still loads, so each rejection is the patch's doing.
+    assert!(Database::from_image(&patched_enum_image(&[]), golden_env()).is_ok());
+}
+
+/// A stored enum value whose sort key names no label of its type is `XX001` when it is read
+/// (format.md *Value codec*, enum): happy's key moves from 82 to 83, a well-formed key no stored
+/// value has, so the rows that stored 82 now name nothing.
+#[test]
+fn enum_value_with_unknown_sort_key_is_rejected() {
+    let image = patched_enum_image(&[(29, 0x83)]);
+    // The entry itself is valid, so the load succeeds; only reading a stored value fails.
+    let mut db = Database::from_image(&image, golden_env())
+        .unwrap_or_else(|e| panic!("a well-formed enum entry must load: {}", e.message))
+        .session(SessionOptions::default());
+    let error = db
+        .query_outcome("SELECT m, ms, note, d FROM t", &[])
+        .expect_err("a stored enum value naming no label must be rejected");
+    assert_eq!(error.code(), "XX001", "{}", error.message);
+}
