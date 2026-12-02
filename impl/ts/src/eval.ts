@@ -70,6 +70,7 @@ import {
   adjustTimestampTypmod,
   castArrayTypmod,
   bpcharCastToLen,
+  coerceForStore,
   floatInputOutOfRange,
   floatUnderflow,
 } from "./store.ts";
@@ -727,6 +728,11 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
     // plan. A domain cast is one operator_eval; the plan charges only its checks.
     case "domainCoerce":
       return evalUnaryOperand(e, e.operand, row, env, m, applyDomainCoerce);
+    // A virtual generated column's assignment coercion (generated-columns.md §5.2): one
+    // operator_eval, then the stored-value conversion.
+    case "assignCoerce":
+      m.charge(COSTS.operatorEval);
+      return evalUnaryOperand(e, e.operand, row, env, m, applyAssignCoerce);
     case "neg":
       return evalNegNode(e, row, env, m);
     case "not": {
@@ -1070,6 +1076,20 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
     return growthResult(m, [e.operand], out);
   }
   return out;
+}
+
+function applyAssignCoerce(e: Of<"assignCoerce">, v: Value, env: EvalEnv, _m: Meter): Value {
+  if (v.kind === "null") return v;
+  return coerceForStore(
+    v,
+    e.colType,
+    e.typmod.decimal,
+    e.typmod.varcharLen,
+    e.typmod.temporal,
+    false,
+    e.column,
+    env.exec.inputZone(),
+  );
 }
 
 function applyDomainCoerce(e: Of<"domainCoerce">, v: Value, env: EvalEnv, m: Meter): Value {

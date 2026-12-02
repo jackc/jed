@@ -571,8 +571,8 @@ export type ColumnDef = {
   // + NOT NULL) plus the persisted ALWAYS/BY DEFAULT distinction. null = a non-identity column.
   identity: IdentitySpec | null;
   // An optional `GENERATED ALWAYS AS ( expr ) [STORED | VIRTUAL]` clause
-  // (spec/design/generated-columns.md §1): a stored generated column. The kind gate (only STORED is
-  // implemented) and the expression's admission run at execution. Absent/null = not generated.
+  // (spec/design/generated-columns.md §1): a stored or virtual generated column. The expression's
+  // admission runs at execution. Absent/null = not generated.
   generated?: GeneratedDef | null;
   // An optional `COLLATE "name"` column modifier (spec/design/collation.md §1) — a quoted,
   // case-sensitive collation name. Text-only (else 42804); the name must be loaded or "C" (else
@@ -583,12 +583,12 @@ export type ColumnDef = {
 
 // GeneratedDef is a column's `GENERATED ALWAYS AS ( expr ) …` clause
 // (spec/design/generated-columns.md §1): the parsed expression, its re-rendered token text (the
-// persisted form, as a CHECK persists), and which storage keyword followed — STORED, VIRTUAL, or
-// neither ("unspecified", PostgreSQL 18's VIRTUAL default; 0A000 unless STORED).
+// persisted form, as a CHECK persists), and its kind — STORED, or VIRTUAL (written, or neither
+// keyword: PostgreSQL 18's default).
 export type GeneratedDef = {
   expr: Expr;
   text: string;
-  kind: "stored" | "virtual" | "unspecified";
+  kind: "stored" | "virtual";
 };
 
 // Assignment is one `SET <column> = <value>` clause; value is a general expression
@@ -1061,8 +1061,9 @@ export type AlterColumnAction = {
     // generated column into an ordinary column that keeps its values (55000 on a non-generated
     // column unless IF EXISTS).
     | { kind: "dropExpression"; ifExists: boolean }
-    // `SET EXPRESSION AS ( expr )` (spec/design/generated-columns.md §4.3) — 0A000 this slice.
-    | { kind: "setExpression" };
+    // `SET EXPRESSION AS ( expr )` (spec/design/generated-columns.md §6.3): the new generation
+    // expression and its re-rendered token text (the persisted form).
+    | { kind: "setExpression"; expr: Expr; text: string };
 };
 
 // Insert is an INSERT ... [(col, ..)] whose rows come from DEFAULT VALUES, a VALUES list (each

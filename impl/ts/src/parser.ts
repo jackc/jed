@@ -1840,7 +1840,8 @@ class Parser {
           const expr = this.parseExpr();
           const text = renderTokens(this.tokens.slice(start, this.pos));
           this.expect("rparen");
-          let gkind: GeneratedDef["kind"] = "unspecified";
+          // Neither keyword is VIRTUAL, PostgreSQL 18's default (generated-columns.md §1).
+          let gkind: GeneratedDef["kind"] = "virtual";
           const skw = this.peekKeyword();
           if (skw === "stored") {
             this.advance();
@@ -2927,13 +2928,15 @@ class Parser {
             this.expectKeyword("type");
             edit = { column, action: this.parseAlterColumnType() };
           } else if (this.peekKeyword() === "expression") {
-            // `SET EXPRESSION AS ( expr )` (generated-columns.md §4.3).
+            // `SET EXPRESSION AS ( expr )` (generated-columns.md §6.3).
             this.advance();
             this.expectKeyword("as");
             this.expect("lparen");
-            this.parseExpr();
+            const start = this.pos;
+            const expr = this.parseExpr();
+            const text = renderTokens(this.tokens.slice(start, this.pos));
             this.expect("rparen");
-            edit = { column, action: { kind: "setExpression" } };
+            edit = { column, action: { kind: "setExpression", expr, text } };
           } else {
             this.expectKeyword("not");
             this.expectKeyword("null");

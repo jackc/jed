@@ -1,20 +1,30 @@
-// Stored generated columns (spec/design/generated-columns.md): the statement-independent pieces —
-// the kind gate, the structural pre-walk of a generation expression (§2 step 1), the recompute set
-// an UPDATE derives from its SET targets (§3.2), the 428C9 / FK-action errors, and the dependency
-// lookups ALTER TABLE needs (§4.4). Admission, resolution and per-row computation live on the
-// executor (they need its scopes and evaluator).
+// Generated columns (spec/design/generated-columns.md): the statement-independent pieces — the
+// structural pre-walk of a generation expression (§2.3 step 1), the recompute set an UPDATE derives
+// from its SET targets (§3.2), the 428C9 / FK-action errors, the dependency lookups ALTER TABLE
+// needs (§6.6), and a virtual column's read-side expansion (§5). Admission and per-row computation
+// live on the executor (they need its scopes and evaluator).
 
 import type { Expr, GeneratedDef } from "./ast.ts";
 import type { Column, DefaultExpr, FkAction, Table } from "./catalog.ts";
 import { type EngineError, engineError, generatedAlwaysInsert } from "./errors.ts";
-import { astSubscriptExprs, checkReferencedColumns, isAggregateName } from "./executor.ts";
-
-// requireStored is the 0A000 for a generation clause that is not STORED (§1).
-export function requireStored(def: GeneratedDef): void {
-  if (def.kind !== "stored") {
-    throw engineError("feature_not_supported", "virtual generated columns are not supported");
-  }
-}
+import {
+  type AggCtx,
+  ParamTypes,
+  type RExpr,
+  type Resolved,
+  type ResolvedType,
+  Scope,
+  type ScopeRel,
+  astSubscriptExprs,
+  checkReferencedColumns,
+  groupingErrorColumn,
+  isAggregateName,
+  resolvedTypeEqual,
+  resolvedTypeOfCol,
+} from "./executor.ts";
+import { resolveContainerAssignTy } from "./kernels.ts";
+import { resolve, typmodEqual, typmodOfColumn, TYPMOD_NONE } from "./resolve.ts";
+import { unparsableGeneratedError } from "./unparsed.ts";
 
 // generatedExprOf is the catalog form of a parsed generation clause (its expression and persisted
 // text).
@@ -156,9 +166,10 @@ function isSetReturningName(name: string): boolean {
   }
 }
 
-// generatedRecomputeSet reports which generated columns an UPDATE recomputes (§3.2): exactly those
-// whose expression references one of the assigned columns (assigned[i] marks column i a SET
-// target). null when the table has no generated column the statement touches.
+// generatedRecomputeSet reports which generated columns an UPDATE recomputes (§3.2): exactly the
+// stored ones whose expression references one of the assigned columns, plus every virtual NOT NULL
+// column (checked, never stored). assigned[i] marks column i a SET target. null when the table has no
+// generated column the statement touches.
 export function generatedRecomputeSet(
   table: Table,
   assigned: readonly boolean[],
@@ -167,6 +178,15 @@ export function generatedRecomputeSet(
   let any = false;
   table.columns.forEach((col, i) => {
     if (!col.generated) return;
+    // A virtual NOT NULL column is checked on every updated row (§3.2); a virtual column is otherwise
+    // never computed by a write.
+    if (isVirtual(col)) {
+      if (col.notNull) {
+        need[i] = true;
+        any = true;
+      }
+      return;
+    }
     if (checkReferencedColumns(col.generated.expr, table.columns).some((r) => assigned[r])) {
       need[i] = true;
       any = true;
@@ -243,4 +263,234 @@ export function generatedDependents(table: Table, ci: number): string[] {
     }
   });
   return out;
+}
+
+// ============================================================================
+// Virtual generated columns (generated-columns.md §2, §5).
+// ============================================================================
+
+// isVirtual reports whether col is a virtual generated column.
+export function isVirtual(col: Column): boolean {
+  return !!col.generated && col.generatedVirtual === true;
+}
+
+// isVirtualAt reports whether flat column idx of scope is a virtual generated column — a reference
+// to it resolves to its expansion (§5.1), never to its (always-NULL) slot.
+export function isVirtualAt(scope: Scope, idx: number): boolean {
+  return isVirtual(scope.columnAt(idx));
+}
+
+// rawGeneratedTable is table with every generated column marked stored: the scope a generation
+// expression is admitted and computed against resolves a reference to a generated column as the
+// column itself, never as an expansion (§2.3 step 2), so a reference is caught by the 42P17 rule
+// instead of expanding (or recursing, for a self-reference).
+export function rawGeneratedTable(table: Table): Table {
+  if (!table.columns.some(isVirtual)) return table;
+  return {
+    ...table,
+    columns: table.columns.map((c) => (isVirtual(c) ? { ...c, generatedVirtual: false } : c)),
+  };
+}
+
+// nullPropagating reports whether a generation expression is NULL whenever every column it reads is
+// NULL, by a conservative syntactic rule (§5.3).
+export function nullPropagating(e: Expr): boolean {
+  switch (e.kind) {
+    case "column":
+    case "qualifiedColumn":
+      return true;
+    case "cast":
+      return nullPropagating(e.inner);
+    case "unary":
+      return e.op === "neg" && nullPropagating(e.operand);
+    case "binary":
+      switch (e.op) {
+        case "add":
+        case "sub":
+        case "mul":
+        case "div":
+        case "mod":
+        case "eq":
+        case "ne":
+        case "lt":
+        case "gt":
+        case "le":
+        case "ge":
+          return nullPropagating(e.lhs) || nullPropagating(e.rhs);
+        default:
+          return false;
+      }
+    default:
+      return false;
+  }
+}
+
+// virtualNullExtensionError is the 0A000 for a virtual column read on a NULL-extendable relation
+// that the expansion cannot guard (§5.3).
+function virtualNullExtensionError(column: string): EngineError {
+  return engineError(
+    "feature_not_supported",
+    `cannot read virtual generated column "${column}" of a relation an outer join may NULL-extend`,
+  ).hinted("Declare a NOT NULL column on the table, or read the column below the join.");
+}
+
+// relAt is the relation of scope whose flat range holds idx (the first, as Scope.columnAt).
+export function relAt(scope: Scope, idx: number): ScopeRel {
+  for (const r of scope.rels) {
+    if (idx >= r.offset && idx < r.offset + r.table.columns.length) return r;
+  }
+  throw new Error("a resolved flat column index is always in range");
+}
+
+// groupKeyNames is the flat index a GROUP BY key's canonical AST names when it is a bare or
+// qualified column of this scope, else -1 — so `GROUP BY t.b` and a select-list `b` name one key
+// (§5.4).
+export function groupKeyNames(scope: Scope, e: Expr): number {
+  try {
+    let r: Resolved;
+    if (e.kind === "column") r = scope.resolveBare(e.name);
+    else if (e.kind === "qualifiedColumn") r = scope.resolveQualified(e.qualifier, e.name);
+    else return -1;
+    return r.level === 0 && r.layer === undefined ? r.index : -1;
+  } catch {
+    return -1;
+  }
+}
+
+// resolveVirtualColumn resolves a reference to the virtual generated column at flat idx of the
+// scope `level` hops out (§5): its generation expression over the same relation instance, coerced to
+// the column's type and typmod (§5.2), guarded on a NULL-extendable relation (§5.3), under the
+// grouping rule (§5.4).
+export function resolveVirtualColumn(
+  scope: Scope,
+  ag: AggCtx,
+  level: number,
+  idx: number,
+  name: string,
+): { node: RExpr; type: ResolvedType } {
+  const anc = scope.ancestor(level);
+  const rel = relAt(anc, idx);
+  const col = rel.table.columns[idx - rel.offset]!;
+  const ge = col.generated!;
+  if (ge.unparsed) throw unparsableGeneratedError(rel.table.name, col.name);
+  const colRT = resolvedTypeOfCol(col.type, scope.catalog);
+  // The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the column
+  // is groupable only through its table's primary key.
+  let sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+  if (level === 0 && ag.collecting) {
+    const gkes = ag.groupKeyExprs ?? [];
+    for (let p = 0; p < gkes.length; p++) {
+      const gk = gkes[p] ?? null;
+      if (gk !== null && groupKeyNames(scope, gk.canon) === idx) {
+        return { node: { kind: "column", index: p }, type: gk.ty };
+      }
+    }
+    const pkGrouped =
+      rel.table.pk.length > 0 &&
+      rel.cte === undefined &&
+      rel.table.pk.every((o) => ag.groupKeys.includes(rel.offset + o));
+    if (!pkGrouped) throw groupingErrorColumn(name);
+    sub = {
+      collecting: true,
+      groupKeys: [...ag.groupKeys],
+      groupKeyExprs: [...gkes],
+      specs: [],
+      groupingSpecs: [],
+    };
+  }
+  // The body: the relation alone, at its own offset, under its catalog names.
+  const body = new Scope(
+    [
+      {
+        label: rel.table.name,
+        table: rel.table,
+        offset: rel.offset,
+        ...(rel.db !== undefined ? { db: rel.db } : {}),
+      },
+    ],
+    scope.catalog,
+    anc.parent,
+    true,
+    anc.ctes,
+  );
+  body.groupKeys = anc.groupKeys === null ? null : [...anc.groupKeys];
+  const typmod = typmodOfColumn(col);
+  const resolveOne = (s: Scope, e: Expr, a: AggCtx): { node: RExpr; type: ResolvedType } => {
+    const pt = new ParamTypes();
+    if (col.type.kind === "scalar") return resolve(s, e, col.type.scalar, a, pt);
+    return { node: resolveContainerAssignTy(s, col.type, col.name, e, a, pt), type: colRT };
+  };
+  let guard: Expr | null = null;
+  if (rel.nullable === true && !nullPropagating(ge.expr)) {
+    const c = rel.table.columns.find((c) => c.notNull && !isVirtual(c));
+    if (c === undefined) throw virtualNullExtensionError(col.name);
+    guard = { kind: "column", name: c.name };
+  }
+  let at = body;
+  for (let i = 0; i < level; i++) at = new Scope([], scope.catalog, at, true);
+  const r = resolveOne(at, ge.expr, sub);
+  const test = guard === null ? null : resolve(at, guard, null, sub, new ParamTypes()).node;
+  let node: RExpr = r.node;
+  if (!resolvedTypeEqual(r.type, colRT) || !typmodEqual(typmod, TYPMOD_NONE)) {
+    node = {
+      kind: "assignCoerce",
+      operand: node,
+      colType: scope.catalog.colTypeOf(col.type),
+      typmod,
+      column: col.name,
+    };
+  }
+  if (test !== null) {
+    node = {
+      kind: "case",
+      arms: [
+        { cond: { kind: "isNull", operand: test, negated: false }, result: { kind: "constNull" } },
+      ],
+      els: node,
+      coerceDecimal: false,
+    };
+  }
+  return { node, type: colRT };
+}
+
+// virtualColumnAst is a qualified reference to the column at flat idx (its relation's label and the
+// column's name), for a key a `*` ordinal names (§5.4).
+export function virtualColumnAst(scope: Scope, idx: number): Expr {
+  const rel = relAt(scope, idx);
+  return {
+    kind: "qualifiedColumn",
+    qualifier: rel.label,
+    name: rel.table.columns[idx - rel.offset]!.name,
+  };
+}
+
+// UDT_DETAIL is PostgreSQL's detail for a virtual column's user-defined type (§2.1).
+export const UDT_DETAIL =
+  "Virtual generated columns that make use of user-defined types are not yet supported.";
+
+// virtualUseError is the 0A000 for persisting a value derived from a virtual generated column
+// (§2.2): what is `primary keys`, `unique constraints`, `indexes`, or `foreign key constraints`.
+export function virtualUseError(what: string): EngineError {
+  return engineError(
+    "feature_not_supported",
+    `${what} on virtual generated columns are not supported`,
+  );
+}
+
+// readsVirtual reports whether e reads a virtual generated column of columns.
+export function readsVirtual(e: Expr, columns: Column[]): boolean {
+  return checkReferencedColumns(e, columns).some((i) => isVirtual(columns[i]!));
+}
+
+// virtualAlterError is a 0A000 refusing an ALTER COLUMN form on a virtual generated column, with
+// PostgreSQL's detail (§6.2, §6.3).
+export function virtualAlterError(message: string, column: string, table: string): EngineError {
+  return engineError("feature_not_supported", message).withDetail(
+    `Column "${column}" of relation "${table}" is a virtual generated column.`,
+  );
+}
+
+// generatedExprChildren is exprChildren for the executor's virtual-column walks.
+export function generatedExprChildren(e: Expr): Expr[] {
+  return exprChildren(e);
 }

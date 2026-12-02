@@ -236,7 +236,11 @@ function wholeRowRecord(
   }));
   let presence: Resolved | null = null;
   if (nullable) {
-    const j = slots.findIndex((_slot, k) => table.columns[k]!.notNull);
+    // A virtual generated column's slot is always NULL (generated-columns.md §5), so it is no test.
+    const j = slots.findIndex((_slot, k) => {
+      const c = table.columns[k]!;
+      return c.notNull && !(c.generated && c.generatedVirtual === true);
+    });
     if (j < 0) {
       throw engineError(
         "feature_not_supported",
@@ -445,6 +449,8 @@ export class Scope {
           table: t,
           offset: explicit.offset,
           qualifierOnly: true,
+          // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
+          nullable: true,
           ...layer,
         });
       }
@@ -459,6 +465,8 @@ export class Scope {
           table: t,
           offset: pseudo.offset,
           qualifierOnly: true,
+          // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
+          nullable: true,
           ...layer,
         });
       }
@@ -3469,6 +3477,8 @@ export function renderRExpr(e: RExpr): string {
       return `cast(${renderRExpr(e.operand)} as ${canonicalName(e.target)})`;
     case "arrayCast":
       return `array_cast(${renderRExpr(e.operand)})`;
+    case "assignCoerce":
+      return `assign(${renderRExpr(e.operand)} as ${e.column})`;
     case "domainCoerce":
       return e.label !== null
         ? `cast(${renderRExpr(e.operand)} as ${e.label})`

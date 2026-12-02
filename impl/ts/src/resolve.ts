@@ -47,6 +47,7 @@ import {
   undefinedColumn,
   valueToRExpr,
 } from "./executor.ts";
+import { isVirtualAt, resolveVirtualColumn } from "./generated.ts";
 import type {
   BinaryOp,
   Expr,
@@ -529,6 +530,10 @@ export function outerColumnRef(
   type: ResolvedType,
   name: string,
 ): { node: RExpr; type: ResolvedType } {
+  // A virtual generated column reads as its expansion (generated-columns.md §5).
+  if (isVirtualAt(scope.ancestor(level), idx)) {
+    return resolveVirtualColumn(scope, ag, level, idx, name);
+  }
   let slot = idx;
   const keys = scope.ancestor(level).groupKeys;
   if (keys !== null) {

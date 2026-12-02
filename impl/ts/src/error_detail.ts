@@ -163,14 +163,23 @@ export function* indexDetailByNameSteps(
 }
 
 // failingRowDetail — 23514 / 23502: `Failing row contains (…).` — every column of the candidate row.
+// columns is the relation's catalog columns when known: a virtual generated column shows as
+// `virtual`, as in PostgreSQL (generated-columns.md §5).
 export function* failingRowDetailSteps(
   session: SessionState,
   relation: string,
   row: Row,
+  columns?: readonly Column[],
 ): Steps<string | undefined> {
   if (!detailVisible(session, relation)) return undefined;
   const values = yield* detailValuesSteps(session, row);
-  return values === undefined ? undefined : "Failing row contains (" + values.join(", ") + ").";
+  if (values === undefined) return undefined;
+  if (columns !== undefined && columns.length === values.length) {
+    columns.forEach((c, i) => {
+      if (c.generated && c.generatedVirtual === true) values[i] = "virtual";
+    });
+  }
+  return "Failing row contains (" + values.join(", ") + ").";
 }
 
 // fkChildDetail — 23503 child side: `Key (p)=(99) is not present in table "t".` — degraded to the
@@ -242,8 +251,9 @@ export function failingRowDetail(
   session: SessionState,
   relation: string,
   row: Row,
+  columns?: readonly Column[],
 ): string | undefined {
-  return runSync(failingRowDetailSteps(session, relation, row));
+  return runSync(failingRowDetailSteps(session, relation, row, columns));
 }
 
 export function fkParentDetail(

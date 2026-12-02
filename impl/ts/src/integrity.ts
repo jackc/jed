@@ -1346,6 +1346,8 @@ class Checker {
     yield* this.tableRows(table, null, (key, row): undefined => {
       for (let c = 0; c < table.columns.length; c++) {
         const col = table.columns[c]!;
+        // A virtual generated column's slot is never read (generated-columns.md §9).
+        if (col.generated && col.generatedVirtual === true) continue;
         const v = row[c]!;
         if (v.kind === "null") {
           if (col.notNull || col.primaryKey || pk.has(c))

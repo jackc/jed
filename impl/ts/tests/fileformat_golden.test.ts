@@ -1003,6 +1003,25 @@ function generatedTableDB(): Engine {
   return db;
 }
 
+// generatedVirtualTableDB exercises virtual generated columns (format v62,
+// spec/design/generated-columns.md §9): column flags bit0 generated_virtual with bit7 and bit3 on
+// scalar, NOT NULL decimal(6,1), array and range entries, beside a stored one. Every row stores NULL
+// in every virtual slot.
+function generatedVirtualTableDB(): Engine {
+  const db = goldenDb();
+  run(
+    db,
+    "CREATE TABLE t (id i32 PRIMARY KEY, a i32, " +
+      "v i32 GENERATED ALWAYS AS (a * 2), " +
+      "d decimal(6,1) NOT NULL GENERATED ALWAYS AS (coalesce(a, 0) / 3.0) VIRTUAL, " +
+      "arr i32[] GENERATED ALWAYS AS (ARRAY[a, id]) VIRTUAL, " +
+      "r i32range GENERATED ALWAYS AS (i32range(a, a + 1)), " +
+      "s i32 GENERATED ALWAYS AS (a + 1) STORED)",
+  );
+  run(db, "INSERT INTO t (id, a) VALUES (1, 10), (2, NULL)");
+  return db;
+}
+
 // timestampTableDB exercises the value codec's i64-instant branch (type code 8): a positive
 // instant, a pre-1970 negative one, a BC-era one, the ±infinity sentinels, and a NULL. The
 // literals parse to the same micros the golden stores. The PK stays i32.
@@ -1531,6 +1550,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "default_table.jed", build: defaultTableDB },
     { name: "default_expr_table.jed", build: defaultExprTableDB },
     { name: "generated_table.jed", build: generatedTableDB },
+    { name: "generated_virtual_table.jed", build: generatedVirtualTableDB },
     { name: "timestamp_table.jed", build: timestampTableDB },
     { name: "date_table.jed", build: dateTableDB },
     { name: "timestamptz_table.jed", build: timestamptzTableDB },
@@ -1631,6 +1651,7 @@ test("read goldens reproduces rows", () => {
     { name: "default_table.jed", build: defaultTableDB, table: "t" },
     { name: "default_expr_table.jed", build: defaultExprTableDB, table: "t" },
     { name: "generated_table.jed", build: generatedTableDB, table: "t" },
+    { name: "generated_virtual_table.jed", build: generatedVirtualTableDB, table: "t" },
     { name: "timestamp_table.jed", build: timestampTableDB, table: "t" },
     { name: "date_table.jed", build: dateTableDB, table: "t" },
     { name: "timestamptz_table.jed", build: timestamptzTableDB, table: "t" },

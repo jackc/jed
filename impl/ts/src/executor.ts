@@ -206,9 +206,19 @@ import {
   generatedReaderOf,
   generatedRecomputeSet,
   generatedUpdateError,
+  isVirtual,
+  isVirtualAt,
+  rawGeneratedTable,
+  readsVirtual,
+  resolveVirtualColumn,
+  virtualAlterError,
+  virtualColumnAst,
+  virtualUseError,
+  groupKeyNames,
+  generatedExprChildren,
+  UDT_DETAIL,
   insertTargetedError,
   rejectGeneratedStructure,
-  requireStored,
 } from "./generated.ts";
 import type { ManifestEntry } from "./commit_manifest.ts";
 import {
@@ -4634,6 +4644,9 @@ export class Engine {
     collectStmtPrivs(stmt, req);
     // The functions a read view's body calls need the reader's EXECUTE (views.md §9).
     this.collectViewFunctionPrivs(req);
+    // The functions a read or written table's virtual generated columns call need the statement's
+    // EXECUTE, as for a view body (generated-columns.md §5.6).
+    this.collectVirtualFunctionPrivs(req);
     // The catalog expressions a write evaluates — applied column defaults and the target's CHECK
     // constraints — carry no expression tree in the statement. Preflight walks them explicitly,
     // before execution resolves/evaluates them, so a revoked function cannot be invoked through them
@@ -5128,6 +5141,10 @@ export class Engine {
         columns.push(column);
       }
     }
+    // A virtual generated column has no stored values to collect (generated-columns.md §8).
+    const analyzed = columns.filter((c) => !isVirtual(table.columns[c]!));
+    columns.length = 0;
+    columns.push(...analyzed);
     const store = this.lkpStoreScoped(analyze.db, analyze.name);
     const collations = this.columnCollationsScoped(analyze.db, table.name, table.columns);
     const meter = this.session.newMeter();
@@ -5209,6 +5226,7 @@ export class Engine {
       case "arrayCast":
       case "compositeCast":
       case "domainCoerce":
+      case "assignCoerce":
       case "neg":
       case "not":
       case "isNull":
@@ -8032,9 +8050,9 @@ export class Engine {
       let def_default: Value | null = null;
       let def_defaultExpr: DefaultExpr | null = null;
       let identityKind: IdentityKind | null = null;
-      // A stored generated column (generated-columns.md §1): only STORED (0A000), never with a
-      // synthesized serial default (42601, like an explicit DEFAULT). Its expression is admitted once
-      // every column exists (below), so a later column is in scope.
+      // A generated column (generated-columns.md §1) never has a synthesized serial default (42601,
+      // like an explicit DEFAULT); a virtual one's type is checked here (§2.1). Its expression is
+      // admitted once every column exists (below), so a later column is in scope.
       if (def.generated) {
         if (serialKind !== undefined) {
           throw engineError(
@@ -8042,7 +8060,9 @@ export class Engine {
             `both default and generation expression specified for column ${def.name} of table ${ct.name}`,
           );
         }
-        requireStored(def.generated);
+        if (def.generated.kind === "virtual") {
+          this.checkVirtualColumnType(def.name, colType, erased !== null ? erased.domain : null);
+        }
       }
       // A serial pseudo-type OR a GENERATED … AS IDENTITY constraint both desugar to an
       // auto-numbered column: an OWNED sequence + a synthesized DEFAULT nextval(...) + NOT NULL
@@ -8204,6 +8224,7 @@ export class Engine {
         defaultExpr: def_defaultExpr,
         identity: identityKind,
         ...(def.generated ? { generated: generatedExprOf(def.generated) } : {}),
+        ...(def.generated?.kind === "virtual" ? { generatedVirtual: true } : {}),
         collation,
         ...(erased !== null ? { domain: erased.domain } : {}),
       });
@@ -8367,6 +8388,12 @@ export class Engine {
     checks.sort(compareName);
     table.checks = checks;
 
+    // Keys on a virtual generated column (generated-columns.md §2.2): after the generation
+    // expressions and CHECKs, as PostgreSQL builds a table's indexes after them.
+    if (table.pk.some((c) => isVirtual(table.columns[c]!))) throw virtualUseError("primary keys");
+    if (runiques.some((u) => u.cols.some((c) => isVirtual(table.columns[c]!)))) {
+      throw virtualUseError("unique constraints");
+    }
     // UNIQUE fold + naming (constraints.md §5.2/§5.3, PG-probed). Fold first: a
     // constraint whose member list equals the primary key's (same order) creates
     // nothing; identical lists fold into the first occurrence, the surviving name being
@@ -8535,6 +8562,9 @@ export class Engine {
       const onDelete = fkAction(fk.onDelete, "DELETE");
       const onUpdate = fkAction(fk.onUpdate, "UPDATE");
       checkFkGeneratedActions(table, local, onDelete, onUpdate);
+      if (local.some((c) => isVirtual(table.columns[c]!))) {
+        throw virtualUseError("foreign key constraints");
+      }
       // 7. The referenced columns must be the parent's PK or a UNIQUE set (§6.2).
       const refSet = sortedUnique(refs);
       const matchesUnique =
@@ -8593,6 +8623,12 @@ export class Engine {
     // that enforces it. The probe + 23P01 live in INSERT/UPDATE.
     for (const exc of ct.excludes) {
       const { method, columns: indices, elements } = this.resolveExclusionDefinition(table, exc);
+      if (
+        indices.some((c) => isVirtual(table.columns[c]!)) ||
+        (exc.predicate !== undefined && readsVirtual(exc.predicate.expr, table.columns))
+      ) {
+        throw virtualUseError("unique constraints");
+      }
       // The partial form's predicate (gist.md §7.1), validated as a partial index's.
       const hostDeps: HostFuncDep[] = [];
       const timezoneDeps: TimeZoneDeps = { dynamic: false, zones: [] };
@@ -9349,8 +9385,16 @@ export class Engine {
       this.enforceColumnDomain(col, row[i]!, rng, meter);
     }
     if (hasGenerated) {
-      yield* this.computeGeneratedSteps(table.columns, colTypes, defaultExprs, row, rng, meter, table.name);
-      nullCol = generatedNullCol(table.columns, defaultExprs, row, nullCol);
+      nullCol = yield* this.computeGeneratedSteps(
+        table.columns,
+        colTypes,
+        defaultExprs,
+        row,
+        rng,
+        meter,
+        table.name,
+        nullCol,
+      );
     }
     if (nullCol >= 0)
       throw yield* this.notNullRowViolationSteps(table.name, table.columns[nullCol]!.name, row);
@@ -9366,7 +9410,7 @@ export class Engine {
     const col = table.columns[ci]!;
     const ge = col.generated!;
     rejectGeneratedStructure(ge.expr);
-    const scope = Scope.single(this, table);
+    const scope = Scope.single(this, rawGeneratedTable(table));
     const pt = new ParamTypes();
     pt.indexContext = true;
     const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
@@ -9390,6 +9434,23 @@ export class Engine {
     if (pt.nonimmutable) {
       throw engineError("invalid_object_definition", "generation expression is not immutable");
     }
+    // A virtual column may use no user-defined function or type (§2.3 step 5).
+    if (isVirtual(col)) {
+      if (rexprCallsHost(node)) {
+        throw engineError(
+          "feature_not_supported",
+          "generation expression uses user-defined function",
+        ).withDetail(
+          "Virtual generated columns that make use of user-defined functions are not yet supported.",
+        );
+      }
+      if (this.exprUsesUserType(ge.expr, table.columns)) {
+        throw engineError(
+          "feature_not_supported",
+          "generation expression uses user-defined type",
+        ).withDetail(UDT_DETAIL);
+      }
+    }
     if (rexprCallsHost(node)) {
       throw engineError(
         "feature_not_supported",
@@ -9409,6 +9470,83 @@ export class Engine {
     }
   }
 
+  // checkVirtualColumnType is a virtual generated column's type check (generated-columns.md §2.1,
+  // PostgreSQL's CheckAttributeType with its virtual flag): a domain is 0A000; a composite recurses
+  // into its fields (by field name), an array into its element, a range into its subtype; then a
+  // composite or enum is 0A000.
+  private checkVirtualColumnType(
+    name: string,
+    ty: Type,
+    domain: DomainUse | null | undefined,
+  ): void {
+    if (domain !== null && domain !== undefined) {
+      throw engineError(
+        "feature_not_supported",
+        `virtual generated column "${name}" cannot have a domain type`,
+      );
+    }
+    if (ty.kind === "composite") {
+      const ct = this.compositeType(ty.name);
+      if (ct !== undefined) {
+        for (const f of ct.fields) this.checkVirtualColumnType(f.name, f.type, f.domain);
+      }
+    } else if (ty.kind === "array" || ty.kind === "range") {
+      this.checkVirtualColumnType(name, ty.elem, null);
+    }
+    if (ty.kind === "composite" || ty.kind === "enum") {
+      throw engineError(
+        "feature_not_supported",
+        `virtual generated column "${name}" cannot have a user-defined type`,
+      ).withDetail(UDT_DETAIL);
+    }
+  }
+
+  // exprUsesUserType reports whether a virtual generation expression reaches a user-defined type
+  // (generated-columns.md §2.3 step 5): a reference to a column of one (or of a domain), or a cast
+  // or typed literal to one.
+  private exprUsesUserType(e: Expr, columns: Column[]): boolean {
+    let hit = false;
+    if (e.kind === "column" || e.kind === "qualifiedColumn") {
+      const c = columns.find((c) => c.name === e.name);
+      hit = c !== undefined && ((c.domain ?? null) !== null || typeHasUserType(c.type));
+    } else if (e.kind === "cast" || e.kind === "typedLiteral") {
+      const base = e.typeName.replace(/(\[\])+$/, "");
+      const snap = this.readSnap();
+      hit = snap.userType(base) !== null || snap.domain(base) !== undefined;
+    }
+    return hit || generatedExprChildren(e).some((c) => this.exprUsesUserType(c, columns));
+  }
+
+  // checkGeneratedRetype checks ALTER COLUMN … TYPE of a generated column (generated-columns.md
+  // §6.4): its expression must coerce to target's type by the assignment rule, else 42804,
+  // PostgreSQL's message.
+  private checkGeneratedRetype(table: Table, ci: number, target: Column): void {
+    const ge = target.generated!;
+    if (ge.unparsed) throw unparsableGeneratedError(table.name, target.name);
+    const raw = rawGeneratedTable(table);
+    const columns = raw.columns.slice();
+    columns[ci] = { ...target, generatedVirtual: false };
+    const scope = Scope.single(this, { ...raw, columns });
+    const pt = new ParamTypes();
+    pt.indexContext = true;
+    const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+    const err = (): EngineError =>
+      assignmentError(
+        `generation expression for column ${target.name} cannot be cast automatically to type ${typeCanonicalName(target.type)}`,
+      ).noHint();
+    if (target.type.kind === "scalar") {
+      const r = resolve(scope, ge.expr, target.type.scalar, forbidden, pt);
+      if (!assignableTo(r.type, target.type.scalar)) throw err();
+      return;
+    }
+    try {
+      resolveContainerAssignTy(scope, target.type, target.name, ge.expr, forbidden, pt);
+    } catch (e) {
+      if (e instanceof EngineError && e.state === "datatype_mismatch") throw err();
+      throw e;
+    }
+  }
+
   // resolveGeneratedExprs resolves the generation expressions a write statement computes, one slot
   // per column (null for an ordinary column, or a generated one need leaves out). Each resolves
   // against the table's own columns, as admitted. An unparsable stored expression is XX003
@@ -9418,11 +9556,12 @@ export class Engine {
     need: readonly boolean[] | null,
     ptypes: ParamTypes,
   ): (RExpr | null)[] {
-    const scope = Scope.single(this, table);
+    const scope = Scope.single(this, rawGeneratedTable(table));
     return table.columns.map((col, i) => {
       const ge = col.generated;
       if (!ge) return null;
-      if (need !== null && !need[i]) return null;
+      // A write computes a virtual column only to check its NOT NULL (§3.1 step 3).
+      if ((need !== null && !need[i]) || (isVirtual(col) && !col.notNull)) return null;
       if (ge.unparsed) throw unparsableGeneratedError(table.name, col.name);
       const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
       if (col.type.kind === "scalar") {
@@ -9432,11 +9571,14 @@ export class Engine {
     });
   }
 
-  // computeGeneratedSteps computes each generated column's resolved expression (generated[i], read
-  // only where column i is generated — a caller may pass the INSERT default slots) over row in
-  // column order, coercing each result to its column's type and typmod (generated-columns.md §3.1
-  // step 2). row holds the built base row; a generated slot is overwritten. NOT NULL is the
-  // caller's (it runs over the complete row afterwards), so a NULL result is stored as is here.
+  // computeGeneratedSteps computes each stored generated column's resolved expression
+  // (generated[i], read only where column i is generated — a caller may pass the INSERT default
+  // slots) over row in column order, coercing each result to its column's type and typmod
+  // (generated-columns.md §3.1 step 2). row holds the built base row; a stored generated slot is
+  // overwritten, a virtual one stays NULL. Then the generated columns' NOT NULL (§3.1 step 3), in
+  // column order, before the first base-column violation nullCol already holds (-1 = none): a
+  // stored column's computed value, a virtual column's expression evaluated over the row (an error
+  // propagates). Returns nullCol with the first such NULL folded in.
   private *computeGeneratedSteps(
     columns: Column[],
     colTypes: ColType[],
@@ -9445,8 +9587,9 @@ export class Engine {
     rng: StmtRng,
     meter: Meter,
     relation: string,
-  ): Steps<void> {
-    if (!columns.some((c, i) => c.generated && (generated[i] ?? null) !== null)) return;
+    nullCol: number,
+  ): Steps<number> {
+    if (!columns.some((c, i) => c.generated && (generated[i] ?? null) !== null)) return nullCol;
     meter.guard();
     const env: EvalEnv = {
       params: [],
@@ -9461,7 +9604,7 @@ export class Engine {
     for (let i = 0; i < columns.length; i++) {
       const col = columns[i]!;
       const rx = generated[i] ?? null;
-      if (rx === null || !col.generated) continue;
+      if (rx === null || !col.generated || isVirtual(col)) continue;
       const v = yield* evalExprSteps(rx, row, env, meter);
       if (v.kind === "null") {
         row[i] = v;
@@ -9484,6 +9627,39 @@ export class Engine {
       // A generated column of a domain type checks its computed value (domain.md §4).
       this.enforceColumnDomain(col, row[i]!, rng, meter);
     }
+    for (let i = 0; i < columns.length; i++) {
+      const col = columns[i]!;
+      if (nullCol >= 0 && nullCol <= i) break;
+      const rx = generated[i] ?? null;
+      if (rx === null || !col.generated || !col.notNull) continue;
+      let isNull: boolean;
+      if (isVirtual(col)) {
+        const v = yield* evalExprSteps(rx, row, env, meter);
+        if (v.kind === "null") {
+          isNull = true;
+        } else {
+          try {
+            coerceForStore(
+              v,
+              colTypes[i]!,
+              col.decimal,
+              col.varcharLen,
+              col.temporal,
+              false,
+              col.name,
+              this.inputZone(),
+            );
+          } catch (e) {
+            throw assignmentHint(stampTable(e, relation));
+          }
+          isNull = false;
+        }
+      } else {
+        isNull = row[i]!.kind === "null";
+      }
+      if (isNull) return i;
+    }
+    return nullCol;
   }
 
   // buildInsertRowAt is buildInsertRow for VALUES row r of a multi-row batch: a slot error it records
@@ -9542,7 +9718,15 @@ export class Engine {
   ): Steps<EngineError> {
     return notNullViolation(column)
       .withTable(relation)
-      .withDetail(yield* failingRowDetailSteps(this.session, relation, row));
+      .withDetail(
+        yield* failingRowDetailSteps(this.session, relation, row, this.detailColumns(relation)),
+      );
+  }
+
+  // detailColumns is the catalog columns of the relation a failing-row detail names (the bare
+  // temp-first walk), so the detail can render a virtual generated column as `virtual`.
+  detailColumns(relation: string): Column[] | undefined {
+    return this.lkpTableScoped(undefined, relation)?.columns;
   }
 
   // executeDropTable runs a DROP TABLE [IF EXISTS] a [, …] [CASCADE | RESTRICT]: remove each named
@@ -9849,8 +10033,15 @@ export class Engine {
     type RowStep =
       | { kind: "add"; column: Column; colType: ColType; defaultExpr: RExpr | null }
       | { kind: "drop"; column: number }
-      | { kind: "setType"; column: number; value: RExpr };
+      | { kind: "setType"; column: number; value: RExpr }
+      // A stored generated column's new expression over the row (SET EXPRESSION,
+      // generated-columns.md §6.3), coerced like a computed value (§3.1 step 2).
+      | { kind: "recompute"; column: number; col: Column; colType: ColType; value: RExpr };
     const rowSteps: RowStep[] = [];
+    // The end-state ordinals of virtual generated columns whose NOT NULL this statement must verify
+    // by evaluating them over every row (generated-columns.md §4.1): added, given a new expression or
+    // type, or newly NOT NULL. Ordinals are fixed up as columns drop.
+    let virtualNNChecks: number[] = [];
     let typeChanged = false;
     let prepCost = 0n;
     const cascadeUniqueCols: number[][] = [];
@@ -10000,31 +10191,29 @@ export class Engine {
               attachmentScope,
             );
             table.columns.push(col);
+            // generated-columns.md §2.2.
+            if (col.primaryKey && isVirtual(col)) throw virtualUseError("primary keys");
             if (col.primaryKey) table.pk = [table.columns.length - 1];
             columnSources.push({ kind: "added", column: col });
             typeChangedColumns.push(false);
             if (col.generated) {
               // A generated ADD COLUMN backfills each row from its expression over the row as the
-              // earlier actions left it (generated-columns.md §4.1). A column added by this
-              // statement is not yet a stored column of that row: 0A000.
+              // earlier actions left it — an earlier ADD COLUMN's value included
+              // (generated-columns.md §6.1). A virtual column's slot is NULL.
               const ci = table.columns.length - 1;
-              if (
-                checkReferencedColumns(col.generated.expr, table.columns).some(
-                  (r) => r !== ci && columnSources[r]!.kind === "added",
-                )
-              ) {
-                throw engineError(
-                  "feature_not_supported",
-                  "a generation expression over a column added by the same ALTER TABLE is not supported yet",
-                );
-              }
               this.admitGeneratedExpr(table, ci);
-              const need = table.columns.map((_, i) => i === ci);
+              let defaultExpr: RExpr | null = null;
+              if (isVirtual(col)) {
+                virtualNNChecks.push(ci);
+              } else {
+                const need = table.columns.map((_, i) => i === ci);
+                defaultExpr = this.resolveGeneratedExprs(table, need, new ParamTypes())[ci]!;
+              }
               rowSteps.push({
                 kind: "add",
                 column: col,
                 colType: snap.resolveColType(col.type),
-                defaultExpr: this.resolveGeneratedExprs(table, need, new ParamTypes())[ci]!,
+                defaultExpr,
               });
             } else {
               rowSteps.push({
@@ -10212,6 +10401,9 @@ export class Engine {
             table.columns.splice(ci, 1);
             columnSources.splice(ci, 1);
             typeChangedColumns.splice(ci, 1);
+            virtualNNChecks = virtualNNChecks
+              .filter((c) => c !== ci)
+              .map((c) => (c > ci ? c - 1 : c));
             rowSteps.push({ kind: "drop", column: ci });
             table.pk = table.pk.map((column) => (column > ci ? column - 1 : column));
             table.indexes = table.indexes.map((index) => ({
@@ -10288,6 +10480,8 @@ export class Engine {
                 );
               pk.push(ci);
             }
+            // generated-columns.md §2.2.
+            if (pk.some((c) => isVirtual(table.columns[c]!))) throw virtualUseError("primary keys");
             table.columns = table.columns.map((column, ci) =>
               pk.includes(ci) ? { ...column, primaryKey: true, notNull: true } : column,
             );
@@ -10391,6 +10585,10 @@ export class Engine {
                     "feature_not_supported",
                     `a ${typeCanonicalName(ty)} unique constraint member is not supported yet`,
                   );
+              }
+              // generated-columns.md §2.2.
+              if (cols.some((c) => isVirtual(table.columns[c]!))) {
+                throw virtualUseError("unique constraints");
               }
               let name: string;
               if (d.name !== null) {
@@ -10506,6 +10704,10 @@ export class Engine {
                 fkAction(d.onDelete, "DELETE"),
                 fkAction(d.onUpdate, "UPDATE"),
               );
+              // generated-columns.md §2.2, after the action rule (PG's order).
+              if (local.some((c) => isVirtual(table.columns[c]!))) {
+                throw virtualUseError("foreign key constraints");
+              }
               for (let p = 0; p < local.length; p++) {
                 const li = local[p]!,
                   ri = refs[p]!;
@@ -10529,6 +10731,13 @@ export class Engine {
             } else {
               const d = c.def;
               const { method, columns: cols, elements } = this.resolveExclusionDefinition(table, d);
+              // generated-columns.md §2.2.
+              if (
+                cols.some((c) => isVirtual(table.columns[c]!)) ||
+                (d.predicate !== undefined && readsVirtual(d.predicate.expr, table.columns))
+              ) {
+                throw virtualUseError("unique constraints");
+              }
               // The partial form's predicate (gist.md §7.1), validated as a partial index's,
               // against the working table.
               const hostDeps: HostFuncDep[] = [];
@@ -10642,19 +10851,28 @@ export class Engine {
             (edit.action.kind === "setDefault" || edit.action.kind === "dropDefault") &&
             col.generated
           ) {
-            // generated-columns.md §4.3: the expression is not a default.
-            throw engineError(
+            // generated-columns.md §6.5: the expression is not a default. DROP DEFAULT on a virtual
+            // column has no hint (DROP EXPRESSION is 0A000).
+            const err = engineError(
               "syntax_error",
               `column ${col.name} of relation ${table.name} is a generated column`,
-            ).hinted(
-              edit.action.kind === "setDefault"
-                ? "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."
-                : "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.",
             );
+            if (edit.action.kind === "setDefault")
+              throw err.hinted("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.");
+            if (isVirtual(col)) throw err.noHint();
+            throw err.hinted("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.");
           }
           switch (edit.action.kind) {
             case "dropExpression": {
-              // generated-columns.md §4.2: the column keeps its stored values.
+              // generated-columns.md §6.2: a stored column keeps its stored values; a virtual one
+              // has none to keep (0A000, IF EXISTS or not).
+              if (isVirtual(col)) {
+                throw virtualAlterError(
+                  "ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+                  col.name,
+                  table.name,
+                );
+              }
               if (!col.generated) {
                 if (edit.action.ifExists) break;
                 throw engineError(
@@ -10666,11 +10884,63 @@ export class Engine {
               table.columns[ci] = plain;
               break;
             }
-            case "setExpression":
-              throw engineError(
-                "feature_not_supported",
-                "ALTER COLUMN ... SET EXPRESSION is not supported yet",
-              );
+            case "setExpression": {
+              // generated-columns.md §6.3.
+              if (!col.generated) {
+                throw engineError(
+                  "object_not_in_prerequisite_state",
+                  `column ${col.name} of relation ${table.name} is not a generated column`,
+                );
+              }
+              const virtualCol = isVirtual(col);
+              if (virtualCol && table.checks.length > 0) {
+                throw virtualAlterError(
+                  "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+                  col.name,
+                  table.name,
+                );
+              }
+              table.columns[ci] = {
+                ...col,
+                generated: { exprText: edit.action.text, expr: edit.action.expr },
+              };
+              this.admitGeneratedExpr(table, ci);
+              if (virtualCol) {
+                virtualNNChecks.push(ci);
+                break;
+              }
+              // A foreign key referencing the column would need its children re-checked against the
+              // new values: a narrowing (§12).
+              const exprSource = columnSources[ci]!;
+              if (exprSource.kind === "original") {
+                const old = exprSource.column;
+                const referenced = [...snap.tables].some(([, child]) =>
+                  child.fks.some(
+                    (fk) => fk.refTable === original.name && fk.refColumns.includes(old),
+                  ),
+                );
+                if (referenced) {
+                  throw engineError(
+                    "feature_not_supported",
+                    `SET EXPRESSION on column ${col.name} that a foreign key references is not supported yet`,
+                  );
+                }
+              }
+              const need = table.columns.map((_, i) => i === ci);
+              const value = this.resolveGeneratedExprs(table, need, new ParamTypes())[ci]!;
+              rowSteps.push({
+                kind: "recompute",
+                column: ci,
+                col: table.columns[ci]!,
+                colType: snap.resolveColType(table.columns[ci]!.type),
+                value,
+              });
+              for (const check of table.checks) addedConstraints.add(check.name);
+              for (const index of table.indexes) addedConstraints.add(index.name);
+              for (const fk of table.fks) addedConstraints.add(fk.name);
+              for (const exclusion of table.exclusions) addedConstraints.add(exclusion.name);
+              break;
+            }
             case "setDefault":
               if (col.identity !== null)
                 throw engineError("syntax_error", "identity column cannot have a default");
@@ -10787,20 +11057,14 @@ export class Engine {
               table.columns[ci] = { ...col, notNull: false };
               break;
             case "setType": {
-              // generated-columns.md §4.3/§4.4: a generated column's own type is 0A000 this slice
-              // (42611 with USING, PostgreSQL's rule), and a column a generated column reads cannot
-              // change type (0A000).
-              if (col.generated) {
-                if (edit.action.using !== null)
-                  throw engineError(
-                    "invalid_column_definition",
-                    "cannot specify USING when altering type of generated column",
-                  ).withDetail(`Column "${col.name}" is a generated column.`);
+              // generated-columns.md §6.4/§6.6: a generated column's own type takes no USING
+              // (42611, PostgreSQL's rule), and a column a generated column reads cannot change type
+              // (0A000).
+              if (col.generated && edit.action.using !== null)
                 throw engineError(
-                  "feature_not_supported",
-                  "altering the type of a generated column is not supported yet",
-                );
-              }
+                  "invalid_column_definition",
+                  "cannot specify USING when altering type of generated column",
+                ).withDetail(`Column "${col.name}" is a generated column.`);
               const genReader = generatedReaderOf(table, ci);
               if (genReader >= 0)
                 throw engineError(
@@ -10841,6 +11105,26 @@ export class Engine {
                   "invalid_parameter_value",
                   "identity column type must be smallint, integer, or bigint",
                 );
+              // A virtual generated column keeps a NULL slot: its new type passes the virtual rule,
+              // its expression coerces to it, and its reads see the new type (generated-columns.md
+              // §6.4).
+              if (isVirtual(oldColumn)) {
+                this.checkVirtualColumnType(oldColumn.name, target.type, target.domain);
+                target = {
+                  ...target,
+                  generated: oldColumn.generated!,
+                  generatedVirtual: true,
+                  notNull: oldColumn.notNull,
+                };
+                this.checkGeneratedRetype(table, ci, target);
+                table.columns[ci] = target;
+                typeChangedColumns[ci] = true;
+                virtualNNChecks.push(ci);
+                // The slot stays NULL, but the leaves re-encode under the new type.
+                rowSteps.push({ kind: "setType", column: ci, value: { kind: "constNull" } });
+                for (const check of table.checks) addedConstraints.add(check.name);
+                break;
+              }
               const source: Expr = edit.action.using ?? { kind: "column", name: col.name };
               const cast: Expr = {
                 kind: "cast",
@@ -10859,6 +11143,12 @@ export class Engine {
                 throw typeError(
                   `USING expression is not of type ${typeCanonicalName(target.type)}`,
                 );
+              // A stored generated column converts its stored values like any column and keeps its
+              // expression, which must coerce to the new type (generated-columns.md §6.4).
+              if (oldColumn.generated) {
+                target = { ...target, generated: oldColumn.generated };
+                this.checkGeneratedRetype(table, ci, target);
+              }
               target = {
                 ...target,
                 primaryKey: oldColumn.primaryKey,
@@ -11035,7 +11325,7 @@ export class Engine {
       columnSources.length !== original.columns.length ||
       columnSources.some((source, i) => source.kind !== "original" || source.column !== i);
     const clearStatistics = rowSteps.some(
-      (step) => step.kind === "drop" || step.kind === "setType",
+      (step) => step.kind === "drop" || step.kind === "setType" || step.kind === "recompute",
     );
     const pkRekeyed =
       table.pk.length !== original.pk.length ||
@@ -11079,8 +11369,14 @@ export class Engine {
         const row = [...(yield* store.resolveAllSteps(entry.row))];
         for (const step of rowSteps) {
           if (step.kind === "add") {
+            // A virtual generated column's slot is NULL (generated-columns.md §6.1); its NOT NULL
+            // is verified after the rewrite.
+            if (isVirtual(step.column)) {
+              row.push(nullValue());
+              continue;
+            }
             // A generated column's defaultExpr is its expression over the row as built so far
-            // (generated-columns.md §4.1).
+            // (generated-columns.md §6.1).
             const value =
               step.column.generated && step.defaultExpr !== null
                 ? yield* evalExprSteps(step.defaultExpr, row, env, meter)
@@ -11099,10 +11395,30 @@ export class Engine {
             this.enforceColumnDomain(step.column, stored, rng, meter);
             row.push(stored);
           } else if (step.kind === "drop") row.splice(step.column, 1);
-          else row[step.column] = yield* evalExprSteps(step.value, row, env, meter);
+          else if (step.kind === "recompute") {
+            let v = yield* evalExprSteps(step.value, row, env, meter);
+            if (v.kind !== "null") {
+              try {
+                v = coerceForStore(
+                  v,
+                  step.colType,
+                  step.col.decimal,
+                  step.col.varcharLen,
+                  step.col.temporal,
+                  false,
+                  step.col.name,
+                  this.inputZone(),
+                );
+              } catch (e) {
+                throw assignmentHint(stampTable(e, table.name));
+              }
+            }
+            this.enforceColumnDomain(step.col, v, rng, meter);
+            row[step.column] = v;
+          } else row[step.column] = yield* evalExprSteps(step.value, row, env, meter);
         }
         row.forEach((value, i) => {
-          if (table.columns[i]!.notNull && value.kind === "null")
+          if (table.columns[i]!.notNull && !isVirtual(table.columns[i]!) && value.kind === "null")
             throw notNullViolation(table.columns[i]!.name);
         });
         const key = pkRekeyed
@@ -11142,6 +11458,11 @@ export class Engine {
         !original.columns[source.column]!.notNull &&
         table.columns[i]!.notNull
       ) {
+        // A virtual column's NOT NULL reads its expression (generated-columns.md §4.1).
+        if (isVirtual(table.columns[i]!)) {
+          if (!virtualNNChecks.includes(i)) virtualNNChecks.push(i);
+          continue;
+        }
         mask[source.column] = true;
         notNullNames[source.column] = table.columns[i]!.name;
       }
@@ -11156,6 +11477,47 @@ export class Engine {
         const row = store.resolveInlineColumns(entry.row);
         for (let i = 0; i < mask.length; i++)
           if (mask[i] && row[i]!.kind === "null") throw notNullViolation(notNullNames[i]!);
+      }
+    }
+    // Virtual generated columns' NOT NULL (generated-columns.md §4.1): evaluated over every row for
+    // a column this statement added, re-expressed, retyped or made NOT NULL, and for every virtual
+    // NOT NULL column when the table is rewritten (PostgreSQL's phase-3 scan).
+    if (tableRewriteNeeded) {
+      table.columns.forEach((c, i) => {
+        if (isVirtual(c) && c.notNull && !virtualNNChecks.includes(i)) virtualNNChecks.push(i);
+      });
+    }
+    virtualNNChecks = virtualNNChecks
+      .filter((i) => table.columns[i]!.notNull && isVirtual(table.columns[i]!))
+      .sort((a, b) => a - b);
+    if (virtualNNChecks.length > 0) {
+      const scope = Scope.single(this, table);
+      const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
+      const nodes = virtualNNChecks.map((i) => ({
+        i,
+        node: collectColumn(scope, forbidden, i, table.columns[i]!.name).node,
+      }));
+      const store = this.lkpStoreScoped(at.db, original.name);
+      let rows: readonly Entry[];
+      if (rewriteRows !== null) {
+        rows = rewriteRows;
+      } else {
+        const scan = yield* store.scanWithUnitsSteps(table.columns.map(() => true));
+        meter.charge(
+          COSTS.pageRead * BigInt(scan.pages) + COSTS.valueDecompress * BigInt(scan.slabs),
+        );
+        rows = scan.entries;
+      }
+      const env = this.maintenanceEnv(new StmtRng());
+      for (const entry of rows) {
+        meter.guard();
+        if (rewriteRows === null) meter.charge(COSTS.storageRowRead);
+        const row = store.resolveInlineColumns(entry.row);
+        for (const { i, node } of nodes) {
+          if ((yield* evalExprSteps(node, row, env, meter)).kind === "null") {
+            throw notNullViolation(table.columns[i]!.name);
+          }
+        }
       }
     }
     const constraintEntries = new Map<string, IndexEntry[]>();
@@ -11657,6 +12019,7 @@ export class Engine {
       defaultExpr: null,
       identity: null,
       ...(def.generated ? { generated: generatedExprOf(def.generated) } : {}),
+      ...(def.generated?.kind === "virtual" ? { generatedVirtual: true } : {}),
       collation,
       ...(erased !== null ? { domain: erased.domain } : {}),
     };
@@ -11666,7 +12029,8 @@ export class Engine {
           "syntax_error",
           `both default and generation expression specified for column ${def.name} of table ${table.name}`,
         );
-      requireStored(def.generated);
+      if (def.generated.kind === "virtual")
+        this.checkVirtualColumnType(col.name, col.type, col.domain);
     }
     if (def.primaryKey) {
       if (table.pk.length > 0)
@@ -12218,6 +12582,15 @@ export class Engine {
         );
       }
       predicate = this.resolveIndexPredicate(table, ci.predicate, hostDeps, timezoneDeps);
+    }
+    // No index reads a virtual generated column (generated-columns.md §2.2): its key columns, then
+    // its expressions and predicate, as PostgreSQL's DefineIndex checks them.
+    if (
+      ciKeys.some((k) => k.kind === "column" && isVirtual(table.columns[k.column]!)) ||
+      ciKeys.some((k) => k.kind === "expr" && readsVirtual(k.expr, table.columns)) ||
+      (predicate !== undefined && readsVirtual(predicate.expr, table.columns))
+    ) {
+      throw virtualUseError("indexes");
     }
     // relationTaken checks the namespace of the target scope: an attachment's OWN snapshot for an
     // attached table (each attached database is an independent namespace, §3), else the temp-aware
@@ -16729,7 +17102,7 @@ export class Engine {
       // Recompute generated columns reading a SET target, before NOT NULL
       // (generated-columns.md §3.2).
       if (upGenerated.length > 0) {
-        yield* this.computeGeneratedSteps(
+        nullCol = yield* this.computeGeneratedSteps(
           table.columns,
           colTypes,
           upGenerated,
@@ -16737,8 +17110,8 @@ export class Engine {
           rng,
           meter,
           relation,
+          nullCol,
         );
-        nullCol = generatedNullCol(table.columns, upGenerated, newRow, nullCol);
       }
       if (nullCol >= 0)
         throw yield* this.notNullRowViolationSteps(relation, table.columns[nullCol]!.name, newRow);
@@ -18276,7 +18649,7 @@ export class Engine {
       // Recompute the generated columns over the assigned row, before NOT NULL
       // (generated-columns.md §3.1 step 2); a NULL into NOT NULL joins the row-wide check.
       if (generated.length > 0) {
-        yield* this.computeGeneratedSteps(
+        nullCol = yield* this.computeGeneratedSteps(
           table.columns,
           store.columnTypes(),
           generated,
@@ -18284,8 +18657,8 @@ export class Engine {
           env.rng,
           meter,
           table.name,
+          nullCol,
         );
-        nullCol = generatedNullCol(table.columns, generated, newRow, nullCol);
       }
       if (nullCol >= 0)
         throw yield* this.notNullRowViolationSteps(table.name, table.columns[nullCol]!.name, newRow);
@@ -19226,7 +19599,7 @@ export class Engine {
       // Recompute generated columns reading a SET target, before NOT NULL
       // (generated-columns.md §3.2).
       if (action.generated.length > 0) {
-        yield* self.computeGeneratedSteps(
+        nullCol = yield* self.computeGeneratedSteps(
           table.columns,
           colTypes,
           action.generated,
@@ -19234,8 +19607,8 @@ export class Engine {
           stmtRng,
           meter,
           relation,
+          nullCol,
         );
-        nullCol = generatedNullCol(table.columns, action.generated, newRow, nullCol);
       }
       if (nullCol >= 0)
         throw yield* self.notNullRowViolationSteps(relation, table.columns[nullCol]!.name, newRow);
@@ -22039,6 +22412,38 @@ export class Engine {
     req.tables.push(...tables);
   }
 
+  // collectVirtualFunctionPrivs adds the functions called by the virtual generated columns of every
+  // table a statement reads or writes — directly, or inside a view body it reads (transitively) —
+  // to its privilege requirements (generated-columns.md §5.6): a reference evaluates the
+  // expression, so EXECUTE is the statement's, as for a view body. Every virtual column of such a
+  // table counts, referenced or not, which keeps the check static.
+  private collectVirtualFunctionPrivs(req: PrivReq): void {
+    const relations: { db: string | undefined; name: string }[] = [...req.relations];
+    for (const t of req.tables) {
+      if (t.priv === "insert" || t.priv === "update" || t.priv === "delete") {
+        relations.push({ db: undefined, name: t.name });
+      }
+    }
+    const throughViews: { db: string | undefined; name: string }[] = [];
+    this.walkReadViews([...relations], (_view, body) => {
+      throughViews.push(...body.relations);
+      return false;
+    });
+    relations.push(...throughViews);
+    const locals = new Set<string>();
+    const seen = new Set<string>();
+    for (const ref of relations) {
+      const table = this.lkpTableScoped(ref.db, ref.name);
+      if (table === undefined || seen.has(table.name)) continue;
+      seen.add(table.name);
+      for (const c of table.columns) {
+        if (isVirtual(c) && !c.generated!.unparsed) {
+          collectExprPrivs(c.generated!.expr, req, locals);
+        }
+      }
+    }
+  }
+
   // invokerReadPrivs is the SELECT privileges a read of the relations `pending` needs inside
   // security_invoker views (views.md §16.2): each such view's body reads its relations as the reader,
   // as a derived table would, and a security_invoker view it reads in turn is checked the same way. A
@@ -23928,6 +24333,29 @@ export class Engine {
           } else {
             collation = columnCollation(scope, r);
           }
+          // A virtual generated column sorts by its expansion, a materialized key
+          // (generated-columns.md §5.1), under the grouping rule (§5.4).
+          if (isVirtualAt(scope, idx)) {
+            const vctx: AggCtx = isAgg
+              ? {
+                  collecting: true,
+                  groupKeys: [...groupKeys],
+                  groupKeyExprs: [...groupKeyExprs],
+                  specs: [],
+                  groupingSpecs: [],
+                }
+              : { collecting: false, groupKeys: [], specs: [] };
+            const node = collectColumn(scope, vctx, idx, scope.columnAt(idx).name).node;
+            const k = orderExprs.length;
+            orderExprs.push(node);
+            order.push({
+              idx: ORDER_EXPR_BASE + k,
+              descending: key.descending,
+              nullsFirst: key.nullsFirst,
+              collation,
+            });
+            continue;
+          }
           let slot = idx;
           if (isAgg) {
             slot = groupKeys.indexOf(idx);
@@ -24244,6 +24672,14 @@ export class Engine {
             );
           }
           this.traceRelColumn(rightRel, rl);
+          // A USING / NATURAL join key that is a virtual generated column is a narrowing
+          // (generated-columns.md §12).
+          if (isVirtual(left.columnAt(li)) || isVirtual(rightRel.table.columns[rl]!)) {
+            throw engineError(
+              "feature_not_supported",
+              `a USING or NATURAL join on virtual generated column "${name}" is not supported yet`,
+            );
+          }
           const ri = rightRel.offset + rl;
           const lq = "\u0000l" + n;
           const rq = "\u0000r" + n;
@@ -25391,9 +25827,10 @@ export class Engine {
   // is the 1-based position in the PRIMARY KEY in KEY order (which may differ from declaration
   // order — constraints.md §3), NULL for a non-member; column_default is the canonical DEFAULT
   // text (columnDefaultText); identity_generation is ALWAYS / BY DEFAULT for an identity column, else
-  // NULL. The main database's views follow, in (view name, ordinal) order
-  // (introspection.md §5): a view column's type is the type its planned body produces, and it is
-  // nullable, keyless, and has no default. Cost mirrors jedTablesRows.
+  // NULL; generation_expression is a generated column's canonical expression text and
+  // generation_kind its STORED / VIRTUAL, else NULL. The main database's views follow, in (view
+  // name, ordinal) order (introspection.md §5): a view column's type is the type its planned body
+  // produces, and it is nullable, keyless, and has no default. Cost mirrors jedTablesRows.
   private jedColumnsRows(srf: SrfPlan, meter: Meter): Row[] {
     const snap = this.snapForScope(srf.introspectScope!);
     if (snap === undefined) {
@@ -25423,6 +25860,7 @@ export class Engine {
               ? textValue("BY DEFAULT")
               : nullValue(),
           c.generated ? textValue(c.generated.exprText) : nullValue(),
+          c.generated ? textValue(c.generatedVirtual === true ? "VIRTUAL" : "STORED") : nullValue(),
         ]);
       }
     }
@@ -25443,6 +25881,7 @@ export class Engine {
             boolValue(false),
             nullValue(),
             d === null ? nullValue() : textValue(d.exprText),
+            nullValue(),
             nullValue(),
             nullValue(),
           ]);
@@ -31695,6 +32134,7 @@ export class Engine {
       case "arrayCast":
       case "compositeCast":
       case "domainCoerce":
+      case "assignCoerce":
       case "neg":
       case "not":
       case "isNull":
@@ -34932,6 +35372,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -35055,6 +35496,7 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -36708,6 +37150,7 @@ export function rexprIsConstant(e: RExpr): boolean {
       );
     // A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
     case "domainCoerce":
+    case "assignCoerce":
       return false;
     case "cast":
     case "arrayCast":
@@ -40138,6 +40581,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -40580,7 +41024,8 @@ function onClauseUnseen(
 
 // joinGroupOutputs completes a joinGroup body: after its `*` columns it appends every slot the star
 // omitted (a USING/NATURAL copy superseded by a merge), so each inner relation's columns are all
-// present, and records where each inner label's columns landed. Every star output is a bare column.
+// present, and records where each inner label's columns landed. Every star output is a bare column,
+// or a virtual generated column's expansion.
 function joinGroupOutputs(
   s: Scope,
   projections: RExpr[],
@@ -40589,25 +41034,46 @@ function joinGroupOutputs(
   derivs: Deriv[],
   typmods: Typmod[],
 ): JoinGroupLayout {
+  // The flat column behind each star output, in output order. A virtual generated column's output
+  // is its expansion, not a bare column (generated-columns.md §5.1), so the star order says which.
+  const flats: number[] = [];
+  if (s.star !== null) {
+    flats.push(...s.star);
+  } else {
+    for (const r of s.rels) {
+      if (r.qualifierOnly) continue;
+      const shown = r.table.columns.length - starHiddenCount(r, s.ctes);
+      for (let i = 0; i < shown; i++) {
+        if (!s.hidden.includes(r.offset + i)) flats.push(r.offset + i);
+      }
+    }
+  }
+  if (flats.length !== projections.length) {
+    throw new Error("a join group's star outputs are its flat columns");
+  }
   const pos = new Map<number, number>();
-  projections.forEach((pr, p) => {
-    pos.set(starColumnIndex(pr), p);
+  flats.forEach((idx, p) => {
+    pos.set(idx, p);
   });
   const group: JoinGroupLayout = { columns: [], hidden: [], subRels: [] };
   const extra = [...new Set(s.hidden)].sort((a, b) => a - b);
+  const forbidden: AggCtx = { collecting: false, groupKeys: [], specs: [] };
   for (const idx of extra) {
     if (pos.has(idx)) continue;
     pos.set(idx, projections.length);
     group.hidden.push(projections.length);
     const c = s.columnAt(idx);
-    projections.push({ kind: "column", index: idx });
+    flats.push(idx);
+    projections.push(
+      isVirtual(c) ? collectColumn(s, forbidden, idx, c.name).node : { kind: "column", index: idx },
+    );
     names.push(c.name);
     types.push(resolvedTypeOfCol(c.type, s.catalog));
     derivs.push(catColumnDeriv(c));
     typmods.push(typmodOfColumn(c));
   }
-  for (const pr of projections) {
-    const c = s.columnAt(starColumnIndex(pr));
+  for (const idx of flats) {
+    const c = s.columnAt(idx);
     const col = groupColumn(
       c.name,
       c.type,
@@ -40630,13 +41096,6 @@ function joinGroupOutputs(
     group.subRels.push({ label: sr.label, table: sr.table, slots, rel: 0 });
   }
   return group;
-}
-
-// starColumnIndex is the flat slot a join group body's output reads (every output is a bare
-// column).
-function starColumnIndex(pr: RExpr): number {
-  if (pr.kind !== "column") throw new Error("a join group's outputs are bare columns");
-  return pr.index;
 }
 
 // withSourceGroup exposes a joined MERGE source's inner labels and hides its USING/NATURAL copies
@@ -40726,6 +41185,7 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -41012,6 +41472,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -41313,6 +41774,10 @@ export function resolveGroupTerm(
     }
     const pos = Number(n - 1n);
     if (items.kind === "all") {
+      // A virtual generated column groups by its expansion (generated-columns.md §5.4).
+      if (isVirtualAt(scope, pos)) {
+        return resolveGroupExpr(scope, virtualColumnAst(scope, pos), params);
+      }
       // `SELECT *` — the ordinal names the column at that scope position directly.
       return { kind: "column", index: pos };
     }
@@ -41347,13 +41812,14 @@ export function resolveGroupNamed(
       throw e;
     }
     // An enclosing-query column is a per-evaluation constant: materialize it as an expression key
-    // (query.group_by_correlated, grammar.md §26).
-    if (r.level !== 0) return resolveGroupExpr(scope, term, params);
+    // (query.group_by_correlated, grammar.md §26). A virtual generated column is an expression key
+    // too (generated-columns.md §5.4).
+    if (r.level !== 0 || isVirtualAt(scope, r.index)) return resolveGroupExpr(scope, term, params);
     return { kind: "column", index: r.index };
   }
   if (term.kind === "qualifiedColumn") {
     const r = scope.resolveQualifiedAt(term.qualifier, term.name, term.loc);
-    if (r.level !== 0) return resolveGroupExpr(scope, term, params);
+    if (r.level !== 0 || isVirtualAt(scope, r.index)) return resolveGroupExpr(scope, term, params);
     return { kind: "column", index: r.index };
   }
   return resolveGroupExpr(scope, term, params);
@@ -41379,10 +41845,12 @@ export function resolveGroupExpr(scope: Scope, e: Expr, params: ParamTypes): Gro
         throw err;
       }
     }
-    if (r !== null && r.level === 0) return { kind: "column", index: r.index };
+    if (r !== null && r.level === 0 && !isVirtualAt(scope, r.index)) {
+      return { kind: "column", index: r.index };
+    }
   } else if (e.kind === "qualifiedColumn") {
     const r = scope.resolveQualifiedAt(e.qualifier, e.name, e.loc);
-    if (r.level === 0) return { kind: "column", index: r.index };
+    if (r.level === 0 && !isVirtualAt(scope, r.index)) return { kind: "column", index: r.index };
   }
   const sub: AggCtx = { collecting: false, groupKeys: [], specs: [] };
   const { node, type } = resolve(scope, e, null, sub, params);
@@ -41472,6 +41940,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "arrayCast":
     case "compositeCast":
     case "domainCoerce":
+    case "assignCoerce":
     case "neg":
     case "not":
     case "isNull":
@@ -42017,6 +42486,11 @@ export type RExpr =
   // rendered `cast(operand as label)` — or null for the plan a cast to a composite type with
   // domain-typed fields runs, which renders and charges as `operand` alone.
   | { kind: "domainCoerce"; operand: RExpr; plan: DomainPlan; label: string | null }
+  // A virtual generated column's assignment coercion (spec/design/generated-columns.md §5.2): the
+  // expansion's value converted to the column's type and typmod exactly as a stored generated value
+  // is (coerceForStore — numeric(4,1) rounds, varchar(2) raises 22001). A NULL passes through. One
+  // operator_eval per node.
+  | { kind: "assignCoerce"; operand: RExpr; colType: ColType; typmod: Typmod; column: string }
   | { kind: "neg"; result: ScalarType; operand: RExpr }
   | { kind: "not"; operand: RExpr }
   | { kind: "arith"; op: BinaryOp; result: ScalarType; lhs: RExpr; rhs: RExpr }
@@ -43038,6 +43512,8 @@ export function catalogRelTable(kind: CatalogRelKind): Table {
         // A stored generated column's canonical expression text, else NULL
         // (generated-columns.md §5).
         col("generation_expression", "text", false),
+        // 'STORED' / 'VIRTUAL' for a generated column, else NULL (generated-columns.md §7).
+        col("generation_kind", "text", false),
       ]);
     case "jed_indexes":
       return table("jed_indexes", [
@@ -46651,7 +47127,12 @@ export function* evalChecksSteps(
     const v = yield* evalExprSteps(c.node, row, env, meter);
     if (v.kind === "bool" && !v.value) {
       throw checkViolation(relation, c.name).withDetail(
-        yield* failingRowDetailSteps(env.exec.session, relation, row),
+        yield* failingRowDetailSteps(
+          env.exec.session,
+          relation,
+          row,
+          env.exec.detailColumns(relation),
+        ),
       );
     }
   }
@@ -46688,32 +47169,16 @@ function mergeWritten(action: MergeUpdateAction, i: number): boolean {
 }
 
 // rexprCallsHost reports whether a resolved expression calls a host function anywhere.
-function rexprCallsHost(node: RExpr): boolean {
+export function rexprCallsHost(node: RExpr): boolean {
   return node.kind === "hostFunc" || estimatorExpressionChildren(node).some(rexprCallsHost);
 }
 
-// generatedNullCol folds the generated columns a write computed (generated[i] non-null) into the
-// row-wide NOT NULL check (generated-columns.md §3.1 step 3): the smallest NULL NOT NULL column
-// index wins over nullCol (-1 = none so far).
-export function generatedNullCol(
-  columns: Column[],
-  generated: readonly (RExpr | null)[],
-  row: Row,
-  nullCol: number,
-): number {
-  for (let i = 0; i < columns.length; i++) {
-    const col = columns[i]!;
-    if (
-      col.generated &&
-      (generated[i] ?? null) !== null &&
-      col.notNull &&
-      row[i]!.kind === "null" &&
-      (nullCol < 0 || i < nullCol)
-    ) {
-      nullCol = i;
-    }
-  }
-  return nullCol;
+// typeHasUserType reports whether a column type is or contains (as an array element) a user-defined
+// type — a composite or an enum. A domain is the column's domain use, checked by the caller.
+function typeHasUserType(ty: Type): boolean {
+  if (ty.kind === "composite" || ty.kind === "enum") return true;
+  if (ty.kind === "array") return typeHasUserType(ty.elem);
+  return false;
 }
 
 // rejectCheckStructure applies the structural CHECK-expression rejections
@@ -47834,6 +48299,15 @@ export function resolveGrouping(
     // A non-column argument is never a grouping column (jed groups by columns only).
     else throw groupingArgErr();
     if (r.level !== 0) throw groupingArgErr();
+    // A virtual generated column's key is the expression key that names it (§5.4).
+    if (isVirtualAt(scope, r.index)) {
+      const p = (ag.groupKeyExprs ?? []).findIndex(
+        (gk) => gk !== null && groupKeyNames(scope, gk.canon) === r.index,
+      );
+      if (p < 0) throw groupingArgErr();
+      positions.push(p);
+      continue;
+    }
     const pos = ag.groupKeys.indexOf(r.index);
     if (pos < 0) throw groupingArgErr();
     positions.push(pos);
@@ -47855,6 +48329,8 @@ export function collectColumn(
   idx: number,
   name: string,
 ): { node: RExpr; type: ResolvedType } {
+  // A virtual generated column reads as its expansion (generated-columns.md §5).
+  if (isVirtualAt(scope, idx)) return resolveVirtualColumn(scope, ag, 0, idx, name);
   const type = resolvedTypeOfCol(scope.columnAt(idx).type, scope.catalog);
   if (!ag.collecting) return { node: { kind: "column", index: idx }, type };
   const pos = ag.groupKeys.indexOf(idx);
