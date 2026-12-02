@@ -254,6 +254,9 @@ pub(crate) fn check_recursive_column_types(
 /// A resolved type's name with its typmod applied (`decimal(10,2)`, `varchar(5)`), as a column of it
 /// would be declared.
 pub(crate) fn typmod_type_name(ty: &ResolvedType, typmod: Typmod) -> String {
+    if let ResolvedType::Array(elem) = ty {
+        return format!("{}[]", typmod_type_name(elem, typmod));
+    }
     match (ty, typmod.decimal, typmod.varchar_len) {
         (ResolvedType::Decimal, Some(d), _) => format!("decimal({},{})", d.precision, d.scale),
         (ResolvedType::Text, _, Some(n)) => format!("varchar({n})"),

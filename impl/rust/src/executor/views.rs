@@ -1196,9 +1196,12 @@ impl Engine {
 /// The view's output column names (views.md §1): the column list applied over the body's names
 /// left to right. A longer list is 42601; a duplicate final name is 42701; no column is 0A000.
 /// The type text of a view output column (introspection.md §5, views.md §1.2): the result type with
-/// the typmod the column keeps applied at a scalar leaf (`varchar(3)`, `decimal(5,2)`), and an
-/// untyped NULL as `text`. An array keeps no element typmod (create-table-as.md §5).
+/// the typmod the column keeps applied at a scalar leaf (`varchar(3)`, `decimal(5,2)`, the element
+/// of `decimal(5,2)[]` — array.md §13), and an untyped NULL as `text`.
 pub(crate) fn view_column_type_text(t: &ResolvedType, tm: Typmod) -> String {
+    if let ResolvedType::Array(elem) = t {
+        return format!("{}[]", view_column_type_text(elem, tm));
+    }
     if let Some(temporal) = tm.temporal
         && matches!(
             t,

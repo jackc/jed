@@ -1273,24 +1273,11 @@ impl Checker<'_> {
     }
 
     /// Whether storing `v` into `col` through the write path's typmod coercion leaves its stored
-    /// bytes unchanged (and does not fail). Top-level scalar columns only (§8).
+    /// bytes unchanged (and does not fail): a scalar against the column's typmod, each element of an
+    /// array against its element typmod, and each field of a composite against the field's (§3.4).
     fn typmod_holds(&self, col: &crate::catalog::Column, ct: &ColType, v: &Value) -> bool {
-        let tm = Typmod::of_column(col);
-        // A fixed-width decimal slot always reads at the column's scale, so its only violation is a
-        // magnitude of 10^p or more (format.md v51).
-        if !matches!(ct, ColType::Scalar(_) | ColType::FixedDecimal { .. }) {
-            return true;
-        }
-        if tm == Typmod::NONE {
-            return true;
-        }
         let iz = self.engine.input_zone();
-        match store_value(v.clone(), ct.scalar(), tm, false, &col.name, &iz) {
-            Ok(stored) => {
-                crate::format::encode_value(ct, v) == crate::format::encode_value(ct, &stored)
-            }
-            Err(_) => false,
-        }
+        value_typmod_holds(ct, Typmod::of_column(col), v, &col.name, &iz)
     }
 
     /// A `CHECK` (§3.4): each row evaluated as at write time; FALSE is a violation, an error a
@@ -1906,5 +1893,41 @@ mod tests {
         };
         assert_eq!(list("finding", "kind"), kinds::FINDING_KINDS);
         assert_eq!(list("skip", "reason"), kinds::SKIP_REASONS);
+    }
+}
+
+/// [`IntegrityCheck::typmod_holds`] over one value of type `ct` with typmod `tm`, descending into
+/// array elements and composite fields; a NULL holds (a `NOT NULL` field is not this check's).
+fn value_typmod_holds(
+    ct: &ColType,
+    tm: Typmod,
+    v: &Value,
+    name: &str,
+    iz: &crate::executor::InputZone,
+) -> bool {
+    match (ct, v) {
+        (_, Value::Null) => true,
+        // A fixed-width decimal slot always reads at the column's scale, so its only violation is a
+        // magnitude of 10^p or more (format.md v51).
+        (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
+            if tm == Typmod::NONE {
+                return true;
+            }
+            match store_value(v.clone(), ct.scalar(), tm, false, name, iz) {
+                Ok(stored) => {
+                    crate::format::encode_value(ct, v) == crate::format::encode_value(ct, &stored)
+                }
+                Err(_) => false,
+            }
+        }
+        (ColType::Array(elem), Value::Array(a)) => a
+            .elements
+            .iter()
+            .all(|e| value_typmod_holds(elem, tm, e, name, iz)),
+        (ColType::Composite { fields, .. }, Value::Composite(vals)) => fields
+            .iter()
+            .zip(vals.iter())
+            .all(|(f, fv)| value_typmod_holds(&f.ty, Typmod::of_col_field(f), fv, &f.name, iz)),
+        _ => true,
     }
 }

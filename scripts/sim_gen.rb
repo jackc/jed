@@ -43,6 +43,7 @@ module SimGen
     "gist" => 0,         # S13: i32range columns with GiST indexes, for the GiST child pointer
     "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
     "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
+    "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -232,6 +233,9 @@ module SimGen
     # so an ADD VALUE neighbor always exists; values draw from enum_range(), so they also take the
     # labels ADD VALUE added (whose commits the model may not know landed).
     ENUM_LABELS = %w[lo mid hi].freeze
+
+    # The `array_typmod` knob's column types (array.md §13).
+    ARRAY_TYPMOD_TYPES = %w[decimal(5,2)[] varchar(8)[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -800,6 +804,8 @@ module SimGen
       types += %w[mood mood[]] if @p["enum"].positive? && db == "main"
       # A domain column likewise lives in main only (domain.md §1).
       types += %w[posint posint[]] if @p["domain"].positive? && db == "main"
+      # Array element typmods (array.md §13) need no catalog object, so any database may hold them.
+      types += ARRAY_TYPMOD_TYPES if @p["array_typmod"].positive?
       n.times do |i|
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
@@ -850,7 +856,7 @@ module SimGen
       t = pick_table or return
       return if t.cols.length >= 7
 
-      type = @rng.pick(%w[i32 text])
+      type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       t.cols << [name, type, :plain]
       on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{type}")
@@ -1010,6 +1016,11 @@ module SimGen
       when "mood[]" then "ARRAY[#{enum_expr(x)}, #{enum_expr("(#{x} + 1)")}]"
       when "posint" then "(#{x} * #{@rng.range(1, 97)} + #{@rng.range(0, 50)}) % 1000"
       when "posint[]" then "ARRAY[(#{x} % 1000)::posint, NULL]"
+      # Stored through the element typmod: decimals round to scale 2; a text element is cut to 8 by
+      # the explicit cast, or fits on assignment (array.md §13).
+      when "decimal(5,2)[]" then "ARRAY[(#{x} % 1000) / 7.0, NULL, #{x} % 997]"
+      when "varchar(8)[]"
+        @rng.chance(500) ? "ARRAY[md5(#{x}::text), NULL]::varchar(8)[]" : "ARRAY[substr(md5(#{x}::text), 1, 8)]"
       end
     end
 
@@ -1031,6 +1042,8 @@ module SimGen
       when "mood[]" then "ARRAY[#{enum_expr('id')}]"
       when "posint" then @rng.chance(500) ? "(#{name} + 1) % 1000" : "(id * #{@rng.range(1, 97)}) % 1000"
       when "posint[]" then "ARRAY[(id % 1000)::posint]"
+      when "decimal(5,2)[]" then "ARRAY[(id * #{@rng.range(1, 97)} % 1000) / 3.0]"
+      when "varchar(8)[]" then "ARRAY[md5(id::text), 'x']::varchar(8)[]"
       end
     end
 

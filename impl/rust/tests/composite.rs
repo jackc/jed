@@ -378,16 +378,15 @@ fn drop_type_blocked_by_array_column_dependent() {
     assert_eq!(err(&mut db, "DROP TYPE addr"), "2BP01");
 }
 
-/// A type modifier on an array field is rejected (0A000), like an array column's.
+/// A type modifier on an array field whose element type takes none is rejected (0A000), like an
+/// array column's (spec/design/array.md §13); `decimal(10,2)[]` is the element typmod.
 #[test]
 fn array_field_type_modifier_is_0a000() {
     let mut db = Database::create(CreateOptions::default())
         .unwrap()
         .session(SessionOptions::default());
-    assert_eq!(
-        err(&mut db, "CREATE TYPE t AS (xs decimal(10,2)[])"),
-        "0A000"
-    );
+    assert_eq!(err(&mut db, "CREATE TYPE t AS (xs i32(5)[])"), "0A000");
+    assert_eq!(err(&mut db, "CREATE TYPE t AS (xs uuid(1)[])"), "0A000");
 }
 
 /// An unknown element type in an array field is 42704.

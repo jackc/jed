@@ -1083,20 +1083,14 @@ impl Engine {
                 } else if let Some(base) = def.type_name.strip_suffix("[]") {
                     // An array column (spec/design/array.md §3). The element type is a scalar or a
                     // previously-defined composite (array-of-composite, §12 AC1 — `element_type_code`
-                    // 14 + name); a nested-array element and an array typmod (`numeric(p,s)[]`) stay
-                    // deferred (0A000).
-                    if def.type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier on an array type is not supported yet".to_string(),
-                        ));
-                    }
-                    match ScalarType::from_name(base) {
-                        Some(s) => (Type::Array(Box::new(Type::Scalar(s))), None, None),
+                    // 14 + name); a nested-array element stays deferred (0A000). The declaration's
+                    // typmod is the element's (`numeric(p,s)[]`, array.md §13).
+                    let elem = match ScalarType::from_name(base) {
+                        Some(s) => Type::Scalar(s),
                         None => {
                             // A composite or enum element (composite.md §12, enum.md §1).
                             if let Some(ut) = self.read_snap().user_type(base) {
-                                (Type::Array(Box::new(ut)), None, None)
+                                ut
                             } else {
                                 return Err(EngineError::new(
                                     SqlState::UndefinedObject,
@@ -1105,7 +1099,10 @@ impl Engine {
                                 .with_position(def.type_pos.0));
                             }
                         }
-                    }
+                    };
+                    let tm = array_element_typmod(&elem, &def.type_mod)?;
+                    temporal = tm.temporal;
+                    (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
                 } else if let Some(rdesc) = crate::range::range_by_name(&def.type_name) {
                     // A range column (spec/design/ranges.md §3): structural like array, the element
                     // carried inline. A range takes no typmod (`numrange(10,2)` is not a thing — the
@@ -4852,16 +4849,10 @@ impl Engine {
                 }
                 (Type::Scalar(sk), None, None)
             } else if let Some(base) = def.type_name.strip_suffix("[]") {
-                if def.type_mod.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "a type modifier on an array type is not supported yet",
-                    ));
-                }
-                match ScalarType::from_name(base) {
-                    Some(s) => (Type::Array(Box::new(Type::Scalar(s))), None, None),
+                let elem = match ScalarType::from_name(base) {
+                    Some(s) => Type::Scalar(s),
                     None => match self.read_snap().user_type(base) {
-                        Some(ut) => (Type::Array(Box::new(ut)), None, None),
+                        Some(ut) => ut,
                         None => {
                             return Err(EngineError::new(
                                 SqlState::UndefinedObject,
@@ -4870,7 +4861,11 @@ impl Engine {
                             .with_position(def.type_pos.0));
                         }
                     },
-                }
+                };
+                // The declaration's typmod is the element's (array.md §13).
+                let tm = array_element_typmod(&elem, &def.type_mod)?;
+                temporal = tm.temporal;
+                (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
             } else if let Some(rdesc) = crate::range::range_by_name(&def.type_name) {
                 if def.type_mod.is_some() {
                     return Err(EngineError::new(
@@ -6593,15 +6588,9 @@ impl Engine {
                 if let Some(base) = f.type_name.strip_suffix("[]") {
                     // An array-typed field (spec/design/array.md §12 — the mirror of an
                     // array-of-composite element). The element is a scalar or a *previously-defined*
-                    // composite (`element_type_code` 14 + name on disk); a nested-array element and
-                    // an array typmod (`numeric(p,s)[]`) stay deferred (0A000), exactly as for an
-                    // array column.
-                    if f.type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier on an array type is not supported yet".to_string(),
-                        ));
-                    }
+                    // composite (`element_type_code` 14 + name on disk); a nested-array element
+                    // stays deferred (0A000), exactly as for an array column. The declaration's
+                    // typmod is the element's (array.md §13).
                     let elem = if let Some(s) = ScalarType::from_name(base) {
                         Type::Scalar(s)
                     } else if let Some(ut) = self.read_snap().user_type(base) {
@@ -6612,7 +6601,9 @@ impl Engine {
                             format!("type does not exist: {base}"),
                         ));
                     };
-                    (Type::Array(Box::new(elem)), None, None)
+                    let tm = array_element_typmod(&elem, &f.type_mod)?;
+                    ftemporal = tm.temporal;
+                    (Type::Array(Box::new(elem)), tm.decimal, tm.varchar_len)
                 } else if ScalarType::from_name(&f.type_name).is_some() {
                     let (s, tm) = resolve_type_and_typmod(&f.type_name, &f.type_mod)?;
                     ftemporal = tm.temporal;

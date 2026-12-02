@@ -186,7 +186,7 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // bit is corruption on every page type.
 // v57: enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is
 // persisted, and the enum value body `sort_key_len u8 ‖ sort key` (spec/design/enum.md §4).
-pub(crate) const FORMAT_VERSION: u16 = 58;
+pub(crate) const FORMAT_VERSION: u16 = 59;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -589,13 +589,54 @@ pub(crate) fn type_code_for_scalar(ty: ScalarType) -> u8 {
     }
 }
 
-/// Append an array column's **element type descriptor** (spec/design/array.md §3): the element's
-/// type code, then (for a composite element) its name. v1 element types are scalars; a composite
-/// element is handled for forward-compat, a nested array element is rejected (multidimensionality
-/// is a value property, not array-of-array — §2).
-fn push_array_element_type(out: &mut Vec<u8>, elem: &Type) {
+/// A scalar typmod's three catalog parts — the `numeric(p,s)`, the `varchar(n)` length, and the
+/// temporal precision / qualifier — as a column, field, or domain carries them. For an array type
+/// they are its element's (spec/design/array.md §13).
+pub(crate) type TypmodParts = (Option<DecimalTypmod>, Option<u32>, Option<TemporalTypmod>);
+
+/// Append a scalar's typmod slot (format.md): a decimal's `u16 precision ‖ u16 scale` (`0` =
+/// unconstrained), a text's `u32 varchar_max_len` (`0` = unbounded), a timestamp's or interval's
+/// temporal slot ([`push_temporal_typmod`]); nothing for any other scalar.
+fn push_scalar_typmod(out: &mut Vec<u8>, s: ScalarType, tm: TypmodParts) {
+    let (dec, vlen, temporal) = tm;
+    if s.is_decimal() {
+        let (p, sc) = dec.map_or((0u16, 0u16), |t| (t.precision, t.scale));
+        out.extend_from_slice(&p.to_be_bytes());
+        out.extend_from_slice(&sc.to_be_bytes());
+    }
+    if s.is_text() {
+        out.extend_from_slice(&vlen.unwrap_or(0).to_be_bytes());
+    }
+    push_temporal_typmod(out, s, temporal);
+}
+
+/// Read the typmod slot [`push_scalar_typmod`] writes for `s` (an out-of-range typmod is `XX001`).
+fn read_scalar_typmod(buf: &[u8], pos: &mut usize, s: ScalarType) -> Result<TypmodParts> {
+    let dec = if s.is_decimal() {
+        read_decimal_typmod(buf, pos)?
+    } else {
+        None
+    };
+    let vlen = if s.is_text() {
+        let n = read_u32(buf, pos)?;
+        (n != 0).then_some(n)
+    } else {
+        None
+    };
+    let temporal = read_temporal_typmod(buf, pos, s)?;
+    Ok((dec, vlen, temporal))
+}
+
+/// Append an array's **element type descriptor** (spec/design/array.md §3): the element's type
+/// code, then a composite's or enum's name, or (v59) a scalar element's typmod slot — the element
+/// typmod `tm` (array.md §13). A nested array element is rejected (multidimensionality is a value
+/// property, not array-of-array — §2).
+fn push_array_element_type(out: &mut Vec<u8>, elem: &Type, tm: TypmodParts) {
     match elem {
-        Type::Scalar(s) => out.push(type_code_for_scalar(*s)),
+        Type::Scalar(s) => {
+            out.push(type_code_for_scalar(*s));
+            push_scalar_typmod(out, *s, tm);
+        }
         Type::Composite(r) => {
             out.push(14);
             let tn = r.name.as_bytes();
@@ -627,28 +668,45 @@ fn push_named_type(out: &mut Vec<u8>, code: u8, name: &str) {
 }
 
 /// Decode an array element descriptor that may name a **domain** (code 22, v58 — domain.md §7):
-/// `Ok((placeholder, Some(name)))` for a domain element, whose erased type the loader fills in.
-fn read_array_element_decl(buf: &[u8], pos: &mut usize) -> Result<(Type, Option<String>)> {
+/// `Ok((placeholder, Some(name), none))` for a domain element, whose erased type (and typmod) the
+/// loader fills in.
+fn read_array_element_decl(
+    buf: &[u8],
+    pos: &mut usize,
+) -> Result<(Type, Option<String>, TypmodParts)> {
     if buf.get(*pos) == Some(&22) {
         *pos += 1;
         let name = read_string(buf, pos)?;
-        return Ok((Type::Scalar(ScalarType::Int32), Some(name)));
+        return Ok((
+            Type::Scalar(ScalarType::Int32),
+            Some(name),
+            (None, None, None),
+        ));
     }
-    Ok((read_array_element_type(buf, pos)?, None))
+    let (elem, tm) = read_array_element_type(buf, pos)?;
+    Ok((elem, None, tm))
 }
 
-/// Decode an array column's element type descriptor (inverse of [`push_array_element_type`]).
-fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
+/// Decode an array's element type descriptor and its (v59) element typmod (inverse of
+/// [`push_array_element_type`]).
+fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<(Type, TypmodParts)> {
     let code = read_u8(buf, pos)?;
     if code == 14 {
         let name = read_string(buf, pos)?;
-        Ok(Type::Composite(crate::types::CompositeRef { name }))
+        Ok((
+            Type::Composite(crate::types::CompositeRef { name }),
+            (None, None, None),
+        ))
     } else if code == 21 {
         let name = read_string(buf, pos)?;
-        Ok(Type::Enum(crate::types::EnumRef { name }))
+        Ok((
+            Type::Enum(crate::types::EnumRef { name }),
+            (None, None, None),
+        ))
     } else {
         let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid array element code"))?;
-        Ok(Type::Scalar(s))
+        let tm = read_scalar_typmod(buf, pos, s)?;
+        Ok((Type::Scalar(s), tm))
     }
 }
 
@@ -5541,7 +5599,11 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     flags |= 0b1000_1000;
                 }
                 out.push(flags);
-                push_array_element_type(&mut out, elem);
+                push_array_element_type(
+                    &mut out,
+                    elem,
+                    (col.decimal, col.varchar_len, col.temporal),
+                );
                 push_generated_text(&mut out, col);
                 if let Some(coll) = &col.collation {
                     let cb = coll.as_bytes();
@@ -7728,7 +7790,7 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
             // byte — mirroring where a nested-composite field's name sits.
             Type::Array(elem) => {
                 out.push(15);
-                push_array_element_type(&mut out, elem);
+                push_array_element_type(&mut out, elem, (f.decimal, f.varchar_len, f.temporal));
             }
             // A range-typed field (v41): type_code 17, then the same one-byte element descriptor
             // a range column uses (spec/design/ranges.md §3), before the flags byte.
@@ -7777,6 +7839,8 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         let fname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
         let mut domain: Option<crate::catalog::DomainUse> = None;
+        // An array field's element typmod (v59) rides its element descriptor.
+        let mut elem_tm: TypmodParts = (None, None, None);
         let (ty, mut decimal) = if tc == 22 {
             // A domain-typed field (v58): the loader fills in the erased type (domain.md §7).
             domain = Some(crate::catalog::DomainUse {
@@ -7785,7 +7849,7 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
             });
             (Type::Scalar(ScalarType::Int32), None)
         } else if tc == 15 && buf.get(*pos) == Some(&22) {
-            let (_, name) = read_array_element_decl(buf, pos)?;
+            let (_, name, _) = read_array_element_decl(buf, pos)?;
             domain = Some(crate::catalog::DomainUse {
                 name: name.expect("a code-22 element names a domain"),
                 element: true,
@@ -7803,7 +7867,8 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         } else if tc == 15 {
             // An array-typed field (spec/design/array.md §12): the element-type descriptor, then
             // (below) the flags byte — the inverse of the `Type::Array` arm above.
-            let elem = read_array_element_type(buf, pos)?;
+            let (elem, tm) = read_array_element_type(buf, pos)?;
+            elem_tm = tm;
             (Type::Array(Box::new(elem)), None)
         } else if tc == 17 {
             // A range-typed field (v41): the one-byte range element descriptor — the inverse of
@@ -7832,6 +7897,9 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
             }
             // A timestamp / timestamptz / interval field carries its typmod (v43).
             temporal = read_temporal_typmod(buf, pos, *s)?;
+        }
+        if ty.is_array() {
+            (decimal, varchar_len, temporal) = elem_tm;
         }
         fields.push(CompositeField {
             name: fname,
@@ -8557,7 +8625,7 @@ pub(crate) fn domain_entry_body(d: &crate::catalog::DomainType) -> Vec<u8> {
             Type::Enum(r) => push_named_type(&mut out, 21, &r.name),
             Type::Array(elem) => {
                 out.push(15);
-                push_array_element_type(&mut out, elem);
+                push_array_element_type(&mut out, elem, (d.decimal, d.varchar_len, d.temporal));
             }
             Type::Range(elem) => {
                 out.push(17);
@@ -8619,14 +8687,17 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
             name: read_string(buf, pos)?,
         }),
         15 => match read_array_element_decl(buf, pos)? {
-            (_, Some(n)) => {
+            (_, Some(n), _) => {
                 base_domain = Some(crate::catalog::DomainUse {
                     name: n,
                     element: true,
                 });
                 Type::Scalar(ScalarType::Int32)
             }
-            (elem, None) => Type::Array(Box::new(elem)),
+            (elem, None, tm) => {
+                (decimal, varchar_len, temporal) = tm;
+                Type::Array(Box::new(elem))
+            }
         },
         17 => Type::Range(Box::new(read_range_element_type(buf, pos)?)),
         _ => {
@@ -8704,7 +8775,7 @@ fn decode_domain_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::Do
 
 /// Erase every loaded domain's base (domain.md §7): follow each chain of domain bases to its
 /// innermost non-domain type, in dependency order. A dangling base name, a cycle, an element use of
-/// a domain over an array or with a typmod, a collation on a non-collatable base, or a name shared
+/// a domain over an array, a collation on a non-collatable base, or a name shared
 /// with an enum is `XX001`. The resolved domains are registered in `snap`.
 fn resolve_loaded_domains(
     snap: &mut Snapshot,
@@ -8743,20 +8814,17 @@ fn resolve_loaded_domains(
             erase(&u.name, raw, done, depth + 1)?;
             let b = &done[&u.name];
             if u.element {
-                if b.ty.is_array()
-                    || b.decimal.is_some()
-                    || b.varchar_len.is_some()
-                    || b.temporal.is_some()
-                {
-                    return Err(corrupt("an array of a domain over an array or a typmod"));
+                // An array of a domain takes the base's typmod as its element typmod (v59).
+                if b.ty.is_array() {
+                    return Err(corrupt("an array of a domain over an array"));
                 }
                 d.ty = Type::Array(Box::new(b.ty.clone()));
             } else {
                 d.ty = b.ty.clone();
-                d.decimal = b.decimal;
-                d.varchar_len = b.varchar_len;
-                d.temporal = b.temporal;
             }
+            d.decimal = b.decimal;
+            d.varchar_len = b.varchar_len;
+            d.temporal = b.temporal;
         }
         if d.collation.is_some() && !d.ty.is_collatable() {
             return Err(corrupt(
@@ -8778,7 +8846,7 @@ fn resolve_loaded_domains(
 
 /// Erase a loaded declaration's domain use (domain.md §7): a column's or field's placeholder type
 /// becomes the domain's erased base and typmods. A name that is no domain, or an element use of a
-/// domain over an array or with a typmod, is `XX001`.
+/// domain over an array, is `XX001`.
 fn erase_loaded_decl(
     snap: &Snapshot,
     du: &crate::catalog::DomainUse,
@@ -8792,11 +8860,16 @@ fn erase_loaded_decl(
         .domain(&du.name)
         .ok_or_else(|| corrupt(&format!("type code 22 names no domain {}", du.name)))?;
     if du.element {
-        if d.ty.is_array() || d.decimal.is_some() || d.varchar_len.is_some() || d.temporal.is_some()
-        {
-            return Err(corrupt("an array of a domain over an array or a typmod"));
+        // The base's typmod is the array's element typmod (v59, array.md §13).
+        if d.ty.is_array() {
+            return Err(corrupt("an array of a domain over an array"));
         }
-        return Ok((Type::Array(Box::new(d.ty.clone())), None, None, None));
+        return Ok((
+            Type::Array(Box::new(d.ty.clone())),
+            d.decimal,
+            d.varchar_len,
+            d.temporal,
+        ));
     }
     Ok((d.ty.clone(), d.decimal, d.varchar_len, d.temporal))
 }
@@ -8932,7 +9005,8 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             if container_generated_flag(flags)? != (flags & 0b1000 != 0) {
                 return Err(corrupt("default_is_expr set on an array column"));
             }
-            let (elem, elem_domain) = read_array_element_decl(buf, pos)?;
+            let (elem, elem_domain, (decimal, varchar_len, temporal)) =
+                read_array_element_decl(buf, pos)?;
             let generated = if flags & 0b1000_0000 != 0 {
                 Some(read_stored_expr(buf, pos)?)
             } else {
@@ -8952,9 +9026,9 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             columns.push(Column {
                 name: cname,
                 ty: Type::Array(Box::new(elem)),
-                decimal: None,
-                varchar_len: None,
-                temporal: None,
+                decimal,
+                varchar_len,
+                temporal,
                 primary_key: false,
                 not_null: flags & 0b10 != 0,
                 default: None,

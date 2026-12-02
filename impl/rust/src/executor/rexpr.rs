@@ -958,6 +958,11 @@ pub(crate) enum RExpr {
     ArrayCast {
         inner: Box<RExpr>,
         to_elem: Option<ColType>,
+        /// The target's element typmod (`…::numeric(5,2)[]`, spec/design/array.md §13), applied to
+        /// every element of the converted array under the explicit-cast rule; `None` for an
+        /// unconstrained target and for `array → text`. Boxed: it is rare, and this variant
+        /// must not widen every `RExpr` frame.
+        typmod: Option<Box<Typmod>>,
     },
     /// A runtime cast that *involves* a composite type (spec/design/composite.md §8): `text →
     /// composite` (`record_in` per row, `to = Some(the composite's ColType)`) and `composite → text`

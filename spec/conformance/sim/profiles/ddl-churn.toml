@@ -2,12 +2,14 @@
 # dropped, so the catalog grows and is rewritten under faults (simulation-testing.md §9). Enum columns
 # read their labels through the type's catalog entry, which ALTER TYPE … ADD VALUE rewrites (enum.md
 # §4); posint columns check through the domain entry, which ALTER DOMAIN rewrites (domain.md §7).
+# Array columns with element typmods carry them in the table entry's element descriptors (array.md §13).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN"
 
 max_tables = 5
 enum = 1
 domain = 1
+array_typmod = 1
 
 [weights]
 create_table = 6

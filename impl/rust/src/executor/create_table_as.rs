@@ -184,8 +184,10 @@ impl Engine {
         let mut columns = Vec::with_capacity(types.len());
         for (i, rt) in types.iter().enumerate() {
             let ty = ctas_column_type(&names[i], rt)?;
+            // A scalar's typmod, or an array's element typmod (array.md §13).
             let typmod = match &ty {
                 Type::Scalar(_) => typmods[i],
+                Type::Array(elem) if matches!(**elem, Type::Scalar(_)) => typmods[i],
                 _ => Typmod::NONE,
             };
             let collation = if !ty.is_collatable() {

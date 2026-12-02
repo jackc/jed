@@ -56,12 +56,6 @@ impl Engine {
             .with_position(pos.0)
         };
         if let Some(base) = name.strip_suffix("[]") {
-            if type_mod.is_some() {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "a type modifier on an array type is not supported yet",
-                ));
-            }
             let elem = match ScalarType::from_name(base) {
                 Some(s) => Type::Scalar(s),
                 None => self
@@ -69,7 +63,9 @@ impl Engine {
                     .user_type(base)
                     .ok_or_else(|| missing(name))?,
             };
-            return Ok((Type::Array(Box::new(elem)), Typmod::NONE));
+            // The declaration's typmod is the element's (array.md §13).
+            let tm = array_element_typmod(&elem, type_mod)?;
+            return Ok((Type::Array(Box::new(elem)), tm));
         }
         if let Some(rdesc) = crate::range::range_by_name(name) {
             if type_mod.is_some() {

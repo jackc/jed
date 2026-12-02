@@ -358,9 +358,21 @@ class IntegrityCheck
   end
 
   # Whether the column's write-time typmod coercion leaves the stored value unchanged (and does not
-  # raise).
-  def typmod_fixed?(c, v)
-    case c[:type]
+  # raise): a scalar against the column's typmod, each array element against the array's element
+  # typmod, each composite field against its field's (../design/integrity-check.md §3.4).
+  def typmod_fixed?(c, v) = value_typmod_fixed?(c[:type], c, v)
+
+  def value_typmod_fixed?(type, c, v)
+    return true if v.nil?
+    if (elem = array_elem(type))
+      elems = v.is_a?(Hash) ? v[:elements] : v
+      return elems.all? { |e| value_typmod_fixed?(elem, c, e) }
+    end
+    if (fields = composite_fields(type))
+      return fields.each_with_index.all? { |f, i| value_typmod_fixed?(f[:type], f, v[i]) }
+    end
+
+    case type
     when "text"
       c[:varchar_len].nil? || v.length <= c[:varchar_len]
     when "decimal"
@@ -905,6 +917,37 @@ def integrity_constraint_tables(bad: {}, child_bad: {})
      rows: p_rows }]
 end
 
+# The typmod_nested tables (../design/integrity-check.md §3.4, ../design/array.md §13): typmods inside
+# arrays and composite fields. `a` holds decimal(3,1)[], varchar(2)[] and timestamp(0)[] columns, `b`
+# a composite whose fields are a decimal(3,1), a decimal(3,1)[] and a varchar(2)[]. Row 1 of each is
+# clean, as is the all-NULL / NULL-element row; every other row holds one element or field the write
+# path would change: a's 2 at scale 2, 3 over varchar(2), 4 not whole seconds, 5 an element of a 2-D
+# value at scale 2; b's 2 the scalar field at scale 2, 3 an array-field element with three integer
+# digits, 4 an array-field element over varchar(2). A file the engine would never write.
+INTEGRITY_TYPMOD_TYPES = [
+  ctype("c", [field("n", "decimal", precision: 3, scale: 1), field("xs", "decimal[]", precision: 3, scale: 1),
+              field("ws", "text[]", varchar_len: 2)])
+].freeze
+
+INTEGRITY_TYPMOD_TABLES = [
+  { name: "a",
+    columns: [col("id", "i32", pk: true), col("xs", "decimal[]", precision: 3, scale: 1),
+              col("vs", "text[]", varchar_len: 2), col("ts", "timestamp[]", temporal: temporal(precision: 0))],
+    rows: [[1, ["1.5", nil], ["ab"], [1_000_000]],
+           [2, ["1.25"], nil, nil],
+           [3, nil, %w[ab abc], nil],
+           [4, nil, nil, [2_000_000, 1_500_000]],
+           [5, { dims: [1, 2], lbounds: [1, 1], elements: ["1.0", "2.22"] }, nil, nil],
+           [6, [nil], [nil], nil]] },
+  { name: "b",
+    columns: [col("id", "i32", pk: true), col("r", "c")],
+    rows: [[1, ["1.5", ["2.5", nil], ["ab"]]],
+           [2, ["1.25", nil, nil]],
+           [3, [nil, ["123.4"], nil]],
+           [4, [nil, nil, ["abc"]]],
+           [5, [nil, nil, nil]]] }
+].freeze
+
 INTEGRITY_CONSTRAINT_RUNS = [{ level: "quick", max_findings: 100, constraints: true },
                              { level: "full", max_findings: 100, constraints: true }].freeze
 
@@ -946,6 +989,8 @@ INTEGRITY_FIXTURES = [
   { name: "constraints_parent_unreadable", damage: :parent_leaf_checksum, tables: integrity_constraint_tables,
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "constraints_unique_unreadable", damage: :unique_keys_swapped, tables: integrity_constraint_tables,
+    runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "typmod_nested", damage: nil, types: INTEGRITY_TYPMOD_TYPES, tables: INTEGRITY_TYPMOD_TABLES,
     runs: INTEGRITY_CONSTRAINT_RUNS }
 ].freeze
 
@@ -978,7 +1023,10 @@ end
 
 def integrity_fixture_image(fx)
   ps = 256
-  image = build_image([], [], fx[:tables] || [fx[:table] || INTEGRITY_TABLE], ps)
+  image = build_image(fx[:types] || [], [], fx[:tables] || [fx[:table] || INTEGRITY_TABLE], ps)
+  # A fixture with types is undamaged: its findings are in its stored values.
+  return image if fx[:types]
+
   roots = integrity_roots(image, ps)
   return integrity_u_damage(image, ps, roots, fx[:damage]) if roots.key?("u")
   return integrity_constraint_damage(image, ps, roots, fx[:damage]) if roots.key?("p")

@@ -1909,6 +1909,58 @@ fn domain_table_db() -> Session {
     db
 }
 
+/// Array element typmods (format v59, spec/design/array.md §13): every element descriptor carries
+/// its scalar's typmod slot — on array columns, a composite's array field, and a domain's array base;
+/// a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
+fn array_typmod_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TYPE c AS (xs decimal(4,1)[])");
+    run(&mut db, "CREATE DOMAIN dn AS decimal(3,1)");
+    run(&mut db, "CREATE DOMAIN da AS varchar(2)[]");
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[])",
+    );
+    run(
+        &mut db,
+        "CREATE TABLE z (id i32 PRIMARY KEY, p decimal[], s text[])",
+    );
+    run(
+        &mut db,
+        "CREATE TABLE u (id i32 PRIMARY KEY, ts timestamp(2)[], tz timestamptz(0)[], \
+         iv interval day to second(1)[])",
+    );
+    run(
+        &mut db,
+        "CREATE TABLE w (id i32 PRIMARY KEY, x c, a dn[], b da)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (1, '{{1.25,NULL},{3,4.5}}', '{ab,\"xyz  \"}'), (2, NULL, NULL)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO z VALUES (1, '{1.5}', '{a}'), (2, NULL, NULL)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO u VALUES (1, '{\"2024-01-01 12:00:00.125\"}', \
+         '{\"2024-01-01 12:00:00.5+00\"}', '{\"1 day 02:03:04.56\"}'), (2, NULL, NULL, NULL)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO w VALUES (1, ROW('{1.25,NULL}'), '{1.25}', '{\"ab  \",cd}'), \
+         (2, NULL, NULL, NULL)",
+    );
+    db
+}
+
 /// Enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[] column, a composite
 /// with an enum field, and an enum column with an expression DEFAULT. `meh` is added BEFORE 'ok', so
 /// its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -2484,6 +2536,7 @@ fn write_matches_goldens() {
         ("composite_key_table.jed", composite_key_table_db),
         ("enum_table.jed", enum_table_db),
         ("domain_table.jed", domain_table_db),
+        ("array_typmod_table.jed", array_typmod_table_db),
         ("nested_composite_table.jed", nested_composite_table_db),
         ("sequence_table.jed", sequence_table_db),
         ("serial_table.jed", serial_table_db),
@@ -2909,4 +2962,75 @@ fn enum_value_with_unknown_sort_key_is_rejected() {
         .query_outcome("SELECT m, ms, note, d FROM t", &[])
         .expect_err("a stored enum value naming no label must be rejected");
     assert_eq!(error.code(), "XX001", "{}", error.message);
+}
+
+/// `array_typmod_table.jed` with the bytes at `pattern` (a unique run inside a catalog entry)
+/// replaced by `replacement` and the page checksum refreshed.
+fn patched_array_typmod_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
+    assert_eq!(pattern.len(), replacement.len());
+    let mut image = fixture("array_typmod_table.jed");
+    let at = image
+        .windows(pattern.len())
+        .position(|bytes| bytes == pattern)
+        .expect("locate the element descriptor");
+    image[at..at + pattern.len()].copy_from_slice(replacement);
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    image
+}
+
+/// An array element descriptor whose typmod is out of range is `XX001` at load (format.md v59): a
+/// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+/// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
+/// composite's array field.
+#[test]
+fn array_element_typmod_corruption_is_rejected() {
+    // Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
+    let n = b"\x00\x01n\x0f\x00\x06\x00\x05\x00\x02";
+    let cases: [(&[u8], &[u8], &str); 6] = [
+        (
+            n,
+            b"\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02",
+            "a decimal element precision above 1000",
+        ),
+        (
+            n,
+            b"\x00\x01n\x0f\x00\x06\x00\x05\x00\x06",
+            "a decimal element scale above its precision",
+        ),
+        // Column `ts timestamp(2)[]`: element code 9, precision.
+        (
+            b"\x00\x02ts\x0f\x00\x09\x02",
+            b"\x00\x02ts\x0f\x00\x09\x07",
+            "a timestamp element precision above 6",
+        ),
+        // Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
+        (
+            b"\x00\x02iv\x0f\x00\x0b\x0a\x01",
+            b"\x00\x02iv\x0f\x00\x0b\x0e\x01",
+            "an unknown interval element qualifier",
+        ),
+        (
+            b"\x00\x02iv\x0f\x00\x0b\x0a\x01",
+            b"\x00\x02iv\x0f\x00\x0b\x01\x01",
+            "an interval element precision without SECOND",
+        ),
+        // Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
+        (
+            b"\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00",
+            b"\x00\x02xs\x0f\x06\x00\x04\x00\x05\x00",
+            "a composite array field's element scale above its precision",
+        ),
+    ];
+    for (pattern, replacement, what) in cases {
+        match Database::from_image(
+            &patched_array_typmod_image(pattern, replacement),
+            golden_env(),
+        ) {
+            Ok(_) => panic!("{what} must be rejected"),
+            Err(error) => assert_eq!(error.code(), "XX001", "{what}: {}", error.message),
+        }
+    }
+    // The unpatched fixture loads, so each rejection is the patch's doing.
+    assert!(Database::from_image(&patched_array_typmod_image(n, n), golden_env()).is_ok());
 }

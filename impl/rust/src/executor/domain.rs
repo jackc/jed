@@ -59,7 +59,8 @@ fn is_builtin_type_name(name: &str) -> bool {
 impl Snapshot {
     /// Erase a declared type name naming a domain, or an array of one (spec/design/domain.md §2).
     /// `None` when the name is no domain. A modifier on a domain is `42601`; `d[]` of a domain
-    /// whose base is an array or carries a modifier is `0A000`.
+    /// whose base is an array is `0A000`, and of one whose base carries a modifier takes it as the
+    /// array's element typmod (array.md §13).
     pub(crate) fn erase_decl(
         &self,
         type_name: &str,
@@ -78,27 +79,23 @@ impl Snapshot {
         if element {
             if type_mod.is_some() {
                 return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "a type modifier on an array type is not supported yet".to_string(),
+                    SqlState::SyntaxError,
+                    format!("type modifier is not allowed for type \"{}\"", d.name),
                 ));
             }
-            if d.ty.is_array()
-                || d.decimal.is_some()
-                || d.varchar_len.is_some()
-                || d.temporal.is_some()
-            {
+            if d.ty.is_array() {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     format!(
-                        "an array of domain {} is not supported (its base is an array or has a type modifier)",
+                        "an array of domain {} is not supported (its base is an array)",
                         d.name
                     ),
                 ));
             }
-            let (name, _) = type_target(&d.ty, None, None, None);
+            let (name, tm) = type_target(&d.ty, d.decimal, d.varchar_len, d.temporal);
             return Ok(Some(ErasedDecl {
                 type_name: format!("{name}[]"),
-                type_mod: None,
+                type_mod: tm,
                 domain: DomainUse {
                     name: d.name.clone(),
                     element: true,

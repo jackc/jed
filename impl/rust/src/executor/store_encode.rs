@@ -330,7 +330,7 @@ pub(crate) fn coerce_for_store(
         ColType::Composite { name, fields } => {
             store_composite(v, name, fields, not_null, col_name, iz)
         }
-        ColType::Array(elem) => store_array(v, elem, not_null, col_name, iz),
+        ColType::Array(elem) => store_array(v, elem, tm, not_null, col_name, iz),
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
         ColType::Enum(t) => store_enum(v, t, not_null, col_name),
     }
@@ -423,12 +423,14 @@ pub(crate) fn store_range(
 }
 
 /// Coerce a value into an **array** column (spec/design/array.md §4): NULL honours NOT NULL
-/// (23502); a `Value::Array` coerces each element to the declared element type via
-/// [`coerce_for_store`] (a NULL element is allowed — array elements are nullable, so the element
-/// store is never NOT NULL); any other value is a 42804.
+/// (23502); a `Value::Array` coerces each element to the declared element type and the array's
+/// element typmod `tm` (array.md §13 — the assignment rule) via [`coerce_for_store`] (a NULL element
+/// is allowed — array elements are nullable, so the element store is never NOT NULL); any other
+/// value is a 42804.
 pub(crate) fn store_array(
     v: Value,
     elem: &ColType,
+    tm: Typmod,
     not_null: bool,
     col_name: &str,
     iz: &InputZone,
@@ -443,16 +445,8 @@ pub(crate) fn store_array(
         Value::Array(arr) => {
             let mut out = Vec::with_capacity(arr.elements.len());
             for val in arr.elements {
-                // Elements are nullable (not_null = false); the element typmod is unconstrained
-                // this slice (numeric(p,s)[] and varchar(n)[] are deferred — §12, types.md §15).
-                out.push(coerce_for_store(
-                    val,
-                    elem,
-                    Typmod::NONE,
-                    false,
-                    col_name,
-                    iz,
-                )?);
+                // Elements are nullable (not_null = false) and take the array's element typmod.
+                out.push(coerce_for_store(val, elem, tm, false, col_name, iz)?);
             }
             Ok(Value::Array(ArrayVal {
                 dims: arr.dims,
@@ -539,6 +533,40 @@ pub(crate) fn coerce_decimal(d: Decimal, typmod: Option<DecimalTypmod>) -> Resul
         Some(t) => d.coerce_to_typmod(t.precision as u32, t.scale as u32),
         None => d.check_cap(),
     }
+}
+
+/// Apply an array's element typmod to every non-NULL element under the **explicit-cast** rule
+/// (spec/design/array.md §13): a decimal rounds to `numeric(p,s)` (22003 past `p`), a text cuts to
+/// `varchar(n)` code points (never 22001), a timestamp rounds and an interval is cut and rounded.
+/// The shape and NULL elements are kept; a non-array value (NULL) passes through.
+pub(crate) fn cast_array_typmod(v: Value, tm: Typmod) -> Result<Value> {
+    if tm == Typmod::NONE {
+        return Ok(v);
+    }
+    let Value::Array(a) = v else {
+        return Ok(v);
+    };
+    let mut elements = Vec::with_capacity(a.elements.len());
+    for e in a.elements {
+        elements.push(match e {
+            Value::Decimal(d) if tm.decimal.is_some() => {
+                Value::Decimal(coerce_decimal(d, tm.decimal)?)
+            }
+            Value::Text(s) => match tm.varchar_len {
+                Some(n) => Value::Text(truncate_to_chars(&s, n as usize)),
+                None => Value::Text(s),
+            },
+            Value::Timestamp(m) => Value::Timestamp(adjust_timestamp_typmod(m, tm.temporal)?),
+            Value::Timestamptz(m) => Value::Timestamptz(adjust_timestamp_typmod(m, tm.temporal)?),
+            Value::Interval(iv) => Value::Interval(adjust_interval_typmod(iv, tm.temporal)?),
+            other => other,
+        });
+    }
+    Ok(Value::Array(ArrayVal {
+        dims: a.dims,
+        lbounds: a.lbounds,
+        elements,
+    }))
 }
 
 /// Truncate a text value to at most `n` code points (the explicit `varchar(n)` cast rule —
@@ -995,7 +1023,10 @@ pub(crate) fn coerce_record_text(
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
                 ColType::Enum(t) => Value::Enum(t.parse(&s)?),
-                ColType::Array(inner) => coerce_string_to_array(&s, inner, iz)?,
+                ColType::Array(inner) => cast_array_typmod(
+                    coerce_string_to_array(&s, inner, iz)?,
+                    Typmod::of_col_field(f),
+                )?,
                 ColType::FixedDecimal { .. } => {
                     unreachable!(
                         "the fixed-width decimal form is a table column's, never a field's"

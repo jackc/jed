@@ -1407,6 +1407,23 @@ pub(crate) fn resolve_type_and_typmod(
     }
 }
 
+/// The element typmod of an array declaration `elem[]` written with `type_mod` (spec/design/
+/// array.md §13): a scalar element's typmod, validated exactly as the scalar's (`22023`; `0A000` on
+/// a scalar that takes none); a typmod on a composite or enum element is `0A000`.
+pub(crate) fn array_element_typmod(elem: &Type, type_mod: &Option<TypeMod>) -> Result<Typmod> {
+    match (elem, type_mod) {
+        (_, None) => Ok(Typmod::NONE),
+        (Type::Scalar(s), Some(_)) => Ok(resolve_type_and_typmod(&s.canonical_name(), type_mod)?.1),
+        (other, Some(_)) => Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!(
+                "a type modifier is not supported for type {}",
+                other.canonical_name()
+            ),
+        )),
+    }
+}
+
 /// Validate a `varchar(n)` type modifier: `1 <= n <= 10485760` (PostgreSQL's `varchar` ceiling),
 /// else trap 22023 (spec/design/types.md §15). A scale (`varchar(n, m)`) is a syntax error here —
 /// `varchar` takes a single length argument.
@@ -1584,10 +1601,14 @@ pub(crate) fn coerce_string_to_composite(
                     }
                     // An array-typed field (spec/design/array.md §12): the token is an array text
                     // literal, coerced through `array_in` against the element type — the same path a
-                    // bare `'{…}'::T[]` cast uses, one level down. Folds to a constant array.
+                    // bare `'{…}'::T[]` cast uses, one level down, with the field's element typmod
+                    // applied as a scalar field's is (array.md §13). Folds to a constant array.
                     Type::Array(elem_ty) => {
                         let elem_col = catalog.read_snap().resolve_col_type(elem_ty);
-                        let val = coerce_string_to_array(&s, &elem_col, iz)?;
+                        let val = cast_array_typmod(
+                            coerce_string_to_array(&s, &elem_col, iz)?,
+                            Typmod::of_field(f),
+                        )?;
                         let rt = resolved_type_of_col(&f.ty, catalog);
                         (value_to_rexpr(&val), rt)
                     }

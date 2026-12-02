@@ -1125,6 +1125,7 @@ pub(crate) fn coerce_compatible_arg(
         RExpr::ArrayCast {
             inner: Box::new(r),
             to_elem: Some(ColType::Scalar(target)),
+            typmod: None,
         }
     }
 }

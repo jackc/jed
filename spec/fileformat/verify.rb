@@ -27,7 +27,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 58 # v58: domains (format.md *Domain entry*, ../design/domain.md §7) — catalog group 9, type
+VERSION = 59 # v59: array element typmods (format.md, ../design/array.md §13) — after a scalar element
+# code that takes one (4 text, 6 decimal, 9/10 timestamp/tz, 11 interval) every array element
+# descriptor (an array column, an array-typed composite field, a domain's array base) carries the
+# bytes a column of that scalar writes in its typmod slot, its "none" value when unconstrained.
+# v58: domains (format.md *Domain entry*, ../design/domain.md §7) — catalog group 9, type
 # code 22 + the domain's name wherever a type is persisted (a column, a composite field, an array
 # element, a domain's base); a domain adds no value bytes, so its values are its erased base's.
 # v57: enum types (format.md *Enum-type entry*, ../design/enum.md §4) — catalog group 8,
@@ -606,7 +610,8 @@ def erase_domain_decl(type, dtypes = $dtypes)
   base, tm = erase_domain_decl(d[:base], dtypes) ||
              [d[:base], { precision: d[:precision], scale: d[:scale], varchar_len: d[:varchar_len],
                           temporal: d[:temporal] }]
-  return ["#{base}[]", { precision: nil, scale: nil, varchar_len: nil, temporal: nil }] if element
+  # `d[]` takes the base's typmod as its element typmod (v59, ../design/array.md §13).
+  return ["#{base}[]", tm] if element
 
   [base, tm]
 end
@@ -761,6 +766,51 @@ DOMAIN_TABLE = {
                                   col("c", "code"), col("ps", "posint[]"), col("arr", "posints"),
                                   col("p", "pt")],
              rows: [[1, 2, "ab", [1, 2], [3], [4, [5]]], [2, nil, nil, nil, nil, nil]] }]
+}.freeze
+
+# Array element typmods (v59, ../design/array.md §13): every element descriptor carries its scalar's
+# typmod slot — decimal(5,2)[] (a 2-D value with a NULL element), varchar(3)[], the unconstrained
+# decimal[] / text[] (their "none" values), timestamp(2)[], timestamptz(0)[], interval day to
+# second(1)[]; a composite field decimal(4,1)[] (the typmod in the field's element descriptor); a
+# `dn[]` column over a decimal(3,1) domain (no typmod on the column — the domain's base carries it);
+# and a domain over varchar(2)[] (the typmod in the domain's base descriptor). Stored values are
+# already coerced. The cores build this via
+#   CREATE TYPE c AS (xs decimal(4,1)[])
+#   CREATE DOMAIN dn AS decimal(3,1)
+#   CREATE DOMAIN da AS varchar(2)[]
+#   CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[])
+#   CREATE TABLE z (id i32 PRIMARY KEY, p decimal[], s text[])
+#   CREATE TABLE u (id i32 PRIMARY KEY, ts timestamp(2)[], tz timestamptz(0)[], iv interval day to second(1)[])
+#   CREATE TABLE w (id i32 PRIMARY KEY, x c, a dn[], b da)
+#   INSERT INTO t VALUES (1, '{{1.25,NULL},{3,4.5}}', '{ab,"xyz  "}'), (2, NULL, NULL)
+#   INSERT INTO z VALUES (1, '{1.5}', '{a}'), (2, NULL, NULL)
+#   INSERT INTO u VALUES (1, '{"2024-01-01 12:00:00.125"}', '{"2024-01-01 12:00:00.5+00"}',
+#                         '{"1 day 02:03:04.56"}'), (2, NULL, NULL, NULL)
+#   INSERT INTO w VALUES (1, ROW('{1.25,NULL}'), '{1.25}', '{"ab  ",cd}'), (2, NULL, NULL, NULL)
+ARRAY_TYPMOD_TABLE = {
+  types: [ctype("c", [field("xs", "decimal[]", precision: 4, scale: 1)]),
+          dtype("dn", "decimal", precision: 3, scale: 1),
+          dtype("da", "text[]", varchar_len: 2)],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true),
+                       col("n", "decimal[]", precision: 5, scale: 2),
+                       col("v", "text[]", varchar_len: 3)],
+             rows: [[1, { dims: [2, 2], lbounds: [1, 1], elements: ["1.25", nil, "3.00", "4.50"] },
+                     %w[ab xyz]],
+                    [2, nil, nil]] },
+           { name: "z",
+             columns: [col("id", "i32", pk: true), col("p", "decimal[]"), col("s", "text[]")],
+             rows: [[1, ["1.5"], ["a"]], [2, nil, nil]] },
+           { name: "u",
+             columns: [col("id", "i32", pk: true),
+                       col("ts", "timestamp[]", temporal: temporal(precision: 2)),
+                       col("tz", "timestamptz[]", temporal: temporal(precision: 0)),
+                       col("iv", "interval[]", temporal: temporal(fields: 10, precision: 1))],
+             rows: [[1, [1_704_110_400_130_000], [1_704_110_401_000_000], [[0, 1, 7_384_600_000]]],
+                    [2, nil, nil, nil]] },
+           { name: "w",
+             columns: [col("id", "i32", pk: true), col("x", "c"), col("a", "dn[]"), col("b", "da")],
+             rows: [[1, [["1.3", nil]], ["1.3"], %w[ab cd]], [2, nil, nil, nil]] }]
 }.freeze
 
 # Nested composite types (a field whose type is another composite — persisted by NAME) used by a
@@ -2575,6 +2625,8 @@ FIXTURES = ([
     types: COMPOSITE_KEY_TABLE[:types], tables: COMPOSITE_KEY_TABLE[:tables] },
   { file: "enum_table.jed", page_size: 256, types: ENUM_TABLE[:types], tables: ENUM_TABLE[:tables] },
   { file: "domain_table.jed", page_size: 256, types: DOMAIN_TABLE[:types], tables: DOMAIN_TABLE[:tables] },
+  { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
+    tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
     types: ARRAY_COMPOSITE_TABLE[:types], tables: ARRAY_COMPOSITE_TABLE[:tables] },
   { file: "composite_array_field_table.jed", page_size: 256,
@@ -3068,27 +3120,64 @@ end
 
 # An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): the element's type code,
 # then (for a composite element) its name. v1 elements are scalars. Mutates `out`.
-def push_array_element_type(out, elem_type)
+# `tm` is the declaration's typmod hash (:precision/:scale, :varchar_len, :temporal) — for an array,
+# its element's (v59, ../design/array.md §13), written after a scalar element code that takes one.
+def push_array_element_type(out, elem_type, tm = {})
   if enum_labels(elem_type)
     out << [21].pack("C") << u16(elem_type.bytesize) << elem_type.b # an enum element (v57)
   elsif composite_fields(elem_type)
     out << [14].pack("C") << u16(elem_type.bytesize) << elem_type.b
   else
     out << [TYPECODE.fetch(elem_type)].pack("C")
+    out << scalar_typmod_bytes(elem_type, tm)
   end
 end
 
-# Decode an array column's element-type descriptor (inverse of push_array_element_type) -> the
-# element type STRING and the new cursor.
+# A scalar's typmod slot: decimal u16 precision ‖ u16 scale, text u32 varchar_max_len, the v43
+# temporal slot; empty for any other type.
+def scalar_typmod_bytes(type, tm)
+  out = +"".b
+  out << u16(tm[:precision] || 0) << u16(tm[:scale] || 0) if type == "decimal"
+  out << u32(tm[:varchar_len] || 0) if type == "text"
+  out << temporal_typmod_bytes(type, tm[:temporal])
+  out
+end
+
+# Decode the slot scalar_typmod_bytes writes -> [{precision:, scale:, varchar_len:, temporal:}, pos].
+def decode_scalar_typmod(type, buf, pos)
+  precision = scale = varchar_len = nil
+  if type == "decimal"
+    pb, pos = take(buf, pos, 2)
+    sb, pos = take(buf, pos, 2)
+    p = pb.unpack1("n")
+    s = sb.unpack1("n")
+    raise "invalid decimal typmod" if !p.zero? && (p > 1000 || s > p)
+
+    precision = p.zero? ? nil : p
+    scale = p.zero? ? nil : s
+  end
+  if type == "text"
+    vb, pos = take(buf, pos, 4)
+    n = vb.unpack1("N")
+    varchar_len = n.zero? ? nil : n
+  end
+  tm, pos = decode_temporal_typmod(type, buf, pos)
+  [{ precision: precision, scale: scale, varchar_len: varchar_len, temporal: tm }, pos]
+end
+
+# Decode an array's element-type descriptor (inverse of push_array_element_type) -> the element type
+# STRING, its typmod hash (v59; all nil for an unconstrained or non-scalar element), and the cursor.
 def read_array_element_type(buf, pos)
   cb, pos = take(buf, pos, 1)
   code = cb.getbyte(0)
   if code == 14 || code == 21
     nl, pos = take(buf, pos, 2)
     name, pos = take(buf, pos, nl.unpack1("n"))
-    [name, pos]
+    [name, { precision: nil, scale: nil, varchar_len: nil, temporal: nil }, pos]
   else
-    [CODETYPE.fetch(code), pos]
+    type = CODETYPE.fetch(code)
+    tm, pos = decode_scalar_typmod(type, buf, pos)
+    [type, tm, pos]
   end
 end
 
@@ -3210,7 +3299,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
       aflags |= 0b1000_1000 if c[:generated]
       out << [aflags].pack("C")
-      push_array_element_type(out, elem)
+      push_array_element_type(out, elem, c)
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
       out << u16(c[:collation].bytesize) << c[:collation].b if c[:collation]
       next
@@ -3604,7 +3693,7 @@ def composite_type_entry_bytes(ct)
       # An array-typed field (spec/design/array.md §12): type_code 15 + the inline element-type
       # descriptor (§3), before the flags byte — mirroring where a nested-composite name sits.
       out << [15].pack("C")
-      push_array_element_type(out, elem)
+      push_array_element_type(out, elem, f)
     elsif (relem = range_elem(f[:type]))
       # A range-typed field (v41, composite.md §3): type_code 17 + the one-byte range element
       # descriptor (ranges.md §3), before the flags byte. A range takes no typmod.
@@ -6115,7 +6204,7 @@ def domain_entry_body(d)
     out << [22].pack("C") << u16(bname.bytesize) << bname.b
   elsif (elem = array_elem(base))
     out << [15].pack("C")
-    push_array_element_type(out, elem)
+    push_array_element_type(out, elem, d)
   elsif (relem = range_elem(base))
     out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
   elsif enum_labels(base)
@@ -6160,8 +6249,9 @@ def decode_domain_entry(name, buf, pos)
       bn, pos = str.call(pos)
       base = "#{bn}[]"
     else
-      elem, pos = read_array_element_type(buf, pos)
+      elem, etm, pos = read_array_element_type(buf, pos)
       base = "#{elem}[]"
+      precision, scale, varchar_len, tm = etm.values_at(:precision, :scale, :varchar_len, :temporal)
     end
   when 17
     ecb, pos = take(buf, pos, 1)
@@ -6233,7 +6323,7 @@ def decode_composite_type_entry(buf, pos)
     elsif code == 15
       # An array-typed field (spec/design/array.md §12): the element-type descriptor (inverse of
       # the code-15 branch above), then (below) the flags byte. The type string carries the "[]".
-      elem, pos = read_array_element_type(buf, pos)
+      elem, elem_tm, pos = read_array_element_type(buf, pos)
       type = "#{elem}[]"
     elsif code == 17
       # A range-typed field (v41): the one-byte range element descriptor (inverse of the code-17
@@ -6261,6 +6351,8 @@ def decode_composite_type_entry(buf, pos)
     end
     tm = nil
     tm, pos = decode_temporal_typmod(type, buf, pos) unless domain
+    # An array field's typmod is its element's, carried in the element descriptor (v59).
+    precision, scale, varchar_len, tm = elem_tm.values_at(:precision, :scale, :varchar_len, :temporal) if elem_tm
     fields << { name: fname, type: type, not_null: not_null, precision: precision, scale: scale,
                 varchar_len: varchar_len, temporal: tm }.merge(domain ? { domain: domain } : {})
   end
@@ -6332,7 +6424,12 @@ def decode_table_entry(buf, pos, state: true)
 
       elem_domain = buf.getbyte(pos) == 22
       pos += 1 if elem_domain
-      elem_type, pos = elem_domain ? take_str(buf, pos) : read_array_element_type(buf, pos)
+      etm = {}
+      if elem_domain
+        elem_type, pos = take_str(buf, pos)
+      else
+        elem_type, etm, pos = read_array_element_type(buf, pos)
+      end
       agenerated = nil
       agenerated, pos = take_str(buf, pos) if (af & 0b1000_0000) != 0
       # bit6 has_collation (v36): a text[] column's collation name follows the element descriptor.
@@ -6345,8 +6442,9 @@ def decode_table_entry(buf, pos, state: true)
         collation = cb.force_encoding("UTF-8")
       end
       columns << { name: cname, type: "#{elem_type}[]", pk: false, not_null: (af & 0b10) != 0,
-                   precision: nil, scale: nil, varchar_len: nil, default: :none,
-                   default_expr: nil, identity: nil, collation: collation, temporal: nil }
+                   precision: etm[:precision], scale: etm[:scale], varchar_len: etm[:varchar_len],
+                   default: :none, default_expr: nil, identity: nil, collation: collation,
+                   temporal: etm[:temporal] }
                  .merge(agenerated ? { generated: agenerated } : {})
                  .merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
       next

@@ -6104,21 +6104,15 @@ fn resolve_node(
                 // text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
                 // The element is a scalar or a previously-defined composite (array-of-composite, §12 AC1).
                 if let Some(base) = type_name.strip_suffix("[]") {
-                    if type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier on an array type is not supported yet".to_string(),
-                        ));
-                    }
-                    let (elem_col, elem_rt): (ColType, ResolvedType) =
+                    let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
                         match ScalarType::from_name(base) {
-                            Some(s) => (ColType::Scalar(s), resolved_type_of(s)),
+                            Some(s) => (ColType::Scalar(s), resolved_type_of(s), Type::Scalar(s)),
                             None => match scope.catalog.read_snap().user_type(base) {
                                 Some(cty) => {
                                     scope.catalog.trace_type(base);
                                     let col = scope.catalog.read_snap().resolve_col_type(&cty);
                                     let rt = resolved_type_of_col(&cty, scope.catalog);
-                                    (col, rt)
+                                    (col, rt, cty)
                                 }
                                 None => {
                                     return Err(EngineError::new(
@@ -6128,9 +6122,13 @@ fn resolve_node(
                                 }
                             },
                         };
+                    // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to
+                    // every element of the converted value under the explicit-cast rule.
+                    let etm = array_element_typmod(&elem_ty, type_mod)?;
+                    let typmod = (etm != Typmod::NONE).then(|| Box::new(etm));
                     if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
                         let val = fold_in_session_zone(scope, params, |iz| {
-                            coerce_string_to_array(s, &elem_col, iz)
+                            cast_array_typmod(coerce_string_to_array(s, &elem_col, iz)?, etm)
                         })
                         .map_err(|e| e.with_position(pos.0))?;
                         return Ok((value_to_rexpr(&val), ResolvedType::Array(Box::new(elem_rt))));
@@ -6138,15 +6136,27 @@ fn resolve_node(
                     if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
                         return Ok((RExpr::ConstNull, ResolvedType::Array(Box::new(elem_rt))));
                     }
-                    // A bind parameter cast to an array type takes that type (api.md §5).
+                    // A bind parameter cast to an array type takes that type (api.md §5), and a
+                    // typmod'd target coerces its elements.
                     if let Expr::Param(n1, _) = inner.as_ref() {
-                        return resolve_param_node(
+                        let (node, rt) = resolve_param_node(
                             scope,
                             *n1,
-                            Some(ColType::Array(Box::new(elem_col))),
+                            Some(ColType::Array(Box::new(elem_col.clone()))),
                             ResolvedType::Array(Box::new(elem_rt)),
                             params,
-                        );
+                        )?;
+                        if typmod.is_none() {
+                            return Ok((node, rt));
+                        }
+                        return Ok((
+                            RExpr::ArrayCast {
+                                inner: Box::new(node),
+                                to_elem: Some(elem_col),
+                                typmod,
+                            },
+                            rt,
+                        ));
                     }
                     // A runtime (non-literal) operand: the two follow-on array-producing casts
                     // (spec/design/array.md §7). A `text` expression coerces per row via `array_in`
@@ -6162,11 +6172,24 @@ fn resolve_node(
                             RExpr::ArrayCast {
                                 inner: Box::new(rinner),
                                 to_elem: Some(elem_col),
+                                typmod,
                             },
                             result_rt,
                         )),
+                        // The identity cast — same element type — is no node, unless the target
+                        // has a typmod to apply to each element.
                         ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
-                            Ok((rinner, result_rt)) // identity cast — same element type
+                            if typmod.is_none() {
+                                return Ok((rinner, result_rt));
+                            }
+                            Ok((
+                                RExpr::ArrayCast {
+                                    inner: Box::new(rinner),
+                                    to_elem: Some(elem_col),
+                                    typmod,
+                                },
+                                result_rt,
+                            ))
                         }
                         // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
                         // (the label per element) — the enum casts one level down (enum.md §2); stable.
@@ -6188,6 +6211,7 @@ fn resolve_node(
                                 RExpr::ArrayCast {
                                     inner: Box::new(rinner),
                                     to_elem: Some(elem_col),
+                                    typmod,
                                 },
                                 result_rt,
                             ))
@@ -6203,6 +6227,7 @@ fn resolve_node(
                                     RExpr::ArrayCast {
                                         inner: Box::new(rinner),
                                         to_elem: Some(elem_col),
+                                        typmod,
                                     },
                                     result_rt,
                                 ))
@@ -7814,16 +7839,22 @@ pub(crate) fn derive_typmod(scope: &Scope, e: &Expr) -> Typmod {
             .ok()
             .map_or(Typmod::NONE, |r| Typmod::of_column(scope.column_of(r))),
         Expr::Collate { inner, .. } => derive_typmod(scope, inner),
+        // A cast to `T(m)` or `T(m)[]` has `m` (for an array, its element typmod — array.md §13).
         Expr::Cast {
             type_name,
             type_mod,
             ..
-        } if type_mod.is_some() && !type_name.ends_with("[]") => {
-            match resolve_type_and_typmod(type_name, type_mod) {
+        } if type_mod.is_some() => {
+            let base = type_name.strip_suffix("[]").unwrap_or(type_name);
+            match resolve_type_and_typmod(base, type_mod) {
                 Ok((_, tm)) => tm,
                 Err(_) => Typmod::NONE,
             }
         }
+        // An element or slice of an array keeps the array's element typmod, and `ARRAY[…]` the
+        // typmod every element has (PostgreSQL's exprTypmod — array.md §13).
+        Expr::Subscript { base, .. } => derive_typmod(scope, base),
+        Expr::Array(elems, _) => common_typmod(elems.iter().map(|x| derive_typmod(scope, x))),
         // CASE without an ELSE can yield a NULL of no typmod (PostgreSQL returns none).
         Expr::Case {
             whens,
@@ -8312,6 +8343,7 @@ pub(crate) fn cast_to_text(
             Ok(RExpr::ArrayCast {
                 inner: Box::new(rinner),
                 to_elem: None,
+                typmod: None,
             })
         }
         // composite → text (spec/design/composite.md §8): `record_out` renders `(…)` per row.

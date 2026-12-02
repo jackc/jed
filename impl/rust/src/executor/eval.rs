@@ -374,9 +374,16 @@ impl RExpr {
             // and element-wise array→array (each element through the scalar cast). The node carries
             // the cast's `operator_eval` charge (no new cost unit). `to_elem` is `None` for the
             // text target and `Some(target element)` for the two array-producing casts.
-            RExpr::ArrayCast { inner, to_elem } => outline(|| {
+            RExpr::ArrayCast {
+                inner,
+                to_elem,
+                typmod,
+            } => outline(|| {
                 m.charge(COSTS.operator_eval);
-                match inner.eval(row, env, m)? {
+                // A typmod'd target (`…::numeric(5,2)[]`) coerces each converted element under the
+                // explicit-cast rule (spec/design/array.md §13).
+                let tm = typmod.as_deref().copied().unwrap_or(Typmod::NONE);
+                let converted = match inner.eval(row, env, m)? {
                     Value::Null => Ok(Value::Null),
                     // array → text: render via `array_out` (PG-byte-exact §7). A `timestamptz` at
                     // any depth renders in the SESSION zone, one `timezone` unit per finite instant,
@@ -405,6 +412,11 @@ impl RExpr {
                         to_elem.as_ref().unwrap(),
                         &env.exec.input_zone(),
                     ),
+                    // the identity cast to a typmod'd target: the elements already have the
+                    // target element type, so only the typmod applies (below).
+                    Value::Array(a) if typmod.is_some() && array_has_scalar_elems(&a, to_elem) => {
+                        Ok(Value::Array(a))
+                    }
                     // element-wise array → other-element-array: every non-null element through the
                     // scalar element cast to the target element (22003 per element on overflow); the
                     // shape (dims/lbounds) is preserved and a NULL element stays NULL. The target
@@ -455,7 +467,8 @@ impl RExpr {
                         Ok(out)
                     }
                     _ => unreachable!("an ArrayCast operand is text or array (resolver-gated)"),
-                }
+                }?;
+                cast_array_typmod(converted, tm)
             }),
             // The two runtime composite casts (spec/design/composite.md §8): composite → text
             // renders `record_out`, and runtime text → composite parses `record_in` against the
@@ -3906,4 +3919,22 @@ fn eval_or_chain(e: &RExpr, row: &[Value], env: &EvalEnv, m: &mut Meter) -> Resu
         acc = or3(&acc, &rv);
     }
     Ok(acc)
+}
+
+/// Whether every present element of `a` already holds the scalar target element type of an array
+/// cast — the identity cast to a typmod'd target (`decimal[]` → `decimal(5,2)[]`, array.md §13),
+/// whose elements need only the typmod. Only the typmod-bearing element types qualify.
+fn array_has_scalar_elems(a: &ArrayVal, to_elem: &Option<ColType>) -> bool {
+    let Some(ColType::Scalar(s)) = to_elem else {
+        return false;
+    };
+    a.elements.iter().all(|e| match e {
+        Value::Null => true,
+        Value::Decimal(_) => s.is_decimal(),
+        Value::Text(_) => s.is_text(),
+        Value::Timestamp(_) => s.is_timestamp(),
+        Value::Timestamptz(_) => s.is_timestamptz(),
+        Value::Interval(_) => s.is_interval(),
+        _ => false,
+    })
 }

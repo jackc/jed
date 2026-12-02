@@ -15,6 +15,7 @@ attachments = 0                  # file attachments a1..aN the generator may att
 attached_writes = 0              # the chance a write transaction or a new table targets an attachment
 enum = 0                         # 1: a `mood` enum type at bootstrap, `mood` / `mood[]` columns, ADD VALUE
 domain = 0                       # 1: a `posint` domain at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
+array_typmod = 0                 # 1: `decimal(5,2)[]` / `varchar(8)[]` columns (array element typmods), also via ADD COLUMN
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.
