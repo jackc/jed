@@ -1,0 +1,115 @@
+{
+  "fixture": "typmod_decimal_scales.jed",
+  "runs": [
+    {
+      "level": "quick",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000004"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000005"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000006"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000007"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 4,
+        "rows": 8
+      }
+    },
+    {
+      "level": "full",
+      "max_findings": 100,
+      "constraints": true,
+      "report": {
+        "findings": [
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000002"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000003"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000004"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000005"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000006"
+          },
+          {
+            "kind": "typmod_violation",
+            "database": "main",
+            "object": "w",
+            "page": null,
+            "key": "80000007"
+          }
+        ],
+        "truncated": false,
+        "skipped": [],
+        "pages": 4,
+        "rows": 8
+      }
+    }
+  ]
+}

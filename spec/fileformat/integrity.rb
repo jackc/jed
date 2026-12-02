@@ -961,6 +961,31 @@ INTEGRITY_TYPMOD_TABLES = [
            [5, [nil, nil, nil]]] }
 ].freeze
 
+# The typmod_decimal_scales table (../design/integrity-check.md §3, ../design/decimal.md §2/§6a, format
+# v61): a 16-byte slot (`big numeric(20,2)`), a negative-scale slot (`h numeric(3,-2)`), a slot whose
+# scale exceeds its precision (`f numeric(2,5)`), a variable-width negative-scale column
+# (`v numeric(40,-1)`), and a composite field `n numeric(4,-1)`. Rows 1 and 8 are clean; each other
+# row holds one value the write path would change: 2 a 16-byte slot of 10^22 (over 10^20), 3 a slot
+# of 1000 hundreds (over 10^3), 4 a slot of 100 (over 10^2), 5 an integer that is not a multiple of
+# 10, 6 a value at display scale 1, 7 a field that is not a multiple of 10. A file the engine would
+# never write.
+INTEGRITY_DECIMAL_SCALE_TYPES = [ctype("c2", [field("n", "decimal", precision: 4, scale: -1)])].freeze
+
+INTEGRITY_DECIMAL_SCALE_TABLES = [
+  { name: "w",
+    columns: [col("id", "i32", pk: true), col("big", "decimal", precision: 20, scale: 2),
+              col("h", "decimal", precision: 3, scale: -2), col("f", "decimal", precision: 2, scale: 5),
+              col("v", "decimal", precision: 40, scale: -1), col("r", "c2")],
+    rows: [[1, "123456789012345678.90", "12300", "0.00012", "1230", ["12340"]],
+           [2, "10000000000000000000000.00", nil, nil, nil, nil],
+           [3, nil, "100000", nil, nil, nil],
+           [4, nil, nil, "0.00100", nil, nil],
+           [5, nil, nil, nil, "1235", nil],
+           [6, nil, nil, nil, "1230.0", nil],
+           [7, nil, nil, nil, nil, ["12345"]],
+           [8, nil, nil, nil, nil, nil]] }
+].freeze
+
 INTEGRITY_CONSTRAINT_RUNS = [{ level: "quick", max_findings: 100, constraints: true },
                              { level: "full", max_findings: 100, constraints: true }].freeze
 
@@ -1004,7 +1029,9 @@ INTEGRITY_FIXTURES = [
   { name: "constraints_unique_unreadable", damage: :unique_keys_swapped, tables: integrity_constraint_tables,
     runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "typmod_nested", damage: nil, types: INTEGRITY_TYPMOD_TYPES, tables: INTEGRITY_TYPMOD_TABLES,
-    runs: INTEGRITY_CONSTRAINT_RUNS }
+    runs: INTEGRITY_CONSTRAINT_RUNS },
+  { name: "typmod_decimal_scales", damage: nil, types: INTEGRITY_DECIMAL_SCALE_TYPES,
+    tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS }
 ].freeze
 
 # Table and index root pages by name, from a plaintext from-scratch catalog of tables only.
