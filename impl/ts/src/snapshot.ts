@@ -36,10 +36,11 @@ import { engineError } from "./errors.ts";
 import type { Entry, Row } from "./storage.ts";
 import { compareTextC } from "./value.ts";
 import { type Cap, plainCap } from "./cap.ts";
-import { compositeRefName } from "./types.ts";
+import { compositeRefName, compositeT, enumRefName, enumT, userTypeName } from "./types.ts";
+import type { EnumType } from "./enum_type.ts";
 import type { FkDependent } from "./executor.ts";
-import type { Type } from "./types.ts";
-import { storeColType } from "./catalog.ts";
+import type { DecimalTypmod, Type } from "./types.ts";
+import { type EnumMap, colTypeMentionsEnum, resolveColType, storeColType } from "./catalog.ts";
 import type { PrivilegeSet } from "./privileges.ts";
 import { CAT_STORE_KEY, type CatSync } from "./catalog_tree.ts";
 import { markKeyColumns, tableKeyLen, type TreeRef } from "./format.ts";
@@ -71,6 +72,10 @@ export class Snapshot {
   // so map-iteration order never leaks (CLAUDE.md §8). CompositeType objects are never mutated in
   // place (only added/removed), so the shallow Map copy in clone is safe.
   types: Map<string, CompositeType>;
+  // enums holds the user-defined enum types, keyed by exact name (spec/design/enum.md). The type
+  // namespace is shared with `types`: a name is in at most one of the two maps. EnumType objects are
+  // immutable (ADD VALUE replaces one), so clone's shallow copy is safe.
+  enums: EnumMap = new Map();
   stores: Map<string, TableStore>;
   // indexStores holds each secondary index's B-tree (spec/design/indexes.md §3): a
   // TableStore with ZERO value columns (entry keys only — the on-disk empty-payload
@@ -176,6 +181,7 @@ export class Snapshot {
     c.gistTrees = new Map(this.gistTrees);
     c.gistRoots = new Map(this.gistRoots);
     c.views = new Map(this.views);
+    c.enums = new Map(this.enums);
     c.catGen = this.catGen;
     c.dataGen = this.dataGen;
     c.estimatorIdentity = this.estimatorIdentity;
@@ -482,6 +488,75 @@ export class Snapshot {
     this.types.delete(key);
   }
 
+  // enumType looks up an enum type definition by exact name (spec/design/enum.md).
+  enumType(name: string): EnumType | undefined {
+    return this.enums.get(name);
+  }
+
+  // userType is the user-defined type (composite or enum) named `name` (exact), as a catalog Type —
+  // the shared type namespace (composite.md §1, enum.md §1) — or null.
+  userType(name: string): Type | null {
+    const ct = this.types.get(name);
+    if (ct !== undefined) return compositeT(ct.name);
+    const et = this.enums.get(name);
+    if (et !== undefined) return enumT(et.name);
+    return null;
+  }
+
+  // putEnum registers (or replaces, for ADD VALUE) an enum type. A schema change: bumps the catalog
+  // generation, so cached plans re-resolve against the new label table.
+  putEnum(ty: EnumType): void {
+    this.bumpCatGen();
+    this.enums.set(ty.name, ty);
+  }
+
+  // removeEnum removes an enum type (DROP TYPE). The caller has checked there are no dependents.
+  removeEnum(key: string): void {
+    this.bumpCatGen();
+    this.enums.delete(key);
+  }
+
+  // enumTypesSorted is all enum types in ascending name byte order (no map-iteration leak, §8).
+  enumTypesSorted(): EnumType[] {
+    return [...this.enums.keys()].sort(compareTextC).map((k) => this.enums.get(k)!);
+  }
+
+  // resolveColType resolves a catalog Type against this snapshot's composite and enum catalogs.
+  resolveColType(ty: Type): ColType {
+    return resolveColType(ty, this.types, this.enums);
+  }
+
+  // storeColType is a table column's resolved STORED type against this snapshot's type catalog.
+  storeColType(col: { type: Type; decimal: DecimalTypmod | null }): ColType {
+    return storeColType(col, this.types, this.enums);
+  }
+
+  // refreshEnumColumns re-resolves the stored column types of every table whose columns mention the
+  // enum `name` (directly, as an array element, or inside a composite field) against the given type
+  // catalog — after ALTER TYPE … ADD VALUE replaced the label table, so the value codec knows the new
+  // label (spec/design/enum.md §3). `types` / `enums` are the main domain's type catalog (a temp
+  // domain resolves against it). No row or key changes.
+  refreshEnumColumns(name: string, types: Map<string, CompositeType>, enums: EnumMap): void {
+    const keys: string[] = [];
+    for (const [k, st] of this.stores) {
+      if (this.tables.has(k) && st.columnTypes().some((c) => colTypeMentionsEnum(c, name))) {
+        keys.push(k);
+      }
+    }
+    keys.sort(compareTextC);
+    if (keys.length === 0) return;
+    this.bumpCatGen();
+    for (const k of keys) {
+      const t = this.tables.get(k)!;
+      const colTypes = t.columns.map((c) => storeColType(c, types, enums));
+      // This snapshot's stores are its own (clone copies each), so the committed snapshot keeps the
+      // old column types.
+      this.stores
+        .get(k)!
+        .replaceColTypes(markKeyColumns(colTypes, t.pk), tableKeyLen(colTypes, t.pk));
+    }
+  }
+
   // tablesSorted is all tables in ascending name byte order — a deterministic order with no
   // map-iteration leak (CLAUDE.md §8); the jed_tables / jed_columns generation order
   // (spec/design/introspection.md §5).
@@ -707,17 +782,19 @@ export class Snapshot {
     const key = name;
     // compositeRefName looks through one array level, so an addr[] column / field counts as a
     // dependent of addr exactly as a bare addr one does (spec/design/array.md §12).
-    for (const t of this.tables.values()) {
+    // Scanned in name byte order so the reported dependent is deterministic (CLAUDE.md §8); an enum
+    // (or enum[]) column / field counts like a composite one (enum.md §1.2).
+    for (const t of this.tablesSorted()) {
       for (const c of t.columns) {
-        const r = compositeRefName(c.type);
+        const r = userTypeName(c.type);
         if (r !== null && r === key) {
           return `column ${c.name} of table ${t.name}`;
         }
       }
     }
-    for (const ct of this.types.values()) {
+    for (const ct of this.compositeTypesSorted()) {
       for (const f of ct.fields) {
-        const r = compositeRefName(f.type);
+        const r = userTypeName(f.type);
         if (r !== null && r === key) {
           return `field ${f.name} of type ${ct.name}`;
         }
@@ -780,6 +857,13 @@ export class Snapshot {
     // compositeRefName looks through one array level) names a registered type.
     for (const ct of this.types.values()) {
       for (const f of ct.fields) {
+        const er = enumRefName(f.type);
+        if (er !== null && this.enumType(er) === undefined) {
+          throw engineError(
+            "data_corrupted",
+            `composite type ${ct.name} references unknown enum type ${er}`,
+          );
+        }
         const r = compositeRefName(f.type);
         if (r !== null && this.compositeType(r) === undefined) {
           throw engineError(
@@ -872,7 +956,7 @@ export class Snapshot {
     // self-contained codec/coercion trees the store carries, so the value codec never re-walks the
     // type catalog per row (spec/design/composite.md §4). Composite types are registered before any
     // table (the types-first catalog emission order), so resolveColType always resolves.
-    const colTypes = t.columns.map((c) => storeColType(c, this.types));
+    const colTypes = t.columns.map((c) => storeColType(c, this.types, this.enums));
     this.putTableResolved(t, colTypes, pageSize);
   }
 

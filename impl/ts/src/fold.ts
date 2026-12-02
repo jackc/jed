@@ -105,6 +105,7 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":

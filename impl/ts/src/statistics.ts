@@ -81,6 +81,8 @@ function distributionEligible(type: Type): boolean {
   if (type.kind === "composite" || type.kind === "record" || type.kind === "array") return false;
   return (
     type.kind === "range" ||
+    // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
+    type.kind === "enum" ||
     (type.scalar !== "json" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
   );
 }

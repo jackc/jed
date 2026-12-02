@@ -826,6 +826,20 @@ export type CreateType = {
   kind: "createType";
   name: string;
   fields: TypeFieldDef[];
+  // `CREATE TYPE name AS ENUM ('label', …)` (spec/design/enum.md §1): the labels in declaration
+  // order (possibly none), or null for a composite.
+  enumLabels: string[] | null;
+};
+
+// AlterType is `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'neighbor']`
+// (spec/design/enum.md §1.1). Every other ALTER TYPE form is 0A000 at parse. `position` is
+// { before: true, label } for BEFORE, { before: false, label } for AFTER, null to append.
+export type AlterType = {
+  kind: "alterType";
+  name: string;
+  label: string;
+  ifNotExists: boolean;
+  position: { before: boolean; label: string } | null;
 };
 
 // TypeFieldDef is one field of a CREATE TYPE definition: its name, its type as written (a built-in
@@ -1700,6 +1714,7 @@ export type Statement =
   | DropIndex
   | Reindex
   | CreateType
+  | AlterType
   | DropType
   | CreateSequence
   | AlterSequence

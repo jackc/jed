@@ -122,6 +122,13 @@ import {
 } from "./encoding.ts";
 import { engineError } from "./errors.ts";
 import {
+  type EnumLabel,
+  EnumType,
+  MAX_LABEL_BYTES,
+  compareSortKeys,
+  validSortKey,
+} from "./enum_type.ts";
+import {
   encodeTypedKey,
   Engine,
   fkTypesComparable,
@@ -193,6 +200,8 @@ import {
   arrayT,
   compositeRefName,
   compositeT,
+  enumRefName,
+  enumT,
   isBool,
   isBytea,
   isText,
@@ -247,7 +256,7 @@ import {
   STATISTICS_TERM_ENTRIES,
 } from "./estimator_constants.ts";
 
-export const FORMAT_VERSION = 56; // 56 = the catalog is a copy-on-write B+tree of entries rooted at the meta's root_page (spec/fileformat/format.md *Catalog*; spec/design/catalog-tree.md): page_type 1 and the continued page flag are retired, a table's roots and row count move to a table state entry, and a set page_flags bit is corruption on every page type; 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store up to 16 values whole as exceptions (region kind 6: null bitmap, base, offset width, exception count E, E exception rows u16 ascending, E exception bodies, N offsets with the exceptions' zero), taking the layout of least size when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9); 53 = narrow commit manifests, the page stamp and deferred interior pages (spec/design/manifest-crc32.md, spec/design/deferred-interior.md §9): a manifest entry is page_index u32 ‖ crc32 u32 (a plaintext page's own header checksum, an encrypted page's CRC-32 of its ciphertext) and the chain digest at meta offset 48 is a CRC-32; page header offset 2 is the low 16 bits of the writing commit's txid, checked against the commit window during manifest validation; meta offset 60 counts a (parent, slot) remap list in the manifest area's last third, which lets a commit keep an interior whose only change is a child's page, and its catalog chain; 52 = the compact leaf (spec/design/leaf-structural.md; format.md "Leaf node" / "Fan-out"): a B+tree leaf payload leads with a leaf flags byte (bit0 fixed_key, bit1 key_prefix) and every leaf directory entry is a u16; a fixed-key table tree stores a u16 key length and no key directory; a leaf stores its keys' shared prefix once when that saves bytes; the leading run of key-derivable primary-key columns has no region and no weight (rebuilt from the keys); an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, with no u16 length; and a column region may be base plus offsets (kind 1: integer-like fixed-width columns), a dictionary (kind 2: text / bytea / json) or bit-packed (kind 4: i16[] / i32[] / i64[]), each exactly when that is smaller — so a leaf's payload is Σ record_size + leafOverhead − savings, which the split and merge rules measure; interior, catalog, overflow, free-list, manifest and GiST pages, every key encoding and the single-value codec are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (ColType.fixedDec; spec/design/decimal.md §6a); the catalog is unchanged. 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view follow-ons (spec/design/views.md §6/§16, format.md *Catalog*): each view output column gains a flags byte (bit0 has_default) followed, when set, by the default's canonical text (u32 len + UTF-8); dep_kind gains 2 = sequence and 3 = type, the dependency list sorted by (name bytes, kind code); a trailing view flags byte (bit0 security_barrier, bit1 security_invoker); a catalog entry longer than a page starts a fresh catalog page and spans consecutive chain pages (the first item_count 1, the rest 0, header byte 1 bit0 continued on every page of the run but the last); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys: the per-index index_flags byte gains bit4 has_key_options, and — only when set — one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the encoding.md §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45 (spec/design/indexes.md §11); 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit (and the v31/v32 dependency lists after it) is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a version-44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods: a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot (spec/design/timestamp.md §8, interval.md §6.1); no other byte layout change; 42 = GIN term statistics: a statistics summary's flags byte gains bit2 term_eligible (set exactly for a jsonb column or an array of a GIN element type), followed — only when set — after histogram_count by term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16, and stats_kind 3 term items (ordinal u16 ‖ rows i64 ‖ term_len u16 ‖ term bytes) follow the histogram items (spec/design/statistics.md §4.5/§7); no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED — spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit descriptors; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1, delivery step 4): the per-index index_flags byte gains bit2 has_host_deps, and — only when set — after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order. An index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0); on-disk format version (27 = partial-index predicates — spec/design/indexes.md §9: the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the *Check-expression text* form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys — spec/design/indexes.md §1/§6: a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel (never a valid ordinal, col_count ≤ 65535) + a u16 length + the expression's canonical UTF-8 text (the *Check-expression text* form, re-parsed on load — XX001 on failure, like a stored CHECK; a GIN/GiST index with a non-column key is data_corrupted). Only the index-list changes; a plain column index is byte-identical to v6, so a file with no expression index moves to v26 only by its version byte + meta CRC. 25 = on-disk free-list persistence — spec/fileformat/format.md; storage.md §6: meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape — spec/design/bplus-reshape.md, spec/fileformat/format.md "The per-table data B+tree": records live ONLY in leaves; an INTERIOR page (page_type 3) is a record-free routing skeleton — N+1 child pointers (u32 BE) ‖ an N-entry END-OFFSET separator directory (u32 BE) ‖ the separator key blob. A separator is a COPY of a boundary key (a leaf split copies the right half's first key up; an interior split pushes its median separator up; leaf merges remove the parent separator, interior merges pull it down — the regenerated "Fan-out" byte contract). The LEAF column regions gain a leading flags byte (reserved 0 — the dictionary door) and split by column CLASS: a FIXED-WIDTH column region is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH region is an N-entry end-offset value directory + the v23 tagged codec bytes with NULL a ZERO-LENGTH SPAN — the presence tag 0x01 never appears inside a v24 leaf (the single-value codec elsewhere — catalog defaults, overflow content, composite/array element bodies — is byte-unchanged). Directories throughout drop the redundant leading zero (N end offsets, not N+1 prefix sums). record_size is restated as key_len + Σ value_size (fixed → width, NULL variable → 0; the v23 phantom 2+ is dropped); RECORD_MAX keeps its value (C − max(12, 12+16K))/2, re-derived leaf-only. 23 = PAX leaf layout — a B-tree LEAF page stored its records COLUMN-MAJOR (key directory ‖ key blob ‖ column directory ‖ per column a value directory + tagged bodies, NULL = a 0x01 byte); interior pages stayed row-major and carried full records. 22 = varchar(n) length limits — spec/design/types.md §15: a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints — spec/design/gist.md §7/§8, GX3: a per-table exclusion list after the foreign-key list, each entry the constraint name + its backing GiST index name + a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes — spec/design/gist.md GX1: a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encodeRangeBody(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encodeRangeBody(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index moves to v20 only by its version byte. 19 = storable json/jsonb columns — spec/design/json.md, slice J1/J1b: a column type can be json (type_code 18) or jsonb (type_code 19), plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + unsigned LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicodeVersion + cldrVersion + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: a column type can be a range — type_code 17 + an inline element-type descriptor, one scalar code, spec/design/ranges.md §3 — and a range value is a flags byte (EMPTY/LB_INF/UB_INF/LB_INC/UB_INC) followed by the present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: a kind-2 catalog entry — name + six big-endian i64 fields + a flags byte — emitted after composite-type (kind 1) entries and before table (kind 0) entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4; 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
+export const FORMAT_VERSION = 57; // 57 = enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is persisted, and the enum value body sort_key_len u8 ‖ sort key (spec/design/enum.md §4); 56 = the catalog is a copy-on-write B+tree of entries rooted at the meta's root_page (spec/fileformat/format.md *Catalog*; spec/design/catalog-tree.md): page_type 1 and the continued page flag are retired, a table's roots and row count move to a table state entry, and a set page_flags bit is corruption on every page type; 55 = stored generated columns — column flags bit7 is_generated, always with bit3, and the expression-text slot holds the generation expression (spec/design/generated-columns.md §6); 54 = a base-plus-offsets column region may store up to 16 values whole as exceptions (region kind 6: null bitmap, base, offset width, exception count E, E exception rows u16 ascending, E exception bodies, N offsets with the exceptions' zero), taking the layout of least size when it saves more than kind 1 (spec/fileformat/format.md "Leaf node"; spec/design/leaf-write-cost.md §8–§9); 53 = narrow commit manifests, the page stamp and deferred interior pages (spec/design/manifest-crc32.md, spec/design/deferred-interior.md §9): a manifest entry is page_index u32 ‖ crc32 u32 (a plaintext page's own header checksum, an encrypted page's CRC-32 of its ciphertext) and the chain digest at meta offset 48 is a CRC-32; page header offset 2 is the low 16 bits of the writing commit's txid, checked against the commit window during manifest validation; meta offset 60 counts a (parent, slot) remap list in the manifest area's last third, which lets a commit keep an interior whose only change is a child's page, and its catalog chain; 52 = the compact leaf (spec/design/leaf-structural.md; format.md "Leaf node" / "Fan-out"): a B+tree leaf payload leads with a leaf flags byte (bit0 fixed_key, bit1 key_prefix) and every leaf directory entry is a u16; a fixed-key table tree stores a u16 key length and no key directory; a leaf stores its keys' shared prefix once when that saves bytes; the leading run of key-derivable primary-key columns has no region and no weight (rebuilt from the keys); an inline text / bytea / json value in a leaf is tag 0x05 + its bytes, with no u16 length; and a column region may be base plus offsets (kind 1: integer-like fixed-width columns), a dictionary (kind 2: text / bytea / json) or bit-packed (kind 4: i16[] / i32[] / i64[]), each exactly when that is smaller — so a leaf's payload is Σ record_size + leafOverhead − savings, which the split and merge rules measure; interior, catalog, overflow, free-list, manifest and GiST pages, every key encoding and the single-value codec are unchanged; 51 = a numeric(p,s) table column with p <= 18 is a fixed-width leaf column — a null bitmap and 2/4/8-byte slots holding the value's unscaled integer — instead of the variable-width decimal codec (ColType.fixedDec; spec/design/decimal.md §6a); the catalog is unchanged. 50 = the per-index index_flags byte gains bit5 is_constraint: set on the unique index that backs a UNIQUE constraint, clear on a bare CREATE UNIQUE INDEX (legal only with bit0 unique; spec/design/constraints.md §5.5); 49 = batched durability (spec/design/validated-cow.md §4): a commit writes the meta slot that does not hold the newest durable meta (txid & 1 under synchronous = on, one slot for a whole relaxed batch), and a pending commit's manifest also lists every body page written since that floor; no byte layout change; 48 = view follow-ons (spec/design/views.md §6/§16, format.md *Catalog*): each view output column gains a flags byte (bit0 has_default) followed, when set, by the default's canonical text (u32 len + UTF-8); dep_kind gains 2 = sequence and 3 = type, the dependency list sorted by (name bytes, kind code); a trailing view flags byte (bit0 security_barrier, bit1 security_invoker); a catalog entry longer than a page starts a fresh catalog page and spans consecutive chain pages (the first item_count 1, the rest 0, header byte 1 bit0 continued on every page of the run but the last); 47 = multi-column GIN indexes: a GIN index may list several key columns, and every entry of a multi-column GIN index is column_tag (u8, the 0-based key position) ‖ term ‖ storage key (spec/design/gin.md §4.4); a single-column GIN's entries are unchanged and the catalog bytes do not change; 46 = ordered index keys: the per-index index_flags byte gains bit4 has_key_options, and — only when set — one option byte per key element (bit0 desc, bit1 nulls_first) after the optional timezone dependencies; a DESC / NULLS FIRST key's entry slots use the encoding.md §2.16 ordered slot; an index with only default (ASC NULLS LAST) keys is byte-identical to v45 (spec/design/indexes.md §11); 45 = exclusion-constraint follow-ons (spec/design/gist.md §7.1/§7.2) — no byte layout change; the v27 has_predicate bit (and the v31/v32 dependency lists after it) is now legal on a GiST index that backs an exclusion constraint (the partial EXCLUDE … WHERE (predicate)), and an exclusion constraint may name an ordered (btree, index_kind 0, non-unique) backing index whose every element operator is = (EXCLUDE USING btree); a version-44 reader rejected both shapes as corrupt, hence the version break; 44 = a composite column may carry an expression DEFAULT — column flags bit3 (default_is_expr), with the expr-text (u16 length + UTF-8) after the type name (spec/design/composite.md §12); any other composite column flag but not_null is corrupt; no other byte layout change; 43 = timestamp(p) / interval qualifier typmods: a timestamp / timestamptz column or composite field appends u8 precision (0xFF = none, else 0..6), an interval one u8 interval_fields ‖ u8 precision (fields 0 = no qualifier, else the datetime_units.toml qualifier code) in the typmod slot (spec/design/timestamp.md §8, interval.md §6.1); no other byte layout change; 42 = GIN term statistics: a statistics summary's flags byte gains bit2 term_eligible (set exactly for a jsonb column or an array of a GIN element type), followed — only when set — after histogram_count by term_occurrences i64 ‖ untracked_term_rows i64 ‖ term_count u16, and stats_kind 3 term items (ordinal u16 ‖ rows i64 ‖ term_len u16 ‖ term bytes) follow the histogram items (spec/design/statistics.md §4.5/§7); no other byte layout change; 41 = a composite-type entry admits a range-typed field — field_type_code 17 + the one-byte range element descriptor, before the field flags byte (spec/design/composite.md §3); no other byte layout change; 40 = a foreign key's actions byte gains bit 6 match_full (MATCH FULL; 0 = MATCH SIMPLE — spec/design/constraints.md §6.3/§6.9); bit 7 stays reserved 0; no other byte layout change; 39 = every view entry gains a trailing u8 check_option (0 none, 1 LOCAL, 2 CASCADED — spec/design/views.md §15.6); no other byte layout change; 38 = views: entry_kind 5 view catalog entries emitted last in view-name byte order (spec/design/views.md §3); no other byte layout change; 37 = exact (folded) identifier names: no byte layout change; catalog names are byte-exact and name-ordered groups sort by exact-name bytes; persisted expression text renders bare words folded and quoted identifiers as "…" (spec/design/grammar.md §3); 36 = an array column entry's flags byte gains bit6 has_collation (legal only for a text element), the collation name (u16 len + UTF-8) following the element descriptor; a collated text[] key encodes each present element as its UCA sort key (spec/design/collation.md §1, encoding.md §2.14); 35 = every CHECK catalog entry gains a trailing check_flags byte (bit0 has_host_deps; bits 1-7 reserved 0) followed, when bit0 is set, by the v31 host-function dependency list (spec/design/extensibility.md §7.1.3); 34 = meta offset 56 carries the exact live page count (spec/design/memory.md §8.7); 33 = validated COW commit descriptors; 32 = timezone index dependencies (index-dependencies.md); 31 = host-function index dependencies (spec/design/extensibility.md §8.1, delivery step 4): the per-index index_flags byte gains bit2 has_host_deps, and — only when set — after the v27 predicate a u16 dep_count + per dependency name (u16 len + UTF-8) ‖ arg_count u16 ‖ arg type codes (u8 each) ‖ result type code (u8) ‖ component_id (u16 len + UTF-8) ‖ semantic_version u32, in ascending (name, arg-type codes) order. An index with no host-function key is byte-identical to v30, so a file with no such index moves to v31 only by its version byte + meta CRC. 30 = three-bit FOREIGN KEY action codes for CASCADE / SET NULL / SET DEFAULT; 29 = deterministic per-column statistics (kind 4; spec/design/statistics.md); 28 = exact table row count: each table catalog entry appends a nonnegative i64 row_count after root_data_page, with (root_data_page == 0) == (row_count == 0); on-disk format version (27 = partial-index predicates — spec/design/indexes.md §9: the per-index index_flags byte gains bit1 has_predicate, and (only when set) a u16 length + the canonical predicate text (the *Check-expression text* form) follows index_root_page; on load a partial predicate re-parses that text (XX001 on failure, like a stored CHECK) and a non-btree index with bit1 set is data_corrupted. B-tree only. A non-partial index is byte-identical to v26, so a file with no partial index moves to v27 only by its version byte + meta CRC. 26 = expression index keys — spec/design/indexes.md §1/§6: a per-index key element is a u16 column ordinal OR the 0xFFFF sentinel (never a valid ordinal, col_count ≤ 65535) + a u16 length + the expression's canonical UTF-8 text (the *Check-expression text* form, re-parsed on load — XX001 on failure, like a stored CHECK; a GIN/GiST index with a non-column key is data_corrupted). Only the index-list changes; a plain column index is byte-identical to v6, so a file with no expression index moves to v26 only by its version byte + meta CRC. 25 = on-disk free-list persistence — spec/fileformat/format.md; storage.md §6: meta offset 28 becomes free_list_head (0 = empty), and a page_type 7 free-list page persists the unconsumed free-list so open reads it directly instead of reconstructing it by walking every leaf; paired with continuous within-session reclamation. A from-scratch image (create/goldens) has an EMPTY free-list, so free_list_head = 0 and no page_type 7 page: every golden's only v25 change is its version byte + meta CRC. 24 = the B+tree reshape — spec/design/bplus-reshape.md, spec/fileformat/format.md "The per-table data B+tree": records live ONLY in leaves; an INTERIOR page (page_type 3) is a record-free routing skeleton — N+1 child pointers (u32 BE) ‖ an N-entry END-OFFSET separator directory (u32 BE) ‖ the separator key blob. A separator is a COPY of a boundary key (a leaf split copies the right half's first key up; an interior split pushes its median separator up; leaf merges remove the parent separator, interior merges pull it down — the regenerated "Fan-out" byte contract). The LEAF column regions gain a leading flags byte (reserved 0 — the dictionary door) and split by column CLASS: a FIXED-WIDTH column region is a null bitmap (ceil(N/8), MSB-first, set = NULL) + N×width dense UNTAGGED slots (a NULL slot zero-filled); a VARIABLE-WIDTH region is an N-entry end-offset value directory + the v23 tagged codec bytes with NULL a ZERO-LENGTH SPAN — the presence tag 0x01 never appears inside a v24 leaf (the single-value codec elsewhere — catalog defaults, overflow content, composite/array element bodies — is byte-unchanged). Directories throughout drop the redundant leading zero (N end offsets, not N+1 prefix sums). record_size is restated as key_len + Σ value_size (fixed → width, NULL variable → 0; the v23 phantom 2+ is dropped); RECORD_MAX keeps its value (C − max(12, 12+16K))/2, re-derived leaf-only. 23 = PAX leaf layout — a B-tree LEAF page stored its records COLUMN-MAJOR (key directory ‖ key blob ‖ column directory ‖ per column a value directory + tagged bodies, NULL = a 0x01 byte); interior pages stayed row-major and carried full records. 22 = varchar(n) length limits — spec/design/types.md §15: a text column entry appends a u32 varchar_max_len in the typmod slot (type_code 4) — 0 = unbounded, 1…10485760 = the varchar(n)/string(n) limit; a composite text field carries the same u32. The value codec is unchanged (a value is checked/truncated before encoding). A file whose every text column is unbounded still moves to v22 by its version byte + a 0 on each text column/field. 21 = EXCLUDE constraints — spec/design/gist.md §7/§8, GX3: a per-table exclusion list after the foreign-key list, each entry the constraint name + its backing GiST index name + a (column ordinal u16, operator strategy u8) element vector (&& = 0, = 1). The backing GiST index is stored like any GiST index — the index list now admits MULTI-COLUMN GiST indexes whose leaf/interior bound is the per-column component bounds concatenated (single-column GX1/GX2 bytes unchanged). A table with no exclusion still moves to v21 by its version byte + the zero count. 20 = GiST indexes — spec/design/gist.md GX1: a per-index index_kind = 2 selects the GiST access method, and the index's on-disk form is a persisted R-tree of bounding-predicate nodes — two new page types 5 (GiST leaf) / 6 (GiST interior). A leaf entry is bound_len(u16) ‖ encodeRangeBody(bound) ‖ skey_len(u16) ‖ skey; an interior entry is bound_len(u16) ‖ encodeRangeBody(union) ‖ child_page(u32). The catalog index entry is unchanged (index_root_page points at the R-tree root, 0 for empty); a file with no GiST index moves to v20 only by its version byte. 19 = storable json/jsonb columns — spec/design/json.md, slice J1/J1b: a column type can be json (type_code 18) or jsonb (type_code 19), plain scalar catalog entries with no extra descriptor (the has_jsonb_dict door §3.2 stays clear, zero bytes). A json value's body is the verbatim text, length-prefixed like text (§4); a jsonb value's body is the self-delimiting tagged-node tree (§2 — node tags + unsigned LEB128 varint counts, numbers as the decimal body), riding the large-value overflow + LZ4 path. No catalog-shape change, so a file with no json/jsonb column moves to v19 only by its version byte. 18 = reference-only collations: the catalog entry_kind 3 collation entry is metadata ONLY — a flags byte bit0 is_default, then name + unicodeVersion + cldrVersion + description (each u16-len + UTF-8) — emitted after sequences and before tables; the compiled table is NOT in the file, it is vendored into the binary and resolved by name on open, spec/design/collation.md §2/§5/§9. This supersedes v17's baked snapshot (the LZ4-compressed .coll artifact is gone). The per-column collation is unchanged (column flags byte bit6 has_collation + a trailing name). 17 = baked collations (superseded). 16 = range columns: a column type can be a range — type_code 17 + an inline element-type descriptor, one scalar code, spec/design/ranges.md §3 — and a range value is a flags byte (EMPTY/LB_INF/UB_INF/LB_INC/UB_INC) followed by the present bound bodies, §4). 15 = IDENTITY columns: the column-entry flags byte gains bit4 is_identity + bit5 identity_always; an identity column desugars like serial plus those two bits, spec/design/sequences.md §13. 14 = the serial owned-sequence link: the sequence-entry flags byte gains a has_owner bit + a trailing owner table-name/column-ordinal, spec/design/sequences.md §12. 13 = GIN inverted indexes: each catalog index entry gains a one-byte index_kind (0 = ordered B-tree, 1 = GIN) between index_flags and index_root_page, spec/design/gin.md. 12 = sequences: a kind-2 catalog entry — name + six big-endian i64 fields + a flags byte — emitted after composite-type (kind 1) entries and before table (kind 0) entries, spec/design/sequences.md §3, plus the date scalar. 11 = FOREIGN KEY constraints: a per-table catalog foreign-key list after the index list, spec/design/constraints.md §6. 10 = array (T[]) columns: type_code 15 + an element-type descriptor in the catalog, spec/design/array.md §3, and the compact array value body, §4; 9 = composite (row) types; 8 = per-column expression-default flag; 7 = per-page crc32. Each bump is atomic across Rust/Go/TS + the Ruby golden reference (every .jed golden's version byte + CRC changed together).
 export const PAGE_HEADER = 16; // bytes of the catalog/B-tree/overflow page header (v7: 12-byte v6 header + a 4-byte per-page crc32 at offset 12)
 const RECORD_MAX_RESERVE = 12; // bytes reserved inside RECORD_MAX beyond the per-column term — independent of PAGE_HEADER (format.md "Why the record cap"). Historically the two-key interior node's 3 child pointers (4·3); since v24 the value is kept as the K=0 floor of the leaf-only re-derivation (a two-record index leaf is exactly 2·(C−12)/2 + 4·2 + 4 = C).
 // page_type 1 was the catalog chain's page through v55; v56 retires it (the catalog is a tree).
@@ -387,6 +396,14 @@ function pushArrayElementType(w: ByteWriter, elem: Type): void {
     w.bytes(tn);
     return;
   }
+  // An enum element (v57): type code 21 + the enum type's name (enum.md §4).
+  if (elem.kind === "enum") {
+    w.u8(21);
+    const tn = UTF8.encode(elem.name);
+    w.u16(tn.length);
+    w.bytes(tn);
+    return;
+  }
   if (elem.kind === "range") {
     throw new Error("array-of-range is not storable yet (range columns land in R2)");
   }
@@ -454,6 +471,7 @@ function readDecimalTypmod(buf: Uint8Array, cur: Cursor): DecimalTypmod | null {
 function readArrayElementType(buf: Uint8Array, cur: Cursor): Type {
   const code = readU8(buf, cur);
   if (code === 14) return compositeT(readString(buf, cur));
+  if (code === 21) return enumT(readString(buf, cur));
   const s = scalarForTypeCode(code);
   if (s === undefined) throw engineError("data_corrupted", "invalid array element code");
   return scalarT(s);
@@ -523,6 +541,17 @@ export function encodeValue(ty: ColType, v: Value): Uint8Array {
     const out = new Uint8Array(1 + body.length);
     out[0] = 0x00; // present
     out.set(body, 1);
+    return out;
+  }
+  if (ty.kind === "enum") {
+    // An enum value (format.md v57): sort_key_len u8 ‖ sort key behind the presence tag.
+    if (v.kind === "null") return Uint8Array.of(0x01);
+    if (v.kind !== "enum") throw new Error("BUG: a non-enum value in an enum column");
+    const k = v.e.sortKey;
+    const out = new Uint8Array(2 + k.length);
+    out[0] = 0x00; // present
+    out[1] = k.length;
+    out.set(k, 2);
     return out;
   }
   // ty is a composite column type.
@@ -1138,6 +1167,8 @@ function concat(parts: Uint8Array[]): Uint8Array {
 // chosen by the plan.
 function isSpillable(ty: ColType): boolean {
   if (ty.kind === "composite") return true;
+  // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
+  if (ty.kind === "enum") return false;
   // An array's opaque inline body spills via the same overflow + LZ4 path (array.md §4).
   if (ty.kind === "array") return true;
   // A range's body is its flags byte + bound bodies; a numrange over huge decimals could exceed
@@ -3657,6 +3688,8 @@ function valueFromPayload(ty: ColType, payload: Uint8Array): Value {
     // A range's payload is its body; decode it with a fresh cursor (spec/design/ranges.md §4).
     return readRangeBody(ty.elem, payload, { pos: 0 }, "construct");
   }
+  // An enum is never spillable (enum.md §4), so it is never stored external.
+  if (ty.kind === "enum") throw engineError("data_corrupted", "an enum value was stored external");
   const s = ty.scalar;
   if (isText(s)) {
     try {
@@ -4602,6 +4635,8 @@ function statisticsDistributionEligible(type: Type): boolean {
   if (type.kind === "composite" || type.kind === "record" || type.kind === "array") return false;
   return (
     type.kind === "range" ||
+    // An enum keys its facts by sort key (statistics.md §4.1, enum.md §6).
+    type.kind === "enum" ||
     (type.scalar !== "json" && type.scalar !== "jsonb" && type.scalar !== "jsonpath")
   );
 }
@@ -4787,7 +4822,7 @@ function installViews(snap: Snapshot, views: ViewDef[]): void {
         if (snap.sequence(d.name) === undefined) {
           throw corrupt("a view depends on a missing sequence");
         }
-      } else if (snap.compositeType(d.name) === undefined) {
+      } else if (snap.userType(d.name) === null) {
         throw corrupt("a view depends on a missing type");
       }
     }
@@ -5138,11 +5173,12 @@ export function tableEntryBytes(table: Table): Uint8Array {
     const cn = UTF8.encode(col.name);
     w.u16(cn.length);
     w.bytes(cn);
-    if (col.type.kind === "composite") {
+    if (col.type.kind === "composite" || col.type.kind === "enum") {
       // A composite column (v9): type_code 14, then flags, then the type name in the typmod slot
       // (spec/fileformat/format.md). A composite DEFAULT is always an EXPRESSION default (v44,
       // flags bit3): its expr-text follows the type name. Bit2 (a constant default) is never set.
-      w.u8(14);
+      // An enum column (v57) is the same with type_code 21 (spec/design/enum.md §4).
+      w.u8(col.type.kind === "enum" ? 21 : 14);
       let cflags = col.notNull ? 0b10 : 0;
       if (col.defaultExpr !== null) cflags |= 0b1000;
       // bit7 is_generated (v55): the generation expression takes the expr-text slot.
@@ -5418,6 +5454,12 @@ export function compositeTypeEntryBytes(ct: CompositeType): Uint8Array {
       const tn = UTF8.encode(f.type.name);
       w.u16(tn.length);
       w.bytes(tn);
+    } else if (f.type.kind === "enum") {
+      // An enum-typed field (v57): type code 21 + the enum's name, like a nested composite.
+      w.u8(21);
+      const tn = UTF8.encode(f.type.name);
+      w.u16(tn.length);
+      w.bytes(tn);
     } else if (f.type.kind === "array") {
       // An array-typed field (spec/design/array.md §12): type_code 15, then the same inline
       // element-type descriptor an array column uses (§3), before the flags byte — mirroring where
@@ -5468,6 +5510,8 @@ function decodeCompositeTypeEntry(buf: Uint8Array, cur: Cursor): CompositeType {
     if (tc === 14) {
       const tn = readString(buf, cur);
       fty = compositeT(tn);
+    } else if (tc === 21) {
+      fty = enumT(readString(buf, cur));
     } else if (tc === 15) {
       // An array-typed field (spec/design/array.md §12): the element-type descriptor, then (below)
       // the flags byte — the inverse of the array arm in compositeTypeEntryBytes.
@@ -5500,6 +5544,57 @@ function decodeCompositeTypeEntry(buf: Uint8Array, cur: Cursor): CompositeType {
     fields.push({ name: fname, type: fty, decimal, varcharLen, temporal, notNull });
   }
   return { name, fields };
+}
+
+// enumTypeEntryBody is an enum-type entry's body (format.md *Enum-type entry*, v57): label_count u32,
+// then per label in sort-key order label_len u8 ‖ label ‖ sort_key_len u8 ‖ sort key. The name is
+// the key's.
+export function enumTypeEntryBody(e: EnumType): Uint8Array {
+  const w = new ByteWriter();
+  w.u32(e.labels.length);
+  for (const l of e.labels) {
+    const lb = UTF8.encode(l.label);
+    w.u8(lb.length);
+    w.bytes(lb);
+    w.u8(l.sortKey.length);
+    w.bytes(l.sortKey);
+  }
+  return w.toBytes();
+}
+
+// decodeEnumTypeEntry decodes an enum-type entry (the loader's kind-6 stream entry: the name, then
+// the body). Rejects (XX001) a label over 63 bytes or not UTF-8, a duplicate label, a malformed sort
+// key, and sort keys not strictly ascending.
+function decodeEnumTypeEntry(buf: Uint8Array, cur: Cursor): EnumType {
+  const name = readString(buf, cur);
+  const count = readU32(buf, cur);
+  // Each label takes at least 3 bytes, so a count the entry cannot hold is corrupt before any
+  // allocation sized by it.
+  if (count > Math.floor(Math.max(0, buf.length - cur.pos) / 3)) {
+    throw engineError("data_corrupted", "enum label count exceeds the entry");
+  }
+  const labels: EnumLabel[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < count; i++) {
+    const n = readU8(buf, cur);
+    if (n > MAX_LABEL_BYTES) throw engineError("data_corrupted", "enum label longer than 63 bytes");
+    let label: string;
+    try {
+      label = UTF8_DECODE.decode(take(buf, cur, n));
+    } catch {
+      throw engineError("data_corrupted", "enum label is not valid UTF-8");
+    }
+    const k = readU8(buf, cur);
+    const sortKey = take(buf, cur, k).slice();
+    if (!validSortKey(sortKey)) throw engineError("data_corrupted", "malformed enum sort key");
+    if (labels.length > 0 && compareSortKeys(labels[labels.length - 1]!.sortKey, sortKey) >= 0) {
+      throw engineError("data_corrupted", "enum sort keys are not strictly ascending");
+    }
+    if (seen.has(label)) throw engineError("data_corrupted", "duplicate enum label");
+    seen.add(label);
+    labels.push({ label, sortKey });
+  }
+  return new EnumType(name, labels);
 }
 
 // sequenceEntryBytes serializes a sequence catalog entry's BODY (after its entry_kind = 2 byte):
@@ -7705,8 +7800,18 @@ function* loadAtMetaSteps(
     // nested refs are validated after the full walk), 2 = a sequence entry (v12; self-contained,
     // registered directly — no two-pass), 0 = a table entry.
     const kind = readU8(payload, cur);
+    if (kind === 6) {
+      // An enum-type entry (v57): self-contained; loaded before every other entry, so each table
+      // and composite field that names one resolves it.
+      snap.putEnum(decodeEnumTypeEntry(payload, cur));
+      continue;
+    }
     if (kind === 1) {
-      snap.putType(decodeCompositeTypeEntry(payload, cur));
+      const ct = decodeCompositeTypeEntry(payload, cur);
+      if (snap.enumType(ct.name) !== undefined) {
+        throw engineError("data_corrupted", `type ${ct.name} is both a composite and an enum type`);
+      }
+      snap.putType(ct);
       typesChecked = false;
       continue;
     }
@@ -7754,6 +7859,12 @@ function* loadAtMetaSteps(
         throw engineError(
           "data_corrupted",
           "table " + table.name + " references unknown type " + r,
+        );
+      const er = enumRefName(c.type);
+      if (er !== null && snap.enumType(er) === undefined)
+        throw engineError(
+          "data_corrupted",
+          "table " + table.name + " references unknown enum type " + er,
         );
     }
     if (snap.tables.has(table.name))
@@ -9240,6 +9351,10 @@ function sameValueCodec(a: ColType, b: ColType): boolean {
         a.fields.length === b.fields.length &&
         a.fields.every((f, i) => sameValueCodec(f.type, b.fields[i]!.type))
       );
+    // One enum type before and after ADD VALUE: a leaf written before holds only labels both tables
+    // have, and an enum value's bytes are its sort key either way.
+    case "enum":
+      return b.kind === "enum" && a.t.name === b.t.name;
   }
 }
 
@@ -9512,7 +9627,9 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
   for (let i = 0; i < colCount; i++) {
     const cname = readString(buf, cur);
     const tc = readU8(buf, cur);
-    if (tc === 14) {
+    if (tc === 14 || tc === 21) {
+      // An enum column (v57, type code 21) takes the composite column's layout and flag rules
+      // (spec/design/enum.md §4).
       // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then (v44,
       // flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3 (default_is_expr)
       // may be set — a composite never has a constant default, an identity, or a collation.
@@ -9537,7 +9654,7 @@ function decodeTableEntry(buf: Uint8Array, cur: Cursor): Table {
       }
       columns.push({
         name: cname,
-        type: compositeT(tname),
+        type: tc === 21 ? enumT(tname) : compositeT(tname),
         decimal: null,
         varcharLen: null,
         temporal: null,
@@ -10272,6 +10389,7 @@ type DecodeMode = "construct" | "skip";
 // construct vs. skip (DecodeMode).
 export function readInlineBody(ty: ColType, buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
   if (ty.kind === "composite") return readCompositeBody(ty, buf, cur, mode);
+  if (ty.kind === "enum") return readEnumBody(ty.t, buf, cur, mode);
   if (ty.kind === "array") return readArrayBody(ty, buf, cur, mode);
   if (ty.kind === "range") return readRangeBody(ty.elem, buf, cur, mode);
   if (ty.fixedDec !== undefined) return readFixedDecimal(ty.fixedDec, buf, cur, mode);
@@ -10289,6 +10407,19 @@ export function inlineBodySpan(ty: ColType, buf: Uint8Array, cur: Cursor): Uint8
   const start = cur.pos;
   readInlineBody(ty, buf, cur, "skip");
   return buf.subarray(start, cur.pos);
+}
+
+// readEnumBody reads an enum value's present body (format.md v57): sort_key_len u8 ‖ sort key, mapped
+// to the type's shared label entry. A key no label of the type has is XX001 (in both modes, like
+// Rust: the lookup is the validation).
+function readEnumBody(t: EnumType, buf: Uint8Array, cur: Cursor, mode: DecodeMode): Value {
+  const n = readU8(buf, cur);
+  const key = take(buf, cur, n);
+  const entry = t.byKey(key);
+  if (entry === undefined) {
+    throw engineError("data_corrupted", `a stored value names no label of enum ${t.name}`);
+  }
+  return mode === "construct" ? { kind: "enum", e: entry } : nullValue();
 }
 
 // readRangeBody reads a range value's present BODY (after the 0x00 tag): inverse of encodeRangeBody

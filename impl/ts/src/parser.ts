@@ -566,6 +566,8 @@ class Parser {
         // ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
         if (this.peekKeywordAt(1) === "view") return this.parseAlterView();
         if (this.peekKeywordAt(1) === "table") return this.parseAlterTable();
+        // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
+        if (this.peekKeywordAt(1) === "type") return this.parseAlterType();
         throw engineError("syntax_error", "unexpected keyword 'alter'");
       case "insert":
         return this.parseInsert();
@@ -2204,9 +2206,59 @@ class Parser {
     this.expectKeyword("type");
     const name = this.expectIdentifier();
     this.expectKeyword("as");
+    // `AS ENUM ( ['label' [, …]] )` (spec/design/enum.md §1): zero labels is legal.
+    if (this.peekKeyword() === "enum") {
+      this.advance(); // ENUM
+      this.expect("lparen");
+      const labels: string[] = [];
+      if (this.peek().kind !== "rparen") {
+        for (;;) {
+          labels.push(this.expectStringLiteral("an enum label"));
+          if (this.peek().kind !== "comma") break;
+          this.advance(); // ,
+        }
+      }
+      this.expect("rparen");
+      return { kind: "createType", name, fields: [], enumLabels: labels };
+    }
     this.expect("lparen");
     const fields = this.parseFieldDefList();
-    return { kind: "createType", name, fields };
+    return { kind: "createType", name, fields, enumLabels: null };
+  }
+
+  // expectStringLiteral consumes a string literal token (an enum label), or a 42601 naming `what`.
+  private expectStringLiteral(what: string): string {
+    const t = this.advance();
+    if (t.kind === "str") return t.str!;
+    throw engineError("syntax_error", `expected ${what}`);
+  }
+
+  // parseAlterType parses `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER
+  // 'label']` (spec/design/enum.md §1.1). The other ALTER TYPE forms — RENAME VALUE, RENAME TO,
+  // OWNER TO, SET SCHEMA, the composite attribute forms — are 0A000.
+  private parseAlterType(): Statement {
+    this.expectKeyword("alter");
+    this.expectKeyword("type");
+    const name = this.expectIdentifier();
+    if (!(this.peekKeyword() === "add" && this.peekKeywordAt(1) === "value")) {
+      throw engineError("feature_not_supported", "this form of ALTER TYPE is not supported");
+    }
+    this.advance(); // ADD
+    this.advance(); // VALUE
+    const ifNotExists = this.peekKeyword() === "if";
+    if (ifNotExists) {
+      this.advance();
+      this.expectKeyword("not");
+      this.expectKeyword("exists");
+    }
+    const label = this.expectStringLiteral("an enum label");
+    let position: { before: boolean; label: string } | null = null;
+    const w = this.peekKeyword();
+    if (w === "before" || w === "after") {
+      this.advance();
+      position = { before: w === "before", label: this.expectStringLiteral("an enum label") };
+    }
+    return { kind: "alterType", name, label, ifNotExists, position };
   }
 
   // parseFieldDefList parses a `( field type [numeric(p,s)] [[]] [NOT NULL] [, …] )`

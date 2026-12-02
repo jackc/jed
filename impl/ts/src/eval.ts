@@ -97,6 +97,7 @@ import {
   evalJsonSqlResultSteps,
   evalJsonpath,
   evalRangeCtor,
+  evalEnumFunc,
   evalRangeFunc,
   evalRangeOp,
   evalRangeSetOp,
@@ -689,6 +690,10 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return jsonPathValue(e.value);
     case "constNull":
       return nullValue();
+    case "constEnum":
+      return { kind: "enum", e: e.value };
+    case "enumFunc":
+      return evalEnumFuncNode(e, row, env, m);
     case "row":
       return evalRowNode(e, row, env, m);
     case "array":
@@ -955,6 +960,14 @@ function applyArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter): V
     return coerceStringToArray(v.text, e.toElem, env.exec.inputZone());
   }
   if (v.kind !== "array") throw new Error("an arrayCast operand is text or array (resolver-gated)");
+  // element-wise text[] → enum[]: each present element through enum_in (spec/design/enum.md §2).
+  if (e.toElem.kind === "enum") {
+    const t = e.toElem.t;
+    const elements = v.elements.map(
+      (el): Value => (el.kind === "text" ? { kind: "enum", e: t.parse(el.text) } : el),
+    );
+    return { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
+  }
   // element-wise array → other-element-array: every non-null element through the scalar element
   // cast (an array type takes no typmod, so a decimal target is unconstrained — typmod null);
   // the shape (dims/lbounds) is preserved and a NULL element stays NULL. The target element is
@@ -1010,7 +1023,25 @@ function applyCompositeCast(e: Of<"compositeCast">, v: Value, env: EvalEnv, m: M
   if (v.kind === "text" && e.to !== null && e.to.kind === "composite") {
     return coerceRecordTextToValue(v.text, e.to, env.exec.inputZone());
   }
+  // The enum casts (spec/design/enum.md §2): enum → text renders the label; runtime text → enum
+  // parses it (enum_in, 22P02 for no such label).
+  if (v.kind === "enum" && e.to === null) return textValue(v.e.label);
+  if (v.kind === "text" && e.to !== null && e.to.kind === "enum") {
+    return { kind: "enum", e: e.to.t.parse(v.text) };
+  }
   throw new Error("a compositeCast operand is text or composite (resolver-gated)");
+}
+
+function evalEnumFuncNode(e: Of<"enumFunc">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
+  // The enum support functions (spec/design/enum.md §6): one operator_eval, over the label table
+  // captured at resolve. Arguments are evaluated (left to right) for their bounds only; the first
+  // argument's value is otherwise ignored. Non-strict.
+  m.charge(COSTS.operatorEval);
+  return evalCallOperands(e, e.args, row, env, m, applyEnumFunc);
+}
+
+function applyEnumFunc(e: Of<"enumFunc">, vals: Value[], _env: EvalEnv, _m: Meter): Value {
+  return evalEnumFunc(e.func, e.ty, vals);
 }
 
 function evalNegNode(e: Of<"neg">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {

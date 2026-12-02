@@ -19,6 +19,7 @@ import { engineError } from "./errors.ts";
 import { rangeOut, rangeOutZoned, rangeTotalCmp } from "./range.ts";
 import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
+import { type EnumLabel, compareSortKeys } from "./enum_type.ts";
 
 export type Value =
   | { kind: "null" }
@@ -102,6 +103,10 @@ export type Value =
   // comparable (the resolver maps any comparison to 42883); rendered as its text. Literal-only this
   // slice (a jsonpath column is 0A000), so it never reaches the storage / spill codecs.
   | { kind: "jsonpath"; text: string }
+  // An ENUM value (spec/design/enum.md §3): the label and its immutable sort key, shared from the
+  // type's label table. Equality, hashing and ordering use the sort key alone (unsigned bytes); render
+  // is the label. Only values of one enum type ever meet (the resolver's gate).
+  | { kind: "enum"; e: EnumLabel }
   // An UNFETCHED large-value reference (spec/design/large-values.md §14): a stored
   // external/compressed value loaded as its on-disk pointer instead of being materialized.
   // Internal to the storage/scan layers — the scan layer resolves every column a query
@@ -311,6 +316,9 @@ export function copyHostValue(v: Value): Value {
       };
     case "jsonb":
       return { ...v, node: copyHostJson(v.node) };
+    case "enum":
+      // An enum label entry is immutable and shared; the value object is copied.
+      return { ...v };
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
     default:
@@ -751,6 +759,9 @@ export function render(v: Value): string {
     case "jsonpath":
       // jsonpath renders its stored canonical normalized text (spec/design/jsonpath.md §2).
       return v.text;
+    case "enum":
+      // An enum renders its label (enum_out, spec/design/enum.md §2).
+      return v.e.label;
     case "unfetched":
       throw new Error("BUG: unfetched large value escaped the storage layer");
     default:
@@ -1441,6 +1452,9 @@ export function eq3(a: Value, b: Value): ThreeValued {
   // NULLs inside a document, §5). Consistent with jsonNodeCmp == 0. (json never reaches here — the
   // resolver maps any json comparison to 42883; jsonb comparison resolves in J2.)
   if (a.kind === "jsonb" && b.kind === "jsonb") return bool3(jsonNodeCmp(a.node, b.node) === 0);
+  // Enums compare by sort key (spec/design/enum.md §3).
+  if (a.kind === "enum" && b.kind === "enum")
+    return bool3(compareSortKeys(a.e.sortKey, b.e.sortKey) === 0);
   return "unknown";
 }
 
@@ -1575,6 +1589,8 @@ export function lt3(a: Value, b: Value): ThreeValued {
   // jsonb `<` uses PG's total btree order (spec/design/json.md §5): type rank, then per-kind ordering
   // (containers by count first). Always definite, never UNKNOWN.
   if (a.kind === "jsonb" && b.kind === "jsonb") return bool3(jsonNodeCmp(a.node, b.node) < 0);
+  if (a.kind === "enum" && b.kind === "enum")
+    return bool3(compareSortKeys(a.e.sortKey, b.e.sortKey) < 0);
   return "unknown";
 }
 
@@ -1608,6 +1624,8 @@ export function gt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "range" && b.kind === "range") return bool3(rangeTotalCmp(a, b) > 0);
   // jsonb `>` — the total-order mirror of `<` (spec/design/json.md §5).
   if (a.kind === "jsonb" && b.kind === "jsonb") return bool3(jsonNodeCmp(a.node, b.node) > 0);
+  if (a.kind === "enum" && b.kind === "enum")
+    return bool3(compareSortKeys(a.e.sortKey, b.e.sortKey) > 0);
   return "unknown";
 }
 

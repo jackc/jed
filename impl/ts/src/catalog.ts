@@ -12,6 +12,7 @@ import {
   scalarTypeFromName,
 } from "./types.ts";
 import { type Value, sqlLiteral } from "./value.ts";
+import type { EnumType } from "./enum_type.ts";
 
 // Column is a column definition: name, declared type, nullability, primary-key flag, default.
 // notNull is implied true for a PRIMARY KEY column.
@@ -541,7 +542,30 @@ export type ColType =
   // timestamptz/date), never composite/array/nested-range. The codec reads the element scalar for
   // the bound bodies; the descriptor (discreteness) is re-derived from the element via
   // rangeForElement.
-  | { kind: "range"; elem: ColType };
+  | { kind: "range"; elem: ColType }
+  // An enum type's resolved label table (spec/design/enum.md §3): the codec maps a stored sort key to
+  // its shared label entry through it. Rebuilt for every table that uses the type when
+  // `ALTER TYPE … ADD VALUE` changes it.
+  | { kind: "enum"; t: EnumType };
+
+// EnumMap is the database's enum types by exact name (spec/design/enum.md).
+export type EnumMap = Map<string, EnumType>;
+
+// colTypeMentionsEnum reports whether this resolved type mentions the enum type `name`, at any depth
+// (a column, an array element, a composite field) — the stores `ALTER TYPE … ADD VALUE` must rebuild.
+export function colTypeMentionsEnum(ct: ColType, name: string): boolean {
+  switch (ct.kind) {
+    case "enum":
+      return ct.t.name === name;
+    case "array":
+    case "range":
+      return colTypeMentionsEnum(ct.elem, name);
+    case "composite":
+      return ct.fields.some((f) => colTypeMentionsEnum(f.type, name));
+    case "scalar":
+      return false;
+  }
+}
 
 // FixedDec is the fixed-width stored form of a numeric(p,s) column (format.md "Fixed-width column
 // slot"): the slot width in bytes and the scale the slot's unscaled integer is read at.
@@ -562,6 +586,7 @@ export function fixedDecimalWidth(precision: number): 2 | 4 | 8 | null {
 export function storeColType(
   col: { type: Type; decimal: DecimalTypmod | null },
   types: Map<string, CompositeType>,
+  enums: EnumMap,
 ): ColType {
   if (col.type.kind === "scalar" && col.type.scalar === "decimal" && col.decimal !== null) {
     const width = fixedDecimalWidth(col.decimal.precision);
@@ -569,7 +594,7 @@ export function storeColType(
       return { kind: "scalar", scalar: "decimal", fixedDec: { width, scale: col.decimal.scale } };
     }
   }
-  return resolveColType(col.type, types);
+  return resolveColType(col.type, types, enums);
 }
 
 // singleValueColType is the type a SINGLE-VALUE context encodes a column's value under — a persisted
@@ -619,10 +644,16 @@ export function colTypeKeyable(ct: ColType): boolean {
       // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
       return true;
     case "array":
-      // A scalar-element array is keyable (float included); an array-of-composite is not.
-      return ct.elem.kind === "scalar" && scalarIsKeyable(ct.elem.scalar);
+      // A scalar-element array is keyable (float included); an array-of-composite is not. An
+      // enum-element array keys its elements by sort key (encoding.md §2.14 + §2.17).
+      return (
+        (ct.elem.kind === "scalar" && scalarIsKeyable(ct.elem.scalar)) || ct.elem.kind === "enum"
+      );
     case "composite":
       return ct.fields.every((f) => colTypeKeyable(f.type));
+    case "enum":
+      // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17).
+      return true;
   }
 }
 
@@ -631,16 +662,27 @@ export function colTypeKeyable(ct: ColType): boolean {
 // is looked up by exact name and recursively resolved; the lookup is guaranteed to succeed
 // because validateCompositeTypes (the two-pass load / CREATE TYPE gate) proved every reference
 // exists and the graph is acyclic before any store is built (spec/design/composite.md §3).
-export function resolveColType(ty: Type, types: Map<string, CompositeType>): ColType {
+export function resolveColType(
+  ty: Type,
+  types: Map<string, CompositeType>,
+  enums: EnumMap,
+): ColType {
   // fixedDec is always present on a resolved scalar (undefined here) so that every scalar ColType a
   // store holds has one object shape — the leaf codec reads these on its hot path.
   if (ty.kind === "scalar") return { kind: "scalar", scalar: ty.scalar, fixedDec: undefined };
-  if (ty.kind === "array") return { kind: "array", elem: resolveColType(ty.elem, types) };
+  if (ty.kind === "array") return { kind: "array", elem: resolveColType(ty.elem, types, enums) };
+  if (ty.kind === "enum") {
+    const t = enums.get(ty.name);
+    if (t === undefined) {
+      throw new Error("enum type reference resolved at load / CREATE TABLE");
+    }
+    return { kind: "enum", t };
+  }
   if (ty.kind === "range") {
     // A range column (spec/design/ranges.md §3): structural like array, the element resolved inline.
     // The element is always one of the six scalar subtypes, so the recursion bottoms out at a
     // scalar ColType immediately.
-    return { kind: "range", elem: resolveColType(ty.elem, types) };
+    return { kind: "range", elem: resolveColType(ty.elem, types, enums) };
   }
   if (ty.kind === "record") {
     // An anonymous record (a derived relation's synthetic column, composite.md §1) resolves to the
@@ -651,7 +693,7 @@ export function resolveColType(ty: Type, types: Map<string, CompositeType>): Col
       name: "record",
       fields: ty.fields.map((f) => ({
         name: f.name,
-        type: resolveColType(f.ty, types),
+        type: resolveColType(f.ty, types, enums),
         typmod: null,
         varcharLen: null,
         temporal: null,
@@ -668,7 +710,7 @@ export function resolveColType(ty: Type, types: Map<string, CompositeType>): Col
     name: def.name,
     fields: def.fields.map((f) => ({
       name: f.name,
-      type: resolveColType(f.type, types),
+      type: resolveColType(f.type, types, enums),
       typmod: f.decimal,
       varcharLen: f.varcharLen,
       temporal: f.temporal,

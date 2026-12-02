@@ -182,6 +182,16 @@ export class TableStore {
     return store;
   }
 
+  // replaceColTypes replaces the table's resolved column types with an equivalent re-resolution —
+  // after ALTER TYPE … ADD VALUE gave an enum column a new label table (spec/design/enum.md §3). The
+  // leaf layout is unchanged (an enum column is variable-width whatever its labels), so the tree and
+  // every resident leaf stay as they are; only values decoded from now on see the new labels.
+  replaceColTypes(colTypes: ColType[], keyLen: number): void {
+    this.colTypes = colTypes;
+    this.shape = leafShape(colTypes, keyLen);
+    this.writeShapeMemo = null;
+  }
+
   // truncated returns an empty store with this store's shape and paging — the commit-time emptying of
   // an ON COMMIT DELETE ROWS temp table (spec/design/temp-tables.md §5.1). The synthetic rowid counter
   // carries over (it is monotonic, never reused); nothing is staged, since nothing is written.

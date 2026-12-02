@@ -527,7 +527,34 @@ export type Type =
   // records are the same type iff their field lists are equal. Only a derived relation's synthetic
   // column (a CTE, derived table, VALUES list, or view output) has this type; it is never stored —
   // no table, composite field, or file carries it.
-  | { kind: "record"; fields: RecordField[] };
+  | { kind: "record"; fields: RecordField[] }
+  // A by-name reference to a user-defined ENUM type in the database's type catalog
+  // (spec/design/enum.md) — like a composite; the label table lives once in the catalog.
+  | { kind: "enum"; name: string };
+
+// enumT makes a by-name reference to an enum type (spec/design/enum.md).
+export function enumT(name: string): Type {
+  return { kind: "enum", name };
+}
+
+// isEnumType reports whether this is an enum type.
+export function isEnumType(t: Type): boolean {
+  return t.kind === "enum";
+}
+
+// enumRefName is the enum type this type references, looking through ONE array level (`mood` for
+// both `mood` and `mood[]`) — the enum mirror of compositeRefName.
+export function enumRefName(t: Type): string | null {
+  if (t.kind === "enum") return t.name;
+  if (t.kind === "array") return enumRefName(t.elem);
+  return null;
+}
+
+// userTypeName is the user-defined type (composite or enum) this type names, looking through one
+// array level — what DROP TYPE dependency tracking matches (composite.md §7, enum.md §1.2).
+export function userTypeName(t: Type): string | null {
+  return compositeRefName(t) ?? enumRefName(t);
+}
 
 // RecordField is one field of an anonymous record Type.
 export type RecordField = { name: string; ty: Type };
@@ -595,6 +622,11 @@ export function typeScalar(t: Type): ScalarType {
   }
   if (t.kind === "record") {
     throw new Error("record type used where a scalar was expected (spec/design/composite.md)");
+  }
+  if (t.kind === "enum") {
+    throw new Error(
+      `enum type ${t.name} used where a scalar was expected; the enum path must branch before this point (spec/design/enum.md)`,
+    );
   }
   throw new Error(
     `composite type ${t.name} used where a scalar was expected; the composite path must branch before this point (spec/design/composite.md)`,

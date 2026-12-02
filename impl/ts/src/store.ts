@@ -75,6 +75,7 @@ import { adjustIntervalForTypmod, parseIntervalTypmod, tsShift } from "./interva
 import { jsonbIn, jsonbOut, validateJson } from "./json.ts";
 import type { BinaryOp, InsertValue, Literal } from "./ast.ts";
 import type { ColField, ColType } from "./catalog.ts";
+import type { EnumType } from "./enum_type.ts";
 import { rangeForElement } from "./range.ts";
 import type { Engine, EvalEnv, RExpr } from "./executor.ts";
 import type { Environment } from "./environment.ts";
@@ -230,6 +231,11 @@ export function storeValue(
       throw typeError(
         "cannot store a jsonpath value in " + canonicalName(colTy) + " column " + colName,
       );
+    case "enum":
+      // An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
+      throw typeError(
+        "cannot store an enum value in " + canonicalName(colTy) + " column " + colName,
+      );
     default: // bool
       if (isBool(colTy)) return v;
       throw typeError(
@@ -319,7 +325,28 @@ export function coerceForStore(
     return storeValue(v, ty.scalar, typmod, varcharLen, temporal, notNull, colName, iz);
   if (ty.kind === "array") return storeArray(v, ty.elem, notNull, colName, iz);
   if (ty.kind === "range") return storeRange(v, ty.elem, notNull, colName, iz);
+  if (ty.kind === "enum") return storeEnum(v, ty.t, notNull, colName);
   return storeComposite(v, ty.name, ty.fields, notNull, colName, iz);
+}
+
+// storeEnum coerces a value into an ENUM column (spec/design/enum.md §2): NULL honours NOT NULL
+// (23502); an enum value of the column's type is mapped to the type's shared label entry (a value the
+// resolver typed for this enum always names one); a text value — a bound parameter, PostgreSQL's
+// text-format parameter — is read by enum_in (22P02 for no such label); any other value is a 42804.
+export function storeEnum(v: Value, t: EnumType, notNull: boolean, colName: string): Value {
+  if (v.kind === "null") {
+    if (notNull) throw notNullViolation(colName);
+    return v;
+  }
+  if (v.kind === "enum") {
+    const entry = t.byKey(v.e.sortKey);
+    if (entry !== undefined && entry.label === v.e.label) return { kind: "enum", e: entry };
+    throw typeError(
+      `cannot store a value of another enum type in enum column ${colName} (type ${t.name})`,
+    );
+  }
+  if (v.kind === "text") return { kind: "enum", e: t.parse(v.text) };
+  throw typeError(`cannot store a non-enum value in enum column ${colName} (type ${t.name})`);
 }
 
 // storeRange coerces a value into a RANGE column (spec/design/ranges.md §4): NULL honours NOT NULL
@@ -497,6 +524,27 @@ export function materializeInsertValue(
         throw engineError("syntax_error", "DEFAULT is not allowed inside ROW(...)");
     }
   }
+  if (ty.kind === "enum") {
+    // An enum slot (spec/design/enum.md §2): a string literal adapts through enum_in, a bare NULL is
+    // the enum's NULL, a bound $N passes to the column coercion.
+    switch (iv.kind) {
+      case "param":
+        return bound[iv.index - 1]!;
+      case "lit":
+        if (iv.lit.kind === "null") return nullValue();
+        if (iv.lit.kind === "text") return { kind: "enum", e: ty.t.parse(iv.lit.text) };
+        throw typeError(`cannot assign a non-enum value to enum column (type ${ty.t.name})`);
+      case "row":
+        throw typeError(`cannot assign a non-enum value to enum column (type ${ty.t.name})`);
+      case "array":
+        throw typeError(`cannot assign an array value to enum column (type ${ty.t.name})`);
+      case "expr":
+        // Only a top-level slot is a general expression; the caller evaluates it.
+        throw new Error("a VALUES expression slot is evaluated by the caller");
+      default: // default
+        throw engineError("syntax_error", "DEFAULT is not allowed inside ROW(...)");
+    }
+  }
   if (ty.kind === "scalar") {
     switch (iv.kind) {
       case "lit":
@@ -580,6 +628,7 @@ export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Va
 // array-of-array is not a jed type, so it is unreachable in v1.
 export function coerceArrayElementText(tok: string, elem: ColType, iz: InputZone): Value {
   if (elem.kind === "composite") return coerceRecordTextToValue(tok, elem, iz);
+  if (elem.kind === "enum") return { kind: "enum", e: elem.t.parse(tok) };
   if (elem.kind === "array") return coerceStringToArray(tok, elem.elem, iz);
   // A range element is unreachable: array-of-range is not a storable jed type (R2), so an array
   // element ColType is never a range.
@@ -610,6 +659,7 @@ export function coerceRecordTextToValue(
     if (tok === null) return nullValue();
     const f = ct.fields[i]!;
     if (f.type.kind === "composite") return coerceRecordTextToValue(tok, f.type, iz);
+    if (f.type.kind === "enum") return { kind: "enum", e: f.type.t.parse(tok) } as Value;
     if (f.type.kind === "array") return coerceStringToArray(tok, f.type.elem, iz);
     // A range-typed field: the token is a range text literal (range_in).
     if (f.type.kind === "range") {
@@ -663,6 +713,8 @@ export function rexprConstToValue(e: RExpr): Value {
       return jsonbValue(e.value);
     case "constJsonPath":
       return jsonPathValue(e.value);
+    case "constEnum":
+      return { kind: "enum", e: e.value };
     case "constFloat":
       return e.ty === "f32" ? float32Value(e.value) : float64Value(e.value);
     default:

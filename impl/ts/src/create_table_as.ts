@@ -121,7 +121,8 @@ function ctasColumnType(name: string, rt: ResolvedType): Type {
       supported = ty.scalar !== "jsonpath";
       break;
     case "array":
-      supported = ty.elem.kind === "scalar" || ty.elem.kind === "composite";
+      supported =
+        ty.elem.kind === "scalar" || ty.elem.kind === "composite" || ty.elem.kind === "enum";
       break;
     case "record":
       // Unreachable: rejectPseudoType rejects a record (and a record[]) first.

@@ -27,7 +27,7 @@ import type {
   IndexDef,
   Table,
 } from "./catalog.ts";
-import { indexColumnOrdinals, indexKeyOrder, resolveColType } from "./catalog.ts";
+import { indexColumnOrdinals, indexKeyOrder } from "./catalog.ts";
 import type { Collation } from "./collation.ts";
 import {
   chainUpdate,
@@ -1464,7 +1464,7 @@ class Checker {
           collated: table.columns[rk.column]!.collation !== null,
           order,
         };
-      return { ct: resolveColType(rk.type, snap.types), collated: rk.coll !== null, order };
+      return { ct: snap.resolveColType(rk.type), collated: rk.coll !== null, order };
     });
   }
 
@@ -1805,7 +1805,13 @@ function keyTypeBodyLen(
   at: number,
   m: number,
 ): number | null {
+  // enum-sortkey-terminated (encoding.md §2.17): the sort key ends at its only 0x00.
+  const enumLen = (pos: number): number | null => {
+    for (let i = pos; i < key.length; i++) if ((key[i]! ^ m) === 0x00) return i + 1 - pos;
+    return null;
+  };
   const scalarLen = (s: ColType, coll: boolean, pos: number): number | null => {
+    if (s.kind === "enum") return enumLen(pos);
     if (s.kind !== "scalar") return null;
     const slot = keySlotForScalar(s.scalar, coll);
     return slot === null ? null : keyBodyLen(slot, key, pos, m);
@@ -1815,6 +1821,8 @@ function keyTypeBodyLen(
   switch (ct.kind) {
     case "scalar":
       return scalarLen(ct, collated, at);
+    case "enum":
+      return enumLen(at);
     case "range": {
       const b = byte();
       if (b === 0) return 1; // empty

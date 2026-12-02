@@ -94,6 +94,7 @@ import {
   resolveTypeAndTypmod,
   scalarForParamHint,
   unifyCaseTypes,
+  adaptLiteralsToEnum,
 } from "./eval_ops.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
@@ -134,7 +135,6 @@ import {
 import { elementScalar, rangeByName } from "./range.ts";
 import {
   canonicalName,
-  compositeT,
   inRange,
   isBool,
   isBytea,
@@ -1476,6 +1476,15 @@ function resolveTypedLiteralExpr(
         coerceStringToComposite(e.text, ct, scope.catalog, iz),
       ),
     );
+  // An enum type name (`mood 'ok'`) reads the string by enum_in (enum.md §2).
+  const et = scope.catalog.enumType(e.typeName);
+  if (et !== undefined) {
+    scope.catalog.traceType(et.name);
+    return {
+      node: { kind: "constEnum", value: atPosition(e.loc, () => et.parse(e.text)) },
+      type: { kind: "enum", t: et },
+    };
+  }
   // A range type name (`i32range '[1,5)'`, `int4range '…'`) coerces the string via range_in
   // against the element type (spec/design/ranges.md §5) — the same primitive as the cast.
   const rdesc = rangeByName(e.typeName);
@@ -1850,6 +1859,12 @@ function resolveExtractExpr(
   };
 }
 
+// enumCastError is the 42846 cannot_coerce of a cast between an enum and a type it has no cast to —
+// every type but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
+export function enumCastError(from: ResolvedType, to: string): EngineError {
+  return engineError("cannot_coerce", `cannot cast type ${rtName(from)} to ${to}`);
+}
+
 function resolveCastExpr(
   scope: Scope,
   e: Of<"cast">,
@@ -1868,17 +1883,16 @@ function resolveCastExpr(
       );
     }
     const elemScalar = scalarTypeFromName(base);
-    const baseComposite = scope.catalog.compositeType(base);
+    const baseUser = scope.catalog.userType(base);
     let elemCol: ColType;
     let elemRt: ResolvedType;
     if (elemScalar !== undefined) {
       elemCol = { kind: "scalar", scalar: elemScalar };
       elemRt = resolvedTypeOf(elemScalar);
-    } else if (baseComposite !== undefined) {
-      scope.catalog.traceType(baseComposite.name);
-      const elemTy = compositeT(baseComposite.name);
-      elemCol = scope.catalog.colTypeOf(elemTy);
-      elemRt = resolvedTypeOfCol(elemTy, scope.catalog);
+    } else if (baseUser !== null) {
+      scope.catalog.traceType(base);
+      elemCol = scope.catalog.colTypeOf(baseUser);
+      elemRt = resolvedTypeOfCol(baseUser, scope.catalog);
     } else {
       throw engineError("undefined_object", "type does not exist: " + base);
     }
@@ -1928,6 +1942,22 @@ function resolveCastExpr(
     if (inner.type.kind === "array") {
       if (resolvedTypeEqual(inner.type.elem, elemRt)) {
         return { node: inner.node, type: resultType }; // identity cast — same element type
+      }
+      // Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label per
+      // element) — the enum casts one level down (enum.md §2); stable. Any other pair with an enum
+      // element is 42846.
+      if (inner.type.elem.kind === "enum" || elemCol.kind === "enum") {
+        const ok =
+          (inner.type.elem.kind === "text" && elemCol.kind === "enum") ||
+          (inner.type.elem.kind === "enum" &&
+            elemCol.kind === "scalar" &&
+            elemCol.scalar === "text");
+        if (!ok) throw enumCastError(inner.type, `${base}[]`);
+        params.nonimmutable = true;
+        return {
+          node: { kind: "arrayCast", toElem: elemCol, operand: inner.node },
+          type: resultType,
+        };
       }
       const srcS = resolvedToScalar(inner.type.elem);
       if (srcS !== null && elemCol.kind === "scalar" && scalarPairCastable(srcS, elemCol.scalar)) {
@@ -2008,6 +2038,45 @@ function resolveCastExpr(
         "casting to a range type is only supported from a string literal this slice",
       );
     }
+  }
+  // An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by enum_in
+  // now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's enum_in); a bare
+  // NULL adapts; the same enum is the identity; a bind parameter takes the type (its text read by
+  // enum_in). Any other operand is 42846.
+  const et = scope.catalog.enumType(e.typeName);
+  if (et !== undefined) {
+    scope.catalog.traceType(et.name);
+    if (e.typeMod !== null) {
+      throw engineError(
+        "feature_not_supported",
+        "a type modifier is not supported on an enum type",
+      );
+    }
+    const targetRt: ResolvedType = { kind: "enum", t: et };
+    if (e.inner.kind === "literal" && e.inner.literal.kind === "text") {
+      const text = e.inner.literal.text;
+      return {
+        node: { kind: "constEnum", value: atPosition(e.inner.loc, () => et.parse(text)) },
+        type: targetRt,
+      };
+    }
+    if (e.inner.kind === "literal" && e.inner.literal.kind === "null") {
+      return { node: { kind: "constNull" }, type: targetRt };
+    }
+    if (e.inner.kind === "param") {
+      return resolveParamNode(scope, e.inner, { kind: "enum", t: et }, targetRt, params);
+    }
+    const inner = resolve(scope, e.inner, null, ag, params);
+    if (inner.type.kind === "null") return { node: inner.node, type: targetRt };
+    if (inner.type.kind === "enum" && inner.type.t.name === et.name) return inner;
+    if (inner.type.kind === "text") {
+      params.nonimmutable = true;
+      return {
+        node: { kind: "compositeCast", to: { kind: "enum", t: et }, operand: inner.node },
+        type: targetRt,
+      };
+    }
+    throw enumCastError(inner.type, et.name);
   }
   // A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
   // (spec/design/composite.md §8). A STRING LITERAL operand coerces via record_in (the
@@ -2143,6 +2212,7 @@ function resolveCastExpr(
         type: { kind: "bytea" },
       };
     }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to bytea");
   }
   // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per row
@@ -2203,6 +2273,7 @@ function resolveCastExpr(
         type: { kind: "uuid" },
       };
     }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to uuid");
   }
   // Datetime casts (timezones.md §9.3, types.md §5): a timestamp/timestamptz/date TARGET from
@@ -2242,6 +2313,7 @@ function resolveCastExpr(
       params.nonimmutable = true;
       return { node: scale({ kind: "dateConvert", inner: inner.node, to: target }), type: toRt };
     }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError(`cannot cast ${rtName(inner.type)} to ${canonicalName(target)}`);
   }
   // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the per-row
@@ -2267,6 +2339,7 @@ function resolveCastExpr(
         type: { kind: "interval" },
       };
     }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to interval");
   }
   // The JSON cast matrix (spec/design/json.md §6.1): casting TO json/jsonb from a runtime
@@ -2297,6 +2370,7 @@ function resolveCastExpr(
         type: toRt,
       };
     }
+    if (ik === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast type " + rtName(inner.type) + " to " + canonicalName(target));
   }
   // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int` (and
@@ -2341,6 +2415,7 @@ function resolveCastExpr(
         type: { kind: "bool" },
       };
     }
+    if (inner.type.kind === "enum") throw enumCastError(inner.type, canonicalName(target));
     throw typeError("cannot cast " + rtName(inner.type) + " to boolean");
   }
   if (inner.type.kind === "bool") {
@@ -2394,6 +2469,8 @@ function resolveCastExpr(
   if (inner.type.kind === "date") {
     throw engineError("feature_not_supported", "casting from a date type is not supported yet");
   }
+  // An enum casts only to text / varchar / itself (enum.md §2): 42846.
+  if (inner.type.kind === "enum") throw enumCastError(inner.type, canonicalName(target));
   // A composite casts only to text or a composite (composite.md §8): a numeric target is a
   // forbidden pair (42846 cannot_coerce, as PostgreSQL).
   if (inner.type.kind === "composite") {
@@ -2789,6 +2866,19 @@ function resolveCaseExpr(
     els = { kind: "constNull" };
     resultTypes.push({ kind: "null" });
   }
+  // A bare string literal result beside an enum one reads as that enum (enum.md §2).
+  if (resultTypes.some((t) => t.kind === "enum")) {
+    const exprs: Expr[] = [
+      ...e.whens.map((w) => w.result),
+      e.els ?? { kind: "literal", literal: { kind: "null" } },
+    ];
+    const nodes: RExpr[] = [...arms.map((a) => a.result), els];
+    adaptLiteralsToEnum(exprs, nodes, resultTypes);
+    arms.forEach((arm, i) => {
+      arm.result = nodes[i]!;
+    });
+    els = nodes[nodes.length - 1]!;
+  }
   let unified: ResolvedType;
   try {
     unified = unifyCaseTypes(resultTypes, "CASE result types must be compatible");
@@ -2846,6 +2936,7 @@ function resolveCoalesceExpr(
     args.push(ra.node);
     argTypes.push(ra.type);
   }
+  adaptLiteralsToEnum(e.args, args, argTypes);
   let unified: ResolvedType;
   try {
     unified = unifyCaseTypes(argTypes, "COALESCE types must be compatible");
@@ -2893,6 +2984,13 @@ function resolveGreatestLeastExpr(
   const name = e.greatest ? "greatest" : "least";
   const resolved = e.args.map((a) => resolve(scope, a, null, ag, params));
   const types = resolved.map((r) => r.type);
+  {
+    const nodes = resolved.map((r) => r.node);
+    adaptLiteralsToEnum(e.args, nodes, types);
+    for (let i = 0; i < resolved.length; i++) {
+      resolved[i] = { node: nodes[i]!, type: types[i]! };
+    }
+  }
   let unified: ResolvedType;
   try {
     unified = unifyCaseTypes(types, `${name.toUpperCase()} types must be compatible`);
@@ -5133,6 +5231,12 @@ export function resolveScalarArrayOperands(
     const h = elemScalarHint(ra.type.elem);
     if (h !== null) rl = resolve(scope, lhs, h, ag, params);
   }
+  // A bare string literal or parameter `x` beside an enum array takes the element's enum type
+  // (`'sad' = ANY(moods)`, enum.md §2).
+  if (ra.type.kind === "array" && ra.type.elem.kind === "enum") {
+    const adopted = adoptContainerParam(scope, lhs, ra.type.elem, params);
+    if (adopted !== null) rl = adopted;
+  }
   return [rl, ra];
 }
 
@@ -5480,6 +5584,13 @@ export function castToText(
     // it in the ordinary text cast (truncation).
     case "composite": {
       params.nonimmutable ||= containsTimestamptz(t);
+      const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
+      return varcharLen === null ? cc : { ...cast, operand: cc };
+    }
+    // enum → text / varchar(n) renders the label (enum_out, spec/design/enum.md §2). Stable, as
+    // PostgreSQL's enum_out, so it is not admitted in an index expression (42P17).
+    case "enum": {
+      params.nonimmutable = true;
       const cc: RExpr = { kind: "compositeCast", to: null, operand: node };
       return varcharLen === null ? cc : { ...cast, operand: cc };
     }

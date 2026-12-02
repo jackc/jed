@@ -22,8 +22,22 @@ type WireJson =
 type WireDatum =
   | Exclude<
       Value,
-      { kind: "unfetched" | "decimal" | "jsonb" | "array" | "composite" | "range" | "f32" | "f64" }
+      {
+        kind:
+          | "unfetched"
+          | "decimal"
+          | "jsonb"
+          | "array"
+          | "composite"
+          | "range"
+          | "f32"
+          | "f64"
+          | "enum";
+      }
     >
+  // An enum value crosses as its label and sort key (spec/design/enum.md §3); the receiver's value
+  // compares and renders as the engine's shared entry does.
+  | { kind: "enum"; e: { label: string; sortKey: Uint8Array } }
   | { kind: "f32" | "f64"; bits: bigint }
   | { kind: "decimal"; dec: WireDecimal }
   | { kind: "jsonb"; node: WireJson }
@@ -229,6 +243,12 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
     case "jsonb":
       measureJson(value.node, budget, depth + 1);
       return;
+    case "enum":
+      object(value.e);
+      string(value.e.label, budget);
+      if (!(value.e.sortKey instanceof Uint8Array)) invalid();
+      budget.reserve(32 + value.e.sortKey.byteLength);
+      return;
     default:
       invalid(); // Includes poisoned lazy engine values; never clone their pager handles.
   }
@@ -325,6 +345,8 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
       };
     case "jsonb":
       return { kind: "jsonb", node: copyJson(value.node, decode) };
+    case "enum":
+      return { kind: "enum", e: { label: value.e.label, sortKey: value.e.sortKey.slice() } };
   }
 }
 

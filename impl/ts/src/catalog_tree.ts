@@ -19,6 +19,7 @@
 import type { Cap } from "./cap.ts";
 import { NO_TAG } from "./cap.ts";
 import type { ColType, CompositeType, SequenceDef, Table, ViewDef } from "./catalog.ts";
+import type { EnumType } from "./enum_type.ts";
 import type { Collation } from "./collation.ts";
 import { encodeTerminated } from "./encoding.ts";
 import { engineError } from "./errors.ts";
@@ -27,6 +28,7 @@ import {
   checkTableRowCount,
   collationEntryBytes,
   compositeTypeEntryBytes,
+  enumTypeEntryBody,
   type PageAlloc,
   readI64,
   readPointer,
@@ -75,6 +77,8 @@ export const CAT_GROUP_TABLE = 4;
 export const CAT_GROUP_STATE = 5;
 export const CAT_GROUP_STATS = 6;
 export const CAT_GROUP_VIEW = 7;
+// CAT_GROUP_ENUM is the enum-type entries (format v57, spec/design/enum.md §4).
+export const CAT_GROUP_ENUM = 8;
 
 // CatEntry is one catalog entry, or one edit of the tree: a null body deletes the key.
 export type CatEntry = { key: Uint8Array; body: Uint8Array | null };
@@ -91,6 +95,8 @@ export type CatSync = {
   root: number;
   tables: Map<string, Table>;
   types: Map<string, CompositeType>;
+  // The enum types (group 8, format v57); copied with types.
+  enums: Map<string, EnumType>;
   sequences: Map<string, SequenceDef>;
   views: Map<string, ViewDef>;
   collations: Map<string, Collation>;
@@ -284,6 +290,9 @@ export function catAllEntries(
   for (const v of snap.viewsSorted()) {
     out.push({ key: catKey(CAT_GROUP_VIEW, v.name), body: catStripName(viewEntryBytes(v)) });
   }
+  for (const e of snap.enumTypesSorted()) {
+    out.push({ key: catKey(CAT_GROUP_ENUM, e.name), body: enumTypeEntryBody(e) });
+  }
   return out.sort((a, b) => compareBytes(a.key, b.key));
 }
 
@@ -374,6 +383,7 @@ export function* syncCatalogSteps(
     root: 0,
     tables: new Map(),
     types: new Map(),
+    enums: new Map(),
     sequences: new Map(),
     views: new Map(),
     collations: new Map(),
@@ -401,6 +411,7 @@ export function* syncCatalogSteps(
     // A map of sync is shared with out while its objects are the snapshot's; it is copied from the
     // snapshot once one differs. No map of a CatSync is written after the sync is built.
     out.types = sync.types;
+    out.enums = sync.enums;
     out.sequences = sync.sequences;
     out.views = sync.views;
     out.tables = sync.tables;
@@ -427,6 +438,16 @@ export function* syncCatalogSteps(
     }
     for (const name of sync.types.keys()) {
       if (!snap.types.has(name)) yield* one(CAT_GROUP_TYPE, name, null);
+    }
+    // The enum types (group 8): ADD VALUE replaces the type object, so identity finds a change.
+    if (sync.enums.size !== snap.enums.size) typesChanged = true;
+    for (const [name, e] of snap.enums) {
+      if (sync.enums.get(name) === e) continue;
+      typesChanged = true;
+      yield* one(CAT_GROUP_ENUM, name, enumTypeEntryBody(e));
+    }
+    for (const name of sync.enums.keys()) {
+      if (!snap.enums.has(name)) yield* one(CAT_GROUP_ENUM, name, null);
     }
     let seqsChanged = sync.sequences.size !== snap.sequences.size;
     for (const [name, sq] of snap.sequences) {
@@ -563,7 +584,10 @@ function fillSync(
   collations: boolean,
   stats: boolean,
 ): void {
-  if (types) c.types = new Map(snap.types);
+  if (types) {
+    c.types = new Map(snap.types);
+    c.enums = new Map(snap.enums);
+  }
   if (sequences) c.sequences = new Map(snap.sequences);
   if (views) c.views = new Map(snap.views);
   if (tables) c.tables = new Map(snap.tables);
@@ -678,14 +702,20 @@ export function* loadCatalogTreeSteps(
   };
   drop(skeleton);
   // Each body is given back the fields its key carries, led by a kind byte (the entry stream the
-  // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view). A
-  // table definition stays without its roots (decodeTableEntry); they come from its state entry.
+  // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view, 6 enum
+  // type). A table definition stays without its roots (decodeTableEntry); they come from its state
+  // entry. The enum types (group 8) lead the entry stream, so every table and composite field that
+  // names one resolves it (format.md *Enum-type entry*: loaded with the composite types).
   const parts: Uint8Array[] = [];
   const ends: number[] = [];
   const state = new Map<string, CatTableState>();
   let length = 0;
   let database = false;
-  for (const e of entries) {
+  const ordered = [
+    ...entries.filter((e) => e.key[0] === CAT_GROUP_ENUM),
+    ...entries.filter((e) => e.key[0] !== CAT_GROUP_ENUM),
+  ];
+  for (const e of ordered) {
     const { group, name, suffix } = catSplitKey(e.key);
     const body = e.body!;
     const nameBytes = UTF8.encode(name);
@@ -721,6 +751,9 @@ export function* loadCatalogTreeSteps(
         entry = join([[4, kind], named, [suffix[0]!, suffix[1]!], ordinal, body]);
         break;
       }
+      case CAT_GROUP_ENUM:
+        entry = join([[6], named, body]);
+        break;
       default: // CAT_GROUP_VIEW: catSplitKey admits no other group
         entry = join([[5], named, body]);
     }
@@ -746,7 +779,7 @@ export function catSplitKey(key: Uint8Array): {
   };
   if (key.length === 0) bad("empty catalog key");
   const group = key[0]!;
-  if (group > CAT_GROUP_VIEW) bad("unknown catalog entry group");
+  if (group > CAT_GROUP_ENUM) bad("unknown catalog entry group");
   if (group === CAT_GROUP_DATABASE) {
     if (key.length !== 1) bad("the catalog's database entry has a key longer than its group");
     return { group, name: "", suffix: EMPTY };
@@ -790,6 +823,7 @@ export function adoptCatalogTree(snap: Snapshot, loaded: CatLoaded): void {
     root: catRootPage(loaded.store),
     tables: new Map(),
     types: new Map(),
+    enums: new Map(),
     sequences: new Map(),
     views: new Map(),
     collations: new Map(),

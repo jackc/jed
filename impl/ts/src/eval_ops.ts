@@ -2,8 +2,10 @@
 // (spec/design/array-functions.md §3). The introspectors propagate NULL and return NULL for an
 // out-of-shape request; the builders are non-strict (a NULL array argument is the identity/empty, NOT
 // a propagated NULL). The resolver guarantees the array operand is an array or NULL.
+import type { EnumType } from "./enum_type.ts";
 import type {
   ArrayFuncName,
+  EnumFunc,
   EvalEnv,
   RExpr,
   RSubscript,
@@ -59,7 +61,7 @@ import {
   rangeOverright,
   rangeUnion,
 } from "./range.ts";
-import { engineError } from "./errors.ts";
+import { atPosition, engineError } from "./errors.ts";
 import { assignmentError, storeValue, typeError } from "./store.ts";
 import type { InputZone, ZoneRef } from "./timezone.ts";
 import { valueCmp } from "./window.ts";
@@ -143,6 +145,42 @@ export function evalArrayFunc(func: ArrayFuncName, vals: Value[], m: Meter): Val
       return arrayContainsValue(vals[1]!, vals[0]!);
     case "overlaps":
       return arrayOverlapsValue(vals[0]!, vals[1]!);
+  }
+}
+
+// evalEnumFunc is an enum support function over the label table `ty` (spec/design/enum.md §6).
+// `vals` are the evaluated arguments: one (whose value only names the type) or, for the two-argument
+// enum_range, the bounds — a NULL bound leaves that end open.
+export function evalEnumFunc(func: EnumFunc, ty: EnumType, vals: Value[]): Value {
+  const labels = ty.labels;
+  const empty = (): Error =>
+    engineError("object_not_in_prerequisite_state", `enum ${ty.name} contains no values`);
+  const array = (from: number, to: number): Value => {
+    if (from >= to) return emptyArray();
+    const out: Value[] = [];
+    for (let i = from; i < to; i++) out.push({ kind: "enum", e: labels[i]! });
+    return arrayValue(out);
+  };
+  // The index of a bound value's label (by sort key, the type's own order).
+  const indexOf = (v: Value): number => {
+    const i = v.kind === "enum" ? ty.indexOfKey(v.e.sortKey) : -1;
+    if (i < 0) throw engineError("data_corrupted", "an enum value names no label of its type");
+    return i;
+  };
+  switch (func) {
+    case "first":
+      if (labels.length === 0) throw empty();
+      return { kind: "enum", e: labels[0]! };
+    case "last":
+      if (labels.length === 0) throw empty();
+      return { kind: "enum", e: labels[labels.length - 1]! };
+    case "range":
+      return array(0, labels.length);
+    case "rangeBetween": {
+      const from = vals[0]!.kind === "null" ? 0 : indexOf(vals[0]!);
+      const to = vals[1]!.kind === "null" ? labels.length : indexOf(vals[1]!) + 1;
+      return array(from, to);
+    }
   }
 }
 
@@ -771,6 +809,29 @@ export function mismatchLocation(
   return undefined;
 }
 
+// adaptLiteralsToEnum is PostgreSQL's unknown-literal rule for an enum in a unified expression list —
+// CASE results, COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of
+// the list is of an enum type, each bare string literal of the list reads as that enum (enum_in,
+// 22P02 at the literal for no such label), so the list unifies to the enum. exprs, nodes and types
+// are parallel; nodes and types are updated in place.
+export function adaptLiteralsToEnum(
+  exprs: readonly Expr[],
+  nodes: RExpr[],
+  types: ResolvedType[],
+): void {
+  const found = types.find((t) => t.kind === "enum");
+  if (found === undefined || found.kind !== "enum") return;
+  const t = found.t;
+  for (let i = 0; i < exprs.length; i++) {
+    const e = exprs[i]!;
+    if (e.kind === "literal" && e.literal.kind === "text") {
+      const text = e.literal.text;
+      nodes[i] = { kind: "constEnum", value: atPosition(e.loc, () => t.parse(text)) };
+      types[i] = found;
+    }
+  }
+}
+
 export function unifyCaseTypes(arms: ResolvedType[], mismatch: string): ResolvedType {
   let acc: ResolvedType | null = null;
   for (const t of arms) {
@@ -968,6 +1029,15 @@ export function coerceSetopRows(rows: Value[][], from: ResolvedType[], to: Resol
   for (let i = 0; i < to.length; i++) {
     const f = from[i]!;
     const t = to[i]!;
+    // A string-literal column of one operand unified with an enum column of the other reads its
+    // text by enum_in (spec/design/enum.md §2).
+    if (f.kind === "text" && t.kind === "enum") {
+      for (const row of rows) {
+        const v = row[i]!;
+        if (v.kind === "text") row[i] = { kind: "enum", e: t.t.parse(v.text) };
+      }
+      continue;
+    }
     const widens =
       (f.kind === "int" && t.kind === "decimal") ||
       (f.kind === "float" && f.ty === "f32" && t.kind === "float" && t.ty === "f64");
@@ -1290,6 +1360,8 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "array":
     case "range":
     case "jsonpath":
+    // An enum assigns only to a column of its own type (handled at the enum-target site).
+    case "enum":
       return false;
     case "int":
       return isInteger(colTy) || isDecimal(colTy);

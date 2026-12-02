@@ -3,6 +3,7 @@ import { evalExprSteps, synchronousEvalEnv } from "./eval.ts";
 // or3 is three-valued OR (Kleene): used to build <= / >= from < / > and =, so a NULL
 // operand yields UNKNOWN rather than a wrong FALSE (CLAUDE.md §4).
 import type { ThreeValued, Value } from "./value.ts";
+import { compareSortKeys } from "./enum_type.ts";
 import {
   compareBytea,
   compareTextC,
@@ -1366,6 +1367,8 @@ export function valueCmp(a: Value, b: Value): number {
   // lt3/gt3 jsonb arm so `<` and ORDER BY never disagree. (json never sorts — the resolver rejects
   // it 42883.)
   if (a.kind === "jsonb" && b.kind === "jsonb") return jsonNodeCmp(a.node, b.node);
+  // An enum sorts by its label's sort key (spec/design/enum.md §3).
+  if (a.kind === "enum" && b.kind === "enum") return compareSortKeys(a.e.sortKey, b.e.sortKey);
   // Cross-family arms exist only for totality — ORDER BY is over a single typed column, so a
   // mixed pair is unreachable. A fixed family order keeps the comparator total.
   const fr = familyRank(a) - familyRank(b);
@@ -1414,6 +1417,8 @@ export function familyRank(v: Value): number {
       return 16;
     case "jsonpath":
       return 17;
+    case "enum":
+      return 18;
     default:
       return 13;
   }

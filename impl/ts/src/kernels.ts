@@ -200,6 +200,12 @@ function adaptStringLiteralToContainer(
     params.noteInputZone(iz);
     return out;
   }
+  // An enum reads the literal by enum_in (spec/design/enum.md §2).
+  if (other.kind === "enum") {
+    const t = other.t;
+    const e = atPosition(loc, () => t.parse(text));
+    return { node: { kind: "constEnum", value: e }, type: other };
+  }
   return null;
 }
 
@@ -220,6 +226,9 @@ export function containerParamType(scope: Scope, rt: ResolvedType): ColType | nu
       return rt.name === null
         ? null
         : scope.catalog.colTypeOf({ kind: "composite", name: rt.name });
+    // An enum parameter takes a text value read by enum_in (spec/design/enum.md §2).
+    case "enum":
+      return { kind: "enum", t: rt.t };
     default:
       return null;
   }
@@ -230,7 +239,7 @@ export function containerParamType(scope: Scope, rt: ResolvedType): ColType | nu
 export function arrayParamElem(scope: Scope, t: ResolvedType): ColType | null {
   const s = ctxOf(t);
   if (s !== null) return { kind: "scalar", scalar: s };
-  return t.kind === "composite" ? containerParamType(scope, t) : null;
+  return t.kind === "composite" || t.kind === "enum" ? containerParamType(scope, t) : null;
 }
 
 export function resolveOperandPair(
@@ -294,6 +303,17 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   // is 42883.
   if (lt.kind === "jsonpath" || rt.kind === "jsonpath") {
     throw engineError("undefined_function", "operator does not exist: jsonpath is not comparable");
+  }
+  // An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
+  // enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood =
+  // text" (spec/design/enum.md §6), not jed's cross-family 42804.
+  if (lt.kind === "enum" || rt.kind === "enum") {
+    if (lt.kind === "enum" && rt.kind === "enum" && lt.t.name === rt.t.name) return;
+    if (lt.kind === "null" || rt.kind === "null") return;
+    throw engineError(
+      "undefined_function",
+      `operator does not exist: ${rtName(lt)} = ${rtName(rt)}`,
+    );
   }
   // jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only with
   // another jsonb (or a bare NULL). jsonb vs any other family is 42804 (jed's cross-family
@@ -684,6 +704,12 @@ export function resolveContainerAssignTy(
       params.noteInputZone(iz);
       return node;
     }
+    // An enum column reads the literal by enum_in (spec/design/enum.md §2).
+    if (colType.kind === "enum") {
+      const et = scope.catalog.enumType(colType.name);
+      if (et === undefined) throw new Error("an enum column's type exists in the catalog");
+      return { kind: "constEnum", value: atPosition(e.loc, () => et.parse(text)) };
+    }
     // array
     const elem = (colType as { kind: "array"; elem: Type }).elem;
     const val = atPosition(e.loc, () =>
@@ -928,6 +954,12 @@ export function coerceStringToComposite(
     } else if (f.type.kind === "record") {
       // A record is never a catalog composite's field type (composite.md §1).
       throw new Error("a composite field is never an anonymous record");
+    } else if (f.type.kind === "enum") {
+      // An enum field reads its token by enum_in (spec/design/enum.md §2).
+      const et = db.enumType(f.type.name);
+      if (et === undefined) throw new Error("an enum field's type resolved at CREATE TYPE / load");
+      nodes.push({ kind: "constEnum", value: et.parse(tok) });
+      fieldTypes.push({ name: f.name, type: { kind: "enum", t: et } });
     } else {
       const { node, type } = coerceStringLiteral(
         tok,

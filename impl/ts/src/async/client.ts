@@ -649,6 +649,8 @@ function renderedChars(value: Value, limit: number): number {
     case "json":
     case "jsonpath":
       return checked(value.text.length);
+    case "enum":
+      return checked(value.e.label.length);
     case "bytea":
       return checked(2 + value.bytes.length * 2);
     case "uuid":

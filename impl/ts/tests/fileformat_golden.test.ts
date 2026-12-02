@@ -1165,6 +1165,22 @@ function compositeKeyTableDB(): Engine {
   return db;
 }
 
+// enumTableDB: enum types (format v57, spec/design/enum.md) — an enum PRIMARY KEY, an enum[] column,
+// a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is added
+// BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
+function enumTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+  run(db, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+  run(db, "CREATE TYPE mood_note AS (m mood, n i32)");
+  run(db, "CREATE TABLE t (m mood PRIMARY KEY, ms mood[], note mood_note, d mood DEFAULT 'ok')");
+  run(db, "INSERT INTO t VALUES ('sad', '{ok,meh}', ROW('happy', 1), 'ok')");
+  run(db, "INSERT INTO t VALUES ('meh', NULL, ROW(NULL, 2), NULL)");
+  run(db, "INSERT INTO t VALUES ('ok', '{}', NULL, 'sad')");
+  run(db, "INSERT INTO t VALUES ('happy', '{happy,NULL,sad}', ROW('ok', NULL), 'happy')");
+  return db;
+}
+
 // arrayCompositeTableDB: a composite type used as an array ELEMENT type (array-of-composite, array.md
 // §12 AC1). The catalog array-column entry carries a composite element descriptor (element_type_code
 // 14 + "addr") and the value body recurses (an array body whose elements are composite bodies). Row
@@ -1436,6 +1452,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "composite_type_table.jed", build: compositeTypeTableDB },
     { name: "temporal_typmod_table.jed", build: temporalTypmodTableDB },
     { name: "composite_key_table.jed", build: compositeKeyTableDB },
+    { name: "enum_table.jed", build: enumTableDB },
     { name: "nested_composite_table.jed", build: nestedCompositeTableDB },
     { name: "sequence_table.jed", build: sequenceTableDB },
     { name: "serial_table.jed", build: serialTableDB },

@@ -66,6 +66,10 @@ export function datumToJson(v: Value, ty: ResolvedType, zone: ZoneRef, out: stri
     case "text":
       writeJsonString(v.text, out);
       return;
+    // An enum is a JSON string of its label (spec/design/enum.md §2).
+    case "enum":
+      writeJsonString(v.e.label, out);
+      return;
     // json embeds its text verbatim; jsonb its canonical (spaced) output.
     case "json":
       out.push(v.text);
@@ -171,6 +175,8 @@ export function datumToJsonb(v: Value, ty: ResolvedType, zone: ZoneRef): JsonNod
       return { kind: "number", dec: v.dec };
     case "text":
       return { kind: "string", value: v.text };
+    case "enum":
+      return { kind: "string", value: v.e.label };
     case "json":
       return jsonbIn(v.text);
     case "jsonb":
@@ -255,6 +261,8 @@ export function jsonKeyText(v: Value, zone: ZoneRef): string {
       return v.dec.render();
     case "text":
       return v.text;
+    case "enum":
+      return v.e.label;
     case "date":
       return renderDate(v.days);
     case "timestamp":

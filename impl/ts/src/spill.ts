@@ -548,6 +548,13 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.u8(22);
       w.bytesField(new TextEncoder().encode(v.text));
       break;
+    case "enum":
+      // An enum — tag 23: the label then its sort key. Read back as a fresh entry, which compares
+      // and renders as the shared one does (spec/design/enum.md §3).
+      w.u8(23);
+      w.bytesField(new TextEncoder().encode(v.e.label));
+      w.bytesField(v.e.sortKey);
+      break;
     case "unfetched":
       // An untouched large-value reference rides along to the output unread (spill.md §4); spill it
       // opaquely so it round-trips, never resolving it. The same pass-through covers an
@@ -618,6 +625,11 @@ function readValue(r: SpillByteReader): Value {
       return { kind: "text", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
     case 22:
       return { kind: "jsonpath", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
+    case 23: {
+      const label = SPILL_UTF8.decode(r.bytes(readU32(r)));
+      const sortKey = r.bytes(readU32(r)).slice();
+      return { kind: "enum", e: { label, sortKey } };
+    }
     case 4: {
       const neg = r.byte() !== 0;
       const scale = readU32(r);

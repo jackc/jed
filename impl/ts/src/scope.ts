@@ -19,6 +19,7 @@ import type {
 } from "./executor.ts";
 import {
   type Engine,
+  enumFuncName,
   queryPlanColumnDerivs,
   queryPlanColumnTypmods,
   astSubscriptExprs,
@@ -62,6 +63,7 @@ import {
   rangeT,
   canonicalName,
   compositeT,
+  enumT,
   recordT,
   isBool,
   isBytea,
@@ -1049,6 +1051,11 @@ export function resolvedTypeOfCol(ty: Type, db: Engine): ResolvedType {
   if (ty.kind === "scalar") return resolvedTypeOf(ty.scalar);
   if (ty.kind === "array") return { kind: "array", elem: resolvedTypeOfCol(ty.elem, db) };
   if (ty.kind === "range") return { kind: "range", elem: resolvedTypeOfCol(ty.elem, db) };
+  if (ty.kind === "enum") {
+    const et = db.enumType(ty.name);
+    if (et === undefined) throw new Error("enum type reference resolved at load / CREATE TABLE");
+    return { kind: "enum", t: et };
+  }
   if (ty.kind === "record") {
     // An anonymous record round-trips to the nameless composite a ROW(…) resolves to.
     return {
@@ -1128,6 +1135,8 @@ export function rtName(t: ResolvedType): string {
       }
       return `range<${rtName(t.elem)}>`;
     }
+    case "enum":
+      return t.t.name;
     case "null":
       return "unknown";
   }
@@ -1868,6 +1877,8 @@ export function typeFromResolved(rt: ResolvedType): Type {
       return arrayT(typeFromResolved(rt.elem));
     case "range":
       return rangeT(typeFromResolved(rt.elem));
+    case "enum":
+      return enumT(rt.t.name);
   }
 }
 
@@ -1993,6 +2004,8 @@ function colTypeEqual(a: ColType, b: ColType): boolean {
           );
         })
       );
+    case "enum":
+      return b.kind === "enum" && a.t.name === b.t.name;
   }
 }
 
@@ -2326,6 +2339,7 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "dropIndex" ||
     stmt.kind === "reindex" ||
     stmt.kind === "createType" ||
+    stmt.kind === "alterType" ||
     stmt.kind === "dropType" ||
     stmt.kind === "createSequence" ||
     stmt.kind === "alterSequence" ||
@@ -2598,6 +2612,7 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
     case "createIndex":
     case "dropIndex":
     case "createType":
+    case "alterType":
     case "dropType":
     case "createSequence":
     case "dropSequence":
@@ -3049,6 +3064,8 @@ export function stmtKind(stmt: Statement): string {
       return "REINDEX";
     case "createType":
       return "CREATE TYPE";
+    case "alterType":
+      return "ALTER TYPE";
     case "dropType":
       return "DROP TYPE";
     case "createSequence":
@@ -3397,6 +3414,10 @@ export function renderRExpr(e: RExpr): string {
       return quoteExplainText(e.value);
     case "constNull":
       return "NULL";
+    case "constEnum":
+      return quoteExplainText(e.value.label);
+    case "enumFunc":
+      return explainCall(enumFuncName(e.func), e.args);
     case "constArray":
     case "constRange":
       return quoteExplainText(render(e.value));
@@ -3419,7 +3440,7 @@ export function renderRExpr(e: RExpr): string {
     case "arrayCast":
       return `array_cast(${renderRExpr(e.operand)})`;
     case "compositeCast":
-      return `cast(${renderRExpr(e.operand)} as ${e.to !== null && e.to.kind === "composite" ? e.to.name : "text"})`;
+      return `cast(${renderRExpr(e.operand)} as ${e.to !== null && e.to.kind === "composite" ? e.to.name : e.to !== null && e.to.kind === "enum" ? e.to.t.name : "text"})`;
     case "neg":
       return `(-${renderRExpr(e.operand)})`;
     case "not":

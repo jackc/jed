@@ -35,6 +35,7 @@ const TAG = {
   array: 16,
   range: 17,
   jsonb: 18,
+  enum: 19,
 } as const;
 const JSON_TAG = { null: 0, bool: 1, number: 2, string: 3, array: 4, object: 5 } as const;
 
@@ -246,6 +247,12 @@ export class PackedRowsWriter {
         return;
       case "jsonb":
         this.json(value.node);
+        return;
+      case "enum":
+        this.text(value.e.label);
+        this.u32(value.e.sortKey.length);
+        this.bytes.set(value.e.sortKey, this.offset);
+        this.offset += value.e.sortKey.length;
         return;
     }
   }
@@ -516,6 +523,15 @@ class PackedReader {
       case TAG.jsonb: {
         const node = this.json(depth + 1);
         return this.build ? { kind: "jsonb", node: node! } : undefined;
+      }
+      case TAG.enum: {
+        const label = this.text();
+        const length = this.u32();
+        this.reserve(32 + length);
+        const at = this.take(length);
+        return this.build
+          ? { kind: "enum", e: { label, sortKey: new Uint8Array(this.data, at, length).slice() } }
+          : undefined;
       }
       default:
         return invalid();

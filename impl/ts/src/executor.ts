@@ -1,4 +1,5 @@
 import { cancellationCheckpoint } from "./cancel.ts";
+import { type EnumLabel, EnumType, MAX_LABEL_BYTES, labelByteLength } from "./enum_type.ts";
 import { foldConstants } from "./fold.ts";
 import {
   callSteps,
@@ -40,6 +41,7 @@ import type {
   CreateSequence,
   CreateTable,
   CreateTableAs,
+  AlterType,
   CreateType,
   AlterView,
   CreateView,
@@ -491,6 +493,8 @@ import {
   canonicalName,
   arrayT,
   compositeT,
+  enumRefName,
+  enumT,
   inRange,
   isBool,
   isBytea,
@@ -1472,6 +1476,16 @@ function fkParentMissing(snap: Snapshot, name: string): EngineError {
     return engineError("wrong_object_type", `referenced relation "${name}" is not a table`);
   }
   return engineError("undefined_table", "table does not exist: " + name);
+}
+
+// checkEnumLabel: an enum label is at most 63 bytes (PostgreSQL's NAMEDATALEN − 1, measured in UTF-8
+// bytes): 42602 beyond (spec/design/enum.md §1).
+export function checkEnumLabel(label: string): void {
+  if (labelByteLength(label) > MAX_LABEL_BYTES) {
+    throw engineError("invalid_name", `invalid enum label "${label}"`).withDetail(
+      "Labels must be 63 bytes or less.",
+    );
+  }
 }
 
 export function checkReservedName(kind: string, name: string): void {
@@ -3616,6 +3630,18 @@ export class Engine {
     return this.readSnap().compositeType(name);
   }
 
+  // enumType looks up an enum type definition by exact name in the currently-visible snapshot
+  // (spec/design/enum.md).
+  enumType(name: string): EnumType | undefined {
+    return this.readSnap().enumType(name);
+  }
+
+  // userType is the user-defined type (composite or enum) named `name` in the visible snapshot, as a
+  // catalog Type, or null (the shared type namespace, enum.md §1).
+  userType(name: string): Type | null {
+    return this.readSnap().userType(name);
+  }
+
   // resolveCollationByName resolves a collation for USE — the database's resolved set then the
   // environment's loaded set (spec/design/collation.md §2/§9). The reference-only read path; undefined
   // ⇒ neither has it (resolver → 42704).
@@ -3627,7 +3653,7 @@ export class Engine {
   // composite definitions (the codec/coercion tree — spec/design/composite.md §4). Used to coerce a
   // composite-element array literal (array-of-composite, array.md §12 AC1).
   colTypeOf(ty: Type): ColType {
-    return resolveColType(ty, this.readSnap().types);
+    return this.readSnap().resolveColType(ty);
   }
 
   // typeIsKeyable reports whether a resolved column Type is key-encodable — usable as a PRIMARY KEY /
@@ -3640,6 +3666,8 @@ export class Engine {
     if (ty.kind === "composite") return colTypeKeyable(this.colTypeOf(ty));
     if (ty.kind === "array") return typeIsArrayKeyable(ty);
     if (ty.kind === "range") return true;
+    // An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17).
+    if (ty.kind === "enum") return true;
     return typeIsKeyableScalar(ty);
   }
 
@@ -4964,6 +4992,9 @@ export class Engine {
       case "dropType":
         rejectParamsForDDL(params);
         return this.executeDropType(stmt);
+      case "alterType":
+        rejectParamsForDDL(params);
+        return this.executeAlterType(stmt);
       case "createSequence":
         rejectParamsForDDL(params);
         return this.executeCreateSequence(stmt);
@@ -5196,6 +5227,7 @@ export class Engine {
       case "hostFunc":
       case "arrayFunc":
       case "regexFunc":
+      case "enumFunc":
       case "rangeFunc":
       case "rangeCtor":
       case "rangeOp":
@@ -7822,7 +7854,7 @@ export class Engine {
       let decimal: DecimalTypmod | null;
       let varcharLen: number | null = null;
       let temporal: TemporalTypmod | null = null;
-      const ctype = this.compositeType(def.typeName);
+      const ctype = this.readSnap().userType(def.typeName);
       if (serialKind !== undefined) {
         // A serial column takes no typmod (serial(5) is 42601) and no [] (the array branch).
         if (def.typeMod !== null) {
@@ -7845,11 +7877,12 @@ export class Engine {
           );
         }
         const elemScalar = scalarTypeFromName(base);
-        const baseComposite = this.compositeType(base);
+        // A composite or enum element (composite.md §12, enum.md §1).
+        const baseUser = this.readSnap().userType(base);
         if (elemScalar !== undefined) {
           colType = arrayT(scalarT(elemScalar));
-        } else if (baseComposite !== undefined) {
-          colType = arrayT(compositeT(baseComposite.name));
+        } else if (baseUser !== null) {
+          colType = arrayT(baseUser);
         } else {
           throw engineError("undefined_object", "type does not exist: " + base).withPosition(
             def.typeLoc,
@@ -7880,14 +7913,15 @@ export class Engine {
         decimal = d;
         varcharLen = vl;
         temporal = tm;
-      } else if (ctype !== undefined) {
+      } else if (ctype !== null) {
+        // A composite or enum column (composite.md §3, enum.md §1); no typmod.
         if (def.typeMod !== null) {
           throw engineError(
             "feature_not_supported",
-            "a type modifier is not supported for composite type " + def.typeName,
+            "a type modifier is not supported for type " + def.typeName,
           );
         }
-        colType = compositeT(ctype.name);
+        colType = ctype;
         decimal = null;
       } else {
         throw engineError("undefined_object", "type does not exist: " + def.typeName).withPosition(
@@ -8017,11 +8051,12 @@ export class Engine {
         const exprText = nextvalDefaultText(seqName);
         def_defaultExpr = { exprText, expr: parseExpression(exprText) };
         if (def.identity !== null) identityKind = def.identity.always ? "always" : "byDefault";
-      } else if (colType.kind === "composite") {
+      } else if (colType.kind === "composite" || colType.kind === "enum") {
         // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
         // ROW(…), a record_in string, a same-typed expression — validated against the column's
         // type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
-        // (PostgreSQL stores none for it), so it records nothing.
+        // (PostgreSQL stores none for it), so it records nothing. An enum column's DEFAULT is
+        // likewise always an expression default (enum.md §4).
         if (def.default !== null && !isBareNullDefault(def.default)) {
           def_defaultExpr = this.buildContainerDefault(colType, def.name, def.default);
         }
@@ -8558,7 +8593,8 @@ export class Engine {
       // scalar / array / range / decimal columns with PK / NOT NULL / DEFAULT / CHECK / UNIQUE and
       // secondary btree indexes are fully supported.
       for (const c of table.columns) {
-        if (c.type.kind === "composite") {
+        // An enum type lives in the main catalog too (enum.md §1).
+        if (c.type.kind === "composite" || enumRefName(c.type) !== null) {
           throw engineError(
             "feature_not_supported",
             "a composite-typed column on an attached-database table is not supported yet",
@@ -8583,8 +8619,8 @@ export class Engine {
       // attachment's own paging (the storePaging seam — the same one temp/in-memory main use).
       const ws = this.attachWriteSnap(attachName)!;
       ws.storePaging = this.core!.attachments.get(attachName)!.storage.paging;
-      const mainTypes = this.readSnap().types;
-      const colTypes = table.columns.map((c) => storeColType(c, mainTypes));
+      const mainSnap = this.readSnap();
+      const colTypes = table.columns.map((c) => mainSnap.storeColType(c));
       // Build the attachment's new stores at ITS OWN page size (§2) — a file attachment may serialize at
       // a different page size than main, and its records must split to match.
       const aps = this.attachPageSize(attachName);
@@ -8614,8 +8650,8 @@ export class Engine {
       // DDL), so the temp snapshot's own types map is empty — resolving there would miss a composite
       // reference. The resulting ColType tree is self-contained, so the temp store needs nothing from
       // the catalog after this (composite.md §4).
-      const mainTypes = this.readSnap().types;
-      const colTypes = table.columns.map((c) => storeColType(c, mainTypes));
+      const mainSnap = this.readSnap();
+      const colTypes = table.columns.map((c) => mainSnap.storeColType(c));
       // Register into the session-local temp snapshot — never the main image, so the table makes zero
       // file writes (§2). Flag tempDirty so the commit can skip persisting the main image.
       this.session.tx!.tempDirty = true;
@@ -9746,14 +9782,14 @@ export class Engine {
               rowSteps.push({
                 kind: "add",
                 column: col,
-                colType: resolveColType(col.type, snap.types),
+                colType: snap.resolveColType(col.type),
                 defaultExpr: this.resolveGeneratedExprs(table, need, new ParamTypes())[ci]!,
               });
             } else {
               rowSteps.push({
                 kind: "add",
                 column: col,
-                colType: resolveColType(col.type, snap.types),
+                colType: snap.resolveColType(col.type),
                 defaultExpr: this.resolveDefaultExprs({
                   ...table,
                   columns: [col],
@@ -10611,16 +10647,26 @@ export class Engine {
                   new ParamTypes(),
                 ).node;
                 const m = this.session.newMeter();
-                target = {
-                  ...target,
-                  default: evalExpr(
-                    node,
-                    [oldColumn.default],
-                    this.maintenanceEnv(new StmtRng()),
-                    m,
-                  ),
-                };
+                const converted = evalExpr(
+                  node,
+                  [oldColumn.default],
+                  this.maintenanceEnv(new StmtRng()),
+                  m,
+                );
                 prepCost += m.accrued;
+                if (target.type.kind === "enum") {
+                  // An enum column keeps no constant default: the converted value becomes the
+                  // expression default of its label's literal (enum.md §4), and NULL no default.
+                  if (converted.kind !== "null") {
+                    const exprText = sqlLiteral(converted);
+                    target = {
+                      ...target,
+                      defaultExpr: { exprText, expr: parseExpression(exprText) },
+                    };
+                  }
+                } else {
+                  target = { ...target, default: converted };
+                }
               } else if (oldColumn.defaultExpr !== null) {
                 if (oldColumn.defaultExpr.unparsed) {
                   throw unparsableDefaultError(original.name, oldColumn.name);
@@ -10756,7 +10802,7 @@ export class Engine {
     const tableRewriteNeeded = rewriteNeeded || rowSteps.length > 0 || pkRekeyed;
     const rewriteColTypes = !tableRewriteNeeded
       ? null
-      : table.columns.map((c) => storeColType(c, this.readSnap().types));
+      : table.columns.map((c) => this.readSnap().storeColType(c));
     let rewriteStoreTypes: ColType[] | null = null;
     const meter = this.session.newMeter();
     meter.charge(prepCost);
@@ -10909,7 +10955,7 @@ export class Engine {
         // (fewer columns) when this ALTER also adds a column and the rows are the rewritten new-shape
         // rows — against the main catalog (readSnap), where composite types live for both main and temp
         // tables (CREATE TYPE is persistent), matching the sibling rewriteColTypes.
-        alterColTypes = table.columns.map((c) => resolveColType(c.type, this.readSnap().types)),
+        alterColTypes = table.columns.map((c) => this.readSnap().resolveColType(c.type)),
         seen = new Map<string, Set<string>>();
       for (const entry of all.entries) {
         meter.guard();
@@ -11158,7 +11204,7 @@ export class Engine {
     // container DEFAULT is not supported yet.
     if (sty === undefined && isBareNullDefault(def))
       return { ...col, default: null, defaultExpr: null };
-    if (col.type.kind === "composite") {
+    if (col.type.kind === "composite" || col.type.kind === "enum") {
       return {
         ...col,
         default: null,
@@ -11234,9 +11280,9 @@ export class Engine {
         );
       const base = def.typeName.slice(0, -2);
       const scalar = scalarTypeFromName(base),
-        composite = this.compositeType(base);
+        userElem = this.readSnap().userType(base);
       if (scalar !== undefined) type = arrayT(scalarT(scalar));
-      else if (composite !== undefined) type = arrayT(compositeT(composite.name));
+      else if (userElem !== null) type = arrayT(userElem);
       else
         throw engineError("undefined_object", `type does not exist: ${base}`).withPosition(
           def.typeLoc,
@@ -11257,17 +11303,17 @@ export class Engine {
       varcharLen = vl;
       temporal = tm;
     } else {
-      const composite = this.compositeType(def.typeName);
-      if (composite === undefined)
+      const user = this.readSnap().userType(def.typeName);
+      if (user === null)
         throw engineError("undefined_object", `type does not exist: ${def.typeName}`).withPosition(
           def.typeLoc,
         );
       if (def.typeMod !== null)
         throw engineError(
           "feature_not_supported",
-          `a type modifier is not supported for composite type ${def.typeName}`,
+          `a type modifier is not supported for type ${def.typeName}`,
         );
-      type = compositeT(composite.name);
+      type = user;
     }
 
     let collation: string | null = null;
@@ -11282,7 +11328,10 @@ export class Engine {
         "feature_not_supported",
         "COLLATE on a temporary-table column is not yet supported",
       );
-    if (attachmentScope && (type.kind === "composite" || collation !== null))
+    if (
+      attachmentScope &&
+      (type.kind === "composite" || enumRefName(type) !== null || collation !== null)
+    )
       throw engineError(
         "feature_not_supported",
         "this column type or collation is not supported on an attached-database table",
@@ -12314,9 +12363,11 @@ export class Engine {
   // composites only.
   private executeCreateType(ct: CreateType): Outcome {
     checkReservedName("type", ct.name);
-    if (this.compositeType(ct.name) !== undefined) {
+    // The type namespace is shared by composite and enum types (enum.md §1).
+    if (this.readSnap().userType(ct.name) !== null) {
       throw engineError("duplicate_object", "type " + ct.name + " already exists");
     }
+    if (ct.enumLabels !== null) return this.executeCreateEnum(ct.name, ct.enumLabels);
     const fields: CompositeField[] = [];
     for (const f of ct.fields) {
       for (const g of fields) {
@@ -12344,11 +12395,11 @@ export class Engine {
           );
         }
         const elemScalar = scalarTypeFromName(base);
-        const baseComposite = this.compositeType(base);
+        const baseUser = this.readSnap().userType(base);
         if (elemScalar !== undefined) {
           fty = arrayT(scalarT(elemScalar));
-        } else if (baseComposite !== undefined) {
-          fty = arrayT(compositeT(baseComposite.name));
+        } else if (baseUser !== null) {
+          fty = arrayT(baseUser);
         } else {
           throw engineError("undefined_object", "type does not exist: " + base);
         }
@@ -12368,14 +12419,15 @@ export class Engine {
           );
         }
         fty = rangeT(scalarT(elementScalar(rangeByName(f.typeName)!)));
-      } else if (this.compositeType(f.typeName) !== undefined) {
+      } else if (this.readSnap().userType(f.typeName) !== null) {
+        // A composite or enum field (composite.md §3, enum.md §1).
         if (f.typeMod !== null) {
           throw engineError(
             "feature_not_supported",
-            "a type modifier is not supported for composite type " + f.typeName,
+            "a type modifier is not supported for type " + f.typeName,
           );
         }
-        fty = compositeT(f.typeName);
+        fty = this.readSnap().userType(f.typeName)!;
       } else {
         throw engineError("undefined_object", "type does not exist: " + f.typeName);
       }
@@ -12414,7 +12466,7 @@ export class Engine {
   // behavior this slice): a missing type is 42704 unless IF EXISTS; if any table column or composite
   // field still references the type, 2BP01; otherwise remove it from the catalog.
   private executeDropType(dt: DropType): Outcome {
-    if (this.compositeType(dt.name) === undefined) {
+    if (this.readSnap().userType(dt.name) === null) {
       if (dt.ifExists) return { kind: "statement", cost: 0n, rowsAffected: null };
       throw engineError("undefined_object", "type does not exist: " + dt.name);
     }
@@ -12437,8 +12489,76 @@ export class Engine {
     // every view that depends on it (views.md §6.1).
     const views = this.dropDependentViews([["type", dt.name]], dt.cascade, (d) => `type ${d.name}`);
     for (const name of views) this.removeViewScoped(name);
-    this.working().removeType(dt.name);
+    if (this.readSnap().enumType(dt.name) !== undefined) {
+      this.working().removeEnum(dt.name);
+    } else {
+      this.working().removeType(dt.name);
+    }
     return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // executeCreateEnum runs `CREATE TYPE name AS ENUM (labels…)` (spec/design/enum.md §1): each label
+  // is at most 63 bytes (42602) and appears once (42710, checked in declaration order); the labels
+  // take the sort keys [0x80], after(…), … (§3).
+  private executeCreateEnum(name: string, labels: string[]): Outcome {
+    const seen = new Set<string>();
+    for (const l of labels) {
+      checkEnumLabel(l);
+      if (seen.has(l)) {
+        throw engineError("duplicate_object", `enum label "${l}" already exists`);
+      }
+      seen.add(l);
+    }
+    this.working().putEnum(EnumType.create(name, labels));
+    return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // executeAlterType runs `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'new' [BEFORE | AFTER
+  // 'existing']` (spec/design/enum.md §1.1), checked in PostgreSQL's order: the type (42704 missing,
+  // 42809 not an enum), the label's length (42602), its existence (42710, or a silent no-op under IF
+  // NOT EXISTS), then the neighbor (22023). The new label's sort key lies strictly between its
+  // neighbors' (§3; 54000 past 255 bytes), so no stored row or key changes: only the type's catalog
+  // entry, and the resolved column types of the tables that use it.
+  private executeAlterType(at: AlterType): Outcome {
+    const done: Outcome = { kind: "statement", cost: 0n, rowsAffected: null };
+    const ut = this.readSnap().userType(at.name);
+    if (ut === null) {
+      throw engineError("undefined_object", `type "${at.name}" does not exist`);
+    }
+    if (ut.kind === "composite") {
+      throw engineError("wrong_object_type", `"${at.name}" is not an enum`);
+    }
+    const et = this.readSnap().enumType(at.name)!;
+    checkEnumLabel(at.label);
+    if (et.byLabel(at.label) !== undefined) {
+      if (at.ifNotExists) return done;
+      throw engineError("duplicate_object", `enum label "${at.label}" already exists`);
+    }
+    let index: number;
+    if (at.position === null) {
+      index = et.labels.length;
+    } else {
+      const atNeighbor = et.position(at.position.label);
+      if (atNeighbor === undefined) {
+        throw engineError(
+          "invalid_parameter_value",
+          `"${at.position.label}" is not an existing enum label`,
+        );
+      }
+      index = at.position.before ? atNeighbor : atNeighbor + 1;
+    }
+    const updated = et.withLabel(at.label, index);
+    this.working().putEnum(updated);
+    // Every table whose columns use the type — main and session temp — re-resolves its stored column
+    // types against the new label table, so its codec knows the new label.
+    const main = this.readSnap();
+    this.working().refreshEnumColumns(at.name, main.types, main.enums);
+    if (this.session.tx !== null && this.session.tx.tempWorking.tables.size > 0) {
+      const before = this.session.tx.tempWorking.catGen;
+      this.session.tx.tempWorking.refreshEnumColumns(at.name, main.types, main.enums);
+      if (this.session.tx.tempWorking.catGen !== before) this.session.tx.tempDirty = true;
+    }
+    return done;
   }
 
   // executeCreateSequence analyzes and runs a CREATE SEQUENCE (spec/design/sequences.md). Resolve
@@ -13949,6 +14069,23 @@ export class Engine {
         // ranges.md §1, composite.md §12). An anonymous record column (a projected ROW(…)) is a
         // source column, not a constructor whose fields could coerce — PostgreSQL's "cannot cast
         // type record to addr" (42846).
+        // An enum column also takes a bare string literal, read by enum_in per row
+        // (spec/design/enum.md §2).
+        if (col.type.kind === "enum") {
+          const src = q.columnTypes[p]!;
+          const literal =
+            src.kind === "text" && outputColumnIsStringLiteral(ins.source.query, p);
+          if (
+            src.kind !== "null" &&
+            !literal &&
+            !resolvedTypeEqual(src, resolvedTypeOfCol(col.type, this))
+          ) {
+            throw assignmentError(
+              `column ${col.name} is of type ${typeCanonicalName(col.type)} but expression is of type ${rtName(src)}`,
+            );
+          }
+          continue;
+        }
         if (col.type.kind !== "scalar") {
           const src = q.columnTypes[p]!;
           if (src.kind === "composite" && src.name === null) {
@@ -21591,6 +21728,11 @@ export class Engine {
     }
     // A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
     const columnTypes = lhs.columnTypes.map((l, i) => {
+      // A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
+      // literal, spec/design/enum.md §2); its text is read at execution.
+      const r = rhs.columnTypes[i]!;
+      if (l.kind === "enum" && r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i)) return l;
+      if (l.kind === "text" && r.kind === "enum" && outputColumnIsStringLiteral(so.lhs, i)) return r;
       try {
         return unifySetopColumn(l, rhs.columnTypes[i]!, so.op);
       } catch (err) {
@@ -21776,7 +21918,7 @@ export class Engine {
       const resolvedRow: RExpr[] = [];
       row.forEach((val, ci) => {
         // Forbidden aggregate context: an aggregate inside a value is 42803.
-        const { node, type } = resolve(
+        let { node, type } = resolve(
           scope,
           val,
           null,
@@ -21784,6 +21926,41 @@ export class Engine {
           ptypes,
         );
         if (node.kind === "param") colParams[ci]!.push(node.index);
+        // An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in either
+        // order: a literal after the column became an enum adapts at once, and an enum after
+        // literal-only rows adapts those rows.
+        if (ri > 0) {
+          const ct = colTypes[ci]!;
+          if (ct.kind === "enum" && val.kind === "literal" && val.literal.kind === "text") {
+            const text = val.literal.text;
+            node = { kind: "constEnum", value: atPosition(val.loc, () => ct.t.parse(text)) };
+            type = ct;
+          } else if (
+            type.kind === "enum" &&
+            ct.kind === "text" &&
+            rows
+              .slice(0, ri)
+              .every(
+                (r) =>
+                  r[ci]!.kind === "literal" &&
+                  ((r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "text" ||
+                    (r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "null"),
+              )
+          ) {
+            const et = type.t;
+            for (let pi = 0; pi < ri; pi++) {
+              const pe = rows[pi]![ci]!;
+              if (pe.kind === "literal" && pe.literal.kind === "text") {
+                const text = pe.literal.text;
+                resolvedRows[pi]![ci] = {
+                  kind: "constEnum",
+                  value: atPosition(pe.loc, () => et.parse(text)),
+                };
+              }
+            }
+            colTypes[ci] = type;
+          }
+        }
         colDerivs[ci]!.push(deriveCollation(scope, val));
         colTypmods[ci]!.push(deriveTypmod(scope, val));
         if (ri === 0) colTypes.push(type);
@@ -23748,7 +23925,11 @@ export class Engine {
     const columns: Column[] = [];
     for (const d of columnDefs) {
       // A composite/array column type in the col-def list is a deferred 0A000 follow-on.
-      if (d.typeName.endsWith("[]") || this.compositeType(d.typeName) !== undefined) {
+      if (
+        d.typeName.endsWith("[]") ||
+        this.compositeType(d.typeName) !== undefined ||
+        this.enumType(d.typeName) !== undefined
+      ) {
         throw engineError(
           "feature_not_supported",
           "a composite/array column in a record column-definition list is not supported yet",
@@ -24234,8 +24415,8 @@ export class Engine {
       }
       const rdesc = rangeByName(n);
       if (rdesc !== undefined) return { kind: "range", elem: scalarT(elementScalar(rdesc)) };
-      const ctype = this.compositeType(n);
-      if (ctype !== undefined) return { kind: "composite", name: ctype.name };
+      const ut = this.readSnap().userType(n);
+      if (ut !== null) return ut;
       throw engineError("undefined_object", "type does not exist: " + n);
     };
     if (d.typeName.endsWith("[]")) return { kind: "array", elem: named(d.typeName.slice(0, -2)) };
@@ -30693,6 +30874,7 @@ export class Engine {
       case "hostFunc":
       case "arrayFunc":
       case "regexFunc":
+      case "enumFunc":
       case "rangeFunc":
       case "rangeCtor":
       case "rangeOp":
@@ -31851,6 +32033,8 @@ function statisticsConstantValue(expr: RExpr): Value | null {
       return jsonPathValue(expr.value);
     case "constRange":
       return expr.value;
+    case "constEnum":
+      return { kind: "enum", e: expr.value };
     default:
       return null;
   }
@@ -31983,6 +32167,8 @@ function statisticsValueBlindRows(
 function statisticsKeyValue(value: Value, ty: Type): Value | null {
   if (value.kind === "null") return null;
   if (ty.kind === "range") return value.kind === "range" ? value : null;
+  // An enum literal probe is the literal's enum value (statistics.md §4.1).
+  if (ty.kind === "enum") return value.kind === "enum" ? value : null;
   if (ty.kind !== "scalar") return null;
   if (ty.scalar === "decimal" && value.kind === "int") {
     return decimalValue(Decimal.fromBigInt(value.int));
@@ -33784,6 +33970,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constDecimal":
     case "constBytea":
     case "constUuid":
+    case "constEnum":
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":
@@ -33887,6 +34074,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -33984,6 +34172,7 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -35648,6 +35837,7 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "coalesce":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -35741,9 +35931,12 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("date");
     case "array": {
       const et = resolvedToKeyType(rt.elem);
-      if (et === null || !typeIsKeyableScalar(et)) return null; // a composite-element array is not keyable
+      if (et === null || (!typeIsKeyableScalar(et) && et.kind !== "enum")) return null; // a composite-element array is not keyable
       return { kind: "array", elem: et };
     }
+    // An enum keys by its label's sort key (encoding.md §2.17).
+    case "enum":
+      return enumT(rt.t.name);
     case "range": {
       const et = resolvedToKeyType(rt.elem);
       if (et === null) return null;
@@ -36850,7 +37043,13 @@ export function checkConflictNames(catalog: Engine, c: ConflictColumn): void {
 // varchar_ops — PostgreSQL's alias of text_ops (same family and input type). null names no jed class.
 export function canonicalBtreeOpclass(name: string): string | null {
   if (name === "varchar_ops") return "text_ops";
-  if (name === "array_ops" || name === "range_ops" || name === "record_ops") return name;
+  if (
+    name === "array_ops" ||
+    name === "range_ops" ||
+    name === "record_ops" ||
+    name === "enum_ops"
+  )
+    return name;
   for (const s of ALL_SCALAR_TYPES) {
     if (btreeOpclass(s) === name) return name;
   }
@@ -36869,6 +37068,8 @@ function columnBtreeOpclass(t: Type): string | null {
       return "range_ops";
     case "composite":
       return "record_ops";
+    case "enum":
+      return "enum_ops";
     case "record":
       return null;
   }
@@ -37262,6 +37463,7 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
   if (value.kind === "f64") return encodeFloat64Key(value.value);
   if (value.kind === "f32") return encodeFloat32Key(value.value);
+  if (value.kind === "enum") return encodeEnumKey(value.e);
   if (value.kind === "unfetched") return encodeKeyValue(ty, resolveUnfetchedSelf(value.ref), coll);
   // Every key site's type passes a keyability gate and every write type-checks its values, so a
   // value of another kind can only come from a stored row that lies about its column (storage.md §7).
@@ -37285,9 +37487,36 @@ export function encodeTypedKey(ty: Type, value: Value, coll: Collation | null): 
   if (value.kind === "array") {
     if (ty.kind !== "array")
       throw engineError("data_corrupted", "a key value does not match its column type");
+    if (ty.elem.kind === "enum") return encodeEnumArrayKey(value);
     return encodeArrayKey(typeScalar(ty.elem), value, coll);
   }
-  return encodeKeyValue(typeScalar(ty), value, coll);
+  if (value.kind === "enum" && ty.kind === "enum") return encodeEnumKey(value.e);
+  if (ty.kind !== "scalar")
+    throw engineError("data_corrupted", "a key value does not match its column type");
+  return encodeKeyValue(ty.scalar, value, coll);
+}
+
+// encodeEnumKey is the enum-sortkey-terminated key body of an enum value (encoding.md §2.17): its
+// label's sort key, then 0x00. A sort key holds no 0x00, so the body needs no escape.
+export function encodeEnumKey(e: EnumLabel): Uint8Array {
+  const out = new Uint8Array(e.sortKey.length + 1);
+  out.set(e.sortKey, 0);
+  out[e.sortKey.length] = 0x00;
+  return out;
+}
+
+// encodeEnumArrayKey is encodeArrayKey for an array of an enum type (encoding.md §2.14 + §2.17): each
+// present element keys by its enum-sortkey-terminated body.
+export function encodeEnumArrayKey(a: {
+  dims: number[];
+  lbounds: number[];
+  elements: Value[];
+}): Uint8Array {
+  return encodeArrayKeyBy(a, (v) => {
+    if (v.kind !== "enum")
+      throw engineError("data_corrupted", "a key value does not match its column type");
+    return encodeEnumKey(v.e);
+  });
 }
 
 // encodeColTypeKey is the order-preserving key bytes for a value given its RESOLVED ColType — the
@@ -37315,7 +37544,13 @@ export function encodeColTypeKey(ct: ColType, value: Value, coll: Collation | nu
   if (ct.kind === "array") {
     if (value.kind !== "array")
       throw engineError("data_corrupted", "a key value does not match its column type");
+    if (ct.elem.kind === "enum") return encodeEnumArrayKey(value);
     return encodeArrayKey(colTypeScalar(ct.elem), value, coll);
+  }
+  if (ct.kind === "enum") {
+    if (value.kind !== "enum")
+      throw engineError("data_corrupted", "a key value does not match its column type");
+    return encodeEnumKey(value.e);
   }
   return encodeKeyValue(ct.scalar, value, coll);
 }
@@ -37490,6 +37725,13 @@ export function encodeArrayKey(
   a: { dims: number[]; lbounds: number[]; elements: Value[] },
   coll: Collation | null,
 ): Uint8Array {
+  return encodeArrayKeyBy(a, (v) => encodeKeyValue(elem, v, coll));
+}
+
+function encodeArrayKeyBy(
+  a: { dims: number[]; lbounds: number[]; elements: Value[] },
+  elemKey: (v: Value) => Uint8Array,
+): Uint8Array {
   const out: number[] = [];
   for (const e of a.elements) {
     if (e.kind === "null") {
@@ -37497,7 +37739,7 @@ export function encodeArrayKey(
       continue;
     }
     out.push(0x01); // present element marker
-    for (const b of encodeKeyValue(elem, e, coll)) out.push(b);
+    for (const b of elemKey(e)) out.push(b);
   }
   out.push(0x00); // terminator — a shorter element list sorts before a longer one
   out.push(a.dims.length & 0xff); // ndim
@@ -37534,7 +37776,7 @@ export function typeIsKeyableScalar(t: Type): boolean {
 // NOT keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even
 // though the bare composite container is now itself keyable (§2.15).
 export function typeIsArrayKeyable(t: Type): boolean {
-  return t.kind === "array" && typeIsKeyableScalar(t.elem);
+  return t.kind === "array" && (typeIsKeyableScalar(t.elem) || t.elem.kind === "enum");
 }
 
 // FkProbe is a built foreign-key probe (spec/design/constraints.md §6.4/§6.8): the bytes to look
@@ -37729,6 +37971,7 @@ export function sameSet(a: number[], b: number[]): boolean {
 export function fkTypesEqual(a: Type, b: Type): boolean {
   if (a.kind === "scalar" && b.kind === "scalar") return a.scalar === b.scalar;
   if (a.kind === "composite" && b.kind === "composite") return a.name === b.name;
+  if (a.kind === "enum" && b.kind === "enum") return a.name === b.name;
   if (a.kind === "array" && b.kind === "array") return fkTypesEqual(a.elem, b.elem);
   if (a.kind === "range" && b.kind === "range") return fkTypesEqual(a.elem, b.elem);
   return false;
@@ -39006,6 +39249,7 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -39603,6 +39847,7 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
     case "scalarFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -39888,6 +40133,7 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -40335,6 +40581,7 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "hostFunc":
     case "arrayFunc":
     case "regexFunc":
+    case "enumFunc":
     case "rangeFunc":
     case "rangeCtor":
     case "rangeOp":
@@ -40420,6 +40667,8 @@ export function valueToRExpr(v: Value): RExpr {
     case "range":
       // A folded range constant (already canonical).
       return { kind: "constRange", value: v };
+    case "enum":
+      return { kind: "constEnum", value: v.e };
     default:
       return { kind: "constNull" };
   }
@@ -40570,6 +40819,10 @@ export function distinctValueKey(v: Value): string {
         (v.kind === "f32" ? "f" : "g") +
         (Number.isNaN(v.value) ? "NaN" : canonFloat(v.value).toString())
       );
+    case "enum":
+      // An enum keys by its sort key (hex) under a distinct 'e' tag (spec/design/enum.md §3): only
+      // values of one enum type share a column, so the key is collision-free.
+      return "e" + renderByteaHex(v.e.sortKey);
     case "unfetched":
       // A key is always built from resolved values (large-values.md §16).
       throw new Error("BUG: an unfetched value reached a dedup or grouping key");
@@ -40653,7 +40906,20 @@ export type ResolvedType =
   // A range type (spec/design/ranges.md §2), carrying its resolved element (subtype) type. Two
   // ranges are comparable iff their elements are equal; the element is one of the six scalar subtypes.
   | { kind: "range"; elem: ResolvedType }
+  // A user-defined enum type (spec/design/enum.md), carrying its label table as of the statement's
+  // catalog. Comparable only with the same enum type (42883 otherwise, §6).
+  | { kind: "enum"; t: EnumType }
   | { kind: "null" };
+
+// EnumFunc names the enum support functions (spec/design/enum.md §6): enum_first, enum_last,
+// enum_range(anyenum) — every label — and enum_range(anyenum, anyenum) — the labels between two
+// bounds, inclusive.
+export type EnumFunc = "first" | "last" | "range" | "rangeBetween";
+
+// enumFuncName is the SQL name of an enum support function.
+export function enumFuncName(f: EnumFunc): string {
+  return f === "first" ? "enum_first" : f === "last" ? "enum_last" : "enum_range";
+}
 
 // RSubscript is one resolved subscript spec in a "subscript" RExpr (spec/design/array.md §6): an
 // index `a[i]`, or a slice `a[m:n]` whose bounds may be null (omitted: `a[:n]`/`a[m:]`/`a[:]`).
@@ -40726,6 +40992,12 @@ export type RExpr =
   // compiled + rendered at resolve.
   | { kind: "constJsonPath"; value: string }
   | { kind: "constNull" }
+  // An enum constant (spec/design/enum.md): the shared label entry of its type.
+  | { kind: "constEnum"; value: EnumLabel }
+  // An enum support function — enum_first / enum_last / enum_range (spec/design/enum.md §6) — over
+  // the label table `ty` captured at resolve. Its arguments supply only their type (and, for the
+  // two-argument enum_range, the bounds). Stable, non-strict, never folded.
+  | { kind: "enumFunc"; func: EnumFunc; ty: EnumType; args: RExpr[] }
   // A ROW(...) constructor (spec/design/composite.md §1): evaluate each field and assemble a
   // composite value. Also the folded form of a composite constant (valueToRExpr wraps each field's
   // constant). One operator_eval per node (cost.md §9).
@@ -42447,10 +42719,10 @@ export function jtColumn(name: string, ty: ScalarType, decimal: DecimalTypmod | 
 export function jtScalarType(db: Engine, typeName: string): ScalarType {
   const st = scalarTypeFromName(typeName);
   if (st !== undefined) return st;
-  if (db.compositeType(typeName) !== undefined) {
+  if (db.compositeType(typeName) !== undefined || db.enumType(typeName) !== undefined) {
     throw engineError(
       "feature_not_supported",
-      "a composite JSON_TABLE column is not supported yet",
+      "a composite or enum JSON_TABLE column is not supported yet",
     );
   }
   throw engineError("undefined_object", `type "${typeName}" does not exist`);
@@ -47250,6 +47522,9 @@ export function argFamily(t: ResolvedType): string | null {
       // No concrete built-in argument family for ranges this slice (the polymorphic `anyrange`
       // family is matched separately by the range resolver — RF1).
       return null;
+    case "enum":
+      // The polymorphic `anyenum` family is matched by the enum resolver (enum.md §6).
+      return null;
     case "null":
       return null;
   }
@@ -47775,6 +48050,13 @@ export function resolveFuncCall(
       return resolveJsonpathFn(scope, lname, pathFnKind, tz, e.args, e.argNames, ag, params);
     }
   }
+  // The enum support functions (enum.md §6): anyenum slots, resolved by hand (the argument supplies
+  // only its enum type).
+  if (lname === "enum_first" || lname === "enum_last" || lname === "enum_range") {
+    rejectNamed(lname, e.argNames);
+    if (e.star) throw engineError("syntax_error", "* is only valid as the argument of COUNT");
+    return resolveEnumFunc(scope, lname, e.args, ag, params);
+  }
   // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
   // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
   if (isAggregateName(lname)) {
@@ -48077,6 +48359,54 @@ function regexFuncNode(
 
 // rejectNamed throws 42883 if any argument is named — named notation is valid only for a function
 // that declares parameter names (PG's "function ... has no parameter named X").
+// resolveEnumFunc resolves enum_first / enum_last / enum_range (spec/design/enum.md §6, the catalog's
+// anyenum rows). Every argument must be of one enum type — an untyped NULL leaves its slot to the
+// other argument, and a bare string literal beside an enum argument reads as that enum (PostgreSQL's
+// unknown); an argument of no enum type at all (an untyped literal alone included) is 42883. The node
+// is stable and never folded: it reads the label table of the statement's catalog.
+function resolveEnumFunc(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  let func: EnumFunc;
+  if (name === "enum_first" && args.length === 1) func = "first";
+  else if (name === "enum_last" && args.length === 1) func = "last";
+  else if (name === "enum_range" && args.length === 1) func = "range";
+  else if (name === "enum_range" && args.length === 2) func = "rangeBetween";
+  else throw noFuncOverload(name);
+  const nodes: RExpr[] = [];
+  const types: ResolvedType[] = [];
+  for (const a of args) {
+    const r = resolve(scope, a, null, ag, params);
+    nodes.push(r.node);
+    types.push(r.type);
+  }
+  const found = types.find((t) => t.kind === "enum");
+  if (found === undefined || found.kind !== "enum") throw noFuncOverload(name);
+  const et = found.t;
+  for (let i = 0; i < args.length; i++) {
+    const t = types[i]!;
+    const a = args[i]!;
+    if (t.kind === "enum" && t.t.name === et.name) continue;
+    if (t.kind === "null") continue;
+    if (t.kind === "text" && a.kind === "literal" && a.literal.kind === "text") {
+      const text = a.literal.text;
+      nodes[i] = { kind: "constEnum", value: atPosition(a.loc, () => et.parse(text)) };
+      continue;
+    }
+    throw noFuncOverload(name);
+  }
+  const result: ResolvedType =
+    func === "first" || func === "last"
+      ? { kind: "enum", t: et }
+      : { kind: "array", elem: { kind: "enum", t: et } };
+  params.nonimmutable = true;
+  return { node: { kind: "enumFunc", func, ty: et, args: nodes }, type: result };
+}
+
 export function rejectNamed(name: string, argNames: (string | null)[]): void {
   for (const n of argNames) {
     if (n !== null) {
@@ -48932,6 +49262,7 @@ export function resolvedTypeEqual(a: ResolvedType, b: ResolvedType): boolean {
     if (a.name !== bc.name || a.fields.length !== bc.fields.length) return false;
     return a.fields.every((f, i) => resolvedTypeEqual(f.type, bc.fields[i]!.type));
   }
+  if (a.kind === "enum") return a.t.name === (b as { t: EnumType }).t.name;
   return true;
 }
 
@@ -49752,6 +50083,7 @@ export function discardSafe(e: RExpr): boolean {
     case "constFloat":
     case "constBytea":
     case "constUuid":
+    case "constEnum":
     case "constTimestamp":
     case "constTimestamptz":
     case "constDate":

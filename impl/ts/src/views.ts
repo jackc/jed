@@ -192,6 +192,9 @@ export function outputCompositeNames(t: ResolvedType, out: Set<string>): void {
     if (t.name !== null) out.add(t.name);
   } else if (t.kind === "array") {
     outputCompositeNames(t.elem, out);
+  } else if (t.kind === "enum") {
+    // An enum output column depends on its type exactly as a composite one (enum.md §4).
+    out.add(t.t.name);
   }
 }
 

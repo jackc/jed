@@ -327,6 +327,15 @@ test("function registry covers the catalog (extensibility.md §5)", () => {
       assert.equal(o.result, "anyrange", "range_merge result code");
       continue;
     }
+    // An enum support function (enum.md §6): no scalar kernel id — the kernel is the "enumFunc"
+    // eval, reached from resolveEnumFunc.
+    if (o.name === "enum_first" || o.name === "enum_last" || o.name === "enum_range") {
+      assert.ok(
+        o.result === "anyenum" || o.result === "anyenumarray",
+        `enum function ${o.name} has unhandled result code ${o.result}`,
+      );
+      continue;
+    }
     const concreteArray =
       o.result.endsWith("[]") && scalarTypeFromName(o.result.slice(0, -2)) !== undefined;
     const ok =
