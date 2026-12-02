@@ -3,6 +3,7 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -246,6 +247,12 @@ func (db *engine) resolveJSONPopulate(name string, jsonb, set bool, args []*expr
 	ctype := db.compositeType(bt.comp.name)
 	if ctype == nil {
 		return nil, nil, newError(UndefinedObject, "composite type no longer exists")
+	}
+	// Filling a composite with domain-typed fields would skip their checks: a follow-on
+	// (spec/design/domain.md §4).
+	if slices.ContainsFunc(ctype.Fields, func(f compositeField) bool { return f.Domain != nil }) {
+		return nil, nil, newError(FeatureNotSupported, fmt.Sprintf(
+			"%s of a composite type with domain-typed fields (%s) is not supported yet", name, ctype.Name))
 	}
 	columns := make([]catColumn, 0, len(ctype.Fields))
 	for _, f := range ctype.Fields {
@@ -603,6 +610,15 @@ func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 		}
 		if rdesc, ok := rangeByName(n); ok {
 			return rangeT(scalarT(elementScalar(rdesc))), nil
+		}
+		// A domain in a column-definition list is a follow-on (spec/design/domain.md §4).
+		if db.readSnap().domain(n) != nil {
+			return dataType{}, newError(FeatureNotSupported, fmt.Sprintf("a domain (%s) in a column definition list is not supported yet", n))
+		}
+		// A composite with domain-typed fields would be filled without the domain checks.
+		if ct := db.readSnap().compositeType(n); ct != nil && slices.ContainsFunc(ct.Fields, func(f compositeField) bool { return f.Domain != nil }) {
+			return dataType{}, newError(FeatureNotSupported, fmt.Sprintf(
+				"a composite type with domain-typed fields (%s) in a column definition list is not supported yet", n))
 		}
 		if ut, ok := db.readSnap().userType(n); ok {
 			return ut, nil
@@ -993,6 +1009,15 @@ func (db *engine) resolveCatalogScope(qualifier *string) (string, error) {
 // (varchar(10), decimal(8,2)), a composite's name as created, a range's canonical id (i32range,
 // numrange, …), and `[]` appended for an array (the typmod applies to the element: varchar(5)[]).
 // This text is a compatibility surface the moment it ships — pinned by the corpus.
+// declTypeText is a declaration's canonical type text: a domain use renders as the domain's name
+// (posint, posint[] — domain.md §9), anything else as catalogTypeText.
+func declTypeText(du *domainUse, ty dataType, dec *decimalTypmod, vlen *uint32, temporal *temporalTypmod) string {
+	if du != nil {
+		return du.typeText()
+	}
+	return catalogTypeText(ty, dec, vlen, temporal)
+}
+
 func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *temporalTypmod) string {
 	if ty.Array != nil {
 		return catalogTypeText(*ty.Array, dec, vlen, temporal) + "[]"
@@ -1094,7 +1119,7 @@ func (db *engine) jedColumnsRows(sp *srfPlan, m *costMeter) ([]storedRow, error)
 				TextValue(t.Name),
 				TextValue(c.Name),
 				IntValue(int64(i + 1)),
-				TextValue(catalogTypeText(c.Type, c.Decimal, c.VarcharLen, c.Temporal)),
+				TextValue(declTypeText(c.Domain, c.Type, c.Decimal, c.VarcharLen, c.Temporal)),
 				BoolValue(c.NotNull || c.PrimaryKey),
 				pkOrdinal,
 				columnDefault,
@@ -1461,7 +1486,7 @@ func (db *engine) jedTypeFieldsRows(sp *srfPlan, m *costMeter) ([]storedRow, err
 				TextValue(ct.Name),
 				TextValue(f.Name),
 				IntValue(int64(i + 1)),
-				TextValue(catalogTypeText(f.Type, f.Decimal, f.VarcharLen, f.Temporal)),
+				TextValue(declTypeText(f.Domain, f.Type, f.Decimal, f.VarcharLen, f.Temporal)),
 				BoolValue(f.NotNull),
 			})
 		}

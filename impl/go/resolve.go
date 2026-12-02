@@ -2465,6 +2465,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return &rExpr{kind: reColumn, index: slot}, ty, nil
 		}
 	}
+	if r, rt, done, err := resolveDomainHook(s, e, ctx, ag, params); done {
+		return r, rt, err
+	}
 	switch e.Kind {
 	case exprParam:
 		// A bind parameter is an adaptable operand (like an integer/string literal): it takes its
@@ -4075,7 +4078,7 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 		// A cast to text / text[] keeps its operand's derivation (a non-collatable operand derives
 		// none); a varchar(n) length coercion is a node of its own (PostgreSQL), so it combines like a
 		// function and a conflicted operand yields.
-		if !castTargetCollatable(e.Cast.TypeName) {
+		if !castTargetCollatable(e.Cast.TypeName) && !domainCastCollatable(s, e.Cast.TypeName) {
 			return deriv{}, nil
 		}
 		d, err := deriveCollation(s, e.Cast.Inner)
@@ -4459,6 +4462,112 @@ func functionResultCollatable(name string) bool {
 
 // castTargetCollatable reports whether a cast's target type name is collatable — text (any of its
 // spellings, varchar(n) included) or an array of text.
+// resolveDomainHook resolves the casts the domain design adds (spec/design/domain.md §4): a cast to
+// a domain (its erased base's cast wrapped in the domain's plan), a cast to a composite type with
+// domain-typed fields (wrapped in the fields' plan), and a typed literal of either (the equal cast).
+// done is false for any other expression.
+func resolveDomainHook(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	switch e.Kind {
+	case exprCast:
+		if e.Cast.noDomainWrap {
+			return nil, resolvedType{}, false, nil
+		}
+		if isDomainCastTarget(s, e.Cast.TypeName) {
+			r, rt, err := resolveDomainCast(s, e, ctx, ag, params)
+			return r, rt, true, err
+		}
+		plan, err := compositeCastDomainPlan(s, e.Cast.TypeName, params)
+		if err != nil {
+			return nil, resolvedType{}, true, err
+		}
+		if plan == nil {
+			return nil, resolvedType{}, false, nil
+		}
+		inner := *e.Cast
+		inner.noDomainWrap = true
+		e2 := e
+		e2.Cast = &inner
+		r, rt, err := resolveNode(s, e2, ctx, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, true, err
+		}
+		return &rExpr{kind: reDomainCoerce, operand: r, domPlan: plan}, rt, true, nil
+	case exprTypedLiteral:
+		ct := s.catalog.readSnap().compositeType(e.TypeLitName)
+		hasDomainField := ct != nil && slices.ContainsFunc(ct.Fields, func(f compositeField) bool { return f.Domain != nil })
+		if !isDomainCastTarget(s, e.TypeLitName) && !hasDomainField {
+			return nil, resolvedType{}, false, nil
+		}
+		cast := exprNode{Kind: exprCast, Pos: e.Pos, Cast: &castExpr{
+			Inner:    exprNode{Kind: exprLiteral, Pos: e.Pos, Literal: &literal{Kind: literalText, Str: e.TypeLitText}},
+			TypeName: e.TypeLitName, CastPos: e.Pos, TypePos: e.TypeLitPos,
+		}}
+		r, rt, err := resolve(s, cast, ctx, ag, params)
+		return r, rt, true, err
+	}
+	return nil, resolvedType{}, false, nil
+}
+
+// isDomainCastTarget reports whether a cast target names a domain or an array of one.
+func isDomainCastTarget(s *scope, typeName string) bool {
+	base := strings.TrimSuffix(typeName, "[]")
+	if _, ok := scalarTypeFromName(base); ok {
+		return false
+	}
+	return s.catalog.readSnap().domain(base) != nil
+}
+
+// resolveDomainCast is a cast to a domain (domain.md §4): the cast to its erased base, wrapped in
+// the domain's check plan. A domain cast is immutable when its checks are.
+func resolveDomainCast(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	er, err := s.catalog.readSnap().eraseDecl(e.Cast.TypeName, e.Cast.TypeMod)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	s.catalog.traceType(er.Domain.Name)
+	c := *e.Cast
+	c.TypeName, c.TypeMod = er.TypeName, er.TypeMod
+	base := e
+	base.Cast = &c
+	node, rt, err := resolve(s, base, ctx, ag, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	du := er.Domain
+	plan, err := s.catalog.domainPlanFor(dataType{}, &du, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	return &rExpr{kind: reDomainCoerce, operand: node, domPlan: plan, domLabel: du.typeText(), domLabeled: true}, rt, nil
+}
+
+// compositeCastDomainPlan is the domain plan a cast to a composite type with domain-typed fields —
+// or an array of one — runs on the converted value (domain.md §4), or nil.
+func compositeCastDomainPlan(s *scope, typeName string, params *paramTypes) (*domainPlan, error) {
+	base, array := strings.CutSuffix(typeName, "[]")
+	if _, ok := scalarTypeFromName(base); ok {
+		return nil, nil
+	}
+	if s.catalog.readSnap().compositeType(base) == nil {
+		return nil, nil
+	}
+	ty := compositeT(base)
+	if array {
+		ty = arrayT(ty)
+	}
+	return s.catalog.domainPlanFor(ty, nil, params)
+}
+
+// domainCastCollatable reports whether a cast target names a domain whose erased base is text /
+// text[] — a domain cast derives its collation like a cast to that base (domain.md §8).
+func domainCastCollatable(s *scope, name string) bool {
+	if !isDomainCastTarget(s, name) {
+		return false
+	}
+	er, err := s.catalog.readSnap().eraseDecl(name, nil)
+	return err == nil && er != nil && castTargetCollatable(er.TypeName)
+}
+
 func castTargetCollatable(name string) bool {
 	t, ok := scalarTypeFromName(strings.TrimSuffix(name, "[]"))
 	return ok && t.IsText()

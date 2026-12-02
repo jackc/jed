@@ -24,6 +24,7 @@ func stmtIsWrite(stmt statement) bool {
 	if stmt.Analyze != nil || stmt.CreateTable != nil || stmt.DropTable != nil || stmt.AlterTable != nil ||
 		stmt.CreateIndex != nil || stmt.DropIndex != nil || stmt.Reindex != nil ||
 		stmt.CreateType != nil || stmt.DropType != nil || stmt.AlterType != nil ||
+		stmt.CreateDomain != nil || stmt.AlterDomain != nil || stmt.DropDomain != nil ||
 		stmt.CreateSequence != nil || stmt.AlterSequence != nil || stmt.DropSequence != nil ||
 		stmt.CreateView != nil || stmt.DropView != nil || stmt.AlterView != nil ||
 		stmt.Insert != nil || stmt.Update != nil || stmt.Delete != nil || stmt.Merge != nil {
@@ -928,6 +929,7 @@ func collectStmtPrivs(stmt statement, req *privReq) {
 		}
 	case stmt.DropTable != nil, stmt.AlterTable != nil, stmt.CreateIndex != nil, stmt.DropIndex != nil,
 		stmt.CreateType != nil, stmt.DropType != nil, stmt.AlterType != nil, stmt.CreateSequence != nil, stmt.DropSequence != nil,
+		stmt.CreateDomain != nil, stmt.AlterDomain != nil, stmt.DropDomain != nil,
 		stmt.AlterSequence != nil, stmt.CreateView != nil, stmt.DropView != nil, stmt.AlterView != nil:
 		req.isDDL = true
 	case stmt.Insert != nil:

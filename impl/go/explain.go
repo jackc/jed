@@ -1511,6 +1511,11 @@ func renderRExpr(e *rExpr) string {
 		return "cast(" + renderRExpr(e.operand) + " as " + e.result.CanonicalName() + ")"
 	case reArrayCast:
 		return "array_cast(" + renderRExpr(e.operand) + ")"
+	case reDomainCoerce:
+		if e.domLabeled {
+			return "cast(" + renderRExpr(e.operand) + " as " + e.domLabel + ")"
+		}
+		return renderRExpr(e.operand)
 	case reCompositeCast:
 		target := "text"
 		if e.castElem != nil && (e.castElem.Composite || e.castElem.Enum != nil) {

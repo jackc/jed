@@ -298,13 +298,17 @@ func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, gene
 		}
 		if v.kind == ValNull {
 			row[i] = NullValue()
-			continue
+		} else {
+			cv, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone())
+			if err != nil {
+				return assignmentHint(stampTable(err, relation))
+			}
+			row[i] = cv
 		}
-		cv, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone())
-		if err != nil {
-			return assignmentHint(stampTable(err, relation))
+		// A generated column of a domain type checks its computed value (domain.md §4).
+		if err := db.enforceColumnDomain(col, row[i], rng, meter); err != nil {
+			return err
 		}
-		row[i] = cv
 	}
 	return nil
 }

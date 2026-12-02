@@ -419,6 +419,12 @@ const (
 	// text (record_out per row; `castElem` nil). The eval branches on the runtime value (Text vs
 	// Composite). A ROW(…)::type cast needs no node — its fields are cast individually.
 	reCompositeCast
+	// reDomainCoerce is a value assigned to a domain-typed target by a cast (spec/design/domain.md
+	// §4): operand is the conversion to the domain's erased base, then the check plan domPlan runs on
+	// its value. domLabel (when domLabeled) is the domain's declared type text for a domain cast — one
+	// operator_eval, rendered cast(operand as label) — else the plan a cast to a composite type with
+	// domain-typed fields runs, which renders and charges as its operand alone.
+	reDomainCoerce
 	reNeg
 	reNot
 	reArith
@@ -1213,7 +1219,11 @@ type rExpr struct {
 	lhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
 	rhs     *rExpr // reArith, reCompare, reAnd, reOr, reDistinct
 	operand *rExpr // reCast, reNeg, reNot, reIsNull, reCasing
-	negated bool   // reIsNull, reDistinct
+	// domPlan / domLabel / domLabeled are a reDomainCoerce's check plan and label.
+	domPlan    *domainPlan
+	domLabel   string
+	domLabeled bool
+	negated    bool // reIsNull, reDistinct
 	// insensitive carries ILIKE (reLike) / ~* (reRegex); casingUpper selects upper vs lower
 	// (reCasing) — both collation.md §16.
 	insensitive bool

@@ -1562,6 +1562,20 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return TextValue(truncateToChars(out.str(), int(*e.varchar))), nil
 		}
 		return out, nil
+	case reDomainCoerce:
+		// A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
+		// plan. A domain cast is one operator_eval; the plan charges only its checks.
+		v, err := e.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		if e.domLabeled {
+			m.Charge(costs.OperatorEval)
+		}
+		if err := env.exec.applyDomainPlan(e.domPlan, v, env.rng, m); err != nil {
+			return Value{}, err
+		}
+		return v, nil
 	case reCompositeCast:
 		// The two runtime composite casts (spec/design/composite.md §8): composite → text renders
 		// record_out, and runtime text → composite parses record_in against the target composite's

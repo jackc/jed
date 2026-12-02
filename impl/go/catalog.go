@@ -70,6 +70,84 @@ type catColumn struct {
 	// indeterminate body expression — spec/design/collation.md §1): it yields to any neighbour's
 	// collation, but consuming it alone (a bare ORDER BY) is 42P22. Never persisted.
 	CollationConflict bool
+	// Domain is the domain the column was declared with (spec/design/domain.md §2): Type and the
+	// typmod fields are then the domain's erased base, and this records the domain use whose
+	// constraints every assignment checks. nil for a column of a non-domain type.
+	Domain *domainUse
+}
+
+// domainUse is a domain use at a declaration site (spec/design/domain.md §2): the column, composite
+// field, or domain base was declared Name (Element false) or Name[] (Element true).
+type domainUse struct {
+	Name    string
+	Element bool
+}
+
+// typeText is the declared type text — the domain's name, [] appended for an element use.
+func (u *domainUse) typeText() string {
+	if u.Element {
+		return u.Name + "[]"
+	}
+	return u.Name
+}
+
+func sameDomainUse(a, b *domainUse) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+// domainCheck is one CHECK of a domain (spec/design/domain.md §1).
+type domainCheck struct {
+	Name     string
+	ExprText string
+	Expr     exprNode
+	// Unparsed marks stored text this binary's parser rejects: applying the domain is XX003.
+	Unparsed bool
+	NotValid bool
+}
+
+// domainType is a domain (spec/design/domain.md): a named base type plus constraints. Type and the
+// typmod fields are the ERASED base (the innermost non-domain type); BaseDomain records the declared
+// base when it is itself a domain or an array of one. Never mutated in place once registered.
+type domainType struct {
+	Name       string
+	Type       dataType
+	Decimal    *decimalTypmod
+	VarcharLen *uint32
+	Temporal   *temporalTypmod
+	BaseDomain *domainUse
+	// Collation is the domain's collation (its own COLLATE, else its base domain's at CREATE);
+	// HasColl false means none (a column takes the database default). "C" is an explicit C.
+	Collation string
+	HasColl   bool
+	// NotNull marks a NOT NULL domain; NotNullName is that constraint's name.
+	NotNull     bool
+	NotNullName string
+	Default     *defaultExprDef
+	// Checks are in ascending byte order of the name.
+	Checks []domainCheck
+}
+
+// hasConstraint reports whether name is taken by one of the domain's constraints.
+func (d *domainType) hasConstraint(name string) bool {
+	if d.NotNull && d.NotNullName == name {
+		return true
+	}
+	for _, c := range d.Checks {
+		if c.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// cloneDomain is a copy whose Checks slice can be changed without touching d.
+func (d *domainType) cloneDomain() *domainType {
+	c := *d
+	c.Checks = append([]domainCheck(nil), d.Checks...)
+	return &c
 }
 
 // defaultText is the column's DEFAULT as canonical SQL text (introspection.md §5 column_default):
@@ -613,6 +691,8 @@ type compositeField struct {
 	Temporal *temporalTypmod
 	// NotNull is whether the field was declared NOT NULL.
 	NotNull bool
+	// Domain is the domain the field was declared with (spec/design/domain.md §2), else nil.
+	Domain *domainUse
 }
 
 // ColType is a fully-resolved storage/codec column type (spec/design/composite.md §4): a scalar,

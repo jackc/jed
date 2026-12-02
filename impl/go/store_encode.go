@@ -35,6 +35,16 @@ type assignPlan struct {
 	// coerceForStore; nil for a scalar column, which stays on the storeValue fast path. Composite
 	// columns reach this only through SET col = DEFAULT; ordinary composite assignment is deferred.
 	colType *colType
+	// domain is the column's domain check plan (spec/design/domain.md §4), applied after check.
+	domain *domainPlan
+}
+
+// applyAssignDomain applies an assignment's domain plan, if any, to its checked value.
+func (db *engine) applyAssignDomain(p assignPlan, v Value, rng *stmtRng, meter *costMeter) error {
+	if p.domain == nil {
+		return nil
+	}
+	return db.applyDomainPlan(p.domain, v, rng, meter)
 }
 
 // check type-checks + coerces a candidate value against this column — the same store path INSERT

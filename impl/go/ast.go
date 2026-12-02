@@ -17,6 +17,10 @@ type statement struct {
 	// AlterType is `ALTER TYPE name ADD VALUE …` (spec/design/enum.md §1.1).
 	AlterType *alterType
 	DropType  *dropType
+	// CreateDomain/AlterDomain/DropDomain are the domain statements (spec/design/domain.md).
+	CreateDomain *createDomain
+	AlterDomain  *alterDomain
+	DropDomain   *dropDomain
 	// CreateSequence/AlterSequence/DropSequence are the sequence DDL statements
 	// (spec/design/sequences.md): a named, persisted i64 generator. Non-nil only for that statement.
 	CreateSequence *createSequence
@@ -544,6 +548,60 @@ type dropType struct {
 	IfExists bool
 	// Cascade also drops the views that depend on the type (views.md §6.1).
 	Cascade bool
+}
+
+// createDomain is `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n] NOT NULL |
+// NULL | CHECK (expr)]…` (spec/design/domain.md §1). The parser rejects the purely syntactic
+// conflicts; everything else is validated at execution.
+type createDomain struct {
+	Name string
+	// TypeName is the base type as a column definition carries it (`i32`, `posint`, `posint[]`).
+	TypeName  string
+	TypePos   srcPos
+	TypeMod   *typeMod
+	Collation string
+	HasColl   bool
+	Default   *defaultDef
+	// NotNull marks NOT NULL; NotNullName is its CONSTRAINT name ("" for none).
+	NotNull     bool
+	NotNullName string
+	// Checks are the CHECKs in declaration order.
+	Checks []checkDef
+}
+
+// alterDomainKind says which ALTER DOMAIN action an alterDomain is (spec/design/domain.md §5).
+type alterDomainKind int
+
+const (
+	adSetDefault alterDomainKind = iota
+	adDropDefault
+	adSetNotNull
+	adDropNotNull
+	adAddNotNull
+	adAddCheck
+	adDropConstraint
+	adValidateConstraint
+	adRenameConstraint
+	adRenameTo
+)
+
+// alterDomain is `ALTER DOMAIN name action` (spec/design/domain.md §5).
+type alterDomain struct {
+	Name     string
+	Kind     alterDomainKind
+	Default  *defaultDef // adSetDefault
+	Check    checkDef    // adAddCheck (Check.Name is the CONSTRAINT name, "" for none)
+	ConName  string      // adAddNotNull's CONSTRAINT name, adDropConstraint / adValidateConstraint / adRenameConstraint's name
+	NewName  string      // adRenameConstraint / adRenameTo
+	NotValid bool
+	IfExists bool
+}
+
+// dropDomain is `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (spec/design/domain.md §6).
+type dropDomain struct {
+	Names    []string
+	IfExists bool
+	Cascade  bool
 }
 
 // SeqOptions is the parsed, order-free sequence-option set shared by CREATE SEQUENCE and an
@@ -1850,6 +1908,9 @@ type castExpr struct {
 	CastPos srcPos
 	// TypePos is the target type name's character position — an unknown type's 42704 (§10.2).
 	TypePos srcPos
+	// noDomainWrap marks the inner resolution of a cast to a composite type with domain-typed
+	// fields, whose result the resolver wraps in the fields' domain plan (domain.md §4).
+	noDomainWrap bool
 }
 
 // ExtractExpr is EXTRACT(Field FROM Source) (spec/design/timezones.md §9.2, grammar.md §50) — the

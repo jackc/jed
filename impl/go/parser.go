@@ -269,6 +269,14 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{CreateType: ct}, nil
 		}
+		// CREATE / ALTER / DROP DOMAIN (domain.md §1) — DOMAIN is recognized positionally.
+		if p.peekKeywordAt(1) == "domain" {
+			cd, err := p.parseCreateDomain()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateDomain: cd}, nil
+		}
 		// CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md).
 		if p.peekKeywordAt(1) == "sequence" {
 			cs, err := p.parseCreateSequence()
@@ -310,6 +318,13 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{DropType: dt}, nil
 		}
+		if p.peekKeywordAt(1) == "domain" {
+			dd, err := p.parseDropDomain()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{DropDomain: dd}, nil
+		}
 		if p.peekKeywordAt(1) == "sequence" {
 			ds, err := p.parseDropSequence()
 			if err != nil {
@@ -340,6 +355,13 @@ func (p *parser) parseStatement() (statement, error) {
 				return statement{}, err
 			}
 			return statement{AlterSequence: as}, nil
+		}
+		if p.peekKeywordAt(1) == "domain" {
+			ad, err := p.parseAlterDomain()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{AlterDomain: ad}, nil
 		}
 		// ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
 		if p.peekKeywordAt(1) == "type" {
@@ -2566,6 +2588,293 @@ func (p *parser) parseCreateType() (*createType, error) {
 		return nil, err
 	}
 	return &createType{Name: name, Fields: fields}, nil
+}
+
+// parseParenCheckExpr parses `( expr )` after CHECK, returning the expression and its persisted
+// token text.
+func (p *parser) parseParenCheckExpr() (exprNode, string, error) {
+	if err := p.expect(tokLParen); err != nil {
+		return exprNode{}, "", err
+	}
+	start := p.pos
+	expr, err := p.parseExpr()
+	if err != nil {
+		return exprNode{}, "", err
+	}
+	text := renderTokens(p.tokens[start:p.pos])
+	if err := p.expect(tokRParen); err != nil {
+		return exprNode{}, "", err
+	}
+	return expr, text, nil
+}
+
+// parseDefaultExprDef parses the expression after DEFAULT with its persisted token text.
+func (p *parser) parseDefaultExprDef() (*defaultDef, error) {
+	start := p.pos
+	expr, err := p.parseExpr()
+	if err != nil {
+		return nil, err
+	}
+	return &defaultDef{Expr: expr, Text: renderTokens(p.tokens[start:p.pos])}, nil
+}
+
+// parseCreateDomain parses `CREATE DOMAIN name [AS] base [COLLATE] [DEFAULT expr] [[CONSTRAINT n]
+// NOT NULL | NULL | CHECK (expr)]…` (spec/design/domain.md §1). The options are order-free. NULL
+// with NOT NULL and a repeated DEFAULT / COLLATE are 42601, NOT NULL twice 42P17.
+func (p *parser) parseCreateDomain() (*createDomain, error) {
+	p.advance() // CREATE
+	p.advance() // DOMAIN
+	name, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	if p.peekKeyword() == "as" {
+		p.advance()
+	}
+	cd := &createDomain{Name: name, TypePos: p.here()}
+	typeName, err := p.expectTypeName()
+	if err != nil {
+		return nil, err
+	}
+	if cd.TypeMod, err = p.parseTypeModFor(&typeName); err != nil {
+		return nil, err
+	}
+	isArray, err := p.consumeArrayBrackets()
+	if err != nil {
+		return nil, err
+	}
+	if isArray {
+		typeName += "[]"
+	}
+	cd.TypeName = typeName
+	sawNull := false
+	for {
+		switch p.peekKeyword() {
+		case "collate":
+			p.advance()
+			if cd.HasColl {
+				return nil, newError(SyntaxError, "multiple COLLATE clauses not allowed")
+			}
+			if cd.Collation, err = p.expectCollationName(); err != nil {
+				return nil, err
+			}
+			cd.HasColl = true
+			continue
+		case "default":
+			p.advance()
+			if cd.Default != nil {
+				return nil, newError(SyntaxError, "multiple default expressions")
+			}
+			if cd.Default, err = p.parseDefaultExprDef(); err != nil {
+				return nil, err
+			}
+			continue
+		case "constraint", "not", "null", "check":
+		default:
+			return cd, nil
+		}
+		cname := ""
+		if p.peekKeyword() == "constraint" {
+			p.advance()
+			if cname, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+		}
+		switch w := p.peekKeyword(); w {
+		case "not":
+			p.advance()
+			if err := p.expectKeyword("null"); err != nil {
+				return nil, err
+			}
+			if sawNull {
+				return nil, newError(SyntaxError, "conflicting NULL/NOT NULL constraints")
+			}
+			if cd.NotNull {
+				return nil, newError(InvalidObjectDefinition, "redundant NOT NULL constraint definition")
+			}
+			cd.NotNull, cd.NotNullName = true, cname
+		case "null":
+			p.advance()
+			if cd.NotNull {
+				return nil, newError(SyntaxError, "conflicting NULL/NOT NULL constraints")
+			}
+			sawNull = true
+		case "check":
+			p.advance()
+			expr, text, err := p.parseParenCheckExpr()
+			if err != nil {
+				return nil, err
+			}
+			cd.Checks = append(cd.Checks, checkDef{Name: cname, Expr: expr, Text: text})
+		default:
+			return nil, newError(SyntaxError, fmt.Sprintf("expected NOT NULL, NULL, or CHECK, found %q", w))
+		}
+	}
+}
+
+// parseAlterDomain parses `ALTER DOMAIN name action` (spec/design/domain.md §5). OWNER TO and SET
+// SCHEMA are 0A000.
+func (p *parser) parseAlterDomain() (*alterDomain, error) {
+	p.advance() // ALTER
+	p.advance() // DOMAIN
+	name, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	ad := &alterDomain{Name: name}
+	unsupported := newError(FeatureNotSupported, "this form of ALTER DOMAIN is not supported")
+	switch w := p.peekKeyword(); w {
+	case "set":
+		p.advance()
+		switch p.peekKeyword() {
+		case "default":
+			p.advance()
+			ad.Kind = adSetDefault
+			if ad.Default, err = p.parseDefaultExprDef(); err != nil {
+				return nil, err
+			}
+		case "not":
+			p.advance()
+			if err := p.expectKeyword("null"); err != nil {
+				return nil, err
+			}
+			ad.Kind = adSetNotNull
+		case "schema":
+			return nil, unsupported
+		default:
+			return nil, newError(SyntaxError, "expected DEFAULT or NOT NULL after SET")
+		}
+	case "drop":
+		p.advance()
+		switch p.peekKeyword() {
+		case "default":
+			p.advance()
+			ad.Kind = adDropDefault
+		case "not":
+			p.advance()
+			if err := p.expectKeyword("null"); err != nil {
+				return nil, err
+			}
+			ad.Kind = adDropNotNull
+		case "constraint":
+			p.advance()
+			ad.Kind = adDropConstraint
+			if p.peekKeyword() == "if" && p.peekKeywordAt(1) == "exists" {
+				p.advance()
+				p.advance()
+				ad.IfExists = true
+			}
+			if ad.ConName, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+			if k := p.peekKeyword(); k == "cascade" || k == "restrict" {
+				p.advance()
+			}
+		default:
+			return nil, newError(SyntaxError, "expected DEFAULT, NOT NULL, or CONSTRAINT after DROP")
+		}
+	case "add":
+		p.advance()
+		cname := ""
+		if p.peekKeyword() == "constraint" {
+			p.advance()
+			if cname, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+		}
+		switch p.peekKeyword() {
+		case "not":
+			p.advance()
+			if err := p.expectKeyword("null"); err != nil {
+				return nil, err
+			}
+			ad.Kind, ad.ConName = adAddNotNull, cname
+		case "check":
+			p.advance()
+			expr, text, err := p.parseParenCheckExpr()
+			if err != nil {
+				return nil, err
+			}
+			ad.Kind, ad.Check = adAddCheck, checkDef{Name: cname, Expr: expr, Text: text}
+		default:
+			return nil, newError(SyntaxError, "expected NOT NULL or CHECK after ADD")
+		}
+		if p.peekKeyword() == "not" && p.peekKeywordAt(1) == "valid" {
+			p.advance()
+			p.advance()
+			ad.NotValid = true
+		}
+	case "validate":
+		p.advance()
+		if err := p.expectKeyword("constraint"); err != nil {
+			return nil, err
+		}
+		ad.Kind = adValidateConstraint
+		if ad.ConName, err = p.expectIdentifier(); err != nil {
+			return nil, err
+		}
+	case "rename":
+		p.advance()
+		if p.peekKeyword() == "constraint" {
+			p.advance()
+			ad.Kind = adRenameConstraint
+			if ad.ConName, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+			if err := p.expectKeyword("to"); err != nil {
+				return nil, err
+			}
+			if ad.NewName, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := p.expectKeyword("to"); err != nil {
+				return nil, err
+			}
+			ad.Kind = adRenameTo
+			if ad.NewName, err = p.expectIdentifier(); err != nil {
+				return nil, err
+			}
+		}
+	case "owner":
+		return nil, unsupported
+	default:
+		return nil, newError(SyntaxError, fmt.Sprintf("unexpected ALTER DOMAIN action %q", w))
+	}
+	return ad, nil
+}
+
+// parseDropDomain parses `DROP DOMAIN [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (domain.md §6).
+func (p *parser) parseDropDomain() (*dropDomain, error) {
+	p.advance() // DROP
+	p.advance() // DOMAIN
+	dd := &dropDomain{}
+	if p.peekKeyword() == "if" {
+		p.advance()
+		if err := p.expectKeyword("exists"); err != nil {
+			return nil, err
+		}
+		dd.IfExists = true
+	}
+	for {
+		n, err := p.expectIdentifier()
+		if err != nil {
+			return nil, err
+		}
+		dd.Names = append(dd.Names, n)
+		if p.peek().Kind != tokComma {
+			break
+		}
+		p.advance()
+	}
+	switch p.peekKeyword() {
+	case "restrict":
+		p.advance()
+	case "cascade":
+		p.advance()
+		dd.Cascade = true
+	}
+	return dd, nil
 }
 
 // expectStringLiteral consumes a string literal token (an enum label), or fails 42601 naming what.

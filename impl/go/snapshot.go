@@ -51,8 +51,11 @@ type snapshot struct {
 	// enums holds user-defined enum types, keyed by exact name (spec/design/enum.md). The type
 	// namespace is shared with types: a name is in at most one of the two maps. An enumType is never
 	// mutated in place (ADD VALUE replaces it), so clone copies the map shallowly.
-	enums  map[string]*enumType
-	stores map[string]*tableStore
+	enums map[string]*enumType
+	// domains holds the domains, keyed by exact name (spec/design/domain.md). The type namespace is
+	// shared with types and enums. A domainType is never mutated in place, so clone is shallow.
+	domains map[string]*domainType
+	stores  map[string]*tableStore
 	// indexStores holds each secondary index's B-tree (spec/design/indexes.md §3): a
 	// TableStore with ZERO value columns (entry keys only — the on-disk empty-payload
 	// record), keyed by the exact index name (index names live in the relation
@@ -136,6 +139,7 @@ func newSnapshot(env *Environment) *snapshot {
 		tables:                make(map[string]*catTable),
 		types:                 make(map[string]*compositeType),
 		enums:                 make(map[string]*enumType),
+		domains:               make(map[string]*domainType),
 		stores:                make(map[string]*tableStore),
 		indexStores:           make(map[string]*tableStore),
 		sequences:             make(map[string]*sequenceDef),
@@ -161,6 +165,10 @@ func (s *snapshot) clone() *snapshot {
 	enums := make(map[string]*enumType, len(s.enums))
 	for k, v := range s.enums {
 		enums[k] = v
+	}
+	domains := make(map[string]*domainType, len(s.domains))
+	for k, v := range s.domains {
+		domains[k] = v
 	}
 	stores := make(map[string]*tableStore, len(s.stores))
 	for k, v := range s.stores {
@@ -206,7 +214,7 @@ func (s *snapshot) clone() *snapshot {
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned
@@ -645,6 +653,44 @@ func (s *snapshot) userType(name string) (dataType, bool) {
 	return dataType{}, false
 }
 
+// domain looks up a domain by exact name; nil if absent (spec/design/domain.md).
+func (s *snapshot) domain(name string) *domainType {
+	return s.domains[name]
+}
+
+// typeNameTaken reports whether any user-defined type (composite, enum, or domain) is named name —
+// the shared type namespace.
+func (s *snapshot) typeNameTaken(name string) bool {
+	_, ok := s.userType(name)
+	return ok || s.domains[name] != nil
+}
+
+// putDomain registers (or replaces, for ALTER DOMAIN) a domain. A schema change.
+func (s *snapshot) putDomain(d *domainType) {
+	s.bumpCatGen()
+	s.domains[d.Name] = d
+}
+
+// removeDomain removes a domain (DROP DOMAIN). The caller has checked there are no dependents.
+func (s *snapshot) removeDomain(key string) {
+	s.bumpCatGen()
+	delete(s.domains, key)
+}
+
+// domainsSorted returns all domains in ascending name byte order (CLAUDE.md §8).
+func (s *snapshot) domainsSorted() []*domainType {
+	keys := make([]string, 0, len(s.domains))
+	for k := range s.domains {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*domainType, len(keys))
+	for i, k := range keys {
+		out[i] = s.domains[k]
+	}
+	return out
+}
+
 // putEnum registers (or replaces, for ADD VALUE) an enum type. A schema change: bumps the catalog
 // generation, so cached plans re-resolve against the new label table.
 func (s *snapshot) putEnum(et *enumType) {
@@ -1023,6 +1069,12 @@ func (s *snapshot) compositeDependent(name string) (string, bool) {
 			if f.Type.userTypeName() == key {
 				return "field " + f.Name + " of type " + ct.Name, true
 			}
+		}
+	}
+	// A domain over the type (or an array of it) — its innermost base (domain.md §6).
+	for _, d := range s.domainsSorted() {
+		if d.BaseDomain == nil && d.Type.userTypeName() == key {
+			return "type " + d.Name, true
 		}
 	}
 	return "", false
@@ -1847,4 +1899,11 @@ func (s *snapshot) capFor(pageSize uint32) pageCap {
 		return s.storePaging.cap()
 	}
 	return plainCap(pageSize)
+}
+
+// replaceTableDef replaces a table's definition, keeping its store — a change no stored byte depends
+// on (ALTER DOMAIN … RENAME TO updating a column's domain name, domain.md §5).
+func (s *snapshot) replaceTableDef(t *catTable) {
+	s.bumpCatGen()
+	s.tables[t.Name] = t
 }

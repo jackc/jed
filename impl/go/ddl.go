@@ -214,6 +214,12 @@ func stmtKind(stmt statement) string {
 		return "DROP TYPE"
 	case stmt.AlterType != nil:
 		return "ALTER TYPE"
+	case stmt.CreateDomain != nil:
+		return "CREATE DOMAIN"
+	case stmt.AlterDomain != nil:
+		return "ALTER DOMAIN"
+	case stmt.DropDomain != nil:
+		return "DROP DOMAIN"
 	case stmt.CreateSequence != nil:
 		return "CREATE SEQUENCE"
 	case stmt.AlterSequence != nil:
@@ -244,6 +250,7 @@ func stmtKind(stmt statement) string {
 // dispatchStmt routes one parsed statement to its executor. The autocommit transaction handling
 // (capture / durable commit / rollback-on-error) lives in ExecuteStmtParams.
 func (db *engine) dispatchStmt(stmt statement, params []Value) (outcome, error) {
+	db.domainPlans.clear()
 	return db.dispatchStmtCached(stmt, params, nil, false)
 }
 
@@ -375,6 +382,21 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 			return outcome{}, err
 		}
 		return db.executeAlterType(stmt.AlterType)
+	case stmt.CreateDomain != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeCreateDomain(stmt.CreateDomain)
+	case stmt.AlterDomain != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeAlterDomain(stmt.AlterDomain)
+	case stmt.DropDomain != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeDropDomain(stmt.DropDomain)
 	case stmt.CreateSequence != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err
@@ -774,6 +796,14 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// newly-created OWNED sequence. Here we only resolve the underlying integer type; the
 		// desugaring (the owned sequence + default + NOT NULL force) happens below. serial[] is NOT a
 		// serial column (it falls to the array branch as an unknown element type — §12.1).
+		// A domain-typed column is its erased base plus the domain use (domain.md §2).
+		erased, err := db.readSnap().eraseDecl(def.TypeName, def.TypeMod)
+		if err != nil {
+			return outcome{}, err
+		}
+		if erased != nil {
+			def.TypeName, def.TypeMod = erased.TypeName, erased.TypeMod
+		}
 		serialKind, isSerial := serialPseudoType(def.TypeName)
 		var colType dataType
 		var decimal *decimalTypmod
@@ -897,7 +927,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			// IDENTITY type gate: the declared column type must be smallint/integer/bigint
 			// (sequences.md §13.1). serial's type is the pseudo-type (always integer), so this only
 			// bites an identity column written on a non-integer type.
-			if def.Identity != nil && !colType.IsInteger() {
+			if def.Identity != nil && (!colType.IsInteger() || erased != nil) {
 				return outcome{}, newError(InvalidParameterValue,
 					"identity column type must be smallint, integer, or bigint")
 			}
@@ -973,6 +1003,16 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				}
 				identityKind = &k
 			}
+		} else if erased != nil {
+			// A domain column's DEFAULT is always an expression default (domain.md §7): applied and
+			// checked per row, never pre-coerced at CREATE TABLE.
+			if def.Default != nil {
+				de, err := db.buildDomainDefault(colType, def.Name, def.Default)
+				if err != nil {
+					return outcome{}, err
+				}
+				defaultExpr = de
+			}
 		} else if isComposite {
 			// An enum column's DEFAULT is likewise always an expression default (enum.md §4).
 			// A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
@@ -1044,10 +1084,20 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			if def.Collation != "C" {
 				collation = def.Collation
 			}
+		} else if erased != nil && erased.HasColl {
+			if erased.Collation != "C" {
+				collation = erased.Collation
+			}
 		} else if colType.IsCollatable() {
 			collation = db.readSnap().defaultCollation
 		}
+		var cdomain *domainUse
+		if erased != nil {
+			du := erased.Domain
+			cdomain = &du
+		}
 		columns = append(columns, catColumn{
+			Domain:     cdomain,
 			Name:       def.Name,
 			Type:       colType,
 			Decimal:    decimal,
@@ -1600,8 +1650,8 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// scalar / array / range / decimal columns with PK / NOT NULL / DEFAULT / CHECK / UNIQUE and
 		// secondary btree indexes are fully supported.
 		for _, c := range table.Columns {
-			// An enum type lives in the main catalog too (enum.md §1).
-			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil {
+			// An enum type lives in the main catalog too (enum.md §1), as does a domain (domain.md §1).
+			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil || c.Domain != nil {
 				return outcome{}, newError(FeatureNotSupported, "a composite-typed column on an attached-database table is not supported yet")
 			}
 			if c.Collation != "" {
@@ -1761,6 +1811,10 @@ func (db *engine) resolveDefaultExprsFor(table *catTable, need []bool, ptypes *p
 			continue
 		}
 		de := table.Columns[i].DefaultExpr
+		// A column with no default of its own takes its domain's (domain.md §4).
+		if de == nil && table.Columns[i].Default == nil {
+			de = db.columnDomainDefault(&table.Columns[i])
+		}
 		if de == nil || (need != nil && !need[i]) {
 			continue
 		}
@@ -2850,7 +2904,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				if oldColumn.PrimaryKey && !db.typeIsKeyable(target.Type) {
 					return outcome{}, newError(FeatureNotSupported, "a "+target.Type.CanonicalName()+" primary key is not supported yet")
 				}
-				if table.Columns[ci].Identity != nil && !target.Type.IsInteger() {
+				if table.Columns[ci].Identity != nil && (!target.Type.IsInteger() || target.Domain != nil) {
 					return outcome{}, newError(InvalidParameterValue, "identity column type must be smallint, integer, or bigint")
 				}
 				source := exprNode{Kind: exprColumn, Column: table.Columns[ci].Name}
@@ -2869,7 +2923,17 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				if oldColumn.Default != nil {
 					defaultTable := catTable{Name: table.Name, Columns: []catColumn{oldColumn}}
 					defaultSource := exprNode{Kind: exprColumn, Column: oldColumn.Name}
-					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: defaultSource, TypeName: edit.TypeName, TypeMod: edit.TypeMod}}
+					// A domain target converts the constant to its erased base: the domain's constraints
+					// apply when the default is applied, not now (domain.md §4).
+					defaultType, defaultMod := edit.TypeName, edit.TypeMod
+					er, err := db.readSnap().eraseDecl(edit.TypeName, edit.TypeMod)
+					if err != nil {
+						return outcome{}, err
+					}
+					if er != nil {
+						defaultType, defaultMod = er.TypeName, er.TypeMod
+					}
+					defaultCast := exprNode{Kind: exprCast, Cast: &castExpr{Inner: defaultSource, TypeName: defaultType, TypeMod: defaultMod}}
 					node, _, err := resolve(singleScope(db, &defaultTable), defaultCast, nil, &aggCtx{collecting: false}, &paramTypes{})
 					if err != nil {
 						return outcome{}, err
@@ -2880,9 +2944,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					prepCost += m.Accrued
-					if target.Type.IsEnum() {
-						// An enum column keeps no constant default: the converted value becomes the
-						// expression default of its label's literal (enum.md §4), and NULL no default.
+					if target.Type.IsEnum() || target.Domain != nil {
+						// An enum or domain column keeps no constant default: the converted value becomes
+						// the expression default of its literal (enum.md §4, domain.md §7), and NULL no
+						// default.
 						if v.kind != ValNull {
 							exprText := v.sqlLiteral()
 							expr, err := parseExpression(exprText)
@@ -3116,6 +3181,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					}
 					v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), step.added.NotNull, step.added.Name, db.inputZone())
 					if err != nil {
+						return outcome{}, err
+					}
+					// Each existing row's new value is checked (domain.md §4).
+					if err := db.enforceColumnDomain(&step.added, v, rng, meter); err != nil {
 						return outcome{}, err
 					}
 					row = append(row, v)
@@ -3425,6 +3494,42 @@ func retypeIdentitySequence(existing *sequenceDef, oldType, newType seqDataType)
 // against an empty scope by the column assignment rule — a ROW(…) coerces field-by-field, a string
 // literal parses through record_in now (22P02 at CREATE, as in PostgreSQL), a bare NULL field adapts —
 // so a bad default fails at DDL time. Every application re-evaluates it per row.
+// buildDomainDefault is the DEFAULT of a domain-typed column, or of a domain itself (domain.md §1):
+// always an expression default over the erased base ty, validated as a column expression default
+// and applied (then checked) per row. A bare DEFAULT NULL is no default; a DEFAULT on an array or
+// range base is 0A000, as on an array or range column.
+func (db *engine) buildDomainDefault(ty dataType, name string, def *defaultDef) (*defaultExprDef, error) {
+	if isBareNullDefault(def) {
+		return nil, nil
+	}
+	switch {
+	case ty.IsComposite() || ty.IsEnum():
+		return db.buildContainerDefault(ty, name, def)
+	case ty.isScalar():
+		sty := ty.Scalar
+		// A bare literal converts now, as a constant default does — its conversion error is the
+		// DDL's; the text is still what persists.
+		if def.Expr.Kind == exprLiteral && !(sty == scalarDate && def.Expr.Literal.Kind == literalText && dateClockIsRelative(def.Expr.Literal.Str)) {
+			if _, err := storeValue(literalToValue(*def.Expr.Literal), sty, typmod{}, false, name, db.inputZone()); err != nil {
+				return nil, assignmentHint(err)
+			}
+		}
+		if err := rejectDefaultStructure(def.Expr); err != nil {
+			return nil, err
+		}
+		_, rt, err := resolve(emptyScope(db), def.Expr, &sty, &aggCtx{collecting: false}, &paramTypes{})
+		if err != nil {
+			return nil, err
+		}
+		if !assignableTo(rt, sty) {
+			return nil, assignmentError(fmt.Sprintf(
+				"column %s is of type %s but default expression is of type %s", name, sty.CanonicalName(), rtName(rt)))
+		}
+		return &defaultExprDef{ExprText: def.Text, Expr: def.Expr}, nil
+	}
+	return nil, newError(FeatureNotSupported, "a DEFAULT on an array- or range-typed column is not supported yet")
+}
+
 func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaultDef) (*defaultExprDef, error) {
 	if err := rejectDefaultStructure(def.Expr); err != nil {
 		return nil, err
@@ -3436,6 +3541,10 @@ func (db *engine) buildContainerDefault(ty dataType, colName string, def *defaul
 }
 
 func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *defaultExprDef, error) {
+	if col.Domain != nil {
+		de, err := db.buildDomainDefault(col.Type, col.Name, def)
+		return nil, de, err
+	}
 	if !col.Type.isScalar() {
 		// A bare DEFAULT NULL on a container column is the same as no default (PostgreSQL stores
 		// none for it); a composite column takes an expression default (composite.md §12); any other
@@ -3472,6 +3581,16 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 }
 
 func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending *[]*sequenceDef, reservedRelationNames []string, tempScope, attachmentScope bool) (catColumn, error) {
+	// A domain-typed column is its erased base plus the domain use (domain.md §2).
+	erased, err := db.readSnap().eraseDecl(def.TypeName, def.TypeMod)
+	if err != nil {
+		return catColumn{}, err
+	}
+	if erased != nil {
+		dcopy := *def
+		dcopy.TypeName, dcopy.TypeMod = erased.TypeName, erased.TypeMod
+		def = &dcopy
+	}
 	serialKind, isSerial := serialPseudoType(def.TypeName)
 	var ty dataType
 	var decimal *decimalTypmod
@@ -3527,17 +3646,25 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		if def.Collation != "C" {
 			collation = def.Collation
 		}
+	} else if erased != nil && erased.HasColl {
+		if erased.Collation != "C" {
+			collation = erased.Collation
+		}
 	} else if ty.IsCollatable() {
 		collation = db.readSnap().defaultCollation
 	}
 	if tempScope && collation != "" {
 		return catColumn{}, newError(FeatureNotSupported, "COLLATE on a temporary-table column is not yet supported")
 	}
-	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || collation != "") {
+	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || erased != nil || collation != "") {
 		return catColumn{}, newError(FeatureNotSupported, "this column type or collation is not supported on an attached-database table")
 	}
 
 	col := catColumn{Name: def.Name, Type: ty, Decimal: decimal, VarcharLen: varcharLen, Temporal: temporal, PrimaryKey: def.PrimaryKey, NotNull: def.PrimaryKey || def.NotNull || isSerial || def.Identity != nil, Collation: collation, Generated: generatedExprOf(def.Generated)}
+	if erased != nil {
+		du := erased.Domain
+		col.Domain = &du
+	}
 	if def.Generated != nil {
 		if isSerial {
 			return catColumn{}, newError(SyntaxError, fmt.Sprintf("both default and generation expression specified for column %s of table %s", def.Name, table.Name))
@@ -3558,7 +3685,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		if attachmentScope {
 			return catColumn{}, newError(FeatureNotSupported, "a serial / IDENTITY column on an attached-database table is not supported yet")
 		}
-		if def.Identity != nil && !ty.IsInteger() {
+		if def.Identity != nil && (!ty.IsInteger() || erased != nil) {
 			return catColumn{}, newError(InvalidParameterValue, "identity column type must be smallint, integer, or bigint")
 		}
 		if def.Identity != nil && (def.Default != nil || isSerial) {
@@ -3609,6 +3736,14 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 				k = identityAlways
 			}
 			col.Identity = &k
+		}
+	} else if col.Domain != nil {
+		if def.Default != nil {
+			de, err := db.buildDomainDefault(col.Type, col.Name, def.Default)
+			if err != nil {
+				return catColumn{}, err
+			}
+			col.DefaultExpr = de
 		}
 	} else if ty.IsArray() || ty.IsRange() {
 		// A bare DEFAULT NULL is the same as no default (see createTable).
@@ -4802,8 +4937,8 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 	if err := checkReservedName("type", ct.Name); err != nil {
 		return outcome{}, err
 	}
-	// The type namespace is shared by composite and enum types (enum.md §1).
-	if _, ok := db.readSnap().userType(ct.Name); ok {
+	// The type namespace is shared by composite, enum, and domain types (enum.md §1, domain.md §1).
+	if db.readSnap().typeNameTaken(ct.Name) {
 		return outcome{}, newError(DuplicateObject, "type "+ct.Name+" already exists")
 	}
 	if ct.IsEnum {
@@ -4815,6 +4950,17 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 			if g.Name == f.Name {
 				return outcome{}, newError(DuplicateColumn, "attribute "+f.Name+" specified more than once")
 			}
+		}
+		// A domain-typed field is its erased base plus the domain use (domain.md §2).
+		erased, err := db.readSnap().eraseDecl(f.TypeName, f.TypeMod)
+		if err != nil {
+			return outcome{}, err
+		}
+		var fdomain *domainUse
+		if erased != nil {
+			f.TypeName, f.TypeMod = erased.TypeName, erased.TypeMod
+			du := erased.Domain
+			fdomain = &du
 		}
 		var fty dataType
 		var fdecimal *decimalTypmod
@@ -4860,7 +5006,7 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 		} else {
 			return outcome{}, newError(UndefinedObject, "type does not exist: "+f.TypeName)
 		}
-		fields = append(fields, compositeField{Name: f.Name, Type: fty, Decimal: fdecimal, VarcharLen: fvarchar, Temporal: ftemporal, NotNull: f.NotNull})
+		fields = append(fields, compositeField{Name: f.Name, Type: fty, Decimal: fdecimal, VarcharLen: fvarchar, Temporal: ftemporal, NotNull: f.NotNull, Domain: fdomain})
 	}
 	// Bound composite-type nesting depth (CLAUDE.md §13; cost.md §7b). A chain of CREATE TYPEs each
 	// nesting the previous (`a`, `b AS (x a)`, …) builds unbounded depth across many cheap statements —
@@ -4888,6 +5034,10 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 // behavior this slice): a missing type is 42704 unless IF EXISTS; if any table column or composite
 // field still references the type, 2BP01; otherwise remove it from the catalog.
 func (db *engine) executeDropType(dt *dropType) (outcome, error) {
+	// DROP TYPE drops a domain too (PostgreSQL; domain.md §6).
+	if db.readSnap().domain(dt.Name) != nil {
+		return db.executeDropDomain(&dropDomain{Names: []string{dt.Name}, IfExists: dt.IfExists, Cascade: dt.Cascade})
+	}
 	if _, ok := db.readSnap().userType(dt.Name); !ok {
 		if dt.IfExists {
 			return outcome{Kind: outcomeStatement, Cost: 0}, nil
@@ -4949,6 +5099,9 @@ func (db *engine) executeCreateEnum(name string, labels []string) (outcome, erro
 func (db *engine) executeAlterType(at *alterType) (outcome, error) {
 	done := outcome{Kind: outcomeStatement, Cost: 0}
 	ut, ok := db.readSnap().userType(at.Name)
+	if !ok && db.readSnap().domain(at.Name) != nil {
+		return outcome{}, newError(WrongObjectType, "\""+at.Name+"\" is not an enum")
+	}
 	if !ok {
 		return outcome{}, newError(UndefinedObject, "type \""+at.Name+"\" does not exist")
 	}

@@ -169,6 +169,10 @@ type engine struct {
 	// unseenFrames are the FROM relations hidden from the derived bodies being planned right now,
 	// innermost last (spec/design/error-fields.md §11.8). Read only to build a hint.
 	unseenFrames []unseenFrame
+	// domainPlans is the statement-scoped cache of column domain check plans (domain.md §3).
+	domainPlans domainPlanCache
+	// domainPlanDepth is how deeply domain check plans are being built right now.
+	domainPlanDepth int
 }
 
 type estimatorTouchedRelation struct {

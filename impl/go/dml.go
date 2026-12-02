@@ -1104,8 +1104,12 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 		// A container (composite / range / array) column takes the standalone UPDATE container rule
 		// (resolveContainerAssign) and is stored through coerceForStore (carried as colType); a
 		// scalar column takes the scalar assignability gate.
+		dp, err := db.columnDomainPlan(&col)
+		if err != nil {
+			return nil, err
+		}
 		plan := assignPlan{
-			idx: idx, name: col.Name, typmod: columnTypmod(&col), notNull: col.NotNull,
+			idx: idx, name: col.Name, typmod: columnTypmod(&col), notNull: col.NotNull, domain: dp,
 		}
 		colScalar, isScalar := col.Type.AsScalar()
 		if isScalar {
@@ -2625,6 +2629,11 @@ func (db *engine) buildInsertRow(table *catTable, colTypes []colType, provided [
 			candidate = dv
 		}
 		if col.NotNull && candidate.kind == ValNull {
+			// The domain check is part of the value's assignment, before the column's own NOT NULL
+			// (domain.md §4).
+			if err := db.enforceColumnDomain(&col, NullValue(), rng, meter); err != nil {
+				return nil, err
+			}
 			if nullCol < 0 {
 				nullCol = i
 			}
@@ -2637,6 +2646,9 @@ func (db *engine) buildInsertRow(table *catTable, colTypes []colType, provided [
 			if p := provided[i]; p >= 0 {
 				err = atSlot(err, p)
 			}
+			return nil, err
+		}
+		if err := db.enforceColumnDomain(&col, v, rng, meter); err != nil {
 			return nil, err
 		}
 		row[i] = v
@@ -3193,6 +3205,9 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			}
 			// NOT NULL over the complete new row (error-fields.md §9.5).
 			if ap.notNull && raw.kind == ValNull {
+				if err := db.applyAssignDomain(ap, NullValue(), env.rng, meter); err != nil {
+					return 0, nil, err
+				}
 				if nullCol < 0 {
 					nullCol = ap.idx
 				}
@@ -3202,6 +3217,9 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			checked, err := ap.check(raw, db.inputZone())
 			if err != nil {
 				return 0, nil, stampTable(err, relation)
+			}
+			if err := db.applyAssignDomain(ap, checked, env.rng, meter); err != nil {
+				return 0, nil, err
 			}
 			newRow[ap.idx] = checked
 		}
@@ -4514,6 +4532,10 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			continue
 		}
 		col := table.Columns[idx]
+		dp, err := s.catalog.columnDomainPlan(&col)
+		if err != nil {
+			return outcome{}, err
+		}
 		if a.IsDefault {
 			src := defaultExprs[idx]
 			if src == nil {
@@ -4521,7 +4543,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 			plan := assignPlan{
 				idx: idx, name: col.Name, typmod: columnTypmod(&col),
-				notNull: col.NotNull, source: src,
+				notNull: col.NotNull, source: src, domain: dp,
 			}
 			if scalar, ok := col.Type.AsScalar(); ok {
 				plan.target = scalar
@@ -4542,7 +4564,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 				return outcome{}, err
 			}
 			plans = append(plans, assignPlan{
-				idx: idx, name: col.Name, target: colScalar, typmod: columnTypmod(&col), notNull: col.NotNull, source: src,
+				idx: idx, name: col.Name, target: colScalar, typmod: columnTypmod(&col), notNull: col.NotNull, source: src, domain: dp,
 			})
 		} else {
 			// A composite, range, or array column: the RHS adapts (a bare string literal via
@@ -4555,7 +4577,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 			ct := resolveColType(col.Type, s.catalog.readSnap().types, s.catalog.readSnap().enums)
 			plans = append(plans, assignPlan{
-				idx: idx, name: col.Name, notNull: col.NotNull, source: src, colType: &ct,
+				idx: idx, name: col.Name, notNull: col.NotNull, source: src, colType: &ct, domain: dp,
 			})
 		}
 	}
@@ -4811,6 +4833,9 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 			// NOT NULL over the complete new row, after every assignment (error-fields.md §9.5).
 			if p.notNull && raw.kind == ValNull {
+				if err := db.applyAssignDomain(p, NullValue(), env.rng, meter); err != nil {
+					return outcome{}, err
+				}
 				if nullCol < 0 {
 					nullCol = p.idx
 				}
@@ -4820,6 +4845,9 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			checked, err := p.check(raw, db.inputZone())
 			if err != nil {
 				return outcome{}, stampTable(err, table.Name)
+			}
+			if err := db.applyAssignDomain(p, checked, env.rng, meter); err != nil {
+				return outcome{}, err
 			}
 			newRow[p.idx] = checked
 		}

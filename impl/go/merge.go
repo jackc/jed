@@ -571,7 +571,11 @@ func (db *engine) mergeAssignments(s *scope, table *catTable, assigns []assignme
 			continue
 		}
 		col := table.Columns[idx]
-		plan := assignPlan{idx: idx, name: col.Name, typmod: columnTypmod(&col), notNull: col.NotNull}
+		dp, err := db.columnDomainPlan(&col)
+		if err != nil {
+			return nil, err
+		}
+		plan := assignPlan{idx: idx, name: col.Name, typmod: columnTypmod(&col), notNull: col.NotNull, domain: dp}
 		scalar, isScalar := col.Type.AsScalar()
 		if isScalar {
 			plan.target = scalar
@@ -791,6 +795,9 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 					return err
 				}
 				if a.notNull && raw.kind == ValNull {
+					if err := db.applyAssignDomain(a, NullValue(), env.rng, meter); err != nil {
+						return err
+					}
 					if nullCol < 0 {
 						nullCol = a.idx
 					}
@@ -800,6 +807,9 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 				checked, err := a.check(raw, db.inputZone())
 				if err != nil {
 					return stampTable(err, table.Name)
+				}
+				if err := db.applyAssignDomain(a, checked, env.rng, meter); err != nil {
+					return err
 				}
 				newRow[a.idx] = checked
 			}

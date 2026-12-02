@@ -1125,6 +1125,23 @@ func compositeKeyTableDB(t *testing.T) *Session {
 	return db
 }
 
+// domainTableDB exercises domains (format v58, spec/design/domain.md §7): a domain PRIMARY KEY over a
+// domain, a domain column with an expression DEFAULT, a varchar(5) domain with a "C" collation, an
+// array of a domain, a domain over an array of a domain, and a composite with domain-typed fields.
+func domainTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)")
+	run(t, db, "CREATE DOMAIN small AS posint NOT NULL DEFAULT 1 CONSTRAINT lt100 CHECK (VALUE < 100)")
+	run(t, db, "ALTER DOMAIN small ADD CONSTRAINT nv CHECK (VALUE <> 50) NOT VALID")
+	run(t, db, `CREATE DOMAIN code AS varchar(5) COLLATE "C"`)
+	run(t, db, "CREATE DOMAIN posints AS posint[] CHECK (cardinality(VALUE) < 4)")
+	run(t, db, "CREATE TYPE pt AS (x posint, ys posint[])")
+	run(t, db, "CREATE TABLE t (id small PRIMARY KEY, n posint DEFAULT 5, c code, ps posint[], arr posints, p pt)")
+	run(t, db, "INSERT INTO t VALUES (1, 2, 'ab', '{1,2}', '{3}', ROW(4, '{5}'))")
+	run(t, db, "INSERT INTO t VALUES (2, NULL, NULL, NULL, NULL, NULL)")
+	return db
+}
+
 // enumTableDB exercises enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[]
 // column, a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is
 // added BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1390,6 +1407,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"temporal_typmod_table.jed", temporalTypmodTableDB},
 		{"composite_key_table.jed", compositeKeyTableDB},
 		{"enum_table.jed", enumTableDB},
+		{"domain_table.jed", domainTableDB},
 		{"nested_composite_table.jed", nestedCompositeTableDB},
 		{"array_table.jed", arrayTableDB},
 		{"range_table.jed", rangeTableDB},
@@ -1492,6 +1510,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"temporal_typmod_table.jed", temporalTypmodTableDB, "v"},
 		{"composite_key_table.jed", compositeKeyTableDB, "t"},
 		{"enum_table.jed", enumTableDB, "t"},
+		{"domain_table.jed", domainTableDB, "t"},
 		{"nested_composite_table.jed", nestedCompositeTableDB, "t"},
 		{"array_table.jed", arrayTableDB, "t"},
 		{"range_table.jed", rangeTableDB, "t"},
@@ -2125,6 +2144,58 @@ func TestEnumEntryCorruptionIsRejected(t *testing.T) {
 	// The unpatched fixture still loads, so each rejection is the patch's doing.
 	if _, err := loadEngine(patchedEnumImage(t, nil), NewEnvironment()); err != nil {
 		t.Fatalf("unpatched enum_table.jed: %v", err)
+	}
+}
+
+// patchedDomainImage is domain_table.jed with the bytes find (located once) patched at the patch
+// offsets relative to it, and the page checksum refreshed.
+func patchedDomainImage(t *testing.T, find []byte, patch map[int]byte) []byte {
+	t.Helper()
+	image := fixture(t, "domain_table.jed")
+	at := bytes.Index(image, find)
+	if at < 0 {
+		t.Fatal("locate the patched bytes")
+	}
+	for offset, b := range patch {
+		image[at+offset] = b
+	}
+	refreshGoldenPageCRC(image, at)
+	return image
+}
+
+// posintEntry is the posint domain entry body (format.md *Domain entry*): base i32 (code 2), flags
+// 0, one check posint_check (flags 0, text `value > 0`); smallEntryHead the small entry's head (base
+// domain posint, flags not_null + default); idColumn column id's entry (code 22, not_null, small).
+var (
+	posintEntry    = []byte("\x02\x00\x00\x01\x00\x0cposint_check\x00\x00\x09value > 0")
+	smallEntryHead = []byte("\x16\x00\x06posint\x03\x00\x0esmall_not_null")
+	idColumn       = []byte("\x02id\x16\x02\x00\x05small")
+)
+
+// A corrupt domain entry, or a type code 22 that names no domain, is XX001 at load (format.md
+// *Domain entry*).
+func TestDomainEntryCorruptionIsRejected(t *testing.T) {
+	cases := []struct {
+		what  string
+		find  []byte
+		patch map[int]byte
+	}{
+		{"a reserved domain flag", posintEntry, map[int]byte{1: 0x08}},
+		{"a reserved domain check flag", posintEntry, map[int]byte{18: 0x02}},
+		{"an unknown domain base type code", posintEntry, map[int]byte{0: 0x63}},
+		{"a domain base naming no domain", smallEntryHead, map[int]byte{8: 'x'}},
+		{"a column type code 22 naming no domain", idColumn, map[int]byte{7: 'x'}},
+	}
+	for _, c := range cases {
+		_, err := loadEngine(patchedDomainImage(t, c.find, c.patch), NewEnvironment())
+		var ee *EngineError
+		if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
+	}
+	// The unpatched fixture still loads, so each rejection is the patch's doing.
+	if _, err := loadEngine(patchedDomainImage(t, posintEntry, nil), NewEnvironment()); err != nil {
+		t.Fatalf("unpatched domain_table.jed: %v", err)
 	}
 }
 

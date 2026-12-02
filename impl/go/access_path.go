@@ -2021,6 +2021,9 @@ func rexprIsConstant(e *rExpr) bool {
 		// An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
 		// quantified one is constant when its left operand is.
 		return e.lhs == nil || rexprIsConstant(e.lhs)
+	case reDomainCoerce:
+		// A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
+		return false
 	case reDateClock:
 		// Row-independent but EXECUTION-scoped (the statement clock + session zone) —
 		// conservatively not a "constant", so no plan-time consumer ever evaluates it without a
