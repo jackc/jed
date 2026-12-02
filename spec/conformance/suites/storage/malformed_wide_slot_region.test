@@ -1,0 +1,18 @@
+# Malformed page: CRC-valid leaves whose numeric(20,2) column — a 16-byte fixed-width slot
+# (spec/design/decimal.md §6a; format.md v61 *Leaf node*) — is stored as a well-formed base-plus-offsets
+# region (kind 1). Ruby-forged (verify.rb MALFORMED_FIXTURES): 60 rows under an interior root; the
+# first leaf (ids 1-16 at i × 10^16) is too far apart for any narrower offset and stays plain,
+# every later leaf takes kind 1. Leaves fault on first touch, so the database opens and the intact
+# leaf still serves. Kinds 1 and 6 apply only to the 2-, 4- and 8-byte slots, so reading a forged leaf
+# is XX001 — not a misread number.
+# requires: harness.fixture_open, query.select, query.where_eq, types.i32, types.decimal
+# skip: disk prebuilt malformed image must remain the initial state
+# fixture: fileformat/fixtures/malformed_wide_slot_region.jed
+
+query D nosort
+SELECT w FROM t WHERE id = 2
+----
+20000000000000000.00
+
+statement error XX001
+SELECT w FROM t WHERE id = 60

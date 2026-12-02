@@ -1,0 +1,100 @@
+# Negative and above-precision numeric scales through the catalog (spec/design/decimal.md §2,
+# format v61's i16 typmod scale): jed_columns and jed_type_fields render decimal(p,s) with the signed
+# scale — PostgreSQL's format_type spelling numeric(3,-2), with jed's canonical name — on a column, an
+# array element, a composite field, and through CREATE TABLE AS and a view, which keep the typmod a
+# column reference or a typmod cast carries. The persisted text of a CHECK and a DEFAULT that cast to
+# such a type re-parses. jed-specific catalog text, so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: introspect.columns, introspect.type_fields, ddl.view, ddl.create_table, ddl.create_table_as, ddl.check, ddl.column_default, dml.insert, query.select, query.order_by, cast.explicit, types.i32, types.decimal, types.decimal_signed_scale, types.array, types.array_typmod, types.composite, types.domain
+
+statement ok
+CREATE TYPE c AS (h numeric(4,-2), f numeric(2,5), hs numeric(3,-1000)[])
+
+statement ok
+CREATE DOMAIN dk AS numeric(5,-3)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a numeric(3,-2), b numeric(2,5), c numeric(38,-10), d numeric(1000,1000), e numeric(19,-1)[], f c, g dk, k numeric(6,-2) DEFAULT 12345::numeric(6,-1) CHECK (k >= (-50)::numeric(4,-2)))
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 't' ORDER BY ordinal
+----
+1
+i32
+2
+decimal(3,-2)
+3
+decimal(2,5)
+4
+decimal(38,-10)
+5
+decimal(1000,1000)
+6
+decimal(19,-1)[]
+7
+c
+8
+dk
+9
+decimal(6,-2)
+
+query TIT nosort
+SELECT name, ordinal, type FROM jed_type_fields WHERE type_name = 'c' ORDER BY ordinal
+----
+h
+1
+decimal(4,-2)
+f
+2
+decimal(2,5)
+hs
+3
+decimal(3,-1000)[]
+
+# the DEFAULT and CHECK texts keep the signed typmods and re-parse
+query T nosort
+SELECT column_default FROM jed_columns WHERE table_name = 't' AND name = 'k'
+----
+12345 :: numeric ( 6 , - 1 )
+
+statement ok
+INSERT INTO t (id, a) VALUES (1, 151)
+
+query DD nosort
+SELECT a, k FROM t
+----
+200
+12400
+
+statement error 23514
+INSERT INTO t (id, k) VALUES (2, -151)
+
+# CREATE TABLE AS and a view keep a column's typmod and a typmod cast's
+statement ok
+CREATE TABLE t2 AS SELECT a, b, c, e, (a + 1)::numeric(9,-4) AS x, a + 1 AS y FROM t
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 't2' ORDER BY ordinal
+----
+1
+decimal(3,-2)
+2
+decimal(2,5)
+3
+decimal(38,-10)
+4
+decimal(19,-1)[]
+5
+decimal(9,-4)
+6
+decimal
+
+statement ok
+CREATE VIEW v AS SELECT a, (b * 2)::numeric(3,6) AS b2 FROM t
+
+query IT nosort
+SELECT ordinal, type FROM jed_columns WHERE table_name = 'v' ORDER BY ordinal
+----
+1
+decimal(3,-2)
+2
+decimal(3,6)

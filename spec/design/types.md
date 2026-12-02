@@ -647,7 +647,8 @@ it settles.
   **always finite** — no NaN/±Infinity (a documented PG divergence: no float source exists and
   `x/0` traps `22012`).
 - **The first parameterized type.** `numeric` (unconstrained), `numeric(p)`, and
-  `numeric(p,s)` — `1 ≤ p ≤ 1000`, `0 ≤ s ≤ p`; a bad typmod traps `22023`. This adds an
+  `numeric(p,s)` — `1 ≤ p ≤ 1000`, `−1000 ≤ s ≤ 1000` (a negative scale rounds left of the point; a
+  scale may exceed the precision — PostgreSQL 15+, decimal.md §2); a bad typmod traps `22023`. This adds an
   optional type modifier to the grammar's `type_name` ([grammar.md](grammar.md) §6, §14).
 - **Rounding (settles CLAUDE.md §8).** Coercing to a scale rounds **half away from zero** (PG
   `numeric`): `0.125 → 0.13`, `2.5 → 3`. One rounding mode engine-wide (decimal.md §3).

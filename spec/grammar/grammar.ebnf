@@ -553,14 +553,17 @@ alter_sequence_option ::= sequence_option | "RESTART" ("WITH"? signed_integer)?
  *  date and user composite type names are also accepted here, resolved by the catalog.)
  * An unknown name is rejected at execution time (42704), not by the grammar. The typmod
  * is meaningful for decimal/numeric: numeric(p) (= numeric(p,0)) and numeric(p,s), with
- * 1 <= p <= 1000 and 0 <= s <= p (a bad typmod traps 22023; ../design/grammar.md); for
+ * 1 <= p <= 1000 and -1000 <= s <= 1000 (a bad typmod traps 22023; ../design/grammar.md §14 — a
+ * leading "-" is accepted on either argument, and a negative value on a type other than
+ * decimal/numeric is 42601); for
  * varchar(n) (../design/types.md §15); and for timestamp(p) / timestamptz(p) (0 <= p, a p above 6
  * reduced to 6 — ../design/timestamp.md §8). A typmod on a type that takes none is 0A000 at
  * resolve; empty parens `numeric()` are a 42601 syntax error. After the type word `interval` the
  * modifier is instead PostgreSQL's opt_interval — a field qualifier, with an optional precision
  * after a trailing SECOND — or a bare precision, never both (interval_typmod;
  * ../design/interval.md §6.1). type_name appears in a column_def and in CAST(expr AS type_name). */
-type_name      ::= type_word ("(" integer ("," integer)? ")")?
+type_name      ::= type_word ("(" typmod_int ("," typmod_int)? ")")?
+typmod_int     ::= "-"? integer
                  | "timestamp" "(" integer ")" time_zone_words
                  | "interval" interval_typmod?
 /* The thirteen SQL interval qualifiers (../types/datetime_units.toml interval_qualifier), bare

@@ -98,11 +98,6 @@ reason = "jed: the same decimal-literal-into-integer-column 42804 as the `1.5` r
 
 [[override]]
 file = "types/decimal.test"
-sql = "CREATE TABLE bad3 (x numeric(5,7))"
-reason = "jed: scale > precision is an invalid typmod (22023). PG 18 accepts numeric(5,7) (it allows scale outside [0,precision]). Documented PG-version-sensitive divergence."
-
-[[override]]
-file = "types/decimal.test"
 sql = "CREATE TABLE bad4 (x i32(5))"
 reason = "jed: a type modifier on a non-decimal type is unsupported this slice (0A000). PG rejects `integer(5)` as a syntax error (42601) — both reject, different code/class."
 

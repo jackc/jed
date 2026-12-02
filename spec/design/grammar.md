@@ -978,9 +978,14 @@ representation makes unavoidable.
 
 **The `numeric(p,s)` type modifier** (§6). `numeric` (unconstrained), `numeric(p)`
 (= `numeric(p,0)`), and `numeric(p,s)` are the three forms, in both a column type and a
-`CAST` target. `p` is the total significant digits (`1 ≤ p ≤ 1000`) and `s` the digits after
-the point (`0 ≤ s ≤ p`); an out-of-range or malformed typmod — `numeric(0)`, `numeric(1001)`,
-`numeric(5,7)` — traps **`22023`** (`invalid_parameter_value`,
+`CAST` target. `p` is the total significant digits (`1 ≤ p ≤ 1000`) and `s` the power of ten
+the value rounds to (`−1000 ≤ s ≤ 1000`, independent of `p` — PostgreSQL 15+); either may be
+written with a leading `-` (`numeric(3, -2)`, PostgreSQL folding `-` into the constant), which is
+the only signed typmod — `varchar(-1)`, `timestamp(-1)` and `interval(-1)` stay `42601`, as in
+PostgreSQL, whose dedicated productions for those types take an unsigned `Iconst` (`timestamptz(-1)`
+too, a narrowing of PostgreSQL's `22023`). A `+` sign is `42601` (PostgreSQL: "type modifiers must
+be simple constants or identifiers"). An out-of-range typmod — `numeric(0)`, `numeric(-1)`,
+`numeric(1001)`, `numeric(5,1001)` — traps **`22023`** (`invalid_parameter_value`,
 [../errors/registry.toml](../errors/registry.toml)), PostgreSQL's SQLSTATE. The grammar
 accepts the typmod shape on *any* type name (one production, §6); a typmod on a type that
 takes none (`i32(5)`) is a resolve-time error (`0A000`; `text`'s `varchar(n)` length limit is the

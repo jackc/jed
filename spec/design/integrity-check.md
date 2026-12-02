@@ -235,8 +235,10 @@ foreign key knows whether the table it references was readable. Per table, in th
    when the column's write-time typmod coercion would raise or change its stored bytes. The typmods
    are `varchar(n)` (more than `n` characters, trailing spaces past `n` included, since the coercion
    would cut them), `char(n)` (other than exactly `n` characters — the coercion pads or cuts to `n`,
-   [bpchar.md](bpchar.md) §8), `decimal(p, s)` (a scale other than `s`, or more than `p − s` integer digits; a fixed-width slot,
-   [decimal.md](decimal.md) §6a, always reads at scale `s`, so only the digit count can fail),
+   [bpchar.md](bpchar.md) §8), `decimal(p, s)` (a display scale other than `max(s, 0)`, a value that rounding to `s` would
+   change — for a negative `s`, an integer that is not a multiple of `10^|s|` — or `|value × 10^s| ≥
+   10^p`, [decimal.md](decimal.md) §2; a fixed-width slot, [decimal.md](decimal.md) §6a, always reads
+   at that scale and rounding, so only the magnitude can fail),
    `timestamp(p)` / `timestamptz(p)` (microseconds not already rounded to `p` digits, half away from
    zero; infinities are unchanged), and an `interval` field qualifier or precision. The check
    descends into containers: each non-NULL element of an array column is checked against the

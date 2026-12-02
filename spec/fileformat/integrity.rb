@@ -382,8 +382,18 @@ class IntegrityCheck
       return true if c[:precision].nil?
 
       m = v.match(/\A-?(\d+)(?:\.(\d+))?\z/) or raise StoredExpr::Unsupported, "decimal #{v}"
-      int_digits = m[1].sub(/\A0+/, "").size
-      (m[2] || "").size == c[:scale] && int_digits <= c[:precision] - c[:scale]
+      # The display scale is max(s, 0); a negative scale's integer is a multiple of 10^|s|; and the
+      # unscaled integer value × 10^s is below 10^p in magnitude (decimal.md §2, v61).
+      s = c[:scale]
+      frac = m[2] || ""
+      return false unless frac.size == [s, 0].max
+
+      u = (m[1] + frac).to_i
+      if s.negative?
+        u, r = u.divmod(10**-s)
+        return false unless r.zero?
+      end
+      u < 10**c[:precision]
     when "timestamp", "timestamptz"
       p = c[:temporal]&.dig(:precision)
       return true if p.nil? || v >= 2**63 - 1 || v <= -(2**63)
@@ -889,7 +899,7 @@ INTEGRITY_U_TABLE = {
 }.freeze
 
 # The I4 tables: a parent `p` with NOT NULL, varchar, decimal (a fixed-width `amt numeric(6,2)` and a
-# variable-width `wide numeric(20,2)`) and timestamp typmods, two CHECKs and two
+# variable-width `wide numeric(40,2)`) and timestamp typmods, two CHECKs and two
 # UNIQUE constraints, and a child `c` with foreign keys to p's primary key, to its unique code, and
 # (MATCH FULL) to its unique (pid, code). A file the engine would never write: `bad` lists rows that
 # break constraints (integrity_constraint_tables), with every index built from the stored rows.
@@ -913,7 +923,7 @@ def integrity_constraint_tables(bad: {}, child_bad: {})
    { name: "p",
      columns: [col("pid", "i32", pk: true), col("code", "text"), col("name", "text", not_null: true, varchar_len: 5),
                col("amt", "decimal", precision: 6, scale: 2), col("ts", "timestamp", temporal: temporal(precision: 0)),
-               col("qty", "i32"), col("wide", "decimal", precision: 20, scale: 2)],
+               col("qty", "i32"), col("wide", "decimal", precision: 40, scale: 2)],
      checks: [{ name: "p_qty_check", expr: "qty >= 0" }, { name: "p_qty_next_check", expr: "qty + 1 > 0" }],
      indexes: [{ name: "p_code_key", cols: [1], unique: true, constraint: true },
                { name: "p_pid_code_key", cols: [0, 1], unique: true, constraint: true }],

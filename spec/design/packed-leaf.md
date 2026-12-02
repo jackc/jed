@@ -577,7 +577,7 @@ expanded row vectors.
   7. **A bounded decimal fits the file-backed top-k heap.** On a file-backed database the heap is
      used only when `k` rows fit `work_mem`, which needed every touched column to be fixed-width; a
      `numeric(p,s)` column now counts too, at its largest logical size (`4 × ⌈p/4⌉` bytes more per
-     row). Otherwise the statement sorted every survivor externally to return `k` rows.
+     row; `4 × ⌈(p − s)/4⌉` for a negative scale, whose values keep `|s|` trailing zeros — spill.md). Otherwise the statement sorted every survivor externally to return `k` rows.
 
   8. **Expression operands fold on the lane.** `sum(a * b)`, `count(a + 1)`, `min(abs(a))`: an operand
      on the safe-to-discard allowlist (cost.md §6.1) is evaluated per survivor over the scratch row
@@ -588,8 +588,8 @@ expanded row vectors.
   10. **A failed statement accrues what the row path accrues** (cost.md §6.2): a lane that stops on a
      filter error settles its scan charges for the whole bound and gives back its fold charges.
 
-  **Fixed-width decimals (format v51).** A `numeric(p,s)` column with `p ≤ 18` is now a
-  fixed-width slot ([decimal.md](decimal.md) §6a), so every lane above reads it as it reads an
+  **Fixed-width decimals (format v51; v61 widens it to `p ≤ 38`).** A `numeric(p,s)` column with
+  `p ≤ 18` (since v61, `p ≤ 38`) is now a fixed-width slot ([decimal.md](decimal.md) §6a), so every lane above reads it as it reads an
   integer column — no value directory, tag, or group fold — and item 1's direct decode applies only
   to wider and unconstrained decimal columns. Lane choices, charges, and the logical sizes of items
   3 and 7 are unchanged: they are defined on the value, not on its stored form.

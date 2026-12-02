@@ -308,7 +308,7 @@ class PgOracle
   end
 
   def strip_typmod(t)
-    t = t.gsub(/\(\d+(,\d+)?\)/, "")
+    t = t.gsub(/\(-?\d+(,-?\d+)?\)/, "")
     t.start_with?("interval ") ? "interval" : t
   end
 

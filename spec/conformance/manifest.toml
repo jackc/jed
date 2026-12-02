@@ -1017,6 +1017,10 @@ id = "types.decimal"
 description = "decimal / numeric scalar type (exact base-10): the first parameterized type (numeric(p,s)), storage, literals, comparison/ordering, casts (int<->decimal). A valid PRIMARY KEY / ordered index / UNIQUE key via the order-preserving, scale-independent decimal-order-preserving encoding (1.5 and 1.50 index as one — spec/design/encoding.md §2.5, spec/design/decimal.md)"
 
 [[capability]]
+id = "types.decimal_signed_scale"
+description = "numeric(p,s) scales from -1000 to 1000 independently of the precision (PostgreSQL 15+; spec/design/decimal.md §2): a negative scale rounds half away from zero to a power of ten left of the point and displays at scale 0; a scale above the precision admits only magnitudes below 10^(p-s). Stores and casts trap 22003 unless |value × 10^s| < 10^p after the round. The typmod is spelled with a leading '-' (numeric(3,-2), numeric(3, - 2)); a '+' is 42601; precision outside 1..1000 or scale outside -1000..1000 is 22023 with PostgreSQL's messages. It rides columns, casts, array elements, composite fields, domains and CREATE TABLE AS, and jed_columns renders it decimal(3,-2). format_version 61 (the i16 typmod scale). Builds on types.decimal"
+
+[[capability]]
 id = "expr.decimal_arithmetic"
 description = "Decimal arithmetic operators + - * / % and unary - with PostgreSQL result-scale rules and half-away-from-zero rounding (spec/design/decimal.md §4)"
 

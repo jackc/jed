@@ -78,18 +78,29 @@ Three forms, matching PostgreSQL:
   operation produces, bounded only by the format caps below. Required: division and decimal
   literals naturally produce unconstrained values.
 - **`numeric(p)`** ≡ `numeric(p, 0)`.
-- **`numeric(p, s)`** — `p` = total significant digits (**precision**), `s` = digits after the
-  point (**scale**). Constraint **`1 ≤ p ≤ max_precision`** and **`0 ≤ s ≤ p`**
-  (`max_precision = 1000`, [../types/scalars.toml](../types/scalars.toml)). A malformed typmod
-  — `numeric(0)`, `numeric(1001)`, `numeric(5,7)`, non-integer — traps **`22023`**
-  (`invalid_parameter_value`), PostgreSQL's SQLSTATE. (PG 15+ allows negative scale and
-  `s > p`; jed keeps the classic SQL `0 ≤ s ≤ p`, a documented narrowing — TODO.)
+- **`numeric(p, s)`** — `p` = total significant digits (**precision**), `s` = the power of ten the
+  value is rounded to (**scale**: digits after the point when positive). Constraint
+  **`1 ≤ p ≤ max_precision`** and **`−max_precision ≤ s ≤ max_precision`**
+  (`max_precision = 1000`, [../types/scalars.toml](../types/scalars.toml)) — PostgreSQL 15+'s
+  `NUMERIC_MIN_SCALE`/`NUMERIC_MAX_SCALE`. The scale is independent of the precision: a
+  **negative scale** rounds to the left of the point (`numeric(3,-2)` holds multiples of 100 up to
+  99900) and a **scale above the precision** holds only fractions with leading fractional zeros
+  (`numeric(2,5)` holds `−0.00099 … 0.00099`). A malformed typmod traps **`22023`**
+  (`invalid_parameter_value`) with PostgreSQL's message: `numeric(0)` / `numeric(1001)` /
+  `numeric(-1)` — `NUMERIC precision 0 must be between 1 and 1000`; `numeric(5,1001)` /
+  `numeric(5,-1001)` — `NUMERIC scale 1001 must be between -1000 and 1000`. A scale written with a
+  leading `-` is the only signed typmod form ([grammar.md](grammar.md) §14).
 
 **Storing a value into `numeric(p,s)`** (assignment on INSERT/UPDATE, or `CAST(x AS
-numeric(p,s))`): **(1)** round the value to scale `s` (§3); **(2)** check that the *integer-part*
-digit count `≤ p − s`; if not, trap **`22003`** ("numeric field overflow"). The stored value's
-display scale becomes exactly `s` — trailing zeros are materialized, so `1.5::numeric(10,2)`
-is `1.50`.
+numeric(p,s))`): **(1)** round the value to scale `s` (§3; for `s < 0` the round drops `|s|`
+integer digits too, `round(x, s)`); **(2)** check that the rounded value's unscaled integer
+**`u = value × 10^s` has `|u| < 10^p`** — equivalently, that its integer-part digit count is at
+most `p − s` (a negative bound when `s > p`: `numeric(2,5)` requires `|value| < 10^−3`); if not,
+trap **`22003`** ("numeric field overflow"). Zero always fits. The stored value's display scale
+becomes exactly **`max(s, 0)`** — trailing zeros are materialized, so `1.5::numeric(10,2)` is
+`1.50`, and a negative scale displays as an integer, so `12345.678::numeric(5,-2)` is `12300`
+(PostgreSQL `apply_typmod`: `round_var` to `s`, then a negative dscale is raised to 0). This is the
+same check as PostgreSQL's digit count of the rounded value against `maxdigits = p − s`.
 
 **Value-format caps — PostgreSQL's numeric format limits.** An unconstrained value is bounded
 by the same two limits PG's storage format imposes (`numeric.c`): at most
@@ -115,8 +126,8 @@ trap at *whichever* intermediate first crossed the cap, making the trap depend o
 order — an order-dependent error this avoids (the in-fold `decimal_work` cost still meters each
 add, charged before it, so a cost ceiling aborts an unbounded accumulation — §6, cost.md §6).
 Declarability is unchanged: `numeric(p,s)` still requires
-`p ≤ max_precision = 1000` (also PG's rule), so a *constrained* column never approaches the
-format caps — only unconstrained `numeric` values can.
+`p ≤ max_precision = 1000` and `|s| ≤ 1000` (also PG's rule), so a *constrained* column never
+approaches the format caps — only unconstrained `numeric` values can.
 
 **Finite only — no NaN, no ±Infinity** (a deliberate, documented PG divergence). PG `numeric`
 has `'NaN'` and `±'Infinity'`; jed's does not. There is **no source** for a non-finite value:
@@ -264,15 +275,18 @@ codec*). For a column declared `numeric(p,s)` most of that is redundant — ever
 has scale `s` and at most `p` digits (§2) — and the variable region costs a directory lookup per
 read.
 
-**The rule (format v51).** A table column declared `numeric(p,s)` with `p ≤ 18` stores each value as
-its **unscaled integer** `value × 10^s` in a fixed-width slot of the leaf's fixed-width region — 2
-bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18` — with NULL in the column's null bitmap, exactly as
-an integer column. The value read back is the slot at display scale `s`. The byte contract is
-[../fileformat/format.md](../fileformat/format.md) *Fixed-width column slot*.
+**The rule (format v51, widened in v61).** A table column declared `numeric(p,s)` with `p ≤ 38`
+stores each value as its **unscaled integer** `u = value × 10^s` in a fixed-width slot of the leaf's
+fixed-width region — 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`, and (v61) **16 for
+`19 ≤ p ≤ 38`** — with NULL in the column's null bitmap, exactly as an integer column. The value read
+back is `u × 10^−s` at display scale `max(s, 0)` (§2): for `s ≥ 0` the coefficient `u` at scale `s`;
+for a negative scale the integer `u · 10^|s|` at scale 0. The slot rule holds for any scale, so a
+negative scale or one above the precision (§2, v61) takes the slot its precision names. The byte
+contract is [../fileformat/format.md](../fileformat/format.md) *Fixed-width column slot*.
 
 - *Lossless:* a constrained column coerces every stored value to `(p,s)` before it is written (§2),
-  so the unscaled integer and the declared scale are the whole value. `|value × 10^s| < 10^p ≤
-  10^18` fits the slot.
+  so the unscaled integer and the declared scale are the whole value. `|u| < 10^p ≤ 10^38 < 2^127`
+  fits the slot.
 - *Invisible to SQL:* the column is a `decimal` everywhere — comparison, arithmetic, result scales,
   rendering, casts, and errors are unchanged, and [`types/decimal_fixed_width.test`](../conformance/suites/types/decimal_fixed_width.test)
   is PostgreSQL-oracle-clean. Only the bytes, the file size, and the `page_read` count of a scan
@@ -283,7 +297,21 @@ an integer column. The value read back is the slot at display scale `s`. The byt
   ([integrity-check.md](integrity-check.md) §3), not `XX001`. A fixed slot cannot hold a value at
   another scale, so that half of the decimal typmod check applies only to a variable-width column.
 
-**What keeps the self-describing codec.** A column declared `numeric(p,s)` with `p ≥ 19`, and an
+**The 16-byte slot (v61).** The slot body is the 128-bit two's-complement unscaled integer,
+big-endian with the sign bit flipped — the `i16`/`i32`/`i64` integer body at width 16. Each core
+converts between it and a decimal by hand: Rust through `i128`, Go through a two-word (`hi`, `lo`
+`uint64`) magnitude, TS through four 32-bit words — the 8-byte slot's two-word path widened, still
+with no `bigint` on the value path (§7 trap 5). Writing splits the coefficient's magnitude into the
+words exactly; reading builds the coefficient from them by short division. No bignum library is
+involved and no value path changes: comparison, arithmetic, `decimal_work`
+and the memory payload are the logical value's. A 16-byte slot region is always the plain **kind 0**
+fixed-width region: base plus offsets (kinds 1 and 6), which the 2-, 4- and 8-byte slots take, does
+not apply to it (a kind 1 or 6 region on a 16-byte slot column is `XX001`). Their measure and
+offsets are 64-bit throughout every core, and taking them to 128 bits is a follow-on
+([TODO.md](../../TODO.md)); the plain region already reads with no directory entry, tag, or group
+fold.
+
+**What keeps the self-describing codec.** A column declared `numeric(p,s)` with `p ≥ 39`, and an
 unconstrained `numeric` column (which has no fixed scale); a decimal field of a composite, an array
 element, a range bound, and a `jsonb` number, whatever their typmod; a column's constant `DEFAULT`
 in the catalog; the MCV and histogram values of a column's statistics entries; and an overflow
@@ -298,7 +326,7 @@ re-encodes every value and re-packs every leaf for any type change, so no furthe
 **What it does not change.** Key encoding, statistics (their widths are key-encoding widths), the
 estimator's inputs other than a table's actual page count, the spill scratch codec, the query-memory
 size schedule, and `decimal_work`: all are defined on the logical value, not on the stored column
-form. No corpus `# cost:` moved when the format landed.
+form. No corpus `# cost:` moved when the format landed, nor when v61 added the 16-byte slot.
 
 **Measured** (200,000 rows, two `numeric(12,2)` columns beside two `bigint` and two `integer`,
 file-backed): the two decimal columns went from about 13 bytes per value to 8, and the file from
@@ -307,10 +335,7 @@ tag, or group fold, so the decimal benchmark lanes got faster in every core
 ([benchmarks.md](benchmarks.md) §11 has the table): in Rust by 9–26% on every lane (`SUM` 9.6 → 7.5
 ms, top-N 9.7 → 7.2), in TS by 20–40% on most (`SUM` 30 → 20, `AVG` 31 → 18), and in Go clearly on
 `SUM` and `AVG` (6.9 → 5.3) with the other lanes inside that machine's noise.
-
-**Not built.** A 16-byte slot for `19 ≤ p ≤ 38` (an `i128` fits 38 digits). It would be about the
-size of today's form for typical values and needs 128-bit slot arithmetic in every core, so it waits
-for a workload that wants it ([TODO.md](../../TODO.md)).
+MEASURED16
 
 ## 7. Determinism traps (the cross-core checklist)
 

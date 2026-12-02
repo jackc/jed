@@ -21,9 +21,9 @@ schema_version = 1
 # A mismatch is a hard abort. Importing corpus expectations from an undeclared oracle is the
 # exact failure this file exists to prevent.
 [cluster]
-# PG major version. Deliberately pinned, not a floor: at least one ledger entry is genuinely
-# version-bound (types/decimal.test's numeric(5,7), which PG 18 accepts). The goal is a DECLARED
-# version dependency, not a version-agnostic oracle.
+# PG major version. Deliberately pinned, not a floor: the corpus relies on version-bound behavior
+# (types/decimal_scale_typmods.test's negative and above-precision numeric scales, which PG 15+
+# accepts). The goal is a DECLARED version dependency, not a version-agnostic oracle.
 pg_major = 18
 
 # pg_database.datlocprovider — "c" = libc, "b" = builtin, "i" = icu.

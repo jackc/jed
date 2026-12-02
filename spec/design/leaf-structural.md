@@ -12,8 +12,10 @@ What v52 changed from the prototype described below:
 - The layout byte is the **leaf flags byte**: bit 0 fixed key length, bit 1 key prefix. Narrow
   directories and key-column elision are unconditional, so they have no bit, and a v51 leaf does not
   read.
-- A fixed-width `numeric(p,s)` slot (format v51) is eligible for base plus offsets (§8); it was not
-  in the measurements.
+- A fixed-width `numeric(p,s)` slot (format v51) of 2, 4 or 8 bytes is eligible for base plus
+  offsets (§8); it was not in the measurements. The 16-byte slot of format v61 (`19 ≤ p ≤ 38`) is
+  not: its region is always plain, since the base-plus-offsets measure is 64-bit in every core
+  ([decimal.md](decimal.md) §6a).
 - The open point of §9 is closed: a stored row's deferred values equal its own plan's output
   ([large-values.md](large-values.md) §15.2), so a record that fits all-inline never holds a large
   form, and a decoded leaf and its page measure the same dictionary.

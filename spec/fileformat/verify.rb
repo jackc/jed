@@ -27,7 +27,11 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 60 # v60: bpchar — type code 23, a text-shaped body and typmod slot whose key strips
+VERSION = 61 # v61: wide and signed-scale numeric(p,s) — a decimal typmod's scale is an i16
+# (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with
+# 19 <= p <= 38 is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at
+# display scale max(s, 0) (format.md, ../design/decimal.md §2/§6a).
+# v60: bpchar — type code 23, a text-shaped body and typmod slot whose key strips
 # trailing spaces (format.md, ../design/bpchar.md §8). v59: array element typmods (format.md, ../design/array.md §13) — after a scalar element
 # code that takes one (4 text, 6 decimal, 9/10 timestamp/tz, 11 interval) every array element
 # descriptor (an array column, an array-typed composite field, a domain's array base) carries the
@@ -808,6 +812,48 @@ BPCHAR_TABLE = {
              rows: [["a   ", "x  ", "free  ", ["a ", "bc"], ["ab ", "y "]],
                     ["b c ", nil, "y", nil, nil],
                     ["zz  ", "abc", nil, [], [nil, nil]]] }]
+}.freeze
+
+# v61 wide and signed-scale numeric(p,s) (format.md, ../design/decimal.md §2/§6a): 16-byte slots —
+# numeric(38,0) and numeric(38,10) at ±(10^38 − 1), their smallest steps and the 2^63/2^64 edges, a
+# numeric(25,-3) (16 bytes, negative scale) — a numeric(3,-2) (2 bytes, negative scale), a
+# numeric(2,5) (2 bytes, scale above the precision), and a numeric(39,2) beside them (the
+# variable-width codec); a composite type `c` with a numeric(4,-1) field and a numeric(3,-2)[] field
+# and a domain `dw` over numeric(20,-1), both used by table `u`: every negative scale is written as a
+# two's-complement i16 typmod. Stored values are already coerced. The cores build this via
+#   CREATE TYPE c AS (h numeric(4,-1), hs numeric(3,-2)[])
+#   CREATE DOMAIN dw AS numeric(20,-1)
+#   CREATE TABLE t (id i32 PRIMARY KEY, a numeric(38,0), b numeric(38,10), d numeric(25,-3),
+#                   h numeric(3,-2), f numeric(2,5), v numeric(39,2))
+#   CREATE TABLE u (id i32 PRIMARY KEY, x c, g dw)
+# and INSERT the rows in order (u: (1, ROW(12345, ARRAY[12345, NULL]), 123456789012345678904),
+# (2, NULL, NULL)).
+DECIMAL_WIDE_TABLE = {
+  types: [ctype("c", [field("h", "decimal", precision: 4, scale: -1),
+                      field("hs", "decimal[]", precision: 3, scale: -2)]),
+          dtype("dw", "decimal", precision: 20, scale: -1)],
+  tables: [{ name: "t",
+             columns: [col("id", "i32", pk: true),
+                       col("a", "decimal", precision: 38, scale: 0),
+                       col("b", "decimal", precision: 38, scale: 10),
+                       col("d", "decimal", precision: 25, scale: -3),
+                       col("h", "decimal", precision: 3, scale: -2),
+                       col("f", "decimal", precision: 2, scale: 5),
+                       col("v", "decimal", precision: 39, scale: 2)],
+             rows: [[1, "9" * 38, "#{"9" * 28}.#{"9" * 10}", "#{"9" * 25}000", "99900", "0.00099",
+                     "#{"9" * 37}.99"],
+                    [2, "-#{"9" * 38}", "-#{"9" * 28}.#{"9" * 10}", "-#{"9" * 25}000", "-99900", "-0.00099",
+                     "-#{"9" * 37}.99"],
+                    [3, "0", "0.0000000000", "0", "0", "0.00000", "0.00"],
+                    [4, "1", "0.0000000001", "1000", "100", "0.00001", "0.01"],
+                    [5, nil, nil, nil, nil, nil, nil],
+                    [6, "18446744073709551616", "-9223372036854775808.5000000000", "-18446744073709551615000",
+                     "-100", "-0.00001", "1.50"],
+                    [7, "-9223372036854775809", "18446744073709551615.0000000001", "9223372036854775807000",
+                     nil, "0.00000", nil]] },
+           { name: "u",
+             columns: [col("id", "i32", pk: true), col("x", "c"), col("g", "dw")],
+             rows: [[1, ["12350", ["12300", nil]], "123456789012345678900"], [2, nil, nil]] }]
 }.freeze
 
 ARRAY_TYPMOD_TABLE = {
@@ -2501,7 +2547,22 @@ MALFORMED_FIXTURES = [
     tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("a", "i32"),
                                     col("g", "i32", not_null: true, identity: :always,
                                                     generated: "a * 2")], rows: [] }],
-    malformed: :catalog, reject: true }
+    malformed: :catalog, reject: true },
+  # v61: a decimal typmod whose i16 scale is 1001, outside -1000..1000 (format.md *Table definition
+  # entry*). Open rejects the entry as XX001.
+  { file: "malformed_decimal_scale.jed", page_size: 256,
+    tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("x", "decimal", precision: 5, scale: 1001)],
+               rows: [] }],
+    malformed: :catalog, reject: true },
+  # v61: a numeric(20,2) column (a 16-byte slot) whose leaf regions are well-formed base-plus-offsets
+  # regions (kind 1), which apply only to the 2-, 4- and 8-byte slots. 60 rows make an interior root
+  # over several leaves; the first leaf's values (ids 1-16 at i × 10^16) are too far apart for any
+  # narrower offset, so it stays plain and intact, and reading any later leaf is XX001.
+  { file: "malformed_wide_slot_region.jed", page_size: 256,
+    tables: [{ name: "t", columns: [col("id", "i32", pk: true),
+                                    col("w", "decimal", precision: 20, scale: 2).merge(forge_offsets: true)],
+               rows: (1..60).map { |i| [i, i <= 16 ? "#{i}0000000000000000.00" : format("1.%02d", i)] } }],
+    malformed: :none, reject: true }
 ].freeze
 
 # --- encrypted-variant fixtures (spec/fileformat/encrypted.md), page size 1024 --------------------
@@ -2651,6 +2712,8 @@ FIXTURES = ([
   { file: "array_typmod_table.jed", page_size: 256, types: ARRAY_TYPMOD_TABLE[:types],
     tables: ARRAY_TYPMOD_TABLE[:tables] },
   { file: "bpchar_table.jed", page_size: 256, types: BPCHAR_TABLE[:types], tables: BPCHAR_TABLE[:tables] },
+  { file: "decimal_wide_table.jed", page_size: 1024, types: DECIMAL_WIDE_TABLE[:types],
+    tables: DECIMAL_WIDE_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
     types: ARRAY_COMPOSITE_TABLE[:types], tables: ARRAY_COMPOSITE_TABLE[:tables] },
   { file: "composite_array_field_table.jed", page_size: 256,
@@ -2693,6 +2756,8 @@ FIXTURES = ([
 # --- primitives -------------------------------------------------------------
 
 def u16(v) = [v].pack("n")
+# A two's-complement big-endian i16 (v61: a decimal typmod's scale).
+def i16(v) = [v].pack("s>")
 def u32(v) = [v].pack("N")
 def u64(v) = [v].pack("Q>")
 
@@ -3163,11 +3228,15 @@ end
 # temporal slot; empty for any other type.
 def scalar_typmod_bytes(type, tm)
   out = +"".b
-  out << u16(tm[:precision] || 0) << u16(tm[:scale] || 0) if type == "decimal"
+  out << u16(tm[:precision] || 0) << i16(tm[:scale] || 0) if type == "decimal"
   out << u32(tm[:varchar_len] || 0) if TEXT_LIKE.include?(type)
   out << temporal_typmod_bytes(type, tm[:temporal])
   out
 end
+
+# A persisted decimal typmod (v61): precision 0 (unconstrained, scale 0) or 1..1000, and an i16
+# scale -1000..1000 independent of the precision (../design/decimal.md §2).
+def valid_decimal_typmod?(p, s) = p.zero? ? s.zero? : (p <= 1000 && s.between?(-1000, 1000))
 
 # Decode the slot scalar_typmod_bytes writes -> [{precision:, scale:, varchar_len:, temporal:}, pos].
 def decode_scalar_typmod(type, buf, pos)
@@ -3176,8 +3245,8 @@ def decode_scalar_typmod(type, buf, pos)
     pb, pos = take(buf, pos, 2)
     sb, pos = take(buf, pos, 2)
     p = pb.unpack1("n")
-    s = sb.unpack1("n")
-    raise "invalid decimal typmod" if !p.zero? && (p > 1000 || s > p)
+    s = sb.unpack1("s>")
+    raise "invalid decimal typmod" unless valid_decimal_typmod?(p, s)
 
     precision = p.zero? ? nil : p
     scale = p.zero? ? nil : s
@@ -3366,7 +3435,7 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     out << [flags].pack("C")
     # A decimal column appends its typmod (precision, scale) — only for type_code 6, so
     # non-decimal entries are byte-unchanged. precision 0 = unconstrained numeric.
-    out << u16(c[:precision] || 0) << u16(c[:scale] || 0) if c[:type] == "decimal"
+    out << u16(c[:precision] || 0) << i16(c[:scale] || 0) if c[:type] == "decimal"
     # A text column appends its varchar(n) max length (u32) — only for type_code 4 (v22). 0 =
     # unbounded (spec/design/types.md §15).
     out << u32(c[:varchar_len] || 0) if TEXT_LIKE.include?(c[:type])
@@ -3732,7 +3801,7 @@ def composite_type_entry_bytes(ct)
       out << [14].pack("C") << u16(f[:type].bytesize) << f[:type].b # nested composite, by name
     end
     out << [f[:not_null] ? 1 : 0].pack("C")
-    out << u16(f[:precision] || 0) << u16(f[:scale] || 0) if f[:type] == "decimal"
+    out << u16(f[:precision] || 0) << i16(f[:scale] || 0) if f[:type] == "decimal"
     # A text field appends its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
     out << u32(f[:varchar_len] || 0) if TEXT_LIKE.include?(f[:type])
     # A timestamp/timestamptz/interval field appends its typmod (v43).
@@ -4475,39 +4544,55 @@ STORAGE_WIDTH = { "i16" => 2, "i32" => 4, "i64" => 8, "boolean" => 1, "uuid" => 
                   "f64" => 8, "f32" => 4 }.freeze
 def fixed_width(col) = col[:type].is_a?(String) ? (STORAGE_WIDTH[col[:type]] || fixed_decimal_width(col)) : nil
 
-# The slot width of a `numeric(p,s)` column with p <= 18 (format.md v51 "Fixed-width column slot"):
-# 2 bytes for p <= 4, 4 for p <= 9, 8 for p <= 18. nil for every other column — an unconstrained
-# `numeric`, or p >= 19, keeps the variable-width decimal codec.
+# The slot width of a `numeric(p,s)` column with p <= 38 (format.md v51/v61 "Fixed-width column
+# slot"): 2 bytes for p <= 4, 4 for p <= 9, 8 for p <= 18, 16 for p <= 38. nil for every other
+# column — an unconstrained `numeric`, or p >= 39, keeps the variable-width decimal codec.
 def fixed_decimal_width(col)
   p = col[:precision]
-  return nil unless col[:type] == "decimal" && p && p.between?(1, 18)
+  return nil unless col[:type] == "decimal" && p && p.between?(1, 38)
 
-  p <= 4 ? 2 : (p <= 9 ? 4 : 8)
+  if p <= 4 then 2
+  elsif p <= 9 then 4
+  elsif p <= 18 then 8
+  else 16
+  end
 end
 
 # A fixed-width decimal slot: the value's unscaled integer `value * 10^s` in the integer body of
-# the slot's width (big-endian, sign bit flipped). The value must already be at the column's scale
-# or a lower one (a constrained column stores only coerced values).
+# the slot's width (big-endian, sign bit flipped; 16 bytes = a 128-bit integer). The value must
+# already be coerced to the column's scale: at most s fractional digits, and for a negative scale an
+# integer multiple of 10^-s (a constrained column stores only coerced values).
 def encode_fixed_decimal(col, s)
   d = parse_decimal(s)
   scale = col[:scale] || 0
-  raise "decimal #{s} has more than #{scale} fractional digits" if d[:scale] > scale
+  raise "decimal #{s} has more than #{[scale, 0].max} fractional digits" if d[:scale] > [scale, 0].max
 
-  u = d[:coeff] * 10**(scale - d[:scale])
+  u = if scale >= d[:scale]
+        d[:coeff] * 10**(scale - d[:scale])
+      else
+        q, r = d[:coeff].divmod(10**(d[:scale] - scale))
+        raise "decimal #{s} is not a multiple of 10^#{-scale}" unless r.zero?
+
+        q
+      end
   w = fixed_decimal_width(col)
   # A magnitude of 10^p or more still fits the slot's integer range: a typmod violation, which the
   # integrity fixtures build on purpose, never a different byte form.
   raise "decimal #{s} does not fit a #{w}-byte slot" if u >= (1 << (8 * w - 1))
 
   u = -u if d[:neg]
-  [u + (1 << (8 * w - 1))].pack(w == 8 ? "Q>" : (w == 4 ? "N" : "n"))
+  be_bytes(u + (1 << (8 * w - 1)), w)
 end
 
-# Inverse of encode_fixed_decimal: the slot's unscaled integer rendered at the column's scale.
+# Inverse of encode_fixed_decimal: the slot's unscaled integer `u` read as `u * 10^-s` at display
+# scale max(s, 0) (v61: a negative scale reads the integer u * 10^|s|).
 def decode_fixed_decimal(col, bytes)
   w = fixed_decimal_width(col)
-  u = bytes.unpack1(w == 8 ? "Q>" : (w == 4 ? "N" : "n")) - (1 << (8 * w - 1))
-  render_decimal(u.negative?, col[:scale] || 0, u.abs)
+  u = be_uint(bytes) - (1 << (8 * w - 1))
+  scale = col[:scale] || 0
+  return render_decimal(u.negative?, scale, u.abs) if scale >= 0
+
+  render_decimal(u.negative?, 0, u.abs * 10**-scale)
 end
 
 # --- the compact leaf (format.md v52 "Leaf node" / "Fan-out") ---------------
@@ -4564,7 +4649,12 @@ def tree_fixed_key?(table)
 end
 
 def string_col?(c) = STRING_TYPES.include?(c[:type])
-def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || !fixed_decimal_width(c).nil?)
+# A fixed-width decimal slot of 2, 4 or 8 bytes is base-plus-offsets eligible; the 16-byte slot (v61)
+# is always a plain region (format.md "Leaf node").
+# A column hash's `forge_offsets:` (a malformed fixture only, never written to the catalog) makes the
+# writer measure a 16-byte slot as if it were eligible, so the reader's refusal can be pinned.
+def offset_col?(c) = !c[:key_at] && (OFFSET_TYPES.include?(c[:type]) || [2, 4, 8].include?(fixed_decimal_width(c)) ||
+                                      (c[:forge_offsets] && fixed_decimal_width(c) == 16))
 def packed_width(c) = c[:type].is_a?(String) ? PACKED_ARRAY_WIDTH[c[:type]] : nil
 
 def be_uint(bytes) = bytes.each_byte.inject(0) { |a, b| (a << 8) | b }
@@ -4618,7 +4708,10 @@ PFOR_MAX_EXC = 16
 def offsets_plan(n, w, slots)
   present = slots.compact.map { |s| be_uint(s) }
   base = present.min || 0
-  bw = [offset_width((present.max || 0) - base), w].min
+  # Offsets are 0, 1, 2 or 4 bytes: a span needing 8 (only possible beside a forged 16-byte slot) has
+  # no narrower width.
+  bw = offset_width((present.max || 0) - base)
+  bw = w if bw >= [w, 8].min
   saving = bw < w ? n * (w - bw) - (w + 1) : 0
   saving = [saving, 0].max
   sorted = present.sort
@@ -6239,7 +6332,7 @@ def domain_entry_body(d)
     out << [14].pack("C") << u16(base.bytesize) << base.b
   else
     out << [TYPECODE.fetch(base)].pack("C")
-    out << u16(d[:precision] || 0) << u16(d[:scale] || 0) if base == "decimal"
+    out << u16(d[:precision] || 0) << i16(d[:scale] || 0) if base == "decimal"
     out << u32(d[:varchar_len] || 0) if TEXT_LIKE.include?(base)
     out << temporal_typmod_bytes(base, d[:temporal])
   end
@@ -6288,8 +6381,10 @@ def decode_domain_entry(name, buf, pos)
       pb, pos = take(buf, pos, 2)
       sb, pos = take(buf, pos, 2)
       p = pb.unpack1("n")
+      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
+
       precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("n")
+      scale = p.zero? ? nil : sb.unpack1("s>")
     end
     if TEXT_LIKE.include?(base)
       vb, pos = take(buf, pos, 4)
@@ -6367,8 +6462,10 @@ def decode_composite_type_entry(buf, pos)
       pb, pos = take(buf, pos, 2)
       sb, pos = take(buf, pos, 2)
       p = pb.unpack1("n")
+      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
+
       precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("n")
+      scale = p.zero? ? nil : sb.unpack1("s>")
     end
     if TEXT_LIKE.include?(type) && !domain
       vb, pos = take(buf, pos, 4)
@@ -6517,8 +6614,10 @@ def decode_table_entry(buf, pos, state: true)
       pb, pos = take(buf, pos, 2)
       sb, pos = take(buf, pos, 2)
       p = pb.unpack1("n")
+      raise "invalid decimal typmod" unless valid_decimal_typmod?(p, sb.unpack1("s>"))
+
       precision = p.zero? ? nil : p
-      scale = p.zero? ? nil : sb.unpack1("n")
+      scale = p.zero? ? nil : sb.unpack1("s>")
     end
     # A text column carries its varchar(n) max length (u32, v22); 0 = unbounded (types.md §15).
     if TEXT_LIKE.include?(type)
