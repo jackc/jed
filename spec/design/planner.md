@@ -37,6 +37,14 @@ Entry points (each core spells the same decomposition in its own convention):
 | physical selection | `optimizeSelect` (optimize.go) | `optimize_select` (executor/optimize.rs) | `optimizeSelect` (optimize.ts) |
 | access-path mechanisms | access_path.go | executor/access_encode.rs | executor.ts (`detect*`) |
 
+**Virtual generated columns are expanded at resolve.** A reference to a virtual generated column
+resolves to its generation expression over the same relation instance
+([generated-columns.md §5](generated-columns.md)), so every stage below — folding, conjunct order,
+contradiction detection, pushdown, the access-path and index-matching detectors, the estimator, the
+touched set — sees an ordinary expression over stored columns, and none needs a rule of its own. A
+predicate on one is matched against an expression index on its (uncoerced) expression; the NoREC
+`virtual_column` scenario checks the expansion against the written-out expression.
+
 Two stages that look planner-shaped deliberately are **not** in the planner:
 
 - **`foldUncorrelatedInPlan` is not a rewrite rule.** It marks each uncorrelated subquery to

@@ -1,0 +1,293 @@
+# ALTER TABLE forms on generated columns of both kinds (spec/design/generated-columns.md §6):
+# SET EXPRESSION (a stored column is rewritten and its indexes and CHECKs re-validated; a virtual
+# column changes only the catalog, is refused in a table with CHECKs, and has its NOT NULL checked),
+# ALTER COLUMN … TYPE (a stored column casts its stored values and keeps its expression; a virtual
+# column's reads take the new type; the expression must coerce to it), and an ADD COLUMN whose
+# generation expression reads a column the same statement added. PostgreSQL-oracle-checked.
+# requires: ddl.generated_column, ddl.generated_column_virtual, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_column_list, dml.update, query.select, query.order_by, types.i16, types.i32, types.i64, types.text, types.decimal, types.boolean, types.varchar_length
+
+# --- SET EXPRESSION -------------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE t (a int, s int GENERATED ALWAYS AS (a * 2) STORED, v int GENERATED ALWAYS AS (a * 3), plain int)
+
+statement ok
+INSERT INTO t (a, plain) VALUES (1, 0), (2, 0), (NULL, 0)
+
+statement ok
+ALTER TABLE t ALTER COLUMN s SET EXPRESSION AS (a * 10)
+
+statement ok
+ALTER TABLE t ALTER COLUMN v SET EXPRESSION AS (a * 100)
+
+query III nosort
+SELECT a, s, v FROM t ORDER BY a
+----
+1
+10
+100
+2
+20
+200
+NULL
+NULL
+NULL
+
+# the new expression is admitted like a CREATE TABLE one
+statement error 55000
+ALTER TABLE t ALTER COLUMN plain SET EXPRESSION AS (a)
+
+statement error 42703
+ALTER TABLE t ALTER COLUMN nope SET EXPRESSION AS (a)
+
+statement error 42P17
+ALTER TABLE t ALTER COLUMN s SET EXPRESSION AS (v + 1)
+
+statement error 42P17
+ALTER TABLE t ALTER COLUMN v SET EXPRESSION AS (v + 1)
+
+statement error 0A000
+ALTER TABLE t ALTER COLUMN s SET EXPRESSION AS ((SELECT 1))
+
+statement error 42804
+ALTER TABLE t ALTER COLUMN s SET EXPRESSION AS ('x'::text)
+
+# later actions of the statement see the new expression, and the rewritten rows keep it
+statement ok
+ALTER TABLE t ALTER COLUMN s SET EXPRESSION AS (a + 1), ADD COLUMN extra int
+
+query II nosort
+SELECT a, s FROM t ORDER BY a
+----
+1
+2
+2
+3
+NULL
+NULL
+
+statement ok
+UPDATE t SET a = 5 WHERE a = 1
+
+query III nosort
+SELECT a, s, v FROM t WHERE a = 5
+----
+5
+6
+500
+
+# a stored column's CHECK is re-validated against the new values
+statement ok
+CREATE TABLE c (a int, s int GENERATED ALWAYS AS (a) STORED CHECK (s > 0))
+
+statement ok
+INSERT INTO c (a) VALUES (1), (2)
+
+statement error 23514
+ALTER TABLE c ALTER COLUMN s SET EXPRESSION AS (a - 1)
+
+statement ok
+ALTER TABLE c ALTER COLUMN s SET EXPRESSION AS (a + 1)
+
+query II nosort
+SELECT a, s FROM c ORDER BY a
+----
+1
+2
+2
+3
+
+# a virtual column of a table with a CHECK is refused, as in PostgreSQL
+statement ok
+CREATE TABLE cv (a int, v int GENERATED ALWAYS AS (a), CHECK (a > 0))
+
+statement error 0A000
+ALTER TABLE cv ALTER COLUMN v SET EXPRESSION AS (a + 1)
+
+# a stored column's unique index is rebuilt over the new values
+statement ok
+CREATE TABLE u (a int, s int GENERATED ALWAYS AS (a) STORED UNIQUE)
+
+statement ok
+INSERT INTO u (a) VALUES (1), (2)
+
+statement error 23505
+ALTER TABLE u ALTER COLUMN s SET EXPRESSION AS (1)
+
+statement ok
+ALTER TABLE u ALTER COLUMN s SET EXPRESSION AS (a * 7)
+
+query I nosort
+SELECT a FROM u WHERE s = 14
+----
+2
+
+statement error 23505
+INSERT INTO u (a) VALUES (2)
+
+# a virtual NOT NULL column checks every row under the new expression
+statement ok
+CREATE TABLE nn (a int, v int GENERATED ALWAYS AS (coalesce(a, 0)) NOT NULL)
+
+statement ok
+INSERT INTO nn (a) VALUES (1), (NULL)
+
+statement error 23502
+ALTER TABLE nn ALTER COLUMN v SET EXPRESSION AS (a)
+
+statement ok
+ALTER TABLE nn ALTER COLUMN v SET EXPRESSION AS (coalesce(a, -1))
+
+query II nosort
+SELECT a, v FROM nn ORDER BY a
+----
+1
+1
+NULL
+-1
+
+# --- ALTER COLUMN … TYPE --------------------------------------------------------------------------
+
+statement ok
+CREATE TABLE n (a decimal, s decimal(4,1) GENERATED ALWAYS AS (a / 3) STORED, v decimal(4,1) GENERATED ALWAYS AS (a / 3))
+
+statement ok
+INSERT INTO n (a) VALUES (1)
+
+query DD nosort
+SELECT s, v FROM n
+----
+0.3
+0.3
+
+# a stored column casts its stored value; a virtual one reads under the new type
+statement ok
+ALTER TABLE n ALTER COLUMN s TYPE decimal(6,3), ALTER COLUMN v TYPE decimal(6,3)
+
+query DD nosort
+SELECT s, v FROM n
+----
+0.300
+0.333
+
+# a write that recomputes the stored column uses the new type
+statement ok
+UPDATE n SET a = 1
+
+query DD nosort
+SELECT s, v FROM n
+----
+0.333
+0.333
+
+# no USING on a generated column
+statement error 42611
+ALTER TABLE n ALTER COLUMN s TYPE decimal USING 1
+
+statement error 42611
+ALTER TABLE n ALTER COLUMN v TYPE decimal USING 1
+
+# the expression must coerce to the new type
+statement ok
+CREATE TABLE b (a int, v int GENERATED ALWAYS AS (a))
+
+statement error 42804
+ALTER TABLE b ALTER COLUMN v TYPE boolean
+
+statement ok
+ALTER TABLE b ALTER COLUMN v TYPE bigint
+
+statement ok
+INSERT INTO b (a) VALUES (12)
+
+query I nosort
+SELECT v FROM b
+----
+12
+
+# a virtual column's new typmod applies when it is read
+statement ok
+CREATE TABLE bt (s text, v text GENERATED ALWAYS AS (s))
+
+statement ok
+INSERT INTO bt (s) VALUES ('ab')
+
+statement ok
+ALTER TABLE bt ALTER COLUMN v TYPE varchar(1)
+
+statement error 22001
+SELECT v FROM bt
+
+statement ok
+ALTER TABLE bt ALTER COLUMN v TYPE varchar(5)
+
+query T nosort
+SELECT v FROM bt
+----
+ab
+
+# a stored column's values must fit the new type
+statement ok
+CREATE TABLE sm (a int, s int GENERATED ALWAYS AS (a * 1000) STORED)
+
+statement ok
+INSERT INTO sm (a) VALUES (100)
+
+statement error 22003
+ALTER TABLE sm ALTER COLUMN s TYPE smallint
+
+statement ok
+ALTER TABLE sm ALTER COLUMN s TYPE bigint
+
+query I nosort
+SELECT s FROM sm
+----
+100000
+
+# --- ADD COLUMN over a column the same statement added --------------------------------------------
+
+statement ok
+CREATE TABLE ad (a int)
+
+statement ok
+INSERT INTO ad (a) VALUES (1), (2)
+
+statement ok
+ALTER TABLE ad ADD COLUMN d int DEFAULT 3, ADD COLUMN e int GENERATED ALWAYS AS (d * 2) STORED, ADD COLUMN f int GENERATED ALWAYS AS (d + a)
+
+statement ok
+ALTER TABLE ad ADD COLUMN g int, ADD COLUMN h int GENERATED ALWAYS AS (coalesce(g, -1)) STORED
+
+query IIIIIII nosort
+SELECT a, d, e, f, g, h, a FROM ad ORDER BY a
+----
+1
+3
+6
+4
+NULL
+-1
+1
+2
+3
+6
+5
+NULL
+-1
+2
+
+statement ok
+INSERT INTO ad (a, d, g) VALUES (10, 1, 7)
+
+query IIIII nosort
+SELECT d, e, f, g, h FROM ad WHERE a = 10
+----
+1
+2
+11
+7
+7
+
+# a column added by the same statement may not itself be a generated column
+statement error 42P17
+ALTER TABLE ad ADD COLUMN i int GENERATED ALWAYS AS (a), ADD COLUMN j int GENERATED ALWAYS AS (i) STORED

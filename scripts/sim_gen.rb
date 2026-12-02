@@ -46,6 +46,7 @@ module SimGen
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
     "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
     "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
+    "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -144,7 +145,8 @@ module SimGen
   end
 
   # One table in the model. cols are [name, type, role]; role :key marks the immutable i64 column
-  # derived from id (safe under a UNIQUE index). orig is how many cols CREATE TABLE declared.
+  # derived from id (safe under a UNIQUE index); role :generated a generated column (type holds its
+  # whole declaration), which no write names. orig is how many cols CREATE TABLE declared.
   Table = Struct.new(:name, :cols, :orig, :next_id, :indexes, :maybe, keyword_init: true) do
     def deep_dup
       Table.new(name: name, cols: cols.map(&:dup), orig: orig, next_id: next_id,
@@ -823,6 +825,8 @@ module SimGen
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
       end
+      # A generated column (generated-columns.md): its slot is computed (stored) or NULL (virtual).
+      cols << ["g#{n + 1}", generated_decl, :generated] if @p["generated"].positive? && @rng.chance(600)
       t = Table.new(name: name, cols: cols, orig: cols.length, next_id: 1, indexes: {}, maybe: false)
       @working[name] = t
       on("CREATE TABLE #{name} (#{column_defs(cols)})")
@@ -873,9 +877,24 @@ module SimGen
                        (@p["bpchar"].positive? ? BPCHAR_TYPES : []) +
                        (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
+      if @p["generated"].positive? && @rng.chance(400)
+        t.cols << [name, generated_decl, :generated]
+        return on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{generated_decl_of(t.cols.last)}")
+      end
       t.cols << [name, type, :plain]
       on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{type}")
     end
+
+    # A generated column's declaration over the immutable id: virtual (the bare form) or stored, an
+    # i64 or a text one (generated-columns.md §1).
+    def generated_decl
+      kind = @rng.pick(["", " VIRTUAL", " STORED"])
+      expr = @rng.pick(["id * 3", "id % 7 + 1", "'k' || id::text"])
+      type = expr.start_with?("'") ? "text" : "i64"
+      "#{type} GENERATED ALWAYS AS (#{expr})#{kind}"
+    end
+
+    def generated_decl_of(col) = col[1]
 
     def analyze
       t = pick_table or return
@@ -949,8 +968,9 @@ module SimGen
       lo = t.next_id
       hi = lo + @rng.range(*@p["batch"]) - 1
       t.next_id = hi + 1
-      cols = t.cols.map(&:first).join(", ")
-      exprs = t.cols.map { |name, type, role| value_expr(name, type, role, "g") }.join(", ")
+      written = t.cols.reject { |_, _, role| role == :generated }
+      cols = written.map(&:first).join(", ")
+      exprs = written.map { |name, type, role| value_expr(name, type, role, "g") }.join(", ")
       on("INSERT INTO #{t.name} (#{cols}) SELECT #{exprs} FROM generate_series(#{lo}, #{hi}) g")
     end
 
@@ -961,9 +981,10 @@ module SimGen
       lo = @rng.range(1, t.next_id)
       hi = lo + @rng.range(*@p["batch"]) - 1
       t.next_id = [t.next_id, hi + 1].max
-      cols = t.cols.map(&:first)
-      exprs = t.cols.map { |name, type, role| value_expr(name, type, role, "g") }.join(", ")
-      sets = t.cols.drop(1).reject { |_, _, role| role == :key }.map { |name, _, _| "#{name} = excluded.#{name}" }
+      written = t.cols.reject { |_, _, role| role == :generated }
+      cols = written.map(&:first)
+      exprs = written.map { |name, type, role| value_expr(name, type, role, "g") }.join(", ")
+      sets = written.drop(1).reject { |_, _, role| role == :key }.map { |name, _, _| "#{name} = excluded.#{name}" }
       action = sets.empty? ? "DO NOTHING" : "DO UPDATE SET #{sets.join(', ')}"
       on("INSERT INTO #{t.name} (#{cols.join(', ')}) SELECT #{exprs} FROM generate_series(#{lo}, #{hi}) g " \
          "ON CONFLICT (id) #{action}")
@@ -971,7 +992,7 @@ module SimGen
 
     def update
       t = pick_table or return
-      targets = t.cols.drop(1).reject { |_, _, role| role == :key }
+      targets = t.cols.drop(1).reject { |_, _, role| %i[key generated].include?(role) }
       return if targets.empty? || t.next_id <= 1
 
       chosen = targets.select { @rng.chance(600) }
@@ -989,7 +1010,7 @@ module SimGen
       return if t.next_id <= 1
 
       wide = t.cols.select { |_, type, _| %w[text bytea].include?(type) }
-      narrow = t.cols.drop(1).select { |_, type, role| type == "i32" && role != :key }
+      narrow = t.cols.drop(1).select { |_, type, role| type == "i32" && role == :plain }
       return if wide.empty? || narrow.empty?
 
       name = @rng.pick(narrow)[0]

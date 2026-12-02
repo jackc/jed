@@ -280,8 +280,10 @@ Append a column entry (new highest ordinal — appended, never inserted mid-list
 existing ordinal shifts) and rewrite each leaf to add the new column region. Each existing
 row's new value is its `DEFAULT` (a constant, or a per-row expression through the
 entropy/clock seam — so `ADD COLUMN id uuid DEFAULT uuidv7()` gives every row a distinct
-deterministic-given-the-seam value), or NULL if no default. `ADD COLUMN … NOT NULL` with no
-default over a non-empty table is `23502` (PG-faithful). Inline `UNIQUE` / `PRIMARY KEY` /
+deterministic-given-the-seam value), or NULL if no default. A generated column's value is its
+expression over the row — which may read a column an earlier `ADD COLUMN` of the same statement
+added — and a virtual one's slot is NULL ([generated-columns.md §6.1](generated-columns.md)).
+`ADD COLUMN … NOT NULL` with no default over a non-empty table is `23502` (PG-faithful). Inline `UNIQUE` / `PRIMARY KEY` /
 `REFERENCES` validate as in §2.6/§3.4; a `serial` / `IDENTITY` column auto-creates its owned
 sequence ([sequences.md](sequences.md)).
 
@@ -360,7 +362,11 @@ its own validation and before any row is rewritten, so a later action's error (a
 under the new type at that point and fails the same way.
 
 A column a **view** references cannot change type: `0A000` (*cannot alter type of a column used by
-a view*), as in PostgreSQL ([views.md](views.md) §6).
+a view*), as in PostgreSQL ([views.md](views.md) §6). A **generated** column keeps its expression,
+which must coerce to the new type; a stored one casts its stored values as below, a virtual one keeps
+a NULL slot (re-encoded under the new type), and `USING` is `42611`
+([generated-columns.md §6.4](generated-columns.md)). `ALTER COLUMN … SET EXPRESSION AS (expr)` and
+`DROP EXPRESSION` are generated-columns.md §6.2–§6.3.
 
 The conversion uses jed's explicit cast matrix: without `USING`, the old column value is cast to
 the named target; with `USING`, the expression result is cast to it. A typmod'd array target

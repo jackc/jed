@@ -4,7 +4,8 @@
 # §4); posint columns check through the domain entry, which ALTER DOMAIN rewrites (domain.md §7).
 # Array columns with element typmods carry them in the table entry's element descriptors (array.md §13).
 # Wide and signed-scale numeric columns store 16-byte and negative-scale slots and i16 typmods
-# (decimal.md §2, §6a).
+# (decimal.md §2, §6a). Generated columns over id are stored (computed) or virtual (a NULL slot), and
+# never written (generated-columns.md).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN"
 
@@ -14,6 +15,7 @@ domain = 1
 array_typmod = 1
 bpchar = 1
 decimal_wide = 1
+generated = 1
 
 [weights]
 create_table = 6

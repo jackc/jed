@@ -27,7 +27,9 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 61 # v61: wide and signed-scale numeric(p,s) — a decimal typmod's scale is an i16
+VERSION = 62 # v62: virtual generated columns — column flags bit0 generated_virtual, only with bit7
+# is_generated, on a scalar, array or range column entry (format.md, generated-columns.md §9).
+# v61: wide and signed-scale numeric(p,s) — a decimal typmod's scale is an i16
 # (-1000..1000, independent of the precision) wherever one is persisted, a numeric(p,s) column with
 # 19 <= p <= 38 is a 16-byte fixed-width slot (always a plain kind 0 region), and a slot reads at
 # display scale max(s, 0) (format.md, ../design/decimal.md §2/§6a).
@@ -540,11 +542,12 @@ end
 # also carries not_null + an expression default (the nextval, spec/design/sequences.md §13).
 def col(name, type, pk: false, not_null: nil, precision: nil, scale: nil, varchar_len: nil,
         default: :none, default_expr: nil, identity: nil, collation: nil, temporal: nil,
-        generated: nil)
+        generated: nil, virtual: false)
   { name: name, type: type, pk: pk, not_null: not_null.nil? ? pk : not_null,
     precision: precision, scale: scale, varchar_len: varchar_len, default: default,
     default_expr: default_expr, identity: identity, collation: collation, temporal: temporal }
     .merge(generated ? { generated: generated } : {})
+    .merge(virtual ? { virtual: true } : {})
 end
 
 # A timestamp / interval typmod (v43, spec/design/timestamp.md §8, interval.md §6.1): `fields` is the
@@ -1310,6 +1313,25 @@ GENERATED_TABLE = {
     col("r", "i32range", generated: "i32range ( a , a + 1 )")
   ],
   rows: []
+}.freeze
+
+# Virtual generated columns (v62, generated-columns.md §9): flags bit0 generated_virtual with bit7 and
+# bit3 on a scalar (after the typmod), a NOT NULL decimal(6,1) (after its typmod), an array (after
+# the element descriptor) and a range (likewise), beside a stored one. Each row stores NULL in every
+# virtual slot.
+GENERATED_VIRTUAL_TABLE = {
+  name: "t",
+  columns: [
+    col("id", "i32", pk: true),
+    col("a", "i32"),
+    col("v", "i32", generated: "a * 2", virtual: true),
+    col("d", "decimal", precision: 6, scale: 1, not_null: true, generated: "coalesce ( a , 0 ) / 3.0",
+        virtual: true),
+    col("arr", "i32[]", generated: "array [ a , id ]", virtual: true),
+    col("r", "i32range", generated: "i32range ( a , a + 1 )", virtual: true),
+    col("s", "i32", generated: "a + 1")
+  ],
+  rows: [[1, 10, nil, nil, nil, nil, 11], [2, nil, nil, nil, nil, nil, nil]]
 }.freeze
 
 # A table with a timestamp column: exercises the value codec's timestamp branch (the i64
@@ -2548,6 +2570,11 @@ MALFORMED_FIXTURES = [
                                     col("g", "i32", not_null: true, identity: :always,
                                                     generated: "a * 2")], rows: [] }],
     malformed: :catalog, reject: true },
+  # v62: flags bit0 generated_virtual on a column that is not generated (generated-columns.md §9).
+  { file: "malformed_virtual_flags.jed", page_size: 256,
+    tables: [{ name: "t", columns: [col("id", "i32", pk: true), col("a", "i32", virtual: true)],
+               rows: [] }],
+    malformed: :catalog, reject: true },
   # v61: a decimal typmod whose i16 scale is 1001, outside -1000..1000 (format.md *Table definition
   # entry*). Open rejects the entry as XX001.
   { file: "malformed_decimal_scale.jed", page_size: 256,
@@ -2660,6 +2687,7 @@ FIXTURES = ([
   { file: "default_table.jed",   page_size: 256, tables: [DEFAULT_TABLE] },
   { file: "default_expr_table.jed", page_size: 256, tables: [DEFAULT_EXPR_TABLE] },
   { file: "generated_table.jed", page_size: 256, tables: [GENERATED_TABLE] },
+  { file: "generated_virtual_table.jed", page_size: 256, tables: [GENERATED_VIRTUAL_TABLE] },
   { file: "timestamp_table.jed",   page_size: 256, tables: [TIMESTAMP_TABLE] },
   { file: "timestamptz_table.jed", page_size: 256, tables: [TIMESTAMPTZ_TABLE] },
   { file: "interval_table.jed",    page_size: 256, tables: [INTERVAL_TABLE] },
@@ -3391,8 +3419,10 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
       out << [15].pack("C")
       aflags = c[:not_null] ? 0b10 : 0
       aflags |= 0b100_0000 if c[:collation]
-      # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
+      # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor. bit0
+      # generated_virtual (v62).
       aflags |= 0b1000_1000 if c[:generated]
+      aflags |= 0b1 if c[:virtual]
       out << [aflags].pack("C")
       push_array_element_type(out, elem, c)
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
@@ -3404,8 +3434,10 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     if (relem = range_elem(c[:type]))
       out << [17].pack("C")
       rflags = c[:not_null] ? 0b10 : 0
-      # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor.
+      # bit7 is_generated + bit3 (v55): the generation text follows the element descriptor. bit0
+      # generated_virtual (v62).
       rflags |= 0b1000_1000 if c[:generated]
+      rflags |= 0b1 if c[:virtual]
       out << [rflags].pack("C")
       out << [TYPECODE.fetch(relem)].pack("C")
       out << u16(c[:generated].bytesize) << c[:generated].b if c[:generated]
@@ -3430,8 +3462,10 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     # bit6 has_collation (v17) — a text column with a non-C effective collation (collation.md §5);
     # the name is appended last.
     flags |= 0b100_0000 if c[:collation]
-    # bit7 is_generated (v55) — a stored generated column, always with bit3 (generated-columns.md §6).
+    # bit7 is_generated (v55) — a generated column, always with bit3 (generated-columns.md §9); bit0
+    # generated_virtual (v62) — a virtual one, only with bit7.
     flags |= 0b1000_1000 if c[:generated]
+    flags |= 0b1 if c[:virtual]
     out << [flags].pack("C")
     # A decimal column appends its typmod (precision, scale) — only for type_code 6, so
     # non-decimal entries are byte-unchanged. precision 0 = unconstrained numeric.
@@ -6540,7 +6574,8 @@ def decode_table_entry(buf, pos, state: true)
     if tc.getbyte(0) == 15
       aflags, pos = take(buf, pos, 1)
       af = aflags.getbyte(0)
-      raise "reserved flag bit0 set (retired primary_key bit — v5)" if (af & 0b01) != 0
+      # bit0 generated_virtual (v62) only with bit7 is_generated.
+      raise "generated_virtual set without is_generated" if (af & 0b1000_0001) == 0b1
 
       check_container_generated_flags(af)
       raise "default_is_expr set on an array column" if (af & 0b1000) != 0 && (af & 0b1000_0000).zero?
@@ -6569,6 +6604,7 @@ def decode_table_entry(buf, pos, state: true)
                    default: :none, default_expr: nil, identity: nil, collation: collation,
                    temporal: etm[:temporal] }
                  .merge(agenerated ? { generated: agenerated } : {})
+                 .merge((af & 0b1) != 0 ? { virtual: true } : {})
                  .merge(elem_domain ? { domain: "#{elem_type}[]" } : {})
       next
     end
@@ -6577,7 +6613,8 @@ def decode_table_entry(buf, pos, state: true)
     if tc.getbyte(0) == 17
       rflags, pos = take(buf, pos, 1)
       rf = rflags.getbyte(0)
-      raise "reserved flag bit0 set (retired primary_key bit — v5)" if (rf & 0b01) != 0
+      # bit0 generated_virtual (v62) only with bit7 is_generated.
+      raise "generated_virtual set without is_generated" if (rf & 0b1000_0001) == 0b1
 
       check_container_generated_flags(rf)
       raise "invalid range column flags" if (rf & 0b100_0000) != 0 ||
@@ -6590,13 +6627,16 @@ def decode_table_entry(buf, pos, state: true)
       rgenerated, pos = take_str(buf, pos) if (rf & 0b1000_0000) != 0
       columns << { name: cname, type: rname, pk: false, not_null: (rf & 0b10) != 0,
                    precision: nil, scale: nil, varchar_len: nil, default: :none,
-                   default_expr: nil, identity: nil, collation: nil, temporal: nil }.merge(rgenerated ? { generated: rgenerated } : {})
+                   default_expr: nil, identity: nil, collation: nil, temporal: nil }
+                 .merge(rgenerated ? { generated: rgenerated } : {})
+                 .merge((rf & 0b1) != 0 ? { virtual: true } : {})
       next
     end
     flags, pos = take(buf, pos, 1)
     f = flags.getbyte(0)
-    raise "reserved flag bit0 set (retired primary_key bit — v5)" if (f & 0b01) != 0
-    # bit7 is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §6).
+    # bit0 (primary_key through v4) is generated_virtual since v62, only with bit7 is_generated.
+    raise "generated_virtual set without is_generated" if (f & 0b1000_0001) == 0b1
+    # bit7 is_generated (v55): always with bit3, never with bit2 or bit4 (generated-columns.md §9).
     if (f & 0b1000_0000) != 0 && ((f & 0b1000).zero? || (f & 0b1_0100) != 0)
       raise "invalid is_generated column flags"
     end
@@ -6652,6 +6692,7 @@ def decode_table_entry(buf, pos, state: true)
                  precision: precision, scale: scale, varchar_len: varchar_len, default: default,
                  default_expr: default_expr, identity: identity, collation: collation,
                  temporal: tm }.merge(generated ? { generated: generated } : {})
+                 .merge((f & 0b1) != 0 ? { virtual: true } : {})
   end
   # The primary key (v5): member ordinals in KEY order; pk membership marks the columns.
   pk = []
@@ -7945,6 +7986,7 @@ def expected_tables(fx)
           default: c[:default], default_expr: c[:default_expr], identity: c[:identity],
           collation: c[:collation], temporal: c[:temporal] }
           .merge(c[:generated] ? { generated: c[:generated] } : {})
+          .merge(c[:virtual] ? { virtual: true } : {})
           .merge(c[:domain] ? { domain: c[:domain] } : {})
       end,
       pk: pk_order(t),

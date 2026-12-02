@@ -82,7 +82,9 @@ A column is created for each output column of the query, in order, with:
   `timestamp(p)` precision / interval qualifier and precision (timestamp.md §8, interval.md §6.1)
   the output keeps, PostgreSQL's `exprTypmod`:
   - a column reference keeps its column's (a base table's, or a derived table's, CTE's, view's,
-    `USING` join's, or set-returning function's output column, each of which records its body's);
+    `USING` join's, or set-returning function's output column, each of which records its body's) —
+    a virtual generated column's too, since its expansion is coerced to it
+    ([generated-columns.md §5.2](generated-columns.md)); the new column is an ordinary column;
   - a cast to `numeric(p,s)` / `varchar(n)` / `timestamp(p)` / a qualified interval has the cast's;
     a cast without a typmod (`::decimal`, `::varchar`, `::text`, `::interval`) has none;
   - `COLLATE` keeps its operand's;

@@ -245,11 +245,12 @@ foreign key knows whether the table it references was readable. Per table, in th
    array's element typmod ([array.md](array.md) §13), and each non-NULL field of a composite value
    against its field's typmod (an array field's elements, a nested composite's fields, likewise).
    One finding per column value, however many elements or fields are out of range. A NULL field of
-   a `NOT NULL` composite field is not reported (§8).
+   a `NOT NULL` composite field is not reported (§8). A **virtual generated column** is skipped: its
+   slot is never read ([generated-columns.md §9](generated-columns.md)).
 2. **Named constraints, in name byte order**, ties by kind in the order below:
    - **`CHECK`** (object: the constraint). Each row in storage-key order is evaluated as at write time
      ([constraints.md](constraints.md) §4): FALSE is `check_violation`, an error `check_error`; TRUE
-     and NULL pass.
+     and NULL pass. A virtual generated column the check reads is its expression over the row.
    - **Uniqueness** (object: the unique index, whether it backs a `UNIQUE` constraint or was created
      with `CREATE UNIQUE INDEX`; a partial one holds only its admitted rows). The index's entries are
      read in order; an entry whose key prefix (everything before its storage key) equals the

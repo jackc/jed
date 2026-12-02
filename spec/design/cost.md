@@ -121,7 +121,10 @@ hard-fenced inputs retain their staged policies ([estimator.md §9–§10](estim
   must track genuine evaluation work. A subtree of constants that plan-time constant folding
   ([planner.md](planner.md) §3.7) evaluates once becomes such a leaf, so it charges nothing at
   run time either. A **decimal** arithmetic/comparison node additionally
-  charges size-scaled `decimal_work` — the dedicated subsection below.
+  charges size-scaled `decimal_work` — the dedicated subsection below. A reference to a **virtual
+  generated column** is not a leaf: it is its expansion, charged like the written-out expression,
+  plus one `operator_eval` for an assignment coercion to the column type and two for a
+  NULL-extension guard when present ([generated-columns.md §5.5](generated-columns.md)).
 - **Mixed-width floats.** The `f32 → f64` widening ([float.md](float.md) §2) is an implicit
   **`cast` node** wherever the resolver builds an expression node over an `f32` operand that must
   be `f64`: a comparison operator (`=`, `<>`, `<`, `<=`, `>`, `>=`, `IS [NOT] DISTINCT FROM`, and the

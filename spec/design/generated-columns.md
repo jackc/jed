@@ -1,30 +1,42 @@
 # Generated columns — design
 
-A **stored generated column** holds a value computed from the other columns of its own row:
+A **generated column** holds a value computed from the other columns of its own row. It comes in
+two kinds, as in PostgreSQL 18:
 
 ```sql
 CREATE TABLE line (
   qty   i32 NOT NULL,
   price decimal(10,2) NOT NULL,
-  total decimal(12,2) GENERATED ALWAYS AS (qty * price) STORED
+  total decimal(12,2) GENERATED ALWAYS AS (qty * price) STORED,   -- computed on write, stored
+  tax   decimal(12,2) GENERATED ALWAYS AS (qty * price * 0.08)    -- VIRTUAL: computed on read
 );
 ```
 
-The engine computes `total` on every `INSERT` and recomputes it on every `UPDATE` that changes
-`qty` or `price`. It is ordinary stored data on disk: reads, indexes, keys, and constraints see it
-like any other column. The surface and behavior follow PostgreSQL 18 (CLAUDE.md §1). Every
-deliberate divergence is listed in §9 and in the corpus override ledger.
+- A **stored** column is computed on every `INSERT` and recomputed on every `UPDATE` that changes a
+  column it reads. It is ordinary stored data on disk: reads, indexes, keys, and constraints see it
+  like any other column.
+- A **virtual** column is never stored. Every reference to it in a query reads as its expression
+  over the same row (§5). It may not be indexed, keyed, or used by a foreign key or a statistics
+  object (§2.2).
+
+The surface and behavior follow PostgreSQL 18 (CLAUDE.md §1). Every deliberate divergence is listed
+in §10 and in the corpus override ledger.
 
 ## 1. Surface
 
 ```
-column_def      ::= name type { column_constraint }
-column_constraint ::= … | "GENERATED" "ALWAYS" "AS" "(" expr ")" "STORED"
+column_def        ::= name type { column_constraint }
+column_constraint ::= … | "GENERATED" "ALWAYS" "AS" "(" expr ")" [ "STORED" | "VIRTUAL" ]
 ```
 
 The clause is a column constraint. It may sit among the column's other constraints in any order
 (`NOT NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`, `REFERENCES`, `COLLATE`), in `CREATE TABLE` and in
 `ALTER TABLE … ADD COLUMN`.
+
+**The bare form is `VIRTUAL`**, PostgreSQL 18's default: `GENERATED ALWAYS AS (expr)` with neither
+keyword is a virtual generated column. (Through format v61 jed rejected the bare form with `0A000`
+precisely so that this slice could give it PostgreSQL's meaning without changing any statement that
+used to succeed.)
 
 Parse-level errors, all `42601` with PostgreSQL's messages:
 
@@ -35,16 +47,52 @@ Parse-level errors, all `42601` with PostgreSQL's messages:
 | a generation clause plus `DEFAULT` | `both default and generation expression specified for column "b" of table "t"` |
 | a generation clause plus `GENERATED … AS IDENTITY` | `both identity and generation expression specified for column "b" of table "t"` |
 
-**`STORED` is required.** PostgreSQL 18 also has `VIRTUAL` generated columns (computed on read,
-never stored) and makes `VIRTUAL` the default when neither keyword is written. jed implements only
-`STORED`. Both `VIRTUAL` and the bare form (no keyword) are `0A000` (`virtual generated columns
-are not supported`). The bare form is rejected, not read as `STORED`, so that a later `VIRTUAL`
-slice can give it PostgreSQL's meaning without changing what an existing statement does.
+## 2. Admission
 
-## 2. The generation expression
+### 2.1 The column's type (virtual only)
+
+A virtual column may not have a user-defined type. jed's user-defined types are composite types,
+enum types, and domains. The check is PostgreSQL's `CheckAttributeType` with its virtual flag, a walk
+over the declared type:
+
+1. a **domain** is `0A000` `virtual generated column "b" cannot have a domain type`;
+2. a **composite** type recurses into each field, naming the field (a domain field is therefore
+   `… column "f" cannot have a domain type`); an **array** recurses into its element and a **range**
+   into its subtype, keeping the column's name;
+3. then a user-defined type (composite or enum) is `0A000` `virtual generated column "b" cannot have
+   a user-defined type`, detail `Virtual generated columns that make use of user-defined types are
+   not yet supported.`
+
+So `mood`, `mood[]`, `addr`, and `addr[]` are rejected, while `i32[]`, `numrange`, and `text` are
+admitted. The check runs where the column's type is checked: at `CREATE TABLE`, for every column,
+before any generation expression is admitted; at `ADD COLUMN`; and at `ALTER COLUMN … TYPE` of a
+virtual column (§6.4).
+
+### 2.2 Where a virtual column may not be used
+
+A virtual column has no stored value, so nothing that persists a value derived from it is allowed.
+Each is `0A000` with PostgreSQL's message:
+
+| Use | Message |
+|---|---|
+| a `PRIMARY KEY` member (column constraint, table constraint, `ADD PRIMARY KEY`) | `primary keys on virtual generated columns are not supported` |
+| a `UNIQUE` constraint member, or an `EXCLUDE` constraint column, expression, or predicate | `unique constraints on virtual generated columns are not supported` |
+| a `CREATE [UNIQUE] INDEX` key column, a column an index expression reads, or a column a partial-index predicate reads (any method) | `indexes on virtual generated columns are not supported` |
+| a referencing column of a `FOREIGN KEY` (`REFERENCES` on the column, or a table-level `FOREIGN KEY`) | `foreign key constraints on virtual generated columns are not supported` |
+
+A `CREATE UNIQUE INDEX` reads as an index (its message is the index one), as in PostgreSQL's
+`DefineIndex`. A virtual column may not be a **referenced** column of a foreign key either, but that
+needs no rule of its own: it can carry no unique index, so the reference is the ordinary `42830`.
+A foreign key's referenced side never reaches the virtual rule. A virtual column referenced by a
+foreign key's generated action rule (§2.5) is covered by the rule above.
+
+A virtual column **may** be `NOT NULL`, carry or appear in a `CHECK` (§4.3), be read by a view, and
+be read in any query.
+
+### 2.3 The generation expression
 
 The expression is a scalar expression over the table's own columns. It is admitted at `CREATE
-TABLE` (and `ADD COLUMN`) in this order:
+TABLE` (and `ADD COLUMN`, and `SET EXPRESSION` — §6.3) in this order:
 
 1. **Structural pre-walk** (one depth-first walk before resolution, as for `CHECK` —
    [constraints.md §4.1](constraints.md)):
@@ -56,47 +104,61 @@ TABLE` (and `ADD COLUMN`) in this order:
    - a set-returning function is `0A000` `set-returning functions are not allowed in column
      generation expressions`;
    - a bind parameter `$N` is `42P02` `there is no parameter $N`.
-2. **Column references.** Every column of the table is in scope, including columns declared after
-   the generated column. An unknown column is `42703`. A reference to **another generated
-   column** (or to itself) is `42P17` `cannot use generated column "c" in column generation
-   expression`, with detail `A generated column cannot reference another generated column.`
-3. **Name and type resolution** against the table's columns, with the column's declared type as
-   the operand hint.
+2. **Name and type resolution** against the table's columns, with the column's declared type as
+   the operand hint. Every column of the table is in scope, including columns declared after the
+   generated column. An unknown column is `42703`. A reference to a generated column (of either
+   kind, itself included) resolves to the column here: it is never expanded (§5) during admission.
+3. **Column references.** A reference to **another generated column** (or to itself) is `42P17`
+   `cannot use generated column "c" in column generation expression`, with detail `A generated
+   column cannot reference another generated column.`
 4. **Immutability.** The expression must be immutable under the same compositional analysis an
    expression index uses ([index-dependencies.md](index-dependencies.md) "Admission"). Any
    session, clock, entropy, or sequence dependency is `42P17` `generation expression is not
    immutable`.
-5. **Assignment type.** The result must coerce to the column type by the assignment rule, else
+5. **Virtual only — no user-defined functions or types** (PostgreSQL's
+   `check_virtual_generated_security`), one depth-first walk:
+   - a **host function** is `0A000` `generation expression uses user-defined function`, detail
+     `Virtual generated columns that make use of user-defined functions are not yet supported.`;
+   - a reference to a column whose type is user-defined (a composite, an enum, a domain, or an
+     array of one — §2.1's walk), or a cast or typed literal to such a type, is `0A000`
+     `generation expression uses user-defined type`, detail `Virtual generated columns that make use
+     of user-defined types are not yet supported.` Every other way an expression reaches a
+     user-defined type passes through one of these, so this is PostgreSQL's per-node type test.
+6. **Narrowings** (`0A000`, a follow-on — §11): a host function in a **stored** column's expression
+   (`a host function in a column generation expression is not supported yet`), and, for either kind,
+   an expression with a **timezone-data dependency** (a named zone, or a nonconstant zone
+   expression). `AT TIME ZONE 'UTC'` and fixed offsets have none and are admitted.
+7. **Assignment type.** The result must coerce to the column type by the assignment rule, else
    `42804` `column "b" is of type i32 but default expression is of type text` with hint `You will
    need to rewrite or cast the expression.` The message says "default expression", which is what
    PostgreSQL 18 prints for a generation expression too.
 
-Two narrowings, both `0A000`, are follow-ons (§10):
+A stored column may have any type an expression default may have, including composite, array, and
+range types. A stored generated column may be `NOT NULL`, carry or appear in a `CHECK`, be a
+`PRIMARY KEY` or `UNIQUE` member, be indexed, and be the referencing side of a foreign key.
 
-- A **host function** in the expression. A stored generated value is derived from the function the
-  way an index key is, so admitting one needs the index rule ([extensibility.md §8.1](extensibility.md)):
-  an immutable declaration, a component identity, and a persisted dependency list on the column.
-- An expression with a **timezone-data dependency** (a named zone, or a nonconstant zone
-  expression). `AT TIME ZONE 'UTC'` and fixed offsets have none and are admitted. A persisted
-  dependency list would be needed for the same reason as for an index.
+### 2.4 Order within `CREATE TABLE`
 
-The column may have any type an expression default may have, including composite, array, and range
-types. A generated column may be `NOT NULL`, carry or appear in a `CHECK`, be a `PRIMARY KEY` or
-`UNIQUE` member, be indexed, and be the referencing side of a foreign key.
+As in PostgreSQL's `heap_create_with_catalog`: every column's type checks (§2.1 included) run first,
+then the generation expressions in column order (§2.3), then the constraint rules (§2.2 included, in
+constraint order). A statement with errors in two of these stages reports the earlier stage's.
 
-**Foreign keys.** A foreign key whose referencing columns include a generated column may not have
-an action that writes those columns. `ON UPDATE CASCADE`, `ON UPDATE SET NULL` and `ON UPDATE SET
-DEFAULT` are `42601` `invalid ON UPDATE action for foreign key constraint containing generated
-column`. `ON DELETE SET NULL` and `ON DELETE SET DEFAULT` are `42601` `invalid ON DELETE action for
-foreign key constraint containing generated column`. `NO ACTION`, `RESTRICT` and `ON DELETE
-CASCADE` are allowed. The check runs at `CREATE TABLE` and at `ALTER TABLE … ADD [CONSTRAINT] …
-FOREIGN KEY`.
+### 2.5 Foreign key actions
+
+A foreign key whose referencing columns include a stored generated column may not have an action
+that writes those columns. `ON UPDATE CASCADE`, `ON UPDATE SET NULL` and `ON UPDATE SET DEFAULT`
+are `42601` `invalid ON UPDATE action for foreign key constraint containing generated column`. `ON
+DELETE SET NULL` and `ON DELETE SET DEFAULT` are `42601` `invalid ON DELETE action for foreign key
+constraint containing generated column`. `NO ACTION`, `RESTRICT` and `ON DELETE CASCADE` are
+allowed. The check runs at `CREATE TABLE` and at `ALTER TABLE … ADD [CONSTRAINT] … FOREIGN KEY`,
+before the virtual rule of §2.2 (PostgreSQL's order), so a virtual referencing column with a
+writing action reports the `42601`.
 
 ## 3. Writes
 
 ### 3.1 `INSERT`
 
-A generated column accepts only `DEFAULT`:
+A generated column of either kind accepts only `DEFAULT`:
 
 - An `INSERT` whose target list names a generated column is `428C9` `cannot insert a non-DEFAULT
   value into column "b"`, detail `Column "b" is a generated column.`, unless every row of a
@@ -109,14 +171,19 @@ A generated column accepts only `DEFAULT`:
 
 1. Build the base row in column order: each non-generated column takes its supplied value or its
    default, coerced and range-checked. A generated column's slot is a placeholder.
-2. Compute each generated column in column order: evaluate its expression over the row from step 1
-   (generated slots are never read, by §2), then coerce the result to the column type and typmod
-   (`numeric(4,1)` rounds, `varchar(2)` raises `22001`). An evaluation error propagates as itself.
-3. Enforce `NOT NULL` over the complete row in column order, then `CHECK`s, keys, and the rest of
-   constraints.md §7.
+2. Compute each **stored** generated column in column order: evaluate its expression over the row
+   from step 1 (generated slots are never read, by §2.3), then coerce the result to the column type
+   and typmod (`numeric(4,1)` rounds, `varchar(2)` raises `22001`). An evaluation error propagates
+   as itself. A **virtual** column's slot stays NULL: that is what is stored.
+3. Enforce `NOT NULL` over the complete row in column order. For a virtual `NOT NULL` column this
+   evaluates its expression (§5.1) over the row: a NULL result is `23502`, and an evaluation error
+   propagates. Then `CHECK`s (a `CHECK` reading a virtual column reads its expression), keys, and
+   the rest of constraints.md §7.
 
-So a generation expression's error beats a `NOT NULL` violation in an earlier base column
-(PostgreSQL computes generated columns before `ExecConstraints`; oracle-checked).
+So a stored generation expression's error beats a `NOT NULL` violation in an earlier base column
+(PostgreSQL computes stored generated columns before `ExecConstraints`; oracle-checked). A virtual
+column that is neither `NOT NULL` nor read by a `CHECK` is not evaluated at all by a write, so an
+expression that would fail on the row (`10 / a` with `a = 0`) fails only when the column is read.
 
 ### 3.2 `UPDATE`
 
@@ -124,19 +191,23 @@ So a generation expression's error beats a `NOT NULL` violation in an earlier ba
 detail `Column "b" is a generated column.` `SET b = DEFAULT` is accepted and changes nothing on its
 own.
 
-A generated column is **recomputed exactly when one of the columns its expression references is a
-`SET` target** of the statement (PostgreSQL's `ri_extraUpdatedCols` rule). The decision is per
-statement, not per row, and is made from the statement text. Every row the statement updates
-recomputes the same set of generated columns, even a row whose referenced values do not change.
-Recomputation runs after the new row's assigned values are coerced and before `NOT NULL`, in
-column order, by §3.1 step 2.
+A **stored** generated column is **recomputed exactly when one of the columns its expression
+references is a `SET` target** of the statement (PostgreSQL's `ri_extraUpdatedCols` rule). The
+decision is per statement, not per row, and is made from the statement text. Every row the
+statement updates recomputes the same set of generated columns, even a row whose referenced values
+do not change. Recomputation runs after the new row's assigned values are coerced and before `NOT
+NULL`, in column order, by §3.1 step 2.
 
-The same rule covers every path that updates a row:
+A **virtual** column is never recomputed or stored: its slot stays NULL. Every updated row's
+virtual `NOT NULL` columns are checked by §3.1 step 3, whatever the `SET` targets, as PostgreSQL's
+`ExecConstraints` checks every not-null constraint of the row.
+
+The same rules cover every path that updates a row:
 
 - `INSERT … ON CONFLICT DO UPDATE` — the `SET` targets of the `DO UPDATE` clause.
 - `MERGE … WHEN MATCHED THEN UPDATE` — that action's `SET` targets.
 - A foreign key `ON UPDATE CASCADE` / `SET NULL` / `SET DEFAULT` or `ON DELETE SET NULL` / `SET
-  DEFAULT` action on a child table — the child columns the action writes. (§2 forbids those
+  DEFAULT` action on a child table — the child columns the action writes. (§2.5 forbids those
   columns from being generated, but a generated column may *reference* them.)
 - An `UPDATE` through an updatable view — the base columns the view's targets map to.
 
@@ -150,43 +221,186 @@ substitutes the view default before it checks the base column).
 
 ### 3.4 `RETURNING`
 
-`RETURNING` sees the computed values, since it evaluates over the validated candidate rows.
+`RETURNING` sees the computed values: a stored column's value is in the validated candidate row,
+and a virtual column reads as its expression over that row (§5). `RETURNING old.b` and `new.b`
+(grammar.md §32) read the old and the new row the same way.
 
 ### 3.5 Cost
 
-Evaluating a generation expression is ordinary metered expression work: `operator_eval` per
-interior node (and `decimal_work` where decimal arithmetic runs), per generated column computed,
-per candidate row ([cost.md](cost.md) §3). As for a `CHECK`, an `INSERT … VALUES` into a table with
-a generated column therefore costs more than zero.
+Evaluating a stored generation expression is ordinary metered expression work: `operator_eval`
+per interior node (and `decimal_work` where decimal arithmetic runs), per generated column
+computed, per candidate row ([cost.md](cost.md) §3). As for a `CHECK`, an `INSERT … VALUES` into a
+table with a stored generated column therefore costs more than zero. A virtual column costs a write
+only when §3.1 step 3 evaluates it (a virtual `NOT NULL` column, or a `CHECK` that reads one), at the
+cost of its expansion (§5.3).
 
-## 4. DDL
+## 4. Constraints on a virtual column
 
-### 4.1 `ALTER TABLE … ADD COLUMN … GENERATED ALWAYS AS (expr) STORED`
+### 4.1 `NOT NULL`
 
-The table is rewritten ([alter.md §3.1](alter.md)) and each existing row's new value is the
-expression evaluated over that row, coerced by §3.1 step 2. The expression may reference any column
-of the table as it stands after the statement's earlier actions, but not a column added by the same
-statement (`0A000` this slice, a follow-on). Then the ordinary `ADD COLUMN` validation runs (`NOT
-NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`).
+Checked by evaluating the expression: at every row write (§3.1 step 3), and over every existing row
+by `ALTER COLUMN … SET NOT NULL` (`23502` `column "b" of relation "t" contains null values`), by
+`ADD COLUMN … NOT NULL` (§6.1), by `SET EXPRESSION` (§6.3), and by every table rewrite that
+re-validates `NOT NULL` ([alter.md §4](alter.md)).
 
-### 4.2 `ALTER COLUMN … DROP EXPRESSION [IF EXISTS]`
+### 4.2 Keys and indexes
 
-Turns a generated column into an ordinary column that keeps its stored values. Catalog-only. On a
-column that is not generated it is `55000` `column "c" of relation "t" is not a generated column`,
-or with `IF EXISTS` a notice and no change.
+None (§2.2).
 
-### 4.3 Other `ALTER COLUMN` forms on a generated column
+### 4.3 `CHECK`
+
+A `CHECK` that reads a virtual column reads its expression (§5), wherever the `CHECK` is evaluated:
+at a row write, and over every existing row by `ADD CONSTRAINT … CHECK` and the end-state validation
+of an `ALTER TABLE` ([alter.md §4](alter.md)).
+
+## 5. Reading a virtual column
+
+### 5.1 Expansion at resolution
+
+A reference to a virtual column **resolves to its generation expression over the same row**,
+coerced to the column's type and typmod by the assignment rule: PostgreSQL's
+`expand_generated_columns_in_query`. Resolution replaces the reference wherever the resolver binds a
+column name — a bare or qualified name, a `*` or `t.*` expansion, a whole-row reference's field,
+an `ORDER BY` / `GROUP BY` / `DISTINCT ON` key, a correlated (outer) reference, `RETURNING`, an `ON
+CONFLICT` `excluded.b`, a `CHECK`, a view body, a `CREATE TABLE … AS` query. The expression's own
+column references bind to the same relation instance as the reference (the same FROM item, at the
+same correlation level), under the table's **catalog** column names, so a column alias list on the
+FROM item (`FROM t AS x(p, q)`) does not affect it.
+
+Every consumer above resolution — WHERE pushdown, constant folding, conjunct ordering, the
+access-path detectors, the estimator, the touched set — therefore sees an ordinary expression over
+stored columns, and a virtual column's slot is never read. In particular:
+
+- **Index matching.** `WHERE b = 10` with `b` virtual as `(a * 2)` is `WHERE a * 2 = 10`, so an
+  expression index on `(a * 2)` serves it, exactly as in PostgreSQL. An expression index on the
+  *uncoerced* expression serves a reference only when no coercion is needed (§5.2).
+- **Estimates.** A predicate on a virtual column is estimated as its expression (the expression
+  rules of [estimator.md](estimator.md)); a virtual column has no statistics (§8).
+- **Evaluation laziness.** A query that does not reference a virtual column never evaluates it, and
+  the filter's conjunct order and short-circuit ([planner.md §3.0](planner.md)) apply to the
+  expansion like any expression: `WHERE a <> 0 AND b > 1` with `b` as `10 / a` divides only rows
+  that pass `a <> 0`.
+- **No sharing.** Each reference evaluates independently: `SELECT b, b + 1` evaluates the
+  expression twice, as PostgreSQL does.
+
+### 5.2 The coercion
+
+The expansion is the expression resolved with the column's type as its hint (as admission resolves
+it, §2.3 step 2), wrapped in one **assignment coercion** node to the column's type and typmod —
+the same conversion a stored column's computed value takes (§3.1 step 2): `numeric(4,1)` rounds,
+`varchar(2)` raises `22001`, `i16` raises `22003`. The node is present exactly when the expression's
+resolved type differs from the column's type or the column has a typmod; otherwise the expansion is
+the bare expression. So with `b i32 GENERATED ALWAYS AS (a * 2)` over `a i32`, `b` is exactly `a *
+2`.
+
+### 5.3 NULL-extended rows
+
+On a row that an outer join NULL-extends, a virtual column of the NULL-extended relation is NULL,
+as in PostgreSQL (which evaluates the expression below the join). jed's join executors build a
+NULL-extended row as NULL columns, so for a relation an outer join of its FROM may NULL-extend
+(the same set grammar.md §15 "Whole-row references" defines), the expansion is chosen as:
+
+1. If the generation expression is **null-propagating** — NULL whenever every column it reads is
+   NULL — it is used as is. Null-propagating is a syntactic, conservative rule over the generation
+   expression's text: a column reference is; a parenthesized, `CAST` / `::`, or unary `-` / `+` form
+   is when its operand is; a binary `+ - * / %` or comparison (`= <> != < <= > >=`) is when either
+   operand is. Nothing else is (a function call, `CASE`, `COALESCE`, `||`, a literal, …).
+2. Else, if the relation has a `NOT NULL` column that is not virtual, the expansion is `CASE WHEN c
+   IS NULL THEN NULL ELSE <expansion> END`, where `c` is the first such column (a real row never
+   leaves it NULL) — the whole-row reference's test.
+3. Else `0A000` `cannot read virtual generated column "b" of a relation an outer join may
+   NULL-extend` with hint `Declare a NOT NULL column on the table, or read the column below the
+   join.` — a ledgered narrowing (§10).
+
+The `RETURNING` `old` and `new` pseudo-relations follow the same rule: `old` is all NULL for an
+`INSERT` and `new` for a `DELETE` (grammar.md §32), so they count as NULL-extendable.
+
+### 5.4 Grouping
+
+The grouping rule ([aggregates.md §4](aggregates.md)) treats a virtual column as the column, before
+it is expanded, as PostgreSQL's parse analysis does:
+
+- `GROUP BY b` makes `b` (and any expression over `b`) groupable; `GROUP BY t.b` and a `b` in the
+  select list name the same key. The key's value is the expansion.
+- `SELECT b … GROUP BY a` is `42803` for `b`, although `b` reads only `a` — PostgreSQL's rule.
+- A virtual column is functionally dependent on its table's primary key like any other column:
+  with the primary key grouped, `b` may appear ungrouped, and its expansion reads the grouped
+  columns.
+- `GROUPING(b)` names the `GROUP BY b` key.
+
+### 5.5 Cost
+
+A reference costs its expansion: the expression's own units (`operator_eval` per interior node,
+`decimal_work`, …) plus one `operator_eval` for the assignment coercion when present (§5.2) and two
+(the `CASE` and the `IS NULL`) for a §5.3 guard, each time it is evaluated. A virtual column adds no
+storage unit: its slot is a stored NULL.
+
+## 6. DDL
+
+### 6.1 `ALTER TABLE … ADD COLUMN … GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]`
+
+The table is rewritten ([alter.md §3.1](alter.md)). For a stored column each existing row's new
+value is the expression evaluated over that row, coerced by §3.1 step 2; a virtual column's slot is
+NULL. The expression may reference any column of the table as it stands after the statement's
+earlier actions, **including a column an earlier `ADD COLUMN` of the same statement added** — that
+column's value in the row is its captured default (or NULL), as the rewrite builds the row left to
+right. Then the ordinary `ADD COLUMN` validation runs (`NOT NULL`, `CHECK`, `UNIQUE`, `PRIMARY KEY`),
+a virtual `NOT NULL` or `CHECK` evaluating the expression per row (§4).
+
+### 6.2 `ALTER COLUMN … DROP EXPRESSION [IF EXISTS]`
+
+On a stored column, turns it into an ordinary column that keeps its stored values. Catalog-only. On
+a virtual column it is `0A000` `ALTER TABLE / DROP EXPRESSION is not supported for virtual generated
+columns`, detail `Column "b" of relation "t" is a virtual generated column.`, with or without `IF
+EXISTS`. On a column that is not generated it is `55000` `column "c" of relation "t" is not a
+generated column`, or with `IF EXISTS` a notice and no change.
+
+### 6.3 `ALTER COLUMN … SET EXPRESSION AS (expr)`
+
+Replaces the generation expression, keeping the column's kind.
+
+1. A column that is not generated is `55000` `column "c" of relation "t" is not a generated column`.
+2. A **virtual** column of a table that has any `CHECK` constraint is `0A000` `ALTER TABLE / SET
+   EXPRESSION is not supported for virtual generated columns in tables with check constraints`,
+   detail `Column "b" of relation "t" is a virtual generated column.` (PostgreSQL's rule: the checks
+   would need re-verifying.)
+3. The new expression is admitted by §2.3, as for the column at `CREATE TABLE`.
+4. A **stored** column rewrites the table: each row's value is the new expression over the row
+   (§3.1 step 2). Every index, key, and constraint that reads the column is rebuilt and re-validated
+   with the statement's other end-state validation ([alter.md §4](alter.md)), so a `UNIQUE` the new
+   values break is `23505` and a `CHECK` is `23514`. A **virtual** column changes only the catalog;
+   if it is `NOT NULL`, every row is checked (§4.1).
+
+The statement's later actions see the new expression. A stored column's statistics become stale
+([statistics.md](statistics.md)) through the rewrite, as for any rewrite.
+
+### 6.4 `ALTER COLUMN … TYPE` on a generated column
+
+- With `USING` it is `42611` `cannot specify USING when altering type of generated column`, detail
+  `Column "b" is a generated column.`, as in PostgreSQL.
+- A virtual column's new type must pass §2.1.
+- The generation expression must coerce to the new type by the assignment rule, else `42804`
+  `generation expression for column "b" cannot be cast automatically to type T`.
+- A **stored** column converts its stored values like any column ([alter.md §3.3](alter.md)): each
+  stored value is cast to the new type. Its values are not recomputed, as in PostgreSQL: a
+  `numeric(4,1)` value `0.3` altered to `numeric(6,3)` stays `0.300` until an `UPDATE` recomputes it.
+- A **virtual** column keeps a NULL slot (the table is rewritten, since a slot's encoding follows
+  its type) and a read evaluates the expression under the new type. The statement's end-state
+  validation (`NOT NULL`, `CHECK`) reads it under the new type.
+
+The persisted expression text is unchanged: the expression is coerced to whatever the column's type
+is when it is computed or expanded.
+
+### 6.5 Other `ALTER COLUMN` forms on a generated column
 
 | Form | Result |
 |---|---|
 | `SET DEFAULT` | `42601` `column "b" of relation "t" is a generated column`, hint `Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.` |
-| `DROP DEFAULT` | `42601`, same message, hint `Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.` |
-| `SET EXPRESSION AS (expr)` | `0A000` this slice (a follow-on, §10) |
-| `TYPE …` | `0A000` this slice (a follow-on, §10). With `USING` it is `42611` `cannot specify USING when altering type of generated column`, as in PostgreSQL |
+| `DROP DEFAULT` | `42601`, same message; on a stored column with hint `Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.`, on a virtual column with no hint |
 | `ADD GENERATED … AS IDENTITY` | the ordinary identity rules apply. A generated column has no default, so the identity's own gates decide |
-| `SET NOT NULL` / `DROP NOT NULL` | allowed, as for any column |
+| `SET NOT NULL` / `DROP NOT NULL` | allowed, as for any column (a virtual one checks its rows, §4.1) |
 
-### 4.4 Columns a generated column references
+### 6.6 Columns a generated column references
 
 - **`RENAME COLUMN`** rewrites the stored generation text, as for every stored expression
   ([alter.md §2.2](alter.md)).
@@ -198,81 +412,124 @@ or with `IF EXISTS` a notice and no change.
   too (PostgreSQL also prints the notice `drop cascades to column b of table t`; jed has no
   notice channel for DDL).
 
-## 5. Introspection
+## 7. Introspection and dump
 
-`jed_columns` ([introspection.md §5](introspection.md)) gains a trailing column:
+`jed_columns` ([introspection.md §5](introspection.md)) carries two trailing columns:
 
 ```
 generation_expression text   -- the generation expression's canonical text for a generated
                              --   column, else NULL
+generation_kind       text   -- 'STORED' / 'VIRTUAL' for a generated column, else NULL
 ```
 
-The name and meaning follow PostgreSQL's `information_schema.columns.generation_expression`. The
-text is the stored canonical token text (the same rendering a `CHECK` persists), so it is
-`a * 2`, not PostgreSQL's deparsed `(a * 2)`. A generated column's `column_default` is NULL, as in
-PostgreSQL.
+`generation_expression` follows PostgreSQL's `information_schema.columns.generation_expression`.
+The text is the stored canonical token text (the same rendering a `CHECK` persists), so it is
+`a * 2`, not PostgreSQL's deparsed `(a * 2)`. `generation_kind` is jed's spelling of PostgreSQL's
+`pg_attribute.attgenerated` (`s` / `v`). A generated column's `column_default` is NULL, as in
+PostgreSQL. A view column is never generated: both are NULL.
 
-The CLI dump ([cli.md §3](cli.md)) writes `GENERATED ALWAYS AS (<text>) STORED` for a generated
-column.
+The CLI dump ([cli.md §3](cli.md)) writes `GENERATED ALWAYS AS (<text>) STORED` or `… VIRTUAL`, and
+leaves both kinds out of its `INSERT`s.
 
-## 6. Persistence (`format_version` 55)
+## 8. Statistics
+
+`ANALYZE` collects no statistics for a virtual column, as PostgreSQL's `ANALYZE` skips one: it has
+no row in `jed_statistics` ([statistics.md §8](statistics.md)), and the planner never asks for one
+because every reference is an expression (§5.1).
+
+## 9. Persistence (`format_version` 55, 62)
 
 The per-column catalog entry's `flags` byte ([../fileformat/format.md](../fileformat/format.md))
-gains **bit 7 `is_generated`**. A generated column sets bit 7 and bit 3 (`default_is_expr`), and
-the entry's expression-text slot (`default_expr_len` + `default_expr`) holds the generation
-expression's canonical text. A generated column never sets bit 2 (`has_default`) or bit 4
-(`is_identity`). Bit 7 with bit 3 clear, or with bit 2 or bit 4 set, is `XX001`.
+has **bit 7 `is_generated`** (v55) and **bit 0 `generated_virtual`** (v62). A generated column sets
+bit 7 and bit 3 (`default_is_expr`), and the entry's expression-text slot (`default_expr_len` +
+`default_expr`) holds the generation expression's canonical text. A virtual one also sets bit 0. A
+generated column never sets bit 2 (`has_default`) or bit 4 (`is_identity`). Bit 7 with bit 3
+clear, or with bit 2 or bit 4 set, and bit 0 without bit 7, are `XX001`. Bit 0 is valid on a scalar,
+array, or range column entry; a composite, enum, or domain column entry with bit 0 set is `XX001`
+(§2.1 forbids the combination).
+
+A virtual column's slot in every row is NULL: the row codec, keys, and pages are unchanged. The
+integrity check ([integrity-check.md](integrity-check.md) §3.4) skips a virtual column in its column
+pass (its slot is never read, so neither its NULL nor a stray value is a finding), and a `CHECK` it
+re-checks reads a virtual column as its expression.
 
 In memory a generated column has **no default**: the expression lives in its own field, so no
 default-applying path can mistake it for one.
 
 The text re-parses at load. Text this binary's parser rejects is kept unparsed and byte-for-byte,
-and any statement that would compute the column fails with `XX003` (`INSERT`, and an `UPDATE` that
-recomputes it), as for an unparsable expression default
-([unparsable-definitions.md](unparsable-definitions.md) §3.3).
+and any statement that would compute or expand the column fails with `XX003` (`INSERT`, an `UPDATE`
+that recomputes a stored column, any reference to a virtual column), as for an unparsable expression
+default ([unparsable-definitions.md](unparsable-definitions.md) §3.3).
 
-Version 55 changes no other bytes. Older readers treated bit 7 as reserved and trusted the other
-bits, so they would read a generated column as an expression default. The version bump makes them
-refuse the file instead.
+Version 55 changed no other bytes; older readers had treated bit 7 as reserved and would have read
+a generated column as an expression default. Version 62 changes no other bytes either: bit 0 was
+reserved, written 0 since v5, and a v61 reader would read a virtual column as a stored one whose
+slots are NULL. Both bumps make an older reader refuse the file instead.
 
-## 7. Determinism
+## 10. Determinism
 
-A generation expression is immutable (§2), so its value is a pure function of the row's other
+A generation expression is immutable (§2.3), so its value is a pure function of the row's other
 values. Evaluation order is fixed (column order), the recompute set is a function of the statement
-text, and cost is metered per evaluation. Nothing here depends on iteration order, the clock, or
-the entropy seam (CLAUDE.md §8).
+text, a virtual column's expansion is a function of the catalog and the statement text, and cost is
+metered per evaluation. Nothing here depends on iteration order, the clock, or the entropy seam
+(CLAUDE.md §8).
 
-## 8. Tests
+## 11. Tests
 
-The contract is the corpus: `spec/conformance/suites/ddl/generated_column.test` (surface, admission
-errors, `ALTER TABLE`) and `spec/conformance/suites/dml/generated_column.test`
-(writes, recompute rule, `ON CONFLICT`, `MERGE`, views, FK actions, cost). Both are
-oracle-checked. `ddl/generated_column_jed.test` holds the §9 divergences and
-`introspection/jed_columns_generated.test` the `jed_columns` column. The file-format golden
-`generated_table.jed` pins the v55 bytes, and the forged `malformed_generated_flags.jed`
-(`storage/malformed_generated_flags.test`) pins the `XX001` for a forbidden flag combination.
+The contract is the corpus. Oracle-checked: `spec/conformance/suites/ddl/generated_column.test`
+(stored surface, admission errors, `ALTER TABLE`), `ddl/generated_column_virtual.test` (virtual
+admission, the §2.2 rules, `NOT NULL` / `CHECK` validation, `DROP EXPRESSION`),
+`ddl/generated_column_alter.test` (`SET EXPRESSION`, `ALTER TYPE`, a same-statement `ADD COLUMN`, both
+kinds), `dml/generated_column.test` (stored writes, recompute rule, `ON CONFLICT`, `MERGE`, views, FK
+actions, cost), and `dml/generated_column_virtual.test` (virtual reads and writes: typmod coercion,
+laziness and conjunct order, `NOT NULL` / `CHECK`, `RETURNING` with `old` / `new`, `ON CONFLICT`,
+`MERGE`, outer joins, grouping, views, `CREATE TABLE … AS`). Cross-core only:
+`ddl/generated_column_jed.test` (the §12 divergences), `expr/generated_column_virtual_cost.test` (the
+§3.5 / §5.5 cost pins), `query/generated_column_virtual_index.test` (the expression-index match, by
+`EXPLAIN`), and `introspection/jed_columns_generated.test` (`jed_columns`). The file-format goldens
+`generated_table.jed` (v55) and `generated_virtual_table.jed` (v62) pin the bytes, and the forged
+`malformed_generated_flags.jed` and `malformed_virtual_flags.jed` (`storage/malformed_*_flags.test`,
+run by every core) pin the `XX001` for forbidden flag combinations. The NoREC scenario
+`virtual_column` ([conformance.md §8](conformance.md)) checks the expansion against the written-out
+expression, and the simulation's `generated` knob (`ddl-churn`) carries both kinds through faults.
 
-## 9. Divergences from PostgreSQL
+## 12. Divergences from PostgreSQL
 
-- **No `VIRTUAL`, and the bare form is rejected** (`0A000`, §1). PostgreSQL 18 makes the bare form
-  virtual.
-- **`generation_expression` text** is jed's canonical token text, not PostgreSQL's deparse (§5).
+- **`generation_expression` text** is jed's canonical token text, not PostgreSQL's deparse (§7).
   jed's `jed_columns` has no PostgreSQL counterpart to oracle-check.
 - **Admission micro-order.** As for `CHECK`, the structural rejections run in one pre-walk before
   name resolution, so an expression with two different errors may report a different (equally
   valid) one than PostgreSQL.
-- **Host functions and timezone-dependent expressions** are `0A000` (§2) where PostgreSQL admits
-  any immutable function.
-- **`SET EXPRESSION`, `ALTER COLUMN … TYPE` on a generated column**, and a generated `ADD COLUMN`
-  referencing a column added by the same statement are `0A000` (§4).
+- **Host functions and timezone-dependent expressions** in a stored column are `0A000` (§2.3) where
+  PostgreSQL admits any immutable function. (In a virtual column PostgreSQL rejects user-defined
+  functions too; jed's message there is PostgreSQL's.) A timezone-dependent expression is `0A000` in
+  a virtual column too.
+- **A virtual column on a NULL-extendable relation with no `NOT NULL` column** and an expression
+  that is not null-propagating is `0A000` (§5.3). PostgreSQL evaluates the expression below the
+  join.
+- **A `USING` / `NATURAL` join on a virtual column** is `0A000` (`a USING or NATURAL join on virtual
+  generated column "b" is not supported yet`): the join's merged-column machinery binds stored
+  slots. Join on the expression with `ON` instead.
+- **`SET EXPRESSION` on a stored column a foreign key references** is `0A000`: the children would
+  need re-checking against the new values (PostgreSQL re-adds the foreign key, raising `23503` on an
+  orphan).
+- **A correlated reference to a virtual column of a grouped outer query** applies the grouping rule
+  to its expansion's columns, not to the column: `SELECT (SELECT g.b) FROM g GROUP BY g.b` is `42803`
+  and `… GROUP BY a` (with `b` over `a`) is accepted, the reverse of PostgreSQL in both. (A
+  reference at the grouped query's own level follows §5.4 exactly.)
+- **`ALTER COLUMN … TYPE` of a virtual column** never checks rows beyond the end-state `NOT NULL`
+  and `CHECK` validation. PostgreSQL's outcome depends on whether its own rewrite runs (it raises a
+  coercion error for `i32` → `i16` over an out-of-range row, but not for `text` → `varchar(2)`).
+- **`ALTER COLUMN … TYPE` of a stored column** casts the stored values by jed's explicit cast
+  matrix, as every jed `ALTER TYPE` does ([alter.md §3.3](alter.md)); PostgreSQL converts by
+  assignment.
 
-## 10. Follow-ons
+## 13. Follow-ons
 
-- `VIRTUAL` generated columns.
-- `ALTER COLUMN … SET EXPRESSION AS (expr)` (a table rewrite) and `ALTER COLUMN … TYPE` on a
-  generated column (recompute under the new type).
 - Host functions in a generation expression, under the index rule, with a persisted dependency
   list on the column ([extensibility.md §8.1](extensibility.md)).
 - Timezone-dependent generation expressions, with a persisted timezone dependency list
   ([index-dependencies.md](index-dependencies.md)).
-- A generated `ADD COLUMN` that references a column added earlier in the same statement.
+- Carrying a virtual column's value through an outer join, to lift the §5.3 narrowing.
+- A `USING` / `NATURAL` join on a virtual column, `SET EXPRESSION` on a column a foreign key
+  references, and a correlated reference to a virtual column a grouped outer query groups by (§12).

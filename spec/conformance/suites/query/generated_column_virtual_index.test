@@ -1,0 +1,62 @@
+# A virtual generated column is its expression to the planner (spec/design/generated-columns.md §5.1,
+# planner.md §1): a predicate on it is matched against an expression index on the same expression,
+# exactly as the written-out expression is, and a coerced expansion (a typmod) is not. jed's EXPLAIN,
+# so cross-core-checked, not PostgreSQL-oracle-checked.
+# requires: ddl.generated_column_virtual, ddl.create_table, ddl.index_expr, dml.insert, dml.insert_select, query.select, query.explain, query.set_returning, query.where_eq, types.i32, types.decimal
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32 GENERATED ALWAYS AS (a * 2), d decimal(6,1) GENERATED ALWAYS AS (a * 2))
+
+statement ok
+INSERT INTO t (id, a) SELECT g, g FROM generate_series(1, 200) AS s(g)
+
+statement ok
+CREATE INDEX t_a2 ON t ((a * 2))
+
+query I nosort
+SELECT id FROM t WHERE b = 10
+----
+5
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE b = 10
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan t
+Index bound: using t_a2; touched=2
+1
+35
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE a * 2 = 10
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan t
+Index bound: using t_a2; touched=2
+1
+35
+
+# the decimal(6,1) column's expansion carries the assignment coercion, which the index lacks
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE d = 10
+----
+0
+Filter
+conjuncts=1
+1
+802
+1
+Scan t
+Full scan; touched=2
+200
+201

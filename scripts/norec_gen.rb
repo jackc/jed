@@ -1093,6 +1093,70 @@ def gen_index_expr(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: virtual generated columns (expansion vs the written-out expression) ---------------
+# A reference to a virtual generated column resolves to its expression over the same row
+# (spec/design/generated-columns.md §5): an expression index on `(v * 3)` serves `WHERE b = K`, a
+# filter on `c` is pushed and ordered as its expansion, a LEFT JOIN's NULL-extended side reads NULL
+# (a null-propagating `b`, a `c` guarded by the NOT NULL id), and GROUP BY b groups by the
+# expansion. Each is paired with the written-out expression defeated by `+ 0` (no index match) and an
+# explicit NULL-extension CASE; both MUST return the rows computed by construction.
+VIRTUAL_REQ = (INDEX_EXPR_REQ + %w[ddl.generated_column_virtual query.join_left query.group_by
+                                   expr.coalesce]).uniq.freeze
+
+def gen_virtual_column(seed)
+  rng = Random.new(seed)
+  ids = (1..30).to_a.sample(12, random: rng).sort
+  rows = ids.map { |id| [id, rng.rand(0..9).zero? ? nil : rng.rand(0..5), rng.rand(-20..20)] }
+  b_of = ->(v) { v.nil? ? nil : v * 3 }
+  c_of = ->(v, w) { (v.nil? ? 7 : v) + w }
+  s = ->(x) { x.nil? ? "NULL" : x.to_s }
+
+  out = header(seed, VIRTUAL_REQ, "virtual generated columns (expansion vs written-out expression)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32, " \
+            "b i32 GENERATED ALWAYS AS (v * 3), c i32 GENERATED ALWAYS AS (coalesce(v, 7) + w) VIRTUAL)")
+  stmt(out, "INSERT INTO t (id, v, w) VALUES " \
+            "#{rows.map { |id, v, w| "(#{id}, #{s.call(v)}, #{w})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_v3 ON t ((v * 3))")
+
+  k = b_of.call(rows.map { |_, v, _| v }.compact.sample(random: rng) || 0)
+  hit = rows.select { |_, v, _| b_of.call(v) == k }.map { |id, _, _| id.to_s }
+  out << "# b = #{k}: the expansion matches the expression index"
+  q(out, "I", "SELECT id FROM t WHERE b = #{k} ORDER BY id", hit)
+  out << "# the written-out expression, defeated by + 0 (full scan) — MUST match"
+  q(out, "I", "SELECT id FROM t WHERE (v * 3) + 0 = #{k} ORDER BY id", hit)
+
+  m = rng.rand(-10..10)
+  over = rows.select { |_, v, w| c_of.call(v, w) > m }
+             .flat_map { |id, v, w| [id.to_s, c_of.call(v, w).to_s] }
+  out << "# c > #{m}: a filter over a non-null-propagating expansion"
+  q(out, "II", "SELECT id, c FROM t WHERE c > #{m} ORDER BY id", over)
+  out << "# the written-out expression — MUST match"
+  q(out, "II", "SELECT id, coalesce(v, 7) + w FROM t WHERE (coalesce(v, 7) + w) + 0 > #{m} ORDER BY id", over)
+
+  keys = ((ids.sample(3, random: rng)) + [0, 31]).uniq.sort
+  stmt(out, "CREATE TABLE o (k i32 PRIMARY KEY)")
+  stmt(out, "INSERT INTO o VALUES #{keys.map { |x| "(#{x})" }.join(', ')}")
+  joined = keys.flat_map do |x|
+    r = rows.find { |id, _, _| id == x }
+    r ? [x.to_s, s.call(b_of.call(r[1])), c_of.call(r[1], r[2]).to_s] : [x.to_s, "NULL", "NULL"]
+  end
+  out << "# LEFT JOIN: the NULL-extended side reads NULL for both virtual columns"
+  q(out, "III", "SELECT o.k, t.b, t.c FROM o LEFT JOIN t ON t.id = o.k ORDER BY o.k", joined)
+  out << "# the written-out expressions with an explicit NULL-extension test — MUST match"
+  q(out, "III", "SELECT o.k, t.v * 3, CASE WHEN t.id IS NULL THEN NULL ELSE coalesce(t.v, 7) + t.w END " \
+                "FROM o LEFT JOIN t ON t.id = o.k ORDER BY o.k", joined)
+
+  groups = rows.group_by { |_, v, _| b_of.call(v) }
+  order = groups.keys.compact.sort + (groups.key?(nil) ? [nil] : [])
+  grouped = order.flat_map { |g| [s.call(g), groups[g].size.to_s] }
+  out << "# GROUP BY the virtual column groups by its expansion"
+  q(out, "II", "SELECT b, count(*) FROM t GROUP BY b ORDER BY b", grouped)
+  out << "# grouping by the written-out expression — MUST match"
+  q(out, "II", "SELECT v * 3, count(*) FROM t GROUP BY v * 3 ORDER BY 1", grouped)
+
+  out.join("\n") + "\n"
+end
+
 def gen_index(seed)
   rng = Random.new(seed)
   ids = (1..40).to_a.sample(12, random: rng).sort
@@ -5970,6 +6034,7 @@ SCENARIOS = {
   "safe_conjunct_pushdown" => method(:gen_safe_conjunct_pushdown),
   "view" => method(:gen_view),
   "view_write" => method(:gen_view_write),
+  "virtual_column" => method(:gen_virtual_column),
 }.freeze
 
 # Run one core's harness once; return {basename => "PASS"/"FAIL"/"SKIP"} and the detail line per

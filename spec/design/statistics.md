@@ -497,6 +497,9 @@ CRC). No new page type, meta root, value codec, table B+tree, or planning-time l
 
 ## 8. Introspection
 
+A virtual generated column is never analyzed — `ANALYZE` skips it, named or not, as PostgreSQL's does
+— so it has no row here ([generated-columns.md §8](generated-columns.md)).
+
 The read-only computed relation follows [introspection.md](introspection.md)'s ordinary model:
 
 ```text

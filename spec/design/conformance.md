@@ -656,7 +656,11 @@ only yesterday's optimizations is false confidence (CLAUDE.md §10 "no silent ca
   under a column alias list must return the same rows; **view_write** — UPDATE, DELETE, and INSERT
   through an updatable view and through a view over it, beside the same writes on an identically
   seeded table with the views' conditions and read-only columns inlined ([views.md §15](views.md)):
-  the same `RETURNING` rows and the same final contents; **varwidth_span** — the columnar lanes'
+  the same `RETURNING` rows and the same final contents; **virtual_column** — references to virtual
+  generated columns against their written-out expressions ([generated-columns.md §5](generated-columns.md)):
+  an expression-index match on the expansion vs `(expr) + 0`, a filter over a non-null-propagating
+  expansion, a LEFT JOIN's NULL-extended side (vs an explicit NULL-extension `CASE`), and `GROUP BY` of
+  the column vs of its expression; **varwidth_span** — the columnar lanes'
   stored-byte atoms ([packed-leaf.md §11 Track A4](packed-leaf.md)): text/bytea `=`/`<>`, `IS [NOT]
   NULL`, array `@>`/`<@`/`&&` against a constant, and `COUNT(col)`, against wrapped spellings the span
   compiler leaves to the evaluator (`s || ''`, `COALESCE(tags, NULL)`, `NOT (…)`, `count(s || '')`),

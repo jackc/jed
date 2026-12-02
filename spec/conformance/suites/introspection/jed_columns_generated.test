@@ -1,8 +1,8 @@
-# jed_columns.generation_expression (spec/design/generated-columns.md §5): a stored generated
-# column's canonical expression text, NULL for every other column; a generated column's
-# column_default is NULL. RENAME COLUMN rewrites the text, DROP EXPRESSION clears it. jed-specific,
-# so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
-# requires: introspect.columns, ddl.generated_column, ddl.alter_table, ddl.create_table, query.select, query.where_eq, query.order_by, types.i32, types.text
+# jed_columns.generation_expression and generation_kind (spec/design/generated-columns.md §7): a
+# generated column's canonical expression text and STORED / VIRTUAL, NULL for every other column; a
+# generated column's column_default is NULL. RENAME COLUMN rewrites the text, DROP EXPRESSION clears
+# it, SET EXPRESSION replaces it. jed-specific, so CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
+# requires: introspect.columns, ddl.generated_column, ddl.generated_column_virtual, ddl.alter_table, ddl.create_table, ddl.view, query.select, query.where_eq, query.order_by, types.i32, types.text
 
 statement ok
 CREATE TABLE g (a i32 DEFAULT 1, b i32 GENERATED ALWAYS AS (a * 2) STORED, "S" text, u text GENERATED ALWAYS AS (upper("S") || 'x') STORED)
@@ -43,3 +43,52 @@ SELECT name, generation_expression FROM jed_columns WHERE table_name = 'g' AND g
 ----
 b
 "Z" * 2
+
+# generation_kind (§7): STORED / VIRTUAL for a generated column, NULL otherwise; SET EXPRESSION
+# replaces the text and keeps the kind
+statement ok
+CREATE TABLE k (a i32, s i32 GENERATED ALWAYS AS (a + 1) STORED, v i32 GENERATED ALWAYS AS (a + 2) VIRTUAL, w i32 GENERATED ALWAYS AS (a + 3))
+
+query TTT nosort
+SELECT name, generation_expression, generation_kind FROM jed_columns WHERE table_name = 'k' ORDER BY ordinal
+----
+a
+NULL
+NULL
+s
+a + 1
+STORED
+v
+a + 2
+VIRTUAL
+w
+a + 3
+VIRTUAL
+
+statement ok
+ALTER TABLE k ALTER COLUMN v SET EXPRESSION AS (a * 10), ALTER COLUMN s SET EXPRESSION AS (a * 20)
+
+query TTT nosort
+SELECT name, generation_expression, generation_kind FROM jed_columns WHERE table_name = 'k' AND generation_kind IS NOT NULL ORDER BY ordinal
+----
+s
+a * 20
+STORED
+v
+a * 10
+VIRTUAL
+w
+a + 3
+VIRTUAL
+
+# a view column is never generated
+statement ok
+CREATE VIEW kv AS SELECT a, v FROM k
+
+query TT nosort
+SELECT name, generation_kind FROM jed_columns WHERE table_name = 'kv' ORDER BY ordinal
+----
+a
+NULL
+v
+NULL

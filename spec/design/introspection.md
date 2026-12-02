@@ -240,7 +240,9 @@ jed_columns(
                                  --   NULL if not a member
   column_default text,           -- the column's DEFAULT as canonical SQL text (below);
                                  --   NULL when it has none (or `DEFAULT NULL`)
-  identity_generation text       -- 'ALWAYS' / 'BY DEFAULT' for an identity column, else NULL
+  identity_generation text,      -- 'ALWAYS' / 'BY DEFAULT' for an identity column, else NULL
+  generation_expression text,    -- a generated column's canonical expression text, else NULL
+  generation_kind text           -- 'STORED' / 'VIRTUAL' for a generated column, else NULL
 )
 ```
 
@@ -290,6 +292,12 @@ only place the persisted ALWAYS / BY DEFAULT bit is visible without trying an IN
 PostgreSQL's `column_default`, which is NULL for an identity column, jed's keeps showing the
 `nextval` default the identity desugars to (above). From the flag bits; no storage change. Pinned in
 `suites/introspection/jed_columns_identity.test`.
+
+**`generation_expression`** and **`generation_kind`** (added with generated columns) are a generated
+column's persisted expression text and its kind — [generated-columns.md §7](generated-columns.md).
+Both are NULL for every other column and for view columns. From the catalog; no storage change beyond
+the flag bits generated-columns.md §9 already defines. Pinned in
+`suites/introspection/jed_columns_generated.test`.
 
 **View columns** (added after I1). `jed_columns` also lists one row per output column of every view of
 the **main** database (and, read as `temp.jed_columns`, of the session's temporary views — views.md

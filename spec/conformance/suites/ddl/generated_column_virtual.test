@@ -1,0 +1,259 @@
+# Virtual generated columns — the DDL surface (spec/design/generated-columns.md §1, §2, §4, §6): the
+# bare form is VIRTUAL; a virtual column may not have a domain or a user-defined type, use a
+# user-defined type in its expression, or be keyed, indexed, or used by a foreign key or an EXCLUDE
+# constraint; ALTER TABLE validates its NOT NULL and CHECKs by evaluating it, refuses DROP
+# EXPRESSION, and keeps PostgreSQL's SET/DROP DEFAULT messages. PostgreSQL-oracle-checked.
+# requires: ddl.generated_column_virtual, ddl.create_table, ddl.alter_table, ddl.check, ddl.not_null, ddl.primary_key, ddl.unique, ddl.foreign_key, ddl.secondary_index, ddl.index_expr, ddl.index_partial, ddl.exclusion_constraint, ddl.exclusion_btree, ddl.exclusion_partial, types.composite, types.enum, types.domain, ddl.drop_table, dml.insert, dml.insert_column_list, dml.delete, query.select, query.order_by, maintenance.analyze, cast.explicit, types.i32, types.i64, types.text, types.timestamptz, types.array, types.range
+
+# --- the bare form and VIRTUAL are the same --------------------------------------------------------
+
+statement ok
+CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1), c int GENERATED ALWAYS AS (a + 2) VIRTUAL, s int GENERATED ALWAYS AS (a + 3) STORED)
+
+statement ok
+INSERT INTO t (a) VALUES (1)
+
+query IIII nosort
+SELECT a, b, c, s FROM t
+----
+1
+2
+3
+4
+
+# containers of built-in types are allowed
+statement ok
+CREATE TABLE ok_types (a int, arr int[] GENERATED ALWAYS AS (ARRAY[a, a]), r int4range GENERATED ALWAYS AS (int4range(a, a + 1)), x text GENERATED ALWAYS AS (a::text || 'x'))
+
+statement ok
+INSERT INTO ok_types (a) VALUES (4)
+
+query TTT nosort
+SELECT arr, r, x FROM ok_types
+----
+{4,4}
+[4,5)
+4x
+
+# --- the column's type: no domain, no user-defined type ---------------------------------------------
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'happy')
+
+statement ok
+CREATE TYPE pair AS (x int, y int)
+
+statement ok
+CREATE DOMAIN posint AS int CHECK (VALUE > 0)
+
+statement error 0A000
+CREATE TABLE e (a int, b posint GENERATED ALWAYS AS (a) VIRTUAL)
+
+statement error 0A000
+CREATE TABLE e (a mood, b mood GENERATED ALWAYS AS (a))
+
+statement error 0A000
+CREATE TABLE e (a mood, b mood[] GENERATED ALWAYS AS (ARRAY[a]))
+
+statement error 0A000
+CREATE TABLE e (a int, b pair GENERATED ALWAYS AS (ROW(a, a)::pair))
+
+# each is fine as a stored column
+statement ok
+CREATE TABLE st (a int, b posint GENERATED ALWAYS AS (a) STORED, m mood, n mood GENERATED ALWAYS AS (m) STORED)
+
+# --- the expression: no user-defined type ----------------------------------------------------------
+
+# a column of a user-defined type
+statement error 0A000
+CREATE TABLE e (a mood, b boolean GENERATED ALWAYS AS (a = 'sad'))
+
+# a cast to one (text to an enum is not immutable, which is reported first)
+statement error 42P17
+CREATE TABLE e (a text, b boolean GENERATED ALWAYS AS (a::mood = 'sad'))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS ((a::posint) + 1))
+
+# the stored form admits both
+statement ok
+CREATE TABLE st2 (a mood, b boolean GENERATED ALWAYS AS (a = 'sad') STORED)
+
+# the rules shared with stored columns
+statement error 42P17
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), c int GENERATED ALWAYS AS (b))
+
+statement error 42P17
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (b))
+
+statement error 42P17
+CREATE TABLE e (a int, b timestamptz GENERATED ALWAYS AS (now()))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS ((SELECT 1)))
+
+statement error 42804
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS ('x'::text))
+
+# --- no key, index, foreign key, or EXCLUDE reads a virtual column ---------------------------------
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) PRIMARY KEY)
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), PRIMARY KEY (a, b))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) UNIQUE)
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), UNIQUE (b))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), EXCLUDE USING btree (b WITH =))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), EXCLUDE USING btree (a WITH =) WHERE (b > 0))
+
+statement ok
+CREATE TABLE parent (id int PRIMARY KEY)
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a) REFERENCES parent (id))
+
+statement error 0A000
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), FOREIGN KEY (b) REFERENCES parent (id))
+
+# the action rule comes first, as in PostgreSQL
+statement error 42601
+CREATE TABLE e (a int, b int GENERATED ALWAYS AS (a), FOREIGN KEY (b) REFERENCES parent (id) ON DELETE SET NULL)
+
+statement error 0A000
+CREATE INDEX ON t (b)
+
+statement error 0A000
+CREATE UNIQUE INDEX ON t (b)
+
+statement error 0A000
+CREATE INDEX ON t ((b + 1))
+
+statement error 0A000
+CREATE INDEX ON t (a) WHERE b > 0
+
+# an expression index over the stored columns is fine
+statement ok
+CREATE INDEX t_a_plus_1 ON t ((a + 1))
+
+statement error 0A000
+ALTER TABLE t ADD PRIMARY KEY (b)
+
+statement error 0A000
+ALTER TABLE t ADD UNIQUE (b)
+
+statement error 0A000
+ALTER TABLE t ADD CONSTRAINT x EXCLUDE USING btree (b WITH =)
+
+statement error 0A000
+ALTER TABLE t ADD FOREIGN KEY (b) REFERENCES parent (id)
+
+statement error 0A000
+ALTER TABLE t ADD COLUMN p int GENERATED ALWAYS AS (a) PRIMARY KEY
+
+# --- ALTER TABLE ----------------------------------------------------------------------------------
+
+statement error 0A000
+ALTER TABLE t ALTER COLUMN b DROP EXPRESSION
+
+statement error 0A000
+ALTER TABLE t ALTER COLUMN b DROP EXPRESSION IF EXISTS
+
+statement error 42601
+ALTER TABLE t ALTER COLUMN b SET DEFAULT 1
+
+statement error 42601
+ALTER TABLE t ALTER COLUMN b DROP DEFAULT
+
+# SET NOT NULL evaluates the expression over every row
+statement ok
+CREATE TABLE nn (a int, b int GENERATED ALWAYS AS (a * 2))
+
+statement ok
+INSERT INTO nn (a) VALUES (1), (NULL)
+
+statement error 23502
+ALTER TABLE nn ALTER COLUMN b SET NOT NULL
+
+statement ok
+DELETE FROM nn WHERE a IS NULL
+
+statement ok
+ALTER TABLE nn ALTER COLUMN b SET NOT NULL
+
+statement error 23502
+INSERT INTO nn (a) VALUES (NULL)
+
+statement ok
+ALTER TABLE nn ALTER COLUMN b DROP NOT NULL
+
+statement ok
+INSERT INTO nn (a) VALUES (NULL)
+
+# ADD CONSTRAINT … CHECK reads the expression
+statement error 23514
+ALTER TABLE nn ADD CONSTRAINT b_big CHECK (b > 5)
+
+statement ok
+ALTER TABLE nn ADD CONSTRAINT b_pos CHECK (b > 0)
+
+# ADD COLUMN validates a virtual NOT NULL and CHECK by evaluating it per row
+statement error 23502
+ALTER TABLE nn ADD COLUMN c int GENERATED ALWAYS AS (a - 1) NOT NULL
+
+statement error 23514
+ALTER TABLE nn ADD COLUMN c int GENERATED ALWAYS AS (a - 1) CHECK (c > 0)
+
+statement ok
+ALTER TABLE nn ADD COLUMN c int GENERATED ALWAYS AS (coalesce(a, 0) - 1)
+
+query III nosort
+SELECT a, b, c FROM nn ORDER BY a
+----
+1
+2
+0
+NULL
+NULL
+-1
+
+# a referenced column cannot be dropped or retyped, as for a stored column
+statement error 2BP01
+ALTER TABLE nn DROP COLUMN a
+
+statement error 0A000
+ALTER TABLE nn ALTER COLUMN a TYPE bigint
+
+statement ok
+ALTER TABLE nn RENAME COLUMN a TO aa
+
+query III nosort
+SELECT aa, b, c FROM nn WHERE aa = 1
+----
+1
+2
+0
+
+statement ok
+ALTER TABLE nn DROP COLUMN aa CASCADE
+
+query I nosort
+SELECT count(*) FROM nn
+----
+2
+
+# --- ANALYZE skips a virtual column ---------------------------------------------------------------
+
+statement ok
+ANALYZE t
+
+statement ok
+ANALYZE t (a, b)

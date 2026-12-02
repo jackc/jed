@@ -223,6 +223,15 @@ module StoredExpr
       ci = columns.index { |c| c[:name] == ast[1] } or raise Unsupported, "unknown column #{ast[1]}"
       c = columns[ci]
       raise Unsupported, "collated column" if c[:collation] && c[:collation] != "C"
+      # A virtual generated column reads as its expression over the row (generated-columns.md §5),
+      # known here only when no assignment coercion applies.
+      if c[:virtual]
+        t, v = value_of(parse(c[:generated]), columns, row)
+        raise Unsupported, "virtual column coercion" unless t == c[:type] && c[:precision].nil? &&
+                                                           c[:varchar_len].nil? && c[:temporal].nil?
+
+        return [t, v]
+      end
 
       [c[:type], row[ci]]
     when :neg
