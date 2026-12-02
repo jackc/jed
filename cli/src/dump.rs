@@ -1,7 +1,9 @@
 //! `.dump`-style SQL export (spec/design/cli.md §3): `--dump` writes a SQL script that
 //! recreates the database — schema (CREATE TABLE with PRIMARY KEY / NOT NULL / DEFAULT /
 //! CHECK), one INSERT per row, then CREATE INDEX statements (after the rows, so a replay
-//! builds each index once), then every view (spec/design/views.md §11) — wrapped in one
+//! builds each index once), then every view (spec/design/views.md §11) and materialized view
+//! (materialized-views.md §11) with its indexes, then a REFRESH of each populated materialized
+//! view — wrapped in one
 //! BEGIN/COMMIT so a file-backed replay commits durably once. Replaying the script into a fresh
 //! database yields the same logical state: dump → replay → dump is byte-identical.
 
@@ -16,13 +18,17 @@ use jed::tooling::{CheckOption, IdentityKind, Table};
 pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     writeln!(out, "BEGIN;")?;
     let names = db.table_names();
+    let views = db.views_in_dependency_order();
     for name in &names {
-        let (create, order_by, n_indexes, stored_cols) = {
+        // A materialized view's table half is dumped with the view (below), not as a table.
+        if views.iter().any(|v| v.materialized && &v.name == name) {
+            continue;
+        }
+        let (create, order_by, stored_cols) = {
             let table = db.table(name).expect("listed table exists");
             (
                 create_table_sql(table),
                 pk_order_by(table),
-                table.indexes.len(),
                 stored_column_list(table),
             )
         };
@@ -58,47 +64,9 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
         for stmt in identity {
             writeln!(out, "{stmt}")?;
         }
-        for i in 0..n_indexes {
-            let table = db.table(name).expect("listed table exists");
-            let idx = &table.indexes[i];
-            let unique = if idx.unique { "UNIQUE " } else { "" };
-            // A column key dumps its column name; an EXPRESSION key its canonical text, wrapped in
-            // parentheses so the emitted CREATE INDEX re-parses (a bare operator expression is a
-            // syntax error — indexes.md §1).
-            // Each key's non-default sort order follows it as PostgreSQL's pg_get_indexdef prints it
-            // (indexes.md §11): ` DESC`, plus ` NULLS LAST` on a DESC key or ` NULLS FIRST` on an
-            // ASC key when the placement is not the direction's default.
-            let cols: Vec<String> = idx
-                .keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| {
-                    let key = match k {
-                        jed::tooling::IndexKey::Column(c) => q(&table.columns[*c].name),
-                        jed::tooling::IndexKey::Expr(e) => format!("({})", e.expr_text),
-                    };
-                    let order = idx.key_order(i);
-                    match (order.desc, order.nulls_first) {
-                        (false, false) => key,
-                        (false, true) => format!("{key} NULLS FIRST"),
-                        (true, true) => format!("{key} DESC"),
-                        (true, false) => format!("{key} DESC NULLS LAST"),
-                    }
-                })
-                .collect();
-            // A PARTIAL index appends its WHERE predicate (canonical text, indexes.md §9) so a
-            // replay rebuilds the same partial index; a full index has none.
-            let where_clause = match &idx.predicate {
-                Some(p) => format!(" WHERE {}", p.expr_text),
-                None => String::new(),
-            };
-            writeln!(
-                out,
-                "CREATE {unique}INDEX {} ON {} ({}){where_clause};",
-                q(&idx.name),
-                q(&table.name),
-                cols.join(", ")
-            )?;
+        let table = db.table(name).expect("listed table exists");
+        for stmt in index_sql(table) {
+            writeln!(out, "{stmt}")?;
         }
     }
     // Views come after every table, its rows, and its indexes, in dependency order (a view after
@@ -106,8 +74,28 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
     // the recreated view keeps its column names even when the body's own names differ. A check
     // option follows the body (views.md §15.6); the other options precede it as a WITH list, and
     // each column default follows as an ALTER VIEW (§16).
-    for view in db.views_in_dependency_order() {
+    // A materialized view (materialized-views.md §11) is created WITH NO DATA in the same order,
+    // followed by its indexes; every populated one is then refreshed, in dependency order, after all
+    // views exist — pg_dump's shape. Its rows are not dumped: a replay recomputes them from the
+    // replayed tables, so a stale materialized view comes back current.
+    for view in &views {
         let cols: Vec<String> = view.columns.iter().map(|c| q(c)).collect();
+        if view.materialized {
+            writeln!(
+                out,
+                "CREATE MATERIALIZED VIEW {} ({}) AS {} WITH NO DATA;",
+                q(&view.name),
+                cols.join(", "),
+                view.definition
+            )?;
+            let table = db
+                .table(&view.name)
+                .expect("a materialized view has a table half");
+            for stmt in index_sql(table) {
+                writeln!(out, "{stmt}")?;
+            }
+            continue;
+        }
         let check = match view.check_option {
             None => "",
             Some(CheckOption::Local) => " WITH LOCAL CHECK OPTION",
@@ -144,7 +132,55 @@ pub fn dump(db: &mut jed::Session, out: &mut dyn Write) -> io::Result<()> {
             }
         }
     }
+    for view in views.iter().filter(|v| v.materialized && v.populated) {
+        writeln!(out, "REFRESH MATERIALIZED VIEW {};", q(&view.name))?;
+    }
     writeln!(out, "COMMIT;")
+}
+
+/// The CREATE INDEX statements for a table's secondary indexes, in catalog order. A column key dumps
+/// its column name; an EXPRESSION key its canonical text, wrapped in parentheses so the emitted
+/// CREATE INDEX re-parses (a bare operator expression is a syntax error — indexes.md §1). Each key's
+/// non-default sort order follows it as PostgreSQL's pg_get_indexdef prints it (indexes.md §11):
+/// ` DESC`, plus ` NULLS LAST` on a DESC key or ` NULLS FIRST` on an ASC key when the placement is
+/// not the direction's default. A PARTIAL index appends its WHERE predicate (canonical text,
+/// indexes.md §9) so a replay rebuilds the same partial index.
+fn index_sql(table: &Table) -> Vec<String> {
+    table
+        .indexes
+        .iter()
+        .map(|idx| {
+            let unique = if idx.unique { "UNIQUE " } else { "" };
+            let cols: Vec<String> = idx
+                .keys
+                .iter()
+                .enumerate()
+                .map(|(i, k)| {
+                    let key = match k {
+                        jed::tooling::IndexKey::Column(c) => q(&table.columns[*c].name),
+                        jed::tooling::IndexKey::Expr(e) => format!("({})", e.expr_text),
+                    };
+                    let order = idx.key_order(i);
+                    match (order.desc, order.nulls_first) {
+                        (false, false) => key,
+                        (false, true) => format!("{key} NULLS FIRST"),
+                        (true, true) => format!("{key} DESC"),
+                        (true, false) => format!("{key} DESC NULLS LAST"),
+                    }
+                })
+                .collect();
+            let where_clause = match &idx.predicate {
+                Some(p) => format!(" WHERE {}", p.expr_text),
+                None => String::new(),
+            };
+            format!(
+                "CREATE {unique}INDEX {} ON {} ({}){where_clause};",
+                q(&idx.name),
+                q(&table.name),
+                cols.join(", ")
+            )
+        })
+        .collect()
 }
 
 /// The CREATE TABLE statement for a catalog entry: columns with their canonical type text
@@ -419,6 +455,53 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.code(), "22001");
+    }
+
+    #[test]
+    fn materialized_views_round_trip() {
+        let mut db = jed::Database::create(jed::CreateOptions::default())
+            .expect("in-memory create is infallible")
+            .session(jed::SessionOptions::default());
+        for sql in [
+            "CREATE TABLE t (a i32 PRIMARY KEY, b text)",
+            "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+            "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 0",
+            "CREATE UNIQUE INDEX mv_a ON mv (a)",
+            "CREATE VIEW v AS SELECT a FROM mv",
+            "CREATE MATERIALIZED VIEW m2 (n) AS SELECT count(*) FROM v",
+            "CREATE MATERIALIZED VIEW mz AS SELECT b FROM t WITH NO DATA",
+        ] {
+            db.execute(sql, &[]).unwrap();
+        }
+        let first = dump_to_string(&mut db);
+        assert_eq!(
+            first,
+            "BEGIN;\n\
+             CREATE TABLE t (\n  a i32,\n  b text,\n  PRIMARY KEY (a)\n);\n\
+             INSERT INTO t VALUES (1, 'x');\n\
+             INSERT INTO t VALUES (2, 'y');\n\
+             CREATE MATERIALIZED VIEW mv (a, b) AS select a , b from t where a > 0 WITH NO DATA;\n\
+             CREATE UNIQUE INDEX mv_a ON mv (a);\n\
+             CREATE MATERIALIZED VIEW mz (b) AS select b from t WITH NO DATA;\n\
+             CREATE VIEW v (a) AS select a from mv;\n\
+             CREATE MATERIALIZED VIEW m2 (n) AS select count ( * ) from v WITH NO DATA;\n\
+             REFRESH MATERIALIZED VIEW mv;\n\
+             REFRESH MATERIALIZED VIEW m2;\n\
+             COMMIT;\n"
+        );
+        let mut replayed = jed::Database::create(jed::CreateOptions::default())
+            .expect("in-memory create is infallible")
+            .session(jed::SessionOptions::default());
+        for stmt in crate::splitter::split(&first).unwrap() {
+            replayed.execute(&stmt.sql, &[]).unwrap();
+        }
+        assert_eq!(dump_to_string(&mut replayed), first);
+        let rows: Vec<Vec<Value>> = replayed
+            .query("SELECT n FROM m2", &[])
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(rows, vec![vec![Value::Int(2)]]);
     }
 
     #[test]

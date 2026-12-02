@@ -235,7 +235,11 @@ and its table's `INSERT`s name the other columns (`INSERT INTO t (a, c) VALUES �
 recomputes a stored one ([generated-columns.md](generated-columns.md) §7). After every table, each view follows as `CREATE VIEW name
 (columns) AS definition;` — its stored canonical text, followed by ` WITH LOCAL CHECK OPTION` or ` WITH
 CASCADED CHECK OPTION` when it has a check option, in dependency order (a view after every view it
-reads; ties in name byte order — [views.md](views.md) §11). The script is wrapped in one
+reads; ties in name byte order — [views.md](views.md) §11). A materialized view is not dumped as a
+table: it takes its place among the views as `CREATE MATERIALIZED VIEW name (columns) AS definition
+WITH NO DATA;` followed by its indexes, and after every view each populated one is refreshed
+(`REFRESH MATERIALIZED VIEW name;`), so a replay recomputes its rows as `pg_dump`'s restore does
+([materialized-views.md](materialized-views.md) §10). The script is wrapped in one
 `BEGIN`/`COMMIT` so a
 file-backed replay commits durably once. Round-trip contract: dump → replay into a fresh
 database → dump is **byte-identical**. `--dump` requires a DBFILE, excludes `-c`/`-f`/
