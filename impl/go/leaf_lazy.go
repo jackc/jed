@@ -438,10 +438,14 @@ func (p *packedLeaf) regionSaving(c int) int {
 }
 
 // forRangeOf is the span and count of base-plus-offsets column fc's present values over a lazy
-// leaf's rows: dense slots for the rows still on the page, values for the others.
-func (n *pnode) forRangeOf(fc forCol) (r forRange, count int) {
+// leaf's rows: dense slots for the rows still on the page, values for the others. deep keeps the
+// kind 6 facts at pforDeep, for a column measured again because a removal used up its extremes.
+func (n *pnode) forRangeOf(fc forCol, deep bool) (r forRange, count int) {
 	reg := &n.lazyBase.dirs.regions[fc.col]
 	r = newRunsRange(fc.w)
+	if deep && r.pf != nil {
+		r.pf = newPforAccDeep()
+	}
 	for i, at := range n.lazy {
 		if at == gapPoison {
 			continue
@@ -563,7 +567,7 @@ func (n *pnode) newLazySizes(shape leafShape, pcap pageCap) *leafSizes {
 			sz.frozen++
 			continue
 		}
-		sz.fors[j], sz.forCnt[j] = n.forRangeOf(fc)
+		sz.fors[j], sz.forCnt[j] = n.forRangeOf(fc, false)
 	}
 	for j, c := range shape.itemCols {
 		if n.sameRows && !n.colDirty[c] {
@@ -598,7 +602,7 @@ func (n *pnode) lazySaving(pcap pageCap, shape leafShape) int {
 	if sz.stale {
 		for j, fc := range shape.forCols {
 			if sz.forStale[j] {
-				sz.fors[j], sz.forCnt[j] = n.forRangeOf(fc)
+				sz.fors[j], sz.forCnt[j] = n.forRangeOf(fc, true)
 				sz.forStale[j] = false
 			}
 		}
@@ -709,7 +713,7 @@ func (sz *leafSizes) replaceCols(n *pnode, i int, key []byte, val storedRow, sha
 // remeasure measures the columns replaceCols left for it, over the leaf's rows as they now are.
 func (sz *leafSizes) remeasure(n *pnode, shape leafShape, pcap pageCap) {
 	for _, j := range sz.redoFor {
-		sz.fors[j], sz.forCnt[j] = n.forRangeOf(shape.forCols[j])
+		sz.fors[j], sz.forCnt[j] = n.forRangeOf(shape.forCols[j], false)
 		sz.forStale[j] = false
 	}
 	for _, j := range sz.redoItem {

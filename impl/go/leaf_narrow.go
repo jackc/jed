@@ -957,6 +957,9 @@ func (sz *leafSizes) refresh(shape leafShape, rows []storedRow) {
 			continue
 		}
 		r := newRunsRange(fc.w)
+		if r.pf != nil {
+			r.pf = newPforAccDeep() // a removal used up the column's extremes (pforAcc)
+		}
 		for _, row := range rows {
 			if row == nil {
 				continue // PROTOTYPE (leaf_edit.go): an empty slot of a gap

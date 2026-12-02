@@ -1,7 +1,7 @@
 # Write costs on dense leaves
 
 **Status: #5 landed as format v54 (§8), one exception per column per leaf; #4 awaits a decision
-(§6), re-measured at v56 in §3.1.** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
+(§6), re-measured at v56 in §3.1; removals that keep the kind 6 facts landed in Go (§3.2).** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
 the follow-on is format v54, with regenerated goldens in all three cores and the Ruby reference
@@ -149,25 +149,65 @@ from 1.47× to 2.31×, and churn from 1.17× to 1.43×. The edit modes save abou
 before: on the cascade, short −24% and gap −40%. Gap is still 10% slower on inserts. Shifting is no
 longer the main cause.
 
-A CPU profile of the same workloads (the cascade and range-delete workloads of
-`TestLeafEditModes`, rolled back, on master in tail mode and on v51) shows where the rest went:
+Go CPU profiles, on master in tail mode, show where the rest went. The cascade was profiled with
+the benchmark's uniform windows (800 rolled-back deletes, one per window). A first profile used the
+fixed windows of `TestLeafEditModes` instead, whose first window deletes from the low end of every
+child leaf, and it overstated the cost of re-measuring a column (25% of the cascade).
 
-- **Cascade:** the shift in `editRemove` is 35% of the time, mostly `typedslicecopy`. Another 25% is
-  `rebalanceChild → underfull → payloadAtMost → contentSaving → lazySaving → forRangeOf`. After
-  every remove from a lazy leaf, `payloadAtMost` measures the whole leaf's content-dependent
-  savings again, including the v54 exception accumulator (`pforAcc.addSlow`, 13%). Its early exit,
-  which compares against the stale size facts' upper bound, requires `n.packed == nil`, so a lazy
-  leaf never takes it. In v51 `underfull` was the O(n) `totalWeight` sum: 9%.
-- **Range delete:** shifting is now small (`editRemove` 7%). `underfull`'s re-measure is 21%, merges
-  and leaf rebuilds (`mergeAt`, `buildLeaf`, `leafSizes.refresh`) are about 29%, and split-point
-  sizing is 8%.
+- **Cascade:** the shift in `editRemove` is 34% of the time, mostly `typedslicecopy`. The whole of
+  `underfull` is 8%, most of it the first measurement of each leaf the transaction copies
+  (`newLazySizes`). GC marking is 13%. Shifting remains the cascade's lever.
+- **Range delete:** shifting is small (`editRemove` 7%). Merges and leaf rebuilds (`mergeAt`,
+  `buildLeaf`) are 29% and split-point sizing 9%. `underfull` is 21% because of the column
+  re-measure fixed in §3.2: rows leave in key order, so nearly every removal takes a value from the
+  low end of the leaf's base-plus-offsets columns.
 
 **Revised reading of #4.** The shorter side remains the cheap, contained gain for the shifting
-share, and the gap is still not worth converting every site in three cores. The larger lever on
-deletes now is the per-remove re-measure in `underfull`: a cheap lower bound on a lazy leaf's
-encoded size, or size facts kept up to date under removal, would let most removes skip the
-rescan. Either must give `underfull` exactly the answer it gives today, because the merge decision
-sets the tree shape and the file's bytes. That fix has not been prototyped.
+share, and the gap is still not worth converting every site in three cores. Range deletes are bound
+by merging and rebuilding the denser leaves, which no change to the edit path removes.
+
+### 3.2 Removals that keep the kind 6 size facts (landed in Go, 2026-12-01)
+
+A dirty leaf's size facts (`leafSizes`) keep each base-plus-offsets column's kind 6 facts: its 17
+smallest and 17 largest present values (`pforAcc`). Before this change, removing one of those 34
+values, or any value while the column held at most 34, marked the column stale. The next
+`underfull` check then measured the column again over every row of the leaf. A delete running
+along an end of a column (a range delete in key order, or a cascade whose window starts at a leaf's
+end) therefore re-measured the whole leaf on nearly every removal.
+
+Now a removal is followed exactly whenever the facts stay complete enough:
+
+- `pforAcc.remove` takes the value out of the kept lists. The facts are exact while each end still
+  keeps at least `min(np, 17)` values, because a layout depends only on the 17 smallest and 17
+  largest (`pforAcc.view`). A list that holds every present value stays complete under removal, so a
+  small column never needs a new measurement. The kind 1 span is the lists' first and last value.
+- A column measured again after a removal used up an end keeps 64 values at each end instead of
+  17 (`newPforAccDeep`), so the next 47 removals at that end are followed exactly. Every other
+  measurement (bulk loads, splits, merges, a leaf's first measurement) keeps depth 17, so its cost is
+  unchanged.
+
+No layout, size, merge decision or file byte changes: the facts equal a fresh measurement after
+every removal (`TestPforAccRemoveMatchesFreshMeasurement`, and the `JED_LEAF_LAZY=check`
+cross-check over the Go suite and the corpus in both modes). The files that the four
+`TestLeafEditModes` workloads commit hash identically before and after.
+
+Seven alternated rounds against master `34794ccd8` (ms, median, spread in brackets; same method as
+§3.1):
+
+| benchmark | v51 | master | this change | with `JED_LEAF_EDIT=short` |
+|---|---|---|---|---|
+| `fk_cascade_delete_indexed` | 1.605 | 3.495 (1.13) | 3.402 (1.17), −3% | 2.587 (1.25) |
+| `insert_rollback` | 2.862 | 3.770 (1.33) | 3.769 (1.34), 0% | 3.806 (1.35) |
+| `delete_range_rollback` | 7.460 | 17.336 (1.16) | 15.280 (1.19), −12% | 14.006 (1.13) |
+| `delete_insert_churn` | 4.341 | 6.203 (1.22) | 5.917 (1.25), −5% | 5.667 (1.17) |
+
+In the range-delete profile, `underfull` falls from 21% to 5% and `leafSizes.refresh` from 18% to
+3%. With uniform windows the cascade's time is unchanged (2.89 s both ways over 800 deletes),
+because its removals rarely reach a column's end.
+
+Rust (`PforAcc::remove`, `LeafSizes::refresh`) and TypeScript (`PforAcc.remove`) have the same
+structure and the same rescan; they are not changed yet. The port stays inside the accumulator in
+each core. Rust stores the lists inline as `[u64; 17]`, so the deep form needs heap storage there.
 
 ## 4. Phase B (#5): when one value widens a column
 

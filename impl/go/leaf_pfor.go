@@ -18,6 +18,7 @@ package jed
 
 import (
 	"encoding/binary"
+	"slices"
 	"sync/atomic"
 )
 
@@ -35,37 +36,66 @@ var leafPFOR = pforMaxK
 var pforWritten, pforExcWritten atomic.Int64
 
 // pforAcc is a column's kind 6 size facts: its k+1 smallest and k+1 largest present values.
+//
+// It may keep more than k+1 at each end, up to its depth d, so that removing a row can follow
+// exactly (remove) instead of measuring the column again: lo is the len(lo) smallest present values
+// and hi the len(hi) largest, and the facts are exact while each holds at least min(np, k+1). A list
+// holding every present value (len == np) is complete. The size of a layout depends only on the
+// k+1 smallest and k+1 largest (view), so the depth never changes a saving. A fresh measurement
+// keeps depth k+1; a column measured again after a removal used up its extremes keeps pforDeep
+// (newPforAccDeep), so later removals in the same leaf rarely need another measurement.
 type pforAcc struct {
 	k  int      // the cap
-	lo []uint64 // ascending: the k+1 smallest present values
-	hi []uint64 // ascending: the k+1 largest
+	d  int      // the most values kept at each end, at least k+1
+	lo []uint64 // ascending: the len(lo) smallest present values
+	hi []uint64 // ascending: the len(hi) largest
 	np int      // present values
 	// The least exception count for each offset width 0, 1, 2, 4 and the lowest base giving it, a
-	// function of lo and hi alone (not of the row count), so a saving query is four products.
+	// function of the view (not of the row count, once np > k+1), so a saving query is four products.
 	cached bool
 	ce     [4]int
 	cb     [4]uint64
 	cok    [4]bool
-	// full says lo and hi each hold k+1 values and enough values lie between them that a value in
-	// [skipLo, skipHi] = [lo[k], hi[0]] changes nothing; buf backs lo and hi.
+	// full says neither list can grow (np > 2d+1, so neither is complete) and a value in
+	// [skipLo, skipHi] = [lo[last], hi[0]] changes nothing.
 	full           bool
 	skipLo, skipHi uint64
-	buf            [2 * (pforMaxK + 1)]uint64
+	// buf backs lo (buf[:d]) and hi (buf[d:2d]); sbuf is its storage at depth k+1.
+	buf  []uint64
+	sbuf [2 * (pforMaxK + 1)]uint64
 }
+
+// pforDeep is the depth of a column measured again after a removal (pforAcc).
+const pforDeep = 64
 
 func newPforAcc() *pforAcc {
 	if leafPFOR == 0 {
 		return nil
 	}
-	a := &pforAcc{k: min(leafPFOR, pforMaxK)}
+	k := min(leafPFOR, pforMaxK)
+	a := &pforAcc{k: k, d: k + 1}
 	a.point()
 	return a
 }
 
-// point makes lo and hi views of buf.
+// newPforAccDeep is newPforAcc keeping pforDeep values at each end.
+func newPforAccDeep() *pforAcc {
+	if leafPFOR == 0 {
+		return nil
+	}
+	a := &pforAcc{k: min(leafPFOR, pforMaxK), d: pforDeep}
+	a.buf = make([]uint64, 2*a.d)
+	a.point()
+	return a
+}
+
+// point makes lo and hi views of the backing storage.
 func (a *pforAcc) point() {
-	k1 := a.k + 1
-	a.lo, a.hi = a.buf[:len(a.lo):k1], a.buf[k1:k1+len(a.hi):2*k1]
+	if a.d == a.k+1 {
+		a.buf = a.sbuf[:2*a.d]
+	}
+	d := a.d
+	a.lo, a.hi = a.buf[:len(a.lo):d], a.buf[d:d+len(a.hi):2*d]
 }
 
 func (a *pforAcc) clone() *pforAcc {
@@ -73,69 +103,98 @@ func (a *pforAcc) clone() *pforAcc {
 		return nil
 	}
 	out := *a
+	if a.d != a.k+1 {
+		out.buf = slices.Clone(a.buf)
+	}
 	out.point()
 	return &out
+}
+
+// view is the k+1 smallest and k+1 largest present values (all of them when fewer), which are all a
+// layout depends on.
+func (a *pforAcc) view() (lo, hi []uint64) {
+	k1 := a.k + 1
+	return a.lo[:min(len(a.lo), k1)], a.hi[len(a.hi)-min(len(a.hi), k1):]
 }
 
 func (a *pforAcc) add(v uint64) {
 	a.np++
 	if a.full && v >= a.skipLo && v <= a.skipHi {
-		return // neither among the k+1 smallest nor the k+1 largest
+		return // neither among the smallest nor the largest kept
 	}
 	a.addSlow(v)
 }
 
 func (a *pforAcc) addSlow(v uint64) {
-	k1 := a.k + 1
-	if a.np <= 2*k1+1 {
-		a.cached = false // whether more values lie beyond hi can still change
-	} else {
-		a.full = true
-	}
-	if len(a.lo) < k1 || v < a.lo[k1-1] {
-		i := len(a.lo)
-		if i < k1 {
+	before := a.np - 1
+	a.cached = false
+	// A complete list below its depth takes every value; otherwise a value enters past an end it
+	// beats, and the list drops the value at its other end once over its depth.
+	if n := len(a.lo); (n == before && n < a.d) || (n > 0 && v < a.lo[n-1]) {
+		i := n
+		if n < a.d {
 			a.lo = append(a.lo, v)
 		} else {
-			i = k1 - 1 // the largest kept value drops out
+			i = n - 1 // the largest kept value drops out
 		}
 		for i > 0 && a.lo[i-1] > v {
 			a.lo[i] = a.lo[i-1]
 			i--
 		}
 		a.lo[i] = v
-		a.cached = false
 	}
-	if len(a.hi) < k1 {
-		a.hi = append(a.hi, v)
-		i := len(a.hi) - 1
-		for i > 0 && a.hi[i-1] > v {
-			a.hi[i] = a.hi[i-1]
-			i--
+	if n := len(a.hi); (n == before && n < a.d) || (n > 0 && v > a.hi[0]) {
+		if n < a.d {
+			a.hi = append(a.hi, v)
+			i := n
+			for i > 0 && a.hi[i-1] > v {
+				a.hi[i] = a.hi[i-1]
+				i--
+			}
+			a.hi[i] = v
+		} else {
+			i := 0 // the smallest kept value drops out
+			for i+1 < n && a.hi[i+1] < v {
+				a.hi[i] = a.hi[i+1]
+				i++
+			}
+			a.hi[i] = v
 		}
-		a.hi[i] = v
-		a.cached = false
-	} else if v > a.hi[0] {
-		i := 0 // the smallest kept value drops out
-		for i+1 < k1 && a.hi[i+1] < v {
-			a.hi[i] = a.hi[i+1]
-			i++
-		}
-		a.hi[i] = v
-		a.cached = false
 	}
+	a.setFull()
+}
+
+// setFull sets the add fast path's window.
+func (a *pforAcc) setFull() {
+	a.full = a.np > 2*a.d+1 && len(a.lo) > 0 && len(a.hi) > 0
 	if a.full {
-		a.skipLo, a.skipHi = a.lo[k1-1], a.hi[0]
+		a.skipLo, a.skipHi = a.lo[len(a.lo)-1], a.hi[0]
 	}
 }
 
-// removed reports whether removing present value v may change the facts, so the column must be
-// measured again: while few values are present, or when v is one of the kept extremes.
-func (a *pforAcc) removed(v uint64) bool {
-	if a.np <= 2*(a.k+1) {
-		return true
+// remove takes present value v out. It reports false when the facts are no longer exact (an end
+// kept fewer than min(np, k+1) values), so the column must be measured again.
+func (a *pforAcc) remove(v uint64) bool {
+	a.cached = false
+	a.np--
+	if n := len(a.lo); n > 0 && v <= a.lo[n-1] {
+		// One copy of v leaves the smallest values; which copy does not matter.
+		i, found := slices.BinarySearch(a.lo, v)
+		if !found {
+			return false
+		}
+		a.lo = slices.Delete(a.lo, i, i+1)
 	}
-	return v <= a.lo[len(a.lo)-1] || v >= a.hi[0]
+	if n := len(a.hi); n > 0 && v >= a.hi[0] {
+		i, found := slices.BinarySearch(a.hi, v)
+		if !found {
+			return false
+		}
+		a.hi = slices.Delete(a.hi, i, i+1)
+	}
+	a.setFull()
+	need := min(a.np, a.k+1)
+	return len(a.lo) >= need && len(a.hi) >= need
 }
 
 // pforPlan is a kind 6 layout: offsets of width bw from base, e exceptions.
@@ -158,7 +217,7 @@ func (a *pforAcc) plan(n, w int) (best pforPlan, size int) {
 	if !a.cached {
 		a.measure()
 	}
-	k1bw := forWidth(w, a.lo[0], a.hi[len(a.hi)-1])
+	k1bw := forWidth(w, a.lo[0], a.hi[len(a.hi)-1]) // the ends of the view too
 	for x, bw := range pforWidths {
 		if bw >= k1bw {
 			break
@@ -180,6 +239,7 @@ func (a *pforAcc) plan(n, w int) (best pforPlan, size int) {
 // boundary moves only up as the base rises.
 func (a *pforAcc) measure() {
 	a.cached = true
+	lo, hi := a.view()
 	for x, bw := range pforWidths {
 		a.cok[x] = false
 		r := uint64(0)
@@ -187,22 +247,22 @@ func (a *pforAcc) measure() {
 			r = uint64(1)<<(8*bw) - 1
 		}
 		idx := 0 // hi[idx:] are the kept values above the window
-		for j := 0; j < len(a.lo); j++ {
-			if j > 0 && a.lo[j] == a.lo[j-1] {
+		for j := 0; j < len(lo); j++ {
+			if j > 0 && lo[j] == lo[j-1] {
 				continue
 			}
-			base := a.lo[j]
+			base := lo[j]
 			top := base + r
 			if top < base {
 				top = ^uint64(0)
 			}
-			for idx < len(a.hi) && a.hi[idx] <= top {
+			for idx < len(hi) && hi[idx] <= top {
 				idx++
 			}
-			if idx == 0 && a.np > len(a.hi) {
+			if idx == 0 && a.np > len(hi) {
 				continue // more than k above
 			}
-			e := j + len(a.hi) - idx
+			e := j + len(hi) - idx
 			if e > a.k {
 				continue
 			}
@@ -227,9 +287,19 @@ func (a *pforAcc) saving(n, w int) int {
 
 // forRemoved reports whether removing present value s from the values r spans may change what r
 // records, so r must be measured again.
+//
+// With kind 6 facts the removal is followed exactly while they stay exact (pforAcc.remove), and the
+// span's ends are the facts' ends. The facts are changed either way: when this reports true, r is
+// measured again before it is read.
 func (r *forRange) forRemoved(s uint64) bool {
-	if r.pf != nil && r.pf.removed(s) {
-		return true
+	if r.pf != nil && !leafBlocksExc {
+		if !r.pf.remove(s) {
+			return true
+		}
+		if r.pf.np > 0 {
+			r.lo, r.hi = r.pf.lo[0], r.pf.hi[len(r.pf.hi)-1]
+		}
+		return false
 	}
 	return s == r.lo || s == r.hi || (leafBlocksExc && (s == r.lo2 || s == r.hi2))
 }
