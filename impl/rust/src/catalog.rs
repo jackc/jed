@@ -1,8 +1,10 @@
 //! The catalog: table and column definitions (CLAUDE.md §4 strict static types).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::ast::Expr;
+pub use crate::enum_type::{EnumLabel, EnumType};
 use crate::types::{DecimalTypmod, ScalarType, TemporalTypmod, Type};
 use crate::value::Value;
 
@@ -702,7 +704,14 @@ pub enum ColType {
         width: u8,
         scale: u16,
     },
+    /// An enum type's resolved label table (spec/design/enum.md §3): the codec maps a stored sort
+    /// key to its shared label entry through it. Rebuilt for every table that uses the type when
+    /// `ALTER TYPE … ADD VALUE` changes it.
+    Enum(Arc<EnumType>),
 }
+
+/// The database's enum types by exact name (spec/design/enum.md).
+pub type EnumMap = HashMap<String, Arc<EnumType>>;
 
 /// The slot width of a `numeric(p,s)` column's fixed-width stored form, or `None` when the column
 /// keeps the variable-width codec (`p ≥ 19`): 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`
@@ -720,7 +729,11 @@ pub fn fixed_decimal_width(precision: u16) -> Option<u8> {
 /// except that a `numeric(p,s)` column with `p ≤ 18` is [`ColType::FixedDecimal`]. This is the type
 /// a table's store and leaf codec hold; a type resolved for a cast, an element, or a field goes
 /// through [`resolve_col_type`], which never yields the fixed form.
-pub fn store_col_type(col: &Column, types: &HashMap<String, CompositeType>) -> ColType {
+pub fn store_col_type(
+    col: &Column,
+    types: &HashMap<String, CompositeType>,
+    enums: &EnumMap,
+) -> ColType {
     if let (Type::Scalar(ScalarType::Decimal), Some(tm)) = (&col.ty, col.decimal)
         && let Some(width) = fixed_decimal_width(tm.precision)
     {
@@ -729,7 +742,7 @@ pub fn store_col_type(col: &Column, types: &HashMap<String, CompositeType>) -> C
             scale: tm.scale,
         };
     }
-    resolve_col_type(&col.ty, types)
+    resolve_col_type(&col.ty, types, enums)
 }
 
 /// One resolved field of a [`ColType::Composite`] — its name, recursively-resolved type, the
@@ -752,9 +765,18 @@ pub struct ColField {
 /// looked up by exact name and recursively resolved; the lookup is guaranteed to succeed
 /// because `validate_composite_types` (the two-pass load / `CREATE TYPE` gate) proved every
 /// reference exists and the graph is acyclic before any store is built (spec/design/composite.md §3).
-pub fn resolve_col_type(ty: &Type, types: &HashMap<String, CompositeType>) -> ColType {
+pub fn resolve_col_type(
+    ty: &Type,
+    types: &HashMap<String, CompositeType>,
+    enums: &EnumMap,
+) -> ColType {
     match ty {
         Type::Scalar(s) => ColType::Scalar(*s),
+        Type::Enum(r) => ColType::Enum(Arc::clone(
+            enums
+                .get(&r.name)
+                .expect("enum type reference resolved at load / CREATE TABLE"),
+        )),
         Type::Composite(r) => {
             let def = types
                 .get(&r.name)
@@ -766,7 +788,7 @@ pub fn resolve_col_type(ty: &Type, types: &HashMap<String, CompositeType>) -> Co
                     .iter()
                     .map(|f| ColField {
                         name: f.name.clone(),
-                        ty: resolve_col_type(&f.ty, types),
+                        ty: resolve_col_type(&f.ty, types, enums),
                         typmod: f.decimal,
                         varchar_len: f.varchar_len,
                         temporal: f.temporal,
@@ -775,11 +797,11 @@ pub fn resolve_col_type(ty: &Type, types: &HashMap<String, CompositeType>) -> Co
                     .collect(),
             }
         }
-        Type::Array(elem) => ColType::Array(Box::new(resolve_col_type(elem, types))),
+        Type::Array(elem) => ColType::Array(Box::new(resolve_col_type(elem, types, enums))),
         // A range column (spec/design/ranges.md §3): structural like array, the element resolved
         // inline. The element is always one of the six scalar subtypes, so the recursion bottoms
         // out at `ColType::Scalar` immediately.
-        Type::Range(elem) => ColType::Range(Box::new(resolve_col_type(elem, types))),
+        Type::Range(elem) => ColType::Range(Box::new(resolve_col_type(elem, types, enums))),
         // An anonymous record (a derived relation's synthetic column, composite.md §1) resolves to
         // the composite shape it carries inline — the same codec, comparison, and rendering as a
         // named composite, under PostgreSQL's display name `record`.
@@ -789,7 +811,7 @@ pub fn resolve_col_type(ty: &Type, types: &HashMap<String, CompositeType>) -> Co
                 .iter()
                 .map(|(name, ty)| ColField {
                     name: name.clone(),
-                    ty: resolve_col_type(ty, types),
+                    ty: resolve_col_type(ty, types, enums),
                     typmod: None,
                     varchar_len: None,
                     temporal: None,
@@ -831,6 +853,21 @@ impl ColType {
             ColType::Range(_) => {
                 unreachable!("range type used where a scalar was expected (spec/design/ranges.md)")
             }
+            ColType::Enum(e) => unreachable!(
+                "enum type {} used where a scalar was expected (spec/design/enum.md)",
+                e.name
+            ),
+        }
+    }
+
+    /// Whether this resolved type mentions the enum type `name`, at any depth (a column, an array
+    /// element, a composite field) — the stores `ALTER TYPE … ADD VALUE` must rebuild.
+    pub fn mentions_enum(&self, name: &str) -> bool {
+        match self {
+            ColType::Enum(e) => e.name == name,
+            ColType::Array(e) | ColType::Range(e) => e.mentions_enum(name),
+            ColType::Composite { fields, .. } => fields.iter().any(|f| f.ty.mentions_enum(name)),
+            ColType::Scalar(_) | ColType::FixedDecimal { .. } => false,
         }
     }
 
@@ -847,11 +884,17 @@ impl ColType {
             // A scalar is keyable unless it is `json`/`jsonb`/`jsonpath` (non-keyable, §2.13).
             ColType::Scalar(s) => s.is_keyable(),
             ColType::FixedDecimal { .. } => true,
+            // An enum keys by its label's sort key (`enum-sortkey-terminated`, encoding.md §2.17).
+            ColType::Enum(_) => true,
             // A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
             ColType::Range(_) => true,
             // A scalar-element array is keyable (`float` included); an array-of-composite is not
             // (the array key admits only scalar elements, §2.14).
-            ColType::Array(elem) => matches!(**elem, ColType::Scalar(s) if s.is_keyable()),
+            ColType::Array(elem) => match &**elem {
+                ColType::Scalar(s) => s.is_keyable(),
+                ColType::Enum(_) => true,
+                _ => false,
+            },
             ColType::Composite { fields, .. } => fields.iter().all(|f| f.ty.keyable()),
         }
     }

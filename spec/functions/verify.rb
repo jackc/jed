@@ -86,11 +86,13 @@ SPEC_DIR = File.expand_path("..", FUNC_DIR)
 # `anycompatiblearray` / `anycompatible` are PostgreSQL's widening spellings of the same two slots
 # (array-functions.md §2.1): ELEM binds to the COMMON type of their arguments (grammar.md §25)
 # rather than requiring equal types, and the result code `anycompatiblearray` = ELEM[].
-POLYMORPHIC_FAMILIES = %w[anyarray anyrange anyelement anycompatiblearray anycompatible].to_set
+# `anyenum` matches an argument of any enum type and binds ENUM := that type (../design/enum.md §6);
+# its reserved result codes are `anyenum` (= ENUM) and `anyenumarray` (= ENUM[]).
+POLYMORPHIC_FAMILIES = %w[anyarray anyrange anyelement anycompatiblearray anycompatible anyenum].to_set
 
 # `none` is the non-strict discipline (array_append/prepend/cat): the resolver does NOT
 # short-circuit a NULL argument — the kernel handles NULL itself (array-functions.md §4).
-RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray].to_set
+RESERVED_RESULTS = %w[promoted anyarray anyrange anyelement anycompatiblearray anyenum anyenumarray].to_set
 # "concat" is the `||` array concatenation operator's kind (array-functions.md §8): a binary infix
 # operator with its own precedence, polymorphic over anyarray/anyelement like the array functions.
 # "containment" is the kind of the array containment/overlap operators `@>`/`<@`/`&&`

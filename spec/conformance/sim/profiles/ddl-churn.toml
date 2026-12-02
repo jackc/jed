@@ -1,9 +1,11 @@
-# Schema churn: tables, indexes, columns, and sequences created and dropped, so the catalog chain
-# grows and is rewritten under faults (simulation-testing.md §9).
+# Schema churn: tables, indexes, columns, sequences, and enum labels created and dropped, so the
+# catalog grows and is rewritten under faults (simulation-testing.md §9). Enum columns read their
+# labels through the type's catalog entry, which ALTER TYPE … ADD VALUE rewrites (enum.md §4).
 
-description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX"
+description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE"
 
 max_tables = 5
+enum = 1
 
 [weights]
 create_table = 6
@@ -14,3 +16,4 @@ add_column = 4
 sequence = 3
 analyze = 2
 reindex = 3
+enum_label = 3

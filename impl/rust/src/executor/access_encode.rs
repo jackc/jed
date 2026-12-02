@@ -344,6 +344,8 @@ pub(crate) fn key_body_len(ct: &ColType, collated: bool, body: &[u8], m: u8) -> 
                 }
             }
         }
+        // `enum-sortkey-terminated` (encoding.md §2.17): the sort key ends at its only `0x00`.
+        ColType::Enum(_) => Some(body.iter().position(|&b| b ^ m == 0x00)? + 1),
         // Per field a §2.2 slot: `0x00` ‖ the field's key, or `0x01` (NULL).
         ColType::Composite { fields, .. } => {
             let mut at = 0;
@@ -1081,6 +1083,7 @@ pub(crate) fn estimator_literal(expr: &RExpr) -> bool {
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
+            | RExpr::ConstEnum(_)
             | RExpr::ConstJsonPath(_)
             | RExpr::ConstJson(_)
             | RExpr::ConstJsonb(_)
@@ -2158,6 +2161,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -2278,6 +2282,7 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::HostFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
@@ -2394,6 +2399,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::HostFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
@@ -2449,6 +2455,7 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -4604,6 +4611,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -4667,6 +4675,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
         | RExpr::RegexFunc { args, .. }
@@ -4764,11 +4773,15 @@ pub(crate) fn resolved_to_key_type(rt: &ResolvedType) -> Option<Type> {
         ResolvedType::Date => Type::Scalar(ScalarType::Date),
         ResolvedType::Array(elem) => {
             let et = resolved_to_key_type(elem)?;
-            if !is_keyable_scalar(&et) {
+            if !is_keyable_scalar(&et) && !et.is_enum() {
                 return None; // a composite-element array is not keyable
             }
             Type::Array(Box::new(et))
         }
+        // An enum keys by its label's sort key (encoding.md §2.17).
+        ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
+            name: e.name.clone(),
+        }),
         ResolvedType::Range(elem) => Type::Range(Box::new(resolved_to_key_type(elem)?)),
         ResolvedType::Null
         | ResolvedType::Composite(_)
@@ -5438,6 +5451,7 @@ pub(crate) fn encode_key_value(
         Value::Interval(iv) => iv.encode_key(),
         Value::Float64(f) => encode_f64_key(*f),
         Value::Float32(f) => encode_f32_key(*f),
+        Value::Enum(e) => encode_enum_key(e),
         Value::Unfetched(u) => {
             return encode_key_value(ty, &crate::format::resolve_unfetched_self(u)?, coll);
         }
@@ -5445,6 +5459,15 @@ pub(crate) fn encode_key_value(
         // page that disagrees with its column type.
         _ => return Err(key_kind_mismatch()),
     })
+}
+
+/// The `enum-sortkey-terminated` key body of an enum value (encoding.md §2.17): its label's sort
+/// key, then `0x00`. A sort key holds no `0x00`, so the body needs no escape.
+pub(crate) fn encode_enum_key(e: &crate::enum_type::EnumLabel) -> Vec<u8> {
+    let mut out = Vec::with_capacity(e.sort_key.len() + 1);
+    out.extend_from_slice(&e.sort_key);
+    out.push(0x00);
+    out
 }
 
 /// `XX001` for a key value whose kind does not match its column type (storage.md §7).
@@ -5509,8 +5532,10 @@ pub(crate) fn encode_typed_key(
         },
         Value::Array(a) => match ty.array_element() {
             Some(Type::Scalar(elem)) => encode_array_key(*elem, a, coll),
+            Some(Type::Enum(_)) => encode_enum_array_key(a),
             _ => Err(key_kind_mismatch()),
         },
+        Value::Enum(e) if ty.is_enum() => Ok(encode_enum_key(e)),
         _ => match ty {
             Type::Scalar(s) => encode_key_value(*s, value, coll),
             _ => Err(key_kind_mismatch()),
@@ -5549,8 +5574,10 @@ pub(crate) fn encode_key_ct(
         },
         (ColType::Array(elem), Value::Array(a)) => match &**elem {
             ColType::Scalar(s) => encode_array_key(*s, a, coll),
+            ColType::Enum(_) => encode_enum_array_key(a),
             _ => Err(key_kind_mismatch()),
         },
+        (ColType::Enum(_), Value::Enum(e)) => Ok(encode_enum_key(e)),
         (ColType::Scalar(_) | ColType::FixedDecimal { .. }, _) => {
             encode_key_value(ct.scalar(), value, coll)
         }
@@ -5589,7 +5616,8 @@ pub(crate) fn encode_composite_key(fields: &[ColField], vals: &[Value]) -> Resul
 /// elements, so `array`-of-`composite` stays `0A000` even though the bare `composite` container is now
 /// itself keyable (§2.15).
 pub(crate) fn is_array_keyable(ty: &Type) -> bool {
-    ty.array_element().is_some_and(is_keyable_scalar)
+    ty.array_element()
+        .is_some_and(|e| is_keyable_scalar(e) || e.is_enum())
 }
 
 /// Whether `ty` is a key-encodable **scalar** — the element-type gate for [`is_array_keyable`].
@@ -5626,13 +5654,29 @@ pub(crate) fn encode_array_key(
     a: &ArrayVal,
     coll: Option<&Collation>,
 ) -> Result<Vec<u8>> {
+    encode_array_key_by(a, |v| encode_key_value(elem, v, coll))
+}
+
+/// [`encode_array_key`] for an array of an enum type (encoding.md §2.14 + §2.17): each present
+/// element keys by its `enum-sortkey-terminated` body.
+pub(crate) fn encode_enum_array_key(a: &ArrayVal) -> Result<Vec<u8>> {
+    encode_array_key_by(a, |v| match v {
+        Value::Enum(e) => Ok(encode_enum_key(e)),
+        _ => Err(key_kind_mismatch()),
+    })
+}
+
+fn encode_array_key_by(
+    a: &ArrayVal,
+    elem_key: impl Fn(&Value) -> Result<Vec<u8>>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     for e in &a.elements {
         match e {
             Value::Null => out.push(0x02), // NULL element — sorts after every present element
             v => {
                 out.push(0x01); // present element marker
-                out.extend_from_slice(&encode_key_value(elem, v, coll)?);
+                out.extend_from_slice(&elem_key(v)?);
             }
         }
     }
@@ -7561,6 +7605,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstTimestamp(_)
         | RExpr::ConstTimestamptz(_)
         | RExpr::ConstDate(_)

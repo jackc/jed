@@ -477,6 +477,15 @@ pub enum Type {
     /// relation's synthetic column (a CTE, derived table, `VALUES` list, or view output) has this
     /// type; it is never stored — no table, composite field, or file carries it.
     Record(Vec<(String, Type)>),
+    /// A reference to a user-defined **enum** type in the database's type catalog
+    /// (spec/design/enum.md) — by name, like `Composite`; the label table lives once in the catalog.
+    Enum(EnumRef),
+}
+
+/// A by-name reference to an enum type in the database's type catalog (spec/design/enum.md).
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EnumRef {
+    pub name: String,
 }
 
 /// A by-name reference to a composite type in the database's type catalog. The display name is
@@ -510,6 +519,11 @@ impl Type {
                 "record type used where a scalar was expected; the composite path must branch \
                  before this point (spec/design/composite.md)"
             ),
+            Type::Enum(r) => unreachable!(
+                "enum type {} used where a scalar was expected; the enum path must branch before \
+                 this point (spec/design/enum.md)",
+                r.name
+            ),
         }
     }
 
@@ -517,8 +531,35 @@ impl Type {
     pub fn as_scalar(&self) -> Option<ScalarType> {
         match self {
             Type::Scalar(s) => Some(*s),
-            Type::Composite(_) | Type::Array(_) | Type::Range(_) | Type::Record(_) => None,
+            Type::Composite(_)
+            | Type::Array(_)
+            | Type::Range(_)
+            | Type::Record(_)
+            | Type::Enum(_) => None,
         }
+    }
+
+    /// Whether this is an enum type.
+    pub fn is_enum(&self) -> bool {
+        matches!(self, Type::Enum(_))
+    }
+
+    /// The enum type this type references, looking through **one** array level (`mood` for both
+    /// `mood` and `mood[]`) — the enum mirror of [`Type::composite_ref`].
+    pub fn enum_ref(&self) -> Option<&EnumRef> {
+        match self {
+            Type::Enum(r) => Some(r),
+            Type::Array(elem) => elem.enum_ref(),
+            _ => None,
+        }
+    }
+
+    /// The user-defined type (composite or enum) this type names, looking through one array
+    /// level — what `DROP TYPE` dependency tracking matches (composite.md §7, enum.md §1.2).
+    pub fn user_type_name(&self) -> Option<&str> {
+        self.composite_ref()
+            .map(|r| r.name.as_str())
+            .or_else(|| self.enum_ref().map(|r| r.name.as_str()))
     }
 
     /// Whether this is a composite (user-defined row) type.
@@ -551,7 +592,7 @@ impl Type {
             Type::Array(elem) => elem.composite_ref(),
             // A range's element is always a scalar subtype (never a composite), so a range never
             // carries a composite reference (spec/design/ranges.md §2).
-            Type::Scalar(_) | Type::Range(_) => None,
+            Type::Scalar(_) | Type::Range(_) | Type::Enum(_) => None,
             // A record's fields come from a query, never from the catalog's dependency graph, so
             // a record never pins a composite against `DROP TYPE` (it is never stored).
             Type::Record(_) => None,
@@ -578,6 +619,7 @@ impl Type {
         match self {
             Type::Scalar(s) => s.canonical_name().to_string(),
             Type::Composite(r) => r.name.clone(),
+            Type::Enum(r) => r.name.clone(),
             Type::Record(_) => "record".to_string(),
             Type::Array(elem) => format!("{}[]", elem.canonical_name()),
             // A range's canonical name comes from ranges.toml keyed by the element (i32 → i32range).

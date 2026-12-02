@@ -246,6 +246,9 @@ read back into the result). The dispatch (the unification + the kernels) is hand
 the literal-adaptation rule, and the per-function semantics — lives in
 [array-functions.md](array-functions.md). That surface is now **complete**: `||`/`unnest`/`@>`/`&&`/
 `ANY`/`ALL` and finally **`VARIADIC`** (AF6, §12 — the `num_nulls`/`num_nonnulls` built-ins) all landed.
+The enum support functions (`enum_first`/`enum_last`/`enum_range`, [enum.md §6](enum.md)) add the
+**`anyenum`** pseudo-family (an argument of any enum type, binding `ENUM`) and the result codes
+`anyenum` (= `ENUM`) and `anyenumarray` (= `ENUM[]`), resolved by hand like the array functions.
 
 **Aggregates are authored (`kind = "aggregate"`).** `COUNT`/`SUM`/`MIN`/`MAX`/`AVG` landed
 in a **separate `[[aggregate]]` array**, not as `[[operator]]` rows, because they do not fit

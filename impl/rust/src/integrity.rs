@@ -1347,7 +1347,7 @@ impl Checker<'_> {
                         ctx.col_types[*ci].clone(),
                         ctx.table.columns[*ci].collation.is_some(),
                     ),
-                    ResolvedKey::Expr(_, ty, coll) => match key_col_type(ty) {
+                    ResolvedKey::Expr(_, ty, coll) => match key_col_type(ty, &self.engine) {
                         Some(ct) => (ct, coll.is_some()),
                         None => return Ok(()),
                     },
@@ -1626,11 +1626,13 @@ fn skip_reason(skip: IndexDeriveSkip) -> &'static str {
 
 /// An expression key's result type as a resolved column type; `None` for one with no structural
 /// form (a composite result, which an expression key never has).
-fn key_col_type(ty: &Type) -> Option<ColType> {
+fn key_col_type(ty: &Type, engine: &crate::executor::Engine) -> Option<ColType> {
     Some(match ty {
         Type::Scalar(s) => ColType::Scalar(*s),
-        Type::Array(elem) => ColType::Array(Box::new(key_col_type(elem)?)),
-        Type::Range(elem) => ColType::Range(Box::new(key_col_type(elem)?)),
+        Type::Array(elem) => ColType::Array(Box::new(key_col_type(elem, engine)?)),
+        Type::Range(elem) => ColType::Range(Box::new(key_col_type(elem, engine)?)),
+        // An enum expression key (enum.md §5): its body ends at its only 0x00.
+        Type::Enum(r) => ColType::Enum(engine.enum_type(&r.name)?.clone()),
         _ => return None,
     })
 }

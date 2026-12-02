@@ -245,8 +245,8 @@ fn ctas_column_type(name: &str, rt: &ResolvedType) -> Result<Type> {
     let ty = type_from_resolved(rt)?;
     let supported = match &ty {
         Type::Scalar(s) => *s != ScalarType::JsonPath,
-        Type::Array(e) => matches!(**e, Type::Scalar(_) | Type::Composite(_)),
-        Type::Range(_) | Type::Composite(_) => true,
+        Type::Array(e) => matches!(**e, Type::Scalar(_) | Type::Composite(_) | Type::Enum(_)),
+        Type::Range(_) | Type::Composite(_) | Type::Enum(_) => true,
         // Unreachable: the pseudo-type check above rejects a record (and a record[]) first.
         Type::Record(_) => false,
     };

@@ -450,6 +450,15 @@ class IntegrityCheck
   end
 
   def skip_key_body(type, buf, pos, desc)
+    if enum_labels(type)
+      # enum-sortkey-terminated (encoding.md §2.17): the body ends at its only 0x00.
+      flip = desc ? 0xFF : 0
+      loop do
+        b = buf.getbyte(pos) or raise StoredExpr::Unsupported, "truncated enum key"
+        pos += 1
+        return pos if (b ^ flip).zero?
+      end
+    end
     case type
     when "text", "bytea"
       flip = desc ? 0xFF : 0

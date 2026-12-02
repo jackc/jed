@@ -219,6 +219,18 @@ pub(crate) fn resolve_func_call(
         let tz = base.len() != lname.len();
         return resolve_jsonpath_fn(scope, &lname, kind, tz, args, arg_names, agg, params);
     }
+    // The enum support functions (enum.md §6): `anyenum` slots, resolved by hand (the argument
+    // supplies only its enum type).
+    if matches!(lname.as_str(), "enum_first" | "enum_last" | "enum_range") {
+        reject_named(&lname, arg_names)?;
+        if star {
+            return Err(EngineError::new(
+                SqlState::SyntaxError,
+                "* is only valid as the argument of COUNT",
+            ));
+        }
+        return resolve_enum_func(scope, &lname, args, agg, params);
+    }
     // Otherwise the registry (the catalog descriptor tables) decides whether the name is an
     // aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
     if is_aggregate_name(&lname) {
@@ -663,6 +675,65 @@ pub(crate) fn require_int_or_null(ty: &ResolvedType, name: &str) -> Result<()> {
 
 /// Named notation is only valid for a function that declares parameter names. Reject it on any
 /// other function — PG's "function ... has no parameter named X" (42883).
+/// Resolve `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6, the catalog's
+/// `anyenum` rows). Every argument must be of one enum type — an untyped NULL leaves its slot to the
+/// other argument, and a bare string literal beside an enum argument reads as that enum (PostgreSQL's
+/// unknown); an argument of no enum type at all (an untyped literal alone included) is `42883`. The
+/// node is stable and never folded: it reads the label table of the statement's catalog.
+fn resolve_enum_func(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    let func = match (name, args.len()) {
+        ("enum_first", 1) => EnumFunc::First,
+        ("enum_last", 1) => EnumFunc::Last,
+        ("enum_range", 1) => EnumFunc::Range,
+        ("enum_range", 2) => EnumFunc::RangeBetween,
+        _ => return Err(no_func_overload(name)),
+    };
+    let mut nodes = Vec::with_capacity(args.len());
+    let mut types = Vec::with_capacity(args.len());
+    for a in args {
+        let (n, t) = resolve(scope, a, None, agg, params)?;
+        nodes.push(n);
+        types.push(t);
+    }
+    let Some(et) = types.iter().find_map(|t| match t {
+        ResolvedType::Enum(e) => Some(e.clone()),
+        _ => None,
+    }) else {
+        return Err(no_func_overload(name));
+    };
+    for (i, a) in args.iter().enumerate() {
+        match (&types[i], a) {
+            (ResolvedType::Enum(e), _) if e.name == et.name => {}
+            (ResolvedType::Null, _) => {}
+            (ResolvedType::Text, Expr::Literal(Literal::Text(s), pos)) => {
+                nodes[i] = RExpr::ConstEnum(et.parse(s).map_err(|e| e.with_position(pos.0))?);
+            }
+            _ => return Err(no_func_overload(name)),
+        }
+    }
+    let result = match func {
+        EnumFunc::First | EnumFunc::Last => ResolvedType::Enum(et.clone()),
+        EnumFunc::Range | EnumFunc::RangeBetween => {
+            ResolvedType::Array(Box::new(ResolvedType::Enum(et.clone())))
+        }
+    };
+    params.nonimmutable = true;
+    Ok((
+        RExpr::EnumFunc {
+            func,
+            ty: et,
+            args: nodes,
+        },
+        result,
+    ))
+}
+
 pub(crate) fn reject_named(name: &str, arg_names: Option<&[Option<String>]>) -> Result<()> {
     if let Some(names) = arg_names
         && let Some(Some(pn)) = names.iter().find(|n| n.is_some())
@@ -1918,7 +1989,8 @@ pub(crate) fn resolve_boolean_filter(
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => {
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => {
             Err(type_error("argument of WHERE must be boolean").with_position(e.location().0))
         }
     }
@@ -2215,6 +2287,11 @@ fn adapt_string_literal_to_container(
                 .map_err(|e| e.with_position(pos.0))
                 .map(Some)
         }
+        // An enum reads the literal by `enum_in` (spec/design/enum.md §2).
+        ResolvedType::Enum(t) => {
+            let e = t.parse(s).map_err(|e| e.with_position(pos.0))?;
+            Ok(Some((RExpr::ConstEnum(e), other.clone())))
+        }
         _ => Ok(None),
     }
 }
@@ -2230,11 +2307,15 @@ pub(crate) fn container_param_type(scope: &Scope, rt: &ResolvedType) -> Option<C
         )))),
         ResolvedType::Composite(c) => {
             let name = c.name.clone()?;
-            Some(resolve_col_type(
-                &Type::Composite(crate::types::CompositeRef { name }),
-                &scope.catalog.read_snap().types,
-            ))
+            Some(
+                scope
+                    .catalog
+                    .read_snap()
+                    .resolve_col_type(&Type::Composite(crate::types::CompositeRef { name })),
+            )
         }
+        // An enum parameter takes a text value read by `enum_in` (spec/design/enum.md §2).
+        ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
         _ => None,
     }
 }
@@ -2246,7 +2327,7 @@ pub(crate) fn array_param_elem(scope: &Scope, t: &ResolvedType) -> Option<ColTyp
         return Some(ColType::Scalar(s));
     }
     match t {
-        ResolvedType::Composite(_) => container_param_type(scope, t),
+        ResolvedType::Composite(_) | ResolvedType::Enum(_) => container_param_type(scope, t),
         _ => None,
     }
 }
@@ -3047,6 +3128,8 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::ConstFloat64(f) => Value::Float64(*f).render(),
         RExpr::ConstBytea(b) => quote_explain_text(&Value::Bytea(b.clone()).render()),
         RExpr::ConstUuid(u) => quote_explain_text(&Value::Uuid(*u).render()),
+        RExpr::ConstEnum(e) => quote_explain_text(&e.label),
+        RExpr::EnumFunc { func, args, .. } => explain_call(func.name(), args),
         RExpr::ConstTimestamp(v) => quote_explain_text(&Value::Timestamp(*v).render()),
         RExpr::ConstTimestamptz(v) => quote_explain_text(&Value::Timestamptz(*v).render()),
         RExpr::ConstDate(v) => quote_explain_text(&Value::Date(*v).render()),
@@ -3093,6 +3176,7 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::CompositeCast { inner, to } => {
             let target = match to {
                 Some(ColType::Composite { name, .. }) => name.as_str(),
+                Some(ColType::Enum(t)) => t.name.as_str(),
                 _ => "text",
             };
             format!("cast({} as {target})", render_rexpr(inner))
@@ -3697,6 +3781,7 @@ pub(crate) fn stmt_is_write(stmt: &Statement) -> bool {
             | Statement::Reindex(_)
             | Statement::CreateType(_)
             | Statement::DropType(_)
+            | Statement::AlterType(_)
             | Statement::CreateSequence(_)
             | Statement::AlterSequence(_)
             | Statement::DropSequence(_)
@@ -4001,6 +4086,7 @@ pub(crate) fn collect_stmt_privs(stmt: &Statement, req: &mut PrivReq) {
         | Statement::DropIndex(_)
         | Statement::CreateType(_)
         | Statement::DropType(_)
+        | Statement::AlterType(_)
         | Statement::CreateSequence(_)
         | Statement::DropSequence(_)
         | Statement::AlterSequence(_)
@@ -4550,6 +4636,7 @@ pub(crate) fn stmt_kind(stmt: &Statement) -> &'static str {
         Statement::Reindex(_) => "REINDEX",
         Statement::CreateType(_) => "CREATE TYPE",
         Statement::DropType(_) => "DROP TYPE",
+        Statement::AlterType(_) => "ALTER TYPE",
         Statement::CreateSequence(_) => "CREATE SEQUENCE",
         Statement::AlterSequence(_) => "ALTER SEQUENCE",
         Statement::DropSequence(_) => "DROP SEQUENCE",
@@ -4595,6 +4682,11 @@ pub(crate) fn resolved_type_of_col(ty: &Type, db: &Engine) -> ResolvedType {
         }
         Type::Array(elem) => ResolvedType::Array(Box::new(resolved_type_of_col(elem, db))),
         Type::Range(elem) => ResolvedType::Range(Box::new(resolved_type_of_col(elem, db))),
+        Type::Enum(r) => ResolvedType::Enum(
+            db.enum_type(&r.name)
+                .expect("enum type reference resolved at load / CREATE TABLE")
+                .clone(),
+        ),
         // An anonymous record round-trips to the nameless composite a `ROW(…)` resolves to.
         Type::Record(fields) => ResolvedType::Composite(Box::new(CompositeRType {
             name: None,
@@ -5210,7 +5302,8 @@ fn neg_node((rop, ty): (RExpr, ResolvedType)) -> Result<(RExpr, ResolvedType)> {
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => {
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => {
             return Err(type_error("unary minus requires a numeric operand"));
         }
     };
@@ -5776,6 +5869,12 @@ fn resolve_node(
                 })
                 .map_err(|e| e.with_position(pos.0));
             }
+            // An enum type name (`mood 'ok'`) reads the string by `enum_in` (enum.md §2).
+            if let Some(et) = scope.catalog.enum_type(type_name) {
+                scope.catalog.trace_type(&et.name);
+                let e = et.parse(text).map_err(|e| e.with_position(pos.0))?;
+                return Ok((RExpr::ConstEnum(e), ResolvedType::Enum(et.clone())));
+            }
             // A range type name (`i32range '[1,5)'`, `int4range '…'`) coerces the string via
             // `range_in` against the element type (spec/design/ranges.md §5) — the same primitive
             // as `'[1,5)'::i32range`.
@@ -5957,13 +6056,10 @@ fn resolve_node(
                 let (elem_col, elem_rt): (ColType, ResolvedType) = match ScalarType::from_name(base)
                 {
                     Some(s) => (ColType::Scalar(s), resolved_type_of(s)),
-                    None => match scope.catalog.composite_type(base) {
-                        Some(ct) => {
-                            scope.catalog.trace_type(&ct.name);
-                            let cty = Type::Composite(crate::types::CompositeRef {
-                                name: ct.name.clone(),
-                            });
-                            let col = resolve_col_type(&cty, &scope.catalog.read_snap().types);
+                    None => match scope.catalog.read_snap().user_type(base) {
+                        Some(cty) => {
+                            scope.catalog.trace_type(base);
+                            let col = scope.catalog.read_snap().resolve_col_type(&cty);
                             let rt = resolved_type_of_col(&cty, scope.catalog);
                             (col, rt)
                         }
@@ -6014,6 +6110,30 @@ fn resolve_node(
                     )),
                     ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
                         Ok((rinner, result_rt)) // identity cast — same element type
+                    }
+                    // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
+                    // (the label per element) — the enum casts one level down (enum.md §2); stable.
+                    // Any other pair with an enum element is 42846.
+                    ResolvedType::Array(ref src_elem)
+                        if matches!(**src_elem, ResolvedType::Enum(_))
+                            || matches!(elem_col, ColType::Enum(_)) =>
+                    {
+                        let ok = matches!(
+                            (&**src_elem, &elem_col),
+                            (ResolvedType::Text, ColType::Enum(_))
+                                | (ResolvedType::Enum(_), ColType::Scalar(ScalarType::Text))
+                        );
+                        if !ok {
+                            return Err(enum_cast_error(&ity, &format!("{base}[]")));
+                        }
+                        params.nonimmutable = true;
+                        Ok((
+                            RExpr::ArrayCast {
+                                inner: Box::new(rinner),
+                                to_elem: Some(elem_col),
+                            },
+                            result_rt,
+                        ))
                     }
                     ResolvedType::Array(ref src_elem) => {
                         match (resolved_to_scalar(src_elem), &elem_col) {
@@ -6100,6 +6220,54 @@ fn resolve_node(
                         .to_string(),
                 ));
             }
+            // An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by
+            // `enum_in` now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's
+            // enum_in); a bare NULL adapts; the same enum is the identity; a bind parameter takes the
+            // type (its text read by `enum_in`). Any other operand is 42846.
+            if let Some(et) = scope.catalog.enum_type(type_name) {
+                let et = et.clone();
+                scope.catalog.trace_type(&et.name);
+                if type_mod.is_some() {
+                    return Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        "a type modifier is not supported on an enum type",
+                    ));
+                }
+                let target_rt = ResolvedType::Enum(et.clone());
+                match inner.as_ref() {
+                    Expr::Literal(Literal::Text(s), pos) => {
+                        let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
+                        return Ok((RExpr::ConstEnum(e), target_rt));
+                    }
+                    Expr::Literal(Literal::Null, _) => return Ok((RExpr::ConstNull, target_rt)),
+                    Expr::Param(n1, _) => {
+                        return resolve_param_node(
+                            scope,
+                            *n1,
+                            Some(ColType::Enum(et.clone())),
+                            target_rt,
+                            params,
+                        );
+                    }
+                    _ => {}
+                }
+                let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                return match &ity {
+                    ResolvedType::Null => Ok((rinner, target_rt)),
+                    ResolvedType::Enum(src) if src.name == et.name => Ok((rinner, ity)),
+                    ResolvedType::Text => {
+                        params.nonimmutable = true;
+                        Ok((
+                            RExpr::CompositeCast {
+                                inner: Box::new(rinner),
+                                to: Some(ColType::Enum(et.clone())),
+                            },
+                            target_rt,
+                        ))
+                    }
+                    _ => Err(enum_cast_error(&ity, &et.name)),
+                };
+            }
             // A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
             // (spec/design/composite.md §8). A STRING LITERAL operand coerces via `record_in` (the
             // `'(…)'::addr` headline); a bare NULL adapts to the composite; a same-named composite
@@ -6140,7 +6308,7 @@ fn resolve_node(
                 let target_rt = resolved_type_of_col(&cty, scope.catalog);
                 // A bind parameter cast to a composite type takes that type (api.md §5).
                 if let Expr::Param(n1, _) = inner.as_ref() {
-                    let col = resolve_col_type(&cty, &scope.catalog.read_snap().types);
+                    let col = scope.catalog.read_snap().resolve_col_type(&cty);
                     return resolve_param_node(scope, *n1, Some(col), target_rt, params);
                 }
                 let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
@@ -6159,7 +6327,7 @@ fn resolve_node(
                         Ok((
                             RExpr::CompositeCast {
                                 inner: Box::new(rinner),
-                                to: Some(resolve_col_type(&cty, &scope.catalog.read_snap().types)),
+                                to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
                             },
                             target_rt,
                         ))
@@ -6263,6 +6431,7 @@ fn resolve_node(
                             to_rt,
                         ))
                     }
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast {} to {}",
                         ity.type_name(),
@@ -6295,6 +6464,7 @@ fn resolve_node(
                         },
                         to_rt,
                     )),
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast type {} to {}",
                         ity.type_name(),
@@ -6346,6 +6516,7 @@ fn resolve_node(
                         },
                         ResolvedType::Bytea,
                     )),
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast {} to bytea",
                         ity.type_name()
@@ -6376,6 +6547,7 @@ fn resolve_node(
                         },
                         ResolvedType::Uuid,
                     )),
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast {} to uuid",
                         ity.type_name()
@@ -6447,6 +6619,7 @@ fn resolve_node(
                             ResolvedType::Interval,
                         ))
                     }
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast {} to interval",
                         ity.type_name()
@@ -6499,6 +6672,7 @@ fn resolve_node(
                         },
                         ResolvedType::Bool,
                     )),
+                    ResolvedType::Enum(_) => Err(enum_cast_error(&ity, target.canonical_name())),
                     _ => Err(type_error(format!(
                         "cannot cast {} to boolean",
                         ity.type_name()
@@ -6579,6 +6753,10 @@ fn resolve_node(
                         SqlState::FeatureNotSupported,
                         "casting from a date type is not supported yet",
                     ));
+                }
+                // An enum casts only to text / varchar / itself (enum.md §2): 42846.
+                ResolvedType::Enum(_) => {
+                    return Err(enum_cast_error(&ity, target.canonical_name()));
                 }
                 // A composite casts only to text or a composite (composite.md §8): a numeric
                 // target is a forbidden pair (42846 cannot_coerce, as PostgreSQL).
@@ -7084,6 +7262,18 @@ fn resolve_node(
                 None => (RExpr::ConstNull, ResolvedType::Null),
             };
             result_types.push(ety);
+            // A bare string literal result beside an enum one reads as that enum (enum.md §2).
+            if result_types
+                .iter()
+                .any(|t| matches!(t, ResolvedType::Enum(_)))
+            {
+                let null = Expr::Literal(Literal::Null, SrcPos::NONE);
+                let mut exprs: Vec<&Expr> = whens.iter().map(|(_, res)| res).collect();
+                exprs.push(els.as_deref().unwrap_or(&null));
+                let mut nodes: Vec<&mut RExpr> = arms.iter_mut().map(|(_, r)| r).collect();
+                nodes.push(&mut rels);
+                adapt_literals_to_enum(&exprs, &mut nodes, &mut result_types)?;
+            }
             // Unify the THEN/ELSE result types into the CASE's common type (the render type).
             let unified = unify_case_types(&result_types, "CASE result types must be compatible")
                 .map_err(|e| {
@@ -7139,6 +7329,12 @@ fn resolve_node(
                 rargs.push(ra);
                 arg_types.push(aty);
             }
+            let exprs: Vec<&Expr> = args.iter().collect();
+            adapt_literals_to_enum(
+                &exprs,
+                &mut rargs.iter_mut().collect::<Vec<_>>(),
+                &mut arg_types,
+            )?;
             let unified = unify_case_types(&arg_types, "COALESCE types must be compatible")
                 .map_err(|e| {
                     let exprs: Vec<&Expr> = args.iter().collect();
@@ -7185,6 +7381,12 @@ fn resolve_node(
                 rargs.push(ra);
                 arg_types.push(aty);
             }
+            let exprs: Vec<&Expr> = args.iter().collect();
+            adapt_literals_to_enum(
+                &exprs,
+                &mut rargs.iter_mut().collect::<Vec<_>>(),
+                &mut arg_types,
+            )?;
             let unified = unify_case_types(
                 &arg_types,
                 &format!("{} types must be compatible", name.to_ascii_uppercase()),
@@ -7870,6 +8072,15 @@ pub(crate) fn collated_or_value_cmp(
     }
 }
 
+/// The `42846` cannot_coerce of a cast between an enum and a type it has no cast to — every type
+/// but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
+pub(crate) fn enum_cast_error(from: &ResolvedType, to: &str) -> EngineError {
+    EngineError::new(
+        SqlState::CannotCoerce,
+        format!("cannot cast type {} to {to}", from.type_name()),
+    )
+}
+
 /// Convert a resolved operand of type `ity` to text (casts.toml, types.md §5) — the explicit
 /// `x::text` cast and the `text || anynonarray` operand rendering (string-functions.md §5) share it.
 /// `target` is the text-family cast target (text, or varchar whose length `varchar_len` truncates).
@@ -7950,6 +8161,19 @@ pub(crate) fn cast_to_text(
             SqlState::FeatureNotSupported,
             "casting to text is not supported yet",
         )),
+        // enum → text / varchar(n) renders the label (`enum_out`, spec/design/enum.md §2). Stable,
+        // as PostgreSQL's enum_out, so it is not admitted in an index expression (42P17).
+        ResolvedType::Enum(_) => {
+            params.nonimmutable = true;
+            let node = RExpr::CompositeCast {
+                inner: Box::new(rinner),
+                to: None,
+            };
+            Ok(match varchar_len {
+                Some(_) => cast(node),
+                None => node,
+            })
+        }
     }
 }
 

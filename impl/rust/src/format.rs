@@ -184,7 +184,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // (format.md *Catalog*; spec/design/catalog-tree.md): `page_type 1` and the `continued` page flag
 // are retired, a table's roots and row count move to a table state entry, and a set `page_flags`
 // bit is corruption on every page type.
-pub(crate) const FORMAT_VERSION: u16 = 56;
+// v57: enum types — catalog group 8 (the enum-type entry), type code 21 wherever a type is
+// persisted, and the enum value body `sort_key_len u8 ‖ sort key` (spec/design/enum.md §4).
+pub(crate) const FORMAT_VERSION: u16 = 57;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -600,6 +602,13 @@ fn push_array_element_type(out: &mut Vec<u8>, elem: &Type) {
             out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
             out.extend_from_slice(tn);
         }
+        // An enum element (v57): type code 21 + the enum type's name (enum.md §4).
+        Type::Enum(r) => {
+            out.push(21);
+            let tn = r.name.as_bytes();
+            out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
+            out.extend_from_slice(tn);
+        }
         Type::Array(_) => {
             unreachable!("nested array element (array-of-array) is not a jed type — §2")
         }
@@ -616,6 +625,9 @@ fn read_array_element_type(buf: &[u8], pos: &mut usize) -> Result<Type> {
     if code == 14 {
         let name = read_string(buf, pos)?;
         Ok(Type::Composite(crate::types::CompositeRef { name }))
+    } else if code == 21 {
+        let name = read_string(buf, pos)?;
+        Ok(Type::Enum(crate::types::EnumRef { name }))
     } else {
         let s = scalar_for_type_code(code).ok_or_else(|| corrupt("invalid array element code"))?;
         Ok(Type::Scalar(s))
@@ -807,6 +819,18 @@ pub(crate) fn encode_value(ty: &ColType, v: &Value) -> Vec<u8> {
                 out
             }
             _ => panic!("BUG: a non-range value in a range column"),
+        },
+        // An enum value (format.md v57): `sort_key_len u8 ‖ sort key` behind the presence tag.
+        ColType::Enum(_) => match v {
+            Value::Null => vec![0x01],
+            Value::Enum(e) => {
+                let mut out = Vec::with_capacity(2 + e.sort_key.len());
+                out.push(0x00); // present
+                out.push(e.sort_key.len() as u8);
+                out.extend_from_slice(&e.sort_key);
+                out
+            }
+            _ => panic!("BUG: a non-enum value in an enum column"),
         },
     }
 }
@@ -1251,6 +1275,7 @@ fn encode_scalar(ty: ScalarType, v: &Value) -> Vec<u8> {
         // A range value is not storable yet (R2 adds the range codec); it never reaches here.
         Value::Range(_) => panic!("BUG: a range value reached the scalar codec (R2)"),
         Value::JsonPath(_) => panic!("BUG: a jsonpath value reached the scalar codec"),
+        Value::Enum(_) => panic!("BUG: an enum value reached the scalar codec"),
         // json: the verbatim text body, length-prefixed exactly like `text` (spec/design/json.md §4).
         Value::Json(s) => {
             let bytes = s.as_bytes();
@@ -1291,6 +1316,8 @@ fn is_spillable(ty: &ColType) -> bool {
         // exceed RECORD_MAX, so it rides the same overflow + LZ4 path. A discrete range (tiny,
         // fixed-width bounds) is never actually chosen by the plan (spec/design/ranges.md §4).
         ColType::Range(_) => true,
+        // An enum body is at most 256 bytes: it always stays inline (enum.md §4).
+        ColType::Enum(_) => false,
     }
 }
 
@@ -1349,7 +1376,10 @@ pub(crate) fn fixed_value_width(ty: &ColType) -> Option<usize> {
             | ScalarType::JsonPath => None,
         },
         ColType::FixedDecimal { width, .. } => Some(*width as usize),
-        ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) => None,
+        // An enum is a variable-length (kind 0) column (format.md v57).
+        ColType::Composite { .. } | ColType::Array(_) | ColType::Range(_) | ColType::Enum(_) => {
+            None
+        }
     }
 }
 
@@ -3425,8 +3455,21 @@ impl Engine {
             // Each catalog entry is kind-tagged (v9): 1 = a composite-type entry (registered
             // now; its nested refs are validated after the full walk), 0 = a table entry.
             let kind = read_u8(payload, &mut pos)?;
+            if kind == 6 {
+                // An enum-type entry (v57): self-contained; loaded before every other entry, so
+                // each table and composite field that names one resolves it.
+                let et = decode_enum_type_entry(payload, &mut pos)?;
+                snap.put_enum(et);
+                continue;
+            }
             if kind == 1 {
                 let ct = decode_composite_type_entry(payload, &mut pos)?;
+                if snap.enum_type(&ct.name).is_some() {
+                    return Err(corrupt(&format!(
+                        "type {} is both a composite and an enum type",
+                        ct.name
+                    )));
+                }
                 snap.put_type(ct);
                 types_checked = false;
                 continue;
@@ -3493,6 +3536,14 @@ impl Engine {
                 {
                     return Err(corrupt(&format!(
                         "table {} references unknown type {}",
+                        table.name, r.name
+                    )));
+                }
+                if let Some(r) = c.ty.enum_ref()
+                    && snap.enum_type(&r.name).is_none()
+                {
+                    return Err(corrupt(&format!(
+                        "table {} references unknown enum type {}",
                         table.name, r.name
                     )));
                 }
@@ -5380,12 +5431,18 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
         // bit0 (primary_key through v4) is RETIRED in v5 — the pk ordinal list below is the
         // single authority; the bit is reserved, written 0 (spec/fileformat/format.md).
         match &col.ty {
-            Type::Composite(r) => {
+            Type::Composite(_) | Type::Enum(_) => {
                 // A composite column (v9): type_code 14, then flags, then the type name in the
                 // typmod slot (spec/fileformat/format.md). A composite DEFAULT is always an
                 // EXPRESSION default (v44, flags bit3): its expr-text follows the type name. Bit2
-                // (a constant default) is never set.
-                out.push(14);
+                // (a constant default) is never set. An enum column (v57) is the same with
+                // type_code 21 (spec/design/enum.md §4).
+                let (code, tname) = match &col.ty {
+                    Type::Composite(r) => (14u8, &r.name),
+                    Type::Enum(r) => (21u8, &r.name),
+                    _ => unreachable!(),
+                };
+                out.push(code);
                 let mut flags = if col.not_null { 0b10u8 } else { 0 };
                 if col.default_expr.is_some() {
                     flags |= 0b1000;
@@ -5395,7 +5452,7 @@ fn table_entry_bytes(table: &Table) -> Vec<u8> {
                     flags |= 0b1000_1000;
                 }
                 out.push(flags);
-                let tn = r.name.as_bytes();
+                let tn = tname.as_bytes();
                 out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
                 out.extend_from_slice(tn);
                 if let Some(de) = col.default_expr.as_ref().or(col.generated.as_ref()) {
@@ -7504,6 +7561,9 @@ fn same_leaf_codecs(a: &Arc<Vec<ColType>>, b: &Arc<Vec<ColType>>) -> bool {
             (ColType::Composite { fields: f, .. }, ColType::Composite { fields: g, .. }) => {
                 f.len() == g.len() && f.iter().zip(g).all(|(p, q)| same_codec(&p.ty, &q.ty))
             }
+            // One enum type before and after `ADD VALUE`: a leaf written before holds only labels
+            // both tables have, and an enum value's bytes are its sort key either way.
+            (ColType::Enum(a), ColType::Enum(b)) => a.name == b.name,
             _ => false,
         }
     }
@@ -7582,6 +7642,13 @@ fn composite_type_entry_bytes(ct: &CompositeType) -> Vec<u8> {
                 out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
                 out.extend_from_slice(tn);
             }
+            // An enum-typed field (v57): type code 21 + the enum's name, like a nested composite.
+            Type::Enum(r) => {
+                out.push(21);
+                let tn = r.name.as_bytes();
+                out.extend_from_slice(&(tn.len() as u16).to_be_bytes());
+                out.extend_from_slice(tn);
+            }
             Type::Scalar(s) => out.push(type_code_for_scalar(*s)),
             // An array-typed field (spec/design/array.md §12): type_code 15, then the same
             // inline element-type descriptor an array column uses (§3), placed before the flags
@@ -7642,6 +7709,9 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
                 Type::Composite(crate::types::CompositeRef { name: tn }),
                 None,
             )
+        } else if tc == 21 {
+            let tn = read_string(buf, pos)?;
+            (Type::Enum(crate::types::EnumRef { name: tn }), None)
         } else if tc == 15 {
             // An array-typed field (spec/design/array.md §12): the element-type descriptor, then
             // (below) the flags byte — the inverse of the `Type::Array` arm above.
@@ -7685,6 +7755,56 @@ fn decode_composite_type_entry(buf: &[u8], pos: &mut usize) -> Result<CompositeT
         });
     }
     Ok(CompositeType { name, fields })
+}
+
+/// An enum-type entry's body (format.md *Enum-type entry*, v57): `label_count u32`, then per label
+/// in sort-key order `label_len u8 ‖ label ‖ sort_key_len u8 ‖ sort key`. The name is the key's.
+pub(crate) fn enum_type_entry_body(e: &crate::catalog::EnumType) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(e.labels().len() as u32).to_be_bytes());
+    for l in e.labels() {
+        out.push(l.label.len() as u8);
+        out.extend_from_slice(l.label.as_bytes());
+        out.push(l.sort_key.len() as u8);
+        out.extend_from_slice(&l.sort_key);
+    }
+    out
+}
+
+/// Decode an enum-type entry (the loader's kind-6 stream entry: the name, then the body). Rejects
+/// (`XX001`) a label over 63 bytes or not UTF-8, a duplicate label, a malformed sort key, and sort
+/// keys not strictly ascending.
+fn decode_enum_type_entry(buf: &[u8], pos: &mut usize) -> Result<crate::catalog::EnumType> {
+    let name = read_string(buf, pos)?;
+    let count = read_u32(buf, pos)? as usize;
+    // Each label takes at least 3 bytes, so a count the entry cannot hold is corrupt before any
+    // allocation sized by it.
+    if count > buf.len().saturating_sub(*pos) / 3 {
+        return Err(corrupt("enum label count exceeds the entry"));
+    }
+    let mut labels: Vec<crate::catalog::EnumLabel> = Vec::with_capacity(count);
+    let mut seen: HashSet<String> = HashSet::with_capacity(count);
+    for _ in 0..count {
+        let n = read_u8(buf, pos)? as usize;
+        if n > crate::enum_type::MAX_LABEL_BYTES {
+            return Err(corrupt("enum label longer than 63 bytes"));
+        }
+        let label = String::from_utf8(take(buf, pos, n)?.to_vec())
+            .map_err(|_| corrupt("enum label is not valid UTF-8"))?;
+        let k = read_u8(buf, pos)? as usize;
+        let sort_key = take(buf, pos, k)?.to_vec();
+        if !crate::enum_type::valid_sort_key(&sort_key) {
+            return Err(corrupt("malformed enum sort key"));
+        }
+        if labels.last().is_some_and(|p| p.sort_key >= sort_key) {
+            return Err(corrupt("enum sort keys are not strictly ascending"));
+        }
+        if !seen.insert(label.clone()) {
+            return Err(corrupt("duplicate enum label"));
+        }
+        labels.push(crate::catalog::EnumLabel { label, sort_key });
+    }
+    Ok(crate::catalog::EnumType::from_sorted(name, labels))
 }
 
 /// Serialize a view catalog entry's BODY (after its `entry_kind = 5` byte) — format.md *View
@@ -7895,7 +8015,7 @@ fn install_views(snap: &mut Snapshot, views: Vec<crate::catalog::ViewDef>) -> Re
                     }
                 }
                 ViewDepKind::Type => {
-                    if snap.composite_type(&d.name).is_none() {
+                    if snap.user_type(&d.name).is_none() {
                         return Err(corrupt("a view depends on a missing type"));
                     }
                 }
@@ -8261,7 +8381,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
     for _ in 0..col_count {
         let cname = read_string(buf, pos)?;
         let tc = read_u8(buf, pos)?;
-        if tc == 14 {
+        if tc == 14 || tc == 21 {
             // A composite column (v9): flags, then the type name (spec/fileformat/format.md), then
             // (v44, flags bit3) the expression DEFAULT's text. Only bit1 (not_null) and bit3
             // (default_is_expr) may be set — a composite never has a constant default, an
@@ -8286,9 +8406,16 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             } else {
                 None
             };
+            // An enum column (v57, type code 21) takes the composite column's layout and flag
+            // rules (spec/design/enum.md §4).
+            let ty = if tc == 21 {
+                Type::Enum(crate::types::EnumRef { name: tname })
+            } else {
+                Type::Composite(crate::types::CompositeRef { name: tname })
+            };
             columns.push(Column {
                 name: cname,
-                ty: Type::Composite(crate::types::CompositeRef { name: tname }),
+                ty,
                 decimal: None,
                 varchar_len: None,
                 temporal: None,
@@ -8842,7 +8969,28 @@ fn read_inline_body(ty: &ColType, buf: &[u8], pos: &mut usize, mode: DecodeMode)
         ColType::Composite { .. } => read_composite_body(ty, buf, pos, mode),
         ColType::Array(elem) => read_array_body(elem, buf, pos, mode),
         ColType::Range(elem) => read_range_body(elem, buf, pos, mode),
+        ColType::Enum(t) => read_enum_body(t, buf, pos, mode),
     }
+}
+
+/// An enum value's present body (format.md v57): `sort_key_len u8 ‖ sort key`, mapped to the
+/// type's shared label entry. A key no label of the type has is `XX001`.
+fn read_enum_body(
+    t: &crate::catalog::EnumType,
+    buf: &[u8],
+    pos: &mut usize,
+    mode: DecodeMode,
+) -> Result<Value> {
+    let n = read_u8(buf, pos)? as usize;
+    let key = take(buf, pos, n)?;
+    let entry = t
+        .by_key(key)
+        .ok_or_else(|| corrupt(&format!("a stored value names no label of enum {}", t.name)))?;
+    Ok(if mode.constructs() {
+        Value::Enum(Arc::clone(entry))
+    } else {
+        Value::Null
+    })
 }
 
 /// Walk a present inline value body in [`DecodeMode::Skip`] and return its byte span **without

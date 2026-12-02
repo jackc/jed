@@ -438,6 +438,10 @@ pub(crate) fn value_matches_result(v: &Value, ty: ScalarType) -> bool {
         Value::Jsonb(_) => ty == ScalarType::Jsonb,
         Value::JsonPath(_) => ty == ScalarType::JsonPath,
         // Host scalar functions declare a scalar result; a container/unfetched value never matches.
-        Value::Composite(_) | Value::Array(_) | Value::Range(_) | Value::Unfetched(_) => false,
+        Value::Composite(_)
+        | Value::Array(_)
+        | Value::Range(_)
+        | Value::Enum(_)
+        | Value::Unfetched(_) => false,
     }
 }

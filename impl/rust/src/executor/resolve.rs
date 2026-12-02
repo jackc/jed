@@ -1539,6 +1539,14 @@ pub(crate) fn resolve_scalar_array_operands(
     {
         (rl, lt) = resolve(scope, lhs, Some(s), agg, params)?;
     }
+    // A bare string literal or parameter `x` beside an enum array takes the element's enum type
+    // (`'sad' = ANY(moods)`, enum.md §2).
+    if let ResolvedType::Array(e) = &at
+        && matches!(**e, ResolvedType::Enum(_))
+        && let Some((r, t)) = adopt_container_param(scope, lhs, e, params)?
+    {
+        (rl, lt) = (r, t);
+    }
     Ok((rl, lt, ra, at))
 }
 
@@ -2181,7 +2189,11 @@ pub(crate) fn ctx_of(ty: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Jsonb => Some(ScalarType::Jsonb),
         ResolvedType::Null => None,
         // A composite/array/range sibling offers no scalar adaptation context.
-        ResolvedType::Composite(_) | ResolvedType::Array(_) | ResolvedType::Range(_) => None,
+        // An enum sibling adapts a string literal through `adopt_container_param` instead.
+        ResolvedType::Composite(_)
+        | ResolvedType::Array(_)
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => None,
         // A datetime sibling offers its type so a string literal parses as that datetime.
         ResolvedType::Timestamp => Some(ScalarType::Timestamp),
         ResolvedType::Timestamptz => Some(ScalarType::Timestamptz),
@@ -2332,9 +2344,8 @@ pub(crate) fn require_numeric_operand(ty: &ResolvedType) -> Result<()> {
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => {
-            Err(type_error("arithmetic operators require numeric operands"))
-        }
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => Err(type_error("arithmetic operators require numeric operands")),
     }
 }
 
@@ -2362,6 +2373,19 @@ pub(crate) fn classify_comparable(lt: &ResolvedType, rt: &ResolvedType) -> Resul
         (JsonPath, _) | (_, JsonPath) => Err(EngineError::new(
             SqlState::UndefinedFunction,
             "operator does not exist: jsonpath is not comparable",
+        )),
+        // An enum compares only with a value of its own enum type (or a bare NULL), by sort key.
+        // Another enum type or any typed non-enum operand is `42883` — PostgreSQL's "operator does
+        // not exist: mood = text" (spec/design/enum.md §6), not jed's cross-family 42804.
+        (ResolvedType::Enum(a), ResolvedType::Enum(b)) if a.name == b.name => Ok(()),
+        (ResolvedType::Enum(_), Null) | (Null, ResolvedType::Enum(_)) => Ok(()),
+        (ResolvedType::Enum(_), _) | (_, ResolvedType::Enum(_)) => Err(EngineError::new(
+            SqlState::UndefinedFunction,
+            format!(
+                "operator does not exist: {} = {}",
+                lt.type_name(),
+                rt.type_name()
+            ),
         )),
         // jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only
         // with another jsonb (or a bare NULL). jsonb vs any other family is `42804` (jed's

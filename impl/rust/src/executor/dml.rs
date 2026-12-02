@@ -791,6 +791,26 @@ impl Engine {
                             // anonymous record column (a projected ROW(…)) is a source column, not
                             // a constructor whose fields could coerce — PostgreSQL's "cannot cast
                             // type record to addr" (42846).
+                            // An enum column also takes a bare string literal, read by `enum_in`
+                            // per row (spec/design/enum.md §2).
+                            Type::Enum(_) => {
+                                let src = &q.column_types[p];
+                                let literal = matches!(src, ResolvedType::Text)
+                                    && super::plan_query::output_column_is_string_literal(
+                                        &source, p,
+                                    );
+                                if !matches!(src, ResolvedType::Null)
+                                    && !literal
+                                    && *src != resolved_type_of_col(&col.ty, self)
+                                {
+                                    return Err(assignment_error(format!(
+                                        "column {} is of type {} but expression is of type {}",
+                                        col.name,
+                                        col.ty.canonical_name(),
+                                        src.type_name(),
+                                    )));
+                                }
+                            }
                             Type::Composite(_)
                             | Type::Array(_)
                             | Type::Range(_)
@@ -907,7 +927,11 @@ impl Engine {
                     }
                     node
                 }
-                Type::Range(_) | Type::Array(_) | Type::Composite(_) | Type::Record(_) => {
+                Type::Range(_)
+                | Type::Array(_)
+                | Type::Composite(_)
+                | Type::Record(_)
+                | Type::Enum(_) => {
                     resolve_container_assign(&scope, col, e, &mut AggCtx::Forbidden, ptypes)?
                 }
             };
@@ -1973,9 +1997,13 @@ impl Engine {
                     // assignability gate.
                     let (target, col_type) = match &col.ty {
                         Type::Scalar(target_scalar) => (*target_scalar, None),
-                        Type::Composite(_) | Type::Range(_) | Type::Array(_) | Type::Record(_) => (
+                        Type::Composite(_)
+                        | Type::Range(_)
+                        | Type::Array(_)
+                        | Type::Record(_)
+                        | Type::Enum(_) => (
                             ScalarType::Int32, // unused (col_type drives the check)
-                            Some(resolve_col_type(&col.ty, &self.read_snap().types)),
+                            Some(self.read_snap().resolve_col_type(&col.ty)),
                         ),
                     };
                     let source = if a.is_default {
@@ -4243,9 +4271,13 @@ impl Engine {
                 });
                 let (target, col_type) = match &col.ty {
                     Type::Scalar(target) => (*target, None),
-                    Type::Composite(_) | Type::Range(_) | Type::Array(_) | Type::Record(_) => (
+                    Type::Composite(_)
+                    | Type::Range(_)
+                    | Type::Array(_)
+                    | Type::Record(_)
+                    | Type::Enum(_) => (
                         ScalarType::Int32,
-                        Some(resolve_col_type(&col.ty, &scope.catalog.read_snap().types)),
+                        Some(scope.catalog.read_snap().resolve_col_type(&col.ty)),
                     ),
                 };
                 plans.push(AssignPlan {
@@ -4283,8 +4315,12 @@ impl Engine {
                         col_type: None,
                     });
                 }
-                Type::Composite(_) | Type::Range(_) | Type::Array(_) | Type::Record(_) => {
-                    // A composite, range, or array column: the RHS adapts (a bare string literal
+                Type::Composite(_)
+                | Type::Range(_)
+                | Type::Array(_)
+                | Type::Record(_)
+                | Type::Enum(_) => {
+                    // A composite, range, array, or enum column: the RHS adapts (a bare string literal
                     // via record_in/range_in/array_in, a bare NULL to the typed NULL) or must
                     // resolve to the SAME container type; an anonymous ROW(…) expression is 0A000
                     // (composite.md §12). Stored through coerce_for_store (carried as col_type).
@@ -4295,7 +4331,7 @@ impl Engine {
                         &mut AggCtx::Forbidden,
                         &mut ptypes,
                     )?;
-                    let ct = resolve_col_type(&col.ty, &scope.catalog.read_snap().types);
+                    let ct = scope.catalog.read_snap().resolve_col_type(&col.ty);
                     plans.push(AssignPlan {
                         idx,
                         name: col.name.clone(),

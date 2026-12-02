@@ -244,6 +244,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::HostFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
@@ -326,6 +327,7 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
         | RExpr::ConstJsonPath(_)
@@ -535,7 +537,10 @@ pub(crate) fn arg_family(t: &ResolvedType) -> Option<&'static str> {
         ResolvedType::Null => None,
         // A composite/array/range is no concrete built-in argument family this slice. (A range's
         // polymorphic `anyrange` family is matched separately by the range resolver — RF1.)
-        ResolvedType::Composite(_) | ResolvedType::Array(_) | ResolvedType::Range(_) => None,
+        ResolvedType::Composite(_)
+        | ResolvedType::Array(_)
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => None,
     }
 }
 
@@ -903,6 +908,7 @@ pub(crate) fn resolved_to_scalar(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Composite(_)
         | ResolvedType::Array(_)
         | ResolvedType::Range(_)
+        | ResolvedType::Enum(_)
         | ResolvedType::Json
         | ResolvedType::Jsonb
         | ResolvedType::JsonPath
@@ -1154,7 +1160,8 @@ pub(crate) fn elem_scalar_hint(t: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => None,
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => None,
     }
 }
 

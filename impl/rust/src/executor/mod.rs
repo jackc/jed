@@ -25,9 +25,8 @@ pub(crate) use crate::catalog::{
     ExclusionConstraint, ExclusionElement, ExclusionOp, FkAction, ForeignKeyConstraint,
     HostFuncDep, IdentityKind, IndexDef, IndexKey, IndexKeyExpr, IndexKind, SeqDataType, SeqOwner,
     SequenceDef, Table, TimeZoneDep, TimeZoneDeps, ViewDef, ViewDep, ViewDepKind,
-    catalog_type_text, is_unparsable_error, resolve_col_type, unparsable_check_error,
-    unparsable_default_error, unparsable_generated_error, unparsable_index_error,
-    unparsable_view_error,
+    catalog_type_text, is_unparsable_error, unparsable_check_error, unparsable_default_error,
+    unparsable_generated_error, unparsable_index_error, unparsable_view_error,
 };
 pub(crate) use crate::collation::{self, Collation};
 pub(crate) use crate::cost::{Lifetime, Meter};
@@ -434,6 +433,9 @@ pub struct Snapshot {
     /// composite-type entries (spec/fileformat/format.md). Sorted by key when serialized so
     /// hash-map iteration order never leaks (CLAUDE.md §8).
     types: std::sync::Arc<HashMap<String, CompositeType>>,
+    /// User-defined enum types, keyed by exact name (spec/design/enum.md). The type namespace is
+    /// shared with `types`: a name is in at most one of the two maps.
+    enums: std::sync::Arc<crate::catalog::EnumMap>,
     stores: std::sync::Arc<HashMap<String, TableStore>>,
     /// Each secondary index's B-tree (spec/design/indexes.md §3): a `TableStore` with ZERO
     /// value columns (entry keys only — the on-disk empty-payload record), keyed by the
@@ -502,6 +504,7 @@ pub struct Snapshot {
 pub(crate) struct CatalogMaps {
     pub(crate) tables: std::sync::Arc<HashMap<String, Table>>,
     pub(crate) types: std::sync::Arc<HashMap<String, CompositeType>>,
+    pub(crate) enums: std::sync::Arc<crate::catalog::EnumMap>,
     pub(crate) sequences: std::sync::Arc<HashMap<String, SequenceDef>>,
     pub(crate) views: std::sync::Arc<HashMap<String, ViewDef>>,
     pub(crate) collations: std::sync::Arc<HashMap<String, std::sync::Arc<Collation>>>,

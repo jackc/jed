@@ -979,6 +979,7 @@ pub(crate) fn value_to_rexpr(v: &Value) -> RExpr {
         Value::Json(s) => RExpr::ConstJson(s.clone()),
         Value::JsonPath(s) => RExpr::ConstJsonPath(s.clone()),
         Value::Jsonb(n) => RExpr::ConstJsonb(Box::new(n.clone())),
+        Value::Enum(e) => RExpr::ConstEnum(std::sync::Arc::clone(e)),
         // Poisoned (large-values.md §14): a folded subquery's projections are resolved values.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
     }
@@ -1165,6 +1166,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::HostFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
@@ -1217,6 +1219,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)
@@ -1361,6 +1364,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::GreatestLeast { args, .. }
         | RExpr::NullIf { args, .. }
         | RExpr::ScalarFunc { args, .. }
+        | RExpr::EnumFunc { args, .. }
         | RExpr::HostFunc { args, .. }
         | RExpr::ArrayFunc { args, .. }
         | RExpr::RangeFunc { args, .. }
@@ -1419,6 +1423,7 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         | RExpr::ConstFloat64(_)
         | RExpr::ConstBytea(_)
         | RExpr::ConstUuid(_)
+        | RExpr::ConstEnum(_)
         | RExpr::ConstJsonPath(_)
         | RExpr::ConstJson(_)
         | RExpr::ConstJsonb(_)

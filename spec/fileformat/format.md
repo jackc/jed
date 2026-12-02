@@ -2159,8 +2159,11 @@ The present-**inline-plain** body depends on the type:
 - **enum** (`type_code 21`, **v57** — [../design/enum.md §4](../design/enum.md)) — `sort_key_len u8`
   then the label's sort key (1 … 255 bytes, each `01 … FF`). The label comes from the column's enum
   type in the catalog; a sort key no label of that type has is `XX001`. In a leaf an enum column is a
-  variable-width (kind 0) column. Worked example, `mood AS ENUM ('sad', 'ok')`: `'ok'` → `00`(tag)
-  `01 81`.
+  variable-width column in a plain (kind 0) region — never a dictionary, base-plus-offsets, or packed
+  region — and its value is always inline-plain (`0x00`): an enum is not a spillable column, so it is
+  never compressed or stored out of line, whatever the record's size. An enum primary-key member is
+  never elided from the leaf (its key is not its value body). Worked example, `mood AS ENUM ('sad',
+  'ok')`: `'ok'` → `00`(tag) `01 81`.
 
 **Rowid reconstruction (no-PK tables).** The synthetic rowid is allocated from a **monotonic
 counter** that is never reused. It is **not stored** — on load it is set to `max(rowid) + 1`

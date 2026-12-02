@@ -187,8 +187,8 @@ impl Engine {
         Ok(())
     }
 
-    /// Record a composite type a traced body names as a type — a cast target, a typed literal, or a
-    /// column definition list (views.md §6). Array suffixes are stripped by the caller.
+    /// Record a composite or enum type a traced body names as a type — a cast target, a typed
+    /// literal, or a column definition list (views.md §6, enum.md §4). Array suffixes are stripped by the caller.
     pub(crate) fn trace_type(&self, name: &str) {
         if let Some(trace) = self.view_trace.borrow_mut().as_mut() {
             trace.types.insert(name.to_string());
@@ -1255,6 +1255,10 @@ fn output_composite_names(t: &ResolvedType, out: &mut BTreeSet<String>) {
             }
         }
         ResolvedType::Array(elem) => output_composite_names(elem, out),
+        // An enum output column depends on its type exactly as a composite one (enum.md §4).
+        ResolvedType::Enum(e) => {
+            out.insert(e.name.clone());
+        }
         _ => {}
     }
 }

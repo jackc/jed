@@ -4078,6 +4078,61 @@ errors         = []
 traps          = false
 preserves_equality = true
 
+# --- the enum support functions (../design/enum.md §6) --------------------------------------
+# Polymorphic over the `anyenum` pseudo-family (a sibling of `anyarray`/`anyrange`, §2): an `anyenum`
+# slot matches an argument of any enum type and binds ENUM := that type; the reserved result codes
+# `anyenum` (= ENUM) and `anyenumarray` (= ENUM[]) read the binding back. The argument supplies only
+# its type — `NULL::mood` is the usual argument — so an argument of no enum type (an untyped literal
+# alone included) matches no overload (42883); the two `enum_range` slots must bind one enum type (a
+# NULL slot leaves the binding to the other; a bare string literal beside an enum reads as it).
+# NON-STRICT (null = "none": a NULL argument is the normal call; for the two-argument enum_range a
+# NULL bound leaves that end open). STABLE — they read the statement's catalog, where `ADD VALUE`
+# can change the answer — and never folded. enum_first / enum_last of an empty enum is 55000.
+
+[[operator]]
+volatility     = "stable"
+name           = "enum_first"
+kind           = "function"
+arity          = 1
+arg_families   = ["anyenum"]
+arg_resolution = "none"
+result         = "anyenum"
+null           = "none"
+errors         = ["55000"]
+
+[[operator]]
+volatility     = "stable"
+name           = "enum_last"
+kind           = "function"
+arity          = 1
+arg_families   = ["anyenum"]
+arg_resolution = "none"
+result         = "anyenum"
+null           = "none"
+errors         = ["55000"]
+
+[[operator]]
+volatility     = "stable"
+name           = "enum_range"
+kind           = "function"
+arity          = 1
+arg_families   = ["anyenum"]
+arg_resolution = "none"
+result         = "anyenumarray"
+null           = "none"
+errors         = []
+
+[[operator]]
+volatility     = "stable"
+name           = "enum_range"
+kind           = "function"
+arity          = 2
+arg_families   = ["anyenum", "anyenum"]
+arg_resolution = "none"
+result         = "anyenumarray"
+null           = "none"
+errors         = []
+
 # --- the text casing functions (../design/collation.md §16, Slice 3e) -------------------------
 # `lower(text)`/`upper(text)` — Unicode case folding, the text OVERLOAD of the range accessors above
 # (the resolver picks by argument type). With no Unicode property bundle loaded they fold ASCII only

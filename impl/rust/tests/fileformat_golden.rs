@@ -1868,6 +1868,40 @@ fn composite_key_table_db() -> Session {
     db
 }
 
+/// Enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[] column, a composite
+/// with an enum field, and an enum column with an expression DEFAULT. `meh` is added BEFORE 'ok', so
+/// its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
+fn enum_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(&mut db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')");
+    run(&mut db, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'");
+    run(&mut db, "CREATE TYPE mood_note AS (m mood, n i32)");
+    run(
+        &mut db,
+        "CREATE TABLE t (m mood PRIMARY KEY, ms mood[], note mood_note, d mood DEFAULT 'ok')",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('sad', '{ok,meh}', ROW('happy', 1), 'ok')",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('meh', NULL, ROW(NULL, 2), NULL)",
+    );
+    run(&mut db, "INSERT INTO t VALUES ('ok', '{}', NULL, 'sad')");
+    run(
+        &mut db,
+        "INSERT INTO t VALUES ('happy', '{happy,NULL,sad}', ROW('ok', NULL), 'happy')",
+    );
+    db
+}
+
 /// A composite type used as an array ELEMENT type (array-of-composite, array.md §12 AC1): the
 /// catalog array-column entry carries a composite element descriptor (`element_type_code` 14 +
 /// "addr") and the value body recurses (an array body whose elements are composite bodies). Row 2's
@@ -2407,6 +2441,7 @@ fn write_matches_goldens() {
         ("composite_type_table.jed", composite_type_table_db),
         ("temporal_typmod_table.jed", temporal_typmod_table_db),
         ("composite_key_table.jed", composite_key_table_db),
+        ("enum_table.jed", enum_table_db),
         ("nested_composite_table.jed", nested_composite_table_db),
         ("sequence_table.jed", sequence_table_db),
         ("serial_table.jed", serial_table_db),

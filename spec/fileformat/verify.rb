@@ -27,7 +27,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 56 # v56: the catalog is a B+tree (format.md *Catalog*, catalog-tree.md) — one more table-shaped
+VERSION = 57 # v57: enum types (format.md *Enum-type entry*, ../design/enum.md §4) — catalog group 8,
+# type code 21 + the enum's name wherever a type is persisted (a column, a composite field, an array
+# element), and the enum value body `sort_key_len u8 ‖ sort key`; a file with no enum is v56's bytes.
+# v56: the catalog is a B+tree (format.md *Catalog*, catalog-tree.md) — one more table-shaped
 # tree rooted at the meta's root_page, its records the catalog's entries keyed group ‖ name_key ‖ suffix,
 # each body the v55 entry without the fields its key carries; a table's roots and row count live in a
 # table state entry of their own; one database entry is always present; page_type 1 and the `continued`
@@ -578,6 +581,56 @@ end
 # A composite (row) type definition (`CREATE TYPE name AS (...)`): a name + ordered field list.
 def ctype(name, fields) = { name: name, fields: fields }
 
+# An enum type (../design/enum.md): its labels as [label, sort key bytes] pairs in sort-key order.
+# `etype` assigns CREATE TYPE … AS ENUM's keys — [0x80], then after(previous) per label (§3);
+# `add:` inserts later labels as ALTER TYPE … ADD VALUE does: [label, :before|:after|nil, neighbor].
+def etype(name, labels, add: [])
+  pairs = []
+  labels.each { |l| pairs << [l, enum_key_between(pairs.last&.last, nil)] }
+  add.each do |label, side, neighbor|
+    at = side.nil? ? pairs.size : pairs.index { |p| p[0] == neighbor } + (side == :after ? 1 : 0)
+    lo = at.zero? ? nil : pairs[at - 1][1]
+    hi = pairs[at]&.last
+    pairs.insert(at, [label, enum_key_between(lo, hi)])
+  end
+  { name: name, labels: pairs }
+end
+
+# The sort-key assignment pin (../design/enum.md §3): a key strictly between `lo` and `hi` (either
+# nil = no neighbor). Keys are binary strings; every byte 01..FF, the last not 01.
+def enum_key_between(lo, hi)
+  return "\x80".b if lo.nil? && hi.nil?
+  return enum_key_after(lo) if hi.nil?
+  return enum_key_before(hi) if lo.nil?
+
+  pad = ->(i) { i < lo.bytesize ? lo.getbyte(i) : 0x01 }
+  n = 0
+  n += 1 while pad.(n) == hi.getbyte(n)
+  a = pad.(n)
+  b = hi.getbyte(n)
+  if b - a >= 2
+    hi.byteslice(0, n) + [(a + b) / 2].pack("C")
+  elsif hi.bytesize > n + 1
+    hi.byteslice(0, n + 1)
+  else
+    hi.byteslice(0, n) + [a].pack("C") + (n + 1 < lo.bytesize ? enum_key_after(lo.byteslice((n + 1)..)) : "\x80".b)
+  end
+end
+
+def enum_key_after(k)
+  return [k.getbyte(0) + 1].pack("C") if k.getbyte(0) < 0xFF
+
+  "\xFF".b + (k.bytesize > 1 ? enum_key_after(k.byteslice(1..)) : "\x80".b)
+end
+
+def enum_key_before(k)
+  b = k.getbyte(0)
+  return [b - 1].pack("C") if b >= 0x03
+  return "\x01\x80".b if b == 0x02
+
+  "\x01".b + enum_key_before(k.byteslice(1..))
+end
+
 # A sequence definition (`CREATE SEQUENCE name ...`, spec/design/sequences.md §3). The six i64
 # fields + the cycle/is_called flags exactly as the cores persist them; `last_value` defaults to
 # `start` (a fresh sequence). `owned_by` is `[table, column_ordinal]` for a `serial` column's OWNED
@@ -620,6 +673,26 @@ COMPOSITE_KEY_TABLE = {
   types: [ctype("addr", [field("street", "text", not_null: true), field("zip", "i32", not_null: true)])],
   tables: [{ name: "t", columns: [col("id", "i32"), col("home", "addr", pk: true)],
              rows: [[1, ["", -1]], [2, ["Elm", 100]], [3, ["Main", 5]], [4, ["Main", 90210]]] }]
+}.freeze
+
+# Enum types (v57, ../design/enum.md): an enum PRIMARY KEY (enum-sortkey-terminated, encoding.md
+# §2.17), an enum[] column (type code 15 + element code 21 + name), a composite with an enum field
+# (field code 21 + name), and an enum column with an expression DEFAULT (its text as written). `meh`
+# was added BEFORE 'ok', so its sort key is the two-byte midpoint 80 80 — the catalog entry lists the
+# labels in sort-key order (sad 80, meh 8080, ok 81, happy 82). Rows are in key order. The cores
+# build this via
+#   CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy'); ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'
+#   CREATE TYPE mood_note AS (m mood, n i32)
+#   CREATE TABLE t (m mood PRIMARY KEY, ms mood[], note mood_note, d mood DEFAULT 'ok')
+#   INSERT ('sad', '{ok,meh}', ROW('happy', 1), 'ok'); ('meh', NULL, ROW(NULL, 2), NULL);
+#   ('ok', '{}', NULL, 'sad'); ('happy', '{happy,NULL,sad}', ROW('ok', NULL), 'happy')
+ENUM_TABLE = {
+  types: [etype("mood", %w[sad ok happy], add: [["meh", :before, "ok"]]),
+          ctype("mood_note", [field("m", "mood"), field("n", "i32")])],
+  tables: [{ name: "t", columns: [col("m", "mood", pk: true), col("ms", "mood[]"),
+                                  col("note", "mood_note"), col("d", "mood", default_expr: "'ok'")],
+             rows: [["sad", %w[ok meh], ["happy", 1], "ok"], ["meh", nil, [nil, 2], nil],
+                    ["ok", [], nil, "sad"], ["happy", ["happy", nil, "sad"], ["ok", nil], "happy"]] }]
 }.freeze
 
 # Nested composite types (a field whose type is another composite — persisted by NAME) used by a
@@ -2432,6 +2505,7 @@ FIXTURES = ([
     types: TEMPORAL_TYPMOD_TABLE[:types], tables: TEMPORAL_TYPMOD_TABLE[:tables] },
   { file: "composite_key_table.jed", page_size: 256,
     types: COMPOSITE_KEY_TABLE[:types], tables: COMPOSITE_KEY_TABLE[:tables] },
+  { file: "enum_table.jed", page_size: 256, types: ENUM_TABLE[:types], tables: ENUM_TABLE[:tables] },
   { file: "array_composite_table.jed", page_size: 256,
     types: ARRAY_COMPOSITE_TABLE[:types], tables: ARRAY_COMPOSITE_TABLE[:tables] },
   { file: "composite_array_field_table.jed", page_size: 256,
@@ -2650,6 +2724,9 @@ def key_body(type, v, collation = nil)
     return encode_composite_key(cfields, v)
   end
 
+  # enum-sortkey-terminated (encoding.md §2.17): the label's sort key, then 0x00.
+  return enum_sort_key(type, v) + "\x00".b if enum_labels(type)
+
   return collated_sort_key(collation, v) if collation && type == "text"
 
   case type
@@ -2696,6 +2773,19 @@ $ctypes = {}
 # The field list of the composite type named `type` (case-insensitive), or nil for a scalar type.
 def composite_fields(type) = $ctypes[type.to_s]
 
+# The enum types in scope for the value codec, keyed by name → [label, sort key] pairs in sort-key
+# order (format v57). Set alongside $ctypes.
+$etypes = {}
+
+# The [label, sort key] pairs of the enum type named `type`, or nil.
+def enum_labels(type) = $etypes[type.to_s]
+
+# The sort key of `label` in the enum type `type`.
+def enum_sort_key(type, label)
+  pair = enum_labels(type).find { |l, _| l == label } or raise "#{label.inspect} is no label of enum #{type}"
+  pair[1]
+end
+
 def encode_value(type, v)
   return "\x01".b if v.nil?
 
@@ -2712,6 +2802,12 @@ def encode_value(type, v)
   if (fields = composite_fields(type))
     # A composite value (spec/design/composite.md §4): present tag, then the recursive body.
     return "\x00".b + encode_composite_body(fields, v)
+  end
+
+  if enum_labels(type)
+    # An enum value (v57, ../design/enum.md §4): present tag, sort_key_len u8, the label's sort key.
+    key = enum_sort_key(type, v)
+    return "\x00".b + [key.bytesize].pack("C") + key
   end
 
   case type
@@ -2904,7 +3000,9 @@ end
 # An array column's ELEMENT-TYPE descriptor (spec/design/array.md §3): the element's type code,
 # then (for a composite element) its name. v1 elements are scalars. Mutates `out`.
 def push_array_element_type(out, elem_type)
-  if composite_fields(elem_type)
+  if enum_labels(elem_type)
+    out << [21].pack("C") << u16(elem_type.bytesize) << elem_type.b # an enum element (v57)
+  elsif composite_fields(elem_type)
     out << [14].pack("C") << u16(elem_type.bytesize) << elem_type.b
   else
     out << [TYPECODE.fetch(elem_type)].pack("C")
@@ -2916,7 +3014,7 @@ end
 def read_array_element_type(buf, pos)
   cb, pos = take(buf, pos, 1)
   code = cb.getbyte(0)
-  if code == 14
+  if code == 14 || code == 21
     nl, pos = take(buf, pos, 2)
     name, pos = take(buf, pos, nl.unpack1("n"))
     [name, pos]
@@ -3015,8 +3113,9 @@ def table_entry_bytes(table, root_data_page, index_roots, row_count)
     # A composite column (v9): type_code 14, flags, then the type NAME in the typmod slot
     # (spec/design/composite.md §3). A composite DEFAULT is always an expression default (v44, flags
     # bit3): its expr-text follows the type name. Bit2 (a constant default) is never set.
-    if composite_fields(c[:type])
-      out << [14].pack("C")
+    # An enum column (v57) takes the composite column's layout with type_code 21 (enum.md §4).
+    if composite_fields(c[:type]) || enum_labels(c[:type])
+      out << [enum_labels(c[:type]) ? 21 : 14].pack("C")
       cflags = c[:not_null] ? 0b10 : 0
       cflags |= 0b1000 if c[:default_expr]
       # bit7 is_generated (v55): the generation expression takes the expr-text slot.
@@ -3217,6 +3316,7 @@ CAT_TABLE = 4
 CAT_STATE = 5
 CAT_STATS = 6
 CAT_VIEW = 7
+CAT_ENUM = 8
 CATALOG_TABLE = { name: "\x00catalog", catalog: true, columns: [{ name: "body", type: "bytea" }] }.freeze
 
 # group ‖ name_key ‖ suffix: name_key is the text-terminated-escape key of the name's bytes
@@ -3260,7 +3360,13 @@ end
 def catalog_records(types, sequences, collations, tables, root_data, index_roots, views, forge: nil)
   recs = [[cat_key(CAT_DATABASE), "".b]]
   unless forge == :drop_types
-    types.each { |ct| recs << [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))] }
+    types.each do |ct|
+      recs << if ct[:labels]
+                [cat_key(CAT_ENUM, ct[:name]), enum_type_entry_body(ct)]
+              else
+                [cat_key(CAT_TYPE, ct[:name]), strip_entry_name(composite_type_entry_bytes(ct))]
+              end
+    end
   end
   sequences.each { |sq| recs << [cat_key(CAT_SEQUENCE, sq[:name]), strip_entry_name(sequence_entry_bytes(sq))] }
   collations.each do |c|
@@ -3420,6 +3526,8 @@ def composite_type_entry_bytes(ct)
       out << [17].pack("C") << [TYPECODE.fetch(relem)].pack("C")
     elsif TYPECODE.key?(f[:type])
       out << [TYPECODE.fetch(f[:type])].pack("C")
+    elsif enum_labels(f[:type])
+      out << [21].pack("C") << u16(f[:type].bytesize) << f[:type].b # an enum field (v57), by name
     else
       out << [14].pack("C") << u16(f[:type].bytesize) << f[:type].b # nested composite, by name
     end
@@ -3431,6 +3539,42 @@ def composite_type_entry_bytes(ct)
     out << temporal_typmod_bytes(f[:type], f[:temporal])
   end
   out
+end
+
+# An enum-type entry's BODY (format.md *Enum-type entry*, v57): label_count u32, then per label in
+# sort-key order label_len u8 ‖ label ‖ sort_key_len u8 ‖ sort key. The name is the key's.
+def enum_type_entry_body(et)
+  out = +"".b
+  out << u32(et[:labels].size)
+  et[:labels].each do |label, key|
+    out << [label.bytesize].pack("C") << label.b << [key.bytesize].pack("C") << key.b
+  end
+  out
+end
+
+# Decode an enum-type entry (inverse of enum_type_entry_body), validating it as a reader must: each
+# label at most 63 bytes of UTF-8 and unique, each key well formed (1..255 bytes, 01..FF, last not 01)
+# and the keys strictly ascending.
+def decode_enum_type_entry(name, buf, pos)
+  cb, pos = take(buf, pos, 4)
+  labels = []
+  cb.unpack1("N").times do
+    lb, pos = take(buf, pos, 1)
+    raise "enum label longer than 63 bytes" if lb.getbyte(0) > 63
+
+    label, pos = take(buf, pos, lb.getbyte(0))
+    label = label.dup.force_encoding("UTF-8")
+    raise "enum label is not valid UTF-8" unless label.valid_encoding?
+
+    kb, pos = take(buf, pos, 1)
+    key, pos = take(buf, pos, kb.getbyte(0))
+    raise "malformed enum sort key" if key.empty? || key.bytes.include?(0) || key.getbyte(-1) == 0x01
+    raise "enum sort keys are not strictly ascending" if labels.any? && (labels.last[1] <=> key) != -1
+    raise "duplicate enum label" if labels.any? { |l, _| l == label }
+
+    labels << [label, key.b]
+  end
+  [{ name: name.dup.force_encoding("UTF-8"), labels: labels }, pos]
 end
 
 # Serialize a sequence catalog entry's BODY (after the entry_kind=2 byte): name, then six fixed i64
@@ -5055,8 +5199,10 @@ def build_image(types, sequences, tables, page_size, collations = [], start_page
   cap = ps - PAGE_HEADER - ($enc ? RESERVE : 0)
   # Every page carries the stamp of the txid its metas name (format.md *Page header*).
   $stamp_txid = $enc ? $enc[:txid] : txid
-  # Composite types in scope for the recursive value codec, keyed by lowercased name (§4).
-  $ctypes = types.to_h { |t| [t[:name], t[:fields]] }
+  # Composite types in scope for the recursive value codec, keyed by lowercased name (§4), and the
+  # enum types (v57) by name.
+  $ctypes = types.reject { |t| t[:labels] }.to_h { |t| [t[:name], t[:fields]] }
+  $etypes = types.select { |t| t[:labels] }.to_h { |t| [t[:name], t[:labels]] }
   sorted = tables.sort_by { |t| t[:name] }
   sorted_types = types.sort_by { |t| t[:name] }
   sorted_seqs = sequences.sort_by { |s| s[:name] }
@@ -5858,7 +6004,7 @@ def decode_composite_type_entry(buf, pos)
     code = tcb.getbyte(0)
     precision = nil
     scale = nil
-    if code == 14
+    if code == 14 || code == 21 # a nested composite (v9) or an enum (v57), by name
       tnl, pos = take(buf, pos, 2)
       tname, pos = take(buf, pos, tnl.unpack1("n"))
       type = tname
@@ -5910,7 +6056,7 @@ def decode_table_entry(buf, pos, state: true)
     # A composite column (v9, type_code 14): flags, then the type NAME in the typmod slot
     # (spec/design/composite.md §3), then (v44, flags bit3) the expression DEFAULT's text. Only
     # bit1 (not_null) and bit3 (default_is_expr) may be set.
-    if tc.getbyte(0) == 14
+    if tc.getbyte(0) == 14 || tc.getbyte(0) == 21 # a composite (v9) or enum (v57) column
       cflags, pos = take(buf, pos, 1)
       cf = cflags.getbyte(0)
       raise "reserved flag bit0 set (retired primary_key bit — v5)" if (cf & 0b01) != 0
@@ -6246,7 +6392,7 @@ end
 # undoing the text-terminated-escape encoding; a malformed key is corruption.
 def split_catalog_key(key)
   group = key.getbyte(0) or raise "empty catalog key"
-  raise "unknown catalog group #{group}" if group > CAT_VIEW
+  raise "unknown catalog group #{group}" if group > CAT_ENUM
 
   if group == CAT_DATABASE
     raise "the database entry's key is longer than its group byte" unless key.bytesize == 1
@@ -6297,6 +6443,7 @@ def decode_catalog(entries)
     raise "trailing bytes in a #{what} entry" unless pos == buf.bytesize
   end
   $ctypes ||= {}
+  $etypes ||= {}
   entries.each do |key, body|
     group, name, suffix = split_catalog_key(key)
     named = name && (u16(name.bytesize) + name)
@@ -6344,6 +6491,13 @@ def decode_catalog(entries)
       v, pos = decode_view_entry(buf, 0)
       whole.call("view", buf, pos)
       views << v
+    when CAT_ENUM
+      et, pos = decode_enum_type_entry(name, body, 0)
+      whole.call("enum type", body, pos)
+      raise "type #{et[:name]} is both a composite and an enum type" if $ctypes.key?(et[:name])
+
+      types << et
+      $etypes[et[:name]] = et[:labels]
     end
   end
   raise "the catalog has no database entry" unless database
@@ -6490,6 +6644,14 @@ def decode_value(type, buf, pos, fetch = nil)
   if (fields = composite_fields(type))
     # A composite value body (inverse of encode_composite_body): bitmap, then each present field.
     return decode_composite_body(fields, buf, pos)
+  end
+
+  if (labels = enum_labels(type))
+    # An enum value body (v57): sort_key_len u8, the sort key — a key no label has is corrupt.
+    kl, pos = take(buf, pos, 1)
+    key, pos = take(buf, pos, kl.getbyte(0))
+    pair = labels.find { |_, k| k == key } or raise "a stored value names no label of enum #{type}"
+    return [pair[0], pos]
   end
 
   case type
@@ -7146,6 +7308,7 @@ def decode_unlocked(image, ps, meta)
   # Composite types in scope for the recursive value codec; populated as the (types-first) catalog
   # is read, so every composite a table row references is registered before its rows are decoded.
   $ctypes = {}
+  $etypes = {}
   cat = decode_catalog(read_catalog_entries(image, ps, meta[:root_page]))
   types = cat[:types]
   sequences = cat[:sequences]
@@ -7247,14 +7410,18 @@ end
 
 # The composite-type content a fixture should decode to (name-sorted, normalized fields).
 def expected_types(fx)
-  (fx[:types] || []).sort_by { |t| t[:name] }.map do |t|
+  # The composite types (group 1) decode before the enum types (group 8), each group in name order.
+  types = fx[:types] || []
+  composites = types.reject { |t| t[:labels] }.sort_by { |t| t[:name] }
+  enums = types.select { |t| t[:labels] }.sort_by { |t| t[:name] }.map { |t| { name: t[:name], labels: t[:labels] } }
+  composites.map do |t|
     { name: t[:name],
       fields: t[:fields].map do |f|
         { name: f[:name], type: f[:type], not_null: f[:not_null] || false,
           precision: f[:precision], scale: f[:scale], varchar_len: f[:varchar_len],
           temporal: f[:temporal] }
       end }
-  end
+  end + enums
 end
 
 # The logical content a fixture should decode to (torn fixtures decode to the

@@ -239,6 +239,16 @@ impl TableStore {
         }
     }
 
+    /// Replace the table's resolved column types with an equivalent re-resolution — after `ALTER
+    /// TYPE … ADD VALUE` gave an enum column a new label table (spec/design/enum.md §3). The leaf
+    /// layout is unchanged (an enum column is variable-width whatever its labels), so the tree and
+    /// every resident leaf stay as they are; only values decoded from now on see the new labels.
+    pub(crate) fn replace_col_types(&mut self, col_types: Vec<ColType>, pk: &[usize]) {
+        let shape = Arc::new(crate::format::LeafShape::table(col_types, pk));
+        self.col_types = shape.col_types.clone();
+        self.shape = shape;
+    }
+
     /// An empty store with this store's shape and paging — the commit-time emptying of an `ON COMMIT
     /// DELETE ROWS` temp table (spec/design/temp-tables.md §5.1). The synthetic rowid counter carries
     /// over (it is monotonic, never reused); nothing is staged, since nothing is written.

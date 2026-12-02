@@ -273,6 +273,11 @@ pub(crate) fn store_value(
             "cannot store a jsonpath value in {} column {col_name}",
             col_ty.canonical_name()
         ))),
+        // An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
+        Value::Enum(_) => Err(type_error(format!(
+            "cannot store an enum value in {} column {col_name}",
+            col_ty.canonical_name()
+        ))),
         // A json value stores into a json column verbatim. json → jsonb remains explicit-only.
         Value::Json(s) => {
             if col_ty.is_json() {
@@ -327,6 +332,40 @@ pub(crate) fn coerce_for_store(
         }
         ColType::Array(elem) => store_array(v, elem, not_null, col_name, iz),
         ColType::Range(elem) => store_range(v, elem, not_null, col_name, iz),
+        ColType::Enum(t) => store_enum(v, t, not_null, col_name),
+    }
+}
+
+/// Coerce a value into an **enum** column (spec/design/enum.md §2): NULL honours NOT NULL (23502);
+/// an enum value of the column's type is mapped to the type's shared label entry (a value the
+/// resolver typed for this enum always names one); a text value — a bound parameter, PostgreSQL's
+/// text-format parameter — is read by `enum_in` (22P02 for no such label); any other value is a
+/// 42804.
+pub(crate) fn store_enum(
+    v: Value,
+    t: &crate::enum_type::EnumType,
+    not_null: bool,
+    col_name: &str,
+) -> Result<Value> {
+    match v {
+        Value::Null => {
+            if not_null {
+                return Err(EngineError::not_null_violation(col_name));
+            }
+            Ok(Value::Null)
+        }
+        Value::Enum(e) => match t.by_key(&e.sort_key) {
+            Some(entry) if entry.label == e.label => Ok(Value::Enum(std::sync::Arc::clone(entry))),
+            _ => Err(type_error(format!(
+                "cannot store a value of another enum type in enum column {col_name} (type {})",
+                t.name
+            ))),
+        },
+        Value::Text(s) => Ok(Value::Enum(t.parse(&s)?)),
+        _ => Err(type_error(format!(
+            "cannot store a non-enum value in enum column {col_name} (type {})",
+            t.name
+        ))),
     }
 }
 
@@ -643,6 +682,28 @@ pub(crate) fn materialize_insert_value(
                 unreachable!("a VALUES expression slot is evaluated by the caller")
             }
         },
+        // An enum slot (spec/design/enum.md §2): a string literal adapts through `enum_in`, a bare
+        // NULL is the enum's NULL, a bound `$N` passes to the column coercion.
+        ColType::Enum(t) => match iv {
+            InsertValue::Param(nn) => Ok(bound[(*nn as usize) - 1].clone()),
+            InsertValue::Lit(Literal::Null, _) => Ok(Value::Null),
+            InsertValue::Lit(Literal::Text(s), _) => Ok(Value::Enum(t.parse(s)?)),
+            InsertValue::Lit(_, _) | InsertValue::Row(_) => Err(type_error(format!(
+                "cannot assign a non-enum value to enum column (type {})",
+                t.name
+            ))),
+            InsertValue::Array(_) => Err(type_error(format!(
+                "cannot assign an array value to enum column (type {})",
+                t.name
+            ))),
+            InsertValue::Default => Err(EngineError::new(
+                SqlState::SyntaxError,
+                "DEFAULT is not allowed inside ROW(...)",
+            )),
+            InsertValue::Expr(_) => {
+                unreachable!("a VALUES expression slot is evaluated by the caller")
+            }
+        },
         ColType::Array(elem) => match iv {
             // ARRAY[e, …]: a nested constructor (an element is itself `ARRAY[…]`) stacks the
             // sub-arrays into a higher dimension (mirrors the evaluator's `build_nested_array`,
@@ -887,6 +948,7 @@ pub(crate) fn coerce_array_element_text(
             rexpr_const_to_value(&node)
         }
         ColType::Composite { name, fields } => coerce_record_text(tok, name, fields, iz),
+        ColType::Enum(t) => Ok(Value::Enum(t.parse(tok)?)),
         ColType::Array(inner) => coerce_string_to_array(tok, inner, iz),
         // A range element token is unreachable: array-of-range is not a storable jed type (R2),
         // so an array element ColType is never a range.
@@ -932,6 +994,7 @@ pub(crate) fn coerce_record_text(
                     name: n2,
                     fields: f2,
                 } => coerce_record_text(&s, n2, f2, iz)?,
+                ColType::Enum(t) => Value::Enum(t.parse(&s)?),
                 ColType::Array(inner) => coerce_string_to_array(&s, inner, iz)?,
                 ColType::FixedDecimal { .. } => {
                     unreachable!(
@@ -965,6 +1028,7 @@ pub(crate) fn rexpr_const_to_value(node: &RExpr) -> Result<Value> {
         RExpr::ConstFloat64(f) => Value::Float64(*f),
         RExpr::ConstBytea(b) => Value::Bytea(b.clone()),
         RExpr::ConstUuid(u) => Value::Uuid(*u),
+        RExpr::ConstEnum(e) => Value::Enum(std::sync::Arc::clone(e)),
         RExpr::ConstTimestamp(m) => Value::Timestamp(*m),
         RExpr::ConstTimestamptz(m) => Value::Timestamptz(*m),
         RExpr::ConstDate(d) => Value::Date(*d),

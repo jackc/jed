@@ -1558,6 +1558,8 @@ pub(crate) fn value_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
         // `value::lt3`/`gt3`'s jsonb arm so `<` and `ORDER BY` never disagree. (json never sorts —
         // the resolver rejects it 42883.)
         (Value::Jsonb(x), Value::Jsonb(y)) => x.cmp(y),
+        // An enum sorts by its label's sort key (spec/design/enum.md §3).
+        (Value::Enum(x), Value::Enum(y)) => x.sort_key.cmp(&y.sort_key),
         (Value::Null, Value::Null) => Ordering::Equal,
         // Cross-family arms exist only for totality — ORDER BY is over a single typed column,
         // so a mixed pair is unreachable. A fixed family order keeps the comparator total.
@@ -1596,6 +1598,7 @@ pub(crate) fn family_rank(v: &Value) -> u8 {
         Value::Json(_) => 15,
         Value::Jsonb(_) => 16,
         Value::JsonPath(_) => 17,
+        Value::Enum(_) => 18,
         // Poisoned (large-values.md §14): ORDER BY slots are in the touched set, so a sort
         // key is always resolved before it reaches the comparator.
         Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
@@ -1614,6 +1617,17 @@ mod registry_tests {
     #[test]
     pub(crate) fn registry_covers_catalog() {
         for o in OPERATORS.iter().filter(|o| o.kind == "function") {
+            if matches!(o.name, "enum_first" | "enum_last" | "enum_range") {
+                // An enum support function (enum.md §6): no scalar kernel id — the kernel is the
+                // `RExpr::EnumFunc` eval, reached from `resolve_enum_func`.
+                assert!(
+                    o.result == "anyenum" || o.result == "anyenumarray",
+                    "enum function {} has unhandled result code {}",
+                    o.name,
+                    o.result
+                );
+                continue;
+            }
             if matches!(
                 o.name,
                 "to_json" | "to_jsonb" | "array_to_json" | "json_scalar"

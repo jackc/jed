@@ -471,6 +471,15 @@ impl Engine {
         self.read_snap().composite_type(name)
     }
 
+    /// Look up an enum type definition by exact name in the currently-visible snapshot
+    /// (spec/design/enum.md).
+    pub(crate) fn enum_type(
+        &self,
+        name: &str,
+    ) -> Option<&std::sync::Arc<crate::catalog::EnumType>> {
+        self.read_snap().enum_type(name)
+    }
+
     /// The canonical name of every table in the currently-visible snapshot, sorted ascending
     /// by exact name (the catalog's standing order — no map-iteration order may leak,
     /// CLAUDE.md §8). Secondary indexes are not tables and are excluded (api.md §6).

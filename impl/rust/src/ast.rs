@@ -15,6 +15,8 @@ pub enum Statement {
     /// `REINDEX` (spec/design/indexes.md §10).
     Reindex(Reindex),
     CreateType(CreateType),
+    /// `ALTER TYPE name ADD VALUE …` (spec/design/enum.md §1.1).
+    AlterType(AlterType),
     DropType(DropType),
     CreateSequence(CreateSequence),
     AlterSequence(AlterSequence),
@@ -499,6 +501,20 @@ pub struct Reindex {
 pub struct CreateType {
     pub name: String,
     pub fields: Vec<TypeFieldDef>,
+    /// `CREATE TYPE name AS ENUM ('label', …)` (spec/design/enum.md §1): the labels in declaration
+    /// order (possibly none), or `None` for a composite.
+    pub enum_labels: Option<Vec<String>>,
+}
+
+/// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'neighbor']`
+/// (spec/design/enum.md §1.1). Every other `ALTER TYPE` form is `0A000` at parse.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct AlterType {
+    pub name: String,
+    pub label: String,
+    pub if_not_exists: bool,
+    /// `Some((true, y))` for `BEFORE 'y'`, `Some((false, y))` for `AFTER 'y'`, `None` to append.
+    pub position: Option<(bool, String)>,
 }
 
 /// One field of a `CREATE TYPE` definition: its name, its type as written (a built-in scalar

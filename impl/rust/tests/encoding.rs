@@ -250,3 +250,108 @@ fn gin_posting_runs_match_vectors() {
     }
     assert!(checked >= 10);
 }
+
+// --- enum (spec/encoding/enum.toml; encoding.md §2.17, enum.md §3) ------------------------------
+
+fn opt_hex(case: &toml::Value, field: &str) -> Option<Vec<u8>> {
+    case.get(field).and_then(|v| v.as_str()).map(unhex)
+}
+
+/// The `key_between` sort-key assignment pin: every core assigns exactly these bytes.
+#[test]
+fn enum_key_between_matches_vectors() {
+    let doc: toml::Value = toml::from_str(&spec("encoding/enum.toml")).unwrap();
+    let mut checked = 0;
+    for group in doc["key_between"].as_array().unwrap() {
+        for case in group["cases"].as_array().unwrap() {
+            let lo = opt_hex(case, "lo");
+            let hi = opt_hex(case, "hi");
+            let got = jed::enum_type::key_between(lo.as_deref(), hi.as_deref());
+            assert_eq!(
+                hex(&got),
+                case["key"].as_str().unwrap(),
+                "key_between({lo:?}, {hi:?})"
+            );
+            assert!(jed::enum_type::valid_sort_key(&got));
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+    for group in doc["create"].as_array().unwrap() {
+        let n = group["labels"].as_integer().unwrap() as usize;
+        let labels: Vec<String> = (0..n).map(|i| format!("l{i}")).collect();
+        let t = jed::enum_type::EnumType::create("e".to_string(), &labels);
+        let keys: Vec<String> = t.labels().iter().map(|l| hex(&l.sort_key)).collect();
+        if let Some(want) = group.get("keys") {
+            let want: Vec<&str> = want
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(keys, want);
+        }
+        if let Some(first) = group.get("first") {
+            let first: Vec<&str> = first
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(keys[..first.len()], first[..]);
+        }
+        if let Some(last) = group.get("last") {
+            let last: Vec<&str> = last
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(keys[keys.len() - last.len()..], last[..]);
+        }
+    }
+}
+
+/// The `enum-sortkey-terminated` key: the bare body, the nullable slot, and the descending slot.
+#[test]
+fn enum_key_vectors_match() {
+    let doc: toml::Value = toml::from_str(&spec("encoding/enum.toml")).unwrap();
+    let value = |case: &toml::Value| {
+        Value::Enum(std::sync::Arc::new(jed::enum_type::EnumLabel {
+            label: String::new(),
+            sort_key: unhex(case["sort_key"].as_str().unwrap()),
+        }))
+    };
+    let body = |case: &toml::Value| {
+        jed::executor::encode_key_value(ScalarType::Text, &value(case), None).unwrap()
+    };
+    let nullable = |case: &toml::Value| {
+        if is_null(case) {
+            return vec![0x01];
+        }
+        let mut out = vec![0x00];
+        out.extend_from_slice(&body(case));
+        out
+    };
+    for (kind, enc) in [
+        ("bare", &body as &dyn Fn(&toml::Value) -> Vec<u8>),
+        ("nullable", &nullable),
+        ("descending", &|c: &toml::Value| invert(&nullable(c))),
+    ] {
+        for group in doc[kind].as_array().unwrap() {
+            let mut prev: Option<Vec<u8>> = None;
+            for case in group["cases"].as_array().unwrap() {
+                let got = enc(case);
+                assert_eq!(
+                    hex(&got),
+                    case["bytes"].as_str().unwrap(),
+                    "{kind} {case:?}"
+                );
+                if let Some(p) = &prev {
+                    assert!(p < &got, "{kind}: not strictly ascending at {case:?}");
+                }
+                prev = Some(got);
+            }
+        }
+    }
+}

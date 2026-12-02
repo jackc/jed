@@ -301,6 +301,7 @@ fn value_kind(v: &Value) -> &'static str {
         Value::Json(_) => "json",
         Value::Jsonb(_) => "jsonb",
         Value::JsonPath(_) => "jsonpath",
+        Value::Enum(_) => "enum",
         Value::Unfetched(_) => "unfetched",
     }
 }
@@ -357,6 +358,8 @@ impl FromValue for String {
     fn from_value(v: &Value) -> Result<String> {
         match v {
             Value::Text(s) => Ok(s.clone()),
+            // An enum reads as its label (spec/design/api.md §11.2).
+            Value::Enum(e) => Ok(e.label.clone()),
             Value::Null => Err(EngineError::new(
                 SqlState::NullValueNotAllowed,
                 "NULL read into a non-Option String target (use Option<String>)",

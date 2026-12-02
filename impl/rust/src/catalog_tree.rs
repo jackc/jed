@@ -52,6 +52,8 @@ pub(crate) const CAT_GROUP_TABLE: u8 = 4;
 pub(crate) const CAT_GROUP_STATE: u8 = 5;
 pub(crate) const CAT_GROUP_STATS: u8 = 6;
 pub(crate) const CAT_GROUP_VIEW: u8 = 7;
+/// The enum-type entries (format v57, spec/design/enum.md §4).
+pub(crate) const CAT_GROUP_ENUM: u8 = 8;
 
 /// One catalog entry, or one edit of the tree: `body` `None` deletes the key.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -354,6 +356,12 @@ impl Snapshot {
                 cat_strip_name(&entry).to_vec(),
             ));
         }
+        for e in self.enum_types_sorted() {
+            out.push(CatEntry::put(
+                cat_key(CAT_GROUP_ENUM, &e.name),
+                enum_type_entry_body(e),
+            ));
+        }
         out.sort_by(|a, b| a.key.cmp(&b.key));
         Ok(out)
     }
@@ -418,6 +426,21 @@ impl Snapshot {
                     for name in old.types.keys() {
                         if !maps.types.contains_key(name) {
                             let (key, want) = one(CAT_GROUP_TYPE, name, None);
+                            candidate(&key, want)?;
+                        }
+                    }
+                }
+                if !Arc::ptr_eq(&old.enums, &maps.enums) {
+                    for (name, e) in maps.enums.iter() {
+                        if old.enums.get(name) != Some(e) {
+                            let body = enum_type_entry_body(e);
+                            let (key, want) = one(CAT_GROUP_ENUM, name, Some(&body));
+                            candidate(&key, want)?;
+                        }
+                    }
+                    for name in old.enums.keys() {
+                        if !maps.enums.contains_key(name) {
+                            let (key, want) = one(CAT_GROUP_ENUM, name, None);
                             candidate(&key, want)?;
                         }
                     }
@@ -802,11 +825,17 @@ pub(crate) fn load_catalog_tree(
         state: HashMap::new(),
     };
     // Each body is given back the fields its key carries, led by a kind byte (the entry stream the
-    // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view). A
+    // loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view,
+    // 6 enum type). A
     // table definition stays without its roots (`decode_table_entry`); they come from its state
     // entry.
     let mut database = false;
-    for e in entries {
+    // The enum types (group 8) lead the entry stream, so every table and composite field that names
+    // one resolves it (format.md *Enum-type entry*: loaded with the composite types).
+    let (enums, rest): (Vec<CatEntry>, Vec<CatEntry>) = entries
+        .into_iter()
+        .partition(|e| e.key.first() == Some(&CAT_GROUP_ENUM));
+    for e in enums.into_iter().chain(rest) {
         let (group, name, suffix) = cat_split_key(&e.key)?;
         let body = e.body.expect("a scanned entry has a body");
         let mut named = Vec::new();
@@ -861,6 +890,11 @@ pub(crate) fn load_catalog_tree(
                 }
                 p.extend_from_slice(&body);
             }
+            CAT_GROUP_ENUM => {
+                p.push(6);
+                p.extend_from_slice(&named);
+                p.extend_from_slice(&body);
+            }
             _ => {
                 // CAT_GROUP_VIEW: cat_split_key admits no other group.
                 p.push(5);
@@ -878,14 +912,14 @@ pub(crate) fn load_catalog_tree(
 }
 
 /// Split a catalog key (format.md *Catalog*, *Keys*) into its group, the name its `name_key` encodes
-/// (empty for the database entry) and its suffix. A group above 7, a malformed or unterminated
+/// (empty for the database entry) and its suffix. A group above 8, a malformed or unterminated
 /// `name_key`, a suffix of the wrong length for the group, or a name that is not valid UTF-8 is
 /// corruption.
 pub(crate) fn cat_split_key(key: &[u8]) -> Result<(u8, String, &[u8])> {
     let Some(&group) = key.first() else {
         return Err(corrupt("empty catalog key"));
     };
-    if group > CAT_GROUP_VIEW {
+    if group > CAT_GROUP_ENUM {
         return Err(corrupt("unknown catalog entry group"));
     }
     if group == CAT_GROUP_DATABASE {

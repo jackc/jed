@@ -563,6 +563,7 @@ impl Engine {
     pub(crate) fn type_is_keyable(&self, ty: &Type) -> bool {
         is_keyable_scalar(ty)
             || ty.is_range()
+            || ty.is_enum()
             || is_array_keyable(ty)
             || (ty.is_composite() && self.read_snap().resolve_col_type(ty).keyable())
     }
@@ -792,6 +793,10 @@ impl Engine {
             Statement::DropType(dt) => {
                 reject_params_for_ddl(params)?;
                 self.execute_drop_type(dt)
+            }
+            Statement::AlterType(at) => {
+                reject_params_for_ddl(params)?;
+                self.execute_alter_type(at)
             }
             Statement::CreateSequence(cs) => {
                 reject_params_for_ddl(params)?;
@@ -1062,16 +1067,9 @@ impl Engine {
                     match ScalarType::from_name(base) {
                         Some(s) => (Type::Array(Box::new(Type::Scalar(s))), None, None),
                         None => {
-                            if let Some(ctype) = self.read_snap().composite_type(base) {
-                                (
-                                    Type::Array(Box::new(Type::Composite(
-                                        crate::types::CompositeRef {
-                                            name: ctype.name.clone(),
-                                        },
-                                    ))),
-                                    None,
-                                    None,
-                                )
+                            // A composite or enum element (composite.md §12, enum.md §1).
+                            if let Some(ut) = self.read_snap().user_type(base) {
+                                (Type::Array(Box::new(ut)), None, None)
                             } else {
                                 return Err(EngineError::new(
                                     SqlState::UndefinedObject,
@@ -1105,23 +1103,18 @@ impl Engine {
                     }
                     temporal = tm.temporal;
                     (Type::Scalar(s), tm.decimal, tm.varchar_len)
-                } else if let Some(ctype) = self.read_snap().composite_type(&def.type_name) {
+                } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
+                    // A composite or enum column (composite.md §3, enum.md §1); no typmod.
                     if def.type_mod.is_some() {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
                             format!(
-                                "a type modifier is not supported for composite type {}",
+                                "a type modifier is not supported for type {}",
                                 def.type_name
                             ),
                         ));
                     }
-                    (
-                        Type::Composite(crate::types::CompositeRef {
-                            name: ctype.name.clone(),
-                        }),
-                        None,
-                        None,
-                    )
+                    (ut, None, None)
                 } else {
                     return Err(EngineError::new(
                         SqlState::UndefinedObject,
@@ -1298,7 +1291,8 @@ impl Engine {
                     }),
                     identity_kind,
                 )
-            } else if ty.is_composite() {
+            } else if ty.is_composite() || ty.is_enum() {
+                // An enum column's DEFAULT is likewise always an expression default (enum.md §4).
                 // A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) —
                 // a `ROW(…)`, a record_in string, a same-typed expression — validated against the
                 // column's type now and evaluated per applied row. A bare `DEFAULT NULL` is the same
@@ -1585,6 +1579,7 @@ impl Engine {
                 | ResolvedType::JsonPath
                 | ResolvedType::Composite(_)
                 | ResolvedType::Array(_)
+                | ResolvedType::Enum(_)
                 | ResolvedType::Range(_) => {
                     return Err(type_error("argument of CHECK must be boolean")
                         .with_position(def.expr.location().0));
@@ -2011,7 +2006,8 @@ impl Engine {
             // collation catalog). Plain scalar / array / range / decimal columns with PK / NOT NULL /
             // DEFAULT / CHECK / UNIQUE and secondary btree indexes are fully supported.
             for c in &table.columns {
-                if c.ty.is_composite() {
+                // An enum type lives in the main catalog too (enum.md §1).
+                if c.ty.is_composite() || c.ty.enum_ref().is_some() {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         "a composite-typed column on an attached-database table is not supported yet",
@@ -2041,7 +2037,7 @@ impl Engine {
                 table
                     .columns
                     .iter()
-                    .map(|c| crate::catalog::store_col_type(c, &main.types))
+                    .map(|c| main.store_col_type(c))
                     .collect()
             };
             // Build the attachment's new stores at ITS OWN page size (§2) — a file attachment may
@@ -2090,7 +2086,7 @@ impl Engine {
                 table
                     .columns
                     .iter()
-                    .map(|c| crate::catalog::store_col_type(c, &main.types))
+                    .map(|c| main.store_col_type(c))
                     .collect()
             };
             // Register into the session-local temp snapshot — never the main image, so the table makes
@@ -3839,9 +3835,24 @@ impl Engine {
                                     host_batch: None,
                                 };
                                 let mut default_meter = self.session.new_meter();
-                                target.default =
-                                    Some(node.eval(&[default], &env, &mut default_meter)?);
+                                let converted = node.eval(&[default], &env, &mut default_meter)?;
                                 prep_cost += default_meter.accrued;
+                                if target.ty.is_enum() {
+                                    // An enum column keeps no constant default: the converted
+                                    // value becomes the expression default of its label's literal
+                                    // (enum.md §4), and NULL no default at all.
+                                    if !matches!(converted, Value::Null) {
+                                        let expr_text = converted.sql_literal();
+                                        let expr = crate::parser::parse_expression(&expr_text)?;
+                                        target.default_expr = Some(DefaultExpr {
+                                            expr_text,
+                                            expr,
+                                            unparsed: false,
+                                        });
+                                    }
+                                } else {
+                                    target.default = Some(converted);
+                                }
                             } else if let Some(default) = old_column.default_expr.clone() {
                                 if default.unparsed {
                                     return Err(unparsable_default_error(
@@ -4051,7 +4062,7 @@ impl Engine {
             table
                 .columns
                 .iter()
-                .map(|c| crate::catalog::store_col_type(c, &main.types))
+                .map(|c| main.store_col_type(c))
                 .collect()
         });
         // The shape the rewrite's compression attempts are counted under: the rewritten table's
@@ -4627,7 +4638,7 @@ impl Engine {
             if is_bare_null_default(def) {
                 return Ok((None, None));
             }
-            if col.ty.is_composite() {
+            if col.ty.is_composite() || col.ty.is_enum() {
                 return Ok((
                     None,
                     Some(self.build_container_default(&col.ty, &col.name, def)?),
@@ -4718,14 +4729,8 @@ impl Engine {
                 }
                 match ScalarType::from_name(base) {
                     Some(s) => (Type::Array(Box::new(Type::Scalar(s))), None, None),
-                    None => match self.read_snap().composite_type(base) {
-                        Some(c) => (
-                            Type::Array(Box::new(Type::Composite(crate::types::CompositeRef {
-                                name: c.name.clone(),
-                            }))),
-                            None,
-                            None,
-                        ),
+                    None => match self.read_snap().user_type(base) {
+                        Some(ut) => (Type::Array(Box::new(ut)), None, None),
                         None => {
                             return Err(EngineError::new(
                                 SqlState::UndefinedObject,
@@ -4757,23 +4762,17 @@ impl Engine {
                 }
                 temporal = tm.temporal;
                 (Type::Scalar(s), tm.decimal, tm.varchar_len)
-            } else if let Some(c) = self.read_snap().composite_type(&def.type_name) {
+            } else if let Some(ut) = self.read_snap().user_type(&def.type_name) {
                 if def.type_mod.is_some() {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         format!(
-                            "a type modifier is not supported for composite type {}",
+                            "a type modifier is not supported for type {}",
                             def.type_name
                         ),
                     ));
                 }
-                (
-                    Type::Composite(crate::types::CompositeRef {
-                        name: c.name.clone(),
-                    }),
-                    None,
-                    None,
-                )
+                (ut, None, None)
             } else {
                 return Err(EngineError::new(
                     SqlState::UndefinedObject,
@@ -4806,7 +4805,8 @@ impl Engine {
                 "COLLATE on a temporary-table column is not yet supported",
             ));
         }
-        if attachment_scope && (ty.is_composite() || collation.is_some()) {
+        if attachment_scope && (ty.is_composite() || ty.enum_ref().is_some() || collation.is_some())
+        {
             return Err(EngineError::new(
                 SqlState::FeatureNotSupported,
                 "this column type or collation is not supported on an attached-database table",
@@ -6408,11 +6408,15 @@ impl Engine {
     /// then register the composite type in the catalog. Named composites only.
     pub(crate) fn execute_create_type(&mut self, ct: CreateType) -> Result<Outcome> {
         check_reserved_name("type", &ct.name)?;
-        if self.read_snap().composite_type(&ct.name).is_some() {
+        // The type namespace is shared by composite and enum types (enum.md §1).
+        if self.read_snap().user_type(&ct.name).is_some() {
             return Err(EngineError::new(
                 SqlState::DuplicateObject,
                 format!("type {} already exists", ct.name),
             ));
+        }
+        if let Some(labels) = &ct.enum_labels {
+            return self.execute_create_enum(&ct.name, labels);
         }
         let mut fields: Vec<CompositeField> = Vec::with_capacity(ct.fields.len());
         for f in &ct.fields {
@@ -6438,10 +6442,8 @@ impl Engine {
                     }
                     let elem = if let Some(s) = ScalarType::from_name(base) {
                         Type::Scalar(s)
-                    } else if let Some(ctype) = self.read_snap().composite_type(base) {
-                        Type::Composite(crate::types::CompositeRef {
-                            name: ctype.name.clone(),
-                        })
+                    } else if let Some(ut) = self.read_snap().user_type(base) {
+                        ut
                     } else {
                         return Err(EngineError::new(
                             SqlState::UndefinedObject,
@@ -6464,23 +6466,15 @@ impl Engine {
                     }
                     let elem = crate::range::element_scalar(rdesc);
                     (Type::Range(Box::new(Type::Scalar(elem))), None, None)
-                } else if self.read_snap().composite_type(&f.type_name).is_some() {
+                } else if let Some(ut) = self.read_snap().user_type(&f.type_name) {
+                    // A composite or enum field (composite.md §3, enum.md §1).
                     if f.type_mod.is_some() {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
-                            format!(
-                                "a type modifier is not supported for composite type {}",
-                                f.type_name
-                            ),
+                            format!("a type modifier is not supported for type {}", f.type_name),
                         ));
                     }
-                    (
-                        Type::Composite(crate::types::CompositeRef {
-                            name: f.type_name.clone(),
-                        }),
-                        None,
-                        None,
-                    )
+                    (ut, None, None)
                 } else {
                     return Err(EngineError::new(
                         SqlState::UndefinedObject,
@@ -6528,11 +6522,107 @@ impl Engine {
         })
     }
 
+    /// `CREATE TYPE name AS ENUM (labels…)` (spec/design/enum.md §1): each label is at most 63 bytes
+    /// (`42602`) and appears once (`42710`, checked in declaration order); the labels take the sort
+    /// keys `[0x80]`, `after(…)`, … (§3).
+    fn execute_create_enum(&mut self, name: &str, labels: &[String]) -> Result<Outcome> {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(labels.len());
+        for l in labels {
+            check_enum_label(l)?;
+            if !seen.insert(l.as_str()) {
+                return Err(EngineError::new(
+                    SqlState::DuplicateObject,
+                    format!("enum label \"{l}\" already exists"),
+                ));
+            }
+        }
+        self.working_mut()
+            .put_enum(crate::catalog::EnumType::create(name.to_string(), labels));
+        Ok(Outcome::Statement {
+            cost: 0,
+            rows_affected: None,
+        })
+    }
+
+    /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'new' [BEFORE | AFTER 'existing']`
+    /// (spec/design/enum.md §1.1), checked in PostgreSQL's order: the type (`42704` missing, `42809`
+    /// not an enum), the label's length (`42602`), its existence (`42710`, or a silent no-op under
+    /// `IF NOT EXISTS`), then the neighbor (`22023`). The new label's sort key lies strictly between
+    /// its neighbors' (§3; `54000` past 255 bytes), so no stored row or key changes: only the type's
+    /// catalog entry, and the resolved column types of the tables that use it.
+    pub(crate) fn execute_alter_type(&mut self, at: crate::ast::AlterType) -> Result<Outcome> {
+        let done = Outcome::Statement {
+            cost: 0,
+            rows_affected: None,
+        };
+        let et = match self.read_snap().user_type(&at.name) {
+            None => {
+                return Err(EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!("type \"{}\" does not exist", at.name),
+                ));
+            }
+            Some(Type::Composite(_)) => {
+                return Err(EngineError::new(
+                    SqlState::WrongObjectType,
+                    format!("\"{}\" is not an enum", at.name),
+                ));
+            }
+            Some(_) => std::sync::Arc::clone(
+                self.read_snap()
+                    .enum_type(&at.name)
+                    .expect("a user type that is not a composite is an enum"),
+            ),
+        };
+        check_enum_label(&at.label)?;
+        if et.by_label(&at.label).is_some() {
+            if at.if_not_exists {
+                return Ok(done);
+            }
+            return Err(EngineError::new(
+                SqlState::DuplicateObject,
+                format!("enum label \"{}\" already exists", at.label),
+            ));
+        }
+        let index = match &at.position {
+            None => et.labels().len(),
+            Some((before, neighbor)) => {
+                let at_neighbor = et.position(neighbor).ok_or_else(|| {
+                    EngineError::new(
+                        SqlState::InvalidParameterValue,
+                        format!("\"{neighbor}\" is not an existing enum label"),
+                    )
+                })?;
+                if *before {
+                    at_neighbor
+                } else {
+                    at_neighbor + 1
+                }
+            }
+        };
+        let updated = et.with_label(&at.label, index)?;
+        let key = at.name.to_string();
+        self.working_mut().put_enum(updated);
+        // Every table whose columns use the type — main and session temp — re-resolves its stored
+        // column types against the new label table, so its codec knows the new label.
+        let (types, enums) = {
+            let main = self.read_snap();
+            (main.types.clone(), main.enums.clone())
+        };
+        self.working_mut()
+            .refresh_enum_columns(&key, &types, &enums);
+        if self.temp_read_snap().table_count() > 0 {
+            self.temp_working_mut()
+                .refresh_enum_columns(&key, &types, &enums);
+        }
+        Ok(done)
+    }
+
     /// Analyze and run a DROP TYPE (spec/design/composite.md §7). RESTRICT (the only behavior
     /// this slice): a missing type is 42704 unless `IF EXISTS`; if any table column or composite
     /// field still references the type, 2BP01; otherwise remove it from the catalog.
     pub(crate) fn execute_drop_type(&mut self, dt: DropType) -> Result<Outcome> {
-        if self.read_snap().composite_type(&dt.name).is_none() {
+        if self.read_snap().user_type(&dt.name).is_none() {
             if dt.if_exists {
                 return Ok(Outcome::Statement {
                     cost: 0,
@@ -6573,7 +6663,11 @@ impl Engine {
             self.remove_view_scoped(name);
         }
         let key = dt.name.to_string();
-        self.working_mut().remove_type(&key);
+        if self.read_snap().enum_type(&key).is_some() {
+            self.working_mut().remove_enum(&key);
+        } else {
+            self.working_mut().remove_type(&key);
+        }
         Ok(Outcome::Statement {
             cost: 0,
             rows_affected: None,
@@ -7161,4 +7255,17 @@ pub(crate) fn nextval_default_text(seqname: &str) -> String {
 /// stores no default for a NULL constant), so it records nothing (composite.md §12).
 fn is_bare_null_default(def: &DefaultDef) -> bool {
     matches!(def.expr, Expr::Literal(Literal::Null, _))
+}
+
+/// An enum label is at most 63 bytes (PostgreSQL's `NAMEDATALEN − 1`): `42602` beyond
+/// (spec/design/enum.md §1).
+fn check_enum_label(label: &str) -> Result<()> {
+    if label.len() > crate::enum_type::MAX_LABEL_BYTES {
+        return Err(EngineError::new(
+            SqlState::InvalidName,
+            format!("invalid enum label \"{label}\""),
+        )
+        .with_detail(Some("Labels must be 63 bytes or less.".to_string())));
+    }
+    Ok(())
 }

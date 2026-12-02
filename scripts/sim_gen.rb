@@ -41,6 +41,7 @@ module SimGen
     "encrypted" => [0],
     "conversion" => 0,   # S13: the permille chance a rekey decrypts its database instead
     "gist" => 0,         # S13: i32range columns with GiST indexes, for the GiST child pointer
+    "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -60,7 +61,7 @@ module SimGen
       "crash_power" => 1, "crash_process" => 1, "compact" => 0, "backup" => 0,
       "spawn" => 0, "exit" => 0, "kill" => 0, "disconnect" => 0,
       "attach" => 0, "corrupt" => 0, "temp_table" => 0, "temp_insert" => 0, "temp_read" => 0,
-      "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0
+      "change_key" => 0, "rekey" => 0, "replay" => 0, "restore" => 0, "enum_label" => 0
     },
     "values" => {
       "short" => 10, "long_compressible" => 3, "long_incompressible" => 3, "null" => 2, "uuid" => 1,
@@ -225,9 +226,19 @@ module SimGen
       "#{prefix}#{@next[prefix]}"
     end
 
-    # The first transaction creates one table so most draws have something to act on.
+    # The enum type the `enum` knob's `mood` columns use (enum.md): its first labels are never removed,
+    # so an ADD VALUE neighbor always exists; values draw from enum_range(), so they also take the
+    # labels ADD VALUE added (whose commits the model may not know landed).
+    ENUM_LABELS = %w[lo mid hi].freeze
+
+    # The first transaction creates one table so most draws have something to act on. Under the `enum`
+    # knob it first creates the enum type, so every later table may use it.
     def bootstrap
       open_write
+      if @p["enum"].positive?
+        @txdb = "main"
+        on("CREATE TYPE mood AS ENUM (#{ENUM_LABELS.map { |l| "'#{l}'" }.join(', ')})")
+      end
       create_table
       insert
       commit(fault: false)
@@ -722,6 +733,7 @@ module SimGen
       when "reindex" then reindex
       when "sequence" then sequence
       when "invalid" then invalid
+      when "enum_label" then enum_label
       end
     end
 
@@ -776,8 +788,11 @@ module SimGen
       name = db == "main" ? fresh("t") : "#{db}.#{fresh('t')}"
       cols = [["id", "i64", :key]]
       n = @rng.range(1, 4)
+      types = @p["gist"].positive? ? %w[i32 i64 text text bytea i32range] : %w[i32 i64 text text bytea]
+      # An enum column lives in main only: an attached database has no `mood` type.
+      types += %w[mood mood[]] if @p["enum"].positive? && db == "main"
       n.times do |i|
-        type = @rng.pick(@p["gist"].positive? ? %w[i32 i64 text text bytea i32range] : %w[i32 i64 text text bytea])
+        type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
       end
       t = Table.new(name: name, cols: cols, orig: cols.length, next_id: 1, indexes: {}, maybe: false)
@@ -802,7 +817,7 @@ module SimGen
     # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -854,6 +869,23 @@ module SimGen
       @sequences << name unless @sequences.include?(name)
       on("CREATE SEQUENCE IF NOT EXISTS #{name}")
       on("SELECT nextval('#{name}')")
+    end
+
+    # ALTER TYPE … ADD VALUE (enum.md §1.1): a fresh label appended, or placed before / after one of the
+    # first labels. IF NOT EXISTS keeps it valid when a faulted commit's label may or may not exist.
+    # ADD VALUE writes main's catalog, so it joins only a transaction that writes main.
+    def enum_label
+      return unless @p["enum"].positive?
+      return if @txdb && @txdb != "main"
+
+      @txdb = "main"
+      label = fresh("l")
+      position = case @rng.range(0, 2)
+                 when 0 then ""
+                 when 1 then " BEFORE '#{@rng.pick(ENUM_LABELS)}'"
+                 else " AFTER '#{@rng.pick(ENUM_LABELS)}'"
+                 end
+      on("ALTER TYPE mood ADD VALUE IF NOT EXISTS '#{label}'#{position}")
     end
 
     def invalid
@@ -947,7 +979,16 @@ module SimGen
       when "text" then text_expr(x)
       when "bytea" then bytea_expr(x)
       when "i32range" then range_expr(x)
+      when "mood" then enum_expr(x)
+      when "mood[]" then "ARRAY[#{enum_expr(x)}, #{enum_expr("(#{x} + 1)")}]"
       end
+    end
+
+    # An enum value picked from every label the type has when the statement runs, now and then NULL.
+    def enum_expr(x)
+      return "NULL::mood" if @rng.chance(100)
+
+      "(enum_range(NULL::mood))[1 + (#{x} * #{@rng.range(1, 97)}) % cardinality(enum_range(NULL::mood))]"
     end
 
     def update_expr(name, type, _role)
@@ -957,6 +998,8 @@ module SimGen
       when "text" then @rng.chance(300) ? "#{name} || '#{'x' * @rng.range(1, 40)}'" : text_expr("id")
       when "bytea" then bytea_expr("id")
       when "i32range" then range_expr("id")
+      when "mood" then enum_expr("id")
+      when "mood[]" then "ARRAY[#{enum_expr('id')}]"
       end
     end
 

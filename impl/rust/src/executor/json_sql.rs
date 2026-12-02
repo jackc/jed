@@ -760,10 +760,10 @@ pub(crate) fn jt_column(name: &str, ty: ScalarType, decimal: Option<DecimalTypmo
 pub(crate) fn jt_scalar_type(db: &Engine, type_name: &str) -> Result<ScalarType> {
     if let Some(st) = ScalarType::from_name(type_name) {
         Ok(st)
-    } else if db.composite_type(type_name).is_some() {
+    } else if db.composite_type(type_name).is_some() || db.enum_type(type_name).is_some() {
         Err(EngineError::new(
             SqlState::FeatureNotSupported,
-            "a composite JSON_TABLE column is not supported yet",
+            "a composite or enum JSON_TABLE column is not supported yet",
         ))
     } else {
         Err(EngineError::new(

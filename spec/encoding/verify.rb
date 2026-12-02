@@ -354,6 +354,97 @@ def check_composite_file(filename)
   checked
 end
 
+# --- enum (encoding.md §2.17, ../design/enum.md §3) ----------------------------------------------
+# The sort-key assignment pin, recomputed independently: key_between(lo, hi) over binary strings.
+def enum_after(k)
+  return [k.getbyte(0) + 1].pack("C") if k.getbyte(0) < 0xFF
+
+  "\xFF".b + (k.bytesize > 1 ? enum_after(k.byteslice(1..)) : "\x80".b)
+end
+
+def enum_before(k)
+  b = k.getbyte(0)
+  return [b - 1].pack("C") if b >= 0x03
+  return "\x01\x80".b if b == 0x02
+
+  "\x01".b + enum_before(k.byteslice(1..))
+end
+
+def enum_key_between(lo, hi)
+  return "\x80".b if lo.nil? && hi.nil?
+  return enum_after(lo) if hi.nil?
+  return enum_before(hi) if lo.nil?
+
+  pad = ->(i) { i < lo.bytesize ? lo.getbyte(i) : 0x01 }
+  n = 0
+  n += 1 while pad.(n) == hi.getbyte(n)
+  a = pad.(n)
+  b = hi.getbyte(n)
+  if b - a >= 2
+    hi.byteslice(0, n) + [(a + b) / 2].pack("C")
+  elsif hi.bytesize > n + 1
+    hi.byteslice(0, n + 1)
+  else
+    hi.byteslice(0, n) + [a].pack("C") + (n + 1 < lo.bytesize ? enum_after(lo.byteslice((n + 1)..)) : "\x80".b)
+  end
+end
+
+# A well-formed sort key: 1..255 bytes, every byte 01..FF, the last not 01 (enum.md §3).
+def enum_key_valid?(k) = k.bytesize.between?(1, 255) && !k.bytes.include?(0) && k.getbyte(-1) != 0x01
+
+def enum_nullable(c) = c["null"] ? "\x01".b : "\x00".b + [c["sort_key"]].pack("H*") + "\x00".b
+
+# Verify spec/encoding/enum.toml: the key_between table (recomputed, and each key strictly between its
+# neighbors and well formed), the CREATE TYPE key sequences, and the enum-sortkey-terminated key
+# (byte-exact + strict order) in its bare, nullable and descending slot forms.
+def check_enum_file(filename)
+  data = TomlRB.load_file(File.join(__dir__, filename))
+  checked = 0
+  (data["key_between"] || []).each do |group|
+    group["cases"].each do |c|
+      lo = c["lo"] && [c["lo"]].pack("H*").b
+      hi = c["hi"] && [c["hi"]].pack("H*").b
+      got = enum_key_between(lo, hi)
+      fail!("key_between(#{c['lo'].inspect}, #{c['hi'].inspect}) = #{hex(got)}, want #{c['key']}") unless hex(got) == c["key"]
+      fail!("key_between: #{hex(got)} is not a valid sort key") unless enum_key_valid?(got)
+      fail!("key_between: #{hex(got)} is not above #{c['lo']}") if lo && !(lo < got)
+      fail!("key_between: #{hex(got)} is not below #{c['hi']}") if hi && !(got < hi)
+      checked += 1
+    end
+  end
+  (data["create"] || []).each do |group|
+    keys = []
+    group["labels"].times { keys << enum_key_between(keys.last, nil) }
+    hexes = keys.map { |k| hex(k) }
+    want = group["keys"]
+    fail!("create #{group['labels']}: keys #{hexes} want #{want}") if want && hexes != want
+    if group["first"]
+      fail!("create #{group['labels']}: first #{hexes.first(group['first'].size)}") unless hexes.first(group["first"].size) == group["first"]
+    end
+    if group["last"]
+      fail!("create #{group['labels']}: last #{hexes.last(group['last'].size)}") unless hexes.last(group["last"].size) == group["last"]
+    end
+    check_order("create #{group['labels']}", keys.map { |k| [hex(k), k] })
+    checked += 1
+  end
+  [["bare", ->(c) { [c["sort_key"]].pack("H*").b + "\x00".b }],
+   ["nullable", ->(c) { enum_nullable(c) }],
+   ["descending", ->(c) { invert(enum_nullable(c)) }]].each do |kind, enc|
+    (data[kind] || []).each do |group|
+      rows = []
+      group["cases"].each do |c|
+        got = hex(enc.call(c))
+        label = c["null"] ? "NULL" : c["sort_key"]
+        fail!("enum #{kind} #{label}: encode=#{got} want=#{c['bytes']}") unless got == c["bytes"]
+        rows << [label, [c["bytes"]].pack("H*").b]
+        checked += 1
+      end
+      check_order("enum #{kind}", rows)
+    end
+  end
+  checked
+end
+
 # Verify spec/encoding/decimal.toml: the same three invariants as the terminated-escape path
 # (byte-exact + strict order, minus round-trip — a key is never decoded back to a value).
 def check_decimal_file(filename)
@@ -949,6 +1040,10 @@ def main
   # into each field's key via the §2.2 nullable slot (fixed arity, no terminator). Its own file: a
   # heterogeneous field-value list per case, not a scalar.
   checked += check_composite_file("composite.toml")
+
+  # Enum: the enum-sortkey-terminated rule (§2.17) and the key_between sort-key assignment pin
+  # (../design/enum.md §3), recomputed here.
+  checked += check_enum_file("enum.toml")
 
   # GIN jsonb_ops terms (gin.md §4.1): not a key encoding of a value, but the inverted index's term
   # bytes, built from the text/decimal key rules above — a flag byte + a cut, terminated body.

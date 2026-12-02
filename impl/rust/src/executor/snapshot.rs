@@ -116,6 +116,7 @@ impl Snapshot {
         CatalogMaps {
             tables: std::sync::Arc::clone(&self.tables),
             types: std::sync::Arc::clone(&self.types),
+            enums: std::sync::Arc::clone(&self.enums),
             sequences: std::sync::Arc::clone(&self.sequences),
             views: std::sync::Arc::clone(&self.views),
             collations: std::sync::Arc::clone(&self.collations),
@@ -224,7 +225,91 @@ impl Snapshot {
     /// definitions (spec/design/composite.md §4). Used by the DDL keyable-type gate to test a
     /// composite column's recursive key-encodability (encoding.md §2.15) without touching a store.
     pub(crate) fn resolve_col_type(&self, ty: &Type) -> ColType {
-        crate::catalog::resolve_col_type(ty, &self.types)
+        crate::catalog::resolve_col_type(ty, &self.types, &self.enums)
+    }
+
+    /// A table column's resolved **stored** type ([`crate::catalog::store_col_type`]) against this
+    /// snapshot's type catalog.
+    pub(crate) fn store_col_type(&self, col: &Column) -> ColType {
+        crate::catalog::store_col_type(col, &self.types, &self.enums)
+    }
+
+    /// Look up an enum type definition by exact name (spec/design/enum.md).
+    pub fn enum_type(&self, name: &str) -> Option<&std::sync::Arc<crate::catalog::EnumType>> {
+        self.enums.get(name)
+    }
+
+    /// The user-defined type (composite or enum) named `name` (exact), as a catalog [`Type`] — the
+    /// shared type namespace (composite.md §1, enum.md §1).
+    pub(crate) fn user_type(&self, name: &str) -> Option<Type> {
+        if let Some(ct) = self.types.get(name) {
+            return Some(Type::Composite(crate::types::CompositeRef {
+                name: ct.name.clone(),
+            }));
+        }
+        self.enums.get(name).map(|e| {
+            Type::Enum(crate::types::EnumRef {
+                name: e.name.clone(),
+            })
+        })
+    }
+
+    /// Register (or replace, for `ADD VALUE`) an enum type. A schema change: bumps the catalog
+    /// generation, so cached plans re-resolve against the new label table.
+    pub(crate) fn put_enum(&mut self, ty: crate::catalog::EnumType) {
+        self.bump_cat_gen();
+        std::sync::Arc::make_mut(&mut self.enums).insert(ty.name.clone(), std::sync::Arc::new(ty));
+    }
+
+    /// Remove an enum type (DROP TYPE). The caller has checked there are no dependents.
+    pub(crate) fn remove_enum(&mut self, key: &str) {
+        self.bump_cat_gen();
+        std::sync::Arc::make_mut(&mut self.enums).remove(key);
+    }
+
+    /// All enum types in ascending name byte order (no map-iteration leak, CLAUDE.md §8).
+    pub(crate) fn enum_types_sorted(&self) -> Vec<&std::sync::Arc<crate::catalog::EnumType>> {
+        let mut keys: Vec<&String> = self.enums.keys().collect();
+        keys.sort();
+        keys.into_iter().map(|k| &self.enums[k]).collect()
+    }
+
+    /// Re-resolve the stored column types of every table whose columns mention the enum `name`
+    /// (directly, as an array element, or inside a composite field) against this snapshot's type
+    /// catalog — after `ALTER TYPE … ADD VALUE` replaced the label table, so the value codec knows
+    /// the new label (spec/design/enum.md §3). `types` / `enums` are the main domain's type
+    /// catalog (a temp domain resolves against it). No row or key changes.
+    pub(crate) fn refresh_enum_columns(
+        &mut self,
+        name: &str,
+        types: &HashMap<String, CompositeType>,
+        enums: &crate::catalog::EnumMap,
+    ) {
+        let mut keys: Vec<String> = self
+            .stores
+            .iter()
+            .filter(|(k, st)| {
+                self.tables.contains_key(*k) && st.col_types().iter().any(|c| c.mentions_enum(name))
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort();
+        if keys.is_empty() {
+            return;
+        }
+        self.bump_cat_gen();
+        for k in keys {
+            let col_types: Vec<ColType> = self.tables[&k]
+                .columns
+                .iter()
+                .map(|c| crate::catalog::store_col_type(c, types, enums))
+                .collect();
+            let pk = self.tables[&k].pk.clone();
+            std::sync::Arc::make_mut(&mut self.stores)
+                .get_mut(&k)
+                .expect("a table has a store")
+                .replace_col_types(col_types, &pk);
+        }
     }
 
     /// Advance the catalog generation — called by every schema mutator (see `cat_gen`). A SELECT
@@ -667,16 +752,20 @@ impl Snapshot {
         let key = name.to_string();
         // `composite_ref` looks through one array level, so an `addr[]` column / field counts as a
         // dependent of `addr` exactly as a bare `addr` one does (spec/design/array.md §12).
-        for t in self.tables.values() {
+        // Scanned in name byte order so the reported dependent is deterministic (CLAUDE.md §8).
+        let mut tkeys: Vec<&String> = self.tables.keys().collect();
+        tkeys.sort();
+        for tk in tkeys {
+            let t = &self.tables[tk];
             for c in &t.columns {
-                if c.ty.composite_ref().is_some_and(|r| r.name == key) {
+                if c.ty.user_type_name() == Some(key.as_str()) {
                     return Some(format!("column {} of table {}", c.name, t.name));
                 }
             }
         }
-        for ct in self.types.values() {
+        for ct in self.composite_types_sorted() {
             for f in &ct.fields {
-                if f.ty.composite_ref().is_some_and(|r| r.name == key) {
+                if f.ty.user_type_name() == Some(key.as_str()) {
                     return Some(format!("field {} of type {}", f.name, ct.name));
                 }
             }
@@ -745,6 +834,17 @@ impl Snapshot {
         // `composite_ref` looks through one array level) names a registered type.
         for ct in self.types.values() {
             for f in &ct.fields {
+                if let Some(r) = f.ty.enum_ref()
+                    && self.enum_type(&r.name).is_none()
+                {
+                    return Err(EngineError::new(
+                        SqlState::DataCorrupted,
+                        format!(
+                            "composite type {} references unknown enum type {}",
+                            ct.name, r.name
+                        ),
+                    ));
+                }
                 if let Some(r) = f.ty.composite_ref()
                     && self.composite_type(&r.name).is_none()
                 {
@@ -899,7 +999,7 @@ impl Snapshot {
         let col_types: Vec<ColType> = table
             .columns
             .iter()
-            .map(|c| crate::catalog::store_col_type(c, &self.types))
+            .map(|c| self.store_col_type(c))
             .collect();
         self.put_table_resolved(table, col_types, page_size);
     }

@@ -788,6 +788,9 @@ pub(crate) fn type_from_resolved(rt: &ResolvedType) -> Result<Type> {
         },
         ResolvedType::Array(elem) => Type::Array(Box::new(type_from_resolved(elem)?)),
         ResolvedType::Range(elem) => Type::Range(Box::new(type_from_resolved(elem)?)),
+        ResolvedType::Enum(e) => Type::Enum(crate::types::EnumRef {
+            name: e.name.clone(),
+        }),
     })
 }
 

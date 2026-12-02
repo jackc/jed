@@ -651,6 +651,13 @@ fn write_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
             w.write_all(&[22])?;
             write_bytes(w, source.as_bytes())
         }
+        // An enum — tag 23: the label then its sort key. Read back as a fresh entry, which compares
+        // and renders as the shared one does (spec/design/enum.md §3).
+        Value::Enum(e) => {
+            w.write_all(&[23])?;
+            write_bytes(w, e.label.as_bytes())?;
+            write_bytes(w, &e.sort_key)
+        }
         // An untouched large-value reference rides along to the output unread (spill.md §4); spill
         // it opaquely (the pointer/inline block) so it round-trips, never resolving it. The same
         // pass-through covers an inline-deferred value (lazy-record.md §5a) — tag 21: write just its
@@ -757,6 +764,16 @@ fn read_value<R: Read>(r: &mut R) -> io::Result<Value> {
         22 => Value::JsonPath(String::from_utf8(read_bytes(r)?).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "bad jsonpath utf-8 in spill")
         })?),
+        23 => {
+            let label = String::from_utf8(read_bytes(r)?).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "bad enum label utf-8 in spill")
+            })?;
+            let sort_key = read_bytes(r)?;
+            Value::Enum(std::sync::Arc::new(crate::enum_type::EnumLabel {
+                label,
+                sort_key,
+            }))
+        }
         4 => {
             let neg = read_u8(r)? != 0;
             let scale = read_u32(r)?;

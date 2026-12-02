@@ -395,7 +395,10 @@ impl Engine {
         let mut columns = Vec::with_capacity(defs.len());
         for d in defs {
             // A composite/array column type in the col-def list is a deferred 0A000 follow-on.
-            if d.type_name.ends_with("[]") || self.composite_type(&d.type_name).is_some() {
+            if d.type_name.ends_with("[]")
+                || self.composite_type(&d.type_name).is_some()
+                || self.enum_type(&d.type_name).is_some()
+            {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     "a composite/array column in a record column-definition list is not supported yet",
@@ -1049,10 +1052,8 @@ impl Engine {
                     crate::range::element_scalar(rdesc),
                 ))));
             }
-            match self.composite_type(n) {
-                Some(ctype) => Ok(Type::Composite(crate::types::CompositeRef {
-                    name: ctype.name.clone(),
-                })),
+            match self.read_snap().user_type(n) {
+                Some(ut) => Ok(ut),
                 None => Err(undefined(n)),
             }
         };

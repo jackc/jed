@@ -38,7 +38,9 @@ SELECT enum_range(NULL::mood), enum_first(NULL::mood), enum_last(NULL::mood)
 - **Labels.** A label is any text of **at most 63 bytes** (UTF-8; PostgreSQL's `NAMEDATALEN − 1`),
   the empty string included. A longer label is `42602` *invalid enum label "…"* (detail *Labels must
   be 63 bytes or less.*), at `CREATE TYPE` and `ADD VALUE` alike. Labels are compared byte-exactly:
-  case and whitespace are significant (`'OK'` is not `'ok'`).
+  case and whitespace are significant (`'OK'` is not `'ok'`). `CREATE TYPE … AS ENUM` checks its
+  labels one by one in declaration order — a label's length, then whether it repeats an earlier one
+  — so the first offending label decides the error.
 - **The type namespace is shared** with composite types: `CREATE TYPE` of a name any type already
   has is `42710` *type "…" already exists*. A type name is folded like every identifier
   ([grammar.md §3](grammar.md)).
@@ -47,7 +49,11 @@ SELECT enum_range(NULL::mood), enum_first(NULL::mood), enum_last(NULL::mood)
 - An enum type is usable wherever a type name is: a column, a composite field (`CREATE TYPE r AS
   (m mood)`), an array element (`mood[]`, a column or a field), a cast target (`'ok'::mood`,
   `CAST(x AS mood)`), a typed literal (`mood 'ok'`), a column-definition list (composite.md §13),
-  and `CREATE TABLE … AS` / view output columns.
+  and `CREATE TABLE … AS` / view output columns. A type modifier on an enum (`mood(3)`) is `0A000`, as
+  on a composite. Like a composite, an enum lives in main's catalog, so a table of an attached
+  database cannot have an enum column (`0A000`, attached-databases.md §8); nor can a `JSON_TABLE` or
+  `json[b]_to_record` column-definition list name one, or `json[b]_populate_record` fill a composite's
+  enum field (`0A000`, follow-ons).
 
 ### 1.1 `ALTER TYPE … ADD VALUE`
 
@@ -103,7 +109,10 @@ type; `CASCADE` drops dependent views, and is `0A000` while a column or field us
   ([types.md §5](types.md)). Both directions are **stable**, as PostgreSQL's `enum_in` / `enum_out`
   are, so `(m::text)` in an index expression is `42P17`. Every other cast to or from an enum — an
   integer, another enum type, a composite — is **`42846`** *cannot cast type mood to color*, as in
-  PostgreSQL. A cast of an enum to its own type is the identity.
+  PostgreSQL. A cast of an enum to its own type is the identity. One level down, `text[] → mood[]`
+  (`enum_in` per element, so `ARRAY['ok', 'sad']::mood[]` works) and `mood[] → text[]` (each label)
+  are the element-wise array casts; they are stable too. Any other array cast with an enum element is
+  `42846`.
 - **Parameters.** A bind parameter in an enum context takes a text argument, parsed by `enum_in`.
 
 ## 3. Representation: the stable sort key
@@ -180,14 +189,24 @@ Full byte layout in [../fileformat/format.md](../fileformat/format.md); the shap
   element descriptor (`mood[]`). The name must name an enum-type entry (else `XX001`). An enum column
   takes the composite column's flag rules: `not_null`, and `default_is_expr` (with `is_generated`)
   followed by the expression text after the name. A default on an enum column is always an expression
-  default whose canonical text is `'label'::mood`.
+  default (never a stored constant value), and its text is the default's canonical token text as
+  written, exactly as for a composite column: `DEFAULT 'ok'` stores `'ok'`, which reads as the column's
+  enum each time the default is applied (an untyped literal adapting to its column, §2).
+  `ALTER COLUMN … TYPE mood` over a column with a constant default converts that value and stores it
+  as the expression default of its label's literal (`'ok'`; a NULL result leaves no default).
 - **Value codec body**: `sort_key_len u8 ‖ sort key` behind the shared presence tag. A stored key
   that names no label of the column's type is `XX001`. In a leaf, an enum column is a variable-length
   column like `bytea` (format.md *Leaf node*).
 - **View dependencies** record an enum the body names or outputs exactly as a composite
   (`dep_kind 3`, [views.md §6.2](views.md)).
 
-`ADD VALUE` rewrites only the enum's own catalog entry (catalog-tree.md §3.3: one put).
+`ADD VALUE` rewrites only the enum's own catalog entry (catalog-tree.md §3.3: one put). A reader
+loads every enum-type entry **before** the other catalog entries (group `8` sorts last in key order, but
+a table definition and a composite field name an enum), so an enum is known before anything resolves
+it. In memory, a table whose columns use the enum — directly, as an array element, or through a
+composite field — re-resolves its column types when `ADD VALUE` changes the label table, so its value
+codec knows the new label; nothing stored changes, and a leaf written before the change still decodes
+(it holds only labels both tables have).
 
 ## 5. Key encoding — `enum-sortkey-terminated`
 
@@ -201,6 +220,10 @@ and a key that is a prefix of another sorts first, as the sort key does. A nulla
 ([composite.md §6](composite.md)): a `WHERE m = 'ok'` over an enum `PRIMARY KEY` or index scans and
 filters (correct, unindexed) — no point-lookup or range pushdown, no key-set bound. A follow-on.
 Uniqueness (`23505`) and foreign keys (`23503`) are enforced through the key bytes as for every key.
+Likewise an equi-join on enum columns is not a hash-join key (it stays a nested loop, as a composite
+join key does), and an `ON CONFLICT (m <opclass>)` inference names an enum column's B-tree operator
+class as `enum_ops` (PostgreSQL's name). An index **expression** of an enum result keys like an enum
+column; `(m::text)` is `42P17` (§2, the cast is stable).
 
 ## 6. Comparison, ordering, functions
 
@@ -220,6 +243,20 @@ Uniqueness (`23505`) and foreign keys (`23503`) are enforced through the key byt
 
   They are **stable** (they read the catalog of the statement's snapshot), not strict (a NULL
   argument is the normal call), and never folded at plan time.
+
+**Plan text and folding.** `EXPLAIN` renders an enum constant as its quoted label (`'ok'`), like every
+other typed constant, and an enum cast as `cast(x as mood)` (or `cast(x as text)` for the label
+render). An enum constant is outside the fold value domain ([planner.md §3.7](planner.md)), so a
+comparison of two enum constants is evaluated, not folded. The support functions render as calls
+(`enum_range(NULL)`).
+
+**Literal adaptation, in detail.** Beside an enum operand, a bare string literal or a bind parameter
+takes the enum type (`m = 'ok'`, `'sad' = ANY(moods)`, `m = $1`). In a unified expression list — the
+results of a `CASE`, the arguments of `COALESCE` / `GREATEST` / `LEAST` — every bare string literal
+reads as the enum when any member is of an enum type. A `VALUES` column does so in either row order (a
+literal after an enum row, or literal-only rows before one). A set operation's string-literal output
+column facing an enum column of the other operand takes the enum, its text read by `enum_in` when the
+rows are combined. An enum compared with an untyped `NULL` is the ordinary unknown.
 
 **Statistics.** An enum column is distribution-eligible ([statistics.md §4.1](statistics.md)): its
 NDV, MCV and histogram facts key by sort key, and its histogram is a step function (no

@@ -1957,6 +1957,7 @@ impl Engine {
             | RExpr::GreatestLeast { args, .. }
             | RExpr::NullIf { args, .. }
             | RExpr::ScalarFunc { args, .. }
+            | RExpr::EnumFunc { args, .. }
             | RExpr::HostFunc { args, .. }
             | RExpr::ArrayFunc { args, .. }
             | RExpr::RangeFunc { args, .. }
@@ -2047,6 +2048,7 @@ impl Engine {
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
+            | RExpr::ConstEnum(_)
             | RExpr::ConstJson(_)
             | RExpr::ConstJsonPath(_)
             | RExpr::ConstJsonb(_)

@@ -6,10 +6,10 @@
 
 use crate::ast::{
     AlterColumnAction, AlterColumnKind, AlterConstraintDef, AlterSeqAction, AlterSequence,
-    AlterTable, AlterTableAction, AlterTableEdit, AlterView, AlterViewAction, Analyze, Assignment,
-    BinaryOp, CheckDef, ColumnDef, ConflictAction, ConflictColumn, ConflictTarget, CreateIndex,
-    CreateSequence, CreateTable, CreateTableAs, CreateType, CreateView, Cte, CteBody, DefaultDef,
-    Delete, DropIndex, DropSequence, DropTable, DropType, DropView, ExcludeDef, Expr,
+    AlterTable, AlterTableAction, AlterTableEdit, AlterType, AlterView, AlterViewAction, Analyze,
+    Assignment, BinaryOp, CheckDef, ColumnDef, ConflictAction, ConflictColumn, ConflictTarget,
+    CreateIndex, CreateSequence, CreateTable, CreateTableAs, CreateType, CreateView, Cte, CteBody,
+    DefaultDef, Delete, DropIndex, DropSequence, DropTable, DropType, DropView, ExcludeDef, Expr,
     ForeignKeyDef, GroupItem, IdentitySpec, IndexKeyElem, IndexKeyOrderSpec, IndexPredicate,
     Insert, InsertSource, InsertValue, JoinClause, JoinKind, JsonBehavior, JsonOnBehavior,
     JsonPassing, JsonPredicateKind, JsonTable, JsonWrapper, JtColumn, Literal, OnConflict,
@@ -287,6 +287,10 @@ impl Parser {
             // (the no-escape-hatch surface — resource/no_escape_hatch.test).
             Some("alter") if self.peek_keyword_at(1).as_deref() == Some("sequence") => {
                 Ok(Statement::AlterSequence(self.parse_alter_sequence()?))
+            }
+            // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
+            Some("alter") if self.peek_keyword_at(1).as_deref() == Some("type") => {
+                Ok(Statement::AlterType(self.parse_alter_type()?))
             }
             // ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
             Some("alter") if self.peek_keyword_at(1).as_deref() == Some("view") => {
@@ -2279,9 +2283,82 @@ impl Parser {
         self.expect_keyword("type")?;
         let name = self.expect_identifier()?;
         self.expect_keyword("as")?;
+        // `AS ENUM ( ['label' [, …]] )` (spec/design/enum.md §1): zero labels is legal.
+        if self.peek_keyword().as_deref() == Some("enum") {
+            self.bump(); // ENUM
+            self.expect(&Token::LParen)?;
+            let mut labels = Vec::new();
+            if !matches!(self.peek(), Token::RParen) {
+                loop {
+                    labels.push(self.expect_string_literal("an enum label")?);
+                    if !matches!(self.peek(), Token::Comma) {
+                        break;
+                    }
+                    self.bump(); // ,
+                }
+            }
+            self.expect(&Token::RParen)?;
+            return Ok(CreateType {
+                name,
+                fields: Vec::new(),
+                enum_labels: Some(labels),
+            });
+        }
         self.expect(&Token::LParen)?;
         let fields = self.parse_field_def_list()?;
-        Ok(CreateType { name, fields })
+        Ok(CreateType {
+            name,
+            fields,
+            enum_labels: None,
+        })
+    }
+
+    /// A string literal token (an enum label), or a 42601 naming `what`.
+    fn expect_string_literal(&mut self, what: &str) -> Result<String> {
+        match self.advance() {
+            Token::Str(s) => Ok(s),
+            other => Err(syntax(format!("expected {what}, found {other:?}"))),
+        }
+    }
+
+    /// `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'label']`
+    /// (spec/design/enum.md §1.1). The other `ALTER TYPE` forms — `RENAME VALUE`, `RENAME TO`,
+    /// `OWNER TO`, `SET SCHEMA`, the composite attribute forms — are `0A000`.
+    fn parse_alter_type(&mut self) -> Result<AlterType> {
+        self.expect_keyword("alter")?;
+        self.expect_keyword("type")?;
+        let name = self.expect_identifier()?;
+        if !(self.peek_keyword().as_deref() == Some("add")
+            && self.peek_keyword_at(1).as_deref() == Some("value"))
+        {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "this form of ALTER TYPE is not supported",
+            ));
+        }
+        self.bump(); // ADD
+        self.bump(); // VALUE
+        let if_not_exists = self.peek_keyword().as_deref() == Some("if");
+        if if_not_exists {
+            self.bump();
+            self.expect_keyword("not")?;
+            self.expect_keyword("exists")?;
+        }
+        let label = self.expect_string_literal("an enum label")?;
+        let position = match self.peek_keyword().as_deref() {
+            Some(w @ ("before" | "after")) => {
+                let before = w == "before";
+                self.bump();
+                Some((before, self.expect_string_literal("an enum label")?))
+            }
+            _ => None,
+        };
+        Ok(AlterType {
+            name,
+            label,
+            if_not_exists,
+            position,
+        })
     }
 
     /// Parse a `( field type [NOT NULL] [, …] )` field-definition list — the body shared by

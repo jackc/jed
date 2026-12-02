@@ -66,6 +66,9 @@ pub(crate) enum ResolvedType {
     Jsonb,
     /// The `jsonpath` type (spec/design/jsonpath.md, P1a). NOT comparable (42883); literal-only.
     JsonPath,
+    /// A user-defined enum type (spec/design/enum.md), carrying its label table as of the
+    /// statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
+    Enum(std::sync::Arc<crate::enum_type::EnumType>),
 }
 
 /// The resolved shape of a composite type — its (optional) name and resolved field list. The
@@ -119,6 +122,7 @@ impl ResolvedType {
             ResolvedType::Json => "json".to_string(),
             ResolvedType::JsonPath => "jsonpath".to_string(),
             ResolvedType::Jsonb => "jsonb".to_string(),
+            ResolvedType::Enum(e) => e.name.clone(),
             // A range names itself by its element subtype (i32 → i32range — spec/design/ranges.md).
             ResolvedType::Range(elem) => resolved_range_element_scalar(elem)
                 .and_then(crate::range::range_name_for_element)
@@ -152,6 +156,8 @@ impl ResolvedType {
             // A range source never assigns to a scalar column (a range column is not yet storable —
             // spec/design/ranges.md §8; range storage lands in R2).
             ResolvedType::Range(_) => false,
+            // An enum assigns only to a column of its own type (handled at the enum-target site).
+            ResolvedType::Enum(_) => false,
             ResolvedType::Int(_) => col_ty.is_integer() || col_ty.is_decimal(),
             ResolvedType::Decimal => col_ty.is_decimal(),
             ResolvedType::Bool => col_ty.is_bool(),
@@ -192,6 +198,27 @@ pub(crate) fn string_literal_adapts_to(col_ty: ScalarType) -> bool {
 /// the `42804` message (`type_name`): the exact integer width, the unconstrained `decimal`.
 pub(crate) fn type_names(types: &[ResolvedType]) -> Vec<String> {
     types.iter().map(|t| t.type_name().to_string()).collect()
+}
+
+/// The enum support functions (spec/design/enum.md §6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EnumFunc {
+    First,
+    Last,
+    /// `enum_range(anyenum)` — every label.
+    Range,
+    /// `enum_range(anyenum, anyenum)` — the labels between two bounds, inclusive.
+    RangeBetween,
+}
+
+impl EnumFunc {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            EnumFunc::First => "enum_first",
+            EnumFunc::Last => "enum_last",
+            EnumFunc::Range | EnumFunc::RangeBetween => "enum_range",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -851,6 +878,16 @@ pub(crate) enum RExpr {
     /// A parsed `interval` literal: the three-field span (spec/design/interval.md).
     ConstInterval(Interval),
     ConstNull,
+    /// An enum constant (spec/design/enum.md): the shared label entry of its type.
+    ConstEnum(std::sync::Arc<crate::enum_type::EnumLabel>),
+    /// An enum support function — `enum_first` / `enum_last` / `enum_range` (spec/design/enum.md §6)
+    /// — over the label table `ty` captured at resolve. Its arguments supply only their type (and,
+    /// for the two-argument `enum_range`, the bounds). Stable, non-strict, never folded.
+    EnumFunc {
+        func: EnumFunc,
+        ty: std::sync::Arc<crate::enum_type::EnumType>,
+        args: Vec<RExpr>,
+    },
     /// A `ROW(...)` constructor (spec/design/composite.md §1): evaluate each field expression and
     /// assemble a `Value::Composite`. Also the folded form of a composite constant (`value_to_rexpr`
     /// wraps each field's constant). One `operator_eval` per node (cost.md §9).

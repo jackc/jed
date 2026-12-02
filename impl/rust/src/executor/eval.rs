@@ -138,6 +138,18 @@ impl RExpr {
             RExpr::ConstFloat64(f) => Ok(Value::Float64(*f)),
             RExpr::ConstBytea(b) => Ok(Value::Bytea(b.clone())),
             RExpr::ConstUuid(u) => Ok(Value::Uuid(*u)),
+            RExpr::ConstEnum(e) => Ok(Value::Enum(std::sync::Arc::clone(e))),
+            // The enum support functions (spec/design/enum.md §6): one `operator_eval`, over the
+            // label table captured at resolve. Arguments are evaluated (left to right) for their
+            // bounds only; the first argument's value is otherwise ignored.
+            RExpr::EnumFunc { func, ty, args } => outline(|| {
+                m.charge(COSTS.operator_eval);
+                let mut vals = Vec::with_capacity(args.len());
+                for a in args {
+                    vals.push(a.eval(row, env, m)?);
+                }
+                eval_enum_func(*func, ty, &vals)
+            }),
             RExpr::ConstTimestamp(m) => Ok(Value::Timestamp(*m)),
             RExpr::ConstTimestamptz(m) => Ok(Value::Timestamptz(*m)),
             RExpr::ConstDate(d) => Ok(Value::Date(*d)),
@@ -316,6 +328,9 @@ impl RExpr {
                     Value::JsonPath(_) => {
                         unreachable!("resolver rejects a jsonpath cast operand this slice")
                     }
+                    Value::Enum(_) => {
+                        unreachable!("an enum cast to a non-text scalar is 42846 at resolve")
+                    }
                     // The JSON cast matrix (spec/design/json.md §6.1). json → jsonb re-parses +
                     // canonicalizes; json → json is the identity (json → text is the any-scalar →
                     // text arm above: the identity on the verbatim bytes).
@@ -395,6 +410,25 @@ impl RExpr {
                     // shape (dims/lbounds) is preserved and a NULL element stays NULL. The target
                     // element is always a scalar — a same-element array is the identity (returned
                     // with no `ArrayCast` node at resolve) and a composite element cast is 0A000.
+                    // element-wise text[] → enum[]: each present element through `enum_in`
+                    // (spec/design/enum.md §2).
+                    Value::Array(a) if matches!(to_elem, Some(ColType::Enum(_))) => {
+                        let Some(ColType::Enum(t)) = to_elem else {
+                            unreachable!()
+                        };
+                        let mut elements = Vec::with_capacity(a.elements.len());
+                        for e in a.elements {
+                            elements.push(match e {
+                                Value::Text(s) => Value::Enum(t.parse(&s)?),
+                                other => other,
+                            });
+                        }
+                        Ok(Value::Array(ArrayVal {
+                            dims: a.dims,
+                            lbounds: a.lbounds,
+                            elements,
+                        }))
+                    }
                     Value::Array(a) => {
                         let ColType::Scalar(scalar) = to_elem.as_ref().unwrap() else {
                             unreachable!("an array→array element cast has a scalar target element")
@@ -452,6 +486,10 @@ impl RExpr {
                     (Value::Text(s), Some(ColType::Composite { name, fields })) => {
                         coerce_record_text(&s, name, fields, &env.exec.input_zone())
                     }
+                    // The enum casts (spec/design/enum.md §2): enum → text renders the label;
+                    // runtime text → enum parses it (`enum_in`, 22P02 for no such label).
+                    (Value::Enum(e), None) => Ok(Value::Text(e.label.clone())),
+                    (Value::Text(s), Some(ColType::Enum(t))) => Ok(Value::Enum(t.parse(&s)?)),
                     _ => unreachable!(
                         "a CompositeCast operand is text or composite (resolver-gated)"
                     ),
@@ -499,6 +537,7 @@ impl RExpr {
                     Value::Json(_) | Value::Jsonb(_) | Value::JsonPath(_) => {
                         unreachable!("resolver rejects a json unary minus")
                     }
+                    Value::Enum(_) => unreachable!("resolver rejects an enum unary minus"),
                     Value::Unfetched(_) => {
                         panic!("BUG: unfetched large value escaped the storage layer")
                     }

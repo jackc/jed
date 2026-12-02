@@ -93,6 +93,71 @@ pub(crate) fn eval_array_func(func: &ArrayFunc, vals: &[Value], m: &mut Meter) -
 /// `lower`/`upper` yield the bound value (NULL when empty or unbounded on that side); the `_inc`/
 /// `_inf` readers + `isempty` yield boolean. For the empty range every reader but `isempty` is
 /// false/NULL; for an infinite bound the `_inf` reader is true and the `_inc` reader false.
+/// An enum support function over the label table `ty` (spec/design/enum.md §6). `vals` are the
+/// evaluated arguments: one (whose value only names the type) or, for the two-argument
+/// `enum_range`, the bounds — a NULL bound leaves that end open.
+pub(crate) fn eval_enum_func(
+    func: EnumFunc,
+    ty: &crate::enum_type::EnumType,
+    vals: &[Value],
+) -> Result<Value> {
+    let labels = ty.labels();
+    let empty = || {
+        EngineError::new(
+            SqlState::ObjectNotInPrerequisiteState,
+            format!("enum {} contains no values", ty.name),
+        )
+    };
+    let array = |from: usize, to: usize| {
+        if from >= to {
+            return Value::Array(ArrayVal::empty());
+        }
+        Value::Array(ArrayVal::one_dim(
+            labels[from..to]
+                .iter()
+                .map(|l| Value::Enum(std::sync::Arc::clone(l)))
+                .collect(),
+        ))
+    };
+    // The index of a bound value's label (by sort key, the type's own order).
+    let index_of = |v: &Value| -> Option<usize> {
+        match v {
+            Value::Enum(e) => labels
+                .binary_search_by(|l| l.sort_key.as_slice().cmp(&e.sort_key))
+                .ok(),
+            _ => None,
+        }
+    };
+    match func {
+        EnumFunc::First => labels
+            .first()
+            .map(|l| Value::Enum(std::sync::Arc::clone(l)))
+            .ok_or_else(empty),
+        EnumFunc::Last => labels
+            .last()
+            .map(|l| Value::Enum(std::sync::Arc::clone(l)))
+            .ok_or_else(empty),
+        EnumFunc::Range => Ok(array(0, labels.len())),
+        EnumFunc::RangeBetween => {
+            let from = match &vals[0] {
+                Value::Null => 0,
+                v => index_of(v).ok_or_else(|| {
+                    EngineError::data_corrupted("an enum value names no label of its type")
+                })?,
+            };
+            let to = match &vals[1] {
+                Value::Null => labels.len(),
+                v => {
+                    index_of(v).ok_or_else(|| {
+                        EngineError::data_corrupted("an enum value names no label of its type")
+                    })? + 1
+                }
+            };
+            Ok(array(from, to))
+        }
+    }
+}
+
 pub(crate) fn eval_range_func(func: &RangeFunc, vals: &[Value]) -> Result<Value> {
     let rv = match &vals[0] {
         Value::Null => return Ok(Value::Null),
@@ -812,6 +877,31 @@ fn common_record(x: &CompositeRType, y: &CompositeRType) -> Option<Box<Composite
 /// argument types — into one common type by folding `common_type`; NULL-typed arms are skipped, an
 /// all-NULL list is `text` (PostgreSQL's unknown rule), and a pair with no common type is 42804 with
 /// the caller's form-specific `mismatch` message.
+/// PostgreSQL's unknown-literal rule for an enum in a unified expression list — CASE results,
+/// COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of the list
+/// is of an enum type, each bare string literal of the list reads as that enum (`enum_in`, `22P02`
+/// at the literal for no such label), so the list unifies to the enum. `exprs`, `nodes` and `types`
+/// are parallel.
+pub(crate) fn adapt_literals_to_enum(
+    exprs: &[&Expr],
+    nodes: &mut [&mut RExpr],
+    types: &mut [ResolvedType],
+) -> Result<()> {
+    let Some(t) = types.iter().find_map(|t| match t {
+        ResolvedType::Enum(e) => Some(e.clone()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    for (i, e) in exprs.iter().enumerate() {
+        if let Expr::Literal(Literal::Text(s), pos) = e {
+            *nodes[i] = RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
+            types[i] = ResolvedType::Enum(t.clone());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn unify_case_types(arms: &[ResolvedType], mismatch: &str) -> Result<ResolvedType> {
     let mut acc: Option<ResolvedType> = None;
     for t in arms.iter().filter(|t| **t != ResolvedType::Null) {
@@ -893,7 +983,8 @@ pub(crate) fn scalar_for_param_hint(rt: &ResolvedType) -> Option<ScalarType> {
         ResolvedType::Null
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => None,
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => None,
     }
 }
 
@@ -953,8 +1044,18 @@ pub(crate) fn coerce_setop_rows(
     rows: &mut [Vec<Value>],
     from: &[ResolvedType],
     to: &[ResolvedType],
-) {
+) -> Result<()> {
     for (i, (f, t)) in from.iter().zip(to.iter()).enumerate() {
+        // A string-literal column of one operand unified with an enum column of the other reads
+        // its text by `enum_in` (spec/design/enum.md §2).
+        if let (ResolvedType::Text, ResolvedType::Enum(e)) = (f, t) {
+            for row in rows.iter_mut() {
+                if let Value::Text(s) = &row[i] {
+                    row[i] = Value::Enum(e.parse(s)?);
+                }
+            }
+            continue;
+        }
         let widens = matches!(
             (f, t),
             (ResolvedType::Int(_), ResolvedType::Decimal)
@@ -970,6 +1071,7 @@ pub(crate) fn coerce_setop_rows(
             }
         }
     }
+    Ok(())
 }
 
 /// Combine the operands' rows per the set operator + ALL flag (spec/design/grammar.md §25). Rows
@@ -1166,7 +1268,8 @@ pub(crate) fn require_bool(ty: &ResolvedType, msg: &str) -> Result<()> {
         | ResolvedType::JsonPath
         | ResolvedType::Composite(_)
         | ResolvedType::Array(_)
-        | ResolvedType::Range(_) => Err(type_error(msg)),
+        | ResolvedType::Range(_)
+        | ResolvedType::Enum(_) => Err(type_error(msg)),
     }
 }
 
@@ -1483,7 +1586,7 @@ pub(crate) fn coerce_string_to_composite(
                     // literal, coerced through `array_in` against the element type — the same path a
                     // bare `'{…}'::T[]` cast uses, one level down. Folds to a constant array.
                     Type::Array(elem_ty) => {
-                        let elem_col = resolve_col_type(elem_ty, &catalog.read_snap().types);
+                        let elem_col = catalog.read_snap().resolve_col_type(elem_ty);
                         let val = coerce_string_to_array(&s, &elem_col, iz)?;
                         let rt = resolved_type_of_col(&f.ty, catalog);
                         (value_to_rexpr(&val), rt)
@@ -1494,6 +1597,16 @@ pub(crate) fn coerce_string_to_composite(
                         let desc = crate::range::range_for_element(elem_ty.scalar())
                             .expect("a range field's element always has a range type");
                         coerce_string_to_range_expr(&s, desc, iz)?
+                    }
+                    // An enum field reads its token by `enum_in` (spec/design/enum.md §2).
+                    Type::Enum(r) => {
+                        let et = catalog
+                            .enum_type(&r.name)
+                            .expect("an enum field's type resolved at CREATE TYPE / load");
+                        (
+                            RExpr::ConstEnum(et.parse(&s)?),
+                            ResolvedType::Enum(et.clone()),
+                        )
                     }
                     // A record is never a catalog composite's field type (composite.md §1).
                     Type::Record(_) => {
@@ -1690,7 +1803,7 @@ pub(crate) fn resolve_container_assign_ty(
                 return Ok(node);
             }
             Type::Array(elem) => {
-                let elem_col = resolve_col_type(elem, &scope.catalog.read_snap().types);
+                let elem_col = scope.catalog.read_snap().resolve_col_type(elem);
                 let val = coerce_string_to_array(s, &elem_col, &iz)
                     .map_err(|e| e.with_position(pos.0))?;
                 params.note_input_zone(&iz);
@@ -1714,6 +1827,15 @@ pub(crate) fn resolve_container_assign_ty(
                 )
                 .with_position(pos.0));
             }
+            // An enum column reads the literal by `enum_in` (spec/design/enum.md §2).
+            Type::Enum(r) => {
+                let et = scope
+                    .catalog
+                    .enum_type(&r.name)
+                    .expect("an enum column's type exists in the catalog");
+                let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
+                return Ok(RExpr::ConstEnum(e));
+            }
             Type::Scalar(_) => {
                 unreachable!("resolve_container_assign is only called for containers")
             }
@@ -1724,7 +1846,7 @@ pub(crate) fn resolve_container_assign_ty(
     }
     // A bind parameter assigned to a container column takes the column's type (api.md §5).
     if let Expr::Param(n1, _) = e {
-        let ct = resolve_col_type(col_ty, &scope.catalog.read_snap().types);
+        let ct = scope.catalog.read_snap().resolve_col_type(col_ty);
         return Ok(resolve_param_node(scope, *n1, Some(ct), col_rt, params)?.0);
     }
     // A `ROW(…)` constructor assigned to a composite coerces field-by-field (composite.md §12).
@@ -2349,7 +2471,7 @@ pub(crate) fn canonical_btree_opclass(name: &str) -> Option<&'static str> {
     if name == "varchar_ops" {
         return Some("text_ops");
     }
-    ["array_ops", "range_ops", "record_ops"]
+    ["array_ops", "range_ops", "record_ops", "enum_ops"]
         .into_iter()
         .chain(ALL_SCALARS.iter().filter_map(|s| s.btree_opclass()))
         .find(|o| *o == name)
@@ -2362,6 +2484,7 @@ fn column_btree_opclass(ty: &Type) -> Option<&'static str> {
         Type::Array(_) => Some("array_ops"),
         Type::Range(_) => Some("range_ops"),
         Type::Composite(_) => Some("record_ops"),
+        Type::Enum(_) => Some("enum_ops"),
         Type::Record(_) => None,
     }
 }

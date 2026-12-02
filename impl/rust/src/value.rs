@@ -102,6 +102,10 @@ pub enum Value {
     /// A `jsonpath` value — the canonical normalized source text (spec/design/jsonpath.md, P1a).
     /// NOT comparable (the resolver maps any comparison to 42883); rendered as its text.
     JsonPath(String),
+    /// An **enum** value (spec/design/enum.md §3): the label and its immutable sort key, shared
+    /// from the type's label table. Equality, hashing and ordering use the sort key alone; render
+    /// is the label. Only values of one enum type ever meet (the resolver's gate).
+    Enum(Arc<crate::enum_type::EnumLabel>),
     /// An **unfetched** large-value reference (spec/design/large-values.md §14): a stored
     /// external/compressed value loaded as its on-disk pointer instead of being materialized.
     /// Internal to the storage/scan layers — the scan layer resolves every column a query
@@ -607,6 +611,8 @@ impl PartialEq for Value {
             // jsonpath is not comparable either (jsonpath.md §2); the arm keeps `Eq` reflexive and
             // consistent with the `Hash` impl below.
             (Value::JsonPath(a), Value::JsonPath(b)) => a == b,
+            // Enum equality is by sort key (enum.md §3).
+            (Value::Enum(a), Value::Enum(b)) => a.sort_key == b.sort_key,
             (Value::Unfetched(a), Value::Unfetched(b)) => a == b,
             _ => false,
         }
@@ -652,6 +658,7 @@ impl std::hash::Hash for Value {
             Value::Jsonb(n) => n.hash(state),
             Value::Json(s) => s.hash(state),
             Value::JsonPath(s) => s.hash(state),
+            Value::Enum(e) => e.sort_key.hash(state),
             // A dedup, grouping, or hash key is always built from resolved values: an evaluated
             // value or a key column the scan resolved (spec/design/large-values.md §16).
             Value::Unfetched(_) => {
@@ -769,6 +776,8 @@ impl Value {
             Value::JsonPath(s) => s.clone(),
             // jsonb renders the canonical PG text (`jsonb_out` — §6.2).
             Value::Jsonb(n) => json::jsonb_out(n),
+            // An enum renders its label (`enum_out`, enum.md §2).
+            Value::Enum(e) => e.label.clone(),
             Value::Unfetched(_) => panic!("BUG: unfetched large value escaped the storage layer"),
         }
     }
@@ -877,6 +886,8 @@ impl Value {
             (Value::Date(a), Value::Date(b)) => bool3(a == b),
             // Intervals compare by the canonical 128-bit span (spec/design/interval.md §2).
             (Value::Interval(a), Value::Interval(b)) => bool3(a == b),
+            // Enums compare by sort key (enum.md §3).
+            (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key == b.sort_key),
             // Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5):
             // FALSE if any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a
             // FALSE field dominates a NULL field. Arity matches (the resolver only compares two
@@ -939,6 +950,7 @@ impl Value {
             (Value::Timestamptz(a), Value::Timestamptz(b)) => bool3(a < b),
             (Value::Date(a), Value::Date(b)) => bool3(a < b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a < b),
+            (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key < b.sort_key),
             // Composite `<` is lexicographic with PG row-comparison NULL propagation
             // (spec/design/composite.md §5): the first field that is not equal decides via its own
             // `<`; a field whose `=` is UNKNOWN (a NULL operand) makes the whole comparison UNKNOWN;
@@ -987,6 +999,7 @@ impl Value {
             (Value::Timestamptz(a), Value::Timestamptz(b)) => bool3(a > b),
             (Value::Date(a), Value::Date(b)) => bool3(a > b),
             (Value::Interval(a), Value::Interval(b)) => bool3(a > b),
+            (Value::Enum(a), Value::Enum(b)) => bool3(a.sort_key > b.sort_key),
             // Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
             (Value::Composite(a), Value::Composite(b)) => composite_order3(a, b, true),
             // Array `>` — the total-order mirror of `<` (spec/design/array.md §5).

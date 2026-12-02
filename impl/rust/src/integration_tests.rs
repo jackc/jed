@@ -105,6 +105,8 @@ mod encoding;
 mod encrypted_golden;
 #[path = "../tests/encryption.rs"]
 mod encryption;
+#[path = "../tests/enum_type.rs"]
+mod enum_type;
 #[path = "../tests/environment.rs"]
 mod environment;
 #[path = "../tests/ergonomic.rs"]

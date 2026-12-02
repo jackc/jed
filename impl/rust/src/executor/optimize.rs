@@ -1503,6 +1503,7 @@ fn hash_join_leaf(expr: &RExpr) -> bool {
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
+            | RExpr::ConstEnum(_)
             | RExpr::ConstTimestamp(_)
             | RExpr::ConstTimestamptz(_)
             | RExpr::ConstDate(_)
@@ -1534,7 +1535,8 @@ pub(crate) fn hash_join_keyable_type(ty: &Type) -> bool {
         Type::Array(elem) | Type::Range(elem) => {
             matches!(&**elem, Type::Scalar(s) if hash_join_keyable_scalar(*s))
         }
-        Type::Composite(_) | Type::Record(_) => false,
+        // An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
+        Type::Composite(_) | Type::Record(_) | Type::Enum(_) => false,
     }
 }
 

@@ -36,6 +36,7 @@ mod datetime_fn;
 mod datetime_units_gen;
 mod decimal;
 mod encoding;
+mod enum_type;
 mod environment;
 mod ergonomic;
 mod error;
@@ -160,6 +161,7 @@ pub use spill::DEFAULT_WORK_MEM;
 pub use split::{SplitStatements, StatementSpan, split_statements};
 pub use timezone::TimeZoneInfo;
 // The container value types a host builds to bind an array or range parameter (spec/design/api.md §5).
+pub use enum_type::EnumLabel;
 pub use value::{ArrayVal, RangeVal, Value};
 
 /// Internal building blocks for the in-repo tools (the `src/bin/{build,gen}_*` codegen/bundle binaries
@@ -333,6 +335,10 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // Composite (row) types — CREATE TYPE / DROP TYPE, persisted (format_version 9). S2: the type
     // is created/dropped/persisted; composite columns/values land later (spec/design/composite.md).
     "types.composite",
+    // Enum types — CREATE TYPE … AS ENUM, ALTER TYPE … ADD VALUE, the stable sort key, and the enum
+    // support functions (spec/design/enum.md, format_version 57).
+    "types.enum",
+    "func.enum_support",
     // The bare row constructor (a, b, …) — the implicit-ROW spelling (composite.md §1).
     "types.composite_bare_row",
     // A ROW(…) expression assigned to a composite column coerces field-by-field (composite.md §12).

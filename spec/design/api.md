@@ -1225,7 +1225,9 @@ in the year ±292 277): `Scan` into a `*time.Time` is an error naming the infini
 `Values()` hands the cell back as its raw `Value` (`Value.Kind` + the sentinel), never a bogus
 finite instant.
 Rich container types (composite/array/range/json) map to the engine value type for now; a richer
-native mapping is a follow-on.
+native mapping is a follow-on. An **enum** value ([enum.md](enum.md)) is the engine's enum value — its
+label with the label's sort key (Rust `Value::Enum`); `Scan` / `FromValue` into a string destination
+reads its label, and a bound text value in an enum context is read by `enum_in`.
 
 ### 11.3 Iterators, single-row, struct mapping
 
@@ -1418,7 +1420,7 @@ exist as one-shot shorthands on the handle (`db.run`/`get`/`all`). Params and co
 integer — JS can't tell `1` from `1.0`), other `number`→f64, `boolean`/`string`/`Uint8Array`/`Decimal`
 to their types, a JS array→an array, `null`/`undefined`→NULL, a raw `Value` passes through; a result maps int→**`bigint`**
 (i64 is exact — jed's identity), `bool`/`f32`/`f64`/`text`/`bytea` to their JS natives, and every
-other type (decimal, uuid, the temporal types, array/range/json/composite) to its **canonical text**
+other type (decimal, uuid, the temporal types, enum, array/range/json/composite) to its **canonical text**
 — lossless and predictable, with the raw `query` path kept for the engine `Value` itself (a
 structured mapping is a follow-up). Rows are objects keyed by output column name (last wins on a
 duplicate). The `Statement` re-parses per call (the parser is cheap; parse caching is a future

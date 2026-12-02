@@ -68,6 +68,7 @@ fn trivially_evaluable(e: &RExpr) -> bool {
             | RExpr::ConstFloat64(_)
             | RExpr::ConstBytea(_)
             | RExpr::ConstUuid(_)
+            | RExpr::ConstEnum(_)
             | RExpr::ConstJson(_)
             | RExpr::ConstJsonb(_)
             | RExpr::ConstJsonPath(_)

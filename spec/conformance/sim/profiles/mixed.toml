@@ -13,6 +13,7 @@ batch = [1, 40]                  # rows per INSERT / upsert
 max_readers = 3
 attachments = 0                  # file attachments a1..aN the generator may attach (attachments.toml)
 attached_writes = 0              # the chance a write transaction or a new table targets an attachment
+enum = 0                         # 1: a `mood` enum type at bootstrap, `mood` / `mood[]` columns, ADD VALUE
 
 # Relative weights of generator actions (scripts/sim_gen.rb). An action that is impossible in the
 # current state (e.g. a statement with no write session open) is skipped for that draw.
@@ -47,6 +48,7 @@ corrupt = 0
 temp_table = 0
 temp_insert = 0
 temp_read = 0
+enum_label = 0                  # ALTER TYPE mood ADD VALUE (under the `enum` knob)
 
 # Value shapes for text/bytea columns (relative weights).
 [values]

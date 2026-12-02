@@ -565,7 +565,8 @@ impl Engine {
                             Type::Range(_)
                             | Type::Array(_)
                             | Type::Composite(_)
-                            | Type::Record(_) => resolve_container_assign(
+                            | Type::Record(_)
+                            | Type::Enum(_) => resolve_container_assign(
                                 scope,
                                 col,
                                 e,
@@ -756,9 +757,13 @@ impl Engine {
             let col = &table.columns[idx];
             let (target, col_type) = match &col.ty {
                 Type::Scalar(target_scalar) => (*target_scalar, None),
-                Type::Composite(_) | Type::Range(_) | Type::Array(_) | Type::Record(_) => (
+                Type::Composite(_)
+                | Type::Range(_)
+                | Type::Array(_)
+                | Type::Record(_)
+                | Type::Enum(_) => (
                     ScalarType::Int32, // unused (col_type drives the check)
-                    Some(resolve_col_type(&col.ty, &self.read_snap().types)),
+                    Some(self.read_snap().resolve_col_type(&col.ty)),
                 ),
             };
             let source = if a.is_default {

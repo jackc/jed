@@ -723,7 +723,7 @@ impl Engine {
             guard(*total_cost)?;
             let mut new_rows = rr.rows;
             let before = acct.measure_rows(&new_rows);
-            coerce_setop_rows(&mut new_rows, &rhs_types, &anchor_types);
+            coerce_setop_rows(&mut new_rows, &rhs_types, &anchor_types)?;
             acct.reserve(acct.measure_rows(&new_rows) - before)?;
             // SEARCH / CYCLE: drop a row whose parent closed a cycle, then replace the carried parent
             // columns with the row's own (recursive-cte.md §9).
@@ -1244,6 +1244,21 @@ impl Engine {
             .zip(rhs.column_types().iter())
             .enumerate()
             .map(|(i, (l, r))| {
+                // A string-literal column facing an enum column takes the enum (PostgreSQL's
+                // unknown literal, spec/design/enum.md §2); its text is read at execution.
+                match (l, r) {
+                    (ResolvedType::Enum(_), ResolvedType::Text)
+                        if output_column_is_string_literal(&so.rhs, i) =>
+                    {
+                        return Ok(l.clone());
+                    }
+                    (ResolvedType::Text, ResolvedType::Enum(_))
+                        if output_column_is_string_literal(&so.lhs, i) =>
+                    {
+                        return Ok(r.clone());
+                    }
+                    _ => {}
+                }
                 unify_setop_column(l, r, so.op)
                     .map_err(|e| e.with_position(output_column_location(&so.rhs, i).0))
             })
@@ -1389,9 +1404,34 @@ impl Engine {
             for (ci, val) in row.iter().enumerate() {
                 // Aggregates are not allowed in a VALUES list (a stray one is 42803).
                 let mut agg = AggCtx::Forbidden;
-                let (node, ty) = resolve(&scope, val, None, &mut agg, ptypes)?;
+                let (mut node, mut ty) = resolve(&scope, val, None, &mut agg, ptypes)?;
                 if let RExpr::Param(idx0) = &node {
                     col_params[ci].push(*idx0);
+                }
+                // An enum column reads a bare string literal by `enum_in` (spec/design/enum.md §2),
+                // in either order: a literal after the column became an enum adapts at once, and an
+                // enum after literal-only rows adapts those rows.
+                if ri > 0 {
+                    if let ResolvedType::Enum(t) = &col_types[ci]
+                        && let Expr::Literal(Literal::Text(s), pos) = val
+                    {
+                        node = RExpr::ConstEnum(t.parse(s).map_err(|e| e.with_position(pos.0))?);
+                        ty = col_types[ci].clone();
+                    } else if let ResolvedType::Enum(t) = &ty
+                        && matches!(col_types[ci], ResolvedType::Text)
+                        && rows[..ri].iter().all(|r| {
+                            matches!(r[ci], Expr::Literal(Literal::Text(_) | Literal::Null, _))
+                        })
+                    {
+                        for (prev, prev_row) in resolved_rows.iter_mut().zip(&rows[..ri]) {
+                            if let Expr::Literal(Literal::Text(s), pos) = &prev_row[ci] {
+                                prev[ci] = RExpr::ConstEnum(
+                                    t.parse(s).map_err(|e| e.with_position(pos.0))?,
+                                );
+                            }
+                        }
+                        col_types[ci] = ty.clone();
+                    }
                 }
                 col_derivs[ci].push(derive_collation(&scope, val)?);
                 col_typmods[ci].push(derive_typmod(&scope, val));
@@ -1512,8 +1552,8 @@ impl Engine {
         // or the LIMIT/OFFSET window drops are released (§5.3).
         let acct = self.session.query_account();
         let before = acct.measure_rows(&left_rows) + acct.measure_rows(&right_rows);
-        coerce_setop_rows(&mut left_rows, &left.column_types, &plan.column_types);
-        coerce_setop_rows(&mut right_rows, &right.column_types, &plan.column_types);
+        coerce_setop_rows(&mut left_rows, &left.column_types, &plan.column_types)?;
+        coerce_setop_rows(&mut right_rows, &right.column_types, &plan.column_types)?;
         let coerced = acct.measure_rows(&left_rows) + acct.measure_rows(&right_rows);
         acct.reserve(coerced - before)?;
 
