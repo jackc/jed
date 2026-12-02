@@ -339,6 +339,10 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 			}
 			cols = append(cols, ci)
 		}
+		// generated-columns.md §2.2.
+		if anyVirtual(t.Columns, cols) {
+			return virtualUseError("unique constraints")
+		}
 		name := d.Name
 		if name != "" {
 			if err := checkReservedName("constraint", name); err != nil {
@@ -444,6 +448,10 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 		if err := checkFkGeneratedActions(t, local, onDelete, onUpdate); err != nil {
 			return err
 		}
+		// generated-columns.md §2.2, after the action rule (PostgreSQL's order).
+		if anyVirtual(t.Columns, local) {
+			return virtualUseError("foreign key constraints")
+		}
 		for i := range local {
 			if !fkTypesComparable(t.Columns[local[i]].Type, parent.Columns[refs[i]].Type) {
 				return newError(DatatypeMismatch, fmt.Sprintf("foreign key constraint %s cannot be implemented: key columns %s and %s are of incompatible types: %s and %s", name, t.Columns[local[i]].Name, parent.Columns[refs[i]].Name, t.Columns[local[i]].Type.CanonicalName(), parent.Columns[refs[i]].Type.CanonicalName()))
@@ -460,6 +468,10 @@ func (db *engine) addAlterConstraint(t *catTable, def *alterConstraintDef, snap 
 	method, cols, elements, err := db.resolveExclusionDefinition(t, d.Using, d.Elements)
 	if err != nil {
 		return err
+	}
+	// generated-columns.md §2.2.
+	if anyVirtual(t.Columns, cols) || (d.Predicate != nil && readsVirtual(d.Predicate.Expr, t.Columns)) {
+		return virtualUseError("unique constraints")
 	}
 	// The partial form's predicate (gist.md §7.1), validated as a partial index's, against the
 	// working table.

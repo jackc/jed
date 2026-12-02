@@ -159,6 +159,9 @@ type alterColumnAction struct {
 	Restart    *seqRestart
 	// IfExists is alterDropIdentity's `DROP IDENTITY IF EXISTS`.
 	IfExists bool
+	// Expression is alterSetExpression's new generation expression and its re-rendered token text
+	// (the persisted form — generated-columns.md §6.3).
+	Expression *generatedDef
 }
 
 type alterColumnKind int
@@ -182,8 +185,8 @@ const (
 	// turn a stored generated column into an ordinary column that keeps its values (55000 on a
 	// non-generated column unless IF EXISTS, which rides IfExists).
 	alterDropExpression
-	// alterSetExpression is `SET EXPRESSION AS ( expr )` (generated-columns.md §4.3) — 0A000 this
-	// slice.
+	// alterSetExpression is `SET EXPRESSION AS ( expr )` (generated-columns.md §6.3): the new
+	// generation expression rides Expression.
 	alterSetExpression
 )
 
@@ -840,7 +843,8 @@ type columnDef struct {
 
 // generatedDef is a column's `GENERATED ALWAYS AS ( expr ) …` clause
 // (spec/design/generated-columns.md §1): the parsed expression, its re-rendered token text (the
-// persisted form, as a CHECK persists), and which storage keyword followed.
+// persisted form, as a CHECK persists), and its kind — STORED, or VIRTUAL (written, or neither
+// keyword: PostgreSQL 18's default).
 type generatedDef struct {
 	Expr exprNode
 	Text string
@@ -853,10 +857,9 @@ type generatedKind int
 
 const (
 	generatedStored generatedKind = iota
+	// generatedVirtual is `VIRTUAL`, or neither keyword (PostgreSQL 18's default —
+	// generated-columns.md §1).
 	generatedVirtual
-	// generatedUnspecified is neither keyword — PostgreSQL 18's VIRTUAL default; jed rejects it
-	// (0A000).
-	generatedUnspecified
 )
 
 // TypeMod is a parsed type modifier: a precision and an optional scale, as written

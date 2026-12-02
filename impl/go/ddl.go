@@ -909,17 +909,24 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		var defaultVal *Value
 		var defaultExpr *defaultExprDef
 		var identityKind *identityKind
-		// A stored generated column (generated-columns.md §1): only STORED (0A000), never with a
-		// synthesized serial default (42601, like an explicit DEFAULT). Its expression is admitted
-		// once every column exists (below), so a later column is in scope.
+		// A generated column (generated-columns.md §1) never has a synthesized serial default (42601,
+		// like an explicit DEFAULT); a virtual one's type is checked here (§2.1). Its expression is
+		// admitted once every column exists (below), so a later column is in scope.
 		if def.Generated != nil {
 			if isSerial {
 				return outcome{}, newError(SyntaxError, fmt.Sprintf(
 					"both default and generation expression specified for column %s of table %s", def.Name, ct.Name,
 				))
 			}
-			if err := requireStored(def.Generated); err != nil {
-				return outcome{}, err
+			if def.Generated.Kind == generatedVirtual {
+				var du *domainUse
+				if erased != nil {
+					d := erased.Domain
+					du = &d
+				}
+				if err := db.checkVirtualColumnType(def.Name, colType, du); err != nil {
+					return outcome{}, err
+				}
 			}
 		}
 		// A serial pseudo-type OR a GENERATED … AS IDENTITY constraint both desugar to an
@@ -1114,6 +1121,8 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			Identity:    identityKind,
 			Generated:   generatedExprOf(def.Generated),
 			Collation:   collation,
+
+			GeneratedVirtual: def.Generated != nil && def.Generated.Kind == generatedVirtual,
 		})
 	}
 
@@ -1294,6 +1303,17 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		return checks[i].Name < checks[j].Name
 	})
 	table.Checks = checks
+
+	// Keys on a virtual generated column (generated-columns.md §2.2): after the generation
+	// expressions and CHECKs, as PostgreSQL builds a table's indexes after them.
+	if anyVirtual(table.Columns, table.PK) {
+		return outcome{}, virtualUseError("primary keys")
+	}
+	for _, ru := range runiques {
+		if anyVirtual(table.Columns, ru.cols) {
+			return outcome{}, virtualUseError("unique constraints")
+		}
+	}
 
 	// UNIQUE fold + naming (constraints.md §5.2/§5.3, PG-probed). Fold first: a
 	// constraint whose member list equals the primary key's (same order) creates nothing;
@@ -1508,6 +1528,9 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		if err := checkFkGeneratedActions(table, local, onDelete, onUpdate); err != nil {
 			return outcome{}, err
 		}
+		if anyVirtual(table.Columns, local) {
+			return outcome{}, virtualUseError("foreign key constraints")
+		}
 		// 7. The referenced columns must be the parent's PK or a UNIQUE set (§6.2).
 		refSet := sortedUnique(refs)
 		matchesUnique := len(parent.PK) > 0 && slices.Equal(sortedUnique(parent.PK), refSet)
@@ -1566,6 +1589,9 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		method, indices, elements, err := db.resolveExclusionDefinition(table, exc.Using, exc.Elements)
 		if err != nil {
 			return outcome{}, err
+		}
+		if anyVirtual(table.Columns, indices) || (exc.Predicate != nil && readsVirtual(exc.Predicate.Expr, table.Columns)) {
+			return outcome{}, virtualUseError("unique constraints")
 		}
 		// The partial form's predicate (gist.md §7.1), validated as a partial index's.
 		predicate, hostDeps, timezoneDeps, err := db.resolveExclusionPredicate(table, exc.Predicate)
@@ -2282,8 +2308,16 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 		alterRowAdd = iota
 		alterRowDrop
 		alterRowType
+		// alterRowRecompute is a stored generated column's new expression over the row (SET
+		// EXPRESSION, generated-columns.md §6.3), coerced like a computed value (§3.1 step 2): column,
+		// added (the column) and addedType carry the target.
+		alterRowRecompute
 	)
 	var rowSteps []alterRowStep
+	// The end-state ordinals of virtual generated columns whose NOT NULL this statement must verify by
+	// evaluating them over every row (generated-columns.md §4.1): added, given a new expression or
+	// type, or newly NOT NULL. Ordinals are fixed up as columns drop.
+	var virtualNNChecks []int
 	typeChanged := false
 	prepCost := int64(0)
 	var pendingSerials []*sequenceDef
@@ -2489,6 +2523,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					return outcome{}, err
 				}
 				table.Columns = append(table.Columns, col)
+				// generated-columns.md §2.2.
+				if col.PrimaryKey && isVirtual(&col) {
+					return outcome{}, virtualUseError("primary keys")
+				}
 				if col.PrimaryKey {
 					table.PK = []int{len(table.Columns) - 1}
 				}
@@ -2497,24 +2535,23 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				var addedDefault *rExpr
 				if captured.Generated != nil {
 					// A generated ADD COLUMN backfills each row from its expression over the row as
-					// the earlier actions left it (generated-columns.md §4.1). A column added by this
-					// statement is not yet a stored column of that row: 0A000.
+					// the earlier actions left it — an earlier ADD COLUMN's value included
+					// (generated-columns.md §6.1). A virtual column's slot is NULL.
 					ci := len(table.Columns) - 1
-					for _, r := range checkReferencedColumns(captured.Generated.Expr, table.Columns) {
-						if r != ci && columnSources[r].original < 0 {
-							return outcome{}, newError(FeatureNotSupported, "a generation expression over a column added by the same ALTER TABLE is not supported yet")
-						}
-					}
 					if err := db.admitGeneratedExpr(&table, ci); err != nil {
 						return outcome{}, err
 					}
-					need := make([]bool, len(table.Columns))
-					need[ci] = true
-					g, err := db.resolveGeneratedExprs(&table, need, &paramTypes{})
-					if err != nil {
-						return outcome{}, err
+					if isVirtual(&captured) {
+						virtualNNChecks = append(virtualNNChecks, ci)
+					} else {
+						need := make([]bool, len(table.Columns))
+						need[ci] = true
+						g, err := db.resolveGeneratedExprs(&table, need, &paramTypes{})
+						if err != nil {
+							return outcome{}, err
+						}
+						addedDefault = g[ci]
 					}
-					addedDefault = g[ci]
 				} else {
 					defaults, err := db.resolveDefaultExprs(&catTable{Name: table.Name, Columns: []catColumn{captured}})
 					if err != nil {
@@ -2610,6 +2647,16 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				}
 				if ci >= 0 {
 					rowSteps = append(rowSteps, alterRowStep{kind: alterRowDrop, column: ci})
+					kept := virtualNNChecks[:0]
+					for _, c := range virtualNNChecks {
+						switch {
+						case c > ci:
+							kept = append(kept, c-1)
+						case c < ci:
+							kept = append(kept, c)
+						}
+					}
+					virtualNNChecks = kept
 				}
 				continue
 			}
@@ -2631,6 +2678,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, newError(FeatureNotSupported, "a "+ty.CanonicalName()+" primary key is not supported yet")
 					}
 					pk = append(pk, ci)
+				}
+				// generated-columns.md §2.2.
+				if anyVirtual(table.Columns, pk) {
+					return outcome{}, virtualUseError("primary keys")
 				}
 				for _, ci := range pk {
 					table.Columns[ci].PrimaryKey, table.Columns[ci].NotNull = true, true
@@ -2722,18 +2773,29 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 			if ci < 0 {
 				return outcome{}, newError(UndefinedColumn, "column does not exist: "+edit.Column)
 			}
-			// generated-columns.md §4.3: a generation expression is not a default.
+			// generated-columns.md §6.5: a generation expression is not a default. DROP DEFAULT on a
+			// virtual column has no hint (DROP EXPRESSION is 0A000).
 			if (edit.Kind == alterSetDefault || edit.Kind == alterDropDefault) && table.Columns[ci].Generated != nil {
-				hint := "Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead."
-				if edit.Kind == alterDropDefault {
-					hint = "Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead."
+				gerr := newError(SyntaxError, fmt.Sprintf(
+					"column %s of relation %s is a generated column", table.Columns[ci].Name, table.Name))
+				switch {
+				case edit.Kind == alterSetDefault:
+					return outcome{}, gerr.hinted("Use ALTER TABLE ... ALTER COLUMN ... SET EXPRESSION instead.")
+				case isVirtual(&table.Columns[ci]):
+					return outcome{}, gerr.noHint()
+				default:
+					return outcome{}, gerr.hinted("Use ALTER TABLE ... ALTER COLUMN ... DROP EXPRESSION instead.")
 				}
-				return outcome{}, newError(SyntaxError, fmt.Sprintf(
-					"column %s of relation %s is a generated column", table.Columns[ci].Name, table.Name)).hinted(hint)
 			}
 			switch edit.Kind {
 			case alterDropExpression:
-				// generated-columns.md §4.2: the column keeps its stored values.
+				// generated-columns.md §6.2: a stored column keeps its stored values; a virtual one has
+				// none to keep (0A000, IF EXISTS or not).
+				if isVirtual(&table.Columns[ci]) {
+					return outcome{}, virtualAlterError(
+						"ALTER TABLE / DROP EXPRESSION is not supported for virtual generated columns",
+						table.Columns[ci].Name, table.Name)
+				}
 				if table.Columns[ci].Generated == nil {
 					if edit.IfExists {
 						continue
@@ -2743,7 +2805,63 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				}
 				table.Columns[ci].Generated = nil
 			case alterSetExpression:
-				return outcome{}, newError(FeatureNotSupported, "ALTER COLUMN ... SET EXPRESSION is not supported yet")
+				// generated-columns.md §6.3.
+				if table.Columns[ci].Generated == nil {
+					return outcome{}, newError(ObjectNotInPrerequisiteState, fmt.Sprintf(
+						"column %s of relation %s is not a generated column", table.Columns[ci].Name, table.Name))
+				}
+				virtualCol := isVirtual(&table.Columns[ci])
+				if virtualCol && len(table.Checks) > 0 {
+					return outcome{}, virtualAlterError(
+						"ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables with check constraints",
+						table.Columns[ci].Name, table.Name)
+				}
+				table.Columns[ci].Generated = &defaultExprDef{ExprText: edit.Expression.Text, Expr: edit.Expression.Expr}
+				if err := db.admitGeneratedExpr(&table, ci); err != nil {
+					return outcome{}, err
+				}
+				if virtualCol {
+					virtualNNChecks = append(virtualNNChecks, ci)
+					break
+				}
+				// A foreign key referencing the column would need its children re-checked against the
+				// new values: a narrowing (§12).
+				if old := columnSources[ci].original; old >= 0 {
+					for _, child := range snap.tables {
+						for _, fk := range child.ForeignKeys {
+							if fk.RefTable == original.Name && slices.Contains(fk.RefColumns, old) {
+								return outcome{}, newError(FeatureNotSupported, fmt.Sprintf(
+									"SET EXPRESSION on column %s that a foreign key references is not supported yet",
+									table.Columns[ci].Name))
+							}
+						}
+					}
+				}
+				need := make([]bool, len(table.Columns))
+				need[ci] = true
+				g, err := db.resolveGeneratedExprs(&table, need, &paramTypes{})
+				if err != nil {
+					return outcome{}, err
+				}
+				rowSteps = append(rowSteps, alterRowStep{
+					kind:      alterRowRecompute,
+					column:    ci,
+					added:     table.Columns[ci],
+					addedType: resolveColType(table.Columns[ci].Type, snap.types, snap.enums),
+					value:     g[ci],
+				})
+				for _, c := range table.Checks {
+					constraintState.added[c.Name] = true
+				}
+				for _, ix := range table.Indexes {
+					constraintState.added[ix.Name] = true
+				}
+				for _, fk := range table.ForeignKeys {
+					constraintState.added[fk.Name] = true
+				}
+				for _, ex := range table.Exclusions {
+					constraintState.added[ex.Name] = true
+				}
 			case alterSetDefault:
 				if table.Columns[ci].Identity != nil {
 					return outcome{}, newError(SyntaxError, "identity column cannot have a default")
@@ -2880,15 +2998,11 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				}
 				table.Columns[ci].NotNull = false
 			case alterSetType:
-				// generated-columns.md §4.3/§4.4: a generated column's own type is 0A000 this slice
-				// (42611 with USING, PostgreSQL's rule), and a column a generated column reads cannot
-				// change type (0A000).
-				if table.Columns[ci].Generated != nil {
-					if edit.Using != nil {
-						return outcome{}, newError(InvalidColumnDefinition, "cannot specify USING when altering type of generated column").
-							withDetail(fmt.Sprintf("Column \"%s\" is a generated column.", table.Columns[ci].Name))
-					}
-					return outcome{}, newError(FeatureNotSupported, "altering the type of a generated column is not supported yet")
+				// generated-columns.md §6.4/§6.6: a generated column's own type takes no USING (42611,
+				// PostgreSQL's rule), and a column a generated column reads cannot change type (0A000).
+				if table.Columns[ci].Generated != nil && edit.Using != nil {
+					return outcome{}, newError(InvalidColumnDefinition, "cannot specify USING when altering type of generated column").
+						withDetail(fmt.Sprintf("Column \"%s\" is a generated column.", table.Columns[ci].Name))
 				}
 				if g := generatedReaderOf(&table, ci); g >= 0 {
 					return outcome{}, newError(FeatureNotSupported, "cannot alter type of a column used by a generated column").
@@ -2910,6 +3024,28 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				if table.Columns[ci].Identity != nil && (!target.Type.IsInteger() || target.Domain != nil) {
 					return outcome{}, newError(InvalidParameterValue, "identity column type must be smallint, integer, or bigint")
 				}
+				// A virtual generated column keeps a NULL slot: its new type passes the virtual rule, its
+				// expression coerces to it, and its reads see the new type (generated-columns.md §6.4).
+				if isVirtual(&oldColumn) {
+					if err := db.checkVirtualColumnType(oldColumn.Name, target.Type, target.Domain); err != nil {
+						return outcome{}, err
+					}
+					target.Generated = oldColumn.Generated
+					target.GeneratedVirtual = true
+					target.NotNull = oldColumn.NotNull
+					if err := db.checkGeneratedRetype(&table, ci, &target); err != nil {
+						return outcome{}, err
+					}
+					table.Columns[ci] = target
+					columnSources[ci].typeChanged = true
+					virtualNNChecks = append(virtualNNChecks, ci)
+					// The slot stays NULL, but the leaves re-encode under the new type.
+					rowSteps = append(rowSteps, alterRowStep{kind: alterRowType, column: ci, value: &rExpr{kind: reConstNull}})
+					for _, c := range table.Checks {
+						constraintState.added[c.Name] = true
+					}
+					continue
+				}
 				source := exprNode{Kind: exprColumn, Column: table.Columns[ci].Name}
 				if edit.Using != nil {
 					source = *edit.Using
@@ -2921,6 +3057,14 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				}
 				if !resolvedTypeEqual(rt, resolvedTypeOfCol(target.Type, db.readSnap())) {
 					return outcome{}, typeError("USING expression is not of type " + target.Type.CanonicalName())
+				}
+				// A stored generated column converts its stored values like any column and keeps its
+				// expression, which must coerce to the new type (generated-columns.md §6.4).
+				if oldColumn.Generated != nil {
+					target.Generated = oldColumn.Generated
+					if err := db.checkGeneratedRetype(&table, ci, &target); err != nil {
+						return outcome{}, err
+					}
 				}
 				target.PrimaryKey, target.NotNull, target.Identity = oldColumn.PrimaryKey, oldColumn.NotNull, oldColumn.Identity
 				if oldColumn.Default != nil {
@@ -3080,7 +3224,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 	pkRekeyed := len(table.PK) != len(original.PK)
 	clearStatistics := false
 	for _, step := range rowSteps {
-		if step.kind == alterRowDrop || step.kind == alterRowType {
+		if step.kind == alterRowDrop || step.kind == alterRowType || step.kind == alterRowRecompute {
 			clearStatistics = true
 			break
 		}
@@ -3170,8 +3314,14 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 			for _, step := range rowSteps {
 				switch step.kind {
 				case alterRowAdd:
+					// A virtual generated column's slot is NULL (generated-columns.md §6.1); its NOT
+					// NULL is verified after the rewrite.
+					if isVirtual(&step.added) {
+						row = append(row, NullValue())
+						continue
+					}
 					// A generated column's default slot is its expression over the row as built so
-					// far (generated-columns.md §4.1).
+					// far (generated-columns.md §6.1).
 					var v Value
 					var err error
 					if step.added.Generated != nil && step.defaultExpr != nil {
@@ -3199,10 +3349,25 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						return outcome{}, err
 					}
 					row[step.column] = v
+				case alterRowRecompute:
+					v, err := step.value.eval(row, env, meter)
+					if err != nil {
+						return outcome{}, err
+					}
+					if !v.IsNull() {
+						v, err = coerceForStore(v, step.addedType, columnTypmod(&step.added), false, step.added.Name, db.inputZone())
+						if err != nil {
+							return outcome{}, assignmentHint(stampTable(err, table.Name))
+						}
+					}
+					if err := db.enforceColumnDomain(&step.added, v, rng, meter); err != nil {
+						return outcome{}, err
+					}
+					row[step.column] = v
 				}
 			}
 			for ci, v := range row {
-				if table.Columns[ci].NotNull && v.IsNull() {
+				if table.Columns[ci].NotNull && !isVirtual(&table.Columns[ci]) && v.IsNull() {
 					return outcome{}, newNotNullViolation(table.Columns[ci].Name)
 				}
 			}
@@ -3241,6 +3406,13 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 	notNullNames := make([]string, len(original.Columns))
 	for i, source := range columnSources {
 		if source.original >= 0 && !original.Columns[source.original].NotNull && table.Columns[i].NotNull {
+			// A virtual column's NOT NULL reads its expression (generated-columns.md §4.1).
+			if isVirtual(&table.Columns[i]) {
+				if !slices.Contains(virtualNNChecks, i) {
+					virtualNNChecks = append(virtualNNChecks, i)
+				}
+				continue
+			}
 			mask[source.original] = true
 			notNullNames[source.original] = table.Columns[i].Name
 		}
@@ -3266,6 +3438,25 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					return outcome{}, newNotNullViolation(notNullNames[i])
 				}
 			}
+		}
+	}
+	// Virtual generated columns' NOT NULL (generated-columns.md §4.1): evaluated over every row for a
+	// column this statement added, re-expressed, retyped or made NOT NULL, and for every virtual NOT
+	// NULL column when the table is rewritten (PostgreSQL's phase-3 scan).
+	if tableRewriteNeeded {
+		for i := range table.Columns {
+			if isVirtual(&table.Columns[i]) && table.Columns[i].NotNull && !slices.Contains(virtualNNChecks, i) {
+				virtualNNChecks = append(virtualNNChecks, i)
+			}
+		}
+	}
+	virtualNNChecks = slices.DeleteFunc(virtualNNChecks, func(i int) bool {
+		return !table.Columns[i].NotNull || !isVirtual(&table.Columns[i])
+	})
+	slices.Sort(virtualNNChecks)
+	if len(virtualNNChecks) > 0 {
+		if err := db.checkVirtualNotNull(&table, virtualNNChecks, at.DB, original.Name, rewriteRows, meter); err != nil {
+			return outcome{}, err
 		}
 	}
 	constraintEntries, err := db.validateAlterConstraints(original, &table, at.DB, snap, constraintState, meter, rewriteRows)
@@ -3676,8 +3867,11 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		if isSerial {
 			return catColumn{}, newError(SyntaxError, fmt.Sprintf("both default and generation expression specified for column %s of table %s", def.Name, table.Name))
 		}
-		if err := requireStored(def.Generated); err != nil {
-			return catColumn{}, err
+		if def.Generated.Kind == generatedVirtual {
+			col.GeneratedVirtual = true
+			if err := db.checkVirtualColumnType(col.Name, col.Type, col.Domain); err != nil {
+				return catColumn{}, err
+			}
 		}
 	}
 	if def.PrimaryKey {
@@ -4373,6 +4567,22 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 			return outcome{}, err
 		}
 		predicate = p
+	}
+	// No index reads a virtual generated column (generated-columns.md §2.2): its key columns, then
+	// its expressions and predicate, as PostgreSQL's DefineIndex checks them.
+	readsVirtualKey := false
+	for _, k := range ciKeys {
+		if k.Expr == nil && isVirtual(&table.Columns[k.Col]) {
+			readsVirtualKey = true
+		}
+	}
+	for _, k := range ciKeys {
+		if k.Expr != nil && readsVirtual(k.Expr.Expr, table.Columns) {
+			readsVirtualKey = true
+		}
+	}
+	if readsVirtualKey || (predicate != nil && readsVirtual(predicate.Expr, table.Columns)) {
+		return outcome{}, virtualUseError("indexes")
 	}
 	// relationExistsScoped checks the namespace of the target scope: an attachment's OWN snapshot for an
 	// attached table (each attached database is an independent namespace, §3), else the temp-aware

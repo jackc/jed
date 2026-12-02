@@ -439,6 +439,12 @@ const (
 	// operator_eval, rendered cast(operand as label) — else the plan a cast to a composite type with
 	// domain-typed fields runs, which renders and charges as its operand alone.
 	reDomainCoerce
+	// reAssignCoerce is a virtual generated column's assignment coercion
+	// (spec/design/generated-columns.md §5.2): operand's value converted to the column's type and
+	// typmod exactly as a stored generated value is (coerceForStore — numeric(4,1) rounds,
+	// varchar(2) raises 22001). A NULL passes through. One operator_eval per node. assignTy /
+	// assignTm / assignCol are the column's type, typmod and name.
+	reAssignCoerce
 	reNeg
 	reNot
 	reArith
@@ -1240,7 +1246,11 @@ type rExpr struct {
 	domPlan    *domainPlan
 	domLabel   string
 	domLabeled bool
-	negated    bool // reIsNull, reDistinct
+	// assignTy / assignTm / assignCol are a reAssignCoerce's target column type, typmod and name.
+	assignTy  *colType
+	assignTm  typmod
+	assignCol string
+	negated   bool // reIsNull, reDistinct
 	// insensitive carries ILIKE (reLike) / ~* (reRegex); casingUpper selects upper vs lower
 	// (reCasing) — both collation.md §16.
 	insensitive bool

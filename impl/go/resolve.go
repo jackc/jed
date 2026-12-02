@@ -285,7 +285,8 @@ func returningScope(catalog *engine, t *catTable, baseIsOld bool, returning *ret
 					return nil, newError(DuplicateAlias, "table name "+alias+" specified more than once")
 				}
 			}
-			rels = append(rels, scopeRel{label: alias, table: t, offset: explicit.offset, qualifierOnly: true, layer: layer})
+			// `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
+			rels = append(rels, scopeRel{label: alias, table: t, offset: explicit.offset, qualifierOnly: true, layer: layer, nullable: true})
 		}
 	}
 	for _, pseudo := range []struct {
@@ -298,7 +299,7 @@ func returningScope(catalog *engine, t *catTable, baseIsOld bool, returning *ret
 			occupied = occupied || rel.label == pseudo.label
 		}
 		if !pseudo.aliased && !occupied {
-			rels = append(rels, scopeRel{label: pseudo.label, table: t, offset: pseudo.offset, qualifierOnly: true, layer: layer})
+			rels = append(rels, scopeRel{label: pseudo.label, table: t, offset: pseudo.offset, qualifierOnly: true, layer: layer, nullable: true})
 		}
 	}
 	return &scope{rels: rels, catalog: catalog, allowSubquery: true}, nil
@@ -600,7 +601,7 @@ func wholeRowRecord(label string, table *catTable, slots []int, names []string, 
 	if nullable {
 		found := false
 		for j := range slots {
-			if table.Columns[j].NotNull {
+			if table.Columns[j].NotNull && !isVirtual(&table.Columns[j]) {
 				p := resolved{level: 0, index: slots[j]}
 				w.presence = &p
 				found = true
@@ -1820,6 +1821,10 @@ func resolveColumnRef(s *scope, ag *aggCtx, r resolved, name string) (*rExpr, re
 // BY key of THIS query reads this query's group slot instead (query.group_by_correlated) — so a
 // ROLLUP grand-total row sees it NULL, as in PostgreSQL.
 func outerColumnRef(s *scope, ag *aggCtx, level, idx int, ty resolvedType, name string) (*rExpr, resolvedType, error) {
+	// A virtual generated column reads as its expansion (generated-columns.md §5).
+	if isVirtualAt(s.ancestor(level), idx) {
+		return resolveVirtualColumn(s, ag, level, idx, name)
+	}
 	slot := idx
 	if anc := s.ancestor(level); anc.grouped {
 		slot = slices.Index(anc.groupKeys, idx)

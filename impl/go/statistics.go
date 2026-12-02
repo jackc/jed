@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/big"
 	"math/bits"
+	"slices"
 	"sort"
 )
 
@@ -1499,6 +1500,8 @@ func (db *engine) executeAnalyze(analyze *analyzeStmt) (outcome, error) {
 			columns = append(columns, column)
 		}
 	}
+	// A virtual generated column has no stored values to collect (generated-columns.md §8).
+	columns = slices.DeleteFunc(columns, func(c int) bool { return isVirtual(&table.Columns[c]) })
 	store := db.lkpStoreScoped(analyze.DB, analyze.Name).clone()
 	colls := db.columnCollationsScoped(analyze.DB, table.Name, table.Columns)
 	meter := db.session.newMeter()

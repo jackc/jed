@@ -2656,10 +2656,10 @@ func (db *engine) buildInsertRow(table *catTable, colTypes []colType, provided [
 		row[i] = v
 	}
 	if hasGenerated {
-		if err := db.computeGenerated(table.Columns, colTypes, defaultExprs, row, rng, meter, table.Name); err != nil {
+		var err error
+		if nullCol, err = db.computeGenerated(table.Columns, colTypes, defaultExprs, row, rng, meter, table.Name, nullCol); err != nil {
 			return nil, err
 		}
-		nullCol = generatedNotNull(table.Columns, defaultExprs, row, nullCol)
 	}
 	if nullCol >= 0 {
 		return nil, db.notNullRowViolation(table.Name, table.Columns[nullCol].Name, row)
@@ -3228,10 +3228,10 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		// Recompute generated columns reading a SET target, before NOT NULL
 		// (generated-columns.md §3.2).
 		if plan.generated != nil {
-			if err := db.computeGenerated(table.Columns, store.colTypes, plan.generated, newRow, rng, meter, relation); err != nil {
+			var err error
+			if nullCol, err = db.computeGenerated(table.Columns, store.colTypes, plan.generated, newRow, rng, meter, relation, nullCol); err != nil {
 				return 0, nil, err
 			}
-			nullCol = generatedNotNull(table.Columns, plan.generated, newRow, nullCol)
 		}
 		if nullCol >= 0 {
 			return 0, nil, db.notNullRowViolation(relation, table.Columns[nullCol].Name, newRow)
@@ -4856,10 +4856,10 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 		// Recompute the generated columns over the assigned row, before NOT NULL
 		// (generated-columns.md §3.1 step 2); a NULL into NOT NULL joins the row-wide check.
 		if generated != nil {
-			if err := db.computeGenerated(table.Columns, store.colTypes, generated, newRow, env.rng, meter, table.Name); err != nil {
+			var err error
+			if nullCol, err = db.computeGenerated(table.Columns, store.colTypes, generated, newRow, env.rng, meter, table.Name, nullCol); err != nil {
 				return outcome{}, err
 			}
-			nullCol = generatedNotNull(table.Columns, generated, newRow, nullCol)
 		}
 		if nullCol >= 0 {
 			return outcome{}, db.notNullRowViolation(table.Name, table.Columns[nullCol].Name, newRow)

@@ -1516,6 +1516,8 @@ func renderRExpr(e *rExpr) string {
 		return "cast(" + renderRExpr(e.operand) + " as " + e.result.CanonicalName() + ")"
 	case reArrayCast:
 		return "array_cast(" + renderRExpr(e.operand) + ")"
+	case reAssignCoerce:
+		return "assign(" + renderRExpr(e.operand) + " as " + e.assignCol + ")"
 	case reDomainCoerce:
 		if e.domLabeled {
 			return "cast(" + renderRExpr(e.operand) + " as " + e.domLabel + ")"

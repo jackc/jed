@@ -937,6 +937,21 @@ func generatedTableDB(t *testing.T) *Session {
 	return db
 }
 
+// generatedVirtualTableDB: virtual generated columns (format v62, spec/design/generated-columns.md
+// §9): column flags bit0 generated_virtual with bit7 and bit3 on scalar, NOT NULL decimal(6,1), array
+// and range entries, beside a stored one. Every row stores NULL in every virtual slot.
+func generatedVirtualTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, "+
+		"v i32 GENERATED ALWAYS AS (a * 2), "+
+		"d decimal(6,1) NOT NULL GENERATED ALWAYS AS (coalesce(a, 0) / 3.0) VIRTUAL, "+
+		"arr i32[] GENERATED ALWAYS AS (ARRAY[a, id]) VIRTUAL, "+
+		"r i32range GENERATED ALWAYS AS (i32range(a, a + 1)), "+
+		"s i32 GENERATED ALWAYS AS (a + 1) STORED)")
+	run(t, db, "INSERT INTO t (id, a) VALUES (1, 10), (2, NULL)")
+	return db
+}
+
 // timestampTableDB exercises the value codec's i64-instant branch (type code 8): a
 // positive instant, a pre-1970 negative one, a BC-era one, the ±infinity sentinels, and a
 // NULL. The literals parse to the same micros the golden stores. The PK stays i32.
@@ -1438,6 +1453,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"default_table.jed", defaultTableDB},
 		{"default_expr_table.jed", defaultExprTableDB},
 		{"generated_table.jed", generatedTableDB},
+		{"generated_virtual_table.jed", generatedVirtualTableDB},
 		{"timestamp_table.jed", timestampTableDB},
 		{"timestamptz_table.jed", timestamptzTableDB},
 		{"interval_table.jed", intervalTableDB},

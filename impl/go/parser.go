@@ -2050,7 +2050,7 @@ func (p *parser) parseColumnDef(tableName string, checks *[]checkDef, uniques *[
 				if err := p.expect(tokRParen); err != nil {
 					return columnDef{}, err
 				}
-				kind := generatedUnspecified
+				kind := generatedVirtual
 				switch p.peekKeyword() {
 				case "stored":
 					p.advance()
@@ -3819,7 +3819,7 @@ func (p *parser) parseAlterTable() (*alterTable, error) {
 			isIdentitySet := p.peekKeyword() == "set" && setTarget != "default" && setTarget != "data" && setTarget != "not"
 			switch {
 			case p.peekKeyword() == "set" && setTarget == "expression":
-				// `SET EXPRESSION AS ( expr )` (generated-columns.md §4.3).
+				// `SET EXPRESSION AS ( expr )` (generated-columns.md §6.3).
 				p.advance()
 				p.advance()
 				if err := p.expectKeyword("as"); err != nil {
@@ -3828,13 +3828,17 @@ func (p *parser) parseAlterTable() (*alterTable, error) {
 				if err := p.expect(tokLParen); err != nil {
 					return nil, err
 				}
-				if _, err := p.parseExpr(); err != nil {
+				start := p.pos
+				expr, err := p.parseExpr()
+				if err != nil {
 					return nil, err
 				}
+				text := renderTokens(p.tokens[start:p.pos])
 				if err := p.expect(tokRParen); err != nil {
 					return nil, err
 				}
 				a.Kind = alterSetExpression
+				a.Expression = &generatedDef{Expr: expr, Text: text}
 			case p.peekKeyword() == "restart" || isIdentitySet:
 				// The identity option list (alter.md §2.8): `SET GENERATED …`,
 				// `SET <sequence_option>`, `RESTART …`, in any order.

@@ -179,6 +179,14 @@ func (db *engine) failingRowDetail(relation string, row storedRow) string {
 	if !ok {
 		return ""
 	}
+	// A virtual generated column shows as `virtual`, as in PostgreSQL (generated-columns.md §5).
+	if t, found := db.lkpTable(relation); found && len(t.Columns) == len(values) {
+		for i := range t.Columns {
+			if isVirtual(&t.Columns[i]) {
+				values[i] = "virtual"
+			}
+		}
+	}
 	return "Failing row contains (" + strings.Join(values, ", ") + ")."
 }
 

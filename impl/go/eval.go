@@ -1637,6 +1637,18 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return bpcharValue(bpcharCastToLen(out.str(), int(*e.varchar))), nil
 		}
 		return out, nil
+	case reAssignCoerce:
+		// A virtual generated column's assignment coercion (generated-columns.md §5.2): one
+		// operator_eval, then the stored-value conversion.
+		m.Charge(costs.OperatorEval)
+		v, err := e.operand.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		if v.kind == ValNull {
+			return v, nil
+		}
+		return coerceForStore(v, *e.assignTy, e.assignTm, false, e.assignCol, env.exec.inputZone())
 	case reDomainCoerce:
 		// A cast to a domain (spec/design/domain.md §4): the base conversion, then the domain's check
 		// plan. A domain cast is one operator_eval; the plan charges only its checks.

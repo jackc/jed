@@ -101,6 +101,10 @@ func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root
 	return k.scanRows(root, store.colTypes, 0, func(key []byte, row storedRow) error {
 		for c := range table.Columns {
 			col := &table.Columns[c]
+			// A virtual generated column's slot is never read (generated-columns.md §9).
+			if isVirtual(col) {
+				continue
+			}
 			v := row[c]
 			if v.kind == ValNull {
 				if notNull[c] {

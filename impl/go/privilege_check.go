@@ -485,6 +485,9 @@ func (db *engine) checkPrivileges(stmt statement) error {
 	collectStmtPrivs(stmt, &req)
 	// The functions a read view's body calls need the reader's EXECUTE (views.md §9).
 	db.collectViewFunctionPrivs(&req)
+	// The functions a read or written table's virtual generated columns call need the statement's
+	// EXECUTE, as for a view body (generated-columns.md §5.6).
+	db.collectVirtualFunctionPrivs(&req)
 	// The catalog expressions a write evaluates — applied column defaults and the target's CHECK
 	// constraints — carry no expression tree in the statement. Preflight walks them explicitly,
 	// before execution resolves/evaluates them, so a revoked function cannot be invoked through them

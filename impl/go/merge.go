@@ -817,14 +817,14 @@ func (db *engine) executeMergeTarget(written *mergeStmt, params []Value, ctx cte
 			// (generated-columns.md §3.2). A recomputed column is written like an assigned one.
 			if c.generated != nil {
 				for i, g := range c.generated {
-					if g != nil {
+					if g != nil && !isVirtual(&table.Columns[i]) {
 						assigned[i] = true
 					}
 				}
-				if err := db.computeGenerated(table.Columns, colTypes, c.generated, newRow, env.rng, meter, table.Name); err != nil {
+				var err error
+				if nullCol, err = db.computeGenerated(table.Columns, colTypes, c.generated, newRow, env.rng, meter, table.Name, nullCol); err != nil {
 					return err
 				}
-				nullCol = generatedNotNull(table.Columns, c.generated, newRow, nullCol)
 			}
 			if nullCol >= 0 {
 				return db.notNullRowViolation(table.Name, table.Columns[nullCol].Name, newRow)

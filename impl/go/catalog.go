@@ -45,14 +45,19 @@ type catColumn struct {
 	// explicit INSERT/UPDATE value is accepted (428C9). Persisted as two column flag bits
 	// (format_version 15: bit4 is_identity, bit5 identity_always).
 	Identity *identityKind
-	// Generated is the column's generation expression when it is a stored generated column
-	// (`GENERATED ALWAYS AS (expr) STORED` — spec/design/generated-columns.md), else nil. A
+	// Generated is the column's generation expression when it is a generated column
+	// (`GENERATED ALWAYS AS (expr) [STORED | VIRTUAL]` — spec/design/generated-columns.md), else nil. A
 	// generated column has no Default / DefaultExpr and is never an identity column: the expression
 	// lives here so no default-applying path can mistake it for a default. It resolves against the
 	// table's own columns and is computed per row after the base row is built (§3.1). Persisted
 	// through the expression-default text slot with column flag bit7 is_generated
-	// (format_version 55, §6).
+	// (format_version 55, §9).
 	Generated *defaultExprDef
+	// GeneratedVirtual is whether the generated column is VIRTUAL (`GENERATED ALWAYS AS (expr)
+	// [VIRTUAL]` — generated-columns.md §5): never stored (its row slot is always NULL), every
+	// reference resolves to its expression. Meaningful only with Generated. Persisted as column flag
+	// bit0 generated_virtual (format_version 62).
+	GeneratedVirtual bool
 	// Collation is the column's EFFECTIVE collation — "" is C (byte / code-point order, the
 	// unchanged fast path), a non-empty name a loaded non-C collation (spec/design/collation.md §1).
 	// Frozen at CREATE TABLE: an explicit COLLATE "name", else the per-database default as of

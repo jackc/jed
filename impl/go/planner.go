@@ -669,6 +669,12 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 					return nil, newError(UndefinedColumn, "column \""+name+"\" specified in USING clause does not exist in right table")
 				}
 				db.traceRelColumn(rightRel, rl)
+				// A USING / NATURAL join key that is a virtual generated column is a narrowing
+				// (generated-columns.md §12).
+				if isVirtual(left.columnAt(li)) || isVirtual(&rightRel.table.Columns[rl]) {
+					return nil, newError(FeatureNotSupported, fmt.Sprintf(
+						"a USING or NATURAL join on virtual generated column \"%s\" is not supported yet", name))
+				}
 				ri := rightRel.offset + rl
 				lq, rq := fmt.Sprintf("\x00l%d", n), fmt.Sprintf("\x00r%d", n)
 				pairRels = append(pairRels,
@@ -972,7 +978,10 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 	}
 	var group *joinGroupLayout
 	if sel.JoinGroup {
-		group = joinGroupOutputs(s, &projections, &columnNames, &columnTypes, &columnDerivs, &columnTypmods)
+		var err error
+		if group, err = joinGroupOutputs(s, &projections, &columnNames, &columnTypes, &columnDerivs, &columnTypmods); err != nil {
+			return nil, err
+		}
 	}
 	// Validate every WINDOW-clause entry's keys and frame, referenced or not (window.md §5.3).
 	if len(windowsResolved) > 0 {
@@ -1222,6 +1231,22 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				}
 			} else if coll, err = columnCollation(s, r); err != nil {
 				return nil, err
+			}
+			// A virtual generated column sorts by its expansion, a materialized key
+			// (generated-columns.md §5.1), under the grouping rule (§5.4).
+			if !r.layered && isVirtualAt(s, idx) {
+				octx := &aggCtx{}
+				if isAgg {
+					octx = &aggCtx{collecting: true, groupKeys: groupKeys, groupKeyExprs: groupKeyExprs}
+				}
+				node, _, err := collectColumn(s, octx, idx, s.columnAt(idx).Name)
+				if err != nil {
+					return nil, err
+				}
+				k := len(orderExprs)
+				orderExprs = append(orderExprs, node)
+				order = append(order, orderSlot{idx: orderExprBase + k, descending: key.Descending, nullsFirst: key.NullsFirst, collation: coll})
+				continue
 			}
 			slot := idx
 			if isAgg {
@@ -1781,11 +1806,27 @@ type joinGroupLayout struct {
 
 // joinGroupOutputs completes a JoinGroup body: after its `*` columns it appends every slot the star
 // omitted (a USING/NATURAL copy superseded by a merge), so each inner relation's columns are all
-// present, and records where each inner label's columns landed. Every star output is a bare column.
-func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[]resolvedType, derivs *[]deriv, typmods *[]typmod) *joinGroupLayout {
+// present, and records where each inner label's columns landed. Every star output is a bare column,
+// or a virtual generated column's expansion.
+func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[]resolvedType, derivs *[]deriv, typmods *[]typmod) (*joinGroupLayout, error) {
+	// The flat column behind each star output, in output order. A virtual generated column's output is
+	// its expansion, not a bare column (generated-columns.md §5.1), so the star order says which.
+	flats := slices.Clone(s.star)
+	if s.star == nil {
+		for _, r := range s.rels {
+			if r.qualifierOnly {
+				continue
+			}
+			for i := range len(r.table.Columns) - starHiddenCount(&r, s.ctes) {
+				if idx := r.offset + i; !slices.Contains(s.hidden, idx) {
+					flats = append(flats, idx)
+				}
+			}
+		}
+	}
 	pos := make(map[int]int, s.width())
-	for p, pr := range *projections {
-		pos[pr.index] = p
+	for p, idx := range flats {
+		pos[idx] = p
 	}
 	group := &joinGroupLayout{}
 	extra := slices.Clone(s.hidden)
@@ -1797,14 +1838,23 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 		pos[idx] = len(*projections)
 		group.hidden = append(group.hidden, len(*projections))
 		c := s.columnAt(idx)
-		*projections = append(*projections, &rExpr{kind: reColumn, index: idx})
+		flats = append(flats, idx)
+		node := &rExpr{kind: reColumn, index: idx}
+		if isVirtual(c) {
+			n, _, err := collectColumn(s, &aggCtx{}, idx, c.Name)
+			if err != nil {
+				return nil, err
+			}
+			node = n
+		}
+		*projections = append(*projections, node)
 		*names = append(*names, c.Name)
 		*types = append(*types, resolvedTypeOfCol(c.Type, s.catalog.readSnap()))
 		*derivs = append(*derivs, catColumnDeriv(c))
 		*typmods = append(*typmods, columnTypmod(c))
 	}
-	for _, pr := range *projections {
-		c := s.columnAt(pr.index)
+	for _, idx := range flats {
+		c := s.columnAt(idx)
 		group.columns = append(group.columns, catColumn{Name: c.Name, Type: c.Type, Decimal: c.Decimal, VarcharLen: c.VarcharLen, Temporal: c.Temporal, Collation: c.Collation, NoCollation: c.NoCollation, CollationConflict: c.CollationConflict})
 	}
 	for _, r := range s.rels {
@@ -1824,7 +1874,7 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 		}
 		group.subRels = append(group.subRels, subRel{label: sr.label, table: sr.table, slots: slots})
 	}
-	return group
+	return group, nil
 }
 
 // isParenJoin reports whether FROM item tref is a parenthesized join (spec/design/grammar.md §15).

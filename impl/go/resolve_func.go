@@ -4736,6 +4736,10 @@ func groupingErrorColumn(name string) error {
 // be a grouping key — resolved to its synthetic-row slot (its position among the group keys) —
 // else 42803.
 func collectColumn(s *scope, ag *aggCtx, idx int, name string) (*rExpr, resolvedType, error) {
+	// A virtual generated column reads as its expansion (generated-columns.md §5).
+	if isVirtualAt(s, idx) {
+		return resolveVirtualColumn(s, ag, 0, idx, name)
+	}
 	ty := resolvedTypeOfCol(s.columnAt(idx).Type, s.catalog.readSnap())
 	if !ag.collecting {
 		return &rExpr{kind: reColumn, index: idx}, ty, nil

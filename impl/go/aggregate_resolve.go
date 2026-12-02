@@ -661,6 +661,22 @@ func resolveGrouping(s *scope, fc *funcCallExpr, ag *aggCtx) (*rExpr, resolvedTy
 		if r.level != 0 {
 			return nil, resolvedType{}, groupingArgErr()
 		}
+		// A virtual generated column's key is the expression key that names it
+		// (generated-columns.md §5.4).
+		if !r.layered && isVirtualAt(s, r.index) {
+			pos := -1
+			for p, gk := range ag.groupKeyExprs {
+				if gk != nil && groupKeyNames(s, gk.canon) == r.index {
+					pos = p
+					break
+				}
+			}
+			if pos < 0 {
+				return nil, resolvedType{}, groupingArgErr()
+			}
+			positions = append(positions, pos)
+			continue
+		}
 		pos := -1
 		for p, gk := range ag.groupKeys {
 			if gk == r.index {

@@ -2383,7 +2383,11 @@ func resolveGroupTerm(s *scope, term exprNode, items selectItems, params *paramT
 		}
 		pos := int(n - 1)
 		if items.All {
-			// `SELECT *` — the ordinal names the column at that scope position directly.
+			// `SELECT *` — the ordinal names the column at that scope position directly. A virtual
+			// generated column groups by its expansion (generated-columns.md §5.4).
+			if isVirtualAt(s, pos) {
+				return resolveGroupExpr(s, virtualColumnAST(s, pos), params)
+			}
 			return groupKeyResolved{isColumn: true, index: pos}, nil
 		}
 		return resolveGroupExpr(s, items.Items[pos].Expr, params)
@@ -2417,9 +2421,10 @@ func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *param
 			}
 			return groupKeyResolved{}, err
 		}
-		if r.level != 0 {
-			// An enclosing-query column is a per-evaluation constant: materialize it as an
-			// expression key (query.group_by_correlated, grammar.md §26).
+		// An enclosing-query column is a per-evaluation constant: materialize it as an expression
+		// key (query.group_by_correlated, grammar.md §26). A virtual generated column is an
+		// expression key too (generated-columns.md §5.4).
+		if r.level != 0 || (!r.layered && isVirtualAt(s, r.index)) {
 			return resolveGroupExpr(s, term, params)
 		}
 		return groupKeyResolved{isColumn: true, index: r.index}, nil
@@ -2428,7 +2433,7 @@ func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *param
 		if err != nil {
 			return groupKeyResolved{}, err
 		}
-		if r.level != 0 {
+		if r.level != 0 || (!r.layered && isVirtualAt(s, r.index)) {
 			return resolveGroupExpr(s, term, params)
 		}
 		return groupKeyResolved{isColumn: true, index: r.index}, nil
@@ -2445,11 +2450,11 @@ func resolveGroupNamed(s *scope, term exprNode, items selectItems, params *param
 func resolveGroupExpr(s *scope, e exprNode, params *paramTypes) (groupKeyResolved, error) {
 	switch e.Kind {
 	case exprColumn:
-		if r, err := s.resolveBare(e.Column); err == nil && r.level == 0 {
+		if r, err := s.resolveBare(e.Column); err == nil && r.level == 0 && (r.layered || !isVirtualAt(s, r.index)) {
 			return groupKeyResolved{isColumn: true, index: r.index}, nil
 		}
 	case exprQualifiedColumn:
-		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil && r.level == 0 {
+		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil && r.level == 0 && (r.layered || !isVirtualAt(s, r.index)) {
 			return groupKeyResolved{isColumn: true, index: r.index}, nil
 		}
 	}

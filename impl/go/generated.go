@@ -4,19 +4,12 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 )
 
-// Stored generated columns (spec/design/generated-columns.md): admitting a generation expression at
-// CREATE TABLE / ADD COLUMN (§2), resolving the table's generation expressions for a write
-// statement, and computing them over a built row (§3.1 step 2).
-
-// requireStored is the 0A000 for a generation clause that is not STORED (generated-columns.md §1).
-func requireStored(def *generatedDef) error {
-	if def.Kind == generatedStored {
-		return nil
-	}
-	return newError(FeatureNotSupported, "virtual generated columns are not supported")
-}
+// Generated columns (spec/design/generated-columns.md): admitting a generation expression at CREATE
+// TABLE / ADD COLUMN / SET EXPRESSION (§2), resolving the table's generation expressions for a write
+// statement, computing them over a built row (§3.1), and expanding a virtual column's references (§5).
 
 // generatedExprOf is the catalog form of a parsed generation clause (its expression and persisted
 // text), or nil for no clause.
@@ -186,7 +179,7 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	if err := rejectGeneratedStructure(ge.Expr); err != nil {
 		return err
 	}
-	s := singleScope(db, table)
+	s := singleScope(db, rawGeneratedTable(table))
 	pt := &paramTypes{indexContext: true}
 	var node *rExpr
 	var rt resolvedType
@@ -215,6 +208,17 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 	if pt.nonimmutable {
 		return newError(InvalidObjectDefinition, "generation expression is not immutable")
 	}
+	// A virtual column may use no user-defined function or type (§2.3 step 5).
+	if isVirtual(col) {
+		if rexprCallsHost(node) {
+			return newError(FeatureNotSupported, "generation expression uses user-defined function").
+				withDetail("Virtual generated columns that make use of user-defined functions are not yet supported.")
+		}
+		if db.exprUsesUserType(&ge.Expr, table.Columns) {
+			return newError(FeatureNotSupported, "generation expression uses user-defined type").
+				withDetail(virtualUDTDetail)
+		}
+	}
 	if rexprCallsHost(node) {
 		return newError(FeatureNotSupported, "a host function in a column generation expression is not supported yet")
 	}
@@ -239,11 +243,12 @@ func (db *engine) admitGeneratedExpr(table *catTable, ci int) error {
 // (generated-columns.md §6) — only for a column the statement computes.
 func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *paramTypes) ([]*rExpr, error) {
 	out := make([]*rExpr, len(table.Columns))
-	s := singleScope(db, table)
+	s := singleScope(db, rawGeneratedTable(table))
 	for i := range table.Columns {
 		col := &table.Columns[i]
 		ge := col.Generated
-		if ge == nil || (need != nil && !need[i]) {
+		// A write computes a virtual column only to check its NOT NULL (§3.1 step 3).
+		if ge == nil || (need != nil && !need[i]) || (isVirtual(col) && !col.NotNull) {
 			continue
 		}
 		if ge.Unparsed {
@@ -267,12 +272,15 @@ func (db *engine) resolveGeneratedExprs(table *catTable, need []bool, ptypes *pa
 	return out, nil
 }
 
-// computeGenerated computes each generated column's resolved expression (generated[i], read only
-// where column i is generated — a caller may pass the INSERT default slots) over row in column
+// computeGenerated computes each stored generated column's resolved expression (generated[i], read
+// only where column i is generated — a caller may pass the INSERT default slots) over row in column
 // order, coercing each result to its column's type and typmod (generated-columns.md §3.1 step 2).
-// row holds the built base row; a generated slot is overwritten. NOT NULL is the caller's (it runs
-// over the complete row afterwards), so a NULL result is stored as is here.
-func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, generated []*rExpr, row storedRow, rng *stmtRng, meter *costMeter, relation string) error {
+// row holds the built base row; a stored generated slot is overwritten, a virtual one stays NULL.
+// Then the generated columns' NOT NULL (§3.1 step 3), in column order, before the first base-column
+// violation nullCol already holds (-1 for none): a stored column's computed value, a virtual
+// column's expression evaluated over the row (an error propagates). The first NULL becomes the
+// returned nullCol.
+func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, generated []*rExpr, row storedRow, rng *stmtRng, meter *costMeter, relation string, nullCol int) (int, error) {
 	any := false
 	for i := range generated {
 		if generated[i] != nil && columns[i].Generated != nil {
@@ -281,58 +289,83 @@ func (db *engine) computeGenerated(columns []catColumn, colTypes []colType, gene
 		}
 	}
 	if !any {
-		return nil
+		return nullCol, nil
 	}
 	if err := meter.Checkpoint(); err != nil {
-		return err
+		return nullCol, err
 	}
 	env := &evalEnv{exec: db, rng: rng}
 	for i, g := range generated {
 		col := &columns[i]
-		if g == nil || col.Generated == nil {
+		if g == nil || col.Generated == nil || isVirtual(col) {
 			continue
 		}
 		v, err := g.eval(row, env, meter)
 		if err != nil {
-			return err
+			return nullCol, err
 		}
 		if v.kind == ValNull {
 			row[i] = NullValue()
 		} else {
 			cv, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone())
 			if err != nil {
-				return assignmentHint(stampTable(err, relation))
+				return nullCol, assignmentHint(stampTable(err, relation))
 			}
 			row[i] = cv
 		}
 		// A generated column of a domain type checks its computed value (domain.md §4).
 		if err := db.enforceColumnDomain(col, row[i], rng, meter); err != nil {
-			return err
+			return nullCol, err
 		}
 	}
-	return nil
-}
-
-// generatedNotNull folds the NOT NULL violations of the computed generated columns into nullCol
-// (the smallest failing column index wins, generated-columns.md §3.1 step 3): only the columns
-// generated marks are considered. Returns the updated index (-1 for none).
-func generatedNotNull(columns []catColumn, generated []*rExpr, row storedRow, nullCol int) int {
 	for i, g := range generated {
-		if g != nil && columns[i].Generated != nil && columns[i].NotNull && row[i].kind == ValNull && (nullCol < 0 || i < nullCol) {
-			nullCol = i
+		col := &columns[i]
+		if nullCol >= 0 && nullCol <= i {
+			break
+		}
+		if g == nil || col.Generated == nil || !col.NotNull {
+			continue
+		}
+		isNull := row[i].kind == ValNull
+		if isVirtual(col) {
+			v, err := g.eval(row, env, meter)
+			if err != nil {
+				return nullCol, err
+			}
+			isNull = v.kind == ValNull
+			if !isNull {
+				if _, err := coerceForStore(v, colTypes[i], columnTypmod(col), false, col.Name, db.inputZone()); err != nil {
+					return nullCol, assignmentHint(stampTable(err, relation))
+				}
+			}
+		}
+		if isNull {
+			return i, nil
 		}
 	}
-	return nullCol
+	return nullCol, nil
 }
 
 // generatedRecomputeSet is which generated columns an UPDATE recomputes (generated-columns.md
-// §3.2): exactly those whose expression references one of the assigned columns. assigned[i] marks
-// column i a SET target. Returns nil when the table has no generated column the statement touches.
+// §3.2): exactly the stored ones whose expression references one of the assigned columns, plus every
+// virtual NOT NULL column (checked, never stored). assigned[i] marks column i a SET target. Returns
+// nil when the table has no generated column the statement touches.
 func generatedRecomputeSet(table *catTable, assigned []bool) []bool {
 	var need []bool
 	for i := range table.Columns {
 		ge := table.Columns[i].Generated
 		if ge == nil {
+			continue
+		}
+		// A virtual NOT NULL column is checked on every updated row (§3.2); a virtual column is
+		// otherwise never computed by a write.
+		if isVirtual(&table.Columns[i]) {
+			if table.Columns[i].NotNull {
+				if need == nil {
+					need = make([]bool, len(table.Columns))
+				}
+				need[i] = true
+			}
 			continue
 		}
 		for _, r := range checkReferencedColumns(ge.Expr, table.Columns) {
@@ -399,4 +432,454 @@ func insertTargetedError(col *catColumn) *EngineError {
 		return generatedInsertError(col.Name)
 	}
 	return newGeneratedAlwaysInsert(col.Name)
+}
+
+// ============================================================================
+// Virtual generated columns (generated-columns.md §2, §5).
+// ============================================================================
+
+// isVirtual reports whether col is a virtual generated column.
+func isVirtual(col *catColumn) bool {
+	return col.Generated != nil && col.GeneratedVirtual
+}
+
+// isVirtualAt reports whether flat column idx of s is a virtual generated column — a reference to it
+// resolves to its expansion (generated-columns.md §5.1), never to its (always-NULL) slot.
+func isVirtualAt(s *scope, idx int) bool {
+	return isVirtual(s.columnAt(idx))
+}
+
+// rawGeneratedTable is table with every generated column marked stored: the scope a generation
+// expression is admitted and computed against resolves a reference to a generated column as the
+// column itself, never as an expansion (generated-columns.md §2.3 step 2), so a reference is caught
+// by the 42P17 rule instead of expanding (or recursing, for a self-reference).
+func rawGeneratedTable(table *catTable) *catTable {
+	if !slices.ContainsFunc(table.Columns, func(c catColumn) bool { return isVirtual(&c) }) {
+		return table
+	}
+	t := *table
+	t.Columns = slices.Clone(table.Columns)
+	for i := range t.Columns {
+		t.Columns[i].GeneratedVirtual = false
+	}
+	return &t
+}
+
+// nullPropagating reports whether a generation expression is null-propagating
+// (generated-columns.md §5.3): NULL whenever every column it reads is NULL, by a conservative
+// syntactic rule.
+func nullPropagating(e *exprNode) bool {
+	switch e.Kind {
+	case exprColumn, exprQualifiedColumn:
+		return true
+	case exprCast:
+		return nullPropagating(&e.Cast.Inner)
+	case exprUnary:
+		return e.Unary.Op == opNeg && nullPropagating(&e.Unary.Operand)
+	case exprBinary:
+		switch e.Binary.Op {
+		case opAdd, opSub, opMul, opDiv, opMod, opEq, opNe, opLt, opGt, opLe, opGe:
+			return nullPropagating(&e.Binary.Lhs) || nullPropagating(&e.Binary.Rhs)
+		}
+	}
+	return false
+}
+
+// virtualNullExtensionError is the 0A000 for a virtual column read on a NULL-extendable relation
+// that the expansion cannot guard (generated-columns.md §5.3).
+func virtualNullExtensionError(column string) error {
+	return newError(FeatureNotSupported, fmt.Sprintf(
+		"cannot read virtual generated column \"%s\" of a relation an outer join may NULL-extend", column,
+	)).hinted("Declare a NOT NULL column on the table, or read the column below the join.")
+}
+
+// relAt is the relation of s whose flat range holds idx (the first, as columnAt).
+func relAt(s *scope, idx int) *scopeRel {
+	for i := range s.rels {
+		r := &s.rels[i]
+		if idx >= r.offset && idx < r.offset+len(r.table.Columns) {
+			return r
+		}
+	}
+	panic("a resolved flat column index is always in range")
+}
+
+// groupKeyNames is the flat index a GROUP BY key's canonical AST names when it is a bare or
+// qualified column of this scope, else -1 — so `GROUP BY t.b` and a select-list `b` name one key
+// (generated-columns.md §5.4).
+func groupKeyNames(s *scope, e exprNode) int {
+	var r resolved
+	var err error
+	switch e.Kind {
+	case exprColumn:
+		r, err = s.resolveBare(e.Column)
+	case exprQualifiedColumn:
+		r, err = s.resolveQualified(e.Qualifier, e.Column)
+	default:
+		return -1
+	}
+	if err != nil || r.level != 0 || r.layered {
+		return -1
+	}
+	return r.index
+}
+
+// resolveVirtualColumn resolves a reference to the virtual generated column at flat idx of the
+// scope level hops out (generated-columns.md §5): its generation expression over the same relation
+// instance, coerced to the column's type and typmod (§5.2), guarded on a NULL-extendable relation
+// (§5.3), under the grouping rule (§5.4).
+func resolveVirtualColumn(s *scope, ag *aggCtx, level, idx int, name string) (*rExpr, resolvedType, error) {
+	anc := s.ancestor(level)
+	rel := relAt(anc, idx)
+	col := &rel.table.Columns[idx-rel.offset]
+	ge := col.Generated
+	if ge.Unparsed {
+		return nil, resolvedType{}, unparsableGeneratedError(rel.table.Name, col.Name)
+	}
+	snap := s.catalog.readSnap()
+	colRT := resolvedTypeOfCol(col.Type, snap)
+	// The grouping rule (§5.4): a GROUP BY key naming the column reads its slot; otherwise the
+	// column is groupable only through its table's primary key.
+	sub := &aggCtx{}
+	if level == 0 && ag != nil && ag.collecting {
+		for p, gk := range ag.groupKeyExprs {
+			if gk != nil && groupKeyNames(s, gk.canon) == idx {
+				return &rExpr{kind: reColumn, index: p}, gk.ty, nil
+			}
+		}
+		pkGrouped := len(rel.table.PK) > 0 && rel.cte == nil
+		for _, o := range rel.table.PK {
+			if !slices.Contains(ag.groupKeys, rel.offset+o) {
+				pkGrouped = false
+			}
+		}
+		if !pkGrouped {
+			return nil, resolvedType{}, groupingErrorColumn(name)
+		}
+		sub = &aggCtx{collecting: true, groupKeys: ag.groupKeys, groupKeyExprs: ag.groupKeyExprs}
+	}
+	// The body: the relation alone, at its own offset, under its catalog names.
+	body := &scope{
+		catalog:       s.catalog,
+		allowSubquery: true,
+		parent:        anc.parent,
+		ctes:          anc.ctes,
+		grouped:       anc.grouped,
+		groupKeys:     anc.groupKeys,
+		rels:          []scopeRel{{label: rel.table.Name, table: rel.table, offset: rel.offset, db: rel.db}},
+	}
+	tm := columnTypmod(col)
+	ct := resolveColType(col.Type, snap.types, snap.enums)
+	var guard *exprNode
+	if rel.nullable && !nullPropagating(&ge.Expr) {
+		for i := range rel.table.Columns {
+			c := &rel.table.Columns[i]
+			if c.NotNull && !isVirtual(c) {
+				guard = &exprNode{Kind: exprColumn, Column: c.Name}
+				break
+			}
+		}
+		if guard == nil {
+			return nil, resolvedType{}, virtualNullExtensionError(col.Name)
+		}
+	}
+	var node, test *rExpr
+	var rt resolvedType
+	err := atDepth(body, level, func(bs *scope) error {
+		var err error
+		if col.Type.isScalar() {
+			sty := col.Type.ScalarTy()
+			node, rt, err = resolve(bs, ge.Expr, &sty, sub, &paramTypes{})
+		} else {
+			node, err = resolveContainerAssignTy(bs, col.Type, col.Name, ge.Expr, sub, &paramTypes{})
+			rt = colRT
+		}
+		if err != nil {
+			return err
+		}
+		if guard != nil {
+			test, _, err = resolve(bs, *guard, nil, sub, &paramTypes{})
+		}
+		return err
+	})
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
+	if !resolvedTypeEqual(rt, colRT) || tm != (typmod{}) {
+		node = &rExpr{kind: reAssignCoerce, operand: node, assignTy: &ct, assignTm: tm, assignCol: col.Name}
+	}
+	if test != nil {
+		isNull := &rExpr{kind: reIsNull, operand: test}
+		node = &rExpr{kind: reCase, caseArms: []rCaseArm{{cond: isNull, result: &rExpr{kind: reConstNull}}}, caseEls: node}
+	}
+	return node, colRT, nil
+}
+
+// atDepth runs f in top as seen from level scopes below it: each intermediate scope has no
+// relations, so a name binds in top as a correlated reference level hops out.
+func atDepth(top *scope, level int, f func(*scope) error) error {
+	if level == 0 {
+		return f(top)
+	}
+	return atDepth(&scope{parent: top, catalog: top.catalog, allowSubquery: true}, level-1, f)
+}
+
+// virtualColumnAST is a qualified reference to the column at flat idx (its relation's label and the
+// column's name), for a key a `*` ordinal names (generated-columns.md §5.4).
+func virtualColumnAST(s *scope, idx int) exprNode {
+	rel := relAt(s, idx)
+	return exprNode{Kind: exprQualifiedColumn, Qualifier: rel.label, Column: rel.table.Columns[idx-rel.offset].Name}
+}
+
+// virtualUDTDetail is PostgreSQL's detail for a virtual column's user-defined type
+// (generated-columns.md §2.1).
+const virtualUDTDetail = "Virtual generated columns that make use of user-defined types are not yet supported."
+
+// typeHasUserType reports whether a column type is or contains (as an array element) a
+// user-defined type — a composite or an enum. A domain is the column's Domain use, checked by the
+// caller.
+func typeHasUserType(ty dataType) bool {
+	switch {
+	case ty.Comp != nil, ty.Enum != nil:
+		return true
+	case ty.Array != nil:
+		return typeHasUserType(*ty.Array)
+	}
+	return false
+}
+
+// checkVirtualColumnType is a virtual generated column's type check (generated-columns.md §2.1,
+// PostgreSQL's CheckAttributeType with its virtual flag): a domain is 0A000; a composite recurses
+// into its fields (by field name), an array into its element, a range into its subtype; then a
+// composite or enum is 0A000.
+func (db *engine) checkVirtualColumnType(name string, ty dataType, domain *domainUse) error {
+	if domain != nil {
+		return newError(FeatureNotSupported, fmt.Sprintf("virtual generated column \"%s\" cannot have a domain type", name))
+	}
+	switch {
+	case ty.Comp != nil:
+		if ct := db.compositeType(ty.Comp.Name); ct != nil {
+			for i := range ct.Fields {
+				f := &ct.Fields[i]
+				if err := db.checkVirtualColumnType(f.Name, f.Type, f.Domain); err != nil {
+					return err
+				}
+			}
+		}
+	case ty.Array != nil:
+		if err := db.checkVirtualColumnType(name, *ty.Array, nil); err != nil {
+			return err
+		}
+	case ty.Range != nil:
+		if err := db.checkVirtualColumnType(name, *ty.Range, nil); err != nil {
+			return err
+		}
+	}
+	if ty.Comp != nil || ty.Enum != nil {
+		return newError(FeatureNotSupported, fmt.Sprintf("virtual generated column \"%s\" cannot have a user-defined type", name)).
+			withDetail(virtualUDTDetail)
+	}
+	return nil
+}
+
+// typeNameIsUser reports whether a type name (`mood`, `mood[]`, a domain) names a user-defined type.
+func (db *engine) typeNameIsUser(name string) bool {
+	base := strings.TrimRight(name, "[]")
+	snap := db.readSnap()
+	_, ok := snap.userType(base)
+	return ok || snap.domain(base) != nil
+}
+
+// exprUsesUserType reports whether a virtual generation expression reaches a user-defined type
+// (generated-columns.md §2.3 step 5): a reference to a column of one (or of a domain), or a cast or
+// typed literal to one.
+func (db *engine) exprUsesUserType(e *exprNode, columns []catColumn) bool {
+	hit := false
+	switch e.Kind {
+	case exprColumn, exprQualifiedColumn:
+		for i := range columns {
+			if columns[i].Name == e.Column {
+				hit = columns[i].Domain != nil || typeHasUserType(columns[i].Type)
+				break
+			}
+		}
+	case exprCast:
+		hit = db.typeNameIsUser(e.Cast.TypeName)
+	case exprTypedLiteral:
+		hit = db.typeNameIsUser(e.TypeLitName)
+	}
+	if hit {
+		return true
+	}
+	for _, c := range generatedExprChildren(e) {
+		if db.exprUsesUserType(c, columns) {
+			return true
+		}
+	}
+	return false
+}
+
+// virtualUseError is the 0A000 for persisting a value derived from a virtual generated column
+// (generated-columns.md §2.2): what is `primary keys`, `unique constraints`, `indexes`, or `foreign
+// key constraints`.
+func virtualUseError(what string) error {
+	return newError(FeatureNotSupported, what+" on virtual generated columns are not supported")
+}
+
+// readsVirtual reports whether e reads a virtual generated column of columns.
+func readsVirtual(e exprNode, columns []catColumn) bool {
+	for _, i := range checkReferencedColumns(e, columns) {
+		if isVirtual(&columns[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyVirtual reports whether any of the column ordinals names a virtual generated column.
+func anyVirtual(columns []catColumn, ordinals []int) bool {
+	for _, c := range ordinals {
+		if isVirtual(&columns[c]) {
+			return true
+		}
+	}
+	return false
+}
+
+// virtualAlterError is a 0A000 refusing an ALTER COLUMN form on a virtual generated column, with
+// PostgreSQL's detail (generated-columns.md §6.2, §6.3).
+func virtualAlterError(message, column, table string) error {
+	return newError(FeatureNotSupported, message).
+		withDetail(fmt.Sprintf("Column \"%s\" of relation \"%s\" is a virtual generated column.", column, table))
+}
+
+// checkGeneratedRetype is ALTER COLUMN … TYPE of a generated column (generated-columns.md §6.4): its
+// expression must coerce to target's type by the assignment rule, else 42804, PostgreSQL's message.
+func (db *engine) checkGeneratedRetype(table *catTable, ci int, target *catColumn) error {
+	ge := target.Generated
+	if ge.Unparsed {
+		return unparsableGeneratedError(table.Name, target.Name)
+	}
+	t := *rawGeneratedTable(table)
+	t.Columns = slices.Clone(t.Columns)
+	t.Columns[ci] = *target
+	t.Columns[ci].GeneratedVirtual = false
+	s := singleScope(db, &t)
+	pt := &paramTypes{indexContext: true}
+	mismatch := func() error {
+		return newError(DatatypeMismatch, fmt.Sprintf(
+			"generation expression for column %s cannot be cast automatically to type %s",
+			target.Name, target.Type.CanonicalName(),
+		)).noHint()
+	}
+	if target.Type.isScalar() {
+		sty := target.Type.ScalarTy()
+		_, rt, err := resolve(s, ge.Expr, &sty, &aggCtx{}, pt)
+		if err != nil {
+			return err
+		}
+		if !assignableTo(rt, sty) {
+			return mismatch()
+		}
+		return nil
+	}
+	if _, err := resolveContainerAssignTy(s, target.Type, target.Name, ge.Expr, &aggCtx{}, pt); err != nil {
+		if ee, ok := err.(*EngineError); ok && ee.State == DatatypeMismatch {
+			return mismatch()
+		}
+		return err
+	}
+	return nil
+}
+
+// checkVirtualNotNull verifies the NOT NULL of the virtual generated columns at checks (end-state
+// ordinals, ascending) over every end-state row of an ALTER TABLE (generated-columns.md §4.1): the
+// rewritten rows when the table was rewritten, else the stored rows. A NULL expansion is 23502.
+func (db *engine) checkVirtualNotNull(table *catTable, checks []int, dbScope *string, storeName string, rewritten []entry, meter *costMeter) error {
+	s := singleScope(db, table)
+	nodes := make([]*rExpr, len(checks))
+	for k, i := range checks {
+		node, _, err := collectColumn(s, &aggCtx{}, i, table.Columns[i].Name)
+		if err != nil {
+			return err
+		}
+		nodes[k] = node
+	}
+	store := db.lkpStoreScoped(dbScope, storeName)
+	rows := rewritten
+	if rows == nil {
+		mask := make([]bool, len(table.Columns))
+		for i := range mask {
+			mask[i] = true
+		}
+		scanned, pages, slabs, err := store.ScanWithUnits(mask)
+		if err != nil {
+			return err
+		}
+		meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
+		rows = scanned
+	}
+	env := &evalEnv{exec: db, rng: newStmtRng()}
+	for _, e := range rows {
+		if err := meter.Step(); err != nil {
+			return err
+		}
+		if rewritten == nil {
+			meter.Charge(costs.StorageRowRead)
+		}
+		row, err := store.resolveInlineColumns(e.Row)
+		if err != nil {
+			return err
+		}
+		for k, node := range nodes {
+			v, err := node.eval(row, env, meter)
+			if err != nil {
+				return err
+			}
+			if v.IsNull() {
+				return newNotNullViolation(table.Columns[checks[k]].Name)
+			}
+		}
+	}
+	return nil
+}
+
+// collectVirtualFunctionPrivs adds the functions called by the virtual generated columns of every
+// table a statement reads or writes — directly, or inside a view body it reads (transitively) — to its
+// privilege requirements (generated-columns.md §5.6): a reference evaluates the expression, so EXECUTE
+// is the statement's, as for a view body. Every virtual column of such a table counts, referenced or
+// not, which keeps the check static.
+func (db *engine) collectVirtualFunctionPrivs(req *privReq) {
+	relations := append([]relationRef(nil), req.relations...)
+	for _, t := range req.tables {
+		if t.priv == PrivInsert || t.priv == PrivUpdate || t.priv == PrivDelete {
+			relations = append(relations, relationRef{name: t.name})
+		}
+	}
+	var throughViews []relationRef
+	db.walkReadViews(append([]relationRef(nil), relations...), func(_ *viewDef, body *privReq) bool {
+		throughViews = append(throughViews, body.relations...)
+		return false
+	})
+	relations = append(relations, throughViews...)
+	locals := map[string]bool{}
+	seen := map[string]bool{}
+	for _, ref := range relations {
+		var table *catTable
+		if ref.db == nil {
+			table, _ = db.lkpTable(ref.name)
+		} else if snap := db.snapForScope(*ref.db); snap != nil {
+			table, _ = snap.table(ref.name)
+		}
+		if table == nil || seen[table.Name] {
+			continue
+		}
+		seen[table.Name] = true
+		for i := range table.Columns {
+			c := &table.Columns[i]
+			if isVirtual(c) && !c.Generated.Unparsed {
+				collectExprPrivs(&c.Generated.Expr, req, locals)
+			}
+		}
+	}
 }
