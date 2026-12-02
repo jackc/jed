@@ -57,3 +57,25 @@ test("worker factories accept dedicated workers from another same-origin realm",
   const result = await page.evaluate(() => window.jedHostFunctions.crossRealmWorkerScenario());
   expect(result).toEqual({ foreignRealm: true, value: "42" });
 });
+
+test("fresh same-origin realms start dedicated workers immediately", async ({ browser, page }) => {
+  // Sixteen pages starting cross-realm workers at once load the browser enough that, without the
+  // scenario's readiness wait, every run loses some workers (20 of 20 measured runs did). Each extra
+  // page gets its own context so the demos' OPFS files do not collide.
+  const { baseURL } = test.info().project.use;
+  const contexts = await Promise.all(
+    Array.from({ length: 15 }, () => browser.newContext({ baseURL })),
+  );
+  try {
+    const others = await Promise.all(contexts.map((context) => context.newPage()));
+    await Promise.all(others.map((other) => other.goto("/")));
+    const failed = await Promise.all(
+      [page, ...others].map((each) =>
+        each.evaluate(() => window.jedHostFunctions.foreignRealmBurstScenario(50)),
+      ),
+    );
+    expect(failed).toEqual(failed.map(() => 0));
+  } finally {
+    await Promise.all(contexts.map((context) => context.close()));
+  }
+});
