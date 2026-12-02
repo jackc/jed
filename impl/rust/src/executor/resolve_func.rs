@@ -2296,6 +2296,16 @@ fn adapt_string_literal_to_container(
     }
 }
 
+/// The type a bare parameter takes as a `CASE` result, or a `COALESCE` / `GREATEST` / `LEAST`
+/// argument: the expression's unified type when it is a scalar or an enum (api.md §5,
+/// spec/design/enum.md §2), else no context.
+fn unified_param_type(unified: &ResolvedType) -> Option<ColType> {
+    match unified {
+        ResolvedType::Enum(t) => Some(ColType::Enum(t.clone())),
+        other => scalar_for_param_hint(other).map(ColType::Scalar),
+    }
+}
+
 /// The parameter type of a container-typed context: an array whose element is a scalar or a named
 /// composite, a range, or a named composite. `None` for anything else (a scalar, an anonymous
 /// record, an untyped NULL).
@@ -7298,16 +7308,16 @@ fn resolve_node(
             // A bare parameter in a result arm takes the unified scalar type. The first pass had no
             // result context, so it recorded the occurrence as unresolved; feed the common type back
             // before statement-wide parameter finalization (api.md §5, grammar.md §23).
-            let hint = scalar_for_param_hint(&unified);
+            let hint = unified_param_type(&unified);
             for (_, result) in whens {
                 if let Expr::Param(n, _) = result {
-                    params.note((*n as usize) - 1, hint)?;
+                    params.note_col((*n as usize) - 1, hint.clone())?;
                 }
             }
             if let Some(result) = els
                 && let Expr::Param(n, _) = &**result
             {
-                params.note((*n as usize) - 1, hint)?;
+                params.note_col((*n as usize) - 1, hint)?;
             }
             Ok((
                 RExpr::Case {
@@ -7353,10 +7363,10 @@ fn resolve_node(
             }
             // A bare parameter argument takes COALESCE's unified scalar type. Each argument was
             // initially resolved without sibling context, so record the derived type now.
-            let hint = scalar_for_param_hint(&unified);
+            let hint = unified_param_type(&unified);
             for a in args {
                 if let Expr::Param(n, _) = a {
-                    params.note((*n as usize) - 1, hint)?;
+                    params.note_col((*n as usize) - 1, hint.clone())?;
                 }
             }
             Ok((
@@ -7402,10 +7412,10 @@ fn resolve_node(
             // mis-ordered by `value_cmp`'s cross-family totality fallback.
             classify_comparable(&unified, &unified)?;
             // A bare parameter takes the unified scalar type (like CASE/COALESCE — grammar.md §42).
-            let hint = scalar_for_param_hint(&unified);
+            let hint = unified_param_type(&unified);
             for a in args {
                 if let Expr::Param(n, _) = a {
-                    params.note((*n as usize) - 1, hint)?;
+                    params.note_col((*n as usize) - 1, hint.clone())?;
                 }
             }
             // A mixed-width float set unifies to f64; widen the f32 arguments so the comparator

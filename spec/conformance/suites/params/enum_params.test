@@ -1,0 +1,97 @@
+# Bind parameters in an enum context (spec/design/enum.md §2, api.md §5): a bare `$N` beside an enum
+# takes the enum type and its bound text value is read by `enum_in` (22P02 for a string that is no
+# label). That holds for a comparison operand and an INSERT slot, and for a CASE result arm and a
+# COALESCE / GREATEST / LEAST argument, which take the expression's unified enum type — as
+# PostgreSQL infers it. Oracle-clean.
+# Format + the `requires` gate: ../../../design/conformance.md.
+# requires: harness.params, ddl.create_table, ddl.primary_key, dml.insert, query.select, query.select_no_from, query.order_by, query.where_eq, types.enum, types.i32, cast.operator
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TABLE feel (id i32 PRIMARY KEY, m mood)
+
+# params: 1, 'happy'
+statement ok
+INSERT INTO feel VALUES ($1, $2)
+
+# params: 2, 'sad'
+statement ok
+INSERT INTO feel VALUES ($1, $2)
+
+# params: 3, NULL
+statement ok
+INSERT INTO feel VALUES ($1, $2)
+
+# params: 'happy'
+query I nosort
+SELECT id FROM feel WHERE m = $1
+----
+1
+
+# params: 'ok'
+query I nosort
+SELECT id FROM feel WHERE m < $1 ORDER BY id
+----
+2
+
+# params: 'ok'
+query T nosort
+SELECT COALESCE($1, 'sad'::mood)
+----
+ok
+
+# params: 'ok'
+query IT nosort
+SELECT id, COALESCE(m, $1) FROM feel ORDER BY id
+----
+1
+happy
+2
+sad
+3
+ok
+
+# params: 'happy', 'sad'
+query T nosort
+SELECT CASE WHEN 1 = 1 THEN $1 ELSE $2::mood END
+----
+happy
+
+# params: 'ok'
+query IT nosort
+SELECT id, CASE WHEN m IS NULL THEN $1 ELSE m END FROM feel ORDER BY id
+----
+1
+happy
+2
+sad
+3
+ok
+
+# params: 'ok'
+query IT nosort
+SELECT id, GREATEST(m, $1) FROM feel ORDER BY id
+----
+1
+happy
+2
+ok
+3
+ok
+
+# params: 'ok'
+query T nosort
+SELECT LEAST($1, 'happy'::mood, 'sad'::mood)
+----
+sad
+
+# A bound string that is no label is 22P02, wherever the parameter takes the enum.
+# params: 'nope'
+statement error 22P02
+SELECT COALESCE($1, 'sad'::mood)
+
+# params: 'nope'
+statement error 22P02
+SELECT CASE WHEN 1 = 1 THEN $1 ELSE 'sad'::mood END

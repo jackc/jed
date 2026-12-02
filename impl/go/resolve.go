@@ -2404,6 +2404,20 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 	return nil, resolvedType{}, false, nil
 }
 
+// unifiedParamType is the type a bare parameter takes as a CASE result, or a COALESCE / GREATEST /
+// LEAST argument: the expression's unified type when it is a scalar or an enum (api.md §5,
+// spec/design/enum.md §2), else nil (no context).
+func unifiedParamType(unified resolvedType) *colType {
+	if unified.kind == rtEnum {
+		return &colType{Enum: unified.enum, Name: unified.enum.Name, Scalar: scalarNone}
+	}
+	if h := scalarForParamHint(unified); h != nil {
+		ct := scalarColType(*h)
+		return &ct
+	}
+	return nil
+}
+
 // containerParamType is the parameter type of a container-typed context: an array whose element is a
 // scalar or a named composite, a range, or a named composite. ok is false for anything else (a
 // scalar, an anonymous record, an untyped NULL).
@@ -3831,16 +3845,16 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// A bare parameter in a result arm takes the unified scalar type. The first pass had no
 		// result context, so it recorded the occurrence as unresolved; feed the common type back
 		// before statement-wide parameter finalization (api.md §5, grammar.md §23).
-		hint := scalarForParamHint(unified)
+		hint := unifiedParamType(unified)
 		for _, w := range e.Case.Whens {
 			if w.Result.Kind == exprParam {
-				if err := params.note(int(w.Result.Param)-1, hint); err != nil {
+				if err := params.noteCol(int(w.Result.Param)-1, hint); err != nil {
 					return nil, resolvedType{}, err
 				}
 			}
 		}
 		if e.Case.Els != nil && e.Case.Els.Kind == exprParam {
-			if err := params.note(int(e.Case.Els.Param)-1, hint); err != nil {
+			if err := params.noteCol(int(e.Case.Els.Param)-1, hint); err != nil {
 				return nil, resolvedType{}, err
 			}
 		}
@@ -3875,10 +3889,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		}
 		// A bare parameter argument takes COALESCE's unified scalar type. Each argument was
 		// initially resolved without sibling context, so record the derived type now.
-		hint := scalarForParamHint(unified)
+		hint := unifiedParamType(unified)
 		for _, a := range e.Coalesce {
 			if a.Kind == exprParam {
-				if err := params.note(int(a.Param)-1, hint); err != nil {
+				if err := params.noteCol(int(a.Param)-1, hint); err != nil {
 					return nil, resolvedType{}, err
 				}
 			}
@@ -3918,10 +3932,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, err
 		}
 		// A bare parameter takes the unified scalar type (like CASE/COALESCE — grammar.md §42).
-		hint := scalarForParamHint(unified)
+		hint := unifiedParamType(unified)
 		for _, a := range e.GreatestLeast {
 			if a.Kind == exprParam {
-				if err := params.note(int(a.Param)-1, hint); err != nil {
+				if err := params.noteCol(int(a.Param)-1, hint); err != nil {
 					return nil, resolvedType{}, err
 				}
 			}

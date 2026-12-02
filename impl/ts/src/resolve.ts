@@ -2904,11 +2904,11 @@ function resolveCaseExpr(
   // A bare parameter in a result arm takes the unified scalar type. The first pass had no
   // result context, so it recorded the occurrence as unresolved; feed the common type back
   // before statement-wide parameter finalization (api.md §5, grammar.md §23).
-  const hint = scalarForParamHint(unified);
+  const hint = unifiedParamType(unified);
   for (const w of e.whens) {
-    if (w.result.kind === "param") params.note(w.result.index - 1, hint);
+    if (w.result.kind === "param") params.noteCol(w.result.index - 1, hint);
   }
-  if (e.els?.kind === "param") params.note(e.els.index - 1, hint);
+  if (e.els?.kind === "param") params.noteCol(e.els.index - 1, hint);
   return {
     node: {
       kind: "case",
@@ -2954,9 +2954,9 @@ function resolveCoalesceExpr(
   }
   // A bare parameter argument takes COALESCE's unified scalar type. Each argument was initially
   // resolved without sibling context, so record the derived type now.
-  const hint = scalarForParamHint(unified);
+  const hint = unifiedParamType(unified);
   for (const a of e.args) {
-    if (a.kind === "param") params.note(a.index - 1, hint);
+    if (a.kind === "param") params.noteCol(a.index - 1, hint);
   }
   return {
     node: {
@@ -3002,9 +3002,9 @@ function resolveGreatestLeastExpr(
   }
   classifyComparable(unified, unified);
   // A bare parameter takes the unified scalar type (like CASE/COALESCE — grammar.md §42).
-  const hint = scalarForParamHint(unified);
+  const hint = unifiedParamType(unified);
   for (const a of e.args) {
-    if (a.kind === "param") params.note(a.index - 1, hint);
+    if (a.kind === "param") params.noteCol(a.index - 1, hint);
   }
   // A mixed-width float set unifies to f64; widen the f32 arguments (an ordinary cast, whose
   // cost stays observable) so the comparator sees one width.
@@ -5597,4 +5597,13 @@ export function castToText(
     default:
       throw engineError("feature_not_supported", "casting to text is not supported yet");
   }
+}
+
+// The type a bare parameter takes as a CASE result, or a COALESCE / GREATEST / LEAST argument: the
+// expression's unified type when it is a scalar or an enum (api.md §5, spec/design/enum.md §2), else
+// null (no context).
+function unifiedParamType(unified: ResolvedType): ColType | null {
+  if (unified.kind === "enum") return { kind: "enum", t: unified.t };
+  const hint = scalarForParamHint(unified);
+  return hint === null ? null : { kind: "scalar", scalar: hint };
 }

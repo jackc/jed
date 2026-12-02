@@ -113,7 +113,11 @@ type; `CASCADE` drops dependent views, and is `0A000` while a column or field us
   (`enum_in` per element, so `ARRAY['ok', 'sad']::mood[]` works) and `mood[] → text[]` (each label)
   are the element-wise array casts; they are stable too. Any other array cast with an enum element is
   `42846`.
-- **Parameters.** A bind parameter in an enum context takes a text argument, parsed by `enum_in`.
+- **Parameters.** A bind parameter in an enum context takes a text argument, parsed by `enum_in`
+  (`22P02` for a string that is no label): a comparison operand or an assignment slot, and a `CASE`
+  result arm or a `COALESCE` / `GREATEST` / `LEAST` argument whose expression unifies to the enum
+  (`COALESCE($1, 'sad'::mood)`), as PostgreSQL infers it ([api.md](api.md) §5; corpus
+  `suites/params/enum_params.test`).
 
 ## 3. Representation: the stable sort key
 
