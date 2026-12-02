@@ -89,8 +89,12 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ `DROP TYPE` dependencies from stored expressions. A `DEFAULT`, `CHECK` or
     expression-index key that names the type only in a cast records no dependency, so `DROP TYPE`
     succeeds and leaves the expression failing; PostgreSQL refuses (`2BP01`) ([composite.md §7](spec/design/composite.md)).
-- [ ] **Enum types** (`CREATE TYPE … AS ENUM`) — a named catalog type ordered by declaration,
-  keyable, with `ALTER TYPE … ADD VALUE`; a `format_version` bump. _(size: L)_
+- [x] **Enum types.** → [enum.md](spec/design/enum.md)
+  - [ ] _follow-on:_ `ALTER TYPE … RENAME VALUE` — needs every persisted expression text that names
+    the old label (defaults, checks, predicates, view bodies, generated columns) rewritten first
+    ([enum.md §1.1](spec/design/enum.md)).
+  - [ ] _follow-on:_ point-lookup / range / key-set pushdown over an enum key, which today scans and
+    filters like a composite key ([enum.md §5](spec/design/enum.md)).
 - [ ] **Domains** (`CREATE DOMAIN … [DEFAULT] [NOT NULL] [CHECK]`) — a constrained base type, enforced
   at every assignment site and cast. _(size: L)_
 

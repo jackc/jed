@@ -137,6 +137,7 @@ payload(NULL, boolean, integers, floats, uuid, date, timestamp,
         timestamptz, interval)           = 0
 payload(text | json | jsonpath)          = UTF-8 byte length of the text
 payload(bytea)                           = byte length
+payload(enum)                            = UTF-8 byte length of the label (enum.md)
 payload(decimal)                         = DECIMAL_GROUP (4) × base-10⁴ digit groups
                                            of the canonical codec (format.md)
 payload(array)                           = ARRAY_DIM (16) × ndim + Σ value_bytes(element)

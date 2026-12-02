@@ -1,0 +1,79 @@
+# Enum vectors (../design/enum.md §3, ../design/encoding.md §2.17).
+#
+# 1. `key_between` — the sort-key assignment pin. `lo` / `hi` are the neighbors' sort keys as hex
+#    (absent = no neighbor on that side); `key` is the new label's sort key. Every core assigns
+#    exactly these bytes (a compatibility pin, ../design/spec-tiers.md).
+# 2. `create` — the keys CREATE TYPE … AS ENUM assigns to its labels in declaration order.
+# 3. Key encoding `enum-sortkey-terminated`: the sort key followed by 0x00. Groups are in ascending
+#    logical (= byte) order so the order invariant is a walk of the list.
+#
+# Verified by verify.rb (key_between against the algorithm, encode + byte-exactness + strict order).
+
+schema_version = 1
+
+[[key_between]]
+cases = [
+  { key = "80" },                                   # first label of an empty enum
+  { lo = "80",     key = "81" },                    # append: increment the first byte
+  { lo = "fe",     key = "ff" },
+  { lo = "ff",     key = "ff80" },                  # append past 0xFF: a new byte
+  { lo = "ffff",   key = "ffff80" },
+  { lo = "ff8503", key = "ff86" },                  # append truncates the tail
+  { hi = "80",     key = "7f" },                    # prepend: decrement the first byte
+  { hi = "03",     key = "02" },
+  { hi = "02",     key = "0180" },                  # 0x01 is never a last byte
+  { hi = "0180",   key = "017f" },
+  { hi = "0102",   key = "010180" },
+  { lo = "80",     hi = "82",     key = "81" },     # a free byte between
+  { lo = "02",     hi = "ff",     key = "80" },     # floor((2 + 255) / 2)
+  { lo = "80",     hi = "81",     key = "8080" },   # adjacent: extend lo
+  { lo = "80",     hi = "8105",   key = "81" },     # adjacent, hi longer: a prefix of hi
+  { lo = "8040",   hi = "81",     key = "8041" },   # adjacent: extend lo by after(tail)
+  { lo = "80ff",   hi = "81",     key = "80ff80" },
+  { lo = "80ffff", hi = "81",     key = "80ffff80" },
+  { lo = "80",     hi = "8040",   key = "8020" },   # lo a prefix of hi: lo padded with 0x01
+  { lo = "80",     hi = "8002",   key = "800180" },
+  { lo = "80",     hi = "800180", key = "800140" },
+]
+
+[[create]]
+labels = 3
+keys = ["80", "81", "82"]
+
+[[create]]
+labels = 130
+first = ["80", "81"]
+last = ["ff80", "ff81"]          # labels 0–127 take 80…ff; label 128 is ff80
+
+# --- bare enum key body (the PRIMARY KEY form) --------------------------------
+[[bare]]
+type = "enum"
+cases = [
+  { sort_key = "0180",   bytes = "018000" },
+  { sort_key = "7f",     bytes = "7f00" },
+  { sort_key = "80",     bytes = "8000" },
+  { sort_key = "8020",   bytes = "802000" },     # a prefix sorts first: 80 00 < 80 20 00
+  { sort_key = "81",     bytes = "8100" },
+  { sort_key = "ff",     bytes = "ff00" },
+  { sort_key = "ff80",   bytes = "ff8000" },
+]
+
+# --- nullable enum slot (the secondary-index / composite-member form) ---------
+[[nullable]]
+type = "enum"
+cases = [
+  { sort_key = "80",   bytes = "008000" },
+  { sort_key = "8020", bytes = "00802000" },
+  { null = true,       bytes = "01" },          # NULL sorts last
+]
+
+# --- descending enum slot ------------------------------------------------------
+# Bitwise inversion of the nullable encoding; NULL lifts to first. Ascending byte order.
+[[descending]]
+type = "enum"
+base = "nullable"
+cases = [
+  { null = true,       bytes = "fe" },
+  { sort_key = "8020", bytes = "ff7fdfff" },
+  { sort_key = "80",   bytes = "ff7fff" },
+]

@@ -186,6 +186,13 @@ sql = "SELECT '[1.5,2)'::numrange"
 measure = "value"
 bytes = 104
 
+# --- enums: the label's UTF-8 length -------------------------------------------
+[[vector]]
+setup = ["CREATE TYPE mem_mood AS ENUM ('sad', 'happy')"]
+sql = "SELECT 'happy'::mem_mood"
+measure = "value"
+bytes = 37
+
 # --- composites: each field ----------------------------------------------------
 [[vector]]
 setup = ["CREATE TYPE mem_pt AS (x i32, label text)"]

@@ -309,24 +309,25 @@ class PgOracle
     end
   end
 
-  # PG base type -> coltype tag. Arrays (`<elem>[]`) and composites render as a printable string
-  # (the `T` tag — spec/design/array.md §7, composite.md §8). Raises on a genuinely unknown type
+  # PG base type -> coltype tag. Arrays (`<elem>[]`), composites, and enums render as a printable
+  # string (the `T` tag — spec/design/array.md §7, composite.md §8, enum.md §2). Raises on a genuinely unknown type
   # (the importer wants the loud failure; the firehose rescues it and skips the case).
   def tag_for(type)
-    TAG[type] || (type.end_with?("[]") || composite_type?(type) ? "T" : raise("no coltype tag for PG type #{type.inspect}"))
+    TAG[type] || (type.end_with?("[]") || user_type?(type) ? "T" : raise("no coltype tag for PG type #{type.inspect}"))
   end
 
-  # Whether a PG result-column type is a COMPOSITE (row) type — detected by `typtype = 'c'` in the
-  # replayed session (the CREATE TYPEs are in the applied prefix), or the literal `record` for an
-  # anonymous ROW(...). Memoized: one extra psql round-trip per distinct unknown type.
-  def composite_type?(type_name)
+  # Whether a PG result-column type is a user-defined COMPOSITE (row) or ENUM type — detected by
+  # `typtype` 'c' or 'e' in the replayed session (the CREATE TYPEs are in the applied prefix), or
+  # the literal `record` for an anonymous ROW(...). Memoized: one extra psql round-trip per distinct
+  # unknown type.
+  def user_type?(type_name)
     return true if type_name == "record"
 
     @composite_cache ||= {}
     @composite_cache.fetch(type_name) do
       lit = type_name.gsub("'", "''")
       out, = run("SELECT typtype FROM pg_type WHERE typname = '#{lit}';")
-      @composite_cache[type_name] = out.map(&:chomp).include?("c")
+      @composite_cache[type_name] = out.map(&:chomp).any? { |t| %w[c e].include?(t) }
     end
   end
 

@@ -353,7 +353,7 @@ and are recorded in [../conformance/oracle_overrides.toml](../conformance/oracle
 | A `CREATE TABLE … AS` or view column of type `record` / `record[]` (§13) | `42P16` invalid_table_definition |
 | `unnest(record[])` in `FROM` without a column-definition list (§13) | `42601` syntax_error |
 | A column-definition list whose shape does not match the record's fields (§13) | `42804` datatype_mismatch |
-| A composite `PRIMARY KEY`/index/`UNIQUE` whose type transitively contains an **array-of-composite** field; a composite **FK** pairing; bare `(a,b)`; `ALTER TYPE`; `DROP TYPE … CASCADE` of a type a column or field uses | `0A000` feature_not_supported |
+| A composite `PRIMARY KEY`/index/`UNIQUE` whose type transitively contains an **array-of-composite** field; a composite **FK** pairing; bare `(a,b)`; `ALTER TYPE` (but `ADD VALUE` on a composite is `42809`, [enum.md §1.1](enum.md)); `DROP TYPE … CASCADE` of a type a column or field uses | `0A000` feature_not_supported |
 
 ## 12. Delivery (sub-slices)
 

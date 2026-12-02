@@ -2240,3 +2240,8 @@ reason = "jed evaluates every argument of a strict function, so 1 / z raises 220
 file = "subquery/initplan_first_use.test"
 sql = "SELECT id FROM e WHERE id = (SELECT 1 / z FROM t)"
 reason = "jed takes no key bound from a scalar subquery, so it runs only when a row reaches the WHERE; e is empty, so no row does and nothing is raised (grammar.md §26). PostgreSQL plans id = (SELECT …) as an index-scan key on e's primary key and evaluates it as the scan opens, raising 22012 over the empty table."
+
+[[override]]
+file = "ddl/enum_ddl.test"
+sql = "CREATE TYPE dup AS ENUM ('a', 'b', 'a')"
+reason = "A duplicate label in CREATE TYPE … AS ENUM is 42710 (enum label already exists), the code ALTER TYPE … ADD VALUE uses for the same fault. PostgreSQL reports its pg_enum catalog's unique index (23505 on pg_enum_typid_label_index), naming a catalog jed does not have (spec/design/enum.md §8)."

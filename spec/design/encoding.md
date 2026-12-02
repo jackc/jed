@@ -802,6 +802,7 @@ property composition (§2.3) already relies on:
   `[9B, FE]`), so the class byte fixes where the body ends;
 - the collated sort key (§2.12) ends in the `C`-key trailer (§2.4), whose terminator is
   unambiguous after the `0x0000`-separated 16-bit weight levels;
+- an enum (§2.17) ends at its only `0x00`;
 - the containers (§2.11 range, §2.14 array, §2.15 composite) are framed by their markers / element
   count / fixed arity with prefix-free components inside.
 
@@ -827,6 +828,26 @@ present region `[tag, tag + 1)` (which excludes the NULL slot — a range is nev
 in all four orders — each list walked in that order's logical sequence and checked prefix-free — are
 in [../encoding/ordered.toml](../encoding/ordered.toml); the on-disk image is pinned by the
 `ordered_index_table.jed` golden ([../fileformat/format.md](../fileformat/format.md)).
+
+### 2.17 Enum — `enum-sortkey-terminated`
+
+An enum value ([enum.md](enum.md)) keys by its label's **sort key** ([enum.md §3](enum.md)) — a
+byte string of 1 to 255 bytes, every byte in `0x01 … 0xFF`, whose unsigned byte order (a proper
+prefix first) is the enum's declaration order — followed by a `0x00` terminator:
+
+```
+body = sort_key ‖ 0x00
+```
+
+No escape is needed: a sort key never contains `0x00`, so the body ends at its only `0x00`, and a
+key that is a proper prefix of another meets the other's next byte (≥ `0x01`) with its terminator
+(`0x00`) and sorts first, exactly as the sort key does. The body is therefore prefix-free and
+composes as a §2.2 nullable slot, a §2.16 ordered slot (inverted for `DESC`), a multi-column key
+member, a composite field (§2.15), and an array element (§2.14). The key is the label's sort key,
+not its declaration position, so `ALTER TYPE … ADD VALUE` never changes an existing key.
+
+**Status — EXERCISED** (`format_version` 57). Vectors, including the `key_between` sort-key
+assignment table, are in [../encoding/enum.toml](../encoding/enum.toml).
 
 ## 3. Where this is used today
 

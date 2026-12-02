@@ -56,6 +56,9 @@ sql_statement  ::= create_table
                  | create_sequence
                  | alter_sequence
                  | drop_sequence
+                 | create_type
+                 | alter_type
+                 | drop_type
                  | create_view
                  | drop_view
                  | alter_view
@@ -418,6 +421,21 @@ sequence_option ::= "AS" type_name
                   | "SEQUENCE" "NAME" identifier
 signed_integer ::= "-"? integer
 drop_sequence  ::= "DROP" "SEQUENCE" ("IF" "EXISTS")? identifier ("," identifier)* ("CASCADE" | "RESTRICT")?
+
+/* User-defined types: composite (../design/composite.md) and enum (../design/enum.md). The type
+ * namespace is shared (42710 for an existing name). An enum label is a string literal of at most 63
+ * bytes (42602); a duplicate label is 42710; zero labels is legal. ALTER TYPE takes only the enum
+ * ADD VALUE form: a missing (or built-in) type is 42704, a composite 42809, an existing label 42710
+ * unless IF NOT EXISTS (a silent no-op), a missing BEFORE/AFTER label 22023. Every other ALTER TYPE
+ * form (RENAME VALUE, RENAME TO, OWNER TO, SET SCHEMA, the attribute forms) is 0A000. DROP TYPE is
+ * RESTRICT by default (2BP01 with dependents); CASCADE drops dependent views and is 0A000 while a
+ * column or field uses the type. */
+create_type    ::= "CREATE" "TYPE" identifier "AS" ( "(" composite_field ("," composite_field)* ")"
+                                                   | "ENUM" "(" (string ("," string)*)? ")" )
+composite_field ::= identifier type_name ("NOT" "NULL")?
+alter_type     ::= "ALTER" "TYPE" identifier "ADD" "VALUE" ("IF" "NOT" "EXISTS")? string
+                   ( ("BEFORE" | "AFTER") string )?
+drop_type      ::= "DROP" "TYPE" ("IF" "EXISTS")? identifier ("CASCADE" | "RESTRICT")?
 
 /* CREATE [OR REPLACE] [TEMP] [RECURSIVE] VIEW / DROP VIEW / ALTER VIEW (../design/views.md,
  * ../design/grammar.md §54). A view is a named, persisted query in the relation namespace (a

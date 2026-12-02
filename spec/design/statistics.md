@@ -168,7 +168,9 @@ Before the mixer, the KMV estimate for 100,000 distinct `i32` values was 16,087 
 
 NULL/width facts are collected for every current `Type`. NDV/MCV/histogram facts initially require
 the column type to have jed's canonical order-preserving key encoding: all key-encodable scalar
-types and `range`. The effective text collation participates exactly as it does in comparison/index
+types, `range`, and `enum` ([enum.md](enum.md)) — an enum keys by its label's sort key, and its
+histogram is a step function (no interpolation inside a bucket, like `text`); a literal probe
+against an enum column is the literal's enum value. The effective text collation participates exactly as it does in comparison/index
 encoding. `composite`, `array`, `json`, and `jsonb` are initially distribution-ineligible; their
 NULL/width facts remain useful and `distinct_count` is NULL in `jed_statistics`.
 

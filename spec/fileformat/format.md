@@ -17,12 +17,20 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 56)
+## Version scope (`format_version` 57)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **57** — **enum types** ([../design/enum.md](../design/enum.md) §4). The catalog
+gains **group `8`, the enum-type entry** (*Enum-type entry* below), and the *Stable type codes*
+gain **`21` = enum**, followed by `u16 name_len` + the enum type's name wherever a type is persisted:
+a column (in the typmod slot, as a composite column's name), a composite field, and an array element
+descriptor. An enum value's body is `sort_key_len u8 ‖ sort key` (*Value codec*). A file with no
+enum is byte-identical to v56 apart from the version byte and the meta CRC. Readers accept only the
+exact current version.
 
 `format_version` **56** — **the catalog is a B+tree**
 ([../design/catalog-tree.md](../design/catalog-tree.md)). The chain of `page_type 1` pages is replaced
@@ -1020,6 +1028,7 @@ body's bytes, whatever form the leaf stores them in (inline, compressed, or on a
 | `5` | table state | the table's name | none | *Table state entry* |
 | `6` | column statistics | the table's name | `column_ordinal u16 ‖ stats_kind u8 ‖ item_ordinal u16` | *Column-statistics entries* |
 | `7` | view | the view's name | none | *View entry* |
+| `8` | enum type | the type's name | none | *Enum-type entry* (v57) |
 
 `name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
 ([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
@@ -1029,7 +1038,7 @@ big-endian. A reader recovers an entry's name from its key, and **no body repeat
 carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
 the suffix fields). The name keeps its original case, as it did in the entry.
 
-A key whose group is above `7`, whose `name_key` is malformed or unterminated, that has bytes after
+A key whose group is above `8`, whose `name_key` is malformed or unterminated, that has bytes after
 the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
 name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
 group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
@@ -1037,7 +1046,7 @@ group. A name is an identifier of at most 63 bytes ([../design/api.md](../design
 be `0A000` by the tree's ordinary rule.
 
 Key order is the catalog's order: the database entry, then composite types, sequences, collation
-references, table definitions, table states, statistics, and views, each group in ascending byte
+references, table definitions, table states, statistics, views, and enum types, each group in ascending byte
 order of the name (statistics by table name, then `column_ordinal`, `stats_kind`, `item_ordinal`).
 Apart from the table states, this is the order the chain emitted through v55, so a collated table's
 definition is still read after the collation entry it references.
@@ -1382,6 +1391,32 @@ of `17` (**v41**) is a **range-typed field** (`span i32range`, [../design/compos
 element is always a scalar, so a range field references no other type and adds no load-order
 dependency.
 
+### Enum-type entry (group `8`, v57)
+
+An enum-type entry records a `CREATE TYPE name AS ENUM (…)` definition and every later `ALTER TYPE …
+ADD VALUE` ([../design/enum.md](../design/enum.md)). Its key carries the type's name (original
+case). Its body:
+
+| field | encoding |
+|---|---|
+| `label_count` | u32 — ≥ 0 |
+| per label (×`label_count`), in ascending sort-key order: | |
+| &nbsp;&nbsp;`label_len` | u8 — ≤ 63 |
+| &nbsp;&nbsp;`label` | UTF-8 |
+| &nbsp;&nbsp;`sort_key_len` | u8 — 1 … 255 |
+| &nbsp;&nbsp;`sort_key` | bytes, each `01 … FF`, the last not `01` ([../design/enum.md §3](../design/enum.md)) |
+
+A reader rejects as `XX001`: a label over 63 bytes or not UTF-8, two equal labels, a malformed sort
+key, sort keys not strictly ascending, trailing bytes, and an enum whose name is also a composite
+type's (group `1`) name. The declaration order is the sort-key order, so the entry is written in it.
+
+A column, composite field, or array element of an enum type stores type code `21` and the enum's
+name (`u16 name_len` + UTF-8) where a composite stores code `14` and its name; the name must name an
+enum-type entry, else `XX001`. An **enum column**'s `flags` byte follows the composite column's
+rules: bit1 `not_null`, bit3 `default_is_expr` with its expression text after the name, bit7
+`is_generated` with bit3; any other bit is `XX001`. Enum entries are loaded with the composite types,
+before any table or composite field resolves a name.
+
 ### Sequence entry (group `2`, v12; owner added v13)
 
 A sequence entry records a `CREATE SEQUENCE name [options]` definition
@@ -1496,6 +1531,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 17 | range (a structural range over a scalar element — followed by the element type descriptor, **not** a fixed body; v16 — [../design/ranges.md](../design/ranges.md)) |
 | 18 | `json` (validated text stored verbatim, a `text`-shaped variable-length body; v19 — [../design/json.md §4](../design/json.md)) |
 | 19 | `jsonb` (a self-describing tagged-node tree body, **not** a fixed body; v19 — [../design/json.md §2](../design/json.md)) |
+| 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
 | 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
 
 > **Codes 18–20 are allocations reserved by the JSON design** ([../design/json.md](../design/json.md),
@@ -2119,6 +2155,12 @@ The present-**inline-plain** body depends on the type:
   `00`(flags) `00 00 00 03`(len) `00 00 00 01`(lb) `80 00 00 01 80 00 00 02 80 00 00 03`(three i32
   bodies); `{1,NULL,3}` → `00 01`(HAS_NULLS) `00 00 00 03 00 00 00 01` `40`(bitmap: elem 1 NULL) +
   the bodies for elements 0 and 2.
+
+- **enum** (`type_code 21`, **v57** — [../design/enum.md §4](../design/enum.md)) — `sort_key_len u8`
+  then the label's sort key (1 … 255 bytes, each `01 … FF`). The label comes from the column's enum
+  type in the catalog; a sort key no label of that type has is `XX001`. In a leaf an enum column is a
+  variable-width (kind 0) column. Worked example, `mood AS ENUM ('sad', 'ok')`: `'ok'` → `00`(tag)
+  `01 81`.
 
 **Rowid reconstruction (no-PK tables).** The synthetic rowid is allocated from a **monotonic
 counter** that is never reused. It is **not stored** — on load it is set to `max(rowid) + 1`

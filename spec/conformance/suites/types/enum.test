@@ -1,0 +1,376 @@
+# Enum values (spec/design/enum.md §2–§6): input/output and the untyped-literal adaptation, casts to
+# and from text, comparison and ordering by declaration order, DISTINCT / GROUP BY / min / max,
+# enum keys (PRIMARY KEY, UNIQUE, secondary index, foreign key), enum arrays and composite fields,
+# JSON rendering, `||`, and enum_first / enum_last / enum_range. The DDL surface is
+# ../ddl/enum_ddl.test. Oracle-clean: every record matches PostgreSQL.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.foreign_key, ddl.drop_table, dml.insert, dml.update, query.select, query.order_by, query.where_eq, query.comparison_order, query.distinct, query.group_by, query.aggregates, types.enum, types.composite, types.array, types.i32, types.text, func.enum_support, types.json, types.jsonb, func.to_jsonb, func.row_to_json, cast.explicit, cast.operator
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE TYPE color AS ENUM ('red', 'green', 'blue')
+
+# --- input and output ---
+
+query TT nosort
+SELECT 'ok'::mood, mood 'happy'
+----
+ok
+happy
+
+# Input is an exact label: no case folding, no trimming.
+statement error 22P02
+SELECT 'nope'::mood
+
+statement error 22P02
+SELECT 'OK'::mood
+
+statement error 22P02
+SELECT ' ok'::mood
+
+query T nosort
+SELECT CAST(NULL AS mood)
+----
+NULL
+
+# --- casts ---
+
+query TT nosort
+SELECT 'ok'::mood::text, 'happy'::text::mood
+----
+ok
+happy
+
+query T nosort
+SELECT 'happy'::mood::varchar(2)
+----
+ha
+
+statement error 42846
+SELECT 1::mood
+
+statement error 42846
+SELECT 'ok'::mood::i32
+
+statement error 42846
+SELECT 'ok'::mood::color
+
+# A runtime text value parses per row.
+statement ok
+CREATE TABLE words (id i32 PRIMARY KEY, w text)
+
+statement ok
+INSERT INTO words VALUES (1, 'happy'), (2, 'sad'), (3, 'gone')
+
+query IT nosort
+SELECT id, w::mood FROM words WHERE id < 3 ORDER BY w::mood
+----
+2
+sad
+1
+happy
+
+statement error 22P02
+SELECT w::mood FROM words
+
+# --- comparison and ordering ---
+
+query BBBB nosort
+SELECT 'sad'::mood < 'ok', 'happy'::mood > 'ok', 'ok'::mood = 'ok', 'ok' <> 'sad'::mood
+----
+true
+true
+true
+true
+
+query BB nosort
+SELECT 'ok'::mood BETWEEN 'sad' AND 'happy', 'ok'::mood IN ('sad', 'happy')
+----
+true
+false
+
+query B nosort
+SELECT 'ok'::mood IS DISTINCT FROM NULL
+----
+true
+
+# Another enum type, or a typed text value, is not comparable.
+statement error 42883
+SELECT 'ok'::mood = 'red'::color
+
+statement error 42883
+SELECT 'ok'::mood = 'ok'::text
+
+query TT nosort
+SELECT GREATEST('ok'::mood, 'happy', 'sad'), LEAST('ok'::mood, 'happy', 'sad')
+----
+happy
+sad
+
+query T nosort
+SELECT COALESCE(NULL::mood, 'sad')
+----
+sad
+
+query T nosort
+SELECT CASE WHEN 1 = 1 THEN 'ok'::mood ELSE 'sad' END
+----
+ok
+
+query T nosort
+SELECT x FROM (VALUES ('ok'::mood), ('happy'), ('sad')) AS v(x) ORDER BY x
+----
+sad
+ok
+happy
+
+query T nosort
+SELECT 'happy'::mood UNION SELECT 'sad' ORDER BY 1
+----
+sad
+happy
+
+# --- a table of enums ---
+
+statement ok
+CREATE TABLE person (name text PRIMARY KEY, m mood NOT NULL DEFAULT 'ok', fav color)
+
+statement ok
+INSERT INTO person VALUES ('ann', 'happy', 'blue'), ('bob', 'sad', 'red'), ('cy', 'happy', NULL)
+
+statement ok
+INSERT INTO person (name) VALUES ('dee')
+
+statement error 22P02
+INSERT INTO person VALUES ('eve', 'angry', NULL)
+
+statement error 23502
+INSERT INTO person VALUES ('eve', NULL, NULL)
+
+query TTT nosort
+SELECT name, m, fav FROM person ORDER BY m DESC, name
+----
+ann
+happy
+blue
+cy
+happy
+NULL
+dee
+ok
+NULL
+bob
+sad
+red
+
+query T nosort
+SELECT name FROM person WHERE m >= 'ok' ORDER BY name
+----
+ann
+cy
+dee
+
+query TI nosort
+SELECT m, count(*) FROM person GROUP BY m ORDER BY m
+----
+sad
+1
+ok
+1
+happy
+2
+
+query T nosort
+SELECT DISTINCT m FROM person ORDER BY m
+----
+sad
+ok
+happy
+
+query TTTT nosort
+SELECT min(m), max(m), min(fav), max(fav) FROM person
+----
+sad
+happy
+red
+blue
+
+query T nosort
+SELECT array_agg(m ORDER BY m, name) FROM person
+----
+{sad,ok,happy,happy}
+
+statement ok
+UPDATE person SET m = 'sad' WHERE name = 'dee'
+
+query T nosort
+SELECT m FROM person WHERE name = 'dee'
+----
+sad
+
+# --- enum keys ---
+
+statement ok
+CREATE TABLE ranked (m mood PRIMARY KEY, note text)
+
+statement ok
+INSERT INTO ranked VALUES ('happy', 'h'), ('sad', 's'), ('ok', 'o')
+
+statement error 23505
+INSERT INTO ranked VALUES ('ok', 'again')
+
+query TT nosort
+SELECT m, note FROM ranked ORDER BY m
+----
+sad
+s
+ok
+o
+happy
+h
+
+query T nosort
+SELECT note FROM ranked WHERE m = 'ok'
+----
+o
+
+statement ok
+CREATE TABLE tagged (id i32 PRIMARY KEY, c color UNIQUE, m mood REFERENCES ranked (m))
+
+statement ok
+CREATE INDEX tagged_m ON tagged (m DESC)
+
+statement ok
+INSERT INTO tagged VALUES (1, 'red', 'ok'), (2, 'green', 'sad'), (3, NULL, 'happy')
+
+statement error 23505
+INSERT INTO tagged VALUES (4, 'red', 'ok')
+
+statement error 23503
+DELETE FROM ranked WHERE m = 'sad'
+
+query IT nosort
+SELECT id, c FROM tagged WHERE m > 'sad' ORDER BY m DESC
+----
+3
+NULL
+1
+red
+
+# --- arrays of enums ---
+
+query T nosort
+SELECT ARRAY['ok', 'sad']::mood[]
+----
+{ok,sad}
+
+statement error 22P02
+SELECT '{ok,bad}'::mood[]
+
+statement ok
+CREATE TABLE moods (id i32 PRIMARY KEY, ms mood[])
+
+statement ok
+INSERT INTO moods VALUES (1, '{happy,sad}'), (2, ARRAY['ok'::mood]), (3, '{}')
+
+query IT nosort
+SELECT id, ms FROM moods ORDER BY ms
+----
+3
+{}
+2
+{ok}
+1
+{happy,sad}
+
+query I nosort
+SELECT id FROM moods WHERE 'sad' = ANY(ms)
+----
+1
+
+# --- a composite with an enum field ---
+
+statement ok
+CREATE TYPE mood_note AS (m mood, n i32)
+
+query TT nosort
+SELECT ROW('ok', 1)::mood_note, '(happy,2)'::mood_note
+----
+(ok,1)
+(happy,2)
+
+query T nosort
+SELECT (('(sad,3)'::mood_note)).m
+----
+sad
+
+# --- rendering through other functions ---
+
+query TT nosort
+SELECT to_json('ok'::mood)::text, to_jsonb(ARRAY['ok', 'sad']::mood[])::text
+----
+"ok"
+["ok", "sad"]
+
+query T nosort
+SELECT row_to_json(ROW('happy'::mood, 1))::text
+----
+{"f1":"happy","f2":1}
+
+query T nosort
+SELECT 'ok'::mood || '!'
+----
+ok!
+
+# --- enum_first, enum_last, enum_range ---
+
+query TTT nosort
+SELECT enum_first(NULL::mood), enum_last(NULL::mood), enum_first('happy'::mood)
+----
+sad
+happy
+sad
+
+query TTTT nosort
+SELECT enum_range(NULL::mood), enum_range('ok'::mood, NULL), enum_range(NULL, 'ok'::mood), enum_range('happy'::mood, 'sad'::mood)
+----
+{sad,ok,happy}
+{ok,happy}
+{sad,ok}
+{}
+
+query TT nosort
+SELECT enum_range('ok'::mood, 'ok'::mood), enum_range(NULL::mood, NULL::mood)
+----
+{ok}
+{sad,ok,happy}
+
+query B nosort
+SELECT 'ok'::mood = ANY(enum_range(NULL::mood))
+----
+true
+
+statement error 42883
+SELECT enum_first('ok')
+
+statement error 42883
+SELECT enum_first(1)
+
+statement error 42883
+SELECT enum_range('ok'::mood, 'red'::color)
+
+statement ok
+CREATE TYPE empty_e AS ENUM ()
+
+statement error 55000
+SELECT enum_first(NULL::empty_e)
+
+statement error 55000
+SELECT enum_last(NULL::empty_e)
+
+query T nosort
+SELECT enum_range(NULL::empty_e)
+----
+{}

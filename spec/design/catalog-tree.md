@@ -112,6 +112,7 @@ minus the fields its key now carries.
 | 5 table state | table name | `root_data_page`, `row_count`, then one `index_root_page` per index in the definition's index order (each pointer with its tag in an encrypted file) |
 | 6 statistics | table name, `column_ordinal`, `stats_kind`, `item_ordinal` | as today |
 | 7 view | name | as today |
+| 8 enum type | name | the enum's labels and sort keys (format v57, [enum.md](enum.md) §4) |
 
 **The database entry** (§7 decision 4) is always present, from the image `create` writes onward. Its
 key is the single byte `00` and its body is empty; a missing database entry, a second key in group

@@ -32,6 +32,7 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [collation.md](collation.md) — linguistic collation: the UCA executor, host-loaded `JUCD` bundles,
   version skew.
 - [composite.md](composite.md) — composite (row) types.
+- [enum.md](enum.md) — enum types (`CREATE TYPE … AS ENUM`, `ALTER TYPE … ADD VALUE`).
 - [array.md](array.md) — array types.
 - [ranges.md](ranges.md) — range types.
 - [json.md](json.md) — `json` / `jsonb`.
