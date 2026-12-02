@@ -303,9 +303,28 @@ class PgOracle
     desc, = run("#{pg_sql} \\gdesc")
     desc.map do |l|
       n, t = l.chomp.split("|", 2)
-      t = t.gsub(/\(\d+(,\d+)?\)/, "")
-      t = "interval" if t.start_with?("interval ")
-      [n, t]
+      [n, strip_typmod(domain_base(t))]
+    end
+  end
+
+  def strip_typmod(t)
+    t = t.gsub(/\(\d+(,\d+)?\)/, "")
+    t.start_with?("interval ") ? "interval" : t
+  end
+
+  # A DOMAIN result column is tagged and rendered as its base type: jed erases a domain from every
+  # expression type (spec/design/domain.md §2). Resolved through domain chains (and `d[]`, an array of
+  # a domain, to its base's array) in the replayed session; any other type name passes through.
+  # Memoized like user_type?.
+  def domain_base(type_name)
+    @domain_cache ||= {}
+    @domain_cache.fetch(type_name) do
+      array = type_name.end_with?("[]")
+      name = array ? type_name.delete_suffix("[]") : type_name
+      lit = name.delete('"').gsub("'", "''")
+      out, = run("SELECT format_type(typbasetype, typtypmod) FROM pg_type WHERE typname = '#{lit}' AND typtype = 'd';")
+      base = out.map(&:chomp).reject(&:empty?).first
+      @domain_cache[type_name] = base ? domain_base(base) + (array ? "[]" : "") : type_name
     end
   end
 

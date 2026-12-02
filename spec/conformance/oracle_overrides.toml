@@ -2245,3 +2245,13 @@ reason = "jed takes no key bound from a scalar subquery, so it runs only when a 
 file = "ddl/enum_ddl.test"
 sql = "CREATE TYPE dup AS ENUM ('a', 'b', 'a')"
 reason = "A duplicate label in CREATE TYPE … AS ENUM is 42710 (enum label already exists), the code ALTER TYPE … ADD VALUE uses for the same fault. PostgreSQL reports its pg_enum catalog's unique index (23505 on pg_enum_typid_label_index), naming a catalog jed does not have (spec/design/enum.md §8)."
+
+[[override]]
+file = "ddl/domain_ddl.test"
+sql = "ALTER DOMAIN renamed RENAME TO r3"
+reason = "jed persists stored expressions (CHECK, DEFAULT, view bodies, …) as canonical text, so ALTER DOMAIN … RENAME TO is 0A000 while a view depends on the domain or any stored expression text names it; PostgreSQL stores parse trees by OID and renames freely (spec/design/domain.md §5, §8.3)."
+
+[[override]]
+file = "ddl/domain_ddl.test"
+sql = "DROP DOMAIN d3 CASCADE"
+reason = "DROP DOMAIN … CASCADE drops dependent views only and is 0A000 while a table column, composite field, or domain uses the domain — the rule DROP TYPE … CASCADE has for every user-defined type (composite.md §7). PostgreSQL drops the dependent column (spec/design/domain.md §6, §8.4)."

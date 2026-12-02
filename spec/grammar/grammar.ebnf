@@ -59,6 +59,9 @@ sql_statement  ::= create_table
                  | create_type
                  | alter_type
                  | drop_type
+                 | create_domain
+                 | alter_domain
+                 | drop_domain
                  | create_view
                  | drop_view
                  | alter_view
@@ -436,6 +439,28 @@ composite_field ::= identifier type_name ("NOT" "NULL")?
 alter_type     ::= "ALTER" "TYPE" identifier "ADD" "VALUE" ("IF" "NOT" "EXISTS")? string
                    ( ("BEFORE" | "AFTER") string )?
 drop_type      ::= "DROP" "TYPE" ("IF" "EXISTS")? identifier ("CASCADE" | "RESTRICT")?
+
+/* Domains (../design/domain.md, ../design/grammar.md §60): a named base type plus NOT NULL / CHECK
+ * constraints, sharing the type namespace (42710). AS is optional. NULL with NOT NULL is 42601, NOT
+ * NULL twice 42P17, DEFAULT or COLLATE twice 42601. A CHECK names the checked value VALUE (an ordinary
+ * identifier, resolved in a one-column scope). ALTER DOMAIN's OWNER TO / SET SCHEMA are 0A000; NOT
+ * NULL NOT VALID is 0A000. DROP DOMAIN takes a list; RESTRICT is the default (2BP01 with
+ * dependents), CASCADE drops dependent views and is 0A000 while a column, field, or domain uses it.
+ * DROP TYPE also drops a domain. None of DOMAIN, VALUE, VALIDATE, VALID is reserved. */
+create_domain  ::= "CREATE" "DOMAIN" identifier "AS"? type_name ("[" "]")? domain_option*
+domain_option  ::= collate_clause
+                 | "DEFAULT" expr
+                 | ("CONSTRAINT" identifier)? ( "NOT" "NULL" | "NULL" | "CHECK" "(" expr ")" )
+alter_domain   ::= "ALTER" "DOMAIN" identifier
+                   ( "SET" "DEFAULT" expr
+                   | "DROP" "DEFAULT"
+                   | ("SET" | "DROP") "NOT" "NULL"
+                   | "ADD" ("CONSTRAINT" identifier)? ( "NOT" "NULL" | "CHECK" "(" expr ")" ) ("NOT" "VALID")?
+                   | "DROP" "CONSTRAINT" ("IF" "EXISTS")? identifier ("CASCADE" | "RESTRICT")?
+                   | "VALIDATE" "CONSTRAINT" identifier
+                   | "RENAME" "CONSTRAINT" identifier "TO" identifier
+                   | "RENAME" "TO" identifier )
+drop_domain    ::= "DROP" "DOMAIN" ("IF" "EXISTS")? identifier ("," identifier)* ("CASCADE" | "RESTRICT")?
 
 /* CREATE [OR REPLACE] [TEMP] [RECURSIVE] VIEW / DROP VIEW / ALTER VIEW (../design/views.md,
  * ../design/grammar.md §54). A view is a named, persisted query in the relation namespace (a

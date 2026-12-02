@@ -1,0 +1,530 @@
+# Domain values (spec/design/domain.md §2–§4): a domain behaves as its base type in every expression,
+# and its NOT NULL and CHECK constraints are checked at every assignment site — casts, typed literals,
+# INSERT (every column, defaults included), UPDATE / ON CONFLICT DO UPDATE / MERGE (assigned columns
+# only), generated columns, ALTER TABLE ADD COLUMN / ALTER COLUMN TYPE, composite fields and array
+# elements. Domain keys behave as their base's. The DDL surface is ../ddl/domain_ddl.test.
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.foreign_key, ddl.drop_table, ddl.alter_table, ddl.generated_column, ddl.identity, dml.insert, dml.update, dml.delete, dml.merge, dml.insert_on_conflict, query.select, query.order_by, query.where_eq, query.group_by, query.aggregates, types.domain, types.composite, types.array, types.enum, types.range, types.i32, types.text, types.varchar_length, types.decimal, types.boolean, cast.explicit, cast.operator, cast.composite, cast.array
+
+statement ok
+CREATE DOMAIN posint AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE DOMAIN nn AS text NOT NULL
+
+statement ok
+CREATE DOMAIN small AS posint CHECK (VALUE < 100) CONSTRAINT aaa CHECK (VALUE <> 50)
+
+# --- casts and typed literals ---
+
+query IIT nosort
+SELECT '5'::posint, posint '7', CAST('x' AS nn)
+----
+5
+7
+x
+
+statement error 23514
+SELECT (-1)::posint
+
+statement error 23514
+SELECT 0::posint
+
+statement error 23502
+SELECT NULL::nn
+
+# A NULL passes a CHECK (it is not FALSE).
+query I nosort
+SELECT NULL::posint
+----
+NULL
+
+# Inner domain's checks first, then the outer's in name order: 50 fails aaa, 0 fails posint_check,
+# 200 fails small_check.
+statement error 23514
+SELECT 50::small
+
+statement error 23514
+SELECT 0::small
+
+statement error 23514
+SELECT 200::small
+
+query I nosort
+SELECT 42::small
+----
+42
+
+# The input conversion comes first: a text that is no integer is 22P02.
+statement error 22P02
+SELECT 'x'::posint
+
+# --- a domain value is its base type in every expression ---
+
+query IITB nosort
+SELECT 5::posint + 1, 5::posint * (-1), 5::posint::text, 5::posint = 5
+----
+6
+-5
+5
+true
+
+# Arithmetic on a domain value is the base type: no re-check.
+query I nosort
+SELECT 1::posint - 10
+----
+-9
+
+query T nosort
+SELECT 'a'::nn || 'b'
+----
+ab
+
+# A typmod base: an explicit cast to a varchar(3) domain truncates, then the check runs.
+statement ok
+CREATE DOMAIN short3 AS varchar(3) CHECK (length(VALUE) > 1)
+
+query T nosort
+SELECT 'abcd'::short3
+----
+abc
+
+statement error 23514
+SELECT 'a'::short3
+
+statement ok
+CREATE DOMAIN money2 AS numeric(5,2)
+
+query D nosort
+SELECT 3.14159::money2
+----
+3.14
+
+# --- table columns: INSERT ---
+
+statement ok
+CREATE DOMAIN dflt AS i32 DEFAULT 7 CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, p dflt, q dflt DEFAULT 9, n nn)
+
+statement ok
+INSERT INTO t (id, n) VALUES (1, 'a')
+
+# An omitted NOT NULL-domain column with no default is 23502.
+statement error 23502
+INSERT INTO t (id) VALUES (2)
+
+statement error 23514
+INSERT INTO t VALUES (3, -1, 1, 'x')
+
+statement error 23514
+INSERT INTO t VALUES (3, 1, -1, 'x')
+
+statement ok
+INSERT INTO t VALUES (4, DEFAULT, DEFAULT, 'y')
+
+statement ok
+INSERT INTO t VALUES (5, NULL, NULL, 'z')
+
+statement error 23502
+INSERT INTO t VALUES (6, 1, 1, NULL)
+
+statement error 23514
+INSERT INTO t SELECT 7, -5, 1, 'w'
+
+query IIIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+7
+9
+a
+4
+7
+9
+y
+5
+NULL
+NULL
+z
+
+# --- UPDATE checks the assigned columns ---
+
+statement error 23514
+UPDATE t SET p = 0 WHERE id = 1
+
+statement error 23514
+UPDATE t SET p = p - 10
+
+statement error 23502
+UPDATE t SET n = NULL
+
+statement ok
+UPDATE t SET p = DEFAULT WHERE id = 5
+
+query II nosort
+SELECT id, p FROM t ORDER BY id
+----
+1
+7
+4
+7
+5
+7
+
+# --- ON CONFLICT DO UPDATE and MERGE ---
+
+statement error 23514
+INSERT INTO t VALUES (1, 1, 1, 'a') ON CONFLICT (id) DO UPDATE SET q = -1
+
+statement ok
+INSERT INTO t VALUES (1, 1, 1, 'a') ON CONFLICT (id) DO UPDATE SET q = 11
+
+statement error 23514
+MERGE INTO t USING (SELECT 1 AS x) s ON t.id = s.x WHEN MATCHED THEN UPDATE SET p = -3
+
+statement error 23514
+MERGE INTO t USING (SELECT 9 AS x) s ON t.id = s.x WHEN NOT MATCHED THEN INSERT VALUES (9, -9, 1, 'm')
+
+statement error 23502
+MERGE INTO t USING (SELECT 9 AS x) s ON t.id = s.x WHEN NOT MATCHED THEN INSERT (id) VALUES (9)
+
+statement ok
+MERGE INTO t USING (SELECT 9 AS x) s ON t.id = s.x WHEN NOT MATCHED THEN INSERT (id, n) VALUES (9, 'm')
+
+query IIIT nosort
+SELECT * FROM t ORDER BY id
+----
+1
+7
+11
+a
+4
+7
+9
+y
+5
+7
+NULL
+z
+9
+7
+9
+m
+
+# --- a column's typmod conversion runs before the domain check ---
+
+statement ok
+CREATE TABLE tv (a short3)
+
+statement error 22001
+INSERT INTO tv VALUES ('abcd')
+
+statement error 23514
+INSERT INTO tv VALUES ('a')
+
+statement ok
+INSERT INTO tv VALUES ('ab')
+
+query T nosort
+SELECT a FROM tv
+----
+ab
+
+# --- domain keys behave as their base ---
+
+statement ok
+CREATE TABLE k (a posint PRIMARY KEY, b nn UNIQUE)
+
+statement ok
+CREATE INDEX k_b ON k (b)
+
+statement ok
+INSERT INTO k VALUES (3, 'c'), (1, 'a'), (2, 'b')
+
+statement error 23505
+INSERT INTO k VALUES (3, 'z')
+
+statement error 23505
+INSERT INTO k VALUES (4, 'a')
+
+query IT nosort
+SELECT a, b FROM k WHERE a = 2
+----
+2
+b
+
+query IT nosort
+SELECT a, b FROM k WHERE b > 'a' ORDER BY b DESC
+----
+3
+c
+2
+b
+
+statement ok
+CREATE TABLE kref (x i32 REFERENCES k (a))
+
+statement ok
+INSERT INTO kref VALUES (1)
+
+statement error 23503
+INSERT INTO kref VALUES (5)
+
+query II nosort
+SELECT a, count(*) FROM k GROUP BY a ORDER BY a
+----
+1
+1
+2
+1
+3
+1
+
+# --- generated columns and identity ---
+
+statement ok
+CREATE TABLE g (a i32, b posint GENERATED ALWAYS AS (a * 2) STORED)
+
+statement ok
+INSERT INTO g VALUES (1)
+
+statement error 23514
+INSERT INTO g VALUES (-1)
+
+statement error 23514
+UPDATE g SET a = -3
+
+query II nosort
+SELECT a, b FROM g
+----
+1
+2
+
+statement error 22023
+CREATE TABLE idt (a posint GENERATED ALWAYS AS IDENTITY)
+
+# --- ALTER TABLE ADD COLUMN and ALTER COLUMN TYPE ---
+
+statement error 23502
+ALTER TABLE t ADD COLUMN z nn
+
+statement ok
+ALTER TABLE t ADD COLUMN z2 dflt
+
+query II nosort
+SELECT id, z2 FROM t ORDER BY id
+----
+1
+7
+4
+7
+5
+7
+9
+7
+
+statement ok
+CREATE DOMAIN bigd AS i32 DEFAULT 0 CHECK (VALUE > 5)
+
+statement error 23514
+ALTER TABLE t ADD COLUMN z4 bigd
+
+# On an empty table nothing is checked.
+statement ok
+CREATE TABLE e (a i32)
+
+statement ok
+ALTER TABLE e ADD COLUMN z nn
+
+statement ok
+ALTER TABLE e ADD COLUMN z4 bigd
+
+statement ok
+CREATE TABLE tt (a i32)
+
+statement ok
+INSERT INTO tt VALUES (-1)
+
+statement error 23514
+ALTER TABLE tt ALTER COLUMN a TYPE posint
+
+statement ok
+UPDATE tt SET a = 4
+
+statement ok
+ALTER TABLE tt ALTER COLUMN a TYPE posint
+
+statement error 23514
+INSERT INTO tt VALUES (0)
+
+# --- composite fields ---
+
+statement ok
+CREATE TYPE c AS (x posint, y nn)
+
+query T nosort
+SELECT ROW(1, 'a')::c
+----
+(1,a)
+
+statement error 23514
+SELECT ROW(-1, 'a')::c
+
+statement error 23502
+SELECT ROW(1, NULL)::c
+
+statement error 23514
+SELECT '(-1,a)'::c
+
+statement error 23502
+SELECT '(1,)'::c
+
+# A NULL composite is not descended into.
+query T nosort
+SELECT NULL::c
+----
+NULL
+
+statement ok
+CREATE TABLE tc (id i32, cc c)
+
+statement error 23514
+INSERT INTO tc VALUES (1, ROW(-1, 'a'))
+
+statement error 23514
+INSERT INTO tc VALUES (1, '(-1,a)')
+
+statement ok
+INSERT INTO tc VALUES (1, ROW(1, 'a'))
+
+statement error 23502
+UPDATE tc SET cc = ROW(2, NULL)
+
+query I nosort
+SELECT (cc).x FROM tc
+----
+1
+
+# A domain over a composite.
+statement ok
+CREATE DOMAIN dc AS c CHECK ((VALUE).x < 10)
+
+statement error 23514
+SELECT ROW(20, 'a')::dc
+
+statement error 23514
+SELECT ROW(-1, 'a')::dc
+
+query T nosort
+SELECT ROW(2, 'b')::dc
+----
+(2,b)
+
+# --- arrays of domains, and domains over arrays ---
+
+statement error 23514
+SELECT ARRAY[1, -1]::posint[]
+
+statement error 23514
+SELECT '{1,-2}'::posint[]
+
+query T nosort
+SELECT ARRAY[1, 2]::posint[]
+----
+{1,2}
+
+statement ok
+CREATE TABLE ta (id i32, arr posint[])
+
+statement error 23514
+INSERT INTO ta VALUES (1, '{1,-2}')
+
+statement error 23514
+INSERT INTO ta VALUES (1, ARRAY[1, -2])
+
+statement ok
+INSERT INTO ta VALUES (1, ARRAY[1, 2]), (2, ARRAY[3, NULL])
+
+query IT nosort
+SELECT id, arr FROM ta ORDER BY id
+----
+1
+{1,2}
+2
+{3,NULL}
+
+statement ok
+CREATE DOMAIN nnint AS i32 NOT NULL
+
+statement error 23502
+SELECT ARRAY[1, NULL]::nnint[]
+
+statement ok
+CREATE DOMAIN short_arr AS posint[] NOT NULL CHECK (cardinality(VALUE) < 3)
+
+statement error 23514
+SELECT '{1,2,3}'::short_arr
+
+statement error 23514
+SELECT '{1,-2}'::short_arr
+
+query T nosort
+SELECT '{1,2}'::short_arr
+----
+{1,2}
+
+statement ok
+CREATE TABLE w (a short_arr)
+
+statement error 23502
+INSERT INTO w VALUES (NULL)
+
+statement ok
+INSERT INTO w VALUES ('{}')
+
+query I nosort
+SELECT cardinality(a) FROM w
+----
+0
+
+# --- domains over enums and ranges ---
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')
+
+statement ok
+CREATE DOMAIN goodmood AS mood CHECK (VALUE > 'sad')
+
+statement error 23514
+SELECT 'sad'::goodmood
+
+query T nosort
+SELECT 'happy'::goodmood
+----
+happy
+
+statement ok
+CREATE DOMAIN nonempty AS int4range CHECK (NOT isempty(VALUE))
+
+statement error 23514
+SELECT 'empty'::nonempty
+
+query T nosort
+SELECT '[1,3)'::nonempty
+----
+[1,3)
+
+# --- a boolean domain ---
+
+statement ok
+CREATE DOMAIN yes AS boolean CHECK (VALUE)
+
+query B nosort
+SELECT true::yes
+----
+true
+
+statement error 23514
+SELECT false::yes

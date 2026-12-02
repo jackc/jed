@@ -4078,3 +4078,15 @@ option is accepted and the last value wins (PostgreSQL does not reject repeats h
 `REINDEX TABLE concurrently` rebuilds a table named `concurrently` — and always after
 `DATABASE`/`SYSTEM`, whose name is optional. A missing target name after `INDEX`/`TABLE` is `42601`.
 
+## 60. `CREATE DOMAIN` / `ALTER DOMAIN` / `DROP DOMAIN` ([domain.md](domain.md))
+
+`create_domain`, `alter_domain` and `drop_domain` in the grammar are PostgreSQL's domain statements,
+narrowed to the forms domain.md §1 and §5 list. `DOMAIN` is recognized only after `CREATE`, `ALTER`
+and `DROP`; it, `VALUE`, `VALIDATE` and `VALID` are not reserved. The domain options of `CREATE
+DOMAIN` may come in any order. The base `type_name` takes its usual modifier and an optional `[]`. A
+constraint's optional `CONSTRAINT name` precedes `NOT NULL`, `NULL`, or `CHECK (…)`; `NOT VALID`
+follows only an `ALTER DOMAIN … ADD` constraint (in `CREATE DOMAIN` it is `42601`, as in PostgreSQL).
+In a check, `VALUE` is an ordinary identifier that resolves to the checked value (domain.md §1).
+`ALTER DOMAIN … OWNER TO` and `… SET SCHEMA` parse and are `0A000`; any other continuation is
+`42601`.
+

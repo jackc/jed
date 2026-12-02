@@ -17,12 +17,20 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 57)
+## Version scope (`format_version` 58)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **58** — **domains** ([../design/domain.md](../design/domain.md) §7). The catalog
+gains **group `9`, the domain entry** (*Domain entry* below), and the *Stable type codes* gain
+**`22` = domain**, followed by `u16 name_len` + the domain's name wherever a type is persisted: a
+column (in the typmod slot), a composite field, an array element descriptor, and a domain's base. A
+domain adds no value bytes: a domain column's values, leaf slots and keys are its base type's. A
+file with no domain is byte-identical to v57 apart from the version byte and the meta CRC. Readers
+accept only the exact current version.
 
 `format_version` **57** — **enum types** ([../design/enum.md](../design/enum.md) §4). The catalog
 gains **group `8`, the enum-type entry** (*Enum-type entry* below), and the *Stable type codes*
@@ -1029,6 +1037,7 @@ body's bytes, whatever form the leaf stores them in (inline, compressed, or on a
 | `6` | column statistics | the table's name | `column_ordinal u16 ‖ stats_kind u8 ‖ item_ordinal u16` | *Column-statistics entries* |
 | `7` | view | the view's name | none | *View entry* |
 | `8` | enum type | the type's name | none | *Enum-type entry* (v57) |
+| `9` | domain | the domain's name | none | *Domain entry* (v58) |
 
 `name_key` is the `text-terminated-escape` key encoding of the name's exact bytes
 ([../design/encoding.md §2.4](../design/encoding.md)): each `00` byte is written `00 FF`, and the
@@ -1038,7 +1047,7 @@ big-endian. A reader recovers an entry's name from its key, and **no body repeat
 carries**: a body is the v55 entry without its `entry_kind` and name (and, for statistics, without
 the suffix fields). The name keeps its original case, as it did in the entry.
 
-A key whose group is above `8`, whose `name_key` is malformed or unterminated, that has bytes after
+A key whose group is above `9`, whose `name_key` is malformed or unterminated, that has bytes after
 the terminator in a group with no suffix, whose group-`6` suffix is not exactly 5 bytes, or whose
 name is not valid UTF-8, is `XX001`. Two records cannot share a key, so a name is unique within its
 group. A name is an identifier of at most 63 bytes ([../design/api.md](../design/api.md),
@@ -1046,7 +1055,7 @@ group. A name is an identifier of at most 63 bytes ([../design/api.md](../design
 be `0A000` by the tree's ordinary rule.
 
 Key order is the catalog's order: the database entry, then composite types, sequences, collation
-references, table definitions, table states, statistics, views, and enum types, each group in ascending byte
+references, table definitions, table states, statistics, views, enum types, and domains, each group in ascending byte
 order of the name (statistics by table name, then `column_ordinal`, `stats_kind`, `item_ordinal`).
 Apart from the table states, this is the order the chain emitted through v55, so a collated table's
 definition is still read after the collation entry it references.
@@ -1417,6 +1426,45 @@ rules: bit1 `not_null`, bit3 `default_is_expr` with its expression text after th
 `is_generated` with bit3; any other bit is `XX001`. Enum entries are loaded with the composite types,
 before any table or composite field resolves a name.
 
+### Domain entry (group `9`, v58)
+
+A domain entry records a `CREATE DOMAIN` definition and every later `ALTER DOMAIN`
+([../design/domain.md](../design/domain.md)). Its key carries the domain's name (original case). Its
+body:
+
+| field | encoding |
+|---|---|
+| `base_type_code` | u8 — the base type (the *Stable type codes*; `22` = another domain) |
+| `base_descriptor` | what a column entry writes in its typmod slot for that code: a decimal's `precision`/`scale`, a text's `varchar_max_len`, a timestamp's `ts_precision`, an interval's `interval_fields` + `interval_precision`, a composite's (`14`), enum's (`21`) or domain's (`22`) `u16 name_len` + name, an array's (`15`) element descriptor (whose element code may be `22` + name), a range's (`17`) element code; nothing for any other scalar |
+| `flags` | u8 — bit0 `not_null`, bit1 `has_default`, bit2 `has_collation`; bits 3–7 reserved, written 0 |
+| `not_null_name_len`, `not_null_name` | u16 + UTF-8 — **only when bit0**: the `NOT NULL` constraint's name |
+| `default_len`, `default` | u16 + UTF-8 — **only when bit1**: the default's expression text (*Check-expression text*) |
+| `collation_len`, `collation` | u16 + UTF-8 — **only when bit2**: the domain's collation — its own `COLLATE` (`C` included), else its base domain's as of `CREATE DOMAIN` |
+| `check_count` | u16 |
+| per check (×`check_count`), in ascending byte order of the name: | |
+| &nbsp;&nbsp;`check_name_len`, `check_name` | u16 + UTF-8 |
+| &nbsp;&nbsp;`check_flags` | u8 — bit0 `not_valid`; bits 1–7 reserved, written 0 |
+| &nbsp;&nbsp;`check_expr_len`, `check_expr` | u16 + UTF-8 — the expression text (*Check-expression text*; the checked value renders `value`) |
+
+The domain's **erased base** is the innermost non-domain type reached through code-`22` bases, with
+its typmod. A reader rejects as `XX001`: a domain whose name is also a composite or enum type's; a
+base or element name that names no entry of its kind; a cycle of domain bases; a code-`22` array
+element whose domain's erased base is an array or carries a typmod; a collation on a base that is
+not `text` or `text[]` (directly or through its domains); a `NOT NULL` name equal to a check's name;
+check names not strictly ascending; a set reserved bit; and trailing bytes. A check or default text
+that does not parse is kept and written back verbatim
+([../design/unparsable-definitions.md](../design/unparsable-definitions.md)).
+
+A column, composite field, or array element of a domain type stores type code `22` and the
+domain's name (`u16 name_len` + UTF-8) where a composite stores code `14` and its name. It stores no
+typmod — the domain's base carries it. A **domain column**'s `flags` byte: bit1 `not_null`, bit3
+`default_is_expr` with its expression text after the name (a default on a domain column is always an
+expression default), bit6 `has_collation` with the column's effective collation name after the
+default text, bit7 `is_generated` with bit3; any other bit is `XX001`, and bit6 on a column whose
+erased base is not `text` or `text[]` is `XX001`. Domain entries are loaded with the composite and enum types,
+before any composite field or table resolves a name: the reader first resolves every domain's erased
+base, then the composite types, then the tables.
+
 ### Sequence entry (group `2`, v12; owner added v13)
 
 A sequence entry records a `CREATE SEQUENCE name [options]` definition
@@ -1532,6 +1580,7 @@ Independent of any in-memory enum discriminant (which may be reordered):
 | 18 | `json` (validated text stored verbatim, a `text`-shaped variable-length body; v19 — [../design/json.md §4](../design/json.md)) |
 | 19 | `jsonb` (a self-describing tagged-node tree body, **not** a fixed body; v19 — [../design/json.md §2](../design/json.md)) |
 | 21 | enum (a user-defined enum type — followed by `u16 name_len` + the type name, **not** a fixed body; v57 — [../design/enum.md](../design/enum.md)) |
+| 22 | domain (a user-defined domain — followed by `u16 name_len` + the domain's name; it adds no value body: a value is its base type's; v58 — [../design/domain.md](../design/domain.md)) |
 | 20 | `jsonpath` (**RESERVED, not yet landed** — a compiled-path type stored as normalized source text, a `text`-shaped body; [../design/jsonpath.md §1](../design/jsonpath.md)) |
 
 > **Codes 18–20 are allocations reserved by the JSON design** ([../design/json.md](../design/json.md),

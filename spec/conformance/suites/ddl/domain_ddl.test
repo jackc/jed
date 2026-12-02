@@ -1,0 +1,570 @@
+# Domains — the DDL surface (spec/design/domain.md §1, §5, §6): CREATE DOMAIN options and their
+# validation, constraint naming, ALTER DOMAIN (constraints, defaults, NOT NULL, VALIDATE, RENAME) with
+# its stored-value scans, and DROP DOMAIN / DROP TYPE with dependency errors. Values and assignment
+# sites are in ../types/domain.test. In disk mode the harness reopens before every record, so every
+# change is read back from the catalog.
+# Ledgered divergences exercised here: DROP DOMAIN … CASCADE of a domain a column uses is 0A000
+# (domain.md §8.4), and RENAME TO of a domain a view names is 0A000 (§8.3).
+# Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.drop_table, ddl.view, ddl.alter_table, dml.insert, dml.update, dml.delete, query.select, query.order_by, types.domain, types.composite, types.enum, types.array, types.i32, types.text, cast.explicit, cast.operator
+
+statement ok
+CREATE DOMAIN d1 AS i32
+
+statement ok
+CREATE DOMAIN d2 i32 CHECK (VALUE > 0)
+
+# The type namespace is shared with composite and enum types.
+statement error 42710
+CREATE DOMAIN d1 AS text
+
+statement ok
+CREATE TYPE pt AS (x i32, y i32)
+
+statement error 42710
+CREATE DOMAIN pt AS i32
+
+statement error 42710
+CREATE TYPE d1 AS (a i32)
+
+statement error 42710
+CREATE TYPE d1 AS ENUM ('a')
+
+statement error 42704
+CREATE DOMAIN bad AS nosuch
+
+statement error 42704
+CREATE DOMAIN bad AS nosuch[]
+
+statement error 42601
+CREATE DOMAIN bad AS d2(5)
+
+# --- option validation ---
+
+statement error 42703
+CREATE DOMAIN bad AS i32 CHECK (x > 0)
+
+statement error 42P01
+CREATE DOMAIN bad AS i32 CHECK (bad.value > 0)
+
+statement error 0A000
+CREATE DOMAIN bad AS i32 CHECK ((SELECT 1) > 0)
+
+statement error 42803
+CREATE DOMAIN bad AS i32 CHECK (sum(VALUE) > 0)
+
+statement error 42804
+CREATE DOMAIN bad AS i32 CHECK (VALUE)
+
+statement error 42804
+CREATE DOMAIN bad AS i32 CHECK (1)
+
+statement error 42P02
+CREATE DOMAIN bad AS i32 CHECK ($1 > 0)
+
+statement error 42601
+CREATE DOMAIN bad AS i32 NOT NULL NULL
+
+statement error 42601
+CREATE DOMAIN bad AS i32 NULL NOT NULL
+
+statement error 42P17
+CREATE DOMAIN bad AS text NOT NULL NOT NULL
+
+statement error 42601
+CREATE DOMAIN bad AS i32 DEFAULT 1 DEFAULT 2
+
+statement error 22P02
+CREATE DOMAIN bad AS i32 DEFAULT 'x'
+
+statement error 0A000
+CREATE DOMAIN bad AS i32 DEFAULT (SELECT 1)
+
+statement error 0A000
+CREATE DOMAIN bad AS i32 DEFAULT VALUE
+
+statement error 42804
+CREATE DOMAIN bad AS i32 COLLATE "C"
+
+statement error 42601
+CREATE DOMAIN bad AS text COLLATE "C" COLLATE "C"
+
+statement error 42601
+CREATE DOMAIN bad AS i32 CHECK (VALUE > 0) NOT VALID
+
+statement error 42710
+CREATE DOMAIN bad AS i32 CONSTRAINT c1 CHECK (VALUE > 0) CONSTRAINT c1 CHECK (VALUE > 1)
+
+statement error 42710
+CREATE DOMAIN bad AS i32 CONSTRAINT c1 NOT NULL CONSTRAINT c1 CHECK (VALUE > 1)
+
+# VALUE and "value" are the same name.
+statement ok
+CREATE DOMAIN q2 AS i32 CHECK (VALUE > 0 AND "value" < 10)
+
+statement error 23514
+SELECT 50::q2
+
+# A bare NULL is accepted and means nothing; NOT NULL is checked before the checks.
+statement ok
+CREATE DOMAIN q7 AS i32 NULL CHECK (VALUE IS NULL)
+
+query I nosort
+SELECT NULL::q7
+----
+NULL
+
+statement ok
+CREATE DOMAIN q8 AS i32 NOT NULL CHECK (VALUE IS NULL)
+
+statement error 23502
+SELECT NULL::q8
+
+statement ok
+CREATE DOMAIN q9 AS i32 CHECK (VALUE IS NOT NULL)
+
+statement error 23514
+SELECT NULL::q9
+
+# A collatable base takes COLLATE.
+statement ok
+CREATE DOMAIN ctext AS text COLLATE "C" CHECK (VALUE <> '')
+
+query T nosort
+SELECT 'x'::ctext
+----
+x
+
+# --- defaults: a column default wins; a domain over a domain copies its base's default at CREATE ---
+
+statement ok
+CREATE DOMAIN b5 AS i32 DEFAULT 5
+
+statement ok
+CREATE DOMAIN dd AS b5
+
+statement ok
+CREATE TABLE td (x dd, y i32, z b5 DEFAULT 3)
+
+statement ok
+INSERT INTO td (y) VALUES (1)
+
+statement ok
+ALTER DOMAIN b5 SET DEFAULT 6
+
+statement ok
+INSERT INTO td (y) VALUES (2)
+
+statement ok
+ALTER DOMAIN dd SET DEFAULT 7
+
+statement ok
+INSERT INTO td (y) VALUES (3)
+
+statement ok
+ALTER DOMAIN dd DROP DEFAULT
+
+statement ok
+ALTER DOMAIN dd DROP DEFAULT
+
+statement ok
+INSERT INTO td (y) VALUES (4)
+
+query III nosort
+SELECT x, y, z FROM td ORDER BY y
+----
+5
+1
+3
+5
+2
+3
+7
+3
+3
+NULL
+4
+3
+
+statement error 22P02
+ALTER DOMAIN dd SET DEFAULT 'x'
+
+# The default is checked when it is applied, not when it is set.
+statement ok
+ALTER DOMAIN d2 SET DEFAULT -5
+
+statement ok
+CREATE TABLE t2 (a d2, b i32)
+
+statement error 23514
+INSERT INTO t2 (b) VALUES (1)
+
+statement ok
+ALTER DOMAIN d2 SET DEFAULT 5
+
+statement ok
+INSERT INTO t2 (b) VALUES (1)
+
+# --- ALTER DOMAIN ADD CONSTRAINT scans stored values ---
+
+statement ok
+CREATE TABLE t (a d1, b i32)
+
+statement ok
+INSERT INTO t VALUES (-1, 1), (NULL, 2)
+
+statement error 23514
+ALTER DOMAIN d1 ADD CONSTRAINT pos CHECK (VALUE > 0)
+
+statement ok
+ALTER DOMAIN d1 ADD CONSTRAINT pos CHECK (VALUE > 0) NOT VALID
+
+# A NOT VALID constraint checks new assignments only.
+statement error 23514
+INSERT INTO t VALUES (-2, 3)
+
+statement ok
+UPDATE t SET b = b + 10
+
+statement error 23514
+UPDATE t SET a = a + 0
+
+statement error 23514
+ALTER DOMAIN d1 VALIDATE CONSTRAINT pos
+
+statement error 42704
+ALTER DOMAIN d1 VALIDATE CONSTRAINT nosuch
+
+statement ok
+ALTER DOMAIN d1 ADD CHECK (VALUE > -10)
+
+statement ok
+ALTER DOMAIN d1 ADD CHECK (VALUE > -20)
+
+statement error 42710
+ALTER DOMAIN d1 ADD CONSTRAINT pos CHECK (VALUE > 5)
+
+statement error 23514
+SELECT (-15)::d1
+
+statement error 23502
+ALTER DOMAIN d1 SET NOT NULL
+
+statement error 23502
+ALTER DOMAIN d1 ADD CONSTRAINT nnc NOT NULL
+
+statement error 0A000
+ALTER DOMAIN d1 ADD CONSTRAINT nnc NOT NULL NOT VALID
+
+statement ok
+DELETE FROM t WHERE a IS NULL
+
+statement ok
+ALTER DOMAIN d1 SET NOT NULL
+
+statement error 23502
+INSERT INTO t VALUES (NULL, 4)
+
+statement ok
+ALTER DOMAIN d1 SET NOT NULL
+
+statement ok
+ALTER DOMAIN d1 ADD NOT NULL
+
+# The NOT NULL constraint is named d1_not_null; it is dropped by name too.
+statement error 42809
+ALTER DOMAIN d1 VALIDATE CONSTRAINT d1_not_null
+
+statement ok
+ALTER DOMAIN d1 DROP CONSTRAINT d1_not_null
+
+statement ok
+INSERT INTO t VALUES (NULL, 5)
+
+statement ok
+ALTER DOMAIN d1 DROP NOT NULL
+
+statement ok
+ALTER DOMAIN d1 DROP NOT NULL
+
+statement error 42704
+ALTER DOMAIN d1 DROP CONSTRAINT nosuch
+
+statement ok
+ALTER DOMAIN d1 DROP CONSTRAINT IF EXISTS nosuch
+
+statement ok
+ALTER DOMAIN d1 DROP CONSTRAINT d1_check1 CASCADE
+
+statement ok
+ALTER DOMAIN d1 DROP CONSTRAINT d1_check RESTRICT
+
+# The remaining NOT VALID constraint still checks new values.
+statement error 23514
+SELECT (-15)::d1
+
+statement ok
+ALTER DOMAIN d1 RENAME CONSTRAINT pos TO positive
+
+statement error 42704
+ALTER DOMAIN d1 RENAME CONSTRAINT nosuch TO x
+
+statement ok
+ALTER DOMAIN d1 ADD CONSTRAINT zz CHECK (VALUE < 1000)
+
+statement error 42710
+ALTER DOMAIN d1 RENAME CONSTRAINT positive TO zz
+
+statement ok
+ALTER DOMAIN d1 DROP CONSTRAINT positive
+
+query II nosort
+SELECT a, b FROM t ORDER BY b
+----
+NULL
+5
+-1
+11
+
+statement error 23514
+SELECT 1000::d1
+
+# A domain over the altered domain is scanned too.
+statement ok
+CREATE DOMAIN d1x AS d1
+
+statement ok
+CREATE TABLE tx (a d1x)
+
+statement ok
+INSERT INTO tx VALUES (500)
+
+statement error 23514
+ALTER DOMAIN d1 ADD CHECK (VALUE < 100)
+
+statement ok
+DROP TABLE tx
+
+statement ok
+DROP DOMAIN d1x
+
+# --- a domain held inside an array or composite column cannot gain a constraint ---
+
+statement ok
+CREATE DOMAIN e AS i32
+
+statement ok
+CREATE TYPE ce AS (f e)
+
+statement ok
+CREATE TABLE tce (a ce)
+
+statement error 0A000
+ALTER DOMAIN e ADD CHECK (VALUE > 0)
+
+# NOT VALID scans nothing, so nothing blocks it.
+statement ok
+ALTER DOMAIN e ADD CONSTRAINT nv CHECK (VALUE > -5) NOT VALID
+
+statement error 0A000
+ALTER DOMAIN e VALIDATE CONSTRAINT nv
+
+statement error 0A000
+ALTER DOMAIN e SET NOT NULL
+
+statement ok
+DROP TABLE tce
+
+statement ok
+CREATE TABLE tae (a e[])
+
+statement error 0A000
+ALTER DOMAIN e ADD CONSTRAINT x CHECK (VALUE > 0)
+
+statement ok
+DROP TABLE tae
+
+# With no container column, the composite type alone does not block it.
+statement ok
+ALTER DOMAIN e ADD CONSTRAINT x CHECK (VALUE > 0)
+
+statement error 23514
+SELECT ROW(-1)::ce
+
+# --- ALTER DOMAIN errors ---
+
+statement error 42704
+ALTER DOMAIN nosuch ADD CHECK (VALUE > 0)
+
+statement ok
+CREATE TYPE mood AS ENUM ('sad', 'ok')
+
+statement error 42809
+ALTER DOMAIN mood ADD CHECK (VALUE > 'sad')
+
+statement error 42809
+ALTER DOMAIN pt SET NOT NULL
+
+statement error 42804
+ALTER DOMAIN e ADD CHECK (VALUE)
+
+statement error 22P02
+ALTER DOMAIN e SET DEFAULT 'x'
+
+# --- RENAME TO ---
+
+statement ok
+CREATE DOMAIN rn AS i32 CHECK (VALUE > 0)
+
+statement ok
+CREATE TABLE trn (a rn, b rn[])
+
+statement ok
+CREATE TYPE crn AS (f rn)
+
+statement ok
+CREATE DOMAIN rn2 AS rn
+
+statement error 42710
+ALTER DOMAIN rn RENAME TO mood
+
+statement ok
+ALTER DOMAIN rn RENAME TO renamed
+
+statement error 42704
+SELECT 1::rn
+
+statement error 23514
+SELECT 0::renamed
+
+statement error 23514
+INSERT INTO trn VALUES (0, NULL)
+
+statement error 23514
+INSERT INTO trn VALUES (1, ARRAY[0])
+
+statement error 23514
+SELECT ROW(0)::crn
+
+statement error 23514
+SELECT 0::rn2
+
+statement ok
+INSERT INTO trn VALUES (1, ARRAY[2])
+
+query IT nosort
+SELECT a, b FROM trn
+----
+1
+{2}
+
+# A view or a stored expression naming the domain blocks a rename (jed persists expression text;
+# PostgreSQL renames freely — ledgered, domain.md §8.3).
+statement ok
+CREATE TABLE tchk (a i32 CHECK (a::renamed > 0))
+
+statement error 0A000
+ALTER DOMAIN renamed RENAME TO r3
+
+statement ok
+DROP TABLE tchk
+
+statement ok
+CREATE VIEW vrn AS SELECT 1::renamed AS x
+
+statement error 0A000
+ALTER DOMAIN renamed RENAME TO r3
+
+statement ok
+DROP VIEW vrn
+
+statement ok
+ALTER DOMAIN renamed RENAME TO r3
+
+statement error 23514
+SELECT 0::rn2
+
+# --- DROP DOMAIN ---
+
+statement ok
+CREATE DOMAIN dv AS i32
+
+statement ok
+CREATE VIEW vdv AS SELECT 1::dv AS x
+
+statement error 2BP01
+DROP DOMAIN dv
+
+statement ok
+DROP DOMAIN dv CASCADE
+
+statement error 42P01
+SELECT * FROM vdv
+
+statement ok
+CREATE DOMAIN d3 AS i32
+
+statement ok
+CREATE TABLE t3 (a d3)
+
+statement error 2BP01
+DROP DOMAIN d3
+
+statement error 2BP01
+DROP DOMAIN d3 RESTRICT
+
+statement error 0A000
+DROP DOMAIN d3 CASCADE
+
+statement ok
+DROP TABLE t3
+
+statement ok
+CREATE TYPE c3 AS (f d3)
+
+statement error 2BP01
+DROP DOMAIN d3
+
+statement ok
+DROP TYPE c3
+
+statement ok
+CREATE TABLE ta3 (a d3[])
+
+statement error 2BP01
+DROP DOMAIN d3
+
+statement ok
+DROP TABLE ta3
+
+statement ok
+CREATE DOMAIN d4 AS d3
+
+statement error 2BP01
+DROP DOMAIN d3
+
+# Dependents dropped by the same statement are excepted.
+statement ok
+DROP DOMAIN d4, d3
+
+statement error 42704
+SELECT 1::d3
+
+statement error 42704
+DROP DOMAIN d3
+
+statement ok
+DROP DOMAIN IF EXISTS d3
+
+statement error 42809
+DROP DOMAIN mood
+
+# DROP TYPE drops a domain too.
+statement ok
+CREATE DOMAIN d5 AS i32
+
+statement ok
+DROP TYPE d5
+
+statement error 42704
+SELECT 1::d5
