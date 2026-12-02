@@ -44,6 +44,7 @@ use crate::format::{
     Cap, DistinctGroup, LazyView, LeafScan, LeafShape, LeafSizes, PackedLeaf, PageRef, SplitFacts,
     leaf_overhead, leaf_prefix_saving,
 };
+use crate::leaf_vec::LeafVec;
 use crate::storage::Row;
 use crate::value::Value;
 
@@ -101,7 +102,7 @@ pub(crate) struct LazyLeaf {
     pub(crate) base: Arc<Node>,
     /// Parallel to the node's `vals`: `at[i] ≥ 0` says row `i` is still record `at[i]` of `base`
     /// (and `keys[i]` / `vals[i]` are empty placeholders); `-1` that `keys[i]` / `vals[i]` hold it.
-    pub(crate) at: Vec<i32>,
+    pub(crate) at: LeafVec<i32>,
     /// The leaf's keys are exactly `base`'s, in order: rows were only replaced, so row `i` is
     /// record `i` of the page or replaces it.
     pub(crate) same_rows: bool,
@@ -245,7 +246,7 @@ fn child(node: &Node, i: usize, src: Option<&dyn LeafSource>) -> Result<Arc<Node
 /// behind `Arc`; a mutation clones the shared/published portion of the root→leaf path, may edit a
 /// unique dirty suffix in place, and shares every untouched subtree.
 pub(crate) struct Node {
-    pub(crate) keys: Vec<Vec<u8>>,
+    pub(crate) keys: LeafVec<Vec<u8>>,
     /// The decoded value rows, one per key (a lazy leaf holds an empty placeholder, here and in
     /// `keys`, for each row it still reads from its page — [`LazyLeaf`]) — populated for a
     /// **Decoded leaf** (a writer's
@@ -255,10 +256,10 @@ pub(crate) struct Node {
     /// `packed`) and for every **interior** node (record-free, v24). Read only through the
     /// [`row_at`](Node::row_at) / [`col_at`](Node::col_at) / [`with_row`](Node::with_row) /
     /// [`decoded_rows`](Node::decoded_rows) seam on leaves, never indexed directly.
-    pub(crate) vals: Vec<Row>,
+    pub(crate) vals: LeafVec<Row>,
     /// Each decoded-leaf record's on-disk size (`format::record_size`) — the size-driven split
     /// weight. Empty for packed leaves (derived from the PAX directories) and interior nodes.
-    pub(crate) weights: Vec<u32>,
+    pub(crate) weights: LeafVec<u32>,
     pub(crate) children: Vec<Child>,
     /// The **Packed** (block-backed) resident form of a demand-paged clean leaf (packed-leaf.md §5):
     /// the page block + the PAX directories, from which `vals` are reconstructed on demand. `None` for
@@ -306,10 +307,10 @@ impl Node {
     /// A fresh **dirty leaf** (page `0`) — every copy-on-write leaf rebuild goes through here.
     fn new_leaf(keys: Vec<Vec<u8>>, vals: Vec<Row>, weights: Vec<u32>) -> Arc<Node> {
         Arc::new(Node {
-            keys,
-            vals,
+            keys: keys.into(),
+            vals: vals.into(),
             wsum: weights.iter().map(|&w| w as usize).sum(),
-            weights,
+            weights: weights.into(),
             children: Vec::new(),
             packed: None,
             lazy: None,
@@ -357,7 +358,12 @@ impl Node {
     /// origin: the copy the catalog tree's migration makes of each ancestor of the node it moves
     /// (format.rs `catalog_tree::cat_migrate`).
     pub(crate) fn copy_with_children(from: &Node, children: Vec<Child>) -> Arc<Node> {
-        Arc::new(Node::copy_interior(from, from.keys.clone(), children, true))
+        Arc::new(Node::copy_interior(
+            from,
+            from.keys.to_vec(),
+            children,
+            true,
+        ))
     }
 
     /// The bare dirty interior behind [`Node::new_interior`], for a caller that edits it before
@@ -365,9 +371,9 @@ impl Node {
     fn interior(keys: Vec<Vec<u8>>, children: Vec<Child>) -> Node {
         debug_assert_eq!(children.len(), keys.len() + 1, "interior child count");
         Node {
-            keys,
-            vals: Vec::new(),
-            weights: Vec::new(),
+            keys: keys.into(),
+            vals: LeafVec::new(),
+            weights: LeafVec::new(),
             children,
             packed: None,
             lazy: None,
@@ -390,10 +396,10 @@ impl Node {
         page: PageRef,
     ) -> Arc<Node> {
         Arc::new(Node {
-            keys,
-            vals,
+            keys: keys.into(),
+            vals: vals.into(),
             wsum: weights.iter().map(|&w| w as usize).sum(),
-            weights,
+            weights: weights.into(),
             children,
             packed: None,
             lazy: None,
@@ -415,9 +421,9 @@ impl Node {
     ) -> Arc<Node> {
         debug_assert_eq!(children.len(), keys.len() + 1, "interior child count");
         Arc::new(Node {
-            keys,
-            vals: Vec::new(),
-            weights: Vec::new(),
+            keys: keys.into(),
+            vals: LeafVec::new(),
+            weights: LeafVec::new(),
             children,
             packed: None,
             lazy: None,
@@ -436,9 +442,9 @@ impl Node {
     /// the buffer pool wraps it in an `Arc` (paging.rs). A leaf has no children.
     pub(crate) fn leaf_loaded_packed(packed: PackedLeaf, page: PageRef) -> Node {
         Node {
-            keys: Vec::new(),
-            vals: Vec::new(),
-            weights: Vec::new(),
+            keys: LeafVec::new(),
+            vals: LeafVec::new(),
+            weights: LeafVec::new(),
             children: Vec::new(),
             packed: Some(packed),
             lazy: None,
@@ -891,7 +897,7 @@ impl Node {
     /// run unchanged).
     pub(crate) fn decoded_rows(&self) -> Result<Vec<Row>> {
         if self.packed.is_none() && self.lazy.is_none() {
-            return Ok(self.vals.clone());
+            return Ok(self.vals.to_vec());
         }
         (0..self.len()).map(|i| self.row_at(i)).collect()
     }
@@ -900,7 +906,11 @@ impl Node {
     /// boundary. This is the only place a clean leaf creates owned per-record keys/weights.
     fn decoded_parts(&self) -> Result<(Vec<Vec<u8>>, Vec<Row>, Vec<u32>)> {
         if self.packed.is_none() && self.lazy.is_none() {
-            return Ok((self.keys.clone(), self.vals.clone(), self.weights.clone()));
+            return Ok((
+                self.keys.to_vec(),
+                self.vals.to_vec(),
+                self.weights.to_vec(),
+            ));
         }
         let n = self.len();
         let mut keys = Vec::with_capacity(n);
@@ -925,9 +935,9 @@ impl Node {
         let (keys, vals, weights) = self.decoded_parts()?;
         let wsum = weights.iter().map(|&w| w as usize).sum();
         let out = Node {
-            keys,
-            vals,
-            weights,
+            keys: keys.into(),
+            vals: vals.into(),
+            weights: weights.into(),
             children: Vec::new(),
             packed: None,
             lazy: None,
@@ -951,9 +961,9 @@ impl Node {
     /// ([`materialize`](Self::materialize), [`decoded_parts`](Self::decoded_parts)).
     fn lazy_copy(node: &Arc<Node>) -> Node {
         let mut out = Node {
-            keys: Vec::new(),
-            vals: Vec::new(),
-            weights: Vec::new(),
+            keys: LeafVec::new(),
+            vals: LeafVec::new(),
+            weights: LeafVec::new(),
             children: Vec::new(),
             packed: None,
             lazy: None,
@@ -968,9 +978,9 @@ impl Node {
             let n = p.len();
             let (weights, wsum) = p.record_weights();
             let patch_ok = p.inline_only();
-            out.keys = vec![Vec::new(); n];
-            out.vals = vec![Vec::new(); n];
-            out.weights = weights;
+            out.keys = vec![Vec::new(); n].into();
+            out.vals = vec![Vec::new(); n].into();
+            out.weights = weights.into();
             out.wsum = wsum;
             out.lazy = Some(Box::new(LazyLeaf {
                 base: Arc::clone(node),
@@ -1111,9 +1121,9 @@ impl Node {
         self.materialize()?;
         // The same builder chooses the exact split point and separator bytes. Move the edited
         // vectors out rather than cloning them; the returned nodes replace this emptied one.
-        let keys = std::mem::take(&mut self.keys);
-        let vals = std::mem::take(&mut self.vals);
-        let weights = std::mem::take(&mut self.weights);
+        let keys = std::mem::take(&mut self.keys).into_vec();
+        let vals = std::mem::take(&mut self.vals).into_vec();
+        let weights = std::mem::take(&mut self.weights).into_vec();
         self.wsum = 0;
         Ok(build_leaf(keys, vals, weights, cap, shape, Some(i)))
     }
@@ -1342,7 +1352,7 @@ fn join_split(left: Arc<Node>, sep: Vec<u8>, rest: Ins) -> Ins {
 /// separators, in order. Returns the index of the last separator inserted — the edited position
 /// the interior's own split uses (format.md "Multi-way split").
 fn absorb_split(
-    keys: &mut Vec<Vec<u8>>,
+    keys: &mut LeafVec<Vec<u8>>,
     children: &mut Vec<Child>,
     i: usize,
     left: Arc<Node>,
@@ -2180,7 +2190,7 @@ impl PMap {
             // unchanged (children reference the same pages), so it must stay clean or the next
             // incremental commit would rewrite the whole spine every time.
             Some(Node::loaded_interior(
-                node.keys.clone(),
+                node.keys.to_vec(),
                 children,
                 node.page_ref(),
             ))
@@ -2697,10 +2707,10 @@ fn even_leaves(
             keys.append(&mut sk);
             vals.append(&mut sv);
         }
-        keys.append(&mut l.keys);
-        vals.append(&mut l.vals);
-        keys.append(&mut r.keys);
-        vals.append(&mut r.vals);
+        keys.extend(std::mem::take(&mut l.keys));
+        vals.extend(std::mem::take(&mut l.vals));
+        keys.extend(std::mem::take(&mut r.keys));
+        vals.extend(std::mem::take(&mut r.vals));
         if s > i {
             keys.append(&mut sk);
             vals.append(&mut sv);
@@ -2860,7 +2870,7 @@ fn node_insert(
                 if payload <= cap.c || node.keys.len() < 2 {
                     Ok(Ins::Kept)
                 } else {
-                    let keys = std::mem::take(&mut node.keys);
+                    let keys = std::mem::take(&mut node.keys).into_vec();
                     let children = std::mem::take(&mut node.children);
                     Ok(build_interior(keys, children, cap, Some(edited), true)
                         .expect("insert-path interior split always has a valid split point"))
@@ -2889,7 +2899,7 @@ fn node_insert(
             children[i] = Child::Resident(c);
             Ok(Ins::Whole(Arc::new(Node::copy_interior(
                 node,
-                node.keys.clone(),
+                node.keys.to_vec(),
                 children,
                 true,
             ))))
@@ -2900,7 +2910,7 @@ fn node_insert(
             children[i] = Child::Resident(c);
             Ok(Ins::Whole(Arc::new(Node::copy_interior(
                 node,
-                node.keys.clone(),
+                node.keys.to_vec(),
                 children,
                 true,
             ))))
@@ -2922,11 +2932,14 @@ fn node_insert(
                 children[j] = Child::Resident(l);
                 children[j + 1] = Child::Resident(r);
                 return Ok(Ins::Whole(Arc::new(Node::copy_interior(
-                    node, keys, children, false,
+                    node,
+                    keys.into_vec(),
+                    children,
+                    false,
                 ))));
             }
             let edited = absorb_split(&mut keys, &mut children, i, left, sep, right, more);
-            let mut out = build_interior(keys, children, cap, Some(edited), true)
+            let mut out = build_interior(keys.into_vec(), children, cap, Some(edited), true)
                 .expect("insert-path interior split always has a valid split point");
             // A rebuild that did not split still replaces this node one for one, with new separators.
             if let Ins::Whole(w) = &mut out {
@@ -3032,7 +3045,7 @@ fn node_remove(
     }
     let mut children = node.children.clone();
     children[i] = Child::Resident(c);
-    let mut rebuilt = Node::copy_interior(node, node.keys.clone(), children, true);
+    let mut rebuilt = Node::copy_interior(node, node.keys.to_vec(), children, true);
     rebalance_child(&mut rebuilt, i, src, cap, shape)?;
     *node = Arc::new(rebuilt);
     Ok(removed)
@@ -3123,9 +3136,9 @@ fn into_parts(slot: &mut Child, parts: LeafParts) -> (Vec<Vec<u8>>, Vec<Row>, Ve
             let n = Arc::get_mut(n).expect("a Take operand stays uniquely owned");
             n.wsum = 0;
             (
-                std::mem::take(&mut n.keys),
-                std::mem::take(&mut n.vals),
-                std::mem::take(&mut n.weights),
+                std::mem::take(&mut n.keys).into_vec(),
+                std::mem::take(&mut n.vals).into_vec(),
+                std::mem::take(&mut n.weights).into_vec(),
             )
         }
     }
@@ -3256,7 +3269,7 @@ fn merge_at(
         // `Arc` bumps): an abandoned merge must leave both exactly as they were.
         let left = node.children[j].resident();
         let right = node.children[j + 1].resident();
-        let mut mkeys = left.keys.clone();
+        let mut mkeys = left.keys.to_vec();
         mkeys.push(node.keys[j].clone());
         mkeys.extend(right.keys.iter().cloned());
         let mut mchildren = left.children.clone();
@@ -3734,9 +3747,9 @@ mod tests {
         fn walk(node: &Node, out: &mut Vec<(bool, Vec<Vec<u8>>, Vec<Row>, Vec<u32>)>) {
             out.push((
                 node.is_leaf(),
-                node.keys.clone(),
-                node.vals.clone(),
-                node.weights.clone(),
+                node.keys.to_vec(),
+                node.vals.to_vec(),
+                node.weights.to_vec(),
             ));
             for c in &node.children {
                 walk(c.resident(), out);

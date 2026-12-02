@@ -62,6 +62,7 @@ pub mod integrity_kinds;
 mod interval;
 mod json;
 mod jsonpath;
+mod leaf_vec;
 mod lexer;
 mod lz4;
 mod memsize;

@@ -684,7 +684,10 @@ fn cat_move(
         return None;
     }
     if n.page_ref().page == m {
-        return Some(Node::new_interior_fresh(n.keys.clone(), n.children.clone()));
+        return Some(Node::new_interior_fresh(
+            n.keys.to_vec(),
+            n.children.clone(),
+        ));
     }
     for (i, c) in n.children.iter().enumerate() {
         let child_lo = if i > 0 {

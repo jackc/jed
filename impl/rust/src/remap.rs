@@ -386,5 +386,5 @@ pub(crate) fn unstale(n: &Arc<Node>, parents: &HashSet<u32>) -> Option<Arc<Node>
         return None; // a dirty node with no stale descendant: written fresh anyway
     }
     let children = children.unwrap_or_else(|| n.children.clone());
-    Some(Node::new_interior_fresh(n.keys.clone(), children))
+    Some(Node::new_interior_fresh(n.keys.to_vec(), children))
 }

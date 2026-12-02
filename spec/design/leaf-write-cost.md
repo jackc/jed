@@ -2,7 +2,7 @@
 
 **Status: #5 landed as format v54 (§8), one exception per column per leaf. #4: re-measured at v56
 (§3.1); removals that keep the kind 6 facts landed in all three cores (§3.2); the shorter-side shift
-is Go's default (§3.3); profiling (§3.4) favours porting it to Rust, not TS.** The other prototypes are Go only, every
+is the default in Go (§3.3) and Rust (§3.5); TS keeps the tail shift (§3.4).** The other prototypes are Go only, every
 switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
@@ -318,6 +318,43 @@ max/min spread in brackets; every checksum matched):
 | `delete_range_rollback` | 66.608 (1.03) | 66.205 (1.04) | −1% |
 | `insert_rollback` | 13.283 (1.10) | 13.234 (1.09) | 0% |
 
+### 3.5 Rust takes the shorter side too (2026-12-01)
+
+Rust's node arrays (`keys`, `vals`, `weights` and a lazy leaf's `at`) are now a `LeafVec`
+(`impl/rust/src/leaf_vec.rs`): a `Vec` plus a start offset, whose slots before the start hold
+`T::default()` (empty vectors and zeros, so they own nothing). It derefs to the element slice, so
+readers are unchanged. `insert` and `remove` shift the shorter side with the same rule as Go's
+`shortInsert` / `shortRemove`: the back when `i >= n/2`, otherwise the front, and a front insert with
+no room regrows with `max(8, n/4)` spare slots at each end. The moves are slice rotations, with no
+`unsafe`. Code that takes the arrays whole uses `into_vec()`. TS keeps the tail shift, since shifting
+is ≈ 4% of its cascade (§3.4).
+
+Bytes are unchanged. A test checks 200 random sequences of 2,000 inserts and removes against a plain
+`Vec`, and Rust writes the same file as Go for the cascade, range-delete, churn and a front-insert
+workload (keys inserted in descending order, with a secondary index on a scrambled column). The Rust
+unit tests and the corpus in both modes pass.
+
+Seven alternated rounds of `bench-jed` against master `4d0f639d9`, CPUs 2–5 (ms, median, spread in
+brackets; every checksum matched). The load average was 1.8–2.7, because another session was
+running.
+
+| benchmark | master | `LeafVec` | change |
+|---|---|---|---|
+| `fk_cascade_delete_indexed` | 2.308 (1.06) | 1.948 (1.05) | −16% |
+| `delete_rollback_random` | 13.071 (1.13) | 11.917 (1.13) | −9% |
+| `delete_range_rollback` | 10.597 (1.05) | 10.136 (1.05) | −4% |
+| `delete_rollback_serial` | 2.909 (1.06) | 2.831 (1.06) | −3% |
+| `delete_insert_churn` | 4.797 (1.05) | 4.695 (1.04) | −2% |
+| `fk_cascade_delete_unindexed` | 19.954 (1.10) | 19.582 (1.12) | −2% |
+| `insert_rollback` | 2.981 (1.06) | 2.996 (1.06) | +1% |
+| `large_value_insert_rollback` | 2.193 (1.20) | 2.005 (1.21) | −9%, within spread |
+| `secondary_pointset_delete` | 2.130 (1.08) | 2.106 (1.07) | −1% |
+| `secondary_update` | 0.164 (1.09) | 0.163 (1.07) | −1% |
+| `gin_delete` | 0.908 (1.11) | 0.898 (1.04) | −1% |
+| `update_untouched_large_rollback` | 0.008 (1.07) | 0.009 (1.04) | within rounding |
+
+The cascade gain is close to the ≈ 18% that §3.4 predicted.
+
 ## 4. Phase B (#5): when one value widens a column
 
 Three options, the first two as Go prototypes:
@@ -605,8 +642,8 @@ rows.
 
 ## 6. Recommendation
 
-**#4: port the shorter side; do not port the gap.** Go took the shorter side as its default on
-2026-12-01 (§3.3); Rust and TS still shift the tail.
+**#4: port the shorter side; do not port the gap.** Go (§3.3) and Rust (§3.5) took the shorter side
+on 2026-12-01; TS keeps the tail shift, which is ≈ 4% of its cascade (§3.4).
 
 - The gap is the larger gain on one shape (cascades and similar runs of nearby deletes, −47%), is
   12% slower on random inserts, and a port touches every site that indexes a dirty leaf in three
