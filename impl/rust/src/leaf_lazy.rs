@@ -365,11 +365,22 @@ pub(crate) fn row_all_inline(shape: &LeafShape, cap: Cap, key: &[u8], row: &[Val
 // --- size facts from the page ---
 
 /// The size facts and count of base-plus-offsets column `fc`'s present values over a lazy leaf's
-/// rows: dense slots for the rows still on the page, values for the others.
-fn for_facts_of(view: &LazyView<'_>, shape: &LeafShape, fc: &ForCol) -> (ForFacts, usize) {
+/// rows: dense slots for the rows still on the page, values for the others. `deep` keeps more kind 6
+/// values at each end ([`ForFacts::deep`]), for a column measured again because a removal used up
+/// its extremes.
+fn for_facts_of(
+    view: &LazyView<'_>,
+    shape: &LeafShape,
+    fc: &ForCol,
+    deep: bool,
+) -> (ForFacts, usize) {
     let ty = &shape.col_types[fc.col];
     let w = fc.w;
-    let mut r = ForFacts::default();
+    let mut r = if deep {
+        ForFacts::deep()
+    } else {
+        ForFacts::default()
+    };
     let mut count = 0;
     for (i, &at) in view.at.iter().enumerate() {
         if at < 0 {
@@ -465,7 +476,7 @@ impl LeafSizes {
                 sz.for_save[j] = view.base.region_saving(fc.col);
                 sz.frozen += 1;
             } else {
-                (sz.fors[j], sz.for_cnt[j]) = for_facts_of(view, shape, fc);
+                (sz.fors[j], sz.for_cnt[j]) = for_facts_of(view, shape, fc, false);
             }
         }
         for (j, ic) in shape.item_cols.iter().enumerate() {
@@ -505,7 +516,7 @@ impl LeafSizes {
         }
         for (j, fc) in shape.for_cols.iter().enumerate() {
             if self.for_stale[j] {
-                (self.fors[j], self.for_cnt[j]) = for_facts_of(view, shape, fc);
+                (self.fors[j], self.for_cnt[j]) = for_facts_of(view, shape, fc, true);
                 self.for_stale[j] = false;
             }
         }
@@ -614,7 +625,7 @@ impl LeafSizes {
         redo: Redo,
     ) {
         for j in redo.fors {
-            (self.fors[j], self.for_cnt[j]) = for_facts_of(view, shape, &shape.for_cols[j]);
+            (self.fors[j], self.for_cnt[j]) = for_facts_of(view, shape, &shape.for_cols[j], false);
             self.for_stale[j] = false;
         }
         for j in redo.items {

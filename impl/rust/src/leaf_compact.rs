@@ -307,10 +307,26 @@ impl ForFacts {
         self.pf.add(v);
     }
 
-    /// Take out present value `s`: `true` when what the facts record may have changed, so the
-    /// column must be measured again.
+    /// Empty facts whose kind 6 part keeps more values at each end ([`PforAcc::deep`]), for a
+    /// column measured again because a removal used up its extremes.
+    pub(crate) fn deep() -> Self {
+        ForFacts {
+            r: ForRange::default(),
+            pf: PforAcc::deep(),
+        }
+    }
+
+    /// Take out present value `s`: `true` when the facts are no longer exact, so the column must
+    /// be measured again. The kind 6 facts follow the removal while they stay exact
+    /// ([`PforAcc::remove`]), and the span's ends are theirs.
     pub(crate) fn remove(&mut self, s: u64) -> bool {
-        self.pf.remove(s) || s == self.r.lo || s == self.r.hi
+        if self.pf.remove(s) {
+            return true;
+        }
+        if self.pf.len() > 0 {
+            (self.r.lo, self.r.hi) = (self.pf.min(), self.pf.max());
+        }
+        false
     }
 
     /// The bytes the column's best base-plus-offsets region saves in a leaf of `n` records: kind 1
@@ -916,7 +932,7 @@ impl LeafSizes {
                 continue;
             }
             let ty = &shape.col_types[fc.col];
-            let mut r = ForFacts::default();
+            let mut r = ForFacts::deep(); // a removal used up the column's extremes
             for i in 0..self.n {
                 let v = &row(i)[fc.col];
                 if !matches!(v, Value::Null) {

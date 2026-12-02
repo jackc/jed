@@ -1,7 +1,7 @@
 # Write costs on dense leaves
 
 **Status: #5 landed as format v54 (§8), one exception per column per leaf; #4 awaits a decision
-(§6), re-measured at v56 in §3.1; removals that keep the kind 6 facts landed in Go (§3.2).** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
+(§6), re-measured at v56 in §3.1; removals that keep the kind 6 facts landed in all three cores (§3.2).** The other prototypes are Go only, every switch off by default, and not in the format. This note measures two write regressions that came with the
 compact leaf of format v52 ([leaf-structural.md](leaf-structural.md)) and recommends what to do
 about each (§6). Any format change it proposes is the maintainer's decision; if one is approved,
 the follow-on is format v54, with regenerated goldens in all three cores and the Ruby reference
@@ -166,7 +166,7 @@ child leaf, and it overstated the cost of re-measuring a column (25% of the casc
 share, and the gap is still not worth converting every site in three cores. Range deletes are bound
 by merging and rebuilding the denser leaves, which no change to the edit path removes.
 
-### 3.2 Removals that keep the kind 6 size facts (landed in Go, 2026-12-01)
+### 3.2 Removals that keep the kind 6 size facts (landed in Go, Rust and TS, 2026-12-01)
 
 A dirty leaf's size facts (`leafSizes`) keep each base-plus-offsets column's kind 6 facts: its 17
 smallest and 17 largest present values (`pforAcc`). Before this change, removing one of those 34
@@ -205,9 +205,29 @@ In the range-delete profile, `underfull` falls from 21% to 5% and `leafSizes.ref
 3%. With uniform windows the cascade's time is unchanged (2.89 s both ways over 800 deletes),
 because its removals rarely reach a column's end.
 
-Rust (`PforAcc::remove`, `LeafSizes::refresh`) and TypeScript (`PforAcc.remove`) have the same
-structure and the same rescan; they are not changed yet. The port stays inside the accumulator in
-each core. Rust stores the lists inline as `[u64; 17]`, so the deep form needs heap storage there.
+**Rust and TypeScript** have the same accumulator and the same rescan, and take the same change:
+`PforAcc::remove` / `PforAcc.remove` follow the removal, and `ForFacts::remove` (Rust) and
+`removeFor` (TS) take the span's ends from the facts. The deep re-measure is in `LeafSizes::refresh`
+and `refresh_lazy` (Rust) and in `refresh` and `refreshLazy` (TS). Rust keeps the depth-17 lists
+inline and only the deep ones on the heap, so the common case allocates nothing new. Each core has a
+test that checks every exactly followed removal against a fresh measurement
+(`remove_matches_fresh_measurement` in `leaf_pfor.rs`, "kind 6 size facts follow removals at either
+end exactly, at both depths" in `leaf_pfor.test.ts`). The files the cascade, range-delete and churn
+workloads commit hash identically in all three cores and on master.
+
+Alternated runs against master `34794ccd8`, CPU 2–5, load average 1.4–2.1 (ms, median, spread in
+brackets; every checksum matched). Rust: seven rounds of `bench-jed`. TS: five rounds of
+`bench/ts/src/bench-jed.ts`, Node 26.10.
+
+| benchmark | Rust master | Rust after | TS master | TS after |
+|---|---|---|---|---|
+| `fk_cascade_delete_indexed` | 2.231 (1.04) | 2.229 (1.05), 0% | 11.019 (1.08) | 10.259 (1.07), −7% |
+| `insert_rollback` | 3.067 (1.06) | 3.021 (1.04), −1% | 12.502 (1.02) | 12.430 (1.02), −1% |
+| `delete_range_rollback` | 11.497 (1.07) | 10.585 (1.06), −8% | 79.520 (1.04) | 62.110 (1.04), −22% |
+| `delete_insert_churn` | 4.864 (1.05) | 4.767 (1.05), −2% | 21.649 (1.04) | 19.619 (1.03), −9% |
+
+TS gains the most, including 7% on the cascade where Go and Rust gain nothing; the TS rescan was not
+profiled to say why. A first Rust run on a machine at load average 40 was discarded.
 
 ## 4. Phase B (#5): when one value widens a column
 

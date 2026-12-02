@@ -1548,8 +1548,10 @@ function newForRange(): ForRange {
 }
 
 // newForColRange is an empty range of a base-plus-offsets column of width w, with its kind 6 facts.
-function newForColRange(w: number): ForRange {
-  return { lo: 0n, hi: 0n, nlo: 0, nhi: 0, any: false, pf: new PforAcc(w > 4) };
+// deep keeps more of them at each end (PforAcc), for a column measured again because a removal used
+// up its extremes.
+function newForColRange(w: number, deep = false): ForRange {
+  return { lo: 0n, hi: 0n, nlo: 0, nhi: 0, any: false, pf: new PforAcc(w > 4, deep) };
 }
 
 // cloneForRange copies a range and its kind 6 facts.
@@ -2167,8 +2169,9 @@ class TableLeafSizer implements LeafSizer {
     return true;
   }
 
-  // removeFor takes one value out of base-plus-offsets column j: a value at an end of the range, or one
-  // the kind 6 facts keep (PforAcc.remove), leaves the range stale.
+  // removeFor takes one value out of base-plus-offsets column j. The kind 6 facts follow the removal
+  // while they stay exact (PforAcc.remove), and the range's ends are theirs; otherwise the range is
+  // left stale.
   private removeFor(f: LeafFacts, j: number, v: Value): void {
     if (v.kind === "null") return;
     const fc = this.forCols[j]!;
@@ -2180,13 +2183,17 @@ class TableLeafSizer implements LeafSizer {
     }
     if (f.forStale[j]) return; // measured again before its facts are read
     const ty = this.colTypes[fc.col]!;
-    let end: boolean;
-    if (fc.w <= 4) {
-      const s = forSlotNum(ty, v);
-      end = s === r.nlo || s === r.nhi || r.pf?.remove(s) === true;
-    } else {
-      const s = forSlotValue(ty, v);
-      end = s === r.lo || s === r.hi || r.pf?.remove(s) === true;
+    const pf = r.pf!;
+    const s = fc.w <= 4 ? forSlotNum(ty, v) : forSlotValue(ty, v);
+    const end = pf.remove(s);
+    if (!end && pf.np > 0) {
+      if (fc.w <= 4) {
+        r.nlo = pf.min() as number;
+        r.nhi = pf.max() as number;
+      } else {
+        r.lo = pf.min() as bigint;
+        r.hi = pf.max() as bigint;
+      }
     }
     if (end) {
       f.forStale[j] = true;
@@ -2205,7 +2212,7 @@ class TableLeafSizer implements LeafSizer {
       if (!f.forStale[j]) continue;
       const fc = this.forCols[j]!;
       const ty = this.colTypes[fc.col]!;
-      const r = newForColRange(fc.w);
+      const r = newForColRange(fc.w, true); // a removal used up the column's extremes
       for (const row of rows) {
         const v = row[fc.col]!;
         if (v.kind !== "null") forRangeAddValue(r, ty, fc.w, v);
@@ -2256,8 +2263,9 @@ class TableLeafSizer implements LeafSizer {
   // page — would be measured differently here than from its decoded rows, and may be copied as it is.
 
   // forRangeOf measures base-plus-offsets column j over a lazy leaf's rows: dense slots for the rows
-  // still on the page, values for the others.
-  private forRangeOf(f: LeafFacts, j: number, n: PNode): void {
+  // still on the page, values for the others. deep keeps more kind 6 facts at each end, for a column
+  // measured again because a removal used up its extremes.
+  private forRangeOf(f: LeafFacts, j: number, n: PNode, deep = false): void {
     const fc = this.forCols[j]!;
     const ty = this.colTypes[fc.col]!;
     const w = fc.w;
@@ -2266,7 +2274,7 @@ class TableLeafSizer implements LeafSizer {
     const d = base.dirs as PaxDirs;
     const reg = d.regions[fc.col] as FixedRegion;
     const lazy = n.lazy!;
-    const r = newForColRange(w);
+    const r = newForColRange(w, deep);
     let count = 0;
     // A slot is the value plus the sign-bit flip.
     const nbias = w <= 4 ? 2 ** (8 * w - 1) : 0;
@@ -2388,7 +2396,7 @@ class TableLeafSizer implements LeafSizer {
     const f = facts as LeafFacts;
     if (!f.stale) return;
     for (let j = 0; j < this.forCols.length; j++) {
-      if (f.forStale[j]) this.forRangeOf(f, j, n);
+      if (f.forStale[j]) this.forRangeOf(f, j, n, true);
     }
     f.stale = false;
   }

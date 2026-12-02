@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setLeafPatchCheck } from "../src/format.ts";
 import { forWidth } from "../src/leaf_compact.ts";
-import { PFOR_MAX_K, PforAcc, pforStats, setPforCap } from "../src/leaf_pfor.ts";
+import { PFOR_DEEP, PFOR_MAX_K, PforAcc, pforStats, setPforCap } from "../src/leaf_pfor.ts";
 import { setLeafSizesCheck } from "../src/pmap.ts";
 import type { Snapshot } from "../src/snapshot.ts";
 import { createDatabase, openDatabase } from "../src/tooling.ts";
@@ -94,6 +94,88 @@ test("kind 6 size facts equal the layout rule through adds and removals", () => 
       );
     }
   }
+});
+
+// A removal the facts follow exactly must leave what a fresh measurement of the remaining values
+// gives: the same layout at every row count and the same ends. Removals mostly take an end, as
+// sequential deletes do, and the facts run at both depths. Mirrors impl/go/leaf_pfor_test.go.
+test("kind 6 size facts follow removals at either end exactly, at both depths", () => {
+  const next = rng(0x70666f72);
+  let exact = 0;
+  for (let round = 0; round < 400; round++) {
+    const w = [2, 4, 8][round % 3]!;
+    const big = w > 4;
+    const deep = round % 2 === 0;
+    const spread = [4, 300, 60000][next() % 3]!;
+    const gen = (): number => (next() % 20 === 0 ? next() % 30000 : 100 + (next() % spread));
+    const pv = (v: number): number | bigint => (big ? BigInt(v) : v);
+    const build = (vs: number[], d: boolean): PforAcc => {
+      const a = new PforAcc(big, d);
+      for (const v of vs) a.add(pv(v));
+      return a;
+    };
+    const vals: number[] = [];
+    for (let i = next() % 200; i >= 0; i--) vals.push(gen());
+    let acc = build(vals, deep);
+    for (let step = 0; step < 300 && vals.length > 0; step++) {
+      if (next() % 3 === 0) {
+        const v = gen();
+        vals.push(v);
+        acc.add(pv(v));
+      } else {
+        const sorted = vals.slice().sort((a, b) => a - b);
+        const pick = next() % 3;
+        const v =
+          pick === 0
+            ? sorted[0]!
+            : pick === 1
+              ? sorted[sorted.length - 1]!
+              : sorted[next() % sorted.length]!;
+        vals.splice(vals.indexOf(v), 1);
+        if (acc.remove(pv(v))) {
+          acc = build(vals, true); // measured again, as refresh does
+          continue;
+        }
+        exact++;
+      }
+      if (vals.length === 0) break;
+      const want = build(vals, false);
+      assert.equal(acc.min(), want.min(), `round ${round}: min`);
+      assert.equal(acc.max(), want.max(), `round ${round}: max`);
+      for (const n of [vals.length, vals.length + 7, 4 * vals.length]) {
+        assert.deepEqual(
+          acc.plan(n, w),
+          want.plan(n, w),
+          `round ${round} w ${w} n ${n} deep ${deep}`,
+        );
+      }
+    }
+  }
+  assert.ok(exact >= 10000, `only ${exact} removals were followed exactly`);
+});
+
+// Removing ascending values from the low end, as a range delete does, needs a new measurement every
+// time at depth 17 and about once per PFOR_DEEP − 17 removals at PFOR_DEEP.
+test("deep kind 6 facts absorb removals at an end", () => {
+  const count = (deep: boolean): number => {
+    const fresh = (from: number): PforAcc => {
+      const a = new PforAcc(false, deep);
+      for (let v = from; v < 2000; v++) a.add(v);
+      return a;
+    };
+    let acc = fresh(0);
+    let stale = 0;
+    for (let v = 0; v < 1000; v++) {
+      if (acc.remove(v)) {
+        stale++;
+        acc = fresh(v + 1);
+      }
+    }
+    return stale;
+  };
+  assert.equal(count(false), 1000);
+  const deep = count(true);
+  assert.ok(deep <= Math.floor(1000 / (PFOR_DEEP - PFOR_MAX_K - 1)) + 1, `${deep} at PFOR_DEEP`);
 });
 
 function pforWorkload(dir: string, cap: number): string {

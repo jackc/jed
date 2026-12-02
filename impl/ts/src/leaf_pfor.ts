@@ -54,33 +54,48 @@ type PV = number | bigint;
 // past its kind byte and null bitmap.
 export type PforPlan = { bw: number; base: PV; e: number; size: number };
 
-// PforAcc is a column's kind 6 size facts: its k+1 smallest and k+1 largest present values.
+// PFOR_DEEP is how many of the smallest and of the largest present values a column measured again
+// after a removal keeps (PforAcc's deep facts).
+export const PFOR_DEEP = 64;
+
+// PforAcc is a column's kind 6 size facts: its 17 smallest and 17 largest present values.
+//
+// It may keep more than 17 at each end, up to its depth, so that removing a row can follow exactly
+// (remove) instead of measuring the column again: lo is the lo.length smallest present values and hi
+// the hi.length largest, and the facts are exact while each holds at least min(np, 17). A list
+// holding every present value (length === np) is complete. A layout depends only on the 17 smallest
+// and 17 largest (view), so the depth never changes a saving. A fresh measurement keeps depth 17; a
+// column measured again after a removal used up its extremes keeps PFOR_DEEP, so later removals in
+// the same leaf rarely need another measurement.
 export class PforAcc {
   // big says the values are bigints (an 8-byte column).
   readonly big: boolean;
-  // lo is the 17 smallest present values, hi the 17 largest, each ascending.
+  // depth is the most values kept at each end: 17, or PFOR_DEEP.
+  readonly depth: number;
+  // lo is the smallest present values, hi the largest, each ascending.
   lo: PV[];
   hi: PV[];
   // np is the present values.
   np: number;
   // The least exception count for each offset width 0, 1, 2, 4 and the lowest base giving it, a
-  // function of lo and hi alone (not of the row count), so a saving query is four products.
+  // function of the view (not of the row count, once np > 17), so a saving query is four products.
   private cached: boolean;
   private readonly ce: number[];
   private readonly cb: PV[];
   private readonly cok: boolean[];
-  // full says lo and hi each hold 17 values and enough values lie between them that a value in
-  // [skipLo, skipHi] = [lo[16], hi[0]] changes nothing. skipLoN / skipHiN are those bounds as numbers
-  // (rounded, for a bigint): a value whose rounding lies strictly between them lies between the
-  // bounds, which lets a caller reject an 8-byte value before building its bigint.
+  // full says neither list can grow (np > 2·depth + 1, so neither is complete) and a value in
+  // [skipLo, skipHi] = [lo[last], hi[0]] changes nothing. skipLoN / skipHiN are those bounds as
+  // numbers (rounded, for a bigint): a value whose rounding lies strictly between them lies between
+  // the bounds, which lets a caller reject an 8-byte value before building its bigint.
   full: boolean;
   skipLo: PV;
   skipHi: PV;
   skipLoN: number;
   skipHiN: number;
 
-  constructor(big: boolean) {
+  constructor(big: boolean, deep = false) {
     this.big = big;
+    this.depth = deep ? PFOR_DEEP : K1;
     this.lo = [];
     this.hi = [];
     this.np = 0;
@@ -96,7 +111,7 @@ export class PforAcc {
   }
 
   clone(): PforAcc {
-    const out = new PforAcc(this.big);
+    const out = new PforAcc(this.big, this.depth !== K1);
     out.lo = this.lo.slice();
     out.hi = this.hi.slice();
     out.np = this.np;
@@ -116,63 +131,93 @@ export class PforAcc {
 
   add(v: PV): void {
     this.np++;
-    if (this.full && v >= this.skipLo && v <= this.skipHi) return; // neither among the extremes
+    if (this.full && v >= this.skipLo && v <= this.skipHi) return; // neither among the kept ends
     this.addSlow(v);
   }
 
   private addSlow(v: PV): void {
-    if (this.np <= 2 * K1 + 1) {
-      this.cached = false; // whether more values lie beyond hi can still change
-    } else {
-      this.full = true;
-    }
+    const before = this.np - 1;
+    const d = this.depth;
+    this.cached = false;
+    // A complete list below its depth takes every value; otherwise a value enters past an end it
+    // beats, and the list drops the value at its other end once over its depth.
     const lo = this.lo;
-    if (lo.length < K1 || v < lo[K1 - 1]!) {
-      let i = lo.length;
-      if (i < K1) lo.push(v);
-      else i = K1 - 1; // the largest kept value drops out
+    const nlo = lo.length;
+    if ((nlo === before && nlo < d) || (nlo > 0 && v < lo[nlo - 1]!)) {
+      let i = nlo;
+      if (i < d) lo.push(v);
+      else i = d - 1; // the largest kept value drops out
       while (i > 0 && lo[i - 1]! > v) {
         lo[i] = lo[i - 1]!;
         i--;
       }
       lo[i] = v;
-      this.cached = false;
     }
     const hi = this.hi;
-    if (hi.length < K1) {
-      hi.push(v);
-      let i = hi.length - 1;
-      while (i > 0 && hi[i - 1]! > v) {
-        hi[i] = hi[i - 1]!;
-        i--;
+    const nhi = hi.length;
+    if ((nhi === before && nhi < d) || (nhi > 0 && v > hi[0]!)) {
+      if (nhi < d) {
+        hi.push(v);
+        let i = nhi;
+        while (i > 0 && hi[i - 1]! > v) {
+          hi[i] = hi[i - 1]!;
+          i--;
+        }
+        hi[i] = v;
+      } else {
+        let i = 0; // the smallest kept value drops out
+        while (i + 1 < nhi && hi[i + 1]! < v) {
+          hi[i] = hi[i + 1]!;
+          i++;
+        }
+        hi[i] = v;
       }
-      hi[i] = v;
-      this.cached = false;
-    } else if (v > hi[0]!) {
-      let i = 0; // the smallest kept value drops out
-      while (i + 1 < K1 && hi[i + 1]! < v) {
-        hi[i] = hi[i + 1]!;
-        i++;
-      }
-      hi[i] = v;
-      this.cached = false;
     }
+    this.setFull();
+  }
+
+  // setFull sets add's fast path window.
+  private setFull(): void {
+    this.full = this.np > 2 * this.depth + 1 && this.lo.length > 0 && this.hi.length > 0;
     if (this.full) {
-      this.skipLo = lo[K1 - 1]!;
-      this.skipHi = hi[0]!;
+      this.skipLo = this.lo[this.lo.length - 1]!;
+      this.skipHi = this.hi[0]!;
       this.skipLoN = Number(this.skipLo);
       this.skipHiN = Number(this.skipHi);
     }
   }
 
-  // remove takes present value v out, reporting whether the facts may change, so the column must be
-  // measured again (the facts are then left as they are): while few values are present, or when v is
-  // one of the kept extremes. Otherwise v lies strictly between them and only the count changes.
+  // remove takes present value v out, reporting whether the facts are no longer exact (an end keeps
+  // fewer than min(np, 17) values), so the column must be measured again. The facts are changed
+  // either way.
   remove(v: PV): boolean {
-    if (this.np <= 2 * K1) return true;
-    if (v <= this.lo[this.lo.length - 1]! || v >= this.hi[0]!) return true;
+    this.cached = false;
     this.np--;
-    return false;
+    // One copy of v leaves each list holding it; which copy does not matter.
+    const lo = this.lo;
+    if (lo.length > 0 && v <= lo[lo.length - 1]!) {
+      const i = sortedIndexOf(lo, v);
+      if (i < 0) return true;
+      lo.splice(i, 1);
+    }
+    const hi = this.hi;
+    if (hi.length > 0 && v >= hi[0]!) {
+      const i = sortedIndexOf(hi, v);
+      if (i < 0) return true;
+      hi.splice(i, 1);
+    }
+    this.setFull();
+    const need = Math.min(this.np, K1);
+    return lo.length < need || hi.length < need;
+  }
+
+  // min and max are the smallest and largest present values (np > 0).
+  min(): PV {
+    return this.lo[0]!;
+  }
+
+  max(): PV {
+    return this.hi[this.hi.length - 1]!;
   }
 
   // bestWidth is the cache index of the smallest kind 6 layout of a w-byte column of n rows (a width
@@ -222,8 +267,9 @@ export class PforAcc {
   // moves only up as the base rises.
   private measure(): void {
     this.cached = true;
-    const lo = this.lo;
-    const hi = this.hi;
+    // The view: the 17 smallest and 17 largest (all of them when fewer).
+    const lo = this.lo.length > K1 ? this.lo.slice(0, K1) : this.lo;
+    const hi = this.hi.length > K1 ? this.hi.slice(this.hi.length - K1) : this.hi;
     const nh = hi.length;
     for (let x = 0; x < 4; x++) {
       this.cok[x] = false;
@@ -246,4 +292,16 @@ export class PforAcc {
       }
     }
   }
+}
+
+// sortedIndexOf is the index of one copy of v in ascending list s, or -1.
+function sortedIndexOf(s: PV[], v: PV): number {
+  let lo = 0;
+  let hi = s.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (s[mid]! < v) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < s.length && s[lo] === v ? lo : -1;
 }

@@ -297,9 +297,6 @@ Difficulty key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **X
     Re-measured at v56 (§3.1): cascade 2.16× v51 (short 1.63×, gap 1.31×), range delete 2.31×.
     Shifting is still the cascade's lever; range deletes are bound by merging and rebuilding leaves.
     → [leaf-write-cost.md](spec/design/leaf-write-cost.md) _(size: S)_
-  - [ ] _follow-on:_ port the exact kind 6 removal (`pforAcc.remove`, deep re-measure) to Rust and
-    TS. It landed in Go (range delete −12%, churn −5%; no byte change) and is contained in each
-    core's accumulator ([leaf-write-cost.md §3.2](spec/design/leaf-write-cost.md)). _(size: S)_
   - [ ] _follow-on:_ drift compression for base-plus-offsets columns, only if wanted — fixed blocks
     with exceptions on top are the better option measured (−19%, constant-time reads in place) but
     re-measure the column on every insert/delete and make a right half's size non-monotone in the
