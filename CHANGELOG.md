@@ -12,16 +12,26 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 56.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 60.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
-  and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)).
+  and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)). Formats 57–60 add enum types,
+  domains, array element typmods and `char(n)`.
 
 ### Added
 
 - **Stored generated columns:** `GENERATED ALWAYS AS (expr) STORED`
   ([generated-columns.md](spec/design/generated-columns.md)).
+- **Enum types:** `CREATE TYPE … AS ENUM`, `ALTER TYPE … ADD VALUE`, and `enum_first`, `enum_last`
+  and `enum_range` ([enum.md](spec/design/enum.md)).
+- **Domains:** `CREATE DOMAIN`, `ALTER DOMAIN` and `DROP DOMAIN`, with `NOT NULL` and `CHECK`
+  enforced wherever a value is assigned or cast to the domain ([domain.md](spec/design/domain.md)).
+- **Array element typmods:** `numeric(p,s)[]`, `varchar(n)[]`, `timestamp(p)[]`,
+  `timestamptz(p)[]` and `interval(p)[]` apply the modifier to every element
+  ([array.md §13](spec/design/array.md)).
+- **`char(n)` / `character(n)`** (`bpchar`), the blank-padded character type
+  ([bpchar.md](spec/design/bpchar.md)).
 - `generate_series(numeric, numeric[, numeric])`.
 - Typed literals with a type modifier, such as `INTERVAL(2) '1.2345'`.
 
