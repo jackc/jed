@@ -179,8 +179,11 @@ func (db *engine) ctasColumns(ct *createTable, plan *queryPlan, targetTemp bool)
 		if err != nil {
 			return nil, err
 		}
+		// A scalar's typmod, or an array's element typmod (array.md §13).
 		var tm typmod
 		if _, ok := ty.AsScalar(); ok {
+			tm = typmods[i]
+		} else if ty.Array != nil && ty.Array.isScalar() {
 			tm = typmods[i]
 		}
 		collation := ""

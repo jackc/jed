@@ -88,21 +88,14 @@ func (k *integrityChecker) checkConstraints(name string) error {
 }
 
 // checkColumns is the column pass (§3.4 step 1): per row in storage-key order, per column in ordinal
-// order, a NULL in a NOT NULL or primary-key column is not_null_violation; a non-NULL value of a
-// top-level scalar column with a typmod is typmod_violation when the column's write-time typmod
-// coercion (storeValue, as INSERT applies it) raises or changes the value's stored bytes.
+// order, a NULL in a NOT NULL or primary-key column is not_null_violation; a non-NULL value is
+// typmod_violation when the column's write-time typmod coercion (storeValue, as INSERT applies it)
+// raises or changes the value's stored bytes — a scalar against the column's typmod, each element of
+// an array against its element typmod, and each field of a composite against the field's.
 func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root pageRef) error {
 	notNull := make([]bool, len(table.Columns))
-	typmods := make([]*typmod, len(table.Columns))
 	for c := range table.Columns {
-		col := &table.Columns[c]
-		notNull[c] = col.NotNull || slices.Contains(table.PK, c)
-		tm := columnTypmod(col)
-		ct := store.colTypes[c]
-		scalar := !ct.Composite && ct.Elem == nil && ct.RangeElem == nil
-		if scalar && (tm.Decimal != nil || tm.VarcharLen != nil || tm.Temporal != nil) {
-			typmods[c] = &tm
-		}
+		notNull[c] = table.Columns[c].NotNull || slices.Contains(table.PK, c)
 	}
 	iz := k.engine().inputZone()
 	return k.scanRows(root, store.colTypes, 0, func(key []byte, row storedRow) error {
@@ -117,27 +110,73 @@ func (k *integrityChecker) checkColumns(table *catTable, store *tableStore, root
 				}
 				continue
 			}
-			if typmods[c] == nil {
-				continue
-			}
-			ct := store.colTypes[c]
-			stored, err := storeValue(v, ct.Scalar, *typmods[c], false, col.Name, iz)
-			detail := "column " + col.Name + " is not unchanged by its typmod"
+			holds, err := valueTypmodHolds(store.colTypes[c], columnTypmod(col), v, col.Name, iz)
 			if err != nil {
-				var ee *EngineError
-				if !errors.As(err, &ee) {
-					return err
-				}
-				detail = "column " + col.Name + ": " + err.Error()
-			} else if bytes.Equal(encodeValue(ct, v), encodeValue(ct, stored)) {
+				return err
+			}
+			if holds {
 				continue
 			}
-			if err := k.add(IntegrityTypmodViolation, table.Name, nil, key, detail); err != nil {
+			if err := k.add(IntegrityTypmodViolation, table.Name, nil, key, "column "+col.Name+" does not fit its typmod"); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
+}
+
+// valueTypmodHolds reports whether storing v (of type ct) under typmod tm through the write path's
+// typmod coercion leaves its stored bytes unchanged and does not fail, descending into array
+// elements (with the array's element typmod) and composite fields (each with its field's); a NULL
+// holds (a NOT NULL field is not this check's). A non-engine error is returned.
+func valueTypmodHolds(ct colType, tm typmod, v Value, name string, iz *inputZone) (bool, error) {
+	switch {
+	case v.kind == ValNull:
+		return true, nil
+	case ct.Elem != nil:
+		if v.kind != ValArray {
+			return true, nil
+		}
+		for _, el := range v.arrayVal().Elements {
+			holds, err := valueTypmodHolds(*ct.Elem, tm, el, name, iz)
+			if err != nil || !holds {
+				return holds, err
+			}
+		}
+		return true, nil
+	case ct.Composite:
+		if v.kind != ValComposite {
+			return true, nil
+		}
+		vals := *v.composite()
+		for i := range ct.Fields {
+			if i >= len(vals) {
+				break
+			}
+			f := &ct.Fields[i]
+			holds, err := valueTypmodHolds(f.Type, colFieldTypmod(f), vals[i], f.Name, iz)
+			if err != nil || !holds {
+				return holds, err
+			}
+		}
+		return true, nil
+	case ct.RangeElem != nil || ct.Enum != nil:
+		return true, nil
+	}
+	// A scalar (a fixed-width decimal slot always reads at the column's scale, so its only violation
+	// is a magnitude of 10^p or more — format.md v51).
+	if tm == (typmod{}) {
+		return true, nil
+	}
+	stored, err := storeValue(v, ct.Scalar, tm, false, name, iz)
+	if err != nil {
+		var ee *EngineError
+		if !errors.As(err, &ee) {
+			return false, err
+		}
+		return false, nil
+	}
+	return bytes.Equal(encodeValue(ct, v), encodeValue(ct, stored)), nil
 }
 
 // resolveCheck resolves a CHECK constraint as the write path does (resolveChecks), or names the skip

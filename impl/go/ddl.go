@@ -822,19 +822,22 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		} else if base, ok := strings.CutSuffix(def.TypeName, "[]"); ok {
 			// An array column (spec/design/array.md §3). The element type is a scalar or a
 			// previously-defined composite (array-of-composite, §12 AC1 — element_type_code 14 +
-			// name); a nested-array element and an array typmod (numeric(p,s)[]) stay deferred (0A000).
-			if def.TypeMod != nil {
-				return outcome{}, newError(FeatureNotSupported,
-					"a type modifier on an array type is not supported yet")
-			}
+			// name); a nested-array element stays deferred (0A000). The declaration's typmod is the
+			// element's (numeric(p,s)[], array.md §13).
+			var elem dataType
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
-				colType = arrayT(scalarT(elemScalar))
+				elem = scalarT(elemScalar)
 			} else if ut, ok := db.readSnap().userType(base); ok {
 				// A composite or enum element (composite.md §12, enum.md §1).
-				colType = arrayT(ut)
+				elem = ut
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 			}
+			tm, err := arrayElementTypmod(elem, def.TypeMod)
+			if err != nil {
+				return outcome{}, err
+			}
+			colType, decimal, varcharLen, temporal = arrayT(elem), tm.Decimal, tm.VarcharLen, tm.Temporal
 			isArray = true
 		} else if rdesc, ok := rangeByName(def.TypeName); ok {
 			// A range column (spec/design/ranges.md §3): structural like array, the element carried
@@ -3602,16 +3605,20 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		}
 		ty = scalarT(serialKind)
 	} else if base, ok := strings.CutSuffix(def.TypeName, "[]"); ok {
-		if def.TypeMod != nil {
-			return catColumn{}, newError(FeatureNotSupported, "a type modifier on an array type is not supported yet")
-		}
+		var elem dataType
 		if s, ok := scalarTypeFromName(base); ok {
-			ty = arrayT(scalarT(s))
+			elem = scalarT(s)
 		} else if ut, ok := db.readSnap().userType(base); ok {
-			ty = arrayT(ut)
+			elem = ut
 		} else {
 			return catColumn{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 		}
+		// The declaration's typmod is the element's (array.md §13).
+		tm, err := arrayElementTypmod(elem, def.TypeMod)
+		if err != nil {
+			return catColumn{}, err
+		}
+		ty, decimal, varcharLen, temporal = arrayT(elem), tm.Decimal, tm.VarcharLen, tm.Temporal
 	} else if r, ok := rangeByName(def.TypeName); ok {
 		if def.TypeMod != nil {
 			return catColumn{}, newError(FeatureNotSupported, "a type modifier on a range type is not supported")
@@ -4969,19 +4976,21 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 		if base, ok := strings.CutSuffix(f.TypeName, "[]"); ok {
 			// An array-typed field (spec/design/array.md §12 — the mirror of an array-of-composite
 			// element). The element is a scalar or a previously-defined composite (element_type_code
-			// 14 + name on disk); a nested-array element and an array typmod stay deferred (0A000),
-			// exactly as for an array column.
-			if f.TypeMod != nil {
-				return outcome{}, newError(FeatureNotSupported,
-					"a type modifier on an array type is not supported yet")
-			}
+			// 14 + name on disk); a nested-array element stays deferred (0A000), exactly as for an
+			// array column. The declaration's typmod is the element's (array.md §13).
+			var elem dataType
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
-				fty = arrayT(scalarT(elemScalar))
+				elem = scalarT(elemScalar)
 			} else if ut, ok := db.readSnap().userType(base); ok {
-				fty = arrayT(ut)
+				elem = ut
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base)
 			}
+			tm, err := arrayElementTypmod(elem, f.TypeMod)
+			if err != nil {
+				return outcome{}, err
+			}
+			fty, fdecimal, fvarchar, ftemporal = arrayT(elem), tm.Decimal, tm.VarcharLen, tm.Temporal
 		} else if _, ok := scalarTypeFromName(f.TypeName); ok {
 			s, tm, err := resolveTypeAndTypmod(f.TypeName, f.TypeMod)
 			if err != nil {

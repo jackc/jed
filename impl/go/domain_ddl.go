@@ -29,17 +29,22 @@ func (db *engine) resolvePlainType(name string, tm *typeMod, pos srcPos) (dataTy
 		return newError(UndefinedObject, fmt.Sprintf("type %q does not exist", name)).withPosition(int32(pos))
 	}
 	if base, ok := strings.CutSuffix(name, "[]"); ok {
-		if tm != nil {
-			return dataType{}, typmod{}, newError(FeatureNotSupported, "a type modifier on an array type is not supported yet")
-		}
+		var elem dataType
 		if s, ok := scalarTypeFromName(base); ok {
-			return arrayT(scalarT(s)), typmod{}, nil
+			elem = scalarT(s)
+		} else {
+			ut, ok := db.readSnap().userType(base)
+			if !ok {
+				return dataType{}, typmod{}, missing()
+			}
+			elem = ut
 		}
-		ut, ok := db.readSnap().userType(base)
-		if !ok {
-			return dataType{}, typmod{}, missing()
+		// The declaration's typmod is the element's (array.md §13).
+		etm, err := arrayElementTypmod(elem, tm)
+		if err != nil {
+			return dataType{}, typmod{}, err
 		}
-		return arrayT(ut), typmod{}, nil
+		return arrayT(elem), etm, nil
 	}
 	if r, ok := rangeByName(name); ok {
 		if tm != nil {

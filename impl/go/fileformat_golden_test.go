@@ -1142,6 +1142,28 @@ func domainTableDB(t *testing.T) *Session {
 	return db
 }
 
+// arrayTypmodTableDB exercises array element typmods (format v59, spec/design/array.md §13): every
+// element descriptor carries its scalar's typmod slot — on array columns, a composite's array field,
+// and a domain's array base; a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
+func arrayTypmodTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE c AS (xs decimal(4,1)[])")
+	run(t, db, "CREATE DOMAIN dn AS decimal(3,1)")
+	run(t, db, "CREATE DOMAIN da AS varchar(2)[]")
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, n decimal(5,2)[], v varchar(3)[])")
+	run(t, db, "CREATE TABLE z (id i32 PRIMARY KEY, p decimal[], s text[])")
+	run(t, db, "CREATE TABLE u (id i32 PRIMARY KEY, ts timestamp(2)[], tz timestamptz(0)[], "+
+		"iv interval day to second(1)[])")
+	run(t, db, "CREATE TABLE w (id i32 PRIMARY KEY, x c, a dn[], b da)")
+	run(t, db, `INSERT INTO t VALUES (1, '{{1.25,NULL},{3,4.5}}', '{ab,"xyz  "}'), (2, NULL, NULL)`)
+	run(t, db, "INSERT INTO z VALUES (1, '{1.5}', '{a}'), (2, NULL, NULL)")
+	run(t, db, `INSERT INTO u VALUES (1, '{"2024-01-01 12:00:00.125"}', `+
+		`'{"2024-01-01 12:00:00.5+00"}', '{"1 day 02:03:04.56"}'), (2, NULL, NULL, NULL)`)
+	run(t, db, `INSERT INTO w VALUES (1, ROW('{1.25,NULL}'), '{1.25}', '{"ab  ",cd}'), `+
+		`(2, NULL, NULL, NULL)`)
+	return db
+}
+
 // enumTableDB exercises enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[]
 // column, a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is
 // added BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
@@ -1408,6 +1430,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"composite_key_table.jed", compositeKeyTableDB},
 		{"enum_table.jed", enumTableDB},
 		{"domain_table.jed", domainTableDB},
+		{"array_typmod_table.jed", arrayTypmodTableDB},
 		{"nested_composite_table.jed", nestedCompositeTableDB},
 		{"array_table.jed", arrayTableDB},
 		{"range_table.jed", rangeTableDB},
@@ -2210,5 +2233,58 @@ func TestEnumValueWithUnknownSortKeyIsRejected(t *testing.T) {
 	}
 	if code := paramErrCode(t, loaded, "SELECT m, ms, note, d FROM t"); code != "XX001" {
 		t.Fatalf("stored enum value naming no label: want XX001, got %s", code)
+	}
+}
+
+// patchedArrayTypmodImage is array_typmod_table.jed with the bytes at pattern (a unique run inside a
+// catalog entry) replaced by replacement and the page checksum refreshed.
+func patchedArrayTypmodImage(t *testing.T, pattern, replacement []byte) []byte {
+	t.Helper()
+	if len(pattern) != len(replacement) {
+		t.Fatal("a patch keeps the length")
+	}
+	image := fixture(t, "array_typmod_table.jed")
+	at := bytes.Index(image, pattern)
+	if at < 0 {
+		t.Fatal("locate the element descriptor")
+	}
+	copy(image[at:], replacement)
+	refreshGoldenPageCRC(image, at)
+	return image
+}
+
+// An array element descriptor whose typmod is out of range is XX001 at load (format.md v59): a
+// decimal precision above 1000 or a scale above the precision, a timestamp precision above 6, an
+// unknown interval qualifier, a precision on a qualifier without SECOND — on a column, and on a
+// composite's array field.
+func TestArrayElementTypmodCorruptionIsRejected(t *testing.T) {
+	// Column `n decimal(5,2)[]`: name, code 15, flags, element code 6, precision, scale.
+	n := []byte("\x00\x01n\x0f\x00\x06\x00\x05\x00\x02")
+	cases := []struct {
+		pattern, replacement []byte
+		what                 string
+	}{
+		{n, []byte("\x00\x01n\x0f\x00\x06\x03\xe9\x00\x02"), "a decimal element precision above 1000"},
+		{n, []byte("\x00\x01n\x0f\x00\x06\x00\x05\x00\x06"), "a decimal element scale above its precision"},
+		// Column `ts timestamp(2)[]`: element code 9, precision.
+		{[]byte("\x00\x02ts\x0f\x00\x09\x02"), []byte("\x00\x02ts\x0f\x00\x09\x07"), "a timestamp element precision above 6"},
+		// Column `iv interval day to second(1)[]`: element code 11, qualifier 10, precision.
+		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x0e\x01"), "an unknown interval element qualifier"},
+		{[]byte("\x00\x02iv\x0f\x00\x0b\x0a\x01"), []byte("\x00\x02iv\x0f\x00\x0b\x01\x01"), "an interval element precision without SECOND"},
+		// Composite field `xs decimal(4,1)[]`: code 15, element code 6, precision, scale, flags.
+		{[]byte("\x00\x02xs\x0f\x06\x00\x04\x00\x01\x00"), []byte("\x00\x02xs\x0f\x06\x00\x04\x00\x05\x00"), "a composite array field's element scale above its precision"},
+	}
+	for _, c := range cases {
+		_, err := loadEngine(patchedArrayTypmodImage(t, c.pattern, c.replacement), goldenEnv())
+		if err == nil {
+			t.Fatalf("%s must be rejected", c.what)
+		}
+		if ee, ok := err.(*EngineError); !ok || ee.Code() != "XX001" {
+			t.Fatalf("%s: want XX001, got %v", c.what, err)
+		}
+	}
+	// The unpatched fixture loads, so each rejection is the patch's doing.
+	if _, err := loadEngine(patchedArrayTypmodImage(t, n, n), goldenEnv()); err != nil {
+		t.Fatalf("the unpatched fixture must load: %v", err)
 	}
 }

@@ -1078,6 +1078,20 @@ func resolveTypeAndTypmod(name string, tm *typeMod) (scalarType, typmod, error) 
 		"a type modifier is not supported for type "+ty.CanonicalName())
 }
 
+// arrayElementTypmod is the element typmod of an array declaration elem[] written with tm
+// (spec/design/array.md §13): a scalar element's typmod, validated exactly as the scalar's (22023;
+// 0A000 on a scalar that takes none); a typmod on a composite or enum element is 0A000.
+func arrayElementTypmod(elem dataType, tm *typeMod) (typmod, error) {
+	if tm == nil {
+		return typmod{}, nil
+	}
+	if s, ok := elem.AsScalar(); ok {
+		_, etm, err := resolveTypeAndTypmod(s.CanonicalName(), tm)
+		return etm, err
+	}
+	return typmod{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+elem.CanonicalName())
+}
+
 // typeModPrecision is a type modifier's precision, 0 when it has none (an interval qualifier).
 func typeModPrecision(tm *typeMod) uint64 {
 	if tm.Precision == nil {
@@ -1636,90 +1650,13 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return NullValue(), nil
 		}
-		if e.castElem == nil {
-			// array → text: render via array_out (PG-byte-exact §7). A timestamptz at any depth
-			// renders in the SESSION zone, one timezone unit per finite instant, charged before
-			// rendering like the scalar text cast (timezones.md §9.5). A growth kernel: element
-			// quoting can expand strings (cost.md §8.1).
-			a := v.arrayVal()
-			var zoned int64
-			for _, el := range a.Elements {
-				zoned += el.zoneRenderCount()
-			}
-			if zoned > 0 {
-				m.Charge(costs.Timezone * zoned)
-				if err := m.Guard(); err != nil {
-					return Value{}, err
-				}
-			}
-			zone := env.exec.session.timeZone
-			text, err := arrayOutZoned(a, &zone)
-			if err != nil {
-				return Value{}, err
-			}
-			return growthResult(m, []*rExpr{e.operand}, TextValue(text))
+		out, err := e.evalArrayCastValue(v, env, m)
+		if err != nil {
+			return Value{}, err
 		}
-		if v.kind == ValText {
-			// runtime text → T[]: coerce the per-row string via array_in against the target element
-			// ColType (22P02 malformed / 2202E inverted bound — the same as the '{…}'::T[] literal).
-			return coerceStringToArray(v.str(), *e.castElem, env.exec.inputZone())
-		}
-		if e.castElem.Enum != nil {
-			// element-wise text[] → enum[]: each present element through enum_in
-			// (spec/design/enum.md §2).
-			src := v.arrayVal()
-			newElems := make([]Value, len(src.Elements))
-			for i, el := range src.Elements {
-				if el.kind != ValText {
-					newElems[i] = el
-					continue
-				}
-				l, err := e.castElem.Enum.parse(el.str())
-				if err != nil {
-					return Value{}, err
-				}
-				newElems[i] = enumValue(l)
-			}
-			return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: newElems}), nil
-		}
-		// element-wise array → other-element-array: every non-null element through the scalar element
-		// cast to the target element (22003 per element on overflow); the shape (dims/lbounds) is
-		// preserved and a NULL element stays NULL. The target element is always a scalar (a same-
-		// element array is the identity, returned with no reArrayCast node at resolve).
-		scalar := e.castElem.Scalar
-		src := v.arrayVal()
-		newElems := make([]Value, len(src.Elements))
-		// bytea → text renders hex, so a bytea[] → text[] cast is a growth kernel (cost.md §8.1),
-		// charged for the whole result array.
-		grows := false
-		for i, el := range src.Elements {
-			if el.kind == ValNull {
-				newElems[i] = NullValue()
-				continue
-			}
-			// The element cast runs the SAME scalar conversion the scalar cast does (an array type
-			// takes no typmod, so a decimal target is the unconstrained form — typmod nil). The
-			// resolver gate (scalarPairCastable) guarantees the (element, target) pair is admitted.
-			if scalar.IsText() {
-				grows = grows || el.kind == ValBytea
-				s, err := scalarToText(el, env, m)
-				if err != nil {
-					return Value{}, err
-				}
-				newElems[i] = TextValue(s)
-				continue
-			}
-			ce, err := evalCast(el, scalar, nil, nil)
-			if err != nil {
-				return Value{}, err
-			}
-			newElems[i] = ce
-		}
-		out := arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: newElems})
-		if grows {
-			return growthResult(m, []*rExpr{e.operand}, out)
-		}
-		return out, nil
+		// A typmod'd target (`…::numeric(5,2)[]`) coerces each converted element under the
+		// explicit-cast rule (spec/design/array.md §13).
+		return castArrayTypmod(out, e.arrayCastTypmod())
 	case reNeg:
 		m.Charge(operatorCost("neg"))
 		v, err := e.operand.eval(row, env, m)
@@ -5484,4 +5421,136 @@ func evalOrChain(e *rExpr, row storedRow, env *evalEnv, m *costMeter) (Value, er
 		acc = boolOr(acc, b)
 	}
 	return acc, nil
+}
+
+// evalArrayCastValue converts a non-NULL operand value of a reArrayCast to the target before its
+// element typmod applies (spec/design/array.md §7/§13).
+func (e *rExpr) evalArrayCastValue(v Value, env *evalEnv, m *costMeter) (Value, error) {
+	if e.castElem == nil {
+		// array → text: render via array_out (PG-byte-exact §7). A timestamptz at any depth
+		// renders in the SESSION zone, one timezone unit per finite instant, charged before
+		// rendering like the scalar text cast (timezones.md §9.5). A growth kernel: element
+		// quoting can expand strings (cost.md §8.1).
+		a := v.arrayVal()
+		var zoned int64
+		for _, el := range a.Elements {
+			zoned += el.zoneRenderCount()
+		}
+		if zoned > 0 {
+			m.Charge(costs.Timezone * zoned)
+			if err := m.Guard(); err != nil {
+				return Value{}, err
+			}
+		}
+		zone := env.exec.session.timeZone
+		text, err := arrayOutZoned(a, &zone)
+		if err != nil {
+			return Value{}, err
+		}
+		return growthResult(m, []*rExpr{e.operand}, TextValue(text))
+	}
+	if v.kind == ValText {
+		// runtime text → T[]: coerce the per-row string via array_in against the target element
+		// ColType (22P02 malformed / 2202E inverted bound — the same as the '{…}'::T[] literal).
+		return coerceStringToArray(v.str(), *e.castElem, env.exec.inputZone())
+	}
+	// The identity cast to a typmod'd target: the elements already have the target element type,
+	// so only the typmod applies (in the caller).
+	if e.arrayCastTypmod() != (typmod{}) && arrayHasScalarElems(v.arrayVal(), e.castElem) {
+		return v, nil
+	}
+	if e.castElem.Enum != nil {
+		// element-wise text[] → enum[]: each present element through enum_in
+		// (spec/design/enum.md §2).
+		src := v.arrayVal()
+		newElems := make([]Value, len(src.Elements))
+		for i, el := range src.Elements {
+			if el.kind != ValText {
+				newElems[i] = el
+				continue
+			}
+			l, err := e.castElem.Enum.parse(el.str())
+			if err != nil {
+				return Value{}, err
+			}
+			newElems[i] = enumValue(l)
+		}
+		return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: newElems}), nil
+	}
+	// element-wise array → other-element-array: every non-null element through the scalar element
+	// cast to the target element (22003 per element on overflow); the shape (dims/lbounds) is
+	// preserved and a NULL element stays NULL. The target element is always a scalar (a same-
+	// element array is the identity — no reArrayCast node at resolve, or the typmod-only arm above).
+	scalar := e.castElem.Scalar
+	src := v.arrayVal()
+	newElems := make([]Value, len(src.Elements))
+	// bytea → text renders hex, so a bytea[] → text[] cast is a growth kernel (cost.md §8.1),
+	// charged for the whole result array.
+	grows := false
+	for i, el := range src.Elements {
+		if el.kind == ValNull {
+			newElems[i] = NullValue()
+			continue
+		}
+		// The element cast runs the SAME scalar conversion the scalar cast does, to the
+		// unconstrained target (the caller applies the element typmod afterwards). The resolver
+		// gate (scalarPairCastable) guarantees the (element, target) pair is admitted.
+		if scalar.IsText() {
+			grows = grows || el.kind == ValBytea
+			s, err := scalarToText(el, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			newElems[i] = TextValue(s)
+			continue
+		}
+		ce, err := evalCast(el, scalar, nil, nil)
+		if err != nil {
+			return Value{}, err
+		}
+		newElems[i] = ce
+	}
+	out := arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: newElems})
+	if grows {
+		return growthResult(m, []*rExpr{e.operand}, out)
+	}
+	return out, nil
+}
+
+// arrayCastTypmod is a reArrayCast's target element typmod (none for an unconstrained target and
+// for array → text).
+func (e *rExpr) arrayCastTypmod() typmod {
+	return typmod{Decimal: e.typmod, VarcharLen: e.varchar, Temporal: e.temporal}
+}
+
+// arrayHasScalarElems reports whether every present element of a already holds the scalar target
+// element type of an array cast — the identity cast to a typmod'd target (decimal[] →
+// decimal(5,2)[], array.md §13), whose elements need only the typmod. Only the typmod-bearing
+// element types qualify.
+func arrayHasScalarElems(a *ArrayVal, to *colType) bool {
+	if to == nil || to.Composite || to.Elem != nil || to.RangeElem != nil || to.Enum != nil {
+		return false
+	}
+	sc := to.Scalar
+	for _, el := range a.Elements {
+		var ok bool
+		switch el.kind {
+		case ValNull:
+			ok = true
+		case ValDecimal:
+			ok = sc.IsDecimal()
+		case ValText:
+			ok = sc.IsText()
+		case ValTimestamp:
+			ok = sc.IsTimestamp()
+		case ValTimestamptz:
+			ok = sc.IsTimestamptz()
+		case ValInterval:
+			ok = sc.IsInterval()
+		}
+		if !ok {
+			return false
+		}
+	}
+	return true
 }

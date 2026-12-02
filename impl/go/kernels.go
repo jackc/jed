@@ -1550,10 +1550,14 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 		case f.Type.Array != nil:
 			// An array-typed field (spec/design/array.md §12): the token is an array text literal,
 			// coerced through array_in against the element type — the same path a bare `'{…}'::T[]`
-			// cast uses, one level down. Folds to a constant array.
+			// cast uses, one level down, with the field's element typmod applied as a scalar field's
+			// is (array.md §13). Folds to a constant array.
 			elemCol := resolveColType(*f.Type.Array, snap.types, snap.enums)
 			val, err := coerceStringToArray(*tokens[i], elemCol, iz)
 			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			if val, err = castArrayTypmod(val, fieldTypmod(&f)); err != nil {
 				return nil, resolvedType{}, err
 			}
 			nodes[i] = valueToRExpr(val)

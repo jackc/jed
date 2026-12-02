@@ -4577,7 +4577,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			}
 			ct := resolveColType(col.Type, s.catalog.readSnap().types, s.catalog.readSnap().enums)
 			plans = append(plans, assignPlan{
-				idx: idx, name: col.Name, notNull: col.NotNull, source: src, colType: &ct, domain: dp,
+				idx: idx, name: col.Name, typmod: columnTypmod(&col), notNull: col.NotNull, source: src, colType: &ct, domain: dp,
 			})
 		}
 	}

@@ -367,13 +367,16 @@ func TestDropTypeBlockedByArrayColumnDependent(t *testing.T) {
 	}
 }
 
-// TestArrayFieldTypeModifierIs0A000 / unknown element 42704: the array field's element gates match
-// an array column's.
+// TestArrayFieldErrors: a type modifier on an array field whose element type takes none is 0A000
+// (spec/design/array.md §13 — `decimal(10,2)[]` is the element typmod), and an unknown element is
+// 42704; the array field's element gates match an array column's.
 func TestArrayFieldErrors(t *testing.T) {
 	t.Parallel()
 	db := mustSession(memDB(), SessionOptions{})
-	if got := errComposite(t, db, "CREATE TYPE t AS (xs decimal(10,2)[])"); got != "0A000" {
-		t.Errorf("array field typmod: got %q, want 0A000", got)
+	for _, sql := range []string{"CREATE TYPE t AS (xs i32(5)[])", "CREATE TYPE t AS (xs uuid(1)[])"} {
+		if got := errComposite(t, db, sql); got != "0A000" {
+			t.Errorf("%s: got %q, want 0A000", sql, got)
+		}
 	}
 	if got := errComposite(t, db, "CREATE TYPE t2 AS (xs nope[])"); got != "42704" {
 		t.Errorf("unknown array element: got %q, want 42704", got)

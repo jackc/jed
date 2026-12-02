@@ -1243,9 +1243,11 @@ func (db *engine) executeDropView(dv *dropView) (outcome, error) {
 
 // viewColumnTypeText is the type text of a view output column (introspection.md §5, views.md §1.2):
 // the result type with the typmod the column keeps applied at a scalar leaf (`varchar(3)`,
-// `decimal(5,2)`), and an untyped NULL as text. An array keeps no element typmod
-// (create-table-as.md §5).
+// `decimal(5,2)`, the element of `decimal(5,2)[]` — array.md §13), and an untyped NULL as text.
 func viewColumnTypeText(t resolvedType, tm typmod) string {
+	if t.kind == rtArray && t.elem != nil {
+		return viewColumnTypeText(*t.elem, tm) + "[]"
+	}
 	switch {
 	case t.kind == rtNull:
 		return "text"

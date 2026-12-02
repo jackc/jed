@@ -2963,26 +2963,43 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
 		// text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
 		if base, ok := strings.CutSuffix(e.Cast.TypeName, "[]"); ok {
-			if e.Cast.TypeMod != nil {
-				return nil, resolvedType{}, newError(FeatureNotSupported,
-					"a type modifier on an array type is not supported yet")
-			}
 			snap := s.catalog.readSnap()
 			var elemCol colType
 			var elemRT resolvedType
+			var elemTy dataType
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
 				elemCol = scalarColType(elemScalar)
 				elemRT = resolvedTypeOf(elemScalar)
-			} else if elemTy, ok := snap.userType(base); ok {
+				elemTy = scalarT(elemScalar)
+			} else if ut, ok := snap.userType(base); ok {
 				s.catalog.traceType(base)
-				elemCol = resolveColType(elemTy, snap.types, snap.enums)
-				elemRT = resolvedTypeOfCol(elemTy, snap)
+				elemCol = resolveColType(ut, snap.types, snap.enums)
+				elemRT = resolvedTypeOfCol(ut, snap)
+				elemTy = ut
 			} else {
 				return nil, resolvedType{}, newError(UndefinedObject, "type does not exist: "+base)
+			}
+			// The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to every
+			// element of the converted value under the explicit-cast rule.
+			etm, err := arrayElementTypmod(elemTy, e.Cast.TypeMod)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			hasTm := etm != (typmod{})
+			// arrayCast is the reArrayCast node to a T[] target carrying the element typmod.
+			arrayCast := func(operand *rExpr) *rExpr {
+				ec := elemCol
+				return &rExpr{
+					kind: reArrayCast, operand: operand, castElem: &ec,
+					typmod: etm.Decimal, varchar: etm.VarcharLen, temporal: etm.Temporal,
+				}
 			}
 			if in := e.Cast.Inner; in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText {
 				iz := s.catalog.inputZone()
 				val, err := coerceStringToArray(in.Literal.Str, elemCol, iz)
+				if err == nil {
+					val, err = castArrayTypmod(val, etm)
+				}
 				if err != nil {
 					return nil, resolvedType{}, positionError(err, in.Pos)
 				}
@@ -2992,10 +3009,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if in := e.Cast.Inner; in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull {
 				return &rExpr{kind: reConstNull}, resolvedType{kind: rtArray, elem: &elemRT}, nil
 			}
-			// A bind parameter cast to an array type takes that type (api.md §5).
+			// A bind parameter cast to an array type takes that type (api.md §5), and a typmod'd
+			// target coerces its elements.
 			if e.Cast.Inner.Kind == exprParam {
 				ct := colType{Elem: &elemCol}
-				return resolveParamNode(s, e.Cast.Inner, &ct, resolvedType{kind: rtArray, elem: &elemRT}, params)
+				node, rt, err := resolveParamNode(s, e.Cast.Inner, &ct, resolvedType{kind: rtArray, elem: &elemRT}, params)
+				if err != nil || !hasTm {
+					return node, rt, err
+				}
+				return arrayCast(node), rt, nil
 			}
 			// A runtime (non-literal) operand: the two follow-on array-producing casts (array.md §7).
 			// A text expression coerces per row via array_in (runtime text→T[]); an array of the SAME
@@ -3011,11 +3033,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			case rtNull:
 				return rinner, resultRT, nil
 			case rtText:
-				ec := elemCol
-				return &rExpr{kind: reArrayCast, operand: rinner, castElem: &ec}, resultRT, nil
+				return arrayCast(rinner), resultRT, nil
 			case rtArray:
+				// The identity cast — same element type — is no node, unless the target has a typmod
+				// to apply to each element.
 				if resolvedTypeEqual(*ity.elem, elemRT) {
-					return rinner, resultRT, nil // identity cast — same element type
+					if !hasTm {
+						return rinner, resultRT, nil
+					}
+					return arrayCast(rinner), resultRT, nil
 				}
 				// Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label
 				// per element) — the enum casts one level down (enum.md §2); stable. Any other pair
@@ -3028,16 +3054,14 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 						return nil, resolvedType{}, enumCastError(ity, base+"[]")
 					}
 					params.nonimmutable = true
-					ec := elemCol
-					return &rExpr{kind: reArrayCast, operand: rinner, castElem: &ec}, resultRT, nil
+					return arrayCast(rinner), resultRT, nil
 				}
 				srcS, srcScalar := resolvedToScalar(*ity.elem)
 				tgtScalar := !elemCol.Composite && elemCol.Elem == nil && elemCol.RangeElem == nil
 				if srcScalar && tgtScalar && scalarPairCastable(srcS, elemCol.Scalar) {
 					// timestamptz elements render in the session zone (STABLE).
 					params.nonimmutable = params.nonimmutable || (srcS == scalarTimestamptz && elemCol.Scalar.IsText())
-					ec := elemCol
-					return &rExpr{kind: reArrayCast, operand: rinner, castElem: &ec}, resultRT, nil
+					return arrayCast(rinner), resultRT, nil
 				}
 				// A composite element on either side is the deferred composite cast surface (0A000).
 				if !srcScalar || elemCol.Composite {
@@ -4172,8 +4196,8 @@ func combineDerivList(s *scope, args []exprNode) (deriv, error) {
 // (spec/design/create-table-as.md §2): the numeric(p,s) precision and scale, the varchar(n) length,
 // or the timestamp precision / interval qualifier and precision, that a `CREATE TABLE … AS` column
 // keeps. All nil is no typmod. Only a decimal, text, timestamp, timestamptz, or interval scalar
-// carries one; an array's element typmod is not tracked (an array column cannot declare one —
-// array.md §12). The zero value is no typmod.
+// carries one, or an array of one, whose typmod is its element's (array.md §13). The zero value is
+// no typmod.
 type typmod struct {
 	Decimal    *decimalTypmod
 	VarcharLen *uint32
@@ -4226,8 +4250,9 @@ func commonTypmod(inputs []typmod) typmod {
 }
 
 // deriveTypmod is the typmod an expression keeps (spec/design/create-table-as.md §2, PostgreSQL's
-// exprTypmod): a column reference keeps its column's, a cast to numeric(p,s) / varchar(n) has the
-// cast's, a COLLATE keeps its operand's, CASE (with an ELSE), COALESCE, GREATEST, and LEAST keep their
+// exprTypmod): a column reference keeps its column's, a cast to numeric(p,s) / varchar(n) (or an
+// array of one) has the cast's, an array subscript or slice keeps its base's, ARRAY[…] its
+// elements' common typmod, a COLLATE keeps its operand's, CASE (with an ELSE), COALESCE, GREATEST, and LEAST keep their
 // inputs' common typmod, a scalar subquery keeps its output column's, and a composite field selection
 // keeps the field's. Every other expression — an operator, a function, an aggregate, a literal, a
 // parameter, a cast without a typmod — has none.
@@ -4246,13 +4271,22 @@ func deriveTypmod(s *scope, e exprNode) typmod {
 	case exprCollate:
 		return deriveTypmod(s, e.Collate.Inner)
 	case exprCast:
-		if e.Cast.TypeMod == nil || strings.HasSuffix(e.Cast.TypeName, "[]") {
+		// A cast to T(m) or T(m)[] has m (for an array, its element typmod — array.md §13).
+		if e.Cast.TypeMod == nil {
 			return typmod{}
 		}
-		if _, tm, err := resolveTypeAndTypmod(e.Cast.TypeName, e.Cast.TypeMod); err == nil {
+		base := strings.TrimSuffix(e.Cast.TypeName, "[]")
+		if _, tm, err := resolveTypeAndTypmod(base, e.Cast.TypeMod); err == nil {
 			return tm
 		}
 		return typmod{}
+	case exprSubscript:
+		// An element or slice of an array keeps the array's element typmod (PostgreSQL's
+		// exprTypmod — array.md §13).
+		return deriveTypmod(s, *e.Base)
+	case exprArray:
+		// ARRAY[…] keeps the typmod every element has (array.md §13).
+		return commonTypmodList(s, e.RowItems)
 	case exprCase:
 		// CASE without an ELSE can yield a NULL of no typmod (PostgreSQL returns none).
 		if e.Case.Els == nil {

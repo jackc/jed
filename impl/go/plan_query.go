@@ -1686,6 +1686,9 @@ func checkRecursiveColumnTypes(anchorAST queryExpr, anchor, recursive *queryPlan
 // typmodTypeName is a resolved type's name with its typmod applied (decimal(10,2), varchar(5)), as a
 // column of it would be declared.
 func typmodTypeName(ty resolvedType, tm typmod) string {
+	if ty.kind == rtArray && ty.elem != nil {
+		return typmodTypeName(*ty.elem, tm) + "[]"
+	}
 	switch {
 	case ty.kind == rtDecimal && tm.Decimal != nil:
 		return fmt.Sprintf("decimal(%d,%d)", tm.Decimal.Precision, tm.Decimal.Scale)

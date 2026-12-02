@@ -34,8 +34,9 @@ func isBuiltinTypeName(name string) bool {
 }
 
 // eraseDecl erases a declared type name naming a domain or an array of one (domain.md §2). nil when
-// the name is no domain. A modifier on a domain is 42601; d[] of a domain whose base is an array or
-// carries a modifier is 0A000.
+// the name is no domain. A modifier on a domain is 42601; d[] of a domain whose base is an array is
+// 0A000, and of one whose base carries a modifier takes it as the array's element typmod (array.md
+// §13).
 func (s *snapshot) eraseDecl(typeName string, tm *typeMod) (*erasedDecl, error) {
 	base, element := typeName, false
 	if b, ok := cutArraySuffix(typeName); ok {
@@ -50,15 +51,15 @@ func (s *snapshot) eraseDecl(typeName string, tm *typeMod) (*erasedDecl, error) 
 	}
 	if element {
 		if tm != nil {
-			return nil, newError(FeatureNotSupported, "a type modifier on an array type is not supported yet")
+			return nil, newError(SyntaxError, fmt.Sprintf("type modifier is not allowed for type %q", d.Name))
 		}
-		if d.Type.IsArray() || d.Decimal != nil || d.VarcharLen != nil || d.Temporal != nil {
+		if d.Type.IsArray() {
 			return nil, newError(FeatureNotSupported, fmt.Sprintf(
-				"an array of domain %s is not supported (its base is an array or has a type modifier)", d.Name))
+				"an array of domain %s is not supported (its base is an array)", d.Name))
 		}
-		name, _ := typeTarget(d.Type, nil, nil, nil)
+		name, etm := typeTarget(d.Type, d.Decimal, d.VarcharLen, d.Temporal)
 		return &erasedDecl{
-			TypeName: name + "[]", Domain: domainUse{Name: d.Name, Element: true},
+			TypeName: name + "[]", TypeMod: etm, Domain: domainUse{Name: d.Name, Element: true},
 			Collation: d.Collation, HasColl: d.HasColl,
 		}, nil
 	}

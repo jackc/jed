@@ -320,7 +320,7 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 // (spec/design/composite.md §4): a scalar dispatches to storeValue; a composite to storeComposite.
 func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string, iz *inputZone) (Value, error) {
 	if ty.Elem != nil {
-		return storeArray(v, *ty.Elem, notNull, colName, iz)
+		return storeArray(v, *ty.Elem, tm, notNull, colName, iz)
 	}
 	if ty.RangeElem != nil {
 		return storeRange(v, *ty.RangeElem, notNull, colName, iz)
@@ -413,9 +413,10 @@ func storeRange(v Value, elem colType, notNull bool, colName string, iz *inputZo
 }
 
 // storeArray coerces a value into an ARRAY column (spec/design/array.md §4): NULL honours NOT NULL
-// (23502); a ValArray coerces each element to the declared element type via coerceForStore (a NULL
-// element is allowed — array elements are nullable). Any other value is a 42804.
-func storeArray(v Value, elem colType, notNull bool, colName string, iz *inputZone) (Value, error) {
+// (23502); a ValArray coerces each element to the declared element type and the array's element
+// typmod tm (array.md §13 — the assignment rule) via coerceForStore (a NULL element is allowed —
+// array elements are nullable). Any other value is a 42804.
+func storeArray(v Value, elem colType, tm typmod, notNull bool, colName string, iz *inputZone) (Value, error) {
 	switch v.kind {
 	case ValNull:
 		if notNull {
@@ -426,9 +427,8 @@ func storeArray(v Value, elem colType, notNull bool, colName string, iz *inputZo
 		a := v.arrayVal()
 		out := make([]Value, len(a.Elements))
 		for i, el := range a.Elements {
-			// Elements are nullable; the element typmod is unconstrained this slice (numeric(p,s)[]
-			// and varchar(n)[] are deferred — §12, types.md §15).
-			cv, err := coerceForStore(el, elem, typmod{}, false, colName, iz)
+			// Elements are nullable (notNull = false) and take the array's element typmod.
+			cv, err := coerceForStore(el, elem, tm, false, colName, iz)
 			if err != nil {
 				return Value{}, err
 			}
@@ -481,6 +481,49 @@ func coerceDecimal(d Decimal, typmod *decimalTypmod) (Decimal, error) {
 		return d.coerceToTypmod(uint32(typmod.Precision), uint32(typmod.Scale))
 	}
 	return d.checkCap()
+}
+
+// castArrayTypmod applies an array's element typmod to every non-NULL element under the
+// EXPLICIT-CAST rule (spec/design/array.md §13): a decimal rounds to numeric(p,s) (22003 past p), a
+// text cuts to varchar(n) code points (never 22001), a timestamp rounds and an interval is cut and
+// rounded. The shape and NULL elements are kept; a non-array value (NULL) passes through.
+func castArrayTypmod(v Value, tm typmod) (Value, error) {
+	if tm == (typmod{}) || v.kind != ValArray {
+		return v, nil
+	}
+	a := v.arrayVal()
+	out := make([]Value, len(a.Elements))
+	for i, el := range a.Elements {
+		switch {
+		case el.kind == ValDecimal && tm.Decimal != nil:
+			d, err := coerceDecimal(*el.decimal(), tm.Decimal)
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = DecimalValue(d)
+		case el.kind == ValText && tm.VarcharLen != nil:
+			out[i] = TextValue(truncateToChars(el.str(), int(*tm.VarcharLen)))
+		case el.kind == ValTimestamp || el.kind == ValTimestamptz:
+			m, err := adjustTimestampTypmod(el.num, tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			if el.kind == ValTimestamp {
+				out[i] = TimestampValue(m)
+			} else {
+				out[i] = TimestamptzValue(m)
+			}
+		case el.kind == ValInterval:
+			iv, err := adjustIntervalTypmod(el.interval(), tm.Temporal)
+			if err != nil {
+				return Value{}, err
+			}
+			out[i] = IntervalValue(iv)
+		default:
+			out[i] = el
+		}
+	}
+	return arrayValueOf(&ArrayVal{Dims: a.Dims, Lbounds: a.Lbounds, Elements: out}), nil
 }
 
 // truncateToChars truncates a text value to at most n code points (the explicit varchar(n) cast
@@ -801,7 +844,11 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:
+			// An array field takes its element typmod under the explicit-cast rule (array.md §13).
 			v, err = coerceStringToArray(*tokens[i], *f.Type.Elem, iz)
+			if err == nil {
+				v, err = castArrayTypmod(v, colFieldTypmod(&f))
+			}
 		case f.Type.RangeElem != nil:
 			// A range-typed field: the token is a range text literal (range_in).
 			desc, ok := rangeForElement(f.Type.RangeElem.Scalar)

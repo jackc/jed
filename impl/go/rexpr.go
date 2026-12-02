@@ -1208,9 +1208,9 @@ type rExpr struct {
 	cFloat   float64         // reConstFloat32 / reConstFloat64 (a f32 const is held as the f64 of its value)
 	op       binaryOp        // reArith, reCompare
 	result   scalarType      // reCast target; reNeg / reArith result type
-	typmod   *decimalTypmod  // reCast: a decimal target's numeric(p,s) typmod
-	varchar  *uint32         // reCast: a varchar(n) text target's max length — truncate (types.md §15)
-	temporal *temporalTypmod // reCast: a timestamp(p) / timestamptz(p) / qualified-interval target's typmod (timestamp.md §8, interval.md §6.1)
+	typmod   *decimalTypmod  // reCast: a decimal target's numeric(p,s) typmod; reArrayCast: the target's element typmod (array.md §13)
+	varchar  *uint32         // reCast: a varchar(n) text target's max length — truncate (types.md §15); reArrayCast: the element's
+	temporal *temporalTypmod // reCast: a timestamp(p) / timestamptz(p) / qualified-interval target's typmod (timestamp.md §8, interval.md §6.1); reArrayCast: the element's
 	castElem *colType        // reArrayCast: the target element ColType (nil ⇒ array → text); reCompositeCast: the target composite ColType (nil ⇒ composite → text)
 	// trap is a reCast's trap classification (functions.md §15), recorded at resolve from the
 	// cast's source and target types (casts.toml); the zero value may trap. Read only by the

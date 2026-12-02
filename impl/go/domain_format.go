@@ -106,7 +106,7 @@ func domainEntryBody(d *domainType) []byte {
 		out = pushNamedType(out, 21, d.Type.Enum.Name)
 	case d.Type.Array != nil:
 		out = append(out, 15)
-		out = pushArrayElementType(out, *d.Type.Array)
+		out = pushArrayElementType(out, *d.Type.Array, typmod{Decimal: d.Decimal, VarcharLen: d.VarcharLen, Temporal: d.Temporal})
 	case d.Type.Range != nil:
 		out = append(out, 17)
 		out = pushRangeElementType(out, *d.Type.Range)
@@ -195,7 +195,7 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 		}
 		d.Type = enumT(n)
 	case 15:
-		elem, dn, err := readArrayElementDecl(buf, pos)
+		elem, dn, tm, err := readArrayElementDecl(buf, pos)
 		if err != nil {
 			return nil, err
 		}
@@ -203,6 +203,7 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 			d.Type, d.BaseDomain = scalarT(scalarInt32), &domainUse{Name: dn, Element: true}
 		} else {
 			d.Type = arrayT(elem)
+			d.Decimal, d.VarcharLen, d.Temporal = tm.Decimal, tm.VarcharLen, tm.Temporal
 		}
 	case 17:
 		elem, err := readRangeElementType(buf, pos)
@@ -302,8 +303,8 @@ func decodeDomainEntry(buf []byte, pos *int) (*domainType, error) {
 
 // resolveLoadedDomains erases every loaded domain's base (domain.md §7), following each chain of
 // domain bases to its innermost non-domain type, in dependency order. A dangling base name, a
-// cycle, an element use of a domain over an array or with a typmod, a collation on a
-// non-collatable base, or a name shared with an enum is XX001.
+// cycle, an element use of a domain over an array, a collation on a non-collatable base, or a name
+// shared with an enum is XX001.
 func resolveLoadedDomains(snap *snapshot, pending []*domainType) error {
 	raw := make(map[string]*domainType, len(pending))
 	for _, d := range pending {
@@ -337,13 +338,15 @@ func resolveLoadedDomains(snap *snapshot, pending []*domainType) error {
 			}
 			b := done[u.Name]
 			if u.Element {
-				if b.Type.IsArray() || b.Decimal != nil || b.VarcharLen != nil || b.Temporal != nil {
-					return domainCorrupt("an array of a domain over an array or a typmod")
+				// An array of a domain takes the base's typmod as its element typmod (v59).
+				if b.Type.IsArray() {
+					return domainCorrupt("an array of a domain over an array")
 				}
 				d.Type = arrayT(b.Type)
 			} else {
-				d.Type, d.Decimal, d.VarcharLen, d.Temporal = b.Type, b.Decimal, b.VarcharLen, b.Temporal
+				d.Type = b.Type
 			}
+			d.Decimal, d.VarcharLen, d.Temporal = b.Decimal, b.VarcharLen, b.Temporal
 		}
 		if d.HasColl && !d.Type.IsCollatable() {
 			return domainCorrupt("a collation on a domain whose base is not collatable")
@@ -363,17 +366,18 @@ func resolveLoadedDomains(snap *snapshot, pending []*domainType) error {
 }
 
 // eraseLoadedDecl erases a loaded declaration's domain use (domain.md §7): the placeholder type
-// becomes the domain's erased base and typmods.
+// becomes the domain's erased base and typmods. An element use of a domain over an array is XX001;
+// one over a typmod'd base takes the typmod as the array's element typmod (v59, array.md §13).
 func eraseLoadedDecl(snap *snapshot, du *domainUse) (dataType, *decimalTypmod, *uint32, *temporalTypmod, error) {
 	d := snap.domains[du.Name]
 	if d == nil {
 		return dataType{}, nil, nil, nil, domainCorrupt("type code 22 names no domain " + du.Name)
 	}
 	if du.Element {
-		if d.Type.IsArray() || d.Decimal != nil || d.VarcharLen != nil || d.Temporal != nil {
-			return dataType{}, nil, nil, nil, domainCorrupt("an array of a domain over an array or a typmod")
+		if d.Type.IsArray() {
+			return dataType{}, nil, nil, nil, domainCorrupt("an array of a domain over an array")
 		}
-		return arrayT(d.Type), nil, nil, nil, nil
+		return arrayT(d.Type), d.Decimal, d.VarcharLen, d.Temporal, nil
 	}
 	return d.Type, d.Decimal, d.VarcharLen, d.Temporal, nil
 }
