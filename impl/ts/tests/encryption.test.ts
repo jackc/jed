@@ -1036,6 +1036,10 @@ test("the page service answers a key-block read with the owner's held copy", {
 
     // A rekey replaces the file and its data key: the held copy is the new codec's.
     client.releasePin(pin);
+    // end_read has no reply, so the owner may not have dropped the pin yet when rekey checks for
+    // readers (55006). A side-effect-free round trip on the same connection, whose frames the owner
+    // handles in order, waits until it has.
+    client.commitStatus(pin, 0n);
     db.rekey("main", key(6));
     const [rotated] = keyPages(path);
     assert.notDeepEqual(rotated, changed);
