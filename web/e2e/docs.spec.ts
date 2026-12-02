@@ -22,6 +22,20 @@ test('the types page shows the integer overflow trap (22003)', async ({ page }) 
   await expect(overflowPanel.getByTestId('error-code')).toHaveText('22003');
 });
 
+test('the types page runs the domain demos', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // A domain is its base type in expressions; its column default applies when the column has none.
+  const rows = livePanel(page, 'domainDemo').getByTestId('result-rows');
+  await expect(rows).toContainText('bob@example.com');
+  await expect(rows.getByRole('cell', { name: '30', exact: true })).toBeVisible();
+  // A value failing the domain's CHECK is 23514.
+  await expect(livePanel(page, 'domainErrorDemo').getByTestId('error-code')).toHaveText('23514');
+  // A NOT VALID constraint leaves the stored -5 alone and checks the new cast.
+  const altered = livePanel(page, 'domainAlterDemo').getByTestId('result-rows');
+  await expect(altered.getByRole('cell', { name: '1', exact: true })).toBeVisible();
+  await expect(altered.getByRole('cell', { name: '3', exact: true })).toBeVisible();
+});
+
 test('the types page runs float input and extreme rounding demos', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   const inputs = livePanel(page, 'floatInputDemo').getByTestId('result-rows');

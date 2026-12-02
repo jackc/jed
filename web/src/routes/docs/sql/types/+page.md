@@ -161,6 +161,25 @@ SELECT
   enum_range('ok'::mood, NULL)        AS from_ok,
   'happy'::mood::text || '!'          AS as_text;`;
 
+	const domainDemo = `CREATE DOMAIN posint AS i32 CHECK (VALUE > 0);
+CREATE DOMAIN email AS text NOT NULL CHECK (VALUE LIKE '%@%');
+CREATE TABLE account (id posint PRIMARY KEY, contact email, credits posint DEFAULT 10);
+INSERT INTO account (id, contact) VALUES (1, 'ann@example.com'), (2, 'bob@example.com');
+UPDATE account SET credits = credits + 5 WHERE id = 2;
+SELECT id, contact, credits, credits * 2 AS doubled FROM account ORDER BY id;`;
+
+	const domainErrorDemo = `CREATE DOMAIN posint AS i32 CHECK (VALUE > 0);
+CREATE TABLE account (id posint PRIMARY KEY, credits posint);
+INSERT INTO account VALUES (1, 0);`;
+
+	const domainAlterDemo = `CREATE DOMAIN posint AS i32;
+CREATE TABLE account (id i32 PRIMARY KEY, credits posint);
+INSERT INTO account VALUES (1, -5), (2, 7);
+ALTER DOMAIN posint ADD CONSTRAINT positive CHECK (VALUE > 0) NOT VALID;
+SELECT
+  (SELECT count(*) FROM account WHERE credits <= 0) AS stored_before,
+  '3'::posint AS checked_cast;`;
+
 	const rowToJsonDemo = `CREATE TYPE addr AS (street text, zip i32);
 SELECT
   row_to_json('(Main,90210)'::addr)                     AS named,
@@ -780,6 +799,36 @@ A label is at most 63 bytes. An enum compares only with values of its own type: 
 another enum or a `text` value is `42883`, and casts go only to and from `text`. `DROP TYPE` fails
 with `2BP01` while a column, field, or view uses the type. `ALTER TYPE … RENAME VALUE` is not
 supported yet.
+
+## Domains
+
+`CREATE DOMAIN name AS base` makes a named type that is its base type plus constraints, as in
+PostgreSQL. A domain may add `NOT NULL`, any number of `CHECK (…)` constraints that name the value
+being checked `VALUE`, a `DEFAULT`, and (over `text`) a `COLLATE`. Its base may be any type a column
+may have — a scalar with its modifier (`varchar(20)`, `numeric(8,2)`), a composite, an enum, a range,
+an array, or another domain, whose constraints then apply too.
+
+A domain value is its base type everywhere in an expression: `credits * 2` is an `i32`, and a domain
+column sorts, indexes, and keys exactly like its base. The constraints are checked wherever a value
+is assigned to the domain — an `INSERT` or `UPDATE` value, a default, a cast such as `'3'::posint`,
+a composite field, or an array element (`posint[]`). A column's own `DEFAULT` wins over the
+domain's:
+
+<LiveSql demo="domainDemo" query={domainDemo} rows={6} />
+
+A `NULL` assigned to a `NOT NULL` domain is `23502`, and a value whose check is false is `23514`:
+
+<LiveSql demo="domainErrorDemo" query={domainErrorDemo} rows={3} />
+
+`ALTER DOMAIN` adds and drops constraints, sets or drops the default and `NOT NULL`, and renames the
+domain or a constraint. Adding a constraint first checks every stored value of the domain, unless it
+is added `NOT VALID`, which checks only values assigned from then on:
+
+<LiveSql demo="domainAlterDemo" query={domainAlterDemo} rows={7} />
+
+`DROP DOMAIN` fails with `2BP01` while a column, a composite field, another domain, or a view uses
+it. A few edges differ from PostgreSQL: a `CREATE TABLE … AS` column computed from a domain value
+has the base type, and `RENAME TO` is refused while a view or a stored expression names the domain.
 
 <span id="time-zones"></span>
 

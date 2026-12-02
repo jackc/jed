@@ -484,6 +484,8 @@ this file sound?". Attachments are checked by opening them directly. The output 
 
 - exclusion-constraint re-checking (GiST probe per row);
 - typmods inside arrays and composite fields, and composite fields' `NOT NULL`;
+- domain constraints ([domain.md](domain.md)): a domain-typed column's (or field's or element's)
+  `NOT NULL` and `CHECK`s, which the `constraints` pass does not re-check today;
 - a metered SQL form, if a use appears;
 - checking all attached databases in one call (today the host loops);
 - an in-memory attachment's version does not advance per commit, so a commit to one racing its check

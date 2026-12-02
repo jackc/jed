@@ -1228,6 +1228,9 @@ Rich container types (composite/array/range/json) map to the engine value type f
 native mapping is a follow-on. An **enum** value ([enum.md](enum.md)) is the engine's enum value — its
 label with the label's sort key (Rust `Value::Enum`, Go `ValEnum`, TS `{ kind: "enum", e }`); `Scan` / `FromValue` into a string destination
 reads its label, and a bound text value in an enum context is read by `enum_in`.
+A **domain**-typed column ([domain.md](domain.md)) reports and returns its base type's values —
+the domain is erased from result types — and a bound value assigned to it is checked against the
+domain's constraints like any assigned value.
 
 ### 11.3 Iterators, single-row, struct mapping
 

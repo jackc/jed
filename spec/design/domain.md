@@ -289,8 +289,13 @@ corpus exercises them:
 - A cast to a collated domain deriving the domain's collation (§8.8).
 - `RENAME TO` rewriting the stored expressions that name the domain (§5); tracked dependencies for a
   domain named inside a stored expression (§6).
+- The integrity check's `constraints` pass re-checking domain constraints against stored values
+  ([integrity-check.md](integrity-check.md) §8).
+- An array of a domain whose base is an array or carries a type modifier (§2), with array element
+  typmods and nested arrays.
 - `jed_types` rows for domains (and enums), with a `kind`; today `jed_columns.type` and
-  `jed_type_fields.type` render a domain-typed column or field by the domain's name.
+  `jed_type_fields.type` render a domain-typed column or field by the domain's name (`posint`,
+  `posint[]`).
 
 ## 10. Errors
 

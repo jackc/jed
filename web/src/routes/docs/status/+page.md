@@ -56,7 +56,7 @@ Each intentional divergence is recorded in the relevant design doc in the
 
 jed implements a broad surface, but notable gaps remain. As representative (not exhaustive) examples:
 
-- A separate `time` type, domains, and renaming an enum label.
+- A separate `time` type, and renaming an enum label.
 - Generated stored columns, materialized views, and views in or over attached databases.
 - Deferred constraints, custom range types, and multiranges.
 - Ordered `jsonb` primary/index keys and arrays of composites as keys; composite foreign keys.
@@ -65,7 +65,7 @@ jed implements a broad surface, but notable gaps remain. As representative (not 
 - A public online-backup API/CLI command, automatic file-format upgrades, replication, and an
   outside audit of the encryption (the project's own review is done).
 
-Temporary and recursive views, keyable composites with keyable fields, enum types, `to_char` / `to_timestamp`,
+Temporary and recursive views, keyable composites with keyable fields, enum types, domains, `to_char` / `to_timestamp`,
 file compaction, and automatic truncation of trailing free pages **are implemented**. See
 [types](../sql/types/), [views](../sql/views/), [resource limits](../api/resource-limits/), and
 [database maintenance](../api/opening-a-database/#reclaiming-space-compaction).

@@ -98,8 +98,24 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ adapt a bare string literal to an enum inside a row constructor
     (`(m, n) = ('ok', 'sad')`, `42883` today) and in a recursive CTE's recursive term (`42804` today),
     as PostgreSQL does ([enum.md §8](spec/design/enum.md)).
-- [ ] **Domains** (`CREATE DOMAIN … [DEFAULT] [NOT NULL] [CHECK]`) — a constrained base type, enforced
-  at every assignment site and cast. _(size: L)_
+- [x] **Domains.** → [domain.md](spec/design/domain.md)
+  - [ ] _follow-on:_ keep the domain of a `CREATE TABLE … AS` / view output column that is a bare
+    domain-typed column or a domain cast, so the new table's column keeps the constraints (it takes
+    the base type today — [domain.md §8](spec/design/domain.md)).
+  - [ ] _follow-on:_ domains in column-definition lists (`JSON_TABLE`, `json[b]_to_record`,
+    `AS x(a d)`) and `json[b]_populate_record` into a composite with domain-typed fields (`0A000`
+    today — [domain.md §4](spec/design/domain.md)).
+  - [ ] _follow-on:_ host functions in a domain check or default, with persisted host-function
+    dependencies (`0A000` today — [domain.md §1](spec/design/domain.md)).
+  - [ ] _follow-on:_ a cast to a collated domain derives the domain's collation, as PostgreSQL's
+    `CoerceToDomain` does ([domain.md §8](spec/design/domain.md)).
+  - [ ] _follow-on:_ `ALTER DOMAIN … RENAME TO` while a view or stored expression names the domain —
+    rewrite those texts instead of refusing (`0A000` today — [domain.md §5](spec/design/domain.md)).
+    `DROP DOMAIN` dependencies from stored expressions are the composite follow-on above.
+  - [ ] _follow-on:_ an array of a domain whose base is an array or carries a type modifier
+    (`0A000` today), with array element typmods and nested-array domains ([domain.md §2](spec/design/domain.md)).
+  - [ ] _follow-on:_ `jed_types` rows for domains and enums, with their `kind`
+    ([introspection.md §5.3](spec/design/introspection.md)).
 
 ---
 
@@ -285,6 +301,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     counts as unknown in a later function argument.
 - [x] **Integrity check + `jed check`.** → [integrity-check.md](spec/design/integrity-check.md)
   - [ ] _follow-on:_ check exclusion constraints and typmods inside arrays/composites (§8).
+  - [ ] _follow-on:_ re-check domain `NOT NULL` / `CHECK` constraints in the `constraints` pass
+    ([domain.md §9](spec/design/domain.md), §8).
   - [ ] _follow-on:_ an in-memory attachment's commits share one version, so the check cannot detect
     a racing commit; give them distinct versions (§8).
   - [ ] _follow-on:_ report an encrypted database's key block altered at rest under a live owner
