@@ -368,6 +368,38 @@ What the numbers say:
   real I/O and a cache smaller than the file it would cost more, not less; the per-commit listing reads
   only orphaned overflow headers (none in these workloads).
 
+### 7.3 Re-checked across reopens at format v56 (2026-12-02)
+
+A note from the v54 leaf work (leaf-write-cost.md §4) reported that a file grew by about 8,000 pages
+in the first 5,000 commits after each reopen under an 8 MiB cache. It also reported that, by a third
+session, a file with 16% fewer live pages was the larger one (45.2k against 42.7k pages), and blamed
+free-list behaviour. Its harness was not kept. The claim was checked again on master `6e644369d`
+with a scratch Go test (not kept). The test loads a table in key order, closes the file, then runs
+three sessions, each a reopen with `CacheBytes` 8 MiB followed by 5,000 single-row UPDATE commits
+(`SkipFsync`, 8 KiB pages). After every 1,000 commits it reads from the newest meta the `page_count`,
+the `live_pages`, the free list's length (walking its chain), and the dead pages that no list holds
+(`page_count − 2 − live − free − chain pages`).
+
+| workload | live after load → end | `page_count / live_pages` | unlisted dead pages |
+|---|---|---|---|
+| 300k rows, secondary index; updates widen `v`, bump `v`, or move the indexed `k` | 1,258 → 1,673 | 1.004–1.008 | 0 |
+| the same at 2M rows | 8,561 → 10,387 | 1.001–1.004 | 0 |
+| dense two-column table (2M rows, `c` of leaf-write-cost.md §4) plus the 2M-row table; updates move `parent_id` far outside its range | 9,582 → 9,948 | 1.001 | 0 |
+| 300k rows plus 2,000 out-of-line bodies; half the updates hit `wide`, a quarter of those replacing the body | 3,273 → 2,393 | 1.00 → 1.36 | 0 |
+
+The file grows only as fast as the live page count, in every session, with or without a reopen. In
+the last row the ratio rises because the replacement bodies are smaller. The pages they free are
+listed but sit below the high-water, which trailing truncation cannot cut. They are reused by later
+growth, and `page_count` never rises above the size of the loaded file. The dense workload gave the
+same numbers with the exception cap off (`leafPFOR = 0`): a brim-full leaf splits either way,
+because an excepted value costs more bytes than one widened offset.
+
+The note is not reproduced. Two earlier mechanisms produced that kind of growth, and both are gone:
+the open seeding the periodic trigger from `page_count − |free list|` (§6, up to about 4× live across
+reopens) and stale deferred-interior remap entries holding pages off the list
+(deferred-interior.md §8.3, §9.5). A file larger than its live count after live pages fall, as in the
+last row, is the absence of a compaction that moves pages down, not a leak.
+
 ## 8. Open questions
 
 1. Whether to list held pages at close with a maintenance commit (§3.5), and whether a page client
