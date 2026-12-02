@@ -12,10 +12,16 @@ unspecified. Entries 2, 3 (eager initplans), 9, 18(c) and 19 exposed behavior in
 that differs from PostgreSQL or from the spec, and wait for a maintainer decision (all five since
 decided: 2 and 3 in functions.md §3 and grammar.md §26, 9 in gin.md §6, 18(c) and 19 on 2026-12-01
 to follow PostgreSQL). The spec now
-says something different from what this core does on 37 and 38, where no extra node is counted
-and the conjunct node count is taken after folding, and on 46–48 and 50, where the point-source
-rule, per-row release of dropped rows, one `bytea` per array key and the real catalog packing
-count all apply. The corpus does not yet catch those differences.
+says something different from what this core does on 37 and 38, where the regexp SRF's call node
+is counted under EXPLAIN ANALYZE too and the conjunct node count is taken after folding, and on
+46–48 and 50, where the point-source rule, per-row release of dropped rows, one `bytea` per array
+key and the real catalog packing count all apply. Since 2026-12-01 the corpus catches each of
+these: `query/regexp_srf_estimate_explain.test` (37), `expr/conjunct_order_folding.test` and
+`expr/conjunct_order_folding_explain.test` (38), `resource/query_memory_point_source.test` (46),
+`resource/query_memory_recursive_union.test` (47), `resource/query_memory_collated_array_key.test`
+(48), and `resource/storage_memory_catalog_size.test` and
+`resource/storage_memory_catalog_split.test` (50); this core fails them (worked out from its
+source, not run).
 
 **Refresh (2026-12-01).** Rebased onto master `cc38ecbc0` (format v56, the `index_fetch` unit) and brought up to date
 on a best-effort basis (the core is an experiment, not a supported core). The core now reads v56

@@ -865,9 +865,9 @@ or keep no pages at all, as long as it computes these counts exactly. The file f
 (§8.7) has its own measure, and its ids and bytes are pinned by
 [format.md](../fileformat/format.md).
 
-**The empty image.** `create` leaves `page_count = 3`: two meta slots and a
-one-page catalog chain. `F = 0`, and there is no last commit, so the last commit's
-catalog count is 0 and a forced compaction has nothing to reclaim. Until the first
+**The empty image.** `create` leaves `page_count = 3`: two meta slots and the
+catalog tree's one leaf, which holds the database entry. `F = 0`, and there is no
+last commit, so a forced compaction has nothing to reclaim. Until the first
 rebuild, the trigger below is the `compact_min_pages` floor alone.
 
 **What a commit takes.** Only a domain the transaction changed commits
@@ -883,10 +883,15 @@ not checked. A changed domain's commit takes `W` pages:
   out-of-line value it stores fresh. A kept chain takes nothing (format.md *Large
   values*);
 - every GiST R-tree of the domain, whole, changed or not ([gist.md](gist.md) §4.1);
-- the catalog chain, whole: as many pages as format.md *Catalog* packs the domain's
-  entries into. A core that never encodes the catalog must still count those pages.
+- the catalog tree's nodes the commit built by copy-on-write (format v56,
+  [catalog-tree.md](catalog-tree.md) §3.3): the path of every entry it puts or
+  deletes, both halves and any new root of a split, as format.md *Catalog* packs the
+  entries into leaves, plus one fresh overflow chain per entry body it stores out of
+  line. A commit that changes no entry writes no catalog page. A core that never
+  encodes the catalog must still count those pages exactly
+  (`resource/storage_memory_catalog_split.test`, `resource/storage_memory_catalog_size.test`).
 
-That is all. An in-memory commit defers no interior and always rewrites the catalog
+That is all. An in-memory commit defers no interior
 (format.md *Deferral* applies only to files). It writes no free-list or manifest
 page, and it never lowers the high-water (format.md *Trailing truncation*).
 
@@ -900,7 +905,7 @@ orphans: its free list changes only when a rebuild replaces it.
 
 **Rebuilds.** A rebuild sets `F = page_count − 2 − R` and `L = R`, where `R` counts
 the body pages the version holds: the pages reachable from its catalog root (the
-catalog chain, every tree node, every live overflow chain) plus the pages its commit
+catalog tree's nodes, every other tree node, every live overflow chain) plus the pages its commit
 wrote, which adds the GiST trees. It leaves `page_count` alone and sets the
 generation to that version. Two rebuilds exist:
 

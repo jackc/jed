@@ -1,0 +1,79 @@
+# EXPLAIN of the conjunct order over the folded tree (spec/design/planner.md §3.0, §3.7): the key is
+# the estimator's node count (estimator.md §8.2) of each conjunct AFTER constant folding, so a
+# subtree that folds is one free leaf whatever its kind, and a constant-looking subtree that does
+# NOT fold (its evaluation fails, so it stays as written and traps only where execution reaches it)
+# keeps every one of its interior nodes. EXPLAIN plans without executing, so the unfoldable
+# `1 / 0` below is never evaluated. The executed guard idioms are in conjunct_order_folding.test.
+# EXPLAIN is jed-owned output (cross-core checked, not oracle-comparable).
+# Format + `requires`: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.filter_conjunct_order, query.constant_folding, query.explain, expr.arithmetic, expr.coalesce, func.array_containment, types.array, types.i32, types.i64
+
+statement ok
+CREATE TABLE z (id i32 PRIMARY KEY, d i32, tags i64[])
+
+statement ok
+INSERT INTO z VALUES (1, 0, ARRAY[1]), (2, 5, ARRAY[2]), (3, 20, NULL), (4, NULL, ARRAY[1, 2])
+
+# COALESCE(0, 1) folds, so the guard is the one-node `#1 <> 0` and sorts ahead of the two-node
+# division written before it.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM z WHERE 10 / d > 1 AND d <> COALESCE(0, 1)
+----
+0
+Filter
+filter=((#1 <> 0) and ((10 / #1) > 1)); output=[#0]
+1
+22
+1
+Scan z
+Full scan; touched=2
+4
+5
+
+# `1 / 0` cannot fold, so `id <> (1 / 0)` keeps its `/` and weighs two, ties with `d + 0 <> 0`, and
+# the chain keeps its written order.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM z WHERE d + 0 <> 0 AND id <> 1 / 0
+----
+0
+Filter
+filter=(((#1 + 0) <> 0) and (#0 <> (1 / 0))); output=[#0]
+2
+27
+1
+Scan z
+Full scan; touched=2
+4
+5
+
+# The same inside an array constructor: `ARRAY[1, 1 / 0]` cannot fold, so the `&&` conjunct counts
+# `&&`, the constructor, and the `/` — three, a tie with `d + 0 + 0 <> 0`, kept in written order.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM z WHERE d + 0 + 0 <> 0 AND tags && ARRAY[1, 1 / 0]
+----
+0
+Filter
+filter=((((#1 + 0) + 0) <> 0) and overlaps(#2, array[1, (1 / 0)])); output=[#0]
+1
+34
+1
+Scan z
+Full scan; touched=3
+4
+5
+
+# Whereas `ARRAY[1, 2 / 1]` folds to the constant '{1,2}', the `&&` conjunct is one node, and it
+# sorts ahead of the three-node comparison.
+query ITTII nosort
+EXPLAIN (VERBOSE) SELECT id FROM z WHERE d + 0 + 0 <> 0 AND tags && ARRAY[1, 2 / 1]
+----
+0
+Filter
+filter=(overlaps(#2, '{1,2}') and (((#1 + 0) + 0) <> 0)); output=[#0]
+1
+26
+1
+Scan z
+Full scan; touched=3
+4
+5

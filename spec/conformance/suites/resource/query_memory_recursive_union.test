@@ -1,0 +1,37 @@
+# A UNION (distinct) recursive CTE releases each dropped row at once (memory.md §5.3 "Recursive
+# UNION dedup drops"): it takes an iteration's term rows one at a time in the order the term produced
+# them, releases a row equal to one already in the result before taking the next, and a kept row
+# reserves its dedup entry (§6.2) and then its result copy. Each budget is the exact peak (a record at
+# budget - 1 fails 54P05). With R = row_bytes((n, 1000-byte text)) = 32 + 32 + 1032 = 1096 and the same
+# E = entry_bytes for its dedup entry, a working-table row the term scans touches only n, so it is
+# copied as 32 + 32 + 32 = 96. A jed-specific resource contract, not a PostgreSQL limit.
+# requires: query.select, query.cte, query.cte_recursive, query.values, query.aggregates, types.text, resource.query_memory
+
+# Anchor: two VALUES rows (2R) each kept (2E + 2R) = 6576. Iteration 1 copies the working rows
+# (2 * 96) and projects (2, x...) then (3, x...) (2R) = 8960, then releases the copies = 8768.
+# (2, x...) is a duplicate, released at once (7672); (3, x...) reserves E then R: the peak, 9864.
+# The anchor's working table is released only after that (when the next iteration replaces it).
+# Releasing the drop after the iteration's kept rows are copied would peak at 10960 instead.
+# max_query_memory_bytes: 9864
+query I nosort
+WITH RECURSIVE r(n, s) AS (VALUES (1, repeat('x', 1000)), (2, repeat('x', 1000)) UNION SELECT n + 1, repeat('x', 1000) FROM r WHERE n < 3) SELECT count(*) FROM r
+----
+3
+
+# max_query_memory_bytes: 9863
+statement error 54P05
+WITH RECURSIVE r(n, s) AS (VALUES (1, repeat('x', 1000)), (2, repeat('x', 1000)) UNION SELECT n + 1, repeat('x', 1000) FROM r WHERE n < 3) SELECT count(*) FROM r
+
+# Four duplicates ahead of the one new row. Anchor 5R + 5(E + R) = 16440; iteration 1's copies
+# (5 * 96) and its five term rows (5R) peak at 22400; the copies are released (21920) and the four
+# duplicates (17536) before the new row reserves E + R (19728). Keeping the duplicates charged until
+# the iteration's kept rows are copied would need 24112.
+# max_query_memory_bytes: 22400
+query I nosort
+WITH RECURSIVE r(n, s) AS (VALUES (1, repeat('x', 1000)), (2, repeat('x', 1000)), (3, repeat('x', 1000)), (4, repeat('x', 1000)), (5, repeat('x', 1000)) UNION SELECT n + 1, repeat('x', 1000) FROM r WHERE n < 6) SELECT count(*) FROM r
+----
+6
+
+# max_query_memory_bytes: 22399
+statement error 54P05
+WITH RECURSIVE r(n, s) AS (VALUES (1, repeat('x', 1000)), (2, repeat('x', 1000)), (3, repeat('x', 1000)), (4, repeat('x', 1000)), (5, repeat('x', 1000)) UNION SELECT n + 1, repeat('x', 1000) FROM r WHERE n < 6) SELECT count(*) FROM r

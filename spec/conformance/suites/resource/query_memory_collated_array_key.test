@@ -1,0 +1,121 @@
+# A collated text[] sort key is ONE bytea (memory.md §6.8, §6.3): the collated array key of
+# encoding.md §2.14 — each present element as 0x01 ‖ its UCA sort key, then the terminator and the
+# shape suffix — measured VALUE + length, so it counts one VALUE header however many elements the
+# array has. It is not measured as an array of per-element sort keys (array overhead plus one
+# header per element). Each budget is the exact peak; the record below it at budget - 1 fails
+# 54P05. A jed-specific resource contract, not a PostgreSQL limit (and the vendored `unicode`
+# collation is not the oracle's), so this file is not oracle-checked.
+#
+# Arithmetic (spec/collation/README.md §4): a one-letter ASCII string has one collation element,
+# so its sort key is L1 ‖ 0000 ‖ L2 ‖ 0000 ‖ L3 ‖ 0000 ‖ C-key = 2+2+2+2+2+2+3 = 15 bytes. A 1-D
+# four-element array of such strings keys as 4 × (1 + 15) + terminator 1 + ndim 1 + len 4 + lb 4 =
+# 74 bytes, so its decoration is VALUE 32 + 74 = 106 bytes. The element-wise measure would be
+# VALUE 32 + ARRAY_DIM 16 + 4 × (VALUE 32 + 15) = 236 bytes, 130 more per key. Each stored row
+# [id, a] is ROW 32 + 32 + (VALUE 32 + ARRAY_DIM 16 + 4 × 33) = 244 bytes.
+# skip: disk — blocking operators take the bounded-spill lane on file-backed databases
+# requires: query.select, ddl.create_table, ddl.primary_key, dml.insert, dml.insert_select, query.derived_table, query.values, dml.insert_multi_row, types.text, types.i32, types.array, types.array_collation, ddl.collate_column, expr.collate, query.order_by, query.limit, query.order_by_topk, query.window, query.aggregates, query.aggregate_order_by, func.array_agg, query.ordered_set_aggregate, query.union, resource.query_memory
+
+# load-collation: unicode = collation/17.0.0/root.allkeys
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a text[] COLLATE "unicode")
+
+statement ok
+INSERT INTO t VALUES (1, '{d,c,b,a}'), (2, '{a,b,c,d}'), (3, '{B,a,d,c}')
+
+# The eager collated ORDER BY: three stored rows (3 × 244 = 732) plus three decorations
+# (3 × 106 = 318) = 1050. Element-wise it would be 732 + 3 × 236 = 1440.
+# max_query_memory_bytes: 1050
+query IT nosort
+SELECT id, a FROM t ORDER BY a, id
+----
+2
+{a,b,c,d}
+3
+{B,a,d,c}
+1
+{d,c,b,a}
+
+# max_query_memory_bytes: 1049
+statement error 54P05
+SELECT id, a FROM t ORDER BY a, id
+
+# A collated window holds the stored rows (732), its one partition entry (ENTRY 32, empty key), the
+# three decorations (318), and the three row_number results (3 × 32) = 1178. Element-wise: 1568.
+# max_query_memory_bytes: 1178
+query II rowsort
+SELECT id, row_number() OVER (ORDER BY a) FROM t
+----
+1
+3
+2
+1
+3
+2
+
+# max_query_memory_bytes: 1177
+statement error 54P05
+SELECT id, row_number() OVER (ORDER BY a) FROM t
+
+# An in-aggregate ORDER BY retains [sort key, argument] per row with the key as its sort-key bytea
+# (§6.3): ROW 32 + 106 + VALUE 32 = 170 each. Stored rows 732 + the whole-table group's ENTRY 32 +
+# 3 × 170 + array_agg's own per-input charge at finalize (3 × 32) = 1370. Element-wise, each
+# tuple is 32 + 236 + 32 = 300, so 1760.
+# max_query_memory_bytes: 1370
+query T nosort
+SELECT array_agg(id ORDER BY a) FROM t
+----
+{2,3,1}
+
+# max_query_memory_bytes: 1369
+statement error 54P05
+SELECT array_agg(id ORDER BY a) FROM t
+
+# An ordered-set aggregate's collated WITHIN GROUP finalize sort decorates its retained inputs:
+# stored rows 732 + ENTRY 32 + three retained arguments (3 × 180) + three decorations (318) =
+# 1622. Element-wise: 2012.
+# max_query_memory_bytes: 1622
+query T nosort
+SELECT mode() WITHIN GROUP (ORDER BY a) FROM t
+----
+{a,b,c,d}
+
+# max_query_memory_bytes: 1621
+statement error 54P05
+SELECT mode() WITHIN GROUP (ORDER BY a) FROM t
+
+# A set operation's ORDER BY decorates the combined rows: four projected rows [a]
+# (4 × (ROW 32 + 180) = 848) plus four decorations (4 × 106 = 424) = 1272. Element-wise: 1792.
+# max_query_memory_bytes: 1272
+query T nosort
+SELECT a FROM t UNION ALL SELECT a FROM t WHERE id = 3 ORDER BY 1
+----
+{a,b,c,d}
+{B,a,d,c}
+{B,a,d,c}
+{d,c,b,a}
+
+# max_query_memory_bytes: 1271
+statement error 54P05
+SELECT a FROM t UNION ALL SELECT a FROM t WHERE id = 3 ORDER BY 1
+
+# Forty-letter elements make the decorations outweigh the rows. Each sort key is 7 × 40 + 8 = 288
+# bytes, so a four-element array key is 4 × 289 + 10 = 1166 and its decoration 1198
+# (element-wise: 32 + 16 + 4 × (32 + 288) = 1328).
+statement ok
+CREATE TABLE u (id i32 PRIMARY KEY, a text[] COLLATE "unicode")
+
+statement ok
+INSERT INTO u SELECT x, ARRAY[repeat(chr(c1), 40), repeat(chr(c2), 40), repeat(chr(c3), 40), repeat(chr(c4), 40)] FROM (VALUES (1, 100, 99, 98, 97), (2, 97, 98, 99, 100), (3, 66, 97, 100, 99)) v(x, c1, c2, c3, c4)
+
+# A collated top-k heap: row 2 displaces row 1, so the heap briefly holds both decorations,
+# 2 × 1198 = 2396. Element-wise: 2 × 1328 = 2656.
+# max_query_memory_bytes: 2396
+query I nosort
+SELECT id FROM u ORDER BY a LIMIT 1
+----
+2
+
+# max_query_memory_bytes: 2395
+statement error 54P05
+SELECT id FROM u ORDER BY a LIMIT 1
