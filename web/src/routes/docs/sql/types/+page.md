@@ -6,6 +6,13 @@
   (1.50 = 1.5)  AS equal_by_value,
   1.50          AS preserves_scale;`;
 
+	const decimalScaleDemo = `SELECT
+  12345.678::numeric(5,-2)  AS hundreds,
+  (-150)::numeric(3,-2)     AS rounds_away,
+  0.000123::numeric(2,5)    AS small_fraction;`;
+
+	const decimalScaleErrorDemo = `SELECT 99950::numeric(3,-2) AS too_big;`;
+
 	const overflowDemo = `SELECT CAST(32767 AS i16) + CAST(1 AS i16) AS overflows;`;
 
 	const boolCastDemo = `SELECT
@@ -341,10 +348,21 @@ Every example below is a **live database in your browser**. Edit the SQL and run
 
 <LiveSql demo="decimalDemo" query={decimalDemo} rows={5} />
 
-Declaring a precision makes a column smaller and faster to scan. A `numeric(p,s)` column with
-`p` of 18 or less is stored as a fixed-width integer — 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for
-`p ≤ 18` — while a wider or unconstrained `numeric` column uses a variable-length form. The values
-and their behavior are the same either way.
+Declaring a precision makes a column faster to scan. A `numeric(p,s)` column with `p` of 38 or less
+is stored as a fixed-width integer — 2 bytes for `p ≤ 4`, 4 for `p ≤ 9`, 8 for `p ≤ 18`, 16 for
+`p ≤ 38` — while a wider or unconstrained `numeric` column uses a variable-length form. The values and
+their behavior are the same either way.
+
+As in PostgreSQL 15 and later, the scale of `numeric(p,s)` can be negative or larger than the
+precision: it ranges from −1000 to 1000 whatever `p` is. A negative scale rounds to the left of the
+decimal point — `numeric(5,-2)` keeps whole hundreds and shows them without a fraction — and a scale
+above the precision keeps only small fractions, so `numeric(2,5)` holds values below 0.001. Rounding
+is half away from zero, and a value whose rounded form needs more than `p` significant digits raises
+`22003`:
+
+<LiveSql demo="decimalScaleDemo" query={decimalScaleDemo} rows={1} />
+
+<LiveSql demo="decimalScaleErrorDemo" query={decimalScaleErrorDemo} rows={1} />
 
 Numeric `width_bucket(value, low, high, count)` also works at the numeric digit limit:
 intermediate calculations can exceed that limit when the final bucket index fits `i32`.

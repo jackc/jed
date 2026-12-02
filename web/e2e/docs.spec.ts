@@ -15,6 +15,19 @@ test('the types page autoruns a decimal demo (0.1 + 0.2 = 0.3, exactly)', async 
   await expect(livePanel(page, 'decimalDemo').getByTestId('result-rows')).toContainText('0.3');
 });
 
+test('the types page runs the signed numeric scale demos', async ({ page }) => {
+  await page.goto('./docs/sql/types/');
+  // numeric(5,-2) keeps whole hundreds, -150 rounds away from zero, numeric(2,5) keeps a fraction.
+  const rows = livePanel(page, 'decimalScaleDemo').getByTestId('result-rows');
+  await expect(rows).toContainText('12300');
+  await expect(rows).toContainText('-200');
+  await expect(rows).toContainText('0.00012');
+  // 99950 rounds to 100000, six digits where numeric(3,-2) allows five.
+  await expect(livePanel(page, 'decimalScaleErrorDemo').getByTestId('error-code')).toHaveText(
+    '22003'
+  );
+});
+
 test('the types page shows the integer overflow trap (22003)', async ({ page }) => {
   await page.goto('./docs/sql/types/');
   // The i16 overflow demo; it autoruns to a 22003 error.
