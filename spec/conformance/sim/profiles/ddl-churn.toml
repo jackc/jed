@@ -3,6 +3,8 @@
 # read their labels through the type's catalog entry, which ALTER TYPE … ADD VALUE rewrites (enum.md
 # §4); posint columns check through the domain entry, which ALTER DOMAIN rewrites (domain.md §7).
 # Array columns with element typmods carry them in the table entry's element descriptors (array.md §13).
+# Wide and signed-scale numeric columns store 16-byte and negative-scale slots and i16 typmods
+# (decimal.md §2, §6a).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN"
 
@@ -11,6 +13,7 @@ enum = 1
 domain = 1
 array_typmod = 1
 bpchar = 1
+decimal_wide = 1
 
 [weights]
 create_table = 6

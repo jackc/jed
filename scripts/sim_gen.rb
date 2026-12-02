@@ -45,6 +45,7 @@ module SimGen
     "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
     "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
+    "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
     "max_tables" => 3,
@@ -241,6 +242,11 @@ module SimGen
     # The `bpchar` knob's column types (bpchar.md): a padded char(n), an unbounded bpchar that may
     # hold a large value, and a char(n)[] with its element typmod.
     BPCHAR_TYPES = %w[char(12) bpchar char(4)[]].freeze
+
+    # The `decimal_wide` knob's column types (decimal.md §2, §6a): a 16-byte slot, a 16-byte slot at a
+    # negative scale, a 2-byte slot at a negative scale, a slot whose scale exceeds its precision, and
+    # an array whose element typmod has a negative scale.
+    DECIMAL_WIDE_TYPES = %w[numeric(30,4) numeric(38,-3) numeric(5,-2) numeric(3,5) numeric(4,-1)[]].freeze
 
     # The first transaction creates one table so most draws have something to act on. Under the `enum`
     # knob it first creates the enum type, so every later table may use it.
@@ -812,6 +818,7 @@ module SimGen
       # Array element typmods (array.md §13) need no catalog object, so any database may hold them.
       types += ARRAY_TYPMOD_TYPES if @p["array_typmod"].positive?
       types += BPCHAR_TYPES if @p["bpchar"].positive?
+      types += DECIMAL_WIDE_TYPES if @p["decimal_wide"].positive?
       n.times do |i|
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
@@ -838,7 +845,7 @@ module SimGen
     # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12)].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4)].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
@@ -863,7 +870,8 @@ module SimGen
       return if t.cols.length >= 7
 
       type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []) +
-                       (@p["bpchar"].positive? ? BPCHAR_TYPES : []))
+                       (@p["bpchar"].positive? ? BPCHAR_TYPES : []) +
+                       (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       t.cols << [name, type, :plain]
       on("ALTER TABLE #{t.name} ADD COLUMN #{name} #{type}")
@@ -1034,6 +1042,13 @@ module SimGen
         @rng.chance(500) ? "md5(#{x}::text)::char(12)" : "substr(md5(#{x}::text), 1, 1 + #{x} % 12)"
       when "bpchar" then "(#{text_expr(x)} || '  ')::bpchar"
       when "char(4)[]" then "ARRAY[substr(md5(#{x}::text), 1, 2), NULL]::char(4)[]"
+      # Each is stored through its typmod (decimal.md §2) and always fits: a negative scale rounds to
+      # its power of ten, a scale above the precision keeps a small fraction.
+      when "numeric(30,4)" then "(#{x}) % 100000 * 1234567890123.45678"
+      when "numeric(38,-3)" then "(#{x}) % 1000003 * 98765432109876543210.0"
+      when "numeric(5,-2)" then "(#{x}) % 9999900"
+      when "numeric(3,5)" then "(#{x}) % 999 / 100000.0"
+      when "numeric(4,-1)[]" then "ARRAY[(#{x}) % 99990, NULL]"
       end
     end
 
@@ -1060,6 +1075,11 @@ module SimGen
       when "char(12)" then "substr(md5(id::text), 1, 1 + id % 12)"
       when "bpchar" then "(#{text_expr('id')} || ' ')::bpchar"
       when "char(4)[]" then "ARRAY['x', substr(md5(id::text), 1, 4)]::char(4)[]"
+      when "numeric(30,4)" then "id % 100000 * #{@rng.range(1, 999_999)}.0001"
+      when "numeric(38,-3)" then "id * #{@rng.range(1, 999_999)}0000000000000000.0"
+      when "numeric(5,-2)" then "id * #{@rng.range(1, 97)} % 9999900"
+      when "numeric(3,5)" then "-(id % 999) / 100000.0"
+      when "numeric(4,-1)[]" then "ARRAY[id * #{@rng.range(1, 97)} % 99990]"
       end
     end
 
