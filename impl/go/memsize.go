@@ -19,6 +19,9 @@ func memValueBytes(v Value) int64 {
 	switch v.kind {
 	case ValText, ValJSON, ValJSONPath, ValBytea:
 		return memoryValue + int64(len(v.str()))
+	case ValEnum:
+		// An enum counts its label's UTF-8 length, the text it renders (memory.md §3).
+		return memoryValue + int64(len(v.enumLabel().Label))
 	case ValDecimal:
 		return memoryValue + memoryDecimalGroup*int64(v.decimal().codecGroupCount())
 	case ValArray:

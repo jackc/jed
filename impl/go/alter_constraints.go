@@ -623,7 +623,7 @@ func (db *engine) validateAlterConstraints(original, t *catTable, dbScope *strin
 	// both main and temp tables (CREATE TYPE is persistent), matching the sibling rewriteColTypes.
 	colTypes := make([]colType, len(t.Columns))
 	for i, c := range t.Columns {
-		colTypes[i] = resolveColType(c.Type, db.readSnap().types)
+		colTypes[i] = resolveColType(c.Type, db.readSnap().types, db.readSnap().enums)
 	}
 	rows := rewritten
 	if rows == nil {

@@ -1422,6 +1422,9 @@ func valueCmp(a, b Value) int {
 	case a.kind == ValInterval && b.kind == ValInterval:
 		// Intervals order by the canonical 128-bit span (spec/design/interval.md §2).
 		return a.interval().spanCmp(b.interval())
+	case a.kind == ValEnum && b.kind == ValEnum:
+		// An enum sorts by its label's sort key (spec/design/enum.md §3).
+		return bytes.Compare(a.enumLabel().SortKey, b.enumLabel().SortKey)
 	case a.isFloat() && b.isFloat():
 		// The PG float8 TOTAL order: -0 = +0, NaN = NaN, NaN largest (spec/design/float.md §3).
 		// Mixed widths widen to f64 (lossless). Drives ORDER BY / MIN / MAX / DISTINCT / GROUP BY.
@@ -1541,6 +1544,8 @@ func familyRank(v Value) int {
 	case ValJSONPath:
 		// jsonpath never sorts (42883 at resolve); a cross-family rank for totality only.
 		return 17
+	case ValEnum:
+		return 18
 	default:
 		return 12
 	}

@@ -616,6 +616,13 @@ func spillWriteValue(w *bufio.Writer, v Value) {
 		// Derived/CTE rows may carry a non-storable jsonpath through a blocking operator.
 		_ = w.WriteByte(22)
 		spillWriteBytes(w, []byte(v.str()))
+	case ValEnum:
+		// An enum — tag 23: the label then its sort key. Read back as a fresh entry, which compares
+		// and renders as the shared one does (spec/design/enum.md §3).
+		_ = w.WriteByte(23)
+		e := v.enumLabel()
+		spillWriteBytes(w, []byte(e.Label))
+		spillWriteBytes(w, e.SortKey)
 	case valUnfetched:
 		// An untouched large-value reference rides along to the output unread (spill.md §4); spill
 		// it opaquely so it round-trips, never resolving it. The same pass-through covers an
@@ -806,6 +813,16 @@ func spillReadValue(r *bufio.Reader) (Value, error) {
 	case 22:
 		body, err := spillReadBytes(r)
 		return JSONPathValue(string(body)), err
+	case 23:
+		label, err := spillReadBytes(r)
+		if err != nil {
+			return Value{}, err
+		}
+		key, err := spillReadBytes(r)
+		if err != nil {
+			return Value{}, err
+		}
+		return enumValue(&enumLabel{Label: string(label), SortKey: key}), nil
 	case 21:
 		body, err := spillReadBytes(r)
 		return Value{kind: valUnfetched, ref: &unfetchedValue{Form: 0x00, Comp: body}}, err

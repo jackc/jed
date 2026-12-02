@@ -635,7 +635,9 @@ func (db *engine) materializeRecursive(ci int, rt *recursiveTerm,
 			return nil, err
 		}
 		before := measureRows(acct, rr.rows)
-		coerceSetopRows(rr.rows, rhsTypes, anchorTypes)
+		if err := coerceSetopRows(rr.rows, rhsTypes, anchorTypes); err != nil {
+			return nil, err
+		}
 		if err := acct.reserve(measureRows(acct, rr.rows) - before); err != nil {
 			return nil, err
 		}
@@ -1849,6 +1851,8 @@ func typeFromResolved(rt resolvedType) (dataType, error) {
 			return dataType{}, err
 		}
 		return rangeT(elem), nil
+	case rtEnum:
+		return enumT(rt.enum.Name), nil
 	default:
 		return dataType{}, newError(FeatureNotSupported, "unsupported CTE column type")
 	}
@@ -2026,6 +2030,17 @@ func (db *engine) planSetOp(so *setOp, parent *scope, ctes []*cteBinding, ptypes
 	}
 	columnTypes := make([]resolvedType, len(lhs.columnTypes()))
 	for i := range columnTypes {
+		// A string-literal column facing an enum column takes the enum (PostgreSQL's unknown
+		// literal, spec/design/enum.md §2); its text is read at execution.
+		l, r := lhs.columnTypes()[i], rhs.columnTypes()[i]
+		if l.kind == rtEnum && r.kind == rtText && outputColumnIsStringLiteral(so.Rhs, i) {
+			columnTypes[i] = l
+			continue
+		}
+		if l.kind == rtText && r.kind == rtEnum && outputColumnIsStringLiteral(so.Lhs, i) {
+			columnTypes[i] = r
+			continue
+		}
 		t, err := unifySetopColumn(lhs.columnTypes()[i], rhs.columnTypes()[i], so.Op)
 		if err != nil {
 			// A mismatch is located at the right operand's column (PostgreSQL's select_common_type).
@@ -2121,8 +2136,12 @@ func (db *engine) execSetOpPlan(plan *setOpPlan, outer []storedRow, params []Val
 	// LIMIT/OFFSET window drops are released (§5.3).
 	acct := db.session.queryAccount()
 	before := measureRows(acct, left.rows) + measureRows(acct, right.rows)
-	coerceSetopRows(left.rows, left.columnTypes, plan.columnTypes)
-	coerceSetopRows(right.rows, right.columnTypes, plan.columnTypes)
+	if err := coerceSetopRows(left.rows, left.columnTypes, plan.columnTypes); err != nil {
+		return selectResult{}, err
+	}
+	if err := coerceSetopRows(right.rows, right.columnTypes, plan.columnTypes); err != nil {
+		return selectResult{}, err
+	}
 	coerced := measureRows(acct, left.rows) + measureRows(acct, right.rows)
 	if err := acct.reserve(coerced - before); err != nil {
 		return selectResult{}, err
@@ -2221,6 +2240,43 @@ func (db *engine) planValues(rows [][]*exprNode, parent *scope, ctes []*cteBindi
 			}
 			if node.kind == reParam {
 				colParams[ci] = append(colParams[ci], node.index)
+			}
+			// An enum column reads a bare string literal by enum_in (spec/design/enum.md §2), in
+			// either order: a literal after the column became an enum adapts at once, and an enum
+			// after literal-only rows adapts those rows.
+			if ri > 0 {
+				isText := val.Kind == exprLiteral && val.Literal != nil && val.Literal.Kind == literalText
+				if colTypes[ci].kind == rtEnum && isText {
+					l, err := colTypes[ci].enum.parse(val.Literal.Str)
+					if err != nil {
+						return nil, positionError(err, val.Pos)
+					}
+					node = &rExpr{kind: reConstEnum, cEnum: l}
+					ty = colTypes[ci]
+				} else if ty.kind == rtEnum && colTypes[ci].kind == rtText {
+					allLiteral := true
+					for _, prev := range rows[:ri] {
+						pv := prev[ci]
+						if pv.Kind != exprLiteral || pv.Literal == nil ||
+							(pv.Literal.Kind != literalText && pv.Literal.Kind != literalNull) {
+							allLiteral = false
+							break
+						}
+					}
+					if allLiteral {
+						for pi, prev := range rows[:ri] {
+							pv := prev[ci]
+							if pv.Literal.Kind == literalText {
+								l, err := ty.enum.parse(pv.Literal.Str)
+								if err != nil {
+									return nil, positionError(err, pv.Pos)
+								}
+								resolvedRows[pi][ci] = &rExpr{kind: reConstEnum, cEnum: l}
+							}
+						}
+						colTypes[ci] = ty
+					}
+				}
 			}
 			d, err := deriveCollation(s, *val)
 			if err != nil {
@@ -2501,8 +2557,22 @@ func scalarForParamHint(rt resolvedType) *scalarType {
 // coerceSetopRows converts each row's values in place to the unified set-operation column types
 // (widenToUnified — integer → decimal, f32 → f64; a NULL stays NULL). Only columns whose type
 // actually changed are touched.
-func coerceSetopRows(rows [][]Value, from, to []resolvedType) {
+func coerceSetopRows(rows [][]Value, from, to []resolvedType) error {
 	for i := range to {
+		// A string-literal column of one operand unified with an enum column of the other reads its
+		// text by enum_in (spec/design/enum.md §2).
+		if from[i].kind == rtText && to[i].kind == rtEnum {
+			for r := range rows {
+				if rows[r][i].kind == ValText {
+					l, err := to[i].enum.parse(rows[r][i].str())
+					if err != nil {
+						return err
+					}
+					rows[r][i] = enumValue(l)
+				}
+			}
+			continue
+		}
 		widens := (from[i].kind == rtInt && to[i].kind == rtDecimal) ||
 			(from[i].kind == rtFloat32 && to[i].kind == rtFloat64)
 		if !widens {
@@ -2512,6 +2582,7 @@ func coerceSetopRows(rows [][]Value, from, to []resolvedType) {
 			rows[r][i] = widenToUnified(rows[r][i], to[i])
 		}
 	}
+	return nil
 }
 
 // combineSetop combines the operands' rows per the set operator + ALL flag (spec/design/grammar.md

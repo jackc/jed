@@ -539,7 +539,7 @@ func flattenEstimatorBoolean(expr *rExpr, kind rExprKind, out *[]*rExpr) {
 
 func estimatorLiteral(expr *rExpr) bool {
 	switch expr.kind {
-	case reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea, reConstUuid,
+	case reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea, reConstUuid, reConstEnum,
 		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstFloat32,
 		reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull, reConstArray,
 		reConstRange, reParam:
@@ -1423,7 +1423,7 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 	case reColumn, reOuterColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal,
 		reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate,
 		reConstInterval, reConstFloat32, reConstFloat64, reConstJson, reConstJsonb,
-		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock:
+		reConstJsonPath, reConstNull, reConstArray, reConstRange, reDateClock, reConstEnum:
 		return 0
 	}
 	total := int64(1)

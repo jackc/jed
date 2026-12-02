@@ -798,6 +798,11 @@ func assignValue(v Value, dest any) error {
 		}
 		*d = v.boolVal()
 	case *string:
+		if v.kind == ValEnum {
+			// An enum reads as its label (spec/design/api.md §11.2).
+			*d = v.enumLabel().Label
+			break
+		}
 		if v.kind != ValText {
 			return typeErr(v, "string")
 		}
@@ -1041,6 +1046,8 @@ func kindName(k ValueKind) string {
 		return "jsonb"
 	case ValJSONPath:
 		return "jsonpath"
+	case ValEnum:
+		return "enum"
 	default:
 		return fmt.Sprintf("kind#%d", int(k))
 	}

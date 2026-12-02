@@ -576,7 +576,7 @@ func (db *engine) mergeAssignments(s *scope, table *catTable, assigns []assignme
 		if isScalar {
 			plan.target = scalar
 		} else {
-			ct := resolveColType(col.Type, db.readSnap().types)
+			ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
 			plan.colType = &ct
 		}
 		switch {

@@ -341,6 +341,14 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{AlterSequence: as}, nil
 		}
+		// ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
+		if p.peekKeywordAt(1) == "type" {
+			at, err := p.parseAlterType()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{AlterType: at}, nil
+		}
 		// ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
 		if p.peekKeywordAt(1) == "view" {
 			av, err := p.parseAlterView()
@@ -2525,6 +2533,31 @@ func (p *parser) parseCreateType() (*createType, error) {
 	if err := p.expectKeyword("as"); err != nil {
 		return nil, err
 	}
+	// `AS ENUM ( ['label' [, …]] )` (spec/design/enum.md §1): zero labels is legal.
+	if p.peekKeyword() == "enum" {
+		p.advance() // ENUM
+		if err := p.expect(tokLParen); err != nil {
+			return nil, err
+		}
+		labels := []string{}
+		if p.peek().Kind != tokRParen {
+			for {
+				l, err := p.expectStringLiteral("an enum label")
+				if err != nil {
+					return nil, err
+				}
+				labels = append(labels, l)
+				if p.peek().Kind != tokComma {
+					break
+				}
+				p.advance() // ,
+			}
+		}
+		if err := p.expect(tokRParen); err != nil {
+			return nil, err
+		}
+		return &createType{Name: name, IsEnum: true, EnumLabels: labels}, nil
+	}
 	if err := p.expect(tokLParen); err != nil {
 		return nil, err
 	}
@@ -2533,6 +2566,58 @@ func (p *parser) parseCreateType() (*createType, error) {
 		return nil, err
 	}
 	return &createType{Name: name, Fields: fields}, nil
+}
+
+// expectStringLiteral consumes a string literal token (an enum label), or fails 42601 naming what.
+func (p *parser) expectStringLiteral(what string) (string, error) {
+	tok := p.advance()
+	if tok.Kind != tokStr {
+		return "", newError(SyntaxError, fmt.Sprintf("expected %s, found %v", what, tok))
+	}
+	return tok.Word, nil
+}
+
+// parseAlterType parses `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'label']`
+// (spec/design/enum.md §1.1). The other ALTER TYPE forms — RENAME VALUE, RENAME TO, OWNER TO, SET
+// SCHEMA, the composite attribute forms — are 0A000.
+func (p *parser) parseAlterType() (*alterType, error) {
+	if err := p.expectKeyword("alter"); err != nil {
+		return nil, err
+	}
+	if err := p.expectKeyword("type"); err != nil {
+		return nil, err
+	}
+	name, err := p.expectIdentifier()
+	if err != nil {
+		return nil, err
+	}
+	if !(p.peekKeyword() == "add" && p.peekKeywordAt(1) == "value") {
+		return nil, newError(FeatureNotSupported, "this form of ALTER TYPE is not supported")
+	}
+	p.advance() // ADD
+	p.advance() // VALUE
+	at := &alterType{Name: name}
+	if p.peekKeyword() == "if" {
+		p.advance()
+		if err := p.expectKeyword("not"); err != nil {
+			return nil, err
+		}
+		if err := p.expectKeyword("exists"); err != nil {
+			return nil, err
+		}
+		at.IfNotExists = true
+	}
+	if at.Label, err = p.expectStringLiteral("an enum label"); err != nil {
+		return nil, err
+	}
+	if w := p.peekKeyword(); w == "before" || w == "after" {
+		p.advance()
+		at.HasPosition, at.Before = true, w == "before"
+		if at.Neighbor, err = p.expectStringLiteral("an enum label"); err != nil {
+			return nil, err
+		}
+	}
+	return at, nil
 }
 
 // skipFormatJSON skips an optional `FORMAT JSON [ENCODING …]` clause after a SQL/JSON context item.

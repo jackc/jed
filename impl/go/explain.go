@@ -1447,6 +1447,10 @@ func renderRExpr(e *rExpr) string {
 		return quoteExplainText(ByteaValue(e.cBytea).String())
 	case reConstUuid:
 		return quoteExplainText(UUIDValue(e.cBytea).String())
+	case reConstEnum:
+		return quoteExplainText(e.cEnum.Label)
+	case reEnumFunc:
+		return explainExprCall(e.efunc.name(), e.sargs)
 	case reConstTimestamp:
 		return quoteExplainText(TimestampValue(e.cInt).String())
 	case reConstTimestamptz:
@@ -1509,7 +1513,7 @@ func renderRExpr(e *rExpr) string {
 		return "array_cast(" + renderRExpr(e.operand) + ")"
 	case reCompositeCast:
 		target := "text"
-		if e.castElem != nil && e.castElem.Composite {
+		if e.castElem != nil && (e.castElem.Composite || e.castElem.Enum != nil) {
 			target = e.castElem.Name
 		}
 		return "cast(" + renderRExpr(e.operand) + " as " + target + ")"

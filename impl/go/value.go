@@ -1,6 +1,7 @@
 package jed
 
 import (
+	"bytes"
 	"encoding/hex"
 	"math"
 	"strconv"
@@ -77,6 +78,9 @@ const (
 	// ValJSONPath is a jsonpath value, held as its normalized text. jsonpath values are not
 	// comparable (a comparison fails with SQLSTATE 42883). [Value.String] returns the text.
 	ValJSONPath
+	// ValEnum is a value of a user-defined enum type (CREATE TYPE … AS ENUM): its label, ordered by
+	// the type's declaration order. [Value.String] returns the label, and Scan into *string reads it.
+	ValEnum
 )
 
 // unfetchedValue is the on-disk form of a lazily-loaded value (spec/design/large-values.md §14,
@@ -176,6 +180,7 @@ type Value struct {
 	//   ValRange                                      → *RangeVal (accessor rangeVal())
 	//   ValJSONB                                      → *JSONNode (accessor jsonb())
 	//   ValUnfetched                                  → *unfetchedValue (accessor unfetched())
+	//   ValEnum                                       → *enumLabel (accessor enumLabel())
 	// Value stays ==-comparable: an interface holding a pointer (or a comparable value like
 	// Interval/string) compares by that, exactly as the old pointer/inline fields did — but VALUE
 	// equality for decimal/interval/composite/array/range/jsonb is scale-/span-/structure-sensitive
@@ -220,6 +225,12 @@ func (v Value) rangeVal() *RangeVal { return v.ref.(*RangeVal) }
 
 // jsonb returns the *JSONNode of a ValJSONB value.
 func (v Value) jsonb() *JSONNode { return v.ref.(*JSONNode) }
+
+// enumLabel returns the shared label entry of a ValEnum value (spec/design/enum.md §3).
+func (v Value) enumLabel() *enumLabel { return v.ref.(*enumLabel) }
+
+// enumValue builds an enum value from its type's shared label entry.
+func enumValue(e *enumLabel) Value { return Value{kind: ValEnum, ref: e} }
 
 // RangeVal is the content of a range value. It is either the empty range (Empty is true and both
 // bounds are nil) or a non-empty range whose Lower and Upper bounds are optional element values.
@@ -676,6 +687,9 @@ func (v Value) String() string {
 	case ValJSONPath:
 		// jsonpath renders its canonical normalized text (the stored Str).
 		return v.str()
+	case ValEnum:
+		// An enum renders its label (enum_out, spec/design/enum.md §2).
+		return v.enumLabel().Label
 	case valUnfetched:
 		panic("BUG: unfetched large value escaped the storage layer")
 	default:
@@ -829,6 +843,10 @@ func (v Value) eq3(o Value) threeValued {
 	if v.kind == ValInterval && o.kind == ValInterval {
 		return bool3(v.interval().spanCmp(o.interval()) == 0)
 	}
+	// Enums compare by sort key (spec/design/enum.md §3).
+	if v.kind == ValEnum && o.kind == ValEnum {
+		return bool3(bytes.Equal(v.enumLabel().SortKey, o.enumLabel().SortKey))
+	}
 	// Composite `=` is element-wise 3VL (PG row comparison, spec/design/composite.md §5): FALSE if
 	// any field is FALSE; else UNKNOWN if any field is UNKNOWN; else TRUE. So a FALSE field
 	// dominates a NULL field. Arity matches (the resolver only compares two composites of the same
@@ -955,6 +973,9 @@ func (v Value) lt3(o Value) threeValued {
 	if v.kind == ValInterval && o.kind == ValInterval {
 		return bool3(v.interval().spanCmp(o.interval()) < 0)
 	}
+	if v.kind == ValEnum && o.kind == ValEnum {
+		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) < 0)
+	}
 	// Composite `<` is lexicographic with PG row-comparison NULL propagation
 	// (spec/design/composite.md §5): the first field that is not equal decides via its own `<`; a
 	// field whose `=` is UNKNOWN (a NULL operand) makes the whole comparison UNKNOWN; all-equal rows
@@ -1021,6 +1042,9 @@ func (v Value) gt3(o Value) threeValued {
 	}
 	if v.kind == ValInterval && o.kind == ValInterval {
 		return bool3(v.interval().spanCmp(o.interval()) > 0)
+	}
+	if v.kind == ValEnum && o.kind == ValEnum {
+		return bool3(bytes.Compare(v.enumLabel().SortKey, o.enumLabel().SortKey) > 0)
 	}
 	// Composite `>` — the lexicographic mirror of `<` (spec/design/composite.md §5).
 	if v.kind == ValComposite && o.kind == ValComposite {

@@ -119,6 +119,24 @@ func (s *tableStore) truncated() *tableStore {
 	return &tableStore{nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
+// replaceColTypes replaces the table's resolved column types with an equivalent re-resolution — after
+// ALTER TYPE … ADD VALUE gave an enum column a new label table (spec/design/enum.md §3). The leaf
+// layout is unchanged (an enum column is variable-width whatever its labels), so the tree and every
+// resident leaf stay as they are; only values decoded from now on see the new labels. The per-column
+// symbol tables (a store-level, not type-level, property) carry over.
+func (s *tableStore) replaceColTypes(colTypes []colType, pk []int) {
+	ct := markKeyColumns(colTypes, pk)
+	for i := range ct {
+		if i < len(s.colTypes) {
+			ct[i].sym = s.colTypes[i].sym
+		}
+	}
+	keyLen := s.shape.keyLen
+	s.colTypes = ct
+	s.shape = leafShapeFor(ct)
+	s.shape.keyLen = keyLen
+}
+
 // attachPaging attaches this database's shared paging context (the demand-paged file load, format.go):
 // the store's OnDisk leaves now fault through the pool. One pool per database, shared by every store
 // and snapshot.

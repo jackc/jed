@@ -160,6 +160,14 @@ func colTypeKeyBodyLen(ct colType, collated bool, body []byte, m byte) (int, boo
 		return body[i] ^ m, true
 	}
 	switch {
+	case ct.Enum != nil:
+		// enum-sortkey-terminated (encoding.md §2.17): the sort key ends at its only 0x00.
+		for i := range body {
+			if body[i]^m == 0x00 {
+				return i + 1, true
+			}
+		}
+		return 0, false
 	case ct.Composite:
 		pos := 0
 		for _, f := range ct.Fields {

@@ -209,8 +209,14 @@ func resolvedToKeyType(rt resolvedType) (dataType, bool) {
 		return scalarT(scalarInterval), true
 	case rtDate:
 		return scalarT(scalarDate), true
+	case rtEnum:
+		// An enum keys by its label's sort key (encoding.md §2.17).
+		return enumT(rt.enum.Name), true
 	case rtArray:
 		et, ok := resolvedToKeyType(*rt.elem)
+		if ok && et.Enum != nil {
+			return arrayT(et), true
+		}
 		if !ok || !et.isScalar() || !isKeyableScalarType(et.Scalar) {
 			return dataType{}, false // a composite-element array is not keyable
 		}
@@ -806,7 +812,7 @@ func canonicalBtreeOpclass(name string) string {
 	switch name {
 	case "varchar_ops":
 		return "text_ops"
-	case "array_ops", "range_ops", "record_ops":
+	case "array_ops", "range_ops", "record_ops", "enum_ops":
 		return name
 	}
 	for _, s := range allScalarTypes() {
@@ -827,6 +833,8 @@ func columnBtreeOpclass(t dataType) string {
 		return "range_ops"
 	case t.IsComposite():
 		return "record_ops"
+	case t.IsEnum():
+		return "enum_ops"
 	case t.IsRecord():
 		return ""
 	}
@@ -1103,7 +1111,7 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 		if isScalar {
 			plan.target = colScalar
 		} else {
-			ct := resolveColType(col.Type, db.readSnap().types)
+			ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
 			plan.colType = &ct
 		}
 		switch {
@@ -1405,7 +1413,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 		for i, col := range table.Columns {
 			if p := provided[i]; p >= 0 {
 				if e := outputColumnParam(*ins.Query, p); e != nil {
-					ct := resolveColType(col.Type, db.readSnap().types)
+					ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
 					if err := ptypes.noteCol(int(e.Param)-1, &ct); err != nil {
 						return outcome{}, err
 					}
@@ -1503,6 +1511,19 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 				// (array.md §6, ranges.md §1, composite.md §12). An anonymous record column (a
 				// projected ROW(…)) is a source column, not a constructor whose fields could coerce —
 				// PostgreSQL's "cannot cast type record to addr" (42846).
+				// An enum column also takes a bare string literal, read by enum_in per row
+				// (spec/design/enum.md §2).
+				if col.Type.IsEnum() {
+					src := q.columnTypes[p]
+					literal := src.kind == rtText && outputColumnIsStringLiteral(*ins.Query, p)
+					if src.kind != rtNull && !literal && !resolvedTypeEqual(src, resolvedTypeOfCol(col.Type, db.readSnap())) {
+						return outcome{}, assignmentError(fmt.Sprintf(
+							"column %s is of type %s but expression is of type %s",
+							col.Name, col.Type.CanonicalName(), rtName(src),
+						))
+					}
+					continue
+				}
 				if col.Type.IsComposite() || col.Type.IsArray() || col.Type.IsRange() {
 					src := q.columnTypes[p]
 					if src.kind == rtComposite && !src.comp.named {
@@ -1562,7 +1583,7 @@ func (db *engine) executeInsertCached(ins *insert, params []Value, ctx cteCtx, i
 			if p := provided[i]; p >= 0 && p < len(values) {
 				// A top-level $N takes its column's type, a scalar or a container (api.md §5).
 				if iv := values[p]; iv.IsParam {
-					ct := resolveColType(col.Type, db.readSnap().types)
+					ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
 					if err := ptypes.noteCol(int(iv.Param)-1, &ct); err != nil {
 						return outcome{}, err
 					}
@@ -1765,7 +1786,7 @@ func (db *engine) resolveInsertRowExprs(values []insertValue, columns []catColum
 		col := columns[columnAt[p]]
 		var node *rExpr
 		switch {
-		case col.Type.IsRange() || col.Type.IsArray() || col.Type.IsComposite():
+		case col.Type.IsRange() || col.Type.IsArray() || col.Type.IsComposite() || col.Type.IsEnum():
 			n, err := resolveContainerAssign(s, col, *v.Expr, &aggCtx{collecting: false}, ptypes)
 			if err != nil {
 				return nil, err
@@ -1953,7 +1974,7 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 			if p := provided[i]; p >= 0 {
 				// A top-level $N takes its column's type, a scalar or a container (api.md §5).
 				if iv := values[p]; iv.IsParam {
-					ct := resolveColType(col.Type, db.readSnap().types)
+					ct := resolveColType(col.Type, db.readSnap().types, db.readSnap().enums)
 					if err := ptypes.noteCol(int(iv.Param)-1, &ct); err != nil {
 						return nil, err
 					}
@@ -4505,7 +4526,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			if scalar, ok := col.Type.AsScalar(); ok {
 				plan.target = scalar
 			} else {
-				ct := resolveColType(col.Type, s.catalog.readSnap().types)
+				ct := resolveColType(col.Type, s.catalog.readSnap().types, s.catalog.readSnap().enums)
 				plan.colType = &ct
 			}
 			plans = append(plans, plan)
@@ -4532,7 +4553,7 @@ func (db *engine) executeUpdateTarget(upd *update, params []Value, ctx cteCtx) (
 			if err != nil {
 				return outcome{}, err
 			}
-			ct := resolveColType(col.Type, s.catalog.readSnap().types)
+			ct := resolveColType(col.Type, s.catalog.readSnap().types, s.catalog.readSnap().enums)
 			plans = append(plans, assignPlan{
 				idx: idx, name: col.Name, notNull: col.NotNull, source: src, colType: &ct,
 			})

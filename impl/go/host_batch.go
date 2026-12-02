@@ -66,7 +66,7 @@ func triviallyEvaluable(e *rExpr) bool {
 	case reColumn, reOuterColumn, reParam,
 		reConstInt, reConstBool, reConstText, reConstDecimal, reConstFloat32, reConstFloat64,
 		reConstBytea, reConstUuid, reConstJson, reConstJsonb, reConstJsonPath,
-		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstNull:
+		reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval, reConstNull, reConstEnum:
 		return true
 	default:
 		return false

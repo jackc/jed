@@ -665,6 +665,10 @@ func statisticsKeyValue(value Value, ty dataType) (Value, bool) {
 	if ty.Range != nil {
 		return value, value.kind == ValRange
 	}
+	// An enum literal probe is the literal's enum value (statistics.md §4.1).
+	if ty.Enum != nil {
+		return value, value.kind == ValEnum
+	}
 	if ty.Comp != nil || ty.Array != nil || ty.Record != nil {
 		return Value{}, false
 	}

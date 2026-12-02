@@ -212,6 +212,8 @@ func stmtKind(stmt statement) string {
 		return "CREATE TYPE"
 	case stmt.DropType != nil:
 		return "DROP TYPE"
+	case stmt.AlterType != nil:
+		return "ALTER TYPE"
 	case stmt.CreateSequence != nil:
 		return "CREATE SEQUENCE"
 	case stmt.AlterSequence != nil:
@@ -368,6 +370,11 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 			return outcome{}, err
 		}
 		return db.executeDropType(stmt.DropType)
+	case stmt.AlterType != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeAlterType(stmt.AlterType)
 	case stmt.CreateSequence != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err
@@ -615,8 +622,10 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 // calls.
 func (db *engine) typeIsKeyable(ty dataType) bool {
 	switch {
+	case ty.Enum != nil:
+		return true
 	case ty.Comp != nil:
-		return resolveColType(ty, db.readSnap().types).keyable()
+		return resolveColType(ty, db.readSnap().types, db.readSnap().enums).keyable()
 	case ty.Array != nil:
 		return isArrayKeyable(ty)
 	case ty.Range != nil:
@@ -790,8 +799,9 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			}
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
 				colType = arrayT(scalarT(elemScalar))
-			} else if ctype := db.readSnap().compositeType(base); ctype != nil {
-				colType = arrayT(compositeT(ctype.Name))
+			} else if ut, ok := db.readSnap().userType(base); ok {
+				// A composite or enum element (composite.md §12, enum.md §1).
+				colType = arrayT(ut)
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 			}
@@ -820,12 +830,13 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 			decimal = tm.Decimal
 			varcharLen = tm.VarcharLen
 			temporal = tm.Temporal
-		} else if ctype := db.readSnap().compositeType(def.TypeName); ctype != nil {
+		} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
+			// A composite or enum column (composite.md §3, enum.md §1); no typmod.
 			if def.TypeMod != nil {
 				return outcome{}, newError(FeatureNotSupported,
-					"a type modifier is not supported for composite type "+def.TypeName)
+					"a type modifier is not supported for type "+def.TypeName)
 			}
-			colType = compositeT(ctype.Name)
+			colType = ut
 			isComposite = true
 		} else {
 			return outcome{}, newError(UndefinedObject, "type does not exist: "+def.TypeName).withPosition(int32(def.TypePos))
@@ -963,6 +974,7 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 				identityKind = &k
 			}
 		} else if isComposite {
+			// An enum column's DEFAULT is likewise always an expression default (enum.md §4).
 			// A composite column's DEFAULT is always an EXPRESSION default (composite.md §12) — a
 			// ROW(…), a record_in string, a same-typed expression — validated against the column's
 			// type now and evaluated per applied row. A bare DEFAULT NULL is the same as no default
@@ -1588,7 +1600,8 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// scalar / array / range / decimal columns with PK / NOT NULL / DEFAULT / CHECK / UNIQUE and
 		// secondary btree indexes are fully supported.
 		for _, c := range table.Columns {
-			if c.Type.IsComposite() {
+			// An enum type lives in the main catalog too (enum.md §1).
+			if c.Type.IsComposite() || c.Type.EnumRefOf() != nil {
 				return outcome{}, newError(FeatureNotSupported, "a composite-typed column on an attached-database table is not supported yet")
 			}
 			if c.Collation != "" {
@@ -1604,10 +1617,10 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// attachment's own paging (the storePaging seam — the same one temp/in-memory main use).
 		ws := db.attachWriteSnap(attachName)
 		ws.storePaging = db.core.attachment(attachName).storage.paging
-		mainTypes := db.readSnap().types
+		mainTypes, mainEnums := db.readSnap().types, db.readSnap().enums
 		colTypes := make([]colType, len(table.Columns))
 		for i := range table.Columns {
-			colTypes[i] = storeColType(&table.Columns[i], mainTypes)
+			colTypes[i] = storeColType(&table.Columns[i], mainTypes, mainEnums)
 		}
 		// Build the attachment's new stores at ITS OWN page size (§2) — a file attachment may serialize at
 		// a different page size than main, and its records must split to match its physical pages.
@@ -1635,10 +1648,10 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 		// DDL), so the temp snapshot's own types map is empty — resolving there would miss a composite
 		// reference. The resulting ColType tree is self-contained, so the temp store needs nothing from
 		// the catalog after this (composite.md §4).
-		mainTypes := db.readSnap().types
+		mainTypes, mainEnums := db.readSnap().types, db.readSnap().enums
 		colTypes := make([]colType, len(table.Columns))
 		for i := range table.Columns {
-			colTypes[i] = storeColType(&table.Columns[i], mainTypes)
+			colTypes[i] = storeColType(&table.Columns[i], mainTypes, mainEnums)
 		}
 		// Register into the session-local temp snapshot — never the main image, so the table makes zero
 		// file writes (§2). Flag tempDirty so the commit can skip persisting the main image.
@@ -2455,7 +2468,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				rowSteps = append(rowSteps, alterRowStep{
 					kind:        alterRowAdd,
 					added:       captured,
-					addedType:   resolveColType(captured.Type, snap.types),
+					addedType:   resolveColType(captured.Type, snap.types, snap.enums),
 					defaultExpr: addedDefault,
 				})
 				var inline []alterTableEdit
@@ -2866,7 +2879,21 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					if err != nil {
 						return outcome{}, err
 					}
-					target.Default, prepCost = &v, prepCost+m.Accrued
+					prepCost += m.Accrued
+					if target.Type.IsEnum() {
+						// An enum column keeps no constant default: the converted value becomes the
+						// expression default of its label's literal (enum.md §4), and NULL no default.
+						if v.kind != ValNull {
+							exprText := v.sqlLiteral()
+							expr, err := parseExpression(exprText)
+							if err != nil {
+								return outcome{}, err
+							}
+							target.DefaultExpr = &defaultExprDef{ExprText: exprText, Expr: expr}
+						}
+					} else {
+						target.Default = &v
+					}
 				} else if oldColumn.DefaultExpr != nil {
 					if oldColumn.DefaultExpr.Unparsed {
 						return outcome{}, unparsableDefaultError(original.Name, oldColumn.Name)
@@ -3003,7 +3030,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 	if tableRewriteNeeded {
 		rewriteColTypes = make([]colType, len(table.Columns))
 		for i := range table.Columns {
-			rewriteColTypes[i] = storeColType(&table.Columns[i], db.readSnap().types)
+			rewriteColTypes[i] = storeColType(&table.Columns[i], db.readSnap().types, db.readSnap().enums)
 		}
 	}
 	meter := db.session.newMeter()
@@ -3416,7 +3443,7 @@ func (db *engine) buildAlterDefault(col catColumn, def *defaultDef) (*Value, *de
 		if isBareNullDefault(def) {
 			return nil, nil, nil
 		}
-		if col.Type.IsComposite() {
+		if col.Type.IsComposite() || col.Type.IsEnum() {
 			de, err := db.buildContainerDefault(col.Type, col.Name, def)
 			return nil, de, err
 		}
@@ -3461,8 +3488,8 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 		}
 		if s, ok := scalarTypeFromName(base); ok {
 			ty = arrayT(scalarT(s))
-		} else if c := db.readSnap().compositeType(base); c != nil {
-			ty = arrayT(compositeT(c.Name))
+		} else if ut, ok := db.readSnap().userType(base); ok {
+			ty = arrayT(ut)
 		} else {
 			return catColumn{}, newError(UndefinedObject, "type does not exist: "+base).withPosition(int32(def.TypePos))
 		}
@@ -3480,11 +3507,11 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 			return catColumn{}, newError(FeatureNotSupported, "a jsonpath column is not supported yet")
 		}
 		ty, decimal, varcharLen, temporal = scalarT(s), tm.Decimal, tm.VarcharLen, tm.Temporal
-	} else if c := db.readSnap().compositeType(def.TypeName); c != nil {
+	} else if ut, ok := db.readSnap().userType(def.TypeName); ok {
 		if def.TypeMod != nil {
-			return catColumn{}, newError(FeatureNotSupported, "a type modifier is not supported for composite type "+def.TypeName)
+			return catColumn{}, newError(FeatureNotSupported, "a type modifier is not supported for type "+def.TypeName)
 		}
-		ty = compositeT(c.Name)
+		ty = ut
 	} else {
 		return catColumn{}, newError(UndefinedObject, "type does not exist: "+def.TypeName).withPosition(int32(def.TypePos))
 	}
@@ -3506,7 +3533,7 @@ func (db *engine) buildAlterAddedColumn(table *catTable, def *columnDef, pending
 	if tempScope && collation != "" {
 		return catColumn{}, newError(FeatureNotSupported, "COLLATE on a temporary-table column is not yet supported")
 	}
-	if attachmentScope && (ty.IsComposite() || collation != "") {
+	if attachmentScope && (ty.IsComposite() || ty.EnumRefOf() != nil || collation != "") {
 		return catColumn{}, newError(FeatureNotSupported, "this column type or collation is not supported on an attached-database table")
 	}
 
@@ -4775,8 +4802,12 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 	if err := checkReservedName("type", ct.Name); err != nil {
 		return outcome{}, err
 	}
-	if db.readSnap().compositeType(ct.Name) != nil {
+	// The type namespace is shared by composite and enum types (enum.md §1).
+	if _, ok := db.readSnap().userType(ct.Name); ok {
 		return outcome{}, newError(DuplicateObject, "type "+ct.Name+" already exists")
+	}
+	if ct.IsEnum {
+		return db.executeCreateEnum(ct.Name, ct.EnumLabels)
 	}
 	fields := make([]compositeField, 0, len(ct.Fields))
 	for _, f := range ct.Fields {
@@ -4800,8 +4831,8 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 			}
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
 				fty = arrayT(scalarT(elemScalar))
-			} else if ctype := db.readSnap().compositeType(base); ctype != nil {
-				fty = arrayT(compositeT(ctype.Name))
+			} else if ut, ok := db.readSnap().userType(base); ok {
+				fty = arrayT(ut)
 			} else {
 				return outcome{}, newError(UndefinedObject, "type does not exist: "+base)
 			}
@@ -4819,12 +4850,13 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 					"a type modifier on a range type is not supported")
 			}
 			fty = rangeT(scalarT(elementScalar(rdesc)))
-		} else if db.readSnap().compositeType(f.TypeName) != nil {
+		} else if ut, ok := db.readSnap().userType(f.TypeName); ok {
+			// A composite or enum field (composite.md §3, enum.md §1).
 			if f.TypeMod != nil {
 				return outcome{}, newError(FeatureNotSupported,
-					"a type modifier is not supported for composite type "+f.TypeName)
+					"a type modifier is not supported for type "+f.TypeName)
 			}
-			fty = compositeT(f.TypeName)
+			fty = ut
 		} else {
 			return outcome{}, newError(UndefinedObject, "type does not exist: "+f.TypeName)
 		}
@@ -4856,7 +4888,7 @@ func (db *engine) executeCreateType(ct *createType) (outcome, error) {
 // behavior this slice): a missing type is 42704 unless IF EXISTS; if any table column or composite
 // field still references the type, 2BP01; otherwise remove it from the catalog.
 func (db *engine) executeDropType(dt *dropType) (outcome, error) {
-	if db.readSnap().compositeType(dt.Name) == nil {
+	if _, ok := db.readSnap().userType(dt.Name); !ok {
 		if dt.IfExists {
 			return outcome{Kind: outcomeStatement, Cost: 0}, nil
 		}
@@ -4882,8 +4914,82 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 	for _, name := range views {
 		db.removeViewScoped(name)
 	}
-	db.working().removeType(dt.Name)
+	if db.readSnap().enumType(dt.Name) != nil {
+		db.working().removeEnum(dt.Name)
+	} else {
+		db.working().removeType(dt.Name)
+	}
 	return outcome{Kind: outcomeStatement, Cost: 0}, nil
+}
+
+// executeCreateEnum runs CREATE TYPE name AS ENUM (labels…) (spec/design/enum.md §1): each label is
+// at most 63 bytes (42602) and appears once (42710, checked in declaration order); the labels take
+// the sort keys [0x80], after(…), … (§3).
+func (db *engine) executeCreateEnum(name string, labels []string) (outcome, error) {
+	seen := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		if err := checkEnumLabel(l); err != nil {
+			return outcome{}, err
+		}
+		if seen[l] {
+			return outcome{}, newError(DuplicateObject, "enum label \""+l+"\" already exists")
+		}
+		seen[l] = true
+	}
+	db.working().putEnum(createEnumType(name, labels))
+	return outcome{Kind: outcomeStatement, Cost: 0}, nil
+}
+
+// executeAlterType runs ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'new' [BEFORE | AFTER 'existing']
+// (spec/design/enum.md §1.1), checked in PostgreSQL's order: the type (42704 missing, 42809 not an
+// enum), the label's length (42602), its existence (42710, or a silent no-op under IF NOT EXISTS),
+// then the neighbor (22023). The new label's sort key lies strictly between its neighbors' (§3;
+// 54000 past 255 bytes), so no stored row or key changes: only the type's catalog entry, and the
+// resolved column types of the tables that use it.
+func (db *engine) executeAlterType(at *alterType) (outcome, error) {
+	done := outcome{Kind: outcomeStatement, Cost: 0}
+	ut, ok := db.readSnap().userType(at.Name)
+	if !ok {
+		return outcome{}, newError(UndefinedObject, "type \""+at.Name+"\" does not exist")
+	}
+	if ut.Comp != nil {
+		return outcome{}, newError(WrongObjectType, "\""+at.Name+"\" is not an enum")
+	}
+	et := db.readSnap().enumType(at.Name)
+	if err := checkEnumLabel(at.Label); err != nil {
+		return outcome{}, err
+	}
+	if et.byLabelText(at.Label) != nil {
+		if at.IfNotExists {
+			return done, nil
+		}
+		return outcome{}, newError(DuplicateObject, "enum label \""+at.Label+"\" already exists")
+	}
+	index := len(et.labels)
+	if at.HasPosition {
+		n := et.position(at.Neighbor)
+		if n < 0 {
+			return outcome{}, newError(InvalidParameterValue, "\""+at.Neighbor+"\" is not an existing enum label")
+		}
+		index = n
+		if !at.Before {
+			index = n + 1
+		}
+	}
+	updated, err := et.withLabel(at.Label, index)
+	if err != nil {
+		return outcome{}, err
+	}
+	db.working().putEnum(updated)
+	// Every table whose columns use the type — main and session temp — re-resolves its stored column
+	// types against the new label table, so its codec knows the new label.
+	main := db.readSnap()
+	types, enums := main.types, main.enums
+	db.working().refreshEnumColumns(at.Name, types, enums)
+	if len(db.tempSnap().tables) > 0 {
+		db.tempWorking().refreshEnumColumns(at.Name, types, enums)
+	}
+	return done, nil
 }
 
 // executeCreateSequence analyzes and runs a CREATE SEQUENCE (spec/design/sequences.md). Resolve

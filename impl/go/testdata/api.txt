@@ -192,6 +192,7 @@ const ValBytea ValueKind
 const ValComposite ValueKind
 const ValDate ValueKind
 const ValDecimal ValueKind
+const ValEnum ValueKind
 const ValFloat32 ValueKind
 const ValFloat64 ValueKind
 const ValInt ValueKind

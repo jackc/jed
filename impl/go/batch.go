@@ -1373,7 +1373,7 @@ func discardSafe(e *rExpr) bool {
 	switch e.kind {
 	case reColumn, reParam, reConstInt, reConstBool, reConstText, reConstDecimal, reConstFloat32,
 		reConstFloat64, reConstBytea, reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate,
-		reConstInterval, reConstNull:
+		reConstInterval, reConstNull, reConstEnum:
 		return true
 	case reNot, reCast, reNeg, reIsNull:
 		return discardSafe(e.operand)

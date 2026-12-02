@@ -54,6 +54,9 @@ const (
 	// rtJsonPath is the jsonpath type (spec/design/jsonpath.md, P1a). NOT comparable (42883);
 	// literal-only.
 	rtJsonPath
+	// rtEnum is a user-defined enum type (spec/design/enum.md): enum carries its label table as of
+	// the statement's catalog. Comparable only with the same enum type (42883 otherwise, §6).
+	rtEnum
 )
 
 // isFloatKind reports whether a resolvedType is one of the two float kinds.
@@ -73,6 +76,7 @@ type resolvedType struct {
 	intTy scalarType      // valid when kind == rtInt
 	comp  *compositeRType // valid when kind == rtComposite
 	elem  *resolvedType   // valid when kind == rtArray (the element type)
+	enum  *enumType       // valid when kind == rtEnum
 }
 
 // compositeRType is the resolved shape of a composite type — its (optional) name and resolved field
@@ -265,6 +269,8 @@ func rtName(t resolvedType) string {
 		return "jsonb"
 	case rtJsonPath:
 		return "jsonpath"
+	case rtEnum:
+		return t.enum.Name
 	case rtComposite:
 		// A named composite is its type name; an anonymous ROW(...) is "record" (PG).
 		if t.comp != nil && t.comp.named {
@@ -648,7 +654,39 @@ const (
 	// charges only its one execution); an IN / quantified one charges as the folded reInValues /
 	// constant-array reQuantified it stands for.
 	reInitPlan
+	// reConstEnum is an enum constant (spec/design/enum.md): the shared label entry of its type, held
+	// in cEnum. Outside the fold value domain (planner.md §3.7).
+	reConstEnum
+	// reEnumFunc is an enum support function — enum_first / enum_last / enum_range
+	// (spec/design/enum.md §6) — over the label table enumTy captured at resolve. Its arguments (in
+	// sargs) supply only their type (and, for the two-argument enum_range, the bounds). Stable,
+	// non-strict, never folded.
+	reEnumFunc
 )
+
+// enumFunc selects the enum support function of a reEnumFunc node (spec/design/enum.md §6).
+type enumFunc int
+
+const (
+	efFirst enumFunc = iota
+	efLast
+	// efRange is enum_range(anyenum) — every label.
+	efRange
+	// efRangeBetween is enum_range(anyenum, anyenum) — the labels between two bounds, inclusive.
+	efRangeBetween
+)
+
+// name is the SQL name of the support function.
+func (f enumFunc) name() string {
+	switch f {
+	case efFirst:
+		return "enum_first"
+	case efLast:
+		return "enum_last"
+	default:
+		return "enum_range"
+	}
+}
 
 // jsonGetOp selects which jsonb accessor operator an reJsonGet node applies
 // (spec/design/json-sql-functions.md §1).
@@ -1351,6 +1389,11 @@ type rExpr struct {
 	attemptSafe bool
 	// reInitPlan: the shared slot that runs the subquery on first use and keeps its result.
 	init *initPlan
+	// reConstEnum: the enum constant's shared label entry.
+	cEnum *enumLabel
+	// reEnumFunc: the support function and the enum type's label table captured at resolve.
+	efunc  enumFunc
+	enumTy *enumType
 }
 
 // initPlan is an uncorrelated subquery's once-per-statement state (grammar.md §26, cost.md §3

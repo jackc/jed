@@ -664,6 +664,30 @@ type colType struct {
 	// one table for every leaf of the table, trained once and persisted in the table's catalog entry.
 	// Like keyAt it is set only on a table store's column types and is not part of the type.
 	sym *symTable
+	// Enum is the enum type's resolved label table when this is an enum ColType
+	// (spec/design/enum.md §3), else nil: the codec maps a stored sort key to its shared label entry
+	// through it. Rebuilt for every table that uses the type when ALTER TYPE … ADD VALUE changes it.
+	Enum *enumType
+}
+
+// mentionsEnum reports whether this resolved type mentions the enum type name, at any depth (a
+// column, an array element, a composite field) — the stores ALTER TYPE … ADD VALUE must rebuild.
+func (ct colType) mentionsEnum(name string) bool {
+	switch {
+	case ct.Enum != nil:
+		return ct.Enum.Name == name
+	case ct.Elem != nil:
+		return ct.Elem.mentionsEnum(name)
+	case ct.RangeElem != nil:
+		return ct.RangeElem.mentionsEnum(name)
+	case ct.Composite:
+		for _, f := range ct.Fields {
+			if f.Type.mentionsEnum(name) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // valueType is this stored type as a SINGLE VALUE's codec type (format.md "Value codec"): the same
@@ -693,8 +717,8 @@ func fixedDecimalWidth(precision uint16) uint8 {
 // except that a numeric(p,s) column with p <= 18 carries its fixed-width slot (DecSlot/DecScale).
 // This is the type a table's store and leaf codec hold; a type resolved for a cast, an element, or a
 // field goes through resolveColType, which never yields the fixed form.
-func storeColType(c *catColumn, types map[string]*compositeType) colType {
-	ct := resolveColType(c.Type, types)
+func storeColType(c *catColumn, types map[string]*compositeType, enums map[string]*enumType) colType {
+	ct := resolveColType(c.Type, types, enums)
 	if c.Decimal != nil && c.Type.IsDecimal() {
 		if w := fixedDecimalWidth(c.Decimal.Precision); w != 0 {
 			ct.DecSlot, ct.DecScale = w, c.Decimal.Scale
@@ -736,11 +760,17 @@ func (ct colType) keyable() bool {
 			}
 		}
 		return true
+	case ct.Enum != nil:
+		// An enum keys by its label's sort key (enum-sortkey-terminated, encoding.md §2.17).
+		return true
 	case ct.RangeElem != nil:
 		// A range's element is always a keyable scalar subtype (spec/design/ranges.md §2).
 		return true
 	case ct.Elem != nil:
-		// A scalar-element array is keyable (float included); an array-of-composite is not.
+		// A scalar- or enum-element array is keyable (float included); an array-of-composite is not.
+		if ct.Elem.Enum != nil {
+			return true
+		}
 		return ct.Elem.Composite == false && ct.Elem.RangeElem == nil && ct.Elem.Elem == nil &&
 			ct.Elem.Scalar.IsKeyable()
 	default:
@@ -753,16 +783,23 @@ func (ct colType) keyable() bool {
 // looked up by exact name and recursively resolved; the lookup is guaranteed to succeed because
 // validateCompositeTypes (the two-pass load / CREATE TYPE gate) proved every reference exists and the
 // graph is acyclic before any store is built (spec/design/composite.md §3).
-func resolveColType(ty dataType, types map[string]*compositeType) colType {
+func resolveColType(ty dataType, types map[string]*compositeType, enums map[string]*enumType) colType {
+	if ty.Enum != nil {
+		et := enums[ty.Enum.Name]
+		if et == nil {
+			panic("BUG: enum type reference " + ty.Enum.Name + " not resolved at load / CREATE TABLE")
+		}
+		return colType{Enum: et, Name: et.Name, Scalar: scalarNone}
+	}
 	if ty.Array != nil {
-		elem := resolveColType(*ty.Array, types)
+		elem := resolveColType(*ty.Array, types, enums)
 		return colType{Elem: &elem}
 	}
 	if ty.Range != nil {
 		// A range column (spec/design/ranges.md §3): structural like array, the element resolved
 		// inline. The element is always one of the six scalar subtypes, so the recursion bottoms out
 		// at a scalar ColType immediately.
-		elem := resolveColType(*ty.Range, types)
+		elem := resolveColType(*ty.Range, types, enums)
 		return colType{RangeElem: &elem}
 	}
 	if ty.Record != nil {
@@ -771,7 +808,7 @@ func resolveColType(ty dataType, types map[string]*compositeType) colType {
 		// composite, under PostgreSQL's display name `record`.
 		fields := make([]colField, len(*ty.Record))
 		for i, f := range *ty.Record {
-			fields[i] = colField{Name: f.Name, Type: resolveColType(f.Type, types)}
+			fields[i] = colField{Name: f.Name, Type: resolveColType(f.Type, types, enums)}
 		}
 		return colType{Composite: true, Name: "record", Fields: fields}
 	}
@@ -783,7 +820,7 @@ func resolveColType(ty dataType, types map[string]*compositeType) colType {
 	for i, f := range def.Fields {
 		fields[i] = colField{
 			Name:       f.Name,
-			Type:       resolveColType(f.Type, types),
+			Type:       resolveColType(f.Type, types, enums),
 			Typmod:     f.Decimal,
 			VarcharLen: f.VarcharLen,
 			Temporal:   f.Temporal,

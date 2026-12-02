@@ -46,6 +46,8 @@ const (
 	catGroupState     byte = 5
 	catGroupStats     byte = 6
 	catGroupView      byte = 7
+	// catGroupEnum is the group of the enum-type entries (format v57, spec/design/enum.md §4).
+	catGroupEnum byte = 8
 )
 
 type catEntry struct {
@@ -62,6 +64,7 @@ type catSync struct {
 	root             uint32
 	tables           map[string]*catTable
 	types            map[string]*compositeType
+	enums            map[string]*enumType
 	sequences        map[string]*sequenceDef
 	views            map[string]*viewDef
 	collations       map[string]*compiledCollation
@@ -255,6 +258,9 @@ func (s *snapshot) catAllEntries(keys []string, state map[string]string, symRefs
 	for _, v := range s.viewsSorted() {
 		out = append(out, catEntry{key: catKey(catGroupView, v.Name), body: catStripName(viewEntryBytes(v))})
 	}
+	for _, e := range s.enumTypesSorted() {
+		out = append(out, catEntry{key: catKey(catGroupEnum, e.Name), body: enumTypeEntryBody(e)})
+	}
 	sort.SliceStable(out, func(i, j int) bool { return bytes.Compare(out[i].key, out[j].key) < 0 })
 	return out, nil
 }
@@ -377,7 +383,7 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 	} else {
 		// A map of sync is shared with out while its objects are the snapshot's; it is copied from the
 		// snapshot once one differs. No map of a catSync is written after the sync is built.
-		out.types, out.sequences, out.views = sync.types, sync.sequences, sync.views
+		out.types, out.enums, out.sequences, out.views = sync.types, sync.enums, sync.sequences, sync.views
 		out.tables, out.collations, out.stats, out.state = sync.tables, sync.collations, sync.stats, sync.state
 		typesChanged, seqsChanged, viewsChanged, statsChanged := len(sync.types) != len(s.types), len(sync.sequences) != len(s.sequences), len(sync.views) != len(s.views), false
 		// candidate compares the tree's entries under prefix with want.
@@ -412,6 +418,28 @@ func (s *snapshot) syncCatalog(store *tableStore, sync *catSync, keys []string, 
 				if err := one(catGroupType, name, false, nil); err != nil {
 					return nil, err
 				}
+			}
+		}
+		enumsChanged := len(sync.enums) != len(s.enums)
+		for name, e := range s.enums {
+			if sync.enums[name] != e {
+				enumsChanged = true
+				if err := one(catGroupEnum, name, true, func() []byte { return enumTypeEntryBody(e) }); err != nil {
+					return nil, err
+				}
+			}
+		}
+		for name := range sync.enums {
+			if s.enums[name] == nil {
+				if err := one(catGroupEnum, name, false, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
+		if enumsChanged {
+			out.enums = make(map[string]*enumType, len(s.enums))
+			for k, v := range s.enums {
+				out.enums[k] = v
 			}
 		}
 		for name, sq := range s.sequences {
@@ -599,6 +627,10 @@ func (c *catSync) fill(s *snapshot, types, sequences, views, tables, collations,
 		c.types = make(map[string]*compositeType, len(s.types))
 		for k, v := range s.types {
 			c.types[k] = v
+		}
+		c.enums = make(map[string]*enumType, len(s.enums))
+		for k, v := range s.enums {
+			c.enums[k] = v
 		}
 	}
 	if sequences {
@@ -833,10 +865,23 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 	}
 	drop(skeleton)
 	// Each body is given back the fields its key carries, led by a kind byte (the entry stream the
-	// loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view). A table definition stays without its roots
-	// (decodeTableEntry); they come from its state entry.
+	// loader's entry loop reads: 0 table, 1 type, 2 sequence, 3 collation, 4 statistics, 5 view,
+	// 6 enum type). A table definition stays without its roots (decodeTableEntry); they come from
+	// its state entry. The enum types (group 8) lead the entry stream, so every table and composite
+	// field that names one resolves it (format.md *Enum-type entry*: loaded with the composite types).
 	database := false
+	ordered := make([]catEntry, 0, len(entries))
 	for _, e := range entries {
+		if len(e.key) > 0 && e.key[0] == catGroupEnum {
+			ordered = append(ordered, e)
+		}
+	}
+	for _, e := range entries {
+		if len(e.key) == 0 || e.key[0] != catGroupEnum {
+			ordered = append(ordered, e)
+		}
+	}
+	for _, e := range ordered {
 		group, name, suffix, err := catSplitKey(e.key)
 		if err != nil {
 			return nil, err
@@ -880,6 +925,8 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 			entry = append(entry, e.body...)
 		case catGroupView:
 			entry = append(append([]byte{5}, named...), e.body...)
+		case catGroupEnum:
+			entry = append(append([]byte{6}, named...), e.body...)
 		}
 		out.payload = append(out.payload, entry...)
 		out.items++
@@ -892,7 +939,7 @@ func loadCatalogTree(paging *sharedPaging, root pageRef, remap *remapState) (*ca
 }
 
 // catSplitKey splits a catalog key (format.md *Catalog*, *Keys*) into its group, the name its
-// name_key encodes (empty for the database entry) and its suffix. A group above 7, a malformed or
+// name_key encodes (empty for the database entry) and its suffix. A group above 8, a malformed or
 // unterminated name_key, a suffix of the wrong length for the group, or a name that is not valid
 // UTF-8 is corruption.
 func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error) {
@@ -903,7 +950,7 @@ func catSplitKey(key []byte) (group byte, name string, suffix []byte, err error)
 		return bad("empty catalog key")
 	}
 	group = key[0]
-	if group > catGroupView {
+	if group > catGroupEnum {
 		return bad("unknown catalog entry group")
 	}
 	if group == catGroupDatabase {

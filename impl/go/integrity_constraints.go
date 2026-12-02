@@ -233,7 +233,7 @@ func (k *integrityChecker) uniqueEntrySlots(table *catTable, store *tableStore, 
 			}
 			rindex = r
 		}
-		types[i] = resolveColType(rindex.Keys[i].Ty, k.snap.types)
+		types[i] = resolveColType(rindex.Keys[i].Ty, k.snap.types, k.engine().readSnap().enums)
 		collated[i] = rindex.Keys[i].Coll != nil
 	}
 	return types, collated, "", nil

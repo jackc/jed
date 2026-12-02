@@ -668,6 +668,8 @@ func resolvedTypeEqual(a, b resolvedType) bool {
 		return a.intTy == b.intTy
 	case rtArray, rtRange:
 		return resolvedTypeEqual(*a.elem, *b.elem)
+	case rtEnum:
+		return a.enum.Name == b.enum.Name
 	case rtComposite:
 		if a.comp.named != b.comp.named || a.comp.name != b.comp.name || len(a.comp.fields) != len(b.comp.fields) {
 			return false
@@ -1966,7 +1968,7 @@ func arrayParamElem(s *scope, t resolvedType) (colType, bool) {
 	if h := ctxOf(t); h != nil {
 		return scalarColType(*h), true
 	}
-	if t.kind == rtComposite && t.comp.named {
+	if (t.kind == rtComposite && t.comp.named) || t.kind == rtEnum {
 		return containerParamType(s, t)
 	}
 	return colType{}, false
@@ -2030,6 +2032,17 @@ func resolveScalarArrayOperands(s *scope, lhs, array exprNode, ag *aggCtx, param
 			if rl, lt, err = resolve(s, lhs, &h, ag, params); err != nil {
 				return nil, resolvedType{}, nil, resolvedType{}, err
 			}
+		}
+	}
+	// A bare string literal or parameter x beside an enum array takes the element's enum type
+	// ('sad' = ANY(moods), enum.md §2).
+	if at.kind == rtArray && at.elem.kind == rtEnum {
+		node, ty, ok, err := adoptContainerParam(s, lhs, *at.elem, params)
+		if err != nil {
+			return nil, resolvedType{}, nil, resolvedType{}, err
+		}
+		if ok {
+			rl, lt = node, ty
 		}
 	}
 	return rl, lt, ra, at, nil
@@ -3586,6 +3599,17 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 		}
 		return resolveJsonpathFn(s, name, kind, base != name, fc, ag, params)
 	}
+	// The enum support functions (enum.md §6): anyenum slots, resolved by hand (the argument supplies
+	// only its enum type).
+	if name == "enum_first" || name == "enum_last" || name == "enum_range" {
+		if err := rejectNamed(name, fc.ArgNames); err != nil {
+			return nil, resolvedType{}, err
+		}
+		if fc.Star {
+			return nil, resolvedType{}, newError(SyntaxError, "* is only valid as the argument of COUNT")
+		}
+		return resolveEnumFunc(s, name, fc.Args, ag, params)
+	}
 	// Otherwise the registry (the catalog descriptor tables) decides whether the name is an
 	// aggregate, a scalar function, or undefined — no hand-written name lists (extensibility.md §5).
 	if isAggregateName(name) {
@@ -3778,6 +3802,68 @@ func resolveFuncCall(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes)
 
 // rejectNamed errors 42883 if any argument is named — named notation is valid only for a function
 // that declares parameter names (PG's "function ... has no parameter named X").
+// resolveEnumFunc resolves enum_first / enum_last / enum_range (spec/design/enum.md §6, the
+// catalog's anyenum rows). Every argument must be of one enum type — an untyped NULL leaves its slot
+// to the other argument, and a bare string literal beside an enum argument reads as that enum
+// (PostgreSQL's unknown); an argument of no enum type at all (an untyped literal alone included) is
+// 42883. The node is stable and never folded: it reads the label table of the statement's catalog.
+func resolveEnumFunc(s *scope, name string, args []*exprNode, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	var fn enumFunc
+	switch {
+	case name == "enum_first" && len(args) == 1:
+		fn = efFirst
+	case name == "enum_last" && len(args) == 1:
+		fn = efLast
+	case name == "enum_range" && len(args) == 1:
+		fn = efRange
+	case name == "enum_range" && len(args) == 2:
+		fn = efRangeBetween
+	default:
+		return nil, resolvedType{}, noFuncOverload(name)
+	}
+	nodes := make([]*rExpr, len(args))
+	types := make([]resolvedType, len(args))
+	for i, a := range args {
+		n, t, err := resolve(s, *a, nil, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, err
+		}
+		nodes[i], types[i] = n, t
+	}
+	var et *enumType
+	for _, t := range types {
+		if t.kind == rtEnum {
+			et = t.enum
+			break
+		}
+	}
+	if et == nil {
+		return nil, resolvedType{}, noFuncOverload(name)
+	}
+	for i, a := range args {
+		t := types[i]
+		switch {
+		case t.kind == rtEnum && t.enum.Name == et.Name:
+		case t.kind == rtNull:
+		case t.kind == rtText && a.Kind == exprLiteral && a.Literal != nil && a.Literal.Kind == literalText:
+			l, err := et.parse(a.Literal.Str)
+			if err != nil {
+				return nil, resolvedType{}, positionError(err, a.Pos)
+			}
+			nodes[i] = &rExpr{kind: reConstEnum, cEnum: l}
+		default:
+			return nil, resolvedType{}, noFuncOverload(name)
+		}
+	}
+	result := resolvedType{kind: rtEnum, enum: et}
+	if fn == efRange || fn == efRangeBetween {
+		elem := result
+		result = resolvedType{kind: rtArray, elem: &elem}
+	}
+	params.nonimmutable = true
+	return &rExpr{kind: reEnumFunc, efunc: fn, enumTy: et, sargs: nodes}, result, nil
+}
+
 func rejectNamed(name string, argNames []*string) error {
 	for _, n := range argNames {
 		if n != nil {

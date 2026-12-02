@@ -56,6 +56,9 @@ func datumToJSON(v Value, ty resolvedType, zone zoneRef, out *strings.Builder) e
 		out.WriteString(v.decimal().String())
 	case ValText:
 		writeJSONString(v.str(), out)
+	case ValEnum:
+		// An enum is a JSON string of its label (spec/design/enum.md §2).
+		writeJSONString(v.enumLabel().Label, out)
 	case ValJSON:
 		// json embeds its text verbatim; jsonb its canonical (spaced) output.
 		out.WriteString(v.str())
@@ -150,6 +153,8 @@ func datumToJSONB(v Value, ty resolvedType, zone zoneRef) (JSONNode, error) {
 		return JSONNode{Kind: JNumber, Num: *v.decimal()}, nil
 	case ValText:
 		return JSONNode{Kind: JString, S: v.str()}, nil
+	case ValEnum:
+		return JSONNode{Kind: JString, S: v.enumLabel().Label}, nil
 	case ValJSON:
 		return jsonbIn(v.str())
 	case ValJSONB:
@@ -239,6 +244,8 @@ func jsonKeyText(v Value, zone zoneRef) (string, error) {
 		return v.decimal().String(), nil
 	case ValText:
 		return v.str(), nil
+	case ValEnum:
+		return v.enumLabel().Label, nil
 	case ValDate:
 		return renderDate(int32(v.num)), nil
 	case ValTimestamp:

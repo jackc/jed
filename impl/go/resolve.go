@@ -1047,7 +1047,9 @@ func (p *paramTypes) finalize() ([]colType, error) {
 }
 
 // isScalar reports whether t is a scalar column type (not an array, range, or composite).
-func (t colType) isScalar() bool { return !t.Composite && t.Elem == nil && t.RangeElem == nil }
+func (t colType) isScalar() bool {
+	return !t.Composite && t.Elem == nil && t.RangeElem == nil && t.Enum == nil
+}
 
 // unifyParamType unifies two inferred types for the same parameter: equal agrees; two integer
 // widths widen to the wider; any other mismatch is 42804 (spec/design/api.md §5).
@@ -1207,7 +1209,7 @@ func hostTimeArrayParam(v Value, ty colType) (Value, error) {
 // assigned to the type is; a range value is canonicalized as a range constructor's result is; every
 // other value takes the storage coercion of a column of the type.
 func bindContainerParam(v Value, ty colType, label string, iz *inputZone) (Value, error) {
-	if v.kind == ValText {
+	if v.kind == ValText && ty.Enum == nil {
 		switch {
 		case ty.Elem != nil:
 			return coerceStringToArray(v.str(), *ty.Elem, iz)
@@ -1311,6 +1313,13 @@ func resolvedTypeOfCol(ty dataType, snap *snapshot) resolvedType {
 			fields[i] = compositeRField{name: f.Name, ty: resolvedTypeOfCol(f.Type, snap)}
 		}
 		return resolvedType{kind: rtComposite, comp: &compositeRType{fields: fields}}
+	}
+	if ty.Enum != nil {
+		et := snap.enumType(ty.Enum.Name)
+		if et == nil {
+			panic("BUG: enum type reference " + ty.Enum.Name + " not resolved at load / CREATE TABLE")
+		}
+		return resolvedType{kind: rtEnum, enum: et}
 	}
 	if ty.Comp == nil {
 		return resolvedTypeOf(ty.Scalar)
@@ -2384,6 +2393,13 @@ func adaptStringLiteralToContainer(s *scope, str string, pos srcPos, other resol
 		}
 		params.noteInputZone(iz)
 		return node, rt, true, nil
+	case rtEnum:
+		// An enum reads the literal by enum_in (spec/design/enum.md §2).
+		l, err := other.enum.parse(str)
+		if err != nil {
+			return nil, resolvedType{}, true, positionError(err, pos)
+		}
+		return &rExpr{kind: reConstEnum, cEnum: l}, other, true, nil
 	}
 	return nil, resolvedType{}, false, nil
 }
@@ -2398,7 +2414,9 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 		if h := ctxOf(*rt.elem); h != nil {
 			elem = scalarColType(*h)
 		} else if rt.elem.kind == rtComposite && rt.elem.comp.named {
-			elem = resolveColType(compositeT(rt.elem.comp.name), s.catalog.readSnap().types)
+			elem = resolveColType(compositeT(rt.elem.comp.name), s.catalog.readSnap().types, s.catalog.readSnap().enums)
+		} else if rt.elem.kind == rtEnum {
+			elem = colType{Enum: rt.elem.enum, Name: rt.elem.enum.Name, Scalar: scalarNone}
 		} else {
 			return colType{}, false
 		}
@@ -2414,7 +2432,10 @@ func containerParamType(s *scope, rt resolvedType) (colType, bool) {
 		if !rt.comp.named {
 			return colType{}, false
 		}
-		return resolveColType(compositeT(rt.comp.name), s.catalog.readSnap().types), true
+		return resolveColType(compositeT(rt.comp.name), s.catalog.readSnap().types, s.catalog.readSnap().enums), true
+	case rtEnum:
+		// An enum parameter takes a text value read by enum_in (spec/design/enum.md §2).
+		return colType{Enum: rt.enum, Name: rt.enum.Name, Scalar: scalarNone}, true
 	}
 	return colType{}, false
 }
@@ -2796,6 +2817,15 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			params.noteInputZone(iz)
 			return node, rt, positionError(err, e.Pos)
 		}
+		// An enum type name (`mood 'ok'`) reads the string by enum_in (enum.md §2).
+		if et := s.catalog.readSnap().enumType(e.TypeLitName); et != nil {
+			s.catalog.traceType(et.Name)
+			l, err := et.parse(e.TypeLitText)
+			if err != nil {
+				return nil, resolvedType{}, positionError(err, e.Pos)
+			}
+			return &rExpr{kind: reConstEnum, cEnum: l}, resolvedType{kind: rtEnum, enum: et}, nil
+		}
 		// A range type name (`i32range '[1,5)'`, `int4range '…'`) coerces the string via range_in
 		// against the element type (spec/design/ranges.md §5) — the same primitive as the cast.
 		if desc, ok := rangeByName(e.TypeLitName); ok {
@@ -2926,10 +2956,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if elemScalar, scalarOK := scalarTypeFromName(base); scalarOK {
 				elemCol = scalarColType(elemScalar)
 				elemRT = resolvedTypeOf(elemScalar)
-			} else if ctype := snap.compositeType(base); ctype != nil {
-				s.catalog.traceType(ctype.Name)
-				elemTy := compositeT(ctype.Name)
-				elemCol = resolveColType(elemTy, snap.types)
+			} else if elemTy, ok := snap.userType(base); ok {
+				s.catalog.traceType(base)
+				elemCol = resolveColType(elemTy, snap.types, snap.enums)
 				elemRT = resolvedTypeOfCol(elemTy, snap)
 			} else {
 				return nil, resolvedType{}, newError(UndefinedObject, "type does not exist: "+base)
@@ -2970,6 +2999,20 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			case rtArray:
 				if resolvedTypeEqual(*ity.elem, elemRT) {
 					return rinner, resultRT, nil // identity cast — same element type
+				}
+				// Element-wise text[] → enum[] (enum_in per element) and enum[] → text[] (the label
+				// per element) — the enum casts one level down (enum.md §2); stable. Any other pair
+				// with an enum element is 42846.
+				if ity.elem.kind == rtEnum || elemCol.Enum != nil {
+					ok := (ity.elem.kind == rtText && elemCol.Enum != nil) ||
+						(ity.elem.kind == rtEnum && elemCol.Enum == nil && !elemCol.Composite &&
+							elemCol.Elem == nil && elemCol.RangeElem == nil && elemCol.Scalar == scalarText)
+					if !ok {
+						return nil, resolvedType{}, enumCastError(ity, base+"[]")
+					}
+					params.nonimmutable = true
+					ec := elemCol
+					return &rExpr{kind: reArrayCast, operand: rinner, castElem: &ec}, resultRT, nil
 				}
 				srcS, srcScalar := resolvedToScalar(*ity.elem)
 				tgtScalar := !elemCol.Composite && elemCol.Elem == nil && elemCol.RangeElem == nil
@@ -3029,6 +3072,49 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			return nil, resolvedType{}, newError(FeatureNotSupported,
 				"casting to a range type is only supported from a string literal this slice")
 		}
+		// An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by
+		// enum_in now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's
+		// enum_in); a bare NULL adapts; the same enum is the identity; a bind parameter takes the type
+		// (its text read by enum_in). Any other operand is 42846.
+		if et := s.catalog.readSnap().enumType(e.Cast.TypeName); et != nil {
+			s.catalog.traceType(et.Name)
+			if e.Cast.TypeMod != nil {
+				return nil, resolvedType{}, newError(FeatureNotSupported,
+					"a type modifier is not supported on an enum type")
+			}
+			targetRT := resolvedType{kind: rtEnum, enum: et}
+			in := e.Cast.Inner
+			if in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalText {
+				l, err := et.parse(in.Literal.Str)
+				if err != nil {
+					return nil, resolvedType{}, positionError(err, in.Pos)
+				}
+				return &rExpr{kind: reConstEnum, cEnum: l}, targetRT, nil
+			}
+			if in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalNull {
+				return &rExpr{kind: reConstNull}, targetRT, nil
+			}
+			if in.Kind == exprParam {
+				ct := colType{Enum: et, Name: et.Name, Scalar: scalarNone}
+				return resolveParamNode(s, in, &ct, targetRT, params)
+			}
+			rinner, ity, err := resolve(s, in, nil, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			switch {
+			case ity.kind == rtNull:
+				return rinner, targetRT, nil
+			case ity.kind == rtEnum && ity.enum.Name == et.Name:
+				return rinner, ity, nil
+			case ity.kind == rtText:
+				params.nonimmutable = true
+				to := colType{Enum: et, Name: et.Name, Scalar: scalarNone}
+				return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, targetRT, nil
+			default:
+				return nil, resolvedType{}, enumCastError(ity, et.Name)
+			}
+		}
 		// A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
 		// (spec/design/composite.md §8). A STRING LITERAL operand coerces via record_in (the
 		// `'(…)'::addr` headline); a bare NULL adapts to the composite; a same-named composite
@@ -3058,7 +3144,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			targetRT := resolvedTypeOfCol(cty, snap)
 			// A bind parameter cast to a composite type takes that type (api.md §5).
 			if e.Cast.Inner.Kind == exprParam {
-				pct := resolveColType(cty, snap.types)
+				pct := resolveColType(cty, snap.types, snap.enums)
 				return resolveParamNode(s, e.Cast.Inner, &pct, targetRT, params)
 			}
 			rinner, ity, err := resolve(s, e.Cast.Inner, nil, ag, params)
@@ -3077,7 +3163,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				// session zone, so the cast is then STABLE (42P17 in an index expression), like the
 				// array_in cast.
 				params.nonimmutable = params.nonimmutable || targetRT.containsTimestamptz()
-				to := resolveColType(cty, snap.types)
+				to := resolveColType(cty, snap.types, snap.enums)
 				return &rExpr{kind: reCompositeCast, operand: rinner, castElem: &to}, targetRT, nil
 			case ity.kind == rtComposite && !ity.comp.named:
 				// An anonymous record that is not a ROW constructor (a derived column, a subquery) has
@@ -3146,6 +3232,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return rinner, toRt, nil
 			case rtText, rtJson, rtJsonb:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, toRt, nil
+			case rtEnum:
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError(
 					"cannot cast type " + rtName(ity) + " to " + target.CanonicalName(),
@@ -3201,6 +3289,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return rinner, resolvedType{kind: rtBytea}, nil
 			case rtText, rtUuid:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtBytea}, nil
+			case rtEnum:
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to bytea")
 			}
@@ -3228,6 +3318,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return rinner, resolvedType{kind: rtUuid}, nil
 			case rtText, rtBytea:
 				return &rExpr{kind: reCast, operand: rinner, result: target}, resolvedType{kind: rtUuid}, nil
+			case rtEnum:
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to uuid")
 			}
@@ -3298,6 +3390,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				// timestamptz_in — so it flags the plan non-immutable (42P17 in an index expression).
 				params.nonimmutable = true
 				return scale(&rExpr{kind: reDateConvert, operand: inner, result: target}), toRt, nil
+			case ity.kind == rtEnum:
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to " + target.CanonicalName())
 			}
@@ -3330,6 +3424,8 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				// parses and scales.
 				params.nonimmutable = true
 				return &rExpr{kind: reCast, operand: rinner, result: target, temporal: tm.Temporal}, resolvedType{kind: rtInterval}, nil
+			case rtEnum:
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
 			default:
 				return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to interval")
 			}
@@ -3370,6 +3466,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 				return &rExpr{kind: reCast, operand: inner, result: target, typmod: decTypmod, trap: castTrapClass(ity, target, decTypmod)},
 					resolvedType{kind: rtBool}, nil
 			}
+			if ity.kind == rtEnum {
+				return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
+			}
 			return nil, resolvedType{}, typeError("cannot cast " + rtName(ity) + " to boolean")
 		}
 		if ity.kind == rtBool {
@@ -3387,6 +3486,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// the same parse functions the literal form uses (22P02 / 22003 per row). A string LITERAL
 		// operand was already folded above, so this text is non-literal — fall through to the
 		// numeric cast node below.
+		// An enum casts only to text / varchar / itself (enum.md §2): 42846.
+		if ity.kind == rtEnum {
+			return nil, resolvedType{}, enumCastError(ity, target.CanonicalName())
+		}
 		// Casting FROM bytea is likewise deferred (0A000).
 		if ity.kind == rtBytea {
 			return nil, resolvedType{}, newError(FeatureNotSupported, "casting from bytea is not supported yet")
@@ -3687,6 +3790,24 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			rels = &rExpr{kind: reConstNull}
 			resultTypes = append(resultTypes, resolvedType{kind: rtNull})
 		}
+		// A bare string literal result beside an enum one reads as that enum (enum.md §2).
+		{
+			exprs := make([]exprNode, 0, len(arms)+1)
+			nodes := make([]**rExpr, 0, len(arms)+1)
+			for i, w := range e.Case.Whens {
+				exprs = append(exprs, w.Result)
+				nodes = append(nodes, &arms[i].result)
+			}
+			if e.Case.Els != nil {
+				exprs = append(exprs, *e.Case.Els)
+			} else {
+				exprs = append(exprs, exprNode{Kind: exprLiteral, Literal: &literal{Kind: literalNull}})
+			}
+			nodes = append(nodes, &rels)
+			if err := adaptLiteralsToEnum(exprs, nodes, resultTypes); err != nil {
+				return nil, resolvedType{}, err
+			}
+		}
 		unified, err := unifyCaseTypes(resultTypes, "CASE result types must be compatible")
 		if err != nil {
 			// PostgreSQL scans the ELSE result first, then the THEN results in order.
@@ -3739,6 +3860,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			args = append(args, ra)
 			argTypes = append(argTypes, aty)
 		}
+		if err := adaptLiteralsToEnum(e.Coalesce, argNodePtrs(args), argTypes); err != nil {
+			return nil, resolvedType{}, err
+		}
 		unified, err := unifyCaseTypes(argTypes, "COALESCE types must be compatible")
 		if err != nil {
 			return nil, resolvedType{}, positionError(err, mismatchLocation(argTypes, e.Coalesce, caseTypesUnify))
@@ -3779,6 +3903,9 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			args = append(args, ra)
 			argTypes = append(argTypes, aty)
+		}
+		if err := adaptLiteralsToEnum(e.GreatestLeast, argNodePtrs(args), argTypes); err != nil {
+			return nil, resolvedType{}, err
 		}
 		unified, err := unifyCaseTypes(argTypes, strings.ToUpper(name)+" types must be compatible")
 		if err != nil {
@@ -5123,9 +5250,62 @@ func castToText(rinner *rExpr, ity resolvedType, target scalarType, varcharLen *
 			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
 		}
 		return node, nil
+	case rtEnum:
+		// enum → text / varchar(n) renders the label (enum_out, spec/design/enum.md §2). Stable, as
+		// PostgreSQL's enum_out, so it is not admitted in an index expression (42P17).
+		params.nonimmutable = true
+		node := &rExpr{kind: reCompositeCast, operand: rinner}
+		if varcharLen != nil {
+			return &rExpr{kind: reCast, operand: node, result: target, varchar: varcharLen}, nil
+		}
+		return node, nil
 	default:
 		return nil, newError(FeatureNotSupported, "casting to text is not supported yet")
 	}
+}
+
+// adaptLiteralsToEnum is PostgreSQL's unknown-literal rule for an enum in a unified expression list —
+// CASE results, COALESCE / GREATEST / LEAST arguments (spec/design/enum.md §2): when an expression of
+// the list is of an enum type, each bare string literal of the list reads as that enum (enum_in, 22P02
+// at the literal for no such label), so the list unifies to the enum. exprs, nodes and types are
+// parallel.
+func adaptLiteralsToEnum(exprs []exprNode, nodes []**rExpr, types []resolvedType) error {
+	var et *enumType
+	for _, t := range types {
+		if t.kind == rtEnum {
+			et = t.enum
+			break
+		}
+	}
+	if et == nil {
+		return nil
+	}
+	for i, e := range exprs {
+		if e.Kind == exprLiteral && e.Literal != nil && e.Literal.Kind == literalText {
+			l, err := et.parse(e.Literal.Str)
+			if err != nil {
+				return positionError(err, e.Pos)
+			}
+			*nodes[i] = &rExpr{kind: reConstEnum, cEnum: l}
+			types[i] = resolvedType{kind: rtEnum, enum: et}
+		}
+	}
+	return nil
+}
+
+// argNodePtrs is a pointer to each node of args, for an in-place rewrite.
+func argNodePtrs(args []*rExpr) []**rExpr {
+	out := make([]**rExpr, len(args))
+	for i := range args {
+		out[i] = &args[i]
+	}
+	return out
+}
+
+// enumCastError is the 42846 cannot_coerce of a cast between an enum and a type it has no cast to —
+// every type but text, varchar, and itself (spec/design/enum.md §2), as in PostgreSQL.
+func enumCastError(from resolvedType, to string) *EngineError {
+	return newError(CannotCoerce, "cannot cast type "+rtName(from)+" to "+to)
 }
 
 // resolveNullIf resolves NULLIF(a, b) (grammar.md §58) — PostgreSQL's

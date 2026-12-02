@@ -144,7 +144,7 @@ func hashJoinLeaf(expr *rExpr) bool {
 	case reColumn, reConstInt, reConstBool, reConstText, reConstDecimal, reConstBytea,
 		reConstUuid, reConstTimestamp, reConstTimestamptz, reConstDate, reConstInterval,
 		reConstFloat32, reConstFloat64, reConstJson, reConstJsonb, reConstJsonPath, reConstNull,
-		reConstArray, reConstRange:
+		reConstArray, reConstRange, reConstEnum:
 		return true
 	default:
 		return false
@@ -166,7 +166,7 @@ func hashJoinTypesEqual(a, b dataType) bool {
 		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) {
 		return false
 	}
-	if a.Comp != nil || a.Record != nil {
+	if a.Comp != nil || a.Record != nil || a.Enum != nil || b.Enum != nil {
 		return false
 	}
 	if a.Array != nil {
@@ -179,7 +179,8 @@ func hashJoinTypesEqual(a, b dataType) bool {
 }
 
 func hashJoinKeyableType(ty dataType) bool {
-	if ty.Comp != nil || ty.Record != nil {
+	// An enum join key stays on the nested loop, like a composite (spec/design/enum.md §5).
+	if ty.Comp != nil || ty.Record != nil || ty.Enum != nil {
 		return false
 	}
 	if ty.Array != nil {

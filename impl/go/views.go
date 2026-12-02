@@ -1068,6 +1068,9 @@ func outputCompositeNames(t resolvedType, out map[string]bool) {
 		if t.elem != nil {
 			outputCompositeNames(*t.elem, out)
 		}
+	case rtEnum:
+		// An enum output column depends on its type exactly as a composite one (enum.md §4).
+		out[t.enum.Name] = true
 	}
 }
 

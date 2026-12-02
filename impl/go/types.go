@@ -5,7 +5,7 @@ package jed
 // in tests so the two never drift. The integer-only accessors (WidthBytes/Min/Max/Rank/
 // InRange) return their zero value for Text/Bool; callers route those through their own
 // paths (the value codec, the comparators), never these.
-type scalarType int
+type scalarType uint8
 
 const (
 	// Int16 is i16 / smallint (PG byte-shorthand alias int2).
@@ -66,6 +66,12 @@ const (
 	// JsonPathType, not JsonPath, because JsonPath is the compiled-path struct in jsonpath.go.)
 	scalarJsonPath
 )
+
+// scalarNone is the Scalar field of a non-scalar type that has no other discriminant field set
+// beside its own pointer — an enum (dataType.Enum / colType.Enum): every scalar predicate answers
+// false for it, so a path that tests "scalar" by the absence of the composite/array/range arms
+// never reads an enum as the zero scalar (i16). Never a real type.
+const scalarNone scalarType = 0xFF
 
 // DecimalTypmod is a decimal column's numeric(precision, scale) type modifier. Precision >= 1;
 // an unconstrained numeric column carries no typmod (spec/design/decimal.md §2). Validated at
@@ -436,9 +442,49 @@ type dataType struct {
 	// derived relation's synthetic column (a CTE, derived table, VALUES list, or view output) has this
 	// type; it is never stored — no table, composite field, or file carries it.
 	Record *[]recordField
-	// Scalar is the inner scalar type when Comp, Array, Range, and Record are all nil. Meaningless
-	// otherwise.
+	// Enum is the enum reference when this is a user-defined enum type (spec/design/enum.md), else
+	// nil — by name, like Comp; the label table lives once in the catalog.
+	Enum *enumRef
+	// Scalar is the inner scalar type when Comp, Array, Range, Record, and Enum are all nil.
+	// Meaningless otherwise.
 	Scalar scalarType
+}
+
+// enumRef is a by-name reference to an enum type in the database's type catalog
+// (spec/design/enum.md).
+type enumRef struct {
+	Name string
+}
+
+// enumT builds an enum Type referencing the named catalog type.
+func enumT(name string) dataType { return dataType{Enum: &enumRef{Name: name}, Scalar: scalarNone} }
+
+// IsEnum reports whether this is an enum type.
+func (t dataType) IsEnum() bool { return t.Enum != nil }
+
+// EnumRefOf returns the enum type this type references, looking through one array level (mood for
+// both mood and mood[]) — the enum mirror of CompositeRefOf.
+func (t dataType) EnumRefOf() *enumRef {
+	if t.Enum != nil {
+		return t.Enum
+	}
+	if t.Array != nil {
+		return t.Array.EnumRefOf()
+	}
+	return nil
+}
+
+// userTypeName is the user-defined type (composite or enum) this type names, looking through one
+// array level — what DROP TYPE dependency tracking matches (composite.md §7, enum.md §1.2). "" for
+// none.
+func (t dataType) userTypeName() string {
+	if r := t.CompositeRefOf(); r != nil {
+		return r.Name
+	}
+	if r := t.EnumRefOf(); r != nil {
+		return r.Name
+	}
+	return ""
 }
 
 // recordField is one field of an anonymous record type (dataType.Record).
@@ -486,6 +532,10 @@ func (t dataType) ScalarTy() scalarType {
 	}
 	if t.Record != nil {
 		panic("BUG: record type used where a scalar was expected (spec/design/composite.md)")
+	}
+	if t.Enum != nil {
+		panic("BUG: enum type " + t.Enum.Name + " used where a scalar was expected; the enum " +
+			"path must branch before this point (spec/design/enum.md)")
 	}
 	return t.Scalar
 }
@@ -539,6 +589,9 @@ func (t dataType) CanonicalName() string {
 	if t.Comp != nil {
 		return t.Comp.Name
 	}
+	if t.Enum != nil {
+		return t.Enum.Name
+	}
 	if t.Record != nil {
 		return "record"
 	}
@@ -560,7 +613,7 @@ func (t dataType) CanonicalName() string {
 // (0A000), and family branches fall through to their composite/array handling.
 
 func (t dataType) isScalar() bool {
-	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil
+	return t.Comp == nil && t.Array == nil && t.Range == nil && t.Record == nil && t.Enum == nil
 }
 
 // IsInteger reports whether this is a scalar integer type (false for a composite/array).

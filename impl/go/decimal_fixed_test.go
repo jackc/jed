@@ -27,7 +27,7 @@ func TestFixedDecimalColumnClass(t *testing.T) {
 	}{
 		{0, 0, 0}, {1, 0, 2}, {4, 4, 2}, {5, 0, 4}, {9, 3, 4}, {10, 2, 8}, {18, 18, 8}, {19, 2, 0}, {1000, 0, 0},
 	} {
-		ct := storeColType(col(tc.p, tc.s), nil)
+		ct := storeColType(col(tc.p, tc.s), nil, nil)
 		w, fixed := fixedValueWidth(ct)
 		if w != tc.width || fixed != (tc.width != 0) {
 			t.Fatalf("numeric(%d,%d): width %d fixed %v, want width %d", tc.p, tc.s, w, fixed, tc.width)
@@ -48,11 +48,11 @@ func TestFixedDecimalColumnClass(t *testing.T) {
 	}
 	// A non-decimal column never takes a slot from a stray typmod, and a width or scale change is a
 	// different leaf codec.
-	if ct := storeColType(&catColumn{Name: "c", Type: scalarT(scalarInt32)}, nil); ct.DecSlot != 0 {
+	if ct := storeColType(&catColumn{Name: "c", Type: scalarT(scalarInt32)}, nil, nil); ct.DecSlot != 0 {
 		t.Fatalf("an i32 column carries a decimal slot: %+v", ct)
 	}
-	a, b, c := storeColType(col(12, 2), nil), storeColType(col(12, 3), nil), storeColType(col(9, 2), nil)
-	if !sameLeafShape([]colType{a}, []colType{storeColType(col(18, 2), nil)}) {
+	a, b, c := storeColType(col(12, 2), nil, nil), storeColType(col(12, 3), nil, nil), storeColType(col(9, 2), nil, nil)
+	if !sameLeafShape([]colType{a}, []colType{storeColType(col(18, 2), nil, nil)}) {
 		t.Fatal("numeric(12,2) and numeric(18,2) share a slot width and scale")
 	}
 	if sameLeafShape([]colType{a}, []colType{b}) || sameLeafShape([]colType{a}, []colType{c}) ||

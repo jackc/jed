@@ -47,7 +47,11 @@ type snapshot struct {
 	// (spec/design/composite.md). A database-level object set, separate from tables; serialized
 	// into the catalog's composite-type entries (spec/fileformat/format.md). Sorted by key when
 	// serialized so map-iteration order never leaks (CLAUDE.md §8).
-	types  map[string]*compositeType
+	types map[string]*compositeType
+	// enums holds user-defined enum types, keyed by exact name (spec/design/enum.md). The type
+	// namespace is shared with types: a name is in at most one of the two maps. An enumType is never
+	// mutated in place (ADD VALUE replaces it), so clone copies the map shallowly.
+	enums  map[string]*enumType
 	stores map[string]*tableStore
 	// indexStores holds each secondary index's B-tree (spec/design/indexes.md §3): a
 	// TableStore with ZERO value columns (entry keys only — the on-disk empty-payload
@@ -131,6 +135,7 @@ func newSnapshot(env *Environment) *snapshot {
 		statistics:            make(map[string]map[int]*columnStatistics),
 		tables:                make(map[string]*catTable),
 		types:                 make(map[string]*compositeType),
+		enums:                 make(map[string]*enumType),
 		stores:                make(map[string]*tableStore),
 		indexStores:           make(map[string]*tableStore),
 		sequences:             make(map[string]*sequenceDef),
@@ -152,6 +157,10 @@ func (s *snapshot) clone() *snapshot {
 	types := make(map[string]*compositeType, len(s.types))
 	for k, v := range s.types {
 		types[k] = v
+	}
+	enums := make(map[string]*enumType, len(s.enums))
+	for k, v := range s.enums {
+		enums[k] = v
 	}
 	stores := make(map[string]*tableStore, len(s.stores))
 	for k, v := range s.stores {
@@ -197,7 +206,7 @@ func (s *snapshot) clone() *snapshot {
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned
@@ -618,6 +627,87 @@ func (s *snapshot) compositeType(name string) *compositeType {
 	return s.types[name]
 }
 
+// enumType looks up an enum type definition by name (exact name); nil if absent
+// (spec/design/enum.md).
+func (s *snapshot) enumType(name string) *enumType {
+	return s.enums[name]
+}
+
+// userType is the user-defined type (composite or enum) named name (exact), as a catalog dataType —
+// the shared type namespace (composite.md §1, enum.md §1). ok is false for none.
+func (s *snapshot) userType(name string) (dataType, bool) {
+	if ct := s.types[name]; ct != nil {
+		return compositeT(ct.Name), true
+	}
+	if et := s.enums[name]; et != nil {
+		return enumT(et.Name), true
+	}
+	return dataType{}, false
+}
+
+// putEnum registers (or replaces, for ADD VALUE) an enum type. A schema change: bumps the catalog
+// generation, so cached plans re-resolve against the new label table.
+func (s *snapshot) putEnum(et *enumType) {
+	s.bumpCatGen()
+	s.enums[et.Name] = et
+}
+
+// removeEnum removes an enum type (DROP TYPE). The caller has checked there are no dependents.
+func (s *snapshot) removeEnum(key string) {
+	s.bumpCatGen()
+	delete(s.enums, key)
+}
+
+// enumTypesSorted returns all enum types in ascending name byte order (no map-iteration leak,
+// CLAUDE.md §8).
+func (s *snapshot) enumTypesSorted() []*enumType {
+	keys := make([]string, 0, len(s.enums))
+	for k := range s.enums {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]*enumType, len(keys))
+	for i, k := range keys {
+		out[i] = s.enums[k]
+	}
+	return out
+}
+
+// refreshEnumColumns re-resolves the stored column types of every table whose columns mention the
+// enum name (directly, as an array element, or inside a composite field) against the type catalog
+// (types, enums) — after ALTER TYPE … ADD VALUE replaced the label table, so the value codec knows
+// the new label (spec/design/enum.md §3). types / enums are the main domain's type catalog (a temp
+// domain resolves against it). No row or key changes.
+func (s *snapshot) refreshEnumColumns(name string, types map[string]*compositeType, enums map[string]*enumType) {
+	var keys []string
+	for k, st := range s.stores {
+		if _, ok := s.tables[k]; !ok {
+			continue
+		}
+		for _, c := range st.colTypes {
+			if c.mentionsEnum(name) {
+				keys = append(keys, k)
+				break
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	sort.Strings(keys)
+	s.bumpCatGen()
+	for _, k := range keys {
+		t := s.tables[k]
+		colTypes := make([]colType, len(t.Columns))
+		for i := range t.Columns {
+			colTypes[i] = storeColType(&t.Columns[i], types, enums)
+		}
+		st := s.stores[k].clone()
+		st.replaceColTypes(colTypes, t.PK)
+		s.stores[k] = st
+	}
+}
+
 // bumpCatGen advances the catalog generation — called by every schema mutator (see catGen). A
 // SELECT plan cached against a prior generation is thereby invalidated on the next execute.
 func (s *snapshot) bumpCatGen() { s.catGen++ }
@@ -917,7 +1007,7 @@ func (s *snapshot) compositeDependent(name string) (string, bool) {
 	for _, tk := range tableKeys {
 		t := s.tables[tk]
 		for _, c := range t.Columns {
-			if r := c.Type.CompositeRefOf(); r != nil && r.Name == key {
+			if c.Type.userTypeName() == key {
 				return "column " + c.Name + " of table " + t.Name, true
 			}
 		}
@@ -930,7 +1020,7 @@ func (s *snapshot) compositeDependent(name string) (string, bool) {
 	for _, ck := range typeKeys {
 		ct := s.types[ck]
 		for _, f := range ct.Fields {
-			if r := f.Type.CompositeRefOf(); r != nil && r.Name == key {
+			if f.Type.userTypeName() == key {
 				return "field " + f.Name + " of type " + ct.Name, true
 			}
 		}
@@ -1029,6 +1119,10 @@ func (s *snapshot) validateCompositeTypes() error {
 		for _, f := range ct.Fields {
 			// CompositeRefOf looks through one array level, so an array-of-composite field
 			// (`addr[]`) is validated like a bare `addr` one (spec/design/array.md §12).
+			if r := f.Type.EnumRefOf(); r != nil && s.enums[r.Name] == nil {
+				return newError(DataCorrupted,
+					"composite type "+ct.Name+" references unknown enum type "+r.Name)
+			}
 			if r := f.Type.CompositeRefOf(); r != nil && s.compositeType(r.Name) == nil {
 				return newError(DataCorrupted,
 					"composite type "+ct.Name+" references unknown type "+r.Name)
@@ -1133,7 +1227,7 @@ func (s *snapshot) putTable(t *catTable, pageSize uint32) {
 	// always resolves.
 	colTypes := make([]colType, len(t.Columns))
 	for i := range t.Columns {
-		colTypes[i] = storeColType(&t.Columns[i], s.types)
+		colTypes[i] = storeColType(&t.Columns[i], s.types, s.enums)
 	}
 	s.putTableResolved(t, colTypes, pageSize)
 }

@@ -2972,6 +2972,8 @@ func valueToRExpr(v Value) *rExpr {
 		return &rExpr{kind: reConstJsonPath, cText: v.str()}
 	case ValJSONB:
 		return &rExpr{kind: reConstJsonb, cJsonb: v.jsonb()}
+	case ValEnum:
+		return &rExpr{kind: reConstEnum, cEnum: v.enumLabel()}
 	default: // ValNull
 		return &rExpr{kind: reConstNull}
 	}
@@ -3249,6 +3251,14 @@ func writeRowKey(b *rowKeyBuilder, row []Value) {
 			// canonical text render keeps the scale and would split them).
 			b.WriteByte('B')
 			writeJsonbDistinctKey(&b.b, v.jsonb())
+		case ValEnum:
+			// An enum keys by its label's sort key (spec/design/enum.md §3), under a distinct 'E' tag;
+			// only values of one enum type ever share a column.
+			key := v.enumLabel().SortKey
+			b.WriteByte('E')
+			b.WriteString(strconv.Itoa(len(key)))
+			b.WriteByte(':')
+			b.writeBody(string(key))
 		case valUnfetched:
 			// A key is always built from resolved values (large-values.md §16).
 			panic("BUG: an unfetched value reached a dedup or grouping key")

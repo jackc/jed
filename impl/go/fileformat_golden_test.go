@@ -1125,6 +1125,22 @@ func compositeKeyTableDB(t *testing.T) *Session {
 	return db
 }
 
+// enumTableDB exercises enum types (format v57, spec/design/enum.md): an enum PRIMARY KEY, an enum[]
+// column, a composite with an enum field, and an enum column with an expression DEFAULT. `meh` is
+// added BEFORE 'ok', so its sort key is the two-byte midpoint `80 80`. Rows are INSERTed in key order.
+func enumTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")
+	run(t, db, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'")
+	run(t, db, "CREATE TYPE mood_note AS (m mood, n i32)")
+	run(t, db, "CREATE TABLE t (m mood PRIMARY KEY, ms mood[], note mood_note, d mood DEFAULT 'ok')")
+	run(t, db, "INSERT INTO t VALUES ('sad', '{ok,meh}', ROW('happy', 1), 'ok')")
+	run(t, db, "INSERT INTO t VALUES ('meh', NULL, ROW(NULL, 2), NULL)")
+	run(t, db, "INSERT INTO t VALUES ('ok', '{}', NULL, 'sad')")
+	run(t, db, "INSERT INTO t VALUES ('happy', '{happy,NULL,sad}', ROW('ok', NULL), 'happy')")
+	return db
+}
+
 // arrayCompositeTableDB has a composite type used as an array ELEMENT type (array-of-composite,
 // array.md §12 AC1): the catalog array-column entry carries a composite element descriptor
 // (element_type_code 14 + "addr") and the value body recurses (an array body whose elements are
@@ -1373,6 +1389,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"composite_type_table.jed", compositeTypeTableDB},
 		{"temporal_typmod_table.jed", temporalTypmodTableDB},
 		{"composite_key_table.jed", compositeKeyTableDB},
+		{"enum_table.jed", enumTableDB},
 		{"nested_composite_table.jed", nestedCompositeTableDB},
 		{"array_table.jed", arrayTableDB},
 		{"range_table.jed", rangeTableDB},
@@ -1474,6 +1491,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"temporal_typmod_table.jed", temporalTypmodTableDB, "u"},
 		{"temporal_typmod_table.jed", temporalTypmodTableDB, "v"},
 		{"composite_key_table.jed", compositeKeyTableDB, "t"},
+		{"enum_table.jed", enumTableDB, "t"},
 		{"nested_composite_table.jed", nestedCompositeTableDB, "t"},
 		{"array_table.jed", arrayTableDB, "t"},
 		{"range_table.jed", rangeTableDB, "t"},

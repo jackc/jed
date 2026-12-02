@@ -1166,7 +1166,7 @@ func requireNumericOperand(t resolvedType) error {
 	if t.kind == rtBool || t.kind == rtText || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
 		t.kind == rtRange || t.kind == rtComposite || t.kind == rtArray ||
-		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath ||
+		t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum ||
 		isFloatKind(t.kind) {
 		// float is handled by the dedicated float branch in resolveBinary BEFORE this is reached;
 		// reject here too so any other caller treats it as a non-(int/decimal) operand. A range/
@@ -1299,6 +1299,18 @@ func classifyComparable(lt, rt resolvedType) error {
 	// 42883.
 	if lt.kind == rtJsonPath || rt.kind == rtJsonPath {
 		return newError(UndefinedFunction, "operator does not exist: jsonpath is not comparable")
+	}
+	// An enum compares only with a value of its own enum type (or a bare NULL), by sort key. Another
+	// enum type or any typed non-enum operand is 42883 — PostgreSQL's "operator does not exist: mood
+	// = text" (spec/design/enum.md §6), not jed's cross-family 42804.
+	if lt.kind == rtEnum || rt.kind == rtEnum {
+		if lt.kind == rtEnum && rt.kind == rtEnum && lt.enum.Name == rt.enum.Name {
+			return nil
+		}
+		if lt.kind == rtNull || rt.kind == rtNull {
+			return nil
+		}
+		return newError(UndefinedFunction, "operator does not exist: "+rtName(lt)+" = "+rtName(rt))
 	}
 	// jsonb IS comparable — PostgreSQL's total btree order (spec/design/json.md §5) — but only with
 	// another jsonb (or a bare NULL). jsonb vs any other family is 42804 (jed's cross-family
@@ -1526,11 +1538,20 @@ func coerceStringToComposite(text string, ct *compositeType, catalog *engine, iz
 			}
 			nodes[i] = node
 			fields[i] = compositeRField{name: f.Name, ty: ty}
+		case f.Type.Enum != nil:
+			// An enum field reads its token by enum_in (spec/design/enum.md §2).
+			et := snap.enumType(f.Type.Enum.Name)
+			l, err := et.parse(*tokens[i])
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			nodes[i] = &rExpr{kind: reConstEnum, cEnum: l}
+			fields[i] = compositeRField{name: f.Name, ty: resolvedType{kind: rtEnum, enum: et}}
 		case f.Type.Array != nil:
 			// An array-typed field (spec/design/array.md §12): the token is an array text literal,
 			// coerced through array_in against the element type — the same path a bare `'{…}'::T[]`
 			// cast uses, one level down. Folds to a constant array.
-			elemCol := resolveColType(*f.Type.Array, snap.types)
+			elemCol := resolveColType(*f.Type.Array, snap.types, snap.enums)
 			val, err := coerceStringToArray(*tokens[i], elemCol, iz)
 			if err != nil {
 				return nil, resolvedType{}, err
@@ -1706,6 +1727,14 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 			params.noteInputZone(iz)
 			return node, positionError(err, e.Pos)
 		}
+		if colTy.IsEnum() {
+			// An enum column reads the literal by enum_in (spec/design/enum.md §2).
+			l, err := colRT.enum.parse(e.Literal.Str)
+			if err != nil {
+				return nil, positionError(err, e.Pos)
+			}
+			return &rExpr{kind: reConstEnum, cEnum: l}, nil
+		}
 		if colTy.IsComposite() {
 			ct := snap.compositeType(colTy.Comp.Name)
 			if ct == nil {
@@ -1721,7 +1750,7 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 		}
 		// array
 		iz := s.catalog.inputZone()
-		val, err := coerceStringToArray(e.Literal.Str, resolveColType(*colTy.Array, snap.types), iz)
+		val, err := coerceStringToArray(e.Literal.Str, resolveColType(*colTy.Array, snap.types, snap.enums), iz)
 		if err != nil {
 			return nil, positionError(err, e.Pos)
 		}
@@ -1733,7 +1762,7 @@ func resolveContainerAssignTy(s *scope, colTy dataType, colName string, e exprNo
 	}
 	// A bind parameter assigned to a container column takes the column's type (api.md §5).
 	if e.Kind == exprParam {
-		ct := resolveColType(colTy, snap.types)
+		ct := resolveColType(colTy, snap.types, snap.enums)
 		node, _, err := resolveParamNode(s, e, &ct, colRT, params)
 		return node, err
 	}
@@ -1791,7 +1820,7 @@ func containerAssignable(rhs, col resolvedType) bool {
 		re, rok := resolvedRangeElementScalar(rhs.elem)
 		ce, cok := resolvedRangeElementScalar(col.elem)
 		return rok && cok && re == ce
-	case rtArray, rtComposite:
+	case rtArray, rtComposite, rtEnum:
 		return resolvedTypeEqual(rhs, col)
 	default:
 		return false
@@ -2366,7 +2395,7 @@ func promote(a, b resolvedType) scalarType {
 func requireBool(t resolvedType, msg string) error {
 	if t.kind == rtInt || t.kind == rtText || t.kind == rtDecimal || t.kind == rtBytea || t.kind == rtUuid ||
 		t.kind == rtTimestamp || t.kind == rtTimestamptz || t.kind == rtInterval || t.kind == rtDate ||
-		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath {
+		t.kind == rtRange || t.kind == rtJson || t.kind == rtJsonb || t.kind == rtJsonPath || t.kind == rtEnum {
 		return typeError(msg)
 	}
 	return nil

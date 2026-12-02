@@ -605,6 +605,13 @@ func TestRegistryCoversCatalog(t *testing.T) {
 			continue
 		}
 		switch o.Name {
+		case "enum_first", "enum_last", "enum_range":
+			// An enum support function (enum.md §6): no scalar kernel id — the kernel is the
+			// reEnumFunc eval, reached from resolveEnumFunc.
+			if o.Result != "anyenum" && o.Result != "anyenumarray" {
+				t.Fatalf("enum function %s has unhandled result code %s", o.Name, o.Result)
+			}
+			continue
 		case "regexp_replace", "regexp_match", "regexp_like", "regexp_count", "regexp_substr", "regexp_instr",
 			"regexp_split_to_array":
 			// A regex scalar function (regex.md §8 / §8b): no scalar kernel id — the kernel is the

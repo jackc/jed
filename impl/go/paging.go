@@ -181,10 +181,15 @@ func sameLeafShape(a, b []colType) bool {
 // stored bytes, so they are ignored — except a numeric(p,s) column's fixed-width slot (format.md v51),
 // which the stored type carries as DecSlot/DecScale.
 func sameValueCodec(a, b colType) bool {
-	if a.Composite != b.Composite || (a.Elem == nil) != (b.Elem == nil) || (a.RangeElem == nil) != (b.RangeElem == nil) {
+	if a.Composite != b.Composite || (a.Elem == nil) != (b.Elem == nil) || (a.RangeElem == nil) != (b.RangeElem == nil) ||
+		(a.Enum == nil) != (b.Enum == nil) {
 		return false
 	}
 	switch {
+	case a.Enum != nil:
+		// One enum type before and after ADD VALUE: a leaf written before holds only labels both tables
+		// have, and an enum value's bytes are its sort key either way.
+		return a.Enum.Name == b.Enum.Name
 	case a.Composite:
 		if len(a.Fields) != len(b.Fields) {
 			return false

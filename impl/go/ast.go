@@ -14,7 +14,9 @@ type statement struct {
 	// Reindex is `REINDEX` (spec/design/indexes.md §10). Non-nil only for that statement.
 	Reindex    *reindexStmt
 	CreateType *createType
-	DropType   *dropType
+	// AlterType is `ALTER TYPE name ADD VALUE …` (spec/design/enum.md §1.1).
+	AlterType *alterType
+	DropType  *dropType
 	// CreateSequence/AlterSequence/DropSequence are the sequence DDL statements
 	// (spec/design/sequences.md): a named, persisted i64 generator. Non-nil only for that statement.
 	CreateSequence *createSequence
@@ -504,6 +506,23 @@ type reindexStmt struct {
 type createType struct {
 	Name   string
 	Fields []typeFieldDef
+	// IsEnum marks `CREATE TYPE name AS ENUM ('label', …)` (spec/design/enum.md §1); EnumLabels are
+	// its labels in declaration order (possibly none). Fields is empty then.
+	IsEnum     bool
+	EnumLabels []string
+}
+
+// alterType is `ALTER TYPE name ADD VALUE [IF NOT EXISTS] 'label' [BEFORE | AFTER 'neighbor']`
+// (spec/design/enum.md §1.1). Every other ALTER TYPE form is 0A000 at parse.
+type alterType struct {
+	Name        string
+	Label       string
+	IfNotExists bool
+	// HasPosition marks a BEFORE/AFTER clause: Before selects BEFORE (else AFTER) and Neighbor is the
+	// named label. Without it the label is appended.
+	HasPosition bool
+	Before      bool
+	Neighbor    string
 }
 
 // TypeFieldDef is one field of a CREATE TYPE definition: its name, its type as written (a built-in

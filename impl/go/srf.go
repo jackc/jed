@@ -195,7 +195,8 @@ func (db *engine) resolveJSONRecord(name string, jsonb, set bool, args []*exprNo
 	columns := make([]catColumn, 0, len(columnDefs))
 	for _, d := range columnDefs {
 		// A composite/array column type in the col-def list is a deferred 0A000 follow-on.
-		if strings.HasSuffix(d.TypeName, "[]") || db.compositeType(d.TypeName) != nil {
+		if strings.HasSuffix(d.TypeName, "[]") || db.compositeType(d.TypeName) != nil ||
+			db.readSnap().enumType(d.TypeName) != nil {
 			return nil, nil, newError(FeatureNotSupported,
 				"a composite/array column in a record column-definition list is not supported yet")
 		}
@@ -603,8 +604,8 @@ func (db *engine) resolveColdefType(d typeFieldDef) (dataType, error) {
 		if rdesc, ok := rangeByName(n); ok {
 			return rangeT(scalarT(elementScalar(rdesc))), nil
 		}
-		if ctype := db.readSnap().compositeType(n); ctype != nil {
-			return compositeT(ctype.Name), nil
+		if ut, ok := db.readSnap().userType(n); ok {
+			return ut, nil
 		}
 		return dataType{}, newError(UndefinedObject, "type does not exist: "+n)
 	}
@@ -647,6 +648,8 @@ func recordFieldFits(field, decl dataType) bool {
 		return field.Range != nil && decl.Range != nil && field.Range.Scalar == decl.Range.Scalar
 	case field.Comp != nil || decl.Comp != nil:
 		return field.Comp != nil && decl.Comp != nil && field.Comp.Name == decl.Comp.Name
+	case field.Enum != nil || decl.Enum != nil:
+		return field.Enum != nil && decl.Enum != nil && field.Enum.Name == decl.Enum.Name
 	case field.Record != nil || decl.Record != nil:
 		return false
 	}
@@ -1000,6 +1003,9 @@ func catalogTypeText(ty dataType, dec *decimalTypmod, vlen *uint32, temporal *te
 	}
 	if ty.Comp != nil {
 		return ty.Comp.Name
+	}
+	if ty.Enum != nil {
+		return ty.Enum.Name
 	}
 	// timestamp(3), timestamptz(0), interval day to second(3), interval(2) — the canonical name with
 	// PostgreSQL's format_type modifier spelling.
@@ -2253,8 +2259,8 @@ func jtScalarType(db *engine, typeName string) (scalarType, *decimalTypmod, erro
 	if st, ok := scalarTypeFromName(typeName); ok {
 		return st, nil, nil
 	}
-	if db.compositeType(typeName) != nil {
-		return 0, nil, newError(FeatureNotSupported, "a composite JSON_TABLE column is not supported yet")
+	if db.compositeType(typeName) != nil || db.readSnap().enumType(typeName) != nil {
+		return 0, nil, newError(FeatureNotSupported, "a composite or enum JSON_TABLE column is not supported yet")
 	}
 	return 0, nil, newError(UndefinedObject, fmt.Sprintf("type \"%s\" does not exist", typeName))
 }

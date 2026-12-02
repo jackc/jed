@@ -295,6 +295,9 @@ func storeValue(v Value, colTy scalarType, tm typmod, notNull bool, colName stri
 			return JSONValue(jsonbOut(v.jsonb())), nil
 		}
 		return Value{}, typeError("cannot store a jsonb value in " + colTy.CanonicalName() + " column " + colName)
+	case ValEnum:
+		// An enum never assigns to a scalar column: enum → text is an explicit cast (enum.md §2).
+		return Value{}, typeError("cannot store an enum value in " + colTy.CanonicalName() + " column " + colName)
 	default: // ValBool
 		if colTy.IsBool() {
 			return BoolValue(v.boolVal()), nil
@@ -315,7 +318,38 @@ func coerceForStore(v Value, ty colType, tm typmod, notNull bool, colName string
 	if ty.Composite {
 		return storeComposite(v, ty.Name, ty.Fields, notNull, colName, iz)
 	}
+	if ty.Enum != nil {
+		return storeEnum(v, ty.Enum, notNull, colName)
+	}
 	return storeValue(v, ty.Scalar, tm, notNull, colName, iz)
+}
+
+// storeEnum coerces a value into an enum column (spec/design/enum.md §2): NULL honours NOT NULL
+// (23502); an enum value of the column's type is mapped to the type's shared label entry (a value the
+// resolver typed for this enum always names one); a text value — a bound parameter, PostgreSQL's
+// text-format parameter — is read by enum_in (22P02 for no such label); any other value is a 42804.
+func storeEnum(v Value, t *enumType, notNull bool, colName string) (Value, error) {
+	switch v.kind {
+	case ValNull:
+		if notNull {
+			return Value{}, newNotNullViolation(colName)
+		}
+		return NullValue(), nil
+	case ValEnum:
+		e := v.enumLabel()
+		if entry := t.byKey(e.SortKey); entry != nil && entry.Label == e.Label {
+			return enumValue(entry), nil
+		}
+		return Value{}, typeError("cannot store a value of another enum type in enum column " + colName + " (type " + t.Name + ")")
+	case ValText:
+		l, err := t.parse(v.str())
+		if err != nil {
+			return Value{}, err
+		}
+		return enumValue(l), nil
+	default:
+		return Value{}, typeError("cannot store a non-enum value in enum column " + colName + " (type " + t.Name + ")")
+	}
 }
 
 // storeRange coerces a value into a RANGE column (spec/design/ranges.md §4): NULL honours NOT NULL
@@ -594,6 +628,32 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 			return Value{}, typeError("cannot assign a scalar value to a range column")
 		}
 	}
+	if ty.Enum != nil {
+		// An enum slot (spec/design/enum.md §2): a string literal adapts through enum_in, a bare NULL
+		// is the enum's NULL, a bound $N passes to the column coercion.
+		switch {
+		case iv.IsExpr:
+			panic("a VALUES expression slot is evaluated by the caller")
+		case iv.IsParam:
+			return bound[int(iv.Param)-1], nil
+		case iv.IsDefault:
+			return Value{}, newError(SyntaxError, "DEFAULT is not allowed inside ROW(...)")
+		case iv.IsArray:
+			return Value{}, typeError("cannot assign an array value to enum column (type " + ty.Enum.Name + ")")
+		case iv.IsRow:
+			return Value{}, typeError("cannot assign a non-enum value to enum column (type " + ty.Enum.Name + ")")
+		case iv.Lit.Kind == literalNull:
+			return NullValue(), nil
+		case iv.Lit.Kind == literalText:
+			l, err := ty.Enum.parse(iv.Lit.Str)
+			if err != nil {
+				return Value{}, err
+			}
+			return enumValue(l), nil
+		default:
+			return Value{}, typeError("cannot assign a non-enum value to enum column (type " + ty.Enum.Name + ")")
+		}
+	}
 	if !ty.Composite {
 		switch {
 		case iv.IsExpr:
@@ -679,6 +739,12 @@ func coerceStringToArray(s string, elem colType, iz *inputZone) (Value, error) {
 // would recurse, but array-of-array is not a jed type, so it is unreachable in v1.
 func coerceArrayElementText(tok string, elem colType, iz *inputZone) (Value, error) {
 	switch {
+	case elem.Enum != nil:
+		l, err := elem.Enum.parse(tok)
+		if err != nil {
+			return Value{}, err
+		}
+		return enumValue(l), nil
 	case elem.Composite:
 		return coerceRecordTextToValue(tok, elem, iz)
 	case elem.Elem != nil:
@@ -716,6 +782,12 @@ func coerceRecordTextToValue(text string, ct colType, iz *inputZone) (Value, err
 		var v Value
 		var err error
 		switch {
+		case f.Type.Enum != nil:
+			var l *enumLabel
+			l, err = f.Type.Enum.parse(*tokens[i])
+			if err == nil {
+				v = enumValue(l)
+			}
 		case f.Type.Composite:
 			v, err = coerceRecordTextToValue(*tokens[i], f.Type, iz)
 		case f.Type.Elem != nil:
@@ -795,6 +867,8 @@ func rExprConstToValue(e *rExpr) (Value, error) {
 		return JSONPathValue(e.cText), nil
 	case reConstJsonb:
 		return JSONBValue(*e.cJsonb), nil
+	case reConstEnum:
+		return enumValue(e.cEnum), nil
 	default:
 		return Value{}, typeError("non-constant array element literal")
 	}
@@ -834,12 +908,15 @@ func sortedUnique(v []int) []int {
 // of them differs from a scalar, so a mismatched local column correctly fails 42804.
 func typesEqual(a, b dataType) bool {
 	if (a.Comp != nil) != (b.Comp != nil) || (a.Array != nil) != (b.Array != nil) ||
-		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) {
+		(a.Range != nil) != (b.Range != nil) || (a.Record != nil) != (b.Record != nil) ||
+		(a.Enum != nil) != (b.Enum != nil) {
 		return false
 	}
 	switch {
 	case a.Comp != nil:
 		return a.Comp.Name == b.Comp.Name
+	case a.Enum != nil:
+		return a.Enum.Name == b.Enum.Name
 	case a.Array != nil:
 		return typesEqual(*a.Array, *b.Array)
 	case a.Range != nil:
@@ -967,6 +1044,9 @@ func encodeKeyValue(ty scalarType, value Value, coll *compiledCollation) ([]byte
 		return encodeFloat64Key(uint64(value.num)), nil
 	case ValFloat32:
 		return encodeFloat32Key(uint32(value.num)), nil
+	case ValEnum:
+		// enum-sortkey-terminated (encoding.md §2.17).
+		return enumKeyBody(value.enumLabel()), nil
 	default:
 		// Every key site's type passes a keyability gate, so a value of another kind came from a page
 		// that disagrees with its column type.
@@ -1011,7 +1091,17 @@ func encodeTypedKey(ty dataType, value Value, coll *compiledCollation) ([]byte, 
 		if ty.Array == nil {
 			return nil, newError(DataCorrupted, "a key value does not match its column type")
 		}
+		if ty.Array.Enum != nil {
+			// An enum-element array: each present element keys by its enum-sortkey-terminated body.
+			return encodeArrayKey(scalarNone, value.arrayVal(), coll)
+		}
 		return encodeArrayKey(ty.Array.ScalarTy(), value.arrayVal(), coll)
+	}
+	if value.kind == ValEnum {
+		if ty.Enum == nil {
+			return nil, newError(DataCorrupted, "a key value does not match its column type")
+		}
+		return enumKeyBody(value.enumLabel()), nil
 	}
 	return encodeKeyValue(ty.ScalarTy(), value, coll)
 }
@@ -1118,7 +1208,7 @@ func isKeyableScalarType(s scalarType) bool {
 // keyable — the array key admits only scalar elements, so array-of-composite stays 0A000 even though
 // the bare composite container is now itself keyable (§2.15).
 func isArrayKeyable(ty dataType) bool {
-	return ty.Array != nil && ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)
+	return ty.Array != nil && (ty.Array.Enum != nil || (ty.Array.isScalar() && isKeyableScalarType(ty.Array.Scalar)))
 }
 
 // fkProbeKind tags which physical tree a built foreign-key probe addresses.

@@ -1476,6 +1476,22 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		return ByteaValue(e.cBytea), nil
 	case reConstUuid:
 		return UUIDValue(e.cBytea), nil
+	case reConstEnum:
+		return enumValue(e.cEnum), nil
+	case reEnumFunc:
+		// The enum support functions (spec/design/enum.md §6): one operator_eval, over the label table
+		// captured at resolve. Arguments are evaluated (left to right) for their bounds only; the
+		// first argument's value is otherwise ignored.
+		m.Charge(costs.OperatorEval)
+		vals := make([]Value, len(e.sargs))
+		for i, a := range e.sargs {
+			v, err := a.eval(row, env, m)
+			if err != nil {
+				return Value{}, err
+			}
+			vals[i] = v
+		}
+		return evalEnumFunc(e.efunc, e.enumTy, vals)
 	case reConstTimestamp:
 		return TimestampValue(e.cInt), nil
 	case reConstTimestamptz:
@@ -1559,6 +1575,18 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 		if v.kind == ValNull {
 			return NullValue(), nil
 		}
+		// The enum casts (spec/design/enum.md §2): enum → text renders the label; runtime text → enum
+		// parses it (enum_in, 22P02 for no such label).
+		if v.kind == ValEnum && e.castElem == nil {
+			return TextValue(v.enumLabel().Label), nil
+		}
+		if e.castElem != nil && e.castElem.Enum != nil {
+			l, err := e.castElem.Enum.parse(v.str())
+			if err != nil {
+				return Value{}, err
+			}
+			return enumValue(l), nil
+		}
 		if e.castElem == nil {
 			// A timestamptz at any depth renders in the SESSION zone, one timezone unit per finite
 			// instant, charged before rendering (timezones.md §9.5). A growth kernel: field quoting
@@ -1621,6 +1649,24 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			// runtime text → T[]: coerce the per-row string via array_in against the target element
 			// ColType (22P02 malformed / 2202E inverted bound — the same as the '{…}'::T[] literal).
 			return coerceStringToArray(v.str(), *e.castElem, env.exec.inputZone())
+		}
+		if e.castElem.Enum != nil {
+			// element-wise text[] → enum[]: each present element through enum_in
+			// (spec/design/enum.md §2).
+			src := v.arrayVal()
+			newElems := make([]Value, len(src.Elements))
+			for i, el := range src.Elements {
+				if el.kind != ValText {
+					newElems[i] = el
+					continue
+				}
+				l, err := e.castElem.Enum.parse(el.str())
+				if err != nil {
+					return Value{}, err
+				}
+				newElems[i] = enumValue(l)
+			}
+			return arrayValueOf(&ArrayVal{Dims: src.Dims, Lbounds: src.Lbounds, Elements: newElems}), nil
 		}
 		// element-wise array → other-element-array: every non-null element through the scalar element
 		// cast to the target element (22003 per element on overflow); the shape (dims/lbounds) is
