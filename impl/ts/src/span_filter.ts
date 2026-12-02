@@ -589,6 +589,7 @@ export function arrayElementSpans(
 function constantOperand(e: RExpr, env: EvalEnv): { value: Value; charge: bigint } | null {
   const literal = (x: RExpr): boolean =>
     x.kind === "constText" ||
+    x.kind === "constBpchar" ||
     x.kind === "constBytea" ||
     x.kind === "constInt" ||
     x.kind === "constNull" ||

@@ -41,12 +41,12 @@ import {
   recordScanUnits,
   spanScanUnits,
 } from "./format.ts";
-import { isBytea, isInteger, isJson, isText } from "./types.ts";
+import { isBytea, isInteger, isJson, isTextLike } from "./types.ts";
 
 // stringPayload reports whether a column's resolved value size is its stored payload length — a scalar
 // text, bytea, or json column (large-values.md §16; mirrors Go stringPayload).
 function stringPayload(ty: ColType): boolean {
-  return ty.kind === "scalar" && (isText(ty.scalar) || isBytea(ty.scalar) || isJson(ty.scalar));
+  return ty.kind === "scalar" && (isTextLike(ty.scalar) || isBytea(ty.scalar) || isJson(ty.scalar));
 }
 
 // The reusable span scratch for laneScanUnits (single-threaded).

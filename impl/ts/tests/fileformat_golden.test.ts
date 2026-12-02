@@ -1185,6 +1185,24 @@ function domainTableDB(): Engine {
   return db;
 }
 
+// bpcharTableDB: v60 bpchar (spec/design/bpchar.md §8): a char(4) PRIMARY KEY (the key strips the
+// padding, the row keeps it), a char(3) column, an unbounded bpchar, a char(2)[] and a composite with
+// a char(3) field. Must match spec/fileformat/verify.rb's BPCHAR_TABLE.
+function bpcharTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TYPE pc AS (f char(3), g bpchar)");
+  run(
+    db,
+    "CREATE TABLE t (code char(4) PRIMARY KEY, c character(3), b bpchar, tags char(2)[], p pc)",
+  );
+  run(
+    db,
+    "INSERT INTO t VALUES ('zz', 'abc', NULL, '{}', ROW(NULL, NULL)), " +
+      "('a', 'x', 'free  ', '{a,bc}', ROW('ab', 'y ')), ('b c', NULL, 'y', NULL, NULL)",
+  );
+  return db;
+}
+
 // arrayTypmodTableDB: array element typmods (format v59, spec/design/array.md §13): every element
 // descriptor carries its scalar's typmod slot — on array columns, a composite's array field, and a
 // domain's array base; a `dn[]` column takes its domain's typmod. Values are coerced on INSERT.
@@ -1506,6 +1524,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "enum_table.jed", build: enumTableDB },
     { name: "domain_table.jed", build: domainTableDB },
     { name: "array_typmod_table.jed", build: arrayTypmodTableDB },
+    { name: "bpchar_table.jed", build: bpcharTableDB },
     { name: "nested_composite_table.jed", build: nestedCompositeTableDB },
     { name: "sequence_table.jed", build: sequenceTableDB },
     { name: "serial_table.jed", build: serialTableDB },
@@ -2120,6 +2139,42 @@ test("enum value with unknown sort key is rejected", () => {
     () => rows(db, "SELECT m, ms, note, d FROM t"),
     (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
   );
+});
+
+// bpchar_table.jed with the bytes at `pattern` replaced by `replacement` and the page checksum
+// refreshed.
+function patchedBpcharImage(pattern: number[], replacement: number[]): Uint8Array {
+  assert.equal(pattern.length, replacement.length);
+  const image = fixture("bpchar_table.jed");
+  const at = findBytes(image, Uint8Array.from(pattern));
+  image.set(replacement, at);
+  refreshPageCrc(image, at);
+  return image;
+}
+
+// A corrupt bpchar entry is XX001 (format.md v60): a column or composite field whose type code 23
+// becomes the unassigned 24 fails the load, and a stored bpchar value that is not UTF-8 fails the
+// read, as a text value does.
+test("bpchar entry corruption is rejected", () => {
+  const cases: [number[], number[], string][] = [
+    [[0x00, 0x01, ...ascii("b"), 0x17], [0x00, 0x01, ...ascii("b"), 0x18], "a column type code 24"],
+    [[0x00, 0x01, ...ascii("f"), 0x17], [0x00, 0x01, ...ascii("f"), 0x18], "a field type code 24"],
+  ];
+  for (const [pattern, replacement, what] of cases) {
+    assert.throws(
+      () => loadEngine(patchedBpcharImage(pattern, replacement), GOLDEN_ENV),
+      (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+      what,
+    );
+  }
+  const db = loadEngine(patchedBpcharImage(ascii("free"), [0xff, ...ascii("ree")]), GOLDEN_ENV);
+  assert.throws(
+    () => rows(db, "SELECT b FROM t"),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+    "a non-UTF-8 bpchar value",
+  );
+  // The unpatched fixture loads and reads, so each rejection is the patch's doing.
+  rows(loadEngine(fixture("bpchar_table.jed"), GOLDEN_ENV), "SELECT b FROM t");
 });
 
 // array_typmod_table.jed with the bytes at `pattern` (a unique run inside a catalog entry) replaced by

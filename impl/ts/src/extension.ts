@@ -319,6 +319,8 @@ export function valueMatchesResult(v: Value, ty: ScalarType): boolean {
       return ty === "f64";
     case "text":
       return ty === "text";
+    case "bpchar":
+      return ty === "bpchar";
     case "decimal":
       return ty === "decimal";
     case "bytea":

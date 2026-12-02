@@ -26,7 +26,12 @@ export type ScalarType =
   | "date"
   | "json"
   | "jsonb"
-  | "jsonpath";
+  | "jsonpath"
+  // The blank-padded character type `bpchar` — `char(n)` / `character(n)` (spec/design/bpchar.md).
+  // A text-shaped value (the same codec, leaf layout and length typmod slot as text, on-disk type
+  // code 23) whose trailing spaces are insignificant to comparison, hashing and keys. The `char(n)`
+  // length lives in the column's varcharLen, as varchar(n)'s does.
+  | "bpchar";
 
 export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "i16",
@@ -46,6 +51,7 @@ export const ALL_SCALAR_TYPES: readonly ScalarType[] = [
   "json",
   "jsonb",
   "jsonpath",
+  "bpchar",
 ];
 
 // DecimalTypmod is a decimal column's numeric(precision, scale) type modifier. precision >= 1;
@@ -70,6 +76,18 @@ export function isText(t: ScalarType): boolean {
   return t === "text";
 }
 
+// isBpchar reports whether this is the blank-padded bpchar type (spec/design/bpchar.md).
+export function isBpchar(t: ScalarType): boolean {
+  return t === "bpchar";
+}
+
+// isTextLike reports whether this type stores a text-shaped value — text or bpchar: the same value
+// codec, leaf regions, large-value forms and length typmod slot (spec/fileformat/format.md v60).
+// Only the key and the comparison differ (bpchar.md §4).
+export function isTextLike(t: ScalarType): boolean {
+  return t === "text" || t === "bpchar";
+}
+
 // scalarIsKeyable reports whether this scalar has an order-preserving key encoding (encoding.md §2):
 // every scalar EXCEPT json/jsonb/jsonpath (json is never comparable; the jsonb key is authored but
 // deferred, §2.13; jsonpath has no key). Used by the composite key gate (§2.15) and the container
@@ -83,6 +101,7 @@ export function scalarIsKeyable(t: ScalarType): boolean {
     t === "i32" ||
     t === "i64" ||
     t === "text" ||
+    t === "bpchar" ||
     t === "boolean" ||
     t === "decimal" ||
     t === "bytea" ||
@@ -203,6 +222,8 @@ export function btreeOpclass(t: ScalarType): string | null {
       return "date_ops";
     case "jsonb":
       return "jsonb_ops";
+    case "bpchar":
+      return "bpchar_ops";
     case "json":
     case "jsonpath":
       return null;
@@ -284,6 +305,11 @@ export function scalarTypeFromName(name: string): ScalarType | undefined {
       return "jsonb";
     case "jsonpath":
       return "jsonpath";
+    // The unbounded blank-padded type (bpchar.md §1). The `char` / `character` / `nchar` spellings
+    // are type-grammar keywords the parser turns into `bpchar` with a length, so a quoted "char"
+    // reaches here as an unknown name.
+    case "bpchar":
+      return "bpchar";
     default:
       return undefined;
   }
@@ -323,6 +349,7 @@ export function widthBytes(t: ScalarType): number {
     case "f64":
       return 8;
     case "text":
+    case "bpchar":
       throw new Error("text is variable-width; widthBytes is integer-only");
     case "decimal":
       throw new Error("decimal is variable-width; widthBytes is integer-only");
@@ -355,6 +382,7 @@ export function widthBytes(t: ScalarType): number {
 export function isFixedWidth(t: ScalarType): boolean {
   return (
     t !== "text" &&
+    t !== "bpchar" &&
     t !== "decimal" &&
     t !== "bytea" &&
     t !== "interval" &&
@@ -377,6 +405,7 @@ export function minOf(t: ScalarType): bigint {
     case "f64":
       throw new Error("float has no integer range");
     case "text":
+    case "bpchar":
       throw new Error("text has no integer range");
     case "boolean":
       throw new Error("boolean has no integer range");
@@ -415,6 +444,7 @@ export function maxOf(t: ScalarType): bigint {
     case "f64":
       throw new Error("float has no integer range");
     case "text":
+    case "bpchar":
       throw new Error("text has no integer range");
     case "boolean":
       throw new Error("boolean has no integer range");
@@ -454,6 +484,7 @@ export function rank(t: ScalarType): number {
     case "f64":
       throw new Error("float uses floatRank, not the integer promotion rank");
     case "text":
+    case "bpchar":
       throw new Error("text has no promotion rank");
     case "boolean":
       throw new Error("boolean has no promotion rank");
@@ -680,10 +711,19 @@ export function typeIsBoolean(t: Type): boolean {
 export function typeIsText(t: Type): boolean {
   return t.kind === "scalar" && isText(t.scalar);
 }
-// typeIsCollatable reports whether this type carries a collation (spec/design/collation.md §1): text,
-// or an array of text (an array of a collatable type is itself collatable, PostgreSQL's rule).
+// typeIsBpchar reports whether this is the blank-padded bpchar type (spec/design/bpchar.md).
+export function typeIsBpchar(t: Type): boolean {
+  return t.kind === "scalar" && isBpchar(t.scalar);
+}
+// typeIsTextLike reports whether this is text or bpchar — a text-shaped scalar (bpchar.md §8).
+export function typeIsTextLike(t: Type): boolean {
+  return t.kind === "scalar" && isTextLike(t.scalar);
+}
+// typeIsCollatable reports whether this type carries a collation (spec/design/collation.md §1): text
+// or bpchar, or an array of either (an array of a collatable type is itself collatable, PostgreSQL's
+// rule).
 export function typeIsCollatable(t: Type): boolean {
-  return typeIsText(t) || (t.kind === "array" && typeIsText(t.elem));
+  return typeIsTextLike(t) || (t.kind === "array" && typeIsTextLike(t.elem));
 }
 export function typeIsBytea(t: Type): boolean {
   return t.kind === "scalar" && isBytea(t.scalar);

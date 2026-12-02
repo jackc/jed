@@ -441,6 +441,10 @@ function writeValue(w: ByteWriter, v: Value): void {
       w.u8(3);
       w.bytesField(new TextEncoder().encode(v.text));
       break;
+    case "bpchar":
+      w.u8(24);
+      w.bytesField(new TextEncoder().encode(v.text));
+      break;
     case "decimal": {
       w.u8(4);
       const [neg, scale, groups] = v.dec.toCodec();
@@ -623,6 +627,8 @@ function readValue(r: SpillByteReader): Value {
       return { kind: "bool", value: r.byte() !== 0 };
     case 3:
       return { kind: "text", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
+    case 24:
+      return { kind: "bpchar", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
     case 22:
       return { kind: "jsonpath", text: SPILL_UTF8.decode(r.bytes(readU32(r))) };
     case 23: {

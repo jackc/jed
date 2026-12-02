@@ -7,7 +7,7 @@ import type { Collation } from "./collation.ts";
 import { type Meter, smallMultiples } from "./cost.ts";
 import { COSTS } from "./costs.ts";
 import { codePointCount, payloadBytes } from "./memsize.ts";
-import type { Value } from "./value.ts";
+import { type Value, bpcharTrim } from "./value.ts";
 
 const sortKeyCost = smallMultiples(COSTS.sortKey);
 const hashKeyCost = smallMultiples(COSTS.hashKey);
@@ -16,9 +16,14 @@ const hashKeyCost = smallMultiples(COSTS.hashKey);
 // text[]'s non-NULL elements'.
 function collatedCodePoints(v: Value): number {
   if (v.kind === "text") return codePointCount(v.text);
+  // A bpchar's sort key is built from its stripped value (bpchar.md §4).
+  if (v.kind === "bpchar") return codePointCount(bpcharTrim(v.text));
   if (v.kind === "array") {
     let n = 0;
-    for (const e of v.elements) if (e.kind === "text") n += codePointCount(e.text);
+    for (const e of v.elements) {
+      if (e.kind === "text") n += codePointCount(e.text);
+      else if (e.kind === "bpchar") n += codePointCount(bpcharTrim(e.text));
+    }
     return n;
   }
   return 0;
@@ -28,7 +33,7 @@ function collatedCodePoints(v: Value): number {
 // collated text or text[] key, else sort_key per payload byte.
 export function chargeSortKey(m: Meter, v: Value, coll: Collation | null): void {
   const units =
-    coll !== null && (v.kind === "text" || v.kind === "array")
+    coll !== null && (v.kind === "text" || v.kind === "bpchar" || v.kind === "array")
       ? COSTS.collate * BigInt(collatedCodePoints(v))
       : sortKeyCost(payloadBytes(v));
   if (units === 0n) return;

@@ -132,6 +132,8 @@ export function valueToJs(v: Value): JsValue {
     case "f64":
       return v.value;
     case "text":
+    // A bpchar reads as its padded string (spec/design/bpchar.md §2).
+    case "bpchar":
       return v.text;
     case "bytea":
       return v.bytes;

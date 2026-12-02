@@ -1954,6 +1954,10 @@ class Parser {
   // opt_timezone`) renames the base type to the two-word alias (spec/design/grammar.md §14), so the
   // possibly-renamed base type is returned with the modifier.
   private parseTypeModFor(baseType: string): { baseType: string; typeMod: TypeMod | null } {
+    // `char` / `character` without a length is `char(1)` in every type position (bpchar.md §1).
+    if (baseType === CHAR_KW) {
+      return { baseType: "bpchar", typeMod: this.parseTypeMod() ?? CHAR_DEFAULT_MOD };
+    }
     if (baseType === "interval") {
       const tm = this.parseIntervalQualifier();
       if (tm !== null) return { baseType, typeMod: tm };
@@ -2612,7 +2616,7 @@ class Parser {
       case "as": {
         this.dupCheck(seq.dataType !== null, "AS");
         this.advance();
-        seq.dataType = this.expectTypeName();
+        seq.dataType = bpcharName(this.expectTypeName());
         break;
       }
       case "increment": {
@@ -4734,7 +4738,7 @@ class Parser {
       return { kind: "ordinality", name };
     }
     // `name type …` — parse the type name + optional `[]`.
-    const typeName = this.expectTypeName();
+    const typeName = bpcharName(this.expectTypeName());
     let array = false;
     if (this.peek().kind === "lbracket") {
       this.advance();
@@ -6050,6 +6054,27 @@ class Parser {
     // Recognized only when the next token is a string — a one-token lookahead — so the word stays
     // usable as a column / function name otherwise. true/false/null are excluded (their own value
     // literals). The type name is resolved (and the string coerced to it) at resolve; unknown → 42704.
+    // `char 'x'` / `character 'x'` / `national character 'x'` — the blank-padded typed literal. With
+    // no length it is UNBOUNDED, CAST('x' AS bpchar) — PostgreSQL's ConstCharacter rule (bpchar.md
+    // §1), unlike 'x'::char, which is char(1).
+    {
+      const n = this.peekCharKeyword();
+      if (n !== null && this.tokens[this.pos + n]?.kind === "str") {
+        const typeLoc = this.here();
+        for (let i = 0; i < n; i++) this.advance();
+        const loc = this.here();
+        const t = this.advance();
+        return {
+          kind: "cast",
+          inner: { kind: "literal", literal: { kind: "text", text: t.str! }, loc },
+          typeName: "bpchar",
+          typeMod: null,
+          loc,
+          castLoc: typeLoc,
+          typeLoc,
+        };
+      }
+    }
     const tlKw = this.peekKeyword();
     if (
       isIdentKind(this.peek().kind) &&
@@ -6065,6 +6090,17 @@ class Parser {
     // CAST('…' AS type(p[, s])) over a string-literal operand. Recognized by the lookahead word `(`
     // integer [`,` integer] `)` string, so `f(1)` followed by anything else stays a function call.
     if (this.atTypmodLiteral()) return this.parseTypmodLiteral();
+    // `char varying 'x'` / `nchar varying 'x'` / `national char[acter] varying 'x'` — varchar typed
+    // literals (bpchar.md §1), read by expectTypeName.
+    {
+      const n = this.peekCharKeyword();
+      if (
+        n !== null &&
+        this.peekKeywordAt(n) === "varying" &&
+        this.tokens[this.pos + n + 1]?.kind === "str"
+      )
+        return this.parseMultiwordTypedLiteral();
+    }
     // Multi-word typed literals (types.md §2/§15, grammar.md §14).
     if (
       (((tlKw === "character" && this.peekKeywordAt(1) === "varying") ||
@@ -6278,7 +6314,10 @@ class Parser {
   // CAST('…' AS type(p[, s])).
   private parseTypmodLiteral(): Expr {
     const typeLoc = this.here();
-    const typeName = this.expectIdentifier();
+    const isChar = this.peekCharKeyword() === 1;
+    let typeName = this.expectIdentifier();
+    // `char(3) 'x'` — the bare keyword spells bpchar (bpchar.md §1).
+    if (isChar) typeName = "bpchar";
     const typeMod = this.parseTypeMod();
     const loc = this.here();
     const t = this.advance();
@@ -7050,7 +7089,7 @@ class Parser {
   private parseJsonReturning(): string | null {
     if (this.peekKeyword() !== "returning") return null;
     this.advance(); // RETURNING
-    const ty = this.expectTypeName();
+    const ty = bpcharName(this.expectTypeName());
     this.skipFormatJson();
     return ty;
   }
@@ -7317,6 +7356,19 @@ class Parser {
   // Also accepts the bare keyword pair DOUBLE PRECISION as the f64 alias (types.md §2), and
   // `TIMESTAMP WITH|WITHOUT TIME ZONE` as the timestamptz / timestamp aliases (four bare words).
   private expectTypeName(): string {
+    // The character-type keywords (spec/design/bpchar.md §1, grammar.md §6): `char`, `character`,
+    // `nchar`, `national char[acter]` — bare words only — then `varying` names varchar; otherwise
+    // the blank-padded type, returned as the internal marker CHAR_KW so parseTypeModFor can supply
+    // the default length 1.
+    const n = this.peekCharKeyword();
+    if (n !== null) {
+      for (let i = 0; i < n; i++) this.advance();
+      if (this.peekKeyword() === "varying") {
+        this.advance(); // VARYING
+        return "character varying";
+      }
+      return CHAR_KW;
+    }
     if (this.peekKeyword() === "double" && this.peekKeywordAt(1) === "precision") {
       this.advance(); // DOUBLE
       this.advance(); // PRECISION
@@ -7332,6 +7384,19 @@ class Parser {
       return timestampAlias(this.consumeTimeZoneSuffix()!);
     }
     return this.expectIdentifier();
+  }
+
+  // peekCharKeyword is the length of the character-type keyword sequence at the cursor (bpchar.md
+  // §1): `char`, `character` or `nchar` (1), or `national char` / `national character` (2) — bare
+  // words only. null when none starts here.
+  private peekCharKeyword(): number | null {
+    const kw = this.peekKeyword();
+    if (kw === "char" || kw === "character" || kw === "nchar") return 1;
+    if (kw === "national") {
+      const next = this.peekKeywordAt(1);
+      if (next === "char" || next === "character") return 2;
+    }
+    return null;
   }
 
   // expectIdentifier consumes an identifier — a bare word (folded) or a quoted identifier (exact) —
@@ -7780,6 +7845,21 @@ export function recursiveViewWrapper(name: string, cols: string[]): [Token[], To
   list(suffix);
   suffix.push({ kind: "word", word: "from" }, quotedTok(name));
   return [prefix, suffix];
+}
+
+// CHAR_KW is the internal type-name marker expectTypeName returns for the bare character-type
+// keywords (`char`, `character`, `nchar`, `national char[acter]` — spec/design/bpchar.md §1). It
+// holds a NUL, which no SQL text can contain (types.md §11), so no identifier can collide with it;
+// parseTypeModFor turns it into `bpchar` with the default length 1.
+const CHAR_KW = "\u0000char";
+
+// CHAR_DEFAULT_MOD is `char` / `character` without a length: `char(1)` (bpchar.md §1).
+const CHAR_DEFAULT_MOD: TypeMod = { precision: 1n, scale: null, intervalFields: 0 };
+
+// bpcharName is a type name from expectTypeName at a position that takes no type modifier: the
+// character keyword marker becomes the unbounded `bpchar`.
+function bpcharName(name: string): string {
+  return name === CHAR_KW ? "bpchar" : name;
 }
 
 // timestampAlias is the catalog alias `TIMESTAMP WITH|WITHOUT TIME ZONE` names

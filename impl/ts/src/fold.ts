@@ -230,6 +230,7 @@ function foldConstant(e: RExpr): boolean {
     case "constInt":
     case "constBool":
     case "constText":
+    case "constBpchar":
     case "constDecimal":
     case "constBytea":
     case "constUuid":

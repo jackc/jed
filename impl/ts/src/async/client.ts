@@ -646,6 +646,7 @@ function renderedChars(value: Value, limit: number): number {
     case "f64":
       return checked(32);
     case "text":
+    case "bpchar":
     case "json":
     case "jsonpath":
       return checked(value.text.length);
@@ -743,6 +744,7 @@ function objectRow(names: string[], values: Value[], budget: WireBudget): Row {
         budget.reserve(8);
         break;
       case "text":
+      case "bpchar":
         budget.reserve(value.text.length * 2);
         break;
       case "bytea":

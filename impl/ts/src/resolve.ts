@@ -150,6 +150,8 @@ import {
   isJsonPath,
   isJsonb,
   isText,
+  isBpchar,
+  isTextLike,
   isTimestamp,
   isTimestamptz,
   isUuid,
@@ -179,7 +181,7 @@ import { compileRegex, compileSimilar, foldRegexPattern, similarToEscape } from 
 import type { Collation } from "./collation.ts";
 import { AGGREGATES, OPERATORS, WINDOWS } from "./operators.ts";
 import type { ArrayShape, Value } from "./value.ts";
-import { arrayShapeCmp } from "./value.ts";
+import { arrayShapeCmp, bpcharTrim, stringPair } from "./value.ts";
 import { COSTS } from "./costs.ts";
 import { valueCmp } from "./window.ts";
 import type { JsonNode, PathSetMode } from "./json.ts";
@@ -1648,6 +1650,11 @@ function resolveLiteralExpr(
           type: { kind: "jsonpath" },
         };
       }
+      // A string literal adapts to a bpchar context (a bpchar sibling — bpchar.md §5): the unbounded
+      // bpchar of the string, as PostgreSQL's unknown literal becomes bpchar.
+      if (ctx === "bpchar") {
+        return { node: { kind: "constBpchar", value: e.literal.text }, type: { kind: "bpchar" } };
+      }
       return {
         node: { kind: "constText", value: e.literal.text },
         type: { kind: "text" },
@@ -2258,6 +2265,16 @@ function resolveCastExpr(
   // text_col = 1 stay 42804. A varchar(n) length truncates the rendered text (types.md §15).
   // `$1::text` declares the parameter as text, like every other cast target (api.md §5).
   // Range sources stay 0A000.
+  // Casting TO bpchar (bpchar.md §6): text and bpchar keep their value; any scalar with a text cast
+  // renders through it; then the char(n) length pads or cuts. `$1::char(n)` declares the parameter
+  // as bpchar.
+  if (isBpchar(target)) {
+    const inner = resolve(scope, e.inner, e.inner.kind === "param" ? "bpchar" : null, ag, params);
+    return {
+      node: castToBpchar(inner.node, inner.type, varcharLen, params),
+      type: { kind: "bpchar" },
+    };
+  }
   if (isText(target)) {
     const inner = resolve(scope, e.inner, e.inner.kind === "param" ? "text" : null, ag, params);
     const ik = inner.type.kind;
@@ -2284,7 +2301,7 @@ function resolveCastExpr(
     if (ik === "null" || ik === "bytea") {
       return { node: inner.node, type: { kind: "bytea" } };
     }
-    if (ik === "text" || ik === "uuid") {
+    if (ik === "text" || ik === "bpchar" || ik === "uuid") {
       return {
         node: {
           kind: "cast",
@@ -2315,7 +2332,7 @@ function resolveCastExpr(
     if (ik === "null" || ik === "jsonpath") {
       return { node: inner.node, type: { kind: "jsonpath" } };
     }
-    if (ik === "text") {
+    if (ik === "text" || ik === "bpchar") {
       return {
         node: {
           kind: "cast",
@@ -2345,7 +2362,7 @@ function resolveCastExpr(
     if (ik === "null" || ik === "uuid") {
       return { node: inner.node, type: { kind: "uuid" } };
     }
-    if (ik === "text" || ik === "bytea") {
+    if (ik === "text" || ik === "bpchar" || ik === "bytea") {
       return {
         node: {
           kind: "cast",
@@ -2388,7 +2405,8 @@ function resolveCastExpr(
       params.nonimmutable ||= ik === "timestamptz" || isTimestamptz(target);
       return { node: scale({ kind: "dateConvert", inner: inner.node, to: target }), type: toRt };
     }
-    if (ik === "text") {
+    // A bpchar source reads its padded string the same way (bpchar.md §6).
+    if (ik === "text" || ik === "bpchar") {
       // The runtime text → date / timestamp / timestamptz casts (date.md §6, types.md §5): a
       // NON-literal text source (a string LITERAL operand was already folded by the
       // literal-adaptation path above) parses per row via the literal's own parser (22007/22008
@@ -2417,7 +2435,7 @@ function resolveCastExpr(
     if (ik === "interval") return { node: scale(inner.node), type: { kind: "interval" } };
     // A qualified target cuts the parsed text (interval.md §6.1), so the one cast both parses and
     // scales.
-    if (ik === "text") {
+    if (ik === "text" || ik === "bpchar") {
       params.nonimmutable = true;
       return {
         node: { kind: "cast", target, typmod, varcharLen: null, temporal, operand: inner.node },
@@ -2442,7 +2460,7 @@ function resolveCastExpr(
     const toRt = resolvedTypeOf(target);
     const ik = inner.type.kind;
     if (ik === "null") return { node: inner.node, type: toRt };
-    if (ik === "text" || ik === "json" || ik === "jsonb") {
+    if (ik === "text" || ik === "bpchar" || ik === "json" || ik === "jsonb") {
       return {
         node: {
           kind: "cast",
@@ -2484,7 +2502,8 @@ function resolveCastExpr(
       (inner.type.kind === "int" && inner.type.ty === "i32") ||
       inner.type.kind === "null" ||
       inner.type.kind === "bool" ||
-      inner.type.kind === "text"
+      inner.type.kind === "text" ||
+      inner.type.kind === "bpchar"
     ) {
       const trap = castTrapClass(inner.type, target, typmod);
       return {
@@ -2655,7 +2674,7 @@ function resolveJsonCtorExpr(
 ): { node: RExpr; type: ResolvedType } {
   // JSON(text) parses a character string to a `json` value (verbatim). The operand must be text
   // (a bare string literal stays text under the Text context hint); a non-text operand → 42804.
-  const { node, type } = resolve(scope, e.operand, "text", ag, params);
+  const { node, type } = textOperand(resolve(scope, e.operand, "text", ag, params));
   switch (type.kind) {
     case "text":
     case "null":
@@ -2758,6 +2777,8 @@ function resolveIsDistinctExpr(
     const w = promoteFloat(p.lt.ty, p.rt.ty);
     lhs = widenFloatTo(p.rl, p.lt.ty, w);
     rhs = widenFloatTo(p.rr, p.rt.ty, w);
+  } else {
+    [lhs, rhs] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
   }
   return {
     node: { kind: "distinct", lhs, rhs, negated: e.negated },
@@ -2794,8 +2815,19 @@ function resolveInExpr(
   // resolved as one tree: it is as deep as the list is long, and resolving it recursively would
   // use native stack per element (cost.md §7). The LHS is evaluated once per element (the
   // OR-chain model — a documented cost consequence, cost.md §3).
+  // A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
+  // select_common_type over the operand and the list, the left operand first), so a text element is
+  // read as bpchar rather than comparing as text (bpchar.md §5).
+  const bpcharLhs =
+    !isAdaptableOperand(e.lhs) && resolve(scope, e.lhs, null, ag, params).type.kind === "bpchar";
   let folded: RExpr | null = null;
-  for (const elem of e.list) {
+  for (const listElem of e.list) {
+    const elem: Expr =
+      bpcharLhs &&
+      !isAdaptableOperand(listElem) &&
+      resolve(scope, listElem, null, ag, params).type.kind === "text"
+        ? { kind: "cast", inner: listElem, typeName: "bpchar", typeMod: null }
+        : listElem;
     // The desugared comparisons carry the IN's operator position (PostgreSQL's).
     const eq: Expr = { kind: "binary", op: "eq", lhs: e.lhs, rhs: elem, loc: e.loc };
     const { node } = resolve(scope, eq, null, ag, params);
@@ -2839,13 +2871,16 @@ function resolveLikeExpr(
   // stays text), then require BOTH operands be text (or a bare NULL); a non-text operand is
   // 42804. We do NOT use classifyComparable here — it would wrongly accept bytea×bytea.
   const p = resolveTextOperandPair(scope, e.lhs, e.rhs, ag, params);
-  requireTextOrNull(p.lt);
-  requireTextOrNull(p.rt);
+  // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+  const subj = matchSubject({ node: p.rl, type: p.lt });
+  const pat = textOperand({ node: p.rr, type: p.rt });
+  requireTextOrNull(subj.type);
+  requireTextOrNull(pat.type);
   return {
     node: {
       kind: "like",
-      lhs: p.rl,
-      rhs: p.rr,
+      lhs: subj.node,
+      rhs: pat.node,
       negated: e.negated,
       insensitive: e.insensitive,
     },
@@ -2861,7 +2896,11 @@ function resolveRegexExpr(
 ): { node: RExpr; type: ResolvedType } {
   // ~ / ~* / !~ / !~* — text×text → boolean (grammar.md §22b, regex.md). Same operand typing as
   // LIKE: resolve the pair, require both text (or a bare NULL); a non-text operand is 42804.
-  const p = resolveTextOperandPair(scope, e.lhs, e.rhs, ag, params);
+  const p0 = resolveTextOperandPair(scope, e.lhs, e.rhs, ag, params);
+  // A bpchar subject matches padded; a bpchar pattern is text (bpchar.md §7).
+  const subj = matchSubject({ node: p0.rl, type: p0.lt });
+  const pat = textOperand({ node: p0.rr, type: p0.rt });
+  const p = { rl: subj.node, lt: subj.type, rr: pat.node, rt: pat.type };
   requireTextOrNull(p.lt);
   requireTextOrNull(p.rt);
   // SIMILAR TO (regex.md §8f.2): a similar_to_escape call over constant text is translated now, so
@@ -2964,6 +3003,22 @@ function resolveCaseExpr(
     });
     els = nodes[nodes.length - 1]!;
   }
+  // bpchar / text results unify by PostgreSQL's rule, which scans the ELSE first (transformCaseExpr
+  // — bpchar.md §5).
+  if (resultTypes.some((t) => t.kind === "bpchar")) {
+    const exprs: Expr[] = [
+      ...e.whens.map((w) => w.result),
+      e.els ?? { kind: "literal", literal: { kind: "null" } },
+    ];
+    const nodes: RExpr[] = [...arms.map((a) => a.result), els];
+    const last = resultTypes.length - 1;
+    const order = [last, ...Array.from({ length: last }, (_, i) => i)];
+    adaptBpcharArms(exprs, nodes, resultTypes, order);
+    arms.forEach((arm, i) => {
+      arm.result = nodes[i]!;
+    });
+    els = nodes[last]!;
+  }
   let unified: ResolvedType;
   try {
     unified = unifyCaseTypes(resultTypes, "CASE result types must be compatible");
@@ -3022,6 +3077,12 @@ function resolveCoalesceExpr(
     argTypes.push(ra.type);
   }
   adaptLiteralsToEnum(e.args, args, argTypes);
+  adaptBpcharArms(
+    e.args,
+    args,
+    argTypes,
+    e.args.map((_, i) => i),
+  );
   let unified: ResolvedType;
   try {
     unified = unifyCaseTypes(argTypes, "COALESCE types must be compatible");
@@ -3072,6 +3133,12 @@ function resolveGreatestLeastExpr(
   {
     const nodes = resolved.map((r) => r.node);
     adaptLiteralsToEnum(e.args, nodes, types);
+    adaptBpcharArms(
+      e.args,
+      nodes,
+      types,
+      e.args.map((_, i) => i),
+    );
     for (let i = 0; i < resolved.length; i++) {
       resolved[i] = { node: nodes[i]!, type: types[i]! };
     }
@@ -3230,7 +3297,7 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
 // spellings, varchar(n) included) or an array of text.
 function castTargetCollatable(name: string): boolean {
   const t = scalarTypeFromName(name.endsWith("[]") ? name.slice(0, -2) : name);
-  return t !== undefined && isText(t);
+  return t !== undefined && isTextLike(t);
 }
 
 // combineDerivs combines the derivations of a node's inputs, starting from none — so a lone
@@ -3636,14 +3703,16 @@ export function collatedArrayCmp(
     if (xn && yn) continue;
     if (xn) return 1; // NULL sorts last
     if (yn) return -1;
-    if (x.kind !== "text" || y.kind !== "text") {
-      throw new Error("BUG: a collated array comparison walks only text elements");
+    const pair = stringPair(x, y);
+    if (pair === null) {
+      throw new Error("BUG: a collated array comparison walks only text / bpchar elements");
     }
+    const [xs, ys] = pair;
     if (m !== null) {
-      m.charge(COSTS.collate * BigInt(codePointCount(x.text) + codePointCount(y.text)));
+      m.charge(COSTS.collate * BigInt(codePointCount(xs) + codePointCount(ys)));
       m.guard();
     }
-    const c = collatedCmp(coll, x.text, y.text);
+    const c = collatedCmp(coll, xs, ys);
     if (c !== 0) return c;
   }
   return arrayShapeCmp(a, b);
@@ -3654,6 +3723,8 @@ export function collatedArrayCmp(
 // exactly like collatedArrayCmp), null for NULL. An unmapped code point is 0A000.
 export function collatedSortKey(coll: Collation, v: Value): Uint8Array | null {
   if (v.kind === "text") return collationSortKey(coll, v.text);
+  // A bpchar sorts by its stripped value (bpchar.md §4).
+  if (v.kind === "bpchar") return collationSortKey(coll, bpcharTrim(v.text));
   if (v.kind === "array") return encodeArrayKey("text", v, coll);
   return null;
 }
@@ -3663,7 +3734,8 @@ export function collatedSortKey(coll: Collation, v: Value): Uint8Array | null {
 // comparison.
 export function collatedOrValueCmp(coll: Collation | null, a: Value, b: Value): number {
   if (coll !== null) {
-    if (a.kind === "text" && b.kind === "text") return collatedCmp(coll, a.text, b.text);
+    const pair = stringPair(a, b);
+    if (pair !== null) return collatedCmp(coll, pair[0], pair[1]);
     if (a.kind === "array" && b.kind === "array") return collatedArrayCmp(coll, a, b, null);
   }
   return valueCmp(a, b);
@@ -3857,6 +3929,8 @@ export function resolveBinary(
         const w = promoteFloat(p.lt.ty, p.rt.ty);
         cl = widenFloatTo(p.rl, p.lt.ty, w);
         cr = widenFloatTo(p.rr, p.rt.ty, w);
+      } else {
+        [cl, cr] = promoteBpcharText(p.rl, p.lt, p.rr, p.rt);
       }
       // Derive the comparison's collation (spec/design/collation.md §1/§7). Only a text×text or
       // text[]×text[] comparison is collatable; a COLLATE on a non-collatable operand was already
@@ -4426,7 +4500,7 @@ export function resolveJsonHasKey(
   let rarg: RExpr;
   if (kind === "one") {
     // `?` takes a single text key.
-    const ra = resolve(scope, rhs, "text", ag, params);
+    const ra = textOperand(resolve(scope, rhs, "text", ag, params));
     if (ra.type.kind !== "text" && ra.type.kind !== "null") {
       throw engineError("undefined_function", "the ? operator's right argument must be text");
     }
@@ -4533,7 +4607,8 @@ function resolveTextConcat(
   ag: AggCtx,
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
-  const textLike = (t: ResolvedType): boolean => t.kind === "text" || t.kind === "null";
+  const textLike = (t: ResolvedType): boolean =>
+    t.kind === "text" || t.kind === "bpchar" || t.kind === "null";
   if (!textLike(rl.type) && !textLike(rr.type)) {
     throw engineError(
       "undefined_function",
@@ -4681,7 +4756,7 @@ export function resolveJsonbSetInsert(
   if (lax) {
     const treatmentArg = slots[4];
     if (treatmentArg !== null && treatmentArg !== undefined) {
-      const t = resolve(scope, treatmentArg, "text", ag, params);
+      const t = textOperand(resolve(scope, treatmentArg, "text", ag, params));
       if (t.type.kind !== "text" && t.type.kind !== "null") throw noFuncOverload(name);
       rargs.push(t.node);
     } else {
@@ -5657,6 +5732,9 @@ export function castToText(
     // node that silently truncates to n code points at eval.
     case "text":
       return varcharLen !== null ? cast : node;
+    // bpchar → text strips the trailing spaces (bpchar.md §6).
+    case "bpchar":
+      return cast;
     // timestamptz → text reads the session zone, so it is STABLE (42P17 in an index expression), as
     // PG's timestamptz_out is.
     case "timestamptz":
@@ -5699,6 +5777,138 @@ export function castToText(
     }
     default:
       throw engineError("feature_not_supported", "casting to text is not supported yet");
+  }
+}
+
+// castToBpchar converts a resolved operand of type t to bpchar with the char(n) length len (the
+// explicit cast — spec/design/bpchar.md §6): a bpchar or text value keeps its string, any other scalar
+// with a text cast renders through castToText, then the length pads or cuts at eval.
+export function castToBpchar(
+  node: RExpr,
+  t: ResolvedType,
+  len: number | null,
+  params: ParamTypes,
+): RExpr {
+  const toBpchar = (operand: RExpr, from: ResolvedType): RExpr => ({
+    kind: "cast",
+    target: "bpchar",
+    typmod: null,
+    varcharLen: len,
+    temporal: null,
+    operand,
+    trap: castTrapClass(from, "bpchar", null),
+  });
+  if (t.kind === "null") return node;
+  if (t.kind === "bpchar" && len === null) return node;
+  if (t.kind === "bpchar" || t.kind === "text") return toBpchar(node, t);
+  return toBpchar(castToText(node, t, "text", null, params), t);
+}
+
+// bpcharToText is the implicit bpchar → text cast over a resolved bpchar operand (bpchar.md §6): a
+// text-only operator or function reads the value with its trailing spaces stripped.
+export function bpcharToText(node: RExpr): RExpr {
+  return {
+    kind: "cast",
+    target: "text",
+    typmod: null,
+    varcharLen: null,
+    temporal: null,
+    operand: node,
+    trap: castTrapClass({ kind: "bpchar" }, "text", null),
+  };
+}
+
+// textOperand is a resolved operand of a text-only operator or function as text: a bpchar operand
+// through bpcharToText, anything else unchanged.
+export function textOperand(r: { node: RExpr; type: ResolvedType }): {
+  node: RExpr;
+  type: ResolvedType;
+} {
+  if (r.type.kind === "bpchar") return { node: bpcharToText(r.node), type: { kind: "text" } };
+  return r;
+}
+
+// matchSubject is the subject of LIKE / ILIKE / SIMILAR TO / a regex match over a bpchar value
+// (bpchar.md §7): the PADDED value is matched, so the node passes it through an identity bpchar cast
+// classified as lossy — the match can separate equal bpchar values ('a' = 'a  '), so the planner must
+// not push the predicate into a body that matches rows (planner.md §3.2). Any other subject is
+// unchanged.
+export function matchSubject(r: { node: RExpr; type: ResolvedType }): {
+  node: RExpr;
+  type: ResolvedType;
+} {
+  if (r.type.kind !== "bpchar") return r;
+  return {
+    node: {
+      kind: "cast",
+      target: "bpchar",
+      typmod: null,
+      varcharLen: null,
+      temporal: null,
+      operand: r.node,
+      trap: "lossy",
+    },
+    type: { kind: "text" },
+  };
+}
+
+// promoteBpcharText makes a bpchar × text comparison compare as text (spec/design/bpchar.md §5,
+// compare.toml promote-to-text): the bpchar operand takes the implicit bpchar → text cast, which
+// strips its trailing spaces. Any other pair is returned unchanged.
+export function promoteBpcharText(
+  rl: RExpr,
+  lt: ResolvedType,
+  rr: RExpr,
+  rt: ResolvedType,
+): [RExpr, RExpr] {
+  if (lt.kind === "bpchar" && rt.kind === "text") return [bpcharToText(rl), rr];
+  if (lt.kind === "text" && rt.kind === "bpchar") return [rl, bpcharToText(rr)];
+  return [rl, rr];
+}
+
+// adaptBpcharArms unifies bpchar and text arms of a CASE / COALESCE / GREATEST / LEAST
+// (spec/design/bpchar.md §5): when the arms are all text / bpchar / NULL and at least one is bpchar,
+// the common type is the type of the FIRST arm in order that is not a bare string literal
+// (PostgreSQL's select_common_type: an unknown literal is skipped, and the two types cast implicitly
+// both ways, so the first one never switches). Each arm then converts to it: a bpchar arm to text is
+// stripped, a text value to bpchar is retyped, a string literal becomes a bpchar constant. Any other
+// arm set is left alone. exprs, nodes and types are parallel; nodes and types are updated in place.
+export function adaptBpcharArms(
+  exprs: readonly Expr[],
+  nodes: RExpr[],
+  types: ResolvedType[],
+  order: readonly number[],
+): void {
+  const textLike = (t: ResolvedType): boolean =>
+    t.kind === "text" || t.kind === "bpchar" || t.kind === "null";
+  if (!types.some((t) => t.kind === "bpchar") || !types.every(textLike)) return;
+  const literal = (i: number): boolean => {
+    const e = exprs[i]!;
+    return e.kind === "literal" && e.literal.kind === "text";
+  };
+  const first = order.find((i) => types[i]!.kind !== "null" && !literal(i));
+  const target: ResolvedType = first === undefined ? { kind: "bpchar" } : types[first]!;
+  for (let i = 0; i < types.length; i++) {
+    const t = types[i]!;
+    if (t.kind === "null" || t.kind === target.kind) continue;
+    const node = nodes[i]!;
+    if (target.kind === "bpchar") {
+      nodes[i] =
+        node.kind === "constText"
+          ? { kind: "constBpchar", value: node.value }
+          : {
+              kind: "cast",
+              target: "bpchar",
+              typmod: null,
+              varcharLen: null,
+              temporal: null,
+              operand: node,
+              trap: castTrapClass({ kind: "text" }, "bpchar", null),
+            };
+    } else {
+      nodes[i] = bpcharToText(node);
+    }
+    types[i] = target;
   }
 }
 

@@ -30,6 +30,9 @@ import {
   arrayOutZoned,
   recordOutZoned,
   arrayValue,
+  bpcharTrim,
+  bpcharValue,
+  stringPair,
   boolAnd,
   isTrue,
   boolNot,
@@ -66,6 +69,7 @@ import {
   adjustIntervalTypmod,
   adjustTimestampTypmod,
   castArrayTypmod,
+  bpcharCastToLen,
   floatInputOutOfRange,
   floatUnderflow,
 } from "./store.ts";
@@ -168,6 +172,7 @@ import {
   isJsonPath,
   isJsonb,
   isText,
+  isBpchar,
   isTimestamp,
   isTimestamptz,
   isUuid,
@@ -670,6 +675,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return { kind: "bool", value: e.value };
     case "constText":
       return textValue(e.value);
+    case "constBpchar":
+      return { kind: "bpchar", text: e.value };
     case "constDecimal":
       return decimalValue(e.value);
     case "constBytea":
@@ -878,8 +885,30 @@ function evalCastNode(e: Of<"cast">, row: Row, env: EvalEnv, m: Meter): EvalResu
   return evalUnaryOperand(e, e.operand, row, env, m, applyCast);
 }
 
-function applyCast(e: Of<"cast">, v: Value, env: EvalEnv, m: Meter): Value {
-  if (v.kind === "null") return nullValue();
+function applyCast(e: Of<"cast">, v0: Value, env: EvalEnv, m: Meter): Value {
+  if (v0.kind === "null") return nullValue();
+  // A bpchar source (spec/design/bpchar.md §6): to text / varchar it strips its trailing spaces; to
+  // bpchar it keeps its value (the length coercion below); to any other type it is read as its
+  // PADDED string, PostgreSQL's I/O cast.
+  let v: Value = v0;
+  if (v0.kind === "bpchar") {
+    if (isText(e.target)) v = textValue(bpcharTrim(v0.text));
+    else if (!isBpchar(e.target)) v = textValue(v0.text);
+  }
+  // Any scalar → bpchar (bpchar.md §6): its text form, then the char(n) length pads or cuts it.
+  if (isBpchar(e.target)) {
+    let out: Value;
+    if (v.kind === "bpchar") out = v;
+    else if (v.kind === "text") out = bpcharValue(v.text);
+    else {
+      out = bpcharValue(scalarToText(v, env, m));
+      if ((v.kind === "bytea" || v.kind === "jsonb") && !rexprIsConstant(e.operand))
+        chargeOutput(m, out);
+    }
+    if (e.varcharLen !== null && out.kind === "bpchar")
+      return bpcharValue(bpcharCastToLen(out.text, e.varcharLen));
+    return out;
+  }
   // text → jsonpath (casts.toml): the per-row text compiles through the literal's own parser (42601
   // malformed) and yields the canonical path text, as PostgreSQL's jsonpath_in; the compile is
   // metered like every evaluation-time compile (jsonpath.md §7).
@@ -966,6 +995,8 @@ function arrayHasScalarElems(a: Value[], toElem: ColType | null): boolean {
         return isDecimal(s);
       case "text":
         return isText(s);
+      case "bpchar":
+        return isBpchar(s);
       case "timestamp":
         return s === "timestamp";
       case "timestamptz":
@@ -1019,13 +1050,19 @@ function convertArrayCast(e: Of<"arrayCast">, v: Value, env: EvalEnv, m: Meter):
     throw new Error("an array→array element cast has a scalar target element");
   }
   const scalar = e.toElem.scalar;
-  const elements = v.elements.map((el) =>
-    el.kind === "null"
-      ? nullValue()
-      : isText(scalar)
-        ? textValue(scalarToText(el, env, m))
-        : evalCast(el, scalar, null),
-  );
+  const elements = v.elements.map((el0) => {
+    if (el0.kind === "null") return nullValue();
+    // A bpchar element (bpchar.md §6): to text strips, to bpchar keeps, to any other type reads its
+    // padded string.
+    let el: Value = el0;
+    if (el0.kind === "bpchar") {
+      if (isText(scalar)) el = textValue(bpcharTrim(el0.text));
+      else if (!isBpchar(scalar)) el = textValue(el0.text);
+    }
+    if (isText(scalar)) return textValue(scalarToText(el, env, m));
+    if (isBpchar(scalar)) return bpcharValue(scalarToText(el, env, m));
+    return evalCast(el, scalar, null);
+  });
   const out: Value = { kind: "array", dims: v.dims, lbounds: v.lbounds, elements };
   // bytea → text renders hex, so a bytea[] → text[] cast is a growth kernel (cost.md §8.1),
   // charged for the whole result array.
@@ -1226,10 +1263,13 @@ function applyCompare(e: Of<"compare">, a: Value, b: Value, _env: EvalEnv, m: Me
   // collation (§7), so they take the plain path and charge no collate. A NULL operand ⇒ Unknown
   // (no sort key). codePointCount counts code points (NOT s.length — the UTF-16 trap, §8).
   if (e.collation !== null && (e.op === "lt" || e.op === "gt" || e.op === "le" || e.op === "ge")) {
-    if (a.kind === "text" && b.kind === "text") {
-      m.charge(COSTS.collate * BigInt(codePointCount(a.text) + codePointCount(b.text)));
+    // A bpchar operand compares its stripped value (bpchar.md §4).
+    const pair = stringPair(a, b);
+    if (pair !== null) {
+      const [x, y] = pair;
+      m.charge(COSTS.collate * BigInt(codePointCount(x) + codePointCount(y)));
       m.guard();
-      const c = collatedCmp(e.collation, a.text, b.text);
+      const c = collatedCmp(e.collation, x, y);
       let res: boolean;
       switch (e.op) {
         case "lt":
@@ -1659,7 +1699,8 @@ function* evalLikeNodeSteps(e: Of<"like">, row: Row, env: EvalEnv, m: Meter): St
   // NULL propagates BEFORE the matcher runs, so a malformed pattern against a NULL operand
   // is still NULL, never 22025 (matches PG — grammar.md §22).
   if (subject.kind === "null" || pattern.kind === "null") return nullValue();
-  if (subject.kind !== "text" || pattern.kind !== "text") {
+  // A bpchar subject matches its PADDED value (PostgreSQL's bpcharlike, bpchar.md §7).
+  if ((subject.kind !== "text" && subject.kind !== "bpchar") || pattern.kind !== "text") {
     throw new Error("unreachable: resolver requires text LIKE operands");
   }
   let sub = subject.text;
@@ -1682,7 +1723,7 @@ function* evalRegexNodeSteps(e: Of<"regex">, row: Row, env: EvalEnv, m: Meter): 
   // NULL propagates BEFORE the matcher runs (regex.md §1) — a malformed pattern against a NULL
   // operand is still NULL, never 2201B.
   if (subject.kind === "null" || pattern.kind === "null") return nullValue();
-  if (subject.kind !== "text" || pattern.kind !== "text") {
+  if ((subject.kind !== "text" && subject.kind !== "bpchar") || pattern.kind !== "text") {
     throw new Error("unreachable: resolver requires text regex operands");
   }
   // ~* (insensitive): simple-lowercase the subject under the engine casing regime (collation.md
@@ -2106,10 +2147,11 @@ function* evalGreatestLeastNodeSteps(
       continue;
     }
     let c: number;
-    if (e.collation !== null && cv.kind === "text" && best.kind === "text") {
-      m.charge(COSTS.collate * BigInt(Array.from(cv.text).length + Array.from(best.text).length));
+    const pair = e.collation !== null ? stringPair(cv, best) : null;
+    if (e.collation !== null && pair !== null) {
+      m.charge(COSTS.collate * BigInt(Array.from(pair[0]).length + Array.from(pair[1]).length));
       m.guard();
-      c = collatedCmp(e.collation, cv.text, best.text);
+      c = collatedCmp(e.collation, pair[0], pair[1]);
     } else if (e.collation !== null && cv.kind === "array" && best.kind === "array") {
       c = collatedArrayCmp(e.collation, cv, best, m);
     } else {
@@ -2476,6 +2518,8 @@ function applyScalarFunc(e: Of<"scalarFunc">, vals: Value[], env: EvalEnv, m: Me
     // Over bytea, length is the byte count (string-functions.md §4).
     const v0 = vals[0]!;
     if (v0.kind === "bytea") return intValue(BigInt(v0.bytes.length));
+    // length(bpchar) ignores the trailing spaces (bpchar.md §7).
+    if (v0.kind === "bpchar") return intValue(BigInt(codePointCount(bpcharTrim(v0.text))));
     const s = (v0 as { text: string }).text;
     return intValue(BigInt(codePointCount(s)));
   }
@@ -3665,10 +3709,11 @@ export function widthBucketArray(
     const t = thresholds.elements[mid]!;
     m.charge(COSTS.operatorEval);
     let c: number;
-    if (collation !== null && operand.kind === "text" && t.kind === "text") {
-      m.charge(COSTS.collate * BigInt(codePointCount(operand.text) + codePointCount(t.text)));
+    const pair = collation !== null ? stringPair(operand, t) : null;
+    if (collation !== null && pair !== null) {
+      m.charge(COSTS.collate * BigInt(codePointCount(pair[0]) + codePointCount(pair[1])));
       m.guard();
-      c = collatedCmp(collation, operand.text, t.text);
+      c = collatedCmp(collation, pair[0], pair[1]);
     } else {
       m.charge(decimalWorkCost(decimalCmpWork(operand, t) - 1));
       m.charge(varlenCompareCost(varlenCompareWork(operand, t) - 1));
@@ -3734,15 +3779,15 @@ export function quantifiedMembership(
     // A collated ORDERING comparison of two text values sorts by the collation (spec/design/
     // collation.md §1 "IN / ANY / ALL"), charging collate per code point like the "compare" node.
     let t: ThreeValued;
+    const pair = stringPair(lv, e);
     if (
       collation !== null &&
       (op === "lt" || op === "gt" || op === "le" || op === "ge") &&
-      lv.kind === "text" &&
-      e.kind === "text"
+      pair !== null
     ) {
-      m.charge(COSTS.collate * BigInt(codePointCount(lv.text) + codePointCount(e.text)));
+      m.charge(COSTS.collate * BigInt(codePointCount(pair[0]) + codePointCount(pair[1])));
       m.guard();
-      const c = collatedCmp(collation, lv.text, e.text);
+      const c = collatedCmp(collation, pair[0], pair[1]);
       let res: boolean;
       switch (op) {
         case "lt":
@@ -4242,6 +4287,7 @@ export function roundFloatHalfAway(x: number, places: number): number {
 function scalarToText(v: Value, env: EvalEnv, m: Meter): string {
   switch (v.kind) {
     case "text":
+    case "bpchar":
     case "json":
     case "jsonpath":
       return v.text;
@@ -4466,6 +4512,9 @@ export function varlenCompareWork(a: Value, b: Value): number {
   let n: number;
   if (a.kind === "text" && b.kind === "text") {
     n = Math.min(codePointCount(a.text), codePointCount(b.text));
+  } else if (a.kind === "bpchar" && b.kind === "bpchar") {
+    // A bpchar pair compares its stripped values (bpchar.md §11).
+    n = Math.min(codePointCount(bpcharTrim(a.text)), codePointCount(bpcharTrim(b.text)));
   } else if (a.kind === "bytea" && b.kind === "bytea") {
     n = Math.min(a.bytes.length, b.bytes.length);
   } else {

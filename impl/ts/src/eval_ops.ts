@@ -28,6 +28,7 @@ import {
   nullValue,
   renderIn,
   textValue,
+  bpcharTrim,
   zoneRenderCount,
 } from "./value.ts";
 import { type QueryAccount, StateCharge } from "./cost.ts";
@@ -82,6 +83,8 @@ import {
   isJson,
   isJsonb,
   isText,
+  isTextLike,
+  isBpchar,
   isTimestamp,
   isTimestamptz,
   isUuid,
@@ -881,6 +884,10 @@ export function commonType(a: ResolvedType, b: ResolvedType): ResolvedType | nul
     return elem === null ? null : { kind: "array", elem };
   }
   if (isAnonymousRecord(a) && isAnonymousRecord(b)) return commonRecord(a, b);
+  // bpchar and text cast implicitly both ways, so the first one wins (PostgreSQL's
+  // select_common_type — bpchar.md §5).
+  if ((a.kind === "bpchar" && b.kind === "text") || (a.kind === "text" && b.kind === "bpchar"))
+    return a;
   return resolvedTypeEqual(a, b) ? a : null;
 }
 
@@ -960,6 +967,8 @@ export function scalarForParamHint(rt: ResolvedType): ScalarType | null {
       return "boolean";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "decimal":
       return "decimal";
     case "bytea":
@@ -1020,6 +1029,9 @@ export function requireSetopEquality(t: ResolvedType): void {
 export function widenToUnified(v: Value, to: ResolvedType): Value {
   if (to.kind === "decimal" && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
   if (to.kind === "float" && to.ty === "f64" && v.kind === "f32") return float64Value(v.value);
+  // bpchar ↔ text (bpchar.md §5): text keeps its string as bpchar; bpchar strips to text.
+  if (to.kind === "bpchar" && v.kind === "text") return { kind: "bpchar", text: v.text };
+  if (to.kind === "text" && v.kind === "bpchar") return textValue(bpcharTrim(v.text));
   return v;
 }
 
@@ -1041,7 +1053,9 @@ export function coerceSetopRows(rows: Value[][], from: ResolvedType[], to: Resol
     }
     const widens =
       (f.kind === "int" && t.kind === "decimal") ||
-      (f.kind === "float" && f.ty === "f32" && t.kind === "float" && t.ty === "f64");
+      (f.kind === "float" && f.ty === "f32" && t.kind === "float" && t.ty === "f64") ||
+      (f.kind === "text" && t.kind === "bpchar") ||
+      (f.kind === "bpchar" && t.kind === "text");
     if (!widens) continue;
     for (const row of rows) row[i] = widenToUnified(row[i]!, t);
   }
@@ -1373,10 +1387,12 @@ export function assignableTo(t: ResolvedType, colTy: ScalarType): boolean {
     case "bool":
       return isBool(colTy);
     case "text":
+    case "bpchar":
       // A text-typed expression never becomes a uuid/bytea/datetime value without a CAST, as in
       // PostgreSQL; a bare string literal adapts before this gate — at resolve, or via
-      // stringLiteralAdaptsTo for an INSERT ... SELECT projection.
-      return isText(colTy);
+      // stringLiteralAdaptsTo for an INSERT ... SELECT projection. text and bpchar assign to each
+      // other (the implicit casts, bpchar.md §6).
+      return isTextLike(colTy);
     case "bytea":
       return isBytea(colTy);
     case "uuid":
@@ -1429,7 +1445,9 @@ export function resolveTypeAndTypmod(
   }
   if (typeMod === null) return [ty, null, null, null];
   if (isDecimal(ty)) return [ty, validateDecimalTypmod(typeMod), null, null];
+  // varchar(n) and char(n) share the length typmod (types.md §15, bpchar.md §1).
   if (isText(ty)) return [ty, null, validateVarcharTypmod(typeMod), null];
+  if (isBpchar(ty)) return [ty, null, validateLengthTypmod(typeMod, "char"), null];
   if (ty === "timestamp" || ty === "timestamptz" || ty === "interval") {
     return [ty, null, null, validateTemporalTypmod(typeMod)];
   }
@@ -1464,17 +1482,23 @@ export function arrayElementTypmod(
 // varchar ceiling), else trap 22023 (spec/design/types.md §15). A scale (varchar(n,m)) is a syntax
 // error — varchar takes a single length argument.
 export function validateVarcharTypmod(tm: TypeMod): number {
+  return validateLengthTypmod(tm, "varchar");
+}
+
+// validateLengthTypmod validates a length type modifier for varchar or char (kind names it in the
+// message, as PostgreSQL does): 1 <= n <= 10485760, else 22023; a second modifier is 42601.
+export function validateLengthTypmod(tm: TypeMod, kind: string): number {
   if (tm.scale !== null) {
-    throw engineError("syntax_error", "varchar takes exactly one type modifier (a length)");
+    throw engineError("syntax_error", `${kind} takes exactly one type modifier (a length)`);
   }
   const n = tm.precision ?? 0n;
   if (n < 1n) {
-    throw engineError("invalid_parameter_value", "length for type varchar must be at least 1");
+    throw engineError("invalid_parameter_value", `length for type ${kind} must be at least 1`);
   }
   if (n > BigInt(MAX_VARCHAR_LEN)) {
     throw engineError(
       "invalid_parameter_value",
-      `length for type varchar cannot exceed ${MAX_VARCHAR_LEN}`,
+      `length for type ${kind} cannot exceed ${MAX_VARCHAR_LEN}`,
     );
   }
   return Number(n);

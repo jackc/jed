@@ -11,6 +11,8 @@ import { EngineError, engineError, notNullViolation } from "./errors.ts";
 import { ASSIGNMENT_MISMATCH } from "./error_hint.ts";
 import {
   arrayValue,
+  bpcharTrim,
+  bpcharValue,
   boolNot,
   boolValue,
   byteaValue,
@@ -47,6 +49,7 @@ import {
   isJson,
   isJsonb,
   isText,
+  isBpchar,
   isTimestamp,
   isTimestamptz,
   isUuid,
@@ -142,12 +145,24 @@ export function storeValue(
       // silent store) so it is rejected here (the resolver's assignableTo already gates it 42804).
       if (colTy === "f64") return v;
       throw typeError("cannot store a f64 value in " + canonicalName(colTy) + " column " + colName);
+    // A bpchar value (spec/design/bpchar.md §3/§6): into a bpchar column it takes the char(n)
+    // assignment rule; into a text / varchar column it is stripped (the implicit bpchar → text cast),
+    // then the varchar rule applies. Any other column is 42804.
+    case "bpchar":
+      if (isBpchar(colTy)) return bpcharValue(coerceBpcharStore(v.text, varcharLen, colName));
+      if (isText(colTy))
+        return textValue(coerceVarcharStore(bpcharTrim(v.text), varcharLen, colName));
+      throw typeError(
+        "cannot store a bpchar value in " + canonicalName(colTy) + " column " + colName,
+      );
     case "text":
       if (isText(colTy)) {
         // A varchar(n) column enforces its length on store (assignment semantics): over-length
         // traps 22001, unless the excess is all spaces (truncate) — spec/design/types.md §15.
         return textValue(coerceVarcharStore(v.text, varcharLen, colName));
       }
+      // text → bpchar keeps the value; a char(n) column pads it (bpchar.md §3).
+      if (isBpchar(colTy)) return bpcharValue(coerceBpcharStore(v.text, varcharLen, colName));
       // A string literal adapts to a bytea column, decoding its hex or escape input
       // (types.md §6/§13); malformed input traps 22P02.
       if (isBytea(colTy)) return byteaValue(decodeByteaLiteral(v.text));
@@ -283,6 +298,9 @@ export function castArrayTypmod(
         return tm.decimal !== null ? decimalValue(coerceDecimal(e.dec, tm.decimal)) : e;
       case "text":
         return tm.varcharLen !== null ? textValue(truncateToChars(e.text, tm.varcharLen)) : e;
+      // A char(n) element pads or cuts to n (bpchar.md §3, explicit rule).
+      case "bpchar":
+        return tm.varcharLen !== null ? bpcharValue(bpcharCastToLen(e.text, tm.varcharLen)) : e;
       case "timestamp":
         return { kind: "timestamp", micros: adjustTimestampTypmod(e.micros, tm.temporal) };
       case "timestamptz":
@@ -302,6 +320,35 @@ export function castArrayTypmod(
 export function truncateToChars(s: string, n: number): string {
   if (codePointCount(s) <= n) return s;
   return [...s].slice(0, n).join("");
+}
+
+// bpcharCastToLen pads or cuts a bpchar value to exactly n code points — the explicit ::char(n) cast
+// rule (spec/design/bpchar.md §3): a shorter value gains trailing spaces, a longer one is cut.
+export function bpcharCastToLen(s: string, n: number): string {
+  const len = codePointCount(s);
+  if (len > n) return [...s].slice(0, n).join("");
+  return len === n ? s : s + " ".repeat(n - len);
+}
+
+// coerceBpcharStore coerces a value into a char(n) column/field for STORAGE — the assignment rule
+// (bpchar.md §3): shorter than n pads with spaces; longer traps 22001 unless every excess code point
+// is a space, then it is cut to n. A null len (an unbounded bpchar) stores the value unchanged.
+export function coerceBpcharStore(s: string, len: number | null, colName: string): string {
+  if (len === null) return s;
+  const count = codePointCount(s);
+  if (count <= len) return count === len ? s : s + " ".repeat(len - count);
+  const cps = [...s];
+  for (let i = len; i < cps.length; i++) {
+    if (cps[i] !== " ") {
+      throw engineError(
+        "string_data_right_truncation",
+        `value too long for type character(${len}) in column ${colName}`,
+      )
+        .withDataType(`bpchar(${len})`)
+        .withColumn(colName);
+    }
+  }
+  return cps.slice(0, len).join("");
 }
 
 // coerceVarcharStore coerces a text value into a varchar(n) column/field for STORAGE (the
@@ -739,6 +786,8 @@ export function rexprConstToValue(e: RExpr): Value {
       return boolValue(e.value);
     case "constText":
       return textValue(e.value);
+    case "constBpchar":
+      return bpcharValue(e.value);
     case "constDecimal":
       return decimalValue(e.value);
     case "constBytea":
@@ -916,6 +965,8 @@ export function evalDateArith(op: BinaryOp, a: Value, b: Value, result: ScalarTy
 // zone (charging timezone); the others are zone-free. ±infinity maps to the target's own sentinel.
 // The (source, to) pair is guaranteed by the resolver: cross-family datetime, or text → datetime.
 export function evalDateConvert(v: Value, to: ScalarType, env: EvalEnv, m: Meter): Value {
+  // A bpchar source reads its padded string, as a text one (bpchar.md §6).
+  if (v.kind === "bpchar") v = textValue(v.text);
   const MICROS_PER_DAY = 86_400n * 1_000_000n;
   const microsToDate = (mc: bigint): Value => {
     if (mc === POS_INFINITY) return dateValue(DATE_POS_INFINITY);

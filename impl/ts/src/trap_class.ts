@@ -35,6 +35,8 @@ function resolvedScalarName(t: ResolvedType): string | null {
       return "boolean";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "uuid":
       return "uuid";
     default:

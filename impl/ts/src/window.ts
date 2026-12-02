@@ -12,6 +12,7 @@ import {
   intValue,
   isTrue,
   nullValue,
+  stringView,
 } from "./value.ts";
 import type { Row } from "./storage.ts";
 import type {
@@ -1311,6 +1312,9 @@ export function valueCmp(a: Value, b: Value): number {
   if (a.kind === "f32" && b.kind === "f32") return floatTotalCmp(a.value, b.value);
   if (a.kind === "f64" && b.kind === "f64") return floatTotalCmp(a.value, b.value);
   if (a.kind === "text" && b.kind === "text") return compareTextC(a.text, b.text);
+  // bpchar orders by its stripped value, and meets text as text (bpchar.md §4/§5).
+  if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
+    return compareTextC(stringView(a)!, stringView(b)!);
   if (a.kind === "bytea" && b.kind === "bytea") return compareBytea(a.bytes, b.bytes);
   if (a.kind === "uuid" && b.kind === "uuid") return compareBytea(a.bytes, b.bytes);
   if (a.kind === "bool" && b.kind === "bool") {
@@ -1419,6 +1423,8 @@ export function familyRank(v: Value): number {
       return 17;
     case "enum":
       return 18;
+    case "bpchar":
+      return 19;
     default:
       return 13;
   }

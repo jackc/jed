@@ -185,6 +185,7 @@ function measureDatum(value: WireDatum, budget: WireBudget, depth: number, decod
       budget.reserve(56);
       return;
     case "text":
+    case "bpchar":
     case "json":
     case "jsonpath":
       string(value.text, budget);
@@ -298,6 +299,7 @@ function copyDatum(value: WireDatum, decode: boolean): WireDatum {
         iv: { months: value.iv.months, days: value.iv.days, micros: value.iv.micros },
       };
     case "text":
+    case "bpchar":
     case "json":
     case "jsonpath":
       return { kind: value.kind, text: value.text };

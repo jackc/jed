@@ -27,6 +27,7 @@ import {
   overflow,
   rexprConstToValue,
   truncateToChars,
+  bpcharCastToLen,
   typeError,
 } from "./store.ts";
 import type { BinaryOp, Expr, SrcLoc, TypeMod } from "./ast.ts";
@@ -128,7 +129,18 @@ export function resolveTextOperandPair(
 ): { rl: RExpr; lt: ResolvedType; rr: RExpr; rt: ResolvedType } {
   const lhsParam = lhs.kind === "param";
   const rhsParam = rhs.kind === "param";
-  if (!lhsParam && !rhsParam) return resolveOperandPair(scope, lhs, rhs, ag, params);
+  if (!lhsParam && !rhsParam) {
+    const p = resolveOperandPair(scope, lhs, rhs, ag, params);
+    // A string literal beside a bpchar operand stays text: the pattern of a bpchar LIKE / regex is
+    // text, PostgreSQL's bpcharlike(bpchar, text) (bpchar.md §7).
+    const asText = (e: Expr, node: RExpr, t: ResolvedType): [RExpr, ResolvedType] =>
+      e.kind === "literal" && e.literal.kind === "text" && t.kind === "bpchar"
+        ? [{ kind: "constText", value: e.literal.text }, { kind: "text" }]
+        : [node, t];
+    const [rl, lt] = asText(lhs, p.rl, p.lt);
+    const [rr, rt] = asText(rhs, p.rr, p.rt);
+    return { rl, lt, rr, rt };
+  }
   const l = resolve(scope, lhs, lhsParam ? "text" : null, ag, params);
   const r = resolve(scope, rhs, rhsParam ? "text" : null, ag, params);
   return { rl: l.node, lt: l.type, rr: r.node, rt: r.type };
@@ -385,6 +397,22 @@ export function classifyComparable(lt: ResolvedType, rt: ResolvedType): void {
   if ((arrL || arrR) && lt.kind !== "null" && rt.kind !== "null") {
     throw typeError("cannot compare an array value with a value of a different type");
   }
+  // bpchar compares with bpchar (trailing spaces stripped) and with text (the bpchar side promoted
+  // to text — compare.toml promote-to-text, bpchar.md §5), or a bare NULL. A float / interval /
+  // timestamp / date partner reports its own family's message below (the Rust arm order); any other
+  // family is a 42804.
+  if (lt.kind === "bpchar" || rt.kind === "bpchar") {
+    const other = lt.kind === "bpchar" ? rt : lt;
+    if (other.kind === "bpchar" || other.kind === "text" || other.kind === "null") return;
+    if (
+      other.kind !== "float" &&
+      other.kind !== "interval" &&
+      other.kind !== "timestamp" &&
+      other.kind !== "timestamptz" &&
+      other.kind !== "date"
+    )
+      throw typeError("cannot compare a bpchar value with a value of a different type");
+  }
   // Boolean compares only with boolean (or NULL); boolean with a number/text is a mismatch.
   const boolL = lt.kind === "bool";
   const boolR = rt.kind === "bool";
@@ -468,6 +496,8 @@ export function ctxOf(t: ResolvedType): ScalarType | null {
   if (t.kind === "bytea") return "bytea";
   if (t.kind === "uuid") return "uuid";
   if (t.kind === "text") return "text";
+  // A bpchar sibling adapts a string literal (and a parameter) to bpchar (bpchar.md §5).
+  if (t.kind === "bpchar") return "bpchar";
   if (t.kind === "bool") return "boolean";
   if (t.kind === "decimal") return "decimal";
   if (t.kind === "timestamp") return "timestamp";
@@ -865,6 +895,16 @@ export function coerceStringLiteral(
           value: varcharLen !== null ? truncateToChars(s, varcharLen) : s,
         },
         type: { kind: "text" },
+      };
+    // `char(n) 'x'` / `'x'::char(n)` pads or cuts to n (the explicit-cast rule, bpchar.md §3); an
+    // unbounded bpchar keeps the string.
+    case "bpchar":
+      return {
+        node: {
+          kind: "constBpchar",
+          value: varcharLen !== null ? bpcharCastToLen(s, varcharLen) : s,
+        },
+        type: { kind: "bpchar" },
       };
     case "boolean":
       return {
@@ -1284,6 +1324,7 @@ export function requireNumericOperand(t: ResolvedType): void {
   if (
     t.kind === "bool" ||
     t.kind === "text" ||
+    t.kind === "bpchar" ||
     t.kind === "bytea" ||
     t.kind === "uuid" ||
     t.kind === "timestamp" ||
@@ -1401,6 +1442,7 @@ export function requireBool(t: ResolvedType, msg: string): void {
     t.kind === "int" ||
     t.kind === "float" ||
     t.kind === "text" ||
+    t.kind === "bpchar" ||
     t.kind === "decimal" ||
     t.kind === "bytea" ||
     t.kind === "uuid" ||

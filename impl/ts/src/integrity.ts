@@ -107,8 +107,16 @@ import {
   adjustTimestampTypmod,
   coerceDecimal,
   coerceVarcharStore,
+  coerceBpcharStore,
 } from "./store.ts";
-import { compareTextC, decimalValue, intervalValue, textValue, type Value } from "./value.ts";
+import {
+  bpcharValue,
+  compareTextC,
+  decimalValue,
+  intervalValue,
+  textValue,
+  type Value,
+} from "./value.ts";
 
 export {
   IntegrityKind,
@@ -1908,6 +1916,11 @@ function valueTypmodHolds(
       case "text":
         if (varcharLen === null) return true;
         out = textValue(coerceVarcharStore(v.text, varcharLen, name));
+        break;
+      // A char(n) value is exactly n code points (bpchar.md §8): the assignment rule pads or cuts.
+      case "bpchar":
+        if (varcharLen === null) return true;
+        out = bpcharValue(coerceBpcharStore(v.text, varcharLen, name));
         break;
       case "decimal":
         if (decimal === null) return true;

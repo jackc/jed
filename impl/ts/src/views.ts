@@ -110,6 +110,7 @@ export function viewColumnTypeText(t: ResolvedType, tm: Typmod): string {
   if (t.kind === "array") return `${viewColumnTypeText(t.elem, tm)}[]`;
   if (t.kind === "null") return "text";
   if (t.kind === "text" && tm.varcharLen !== null) return `varchar(${tm.varcharLen})`;
+  if (t.kind === "bpchar" && tm.varcharLen !== null) return `bpchar(${tm.varcharLen})`;
   if (t.kind === "decimal" && tm.decimal !== null) {
     return `decimal(${tm.decimal.precision},${tm.decimal.scale})`;
   }

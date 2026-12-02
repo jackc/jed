@@ -93,6 +93,7 @@ export function valueBytes(v: Value | undefined): number {
   if (v === undefined) return MEMORY_VALUE;
   switch (v.kind) {
     case "text":
+    case "bpchar":
     case "json":
     case "jsonpath":
       return MEMORY_VALUE + utf8Length(v.text);

@@ -526,6 +526,8 @@ import {
   isFloat,
   isInteger,
   isText,
+  isBpchar,
+  isTextLike,
   isUuid,
   isTimestamp,
   isTimestamptz,
@@ -545,6 +547,7 @@ import {
   typeIsJson,
   typeIsCollatable,
   typeIsText,
+  typeIsTextLike,
   typeIsTimestamp,
   typeIsTimestamptz,
   typeIsDate,
@@ -626,6 +629,7 @@ import {
   uuidValue,
   zoneRenderCount,
   sqlLiteral,
+  bpcharTrim,
 } from "./value.ts";
 import {
   type EvalOpts as JsonPathEvalOpts,
@@ -756,6 +760,9 @@ import {
 } from "./kernels.ts";
 import {
   type Deriv,
+  bpcharToText,
+  castToText,
+  textOperand,
   type Typmod,
   TYPMOD_NONE,
   catColumnDeriv,
@@ -22577,6 +22584,10 @@ export class Engine {
       const r = rhs.columnTypes[i]!;
       if (l.kind === "enum" && r.kind === "text" && outputColumnIsStringLiteral(so.rhs, i)) return l;
       if (l.kind === "text" && r.kind === "enum" && outputColumnIsStringLiteral(so.lhs, i)) return r;
+      // A string-literal column facing a bpchar one adapts to bpchar (an unknown literal is skipped
+      // by select_common_type — bpchar.md §5).
+      if (l.kind === "text" && r.kind === "bpchar" && outputColumnIsStringLiteral(so.lhs, i))
+        return r;
       try {
         return unifySetopColumn(l, rhs.columnTypes[i]!, so.op);
       } catch (err) {
@@ -22808,6 +22819,21 @@ export class Engine {
         colDerivs[ci]!.push(deriveCollation(scope, val));
         colTypmods[ci]!.push(deriveTypmod(scope, val));
         if (ri === 0) colTypes.push(type);
+        else if (
+          type.kind === "bpchar" &&
+          colTypes[ci]!.kind === "text" &&
+          rows
+            .slice(0, ri)
+            .every(
+              (r) =>
+                r[ci]!.kind === "literal" &&
+                ((r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "text" ||
+                  (r[ci] as Extract<Expr, { kind: "literal" }>).literal.kind === "null"),
+            )
+        )
+          // Bare string literals before the first bpchar row are unknown-typed, so the column is
+          // bpchar (select_common_type skips them — bpchar.md §5).
+          colTypes[ci] = type;
         else
           colTypes[ci] = atPosition(exprLocation(val), () =>
             unifyValuesColumn(colTypes[ci]!, type),
@@ -30335,7 +30361,8 @@ export class Engine {
         // "sort_key / hash_key").
         chargeSortKey(meter, value, order.collation);
         decorated.push(
-          order.collation !== null && (value.kind === "text" || value.kind === "array")
+          order.collation !== null &&
+            (value.kind === "text" || value.kind === "bpchar" || value.kind === "array")
             ? byteaValue(collatedSortKey(order.collation, value)!)
             : value,
         );
@@ -32217,6 +32244,7 @@ const KEY_SLOT_COLLATED: KeySlot = { kind: "collated" };
 export function keySlotForScalar(ty: ScalarType, collated: boolean): KeySlot | null {
   switch (ty) {
     case "text":
+    case "bpchar":
       return collated ? KEY_SLOT_COLLATED : KEY_SLOT_TERMINATED;
     case "bytea":
       return KEY_SLOT_TERMINATED;
@@ -33048,6 +33076,7 @@ function statisticsKeyValue(value: Value, ty: Type): Value | null {
     ((ty.scalar === "i16" || ty.scalar === "i32" || ty.scalar === "i64") && value.kind === "int") ||
     (ty.scalar === "boolean" && value.kind === "bool") ||
     (ty.scalar === "text" && value.kind === "text") ||
+    (ty.scalar === "bpchar" && value.kind === "bpchar") ||
     (ty.scalar === "decimal" && value.kind === "decimal") ||
     (ty.scalar === "bytea" && value.kind === "bytea") ||
     (ty.scalar === "uuid" && value.kind === "uuid") ||
@@ -34196,12 +34225,13 @@ function estimatorBoundsContradict(
   aLiteralExpr: RExpr,
   bOp: EstimatorComparison["op"],
   bLiteralExpr: RExpr,
+  keyType: ScalarType | null = null,
 ): boolean {
   // A runtime source cannot participate in a plan-time contradiction. Check both
   // shapes first so an unnecessary parameter read does not make the query sensitive.
   if (!estimatorLiteral(aLiteralExpr) || !estimatorLiteral(bLiteralExpr)) return false;
-  const aLiteral = estimatorValue(aLiteralExpr);
-  const bLiteral = estimatorValue(bLiteralExpr);
+  const aLiteral = estimatorKeySource(estimatorValue(aLiteralExpr), keyType);
+  const bLiteral = estimatorKeySource(estimatorValue(bLiteralExpr), keyType);
   if (aLiteral === null || bLiteral === null) return false;
   // Text equality is byte identity, but range order may use a derived collation unavailable here.
   if (
@@ -34244,12 +34274,23 @@ export function estimatorConjunctionContradictory(conjuncts: RExpr[]): boolean {
   return false;
 }
 
+// estimatorKeySource is a key bound's plan-time constant as the key compares it: a bpchar key holds
+// the stripped value, so a bpchar constant reads as its stripped text (encoding.md §2.18, the Rust
+// const_source's BoundSrc::Text). Any other constant is unchanged.
+function estimatorKeySource(c: RExpr | null, keyType: ScalarType | null): RExpr | null {
+  if (c !== null && c.kind === "constBpchar" && keyType === "bpchar")
+    return { kind: "constText", value: bpcharTrim(c.value) };
+  return c;
+}
+
 function estimatorEqualitySourcesImpossible(sources: RExpr[], keyType: ScalarType): boolean {
   return sources.some(
     (source, i) =>
       estimatorIsNull(source) ||
       (source.kind === "constInt" && isInteger(keyType) && !inRange(keyType, source.value)) ||
-      sources.slice(0, i).some((prior) => estimatorBoundsContradict("eq", prior, "eq", source)),
+      sources
+        .slice(0, i)
+        .some((prior) => estimatorBoundsContradict("eq", prior, "eq", source, keyType)),
   );
 }
 
@@ -34271,6 +34312,7 @@ function estimatorRangeTerms(terms: BoundTerm[], keyType: ScalarType): Selectivi
               prior.src,
               term.op as EstimatorComparison["op"],
               term.src,
+              keyType,
             ),
           ),
     )
@@ -34838,6 +34880,7 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "constFloat":
     case "constBool":
     case "constText":
+    case "constBpchar":
     case "constDecimal":
     case "constBytea":
     case "constUuid":
@@ -36791,6 +36834,8 @@ export function resolvedToKeyType(rt: ResolvedType): Type | null {
       return scalarT("boolean");
     case "text":
       return scalarT("text");
+    case "bpchar":
+      return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
     case "bytea":
@@ -37445,7 +37490,7 @@ export function isGistScalarType(ty: Type): boolean {
 // but defers this slice (gist.md §6/§11): the VARIABLE-width / collation-sensitive keyables — text,
 // bytea, decimal, interval. A column of one of these is 0A000 ("not supported yet"), not 42704.
 export function isGistDeferredScalarType(ty: Type): boolean {
-  return typeIsText(ty) || typeIsBytea(ty) || typeIsDecimal(ty) || typeIsInterval(ty);
+  return typeIsTextLike(ty) || typeIsBytea(ty) || typeIsDecimal(ty) || typeIsInterval(ty);
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per
@@ -37952,13 +37997,13 @@ function columnBtreeOpclass(t: Type): string | null {
 }
 
 // conflictDecorationsHold reports whether a column's index keys satisfy an inference element's
-// decorations (upsert.md §2): a COLLATE needs a collatable column (text / text[]) frozen under that
+// decorations (upsert.md §2): a COLLATE needs a collatable column (text / bpchar, or an array of either) frozen under that
 // collation, an operator class needs the column type's default class. Every jed key over a column
 // shares the column's collation and class, so this depends on the column alone.
 function conflictDecorationsHold(col: Column, c: ConflictColumn): boolean {
   if (c.collation !== null) {
     const t = col.type.kind === "array" ? col.type.elem : col.type;
-    const collatable = t.kind === "scalar" && t.scalar === "text";
+    const collatable = t.kind === "scalar" && (t.scalar === "text" || t.scalar === "bpchar");
     if (!collatable || (col.collation ?? "C") !== c.collation) return false;
   }
   if (c.opclass !== null && canonicalBtreeOpclass(c.opclass) !== columnBtreeOpclass(col.type)) {
@@ -38334,6 +38379,8 @@ export function encodeKeyValue(ty: ScalarType, value: Value, coll: Collation | n
     return encodeInt(ty, value.micros);
   if (value.kind === "date") return encodeInt(ty, value.days);
   if (value.kind === "text") return collatedTextKey(coll, value.text);
+  // A bpchar keys its value with the trailing spaces stripped (encoding.md §2.18).
+  if (value.kind === "bpchar") return collatedTextKey(coll, bpcharTrim(value.text));
   if (value.kind === "bytea") return encodeTerminated(value.bytes);
   if (value.kind === "decimal") return value.dec.encodeKey();
   if (value.kind === "interval") return intervalEncodeKey(value.iv);
@@ -38634,7 +38681,7 @@ export function typeIsKeyableScalar(t: Type): boolean {
   return (
     typeIsInteger(t) ||
     typeIsBoolean(t) ||
-    typeIsText(t) ||
+    typeIsTextLike(t) ||
     typeIsBytea(t) ||
     typeIsDecimal(t) ||
     typeIsUuid(t) ||
@@ -39171,6 +39218,8 @@ export function isConstSource(e: RExpr, pkType: ScalarType, siblingRange: Column
       return isDate(pkType);
     case "constText":
       return isText(pkType);
+    case "constBpchar":
+      return isBpchar(pkType);
     case "constBytea":
       return isBytea(pkType);
     case "constDecimal":
@@ -39429,6 +39478,9 @@ export function encodeBoundKey(
       return { kind: "key", key: encodeInt(pkType, src.value) };
     case "constText":
       return encodeTextBound(src.value, coll);
+    // A bpchar key holds the stripped value, so the probe is the stripped string (§2.18).
+    case "constBpchar":
+      return encodeTextBound(bpcharTrim(src.value), coll);
     case "constBytea":
       return { kind: "key", key: encodeTerminated(src.value) };
     case "constDecimal":
@@ -39495,6 +39547,7 @@ export function encodeValueKey(pkType: ScalarType, v: Value, coll: Collation | n
   if (v.kind === "bool") return { kind: "key", key: encodeBool(v.value) };
   if (v.kind === "uuid") return { kind: "key", key: v.bytes.slice() };
   if (v.kind === "text") return encodeTextBound(v.text, coll);
+  if (v.kind === "bpchar") return encodeTextBound(bpcharTrim(v.text), coll);
   if (v.kind === "bytea") return { kind: "key", key: encodeTerminated(v.bytes) };
   if (v.kind === "decimal") return { kind: "key", key: v.dec.encodeKey() };
   if (v.kind === "interval") return { kind: "key", key: intervalEncodeKey(v.iv) };
@@ -41517,6 +41570,8 @@ export function valueToRExpr(v: Value): RExpr {
       return { kind: "constBool", value: v.value };
     case "text":
       return { kind: "constText", value: v.text };
+    case "bpchar":
+      return { kind: "constBpchar", value: v.text };
     case "decimal":
       return { kind: "constDecimal", value: v.dec };
     case "bytea":
@@ -41659,6 +41714,12 @@ export function distinctValueKey(v: Value): string {
       // Length-prefix the content so the separator byte cannot be confused with a text
       // value that contains it (the value is arbitrary UTF-8).
       return "t" + v.text.length.toString() + ":" + v.text;
+    case "bpchar": {
+      // A bpchar keys its stripped value under a distinct 'h' tag (bpchar.md §2): 'a' and 'a  '
+      // share one DISTINCT / GROUP BY bucket.
+      const s = bpcharTrim(v.text);
+      return "h" + s.length.toString() + ":" + s;
+    }
     case "decimal":
       // Value-canonical key so 1.5 and 1.50 collapse to one DISTINCT bucket (decimal.md §5).
       return "d" + v.dec.canonicalString();
@@ -41755,6 +41816,10 @@ export type ResolvedType =
   | { kind: "float"; ty: ScalarType }
   | { kind: "bool" }
   | { kind: "text" } // the text family (one collation, C); does not promote
+  // The blank-padded bpchar family (spec/design/bpchar.md): compares with trailing spaces stripped;
+  // meets text by the implicit bpchar → text cast (§5). The char(n) length is a typmod carried
+  // beside the type, as varchar(n)'s is.
+  | { kind: "bpchar" }
   | { kind: "decimal" } // the decimal family (one type; the per-column typmod is separate)
   | { kind: "bytea" } // the bytea family (raw bytes); does not promote
   | { kind: "uuid" } // the uuid family (fixed 16 bytes); does not promote. The first non-integer key.
@@ -41855,6 +41920,9 @@ export type RExpr =
   | { kind: "constFloat"; ty: ScalarType; value: number }
   | { kind: "constBool"; value: boolean }
   | { kind: "constText"; value: string }
+  // A bpchar constant — the value with its padding (spec/design/bpchar.md §2): a string literal
+  // adapted to bpchar, or a folded 'x'::char(n).
+  | { kind: "constBpchar"; value: string }
   | { kind: "constDecimal"; value: Decimal }
   | { kind: "constBytea"; value: Uint8Array }
   | { kind: "constUuid"; value: Uint8Array }
@@ -43063,6 +43131,10 @@ export function catalogTypeText(
   }
   if (ty.kind === "scalar" && ty.scalar === "text" && vlen !== null) {
     return `varchar(${vlen})`;
+  }
+  // `bpchar(3)` — the canonical id with its length (bpchar.md §9); unbounded is `bpchar`.
+  if (ty.kind === "scalar" && ty.scalar === "bpchar" && vlen !== null) {
+    return `bpchar(${vlen})`;
   }
   if (ty.kind === "scalar" && ty.scalar === "decimal" && dec !== null) {
     return `decimal(${dec.precision},${dec.scale})`;
@@ -45932,7 +46004,7 @@ export function sortOsaVals(
   // point) surfaces at this deterministic point rather than inside the comparator.
   const deco: { key: Uint8Array; val: Value }[] = [];
   for (const v of vals) {
-    if (v.kind !== "text" && v.kind !== "array") {
+    if (v.kind !== "text" && v.kind !== "bpchar" && v.kind !== "array") {
       throw new Error("a collated WITHIN GROUP key buffers only text or text[]");
     }
     const key = collatedSortKey(collation, v)!;
@@ -46029,7 +46101,7 @@ export function* aggOrderTupleSteps(
     // The key is charged as the finalize sort's (cost.md §3 "sort_key / hash_key"), before its
     // decoration.
     chargeSortKey(meter, kv, coll);
-    if (coll !== null && (kv.kind === "text" || kv.kind === "array")) {
+    if (coll !== null && (kv.kind === "text" || kv.kind === "bpchar" || kv.kind === "array")) {
       kv = byteaValue(collatedSortKey(coll, kv)!);
     }
     tuple.push(kv);
@@ -48383,6 +48455,8 @@ export function argFamily(t: ResolvedType): string | null {
       return "boolean";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "bytea":
       return "bytea";
     case "uuid":
@@ -48639,6 +48713,17 @@ function resolveAggArgs(
   }
   const literals = bareStringLiterals(args);
   let desc = selectAggregateOverload(name, tys, null);
+  // No overload takes a bpchar argument as written: read each through the implicit bpchar → text
+  // cast (string_agg(bpchar, text) — bpchar.md §7) and try again.
+  if (desc === undefined && tys.some((t) => t.kind === "bpchar")) {
+    for (let i = 0; i < tys.length; i++) {
+      if (tys[i]!.kind === "bpchar") {
+        nodes[i] = bpcharToText(nodes[i]!);
+        tys[i] = { kind: "text" };
+      }
+    }
+    desc = selectAggregateOverload(name, tys, null);
+  }
   if (desc === undefined && literals !== null) desc = selectAggregateOverload(name, tys, literals);
   if (desc === undefined) throw noAggOverload(name);
   for (let i = 0; i < tys.length; i++) {
@@ -49179,7 +49264,7 @@ export function resolveRegexFunc(
       if (r.type.kind !== "int" && r.type.kind !== "null") throw noFuncOverload(name);
       rargs.push(r.node);
     } else {
-      const r = resolve(scope, e.args[i], "text", ag, params);
+      const r = textOperand(resolve(scope, e.args[i], "text", ag, params));
       requireTextOrNull(r.type);
       rargs.push(r.node);
     }
@@ -49834,6 +49919,11 @@ function resolveCoercedCall(
       const r = resolve(scope, args[i]!, to, ag, params);
       rargs[i] = r.node;
       tys[i] = r.type;
+    } else if (tys[i]!.kind === "bpchar" && isText(to)) {
+      // bpchar → text strips the trailing spaces (bpchar.md §7), so unlike the numeric coercions it
+      // is a real cast node ahead of the call (charged as a cast).
+      rargs[i] = castToText(rargs[i]!, { kind: "bpchar" }, "text", null, params);
+      tys[i] = { kind: "text" };
     } else {
       tys[i] = resolvedTypeOf(to);
     }
@@ -49932,7 +50022,9 @@ export function resolveVariadicFunc(
     for (let i = 0; i < e.args.length; i++) {
       // A fixed parameter offers its family's literal hint (format($1, …) types $1 text).
       const hint = i + 1 < k ? familyHint(desc.argFamilies[i]!) : null;
-      const r = resolve(scope, e.args[i]!, hint, ag, params);
+      const r0 = resolve(scope, e.args[i]!, hint, ag, params);
+      // A text slot reads a bpchar argument stripped (bpchar.md §7).
+      const r = i + 1 < k && desc.argFamilies[i] === "text" ? textOperand(r0) : r0;
       if (i + 1 === k) {
         // the variadic (array) operand
         if (r.type.kind !== "array") {
@@ -49958,7 +50050,10 @@ export function resolveVariadicFunc(
     if (e.args.length < minArgs) throw noFuncOverload(name);
     for (let i = 0; i < e.args.length; i++) {
       const hint = i < k - 1 ? familyHint(desc.argFamilies[i]!) : null;
-      const r = resolve(scope, e.args[i]!, hint, ag, params);
+      const slot = i < k - 1 ? desc.argFamilies[i]! : varFamily;
+      const r0 = resolve(scope, e.args[i]!, hint, ag, params);
+      // A text slot reads a bpchar argument stripped (bpchar.md §7); an "any" slot keeps it.
+      const r = slot === "text" ? textOperand(r0) : r0;
       const ok =
         i < k - 1
           ? fixedSlotMatches(desc.argFamilies[i]!, r.type)
@@ -50091,6 +50186,8 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
       return "boolean";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "decimal":
       return "decimal";
     case "bytea":
@@ -50118,10 +50215,12 @@ export function resolvedToScalar(t: ResolvedType): ScalarType | null {
 export function scalarPairCastable(from: ScalarType, to: ScalarType): boolean {
   const numeric = (t: ScalarType) => isInteger(t) || isDecimal(t) || isFloat(t);
   if (numeric(from) && numeric(to)) return true;
-  if (isText(from) && (numeric(to) || isBool(to) || isUuid(to))) return true;
+  // text / bpchar → numeric / boolean / uuid (the runtime text + uuid cast slices)
+  if (isTextLike(from) && (numeric(to) || isBool(to) || isUuid(to))) return true;
   if (isBool(from) && to === "i32") return true;
   if (from === "i32" && isBool(to)) return true;
-  if (isText(to)) return true; // any scalar → text (each type's output form)
+  // any scalar → text / bpchar (each type's output form — the scalar text cast; bpchar.md §6)
+  if (isTextLike(to)) return true;
   if (isUuid(from) && isBytea(to)) return true;
   if (isBytea(from) && isUuid(to)) return true;
   return false;
@@ -50279,6 +50378,8 @@ export function elemScalarHint(t: ResolvedType): ScalarType | null {
       return "decimal";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "bool":
       return "boolean";
     case "bytea":
@@ -50336,7 +50437,7 @@ function resolveArrayTextFunc(
       rargs.push(r.node);
       return;
     }
-    const r = resolve(scope, a, "text", ag, params);
+    const r = textOperand(resolve(scope, a, "text", ag, params));
     if (r.type.kind !== "text" && r.type.kind !== "null") throw noFuncOverload(name);
     rargs.push(r.node);
   });
@@ -50387,10 +50488,12 @@ export function resolveArrayFunc(
   for (let j = 0; j < e.args.length; j++) {
     const first = firsts[j]!;
     const slot = slots[j]!;
-    const r =
+    const r0 =
       hint !== null && (isArraySlot(slot) || isElementSlot(slot))
         ? reResolve(scope, e.args[j]!, hint, first, ag, params)
         : first;
+    // A text slot reads a bpchar argument stripped (bpchar.md §7).
+    const r = slot === "text" ? textOperand(r0) : r0;
     rargs.push(r.node);
     tys.push(r.type);
   }
@@ -50445,7 +50548,7 @@ export function resolveLowerUpper(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.args.length !== 1) throw noFuncOverload(name);
-  const r = resolve(scope, e.args[0], "text", ag, params);
+  const r = textOperand(resolve(scope, e.args[0], "text", ag, params));
   if (r.type.kind === "text" || r.type.kind === "null") {
     return {
       node: { kind: "casing", upper: name === "upper", arg: r.node },
@@ -50473,7 +50576,7 @@ export function resolveTimezone(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.args.length !== 2) throw noFuncOverload("timezone");
-  const zone = resolve(scope, e.args[0], "text", ag, params);
+  const zone = textOperand(resolve(scope, e.args[0], "text", ag, params));
   const value = resolve(scope, e.args[1], null, ag, params);
   // A non-text zone, or a non-timestamp value, is 42883 — PG resolves AT TIME ZONE via function
   // overload (timezone(text, timestamptz) / timezone(text, timestamp)), so any other arg pair is "no
@@ -50509,7 +50612,7 @@ export function resolveDateTrunc(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.args.length !== 2 && e.args.length !== 3) throw noFuncOverload("date_trunc");
-  const unit = resolve(scope, e.args[0], "text", ag, params);
+  const unit = textOperand(resolve(scope, e.args[0], "text", ag, params));
   const value = resolve(scope, e.args[1], null, ag, params);
   if (unit.type.kind !== "text" && unit.type.kind !== "null") throw noFuncOverload("date_trunc");
   const vk = value.type.kind;
@@ -50519,7 +50622,7 @@ export function resolveDateTrunc(
   let zone: RExpr | null = null;
   if (e.args.length === 3) {
     if (vk !== "timestamptz") throw noFuncOverload("date_trunc");
-    const z = resolve(scope, e.args[2], "text", ag, params);
+    const z = textOperand(resolve(scope, e.args[2], "text", ag, params));
     if (z.type.kind !== "text" && z.type.kind !== "null") throw noFuncOverload("date_trunc");
     zone = z.node;
   }
@@ -50974,6 +51077,7 @@ export function discardSafe(e: RExpr): boolean {
     case "constInt":
     case "constBool":
     case "constText":
+    case "constBpchar":
     case "constDecimal":
     case "constFloat":
     case "constBytea":

@@ -76,6 +76,7 @@ import {
   isJsonPath,
   isJsonb,
   isText,
+  isBpchar,
   isTimestamp,
   isTimestamptz,
   isUuid,
@@ -111,7 +112,7 @@ import type {
 import { cteBodyAsQuery, cteBodyIsDataModifying, forEachGroupExpr } from "./ast.ts";
 import { outputColumnLocation, requireSetopEquality, unifySetopColumn } from "./eval_ops.ts";
 import type { Value } from "./value.ts";
-import { copyHostValue, render, renderFloatPg } from "./value.ts";
+import { bpcharTrim, copyHostValue, render, renderFloatPg } from "./value.ts";
 import {
   coerceForStore,
   coerceRecordTextToValue,
@@ -1028,6 +1029,7 @@ export function missingFromEntry(qualifier: string): EngineError {
 // resolvedTypeOf is the resolved (static) type of a column of scalar type ty.
 export function resolvedTypeOf(ty: ScalarType): ResolvedType {
   if (isText(ty)) return { kind: "text" };
+  if (isBpchar(ty)) return { kind: "bpchar" };
   if (isBool(ty)) return { kind: "bool" };
   if (isDecimal(ty)) return { kind: "decimal" };
   if (isFloat(ty)) return { kind: "float", ty };
@@ -1086,9 +1088,13 @@ export function typeNames(ts: ResolvedType[]): string[] {
 }
 
 // rtCollatable reports whether a resolved type carries a collation (spec/design/collation.md §1):
-// text or text[].
+// text or bpchar, or an array of either.
 export function rtCollatable(t: ResolvedType): boolean {
-  return t.kind === "text" || (t.kind === "array" && t.elem.kind === "text");
+  return (
+    t.kind === "text" ||
+    t.kind === "bpchar" ||
+    (t.kind === "array" && (t.elem.kind === "text" || t.elem.kind === "bpchar"))
+  );
 }
 
 export function rtName(t: ResolvedType): string {
@@ -1101,6 +1107,8 @@ export function rtName(t: ResolvedType): string {
       return "boolean";
     case "text":
       return "text";
+    case "bpchar":
+      return "bpchar";
     case "decimal":
       return "decimal";
     case "bytea":
@@ -1739,6 +1747,7 @@ function typmodTypeName(ty: ResolvedType, typmod: Typmod): string {
     return `decimal(${typmod.decimal.precision},${typmod.decimal.scale})`;
   }
   if (ty.kind === "text" && typmod.varcharLen !== null) return `varchar(${typmod.varcharLen})`;
+  if (ty.kind === "bpchar" && typmod.varcharLen !== null) return `bpchar(${typmod.varcharLen})`;
   return rtName(ty);
 }
 
@@ -1851,6 +1860,8 @@ export function typeFromResolved(rt: ResolvedType): Type {
     case "text":
     case "null":
       return scalarT("text");
+    case "bpchar":
+      return scalarT("bpchar");
     case "decimal":
       return scalarT("decimal");
     case "bytea":
@@ -2046,6 +2057,7 @@ export function bindParams(
 function checkHostParamText(v: Value): void {
   switch (v.kind) {
     case "text":
+    case "bpchar":
       checkTextEncoding(v.text);
       break;
     case "array":
@@ -3292,6 +3304,9 @@ export function renderBoundLit(e: RExpr): string {
       return e.value.render();
     case "constText":
       return quoteExplainText(e.value);
+    // A bpchar bound is its stripped probe string (encoding.md §2.18).
+    case "constBpchar":
+      return quoteExplainText(bpcharTrim(e.value));
     case "constFloat":
       return renderFloatPg(e.value, e.ty === "f32");
     default:
@@ -3405,6 +3420,8 @@ export function renderRExpr(e: RExpr): string {
       return e.value ? "true" : "false";
     case "constText":
       return quoteExplainText(e.value);
+    case "constBpchar":
+      return `${quoteExplainText(e.value)}::bpchar`;
     case "constDecimal":
       return e.value.render();
     case "constBytea":

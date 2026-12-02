@@ -40,6 +40,8 @@ export const values: Value[] = [
   { kind: "range", empty: true, lower: null, upper: null, lowerInc: false, upperInc: false },
   { kind: "json", text: '{ "n": 1.00, "n": 2 }' },
   { kind: "jsonpath", text: "strict $.a[*]" },
+  // A bpchar crosses with its padding and stays a bpchar (spec/design/bpchar.md §2).
+  { kind: "bpchar", text: "ab  " },
   {
     kind: "jsonb",
     node: {

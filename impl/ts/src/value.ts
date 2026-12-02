@@ -42,6 +42,10 @@ export type Value =
   // code-point order — spec/design/types.md §11). NOT compared with JS `<`/localeCompare,
   // which use UTF-16 code-unit order and disagree above U+FFFF (see compareTextC below).
   | { kind: "text"; text: string }
+  // A bpchar value — char(n) / bpchar (spec/design/bpchar.md §2): the string WITH its padding (a
+  // char(n) value is exactly n code points). Equality, hashing, ordering and keys use the value with
+  // its trailing U+0020 spaces stripped (bpcharTrim); render shows the padding.
+  | { kind: "bpchar"; text: string }
   // An exact base-10 decimal (spec/design/decimal.md). Value-equality is scale-insensitive
   // (1.5 == 1.50) and goes through eq3/cmpValue / the DISTINCT value-canonical key.
   | { kind: "decimal"; dec: Decimal }
@@ -212,6 +216,38 @@ export function boolValue(b: boolean): Value {
 // textValue builds a non-null text value.
 export function textValue(s: string): Value {
   return { kind: "text", text: s };
+}
+
+// bpcharValue builds a non-null bpchar value (the padded string).
+export function bpcharValue(s: string): Value {
+  return { kind: "bpchar", text: s };
+}
+
+// bpcharTrim is a bpchar value with its trailing U+0020 spaces removed — the string bpchar equality,
+// hashing, ordering and keys use (spec/design/bpchar.md §2/§4). Only the ASCII space is stripped: a
+// tab, newline or no-break space is significant.
+export function bpcharTrim(s: string): string {
+  let end = s.length;
+  while (end > 0 && s.charCodeAt(end - 1) === 0x20) end--;
+  return end === s.length ? s : s.slice(0, end);
+}
+
+// stringView is the string a text or bpchar value compares as — a text value's own string, a bpchar
+// value's stripped one (bpchar.md §4/§5) — or null for any other value.
+export function stringView(v: Value): string | null {
+  if (v.kind === "text") return v.text;
+  if (v.kind === "bpchar") return bpcharTrim(v.text);
+  return null;
+}
+
+// stringPair is the pair of strings two text / bpchar values compare as (stringView), or null when
+// either is another kind — the collated comparison paths' text test (bpchar.md §4).
+export function stringPair(a: Value, b: Value): [string, string] | null {
+  const x = stringView(a);
+  if (x === null) return null;
+  const y = stringView(b);
+  if (y === null) return null;
+  return [x, y];
 }
 
 // decimalValue builds a non-null decimal value.
@@ -711,6 +747,9 @@ export function render(v: Value): string {
     case "bool":
       return v.value ? "true" : "false";
     case "text":
+      return v.text;
+    // A bpchar renders with its padding (bpchar.md §2).
+    case "bpchar":
       return v.text;
     case "decimal":
       // Decimal renders as its canonical base-10 string, preserving display scale
@@ -1418,6 +1457,10 @@ export function eq3(a: Value, b: Value): ThreeValued {
   if (a.kind === "f32" && b.kind === "f32") return bool3(floatTotalCmp(a.value, b.value) === 0);
   if (a.kind === "f64" && b.kind === "f64") return bool3(floatTotalCmp(a.value, b.value) === 0);
   if (a.kind === "text" && b.kind === "text") return bool3(a.text === b.text);
+  // A bpchar compares stripped, and meets text as text: only the bpchar side is stripped (bpchar.md
+  // §4/§5).
+  if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
+    return bool3(stringView(a) === stringView(b));
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) === 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value === b.value);
@@ -1568,6 +1611,8 @@ export function lt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "f32" && b.kind === "f32") return bool3(floatTotalCmp(a.value, b.value) < 0);
   if (a.kind === "f64" && b.kind === "f64") return bool3(floatTotalCmp(a.value, b.value) < 0);
   if (a.kind === "text" && b.kind === "text") return bool3(compareTextC(a.text, b.text) < 0);
+  if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
+    return bool3(compareTextC(stringView(a)!, stringView(b)!) < 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) < 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(!a.value && b.value);
@@ -1608,6 +1653,8 @@ export function gt3(a: Value, b: Value): ThreeValued {
   if (a.kind === "f32" && b.kind === "f32") return bool3(floatTotalCmp(a.value, b.value) > 0);
   if (a.kind === "f64" && b.kind === "f64") return bool3(floatTotalCmp(a.value, b.value) > 0);
   if (a.kind === "text" && b.kind === "text") return bool3(compareTextC(a.text, b.text) > 0);
+  if ((a.kind === "bpchar" || a.kind === "text") && (b.kind === "bpchar" || b.kind === "text"))
+    return bool3(compareTextC(stringView(a)!, stringView(b)!) > 0);
   if (a.kind === "bytea" && b.kind === "bytea") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "uuid" && b.kind === "uuid") return bool3(compareBytea(a.bytes, b.bytes) > 0);
   if (a.kind === "bool" && b.kind === "bool") return bool3(a.value && !b.value);

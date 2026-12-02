@@ -36,6 +36,7 @@ const TAG = {
   range: 17,
   jsonb: 18,
   enum: 19,
+  bpchar: 20,
 } as const;
 const JSON_TAG = { null: 0, bool: 1, number: 2, string: 3, array: 4, object: 5 } as const;
 
@@ -199,6 +200,7 @@ export class PackedRowsWriter {
         this.i64(value.iv.micros);
         return;
       case "text":
+      case "bpchar":
       case "json":
       case "jsonpath":
         this.text(value.text);
@@ -431,12 +433,23 @@ class PackedReader {
         return this.build ? { kind: "interval", iv: { months, days, micros } } : undefined;
       }
       case TAG.text:
+      case TAG.bpchar:
       case TAG.json:
       case TAG.jsonpath: {
         const tag = this.view.getUint8(this.offset - 1);
         const text = this.text();
         return this.build
-          ? { kind: tag === TAG.text ? "text" : tag === TAG.json ? "json" : "jsonpath", text }
+          ? {
+              kind:
+                tag === TAG.text
+                  ? "text"
+                  : tag === TAG.bpchar
+                    ? "bpchar"
+                    : tag === TAG.json
+                      ? "json"
+                      : "jsonpath",
+              text,
+            }
           : undefined;
       }
       case TAG.decimal: {
