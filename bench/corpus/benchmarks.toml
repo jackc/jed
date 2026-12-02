@@ -4019,3 +4019,99 @@ setup_sql = [
   "CREATE TABLE ledger (id bigint PRIMARY KEY, account integer, region integer, qty bigint, amount numeric(12,2), fee numeric(12,2))",
   "INSERT INTO ledger SELECT g, ((g::bigint * 7919) % 5000)::integer, (g % 50)::integer, (g::bigint * 104729) % 1000000, ((g::bigint * 7919) % 100000000)::numeric / 100, ((g::bigint * 104729) % 10000)::numeric / 100 FROM generate_series(1, 200000) AS g"
 ]
+
+# Wide exact-decimal lanes (spec/design/decimal.md §6a, format v61): the 200k-row ledger with its money
+# columns declared numeric(24,4), which format v61 stores in a 16-byte fixed-width slot (a
+# variable-width decimal before). Amounts reach about 1.2e12 with four fractional digits; the lanes
+# mirror the numeric(12,2) ones above — SUM, AVG, a filter, per-row arithmetic, and a top-N. jed and
+# PostgreSQL only.
+
+[[bench]]
+name = "decimal_wide_sum_scan"
+description = "Whole-table count + SUM over a numeric(24,4) column (a 16-byte slot since format v61), 200k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT count(*), sum(amount)::text FROM wledger"
+warmup = 6
+iterations = 66
+seed = 4330
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS wledger",
+  "CREATE TABLE wledger (id bigint PRIMARY KEY, account integer, amount numeric(24,4), fee numeric(24,4))",
+  "INSERT INTO wledger SELECT g, ((g::bigint * 7919) % 5000)::integer, ((g::bigint * 7919) % 100000000)::numeric * 12345.6789, ((g::bigint * 104729) % 10000)::numeric / 7 FROM generate_series(1, 200000) AS g"
+]
+
+[[bench]]
+name = "decimal_wide_avg_scan"
+description = "Whole-table AVG over a numeric(24,4) column, 200k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT avg(amount)::text FROM wledger"
+warmup = 7
+iterations = 75
+seed = 4331
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS wledger",
+  "CREATE TABLE wledger (id bigint PRIMARY KEY, account integer, amount numeric(24,4), fee numeric(24,4))",
+  "INSERT INTO wledger SELECT g, ((g::bigint * 7919) % 5000)::integer, ((g::bigint * 7919) % 100000000)::numeric * 12345.6789, ((g::bigint * 104729) % 10000)::numeric / 7 FROM generate_series(1, 200000) AS g"
+]
+
+[[bench]]
+name = "decimal_wide_filter_scan"
+description = "Count + MAX over a numeric(24,4) column behind a filter on it (amount > $1), 200k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT count(*), max(amount)::text FROM wledger WHERE amount > $1::bigint"
+warmup = 3
+iterations = 27
+seed = 4332
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS wledger",
+  "CREATE TABLE wledger (id bigint PRIMARY KEY, account integer, amount numeric(24,4), fee numeric(24,4))",
+  "INSERT INTO wledger SELECT g, ((g::bigint * 7919) % 5000)::integer, ((g::bigint * 7919) % 100000000)::numeric * 12345.6789, ((g::bigint * 104729) % 10000)::numeric / 7 FROM generate_series(1, 200000) AS g"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 999999999999
+
+[[bench]]
+name = "decimal_wide_arith_scan"
+description = "SUM of a numeric(24,4) sum per row (amount + fee), 200k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT sum(amount + fee)::text FROM wledger"
+warmup = 2
+iterations = 20
+seed = 4333
+expect_rows_per_iter = 1
+setup_sql = [
+  "DROP TABLE IF EXISTS wledger",
+  "CREATE TABLE wledger (id bigint PRIMARY KEY, account integer, amount numeric(24,4), fee numeric(24,4))",
+  "INSERT INTO wledger SELECT g, ((g::bigint * 7919) % 5000)::integer, ((g::bigint * 7919) % 100000000)::numeric * 12345.6789, ((g::bigint * 104729) % 10000)::numeric / 7 FROM generate_series(1, 200000) AS g"
+]
+
+[[bench]]
+name = "decimal_wide_order_by_limit"
+description = "Top-100 by a numeric(24,4) column over 200k rows"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id, amount::text AS amount_text FROM wledger ORDER BY amount DESC, id ASC LIMIT 100"
+warmup = 4
+iterations = 39
+seed = 4334
+expect_rows_per_iter = 100
+setup_sql = [
+  "DROP TABLE IF EXISTS wledger",
+  "CREATE TABLE wledger (id bigint PRIMARY KEY, account integer, amount numeric(24,4), fee numeric(24,4))",
+  "INSERT INTO wledger SELECT g, ((g::bigint * 7919) % 5000)::integer, ((g::bigint * 7919) % 100000000)::numeric * 12345.6789, ((g::bigint * 104729) % 10000)::numeric / 7 FROM generate_series(1, 200000) AS g"
+]

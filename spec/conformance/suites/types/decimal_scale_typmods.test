@@ -5,7 +5,7 @@
 # |value × 10^s| < 10^p after the round (22003). A column of either kind takes the fixed-width slot
 # its precision names (decimal.md §6a), which is invisible here. The typmod rides arrays, composite
 # fields, domains and CREATE TABLE AS. PostgreSQL-oracle-checked.
-# requires: ddl.create_table, ddl.create_table_as, ddl.alter_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.where_eq, query.comparison_order, query.order_by, query.aggregates, query.group_by, cast.explicit, types.i32, types.decimal, types.decimal_signed_scale, types.array, types.array_typmod, types.composite, types.domain
+# requires: resource.cost_metering, ddl.create_table, ddl.create_table_as, ddl.alter_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, query.select, query.where_eq, query.comparison_order, query.order_by, query.aggregates, query.group_by, cast.explicit, types.i32, types.decimal, types.decimal_signed_scale, types.array, types.array_typmod, types.composite, types.domain
 
 # --- casts: rounding to a negative scale, half away from zero ------------------------------------
 query DDDD nosort

@@ -4,7 +4,7 @@
 # extremes round-trip, the typmod checks are unchanged, filters, ordering, keys and aggregates read
 # the slot as a decimal, and ALTER COLUMN TYPE moves a column between the 8-byte, 16-byte and
 # variable-width classes with its values intact. Enough rows for several leaves.
-# requires: ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.is_null, query.order_by, query.aggregates, query.group_by, query.set_returning, query.point_lookup, cast.explicit, expr.arithmetic, types.i32, types.decimal, types.decimal_signed_scale, maintenance.analyze
+# requires: resource.cost_metering, ddl.create_table, ddl.primary_key, ddl.alter_table, ddl.unique, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.comparison_order, query.is_null, query.order_by, query.aggregates, query.group_by, query.set_returning, query.point_lookup, cast.explicit, expr.arithmetic, types.i32, types.decimal, types.decimal_signed_scale, maintenance.analyze
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a numeric(19,0), b numeric(38,0), c numeric(38,10), d numeric(25,-3), e numeric(20,19), v numeric(39,2))

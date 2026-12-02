@@ -335,7 +335,16 @@ tag, or group fold, so the decimal benchmark lanes got faster in every core
 ([benchmarks.md](benchmarks.md) §11 has the table): in Rust by 9–26% on every lane (`SUM` 9.6 → 7.5
 ms, top-N 9.7 → 7.2), in TS by 20–40% on most (`SUM` 30 → 20, `AVG` 31 → 18), and in Go clearly on
 `SUM` and `AVG` (6.9 → 5.3) with the other lanes inside that machine's noise.
-MEASURED16
+
+**Measured, v61** (the `decimal_wide_*` lanes: 200,000 rows, two `numeric(24,4)` columns with amounts
+up to about 1.2e12, file-backed; alternating base and v61 runs, p50 in ms, [benchmarks.md](benchmarks.md)
+§11 has the table): the 16-byte slot reads faster than the variable-width form in Rust (`SUM` 9.1 →
+8.4, `AVG` 9.0 → 7.6, top-N 9.9 → 9.2) and in Go on the filter, arithmetic and top-N lanes (18.4 →
+16.3, 30.7 → 25.0, 18.0–18.9 → 15.3; `SUM` and `AVG` unchanged), and is unchanged in TS within noise,
+where the slot builds its coefficient by short division. The file grows: the ledger went from 6.8 MB
+to 7.9 MB, since a plain 16-byte slot is wider than the 10–12 bytes those values take in the
+variable-width form. Base plus offsets for the 16-byte slot would recover the size; it is the
+follow-on recorded in [TODO.md](../../TODO.md).
 
 ## 7. Determinism traps (the cross-core checklist)
 

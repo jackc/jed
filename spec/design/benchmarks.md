@@ -1961,7 +1961,8 @@ datasets (10k / 1M rows). Known gaps (TODO.md, *Benchmark backfill*):
 - ✅ **exact-decimal scans and aggregates** — the `decimal_*` lanes over a 200k-row scratch ledger
   with two `numeric(12,2)` columns: whole-table `SUM` / `AVG`, `SUM(bigint)` (a numeric result), a
   filter on a decimal, decimal arithmetic per row, `GROUP BY` into 50 and 5000 groups, the same
-  grouping returned in order, and a top-N by a decimal — jed and PostgreSQL (SQLite has no exact
+  grouping returned in order, and a top-N by a decimal, plus `decimal_wide_*` lanes over
+  `numeric(24,4)` columns (the 16-byte slot of format v61) — jed and PostgreSQL (SQLite has no exact
   decimal; a decimal result is cast to text for the checksum);
 - durable-commit batch-size sweep (1 vs 100 vs 1000 rows per commit).
 
@@ -2057,6 +2058,24 @@ sides:
 `decimal_sum_bigint` reads no decimal column and is the control. Every run of every core, base and
 v51, and PostgreSQL returned the same checksum on every lane. The wrapped Node/Rust, Ruby and WASM
 harnesses were not re-run for this change.
+
+**Format v61** added the `decimal_wide_*` lanes — the same ledger with its money columns declared
+`numeric(24,4)` (amounts up to about 1.2e12), which v61 stores in a 16-byte fixed-width slot and v60
+stored variable-width ([decimal.md](decimal.md) §6a). Alternating base (`f6e98c05`) and v61 builds —
+base, v61, base, v61 — of each core's own jed harness, p50 in ms; Rust and Go pinned to one CPU
+(`taskset`), TS not; a range is two runs more than about 5% apart:
+
+| lane | Rust base → v61 | Go base → v61 | TS base → v61 |
+|---|---|---|---|
+| `decimal_wide_sum_scan` | 9.1 → 8.4 | 11.3 → 11.4 | 38.2 → 39.2 |
+| `decimal_wide_avg_scan` | 9.0 → 7.6 | 10.8 → 10.8 | 36.2 → 37.6 |
+| `decimal_wide_filter_scan` | 18.6 → 18.8 | 18.4 → 16.3 | 77.2 → 74.2 |
+| `decimal_wide_arith_scan` | 23.2 → 22.5 | 30.7 → 25.0 | 81.6–89.3 → 77.9–82.4 |
+| `decimal_wide_order_by_limit` | 9.9 → 9.2 | 18.0–18.9 → 15.3 | 47.1 → 47.1 |
+
+The `numeric(12,2)` lanes above held within about 3% in every core except Rust's
+`decimal_order_by_limit` (8.0 → 8.4). The ledger's file grew from 6.8 MB to 7.9 MB (a plain 16-byte
+slot is wider than these values' variable-width form). Every run returned the same checksum per lane.
 
 **TS: numbers in place of values** ([packed-leaf.md](packed-leaf.md) §11, the TS paragraph after
 Track A5). The TS core's lanes read a fixed-width decimal or integer slot as a JS number, keep a
