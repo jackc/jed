@@ -88,8 +88,12 @@ and **stable-sorted** by a two-part key, ascending:
    plus a folded `IN` list's values and a quantified comparison's known elements.
 
 Ties keep source order, and an already-ordered chain is left exactly as written; a reordered chain is
-rebuilt left-deep. The key reads the resolved tree only (a parameter's value only through the
-custom-plan frame, as the estimator does), so the order is deterministic and identical on every core.
+rebuilt left-deep. The key reads the resolved tree only, after constant folding (§3.7), and a
+parameter's value only through the custom-plan frame, as the estimator does. A subtree that folded
+is one constant leaf and counts no node (`d <> COALESCE(0, 1)` is `d <> 0`, one node); one whose
+fold failed (`1 / 0`) keeps its nodes (`expr/conjunct_order_folding.test`,
+`expr/conjunct_order_folding_explain.test`). The order is therefore deterministic and identical on
+every core.
 Because the tree is the resolved one, a positive `x BETWEEN lo AND hi` is already `x >= lo AND x <= hi`
 ([grammar.md](grammar.md) §21): its two comparisons are two conjuncts, each keyed on its own, while
 `NOT BETWEEN` (a `NOT` over that AND) is one (pinned by `expr/between_conjunct_order.test`).

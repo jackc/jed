@@ -283,8 +283,11 @@ them:
   quantified subquery's result, once the expression has finished using it.
 - **CTE buffers** of a `WITH` (top-level, nested, or data-modifying) once its body
   has run — essential for a nested `WITH` re-run per outer row. A recursive CTE
-  releases each working table when the next iteration replaces it, and the copy
-  of the earlier buffers at the end. `EXPLAIN ANALYZE` releases the analyzed
+  keeps a working table charged while the term that scans it runs and that term's
+  rows are deduplicated (below), and releases it when the next iteration begins and
+  the new working table replaces it; so a working table and the term rows produced
+  from it are charged together (`resource/query_memory_recursive_union.test`). The
+  copy of the earlier buffers is released at the end. `EXPLAIN ANALYZE` releases the analyzed
   statement's result after counting it.
 - **Recursive `UNION` dedup drops.** A `UNION` (distinct) recursive CTE takes the
   anchor's rows, and then each iteration's term rows, one at a time in the order
@@ -375,7 +378,10 @@ contract, because it decides what a statement reserves:
   when the subquery yields one column, the left operand is not a row, and the resolved
   types of the left operand and of that column are both scalars that are either the
   same type or both in the integer and decimal family without both being `decimal`
-  (`int4` against `int8`, `int8` against `decimal`). It depends on those two types
+  (`int4` against `int8`, `int8` against `decimal`). The same type means the same base
+  scalar type: a `text` side's collation and a `decimal` side's precision and scale do
+  not count, while an integer's width does (`int4` against `int8` qualifies as the
+  integer-family case, not as the same type). It depends on those two types
   alone, not on whether the left operand is a key column, whether an index exists, or
   whether any plan reads the list as points. A `NULL`-typed side, an array, composite
   or range type, and a row comparison never qualify. Such a statement keeps the row
@@ -469,7 +475,10 @@ a row buffer:
   in-memory run stays charged while the sorted output is emitted.
 - **Collated survivor buffer** (a collated `ORDER BY`, which sorts in memory):
   each survivor reserves its `row_bytes` as it is collected. A collated top-k
-  selection then releases the whole buffer and re-reserves the rows it keeps.
+  selection then releases the whole buffer, runs the heap selection holding only
+  its collation decorations (§6.8; the heap's rows reserve nothing there, which is
+  the "if any" of §6.8's top-k row), and re-reserves the rows it keeps once the
+  selection finishes.
 - **Top-k heap.** A survivor the heap retains reserves its `row_bytes`; the row it
   evicts (if any) is released after the newcomer is reserved. A survivor the heap
   rejects, and every survivor under `LIMIT 0`, reserves nothing.
