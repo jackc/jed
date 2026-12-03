@@ -2316,6 +2316,27 @@ test("bpchar entry corruption is rejected", () => {
   rows(loadEngine(fixture("bpchar_table.jed"), GOLDEN_ENV), "SELECT b FROM t");
 });
 
+// A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial index
+// of any other non-btree kind stays XX001: gist_followon_table.jed's partial t_span_live with its index
+// kind patched from GiST (2) to GIN (1) fails the load. The unpatched fixture loads and serves the
+// partial read.
+test("gist follow-on entry corruption is rejected", () => {
+  // name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+  const pattern = [...ascii("t_span_live"), 0x00, 0x01, 0x00, 0x02, 0x02, 0x02];
+  const image = fixture("gist_followon_table.jed");
+  const at = findBytes(image, Uint8Array.from(pattern));
+  image[at + pattern.length - 1] = 0x01;
+  refreshPageCrc(image, at);
+  assert.throws(
+    () => loadEngine(image, GOLDEN_ENV),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+  );
+  const db = loadEngine(fixture("gist_followon_table.jed"), GOLDEN_ENV);
+  assert.deepEqual(rows(db, "SELECT id FROM t WHERE live AND span && int4range(2,6) ORDER BY id"), [
+    [{ kind: "int", int: 1n }],
+  ]);
+});
+
 // array_typmod_table.jed with the bytes at `pattern` (a unique run inside a catalog entry) replaced by
 // `replacement` and the page checksum refreshed.
 function patchedArrayTypmodImage(pattern: number[], replacement: number[]): Uint8Array {

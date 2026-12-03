@@ -2433,6 +2433,38 @@ func TestBpcharEntryCorruptionIsRejected(t *testing.T) {
 	}
 }
 
+// A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial index
+// of any other non-btree kind stays XX001: gist_followon_table.jed's partial t_span_live with its index
+// kind patched from GiST (2) to GIN (1) fails the load. The unpatched fixture loads and serves the
+// partial read.
+func TestGistFollowonEntryCorruptionIsRejected(t *testing.T) {
+	// name t_span_live, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+	pattern := []byte("t_span_live\x00\x01\x00\x02\x02\x02")
+	image := fixture(t, "gist_followon_table.jed")
+	at := bytes.Index(image, pattern)
+	if at < 0 {
+		t.Fatal("locate the index entry")
+	}
+	image[at+len(pattern)-1] = 0x01
+	refreshGoldenPageCRC(image, at)
+	_, err := loadEngine(image, goldenEnv())
+	var ee *EngineError
+	if err == nil || !asEngineError(err, &ee) || ee.Code() != "XX001" {
+		t.Fatalf("a partial GIN index: want XX001, got %v", err)
+	}
+	intact, err := loadEngine(fixture(t, "gist_followon_table.jed"), goldenEnv())
+	if err != nil {
+		t.Fatalf("the unpatched fixture must load: %v", err)
+	}
+	out, err := queryOutcome(intact, "SELECT id FROM t WHERE live AND span && int4range(2,6) ORDER BY id", nil)
+	if err != nil {
+		t.Fatalf("the unpatched fixture must read: %v", err)
+	}
+	if len(out.Rows) != 1 || len(out.Rows[0]) != 1 || out.Rows[0][0].String() != "1" {
+		t.Fatalf("the partial read: got %v", out.Rows)
+	}
+}
+
 // patchedArrayTypmodImage is array_typmod_table.jed with the bytes at pattern (a unique run inside a
 // catalog entry) replaced by replacement and the page checksum refreshed.
 func patchedArrayTypmodImage(t *testing.T, pattern, replacement []byte) []byte {

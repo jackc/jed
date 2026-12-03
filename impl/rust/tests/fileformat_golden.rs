@@ -3248,6 +3248,38 @@ fn bpchar_entry_corruption_is_rejected() {
     assert!(db.query_outcome("SELECT b FROM t", &[]).is_ok());
 }
 
+/// A partial GiST index that no exclusion names is legal from v65 (gist.md §5.1), but a partial
+/// index of any other non-btree kind stays `XX001`: `gist_followon_table.jed`'s partial `t_span_live`
+/// with its index kind patched from GiST (2) to GIN (1) fails the load. The unpatched fixture loads
+/// and serves the partial read.
+#[test]
+fn gist_followon_entry_corruption_is_rejected() {
+    // name `t_span_live`, one key (column 2), flags bit1 has_predicate, kind 2 (GiST).
+    let pattern = b"t_span_live\x00\x01\x00\x02\x02\x02";
+    let replacement = b"t_span_live\x00\x01\x00\x02\x02\x01";
+    let mut image = fixture("gist_followon_table.jed");
+    let at = image
+        .windows(pattern.len())
+        .position(|bytes| bytes == pattern)
+        .expect("locate the index entry");
+    image[at..at + pattern.len()].copy_from_slice(replacement);
+    let page_start = at / GOLDEN_PAGE_SIZE as usize * GOLDEN_PAGE_SIZE as usize;
+    refresh_test_page_crc(&mut image, page_start);
+    match Database::from_image(&image, golden_env()) {
+        Ok(_) => panic!("a partial GIN index must be rejected"),
+        Err(error) => assert_eq!(error.code(), "XX001", "{}", error.message),
+    }
+    let mut db = Database::from_image(&fixture("gist_followon_table.jed"), golden_env())
+        .unwrap()
+        .session(SessionOptions::default());
+    let rows = query_rows(
+        &mut db,
+        "SELECT id FROM t WHERE live AND span && int4range(2,6) ORDER BY id",
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(format!("{:?}", rows[0][0]), format!("{:?}", Value::Int(1)));
+}
+
 /// `array_typmod_table.jed` with the bytes at `pattern` (a unique run inside a catalog entry)
 /// replaced by `replacement` and the page checksum refreshed.
 fn patched_array_typmod_image(pattern: &[u8], replacement: &[u8]) -> Vec<u8> {
