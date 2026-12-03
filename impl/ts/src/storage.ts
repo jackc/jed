@@ -208,6 +208,15 @@ export class TableStore {
     return store;
   }
 
+  // emptied returns an empty store with this store's shape and paging whose synthetic rowid counter
+  // restarts at 0 — a materialized view's table half emptied for a refresh (materialized-views.md
+  // §3.1), PostgreSQL's new heap.
+  emptied(): TableStore {
+    const store = this.truncated();
+    store.nextRowid = 0n;
+    return store;
+  }
+
   // leafKeyLen is the one length of every key of this store's tree, or 0 when keys vary (format.md
   // "Leaf node", fixed_key).
   leafKeyLen(): number {

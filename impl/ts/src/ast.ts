@@ -1705,6 +1705,20 @@ export type CreateView = {
   temporary: boolean;
   // The `WITH ( name [= value], … )` view options after the column list (views.md §16), unvalidated.
   options: ViewOption[];
+  // `CREATE MATERIALIZED VIEW` (spec/design/materialized-views.md §2).
+  materialized: boolean;
+  // A materialized view's trailing `WITH [NO] DATA` (true for `WITH DATA` or none).
+  withData: boolean;
+};
+
+// RefreshMatView is `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+// (spec/design/materialized-views.md §3.2).
+export type RefreshMatView = {
+  kind: "refreshMatView";
+  name: string;
+  db?: string;
+  concurrently: boolean;
+  withData: boolean;
 };
 
 // ViewOption is one `name [= value]` entry of a view option list (views.md §16). The name is folded
@@ -1732,6 +1746,8 @@ export type AlterView = {
     | { kind: "renameTo"; newName: string }
     | { kind: "renameColumn"; oldName: string; newName: string }
     | { kind: "edits"; edits: ViewEdit[] };
+  // `ALTER MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+  materialized: boolean;
 };
 
 // DropView is `DROP VIEW [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (spec/design/views.md §1).
@@ -1742,6 +1758,8 @@ export type DropView = {
   names: { db: string | undefined; name: string }[];
   ifExists: boolean;
   cascade: boolean;
+  // `DROP MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+  materialized: boolean;
 };
 
 // Statement is a parsed top-level statement. A lone SELECT stays `Select`; `SetOp` appears only
@@ -1767,6 +1785,7 @@ export type Statement =
   | CreateView
   | DropView
   | AlterView
+  | RefreshMatView
   | Insert
   | Select
   | SetOp

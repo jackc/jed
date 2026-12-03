@@ -51,6 +51,7 @@ import type {
   CreateType,
   AlterView,
   CreateView,
+  RefreshMatView,
   ConflictColumn,
   ConflictTarget,
   ColumnDef,
@@ -424,6 +425,13 @@ import {
 } from "./errors.ts";
 import {
   DROP_CASCADE,
+  DROP_INDEX_INSTEAD,
+  DROP_MATVIEW_INSTEAD,
+  DROP_SEQUENCE_INSTEAD,
+  DROP_TABLE_INSTEAD,
+  DROP_VIEW_INSTEAD,
+  MATVIEW_CONCURRENT_INDEX,
+  MATVIEW_NOT_POPULATED,
   FUNCTION_AMBIGUOUS,
   FUNCTION_NO_MATCH,
   NO_ORDERING_OPERATOR,
@@ -462,6 +470,8 @@ import {
   textNamesIdentifier,
 } from "./parser.ts";
 import { charCount, lex } from "./lexer.ts";
+import type { Token } from "./token.ts";
+import { matviewNotSupported, notAMatview, qualifiesForConcurrentRefresh } from "./matviews.ts";
 import {
   type TraceItem,
   type ViewAlterChange,
@@ -1513,6 +1523,14 @@ function fkQualifierInScope(q: string | null, childTemp: boolean): boolean {
   return q === (childTemp ? "temp" : "main");
 }
 
+// rejectMatviewParent: a materialized view's table half is not a FOREIGN KEY parent
+// (materialized-views.md §6, 42809).
+function rejectMatviewParent(snap: Snapshot, name: string): void {
+  if (snap.matview(name) !== undefined) {
+    throw engineError("wrong_object_type", `referenced relation "${name}" is not a table`);
+  }
+}
+
 function fkParentMissing(snap: Snapshot, name: string): EngineError {
   if (snap.view(name) !== undefined) {
     return engineError("wrong_object_type", `referenced relation "${name}" is not a table`);
@@ -2538,6 +2556,10 @@ export class Engine {
   viewTrace: ViewTrace | null = null;
   // How many view references are being expanded inside one another right now (views.md §4.1).
   private viewDepth = 0;
+  // matviewFill is set while a materialized view's fill runs its internal INSERT (or its rename runs
+  // the table half's ALTER TABLE) — materialized-views.md §3.1: the one writer a materialized view's
+  // table half admits.
+  private matviewFill = false;
   // The nesting depth, within the statement, at which the text being planned starts: 0 for the
   // statement, else the depth of the view body being expanded (views.md §4.1).
   private viewBase = 0;
@@ -3251,7 +3273,10 @@ export class Engine {
       const temp = this.tempSnap().table(name);
       if (temp !== undefined) return [temp, true];
       const main = this.readSnap().table(name);
-      if (main !== undefined) return [main, false];
+      if (main !== undefined) {
+        rejectMatviewParent(this.readSnap(), name);
+        return [main, false];
+      }
       throw fkParentMissing(this.readSnap(), name);
     }
     if (q === "temp") {
@@ -3261,7 +3286,10 @@ export class Engine {
     }
     if (q === "main") {
       const main = this.readSnap().table(name);
-      if (main !== undefined) return [main, false];
+      if (main !== undefined) {
+        rejectMatviewParent(this.readSnap(), name);
+        return [main, false];
+      }
       throw fkParentMissing(this.readSnap(), name);
     }
     if (this.attachReadSnap(q) === undefined) {
@@ -4652,6 +4680,31 @@ export class Engine {
     // before execution resolves/evaluates them, so a revoked function cannot be invoked through them
     // (session.md §5.3).
     this.collectCatalogExprPrivs(stmt, req);
+    // REFRESH runs the stored body: EXECUTE on the functions it calls, and on those of the views it
+    // reads (materialized-views.md §8). Its relations are read with the creator's authority and are
+    // not checked.
+    if (stmt.kind === "refreshMatView" && (stmt.db === undefined || stmt.db === "main")) {
+      const body = this.matview(stmt.name)?.body ?? null;
+      if (body !== null) {
+        const inner: PrivReq = {
+          tables: [],
+          relations: [],
+          functions: [],
+          isDdl: false,
+          isTempDdl: false,
+        };
+        collectQueryPrivs(body, inner, new Set());
+        const through: PrivReq = {
+          tables: [],
+          relations: inner.relations,
+          functions: [],
+          isDdl: false,
+          isTempDdl: false,
+        };
+        this.collectViewFunctionPrivs(through);
+        req.functions.push(...inner.functions, ...through.functions);
+      }
+    }
     // REINDEX INDEX reads its owning table's rows: SELECT on that table (indexes.md §10).
     if (stmt.kind === "reindex" && stmt.reindexKind === "index" && stmt.name !== undefined) {
       let owner: [string, IndexDef] | null;
@@ -4919,6 +4972,7 @@ export class Engine {
     }
     this.checkLifetimeAdmission();
     this.checkPrivileges(stmt);
+    this.checkMatviewsPopulated(stmt);
   }
 
   // failOpenBlock puts an open, failable transaction block into the aborted state (tx.failed). A no-op
@@ -4963,6 +5017,9 @@ export class Engine {
     // physical access-mode gate (25006) is checked earlier in executeStmtParams, so it wins when both
     // apply.
     this.checkPrivileges(stmt);
+    // A statement that reads an unpopulated materialized view is 55000 before it runs
+    // (materialized-views.md §4).
+    this.checkMatviewsPopulated(stmt);
     const out = yield* this.dispatchStmtBodySteps(stmt, params, insertHolder, allowInsertFill);
     // Keep each GiST index's resident R-tree current: after a statement that mutated the main image,
     // rebuild it from the (now-updated) leaf store so the next read descends a fresh tree (gist.md
@@ -5074,13 +5131,17 @@ export class Engine {
         return this.executeDropSequence(stmt);
       case "createView":
         rejectParamsForDDL(params);
+        if (stmt.materialized) return yield* this.executeCreateMatviewSteps(stmt);
         return this.executeCreateView(stmt);
+      case "refreshMatView":
+        rejectParamsForDDL(params);
+        return yield* this.executeRefreshMatviewSteps(stmt);
       case "dropView":
         rejectParamsForDDL(params);
         return this.executeDropView(stmt);
       case "alterView":
         rejectParamsForDDL(params);
-        return this.executeAlterView(stmt);
+        return yield* this.executeAlterViewSteps(stmt);
       case "insert":
         return yield* this.executeInsertCachedSteps(
           stmt,
@@ -5667,7 +5728,11 @@ export class Engine {
       return count > MAX_ESTIMATE ? MAX_ESTIMATE : count;
     }
     if (srf.kind === "jed_sequences") return saturatingEstimateAdd(0n, BigInt(snap.sequences.size));
-    if (srf.kind === "jed_views") return saturatingEstimateAdd(0n, BigInt(snap.views.size));
+    if (srf.kind === "jed_views" || srf.kind === "jed_matviews") {
+      const materialized = srf.kind === "jed_matviews";
+      const count = snap.viewsSorted().filter((v) => v.materialized === materialized).length;
+      return saturatingEstimateAdd(0n, BigInt(count));
+    }
     if (srf.kind === "jed_types") return saturatingEstimateAdd(0n, BigInt(snap.types.size));
     if (srf.kind === "jed_type_fields") {
       let fields = 0n;
@@ -5681,13 +5746,15 @@ export class Engine {
       srf.kind === "jed_columns" &&
       (srf.introspectScope === "main" || srf.introspectScope === "temp")
     ) {
-      for (const view of snap.viewsSorted())
-        rows = saturatingEstimateAdd(rows, BigInt(view.columns.length));
+      for (const view of snap.viewsSorted()) {
+        if (!view.materialized) rows = saturatingEstimateAdd(rows, BigInt(view.columns.length));
+      }
     }
     for (const table of snap.tablesSorted()) {
       switch (srf.kind) {
         case "jed_tables":
-          rows = saturatingEstimateAdd(rows, 1n);
+          // A materialized view's table half is not a jed_tables row (introspection.md §5.5).
+          if (snap.matview(table.name) === undefined) rows = saturatingEstimateAdd(rows, 1n);
           break;
         case "jed_columns":
           rows = saturatingEstimateAdd(rows, BigInt(table.columns.length));
@@ -6709,6 +6776,13 @@ export class Engine {
       }
       run = ex.inner;
       ex = { ...ex, inner: ctasQueryStatement(ex.inner.asQuery.query) };
+    } else if (ex.inner.kind === "createView" && ex.inner.materialized) {
+      // `EXPLAIN CREATE MATERIALIZED VIEW` (materialized-views.md §7) renders its body's plan after
+      // the checks before anything is created; only ANALYZE creates it.
+      const prepared = this.matviewPrepare(ex.inner);
+      if (prepared === null) return this.explainOutcome([], ex, ex.inner);
+      run = ex.inner;
+      ex = { ...ex, inner: ctasQueryStatement(prepared.body) };
     }
     // Bound values make EXPLAIN show the custom plan (estimator.md §6.1): a probe pass types each $N,
     // then every planning pass below — and an ANALYZE's execution — sees the values. A $N still
@@ -9758,6 +9832,10 @@ export class Engine {
       let scope: Scope;
       if (this.isTempTable(name)) {
         scope = "temp";
+      } else if (this.readSnap().matview(name) !== undefined) {
+        throw engineError("wrong_object_type", `"${name}" is not a table`).hinted(
+          DROP_MATVIEW_INSTEAD,
+        );
       } else if (this.readSnap().table(name)) {
         scope = "persistent";
       } else {
@@ -9868,6 +9946,40 @@ export class Engine {
           if (snap === undefined)
             throw engineError("undefined_table", `database "${at.db}" is not attached`);
       }
+    // A materialized view (materialized-views.md §6, §9): its renames are ALTER MATERIALIZED VIEW's,
+    // which rename the table half through this function with matviewFill set; every other action is
+    // the wrong object kind.
+    const alterTempScope = at.db === undefined ? this.isTempTable(at.name) : at.db === "temp";
+    if (
+      !this.matviewFill &&
+      !alterTempScope &&
+      (at.db === undefined || at.db === "main") &&
+      snap.matview(at.name) !== undefined
+    ) {
+      let action: AlterView["action"];
+      if (at.action.kind === "renameTable") {
+        action = { kind: "renameTo", newName: at.action.newName };
+      } else if (at.action.kind === "renameColumn") {
+        action = {
+          kind: "renameColumn",
+          oldName: at.action.oldName,
+          newName: at.action.newName,
+        };
+      } else {
+        throw engineError(
+          "wrong_object_type",
+          `ALTER action cannot be performed on relation "${at.name}"`,
+        ).withDetail("This operation is not supported for materialized views.");
+      }
+      return yield* this.executeAlterViewSteps({
+        kind: "alterView",
+        name: at.name,
+        db: at.db,
+        ifExists: at.ifExists,
+        action,
+        materialized: true,
+      });
+    }
     const original = snap.table(at.name);
     if (original === undefined) {
       // A view: its renames are the view renames (views.md §7.1); every other action is the wrong
@@ -9875,21 +9987,23 @@ export class Engine {
       const tempView = (at.db === undefined || at.db === "temp") && this.isTempView(at.name);
       if (snap.view(at.name) !== undefined || tempView) {
         if (at.action.kind === "renameTable") {
-          return this.executeAlterView({
+          return yield* this.executeAlterViewSteps({
             kind: "alterView",
             name: at.name,
             db: at.db,
             ifExists: at.ifExists,
             action: { kind: "renameTo", newName: at.action.newName },
+            materialized: false,
           });
         }
         if (at.action.kind === "renameColumn") {
-          return this.executeAlterView({
+          return yield* this.executeAlterViewSteps({
             kind: "alterView",
             name: at.name,
             db: at.db,
             ifExists: at.ifExists,
             action: at.action,
+            materialized: false,
           });
         }
         // `ALTER COLUMN … SET / DROP DEFAULT` on a view is the view's own column default (views.md
@@ -9911,12 +10025,13 @@ export class Engine {
             }
           }
           if (edits.length > 0) {
-            return this.executeAlterView({
+            return yield* this.executeAlterViewSteps({
               kind: "alterView",
               name: at.name,
               db: at.db,
               ifExists: at.ifExists,
               action: { kind: "edits", edits },
+              materialized: false,
             });
           }
         }
@@ -21200,8 +21315,11 @@ export class Engine {
       throw viewNotSupported(`a view cannot read the attached relation "${tref.db}.${tref.name}"`);
     }
     if (temp) trace.readsTemp = true;
+    // A materialized view's table half is a view dependency, with no columns
+    // (materialized-views.md §5).
+    const kind: ViewDepKind = !temp && this.matview(table.name) !== undefined ? "view" : "table";
     const pos = tref.pos ?? { name: -1, alias: null, list: null, depth: 0 };
-    trace.items.set(pos.name, { kind: "table", name: table.name, pos });
+    trace.items.set(pos.name, { kind, name: table.name, pos });
   }
 
   // viewSiteBase returns the depth a view body referenced at site starts from, within the statement
@@ -21393,11 +21511,17 @@ export class Engine {
   private dmlTargetView(db: string | undefined, name: string): ViewDef | undefined {
     this.rejectAttachedView(db, name);
     if (db === undefined) {
-      if (this.lkpTable(name) !== undefined) return undefined;
+      if (this.lkpTable(name) !== undefined) {
+        if (!this.isTempTable(name)) this.rejectMatviewWrite(name);
+        return undefined;
+      }
       return this.visibleView(name);
     }
     if (db === "main") {
-      if (this.readSnap().table(name) !== undefined) return undefined;
+      if (this.readSnap().table(name) !== undefined) {
+        this.rejectMatviewWrite(name);
+        return undefined;
+      }
       return this.readSnap().view(name);
     }
     if (db === "temp") {
@@ -21448,6 +21572,8 @@ export class Engine {
     if (this.lkpTable(tref.name) === undefined && this.visibleView(tref.name) === undefined) {
       return null;
     }
+    // A materialized view is not an updatable base (materialized-views.md §6).
+    if (this.matview(tref.name) !== undefined) return null;
     if (checkCols) {
       const label = tref.alias ?? tref.name;
       const plain =
@@ -21923,7 +22049,12 @@ export class Engine {
       this.session.tx!.tempDirty = true;
       this.session.tx!.tempWorking.removeView(name);
     } else {
-      this.working().removeView(name);
+      // A materialized view goes with its table half: rows, indexes, and statistics
+      // (materialized-views.md §9).
+      const materialized = this.readSnap().matview(name) !== undefined;
+      const w = this.working();
+      w.removeView(name);
+      if (materialized) w.removeTable(name);
     }
   }
 
@@ -21941,7 +22072,7 @@ export class Engine {
       const [view, dep] = users[0]!;
       throw engineError(
         "dependent_objects_still_exist",
-        `cannot drop ${describe(dep)} because view ${view} depends on it`,
+        `cannot drop ${describe(dep)} because ${this.viewKindWord(view)} ${view} depends on it`,
       ).hinted(DROP_CASCADE);
     }
     return this.viewDropClosureAny(users.map(([v]) => v));
@@ -21985,13 +22116,9 @@ export class Engine {
     // 4. Plan the body in the isolated view scope. A $N is 42P02 where the resolver meets it; one
     //    consumed by a special-cased form (a parameter CAST) is caught on the tokens right after
     //    planning.
-    const tokens = lex(cv.body);
-    let { body, depth } = parseViewDefinitionAt(cv.body, cv.bodyLocs);
-    const first = this.traceViewBody(body);
-    const param = tokens.find((t) => t.kind === "param");
-    if (param !== undefined) {
-      throw engineError("undefined_parameter", `there is no parameter $${param.paramIndex}`);
-    }
+    const planned = this.planNewViewBody(cv);
+    const { tokens } = planned;
+    const first = { plan: planned.plan, trace: planned.trace };
     // The WITH ( … ) options (§16.2, 22023), merged with a trailing check option.
     const options = parseViewOptions(cv.options);
     if (options.checkOption !== undefined && cv.checkOption !== null) {
@@ -21999,7 +22126,7 @@ export class Engine {
     }
     const checkOption = options.checkOption ?? cv.checkOption;
     // A check option needs the view's own body to be updatable for INSERT / UPDATE (§15.6).
-    if (checkOption !== null && this.updatableShape(body, true) === null) {
+    if (checkOption !== null && this.updatableShape(planned.body, true) === null) {
       throw viewNotSupported(
         "WITH CHECK OPTION is supported only on automatically updatable views",
       );
@@ -22013,34 +22140,14 @@ export class Engine {
     // TABLE … AS column (composite.md §1).
     for (let i = 0; i < columns.length; i++) rejectPseudoType(columns[i]!, bodyTypes[i]!);
     // 6. Freeze every expanded `*` and verify the expanded text plans to the same output.
-    let definition = cv.body;
-    let trace = first.trace;
-    if (trace.stars.size > 0) {
-      const cannot = (): EngineError =>
-        viewNotSupported("a view's * expansion cannot be written by name");
-      const frozen = freezeStars(tokens, trace);
-      let refrozen: { body: QueryExpr; depth: number };
-      let second: { plan: QueryPlan; trace: ViewTrace };
-      try {
-        refrozen = parseViewDefinition(frozen);
-        second = this.traceViewBody(refrozen.body);
-      } catch {
-        throw cannot();
-      }
-      if (
-        !astDeepEqual(second.plan.columnNames, bodyNames) ||
-        !astDeepEqual(second.plan.columnTypes, bodyTypes)
-      ) {
-        throw cannot();
-      }
-      definition = frozen;
-      ({ body, depth } = refrozen);
-      trace = second.trace;
-    } else if (cv.bodyLocs.length > 0) {
-      // The stored body carries no positions: they point into this statement, not into the view's
-      // later uses (spec/design/error-fields.md §10.1).
-      body = parseViewDefinition(cv.body).body;
-    }
+    const { definition, body, depth, trace } = this.freezeNewViewBody(
+      cv,
+      tokens,
+      planned.body,
+      planned.depth,
+      first.trace,
+      first.plan,
+    );
     const deps = this.traceDependencies(trace, bodyTypes);
     // A body that reads a temporary relation makes the view temporary, as in PostgreSQL (§10).
     if (trace.readsTemp) temporary = true;
@@ -22054,7 +22161,7 @@ export class Engine {
         throw engineError("duplicate_table", `relation "${cv.name}" already exists`);
       }
       replaced = this.visibleView(cv.name);
-      if (replaced === undefined) throw notAView(cv.name);
+      if (replaced === undefined || replaced.materialized) throw notAView(cv.name);
       // A temporary view stays temporary under OR REPLACE; a persistent view cannot be replaced by a
       // temporary one (preclude-overlaps, §10).
       if (this.isTempView(cv.name)) {
@@ -22096,11 +22203,72 @@ export class Engine {
       defaults,
       securityBarrier: options.securityBarrier ?? false,
       securityInvoker: options.securityInvoker ?? false,
+      materialized: false,
+      populated: false,
     };
     this.putViewScoped(def, temporary);
     // 11. The views that read a replaced view are re-validated against the replacement (§8).
     if (replaced !== undefined) this.revalidateAfterReplace(replaced);
     return done;
+  }
+
+  // planNewViewBody is step 4 of CREATE VIEW (views.md §1.1), shared with CREATE MATERIALIZED VIEW
+  // (materialized-views.md §2 step 3): lex and parse the captured body, then plan it in the isolated
+  // view scope with a dependency trace. A $N is 42P02 where the resolver meets it; one consumed by a
+  // special-cased form (a parameter CAST) is caught on the tokens right after.
+  private planNewViewBody(cv: CreateView): {
+    tokens: Token[];
+    body: QueryExpr;
+    depth: number;
+    plan: QueryPlan;
+    trace: ViewTrace;
+  } {
+    const tokens = lex(cv.body);
+    const { body, depth } = parseViewDefinitionAt(cv.body, cv.bodyLocs);
+    const { plan, trace } = this.traceViewBody(body);
+    const param = tokens.find((t) => t.kind === "param");
+    if (param !== undefined) {
+      throw engineError("undefined_parameter", `there is no parameter $${param.paramIndex}`);
+    }
+    return { tokens, body, depth, plan, trace };
+  }
+
+  // freezeNewViewBody is step 6 of CREATE VIEW (views.md §5), shared with CREATE MATERIALIZED VIEW:
+  // freeze every expanded `*` and verify the frozen text plans to the same output names and types.
+  // It returns the stored definition, its parsed body (without statement positions), its depth, and
+  // the trace to take the dependencies from.
+  private freezeNewViewBody(
+    cv: CreateView,
+    tokens: Token[],
+    body: QueryExpr,
+    depth: number,
+    trace: ViewTrace,
+    plan: QueryPlan,
+  ): { definition: string; body: QueryExpr; depth: number; trace: ViewTrace } {
+    if (trace.stars.size === 0) {
+      // The stored body carries no positions: they point into this statement, not into the view's
+      // later uses (spec/design/error-fields.md §10.1).
+      const stored = cv.bodyLocs.length > 0 ? parseViewDefinition(cv.body).body : body;
+      return { definition: cv.body, body: stored, depth, trace };
+    }
+    const cannot = (): EngineError =>
+      viewNotSupported("a view's * expansion cannot be written by name");
+    const frozen = freezeStars(tokens, trace);
+    let refrozen: { body: QueryExpr; depth: number };
+    let second: { plan: QueryPlan; trace: ViewTrace };
+    try {
+      refrozen = parseViewDefinition(frozen);
+      second = this.traceViewBody(refrozen.body);
+    } catch {
+      throw cannot();
+    }
+    if (
+      !astDeepEqual(second.plan.columnNames, plan.columnNames) ||
+      !astDeepEqual(second.plan.columnTypes, plan.columnTypes)
+    ) {
+      throw cannot();
+    }
+    return { definition: frozen, body: refrozen.body, depth: refrozen.depth, trace: second.trace };
   }
 
   // checkViewOwnerPrivileges is the owner check of a view (views.md §9): the session needs SELECT on
@@ -22265,6 +22433,7 @@ export class Engine {
     for (const t of output) outputCompositeNames(t, types);
     for (const name of types) add("type", name);
     for (const [table, ordinals] of trace.columns) {
+      if (this.matview(table) !== undefined) continue;
       const t = this.lkpTable(table);
       if (t === undefined) continue;
       for (const ordinal of ordinals) {
@@ -22305,6 +22474,19 @@ export class Engine {
       // Deduplicate only after the qualifier is validated, so a repeated name cannot skip a bad
       // `temp.`/attachment qualifier.
       if (targets.includes(name)) continue;
+      const matview = this.matview(name) !== undefined;
+      if (dv.materialized) {
+        if (matview) {
+          targets.push(name);
+          continue;
+        }
+        if (isCatalogRelName(name) || this.relationExists(name)) {
+          throw notAMatview(name, this.dropHintFor(name));
+        }
+        if (dv.ifExists) continue;
+        throw engineError("undefined_table", `materialized view "${name}" does not exist`);
+      }
+      if (matview) throw notAView(name).hinted(DROP_MATVIEW_INSTEAD);
       if (this.isView(name)) {
         targets.push(name);
         continue;
@@ -22323,12 +22505,347 @@ export class Engine {
       if (dep === undefined) continue;
       throw engineError(
         "dependent_objects_still_exist",
-        `cannot drop view ${dep.name} because view ${dependent.name} depends on it`,
+        `cannot drop ${this.viewKindWord(dep.name)} ${dep.name} because ${this.viewKindWord(dependent.name)} ${dependent.name} depends on it`,
       ).hinted(DROP_CASCADE);
     }
     // Phase 3: remove.
     for (const name of targets) this.removeViewScoped(name);
     return { kind: "statement", cost: 0n, rowsAffected: null };
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Materialized views (spec/design/materialized-views.md; the pure helpers are matviews.ts). A
+  // materialized view is a view entry flagged materialized (its definition and dependencies) plus a
+  // same-named table (its rows): reading it reads the table, and a fill empties the table and runs
+  // `INSERT INTO main.mv <body>`, so its rows, cost, and errors are that INSERT's. DROP and ALTER …
+  // RENAME are the view statements', which carry both halves.
+  // ---------------------------------------------------------------------------------------------
+
+  // matview is the materialized view `name` of the main database, if any (materialized-views.md §5).
+  // A bare name that is a session temp table names that table, never a materialized view.
+  private matview(name: string): ViewDef | undefined {
+    if (this.isTempTable(name)) return undefined;
+    return this.readSnap().matview(name);
+  }
+
+  // viewKindWord is the word a dependent view's kind takes in a message (view / materialized view).
+  private viewKindWord(name: string): string {
+    return this.matview(name) !== undefined ? "materialized view" : "view";
+  }
+
+  // rejectMatviewWrite: a write to a materialized view's table half is 42809 (§6), except the fill's
+  // own INSERT.
+  private rejectMatviewWrite(name: string): void {
+    if (!this.matviewFill && this.readSnap().matview(name) !== undefined) {
+      throw engineError("wrong_object_type", `cannot change materialized view "${name}"`);
+    }
+  }
+
+  // matviewPrepare runs the checks of a CREATE MATERIALIZED VIEW before anything is created (§2 steps
+  // 2–4), shared with EXPLAIN CREATE MATERIALIZED VIEW (§7): the qualifier, the jed_ reservation, the
+  // body planned in the isolated view scope with PostgreSQL's 0A000 checks, and the name. null when IF
+  // NOT EXISTS skips a taken name.
+  private matviewPrepare(cv: CreateView): {
+    tokens: Token[];
+    body: QueryExpr;
+    depth: number;
+    plan: QueryPlan;
+    trace: ViewTrace;
+  } | null {
+    if (cv.db !== undefined && cv.db !== "main") {
+      if (cv.db === "temp") throw matviewNotSupported("materialized views cannot be temporary");
+      if (this.attachReadSnap(cv.db) === undefined) {
+        throw engineError("undefined_table", `database "${cv.db}" is not attached`);
+      }
+      throw matviewNotSupported("materialized views in an attached database are not supported");
+    }
+    checkReservedName("materialized view", cv.name);
+    const planned = this.planNewViewBody(cv);
+    if (planned.body.kind === "withExpr" && withIsDataModifying(planned.body)) {
+      throw matviewNotSupported(
+        "materialized views must not use data-modifying statements in WITH",
+      );
+    }
+    if (planned.trace.readsTemp) {
+      throw matviewNotSupported("materialized views must not use temporary tables or views");
+    }
+    if (this.relationExists(cv.name)) {
+      if (cv.ifNotExists) return null;
+      throw engineError("duplicate_table", `relation "${cv.name}" already exists`);
+    }
+    return planned;
+  }
+
+  // executeCreateMatview runs CREATE MATERIALIZED VIEW (materialized-views.md §2).
+  private *executeCreateMatviewSteps(cv: CreateView): Steps<Outcome> {
+    const done: Outcome = { kind: "statement", cost: 0n, rowsAffected: null };
+    const prep = this.matviewPrepare(cv);
+    if (prep === null) return done;
+    // 5. The columns, CREATE TABLE … AS's (create-table-as.md §2/§3), then at least one.
+    const ct: CreateTable = {
+      kind: "createTable",
+      name: cv.name,
+      temp: false,
+      ifNotExists: false,
+      columns: [],
+      tablePks: [],
+      checks: [],
+      uniques: [],
+      fks: [],
+      excludes: [],
+      asQuery: null,
+    };
+    const cta: CreateTableAs = {
+      columnNames: cv.columns,
+      query: prep.body,
+      withData: cv.withData,
+    };
+    const columns = ctasColumns(ct, cta, prep.plan, false, this.readSnap().defaultCollation);
+    if (columns.length === 0) {
+      throw matviewNotSupported("a materialized view must have at least one column");
+    }
+    // 6. Freeze every `*`.
+    const frozen = this.freezeNewViewBody(
+      cv,
+      prep.tokens,
+      prep.body,
+      prep.depth,
+      prep.trace,
+      prep.plan,
+    );
+    const deps = this.traceDependencies(frozen.trace, prep.plan.columnTypes);
+    // 7. The table half, then the view half.
+    const names = columns.map((c) => c.name);
+    this.createTableWithColumns(ct, columns);
+    const def: ViewDef = {
+      name: cv.name,
+      columns: names,
+      definition: frozen.definition,
+      deps,
+      body: frozen.body,
+      depth: frozen.depth,
+      checkOption: null,
+      defaults: names.map(() => null),
+      securityBarrier: false,
+      securityInvoker: false,
+      materialized: true,
+      populated: cv.withData,
+    };
+    this.putViewScoped(def, false);
+    if (!cv.withData) return done;
+    // 8. The fill.
+    return yield* this.fillMatviewSteps(cv.name);
+  }
+
+  // fillMatview fills the materialized view `name` (materialized-views.md §3.1): the 55000 of an
+  // unpopulated view its body reads, then empty the table half, mark the view populated, and run
+  // `INSERT INTO main.name <body>`. The outcome is that INSERT's.
+  private *fillMatviewSteps(name: string): Steps<Outcome> {
+    const view = this.readSnap().matview(name)!;
+    const body = view.body;
+    if (body === null) throw unparsableViewError(name);
+    this.checkQueryMatviewsPopulated(body);
+    this.working().emptyMatviewTable(name);
+    this.working().putView({ ...view, populated: true });
+    const insert: Insert = {
+      kind: "insert",
+      table: name,
+      db: "main",
+      columns: null,
+      overriding: null,
+      source: { kind: "query", query: body },
+      onConflict: null,
+      returning: null,
+    };
+    const saved = this.matviewFill;
+    this.matviewFill = true;
+    try {
+      return yield* this.executeInsertCachedSteps(insert, [], EMPTY_CTE_CTX, null, false);
+    } finally {
+      this.matviewFill = saved;
+    }
+  }
+
+  // executeRefreshMatview runs REFRESH MATERIALIZED VIEW (materialized-views.md §3.2).
+  private *executeRefreshMatviewSteps(rm: RefreshMatView): Steps<Outcome> {
+    const name = this.resolveMatviewTarget(rm.db, rm.name);
+    const view = this.readSnap().matview(name)!;
+    if (view.body === null) throw unparsableViewError(name);
+    if (rm.concurrently) {
+      if (!view.populated) {
+        throw matviewNotSupported(
+          "CONCURRENTLY cannot be used when the materialized view is not populated",
+        );
+      }
+      if (!rm.withData) {
+        throw engineError(
+          "syntax_error",
+          "CONCURRENTLY and WITH NO DATA options cannot be used together",
+        );
+      }
+      const table = this.readSnap().table(name)!;
+      if (!table.indexes.some(qualifiesForConcurrentRefresh)) {
+        throw engineError(
+          "object_not_in_prerequisite_state",
+          `cannot refresh materialized view "${name}" concurrently`,
+        ).hinted(MATVIEW_CONCURRENT_INDEX);
+      }
+    }
+    if (!rm.withData) {
+      this.working().emptyMatviewTable(name);
+      this.working().putView({ ...view, populated: false });
+      return { kind: "statement", cost: 0n, rowsAffected: null };
+    }
+    const out = yield* this.fillMatviewSteps(name);
+    return { kind: "statement", cost: out.cost, rowsAffected: null };
+  }
+
+  // resolveMatviewTarget resolves a REFRESH target (§3.2 step 2): the materialized view's name, 42P01
+  // for no relation, 0A000 for a table, and 42809 for any other kind.
+  private resolveMatviewTarget(db: string | undefined, name: string): string {
+    const missing = (): EngineError =>
+      engineError("undefined_table", `relation "${name}" does not exist`);
+    const wrong = (): EngineError =>
+      engineError("wrong_object_type", `"${name}" is not a table or materialized view`);
+    const tableNotMatview = (): EngineError =>
+      matviewNotSupported(`"${name}" is not a materialized view`);
+    let snap: Snapshot;
+    if (db === undefined) {
+      if (this.isTempTable(name)) throw tableNotMatview();
+      if (
+        this.isTempView(name) ||
+        this.tempSnap().findIndex(name) !== null ||
+        this.isTempSequence(name)
+      ) {
+        throw wrong();
+      }
+      snap = this.readSnap();
+    } else if (db === "main") {
+      snap = this.readSnap();
+    } else if (db === "temp") {
+      snap = this.tempSnap();
+    } else {
+      const attached = this.attachReadSnap(db);
+      if (attached === undefined) {
+        throw engineError("undefined_table", `database "${db}" is not attached`);
+      }
+      if (attached.table(name) === undefined && attached.view(name) === undefined) {
+        throw missing();
+      }
+      throw matviewNotSupported("materialized views in an attached database are not supported");
+    }
+    if (isCatalogRelName(name)) throw wrong();
+    if (snap.matview(name) !== undefined) return name;
+    if (snap.table(name) !== undefined) throw tableNotMatview();
+    if (
+      snap.view(name) !== undefined ||
+      snap.findIndex(name) !== null ||
+      snap.sequence(name) !== undefined
+    ) {
+      throw wrong();
+    }
+    throw missing();
+  }
+
+  // dropHintFor is the hint a DROP MATERIALIZED VIEW of another relation kind carries: the statement
+  // for that kind (materialized-views.md §6).
+  private dropHintFor(name: string): string {
+    if (this.isView(name)) return DROP_VIEW_INSTEAD;
+    if (this.findIndex(name) !== null || this.isTempIndex(name)) return DROP_INDEX_INSTEAD;
+    if (this.sequence(name) !== undefined) return DROP_SEQUENCE_INSTEAD;
+    return DROP_TABLE_INSTEAD;
+  }
+
+  // renameMatviewTable renames a materialized view's table half with its view half
+  // (materialized-views.md §9): the table or its column, as ALTER TABLE … RENAME renames a table's
+  // (indexes keep their names; statistics follow). The view half is renamed by the caller.
+  private *renameMatviewTableSteps(view: ViewDef, change: ViewAlterChange): Steps<void> {
+    let action: AlterTable["action"];
+    if (change.kind === "renameRelation") {
+      action = { kind: "renameTable", newName: change.newName };
+    } else if (change.kind === "renameColumn") {
+      action = {
+        kind: "renameColumn",
+        oldName: view.columns[change.ordinal]!,
+        newName: change.newName,
+      };
+    } else {
+      throw new Error("a materialized view only renames");
+    }
+    const saved = this.matviewFill;
+    this.matviewFill = true;
+    try {
+      yield* this.executeAlterTableSteps({
+        kind: "alterTable",
+        name: view.name,
+        db: "main",
+        ifExists: false,
+        action,
+      });
+    } finally {
+      this.matviewFill = saved;
+    }
+  }
+
+  // checkMatviewsPopulated refuses a statement that reads an unpopulated materialized view (§4):
+  // 55000, naming the first such view in name byte order. Plain EXPLAIN and CREATE [MATERIALIZED]
+  // VIEW are not checked here (a materialized view's fill checks its own body). A no-op when the
+  // database holds no unpopulated materialized view.
+  private checkMatviewsPopulated(stmt: Statement): void {
+    if (!this.readSnap().hasUnpopulatedMatview()) return;
+    let inner = stmt;
+    if (stmt.kind === "explain") {
+      if (!stmt.analyze) return;
+      inner = stmt.inner;
+    }
+    if (inner.kind === "createView") return;
+    const req: PrivReq = {
+      tables: [],
+      relations: [],
+      functions: [],
+      isDdl: false,
+      isTempDdl: false,
+    };
+    collectStmtPrivs(inner, req);
+    this.checkRelationsPopulated(req.relations);
+  }
+
+  // checkQueryMatviewsPopulated is the 55000 check over a stored query (a materialized view's body at
+  // a fill).
+  private checkQueryMatviewsPopulated(body: QueryExpr): void {
+    if (!this.readSnap().hasUnpopulatedMatview()) return;
+    const req: PrivReq = {
+      tables: [],
+      relations: [],
+      functions: [],
+      isDdl: false,
+      isTempDdl: false,
+    };
+    collectQueryPrivs(body, req, new Set());
+    this.checkRelationsPopulated(req.relations);
+  }
+
+  // checkRelationsPopulated finds the first unpopulated materialized view, in name byte order, among
+  // the relation references `relations` and those of the bodies of the views they read, transitively
+  // (§4).
+  private checkRelationsPopulated(relations: { db: string | undefined; name: string }[]): void {
+    const hits = new Set<string>();
+    const note = (db: string | undefined, name: string): void => {
+      if (db !== undefined && db !== "main") return;
+      const v = this.matview(name);
+      if (v !== undefined && !v.populated) hits.add(v.name);
+    };
+    for (const r of relations) note(r.db, r.name);
+    this.walkReadViews([...relations], (_view, body) => {
+      for (const r of body.relations) note(r.db, r.name);
+      return false;
+    });
+    if (hits.size === 0) return;
+    const name = [...hits].sort(compareTextC)[0]!;
+    throw engineError(
+      "object_not_in_prerequisite_state",
+      `materialized view "${name}" has not been populated`,
+    ).hinted(MATVIEW_NOT_POPULATED);
   }
 
   // stmtIsWriteWithViews is stmtIsWrite plus the view check: a read-shaped statement that reads a
@@ -22582,7 +23099,7 @@ export class Engine {
   // TO b`, and the same ALTER TABLE forms on a view (views.md §7.1): the views that read v are
   // rewritten to keep binding it, then re-validated (§8). The other actions — column defaults and
   // options — change only the view's own entry (§16).
-  private executeAlterView(av: AlterView): Outcome {
+  private *executeAlterViewSteps(av: AlterView): Steps<Outcome> {
     const done: Outcome = { kind: "statement", cost: 0n, rowsAffected: null };
     // 1. The database qualifier (the allow_ddl / allow_temp_ddl gate already ran in admission).
     let view: ViewDef | undefined;
@@ -22594,6 +23111,11 @@ export class Engine {
         throw engineError("undefined_table", `database "${av.db}" is not attached`);
       }
       throw viewNotSupported("views in an attached database are not supported");
+    }
+    // ALTER MATERIALIZED VIEW names materialized views only, ALTER VIEW plain views only
+    // (materialized-views.md §6), neither suppressed by IF EXISTS.
+    if (view !== undefined && view.materialized !== av.materialized) {
+      throw av.materialized ? notAMatview(av.name, null) : notAView(av.name);
     }
     // 2. The name: a view, else 42809 for another relation, else 42P01 (IF EXISTS: no-op).
     if (view === undefined) {
@@ -22608,7 +23130,9 @@ export class Engine {
           snap.findIndex(av.name) !== null ||
           snap.sequence(av.name) !== undefined;
       }
-      if (isCatalogRelName(av.name) || other) throw notAView(av.name);
+      if (isCatalogRelName(av.name) || other) {
+        throw av.materialized ? notAMatview(av.name, null) : notAView(av.name);
+      }
       if (av.ifExists) return done;
       throw engineError("undefined_table", `relation "${av.name}" does not exist`);
     }
@@ -22617,7 +23141,7 @@ export class Engine {
     let change: ViewAlterChange;
     if (av.action.kind === "renameTo") {
       const next = av.action.newName;
-      checkReservedName("view", next);
+      checkReservedName(view.materialized ? "materialized view" : "view", next);
       if (isCatalogRelName(next) || this.relationExists(next)) {
         throw engineError("duplicate_table", `relation "${next}" already exists`);
       }
@@ -22641,9 +23165,11 @@ export class Engine {
     // 4. Capture the dependents against the pre-statement catalog, rename, then rewrite and
     //    re-validate them (5).
     const plan = this.prepareDependents("view", view.name, view.columns.slice(), true);
+    if (view.materialized) yield* this.renameMatviewTableSteps(view, change);
     const renamed: ViewDef = { ...view, columns: view.columns.slice() };
     if (change.kind === "renameRelation") {
-      this.removeViewScoped(view.name);
+      if (view.materialized) this.working().removeView(view.name);
+      else this.removeViewScoped(view.name);
       renamed.name = change.newName;
     } else if (change.kind === "renameColumn") {
       renamed.columns[change.ordinal] = change.newName;
@@ -25813,6 +26339,8 @@ export class Engine {
     }
     const out: Row[] = [];
     for (const t of snap.tablesSorted()) {
+      // A materialized view is listed by jed_matviews, not here (introspection.md §5.5).
+      if (snap.matview(t.name) !== undefined) continue;
       meter.guard();
       meter.charge(COSTS.generatedRow);
       out.push([textValue(t.name)]);
@@ -25867,7 +26395,8 @@ export class Engine {
     // Views live in the main database and the session's temporary domain; an attached database's
     // views are not readable (views.md §10), so their columns are not listed.
     if (srf.introspectScope === "main" || srf.introspectScope === "temp") {
-      for (const v of snap.viewsSorted()) {
+      // A materialized view's columns are its table half's, listed above.
+      for (const v of snap.viewsSorted().filter((view) => !view.materialized)) {
         const types = this.viewColumnTypes(v);
         for (let i = 0; i < v.columns.length; i++) {
           const d = v.defaults[i] ?? null;
@@ -25933,7 +26462,7 @@ export class Engine {
       throw engineError("undefined_table", `database "${srf.introspectScope}" is not attached`);
     }
     const out: Row[] = [];
-    for (const v of snap.viewsSorted()) {
+    for (const v of snap.viewsSorted().filter((view) => !view.materialized)) {
       meter.guard();
       meter.charge(COSTS.generatedRow);
       out.push([
@@ -25945,6 +26474,28 @@ export class Engine {
         ),
         boolValue(v.securityBarrier),
         boolValue(v.securityInvoker),
+      ]);
+    }
+    return out;
+  }
+
+  // jedMatviewsRows generates the rows of the jed_matviews catalog relation (introspection.md §5.5):
+  // one row per materialized view of the scope's snapshot, in ascending name byte order — the stored
+  // definition, the column names, and whether it is populated. Cost mirrors jedTablesRows.
+  private jedMatviewsRows(srf: SrfPlan, meter: Meter): Row[] {
+    const snap = this.snapForScope(srf.introspectScope!);
+    if (snap === undefined) {
+      throw engineError("undefined_table", `database "${srf.introspectScope}" is not attached`);
+    }
+    const out: Row[] = [];
+    for (const v of snap.viewsSorted().filter((view) => view.materialized)) {
+      meter.guard();
+      meter.charge(COSTS.generatedRow);
+      out.push([
+        textValue(v.name),
+        textValue(v.definition),
+        arrayValue(v.columns.map((c) => textValue(c))),
+        boolValue(v.populated),
       ]);
     }
     return out;
@@ -28305,6 +28856,9 @@ export class Engine {
         break;
       case "jed_views":
         srfRows = this.jedViewsRows(srf, meter);
+        break;
+      case "jed_matviews":
+        srfRows = this.jedMatviewsRows(srf, meter);
         break;
     }
     for (const row of srfRows) {
@@ -43353,7 +43907,10 @@ export type SrfKind =
   | "jed_type_fields"
   // The jed_views catalog relation (introspection.md §5.4, views V1) — one row per view of the
   // qualified database, in ascending name byte order.
-  | "jed_views";
+  | "jed_views"
+  // The jed_matviews catalog relation (introspection.md §5.5) — one row per materialized view of the
+  // qualified database, in ascending name byte order.
+  | "jed_matviews";
 
 // SrfPlan is a resolved set-returning-function row source (spec/design/functions.md §10,
 // array-functions.md §9). kind selects the generator: generate_series(start, stop[, step]) (args =
@@ -43392,7 +43949,8 @@ export type CatalogRelKind =
   | "jed_sequences"
   | "jed_types"
   | "jed_type_fields"
-  | "jed_views";
+  | "jed_views"
+  | "jed_matviews";
 
 export function catalogRelKind(name: string): CatalogRelKind | undefined {
   const lname = name;
@@ -43405,7 +43963,8 @@ export function catalogRelKind(name: string): CatalogRelKind | undefined {
     lname === "jed_sequences" ||
     lname === "jed_types" ||
     lname === "jed_type_fields" ||
-    lname === "jed_views"
+    lname === "jed_views" ||
+    lname === "jed_matviews"
   ) {
     return lname;
   }
@@ -43568,6 +44127,13 @@ export function catalogRelTable(kind: CatalogRelKind): Table {
         col("check_option", "text", true),
         col("security_barrier", "boolean", true),
         col("security_invoker", "boolean", true),
+      ]);
+    case "jed_matviews":
+      return table("jed_matviews", [
+        col("name", "text", true),
+        col("definition", "text", true),
+        textArr("columns", true),
+        col("populated", "boolean", true),
       ]);
     case "jed_type_fields":
       return table("jed_type_fields", [

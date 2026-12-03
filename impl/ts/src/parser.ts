@@ -548,11 +548,13 @@ class Parser {
         // CREATE SEQUENCE — a 2-token lookahead keeps SEQUENCE non-reserved (sequences.md §1).
         if (this.peekKeywordAt(1) === "sequence") return this.parseCreateSequence();
         // CREATE VIEW (views.md §1, grammar.md §54) — VIEW is recognized positionally, so
-        // `CREATE TABLE view (…)` still names a table. The deferred forms are recognized by their
-        // keyword sequence and refused with 0A000 before the body is parsed (§12).
-        if (this.atDeferredCreateView()) {
-          throw engineError("feature_not_supported", "this form of CREATE VIEW is not supported");
+        // `CREATE TABLE view (…)` still names a table.
+        // CREATE [UNLOGGED] MATERIALIZED VIEW (materialized-views.md §1): MATERIALIZED is recognized
+        // positionally; UNLOGGED is PostgreSQL's 0A000.
+        if (this.peekKeywordAt(1) === "unlogged" && this.peekKeywordAt(2) === "materialized") {
+          throw engineError("feature_not_supported", "materialized views cannot be unlogged");
         }
+        if (this.atCreateMatview()) return this.parseCreateMatview();
         if (this.atCreateView()) return this.parseCreateView();
         return this.parseCreateTable();
       case "drop":
@@ -561,7 +563,13 @@ class Parser {
         if (this.peekKeywordAt(1) === "domain") return this.parseDropDomain();
         if (this.peekKeywordAt(1) === "sequence") return this.parseDropSequence();
         if (this.peekKeywordAt(1) === "view") return this.parseDropView();
+        if (this.peekKeywordAt(1) === "materialized" && this.peekKeywordAt(2) === "view") {
+          return this.parseDropView();
+        }
         return this.parseDropTable();
+      // REFRESH MATERIALIZED VIEW (materialized-views.md §3.2).
+      case "refresh":
+        return this.parseRefreshMatview();
       // ALTER SEQUENCE — the only ALTER statement this slice (sequences.md §4). A 2-token lookahead
       // recognizes it; any other `ALTER …` (TABLE, SYSTEM, …) is not a statement keyword jed knows
       // and falls through to the generic unknown-keyword 42601 (the no-escape-hatch surface).
@@ -569,6 +577,9 @@ class Parser {
         if (this.peekKeywordAt(1) === "sequence") return this.parseAlterSequence();
         // ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
         if (this.peekKeywordAt(1) === "view") return this.parseAlterView();
+        if (this.peekKeywordAt(1) === "materialized" && this.peekKeywordAt(2) === "view") {
+          return this.parseAlterView();
+        }
         if (this.peekKeywordAt(1) === "table") return this.parseAlterTable();
         // ALTER TYPE … ADD VALUE (enum.md §1.1); every other ALTER TYPE form is 0A000.
         if (this.peekKeywordAt(1) === "type") return this.parseAlterType();
@@ -684,10 +695,86 @@ class Parser {
     this.selectInto = { temp, db, name };
   }
 
-  // atDeferredCreateView reports whether the statement is the deferred `CREATE MATERIALIZED VIEW`
-  // (views.md §12), recognized by keyword sequence so it fails 0A000, not 42601.
-  private atDeferredCreateView(): boolean {
+  // atCreateMatview reports whether the statement is `CREATE MATERIALIZED VIEW`
+  // (materialized-views.md §1).
+  private atCreateMatview(): boolean {
     return this.peekKeywordAt(1) === "materialized" && this.peekKeywordAt(2) === "view";
+  }
+
+  // parseCreateMatview parses `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [db.]name [(col, …)] AS
+  // subquery_expr [WITH [NO] DATA]` (materialized-views.md §1, grammar.md §61). The body is captured
+  // as a view body is (views.md §1); a trailing `WITH [NO] DATA` is cut off before it, as `CREATE
+  // TABLE … AS` cuts it. `WITH ( … )` storage parameters, `USING`, and `TABLESPACE` are syntax errors.
+  private parseCreateMatview(): Statement {
+    this.expectKeyword("create");
+    this.expectKeyword("materialized");
+    this.expectKeyword("view");
+    const ifNotExists =
+      this.peekKeyword() === "if" && this.peekKeywordAt(1) === "not"
+        ? this.parseIfNotExists()
+        : false;
+    const [db, name] = this.parseQualifiedTableName();
+    let columns: string[] | null = null;
+    if (this.peek().kind === "lparen") {
+      this.advance();
+      columns = [this.expectIdentifier()];
+      while (this.peek().kind === "comma") {
+        this.advance();
+        columns.push(this.expectIdentifier());
+      }
+      this.expect("rparen");
+    }
+    this.expectKeyword("as");
+    const trailing = this.trailingWithData();
+    if (trailing !== null) this.tokens[trailing.at] = { kind: "eof" };
+    const start = this.pos;
+    this.intoOk = this.intoTop = this.intoView = true;
+    this.parseSubquery();
+    this.intoOk = this.intoTop = this.intoView = false;
+    const end = this.pos;
+    if (trailing !== null && end !== trailing.at) {
+      throw engineError("syntax_error", "unexpected trailing input");
+    }
+    return {
+      kind: "createView",
+      name,
+      db,
+      orReplace: false,
+      ifNotExists,
+      columns,
+      body: renderTokens(this.tokens.slice(start, end)),
+      bodyLocs: this.positions.slice(start, end + 1),
+      checkOption: null,
+      temporary: false,
+      options: [],
+      materialized: true,
+      withData: trailing === null || trailing.withData,
+    };
+  }
+
+  // parseRefreshMatview parses `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+  // (materialized-views.md §3.2).
+  private parseRefreshMatview(): Statement {
+    this.expectKeyword("refresh");
+    this.expectKeyword("materialized");
+    this.expectKeyword("view");
+    // CONCURRENTLY here is always the option, as in PostgreSQL (where it is reserved); a view named
+    // "concurrently" is written quoted.
+    const concurrently = this.peekKeyword() === "concurrently";
+    if (concurrently) this.advance();
+    const [db, name] = this.parseQualifiedTableName();
+    let withData = true;
+    if (this.peekKeyword() === "with") {
+      this.advance();
+      if (this.peekKeyword() === "no") {
+        this.advance();
+        this.expectKeyword("data");
+        withData = false;
+      } else {
+        this.expectKeyword("data");
+      }
+    }
+    return { kind: "refreshMatView", name, db, concurrently, withData };
   }
 
   // atCreateView reports whether the statement is `CREATE [OR REPLACE] [TEMP | TEMPORARY]
@@ -706,6 +793,8 @@ class Parser {
   // `SET ( option, … )`, and `RESET ( name, … )` (§16). `OWNER TO` and `SET SCHEMA` are 0A000.
   private parseAlterView(): Statement {
     this.expectKeyword("alter");
+    const materialized = this.peekKeyword() === "materialized";
+    if (materialized) this.advance();
     this.expectKeyword("view");
     let ifExists = false;
     if (this.peekKeyword() === "if") {
@@ -714,13 +803,28 @@ class Parser {
       ifExists = true;
     }
     const [db, name] = this.parseQualifiedTableName();
+    if (materialized && this.peekKeyword() !== "rename") {
+      // PostgreSQL's other ALTER MATERIALIZED VIEW actions change objects jed does not have
+      // (materialized-views.md §9).
+      throw engineError(
+        "feature_not_supported",
+        "this form of ALTER MATERIALIZED VIEW is not supported",
+      );
+    }
     if (this.peekKeyword() !== "rename") {
       const edits = [this.parseViewEdit()];
       while (this.peek().kind === "comma") {
         this.advance();
         edits.push(this.parseViewEdit());
       }
-      return { kind: "alterView", name, db, ifExists, action: { kind: "edits", edits } };
+      return {
+        kind: "alterView",
+        name,
+        db,
+        ifExists,
+        action: { kind: "edits", edits },
+        materialized,
+      };
     }
     this.advance(); // RENAME
     if (this.peekKeyword() === "to") {
@@ -731,6 +835,7 @@ class Parser {
         db,
         ifExists,
         action: { kind: "renameTo", newName: this.expectIdentifier() },
+        materialized,
       };
     }
     if (this.peekKeyword() === "column") this.advance();
@@ -742,6 +847,7 @@ class Parser {
       db,
       ifExists,
       action: { kind: "renameColumn", oldName, newName: this.expectIdentifier() },
+      materialized,
     };
   }
 
@@ -932,6 +1038,8 @@ class Parser {
       checkOption,
       temporary,
       options,
+      materialized: false,
+      withData: true,
     };
   }
 
@@ -958,6 +1066,8 @@ class Parser {
   // IF EXISTS is a two-token lookahead, so `DROP VIEW if` drops a view named `if`.
   private parseDropView(): Statement {
     this.expectKeyword("drop");
+    const materialized = this.peekKeyword() === "materialized";
+    if (materialized) this.advance();
     this.expectKeyword("view");
     const ifExists = this.peekKeyword() === "if" && this.peekKeywordAt(1) === "exists";
     if (ifExists) {
@@ -980,7 +1090,7 @@ class Parser {
     } else if (this.peekKeyword() === "restrict") {
       this.advance();
     }
-    return { kind: "dropView", names, ifExists, cascade };
+    return { kind: "dropView", names, ifExists, cascade, materialized };
   }
 
   // parseAnalyze parses `ANALYZE qualified_table [(identifier [, identifier ...])]`.
@@ -1258,6 +1368,8 @@ class Parser {
       // `EXPLAIN CREATE TABLE … AS` (create-table-as.md §7); the column-definition form has no plan to
       // render.
       case "create": {
+        // `EXPLAIN CREATE MATERIALIZED VIEW` renders its body's plan (materialized-views.md §7).
+        if (this.atCreateMatview()) return this.parseCreateMatview();
         if (this.atCreateView()) {
           throw engineError("syntax_error", "EXPLAIN does not support 'create'");
         }

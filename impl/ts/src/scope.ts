@@ -123,7 +123,7 @@ import { coerceStringToRange } from "./kernels.ts";
 import { finalizeRange, rangeForElement } from "./range.ts";
 import type { RangeDesc } from "./ranges_gen.ts";
 import { type ColType, colTypeScalar } from "./catalog.ts";
-import { quoteIdentifier } from "./parser.ts";
+import { parseViewDefinition, quoteIdentifier } from "./parser.ts";
 import { checkTextEncoding } from "./lexer.ts";
 import type { Privilege } from "./privileges.ts";
 import type { TableStore } from "./storage.ts";
@@ -2371,6 +2371,7 @@ export function stmtIsWrite(stmt: Statement): boolean {
     stmt.kind === "createView" ||
     stmt.kind === "dropView" ||
     stmt.kind === "alterView" ||
+    stmt.kind === "refreshMatView" ||
     stmt.kind === "insert" ||
     stmt.kind === "update" ||
     stmt.kind === "delete" ||
@@ -2644,9 +2645,28 @@ export function collectStmtPrivs(stmt: Statement, req: PrivReq): void {
     case "createSequence":
     case "dropSequence":
     case "alterSequence":
-    case "createView":
     case "dropView":
     case "alterView":
+      req.isDdl = true;
+      break;
+    // A materialized view's body is read with the creator's authority at every refresh, so CREATE
+    // checks SELECT and EXECUTE on what it names — under WITH NO DATA too (materialized-views.md §8).
+    // A plain view checks its owner privileges after planning.
+    case "createView":
+      req.isDdl = true;
+      if (stmt.materialized) {
+        let body: QueryExpr | null = null;
+        try {
+          body = parseViewDefinition(stmt.body).body;
+        } catch {
+          body = null;
+        }
+        if (body !== null) collectQueryPrivs(body, req, locals);
+      }
+      break;
+    // REFRESH is maintenance (allowDdl); the EXECUTE on its stored body's functions is added by the
+    // executor's privilege check, which can read the catalog (materialized-views.md §8).
+    case "refreshMatView":
       req.isDdl = true;
       break;
     case "insert":
@@ -3108,11 +3128,13 @@ export function stmtKind(stmt: Statement): string {
     case "dropSequence":
       return "DROP SEQUENCE";
     case "createView":
-      return "CREATE VIEW";
+      return stmt.materialized ? "CREATE MATERIALIZED VIEW" : "CREATE VIEW";
     case "dropView":
-      return "DROP VIEW";
+      return stmt.materialized ? "DROP MATERIALIZED VIEW" : "DROP VIEW";
     case "alterView":
-      return "ALTER VIEW";
+      return stmt.materialized ? "ALTER MATERIALIZED VIEW" : "ALTER VIEW";
+    case "refreshMatView":
+      return "REFRESH MATERIALIZED VIEW";
     case "insert":
       return "INSERT";
     case "update":

@@ -467,6 +467,11 @@ export type ViewDef = {
   // The security_invoker option (views.md §16.2): the body's relations are checked against the
   // session that reads or writes through the view.
   securityInvoker: boolean;
+  // A materialized view (spec/design/materialized-views.md §5): the view half of a relation whose
+  // rows live in the same-named table (the table half).
+  materialized: boolean;
+  // Whether a materialized view is populated (§4); always false for a plain view.
+  populated: boolean;
 };
 
 // ViewDepKind is what a view dependency names (format.md *View entry* dep_kind: table 0, view 1,

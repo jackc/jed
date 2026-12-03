@@ -1427,6 +1427,21 @@ function viewTableDB(): Engine {
   return db;
 }
 
+// matviewTableDB is the matview_table.jed golden (format_version 63,
+// spec/design/materialized-views.md §5): a populated materialized view with a unique index, an
+// unpopulated one, and a view over the first (a dep_kind 1 dependency). Must match the Ruby
+// reference's MATVIEW_TABLE.
+function matviewTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)");
+  run(db, "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL)");
+  run(db, "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 1");
+  run(db, "CREATE UNIQUE INDEX mv_a ON mv (a)");
+  run(db, "CREATE MATERIALIZED VIEW mz AS SELECT * FROM t WITH NO DATA");
+  run(db, "CREATE VIEW w AS SELECT a FROM mv");
+  return db;
+}
+
 // viewOptionsTableDB is the view_options_table.jed golden (format_version 48, spec/design/views.md
 // §6/§16): column defaults, the view flags byte, sequence and type dependencies, and a view entry
 // spanning catalog pages.
@@ -1592,6 +1607,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "serial_table.jed", build: serialTableDB },
     { name: "identity_table.jed", build: identityTableDB },
     { name: "view_table.jed", build: viewTableDB },
+    { name: "matview_table.jed", build: matviewTableDB },
     { name: "view_options_table.jed", build: viewOptionsTableDB },
     { name: "collation_table.jed", build: collationTableDB },
     { name: "collation_pk_table.jed", build: collationPKTableDB },
@@ -1691,6 +1707,7 @@ test("read goldens reproduces rows", () => {
     { name: "serial_table.jed", build: serialTableDB, table: "t" },
     { name: "identity_table.jed", build: identityTableDB, table: "t" },
     { name: "view_table.jed", build: viewTableDB, table: "t" },
+    { name: "matview_table.jed", build: matviewTableDB, table: "mv" },
     { name: "view_options_table.jed", build: viewOptionsTableDB, table: "t" },
     { name: "collation_table.jed", build: collationTableDB, table: "t" },
     { name: "collation_pk_table.jed", build: collationPKTableDB, table: "t" },
@@ -1993,6 +2010,46 @@ test("view golden reads back", () => {
     [text("v"), text("CASCADED")],
     [text("w"), text("LOCAL")],
   ]);
+});
+
+// Loading matview_table.jed restores both materialized views: the rows, the populated state, the
+// index, and the view over one (materialized-views.md §5).
+test("matview golden reads back", () => {
+  const db = loadEngine(fixture("matview_table.jed"), GOLDEN_ENV);
+  assert.deepStrictEqual(
+    rows(db, "SELECT name, definition, populated FROM jed_matviews ORDER BY name"),
+    [
+      [text("mv"), text("select a , b from t where a > 1"), boolValue(true)],
+      [text("mz"), text('select "t" . "a" , "t" . "b" from t'), boolValue(false)],
+    ],
+  );
+  assert.deepStrictEqual(rows(db, "SELECT a FROM w ORDER BY a"), [[intValue(2n)], [intValue(3n)]]);
+  assert.throws(
+    () => execute(db, "SELECT * FROM mz"),
+    (e: unknown) => e instanceof Error && e.message.startsWith("55000"),
+  );
+  assert.deepStrictEqual(rows(db, "SELECT name FROM jed_indexes WHERE table_name = 'mv'"), [
+    [text("mv_a")],
+  ]);
+  run(db, "REFRESH MATERIALIZED VIEW mz");
+  assert.deepStrictEqual(rows(db, "SELECT count(*) FROM mz"), [[intValue(3n)]]);
+});
+
+// A view entry flagged populated but not materialized is corruption (XX001, format.md *A
+// materialized view*).
+test("matview populated without materialized is rejected", () => {
+  const image = fixture("matview_table.jed");
+  // mz's entry ends with its definition, its one dependency (kind 0, "t", columns "a" and "b"),
+  // check_option 0, and view_flags 4 (materialized, unpopulated).
+  const ends = new TextEncoder().encode('select "t" . "a" , "t" . "b" from t');
+  const flagsAt = findBytes(image, ends) + ends.length + 2 + 1 + 3 + 2 + 3 + 3 + 1;
+  assert.equal(image[flagsAt], 4);
+  image[flagsAt] = 8;
+  refreshPageCrc(image, flagsAt);
+  assert.throws(
+    () => loadEngine(image, GOLDEN_ENV),
+    (e: unknown) => e instanceof Error && e.message.startsWith("XX001"),
+  );
 });
 
 // Loading view_options_table.jed restores the defaults, options, and the long view.

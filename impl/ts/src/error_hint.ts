@@ -41,6 +41,19 @@ export const INDETERMINATE_COLLATION = "Use the COLLATE clause to set the collat
 // CASCADE (reportDependentObjects, dependency.c).
 export const DROP_CASCADE = "Use DROP ... CASCADE to drop the dependent objects too.";
 
+// 55000 — reading an unpopulated materialized view (materialized-views.md §4).
+export const MATVIEW_NOT_POPULATED = "Use the REFRESH MATERIALIZED VIEW command.";
+// 55000 — REFRESH … CONCURRENTLY without a qualifying unique index (matview.c).
+export const MATVIEW_CONCURRENT_INDEX =
+  "Create a unique index with no WHERE clause on one or more columns of the materialized view.";
+// 42809 — DROP TABLE / DROP VIEW naming a materialized view (DropErrorMsgWrongType).
+export const DROP_MATVIEW_INSTEAD = "Use DROP MATERIALIZED VIEW to remove a materialized view.";
+// 42809 — DROP MATERIALIZED VIEW naming another relation kind (DropErrorMsgWrongType).
+export const DROP_TABLE_INSTEAD = "Use DROP TABLE to remove a table.";
+export const DROP_VIEW_INSTEAD = "Use DROP VIEW to remove a view.";
+export const DROP_INDEX_INSTEAD = "Use DROP INDEX to remove an index.";
+export const DROP_SEQUENCE_INSTEAD = "Use DROP SEQUENCE to remove a sequence.";
+
 // dropOwnerInstead is the 2BP01 hint for dropping an index a constraint owns (findDependentObjects,
 // dependency.c).
 export function dropOwnerInstead(constraint: string, table: string): string {

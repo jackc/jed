@@ -653,6 +653,33 @@ export class Snapshot {
     this.views.delete(key);
   }
 
+  // matview is the materialized view `name` of this database (materialized-views.md §5): the view
+  // entry flagged materialized, whose rows live in the same-named table.
+  matview(name: string): ViewDef | undefined {
+    const v = this.views.get(name);
+    return v?.materialized ? v : undefined;
+  }
+
+  // hasUnpopulatedMatview reports whether this database holds an unpopulated materialized view (the
+  // fast path of the 55000 admission gate, materialized-views.md §4).
+  hasUnpopulatedMatview(): boolean {
+    for (const v of this.views.values()) if (v.materialized && !v.populated) return true;
+    return false;
+  }
+
+  // emptyMatviewTable empties a materialized view's table half for a refresh (materialized-views.md
+  // §3.1): every row and index entry goes, the synthetic rowid counter restarts at 0, and the
+  // statistics are marked stale as after any write.
+  emptyMatviewTable(name: string): void {
+    this.bumpCatGen();
+    const t = this.tables.get(name)!;
+    this.stores.set(name, this.stores.get(name)!.emptied());
+    for (const ix of t.indexes) {
+      this.indexStores.set(ix.name, this.indexStores.get(ix.name)!.truncated());
+    }
+    this.markStatisticsStale(name);
+  }
+
   // viewsSorted is every view in ascending name byte order (no map-iteration leak, CLAUDE.md §8):
   // the catalog emission order and the jed_views generation order.
   viewsSorted(): ViewDef[] {
