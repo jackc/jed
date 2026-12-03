@@ -961,7 +961,7 @@ func detectIntervalSetConjuncts(conjuncts []*rExpr, keyIdx int, keyType scalarTy
 	}
 	found := -1
 	for i, e := range conjuncts {
-		if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
+		if e.kind != reOr && e.kind != reInList && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
 			continue
 		}
 		if reduced, ok := reduceIntervalUnion(e, keyIdx, keyType, colColl, siblings); ok {
@@ -1054,7 +1054,7 @@ func (db *engine) walkTupleMembers(conjuncts []*rExpr, rel scopeRel, cols []int,
 		var specs []intervalSpec
 		found := -1
 		for i, e := range conjuncts {
-			if e.kind != reOr && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
+			if e.kind != reOr && e.kind != reInList && e.kind != reQuantified && e.kind != reSubquery && e.kind != reInitPlan && e.kind != reInValues {
 				continue
 			}
 			if reduced, ok := reduceIntervalUnion(e, keyIdx, ty, colColl, siblings); ok {
@@ -1122,6 +1122,17 @@ func reduceIntervalUnion(e *rExpr, keyIdx int, keyType scalarType, colColl strin
 			return nil, false
 		}
 		return append(l, r...), true
+	}
+	if e.kind == reInList {
+		specs := make([]intervalSpec, 0, len(e.sargs))
+		for _, operand := range e.sargs {
+			reduced, ok := reduceIntervalUnion(operand, keyIdx, keyType, colColl, siblings)
+			if !ok {
+				return nil, false
+			}
+			specs = append(specs, reduced...)
+		}
+		return specs, true
 	}
 	if spec, ok := asArrayPointSpec(e, keyIdx, keyType, colColl, siblings); ok {
 		return []intervalSpec{spec}, true
@@ -1741,7 +1752,7 @@ func ginOrMatch(filter *rExpr, colGlobal int, jsonb bool) *rExpr {
 			return or
 		}
 		return ginOrMatch(filter.rhs, colGlobal, jsonb)
-	case reOr:
+	case reOr, reInList:
 		for _, arm := range ginOrArms(filter) {
 			if _, _, ok := ginMatch(arm, colGlobal, jsonb); !ok {
 				return nil
@@ -1752,12 +1763,11 @@ func ginOrMatch(filter *rExpr, colGlobal int, jsonb bool) *rExpr {
 	return nil
 }
 
-// ginOrArms is the disjuncts of an OR node, flattened in source order.
+// ginOrArms is the disjuncts of an OR node (or an IN list's chain), flattened in source order.
 func ginOrArms(or *rExpr) []*rExpr {
-	if or.kind == reOr {
-		return append(ginOrArms(or.lhs), ginOrArms(or.rhs)...)
-	}
-	return []*rExpr{or}
+	var arms []*rExpr
+	flattenEstimatorBoolean(or, reOr, &arms)
+	return arms
 }
 
 // ginBoundQuery recovers the query node a constant GIN bound gathers from in the plan's filter at
@@ -3331,6 +3341,21 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
+	if (a.kind == reOr || a.kind == reInList) && (b.kind == reOr || b.kind == reInList) {
+		// A reInList is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by their
+		// left spines: the same disjuncts in the same order. For two reOr nodes this is the pairwise
+		// rule, unrolled.
+		sa, sb := orSpine(a), orSpine(b)
+		if len(sa) != len(sb) {
+			return false
+		}
+		for i := range sa {
+			if !rexprEqShifted(sa[i], sb[i], offset) {
+				return false
+			}
+		}
+		return true
+	}
 	if a.kind != b.kind {
 		return false
 	}
@@ -3421,13 +3446,36 @@ func rexprEqShifted(a, b *rExpr, offset int) bool {
 		return a.op == b.op &&
 			(a.op == opEq || a.op == opNe || collationsEqual(a.collation, b.collation)) &&
 			rexprEqShifted(a.lhs, b.lhs, offset) && rexprEqShifted(a.rhs, b.rhs, offset)
-	case reAnd, reOr:
+	case reAnd:
 		return rexprEqShifted(a.lhs, b.lhs, offset) && rexprEqShifted(a.rhs, b.rhs, offset)
 	case reIsNull:
 		return a.negated == b.negated && rexprEqShifted(a.operand, b.operand, offset)
 	default:
 		return false
 	}
+}
+
+// orSpine is the disjuncts of an OR's left spine in order — a reInList's operands are its own
+// left-deep chain's — with the leftmost being no OR. A right operand stays whole.
+func orSpine(e *rExpr) []*rExpr {
+	var rights []*rExpr
+	node := e
+	for {
+		if node.kind == reOr {
+			rights = append(rights, node.rhs)
+			node = node.lhs
+		} else if node.kind == reInList {
+			for i := len(node.sargs) - 1; i >= 1; i-- {
+				rights = append(rights, node.sargs[i])
+			}
+			node = node.sargs[0]
+		} else {
+			break
+		}
+	}
+	rights = append(rights, node)
+	slices.Reverse(rights)
+	return rights
 }
 
 // collationsEqual reports whether two derived collations are the same (both nil / C, or both a

@@ -502,6 +502,13 @@ func pushdownSafe(e *rExpr) bool {
 	switch e.kind {
 	case reAnd, reOr:
 		return pushdownSafe(e.lhs) && pushdownSafe(e.rhs)
+	case reInList:
+		for _, operand := range e.sargs {
+			if !pushdownSafe(operand) {
+				return false
+			}
+		}
+		return true
 	case reNot:
 		return pushdownSafe(e.operand)
 	case reCompare:

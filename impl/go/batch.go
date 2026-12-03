@@ -1386,7 +1386,7 @@ func discardSafe(e *rExpr) bool {
 			}
 		}
 		return discardSafe(e.caseEls)
-	case reCoalesce, reGreatestLeast, reNullIf, reDateTrunc:
+	case reInList, reCoalesce, reGreatestLeast, reNullIf, reDateTrunc:
 		for _, a := range e.sargs {
 			if !discardSafe(a) {
 				return false

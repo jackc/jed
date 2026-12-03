@@ -1064,6 +1064,14 @@ func collectStatisticsEqualityDisjunction(expr *rExpr, rel scopeRel, column *int
 		return collectStatisticsEqualityDisjunction(expr.lhs, rel, column, set, literals) &&
 			collectStatisticsEqualityDisjunction(expr.rhs, rel, column, set, literals)
 	}
+	if expr.kind == reInList {
+		for _, operand := range expr.sargs {
+			if !collectStatisticsEqualityDisjunction(operand, rel, column, set, literals) {
+				return false
+			}
+		}
+		return true
+	}
 	candidate, op, literal, ok := statisticsComparison(expr, rel)
 	if !ok || op != opEq || *set && *column != candidate {
 		return false
@@ -1073,10 +1081,17 @@ func collectStatisticsEqualityDisjunction(expr *rExpr, rel scopeRel, column *int
 	return true
 }
 
-func (db *engine) statisticsEqualityDisjunctionSelectivity(expr *rExpr, rel scopeRel) (selectivityExpr, bool) {
+// statisticsEqualityDisjunctionSelectivityOver is the statistics estimate of the OR of exprs, in
+// order — a reInList prefix is its operands (the plan-level estimate).
+func (db *engine) statisticsEqualityDisjunctionSelectivityOver(exprs []*rExpr, rel scopeRel) (selectivityExpr, bool) {
 	column, set := 0, false
 	var literals []*rExpr
-	if !collectStatisticsEqualityDisjunction(expr, rel, &column, &set, &literals) || !set {
+	for _, expr := range exprs {
+		if !collectStatisticsEqualityDisjunction(expr, rel, &column, &set, &literals) {
+			return selectivityExpr{}, false
+		}
+	}
+	if !set {
 		return selectivityExpr{}, false
 	}
 	current := db.currentColumnStatistics(rel, column)

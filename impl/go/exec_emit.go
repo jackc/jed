@@ -1666,6 +1666,10 @@ func (db *engine) runBoundCapableInits(filter *rExpr, bound []Value, ctes cteCtx
 		switch {
 		case e.kind == reAnd || e.kind == reOr:
 			stack = append(stack, e.rhs, e.lhs)
+		case e.kind == reInList:
+			for i := len(e.sargs) - 1; i >= 0; i-- {
+				stack = append(stack, e.sargs[i])
+			}
 		case boundCapableInit(e):
 			c, err := db.runInitPlan(e, bound, ctes)
 			if err != nil {

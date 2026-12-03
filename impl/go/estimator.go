@@ -332,36 +332,20 @@ func predicateSelectivity(expr *rExpr) selectivityExpr {
 			}
 		}
 		return result
-	case reOr:
+	case reOr, reInList:
 		var disjuncts []*rExpr
 		flattenEstimatorBoolean(expr, reOr, &disjuncts)
-		var result *selectivityExpr
+		parts := make([]selectivityExpr, 0, len(disjuncts))
+		duplicates := estimatorDuplicateEqualities(disjuncts)
 		for i, disjunct := range disjuncts {
-			duplicate := false
-			if operand, literal, ok := estimatorEqualityParts(disjunct); ok {
-				for _, prior := range disjuncts[:i] {
-					pOperand, pLiteral, pok := estimatorEqualityParts(prior)
-					if pok && rexprEqShifted(operand, pOperand, 0) && rexprEqShifted(literal, pLiteral, 0) {
-						duplicate = true
-						break
-					}
-				}
-			}
-			if duplicate {
+			if duplicates[i] {
 				continue
 			}
-			part := predicateSelectivity(disjunct)
-			if result == nil {
-				result = &part
-			} else {
-				combined := result.Or(part)
-				result = &combined
-			}
+			parts = append(parts, predicateSelectivity(disjunct))
 		}
-		if result == nil {
-			return selectivityExpr{kind: selectivityZero}
-		}
-		return *result
+		// The OR rule's capped sum is associative: a balanced fold keeps a long IN list's program
+		// shallow (orSelectivities).
+		return orSelectivities(parts)
 	case reNot:
 		return predicateSelectivity(expr.operand).Not()
 	case reCompare:
@@ -482,39 +466,8 @@ func (db *engine) predicateSelectivityWithStatistics(expr *rExpr, rel scopeRel) 
 			}
 		}
 		return result
-	case reOr:
-		if estimate, ok := db.statisticsEqualityDisjunctionSelectivity(expr, rel); ok {
-			return estimate
-		}
-		var disjuncts []*rExpr
-		flattenEstimatorBoolean(expr, reOr, &disjuncts)
-		var result *selectivityExpr
-		for i, disjunct := range disjuncts {
-			duplicate := false
-			if operand, literal, ok := estimatorEqualityParts(disjunct); ok {
-				for _, prior := range disjuncts[:i] {
-					pOperand, pLiteral, pok := estimatorEqualityParts(prior)
-					if pok && rexprEqShifted(operand, pOperand, 0) && rexprEqShifted(literal, pLiteral, 0) {
-						duplicate = true
-						break
-					}
-				}
-			}
-			if duplicate {
-				continue
-			}
-			part := db.predicateSelectivityWithStatistics(disjunct, rel)
-			if result == nil {
-				result = &part
-			} else {
-				combined := result.Or(part)
-				result = &combined
-			}
-		}
-		if result == nil {
-			return selectivityExpr{kind: selectivityZero}
-		}
-		return *result
+	case reOr, reInList:
+		return db.disjunctionSelectivityWithStatistics([]*rExpr{expr}, rel)
 	case reNot:
 		if estimate, ok := db.statisticsNegatedLeafSelectivity(expr.operand, rel); ok {
 			return estimate
@@ -528,13 +481,104 @@ func (db *engine) predicateSelectivityWithStatistics(expr *rExpr, rel scopeRel) 
 	}
 }
 
+// disjunctionSelectivityWithStatistics is the relation-aware selectivity of the OR of sources in
+// order (each a reOr, a reInList, or a disjunct): the OR arm of predicateSelectivityWithStatistics,
+// also used for a reInList prefix (the plan-level estimate).
+func (db *engine) disjunctionSelectivityWithStatistics(sources []*rExpr, rel scopeRel) selectivityExpr {
+	if estimate, ok := db.statisticsEqualityDisjunctionSelectivityOver(sources, rel); ok {
+		return estimate
+	}
+	var disjuncts []*rExpr
+	for _, source := range sources {
+		flattenEstimatorBoolean(source, reOr, &disjuncts)
+	}
+	parts := make([]selectivityExpr, 0, len(disjuncts))
+	duplicates := estimatorDuplicateEqualities(disjuncts)
+	for i, disjunct := range disjuncts {
+		if duplicates[i] {
+			continue
+		}
+		parts = append(parts, db.predicateSelectivityWithStatistics(disjunct, rel))
+	}
+	return orSelectivities(parts)
+}
+
+// flattenEstimatorBoolean appends the operands of expr's kind-chain (reAnd or reOr) to out, in
+// order; flattening an OR also takes a reInList apart into its operands (its left-deep chain's).
 func flattenEstimatorBoolean(expr *rExpr, kind rExprKind, out *[]*rExpr) {
 	if expr.kind == kind {
 		flattenEstimatorBoolean(expr.lhs, kind, out)
 		flattenEstimatorBoolean(expr.rhs, kind, out)
 		return
 	}
+	if kind == reOr && expr.kind == reInList {
+		for _, operand := range expr.sargs {
+			flattenEstimatorBoolean(operand, kind, out)
+		}
+		return
+	}
 	*out = append(*out, expr)
+}
+
+// estimatorDuplicateKey is a literal that rexprEqShifted can find equal to another: an integer,
+// boolean, text or NULL constant.
+type estimatorDuplicateKey struct {
+	kind rExprKind
+	i    int64
+	b    bool
+	t    string
+}
+
+// estimatorDuplicateEqualities reports, for each disjunct, whether an earlier one is the same
+// equality: both `operand = literal` (estimatorEqualityParts) with structurally equal operands and
+// literals (rexprEqShifted). Only an integer, boolean, text or NULL literal is ever structurally
+// equal to another, so the earlier equalities are bucketed by that literal and a disjunct is
+// compared only with its bucket — the same answer as comparing it with every earlier disjunct,
+// without the quadratic walk over a long IN list (cost.md §7f).
+func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
+	// first holds each literal's first operand; more the rare later distinct ones.
+	first := make(map[estimatorDuplicateKey]*rExpr, len(disjuncts))
+	var more map[estimatorDuplicateKey][]*rExpr
+	out := make([]bool, len(disjuncts))
+	for i, disjunct := range disjuncts {
+		operand, literal, ok := estimatorEqualityParts(disjunct)
+		if !ok {
+			continue
+		}
+		var key estimatorDuplicateKey
+		switch literal.kind {
+		case reConstInt:
+			key = estimatorDuplicateKey{kind: reConstInt, i: literal.cInt}
+		case reConstBool:
+			key = estimatorDuplicateKey{kind: reConstBool, b: literal.cBool}
+		case reConstText:
+			key = estimatorDuplicateKey{kind: reConstText, t: literal.cText}
+		case reConstNull:
+			key = estimatorDuplicateKey{kind: reConstNull}
+		default:
+			continue
+		}
+		head, ok := first[key]
+		if !ok {
+			first[key] = operand
+			continue
+		}
+		duplicate := rexprEqShifted(operand, head, 0)
+		for _, prior := range more[key] {
+			if duplicate {
+				break
+			}
+			duplicate = rexprEqShifted(operand, prior, 0)
+		}
+		if !duplicate {
+			if more == nil {
+				more = map[estimatorDuplicateKey][]*rExpr{}
+			}
+			more[key] = append(more[key], operand)
+		}
+		out[i] = duplicate
+	}
+	return out
 }
 
 func estimatorLiteral(expr *rExpr) bool {
@@ -1447,6 +1491,9 @@ func estimatorOperatorNodes(expr *rExpr) int64 {
 		if l, ok := expr.initInList(); ok {
 			total = satEstimateAdd(total, int64(len(l)))
 		}
+	case reInList:
+		// The chain's n − 1 OR nodes (this one is counted above); its operands are summed below.
+		total = satEstimateAdd(total, int64(len(expr.sargs))-2)
 	}
 	if (expr.kind == reAnd || expr.kind == reOr) && expr.lhs.kind == expr.kind {
 		// A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is summed along its
@@ -1908,22 +1955,26 @@ func (db *engine) estimateColumnStatistics(sp *selectPlan, global int) (int, *cu
 	return 0, nil, false
 }
 
+// estimateMergeOwner merges two expression owners (ordinal, state: 0 none, 1 one relation, 2 more
+// than one).
+func estimateMergeOwner(a, aState, b, bState int) (int, int) {
+	if aState == 2 || bState == 2 || aState == 1 && bState == 1 && a != b {
+		return 0, 2
+	}
+	if aState == 1 {
+		return a, 1
+	}
+	if bState == 1 {
+		return b, 1
+	}
+	return 0, 0
+}
+
 func estimateExpressionOwner(sp *selectPlan, expr *rExpr) (int, int) {
 	if expr == nil {
 		return 0, 0
 	}
-	merge := func(a, aState, b, bState int) (int, int) {
-		if aState == 2 || bState == 2 || aState == 1 && bState == 1 && a != b {
-			return 0, 2
-		}
-		if aState == 1 {
-			return a, 1
-		}
-		if bState == 1 {
-			return b, 1
-		}
-		return 0, 0
-	}
+	merge := estimateMergeOwner
 	switch expr.kind {
 	case reColumn:
 		for ordinal, rel := range sp.rels {
@@ -1935,6 +1986,14 @@ func estimateExpressionOwner(sp *selectPlan, expr *rExpr) (int, int) {
 		a, as := estimateExpressionOwner(sp, expr.lhs)
 		b, bs := estimateExpressionOwner(sp, expr.rhs)
 		return merge(a, as, b, bs)
+	case reInList:
+		// The chain's owner: its operands merged left to right, as the nested pairs merge.
+		a, as := estimateExpressionOwner(sp, expr.sargs[0])
+		for _, operand := range expr.sargs[1:] {
+			b, bs := estimateExpressionOwner(sp, operand)
+			a, as = estimateMergeOwner(a, as, b, bs)
+		}
+		return a, as
 	case reNot, reIsNull:
 		return estimateExpressionOwner(sp, expr.operand)
 	case reInValues:
@@ -1985,6 +2044,41 @@ func (db *engine) estimatePredicateSelectivityWithStatistics(sp *selectPlan, exp
 		return db.estimatePredicateSelectivityWithStatistics(sp, expr.lhs).Or(
 			db.estimatePredicateSelectivityWithStatistics(sp, expr.rhs),
 		)
+	case reInList:
+		// The left-deep chain's recursion, unrolled: descend the prefixes o1 … ok until one has a
+		// single owning relation (priced by its statistics, as the chain's node is) or only o1 is
+		// left, then OR in each later operand. The OR rule's capped sum is associative, so the parts
+		// fold as a balanced tree (orSelectivities).
+		operands := expr.sargs
+		owners := make([]int, len(operands))
+		states := make([]int, len(operands))
+		for i, operand := range operands {
+			own, ownState := estimateExpressionOwner(sp, operand)
+			if i == 0 {
+				owners[i], states[i] = own, ownState
+			} else {
+				owners[i], states[i] = estimateMergeOwner(owners[i-1], states[i-1], own, ownState)
+			}
+		}
+		k := len(operands) - 1 // the whole list was not single-owned
+		parts := make([]selectivityExpr, 0, len(operands))
+		for {
+			if k == 1 {
+				parts = append(parts, db.estimatePredicateSelectivityWithStatistics(sp, operands[0]))
+				break
+			}
+			if states[k-1] == 1 {
+				if scope, ok := db.planRelScope(sp.rels[owners[k-1]]); ok {
+					parts = append(parts, db.disjunctionSelectivityWithStatistics(operands[:k], scope))
+					break
+				}
+			}
+			k--
+		}
+		for _, operand := range operands[k:] {
+			parts = append(parts, db.estimatePredicateSelectivityWithStatistics(sp, operand))
+		}
+		return orSelectivities(parts)
 	case reNot:
 		return db.estimatePredicateSelectivityWithStatistics(sp, expr.operand).Not()
 	default:

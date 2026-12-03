@@ -44,6 +44,13 @@ func predicateRejectsNull(pred *rExpr) bool {
 		return predicateRejectsNull(pred.lhs) || predicateRejectsNull(pred.rhs)
 	case reOr:
 		return predicateRejectsNull(pred.lhs) && predicateRejectsNull(pred.rhs)
+	case reInList:
+		for _, operand := range pred.sargs {
+			if !predicateRejectsNull(operand) {
+				return false
+			}
+		}
+		return true
 	case reCompare:
 		return bare(pred.lhs) || bare(pred.rhs)
 	case reIsNull:
@@ -266,6 +273,15 @@ func (p *implicationProver) impliedByConjuncts(ws []*rExpr, pred *rExpr) bool {
 	if pred.kind == reOr {
 		return p.impliedByConjuncts(ws, pred.lhs) || p.impliedByConjuncts(ws, pred.rhs)
 	}
+	if pred.kind == reInList {
+		// An IN list is an n-ary OR of its equalities (indexes.md §9.1).
+		for _, operand := range pred.sargs {
+			if p.impliedByConjuncts(ws, operand) {
+				return true
+			}
+		}
+		return false
+	}
 	return false
 }
 
@@ -283,6 +299,13 @@ func (p *implicationProver) clauseImplies(w, pred *rExpr) bool {
 	switch w.kind {
 	case reOr:
 		return p.clauseImplies(w.lhs, pred) && p.clauseImplies(w.rhs, pred)
+	case reInList:
+		for _, operand := range w.sargs {
+			if !p.clauseImplies(operand, pred) {
+				return false
+			}
+		}
+		return true
 	case reAnd:
 		return p.clauseImplies(w.lhs, pred) || p.clauseImplies(w.rhs, pred)
 	}
@@ -307,6 +330,13 @@ func (p *implicationProver) clauseImplies(w, pred *rExpr) bool {
 			return true
 		}
 	}
+	if pred.kind == reInList {
+		for _, operand := range pred.sargs {
+			if p.clauseImplies(w, operand) {
+				return true
+			}
+		}
+	}
 	if premise, ok := comparisonAtom(w); ok {
 		return p.atomImplies(premise, pred)
 	}
@@ -323,6 +353,13 @@ func (p *implicationProver) atomImplies(premise implicationPremise, pred *rExpr)
 		return p.atomImplies(premise, pred.lhs) && p.atomImplies(premise, pred.rhs)
 	case reOr:
 		return p.atomImplies(premise, pred.lhs) || p.atomImplies(premise, pred.rhs)
+	case reInList:
+		for _, operand := range pred.sargs {
+			if p.atomImplies(premise, operand) {
+				return true
+			}
+		}
+		return false
 	case reIsNull:
 		// A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
 		if pred.negated {

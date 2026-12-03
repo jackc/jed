@@ -10,8 +10,10 @@ package jed
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func depthDB(t *testing.T) *Session {
@@ -125,5 +127,39 @@ func TestDepthNestingInWhereAndCheckIsBounded(t *testing.T) {
 	}
 	if c := codeOf(db, fmt.Sprintf("CREATE TABLE u (a i32 CHECK (%s > 0))", pred)); c != "54001" {
 		t.Fatalf("deep CHECK = %s, want 54001", c)
+	}
+}
+
+func TestLongInListPlansInLinearTime(t *testing.T) {
+	t.Parallel()
+	// An IN list has no element cap (spec/design/cost.md §7f): it resolves to one flat node, so no walk
+	// descends once per element. A list far longer than any nesting limit — on a bound column, so it
+	// neither folds nor lowers to a point set, and on the primary key, so it does — plans, estimates,
+	// renders and evaluates; a walk quadratic in the list (the estimator's duplicate-equality test,
+	// EXPLAIN's rendering) would take many minutes here rather than seconds. The bound is loose, so a
+	// loaded machine never trips it.
+	db := depthDB(t)
+	db.setMaxSQLLengthRaw(0)
+	if c := codeOf(db, "INSERT INTO t VALUES (199999, 2)"); c != "ok" {
+		t.Fatalf("insert = %s", c)
+	}
+	elems := make([]string, 200_000)
+	for i := range elems {
+		elems[i] = strconv.Itoa(i + 1)
+	}
+	list := strings.Join(elems, ", ")
+	for _, sql := range []string{
+		fmt.Sprintf("SELECT count(*) FROM t WHERE v + 0 IN (%s)", list),
+		fmt.Sprintf("SELECT count(*) FROM t WHERE v NOT IN (%s)", list),
+		fmt.Sprintf("SELECT count(*) FROM t WHERE id IN (%s)", list),
+		fmt.Sprintf("EXPLAIN (VERBOSE) SELECT id FROM t WHERE v IN (%s) OR id IN (%s)", list, list),
+	} {
+		start := time.Now()
+		if c := codeOf(db, sql); c != "ok" {
+			t.Fatalf("%.60s = %s, want ok", sql, c)
+		}
+		if elapsed := time.Since(start); elapsed > time.Minute {
+			t.Errorf("%.60s took %v", sql, elapsed)
+		}
 	}
 }

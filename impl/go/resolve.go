@@ -3842,10 +3842,10 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 		// machinery verbatim, so the per-element operand typing (a too-wide literal → 22003, a
 		// cross-family element → 42804) falls out; the OR / NOT nodes are built here exactly as
 		// resolveBinary / the NOT arm build them (both operands bool — an `=` always is), so the
-		// three-valued NULL semantics and cost fall out too. The chain is assembled in a loop,
-		// not resolved as one tree: it is as deep as the list is long, and resolving it
-		// recursively would use native stack per element (cost.md §7). The LHS is evaluated once
-		// per element (the OR-chain model — a documented cost consequence, cost.md §3).
+		// three-valued NULL semantics and cost fall out too. The chain is held flat, as one
+		// reInList node over the per-element `=` resolutions — the chain in every observable, but
+		// no walk descends once per element (cost.md §7f). The LHS is evaluated once per element
+		// (the OR-chain model — a documented cost consequence, cost.md §3).
 		// A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
 		// select_common_type over the operand and the list, the left operand first), so a text
 		// element is read as bpchar rather than comparing as text (bpchar.md §5).
@@ -3857,7 +3857,7 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			}
 			bpcharLhs = lt.kind == rtBpchar
 		}
-		var folded *rExpr
+		operands := make([]*rExpr, 0, len(e.In.List))
 		for _, elem := range e.In.List {
 			if bpcharLhs && !isAdaptableOperand(elem) {
 				_, et, err := resolve(s, elem, nil, ag, params)
@@ -3872,11 +3872,11 @@ func resolveNode(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *para
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
-			if folded == nil {
-				folded = eq
-			} else {
-				folded = &rExpr{kind: reOr, lhs: folded, rhs: eq}
-			}
+			operands = append(operands, eq)
+		}
+		folded := operands[0]
+		if len(operands) > 1 {
+			folded = &rExpr{kind: reInList, sargs: operands}
 		}
 		if e.In.Negated {
 			folded = &rExpr{kind: reNot, operand: folded}

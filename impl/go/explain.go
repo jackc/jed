@@ -1552,6 +1552,18 @@ func renderRExpr(e *rExpr) string {
 		return binary("and")
 	case reOr:
 		return binary("or")
+	case reInList:
+		// The left-deep chain's rendering, built in one pass (cost.md §7f): every chain node's
+		// opening parenthesis, then each operand closing one.
+		var b strings.Builder
+		b.WriteString(strings.Repeat("(", len(e.sargs)-1))
+		b.WriteString(renderRExpr(e.sargs[0]))
+		for _, operand := range e.sargs[1:] {
+			b.WriteString(" or ")
+			b.WriteString(renderRExpr(operand))
+			b.WriteByte(')')
+		}
+		return b.String()
 	case reIsNull:
 		if e.negated {
 			return "(" + renderRExpr(e.operand) + " is not null)"

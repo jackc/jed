@@ -2222,6 +2222,8 @@ func (e *rExpr) eval(row storedRow, env *evalEnv, m *costMeter) (Value, error) {
 			return Value{}, err
 		}
 		return boolOr(a, b), nil
+	case reInList:
+		return evalInList(e.sargs, row, env, m)
 	case reIsNull:
 		m.Charge(costs.OperatorEval)
 		v, err := e.operand.eval(row, env, m)
@@ -5499,6 +5501,31 @@ func evalOrChain(e *rExpr, row storedRow, env *evalEnv, m *costMeter) (Value, er
 			return acc, nil
 		}
 		b, err := spine[i].rhs.eval(row, env, m)
+		if err != nil {
+			return Value{}, err
+		}
+		acc = boolOr(acc, b)
+	}
+	return acc, nil
+}
+
+// evalInList evaluates a reInList (`x IN (…)`, grammar.md §20) exactly as its left-deep OR chain
+// evaluates (cost.md §7f): one `or` charge per chain node — n − 1 — before any operand, then the
+// operands left to right, folding with the Kleene OR and stopping at the first TRUE, which is returned
+// as is.
+func evalInList(operands []*rExpr, row storedRow, env *evalEnv, m *costMeter) (Value, error) {
+	for range operands[1:] {
+		m.Charge(operatorCost("or"))
+	}
+	acc, err := operands[0].eval(row, env, m)
+	if err != nil {
+		return Value{}, err
+	}
+	for _, operand := range operands[1:] {
+		if to3(acc) == tvTrue {
+			return acc, nil
+		}
+		b, err := operand.eval(row, env, m)
 		if err != nil {
 			return Value{}, err
 		}

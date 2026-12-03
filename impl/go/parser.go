@@ -52,12 +52,13 @@ func newBinaryExpr(op binaryOp, lhs, rhs exprNode, pos srcPos) exprNode {
 // any realistic query. Exceeding it aborts with 54001 statement_too_complex.
 const maxExprDepth = 256
 
-// maxInListElements is the maximum number of elements in an `IN (…)` value list (spec/design/cost.md
-// §7f, grammar.md §20). The list is parsed flat, so maxExprDepth never counts it, but it resolves to
-// a left-deep OR chain of as many levels — the one place a statement's resolved depth is not bounded
-// by its written nesting — and the walks below the parser recurse down that chain. The cap bounds it
-// at 54001, like the depth limit: a fixed, cross-core-identical constant.
-const maxInListElements = 1000
+// maxInListExpansion is the largest `IN (…)` value list expansion (spec/design/cost.md §7f,
+// grammar.md §20): the left operand's token count times the number of elements. An IN list resolves
+// to one `x = vi` per element, each holding its own copy of `x`, so the resolved size grows as that
+// product — the one place it is not linear in the statement's text. A larger product is 54001 at
+// parse time, like the depth limit: a fixed, cross-core-identical constant. A bare-column list stays
+// within it up to 1 048 576 elements.
+const maxInListExpansion = 1 << 20
 
 // maxIdentifierLength is the maximum length, in bytes, of a single identifier — table / column /
 // type / alias / function name (spec/design/cost.md §7; CLAUDE.md §13). The §13 identifier
@@ -7367,6 +7368,8 @@ func (p *parser) parseNot() (exprNode, error) {
 // `a + 1 IS NULL` binds as `(a + 1) IS NULL`. After the shared `IS` `NOT`? it dispatches
 // on the NULL vs DISTINCT FROM keyword (spec/grammar/grammar.ebnf `comparison`).
 func (p *parser) parseComparison() (exprNode, error) {
+	// start is the token index where the left operand begins (an IN list's expansion bound).
+	start := p.pos
 	lhs, err := p.parseConcat()
 	if err != nil {
 		return exprNode{}, err
@@ -7459,6 +7462,14 @@ func (p *parser) parseComparison() (exprNode, error) {
 			}
 			return exprNode{Kind: exprInSubquery, InSubquery: &inSubqueryExpr{Lhs: lhs, Query: q, Negated: predNegated}, Pos: opPos}, nil
 		}
+		// The list is parsed flat and resolves to one flat node (grammar.md §20), but each element
+		// holds its own copy of the left operand, so the operand's token count times the element
+		// count is bounded (spec/design/cost.md §7f): 54001, no position.
+		consumed := start + 2
+		if predNegated {
+			consumed++
+		}
+		lhsTokens := max(p.pos-consumed, 1)
 		// A non-empty value list (`IN ()` — parseConcat on `)` is a 42601 syntax error).
 		first, err := p.parseConcat()
 		if err != nil {
@@ -7472,13 +7483,9 @@ func (p *parser) parseComparison() (exprNode, error) {
 				return exprNode{}, err
 			}
 			list = append(list, elem)
-			// The list is parsed flat, so the nesting counter never sees it — but it resolves to an
-			// OR chain as deep as the list is long (grammar.md §20), which the recursive walks
-			// below the parser descend. The element cap bounds that depth the way maxExprDepth
-			// bounds written nesting (spec/design/cost.md §7f): 54001, no position.
-			if len(list) > maxInListElements {
+			if lhsTokens*len(list) > maxInListExpansion {
 				return exprNode{}, newError(StatementTooComplex, fmt.Sprintf(
-					"statement too complex: IN list exceeds the maximum of %d elements", maxInListElements,
+					"statement too complex: IN list expansion exceeds the maximum of %d", maxInListExpansion,
 				))
 			}
 		}

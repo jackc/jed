@@ -451,6 +451,12 @@ const (
 	reCompare
 	reAnd
 	reOr
+	// reInList is a literal `x IN (v1, …, vn)` list with n ≥ 2 (grammar.md §20, cost.md §7f): its
+	// operands, held in `sargs`, are the resolved `x = vi` in list order, and the node is exactly the
+	// left-deep OR chain `((x = v1 OR x = v2) OR …) OR x = vn` — its value, charges, folding,
+	// estimate, rendering and point extraction are the chain's — held flat, so no walk descends once
+	// per element. A one-element list resolves to its single `=`. `NOT IN` wraps it in reNot.
+	reInList
 	reIsNull
 	// reIsJson is `operand IS [NOT] JSON …` (json-sql-functions.md §5): well-formedness + optional
 	// kind / unique-keys test over a string / json / jsonb operand. A NULL operand → NULL; else a
@@ -1296,7 +1302,7 @@ type rExpr struct {
 	// static result type — for abs over an integer it is the operand's integer type, so the
 	// magnitude is range-checked at that boundary; otherwise decimal.
 	sfunc scalarFunc
-	sargs []*rExpr
+	sargs []*rExpr // also reInList: its per-element `x = vi` operands, in list order
 	// reArrayFunc: the polymorphic array function; its argument nodes reuse `sargs`. The result
 	// type lives in the surrounding resolvedType (carried out of resolve), not on the node — the
 	// kernel produces the result value from the operands (an array value is self-describing).

@@ -59,6 +59,15 @@ func foldNode(db *engine, e *rExpr) {
 			}
 		}
 	}
+	if e.kind == reInList {
+		foldInList(db, e)
+		return
+	}
+	foldSelf(db, e)
+}
+
+// foldSelf folds e itself, its children already folded.
+func foldSelf(db *engine, e *rExpr) {
 	if !foldAdmitted(e) {
 		return
 	}
@@ -71,6 +80,35 @@ func foldNode(db *engine, e *rExpr) {
 		}
 	}
 	foldConnective(e)
+}
+
+// foldInList folds a reInList (its operands already folded) exactly as its left-deep OR chain folds
+// bottom-up (cost.md §7f). While the folded prefix is a single operand, the next chain node
+// `prefix OR o` is folded as a reOr is — evaluated when both are constants, else reduced by
+// foldConnective. Once the prefix is a chain it is no constant, so a node only drops a FALSE right
+// operand. A list left with one operand becomes it.
+func foldInList(db *engine, e *rExpr) {
+	operands := e.sargs
+	acc := make([]*rExpr, 0, len(operands))
+	acc = append(acc, operands[0])
+	for _, r := range operands[1:] {
+		if len(acc) == 1 {
+			node := &rExpr{kind: reOr, lhs: acc[0], rhs: r}
+			foldSelf(db, node)
+			if node.kind == reOr {
+				acc = append(acc[:0], node.lhs, node.rhs)
+			} else {
+				acc = append(acc[:0], node)
+			}
+		} else if r.kind != reConstBool || r.cBool {
+			acc = append(acc, r)
+		}
+	}
+	if len(acc) == 1 {
+		*e = *acc[0]
+		return
+	}
+	e.sargs = acc
 }
 
 // foldConnective drops a constant operand of AND/OR that cannot change the value (planner.md §3.7):
