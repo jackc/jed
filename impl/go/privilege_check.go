@@ -535,7 +535,7 @@ func (db *engine) checkPrivileges(stmt statement) error {
 		case req.isTempDDL ||
 			(stmt.DropTable != nil && db.anyTempTable(stmt.DropTable.Names)) ||
 			(stmt.CreateIndex != nil && db.isTempTable(stmt.CreateIndex.Table)) ||
-			(stmt.DropIndex != nil && db.isTempIndex(stmt.DropIndex.Name)) ||
+			(stmt.DropIndex != nil && db.dropIndexTargetsTemp(stmt.DropIndex)) ||
 			(stmt.DropSequence != nil && db.anyTempSequence(stmt.DropSequence.Names)) ||
 			(stmt.AlterTable != nil && db.alterTableTargetsTemp(stmt.AlterTable)) ||
 			// A temporary view's DDL is temp DDL too (views.md §10): spelled TEMP or temp., or naming
@@ -845,6 +845,15 @@ func (db *engine) viewNameTargetsTemp(q *string, name string) bool {
 		return *q == "temp"
 	}
 	return db.isTempView(name)
+}
+
+// dropIndexTargetsTemp reports whether a DROP INDEX is temp DDL: qualified, iff the qualifier is
+// `temp`; unqualified, iff the index is one of the session's temporary indexes.
+func (db *engine) dropIndexTargetsTemp(di *dropIndex) bool {
+	if di.DB != nil {
+		return *di.DB == "temp"
+	}
+	return db.isTempIndex(di.Name)
 }
 
 // dropViewTargetsTemp reports whether any name in a DROP VIEW list is temp DDL (viewNameTargetsTemp).

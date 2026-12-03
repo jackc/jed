@@ -2717,8 +2717,9 @@ func (p *parser) indexKeyFromExpr(expr exprNode, start, end int) indexKeyElem {
 	return indexKeyElem{Expr: &e, Text: renderTokens(p.tokens[start:end])}
 }
 
-// parseDropIndex parses `DROP INDEX <name>` (spec/design/grammar.md §30). A missing index
-// (42704) or a table's name (42809) is rejected at execution time, not here.
+// parseDropIndex parses `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index
+// (42704), a table's name (42809), or an unknown database (42P01) is rejected at execution time,
+// not here.
 func (p *parser) parseDropIndex() (*dropIndex, error) {
 	if err := p.expectKeyword("drop"); err != nil {
 		return nil, err
@@ -2726,11 +2727,11 @@ func (p *parser) parseDropIndex() (*dropIndex, error) {
 	if err := p.expectKeyword("index"); err != nil {
 		return nil, err
 	}
-	name, err := p.expectIdentifier()
+	db, name, err := p.parseQualifiedTableName()
 	if err != nil {
 		return nil, err
 	}
-	return &dropIndex{Name: name}, nil
+	return &dropIndex{DB: db, Name: name}, nil
 }
 
 // parseCreateType parses `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a

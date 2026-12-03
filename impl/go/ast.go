@@ -475,9 +475,12 @@ type indexPredicate struct {
 	Expr exprNode
 }
 
-// DropIndex is a DROP INDEX <name> statement — remove one secondary index
-// (spec/design/indexes.md §2). Missing → 42704; a table's name → 42809.
+// DropIndex is a DROP INDEX [db.]<name> statement — remove one secondary index
+// (spec/design/indexes.md §2). DB names the database (`main`, `temp`, or a host attachment —
+// attached-databases.md §3); nil, the name resolves in the session's temporary domain, then `main`.
+// Missing → 42704; a table's name → 42809; an unknown database → 42P01.
 type dropIndex struct {
+	DB   *string
 	Name string
 }
 

@@ -326,6 +326,7 @@ var supportedCapabilities = []string{
 	// The partial-index predicate-implication prover (spec/design/indexes.md §9.1).
 	"query.index_partial_implication",
 	"query.index_partial_refutation",
+	"ddl.drop_index_qualified",
 	// A full partial-index scan with no access predicate, and its ORDER BY walk (indexes.md §9.2).
 	"query.index_partial_full_scan",
 	// Partial indexes on the OR/IN interval-set and index-nested-loop paths (indexes.md §9.3).

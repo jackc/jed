@@ -5110,40 +5110,72 @@ func (db *engine) buildIndexEntries(scope *string, table *catTable, def *indexDe
 }
 
 // executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2): a table's name is
-// 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. The index is
-// resolved along the resolution walk (session-local → persistent — temp-tables.md §8) and removed
-// from the snapshot that owns it, so dropping a temp table's index makes zero file writes.
+// 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified index
+// is resolved along the resolution walk (session-local → persistent — temp-tables.md §8); a qualifier
+// names the database (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one
+// 42P01, a read-only attachment 25006). The index is removed from the snapshot that owns it, so
+// dropping a temp table's index makes zero file writes.
 func (db *engine) executeDropIndex(di *dropIndex) (outcome, error) {
-	// lkpTable covers both scopes, so DROP INDEX naming a table is 42809 regardless of kind.
-	if _, ok := db.lkpTable(di.Name); ok || db.isView(di.Name) {
+	var scope string
+	switch {
+	case di.DB != nil:
+		if err := db.checkAttachmentWritable(di.DB); err != nil {
+			return outcome{}, err
+		}
+		scope = *di.DB
+		if scope != "main" && scope != "temp" && db.attachReadSnap(scope) == nil {
+			return outcome{}, newError(UndefinedTable, `database "`+scope+`" is not attached`)
+		}
+	case db.isTempIndex(di.Name):
+		scope = "temp"
+	default:
+		scope = "main"
+	}
+	// Unqualified, lkpTable covers both implicit scopes, so DROP INDEX naming a table is 42809
+	// regardless of kind; qualified, only the named database's relations count.
+	var notIndex bool
+	if di.DB == nil {
+		_, isTable := db.lkpTable(di.Name)
+		notIndex = isTable || db.isView(di.Name)
+	} else {
+		snap := db.snapForScope(scope)
+		_, isTable := snap.table(di.Name)
+		notIndex = isTable || snap.view(di.Name) != nil
+	}
+	if notIndex {
 		return outcome{}, newError(WrongObjectType, di.Name+" is not an index")
 	}
 	nameKey := di.Name
-	if db.isTempIndex(di.Name) {
-		tableKey, def, _ := db.tempSnap().findIndex(di.Name)
-		if err := db.checkIndexOwner(tableKey, &def); err != nil {
-			return outcome{}, err
-		}
-		db.session.tx.tempDirty = true
-		db.session.tx.tempWorking.removeIndex(tableKey, nameKey)
-		return outcome{Kind: outcomeStatement, Cost: 0}, nil
-	}
-	tableKey, def, ok := db.findIndex(di.Name)
+	tableKey, def, ok := db.snapForScope(scope).findIndex(di.Name)
 	if !ok {
 		return outcome{}, newError(UndefinedObject, "index does not exist: "+di.Name)
 	}
-	if err := db.checkIndexOwner(tableKey, &def); err != nil {
+	if err := db.checkIndexOwner(scope, tableKey, &def); err != nil {
 		return outcome{}, err
 	}
-	db.working().removeIndex(tableKey, nameKey)
+	var snap *snapshot
+	switch scope {
+	case "temp":
+		snap = db.tempWorking()
+	case "main":
+		snap = db.working()
+	default:
+		snap = db.attachWriteSnap(scope)
+	}
+	snap.removeIndex(tableKey, nameKey)
 	return outcome{Kind: outcomeStatement, Cost: 0}, nil
 }
 
 // checkIndexOwner refuses a DROP INDEX of an index a constraint owns — a UNIQUE constraint's backing
 // index or an EXCLUDE constraint's (constraints.md §5.5, gist.md §7). 2BP01, matching PostgreSQL's
 // "cannot drop index … because constraint … requires it"; ALTER TABLE … DROP CONSTRAINT drops both.
-func (db *engine) checkIndexOwner(tableKey string, def *indexDef) error {
-	t, ok := db.lkpTable(tableKey)
+// scope is the index's own database (`main`, `temp`, or a host attachment).
+func (db *engine) checkIndexOwner(scope, tableKey string, def *indexDef) error {
+	snap := db.snapForScope(scope)
+	if snap == nil {
+		return nil
+	}
+	t, ok := snap.table(tableKey)
 	if !ok {
 		return nil
 	}
@@ -5157,7 +5189,7 @@ func (db *engine) checkIndexOwner(tableKey string, def *indexDef) error {
 		}
 	}
 	if owner == "" {
-		return db.checkIndexFkDependents(tableKey, t, def)
+		return db.checkIndexFkDependents(scope, t, def)
 	}
 	return newError(DependentObjectsStillExist,
 		"cannot drop index "+def.Name+" because constraint "+owner+" on table "+t.Name+" requires it").
@@ -5173,7 +5205,7 @@ func (db *engine) checkIndexOwner(tableKey string, def *indexDef) error {
 // index still covers the same set — a documented divergence from PostgreSQL, which binds the FK to
 // one index and refuses dropping that one even when a twin exists (§5.5). An FK never crosses
 // domains (temp-tables.md §8), so only the index's own domain is scanned.
-func (db *engine) checkIndexFkDependents(tableKey string, t *catTable, def *indexDef) error {
+func (db *engine) checkIndexFkDependents(scope string, t *catTable, def *indexDef) error {
 	cols := def.columnOrdinals()
 	if !def.Unique || cols == nil {
 		return nil
@@ -5191,10 +5223,7 @@ func (db *engine) checkIndexFkDependents(tableKey string, t *catTable, def *inde
 			return nil
 		}
 	}
-	snap := db.readSnap()
-	if db.isTempTable(tableKey) {
-		snap = db.tempSnap()
-	}
+	snap := db.snapForScope(scope) // the index's own database, resolved by the caller
 	tableKeys := make([]string, 0, len(snap.tables))
 	for k := range snap.tables {
 		tableKeys = append(tableKeys, k)
