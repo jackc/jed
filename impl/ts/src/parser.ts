@@ -3406,11 +3406,14 @@ class Parser {
   }
 
   // parseConflictColumn parses one `ON CONFLICT ( … )` inference element (spec/design/upsert.md §2):
-  // a column, an optional `COLLATE "name"`, an optional operator-class word (any word other than
+  // a key spelled as a CREATE INDEX key element (a column, a bare function call, or a parenthesized
+  // expression), an optional `COLLATE "name"`, an optional operator-class word (any word other than
   // ASC/DESC/NULLS — positional, so non-reserved), then PostgreSQL's ASC/DESC and NULLS FIRST|LAST,
   // which are recorded for resolution to reject (42P10).
   private parseConflictColumn(): ConflictColumn {
-    const name = this.expectIdentifier();
+    const key = this.parseIndexElement();
+    const name = key.kind === "column" ? key.name : "";
+    const expr = key.kind === "expr" ? key.expr : null;
     let collation: string | null = null;
     if (this.peekKeyword() === "collate") {
       this.advance();
@@ -3439,7 +3442,7 @@ class Parser {
       this.advance();
       nulls = true;
     }
-    return { name, collation, opclass, ordering, nulls };
+    return { name, expr, collation, opclass, ordering, nulls };
   }
 
   // parseOnConflict parses the optional `ON CONFLICT [target] action` clause (UPSERT —

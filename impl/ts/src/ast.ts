@@ -1130,12 +1130,17 @@ export type ConflictTarget =
   | { kind: "constraint"; name: string };
 
 // ConflictColumn is one element of an `ON CONFLICT ( … )` inference list (spec/design/upsert.md
-// §2): a column and PostgreSQL's optional decorations — `collation` (COLLATE "name") and `opclass`
-// (a bare B-tree operator-class name), each the collation / class the column's key must use, null
-// when absent. `ordering` / `nulls` record a written ASC/DESC / NULLS FIRST|LAST, parsed only so
-// resolution can reject them (42P10) in element order.
+// §2): a column or an expression (spelled like a CREATE INDEX key) and PostgreSQL's optional
+// decorations — `collation` (COLLATE "name") and `opclass` (a bare B-tree operator-class name),
+// each the collation / class the element's key must use, null when absent. `ordering` / `nulls`
+// record a written ASC/DESC / NULLS FIRST|LAST, parsed only so resolution can reject them (42P10)
+// in element order.
 export type ConflictColumn = {
+  // The column, for a column element (empty for an expression element).
   name: string;
+  // The expression, for an expression element (`lower(email)`, `(a + b)`); a parenthesized bare
+  // column (`(a)`) is a column element.
+  expr: Expr | null;
   collation: string | null;
   opclass: string | null;
   ordering: boolean;

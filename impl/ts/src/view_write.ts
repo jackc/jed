@@ -13,8 +13,8 @@
 // WHERE clauses resolve the same way and are AND-ed ahead of the statement's own; the checked views'
 // WHERE clauses become the statement's check-option checks (resolveViewChecks, §15.6).
 
-import type { CheckOption, ConflictColumn, ConflictTarget, Expr } from "./ast.ts";
-import type { Column, DefaultExpr, Table } from "./catalog.ts";
+import type { CheckOption, ConflictColumn, Expr } from "./ast.ts";
+import type { Column, DefaultExpr } from "./catalog.ts";
 import type { EngineError } from "./errors.ts";
 import { engineError } from "./errors.ts";
 import type { RExpr } from "./executor.ts";
@@ -85,45 +85,6 @@ export type ViewWrite = {
   // column default, nearest the target first (views.md §16.1). Empty for UPDATE and DELETE.
   defaultOverrides: [number, DefaultExpr][];
 };
-
-// viewConflictTarget maps an ON CONFLICT target through the view to the base table (views.md
-// §15.7): a column list names view columns, each of which must exist (42703) and lead to a base
-// column — a read-only column leads to an expression, which no unique index's column list matches
-// (42P10). A view has no constraints, so ON CONSTRAINT is always 42704.
-export function viewConflictTarget(
-  vw: ViewWrite,
-  table: Table,
-  target: ConflictTarget | null,
-  checkNames: (c: ConflictColumn) => void,
-): ConflictTarget | null {
-  if (target === null) return null;
-  if (target.kind === "constraint") {
-    throw engineError(
-      "undefined_object",
-      `constraint ${target.name} for table ${vw.view} does not exist`,
-    );
-  }
-  // Each element in order: its written ordering, the view column, then its decoration names
-  // (upsert.md §2) — PostgreSQL resolves the target against the view before the rewrite maps it.
-  const positions = target.columns.map((c) => {
-    checkConflictOrdering(c);
-    const k = vw.top.columns.findIndex((col) => col.name === c.name);
-    if (k < 0) throw engineError("undefined_column", "column does not exist: " + c.name);
-    checkNames(c);
-    return k;
-  });
-  const columns = positions.map((k, i) => {
-    const f = followLayer(vw.top, k);
-    if (f.kind === "expr") {
-      throw engineError(
-        "invalid_column_reference",
-        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-      );
-    }
-    return { ...target.columns[i]!, name: table.columns[f.index]!.name };
-  });
-  return { kind: "columns", columns };
-}
 
 // checkConflictOrdering is the written-ordering check on one ON CONFLICT inference element
 // (spec/design/upsert.md §2), raised before the element's column is looked up — PostgreSQL's

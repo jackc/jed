@@ -833,7 +833,6 @@ import {
   columnRefPosition,
   renamedNames,
   checkConflictOrdering,
-  viewConflictTarget,
   viewsBottomUp,
   writeVerb,
 } from "./view_write.ts";
@@ -16563,11 +16562,11 @@ export class Engine {
   }
 
   // resolveOnConflict resolves an ON CONFLICT clause (spec/design/upsert.md §2/§5) into a
-  // ConflictPlan: the arbiter, plus — for DO UPDATE — the resolved SET assignment plans and the
+  // ConflictPlan: the arbiters, plus — for DO UPDATE — the resolved SET assignment plans and the
   // optional WHERE filter, both resolved against the [existing | excluded] scope. Threads the
   // statement ptypes so a $N in a SET/WHERE unifies with the rest of the INSERT. For an INSERT
-  // through an updatable view (vw, views.md §15.7) the target maps through the view and the scope
-  // exposes the view's columns, on the existing row and on `excluded`; the SET columns were already
+  // through an updatable view (vw, views.md §15.7) the target resolves in the view's columns, and
+  // the scope exposes them too, on the existing row and on `excluded`; the SET columns were already
   // retargeted at the base table.
   private resolveOnConflict(
     table: Table,
@@ -16576,55 +16575,24 @@ export class Engine {
     vw: ViewWrite | null,
     ptypes: ParamTypes,
   ): ConflictPlan {
-    // `ON CONFLICT (cols) WHERE index_predicate` (upsert.md §2): the target's elements are checked
-    // first, in order (ASC/DESC 42P10, column 42703, collation / operator class 42704), then the
-    // predicate resolves against the table like a partial-index predicate (subquery 0A000, `$N`
-    // 42P02, aggregate 42803, window 42P20; no type or mutability check — PostgreSQL's), and only
-    // then is the arbiter inferred (42P10).
-    let indexPredicate: RExpr | null = null;
-    if (oc.indexPredicate !== null) {
-      if (vw !== null) {
-        throw engineError(
-          "feature_not_supported",
-          "ON CONFLICT ... WHERE through a view is not supported",
-        );
-      }
-      if (oc.target !== null && oc.target.kind === "columns") {
-        for (const c of oc.target.columns) {
-          checkConflictOrdering(c);
-          if (columnIndex(table, c.name) < 0)
-            throw engineError("undefined_column", "column does not exist: " + c.name);
-          checkConflictNames(this, c);
-        }
-      }
-      rejectIndexPredicateStructure(oc.indexPredicate);
-      const predPt = new ParamTypes();
-      predPt.indexContext = true;
-      indexPredicate = resolve(
-        Scope.index(this, table),
-        oc.indexPredicate,
-        null,
-        { collecting: false, groupKeys: [], specs: [] },
-        predPt,
-      ).node;
-    }
-    const target =
-      vw === null
-        ? oc.target
-        : viewConflictTarget(vw, table, oc.target, (c) => checkConflictNames(this, c));
-    const arb = resolveArbiter(this, table, target, indexPredicate);
+    // The arbiters (upsert.md §2): the target's elements in order (ASC/DESC 42P10, the column 42703
+    // or the expression's own errors, collation / operator class 42704), then the `WHERE
+    // index_predicate`, which resolves like a partial-index predicate (subquery 0A000, `$N` 42P02,
+    // aggregate 42803, window 42P20; no type or mutability check — PostgreSQL's), and only then the
+    // index search (42P10). Through a view both are written in its columns (views.md §15.7).
+    const arbs = resolveArbiters(this, table, vw, oc.target, oc.indexPredicate);
     if (!oc.doUpdate) {
-      return { arb, doUpdate: false, assignments: [], filter: null };
+      return { arbs, doUpdate: false, assignments: [], filter: null };
     }
     // DO UPDATE requires a target (spec/design/upsert.md §2) — PostgreSQL's message.
-    if (arb === null) {
+    if (arbs.length === 0) {
       throw engineError(
         "syntax_error",
         "ON CONFLICT DO UPDATE requires inference specification or constraint name",
       );
     }
     // An exclusion constraint arbitrates DO NOTHING only (PostgreSQL's infer_arbiter_indexes).
-    if (arb.kind === "exclusion") {
+    if (arbs[0]!.kind === "exclusion") {
       throw engineError(
         "wrong_object_type",
         "ON CONFLICT DO UPDATE not supported with exclusion constraints",
@@ -16722,7 +16690,7 @@ export class Engine {
     const setTargets = table.columns.map((_, i) => plans.some((p) => p.idx === i));
     const need = generatedRecomputeSet(table, setTargets);
     const generated = need !== null ? this.resolveGeneratedExprs(table, need, ptypes) : [];
-    return { arb, doUpdate: true, assignments: plans, filter, generated };
+    return { arbs, doUpdate: true, assignments: plans, filter, generated };
   }
 
   // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
@@ -17040,10 +17008,10 @@ export class Engine {
     // A planned update: the existing row's old storage key, its new one (they differ when the DO
     // UPDATE assigned a primary-key column — a re-key, upsert.md §5), and its new and old values.
     const updates: { key: Uint8Array; newKey: Uint8Array; newRow: Row; oldRow: Row }[] = [];
-    // The overlay (upsert.md §3): the arbiter keys of rows this statement inserted or updated (an
-    // update's NEW key — the §4 second-affect rule), and the storage keys of the committed rows it
-    // updated (their committed arbiter entry no longer describes them).
-    const affectedArb = new Set<string>();
+    // The overlay (upsert.md §3): per arbiter, the arbiter keys of rows this statement inserted or
+    // updated (an update's NEW key — the §4 second-affect rule), and the storage keys of the
+    // committed rows it updated (their committed arbiter entry no longer describes them).
+    const affectedArb = plan.arbs.map(() => new Set<string>());
     const affectedStored = new Set<string>();
     const upGenerated = plan.generated ?? [];
     const pkAssigned =
@@ -17093,7 +17061,7 @@ export class Engine {
         yield* evalChecksSteps(checks, relation, row, checkEnv(), meter);
       }
 
-      if (plan.arb === null) {
+      if (plan.arbs.length === 0) {
         // No-target DO NOTHING: skip on ANY uniqueness conflict (committed OR an earlier planned
         // insert); else insert (upsert.md §2/§3).
         const pkk = pk.length > 0 ? encodePkKey(colTypes, pk, colls, row) : null;
@@ -17165,8 +17133,9 @@ export class Engine {
       // An ON CONSTRAINT exclusion arbiter (DO NOTHING only — resolveOnConflict rejects DO UPDATE
       // with 42809): skip a row this constraint excludes against a stored row or an earlier planned
       // insert; any other conflict is caught by the end-state validation.
-      if (plan.arb.kind === "exclusion") {
-        const chk = excChecks[plan.arb.exclusionPos]!;
+      const arb0 = plan.arbs[0]!;
+      if (arb0.kind === "exclusion") {
+        const chk = excChecks[arb0.exclusionPos]!;
         if (
           yield* this.exclusionConflictsPlannedSteps(
             dbScope,
@@ -17184,30 +17153,36 @@ export class Engine {
         continue;
       }
 
-      // Arbiter present (DO UPDATE always; DO NOTHING with a target).
-      const ak = yield* this.arbiterProbeKeySteps(
-        plan.arb,
-        store.columnTypes(),
-        pk,
-        colls,
-        rindexes,
-        row,
-      );
-      if (ak === null) {
-        // A NULL-bearing arbiter key never conflicts (NULLS DISTINCT) — plain insert.
-        yield* viewCheck(row);
-        inserts.push(row);
-        continue;
+      // Arbiters present (DO UPDATE always; DO NOTHING with a target). §3 step 1: the row's key on
+      // each arbiter (null when NULL-bearing, or outside a partial arbiter's predicate — it never
+      // conflicts there).
+      const keys: (Uint8Array | null)[] = [];
+      for (const arb of plan.arbs) {
+        keys.push(
+          yield* this.arbiterProbeKeySteps(arb, store.columnTypes(), pk, colls, rindexes, row),
+        );
       }
-      const akKey = ak.join(",");
-      // §3 step 2: an UNAFFECTED committed row holding the arbiter key. A committed row this
-      // statement already updated is found, if at all, by its new key (step 3).
-      let existing = yield* this.arbiterExistingSteps(plan.arb, readStore, table, ak);
-      if (existing !== null && affectedStored.has(existing.key.join(","))) existing = null;
+      // §3 steps 2–3, arbiter by arbiter in order: the first arbiter on which the row meets an
+      // UNAFFECTED committed row decides a conflict with it; the first on which it meets a row this
+      // statement already inserted or updated decides a second affect (§4). A committed row this
+      // statement already updated is found, if at all, by its new key.
+      let existing: { key: Uint8Array; row: Row } | null = null;
+      let secondAffect = false;
+      for (let a = 0; a < plan.arbs.length; a++) {
+        const ak = keys[a]!;
+        if (ak === null) continue;
+        const found = yield* this.arbiterExistingSteps(plan.arbs[a]!, readStore, table, ak);
+        if (found !== null && !affectedStored.has(found.key.join(","))) {
+          existing = found;
+          break;
+        }
+        if (affectedArb[a]!.has(ak.join(","))) {
+          secondAffect = true;
+          break;
+        }
+      }
       if (existing === null) {
-        // §3 step 3: a row this statement already inserted or updated holds the key — it may not
-        // be affected again (§4).
-        if (affectedArb.has(akKey)) {
+        if (secondAffect) {
           if (plan.doUpdate) {
             throw engineError(
               "cardinality_violation",
@@ -17216,9 +17191,12 @@ export class Engine {
           }
           continue; // DO NOTHING → skip
         }
-        // No conflict on the arbiter → insert (a non-arbiter conflict is caught by the end-state
+        // No conflict on any arbiter → insert (a non-arbiter conflict is caught by the end-state
         // validation below).
-        affectedArb.add(akKey);
+        for (let a = 0; a < keys.length; a++) {
+          const k = keys[a]!;
+          if (k !== null) affectedArb[a]!.add(k.join(","));
+        }
         yield* viewCheck(row);
         inserts.push(row);
         continue;
@@ -17281,15 +17259,17 @@ export class Engine {
       yield* viewCheck(newRow);
       // Assigning a key member re-keys the row (upsert.md §5).
       const newKey = pkAssigned ? encodePkKey(colTypes, pk, colls, newRow) : existing.key;
-      const nak = yield* this.arbiterProbeKeySteps(
-        plan.arb,
-        store.columnTypes(),
-        pk,
-        colls,
-        rindexes,
-        newRow,
-      );
-      if (nak !== null) affectedArb.add(nak.join(","));
+      for (let a = 0; a < plan.arbs.length; a++) {
+        const nak = yield* this.arbiterProbeKeySteps(
+          plan.arbs[a]!,
+          store.columnTypes(),
+          pk,
+          colls,
+          rindexes,
+          newRow,
+        );
+        if (nak !== null) affectedArb[a]!.add(nak.join(","));
+      }
       affectedStored.add(existing.key.join(","));
       updates.push({ key: existing.key, newKey, newRow, oldRow: existing.row });
     }
@@ -21958,9 +21938,10 @@ export class Engine {
   // rewriteInsertTarget retargets an INSERT through an updatable view at its base table (views.md
   // §15.2): the column list becomes the base columns the view's targets map to. An ON CONFLICT DO
   // UPDATE's SET columns map the same way, and `SET c = DEFAULT` assigns the view column's default,
-  // which is NULL, as in UPDATE (§15.7). The conflict target maps when the clause is resolved
-  // (viewConflictTarget). It returns a copy of the statement (the written one is left intact) and
-  // the write, or the statement unchanged and null when the target is not a view.
+  // which is NULL, as in UPDATE (§15.7). The conflict target resolves in the view's columns when
+  // the clause is resolved (resolveArbiters). It returns a copy of the statement (the written one
+  // is left intact) and the write, or the statement unchanged and null when the target is not a
+  // view.
   rewriteInsertTarget(ins: Insert): { ins: Insert; vw: ViewWrite | null } {
     const set =
       ins.onConflict !== null && ins.onConflict.doUpdate ? ins.onConflict.assignments : [];
@@ -38996,9 +38977,10 @@ export type Arbiter =
 
 // ConflictPlan is a resolved ON CONFLICT clause (spec/design/upsert.md), built by resolveOnConflict.
 export type ConflictPlan = {
-  // arb is the arbiter constraint; null = no target (legal only with DO NOTHING — any uniqueness
-  // conflict is then skipped).
-  arb: Arbiter | null;
+  // arbs are the arbiter constraints whose violation triggers the action, in the upsert.md §2 order
+  // (primary key, then unique indexes in catalog order). Empty only with DO NOTHING and no target
+  // (any uniqueness conflict is then skipped); an ON CONSTRAINT target names exactly one.
+  arbs: Arbiter[];
   doUpdate: boolean;
   assignments: AssignPlan[];
   filter: RExpr | null;
@@ -39057,99 +39039,177 @@ function columnBtreeOpclass(t: Type): string | null {
   }
 }
 
-// conflictDecorationsHold reports whether a column's index keys satisfy an inference element's
-// decorations (upsert.md §2): a COLLATE needs a collatable column (text / bpchar, or an array of either) frozen under that
-// collation, an operator class needs the column type's default class. Every jed key over a column
-// shares the column's collation and class, so this depends on the column alone.
-function conflictDecorationsHold(col: Column, c: ConflictColumn): boolean {
+// keyDecorationsHold reports whether index keys of type ty under keyCollation (null is C) satisfy
+// an inference element's decorations (upsert.md §2): a COLLATE needs a collatable key (text /
+// bpchar, or an array of either) under that collation, an operator class needs the key type's
+// default class. Every jed key over a column shares the column's collation and class, and an
+// expression key's are its result's, so this depends on the key alone.
+function keyDecorationsHold(ty: Type, keyCollation: string | null, c: ConflictColumn): boolean {
   if (c.collation !== null) {
-    const t = col.type.kind === "array" ? col.type.elem : col.type;
+    const t = ty.kind === "array" ? ty.elem : ty;
     const collatable = t.kind === "scalar" && (t.scalar === "text" || t.scalar === "bpchar");
-    if (!collatable || (col.collation ?? "C") !== c.collation) return false;
+    if (!collatable || (keyCollation ?? "C") !== c.collation) return false;
   }
-  if (c.opclass !== null && canonicalBtreeOpclass(c.opclass) !== columnBtreeOpclass(col.type)) {
+  if (c.opclass !== null && canonicalBtreeOpclass(c.opclass) !== columnBtreeOpclass(ty)) {
     return false;
   }
   return true;
 }
 
-// resolveArbiter resolves an ON CONFLICT target into an Arbiter (spec/design/upsert.md §2): a
-// column list is matched as an order-independent SET against a unique index / the primary key (no
-// match → 42P10), each element first checked in order (ASC/DESC 42P10, column 42703, collation /
-// operator class 42704) and its decorations then narrowing the match; ON CONSTRAINT name names a
-// unique index or the synthesized <table>_pkey (miss → 42704). A null target → null arbiter
-// (legal only with DO NOTHING).
-//
-// indexPredicate is the resolved `WHERE index_predicate` of a column target (table-local columns):
-// with it, a PARTIAL unique index whose predicate it implies (indexes.md §9.1) is also inferable,
-// after the PK and every non-partial unique index (each in name byte order). Without it no partial
-// index is inferred, as in PostgreSQL. The decorations narrow partial candidates too.
-export function resolveArbiter(
+// InferKey is one resolved ON CONFLICT inference element (upsert.md §2): a column of the target
+// table, or an expression over its columns (resolved and constant-folded like an index expression
+// key).
+type InferKey = { kind: "column"; index: number } | { kind: "expr"; expr: RExpr };
+
+// inferKeyOf classifies a resolved inference element: a bare column is a column element.
+function inferKeyOf(node: RExpr): InferKey {
+  if (node.kind === "column") return { kind: "column", index: node.index };
+  return { kind: "expr", expr: node };
+}
+
+// resolveArbiters resolves an ON CONFLICT target into its arbiters (spec/design/upsert.md §2). An
+// inference list resolves element by element — the written ordering (42P10), then the column
+// (42703) or the expression (resolved against the table like an index expression key, or against
+// the view's columns for a write through vw — views.md §15.7), then the collation / operator-class
+// names (42704) — then the `WHERE index_predicate` resolves the same way, and only then are the
+// unique indexes / primary key matched: every inferable one is an arbiter, primary key first, then
+// the unique indexes in catalog order; none is 42P10. ON CONSTRAINT name names one unique index,
+// the synthesized <table>_pkey, or an exclusion constraint (miss 42704; always 42704 through a
+// view). A null target → no arbiters (legal only with DO NOTHING).
+export function resolveArbiters(
   catalog: Engine,
   table: Table,
+  vw: ViewWrite | null,
   target: ConflictTarget | null,
-  indexPredicate: RExpr | null,
-): Arbiter | null {
-  if (target === null) return null;
-  const pk = pkIndices(table);
-  if (target.kind === "columns") {
-    const want = new Set<number>();
-    let decorationsHold = true;
-    for (const c of target.columns) {
-      checkConflictOrdering(c);
-      const idx = columnIndex(table, c.name);
-      if (idx < 0) throw engineError("undefined_column", "column does not exist: " + c.name);
-      checkConflictNames(catalog, c);
-      if (!conflictDecorationsHold(table.columns[idx]!, c)) decorationsHold = false;
-      want.add(idx);
-    }
-    // A decoration its column's keys do not satisfy rules out every index (upsert.md §2).
-    if (!decorationsHold) {
+  indexPredicate: Expr | null,
+): Arbiter[] {
+  if (target === null) return [];
+  if (target.kind === "constraint") {
+    if (vw !== null) {
       throw engineError(
-        "invalid_column_reference",
-        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+        "undefined_object",
+        `constraint ${target.name} for table ${vw.view} does not exist`,
       );
     }
-    if (pk.length > 0 && sameIntSet(pk, want)) return { kind: "pk" };
-    for (let i = 0; i < table.indexes.length; i++) {
-      const def = table.indexes[i]!;
-      // A conflict-target COLUMN list matches only a plain-column unique index (an expression unique
-      // index is arbitrated by ON CONSTRAINT <name> — upsert.md §3). A PARTIAL unique index is
-      // matched only through an implying `WHERE index_predicate` (below), as in PostgreSQL.
-      const cols = indexColumnOrdinals(def);
-      if (def.unique && def.predicate === undefined && cols !== null && sameIntSet(cols, want))
-        return { kind: "index", indexPos: i };
-    }
-    if (indexPredicate !== null) {
-      for (let i = 0; i < table.indexes.length; i++) {
-        const def = table.indexes[i]!;
-        const cols = indexColumnOrdinals(def);
-        if (
-          def.unique &&
-          def.predicate !== undefined &&
-          cols !== null &&
-          sameIntSet(cols, want) &&
-          partialIndexImplied(indexPredicate, table, 0, def, catalog)
-        )
-          return { kind: "index", indexPos: i };
-      }
-    }
-    throw engineError(
-      "invalid_column_reference",
-      "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-    );
+    return [resolveConstraintArbiter(table, target.name)];
   }
-  const pkey = pkeyName(table.name);
-  if (pk.length > 0 && target.name === pkey) return { kind: "pk" };
+  // The scope elements and the predicate resolve in: the table's columns (an index expression's
+  // scope), or the view's, each denoting its base column or read-only select item.
+  const scope = Scope.writeTarget(catalog, table, vw);
+  scope.storageCollation = true;
+  const resolveExpr = (e: Expr): RExpr => {
+    rejectIndexPredicateStructure(e);
+    const pt = new ParamTypes();
+    pt.indexContext = true;
+    const { node } = resolve(scope, e, null, { collecting: false, groupKeys: [], specs: [] }, pt);
+    return foldConstants(node, catalog.foldEnv());
+  };
+  const elems: { key: InferKey; c: ConflictColumn }[] = [];
+  for (const c of target.columns) {
+    checkConflictOrdering(c);
+    let key: InferKey;
+    if (c.expr !== null) {
+      key = inferKeyOf(resolveExpr(c.expr));
+    } else if (vw === null) {
+      const idx = columnIndex(table, c.name);
+      if (idx < 0) throw engineError("undefined_column", "column does not exist: " + c.name);
+      key = { kind: "column", index: idx };
+    } else {
+      if (!vw.top.columns.some((col) => col.name === c.name)) {
+        throw engineError("undefined_column", "column does not exist: " + c.name);
+      }
+      key = inferKeyOf(resolveExpr({ kind: "column", name: c.name }));
+    }
+    checkConflictNames(catalog, c);
+    elems.push({ key, c });
+  }
+  const filter = indexPredicate === null ? null : resolveExpr(indexPredicate);
+
+  const want = new Set<number>();
+  for (const { key } of elems) if (key.kind === "column") want.add(key.index);
+  const elemExprs: { expr: RExpr; c: ConflictColumn }[] = [];
+  for (const { key, c } of elems) if (key.kind === "expr") elemExprs.push({ expr: key.expr, c });
+  const hasExpr = elemExprs.length > 0;
+  // A column element's decorations hold for every index or none (a key over a column has the
+  // column's collation and class); one that fails rules out every index (upsert.md §2).
+  const columnsHold = elems.every(({ key, c }) => {
+    if (key.kind !== "column") return true;
+    const col = table.columns[key.index]!;
+    return keyDecorationsHold(col.type, col.collation ?? null, c);
+  });
+  if (!columnsHold) throw noMatchingArbiter();
+  const arbiters: Arbiter[] = [];
+  const pk = pkIndices(table);
+  if (!hasExpr && pk.length > 0 && sameIntSet(pk, want)) arbiters.push({ kind: "pk" });
   for (let i = 0; i < table.indexes.length; i++) {
     const def = table.indexes[i]!;
-    if (isUniqueConstraint(def) && def.name === target.name) return { kind: "index", indexPos: i };
+    if (!def.unique) continue;
+    const plain: number[] = [];
+    let indexHasExpr = false;
+    for (const k of def.keys) {
+      if (k.kind === "column") plain.push(k.column);
+      else indexHasExpr = true;
+    }
+    if (!sameIntSet(plain, want) || indexHasExpr !== hasExpr) continue;
+    // A partial index needs a WHERE that implies its predicate.
+    if (
+      def.predicate !== undefined &&
+      (filter === null || !partialIndexImplied(filter, table, 0, def, catalog))
+    ) {
+      continue;
+    }
+    if (hasExpr) {
+      // An index whose stored text does not parse cannot be resolved, so it matches nothing.
+      let rindex: ResolvedIndex;
+      try {
+        rindex = catalog.resolveIndex(table, def);
+      } catch {
+        continue;
+      }
+      const keys: { expr: RExpr; type: Type; coll: string | null }[] = [];
+      for (const k of rindex.keys) {
+        if (k.kind !== "expr") continue;
+        keys.push({ expr: k.expr, type: k.type, coll: k.coll?.name ?? null });
+      }
+      // Every element equals a key that satisfies its decorations, and every key equals an element
+      // (PostgreSQL's infer_arbiter_indexes).
+      const elemsMatch = elemExprs.every((e) =>
+        keys.some(
+          (k) => rexprEqShifted(e.expr, k.expr, 0) && keyDecorationsHold(k.type, k.coll, e.c),
+        ),
+      );
+      const keysMatch = keys.every((k) => elemExprs.some((e) => rexprEqShifted(e.expr, k.expr, 0)));
+      if (!elemsMatch || !keysMatch) continue;
+    }
+    arbiters.push({ kind: "index", indexPos: i });
   }
-  const ex = table.exclusions.findIndex((e) => e.name === target.name);
+  if (arbiters.length === 0) throw noMatchingArbiter();
+  return arbiters;
+}
+
+// noMatchingArbiter is the 42P10 of an inference target no unique index / primary key matches
+// (upsert.md §2).
+function noMatchingArbiter(): Error {
+  return engineError(
+    "invalid_column_reference",
+    "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+  );
+}
+
+// resolveConstraintArbiter resolves ON CONSTRAINT name (upsert.md §2): the synthesized
+// <table>_pkey, else a unique constraint index, else an exclusion constraint of that name; a miss
+// is 42704.
+function resolveConstraintArbiter(table: Table, name: string): Arbiter {
+  if (pkIndices(table).length > 0 && name === pkeyName(table.name)) return { kind: "pk" };
+  for (let i = 0; i < table.indexes.length; i++) {
+    const def = table.indexes[i]!;
+    if (isUniqueConstraint(def) && def.name === name) return { kind: "index", indexPos: i };
+  }
+  const ex = table.exclusions.findIndex((e) => e.name === name);
   if (ex >= 0) return { kind: "exclusion", exclusionPos: ex };
   throw engineError(
     "undefined_object",
-    `constraint ${target.name} for table ${table.name} does not exist`,
+    `constraint ${name} for table ${table.name} does not exist`,
   );
 }
 
