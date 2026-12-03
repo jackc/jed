@@ -793,6 +793,9 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     // recursive_term) <query>: the iterate-to-fixpoint (working-table) executor; cost-ceiling
     // termination (spec/design/recursive-cte.md).
     "query.cte_recursive",
+    // Set-operation / FROM-subquery recursive terms and the RECURSIVE list's dependency order
+    // (recursive-cte.md §1, §3, §6).
+    "query.cte_recursive_shapes",
     // A recursive CTE's SEARCH / CYCLE clauses (recursive-cte.md §9): the ordering column and the
     // cycle mark + path, computed per produced row.
     "query.cte_search_cycle",

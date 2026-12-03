@@ -110,16 +110,28 @@ impl Engine {
         let mut bindings: Vec<CteBinding> = Vec::new();
         // The static reference counts behind the inline-candidate decision, one walk per part.
         let mut refs = CteRefTally::new(ctes, primary);
-        // Duplicate names are rejected as they are met, so a name indexes at most one binding.
+        // Duplicate names are rejected in list order, before anything is planned, so a name indexes
+        // at most one binding.
         let mut seen: HashSet<&str> = HashSet::with_capacity(ctes.len());
-        for (ci, cte) in ctes.iter().enumerate() {
-            let lname = cte.name.to_string();
+        for cte in ctes {
             if !seen.insert(cte.name.as_str()) {
                 return Err(EngineError::new(
                     SqlState::DuplicateAlias,
-                    format!("WITH query name {lname} specified more than once"),
+                    format!("WITH query name {} specified more than once", cte.name),
                 ));
             }
+        }
+        // A RECURSIVE list is planned in dependency order, so a CTE may read one declared after
+        // it; a cycle between CTEs is mutual recursion, 0A000 (recursive-cte.md §3). The bindings
+        // keep that order, which is also their materialization order.
+        let order: Vec<usize> = if recursive {
+            recursive_cte_order(ctes)?
+        } else {
+            (0..ctes.len()).collect()
+        };
+        for ci in order {
+            let cte = &ctes[ci];
+            let lname = cte.name.to_string();
             let search_cycle = cte.search.is_some() || cte.cycle.is_some();
             let shape = match (recursive, cte.body.as_query()) {
                 (true, Some(q)) => analyze_recursive_cte(&lname, q, search_cycle)?,

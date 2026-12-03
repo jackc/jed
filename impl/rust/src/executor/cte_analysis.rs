@@ -58,15 +58,15 @@ pub(crate) fn analyze_recursive_cte(
             "LIMIT in a recursive query is not implemented".to_string(),
         ));
     }
-    // The non-recursive (anchor) term — the UNION's left — must not reference the CTE.
-    if count_self_refs_query(&so.lhs, name) > 0 {
-        return Err(EngineError::new(
-            SqlState::InvalidRecursion,
-            format!(
-                "recursive reference to query \"{name}\" must not appear within its non-recursive term"
-            ),
-        ));
+    // The non-recursive (anchor) term — the UNION's left — must not reference the CTE; the
+    // recursive term must reference it exactly once, in a valid position (PostgreSQL's
+    // checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
+    RecursionWalk {
+        name,
+        refs: 0,
+        aggregate_level: false,
     }
+    .query(&so.lhs, RecursionContext::NonRecursiveTerm, &[])?;
     // SEARCH / CYCLE need each side of the UNION to be one SELECT (PostgreSQL's messages and codes).
     if search_cycle {
         if matches!(so.lhs, QueryExpr::SetOp(_)) {
@@ -82,85 +82,263 @@ pub(crate) fn analyze_recursive_cte(
             ));
         }
     }
-    // The recursive term — the UNION's right — must be a plain SELECT (a set-operation recursive
-    // term is a jed narrowing, 0A000) referencing the CTE exactly once, in a valid position.
-    let rhs_sel = match &so.rhs {
-        QueryExpr::Select(s) => s,
-        QueryExpr::SetOp(_) => {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a set operation in the recursive term of a recursive query is not supported yet"
-                    .to_string(),
-            ));
-        }
-        QueryExpr::With(_) => {
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "a nested WITH in the recursive term of a recursive query is not supported yet"
-                    .to_string(),
-            ));
-        }
+    let mut walk = RecursionWalk {
+        name,
+        refs: 0,
+        aggregate_level: false,
     };
-    validate_recursive_term(name, rhs_sel)?;
-    Ok(CteShape::Recursive { union_all: so.all })
-}
-
-/// Validate the recursive term (the UNION's right SELECT) of a recursive CTE (recursive-cte.md §6).
-/// The self-reference must appear exactly once, as a direct FROM/JOIN relation, not on the nullable
-/// side of an outer join; the term must contain no aggregate. The checks fire in PostgreSQL's order
-/// — a self-reference in a bad CONTEXT (a sublink, an outer join) is reported as that context even
-/// when a valid FROM reference also exists, so context checks precede the once-only count.
-pub(crate) fn validate_recursive_term(name: &str, sel: &Select) -> Result<()> {
-    // A self-reference inside an expression sublink is `within a subquery` (matching PostgreSQL),
-    // regardless of any valid FROM reference also present.
-    if count_sublink_self_refs(sel, name) >= 1 {
-        return Err(EngineError::new(
-            SqlState::InvalidRecursion,
-            format!("recursive reference to query \"{name}\" must not appear within a subquery"),
-        ));
-    }
-    // A self-reference nested inside a FROM derived table is a jed narrowing (0A000) — PostgreSQL
-    // allows `FROM (… c …)`.
-    if count_from_subquery_self_refs(sel, name) >= 1 {
-        return Err(EngineError::new(
-            SqlState::FeatureNotSupported,
-            format!(
-                "recursive reference to query \"{name}\" inside a FROM subquery is not supported yet"
-            ),
-        ));
-    }
-    // The remaining self-references are all direct FROM/JOIN relations.
-    let direct = count_direct_from_self_refs(sel, name);
-    if direct > 1 {
-        return Err(EngineError::new(
-            SqlState::InvalidRecursion,
-            format!("recursive reference to query \"{name}\" must not appear more than once"),
-        ));
-    }
-    // An aggregate in the recursive term is rejected (matching PostgreSQL).
-    if items_have_aggregate(&sel.items) || sel.having.as_ref().is_some_and(expr_has_aggregate) {
+    walk.query(&so.rhs, RecursionContext::Ok, &[])?;
+    // An aggregate in the query level that reads the self-reference directly is rejected after the
+    // structural walk (PostgreSQL's parse-analysis check, which follows it).
+    if walk.aggregate_level {
         return Err(EngineError::new(
             SqlState::InvalidRecursion,
             "aggregate functions are not allowed in a recursive query's recursive term".to_string(),
         ));
     }
-    // A direct reference on the nullable side of an outer join is `within an outer join`.
-    if direct == 1 && direct_self_ref_on_nullable_side(sel, name) {
-        return Err(EngineError::new(
-            SqlState::InvalidRecursion,
-            format!("recursive reference to query \"{name}\" must not appear within an outer join"),
-        ));
-    }
-    Ok(())
+    Ok(CteShape::Recursive { union_all: so.all })
 }
 
-/// Self-references reachable only through an expression sublink (a scalar/`IN`/`EXISTS`/quantified
-/// subquery) in this SELECT's top-level expressions — the `within a subquery` position.
-pub(crate) fn count_sublink_self_refs(s: &Select, name: &str) -> usize {
-    select_exprs(s)
+/// Where a recursive self-reference sits during [`RecursionWalk`] — PostgreSQL's
+/// `RecursionContext`. Only `Ok` admits it; each other context is its own `42P19` message.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecursionContext {
+    Ok,
+    NonRecursiveTerm,
+    Sublink,
+    OuterJoin,
+    Intersect,
+    Except,
+}
+
+/// One walk of a recursive CTE's term for self-references (PostgreSQL's
+/// `checkWellFormedRecursionWalker`, recursive-cte.md §6). A reference in a disallowed context is
+/// that context's `42P19`; a second reference in an allowed one is *must not appear more than once*.
+/// The walk visits a SELECT's parts in PostgreSQL's order — the select list, then the FROM items
+/// (each join's right operand followed by its `ON`), then `WHERE`, `GROUP BY`, `HAVING` — so the
+/// first offending reference is the one PostgreSQL reports.
+struct RecursionWalk<'a> {
+    name: &'a str,
+    refs: usize,
+    /// Whether the SELECT that reads the self-reference directly has an aggregate.
+    aggregate_level: bool,
+}
+
+impl RecursionWalk<'_> {
+    fn reference_error(&self, ctx: RecursionContext) -> EngineError {
+        let name = self.name;
+        let msg = match ctx {
+            RecursionContext::NonRecursiveTerm => {
+                format!(
+                    "recursive reference to query \"{name}\" must not appear within its non-recursive term"
+                )
+            }
+            RecursionContext::Sublink => {
+                format!("recursive reference to query \"{name}\" must not appear within a subquery")
+            }
+            RecursionContext::OuterJoin => {
+                format!(
+                    "recursive reference to query \"{name}\" must not appear within an outer join"
+                )
+            }
+            RecursionContext::Intersect => {
+                format!("recursive reference to query \"{name}\" must not appear within INTERSECT")
+            }
+            RecursionContext::Except => {
+                format!("recursive reference to query \"{name}\" must not appear within EXCEPT")
+            }
+            RecursionContext::Ok => {
+                format!("recursive reference to query \"{name}\" must not appear more than once")
+            }
+        };
+        EngineError::new(SqlState::InvalidRecursion, msg)
+    }
+
+    fn query(&mut self, qe: &QueryExpr, ctx: RecursionContext, shadowed: &[&str]) -> Result<()> {
+        match qe {
+            QueryExpr::Select(s) => self.select(s, ctx, shadowed),
+            QueryExpr::SetOp(so) => {
+                // Under a disallowed context the operands inherit it; in an allowed one, INTERSECT
+                // ALL and EXCEPT ALL disallow both operands, and EXCEPT always disallows its right.
+                let (lhs, rhs) = match (ctx, so.op) {
+                    (RecursionContext::Ok, SetOpKind::Intersect) if so.all => {
+                        (RecursionContext::Intersect, RecursionContext::Intersect)
+                    }
+                    (RecursionContext::Ok, SetOpKind::Except) if so.all => {
+                        (RecursionContext::Except, RecursionContext::Except)
+                    }
+                    (RecursionContext::Ok, SetOpKind::Except) => {
+                        (RecursionContext::Ok, RecursionContext::Except)
+                    }
+                    _ => (ctx, ctx),
+                };
+                self.query(&so.lhs, lhs, shadowed)?;
+                self.query(&so.rhs, rhs, shadowed)
+            }
+            QueryExpr::With(we) => {
+                // An inner WITH's names shadow the CTE: a RECURSIVE list's for every body, a plain
+                // list's for the bodies after each and the main query (cte.md §7).
+                let mut inner: Vec<&str> = shadowed.to_vec();
+                if we.recursive {
+                    inner.extend(we.ctes.iter().map(|c| c.name.as_str()));
+                }
+                for cte in &we.ctes {
+                    match cte.body.as_query() {
+                        Some(q) => self.query(q, ctx, &inner)?,
+                        None => {
+                            if cte_refs_dml(&cte.body, &inner, &mut |r| usize::from(r == self.name))
+                                > 0
+                            {
+                                return Err(self.reference_error(RecursionContext::Sublink));
+                            }
+                        }
+                    }
+                    if !we.recursive {
+                        inner.push(cte.name.as_str());
+                    }
+                }
+                self.query(&we.body, ctx, &inner)
+            }
+        }
+    }
+
+    fn select(&mut self, s: &Select, ctx: RecursionContext, shadowed: &[&str]) -> Result<()> {
+        if let SelectItems::Items(items) = &s.items {
+            for it in items {
+                self.expr(&it.expr, shadowed)?;
+            }
+        }
+        // A LEFT join makes its right operand nullable, a RIGHT join everything to its left, a FULL
+        // join both — the left-deep chain's outer-join contexts.
+        let rels: Vec<&TableRef> = from_relations(s).collect();
+        let mut nullable = vec![false; rels.len()];
+        for (j, jc) in s.joins.iter().enumerate() {
+            let right = j + 1;
+            match jc.kind {
+                JoinKind::Left => nullable[right] = true,
+                JoinKind::Right => nullable.iter_mut().take(right).for_each(|n| *n = true),
+                JoinKind::Full => nullable.iter_mut().take(right + 1).for_each(|n| *n = true),
+                JoinKind::Inner | JoinKind::Cross => {}
+            }
+        }
+        let rel_ctx = |i: usize| {
+            if ctx == RecursionContext::Ok && nullable[i] {
+                RecursionContext::OuterJoin
+            } else {
+                ctx
+            }
+        };
+        for (i, tref) in rels.iter().enumerate() {
+            self.table_ref(tref, rel_ctx(i), shadowed, s)?;
+            if i > 0
+                && let Some(on) = &s.joins[i - 1].on
+            {
+                self.expr(on, shadowed)?;
+            }
+        }
+        if let Some(f) = &s.filter {
+            self.expr(f, shadowed)?;
+        }
+        for item in &s.group_by {
+            let mut exprs: Vec<&Expr> = Vec::new();
+            item.for_each_expr(&mut |e| exprs.push(e));
+            for e in exprs {
+                self.expr(e, shadowed)?;
+            }
+        }
+        if let Some(h) = &s.having {
+            self.expr(h, shadowed)?;
+        }
+        Ok(())
+    }
+
+    fn table_ref(
+        &mut self,
+        tref: &TableRef,
+        ctx: RecursionContext,
+        shadowed: &[&str],
+        owner: &Select,
+    ) -> Result<()> {
+        if is_plain_relation(tref) {
+            if tref.name != self.name || shadowed.contains(&tref.name.as_str()) {
+                return Ok(());
+            }
+            if ctx != RecursionContext::Ok {
+                return Err(self.reference_error(ctx));
+            }
+            self.refs += 1;
+            if self.refs > 1 {
+                return Err(self.reference_error(RecursionContext::Ok));
+            }
+            self.aggregate_level = items_have_aggregate(&owner.items)
+                || owner.having.as_ref().is_some_and(expr_has_aggregate);
+            return Ok(());
+        }
+        // A derived table is walked in the item's own context; a table function's or VALUES list's
+        // expressions can reach the CTE only through a sublink.
+        if let Some(sub) = &tref.subquery {
+            self.query(sub, ctx, shadowed)?;
+        }
+        for a in tref.args.iter().flatten() {
+            self.expr(a, shadowed)?;
+        }
+        for row in tref.values.iter().flatten() {
+            for e in row {
+                self.expr(e, shadowed)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An expression reaches the CTE only through a sublink, whose query is independent: any
+    /// reference there is *within a subquery*, whatever the enclosing context.
+    fn expr(&mut self, e: &Expr, shadowed: &[&str]) -> Result<()> {
+        if cte_refs_expr(e, shadowed, &mut |r| usize::from(r == self.name)) > 0 {
+            return Err(self.reference_error(RecursionContext::Sublink));
+        }
+        Ok(())
+    }
+}
+
+/// The order a `WITH RECURSIVE` list is planned in (recursive-cte.md §3): PostgreSQL's topological
+/// sort, so a CTE may read one declared after it. Each CTE depends on every other CTE of the list
+/// its body names (a self-reference is recursion, not a dependency). Position by position, the first
+/// remaining CTE with no unplanned dependency is swapped into place; when none is left, the list has
+/// a cycle — mutual recursion, `0A000` as in PostgreSQL. A list without forward references keeps its
+/// order.
+pub(crate) fn recursive_cte_order(ctes: &[Cte]) -> Result<Vec<usize>> {
+    let names: Vec<&str> = ctes.iter().map(|c| c.name.as_str()).collect();
+    let mut deps: Vec<BTreeSet<usize>> = ctes
         .iter()
-        .map(|e| cte_refs_expr(e, &[], &mut |r| usize::from(r == name)))
-        .sum()
+        .enumerate()
+        .map(|(i, cte)| {
+            let mut set = BTreeSet::new();
+            cte_refs_dml(&cte.body, &[], &mut |r| {
+                if let Some(j) = names.iter().position(|n| *n == r)
+                    && j != i
+                {
+                    set.insert(j);
+                }
+                0
+            });
+            set
+        })
+        .collect();
+    let mut order: Vec<usize> = (0..ctes.len()).collect();
+    for i in 0..order.len() {
+        let Some(j) = (i..order.len()).find(|&j| deps[order[j]].is_empty()) else {
+            return Err(EngineError::new(
+                SqlState::FeatureNotSupported,
+                "mutual recursion between WITH items is not implemented",
+            ));
+        };
+        order.swap(i, j);
+        let done = order[i];
+        for &k in &order[i + 1..] {
+            deps[k].remove(&done);
+        }
+    }
+    Ok(order)
 }
 
 /// Check a recursive CTE's column types (recursive-cte.md §2): the output types are FIXED by the
@@ -573,44 +751,6 @@ pub(crate) fn cte_refs_returning(
             .sum(),
         _ => 0,
     }
-}
-
-/// Self-references that are DIRECT FROM/JOIN relations of this SELECT (a plain table ref matching
-/// the name, not nested in a subquery). This is the only valid position for a recursive reference.
-pub(crate) fn count_direct_from_self_refs(s: &Select, name: &str) -> usize {
-    from_relations(s)
-        .filter(|tref| is_plain_relation(tref) && tref.name == name)
-        .count()
-}
-
-/// Self-references nested inside a FROM-position subquery / table-function args / VALUES of this
-/// SELECT (the deferred `0A000` shape — PostgreSQL allows a self-reference in `FROM (… c …)`).
-pub(crate) fn count_from_subquery_self_refs(s: &Select, name: &str) -> usize {
-    from_relations(s)
-        .filter(|tref| !is_plain_relation(tref))
-        .map(|tref| cte_refs_tableref(tref, &[], &mut |r| usize::from(r == name)))
-        .sum()
-}
-
-/// Whether the SELECT's single direct self-reference sits on the NULLABLE side of an outer join —
-/// the position PostgreSQL rejects (`within an outer join`). The FROM is a left-deep chain: relation
-/// 0 is `from`, relation `i+1` is `joins[i].table`, combined by `joins[i].kind`. A LEFT/FULL join
-/// makes its right operand nullable; a RIGHT/FULL join makes the whole accumulated left nullable.
-pub(crate) fn direct_self_ref_on_nullable_side(s: &Select, name: &str) -> bool {
-    let rels: Vec<&TableRef> = from_relations(s).collect();
-    let mut nullable = vec![false; rels.len()];
-    for (j, jc) in s.joins.iter().enumerate() {
-        let right = j + 1;
-        match jc.kind {
-            JoinKind::Left => nullable[right] = true,
-            JoinKind::Right => nullable.iter_mut().take(right).for_each(|n| *n = true),
-            JoinKind::Full => nullable.iter_mut().take(right + 1).for_each(|n| *n = true),
-            JoinKind::Inner | JoinKind::Cross => {}
-        }
-    }
-    rels.iter()
-        .enumerate()
-        .any(|(i, tref)| is_plain_relation(tref) && tref.name == name && nullable[i])
 }
 
 /// A FROM relation that is a plain table NAME — not a derived-table subquery, a table function, or
