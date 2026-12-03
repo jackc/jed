@@ -251,21 +251,38 @@ impl Engine {
         };
         // A disjunctive bound's query is its `OR` node (gin.md §6.3): every arm's operand is
         // extracted, in source order, before any posting list is read.
-        let arms: Vec<(GinStrategy, &RExpr)> = if gb.or_arms.is_empty() {
-            vec![(gb.strategy, query)]
+        // Each arm gathers through its own (index, column) — several for a multi-arm bound.
+        let single;
+        let arm_defs: &[GinArm] = if gb.or_arms.is_empty() {
+            single = [GinArm {
+                strategy: gb.strategy,
+                name_key: gb.name_key.clone(),
+                opclass: gb.opclass,
+                col_global: gb.col_global,
+                tag: gb.tag,
+            }];
+            &single
+        } else {
+            &gb.or_arms
+        };
+        let arms: Vec<(&GinArm, &RExpr)> = if gb.or_arms.is_empty() {
+            vec![(&arm_defs[0], query)]
         } else {
             gin_or_arms(query)
                 .into_iter()
-                .map(|arm| {
-                    gin_match(arm, gb.col_global, gb.opclass)
-                        .expect("a disjunctive GIN bound's arms each match (plan-time detection)")
+                .zip(arm_defs)
+                .map(|(d, arm)| {
+                    let (_, operand) = gin_match(d, arm.col_global, arm.opclass)
+                        .expect("a disjunctive GIN bound's arms each match (plan-time detection)");
+                    (arm, operand)
                 })
                 .collect()
         };
-        let mut queries: Vec<GinTree> = Vec::with_capacity(arms.len());
-        for (strategy, operand) in arms {
+        let mut queries: Vec<(&str, GinTree)> = Vec::with_capacity(arms.len());
+        for (arm, operand) in arms {
+            let strategy = arm.strategy;
             let qv = operand.eval_unmetered(query_row, env, meter)?;
-            match gin_query_terms(gb.opclass, strategy, &qv) {
+            match gin_query_terms(arm.opclass, strategy, &qv) {
                 GinQuery::Empty => {}
                 // Rows the index cannot enumerate (they carry no terms) may match: scan them all and
                 // let the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes
@@ -274,22 +291,25 @@ impl Engine {
                     let (entries, pages, slabs) = store.scan_with_units(mask)?;
                     return Ok((entries, (pages, slabs, 0)));
                 }
-                GinQuery::Terms(terms) => queries.push(
+                GinQuery::Terms(terms) => queries.push((
+                    arm.name_key.as_str(),
                     GinTree::from_terms(strategy.is_any(), terms)
-                        .map_terms(&|term| gin_posting_prefix(gb.tag, gb.opclass, &term)),
-                ),
+                        .map_terms(&|term| gin_posting_prefix(arm.tag, arm.opclass, &term)),
+                )),
                 // `<@` / `= '{}'`: the element terms (if any) and then the empty item, one union
                 // (gin.md §2/§6). The empty item's prefix sorts after every element's.
                 GinQuery::WithEmpty(terms) => {
                     let mut prefixes: Vec<Vec<u8>> = terms
                         .iter()
-                        .map(|term| gin_posting_prefix(gb.tag, gb.opclass, term))
+                        .map(|term| gin_posting_prefix(arm.tag, arm.opclass, term))
                         .collect();
-                    prefixes.push(gin_empty_item_prefix(gb.tag));
-                    queries.push(GinTree::from_terms(true, prefixes));
+                    prefixes.push(gin_empty_item_prefix(arm.tag));
+                    queries.push((arm.name_key.as_str(), GinTree::from_terms(true, prefixes)));
                 }
-                GinQuery::Tree(tree) => queries
-                    .push(tree.map_terms(&|term| gin_posting_prefix(gb.tag, gb.opclass, &term))),
+                GinQuery::Tree(tree) => queries.push((
+                    arm.name_key.as_str(),
+                    tree.map_terms(&|term| gin_posting_prefix(arm.tag, arm.opclass, &term)),
+                )),
             }
         }
 
@@ -298,17 +318,16 @@ impl Engine {
         // `array_ops` element key is fixed-width or terminated (text, §4.2), a `jsonb_ops` term is a
         // flag byte plus a fixed or terminated body (§4.1) — so the range holds exactly this term's entries
         // and the storage key is the suffix after the term's own length.
-        let istore = self.index_store(&gb.name_key);
         let mut gather = GinGather::default();
         // The candidate storage keys, in ascending byte (= storage-key) order, so the point lookups
         // and the emitted rows follow storage order exactly as a full scan would (gin.md §6/§8).
         let candidates: Vec<Vec<u8>> = if queries.len() == 1 {
-            gather.eval(istore, &queries[0])?
+            gather.eval(self.index_store(queries[0].0), &queries[0].1)?
         } else {
             // A disjunction: each arm's candidates in source order, unioned (gin.md §6.3).
             let mut union = BTreeSet::new();
-            for tree in &queries {
-                union.extend(gather.eval(istore, tree)?);
+            for (name, tree) in &queries {
+                union.extend(gather.eval(self.index_store(name), tree)?);
             }
             union.into_iter().collect()
         };
