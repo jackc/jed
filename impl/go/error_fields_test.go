@@ -190,6 +190,8 @@ func parseDetailCases(t *testing.T, text string) []detailCase {
 			c.code = v
 		} else if v, ok := strings.CutPrefix(line, "detail: "); ok {
 			c.detail = v
+		} else if v, ok := strings.CutPrefix(line, "detail+: "); ok {
+			c.detail += "\n" + v
 		} else if v, ok := strings.CutPrefix(line, "message: "); ok {
 			c.message = &v
 		} else if line != "no-detail" {
@@ -310,6 +312,8 @@ func parsePositionCases(t *testing.T, text string) []positionCase {
 			c.hint = v
 		} else if v, ok := strings.CutPrefix(line, "detail: "); ok {
 			c.detail = v
+		} else if v, ok := strings.CutPrefix(line, "detail+: "); ok {
+			c.detail += "\n" + v
 		} else if v, ok := strings.CutPrefix(line, "database: "); ok {
 			c.database = v
 		} else if v, ok := strings.CutPrefix(line, "attach: "); ok {

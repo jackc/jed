@@ -6649,9 +6649,9 @@ func classifyOrderKey(expr exprNode, collation string, descending, nullsFirst, a
 		// column, unwrap back to a column key carrying that explicit collation — exactly the column-only
 		// OrderKey the old parser built, so the column fast path is byte-identical.
 		if inner := expr.Collate.Inner; inner.Kind == exprColumn {
-			return orderKey{Column: inner.Column, Pos: inner.Pos, Collation: expr.Collate.Collation, Descending: descending, NullsFirst: nullsFirst}
+			return orderKey{Column: inner.Column, Pos: inner.Pos, Collation: expr.Collate.Collation, CollatePos: expr.Collate.CollatePos, Descending: descending, NullsFirst: nullsFirst}
 		} else if inner.Kind == exprQualifiedColumn {
-			return orderKey{Qualifier: inner.Qualifier, Column: inner.Column, Pos: inner.Pos, Collation: expr.Collate.Collation, Descending: descending, NullsFirst: nullsFirst}
+			return orderKey{Qualifier: inner.Qualifier, Column: inner.Column, Pos: inner.Pos, Collation: expr.Collate.Collation, CollatePos: expr.Collate.CollatePos, Descending: descending, NullsFirst: nullsFirst}
 		}
 	}
 	return orderKey{Expr: &expr, Collation: collation, Descending: descending, NullsFirst: nullsFirst}
@@ -7215,8 +7215,9 @@ func (p *parser) parseReturning() (*returningClause, error) {
 func (p *parser) parseSelectItems() (selectItems, error) {
 	if p.peek().Kind == tokStar {
 		starPos := tokPos(p.pos)
+		starSrcPos := p.here()
 		p.advance()
-		return selectItems{All: true, StarPos: starPos}, nil
+		return selectItems{All: true, StarPos: starPos, StarSrcPos: starSrcPos}, nil
 	}
 	var items []selectItem
 	for {
@@ -7226,13 +7227,14 @@ func (p *parser) parseSelectItems() (selectItems, error) {
 		// and `a * b` (no Dot) are untouched, and a bare `*` was already handled above. No `AS` alias.
 		if isIdentKind(p.peek().Kind) && p.peekKindAt(1) == tokDot && p.peekKindAt(2) == tokStar {
 			starPos := tokPos(p.pos)
+			qualifierPos := p.here()
 			qualifier, err := p.expectIdentifier()
 			if err != nil {
 				return selectItems{}, err
 			}
 			p.advance() // .
 			p.advance() // *
-			items = append(items, selectItem{Expr: exprNode{Kind: exprQualifiedStar, Qualifier: qualifier, StarPos: starPos}})
+			items = append(items, selectItem{Expr: exprNode{Kind: exprQualifiedStar, Pos: qualifierPos, Qualifier: qualifier, StarPos: starPos}})
 			if p.peek().Kind == tokComma {
 				p.advance()
 				continue
@@ -7880,12 +7882,13 @@ func (p *parser) parsePostfix() (exprNode, error) {
 		}
 		switch {
 		case isCollate:
+			collatePos := p.here()
 			p.advance() // COLLATE
 			name, err := p.expectCollationName()
 			if err != nil {
 				return exprNode{}, err
 			}
-			expr = exprNode{Kind: exprCollate, Collate: &collateExpr{Inner: expr, Collation: name}}
+			expr = exprNode{Kind: exprCollate, Collate: &collateExpr{Inner: expr, Collation: name, CollatePos: collatePos}}
 			fieldAccessible = false
 		case p.peek().Kind == tokDoubleColon:
 			castPos := p.here()

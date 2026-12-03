@@ -2057,6 +2057,10 @@ type selectPlan struct {
 	// group is the output layout of an unaliased parenthesized join's body (planner.go
 	// joinGroupOutputs; spec/design/grammar.md §15); nil for every written SELECT.
 	group *joinGroupLayout
+	// joinInner is a parenthesized join body's inner relations (aliased or not), recursively through
+	// nested parenthesized joins, for the hint walk (spec/design/error-fields.md §11.8); nil for
+	// every written SELECT.
+	joinInner []unseenRel
 	// phys is the plan's physical / access-path decisions — set ONLY by the optimizeSelect pass
 	// (optimize.go); zero-valued when resolve hands the plan over (spec/design/planner.md §4).
 	phys physicalPlan

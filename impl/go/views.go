@@ -1297,7 +1297,7 @@ func (db *engine) executeDropView(dv *dropView) (outcome, error) {
 			}
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 				"cannot drop %s %s because %s %s depends on it", db.viewKindWord(d.Name), d.Name,
-				db.viewKindWord(dependent.Name), dependent.Name)).hinted(hintDropCascade)
+				db.viewKindWord(dependent.Name), dependent.Name)).withDetail(db.dropViewsDetail(targets)).hinted(hintDropCascade)
 		}
 	}
 	// Phase 3: remove.

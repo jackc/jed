@@ -1294,7 +1294,7 @@ func applyNumericTypmod(d Decimal, precision, scale int) (Decimal, error) {
 	_, digits, rs := r.canonical()
 	intDigits := len(digits) - int(rs)
 	if intDigits > precision-scale {
-		return Decimal{}, newError(NumericValueOutOfRange, "numeric field overflow")
+		return Decimal{}, decimalTypmodOverflow(int64(precision), int64(scale))
 	}
 	return r, nil
 }

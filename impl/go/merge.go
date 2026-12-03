@@ -136,7 +136,7 @@ func withSourceGroup(s *scope, group *joinGroupLayout, offset, rel int) {
 		for k, slot := range sr.slots {
 			slots[k] = offset + slot
 		}
-		s.subRels[i] = subRel{label: sr.label, table: sr.table, slots: slots, rel: rel}
+		s.subRels[i] = subRel{label: sr.label, table: sr.table, slots: slots, rel: rel, aliasedJoin: sr.aliasedJoin, joinInner: sr.joinInner}
 	}
 	s.hidden = make([]int, len(group.hidden))
 	for i, h := range group.hidden {

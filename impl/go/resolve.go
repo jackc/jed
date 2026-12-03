@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -75,6 +76,11 @@ type scopeRel struct {
 	// columns it exposes: a base table or view under a column alias list keeps its catalog names, as
 	// in PostgreSQL (its row type is the table's). Nil = the exposed column names.
 	rowNames []string
+	// aliasedJoin marks an aliased parenthesized join (`(t JOIN u ON …) j`), a join the hint walk
+	// skips as a candidate; joinInner are its inner relations, which it visits in the join's place as
+	// hidden ones (spec/design/error-fields.md §11.8). Hint-only: never read by resolution.
+	aliasedJoin bool
+	joinInner   []unseenRel
 }
 
 // resolved is how a column reference resolved against the scope CHAIN (spec/design/grammar.md
@@ -205,6 +211,11 @@ type subRel struct {
 	table *catTable
 	slots []int
 	rel   int
+	// aliasedJoin and joinInner are scopeRel's: an aliased parenthesized join nested in the
+	// unaliased one, which the hint walk replaces by its hidden inner relations (error-fields.md
+	// §11.8).
+	aliasedJoin bool
+	joinInner   []unseenRel
 }
 
 // subRelsWithin returns the sub-relation labels owned by FROM ordinals lo..hi inclusive.
@@ -957,6 +968,10 @@ func missingFromEntry(qualifier string) error {
 // statement (spec/design/api.md §5). types[i] is the inferred scalar type of $(i+1); a nil entry
 // marks a parameter referenced before any context fixed its type.
 type paramTypes struct {
+	// resolveDepth and castOperands track the CAST(x AS t) nodes being resolved, innermost last,
+	// to record each operand's resolved type (resolve; spec/design/error-fields.md §10.2).
+	resolveDepth int
+	castOperands []castOperandSlot
 	// types is each parameter's inferred type: a scalar, or a container — an array, range, or named
 	// composite (spec/design/api.md §5) — as the resolved column type the binder coerces into.
 	types []*colType
@@ -1948,11 +1963,123 @@ func resolveSubscriptIntPtr(s *scope, e *exprNode, ag *aggCtx, params *paramType
 // type an untyped integer literal should adapt to (spec/design/types.md §6); nil
 // defaults a bare literal to i64.
 func resolve(s *scope, e exprNode, ctx *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if params == nil {
+		r, ty, err := resolveNode(s, e, ctx, ag, params)
+		if err != nil {
+			return nil, resolvedType{}, locateNodeError(err, e)
+		}
+		return r, ty, nil
+	}
+	// A CAST(x AS t) of a non-literal is located by whether it is a no-op, decided from x's
+	// resolved type (spec/design/error-fields.md §10.2): the operand's resolution one level down
+	// records it in the slot pushed here.
+	params.resolveDepth++
+	depth := params.resolveDepth
+	decide := e.Kind == exprCast && castLocationDecided(e)
+	if decide {
+		params.castOperands = append(params.castOperands, castOperandSlot{depth: depth + 1, kind: e.Cast.Inner.Kind, pos: e.Cast.Inner.Pos})
+	}
 	r, ty, err := resolveNode(s, e, ctx, ag, params)
+	var slot castOperandSlot
+	if decide {
+		slot = params.castOperands[len(params.castOperands)-1]
+		params.castOperands = params.castOperands[:len(params.castOperands)-1]
+	}
+	params.resolveDepth--
 	if err != nil {
 		return nil, resolvedType{}, locateNodeError(err, e)
 	}
+	if decide {
+		atomic.StoreUint32(&e.Cast.noop, castVerdict(s, e, slot, ty))
+	}
+	if n := len(params.castOperands); n > 0 {
+		if top := &params.castOperands[n-1]; top.depth == depth && top.kind == e.Kind && top.pos == e.Pos {
+			top.ty, top.seen = ty, true
+		}
+	}
 	return r, ty, nil
+}
+
+// castOperandSlot is a CAST(x AS t) being resolved: where its operand x resolves (the resolve depth,
+// and x's kind and position), and x's type once it has.
+type castOperandSlot struct {
+	depth int
+	kind  exprKind
+	pos   srcPos
+	ty    resolvedType
+	seen  bool
+}
+
+// castLocationDecided reports whether the cast e is a CAST(x AS t) whose location depends on whether
+// it is a no-op: not a `::` cast (located at its operand) and not of a string or NULL literal
+// (coerced in place, located at the literal).
+func castLocationDecided(e exprNode) bool {
+	in := e.Cast.Inner
+	return e.Pos != 0 && !(in.Kind == exprLiteral && in.Literal != nil &&
+		(in.Literal.Kind == literalText || in.Literal.Kind == literalNull))
+}
+
+// castVerdict decides whether the CAST(x AS t) e, resolved to castTy, is a no-op — PostgreSQL's
+// coerce_to_target_type returning x itself (spec/design/error-fields.md §10.2): x's type is exactly
+// the target's and its typmod equals the target's. A numeric literal has PostgreSQL's literal type,
+// a bind parameter is never a no-op, and a domain is its own type: a cast to domain d is a no-op only
+// for an operand of d, and an operand of a domain is never a no-op to another type.
+func castVerdict(s *scope, e exprNode, slot castOperandSlot, castTy resolvedType) uint32 {
+	verdict := func(noop bool) uint32 {
+		if noop {
+			return castNoop
+		}
+		return castConverts
+	}
+	in := e.Cast.Inner
+	if isDomainCastTarget(s, e.Cast.TypeName) {
+		return verdict(operandDomain(s, in) == e.Cast.TypeName)
+	}
+	var inTy resolvedType
+	switch {
+	case in.Kind == exprParam:
+		return castConverts
+	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalInt:
+		if in.Literal.Int >= math.MinInt32 && in.Literal.Int <= math.MaxInt32 {
+			inTy = resolvedTypeOf(scalarInt32)
+		} else {
+			inTy = resolvedTypeOf(scalarInt64)
+		}
+	case in.Kind == exprLiteral && in.Literal != nil && in.Literal.Kind == literalDecimal:
+		inTy = resolvedType{kind: rtDecimal}
+	case slot.seen:
+		inTy = slot.ty
+	default:
+		return castUnresolved
+	}
+	if operandDomain(s, in) != "" {
+		return castConverts
+	}
+	return verdict(resolvedTypeEqual(inTy, castTy) && deriveTypmod(s, in).equal(deriveTypmod(s, e)))
+}
+
+// operandDomain is the domain e is typed by syntactically — a column declared with a domain, or a
+// cast to one — or "" (spec/design/error-fields.md §10.2).
+func operandDomain(s *scope, e exprNode) string {
+	switch e.Kind {
+	case exprColumn:
+		if r, err := s.resolveBare(e.Column); err == nil {
+			if d := s.columnOf(r).Domain; d != nil {
+				return d.typeText()
+			}
+		}
+	case exprQualifiedColumn:
+		if r, err := s.resolveQualified(e.Qualifier, e.Column); err == nil {
+			if d := s.columnOf(r).Domain; d != nil {
+				return d.typeText()
+			}
+		}
+	case exprCast:
+		if isDomainCastTarget(s, e.Cast.TypeName) {
+			return e.Cast.TypeName
+		}
+	}
+	return ""
 }
 
 // firstPass is an operand's first, hint-free resolution, kept so a second, hinted pass can reuse it
@@ -2280,8 +2407,8 @@ func isUnknownLiteral(e exprNode) bool {
 // exprLocation is an expression's location for an error that names the whole expression —
 // PostgreSQL's exprLocation, the leftmost character the expression was written at, its folded
 // grouping parentheses excluded (spec/design/error-fields.md §10.2). 0 when jed did not record it
-// (stored text, or a CAST(x AS t) whose location depends on the conversion): the error then carries no
-// position rather than a wrong one.
+// (stored text, or a CAST(x AS t) never resolved, whose location depends on the conversion): the
+// error then carries no position rather than a wrong one.
 func exprLocation(e exprNode) srcPos {
 	switch e.Kind {
 	case exprColumn, exprQualifiedColumn, exprLiteral, exprTypedLiteral, exprUnary, exprCase, exprFuncCall,
@@ -2290,11 +2417,17 @@ func exprLocation(e exprNode) srcPos {
 		return e.Pos
 	case exprCast:
 		// A `::` cast is located at its operand (the leftmost token). CAST(x AS t) is located at a
-		// string or NULL literal operand (PostgreSQL coerces it in place); any other operand's
-		// location depends on whether the coercion is a no-op, so it is unknown.
-		in := e.Cast.Inner
-		if e.Pos == 0 || (in.Kind == exprLiteral && (in.Literal.Kind == literalText || in.Literal.Kind == literalNull)) {
-			return exprLocation(in)
+		// string or NULL literal operand (PostgreSQL coerces it in place); any other CAST(x AS t) at
+		// x when the resolver found it a no-op and at CAST otherwise — unlocated if it was never
+		// resolved.
+		if !castLocationDecided(e) {
+			return exprLocation(e.Cast.Inner)
+		}
+		switch atomic.LoadUint32(&e.Cast.noop) {
+		case castNoop:
+			return exprLocation(e.Cast.Inner)
+		case castConverts:
+			return e.Pos
 		}
 		return 0
 	case exprCollate:
@@ -4103,9 +4236,23 @@ const (
 	derivConflicted
 )
 
+// pos is the derivation's location (spec/design/error-fields.md §10.2): a column reference's
+// position, a COLLATE keyword's, or — for a node that takes its derivation from its inputs — the
+// input's it came from. For derivIndeterminate it is the input that brought the second implicit
+// collation, PostgreSQL's location2. 0 is no location (a derived relation's output column over a
+// conflict, a synthesized node).
 type deriv struct {
 	name string
 	kind int
+	pos  srcPos
+}
+
+// derivAt is d located at pos (a column reference's derivation).
+func derivAt(d deriv, pos srcPos) deriv {
+	if d.kind == derivImplicit || d.kind == derivExplicit {
+		d.pos = pos
+	}
+	return d
 }
 
 // deriveCollation derives the collation + derivation level of a (text) expression subtree. A COLLATE
@@ -4119,13 +4266,13 @@ type deriv struct {
 func deriveCollation(s *scope, e exprNode) (deriv, error) {
 	switch e.Kind {
 	case exprCollate:
-		return deriv{name: e.Collate.Collation, kind: derivExplicit}, nil
+		return deriv{name: e.Collate.Collation, kind: derivExplicit, pos: e.Collate.CollatePos}, nil
 	case exprColumn:
 		r, err := s.resolveBare(e.Column)
-		return columnDeriv(s, r, err), nil
+		return derivAt(columnDeriv(s, r, err), e.Pos), nil
 	case exprQualifiedColumn:
 		r, err := s.resolveQualified(e.Qualifier, e.Column)
-		return columnDeriv(s, r, err), nil
+		return derivAt(columnDeriv(s, r, err), e.Pos), nil
 	case exprBinary:
 		if e.Binary.Op == opConcat {
 			l, err := deriveCollation(s, e.Binary.Lhs)
@@ -4221,12 +4368,45 @@ func deriveCollation(s *scope, e exprNode) (deriv, error) {
 	case exprScalarSubquery:
 		// A scalar subquery: its output column's collation, recorded when resolve planned it.
 		if o, ok := s.subqueryDerivs[e.Subquery]; ok {
-			return o.d, nil
+			return derivAt(o.d, subqueryOutputLocation(e.Subquery)), nil
 		}
 		return deriv{}, nil
 	default:
 		return deriv{}, nil
 	}
+}
+
+// subqueryOutputLocation is the location of a scalar subquery's collation derivation
+// (error-fields.md §10.2): its first output column's expression, as PostgreSQL's
+// assign_collations_walker takes exprLocation of the subquery's first target entry. A set-operation
+// body's is its first arm's (PostgreSQL's set-op output Var carries the left input's column
+// location); a `*`-expanded column's is the `*`, a `t.*` one's the qualifier.
+func subqueryOutputLocation(q *queryExpr) srcPos {
+	for q != nil && q.Select == nil {
+		switch {
+		case q.SetOp != nil:
+			q = &q.SetOp.Lhs
+		case q.With != nil:
+			q = q.With.Body
+		default:
+			return 0
+		}
+	}
+	if q == nil {
+		return 0
+	}
+	items := q.Select.Items
+	if items.All {
+		return items.StarSrcPos
+	}
+	if len(items.Items) == 0 {
+		return 0
+	}
+	e := items.Items[0].Expr
+	if e.Kind == exprQualifiedStar {
+		return e.Pos
+	}
+	return exprLocation(e)
 }
 
 // combineDerivPtrs combines the derivations of a node's inputs, starting from none — so a lone
@@ -4450,17 +4630,17 @@ func compositeOfExpr(s *scope, e exprNode) *compositeType {
 // else the key expression's (or bare / qualified column's) own derivation.
 func orderKeyDeriv(s *scope, key *orderKey) (deriv, error) {
 	if key.Collation != "" {
-		return deriv{name: key.Collation, kind: derivExplicit}, nil
+		return deriv{name: key.Collation, kind: derivExplicit, pos: key.CollatePos}, nil
 	}
 	if key.Expr != nil {
 		return deriveCollation(s, *key.Expr)
 	}
 	if key.Qualifier != "" {
 		r, err := s.resolveQualified(key.Qualifier, key.Column)
-		return columnDeriv(s, r, err), nil
+		return derivAt(columnDeriv(s, r, err), key.Pos), nil
 	}
 	r, err := s.resolveBare(key.Column)
-	return columnDeriv(s, r, err), nil
+	return derivAt(columnDeriv(s, r, err), key.Pos), nil
 }
 
 // aggResultCollatable reports whether an aggregate / window function's result is its input's type,
@@ -4536,11 +4716,12 @@ func sortTargetCollation(catalog *engine, d deriv) (*compiledCollation, error) {
 }
 
 // rejectIndeterminateTarget is 42P21 for an indeterminate sort / grouping target (see
-// sortTargetCollation).
+// sortTargetCollation), positioned at the input that brought the second collation
+// (error-fields.md §10.2).
 func rejectIndeterminateTarget(d deriv) error {
 	if d.kind == derivIndeterminate {
 		return newError(CollationMismatch, "collation mismatch between implicit collations").
-			hinted(hintCollationImplicitMismatch)
+			hinted(hintCollationImplicitMismatch).withPosition(int32(d.pos))
 	}
 	return nil
 }
@@ -4692,7 +4873,7 @@ func commonCollation(inputs []deriv, noneOK bool) (deriv, error) {
 	}
 	switch d.kind {
 	case derivExplicit:
-		return deriv{name: d.name, kind: derivImplicit}, nil
+		return deriv{name: d.name, kind: derivImplicit, pos: d.pos}, nil
 	case derivIndeterminate:
 		if noneOK {
 			return deriv{kind: derivConflicted}, nil
@@ -4707,7 +4888,8 @@ func commonCollation(inputs []deriv, noneOK bool) (deriv, error) {
 		if len(names) >= 2 && names[0] != names[1] {
 			msg = fmt.Sprintf("collation mismatch between implicit collations \"%s\" and \"%s\"", names[0], names[1])
 		}
-		return deriv{}, newError(CollationMismatch, msg).hinted(hintCollationImplicitMismatch)
+		return deriv{}, newError(CollationMismatch, msg).hinted(hintCollationImplicitMismatch).
+			withPosition(int32(d.pos))
 	default:
 		return d, nil
 	}
@@ -4751,8 +4933,10 @@ func columnCollation(s *scope, r resolved) (*compiledCollation, error) {
 }
 
 // combineDeriv combines two operands' derivations (spec/design/collation.md §1/§7, PG's rules).
-// Explicit dominates; two DIFFERENT explicit collations conflict eagerly (42P21); two different
-// implicit collations yield derivIndeterminate (deferred to 42P22 on use); explicit resolves it.
+// Explicit dominates; two DIFFERENT explicit collations conflict eagerly (42P21, at the second's
+// COLLATE); two different implicit collations yield derivIndeterminate (deferred to 42P22 on use),
+// located at b — the input that brought the second — and a conflict keeps that location as it
+// combines further (error-fields.md §10.2); explicit resolves it.
 func combineDeriv(a, b deriv) (deriv, error) {
 	// A conflicted (no-collation) input yields to anything — PostgreSQL's InvalidOid strength.
 	if a.kind == derivConflicted {
@@ -4764,7 +4948,8 @@ func combineDeriv(a, b deriv) (deriv, error) {
 	if a.kind == derivExplicit && b.kind == derivExplicit {
 		if a.name != b.name {
 			return deriv{}, newError(CollationMismatch,
-				fmt.Sprintf("collation mismatch between explicit collations %q and %q", a.name, b.name)).noHint()
+				fmt.Sprintf("collation mismatch between explicit collations %q and %q", a.name, b.name)).noHint().
+				withPosition(int32(b.pos))
 		}
 		return a, nil
 	}
@@ -4774,14 +4959,17 @@ func combineDeriv(a, b deriv) (deriv, error) {
 	if b.kind == derivExplicit {
 		return b, nil
 	}
-	if a.kind == derivIndeterminate || b.kind == derivIndeterminate {
-		return deriv{kind: derivIndeterminate}, nil
+	if a.kind == derivIndeterminate {
+		return deriv{kind: derivIndeterminate, pos: a.pos}, nil
+	}
+	if b.kind == derivIndeterminate {
+		return deriv{kind: derivIndeterminate, pos: b.pos}, nil
 	}
 	if a.kind == derivImplicit && b.kind == derivImplicit {
 		if a.name == b.name {
 			return a, nil
 		}
-		return deriv{kind: derivIndeterminate}, nil
+		return deriv{kind: derivIndeterminate, pos: b.pos}, nil
 	}
 	if a.kind == derivImplicit {
 		return a, nil

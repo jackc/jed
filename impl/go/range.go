@@ -75,107 +75,116 @@ type parsedRange struct {
 	upperInc bool
 }
 
-func malformedRange(input string) error {
-	return newError(InvalidTextRepresentation, "malformed range literal: \""+input+"\"")
+// malformedRange is 22P02 `malformed range literal: "{input}"` with PostgreSQL's range_in Detail
+// (spec/design/error-fields.md §9.9.1).
+func malformedRange(input, detail string) error {
+	return newError(InvalidTextRepresentation, "malformed range literal: \""+input+"\"").withDetail(detail)
 }
 
-// parseRangeText parses a range text literal into its lexical parts (spec/design/ranges.md §5), PG
-// range_in: optional surrounding whitespace; `empty` (case-insensitive); or [/( lower , upper )/]
-// with each bound possibly double-quoted ("" / \ escapes) and an empty bound meaning infinite. A
-// malformed literal is 22P02.
+// parseRangeText parses a range text literal into its lexical parts — PostgreSQL's range_parse step
+// for step (spec/design/ranges.md §5, error-fields.md §9.9.1): optional surrounding whitespace;
+// `empty` (case-insensitive); or [/( lower , upper )/]. Each bound's text is kept untrimmed for the
+// element input; an absent bound is infinite. A malformed literal is 22P02 with the Detail naming
+// where the scan stopped.
 func parseRangeText(input string) (parsedRange, error) {
-	s := strings.TrimSpace(input)
-	if strings.EqualFold(s, "empty") {
+	s := input
+	pos := 0
+	for pos < len(s) && asciiSpace(s[pos]) {
+		pos++
+	}
+	if len(s)-pos >= 5 && strings.EqualFold(s[pos:pos+5], "empty") {
+		pos += 5
+		for pos < len(s) && asciiSpace(s[pos]) {
+			pos++
+		}
+		if pos != len(s) {
+			return parsedRange{}, malformedRange(input, `Junk after "empty" key word.`)
+		}
 		return parsedRange{empty: true}, nil
 	}
-	if len(s) == 0 {
-		return parsedRange{}, malformedRange(input)
-	}
 	var lowerInc bool
-	switch s[0] {
-	case '[':
+	switch {
+	case pos < len(s) && s[pos] == '[':
 		lowerInc = true
-	case '(':
+	case pos < len(s) && s[pos] == '(':
 		lowerInc = false
 	default:
-		return parsedRange{}, malformedRange(input)
+		return parsedRange{}, malformedRange(input, "Missing left parenthesis or bracket.")
 	}
-	pos := 1
-	lower, afterLower, ok := scanRangeBound(s, pos)
-	if !ok {
-		return parsedRange{}, malformedRange(input)
+	pos++
+	lower, pos, err := scanRangeBound(input, pos)
+	if err != nil {
+		return parsedRange{}, err
 	}
-	pos = afterLower
 	if pos >= len(s) || s[pos] != ',' {
-		return parsedRange{}, malformedRange(input)
+		return parsedRange{}, malformedRange(input, "Missing comma after lower bound.")
 	}
 	pos++ // the comma
-	upper, afterUpper, ok := scanRangeBound(s, pos)
-	if !ok {
-		return parsedRange{}, malformedRange(input)
-	}
-	pos = afterUpper
-	if pos != len(s)-1 {
-		return parsedRange{}, malformedRange(input)
+	upper, pos, err := scanRangeBound(input, pos)
+	if err != nil {
+		return parsedRange{}, err
 	}
 	var upperInc bool
-	switch s[pos] {
+	switch s[pos] { // the bound scan stops only at , ) ]
 	case ']':
 		upperInc = true
 	case ')':
 		upperInc = false
 	default:
-		return parsedRange{}, malformedRange(input)
+		return parsedRange{}, malformedRange(input, "Too many commas.")
+	}
+	pos++
+	for pos < len(s) && asciiSpace(s[pos]) {
+		pos++
+	}
+	if pos != len(s) {
+		return parsedRange{}, malformedRange(input, "Junk after right parenthesis or bracket.")
 	}
 	return parsedRange{empty: false, lower: lower, upper: upper, lowerInc: lowerInc, upperInc: upperInc}, nil
 }
 
-// scanRangeBound scans one bound starting at byte offset start, returning (bound, nextOffset, ok) where
-// bound is nil for an empty (infinite) bound. A quoted bound ("…") unescapes "" → " and \x → x; an
-// unquoted bound runs to the next top-level , / ) / ]. ok is false for a malformed literal (an
-// unterminated quote).
-func scanRangeBound(s string, start int) (*string, int, bool) {
-	if start >= len(s) {
-		return nil, 0, false
+// scanRangeBound scans one bound starting at byte offset start (PostgreSQL's range_parse_bound),
+// returning the bound text (nil for an absent, infinite bound) and the offset of the , ) or ] that
+// ended it. Outside quotes a \ copies the next character; a " opens or closes quoting, and inside
+// quotes "" is one literal ". The end of input is `Unexpected end of input.`
+func scanRangeBound(s string, start int) (*string, int, error) {
+	if start < len(s) && (s[start] == ',' || s[start] == ')' || s[start] == ']') {
+		return nil, start, nil
 	}
-	if s[start] == '"' {
-		var out strings.Builder
-		i := start + 1
-		for {
+	var out strings.Builder
+	inQuote := false
+	i := start
+	for {
+		if i >= len(s) {
+			return nil, 0, malformedRange(s, "Unexpected end of input.")
+		}
+		ch := s[i]
+		if !inQuote && (ch == ',' || ch == ')' || ch == ']') {
+			break
+		}
+		i++
+		switch {
+		case ch == '\\':
 			if i >= len(s) {
-				return nil, 0, false // unterminated quote
+				return nil, 0, malformedRange(s, "Unexpected end of input.")
 			}
-			switch s[i] {
-			case '"':
-				if i+1 < len(s) && s[i+1] == '"' {
-					out.WriteByte('"')
-					i += 2
-				} else {
-					v := out.String()
-					return &v, i + 1, true
-				}
-			case '\\':
-				if i+1 >= len(s) {
-					return nil, 0, false
-				}
-				out.WriteByte(s[i+1])
-				i += 2
-			default:
-				out.WriteByte(s[i])
+			out.WriteByte(s[i])
+			i++
+		case ch == '"':
+			if !inQuote {
+				inQuote = true
+			} else if i < len(s) && s[i] == '"' {
+				out.WriteByte('"')
 				i++
+			} else {
+				inQuote = false
 			}
+		default:
+			out.WriteByte(ch)
 		}
 	}
-	// Unquoted bound: up to the next top-level delimiter. An empty span is an infinite bound.
-	i := start
-	for i < len(s) && s[i] != ',' && s[i] != ')' && s[i] != ']' {
-		i++
-	}
-	raw := strings.TrimSpace(s[start:i])
-	if raw == "" {
-		return nil, i, true
-	}
-	return &raw, i, true
+	v := out.String()
+	return &v, i, nil
 }
 
 // --- canonicalization ------------------------------------------------------

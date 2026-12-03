@@ -849,21 +849,24 @@ func materializeInsertValue(iv insertValue, ty colType, bound []Value, iz *input
 // array_in (spec/design/array.md §7): each token is coerced to the element type (an unquoted NULL
 // token → NULL element). A malformed literal is 22P02.
 func coerceStringToArray(s string, elem colType, iz *inputZone) (Value, error) {
-	parsed, errKind := parseArrayLiteral(s)
-	if err := arrayInError(errKind); err != nil {
-		return Value{}, err
-	}
-	vals := make([]Value, len(parsed.Tokens))
-	for i, tok := range parsed.Tokens {
+	var vals []Value
+	parsed, err := parseArrayLiteral(s, func(tok *string) error {
 		if tok == nil {
-			vals[i] = NullValue()
-			continue
+			vals = append(vals, NullValue())
+			return nil
 		}
 		ev, err := coerceArrayElementText(*tok, elem, iz)
 		if err != nil {
-			return Value{}, err
+			return err
 		}
-		vals[i] = ev
+		vals = append(vals, ev)
+		return nil
+	})
+	if err != nil {
+		return Value{}, err
+	}
+	if vals == nil {
+		vals = []Value{}
 	}
 	return arrayValueOf(&ArrayVal{Dims: parsed.Dims, Lbounds: parsed.Lbounds, Elements: vals}), nil
 }

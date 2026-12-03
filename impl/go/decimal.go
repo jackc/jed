@@ -54,6 +54,19 @@ func decimalOverflow() error {
 	return newError(NumericValueOutOfRange, "value out of range for type decimal").withDataType("decimal")
 }
 
+// decimalTypmodOverflow is a value that does not fit numeric(precision, scale): 22003 `numeric field
+// overflow` with PostgreSQL's apply_typmod Detail (spec/design/error-fields.md §9.10). The bound is
+// 10^(p−s), written `1` when p − s is 0.
+func decimalTypmodOverflow(precision, scale int64) error {
+	bound := "1"
+	if precision-scale != 0 {
+		bound = "10^" + strconv.FormatInt(precision-scale, 10)
+	}
+	return newError(NumericValueOutOfRange, "numeric field overflow").withDetail(
+		"A field with precision " + strconv.FormatInt(precision, 10) + ", scale " + strconv.FormatInt(scale, 10) +
+			" must round to an absolute value less than " + bound + ".")
+}
+
 func decimalDivByZero() error {
 	return newError(DivisionByZero, "division by zero")
 }
@@ -495,7 +508,7 @@ func (d Decimal) coerceToTypmod(precision uint32, scale int32) (Decimal, error) 
 	}
 	// The rounded coefficient is the unscaled integer followed by `zeros` zeros; zero always fits.
 	if !rounded.IsZero() && rounded.precision() > precision+zeros {
-		return Decimal{}, decimalOverflow()
+		return Decimal{}, decimalTypmodOverflow(int64(precision), int64(scale))
 	}
 	return rounded, nil
 }

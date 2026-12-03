@@ -1577,6 +1577,9 @@ type selectItems struct {
 	// StarPos is the token position of a written `*` (views.md §5); 0 for a star the parser
 	// synthesized (an unparenthesized join group's `SELECT *`) — never frozen.
 	StarPos tokPos
+	// StarSrcPos is a written `*`'s character position, the location of the collation derivation of
+	// a scalar subquery's star-expanded output column (spec/design/error-fields.md §10.2).
+	StarSrcPos srcPos
 }
 
 // SelectItem is one select-list expression with its optional output-name alias
@@ -1940,7 +1943,18 @@ type castExpr struct {
 	// noDomainWrap marks the inner resolution of a cast to a composite type with domain-typed
 	// fields, whose result the resolver wraps in the fields' domain plan (domain.md §4).
 	noDomainWrap bool
+	// noop is the resolver's verdict on whether a CAST(x AS t) is a no-op, which decides its
+	// location (spec/design/error-fields.md §10.2): castUnresolved, castNoop, or castConverts.
+	// Read and written atomically, as an AST can be shared across sessions.
+	noop uint32
 }
+
+// The castExpr.noop verdicts.
+const (
+	castUnresolved uint32 = iota
+	castNoop
+	castConverts
+)
 
 // ExtractExpr is EXTRACT(Field FROM Source) (spec/design/timezones.md §9.2, grammar.md §50) — the
 // datetime field special form. Field is the syntactic field name (identifier or string literal,
@@ -1959,6 +1973,9 @@ type extractExpr struct {
 type collateExpr struct {
 	Inner     exprNode
 	Collation string
+	// CollatePos is the `COLLATE` keyword's character position, the location of the explicit
+	// derivation it gives (spec/design/error-fields.md §10.2).
+	CollatePos srcPos
 }
 
 // UnaryExpr is Op applied to Operand.
@@ -2300,7 +2317,10 @@ type orderKey struct {
 	// §1); "" means the column's collation (the database default, C, until slice 1d). A non-C name
 	// orders this key by that collation's UCA sort key; an unknown name is 42704, a non-text column
 	// with a COLLATE is 42804.
-	Collation  string
+	Collation string
+	// CollatePos is that `COLLATE` keyword's character position (error-fields.md §10.2); 0 when
+	// Collation is "" or the key came from stored text.
+	CollatePos srcPos
 	Descending bool
 	NullsFirst bool
 }

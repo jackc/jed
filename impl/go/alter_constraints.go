@@ -578,8 +578,16 @@ func (db *engine) dropAlterConstraint(t *catTable, d *dropConstraintDef, snap *s
 				}
 			}
 			if len(deps) > 0 && !d.Cascade {
+				var fks [][2]string
+				for _, dep := range deps {
+					child := t.Name
+					if dep.key != t.Name {
+						child = snap.tables[dep.key].Name
+					}
+					fks = append(fks, [2]string{dep.fk.Name, child})
+				}
 				return newError(DependentObjectsStillExist, "cannot drop constraint "+d.Name+" because other objects depend on it").
-					hinted(hintDropCascade)
+					withDetail(db.keyFkDetail(d.Name, fks)).hinted(hintDropCascade)
 			}
 			if d.Cascade {
 				for _, dep := range deps {
@@ -615,6 +623,30 @@ func (db *engine) dropAlterConstraint(t *catTable, d *dropConstraintDef, snap *s
 		return nil
 	}
 	return newError(UndefinedObject, "constraint does not exist: "+d.Name)
+}
+
+// primaryKeyFkDependents are the foreign keys (constraint name, referencing table) whose referenced
+// columns are exactly table t's primary key: its own self-references, and the other tables' (snap,
+// referencing the pre-statement table original keyed oldKey).
+func primaryKeyFkDependents(t, original *catTable, oldKey string, snap *snapshot) [][2]string {
+	pk := sortedUnique(t.PK)
+	var out [][2]string
+	for _, fk := range t.ForeignKeys {
+		if fk.RefTable == t.Name && slices.Equal(sortedUnique(fk.RefColumns), pk) {
+			out = append(out, [2]string{fk.Name, t.Name})
+		}
+	}
+	for _, child := range snap.tablesSorted() {
+		if child.Name == oldKey {
+			continue
+		}
+		for _, fk := range child.ForeignKeys {
+			if fk.RefTable == original.Name && slices.Equal(sortedUnique(fk.RefColumns), pk) {
+				out = append(out, [2]string{fk.Name, child.Name})
+			}
+		}
+	}
+	return out
 }
 
 // validateAlterConstraints scans once, checks every newly-added surviving constraint against the

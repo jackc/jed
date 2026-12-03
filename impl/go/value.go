@@ -1585,342 +1585,340 @@ func arrayElemNeedsQuote(s string) bool {
 	return false
 }
 
-// arrayInErr classifies why an array literal failed to parse (mapped by the caller to a SQLSTATE).
-type arrayInErr int
-
-const (
-	arrayOK            arrayInErr = iota // parsed cleanly
-	arrayMalformed                       // a malformed literal or mismatched declared dims → 22P02
-	arrayBoundFlip                       // a declared [l:u] with u<l → 2202E
-	arrayBoundOutOfInt                   // a declared bound outside the i32 domain → 54000 "array bound is out of integer range"
-	arrayUpperBoundMax                   // a declared upper bound of exactly i32::MAX → 54000 "array upper bound is too large: 2147483647"
-	arraySizeOverflow                    // a declared dimension's length u−l+1 overflows an i32 → 54000 "array size exceeds the maximum allowed (134217727)"
-)
-
-// arrayInError maps a parseArrayLiteral failure to its error (nil for arrayOK): a malformed literal
-// is 22P02, an inverted bound 2202E, and the three PG dimension-limit failures 54000 with PG's
-// messages (spec/design/array.md §7).
-func arrayInError(kind arrayInErr) error {
-	switch kind {
-	case arrayMalformed:
-		return newError(InvalidTextRepresentation, "malformed array literal")
-	case arrayBoundFlip:
-		return arraySubscriptErr("upper bound cannot be less than lower bound")
-	case arrayBoundOutOfInt:
-		return newError(ProgramLimitExceeded, "array bound is out of integer range")
-	case arrayUpperBoundMax:
-		return newError(ProgramLimitExceeded, "array upper bound is too large: "+strconv.FormatInt(math.MaxInt32, 10))
-	case arraySizeOverflow:
-		return newError(ProgramLimitExceeded, "array size exceeds the maximum allowed ("+strconv.Itoa(arrayMaxSize)+")")
-	}
-	return nil
+// malformedArray is 22P02 `malformed array literal: "{input}"` with PostgreSQL's array_in Detail
+// (spec/design/error-fields.md §9.9.2); "" leaves the Detail absent.
+func malformedArray(input, detail string) error {
+	return newError(InvalidTextRepresentation, "malformed array literal: \""+input+"\"").withDetail(detail)
 }
 
-// parsedArray is the structured result of parseArrayLiteral: the shape and the flattened row-major
-// element tokens (nil = a NULL element).
+// parsedArray is the shape parseArrayLiteral read: the dimension lengths and lower bounds (both empty
+// for the empty array). The elements themselves go to the caller's convert callback as they are read.
 type parsedArray struct {
 	Dims    []int
 	Lbounds []int32
-	Tokens  []*string
-}
-
-// arrNode is a parsed brace node: a leaf scalar token (Leaf, nil = the NULL token) or a braced level.
-type arrNode struct {
-	isLeaf   bool
-	leaf     *string
-	children []arrNode
 }
 
 // arrayMaxDim is the PostgreSQL maximum array dimensionality (`MAXDIM`).
 const arrayMaxDim = 6
 
-// parseArrayLiteral is the PG array_in (spec/design/array.md §7) — the inverse of arrayOut. It parses
-// an optional dimension prefix `[l1:u1][l2:u2]…=`, then a (possibly nested) brace structure `{…}`,
-// returning the shape (Dims/Lbounds) and flattened row-major raw element tokens (without coercion).
-// An element is quoted (`"…"`, `\"`→`"`, `\\`→`\`) or unquoted (to the next top-level `,`/`}`,
-// whitespace trimmed, `\x`→`x`); an unquoted `NULL` (any case) is a NULL element (nil token), a
-// quoted `"NULL"` the 4-char string. `{}` is the empty array (ndim 0). A multidim literal must be
-// rectangular and, if a prefix is given, the contents must match the declared dimensions (else
-// arrayMalformed); a prefix with u<l is arrayBoundFlip.
-func parseArrayLiteral(input string) (*parsedArray, arrayInErr) {
-	runes := []rune(strings.TrimFunc(input, func(r rune) bool { return r <= 0x7F && asciiSpace(byte(r)) }))
-	p := &arrParser{runes: runes}
+// arrayTokenKind is one token of the array_in contents scan (PostgreSQL's ArrayToken).
+type arrayTokenKind int
 
-	var prefixLb []int32
-	var prefixDims []int
-	if c, ok := p.peek(); ok && c == '[' {
-		for {
-			c, ok := p.peek()
-			if !ok || c != '[' {
-				break
-			}
-			p.i++ // [
-			lb, errKind := p.parseInt()
-			if errKind != arrayOK {
-				return nil, errKind
-			}
-			if c, ok := p.peek(); !ok || c != ':' {
-				return nil, arrayMalformed
-			}
-			p.i++ // :
-			ub, errKind := p.parseInt()
-			if errKind != arrayOK {
-				return nil, errKind
-			}
-			if c, ok := p.peek(); !ok || c != ']' {
-				return nil, arrayMalformed
-			}
-			p.i++ // ]
-			// PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly
-			// i32::MAX (disallowed so `lb + len` stays computable — checkArrayBounds), then a
-			// dimension length that overflows an i32.
-			if ub < lb {
-				return nil, arrayBoundFlip
-			}
-			if ub == math.MaxInt32 {
-				return nil, arrayUpperBoundMax
-			}
-			if ub-lb+1 > math.MaxInt32 {
-				return nil, arraySizeOverflow
-			}
-			prefixLb = append(prefixLb, int32(lb))
-			prefixDims = append(prefixDims, int(ub-lb+1))
+const (
+	arrayTokLevelStart arrayTokenKind = iota // {
+	arrayTokLevelEnd                         // }
+	arrayTokDelim                            // ,
+	arrayTokElem                             // an element (text in the token buffer)
+	arrayTokElemNull                         // the unquoted NULL element
+)
+
+// parseArrayLiteral is PostgreSQL 18's array_in step for step (spec/design/array.md §7,
+// error-fields.md §9.9.2): an optional dimension prefix (`[l:u]` or `[u]` items, then `=`), then the
+// brace contents read as tokens. Each element is handed to convert as it is read (nil = a NULL
+// element), so an element's own input error precedes a later structural error. A malformed literal is
+// 22P02 with the Detail naming where the scan stopped; a declared u<l is 2202E; the dimension limits
+// are 54000; a seventh dimension is jed's 22P02 with no Detail (§9.7).
+func parseArrayLiteral(input string, convert func(tok *string) error) (*parsedArray, error) {
+	s := input
+	p := 0
+	skipSpace := func() {
+		for p < len(s) && asciiSpace(s[p]) {
+			p++
 		}
-		if c, ok := p.peek(); !ok || c != '=' {
-			return nil, arrayMalformed
+	}
+	// readDimInt is ReadDimensionInt: an optional sign and decimal digits; ok is false when there is no
+	// integer (p left unchanged).
+	readDimInt := func() (int64, bool, error) {
+		start := p
+		q := p
+		if q < len(s) && (s[q] == '+' || s[q] == '-') {
+			q++
 		}
-		p.i++ // =
-		p.skipSpace()
-	}
-
-	node, err := p.parseNode(0)
-	if err != arrayOK {
-		return nil, err
-	}
-	p.skipSpace()
-	if p.i != len(p.runes) {
-		return nil, arrayMalformed // trailing junk
-	}
-	if node.isLeaf {
-		return nil, arrayMalformed // a literal must start with a brace
-	}
-	// The bare top-level empty brace `{}` is the empty array (ndim 0).
-	if len(node.children) == 0 {
-		if len(prefixDims) != 0 {
-			return nil, arrayMalformed
+		digitsStart := q
+		for q < len(s) && s[q] >= '0' && s[q] <= '9' {
+			q++
 		}
-		return &parsedArray{}, arrayOK
-	}
-	dims, derr := nodeDims(node)
-	if derr != arrayOK {
-		return nil, derr
-	}
-	if len(dims) > arrayMaxDim {
-		return nil, arrayMalformed
-	}
-	var tokens []*string
-	flattenNodes(node, &tokens)
-	lbounds := make([]int32, len(dims))
-	if len(prefixDims) == 0 {
-		for i := range lbounds {
-			lbounds[i] = 1
+		if q == digitsStart {
+			return 0, false, nil
 		}
-	} else {
-		if !intSliceEqual(prefixDims, dims) {
-			return nil, arrayMalformed
+		p = q
+		n, err := strconv.ParseInt(s[start:q], 10, 64)
+		if err != nil || n < math.MinInt32 || n > math.MaxInt32 {
+			return 0, false, newError(ProgramLimitExceeded, "array bound is out of integer range")
 		}
-		lbounds = prefixLb
+		return n, true, nil
 	}
-	return &parsedArray{Dims: dims, Lbounds: lbounds, Tokens: tokens}, arrayOK
-}
 
-// arrParser is a rune-slice cursor for parseArrayLiteral.
-type arrParser struct {
-	runes []rune
-	i     int
-}
-
-func (p *arrParser) peek() (rune, bool) {
-	if p.i < len(p.runes) {
-		return p.runes[p.i], true
-	}
-	return 0, false
-}
-
-func (p *arrParser) skipSpace() {
-	for p.i < len(p.runes) && p.runes[p.i] <= 0x7F && asciiSpace(byte(p.runes[p.i])) {
-		p.i++
-	}
-}
-
-// parseInt parses a signed decimal integer (a dimension bound).
-func (p *arrParser) parseInt() (int64, arrayInErr) {
-	var b strings.Builder
-	if c, ok := p.peek(); ok && c == '-' {
-		b.WriteByte('-')
-		p.i++
-	}
-	digits := 0
+	// 1. Dimensions.
+	var declLb []int32
+	var declDims []int
 	for {
-		c, ok := p.peek()
-		if !ok || c < '0' || c > '9' {
+		skipSpace()
+		if p >= len(s) || s[p] != '[' {
 			break
 		}
-		b.WriteRune(c)
-		p.i++
-		digits++
-	}
-	if digits == 0 {
-		return 0, arrayMalformed
-	}
-	// A dimension bound must lie in the i32 domain (PG ReadDimensionInt): a digit string too long
-	// for an int64 is the same out-of-range bound, not a malformed literal.
-	n, err := strconv.ParseInt(b.String(), 10, 64)
-	if err != nil || n < math.MinInt32 || n > math.MaxInt32 {
-		return 0, arrayBoundOutOfInt
-	}
-	return n, arrayOK
-}
-
-// parseNode parses one element: a nested `{…}` (a braced level) or a scalar token (a leaf). depth is
-// the number of enclosing braces: a brace past arrayMaxDim is rejected as it is read — the same
-// arrayMalformed the post-parse dimension check gives — so the recursion never exceeds
-// arrayMaxDim+1 levels on a deeply nested literal (spec/design/json.md §6.4).
-func (p *arrParser) parseNode(depth int) (arrNode, arrayInErr) {
-	p.skipSpace()
-	if c, ok := p.peek(); ok && c == '{' {
-		if depth >= arrayMaxDim {
-			return arrNode{}, arrayMalformed
+		p++
+		if len(declDims) >= arrayMaxDim {
+			return nil, malformedArray(input, "") // jed's 22P02 (PostgreSQL's 54000), §9.7
 		}
-		p.i++ // {
-		p.skipSpace()
-		var children []arrNode
-		if c, ok := p.peek(); ok && c == '}' {
-			p.i++ // empty braces
-			return arrNode{children: children}, arrayOK
-		}
-		for {
-			child, err := p.parseNode(depth + 1)
-			if err != arrayOK {
-				return arrNode{}, err
-			}
-			children = append(children, child)
-			p.skipSpace()
-			c, ok := p.peek()
-			if !ok {
-				return arrNode{}, arrayMalformed
-			}
-			p.i++
-			if c == ',' {
-				continue
-			}
-			if c == '}' {
-				break
-			}
-			return arrNode{}, arrayMalformed
-		}
-		return arrNode{children: children}, arrayOK
-	}
-	tok, err := p.parseScalar()
-	if err != arrayOK {
-		return arrNode{}, err
-	}
-	return arrNode{isLeaf: true, leaf: tok}, arrayOK
-}
-
-// parseScalar parses one scalar token (quoted or unquoted); a nil token is the unquoted NULL token.
-func (p *arrParser) parseScalar() (*string, arrayInErr) {
-	var buf strings.Builder
-	if c, ok := p.peek(); ok && c == '"' {
-		p.i++ // opening quote
-		for {
-			c, ok := p.peek()
-			if !ok {
-				return nil, arrayMalformed // unterminated
-			}
-			p.i++
-			if c == '"' {
-				break
-			}
-			if c == '\\' {
-				c2, ok := p.peek()
-				if !ok {
-					return nil, arrayMalformed
-				}
-				buf.WriteRune(c2)
-				p.i++
-				continue
-			}
-			buf.WriteRune(c)
-		}
-		s := buf.String()
-		return &s, arrayOK
-	}
-	// Unquoted: read until a top-level `,`/`}`/`{`, processing `\x`→`x`.
-	for {
-		c, ok := p.peek()
-		if !ok {
-			return nil, arrayMalformed
-		}
-		if c == ',' || c == '}' || c == '{' {
-			break
-		}
-		if c == '\\' {
-			p.i++
-			c2, ok := p.peek()
-			if !ok {
-				return nil, arrayMalformed
-			}
-			buf.WriteRune(c2)
-			p.i++
-			continue
-		}
-		buf.WriteRune(c)
-		p.i++
-	}
-	trimmed := strings.TrimFunc(buf.String(), func(r rune) bool { return r <= 0x7F && asciiSpace(byte(r)) })
-	if trimmed == "" {
-		return nil, arrayMalformed // a bare empty unquoted element is malformed (PG)
-	}
-	if strings.EqualFold(trimmed, "NULL") {
-		return nil, arrayOK // the NULL token
-	}
-	return &trimmed, arrayOK
-}
-
-// nodeDims returns the dimensions of a parsed brace node (recursing). All sub-arrays at a level must
-// share the same shape and kind — a mismatch (including a leaf-vs-array mix) is a malformed literal.
-func nodeDims(node arrNode) ([]int, arrayInErr) {
-	if node.isLeaf {
-		return nil, arrayOK
-	}
-	if len(node.children) == 0 {
-		return nil, arrayMalformed // a nested empty brace is not a valid sub-array
-	}
-	child0, err := nodeDims(node.children[0])
-	if err != arrayOK {
-		return nil, err
-	}
-	for _, c := range node.children[1:] {
-		cd, err := nodeDims(c)
-		if err != arrayOK {
+		first, ok, err := readDimInt()
+		if err != nil {
 			return nil, err
 		}
-		if !intSliceEqual(cd, child0) {
-			return nil, arrayMalformed
+		if !ok {
+			return nil, malformedArray(input, `"[" must introduce explicitly-specified array dimensions.`)
+		}
+		lb, ub := int64(1), first
+		if p < len(s) && s[p] == ':' {
+			p++
+			lb = first
+			ub, ok, err = readDimInt()
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, malformedArray(input, "Missing array dimension value.")
+			}
+		}
+		if p >= len(s) || s[p] != ']' {
+			return nil, malformedArray(input, `Missing "]" after array dimensions.`)
+		}
+		p++
+		// PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly
+		// i32::MAX (disallowed so `lb + len` stays computable — ArrayCheckBounds), then a
+		// dimension length that overflows an i32.
+		if ub < lb {
+			return nil, arraySubscriptErr("upper bound cannot be less than lower bound")
+		}
+		if ub == math.MaxInt32 {
+			return nil, newError(ProgramLimitExceeded, "array upper bound is too large: "+strconv.FormatInt(math.MaxInt32, 10))
+		}
+		if ub-lb+1 > math.MaxInt32 {
+			return nil, newError(ProgramLimitExceeded, "array size exceeds the maximum allowed ("+strconv.Itoa(arrayMaxSize)+")")
+		}
+		declLb = append(declLb, int32(lb))
+		declDims = append(declDims, int(ub-lb+1))
+	}
+
+	// 2. The opening brace.
+	if len(declDims) == 0 {
+		if p >= len(s) || s[p] != '{' {
+			return nil, malformedArray(input, `Array value must start with "{" or dimension information.`)
+		}
+	} else {
+		if p >= len(s) || s[p] != '=' {
+			return nil, malformedArray(input, `Missing "=" after array dimensions.`)
+		}
+		p++
+		skipSpace()
+		if p >= len(s) || s[p] != '{' {
+			return nil, malformedArray(input, `Array contents must start with "{".`)
 		}
 	}
-	return append([]int{len(node.children)}, child0...), arrayOK
+
+	// 3. The contents (ReadArrayStr).
+	specified := len(declDims) != 0
+	ndim := len(declDims)
+	var dim [arrayMaxDim]int
+	for i := range dim {
+		dim[i] = -1
+	}
+	copy(dim[:], declDims)
+	var nelems [arrayMaxDim]int
+	nest := 0
+	nitems := 0
+	frozen := specified
+	expectDelim := false
+	dimensionError := func() error {
+		if specified {
+			return malformedArray(input, "Specified array dimensions do not match array contents.")
+		}
+		return malformedArray(input, "Multidimensional arrays must have sub-arrays with matching dimensions.")
+	}
+	var buf strings.Builder
+	for {
+		tok, next, err := readArrayToken(input, p, &buf)
+		if err != nil {
+			return nil, err
+		}
+		p = next
+		switch tok {
+		case arrayTokLevelStart:
+			if expectDelim {
+				return nil, malformedArray(input, `Unexpected "{" character.`)
+			}
+			if nest >= arrayMaxDim {
+				return nil, malformedArray(input, "") // jed's 22P02 (PostgreSQL's 54000), §9.7
+			}
+			nelems[nest] = 0
+			nest++
+			if nest > ndim {
+				if frozen {
+					return nil, dimensionError()
+				}
+				ndim = nest
+			}
+		case arrayTokLevelEnd:
+			if nelems[nest-1] > 0 && !expectDelim {
+				return nil, malformedArray(input, `Unexpected "}" character.`)
+			}
+			nest--
+			if nest > 0 {
+				nelems[nest-1]++
+			}
+			if dim[nest] < 0 {
+				dim[nest] = nelems[nest]
+			} else if nelems[nest] != dim[nest] {
+				return nil, dimensionError()
+			}
+			expectDelim = true
+		case arrayTokDelim:
+			if !expectDelim {
+				return nil, malformedArray(input, `Unexpected "," character.`)
+			}
+			expectDelim = false
+		case arrayTokElem, arrayTokElemNull:
+			if expectDelim {
+				return nil, malformedArray(input, "Unexpected array element.")
+			}
+			var text *string
+			if tok == arrayTokElem {
+				v := buf.String()
+				text = &v
+			}
+			if err := convert(text); err != nil {
+				return nil, err
+			}
+			nitems++
+			frozen = true
+			if nest != ndim {
+				return nil, dimensionError()
+			}
+			nelems[nest-1]++
+			expectDelim = true
+		}
+		if nest == 0 {
+			break
+		}
+	}
+
+	// 4. Trailing text.
+	for ; p < len(s); p++ {
+		if !asciiSpace(s[p]) {
+			return nil, malformedArray(input, "Junk after closing right brace.")
+		}
+	}
+	// 5. No elements: the empty array, however many empty braces nested.
+	if nitems == 0 {
+		return &parsedArray{}, nil
+	}
+	dims := append([]int(nil), dim[:ndim]...)
+	lbounds := make([]int32, ndim)
+	for i := range lbounds {
+		lbounds[i] = 1
+	}
+	if specified {
+		copy(lbounds, declLb)
+	}
+	return &parsedArray{Dims: dims, Lbounds: lbounds}, nil
 }
 
-// flattenNodes collects the leaf tokens of a parsed brace node in row-major order (left-to-right DFS).
-func flattenNodes(node arrNode, out *[]*string) {
-	if node.isLeaf {
-		*out = append(*out, node.leaf)
-		return
+// readArrayToken reads one token of the array contents from offset p (PostgreSQL's ReadArrayToken),
+// returning it and the offset after it. An element's de-escaped text is left in buf.
+func readArrayToken(input string, p int, buf *strings.Builder) (arrayTokenKind, int, error) {
+	s := input
+	buf.Reset()
+	for {
+		if p >= len(s) {
+			return 0, 0, malformedArray(input, "Unexpected end of input.")
+		}
+		switch c := s[p]; {
+		case c == '{':
+			return arrayTokLevelStart, p + 1, nil
+		case c == '}':
+			return arrayTokLevelEnd, p + 1, nil
+		case c == ',':
+			return arrayTokDelim, p + 1, nil
+		case c == '"':
+			return readQuotedArrayElement(input, p+1, buf)
+		case asciiSpace(c):
+			p++
+			continue
+		}
+		break
 	}
-	for _, c := range node.children {
-		flattenNodes(c, out)
+	// An unquoted element, up to the next , or }. Trailing whitespace is dropped unless escaped.
+	dstLen := 0
+	hasEscapes := false
+	for {
+		if p >= len(s) {
+			return 0, 0, malformedArray(input, "Unexpected end of input.")
+		}
+		c := s[p]
+		switch {
+		case c == '{':
+			return 0, 0, malformedArray(input, `Unexpected "{" character.`)
+		case c == '"':
+			return 0, 0, malformedArray(input, "Incorrectly quoted array element.")
+		case c == '\\':
+			p++
+			if p >= len(s) {
+				return 0, 0, malformedArray(input, "Unexpected end of input.")
+			}
+			buf.WriteByte(s[p])
+			p++
+			dstLen = buf.Len()
+			hasEscapes = true
+		case c == ',' || c == '}':
+			text := buf.String()[:dstLen]
+			buf.Reset()
+			buf.WriteString(text)
+			if !hasEscapes && strings.EqualFold(text, "NULL") {
+				return arrayTokElemNull, p, nil
+			}
+			return arrayTokElem, p, nil
+		default:
+			buf.WriteByte(c)
+			if !asciiSpace(c) {
+				dstLen = buf.Len()
+			}
+			p++
+		}
+	}
+}
+
+// readQuotedArrayElement reads a quoted element's body from offset p (just past the opening quote):
+// `\` copies the next character; after the closing quote only whitespace may precede the next , { or
+// } (which ends the token and is read next).
+func readQuotedArrayElement(input string, p int, buf *strings.Builder) (arrayTokenKind, int, error) {
+	s := input
+	for {
+		if p >= len(s) {
+			return 0, 0, malformedArray(input, "Unexpected end of input.")
+		}
+		c := s[p]
+		switch c {
+		case '\\':
+			p++
+			if p >= len(s) {
+				return 0, 0, malformedArray(input, "Unexpected end of input.")
+			}
+			buf.WriteByte(s[p])
+			p++
+		case '"':
+			for p++; p < len(s); p++ {
+				if s[p] == ',' || s[p] == '}' || s[p] == '{' {
+					return arrayTokElem, p, nil
+				}
+				if !asciiSpace(s[p]) {
+					return 0, 0, malformedArray(input, "Incorrectly quoted array element.")
+				}
+			}
+			return 0, 0, malformedArray(input, "Unexpected end of input.")
+		default:
+			buf.WriteByte(c)
+			p++
+		}
 	}
 }
 

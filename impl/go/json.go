@@ -16,7 +16,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // JSONNodeKind identifies the kind of a [JSONNode].
@@ -319,8 +318,10 @@ func checkJSONTextDepth(text string) error {
 	return nil
 }
 
+// jsonMalformed is malformed json / jsonb input: 22P02 `invalid input syntax for type json` with
+// PostgreSQL's json_errdetail sentence as the Detail (spec/design/error-fields.md §9.9.3).
 func jsonMalformed(detail string) error {
-	return newError(InvalidTextRepresentation, "invalid input syntax for type json: "+detail)
+	return jsonEscapeSyntaxError("json", detail)
 }
 
 // jsonEscapeSyntaxError is PostgreSQL's 22P02 `invalid input syntax for type {typeName}` carrying one
@@ -424,9 +425,35 @@ func checkJSONEscapes(text string) error {
 	return nil
 }
 
+// jsonTokKind is one token of PostgreSQL's JSON lexer (src/common/jsonapi.c JsonTokenType).
+type jsonTokKind int
+
+const (
+	jtEnd jsonTokKind = iota
+	jtObjStart
+	jtObjEnd
+	jtArrStart
+	jtArrEnd
+	jtComma
+	jtColon
+	jtString
+	jtNumber
+	jtTrue
+	jtFalse
+	jtNull
+)
+
+// jsonParser is PostgreSQL's recursive-descent JSON parser (pg_parse_json) over its lexer: the
+// current token is lexed when the previous one is consumed, and a syntax error names the current
+// token (spec/design/error-fields.md §9.9.3).
 type jsonParser struct {
 	buf []byte
 	pos int
+	// The current token: its kind, its byte span, and (for a string) its decoded content.
+	tok      jsonTokKind
+	tokStart int
+	tokEnd   int
+	tokStr   string
 	// canonicalize: when true (jsonb), objects dedup last-wins and sort keys; when false (json
 	// validation / on-demand parse), members are kept in input order with duplicates.
 	canonicalize bool
@@ -448,17 +475,152 @@ func (p *jsonParser) descend() error {
 	return nil
 }
 
-// parseDocument parses a full JSON document: one value, surrounded by optional whitespace, nothing
-// trailing.
-func (p *jsonParser) parseDocument() (JSONNode, error) {
+// jsonInvalidToken is PostgreSQL's JSON_INVALID_TOKEN: `Token "{text}" is invalid.`
+func jsonInvalidToken(text []byte) error {
+	return jsonMalformed(`Token "` + string(text) + `" is invalid.`)
+}
+
+// expected is PostgreSQL's report_parse_error: at the end of input `The input string ended
+// unexpectedly.`, else the context's sentence naming the current token (format has one %s).
+func (p *jsonParser) expected(format string) error {
+	if p.tok == jtEnd {
+		return jsonMalformed("The input string ended unexpectedly.")
+	}
+	return jsonMalformed(fmt.Sprintf(format, p.buf[p.tokStart:p.tokEnd]))
+}
+
+// isJSONAlnum is PostgreSQL's JSON_ALPHANUMERIC_CHAR: an ASCII letter or digit, `_`, or any
+// non-ASCII byte.
+func isJSONAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+}
+
+// lex reads the next token from p.pos (PostgreSQL's json_lex) into the current token.
+func (p *jsonParser) lex() error {
 	p.skipWS()
+	s := p.pos
+	p.tokStart = s
+	p.tokStr = ""
+	if s >= len(p.buf) {
+		p.tok, p.tokEnd = jtEnd, s
+		return nil
+	}
+	single := func(k jsonTokKind) error {
+		p.tok, p.tokEnd = k, s+1
+		p.pos = s + 1
+		return nil
+	}
+	switch c := p.buf[s]; {
+	case c == '{':
+		return single(jtObjStart)
+	case c == '}':
+		return single(jtObjEnd)
+	case c == '[':
+		return single(jtArrStart)
+	case c == ']':
+		return single(jtArrEnd)
+	case c == ',':
+		return single(jtComma)
+	case c == ':':
+		return single(jtColon)
+	case c == '"':
+		str, err := p.parseString()
+		if err != nil {
+			return err
+		}
+		p.tok, p.tokEnd, p.tokStr = jtString, p.pos, str
+		return nil
+	case c == '-' || (c >= '0' && c <= '9'):
+		return p.lexNumber()
+	}
+	e := s
+	for e < len(p.buf) && isJSONAlnum(p.buf[e]) {
+		e++
+	}
+	if e == s {
+		return jsonInvalidToken(p.buf[s : s+1])
+	}
+	switch string(p.buf[s:e]) {
+	case "true":
+		p.tok = jtTrue
+	case "false":
+		p.tok = jtFalse
+	case "null":
+		p.tok = jtNull
+	default:
+		return jsonInvalidToken(p.buf[s:e])
+	}
+	p.tokEnd = e
+	p.pos = e
+	return nil
+}
+
+// lexNumber lexes a number token at p.pos (PostgreSQL's json_lex_number): `-`? then `0` or `1-9`
+// digits, then optionally `.` digits, then optionally `e`/`E`, a sign, and digits. A missing digit
+// sequence, or letters/digits/`_`/non-ASCII bytes following, make the whole run an invalid token.
+func (p *jsonParser) lexNumber() error {
+	b := p.buf
+	start := p.pos
+	s := start
+	bad := false
+	if b[s] == '-' {
+		s++
+	}
+	switch {
+	case s < len(b) && b[s] == '0':
+		s++
+	case s < len(b) && b[s] >= '1' && b[s] <= '9':
+		for s < len(b) && b[s] >= '0' && b[s] <= '9' {
+			s++
+		}
+	default:
+		bad = true
+	}
+	if s < len(b) && b[s] == '.' {
+		s++
+		if s == len(b) || b[s] < '0' || b[s] > '9' {
+			bad = true
+		} else {
+			for s < len(b) && b[s] >= '0' && b[s] <= '9' {
+				s++
+			}
+		}
+	}
+	if s < len(b) && (b[s] == 'e' || b[s] == 'E') {
+		s++
+		if s < len(b) && (b[s] == '+' || b[s] == '-') {
+			s++
+		}
+		if s == len(b) || b[s] < '0' || b[s] > '9' {
+			bad = true
+		} else {
+			for s < len(b) && b[s] >= '0' && b[s] <= '9' {
+				s++
+			}
+		}
+	}
+	for s < len(b) && isJSONAlnum(b[s]) {
+		s++
+		bad = true
+	}
+	if bad {
+		return jsonInvalidToken(b[start:s])
+	}
+	p.tok, p.tokEnd, p.pos = jtNumber, s, s
+	return nil
+}
+
+// parseDocument parses a full JSON document: one value, then the end of input.
+func (p *jsonParser) parseDocument() (JSONNode, error) {
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
 	node, err := p.parseValue()
 	if err != nil {
 		return JSONNode{}, err
 	}
-	p.skipWS()
-	if p.pos != len(p.buf) {
-		return JSONNode{}, jsonMalformed("trailing characters after JSON value")
+	if p.tok != jtEnd {
+		return JSONNode{}, p.expected(`Expected end of input, but found "%s".`)
 	}
 	return node, nil
 }
@@ -474,154 +636,154 @@ func (p *jsonParser) skipWS() {
 	}
 }
 
-// peek returns the current byte and ok (false at end of input).
-func (p *jsonParser) peek() (byte, bool) {
-	if p.pos < len(p.buf) {
-		return p.buf[p.pos], true
-	}
-	return 0, false
-}
-
+// parseValue parses the value the current token starts: an object, an array, or a scalar.
 func (p *jsonParser) parseValue() (JSONNode, error) {
-	c, ok := p.peek()
-	if !ok {
-		return JSONNode{}, jsonMalformed("unexpected end of input")
-	}
-	switch {
-	case c == '{':
+	switch p.tok {
+	case jtObjStart:
 		if err := p.descend(); err != nil {
 			return JSONNode{}, err
 		}
 		node, err := p.parseObject()
 		p.depth--
 		return node, err
-	case c == '[':
+	case jtArrStart:
 		if err := p.descend(); err != nil {
 			return JSONNode{}, err
 		}
 		node, err := p.parseArray()
 		p.depth--
 		return node, err
-	case c == '"':
-		s, err := p.parseString()
-		if err != nil {
-			return JSONNode{}, err
-		}
-		return JSONNode{Kind: JString, S: s}, nil
-	case c == 't':
-		if err := p.expectKeyword("true"); err != nil {
-			return JSONNode{}, err
-		}
-		return JSONNode{Kind: JBool, B: true}, nil
-	case c == 'f':
-		if err := p.expectKeyword("false"); err != nil {
-			return JSONNode{}, err
-		}
-		return JSONNode{Kind: JBool, B: false}, nil
-	case c == 'n':
-		if err := p.expectKeyword("null"); err != nil {
-			return JSONNode{}, err
-		}
-		return JSONNode{Kind: JNull}, nil
-	case c == '-' || (c >= '0' && c <= '9'):
-		return p.parseNumber()
 	default:
-		return JSONNode{}, jsonMalformed("unexpected character '" + string(rune(c)) + "'")
+		return p.parseScalar()
 	}
 }
 
-func (p *jsonParser) expectKeyword(kw string) error {
-	end := p.pos + len(kw)
-	if end <= len(p.buf) && string(p.buf[p.pos:end]) == kw {
-		p.pos = end
-		return nil
+// parseScalar is PostgreSQL's parse_scalar: a string, number, or keyword, consumed (the next token
+// lexed) before a number is converted.
+func (p *jsonParser) parseScalar() (JSONNode, error) {
+	var node JSONNode
+	var numText []byte
+	switch p.tok {
+	case jtString:
+		node = JSONNode{Kind: JString, S: p.tokStr}
+	case jtTrue:
+		node = JSONNode{Kind: JBool, B: true}
+	case jtFalse:
+		node = JSONNode{Kind: JBool, B: false}
+	case jtNull:
+		node = JSONNode{Kind: JNull}
+	case jtNumber:
+		numText = p.buf[p.tokStart:p.tokEnd]
+	default:
+		return JSONNode{}, p.expected(`Expected JSON value, but found "%s".`)
 	}
-	return jsonMalformed("expected '" + kw + "'")
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
+	if numText != nil {
+		return jsonNumberNode(numText)
+	}
+	return node, nil
 }
 
+// parseObject is PostgreSQL's parse_object; the current token is `{`.
 func (p *jsonParser) parseObject() (JSONNode, error) {
-	p.pos++ // consume '{'
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
 	var members []JSONMember
-	p.skipWS()
-	if c, ok := p.peek(); ok && c == '}' {
-		p.pos++
-		return JSONNode{Kind: JObject, Obj: members}, nil
+	switch p.tok {
+	case jtString:
+		for {
+			m, err := p.parseObjectField()
+			if err != nil {
+				return JSONNode{}, err
+			}
+			members = append(members, m)
+			if p.tok != jtComma {
+				break
+			}
+			if err := p.lex(); err != nil {
+				return JSONNode{}, err
+			}
+		}
+	case jtObjEnd:
+	default:
+		return JSONNode{}, p.expected(`Expected string or "}", but found "%s".`)
 	}
-	for {
-		p.skipWS()
-		if c, ok := p.peek(); !ok || c != '"' {
-			return JSONNode{}, jsonMalformed("expected string key in object")
-		}
-		key, err := p.parseString()
-		if err != nil {
-			return JSONNode{}, err
-		}
-		p.skipWS()
-		if c, ok := p.peek(); !ok || c != ':' {
-			return JSONNode{}, jsonMalformed("expected ':' after object key")
-		}
-		p.pos++
-		p.skipWS()
-		val, err := p.parseValue()
-		if err != nil {
-			return JSONNode{}, err
-		}
-		members = append(members, JSONMember{Key: key, Val: val})
-		p.skipWS()
-		c, ok := p.peek()
-		switch {
-		case ok && c == ',':
-			p.pos++
-		case ok && c == '}':
-			p.pos++
-			goto done
-		default:
-			return JSONNode{}, jsonMalformed("expected ',' or '}' in object")
-		}
+	if p.tok != jtObjEnd {
+		return JSONNode{}, p.expected(`Expected "," or "}", but found "%s".`)
 	}
-done:
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
 	if p.canonicalize {
 		members = canonicalizeObject(members)
 	}
 	return JSONNode{Kind: JObject, Obj: members}, nil
 }
 
-func (p *jsonParser) parseArray() (JSONNode, error) {
-	p.pos++ // consume '['
-	var elems []JSONNode
-	p.skipWS()
-	if c, ok := p.peek(); ok && c == ']' {
-		p.pos++
-		return JSONNode{Kind: JArray, Arr: elems}, nil
+// parseObjectField is PostgreSQL's parse_object_field: a string key, `:`, and a value.
+func (p *jsonParser) parseObjectField() (JSONMember, error) {
+	if p.tok != jtString {
+		return JSONMember{}, p.expected(`Expected string, but found "%s".`)
 	}
-	for {
-		p.skipWS()
-		val, err := p.parseValue()
-		if err != nil {
-			return JSONNode{}, err
-		}
-		elems = append(elems, val)
-		p.skipWS()
-		c, ok := p.peek()
-		switch {
-		case ok && c == ',':
-			p.pos++
-		case ok && c == ']':
-			p.pos++
-			return JSONNode{Kind: JArray, Arr: elems}, nil
-		default:
-			return JSONNode{}, jsonMalformed("expected ',' or ']' in array")
-		}
+	key := p.tokStr
+	if err := p.lex(); err != nil {
+		return JSONMember{}, err
 	}
+	if p.tok != jtColon {
+		return JSONMember{}, p.expected(`Expected ":", but found "%s".`)
+	}
+	if err := p.lex(); err != nil {
+		return JSONMember{}, err
+	}
+	val, err := p.parseValue()
+	if err != nil {
+		return JSONMember{}, err
+	}
+	return JSONMember{Key: key, Val: val}, nil
 }
 
-// parseString parses a JSON string token (the leading `"` is at p.pos) — a port of PostgreSQL's
-// json_lex_string (src/common/jsonapi.c). RFC 8259: `\" \\ \/ \b \f \n \r \t` and `\uXXXX`; unescaped
-// control characters (< 0x20) are rejected. With needEscapes the content is decoded: a high surrogate
-// must be followed directly by a `\u` low surrogate (the pair combines), anything else after it — and
-// a low surrogate without one — is 22P02 with PG's Detail, and a decoded `\u0000` is 22P05. Without it
-// the content is not built (an empty string is returned).
+// parseArray is PostgreSQL's parse_array; the current token is `[`.
+func (p *jsonParser) parseArray() (JSONNode, error) {
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
+	var elems []JSONNode
+	if p.tok != jtArrEnd {
+		for {
+			val, err := p.parseValue()
+			if err != nil {
+				return JSONNode{}, err
+			}
+			elems = append(elems, val)
+			if p.tok != jtComma {
+				break
+			}
+			if err := p.lex(); err != nil {
+				return JSONNode{}, err
+			}
+		}
+	}
+	if p.tok != jtArrEnd {
+		return JSONNode{}, p.expected(`Expected "," or "]", but found "%s".`)
+	}
+	if err := p.lex(); err != nil {
+		return JSONNode{}, err
+	}
+	return JSONNode{Kind: JArray, Arr: elems}, nil
+}
+
+// parseString lexes a JSON string token (the leading `"` is at p.pos), leaving p.pos past its
+// closing quote — a port of PostgreSQL's json_lex_string (src/common/jsonapi.c). RFC 8259:
+// `\" \\ \/ \b \f \n \r \t` and `\uXXXX`; unescaped control characters (< 0x20) are rejected. The end
+// of input inside it is an invalid token running to the end. With needEscapes the content is
+// decoded: a high surrogate must be followed directly by a `\u` low surrogate (the pair combines),
+// anything else after it — and a low surrogate without one — is 22P02 with PG's Detail, and a decoded
+// `\u0000` is 22P05. Without it the content is not built (an empty string is returned).
 func (p *jsonParser) parseString() (string, error) {
+	start := p.pos
 	p.pos++ // consume opening '"'
 	var out strings.Builder
 	// hiSurrogate is a pending high surrogate awaiting its low half (PG's hi_surrogate); -1 = none.
@@ -629,12 +791,12 @@ func (p *jsonParser) parseString() (string, error) {
 	for {
 		c, ok := p.peek()
 		if !ok {
-			return "", jsonMalformed("unterminated string")
+			return "", jsonInvalidToken(p.buf[start:])
 		}
 		switch {
 		case c == '"':
 			if hiSurrogate != -1 {
-				return "", jsonEscapeSyntaxError("json", jsonLowSurrogateDetail)
+				return "", jsonMalformed(jsonLowSurrogateDetail)
 			}
 			p.pos++
 			return out.String(), nil
@@ -642,11 +804,11 @@ func (p *jsonParser) parseString() (string, error) {
 			p.pos++
 			e, ok := p.peek()
 			if !ok {
-				return "", jsonMalformed("unterminated escape")
+				return "", jsonInvalidToken(p.buf[start:])
 			}
 			if e == 'u' {
 				p.pos++
-				ch, err := p.parseHex4()
+				ch, err := p.parseHex4(start)
 				if err != nil {
 					return "", err
 				}
@@ -655,19 +817,19 @@ func (p *jsonParser) parseString() (string, error) {
 				}
 				if ch >= 0xD800 && ch <= 0xDBFF {
 					if hiSurrogate != -1 {
-						return "", jsonEscapeSyntaxError("json", jsonHighSurrogateDetail)
+						return "", jsonMalformed(jsonHighSurrogateDetail)
 					}
 					hiSurrogate = ch
 					continue
 				} else if ch >= 0xDC00 && ch <= 0xDFFF {
 					if hiSurrogate == -1 {
-						return "", jsonEscapeSyntaxError("json", jsonLowSurrogateDetail)
+						return "", jsonMalformed(jsonLowSurrogateDetail)
 					}
 					ch = 0x10000 + (((hiSurrogate - 0xD800) << 10) | (ch - 0xDC00))
 					hiSurrogate = -1
 				}
 				if hiSurrogate != -1 {
-					return "", jsonEscapeSyntaxError("json", jsonLowSurrogateDetail)
+					return "", jsonMalformed(jsonLowSurrogateDetail)
 				}
 				if ch == 0 {
 					return "", jsonUnicodeZeroError()
@@ -675,8 +837,8 @@ func (p *jsonParser) parseString() (string, error) {
 				out.WriteRune(rune(ch))
 				continue // parseHex4 already advanced pos past the 4 digits
 			}
-			if hiSurrogate != -1 {
-				return "", jsonEscapeSyntaxError("json", jsonLowSurrogateDetail)
+			if p.needEscapes && hiSurrogate != -1 {
+				return "", jsonMalformed(jsonLowSurrogateDetail)
 			}
 			var decoded byte
 			switch e {
@@ -693,43 +855,38 @@ func (p *jsonParser) parseString() (string, error) {
 			case 't':
 				decoded = '\t'
 			default:
-				return "", jsonMalformed("invalid escape sequence")
+				// The escaped character, whole (a multibyte one included).
+				end := p.pos + utf8Len(e)
+				if end > len(p.buf) {
+					end = len(p.buf)
+				}
+				return "", jsonMalformed(`Escape sequence "\` + string(p.buf[p.pos:end]) + `" is invalid.`)
 			}
 			if p.needEscapes {
 				out.WriteByte(decoded)
 			}
 			p.pos++
 		case hiSurrogate != -1:
-			return "", jsonEscapeSyntaxError("json", jsonLowSurrogateDetail)
+			return "", jsonMalformed(jsonLowSurrogateDetail)
 		case c <= 0x1F:
-			return "", jsonMalformed("control character in string must be escaped")
+			return "", jsonMalformed(fmt.Sprintf("Character with value 0x%02x must be escaped.", c))
 		default:
-			// Copy one UTF-8 code point verbatim. Determine its byte length.
-			n := utf8Len(c)
-			end := p.pos + n
-			if end > len(p.buf) {
-				return "", jsonMalformed("truncated UTF-8 sequence in string")
-			}
-			r, size := utf8.DecodeRune(p.buf[p.pos:end])
-			if r == utf8.RuneError && size <= 1 {
-				return "", jsonMalformed("invalid UTF-8 in string")
-			}
 			if p.needEscapes {
-				out.Write(p.buf[p.pos:end])
+				out.WriteByte(c)
 			}
-			p.pos = end
+			p.pos++
 		}
 	}
 }
 
 // parseHex4 reads exactly four hex digits as a code-unit (the cursor is just past `\u`). A non-hex
-// digit is PG's JSON_UNICODE_ESCAPE_FORMAT (22P02 with its Detail); running out of input first is a
-// truncated token.
-func (p *jsonParser) parseHex4() (int, error) {
+// digit is PG's JSON_UNICODE_ESCAPE_FORMAT (22P02 with its Detail); running out of input first is an
+// invalid token from the string's opening quote (at start) to the end.
+func (p *jsonParser) parseHex4(start int) (int, error) {
 	v := 0
 	for i := 0; i < 4; i++ {
 		if p.pos+i >= len(p.buf) {
-			return 0, jsonMalformed("truncated \\u escape")
+			return 0, jsonInvalidToken(p.buf[start:])
 		}
 		d := p.buf[p.pos+i]
 		var nib int
@@ -749,89 +906,59 @@ func (p *jsonParser) parseHex4() (int, error) {
 	return v, nil
 }
 
-// parseNumber parses a JSON number token (RFC 8259 grammar) into an exact Decimal. No leading zeros
-// (`01` is malformed), a `.` requires fractional digits, `e`/`E` an exponent. The value is built via
-// the shared decimal-from-parts path so a jsonb number reads identically to a numeric literal (`1e2`
-// → `100`, `1.50` keeps scale 2). An out-of-cap magnitude → 22003.
-func (p *jsonParser) parseNumber() (JSONNode, error) {
-	start := p.pos
+// peek returns the current byte and ok (false at end of input).
+func (p *jsonParser) peek() (byte, bool) {
+	if p.pos < len(p.buf) {
+		return p.buf[p.pos], true
+	}
+	return 0, false
+}
+
+// jsonNumberNode converts a lexed JSON number token (RFC 8259 grammar, already validated by
+// lexNumber) into an exact Decimal, via the shared decimal-from-parts path so a jsonb number reads
+// identically to a numeric literal (`1e2` → `100`, `1.50` keeps scale 2). An out-of-cap magnitude →
+// 22003.
+func jsonNumberNode(text []byte) (JSONNode, error) {
+	i := 0
 	neg := false
-	if c, ok := p.peek(); ok && c == '-' {
-		p.pos++
+	if text[0] == '-' {
 		neg = true
+		i++
 	}
-	// Integer part: `0` alone, or a nonzero digit followed by more digits.
-	c, ok := p.peek()
-	switch {
-	case ok && c == '0':
-		p.pos++
-	case ok && c >= '1' && c <= '9':
-		for {
-			d, ok := p.peek()
-			if !ok || d < '0' || d > '9' {
-				break
-			}
-			p.pos++
-		}
-	default:
-		return JSONNode{}, jsonMalformed("invalid number")
+	is := i
+	for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+		i++
 	}
-	intEnd := p.pos
-	negLen := 0
-	if neg {
-		negLen = 1
-	}
-	intPart := string(p.buf[start+negLen : intEnd])
-
-	// Fractional part.
+	intPart := string(text[is:i])
 	frac := ""
-	if c, ok := p.peek(); ok && c == '.' {
-		p.pos++
-		fs := p.pos
-		for {
-			d, ok := p.peek()
-			if !ok || d < '0' || d > '9' {
-				break
-			}
-			p.pos++
+	if i < len(text) && text[i] == '.' {
+		i++
+		fs := i
+		for i < len(text) && text[i] >= '0' && text[i] <= '9' {
+			i++
 		}
-		if p.pos == fs {
-			return JSONNode{}, jsonMalformed("expected digits after decimal point")
-		}
-		frac = string(p.buf[fs:p.pos])
+		frac = string(text[fs:i])
 	}
-
-	// Exponent.
 	hasExp := false
 	var exp int64
-	if c, ok := p.peek(); ok && (c == 'e' || c == 'E') {
-		p.pos++
+	if i < len(text) && (text[i] == 'e' || text[i] == 'E') {
+		i++
 		var esign int64 = 1
-		if c2, ok := p.peek(); ok && c2 == '-' {
-			p.pos++
+		if text[i] == '-' {
 			esign = -1
-		} else if ok && c2 == '+' {
-			p.pos++
+			i++
+		} else if text[i] == '+' {
+			i++
 		}
-		es := p.pos
 		var mag int64
-		for {
-			d, ok := p.peek()
-			if !ok || d < '0' || d > '9' {
-				break
-			}
+		for ; i < len(text); i++ {
 			// Clamp to the decimal exponent limit while scanning (decimal.go expLimit); an
 			// exponent this large already drives the value past the caps → 22003.
-			mag = saturatingClamp(mag*10+int64(d-'0'), expLimit)
-			p.pos++
-		}
-		if p.pos == es {
-			return JSONNode{}, jsonMalformed("expected digits in exponent")
+			mag = saturatingClamp(mag*10+int64(text[i]-'0'), expLimit)
 		}
 		hasExp = true
 		exp = esign * mag
 	}
-
 	digits, scale := decimalFromParts(intPart, frac, hasExp, exp)
 	d, err := decimalFromDigitsScale(neg, digits, scale).checkCap()
 	if err != nil {

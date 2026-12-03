@@ -667,7 +667,7 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 					"DROP DOMAIN ... CASCADE of a domain a column, field, or domain uses is not supported: "+dep)
 			}
 			return outcome{}, newError(DependentObjectsStillExist,
-				"cannot drop type "+n+" because other objects depend on it: "+dep)
+				"cannot drop type "+n+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(n, names))
 		}
 	}
 	// A stored expression that names a domain in a cast or typed literal depends on it
@@ -679,7 +679,7 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 					"DROP DOMAIN ... CASCADE of a domain a stored expression uses is not supported: "+dep)
 			}
 			return outcome{}, newError(DependentObjectsStillExist,
-				"cannot drop type "+n+" because other objects depend on it: "+dep)
+				"cannot drop type "+n+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(n, names))
 		}
 	}
 	deps := make([]viewObject, len(names))
@@ -688,7 +688,13 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 	}
 	views, err := db.dropDependentViews(deps, dd.Cascade, func(d viewDep) string { return "type " + d.Name })
 	if err != nil {
-		return outcome{}, err
+		return outcome{}, withDependentsDetail(err, func() string {
+			// The first domain a view reads is the one the message names (name byte order).
+			if users := db.viewsDependingOnSet(deps); len(users) > 0 {
+				return db.dropTypeDetail(users[0].dep.Name, names)
+			}
+			return ""
+		})
 	}
 	for _, v := range views {
 		db.removeViewScoped(v)

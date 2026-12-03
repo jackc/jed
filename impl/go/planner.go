@@ -545,7 +545,7 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 				for c, slot := range sr.slots {
 					slots[c] = offset + slot
 				}
-				subRels = append(subRels, subRel{label: sr.label, table: sr.table, slots: slots, rel: i})
+				subRels = append(subRels, subRel{label: sr.label, table: sr.table, slots: slots, rel: i, aliasedJoin: sr.aliasedJoin, joinInner: sr.joinInner})
 				labels = append(labels, sr.label)
 			}
 			for _, h := range group.hidden {
@@ -562,6 +562,12 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 			seenLabels[label] = true
 		}
 		rels = append(rels, scopeRel{label: label, table: t, offset: offset, cte: cteIdx, db: tref.DB, base: base, view: viewNames[i], rowNames: rowNames})
+		if isParenJoin(&tref) && tref.Alias != nil {
+			rels[i].aliasedJoin = true
+			if p := derivedPlans[i]; p != nil && p.sel != nil {
+				rels[i].joinInner = p.sel.joinInner
+			}
+		}
 		// The join attaching this item NULL-extends the relations it names (the left-deep rule
 		// rewrite.go's pushdown uses): its own item for LEFT/FULL, every earlier one for RIGHT/FULL.
 		if i > 0 {
@@ -1499,6 +1505,9 @@ func (db *engine) planSelectPushed(sel *selectStmt, parent *scope, ctes []*cteBi
 		columnNames: columnNames, columnTypes: columnTypes, columnDerivs: columnDerivs, columnTypmods: columnTypmods, distinct: sel.Distinct && distinctOn == 0, distinctOn: distinctOn,
 		limit: planLimit, offset: planOffset, group: group,
 	}
+	if sel.ParenJoin {
+		plan.joinInner = parenJoinInner(tableRefs, rels, derivedPlans)
+	}
 	plan.relMasks = computeRelMasks(plan)
 	// ——— Stage 2: logical rewrite rules (spec/design/planner.md §3) ———
 	// The WHERE rewrite (contradiction detection, then pushdown) is a pure plan→plan transform.
@@ -1865,14 +1874,14 @@ func joinGroupOutputs(s *scope, projections *[]*rExpr, names *[]string, types *[
 		for c := range slots {
 			slots[c] = pos[r.offset+c]
 		}
-		group.subRels = append(group.subRels, subRel{label: r.label, table: r.table, slots: slots})
+		group.subRels = append(group.subRels, subRel{label: r.label, table: r.table, slots: slots, aliasedJoin: r.aliasedJoin, joinInner: r.joinInner})
 	}
 	for _, sr := range s.subRels {
 		slots := make([]int, len(sr.slots))
 		for c, slot := range sr.slots {
 			slots[c] = pos[slot]
 		}
-		group.subRels = append(group.subRels, subRel{label: sr.label, table: sr.table, slots: slots})
+		group.subRels = append(group.subRels, subRel{label: sr.label, table: sr.table, slots: slots, aliasedJoin: sr.aliasedJoin, joinInner: sr.joinInner})
 	}
 	return group, nil
 }
@@ -1882,13 +1891,46 @@ func isParenJoin(tref *tableRef) bool {
 	return tref.Subquery != nil && tref.Subquery.Select != nil && tref.Subquery.Select.ParenJoin
 }
 
+// parenJoinInner is a parenthesized join body's inner relations in FROM order, recursively through
+// nested parenthesized joins (aliased or not), the joins themselves skipped — the relations
+// PostgreSQL's range table holds for the join and its hint search walks (spec/design/error-fields.md
+// §11.8).
+func parenJoinInner(tableRefs []tableRef, rels []scopeRel, derivedPlans []*queryPlan) []unseenRel {
+	var out []unseenRel
+	for k := range rels {
+		if isParenJoin(&tableRefs[k]) {
+			if p := derivedPlans[k]; p != nil && p.sel != nil {
+				out = append(out, p.sel.joinInner...)
+			}
+			continue
+		}
+		r := &rels[k]
+		if r.label == "" {
+			continue
+		}
+		out = append(out, unseenRel{label: r.label, columns: tableColumnNames(r.table), catalog: relCatalogName(r)})
+	}
+	return out
+}
+
+// hiddenJoinInner is an aliased parenthesized join's inner relations as hidden relations of the hint
+// walk: neither LATERAL-reachable nor qualifier-only (spec/design/error-fields.md §11.8).
+func hiddenJoinInner(inner []unseenRel) []unseenRel {
+	out := make([]unseenRel, len(inner))
+	for k, u := range inner {
+		out[k] = unseenRel{label: u.label, columns: u.columns, catalog: u.catalog}
+	}
+	return out
+}
+
 // buildUnseenFrame is the relations to the left of FROM item i (i ≥ 1), which a non-LATERAL derived
 // table or parenthesized join there cannot see, as PostgreSQL's hint search sees them
 // (spec/design/error-fields.md §11.8). rels and subRels are the relations finalized so far. A
 // relation before i's join segment (a comma item) would be visible to a LATERAL item; one in the
 // segment would be unless the join to i is RIGHT or FULL, and then, past the segment's first join, it
-// is reachable only by its qualifier. An aliased parenthesized join hides its inner relations and is
-// itself a join, so it adds none; an unaliased one adds its inner relations.
+// is reachable only by its qualifier. An aliased parenthesized join is itself a join, which the walk
+// skips, and adds its inner relations, which no reference here reaches; an unaliased one adds its
+// inner relations.
 func buildUnseenFrame(tableRefs []tableRef, joins []joinClause, rels []scopeRel, subRels []subRel, i int, bodyParent *scope) *unseenFrame {
 	seg := i
 	if !joins[i-1].Comma {
@@ -1903,10 +1945,13 @@ func buildUnseenFrame(tableRefs []tableRef, joins []joinClause, rels []scopeRel,
 		lateralOK := k < seg || segLateralOK
 		if isParenJoin(&tableRefs[k]) {
 			if tableRefs[k].Alias != nil {
+				out = append(out, hiddenJoinInner(rels[k].joinInner)...)
 				continue
 			}
 			for _, sr := range subRels {
-				if sr.rel == k {
+				if sr.rel == k && sr.aliasedJoin {
+					out = append(out, hiddenJoinInner(sr.joinInner)...)
+				} else if sr.rel == k {
 					out = append(out, unseenRel{label: sr.label, columns: tableColumnNames(sr.table), lateralOK: lateralOK, qualifiedOnly: !lateralOK})
 				}
 			}
@@ -1933,11 +1978,15 @@ func onClauseUnseen(tableRefs []tableRef, rels []scopeRel, subRels []subRel, seg
 	var out []unseenRel
 	for k := 0; k < seg; k++ {
 		if isParenJoin(&tableRefs[k]) {
-			if tableRefs[k].Alias == nil {
-				for _, sr := range subRels {
-					if sr.rel == k {
-						out = append(out, unseenRel{label: sr.label, columns: tableColumnNames(sr.table)})
-					}
+			if tableRefs[k].Alias != nil {
+				out = append(out, hiddenJoinInner(rels[k].joinInner)...)
+				continue
+			}
+			for _, sr := range subRels {
+				if sr.rel == k && sr.aliasedJoin {
+					out = append(out, hiddenJoinInner(sr.joinInner)...)
+				} else if sr.rel == k {
+					out = append(out, unseenRel{label: sr.label, columns: tableColumnNames(sr.table)})
 				}
 			}
 			continue

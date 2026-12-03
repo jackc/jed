@@ -322,14 +322,24 @@ type hintRelation struct {
 	label   string
 	columns []string
 	catalog string
+	// hidden marks an inner relation of an aliased parenthesized join, which no reference at this
+	// level can see (§11.8).
+	hidden bool
 }
 
 // hintRelations is the labeled relations this level can see, in the §11.1 walk order: the FROM
-// relations in order (a write through a view contributes the layer's columns), then the inner
-// relations of an unaliased parenthesized join.
+// relations in order (a write through a view contributes the layer's columns; an aliased
+// parenthesized join is skipped and contributes its inner relations, hidden, in its place — §11.8),
+// then the inner relations of an unaliased parenthesized join.
 func (s *scope) hintRelations() []hintRelation {
 	var out []hintRelation
 	for _, r := range s.rels {
+		if r.aliasedJoin {
+			for _, u := range r.joinInner {
+				out = append(out, hintRelation{label: u.label, columns: u.columns, catalog: u.catalog, hidden: true})
+			}
+			continue
+		}
 		if r.label == "" {
 			continue
 		}
@@ -346,6 +356,12 @@ func (s *scope) hintRelations() []hintRelation {
 		out = append(out, hintRelation{label: r.label, columns: cols, catalog: relCatalogName(&r)})
 	}
 	for _, sr := range s.subRels {
+		if sr.aliasedJoin {
+			for _, u := range sr.joinInner {
+				out = append(out, hintRelation{label: u.label, columns: u.columns, catalog: u.catalog, hidden: true})
+			}
+			continue
+		}
 		if sr.label == "" {
 			continue
 		}
@@ -384,7 +400,7 @@ func (s *scope) hintWalk() []hintEntry {
 			out = append(out, unseen(u, true))
 		}
 		for _, r := range level.hintRelations() {
-			out = append(out, hintEntry{label: r.label, columns: r.columns, catalog: r.catalog, visible: true})
+			out = append(out, hintEntry{label: r.label, columns: r.columns, catalog: r.catalog, visible: !r.hidden})
 		}
 		depth--
 		for fi := len(frames) - 1; fi >= 0; fi-- {

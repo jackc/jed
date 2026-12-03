@@ -2162,7 +2162,7 @@ func (db *engine) executeDropTable(dt *dropTable) (outcome, error) {
 	}
 	cascadeViews, err := db.dropTableViews(allTargets, dt.Cascade)
 	if err != nil {
-		return outcome{}, err
+		return outcome{}, withDependentsDetail(err, func() string { return db.dropTablesDetail(allTargets) })
 	}
 	mainDeps := db.readSnap().foreignKeyDependentsExcluding(persistentSeen)
 	tempDeps := db.tempSnap().foreignKeyDependentsExcluding(tempSeen)
@@ -2177,7 +2177,7 @@ func (db *engine) executeDropTable(dt *dropTable) (outcome, error) {
 		d := deps[0]
 		return outcome{}, newError(DependentObjectsStillExist,
 			"cannot drop table "+d.droppedName+" because other objects depend on it: constraint "+
-				d.fkName+" on table "+d.refTableName).hinted(hintDropCascade)
+				d.fkName+" on table "+d.refTableName).withDetail(db.dropTablesDetail(allTargets)).hinted(hintDropCascade)
 	}
 	// ---- Phase 3: apply. CASCADE first drops the dependent views and each surviving table's
 	// now-dangling FK constraint (in place, preserving its rows), each in its own domain: views live
@@ -2628,6 +2628,20 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 			}
 			if a.DropColumn != nil {
 				ci := table.ColumnIndex(a.DropColumn.Name)
+				// The 2BP01 Detail lists every dependent (error-fields.md §9.11), read before this
+				// action edits the table. A primary-key column with dependents is refused with it
+				// before the 0A000 a primary-key column drop otherwise is, as PostgreSQL refuses it.
+				depDetail := ""
+				if ci >= 0 && !a.DropColumn.Cascade {
+					sources := columnSources
+					depDetail = db.dropColumnDetail(&depColumnRef{snap: snap, tableKey: oldKey, table: &table, ci: ci,
+						original: original, origOf: func(j int) int { return sources[j].original }})
+					if depDetail != "" && slices.Contains(table.PK, ci) {
+						return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
+							"cannot drop column %s of table %s because other objects depend on it", a.DropColumn.Name, table.Name)).
+							withDetail(depDetail).hinted(hintDropCascade)
+					}
+				}
 				// A generated column reading this one is a dependent (generated-columns.md §6.6):
 				// 2BP01 under RESTRICT; under CASCADE each such column is dropped first (requeued
 				// ahead of this drop), so no stored expression is left naming the removed column.
@@ -2643,8 +2657,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 						if !a.DropColumn.Cascade {
 							return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 								"cannot drop column %s of table %s because other objects depend on it", name, table.Name)).
-								withDetail(fmt.Sprintf("column %s of table %s depends on column %s of table %s", genDeps[0], table.Name, name, table.Name)).
-								hinted(hintDropCascade)
+								withDetail(depDetail).hinted(hintDropCascade)
 						}
 						requeued := make([]alterTableEdit, 0, len(genDeps)+1+len(actions))
 						for _, dep := range genDeps {
@@ -2661,7 +2674,8 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					if users := viewPlan.viewsUsing(columnSources[ci].original); len(users) > 0 {
 						if !a.DropColumn.Cascade {
 							return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
-								"cannot drop column %s of table %s because view %s depends on it", a.DropColumn.Name, original.Name, users[0])).hinted(hintDropCascade)
+								"cannot drop column %s of table %s because view %s depends on it", a.DropColumn.Name, original.Name, users[0])).
+								withDetail(depDetail).hinted(hintDropCascade)
 						}
 						closure := db.viewDropClosureAny(users)
 						viewPlan.forget(closure)
@@ -2685,7 +2699,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					return nil
 				}
 				if err := dropAlterColumn(&table, a.DropColumn, snap, original, oldKey, &columnSources, &pendingSerials, constraintState, ownedViews); err != nil {
-					return outcome{}, err
+					return outcome{}, withDependentsDetail(err, func() string { return depDetail })
 				}
 				if ci >= 0 {
 					rowSteps = append(rowSteps, alterRowStep{kind: alterRowDrop, column: ci})
@@ -2736,22 +2750,11 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 					return outcome{}, newError(UndefinedObject, "primary key does not exist")
 				}
 				oldPK := sortedUnique(table.PK)
-				localDeps := false
-				for _, fk := range table.ForeignKeys {
-					localDeps = localDeps || (fk.RefTable == table.Name && slices.Equal(sortedUnique(fk.RefColumns), oldPK))
-				}
-				incomingDeps := false
-				for key, child := range snap.tables {
-					if key == oldKey {
-						continue
+				if !a.DropPrimaryKey.Cascade {
+					if deps := primaryKeyFkDependents(&table, original, oldKey, snap); len(deps) > 0 {
+						return outcome{}, newError(DependentObjectsStillExist, "cannot drop primary key because other objects depend on it").
+							withDetail(db.keyFkDetail(pkeyName(original.Name), deps)).hinted(hintDropCascade)
 					}
-					for _, fk := range child.ForeignKeys {
-						incomingDeps = incomingDeps || (fk.RefTable == original.Name && slices.Equal(sortedUnique(fk.RefColumns), oldPK))
-					}
-				}
-				if !a.DropPrimaryKey.Cascade && (localDeps || incomingDeps) {
-					return outcome{}, newError(DependentObjectsStillExist, "cannot drop primary key because other objects depend on it").
-						hinted(hintDropCascade)
 				}
 				if a.DropPrimaryKey.Cascade {
 					kept := table.ForeignKeys[:0]
@@ -3023,7 +3026,12 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				} else {
 					// A view depending on the sequence blocks the drop (2BP01; views.md §6.2).
 					if _, err := db.ownedSequenceViews([]string{key}, false, "sequence "+key); err != nil {
-						return outcome{}, err
+						return outcome{}, withDependentsDetail(err, func() string {
+							if seq := snap.sequence(key); seq != nil {
+								return db.dropSequenceDetail(seq, false)
+							}
+							return ""
+						})
 					}
 					db.removeSequenceRouted(key)
 				}
@@ -5190,15 +5198,19 @@ func (db *engine) checkIndexFkDependents(tableKey string, t *catTable, def *inde
 		tableKeys = append(tableKeys, k)
 	}
 	sort.Strings(tableKeys)
+	var deps [][2]string
 	for _, tk := range tableKeys {
 		child := snap.tables[tk]
 		for _, fk := range child.ForeignKeys {
 			if fk.RefTable == t.Name && slices.Equal(sortedUnique(fk.RefColumns), set) {
-				return newError(DependentObjectsStillExist,
-					"cannot drop index "+def.Name+" because other objects depend on it: constraint "+
-						fk.Name+" on table "+child.Name)
+				deps = append(deps, [2]string{fk.Name, child.Name})
 			}
 		}
+	}
+	if len(deps) > 0 {
+		return newError(DependentObjectsStillExist,
+			"cannot drop index "+def.Name+" because other objects depend on it: constraint "+
+				deps[0][0]+" on table "+deps[0][1]).withDetail(db.keyFkDetail(def.Name, deps))
 	}
 	return nil
 }
@@ -5328,7 +5340,7 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 				"DROP TYPE ... CASCADE of a type a column or field uses is not supported: "+dep)
 		}
 		return outcome{}, newError(DependentObjectsStillExist,
-			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep)
+			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(dt.Name, nil))
 	}
 	// A stored expression that names the type in a cast or typed literal depends on it
 	// (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
@@ -5338,14 +5350,14 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 				"DROP TYPE ... CASCADE of a type a stored expression uses is not supported: "+dep)
 		}
 		return outcome{}, newError(DependentObjectsStillExist,
-			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep)
+			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep).withDetail(db.dropTypeDetail(dt.Name, nil))
 	}
 	// A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
 	// every view that depends on it (views.md §6.1).
 	views, err := db.dropDependentViews([]viewObject{{kind: viewDepType, name: dt.Name}}, dt.Cascade,
 		func(d viewDep) string { return "type " + d.Name })
 	if err != nil {
-		return outcome{}, err
+		return outcome{}, withDependentsDetail(err, func() string { return db.dropTypeDetail(dt.Name, nil) })
 	}
 	for _, name := range views {
 		db.removeViewScoped(name)
@@ -5491,7 +5503,7 @@ func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 				"cannot drop sequence %s because other objects depend on it: default value for column %s of table %s depends on sequence %s",
 				seq.Name, colName, tableName, seq.Name,
-			))
+			)).withDetail(db.dropSequenceDetail(seq, true))
 		}
 		// A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
 		// PostgreSQL. Its CASCADE would drop the default too: not supported.
@@ -5506,14 +5518,14 @@ func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
 			}
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 				"cannot drop sequence %s because other objects depend on it: %s depends on sequence %s",
-				seq.Name, dep, seq.Name))
+				seq.Name, dep, seq.Name)).withDetail(db.dropSequenceDetail(seq, true))
 		}
 		// A view that depends on the sequence blocks the drop under RESTRICT (2BP01); CASCADE drops
 		// it, with every view that depends on it (views.md §6.1).
 		views, err := db.dropDependentViews([]viewObject{{kind: viewDepSequence, name: name}}, ds.Cascade,
 			func(d viewDep) string { return "sequence " + d.Name })
 		if err != nil {
-			return outcome{}, err
+			return outcome{}, withDependentsDetail(err, func() string { return db.dropSequenceDetail(seq, true) })
 		}
 		for _, view := range views {
 			db.removeViewScoped(view)
