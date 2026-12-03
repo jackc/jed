@@ -2,13 +2,13 @@ package jed
 
 // key_slot.go — the self-delimiting index key-slot skip (spec/design/indexes.md §5.1): how an
 // index entry's storage-key suffix is recovered past the known equality prefix by skipping each
-// remaining key component by its own encoding (a fixed width or a terminator).
+// remaining key component by its own encoding (a fixed width, a terminator, or its structure).
 
 import "bytes"
 
 // keySlotKind is how one index key component's nullable slot is skipped to recover an entry's
-// storage-key suffix (indexes.md §5.1, encoding.md §2.2): every scalar key encoding is
-// self-delimiting, either by a fixed width or by its own terminator.
+// storage-key suffix (indexes.md §5.1, encoding.md §2.2): every key encoding is
+// self-delimiting, either by a fixed width or by its own terminator / structure.
 type keySlotKind uint8
 
 const (
@@ -21,6 +21,10 @@ const (
 	keySlotDecimal
 	// keySlotCollated is text-collated-sortkey (encoding.md §2.12).
 	keySlotCollated
+	// keySlotTyped is a container or enum element (range §2.11, array §2.14, composite §2.15, enum
+	// §2.17), skipped by its structure (colTypeKeyBodyLen); keySlot.typed holds the resolved type and
+	// keySlot.collated selects a collated text element's sort-key form.
+	keySlotTyped
 )
 
 // keySlot is one index key component's slot form (indexes.md §5.1) under its sort order
@@ -29,9 +33,11 @@ const (
 // keeps every body self-delimiting — the no-prefix property, spec/encoding/ordered.toml). The zero
 // order is the plain §2.2 ASC NULLS LAST slot.
 type keySlot struct {
-	kind  keySlotKind
-	width int // keySlotFixed only
-	order keyOrder
+	kind     keySlotKind
+	width    int      // keySlotFixed only
+	typed    *colType // keySlotTyped only
+	collated bool     // keySlotTyped only
+	order    keyOrder
 }
 
 // withOrder is k under the key element's sort order o.
@@ -62,6 +68,21 @@ func keySlotForScalar(ty scalarType, collated bool) (keySlot, bool) {
 	}
 }
 
+// keySlotForType is the slot form of a key element of catalog type ty (a column's type, or an
+// expression key's result type): a scalar's keySlotForScalar form, else a container / enum element's
+// structural form (keySlotTyped, indexes.md §5.1), resolved against snap's type catalog. collated
+// selects a non-C text key's sort-key form. ok=false for a type with no key encoding.
+func keySlotForType(ty dataType, collated bool, snap *snapshot) (keySlot, bool) {
+	if s, ok := ty.AsScalar(); ok {
+		return keySlotForScalar(s, collated)
+	}
+	if ty.Record != nil {
+		return keySlot{}, false
+	}
+	ct := resolveColType(ty, snap.types, snap.enums)
+	return keySlot{kind: keySlotTyped, typed: &ct, collated: collated}, true
+}
+
 // slotLen is the byte length of the nullable slot starting at key[at] (its tag included): 1 for the
 // order's NULL tag, else 1 + the self-delimited body (inverted under DESC). ok=false for a malformed
 // (truncated) slot.
@@ -89,6 +110,8 @@ func (k keySlot) slotLen(key []byte, at int) (int, bool) {
 func (k keySlot) bodyLen(body []byte, m byte) (int, bool) {
 	var n int
 	switch k.kind {
+	case keySlotTyped:
+		return colTypeKeyBodyLen(*k.typed, k.collated, body, m)
 	case keySlotFixed:
 		if len(body) < k.width {
 			return 0, false

@@ -596,7 +596,7 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 	if len(eqCols) == 0 && rangeTerms == nil {
 		return nil // nothing bound
 	}
-	suffix, ok := indexSuffixSlots(rel, rindex, len(eqCols))
+	suffix, ok := db.indexSuffixSlots(rel, rindex, len(eqCols))
 	if !ok {
 		return nil
 	}
@@ -608,27 +608,21 @@ func (db *engine) buildIndexAccessPredicate(filter *rExpr, rel scopeRel, idx ind
 
 // indexSuffixSlots is the slot forms of the resolved index's key elements from `from` onward
 // (indexes.md §5.1): each is skipped past the known equality prefix to recover an entry's storage
-// key, so each must be a scalar with a key encoding (a column's type, or an expression's result
-// type). ok=false when one is a container (range/array/composite) element.
-func indexSuffixSlots(rel scopeRel, rindex resolvedIndex, from int) ([]keySlot, bool) {
+// key — a scalar by its width or terminator, a container or enum element (a column's type, or an
+// expression's result type) by its structure. ok=false only for a type with no key encoding.
+func (db *engine) indexSuffixSlots(rel scopeRel, rindex resolvedIndex, from int) ([]keySlot, bool) {
+	snap := db.readSnap()
 	suffix := make([]keySlot, 0, max(len(rindex.Keys)-from, 0))
 	for j, key := range rindex.Keys[from:] {
 		var slot keySlot
+		var ok bool
 		if key.Expr == nil {
 			col := rel.table.Columns[key.Col]
-			s, ok := col.Type.AsScalar()
-			if !ok {
-				return nil, false
-			}
-			if slot, ok = keySlotForScalar(s, col.Collation != ""); !ok {
+			if slot, ok = keySlotForType(col.Type, col.Collation != "", snap); !ok {
 				return nil, false
 			}
 		} else {
-			s, ok := key.Ty.AsScalar()
-			if !ok {
-				return nil, false
-			}
-			if slot, ok = keySlotForScalar(s, key.Coll != nil); !ok {
+			if slot, ok = keySlotForType(key.Ty, key.Coll != nil, snap); !ok {
 				return nil, false
 			}
 		}
@@ -663,7 +657,7 @@ func (db *engine) buildPartialIndexFullScan(filter *rExpr, rel scopeRel, idx ind
 			}
 		}
 	}
-	suffix, ok := indexSuffixSlots(rel, rindex, 0)
+	suffix, ok := db.indexSuffixSlots(rel, rindex, 0)
 	if !ok {
 		return nil
 	}
@@ -881,14 +875,11 @@ func (db *engine) buildIndexIntervalSetPlanConjuncts(conjuncts []*rExpr, rel sco
 	if !hasSet {
 		return nil
 	}
-	// slotOf is a key column's self-delimiting slot form (indexes.md §5.1): every scalar key type,
-	// collated text included, can be stepped over without knowing its value.
+	// slotOf is a key column's self-delimiting slot form (indexes.md §5.1): every keyable scalar,
+	// container and enum type, collated text included, can be stepped over without knowing its value.
+	snap := db.readSnap()
 	slotOf := func(c int) (keySlot, bool) {
-		s, ok := rel.table.Columns[c].Type.AsScalar()
-		if !ok {
-			return keySlot{}, false
-		}
-		return keySlotForScalar(s, rel.table.Columns[c].Collation != "")
+		return keySlotForType(rel.table.Columns[c].Type, rel.table.Columns[c].Collation != "", snap)
 	}
 	skippable := func(c int) bool {
 		_, ok := slotOf(c)
@@ -1495,12 +1486,7 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 		unskippableTail := false
 		for j, c := range cols[1:] {
 			col := rel.table.Columns[c]
-			s, ok := col.Type.AsScalar()
-			if !ok {
-				unskippableTail = true
-				break
-			}
-			slot, ok := keySlotForScalar(s, col.Collation != "")
+			slot, ok := keySlotForType(col.Type, col.Collation != "", db.readSnap())
 			if !ok {
 				unskippableTail = true
 				break
