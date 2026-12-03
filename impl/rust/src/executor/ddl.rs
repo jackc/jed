@@ -7184,6 +7184,25 @@ impl Engine {
                 ),
             ));
         }
+        // A stored expression that names the type in a cast or typed literal depends on it
+        // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+        if let Some(dep) = self.stored_expr_type_dependent(&dt.name, &[]) {
+            if dt.cascade {
+                return Err(EngineError::new(
+                    SqlState::FeatureNotSupported,
+                    format!(
+                        "DROP TYPE ... CASCADE of a type a stored expression uses is not supported: {dep}"
+                    ),
+                ));
+            }
+            return Err(EngineError::new(
+                SqlState::DependentObjectsStillExist,
+                format!(
+                    "cannot drop type {} because other objects depend on it: {dep}",
+                    dt.name
+                ),
+            ));
+        }
         // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it,
         // with every view that depends on it (views.md §6.1).
         let views =

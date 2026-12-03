@@ -142,6 +142,28 @@ fn expr_children(e: &Expr) -> Vec<&Expr> {
     }
 }
 
+/// Whether expression `e` names the user-defined type `name` as a type: a cast target (`::name`,
+/// `CAST(… AS name[])`, every array suffix stripped) or a typed literal (`name '…'`) — the positions
+/// a view body's trace records (views.md §6.2) and the `DROP TYPE` / `DROP DOMAIN` dependency of a
+/// stored expression (composite.md §7). A stored expression holds no subquery, so the row-level
+/// walk reaches every position.
+pub(crate) fn expr_names_type(e: &Expr, name: &str) -> bool {
+    let named = match e {
+        Expr::Cast { type_name, .. } | Expr::TypedLiteral { type_name, .. } => {
+            let mut base = type_name.as_str();
+            while let Some(b) = base.strip_suffix("[]") {
+                base = b;
+            }
+            base == name
+        }
+        _ => false,
+    };
+    named
+        || expr_children(e)
+            .into_iter()
+            .any(|c| expr_names_type(c, name))
+}
+
 /// Whether `e` itself (not a child) is a subquery form.
 fn index_expr_has_subquery_shallow(e: &Expr) -> bool {
     matches!(

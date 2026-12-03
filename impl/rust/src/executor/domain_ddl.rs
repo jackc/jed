@@ -538,8 +538,11 @@ impl Engine {
         {
             return Err(rename_blocked(&old, "a view depends on it"));
         }
-        if let Some(what) = self.stored_text_naming(&old) {
-            return Err(rename_blocked(&old, &what));
+        if let Some(what) = self.stored_expr_type_dependent(&old, &[]) {
+            return Err(rename_blocked(
+                &old,
+                &format!("{what} names it in its stored expression text"),
+            ));
         }
         let rename_use = |u: &mut Option<DomainUse>| {
             if let Some(u) = u
@@ -618,34 +621,76 @@ impl Engine {
         done(0)
     }
 
-    /// The first stored expression text containing an identifier token spelled `name` — a table's
-    /// CHECK, DEFAULT, generation expression, expression index key or partial-index predicate, or a
-    /// domain's check or default (domain.md §5) — described for the error, or `None`.
-    fn stored_text_naming(&self, name: &str) -> Option<String> {
-        let names = |text: &str| crate::parser::text_names_identifier(text, name);
-        for d in self.read_snap().domains_sorted() {
-            if d.default.as_ref().is_some_and(|de| names(&de.expr_text))
-                || d.checks.iter().any(|c| names(&c.expr_text))
-            {
-                return Some(format!("domain {} names it", d.name));
+    /// The first stored expression that names the user-defined type `name` as a type — a cast target
+    /// or a typed literal ([`expr_names_type`]) — described as PostgreSQL's `2BP01` detail names the
+    /// dependent (composite.md §7). Scanned in a fixed order (CLAUDE.md §8): the main then the
+    /// session-temporary tables in name byte order, each table's columns in ordinal order (`DEFAULT`,
+    /// then generation expression), its `CHECK`s in stored order, its indexes' key expressions and
+    /// predicates in index-name order; then the domains in name order (default, then checks),
+    /// skipping the domains in `dropping`. Stored text this binary cannot parse falls back to the
+    /// conservative identifier-token scan.
+    pub(crate) fn stored_expr_type_dependent(
+        &self,
+        name: &str,
+        dropping: &[String],
+    ) -> Option<String> {
+        let names = |text: &str, expr: &crate::ast::Expr, unparsed: bool| {
+            if unparsed {
+                crate::parser::text_names_identifier(text, name)
+            } else {
+                super::generated::expr_names_type(expr, name)
             }
-        }
+        };
         for snap in [self.read_snap(), self.temp_read_snap()] {
             for t in snap.tables_sorted() {
-                let col_texts = t.columns.iter().flat_map(|c| {
-                    [c.default_expr.as_ref(), c.generated.as_ref()]
-                        .into_iter()
-                        .flatten()
-                        .map(|de| de.expr_text.as_str())
-                });
-                let check_texts = t.checks.iter().map(|c| c.expr_text.as_str());
-                let index_texts = t.indexes.iter().flat_map(|ix| ix.stored_texts());
-                if col_texts
-                    .chain(check_texts)
-                    .chain(index_texts)
-                    .any(|text| names(text))
-                {
-                    return Some(format!("a stored expression of table {} names it", t.name));
+                for c in &t.columns {
+                    if let Some(de) = &c.default_expr
+                        && names(&de.expr_text, &de.expr, de.unparsed)
+                    {
+                        return Some(format!(
+                            "default value for column {} of table {}",
+                            c.name, t.name
+                        ));
+                    }
+                    if let Some(de) = &c.generated
+                        && names(&de.expr_text, &de.expr, de.unparsed)
+                    {
+                        return Some(format!("column {} of table {}", c.name, t.name));
+                    }
+                }
+                for ck in &t.checks {
+                    if names(&ck.expr_text, &ck.expr, ck.unparsed) {
+                        return Some(format!("constraint {} on table {}", ck.name, t.name));
+                    }
+                }
+                let mut indexes: Vec<&crate::catalog::IndexDef> = t.indexes.iter().collect();
+                indexes.sort_by(|a, b| a.name.cmp(&b.name));
+                for ix in indexes {
+                    let keys = ix.keys.iter().filter_map(|k| match k {
+                        crate::catalog::IndexKey::Expr(e) => Some(e),
+                        crate::catalog::IndexKey::Column(_) => None,
+                    });
+                    if keys
+                        .chain(ix.predicate.as_ref())
+                        .any(|e| names(&e.expr_text, &e.expr, e.unparsed))
+                    {
+                        return Some(format!("index {}", ix.name));
+                    }
+                }
+            }
+        }
+        for d in self.read_snap().domains_sorted() {
+            if dropping.contains(&d.name) {
+                continue;
+            }
+            if let Some(de) = &d.default
+                && names(&de.expr_text, &de.expr, de.unparsed)
+            {
+                return Some(format!("type {}", d.name));
+            }
+            for ck in &d.checks {
+                if names(&ck.expr_text, &ck.expr, ck.unparsed) {
+                    return Some(format!("constraint {}", ck.name));
                 }
             }
         }
@@ -719,6 +764,24 @@ impl Engine {
                 ));
             }
         }
+        // A stored expression that names a domain in a cast or typed literal depends on it
+        // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+        for n in &names {
+            if let Some(dep) = self.stored_expr_type_dependent(n, &names) {
+                if dd.cascade {
+                    return Err(EngineError::new(
+                        SqlState::FeatureNotSupported,
+                        format!(
+                            "DROP DOMAIN ... CASCADE of a domain a stored expression uses is not supported: {dep}"
+                        ),
+                    ));
+                }
+                return Err(EngineError::new(
+                    SqlState::DependentObjectsStillExist,
+                    format!("cannot drop type {n} because other objects depend on it: {dep}"),
+                ));
+            }
+        }
         let deps: Vec<(ViewDepKind, String)> = names
             .iter()
             .map(|n| (ViewDepKind::Type, n.clone()))
@@ -737,7 +800,7 @@ impl Engine {
 fn rename_blocked(name: &str, why: &str) -> EngineError {
     EngineError::new(
         SqlState::FeatureNotSupported,
-        format!("cannot rename domain {name}: {why} (stored expression text names it)"),
+        format!("cannot rename domain {name}: {why}"),
     )
 }
 
