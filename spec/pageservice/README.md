@@ -97,6 +97,17 @@ none, since the owner already holds the data key and the client unlocks from the
 engine does not support the page size (page sizes are a file-format fact every core supports)
 closes the connection.
 
+**A client commit's finish comes first.** An owner answers `hello` only once no client commit past its
+point of no return is still finishing: published, acknowledged (or its acknowledgement lost), and
+followed by the cap flush, catalog adoption, and maintenance commit that §6.4 runs after it while
+still holding the gate. A client reconnecting after a lost acknowledgement (§6.5) therefore pins and
+adopts the version that commit's finish leaves the owner at — the commit's own, or the next when a
+maintenance commit followed (or a later one, if another writer committed since) — never the commit's
+own while its maintenance commit is still due. Its pin would
+otherwise also hold that maintenance commit back (it runs only when no pin is older than its `txid`),
+so whether it ran, and the version the client reports, would depend on timing. The wait is bounded by
+one maintenance commit; ordinary `begin_read`s never wait for it.
+
 A connection is read-only exactly when the client asked for it (bit 0 of `hello`'s `flags`; a client
 whose own handle is read-only asks). An owner whose own handle is read-only reports it in bit 1 and
 answers `begin_write` with `25006`; a writing client then asks it for ownership instead (§6.5).
@@ -562,7 +573,9 @@ client whose transactions were all between requests continues transparently.
 promotes the client, the client answers its own question from its resolution window, as an owner
 answers `commit_status`. If it reconnects, the client asks the new owner. If it fails, the commit fails
 `08007`. A commit resolved as committed is durable, but the process does not publish its own copy of
-it: its new role's committed state (the recovered or reconnected one) already holds it.
+it: its new role's committed state (the recovered or reconnected one) already holds it. A reconnected
+client's is the version the commit's finish left its owner at, or a later one (§3.1): the commit's
+own, or one past it when the owner followed it with a maintenance commit.
 
 **Asking for ownership.** A client sends `request_ownership` in two cases:
 

@@ -108,6 +108,10 @@ const BATCH_GENERATION = 16;
 // WALL_CLOCK_STATE is 1 when the owner's clock source is the wall clock, which the worker can read too
 // (the time-based flush, validated-cow.md §4.1); 0 for a host clock source only the engine thread reads.
 const WALL_CLOCK_STATE = 17;
+// FINISHING is 1 from the worker's handing the gate over for a client commit's maintenance commit until
+// the engine thread has run it: a new connection's hello is answered only after (README §3.1), so a
+// client reconnecting after a lost acknowledgement pins the version that finish leaves.
+const FINISHING = 18;
 const HEADER_I32 = 20;
 const PENDING_OVERFLOW = -1;
 
@@ -245,6 +249,7 @@ export class ServiceState {
 
   // handGate passes the worker's gate to the engine thread (a maintenance commit, README §6.4).
   handGate(): void {
+    Atomics.store(this.header, FINISHING, 1);
     Atomics.store(this.header, GATE, GATE_HANDED);
     this.bumpEpoch();
     Atomics.notify(this.header, GATE);
@@ -253,6 +258,24 @@ export class ServiceState {
   releaseGate(): void {
     Atomics.store(this.header, GATE, GATE_FREE);
     Atomics.notify(this.header, GATE);
+  }
+
+  // finishing reports whether a client commit's finish is in progress: the gate was handed over for its
+  // maintenance commit, which the engine thread has not yet run (worker).
+  finishing(): boolean {
+    return Atomics.load(this.header, FINISHING) !== 0;
+  }
+
+  // endFinish marks the handed-over maintenance commit run (engine thread).
+  endFinish(): void {
+    Atomics.store(this.header, FINISHING, 0);
+    Atomics.notify(this.header, FINISHING);
+  }
+
+  // waitFinishAsync resolves once no finish may be in progress, or after timeoutMs (worker).
+  waitFinishAsync(timeoutMs: number): Promise<unknown> {
+    const result = Atomics.waitAsync(this.header, FINISHING, 1, timeoutMs);
+    return result.async ? result.value : Promise.resolve(result.value);
   }
 
   // waitGate blocks the calling thread while the gate is `seen`, at most timeoutMs (engine thread).

@@ -167,6 +167,16 @@ All notable changes to jed are documented here. The format follows
   small share of the table: before this change it chose a secondary-index range up to about 50%
   selectivity, 2–20× slower than the full scan.
 
+### Fixed
+
+- **A page client resolving a lost commit acknowledgement resumes at a deterministic version**
+  ([pageservice/README.md §3.1](spec/pageservice/README.md)). When the connection dropped before the
+  owner acknowledged a client's commit, the Go and Rust owners could admit the reconnecting client
+  while the commit's follow-up maintenance commit was still pending. The client then reported the
+  older version, and its pin could stop the maintenance commit from running at all. An owner now
+  answers a new connection's `hello` only after any client commit's finish, maintenance commit
+  included, in every core. No data was at risk: the commit itself was always resolved correctly.
+
 ### Security
 
 - **The encryption-at-rest review is complete** ([encryption.md §9](spec/design/encryption.md)). It

@@ -1745,6 +1745,11 @@ func (r *simRunner) stepCommit(i int, st simStep) {
 			continue // not attached in this session's process when it opened: it cannot have written it
 		}
 		base, now, in := d.version, versions[d.name], before[k]
+		if r.resolvedPastMaintenance(d, base, now) {
+			// The commit published base+1; the maintenance commit at now joins the history below
+			// (serviceCommitted), as it does when the acknowledgement arrives.
+			now = base + 1
+		}
 		switch now {
 		case base:
 			if in.ok && in.digest != d.lastDigest {
@@ -1819,6 +1824,23 @@ func (r *simRunner) stepCommit(i int, st simStep) {
 	if err := r.checkLive(); err != nil {
 		r.fail(i, "after commit: %v", err)
 	}
+}
+
+// resolvedPastMaintenance reports whether a page client's commit of main reports version now = base+2
+// because the armed disconnect lost its acknowledgement in this step (simulation-testing.md §14 S8):
+// the client re-elected, commit_status resolved the commit as committed (page-service.md §8.4), and
+// the owner had already followed it with its one maintenance commit (§6), so the client reconnected at
+// the owner's version, one past its own commit's. Nothing else may account for the gap: the owner
+// must stand at now.
+func (r *simRunner) resolvedPastMaintenance(d *simDB, base, now uint64) bool {
+	if !r.service || d.name != "main" || !r.net.disconnected || now != base+2 {
+		return false
+	}
+	if c := simServiceCore(r.db, d); c == nil || c.pageClient() == nil {
+		return false
+	}
+	owner := r.ownerPidOf(d)
+	return owner >= 0 && r.procs[owner].db.Version() == now
 }
 
 // serviceCommitted runs the page-service checks after a commit of main published version now over

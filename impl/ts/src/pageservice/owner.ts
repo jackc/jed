@@ -335,6 +335,10 @@ export class ServiceOwner implements ServiceOwnerHandle {
     return this.state.takeHanded();
   }
 
+  endFinish(): void {
+    this.state.endFinish();
+  }
+
   releaseGate(): void {
     this.state.releaseGate();
   }

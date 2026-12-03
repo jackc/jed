@@ -832,7 +832,14 @@ primitive) gets a simulated implementation.
      **maintenance commit** after a client's commit (page-service.md §6) joins the history at the next
      versions with the same contents; when the owner dies later in the step that acknowledged a client's
      commit, the commit is checked by the recovery that follows (nothing can be read back through the
-     dead owner), and a half-written maintenance commit at the next version is an allowed outcome. The **commit-role rule**: a page client's commit never rebuilds
+     dead owner), and a half-written maintenance commit at the next version is an allowed outcome. A
+     client commit whose acknowledgement an armed `disconnect` lost, and which re-election resolves as
+     committed, reports the version its process reconnected at: the owner answers the reconnecting
+     `hello` only after the commit's finish (README.md §3.1), so that is the commit's own version, or
+     one past it when the owner followed it with a maintenance commit. The oracle accepts the second
+     only for a page client's commit of main, in the step whose disconnect fired, with the owner standing
+     at that version; it checks the commit at its own version and records the maintenance commit as
+     above (the regression trace `service-relaxed-lost-ack-maintenance.sim`). The **commit-role rule**: a page client's commit never rebuilds
      the free list, so the free list it persists is a subset of its base's. Each commit's transcript
      line names its role. The live checker runs on the owner (a client reads pages only under a
      pinned transaction), and the bounded-growth check stays single-process.

@@ -1,0 +1,75 @@
+schema_version = 1
+name = "service-commit-resolution-maintenance"
+description = "Page service: a client commit that leaks enough pages for the owner to follow it with a maintenance commit loses its acknowledgement (a test hook). The owner admits the reconnecting client only after that commit's finish, maintenance commit included (pageservice/README.md §3.1), so the client resolves the commit as committed and resumes at the owner's version, past the maintenance commit, never one short of it."
+requires = ["file.page_service"]
+
+[[step]]
+actor = "a"
+command = "start"
+argument = "create"
+
+[[step]]
+actor = "a"
+command = "exec"
+sql = "CREATE TABLE t (id i64 PRIMARY KEY, pad text)"
+
+[[step]]
+actor = "b"
+command = "start"
+argument = "open"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "INSERT INTO t SELECT g, repeat(md5(g::text), 4) FROM generate_series(1, 3000) g"
+
+[[step]]
+actor = "b"
+command = "txid"
+expect = "3"
+
+[[step]]
+actor = "a"
+command = "hangup_next_ack"
+
+# Every page of the table is now dead, and a client's commit lists none of its orphans, so the owner
+# runs a maintenance commit right after it.
+[[step]]
+actor = "b"
+command = "exec"
+sql = "DELETE FROM t WHERE id > 1"
+
+[[step]]
+actor = "b"
+command = "role"
+expect = "client"
+
+[[step]]
+actor = "b"
+command = "txid"
+expect = "5"
+
+[[step]]
+actor = "a"
+command = "query_i64"
+sql = "SELECT id FROM t ORDER BY id"
+expect = "1"
+
+[[step]]
+actor = "a"
+command = "txid"
+expect = "5"
+
+[[step]]
+actor = "b"
+command = "query_i64"
+sql = "SELECT id FROM t ORDER BY id"
+expect = "1"
+
+[[step]]
+actor = "b"
+command = "close"
+
+[[step]]
+actor = "a"
+command = "close"

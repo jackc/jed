@@ -1,0 +1,43 @@
+# A page client's commit whose acknowledgement an armed disconnect drops (frame 4, the owner's
+# `committed`), followed on the owner by a maintenance commit (page-service.md §6, §8.4). The client
+# re-elects, reconnects, and commit_status resolves the commit as committed; it reports the version it
+# reconnected at, one past its own. Two bugs met here: the commit oracle took any gap as a jump
+# ("commit jumped main from version 5 to 7"), and in the threaded cores (Go, Rust) the reconnecting
+# hello raced the owner's finish, so the client pinned version 6 or 7 by timing, and a pin at 6 also
+# skipped the maintenance commit (a nondeterministic transcript). The owner now answers hello only after
+# a client commit's finish (pageservice/README.md §3.1). Shrunk from the service-relaxed profile, seed 42.
+# format: simulation
+# profile: service-relaxed
+# seed: 42
+# page_size: 1024
+# cache_bytes: 2048
+# synchronous: off
+# processes: service
+# clock: 1700000000000000
+open w25 write p0
+clock +1493943
+spawn p1
+on w25 CREATE TABLE IF NOT EXISTS t1 (id i64 PRIMARY KEY, c1 text, c2 i32, c3 text)
+on w25 ALTER TABLE t1 ADD COLUMN IF NOT EXISTS c4x2 i32
+commit w25
+spawn p2
+open w30 write p0
+on w30 SELECT * FROM t1 WHERE id BETWEEN 115 AND 135 ORDER BY id
+on w30 INSERT INTO t1 (id, c1, c2, c3, c4x2) SELECT g, md5(g::text || '648.1') || md5(g::text || '648.2') || md5(g::text || '648.3') || md5(g::text || '648.4') || md5(g::text || '648.5') || md5(g::text || '648.6') || md5(g::text || '648.7') || md5(g::text || '648.8') || md5(g::text || '648.9') || md5(g::text || '648.10') || md5(g::text || '648.11') || md5(g::text || '648.12') || md5(g::text || '648.13') || md5(g::text || '648.14') || md5(g::text || '648.15') || md5(g::text || '648.16') || md5(g::text || '648.17') || md5(g::text || '648.18') || md5(g::text || '648.19') || md5(g::text || '648.20') || md5(g::text || '648.21') || md5(g::text || '648.22') || md5(g::text || '648.23') || md5(g::text || '648.24'), (g * 14 + 36) % 1000, md5(g::text || '194.1') || md5(g::text || '194.2') || md5(g::text || '194.3') || md5(g::text || '194.4') || md5(g::text || '194.5') || md5(g::text || '194.6') || md5(g::text || '194.7') || md5(g::text || '194.8') || md5(g::text || '194.9') || md5(g::text || '194.10') || md5(g::text || '194.11') || md5(g::text || '194.12') || md5(g::text || '194.13') || md5(g::text || '194.14') || md5(g::text || '194.15'), (g * 24 + 29) % 1000 FROM generate_series(82, 99) g
+commit w30
+fault power_loss survive=1000 tear=0 nth=1
+commit w31
+open w52 write p0
+on w52 DELETE FROM t1 WHERE id BETWEEN 97 AND 126
+commit w52
+open w53 write p0
+crash power survive=1000 tear=83
+open w54 write p0
+on w54 INSERT INTO t1 (id, c1, c2, c3, c4x2) SELECT g, md5(g::text), (g * 47 + 10) % 1000, md5(g::text), (g * 90 + 20) % 1000 FROM generate_series(171, 187) g
+commit w54
+spawn p2
+open w57 write p2
+on w57 UPDATE t1 SET c1 = NULL, c3 = c3 || 'xxxxxxxxxxx' WHERE id BETWEEN 179 AND 191
+on w57 SELECT * FROM t1 WHERE id = 207
+fault disconnect nth=4
+commit w57

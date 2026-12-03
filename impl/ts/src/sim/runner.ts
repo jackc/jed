@@ -1713,7 +1713,12 @@ export class SimRunner {
       // Not attached in this session's process when it opened: it cannot have written it.
       if (!ss.pins.has(d.name)) continue;
       const base = d.version;
-      const now = versions.get(d.name)!;
+      let now = versions.get(d.name)!;
+      if (this.resolvedPastMaintenance(d, base, now)) {
+        // The commit published base+1; the maintenance commit at now joins the history below
+        // (serviceCommitted), as it does when the acknowledgement arrives.
+        now = base + 1n;
+      }
       const inflight = before[k]!;
       if (now === base) {
         if (inflight.digest !== null && inflight.digest !== d.lastDigest) {
@@ -1816,6 +1821,22 @@ export class SimRunner {
   // rebuilds the free list, so the free list it persists is a subset of its base's. And an owner may
   // follow a client's commit with a maintenance commit — the unchanged snapshot at the next versions —
   // which joins the history with the same contents.
+  // resolvedPastMaintenance reports whether a page client's commit of main reports version now =
+  // base+2 because the armed disconnect lost its acknowledgement in this step
+  // (simulation-testing.md §14 S8): the client re-elected, commit_status resolved the commit as
+  // committed (page-service.md §8.4), and the owner had already followed it with its one maintenance
+  // commit (§6), so the client reconnected at the owner's version, one past its own commit's. Nothing
+  // else may account for the gap: the owner must stand at now.
+  private resolvedPastMaintenance(d: SimDB, base: bigint, now: bigint): boolean {
+    if (!this.service || d.name !== "main" || !this.net.disconnected || now !== base + 2n) {
+      return false;
+    }
+    const c = serviceCoreOf(this.database, d);
+    if (c === null || c.client === null) return false;
+    const owner = this.ownerPidOf(d);
+    return owner >= 0 && versionOf(this.procs.get(owner)!.db) === now;
+  }
+
   private serviceCommitted(i: number, d: SimDB, base: bigint, now: bigint, digest: string): void {
     const c = serviceCoreOf(this.database, d);
     if (c === null || c.client === null) return;

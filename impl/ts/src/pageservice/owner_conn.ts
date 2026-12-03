@@ -339,7 +339,13 @@ export class Connection {
   private handle(requestId: number, m: PsMessage): PsMessage | null {
     if (!this.helloDone) {
       if (m.kind !== "hello") throw violation("the first frame must be hello");
-      return this.hello(m);
+      const reply = this.hello(m);
+      if (!this.db.state.finishing()) return reply;
+      // A client commit's finish in progress completes before the connection is admitted (README
+      // §3.1): its maintenance commit runs on the engine thread. The client sends nothing before
+      // hello_ok.
+      void this.answerAfterFinish(requestId, reply);
+      return null;
     }
     switch (m.kind) {
       case "begin_read":
@@ -430,6 +436,15 @@ export class Connection {
       flags,
       maxReadPages: this.db.maxReadPages,
     };
+  }
+
+  // answerAfterFinish sends hello_ok once no client commit's finish is in progress.
+  private async answerAfterFinish(requestId: number, reply: PsMessage): Promise<void> {
+    const state = this.db.state;
+    while (state.finishing() && !this.dead) {
+      await state.waitFinishAsync(GATE_POLL_MS);
+    }
+    this.send(requestId, reply);
   }
 
   // requestOwnership answers request_ownership (README §6.5): an owner whose preference is yield, or

@@ -539,6 +539,12 @@ pub(crate) struct PageServiceOwner {
     /// Held from a client commit's point of no return through its publication, and by adoption,
     /// so neither observes a half-published commit and `commit_status` can wait for one.
     pub(crate) commit_lock: Mutex<()>,
+    /// Held through a client commit's whole finish — its publication and, after the
+    /// acknowledgement, the cap flush, catalog adoption, and maintenance commit that follow it — and
+    /// a new connection's hello waits for it (README.md §3.1): a client reconnecting after a lost
+    /// acknowledgement then pins the version that finish leaves, never one in the middle of it, whose
+    /// pin would also hold the maintenance commit back.
+    finish_lock: Mutex<()>,
     /// The txid of the newest client commit published here; the owner's roots adopt it at their
     /// next transaction begin (`Shared::adopt_foreign`).
     pub(crate) foreign: AtomicU64,
@@ -597,6 +603,7 @@ impl PageServiceOwner {
             accept: Mutex::new(None),
             gate: WriterGate::new(),
             commit_lock: Mutex::new(()),
+            finish_lock: Mutex::new(()),
             foreign: AtomicU64::new(0),
             next_ack: AtomicU8::new(ACK_NORMAL),
         }))
@@ -1181,6 +1188,9 @@ impl PageServiceOwner {
             );
             return false;
         }
+        // A client commit's finish in progress completes before the connection is admitted
+        // (README.md §3.1).
+        drop(self.finish_lock.lock().expect("finish lock poisoned"));
         conn.send(
             request_id,
             &Message::HelloOk(HelloOk {
@@ -1594,6 +1604,7 @@ impl PageServiceOwner {
         relaxed: bool,
         mut delta: Delta,
     ) -> Result<Option<Message>> {
+        let _finish = self.finish_lock.lock().expect("finish lock poisoned");
         let commit = self.commit_lock.lock().expect("commit lock poisoned");
         let committed = shared.page_service_commit_delta(&mut delta, relaxed);
         let Ok(cap_reached) = committed else {

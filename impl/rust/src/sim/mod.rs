@@ -2503,7 +2503,12 @@ impl<'a> Runner<'a> {
                 let d = &self.dbs[name];
                 (d.version, d.last_digest.clone())
             };
-            let now = versions[name];
+            let mut now = versions[name];
+            if self.resolved_past_maintenance(name, base, now) {
+                // The commit published base+1; the maintenance commit at now joins the history
+                // below (service_committed), as it does when the acknowledgement arrives.
+                now = base + 1;
+            }
             let (inflight, inflight_text) = before[k].clone();
             if now == base {
                 if let Some(inflight) = &inflight
@@ -2630,6 +2635,27 @@ impl<'a> Runner<'a> {
     /// free list, so the free list it persists is a subset of its base's. And an owner may follow a
     /// client's commit with a maintenance commit — the unchanged snapshot at the next versions —
     /// which joins the history with the same contents.
+    /// Whether a page client's commit of main reports version `now` = base+2 because the armed
+    /// disconnect lost its acknowledgement in this step (simulation-testing.md §14 S8): the client
+    /// re-elected, commit_status resolved the commit as committed (page-service.md §8.4), and the
+    /// owner had already followed it with its one maintenance commit (§6), so the client reconnected
+    /// at the owner's version, one past its own commit's. Nothing else may account for the gap: the
+    /// owner must stand at `now`.
+    fn resolved_past_maintenance(&self, name: &str, base: u64, now: u64) -> bool {
+        if !self.service || name != "main" || !self.net.disconnected() || now != base + 2 {
+            return false;
+        }
+        if self
+            .db()
+            .sim_service_db(name)
+            .is_none_or(|db| db.sim_page_client().is_none())
+        {
+            return false;
+        }
+        self.owner_pid_of(name)
+            .is_some_and(|owner| self.procs[&owner].db.version() == now)
+    }
+
     fn service_committed(&mut self, i: usize, name: &str, base: u64, now: u64, digest: &str) {
         if self
             .db()

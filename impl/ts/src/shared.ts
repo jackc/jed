@@ -194,6 +194,9 @@ export interface ServiceOwnerHandle {
   tryGate(): boolean;
   // takeHanded takes the gate when the service handed it to the engine thread.
   takeHanded(): boolean;
+  // endFinish reports the handed-over maintenance commit run: the client commit's finish is done, and
+  // the hellos waiting for it are answered (README §3.1).
+  endFinish(): void;
   releaseGate(): void;
   // poisoned reports a failed client commit (the owner stopped serving); stopServing poisons it.
   poisoned(): boolean;
@@ -1123,7 +1126,10 @@ class SharedCore {
     const service = this.service!;
     const handed = service.acquireGate(timeoutMs);
     this.gateService = service;
-    if (handed) this.runMaintenance();
+    if (handed) {
+      this.runMaintenance();
+      service.endFinish();
+    }
     if (service.poisoned()) {
       this.storage.paging?.poison();
       throw engineError(
@@ -1169,6 +1175,7 @@ class SharedCore {
     try {
       this.runMaintenance();
     } finally {
+      service.endFinish();
       service.releaseGate();
     }
   }

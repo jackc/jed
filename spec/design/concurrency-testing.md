@@ -447,7 +447,9 @@ client's compaction refused); `service_gate` shares the writer gate between owne
 (`55P03` at the lock timeout while readers keep reading) and kills a client holding it;
 `service_idle_timeout` revokes an idle client write transaction (`25P03` at its COMMIT, the gate freed
 for the owner); `service_commit_resolution` drops a commit's acknowledgement with the test hook and
-checks the client resolves it as committed over a new connection; `service_client_churn` repeats a
+checks the client resolves it as committed over a new connection, and
+`service_commit_resolution_maintenance` does the same to a commit the owner follows with a maintenance
+commit, which the client must resume past (README.md §3.1); `service_client_churn` repeats a
 client UPDATE and bounds the owner's page count, which only the owner's maintenance commits keep down.
 Handoff (phase 4, spec/pageservice/README.md §6.5): `service_owner_exit` kills the owner, so the client
 promotes itself and carries on — its open read transaction fails `08006`, autocommit statements succeed,

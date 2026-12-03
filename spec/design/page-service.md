@@ -498,6 +498,10 @@ return (§5.5) to finish, then answers:
 - `txid` is below the window: **unknown**, and the application sees
   `08007 transaction_resolution_unknown`.
 
+A client reconnecting to the same owner is admitted (its `hello` answered) only after the lost commit's
+finish — publication through the maintenance commit that may follow it (§6) — so it resumes at the
+version that finish left (or a later writer's), never in between ([pageservice/README.md](../pageservice/README.md) §3.1).
+
 ## 9. Backup
 
 Both backup forms are page-service clients, so they work locally and over SSH alike. Each pins one

@@ -93,6 +93,12 @@ type pageServiceOwner struct {
 	// commitMu is held from a client commit's point of no return through its publication, and by
 	// adoption, so neither observes a half-published commit and commit_status can wait for one.
 	commitMu sync.Mutex
+	// finishMu is held through a client commit's whole finish — its publication and, after the
+	// acknowledgement, the cap flush, catalog adoption, and maintenance commit that follow it — and a
+	// new connection's hello waits for it (README.md §3.1): a client reconnecting after a lost
+	// acknowledgement then pins the version that finish leaves, never one in the middle of it, whose pin
+	// would also hold the maintenance commit back.
+	finishMu sync.Mutex
 	// foreign is the txid of the newest client commit published here; the owner's committed roots
 	// adopt it at their next transaction begin (adoptForeign).
 	foreign atomic.Uint64
@@ -779,6 +785,9 @@ func (sc *psServerConn) hello(requestID uint32, m psHello) bool {
 			return false
 		}
 	}
+	// A client commit's finish in progress completes before the connection is admitted (README.md §3.1).
+	o.finishMu.Lock()
+	o.finishMu.Unlock()
 	maxRead := uint32((psMaxFrameLength - psHeaderLength) / int(o.pageSize))
 	if maxRead > psMaxReadPagesCap {
 		maxRead = psMaxReadPagesCap
@@ -1299,6 +1308,8 @@ func (sc *psServerConn) finishClientCommit(requestID uint32, w *psWriteTxn) erro
 	c := o.core
 	st := c.storage
 	d := w.delta
+	o.finishMu.Lock()
+	defer o.finishMu.Unlock()
 	o.commitMu.Lock()
 	st.mu.Lock()
 	capReached := false
