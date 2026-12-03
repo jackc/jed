@@ -1,0 +1,72 @@
+# The '{…}' array literal follows PostgreSQL 18's array_in (spec/design/array.md §7,
+# spec/design/error-fields.md §9.9.2): an optional dimension decoration where each dimension is
+# [u] or [l:u] (optionally signed integers; whitespace allowed between dimensions and before the
+# `=`), `{{}}` as the empty array, a backslash-escaped NULL keyword read as a string, escaped
+# trailing whitespace kept, and text after a closing quote inside an element rejected. Elements are converted as they are
+# read, so an element's input error comes before a structural error later in the literal. The
+# Detail sentences are pinned in spec/errors/detail_cases.txt. Format: ../../../design/conformance.md.
+# requires: query.select, types.array, types.array_multidim, types.i32, types.text, func.array, resource.cost_metering
+
+# A dimension written as [u] means [1:u].
+query T nosort
+SELECT '[2]={1,2}'::int[]
+----
+{1,2}
+
+# Signed bounds, and whitespace between dimensions and before `=`.
+query T nosort
+SELECT '[+0:1] ={1,2}'::int[]
+----
+[0:1]={1,2}
+
+query T nosort
+SELECT '[0:1] [2]={{1,2},{3,4}}'::int[]
+----
+[0:1][1:2]={{1,2},{3,4}}
+
+# Whitespace inside the brackets is rejected.
+statement error 22P02
+SELECT '[0 :1]={1,2}'::int[]
+
+query T nosort
+SELECT '[-1:0][2]={{1,2},{3,4}}'::int[]
+----
+[-1:0][1:2]={{1,2},{3,4}}
+
+# {{}} is the empty array, like {}.
+query T nosort
+SELECT '{{}}'::int[]
+----
+{}
+
+query I nosort
+SELECT cardinality('{{}}'::int[])
+----
+0
+
+# A backslash anywhere in the NULL keyword makes it the string "NULL".
+query T nosort
+SELECT '{N\ULL,NULL,"NULL"}'::text[]
+----
+{"NULL",NULL,"NULL"}
+
+# An escaped trailing space is kept; unescaped surrounding whitespace is not.
+query T nosort
+SELECT '{ a\ , b }'::text[]
+----
+{"a ",b}
+
+# Text after a closing quote inside an element is rejected.
+statement error 22P02
+SELECT '{a"b"}'::text[]
+
+statement error 22P02
+SELECT '{"a"b}'::text[]
+
+# A dimension decoration must match the braces' shape.
+statement error 22P02
+SELECT '[3]={1,2}'::int[]
+
+# An element's input error is raised when the element is read, before the later missing brace.
+statement error 22P02 invalid input syntax for type integer
+SELECT '{x,'::int[]

@@ -167,6 +167,9 @@ offending values, so you can tell the user _which_ value was the problem without
 | `23503` foreign key, delete/update side | `Key (id)=(1) is still referenced from table "orders".` |
 | `23P01` exclusion | `Key (span)=([3,7)) conflicts with existing key (span)=([1,5)).` |
 | `23514` check, `23502` not null | `Failing row contains (4, null, -1).` |
+| `22P02` malformed array, range, or JSON input | `Unexpected end of input.`, `Missing left parenthesis or bracket.`, `Token "x" is invalid.` |
+| `22003` numeric field overflow | `A field with precision 5, scale 2 must round to an absolute value less than 10^3.` |
+| `2BP01` a `DROP` other objects depend on | `view v depends on table t`, one line per dependent object |
 
 Each value is rendered as a `SELECT` would show it, cut to 64 bytes (`...` marks a cut). A session
 that lacks `SELECT` on the table gets no values: the field is absent, or for a foreign key the
@@ -185,7 +188,8 @@ operator with no implementation for its operand types (`42883` / `42804`, at the
 non-boolean `WHERE` / `HAVING` / `ON` / `AND` / `OR` / `NOT` / `CASE WHEN` argument and a value of the
 wrong type for its column or for its `CASE` / `COALESCE` / `ARRAY` / `VALUES` / `UNION` siblings
 (`42804`, at that expression), on an unknown type name (`42704`), on a cast with no conversion (at
-the `::` or `CAST`), on a simple `CASE`'s comparison (at its `WHEN`), on a sort, grouping, or
+the `::` or `CAST`), on two conflicting collations (`42P21`, at the expression that brought the
+second, or at the second `COLLATE`), on a simple `CASE`'s comparison (at its `WHEN`), on a sort, grouping, or
 `DISTINCT` key with no ordering or equality operator, on a recursive query's column type, and on a
 malformed string literal converted at resolve time (`'abc'::int`, or an `INSERT … VALUES`
 literal, `22P02` and the other input errors, at the literal). An error raised while running

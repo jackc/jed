@@ -56,6 +56,23 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **More errors carry PostgreSQL's `detail` and `position`** ([error-fields.md](spec/design/error-fields.md)):
+  - malformed array, range, and JSON input (`22P02`) and `numeric field overflow` (`22003`) carry
+    PostgreSQL's Detail sentence;
+  - a `DROP` refused with `2BP01` lists every dependent object in its Detail
+    (`view v depends on table t`), one per line;
+  - a column of a table hidden behind a join alias gets PostgreSQL's
+    *cannot be referenced from this part of the query* Detail;
+  - collation conflicts (`42P21`) and a `CAST` of a non-literal are positioned where PostgreSQL puts
+    them.
+- **Array, range, and JSON input follow PostgreSQL's parsers** (messages and acceptance):
+  - a bad array literal reports `malformed array literal: "…"` with the input, and the dimension
+    decoration accepts `[u]`, signed bounds, and whitespace before `=`;
+  - `{{}}` is the empty array, `N\ULL` is the string `NULL`, an escaped trailing space is kept,
+    and `{a"b"}` is now rejected;
+  - a range bound is passed to the element input as written, so quotes may appear anywhere in it;
+  - a JSON or JSONB syntax error is `invalid input syntax for type json`;
+  - a `numeric(p,s)` overflow is `numeric field overflow`.
 - **`ON CONFLICT` inference follows PostgreSQL further:** a target element may be an expression
   matched against a unique expression index (`ON CONFLICT (lower(email))`, `((a + b))`), every
   inferable unique index is an arbiter (so several partial unique indexes implied by one `WHERE`
