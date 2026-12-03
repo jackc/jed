@@ -2587,7 +2587,7 @@ create_index  ::= "CREATE" "UNIQUE"? "INDEX" ( "IF" "NOT" "EXISTS" identifier | 
                   "(" index_element ("," index_element)* ")" ( "WHERE" expr )?
 index_element ::= ( column_ref | function_call | "(" expr ")" )
                   ( "ASC" | "DESC" )? ( "NULLS" ( "FIRST" | "LAST" ) )?
-drop_index    ::= "DROP" "INDEX" identifier
+drop_index    ::= "DROP" "INDEX" ( identifier "." )? identifier
 ```
 
 **Per-key ordering options** (`a DESC`, `b NULLS FIRST`, `(a + 1) DESC NULLS LAST`) are
@@ -2668,7 +2668,8 @@ in PostgreSQL's order — table `42P01`, then each key element in list order (a 
 `42P02` param / `42P17` non-immutable, then `0A000` for a composite result type), then the
 explicit name against the shared relation namespace (`42P07`, or the `IF NOT EXISTS` no-op) — and
 DROP INDEX raises
-`42704` (missing) / `42809` (names a table). Semantics: [indexes.md §2](indexes.md).
+`42704` (missing) / `42809` (names a table), and its optional database qualifier (`main.`, `temp.`,
+an attachment) `42P01` when nothing is attached by that name. Semantics: [indexes.md §2](indexes.md).
 
 ## 31. `UNIQUE` constraints (`[CONSTRAINT name] UNIQUE [( cols )]`)
 

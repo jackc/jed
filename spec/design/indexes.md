@@ -17,7 +17,7 @@
 
 ```sql
 CREATE [UNIQUE] INDEX [IF NOT EXISTS name | name] ON table (key [ASC | DESC] [NULLS FIRST | LAST] [, ...]) [WHERE predicate]
-DROP INDEX name
+DROP INDEX [db.]name
 REINDEX [ ( option [, ...] ) ] { INDEX | TABLE } [ CONCURRENTLY ] [db.]name     -- §10
 REINDEX [ ( option [, ...] ) ] { DATABASE | SYSTEM } [ CONCURRENTLY ] [ name ]
 ```
@@ -158,6 +158,14 @@ rule (any duplicate non-NULL tuple → **23505**, and the index is not created).
 
 **DROP INDEX**: the name must exist — **42704** `index does not exist: {name}` — and must
 be an index, not a table — **42809** (`wrong_object_type`, new) `{name} is not an index`.
+An unqualified name resolves in the session's temporary domain, then `main` (never an attachment).
+A **database qualifier** names where to look, exactly as `REINDEX INDEX`'s does (§10.2): `main.`
+(not the temporary domain), `temp.` (only it), or a host attachment (attached-databases.md §3) —
+`DROP INDEX reports.sales_day` drops `reports`' index, leaving a same-named index in `main`
+alone. Inside that database the checks above (and the constraint ones below) apply unchanged; an
+unattached database is **42P01** (*database "x" is not attached*), and a read-only attachment
+**25006**, checked first, as for every write to one. DDL gating follows the target: `temp.` is
+temporary-table DDL (`allow_temp_ddl`, temp-tables.md §5), anything else `allow_ddl`.
 Symmetrically, `DROP TABLE` of an index name is **42809** `{name} is not a table`.
 **`DROP TABLE` drops the table's indexes with it** (they live in its catalog entry and
 have no independent life). A **unique** index drops like any other, but one that backs a

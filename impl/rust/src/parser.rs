@@ -2450,13 +2450,13 @@ impl Parser {
         IndexKeyElem::Expr { text, expr }
     }
 
-    /// `DROP INDEX <name>` (spec/design/grammar.md §30). A missing index (42704) or a
-    /// table's name (42809) is rejected at execution time, not here.
+    /// `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index (42704), a table's
+    /// name (42809), or an unknown database (42P01) is rejected at execution time, not here.
     fn parse_drop_index(&mut self) -> Result<DropIndex> {
         self.expect_keyword("drop")?;
         self.expect_keyword("index")?;
-        let name = self.expect_identifier()?;
-        Ok(DropIndex { name })
+        let (db, name) = self.parse_qualified_table_name()?;
+        Ok(DropIndex { db, name })
     }
 
     /// `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a composite (row) type

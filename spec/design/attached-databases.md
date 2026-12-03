@@ -347,7 +347,9 @@ Kept deliberately narrow, and each consistent with an existing jed deferral:
 - **No cross-database catalog references.** A table in database A may not use a **composite type** or
   **sequence** defined in database B; types/sequences resolve within the table's own database. (Same
   self-describing reason as §7.)
-- **DDL targets a single database.** `CREATE TABLE reports.t` creates in `reports` (subject to the
+- **DDL targets a single database.** `CREATE TABLE reports.t` creates in `reports`, `CREATE INDEX …
+  ON reports.t` indexes it there, and `DROP INDEX reports.ix` / `REINDEX INDEX reports.ix` name the
+  index in `reports` ([indexes.md](indexes.md) §2, §10.2) (subject to the
   one-durable-writer rule, §5, and `allow_ddl`, session.md §5.3, which still governs — DDL on an
   attachment is DDL). A persisted definition inside that DDL may not name a *different* database (§7).
 - **No views in or over attachments (v1).** `CREATE VIEW reports.v`, a view body naming

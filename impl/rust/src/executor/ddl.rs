@@ -6838,33 +6838,63 @@ impl Engine {
     }
 
     /// Run a DROP INDEX (spec/design/indexes.md §2): a table's name is 42809, a missing one
-    /// 42704. A pure catalog edit — zero cost, like DROP TABLE. The index is resolved along the
-    /// resolution walk (session-local → persistent — temp-tables.md §8) and removed from the snapshot
-    /// that owns it, so dropping a temp table's index makes zero file writes.
+    /// 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified index is resolved along
+    /// the resolution walk (session-local → persistent — temp-tables.md §8); a qualifier names the
+    /// database (`main`, `temp`, or a host attachment — attached-databases.md §3, an unknown one
+    /// 42P01, a read-only attachment 25006). The index is removed from the snapshot that owns it, so
+    /// dropping a temp table's index makes zero file writes.
     pub(crate) fn execute_drop_index(&mut self, di: DropIndex) -> Result<Outcome> {
-        // `table` covers both scopes, so DROP INDEX naming a table is 42809 regardless of kind.
-        if self.table(&di.name).is_some() || self.is_view(&di.name) {
+        let scope = match di.db.as_deref() {
+            Some(q) => {
+                self.check_attachment_writable(Some(q))?;
+                if q != "main" && q != "temp" && self.attach_read_snap(q).is_none() {
+                    return Err(EngineError::new(
+                        SqlState::UndefinedTable,
+                        format!("database \"{q}\" is not attached"),
+                    ));
+                }
+                q.to_string()
+            }
+            None if self.is_temp_index(&di.name) => "temp".to_string(),
+            None => "main".to_string(),
+        };
+        // Unqualified, `table` covers both implicit scopes, so DROP INDEX naming a table is 42809
+        // regardless of kind; qualified, only the named database's relations count.
+        let not_index = match di.db.as_deref() {
+            None => self.table(&di.name).is_some() || self.is_view(&di.name),
+            Some(_) => {
+                let snap = self.snap_for_scope(&scope).expect("scope validated above");
+                snap.table(&di.name).is_some() || snap.view(&di.name).is_some()
+            }
+        };
+        if not_index {
             return Err(EngineError::new(
                 SqlState::WrongObjectType,
                 format!("{} is not an index", di.name),
             ));
         }
         let name_key = di.name.to_string();
-        if self.is_temp_index(&di.name) {
-            let (table_key, def) = self.temp_read_snap().find_index(&di.name).unwrap();
-            let (table_key, def) = (table_key.to_string(), def.clone());
-            self.check_index_owner(&table_key, &def)?;
-            self.temp_working_mut().remove_index(&table_key, &name_key);
-        } else if let Some((table_key, def)) = self.find_index(&di.name) {
-            let (table_key, def) = (table_key.to_string(), def.clone());
-            self.check_index_owner(&table_key, &def)?;
-            self.working_mut().remove_index(&table_key, &name_key);
-        } else {
+        let found = self
+            .snap_for_scope(&scope)
+            .expect("scope validated above")
+            .find_index(&di.name)
+            .map(|(table_key, def)| (table_key.to_string(), def.clone()));
+        let Some((table_key, def)) = found else {
             return Err(EngineError::new(
                 SqlState::UndefinedObject,
                 format!("index does not exist: {}", di.name),
             ));
-        }
+        };
+        self.check_index_owner(&scope, &table_key, &def)?;
+        let snap = match scope.as_str() {
+            "temp" => self.temp_working_mut(),
+            "main" => self.working_mut(),
+            other => {
+                let other = other.to_string();
+                self.attach_write_snap(&other)
+            }
+        };
+        snap.remove_index(&table_key, &name_key);
         Ok(Outcome::Statement {
             cost: 0,
             rows_affected: None,
@@ -6875,8 +6905,8 @@ impl Engine {
     /// an EXCLUDE constraint's (spec/design/constraints.md §5.5, gist.md §7). 2BP01, matching
     /// PostgreSQL's "cannot drop index … because constraint … requires it"; `ALTER TABLE … DROP
     /// CONSTRAINT` drops both.
-    fn check_index_owner(&self, table_key: &str, def: &IndexDef) -> Result<()> {
-        let Some(t) = self.table(table_key) else {
+    fn check_index_owner(&self, scope: &str, table_key: &str, def: &IndexDef) -> Result<()> {
+        let Some(t) = self.snap_for_scope(scope).and_then(|s| s.table(table_key)) else {
             return Ok(());
         };
         let mut owner: Option<&str> = def.is_unique_constraint().then_some(&*def.name);
@@ -6886,7 +6916,7 @@ impl Engine {
             }
         }
         let Some(owner) = owner else {
-            return self.check_index_fk_dependents(table_key, t, def);
+            return self.check_index_fk_dependents(scope, t, def);
         };
         Err(EngineError::new(
             SqlState::DependentObjectsStillExist,
@@ -6908,7 +6938,7 @@ impl Engine {
     /// which binds the FK to one index and refuses dropping that one even when a twin exists
     /// (§5.5). An FK never crosses domains (temp-tables.md §8), so only the index's own domain is
     /// scanned.
-    fn check_index_fk_dependents(&self, table_key: &str, t: &Table, def: &IndexDef) -> Result<()> {
+    fn check_index_fk_dependents(&self, scope: &str, t: &Table, def: &IndexDef) -> Result<()> {
         let Some(cols) = def.column_ordinals() else {
             return Ok(());
         };
@@ -6930,11 +6960,9 @@ impl Engine {
                 return Ok(());
             }
         }
-        let snap = if self.is_temp_table(table_key) {
-            self.temp_read_snap()
-        } else {
-            self.read_snap()
-        };
+        let snap = self
+            .snap_for_scope(scope)
+            .expect("the index's own database resolved");
         let mut tkeys: Vec<&String> = snap.tables.keys().collect();
         tkeys.sort();
         for tk in tkeys {

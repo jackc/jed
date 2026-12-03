@@ -198,6 +198,12 @@ nothing is built and the existing index is left as it was, even if the new defin
 CREATE INDEX IF NOT EXISTS city_region ON city (region);   -- no-op: city_region exists
 ```
 
+`DROP INDEX name` removes an index (`42704` if there is none). With [attached
+databases](../../api/opening-a-database/), name the database the index lives in, as `CREATE INDEX …
+ON reports.sales` does for the table: `DROP INDEX reports.sales_day` drops the index in `reports`,
+`main.` and `temp.` name the main database and your temporary tables, and an unqualified name never
+reaches an attachment.
+
 The same rule applies inside a join: `parent JOIN child ON child.parent_id = parent.id` opens the
 child index once per parent row instead of rescanning all children. With `ORDER BY parent.id LIMIT
 ...`, jed preserves that nested-loop order and stops opening later child bounds as soon as the result
@@ -225,9 +231,11 @@ falls back to a sort — a different order, with the same rows a sort always giv
 
 Equality and range lookups (`points >= 80`), `IN` lists, joins, and `UPDATE`/`DELETE` targets use a
 `DESC` index exactly like an `ASC` one, and a `UNIQUE` index enforces the same rule whatever its order.
-Two narrowings: jed does not walk an `ASC` index backward to serve a `DESC` order (declare the index
-in the order you query), and only ordered B-trees take an order — `USING gin` or `gist` rejects
-`ASC`/`DESC`/`NULLS` with `0A000`. As in PostgreSQL, a `UNIQUE (...)` or `PRIMARY KEY (...)`
+jed also walks an index **backward**, so an `ORDER BY` that is the exact reverse of the index —
+every key's direction *and* NULL placement flipped — skips the sort too: an `ASC` index on `points`
+serves `ORDER BY points DESC` (NULLs first), and `score_points` above serves `ORDER BY points` (NULLs
+last). Rows with equal keys still come out in primary-key order, as a sort would give them. Only
+ordered B-trees take an order — `USING gin` or `gist` rejects `ASC`/`DESC`/`NULLS` with `0A000`. As in PostgreSQL, a `UNIQUE (...)` or `PRIMARY KEY (...)`
 constraint takes no order; use `CREATE UNIQUE INDEX ... (col DESC)`. [`jed_indexes`](../introspection/)
 reports each key's `descending` and `nulls_first` flags.
 
@@ -284,8 +292,13 @@ conditions, and `OR`, `IN (…)`, `= ANY(ARRAY[…])`, and `BETWEEN` are taken a
 Comparisons with constants of the same type imply each other the way you would expect: an index
 `WHERE amount > 0` serves `WHERE amount > 50`, `WHERE amount = 7`, and `WHERE amount IN (3, 9)`, but
 not `WHERE amount >= 0`, which also admits `0`. A comparison with a constant also implies
-`column IS NOT NULL`. A bind parameter `$1` is never treated as a known value here, so
-`WHERE amount > $1` does not use an index `WHERE amount > 0`.
+`column IS NOT NULL`, and an integer constant compares with a decimal one by value (`WHERE price >
+2.5` implies `price > 0`). A bare boolean column means `= true`, so an index `WHERE active` serves
+`WHERE active = true` and back. A `NOT` predicate is implied when the query rules out what it
+negates: an index `WHERE NOT deleted` serves `WHERE deleted = false`, `WHERE NOT (status IN
+('void', 'draft'))` serves `WHERE status = 'paid'`, and `WHERE NOT (amount < 0)` serves `WHERE
+amount > 30`. A bind parameter counts as its value, as a literal would: `WHERE amount > $1` uses an
+index `WHERE amount > 0` when `$1` is `50`, and a prepared statement is planned again for each value.
 
 A partial index can also be read **whole**. When the `WHERE` implies the predicate but puts no
 condition on the indexed columns, jed may walk the entire (small) index instead of the table, which
