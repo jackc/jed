@@ -908,6 +908,10 @@ export class SimRunner {
   // a client re-elects at its next transaction begin, in trace order. Every owner limit that would
   // start a timer is off.
   private openServiceProc(pid: number, host: SimLockHost, env: Environment): Database {
+    // The credential this process opens with: a promotion without a held key opens with it, as a host's
+    // openVia does with the handle's options — never with a key set since, which a plaintext client
+    // never had (28P02, spec/fileformat/encrypted.md §14).
+    const credential = this.credential(this.main());
     const handoff = new ServiceHandoff(
       MAIN_FILE,
       {
@@ -924,12 +928,12 @@ export class SimRunner {
       SIM_FILE_LOCK_TIMEOUT_MS,
       {
         cacheBytes: this.cacheBytes > 0 ? this.cacheBytes : undefined,
-        credential: this.credential(this.main()),
+        credential,
         scratchEncryption: this.encrypted ? "on" : "auto",
       },
       env,
       // A promoting client opens the file with the data key it holds (encrypted.md §14).
-      (held) => this.openEngine(this.fs.openStore(MAIN_FILE, false, false), env, held),
+      (held) => this.openEngine(this.fs.openStore(MAIN_FILE, false, false), env, held, credential),
       {
         lock: host,
         files: this.fs,
@@ -985,7 +989,10 @@ export class SimRunner {
   private openDatabase(env: Environment): Database {
     const main = this.fs.main();
     if (main === undefined) throw engineError("io_error", "the database file is gone");
-    const db = Database.fromEngine(this.openEngine(main, env, null), null);
+    const db = Database.fromEngine(
+      this.openEngine(main, env, null, this.credential(this.main())),
+      null,
+    );
     if (this.maxStorageBytes > 0n) db.setMaxStorageBytes("main", this.maxStorageBytes);
     return db;
   }
@@ -994,14 +1001,19 @@ export class SimRunner {
   // with the simulated filesystem as its file host and spill sink.
   // held is the data key a promoting page client holds (encrypted.md §14): it opens the file in place
   // of the credential, and a differing key-block pair is left unrepaired.
-  private openEngine(store: BlockStore, env: Environment, held: PageCodec | null): Engine {
+  private openEngine(
+    store: BlockStore,
+    env: Environment,
+    held: PageCodec | null,
+    credential: Credential | undefined,
+  ): Engine {
     const pager = Pager.fromStore(store);
     const cache = this.cacheBytes > 0 ? this.cacheBytes : DEFAULT_CACHE_BYTES;
     let codec: PageCodec | null;
     if (held !== null) {
       runSync(adoptHeldCodecSteps(pager, held));
       codec = held;
-    } else codec = runSync(unlockPagerSteps(pager, this.credential(this.main()), env));
+    } else codec = runSync(unlockPagerSteps(pager, credential, env));
     let e: Engine;
     try {
       e = loadEnginePaged(new SharedPaging(pager, cacheBudget(cache), codec), env);

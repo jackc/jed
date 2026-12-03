@@ -1,0 +1,21 @@
+# A plaintext page client promotes after the owner encrypted the database (encrypted.md §14): the
+# database is decrypted, p2 joins it as a plaintext client, the owner encrypts it again and exits, and
+# p2's next transaction begin promotes it. It holds no data key, so it opens the file with the
+# credential it opened with — none — and fails 28P02, as a host's openVia does; the host reopens it with
+# the current key. The TS runner opened the promoting engine with the database's current credential
+# instead, so it read on (a cross-core transcript disagreement). Shrunk from the encryption-service
+# profile, seed 100.
+# format: simulation
+# profile: encryption-service
+# seed: 100
+# page_size: 1024
+# synchronous: off
+# encrypted: 1
+# processes: service
+# clock: 1700000000000000
+rekey plain
+spawn p2
+attach a1
+rekey 2
+exit p0
+open r5 read p2

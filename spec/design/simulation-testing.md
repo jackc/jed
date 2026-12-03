@@ -993,7 +993,11 @@ primitive) gets a simulated implementation.
     | a compacted backup through a client writes the client's key block | `encryption-service` | 2 / 48 |
 
     Each found bug has a shrunk regression trace (`encryption-service-reconnect-keeps-held-key`,
-    `-promote-after-rekey`, `-backup-current-key-block`; three to six steps each).
+    `-promote-after-rekey`, `-backup-current-key-block`; three to six steps each). A later wide sweep
+    (seed 100) found a runner bug: the TS runner opened a promoting client that holds no key with the
+    database's current credential rather than the one the process opened with, so a plaintext client
+    promoting onto a database encrypted since read on instead of failing `28P02`
+    (`encryption-service-plaintext-client-promotes`).
 
     Swept on all three cores: every profile at seeds 1–8 (the `ci` sweep), and the four encryption
     profiles at seeds 9–48 with `--check-images`, which decoded about 9,500 crash and backup images.
