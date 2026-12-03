@@ -1,7 +1,7 @@
 # EXPLAIN of plans over ordered index keys (spec/design/indexes.md §11, explain.md §5): which access
 # path / index order serves each query of query/order_by_index_key_order.test (rows and costs are
 # pinned there). The plans are jed-owned, so this file is cross-core checked, not oracle-checked.
-# requires: ddl.index_key_order, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.order_by_topk, query.limit, query.join_inner, query.index_nested_loop, query.explain, query.set_returning, expr.in_list, types.i32, types.text
+# requires: ddl.index_key_order, query.order_by_index_backward, ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.index_range, query.index_prefix, query.or_in_point_lookup, query.interval_set, query.composite_key_set, query.order_by, query.order_by_keys, query.order_by_index_scan, query.order_by_topk, query.limit, query.join_inner, query.index_nested_loop, query.explain, query.set_returning, expr.in_list, types.i32, types.text
 
 statement ok
 CREATE TABLE o (id i32 PRIMARY KEY, a i32, b i32, pad text)
@@ -65,7 +65,8 @@ Full scan; touched=2
 600
 601
 
-# A backward walk is not used: ORDER BY a over the DESC index keeps the top-k sort.
+# ORDER BY a inverts o_a_desc's order (DESC NULLS FIRST), so the index is walked backward
+# (indexes.md §11.1).
 query ITTII nosort
 EXPLAIN SELECT id, a FROM o ORDER BY a LIMIT 3
 ----
@@ -73,17 +74,12 @@ EXPLAIN SELECT id, a FROM o ORDER BY a LIMIT 3
 Limit
 limit=3
 3
-604
+106
 1
-Sort
-keys=1, top-k=3
-600
-601
-2
 Scan o
-Full scan; touched=2
-600
-601
+Full scan; touched=2; ordered: index order: o_a_desc (reverse)
+3
+103
 
 # Two ordered keys (a NULLS FIRST, b DESC) match o_ab.
 query ITTII nosort

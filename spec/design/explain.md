@@ -135,7 +135,9 @@ Aggregate → Filter → FROM tree. A `DISTINCT ON` query ([grammar.md](grammar.
 after its sort, so its `Distinct` renders above the `Sort` (Limit → Distinct → non-elided Sort →
 Window → …), with detail `on=N`, the number of dedup keys; when the scan order serves its sort
 (planner.md §4) the `Sort` is omitted and `Distinct` sits on the ordered FROM root. Plain `DISTINCT` keeps detail `-`. The FROM tree is the selected left-deep physical join order. A sort
-served by scan/join order is omitted and its `ordered:` note is placed on the FROM root.
+served by scan/join order is omitted and its `ordered:` note is placed on the FROM root: `pk ordered`
+(`pk ordered (reverse)` for a reverse PK scan), `index order: <index>` (`index order: <index>
+(reverse)` for a backward index walk, [indexes.md §11.1](indexes.md)), or `join pk ordered`.
 
 `LANE TRUE` repeats one statement-level tag on every row:
 

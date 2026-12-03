@@ -100,6 +100,10 @@
 #              §10): ORDER BY windows in that order walk the index; the eager sort, the opposite
 #              direction, and range / IN probes through the ordered slots (vs. the bound defeated by
 #              `+ 0`) must all match their by-construction answers.
+#   index_backward — an ORDER BY inverting an ordered index's every element (indexes.md §11.1) walks
+#              it backward by tie group, forward within each, so heavy ties still break id-ascending;
+#              a PK tail (`, id`), a range and an IN bound compose. `v + 0` defeats the walk (eager
+#              / top-k sort). Every window must match the by-construction (inverted order, id) sort.
 #   distinct_order — `SELECT DISTINCT a ... ORDER BY a` over a composite PK (a, b) dedups STREAMING in
 #              PK scan order (the sort elided, cost.md §3 "DISTINCT"); with a LIMIT it short-circuits a
 #              top-N. The distinct-`a` windows must reconstruct the by-construction sorted distinct set.
@@ -440,6 +444,13 @@ INDEX_KEY_ORDER_REQ = %w[ddl.index_key_order ddl.create_table ddl.primary_key dd
                          query.order_by_index_scan query.order_by_topk query.index_range
                          query.or_in_point_lookup expr.in_list expr.arithmetic types.i32
                          null.three_valued].freeze
+INDEX_BACKWARD_REQ = %w[ddl.index_key_order ddl.create_table ddl.primary_key ddl.secondary_index
+                        dml.insert dml.insert_multi_row query.select query.comparison_order
+                        query.order_by query.order_by_keys query.limit query.offset
+                        query.order_by_index_scan query.order_by_index_backward query.order_by_topk
+                        query.index_range query.bounded_limit_streaming query.or_in_point_lookup
+                        query.interval_set expr.in_list expr.arithmetic types.i32
+                        null.three_valued].freeze
 OR_IN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                dml.update dml.delete query.select query.where_eq query.order_by
                query.logical_connectives query.point_lookup query.or_in_point_lookup expr.in_list
@@ -2747,6 +2758,58 @@ def gen_index_key_order(seed)
       out << "query I rowsort" << "SELECT id FROM t WHERE #{w}" << "----"
       out.concat(exp)
       out << ""
+    end
+  end
+  out.join("\n") + "\n"
+end
+
+# --- scenario: backward ordered-index walk vs the eager sort ------------------------------------
+def gen_index_backward(seed)
+  rng = Random.new(seed)
+  ids = (1..80).to_a.sample(rng.rand(14..20), random: rng).sort
+  # A small value domain so tie groups are large; some NULLs (one class).
+  rows = ids.map { |id| [id, rng.rand(5).zero? ? nil : rng.rand(1..4), rng.rand(0..2)] }
+  desc = rng.rand(2).zero?
+  nulls_first = rng.rand(2).zero?
+  spell = ->(d, nf) { "#{d ? 'DESC' : 'ASC'} NULLS #{nf ? 'FIRST' : 'LAST'}" }
+  # The walk serves the inverse of the declared order.
+  wd = !desc
+  wnf = !nulls_first
+  key = ->(x, d, nf) { x.nil? ? [nf ? 0 : 2, 0] : [1, d ? -x : x] }
+  sorted = ->(rs) { rs.sort_by { |id, v, w| [key.call(v, wd, wnf), key.call(w, wd, wnf), id] } }
+  sorted1 = ->(rs) { rs.sort_by { |id, v, _| [key.call(v, wd, wnf), id] } }
+  flat = ->(rs) { rs.flat_map { |id, v, _| [id.to_s, v.nil? ? "NULL" : v.to_s] } }
+  flat3 = ->(rs) { rs.flat_map { |id, v, w| [id.to_s, v.nil? ? "NULL" : v.to_s, w.to_s] } }
+  n = rows.size
+  a = rng.rand(2..n - 3)
+  ord = spell.call(wd, wnf)
+
+  out = header(seed, INDEX_BACKWARD_REQ, "backward walk of a #{spell.call(desc, nulls_first)} index for #{ord}")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, v i32, w i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, v, w| "(#{id}, #{v.nil? ? 'NULL' : v}, #{w})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_v ON t (v #{spell.call(desc, nulls_first)})")
+  stmt(out, "CREATE INDEX t_vw ON t (v #{spell.call(desc, nulls_first)}, w #{spell.call(desc, nulls_first)})")
+  all = sorted1.call(rows)
+  [["LIMIT #{a}", all[0, a]], ["LIMIT #{a} OFFSET #{a}", all[a, a] || []], ["LIMIT #{n}", all]].each do |clause, exp|
+    ["v", "v + 0"].each do |col|
+      out << "# ORDER BY #{col} #{ord} #{clause}: #{col == 'v' ? 'the backward walk' : 'the eager sort'}, ties by id"
+      q(out, "II", "SELECT id, v FROM t ORDER BY #{col} #{ord} #{clause}", flat.call(exp))
+      q(out, "II", "SELECT id, v FROM t ORDER BY #{col} #{ord}, id #{clause}", flat.call(exp))
+    end
+  end
+  both = sorted.call(rows)
+  ["v #{ord}, w #{ord}", "v + 0 #{ord}, w #{ord}"].each do |o|
+    out << "# two inverted elements (#{o})"
+    q(out, "III", "SELECT id, v, w FROM t ORDER BY #{o} LIMIT #{a}", flat3.call(both[0, a]))
+  end
+  c = rng.rand(1..4)
+  pick = (1..4).to_a.sample(2, random: rng)
+  [["v >= #{c}", ->(v) { !v.nil? && v >= c }], ["v IN (#{pick.join(', ')})", ->(v) { pick.include?(v) }]].each do |pred, f|
+    exp = sorted1.call(rows.select { |_, v, _| f.call(v) })
+    k = [a, exp.size].min
+    [pred, pred.sub("v", "v + 0")].each do |w|
+      out << "# WHERE #{w} ORDER BY v #{ord} LIMIT #{k}"
+      q(out, "II", "SELECT id, v FROM t WHERE #{w} ORDER BY v #{ord} LIMIT #{k}", flat.call(exp[0, k]))
     end
   end
   out.join("\n") + "\n"
@@ -6117,6 +6180,7 @@ SCENARIOS = {
   "topk" => method(:gen_topk),
   "hash_join" => method(:gen_hash_join),
   "index_order" => method(:gen_index_order),
+  "index_backward" => method(:gen_index_backward),
   "index_key_order" => method(:gen_index_key_order),
   "distinct_order" => method(:gen_distinct_order),
   "distinct_on_order" => method(:gen_distinct_on_order),

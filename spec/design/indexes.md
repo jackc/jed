@@ -854,17 +854,56 @@ their probes through the index's ordered slots.
 - **index-nested-loop** seeks, `UPDATE`/`DELETE` targets, and the FK reverse match seek ordered slots;
 - an **`ORDER BY` served by an index walk** ([cost.md §3](cost.md) "secondary-index order") requires
   every `ORDER BY` key to match its index element's **direction and effective NULL placement**
-  (`ORDER BY a DESC` matches `a DESC` = `DESC NULLS FIRST`, not `a DESC NULLS LAST`). The walk is
-  forward, so ties are broken by the ascending storage-key suffix — exactly the eager stable sort.
+  (`ORDER BY a DESC` matches `a DESC` = `DESC NULLS FIRST`, not `a DESC NULLS LAST`), or every key
+  to invert it (the backward walk, §11.1). Either walk breaks ties by the ascending storage-key
+  suffix — exactly the eager stable sort.
 
 Estimates and costs are those of the equivalent ASC index (the trees have identical shapes); an
 ordered index adds candidates, never a new cost unit.
 
-**Not this slice.** A **backward** walk — serving `ORDER BY a DESC` from an `ASC` index, as
-PostgreSQL's *Index Scan Backward* does — stays a follow-on: reversing the walk also reverses the
-storage-key tie-break, which then disagrees with jed's PK-ascending tie order unless the index key is
-unique and NULL-free (the reverse-PK trap, cost.md §3). Declaring the index in the wanted order is the
-supported path.
+### 11.1 The backward walk
+
+An `ORDER BY` whose every key **inverts** its index element's declared order — the direction and the
+effective NULL placement both flipped — is served by walking the index **backward**, as PostgreSQL's
+*Index Scan Backward* does: `ORDER BY a DESC` (= `DESC NULLS FIRST`) over a plain `a` index (=
+`ASC NULLS LAST`), `ORDER BY c` over a `c DESC` index, `ORDER BY a DESC, b DESC` over `(a, b)`. An
+order flipping only the direction or only the NULL placement, or mixing directions across elements,
+is neither walk and keeps the blocking sort.
+
+**Ties.** The eager stable sort breaks `ORDER BY` ties in input order, which is PK-ascending; a plain
+reverse of the entry order would break them PK-descending (the reverse-PK trap, [cost.md §3](cost.md)).
+So the backward walk is backward over **tie groups** — runs of entries whose key bytes before the
+storage-key suffix are equal (equal bytes ⇔ equal values under the element order, which is what makes
+the forward walk agree with the eager sort) — and **forward within each group**: the rows come out in
+the inverse index order, each group in ascending storage-key order, exactly the eager sort's order. A
+reverse cursor finds a group's highest entry and runs on to the first entry of the next group; a
+forward range scan `[group prefix, highest entry]`, which holds exactly the group, then emits it. The
+walk keeps two keys, never a group's rows: memory is O(1) however large a tie group is (CLAUDE.md §9).
+
+**A PK tail.** In either direction the walk breaks every index tie by the storage key ascending, so
+`ORDER BY` keys **past** the index elements are also served when they are a leading prefix of the
+primary-key columns, each `ASC`, by the column's stored key collation (PK columns are `NOT NULL`, so
+their NULL placement is a no-op): `ORDER BY a DESC, id` and `ORDER BY a, id` both walk an `a` index.
+Any other trailing key — a `DESC` PK column, a non-PK column — keeps the sort. Fewer keys than
+elements still refuses (a strict prefix of a multi-column index ties by the remaining elements, not
+the PK).
+
+**Bounds.** A WHERE access predicate over the same index (§5.1) composes with the backward walk: a
+contiguous bound is walked backward from its high end; a key-set bound's probes (emitted in physical
+byte order, [cost.md §3](cost.md) "Multi-column secondary indexes") are taken high to low, each walked
+backward. A bound's endpoints are built from whole leading-element slots, so a bound never splits a
+tie group. A partial index is walked backward under the same implication rule as forward (§9.3).
+
+**Cost.** Exactly the forward walk's: the index tree's `page_read` block is charged up front, and each
+looked-up row its point lookup, `index_fetch` and `storage_row_read`, stopping at the `LIMIT`
+window. The second pass over a group's index entries reads within the block already charged. The
+estimate is the forward walk's, so a backward walk adds candidates, never a new cost unit. EXPLAIN
+marks it `ordered: index order: <index> (reverse)`, as the reverse PK scan is `pk ordered (reverse)`.
+
+**Divergence.** PostgreSQL's backward scan returns its ties in reverse heap order; jed's tie order is
+the eager sort's (CLAUDE.md §8 — row order beyond `ORDER BY` is jed-defined and must not depend on the
+plan). `query/order_by_index_backward.test` pins totally ordered rows against the oracle;
+`query/order_by_index_backward_explain.test` pins the plans and the tie order cross-core.
 
 **Persistence** (`format_version` 46, [format.md](../fileformat/format.md)): `index_flags` bit4
 `has_key_options`; when set, one option byte per key element (bit0 `desc`, bit1 `nulls_first`)

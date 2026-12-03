@@ -1188,7 +1188,7 @@ capability.
   `page_read` to the leaves actually faulted is a possible later refinement; it would only matter
   for a very large multi-leaf table.)
 - **A *blocking* `ORDER BY` (or any blocking operator) keeps the full scan.** A sort the scan does
-  **not** already satisfy — a non-PK key, or `DESC` (a reverse scan is a follow-on) — must
+  **not** already satisfy — a non-PK key no index walk serves, or a strict `DESC` PK prefix — must
   materialize every row before windowing, so it charges `storage_row_read` for all of them (the rule
   at the top of this section). But an `ORDER BY` the scan **does** satisfy is *not* blocking: see
   "ORDER BY satisfied by primary-key order" below, which short-circuits exactly like the no-`ORDER
@@ -1200,8 +1200,9 @@ capability.
   charged. GIN/GiST still complete and charge candidate gathering, but stop candidate table fetches.
 - **ORDER BY compatibility is structural.** PK bounds, PK interval sets, and storage-key-sorted
   GIN/GiST candidates can serve matching PK order (including reverse iteration). An ordered-index
-  bound/set can serve only the exact same index's ASC order. Any other ORDER BY is blocking and
-  retains the eager materialize + sort path.
+  bound/set can serve only the same index's order, walked forward or backward
+  ([indexes.md §11.1](indexes.md)). Any other ORDER BY is blocking and retains the eager materialize
+  + sort path.
 - **The rows are identical** to the eager path: the `offset..offset+limit` slice of the chosen
   access path's filtered order. With a compatible `ORDER BY`, that is the requested order. Without
   `ORDER BY`, the result set is SQL-unspecified (CLAUDE.md §8), but all cores make the same
@@ -1309,9 +1310,10 @@ The index store holds its entries as `(indexed columns, storage key)`, so a forw
 *after* a present `0x00` — exactly NULLS-LAST), ties broken by the PK suffix — precisely the eager
 stable sort's tie-break. It engages when:
 
-- the `ORDER BY` keys are **exactly** the index's columns (same count, same order), each matching
-  its index element's declared order — **direction and effective NULL placement** (`ASC NULLS LAST`
-  for a plain index; `DESC` ⇒ `NULLS FIRST` unless written; [indexes.md §11](indexes.md)) — and
+- the leading `ORDER BY` keys are **exactly** the index's columns (same count, same order), each
+  matching its index element's declared order — **direction and effective NULL placement** (`ASC NULLS LAST`
+  for a plain index; `DESC` ⇒ `NULLS FIRST` unless written; [indexes.md §11](indexes.md)), or each
+  inverting it (the backward walk below), any further keys being a leading `ASC` PK prefix — and
   sorting by the column's stored key collation (a `Skewed` collated index
   is never walked — the §12 read-safety rule). *Exactly*, because a strict prefix of a *multi*-column
   index would tie-break by the remaining index columns rather than the PK, diverging from the eager
@@ -1330,11 +1332,14 @@ stable sort's tie-break. It engages when:
   The rows match the eager sort exactly. `query/order_by_index_scan.test` pins the top-N, the residual
   filter, the OFFSET, and the no-`LIMIT` / non-indexed-column contrasts that keep the eager sort.
 
-Narrowings (each a follow-on): a **backward** walk serving a `DESC` order from an `ASC` index (a
-reverse walk reverses the storage-key tie-break — the same trap; declaring the index `DESC`,
-[indexes.md §11](indexes.md), is the supported path, walked forward) and a
-strict-prefix-of-a-multi-column-index `ORDER BY` keep the eager path. A WHERE
-pushdown bound over this exact index now composes with the walk (the bounded LIMIT rule above).
+**The backward walk** ([indexes.md §11.1](indexes.md)) serves an `ORDER BY` that inverts every
+element's declared order (direction and NULL placement): it walks the index backward by tie group
+and forward within each, so ties still break PK-ascending — no reverse-PK trap — and its cost and
+estimate are the forward walk's. In either direction the `ORDER BY` may also run past the index
+elements into a leading `ASC` prefix of the PK columns (the walk's own tie-break), so `ORDER BY a
+DESC, id LIMIT n` walks an `a` index backward. A strict-prefix-of-a-multi-column-index `ORDER BY`
+keeps the eager path. A WHERE pushdown bound over this exact index composes with the walk in either
+direction (the bounded LIMIT rule above; a key-set bound's probes are taken high to low backward).
 
 ### Windowed top-N — a backward window served from the LIMIT prefix
 
