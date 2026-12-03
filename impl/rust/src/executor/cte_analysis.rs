@@ -96,7 +96,32 @@ pub(crate) fn analyze_recursive_cte(
             "aggregate functions are not allowed in a recursive query's recursive term".to_string(),
         ));
     }
+    // SEARCH / CYCLE carry their columns through the self-reference, which must therefore be a
+    // relation of the right-hand SELECT's own FROM (PostgreSQL's rewriter check, after analysis).
+    if search_cycle && search_cycle_select(&so.rhs, name).is_none() {
+        return Err(EngineError::new(
+            SqlState::FeatureNotSupported,
+            format!(
+                "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{name}\" must be at the top level of its right-hand SELECT"
+            ),
+        ));
+    }
     Ok(CteShape::Recursive { union_all: so.all })
+}
+
+/// The SELECT whose own FROM / JOIN list holds the self-reference to `name` in a SEARCH / CYCLE
+/// recursive term (recursive-cte.md §9): the term itself, or the body of a WITH wrapping it whose
+/// list does not shadow `name`. `None` when the reference sits anywhere deeper.
+fn search_cycle_select<'a>(term: &'a QueryExpr, name: &str) -> Option<&'a Select> {
+    match term {
+        QueryExpr::Select(s) => from_relations(s)
+            .any(|t| is_plain_relation(t) && t.name == name)
+            .then_some(&**s),
+        QueryExpr::With(we) if !we.ctes.iter().any(|c| c.name == name) => {
+            search_cycle_select(&we.body, name)
+        }
+        _ => None,
+    }
 }
 
 /// Where a recursive self-reference sits during [`RecursionWalk`] — PostgreSQL's

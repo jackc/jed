@@ -374,11 +374,16 @@ pub(crate) fn star_hidden_count(rel: &ScopeRel, ctes: &[&CteBinding]) -> usize {
 
 /// The recursive term with the self-reference's added columns appended as hidden trailing outputs
 /// (`self.seq`, `self.mark`, `self.path` — recursive-cte.md §9). The self-reference is a direct
-/// FROM / JOIN relation of the term's SELECT (`analyze_recursive_cte` verified it); its label is
-/// its alias or the CTE's name.
+/// FROM / JOIN relation of the term's SELECT, possibly under a WITH (`analyze_recursive_cte`
+/// verified it — `search_cycle_select`); its label is its alias or the CTE's name.
 pub(crate) fn with_carried_columns(term: &QueryExpr, cte: &str, added: &[String]) -> QueryExpr {
     let mut term = term.clone();
-    let QueryExpr::Select(sel) = &mut term else {
+    // A WITH wrapping the term's SELECT carries the columns through its body.
+    let mut at = &mut term;
+    while let QueryExpr::With(we) = at {
+        at = &mut we.body;
+    }
+    let QueryExpr::Select(sel) = at else {
         unreachable!("a SEARCH / CYCLE recursive term is a SELECT")
     };
     let label = sel
