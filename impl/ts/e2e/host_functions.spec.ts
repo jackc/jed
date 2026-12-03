@@ -62,6 +62,11 @@ test("fresh same-origin realms start dedicated workers immediately", async ({ br
   // Sixteen pages starting cross-realm workers at once load the browser enough that, without the
   // scenario's readiness wait, every run loses some workers (20 of 20 measured runs did). Each extra
   // page gets its own context so the demos' OPFS files do not collide.
+  // The burst is load by design (800 realms, 1600 worker starts through one dev server), so its
+  // wall time scales with how busy the machine is: about 8 s idle, 12 s with every core busy, and
+  // 18 s at four busy loops per core beside e2e:web's Chromium. In the ci gate, which runs every step
+  // at once, it once passed Playwright's default 30 s. It checks that no worker is lost, not speed.
+  test.setTimeout(120_000);
   const { baseURL } = test.info().project.use;
   const contexts = await Promise.all(
     Array.from({ length: 15 }, () => browser.newContext({ baseURL })),
