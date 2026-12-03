@@ -801,9 +801,11 @@ export type CreateIndex = {
 // FIRST) — indexKeyOrderEffective.
 export type IndexKeyOrderSpec = { desc?: boolean; nullsFirst?: boolean };
 
-// DropIndex is a DROP INDEX <name> statement — remove one secondary index
-// (spec/design/indexes.md §2). Missing → 42704; a table's name → 42809.
-export type DropIndex = { kind: "dropIndex"; name: string };
+// DropIndex is a DROP INDEX [db.]<name> statement — remove one secondary index
+// (spec/design/indexes.md §2). db names the database (`main`, `temp`, or a host attachment —
+// attached-databases.md §3); unqualified, the name resolves in the session's temporary domain, then
+// `main`. Missing → 42704; a table's name → 42809; an unknown database → 42P01.
+export type DropIndex = { kind: "dropIndex"; db?: string; name: string };
 
 // ReindexKind is the object kind a `REINDEX` names (spec/design/indexes.md §10). `SCHEMA` is refused
 // 0A000 by the parser (jed has no schemas), so it has no member.

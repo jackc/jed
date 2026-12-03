@@ -2323,13 +2323,14 @@ class Parser {
     return { kind: "expr", text, expr };
   }
 
-  // parseDropIndex parses `DROP INDEX <name>` (spec/design/grammar.md §30). A missing
-  // index (42704) or a table's name (42809) is rejected at execution time, not here.
+  // parseDropIndex parses `DROP INDEX [db.]<name>` (spec/design/grammar.md §30). A missing index
+  // (42704), a table's name (42809), or an unknown database (42P01) is rejected at execution time,
+  // not here.
   private parseDropIndex(): Statement {
     this.expectKeyword("drop");
     this.expectKeyword("index");
-    const name = this.expectIdentifier();
-    return { kind: "dropIndex", name };
+    const [db, name] = this.parseQualifiedTableName();
+    return { kind: "dropIndex", db, name };
   }
 
   // parseCreateType parses `CREATE TYPE <name> AS ( <field> <type> [NOT NULL] [, …] )` — a

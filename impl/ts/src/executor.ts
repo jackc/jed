@@ -4735,7 +4735,8 @@ export class Engine {
         req.isTempDdl ||
         (stmt.kind === "dropTable" && stmt.names.some((n) => this.isTempTable(n))) ||
         (stmt.kind === "createIndex" && this.isTempTable(stmt.table)) ||
-        (stmt.kind === "dropIndex" && this.isTempIndex(stmt.name)) ||
+        (stmt.kind === "dropIndex" &&
+          (stmt.db !== undefined ? stmt.db === "temp" : this.isTempIndex(stmt.name))) ||
         (stmt.kind === "dropSequence" && stmt.names.some((n) => this.isTempSequence(n))) ||
         (stmt.kind === "alterTable" &&
           (stmt.db !== undefined
@@ -13179,28 +13180,52 @@ export class Engine {
   }
 
   // executeDropIndex runs a DROP INDEX (spec/design/indexes.md §2): a table's name is
-  // 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. The index is
-  // resolved along the resolution walk (session-local → persistent — temp-tables.md §8) and removed
-  // from the snapshot that owns it, so dropping a temp table's index makes zero file writes.
+  // 42809, a missing one 42704. A pure catalog edit — zero cost, like DROP TABLE. An unqualified
+  // index is resolved along the resolution walk (session-local → persistent — temp-tables.md §8); a
+  // qualifier names the database (`main`, `temp`, or a host attachment — attached-databases.md §3, an
+  // unknown one 42P01, a read-only attachment 25006). The index is removed from the snapshot that
+  // owns it, so dropping a temp table's index makes zero file writes.
   private executeDropIndex(di: DropIndex): Outcome {
-    // lkpTable covers both scopes, so DROP INDEX naming a table is 42809 regardless of kind.
-    if (this.lkpTable(di.name) || this.isView(di.name)) {
+    let scope: string;
+    if (di.db !== undefined) {
+      const q = di.db;
+      this.checkAttachmentWritable(q);
+      if (q !== "main" && q !== "temp" && this.attachReadSnap(q) === undefined) {
+        throw engineError("undefined_table", `database "${q}" is not attached`);
+      }
+      scope = q;
+    } else {
+      scope = this.isTempIndex(di.name) ? "temp" : "main";
+    }
+    // Unqualified, lkpTable covers both implicit scopes, so DROP INDEX naming a table is 42809
+    // regardless of kind; qualified, only the named database's relations count.
+    let notIndex: boolean;
+    if (di.db === undefined) {
+      notIndex = !!this.lkpTable(di.name) || this.isView(di.name);
+    } else {
+      const snap = this.snapForScope(scope)!;
+      notIndex = snap.table(di.name) !== undefined || snap.view(di.name) !== undefined;
+    }
+    if (notIndex) {
       throw engineError("wrong_object_type", di.name + " is not an index");
     }
     const nameKey = di.name;
-    if (this.isTempIndex(di.name)) {
-      const [tableKey, def] = this.tempSnap().findIndex(di.name)!;
-      this.checkIndexOwner(tableKey, def);
-      this.session.tx!.tempDirty = true;
-      this.session.tx!.tempWorking.removeIndex(tableKey, nameKey);
-      return { kind: "statement", cost: 0n, rowsAffected: null };
-    }
-    const found = this.findIndex(di.name);
-    if (!found) {
+    const found = this.snapForScope(scope)!.findIndex(di.name);
+    if (found === null) {
       throw engineError("undefined_object", "index does not exist: " + di.name);
     }
-    this.checkIndexOwner(found[0], found[1]);
-    this.working().removeIndex(found[0], nameKey);
+    const [tableKey, def] = found;
+    this.checkIndexOwner(scope, tableKey, def);
+    let snap: Snapshot;
+    if (scope === "temp") {
+      this.session.tx!.tempDirty = true;
+      snap = this.session.tx!.tempWorking;
+    } else if (scope === "main") {
+      snap = this.working();
+    } else {
+      snap = this.attachWriteSnap(scope)!;
+    }
+    snap.removeIndex(tableKey, nameKey);
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
@@ -13208,15 +13233,15 @@ export class Engine {
   // backing index or an EXCLUDE constraint's (constraints.md §5.5, gist.md §7). 2BP01, matching
   // PostgreSQL's "cannot drop index … because constraint … requires it"; ALTER TABLE … DROP
   // CONSTRAINT drops both.
-  private checkIndexOwner(tableKey: string, def: IndexDef): void {
-    const t = this.lkpTable(tableKey);
+  private checkIndexOwner(scope: string, tableKey: string, def: IndexDef): void {
+    const t = this.snapForScope(scope)?.table(tableKey);
     if (!t) return;
     let owner = isUniqueConstraint(def) ? def.name : "";
     for (const e of t.exclusions) {
       if (e.index === def.name) owner = e.name;
     }
     if (owner === "") {
-      this.checkIndexFkDependents(tableKey, t, def);
+      this.checkIndexFkDependents(scope, t, def);
       return;
     }
     throw engineError(
@@ -13240,7 +13265,7 @@ export class Engine {
   // index still covers the same set — a documented divergence from PostgreSQL, which binds the FK to
   // one index and refuses dropping that one even when a twin exists (§5.5). An FK never crosses
   // domains (temp-tables.md §8), so only the index's own domain is scanned.
-  private checkIndexFkDependents(tableKey: string, t: Table, def: IndexDef): void {
+  private checkIndexFkDependents(scope: string, t: Table, def: IndexDef): void {
     const cols = indexColumnOrdinals(def);
     if (!def.unique || cols === null) return;
     const set = sortedUnique(cols);
@@ -13250,7 +13275,8 @@ export class Engine {
       const c = indexColumnOrdinals(ix);
       if (c !== null && sameSet(sortedUnique(c), set)) return;
     }
-    const snap = this.isTempTable(tableKey) ? this.tempSnap() : this.readSnap();
+    // The index's own database (resolved by the caller).
+    const snap = this.snapForScope(scope)!;
     const tableKeys = [...snap.tables.keys()].sort(compareTextC);
     // Every foreign key the index backs is a dependent (the Detail, error-fields.md §9.11); the
     // message names the first.

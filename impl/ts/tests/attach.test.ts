@@ -204,6 +204,7 @@ test("read-only attachment rejects writes (25006)", () => {
   for (const sql of [
     "CREATE TABLE ro.t (id i32 PRIMARY KEY)",
     "CREATE INDEX ix ON ro.t (id)",
+    "DROP INDEX ro.ix",
     "INSERT INTO ro.t VALUES (1)",
     "UPDATE ro.t SET id = 2",
     "DELETE FROM ro.t",
