@@ -7,6 +7,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strings"
 )
 
 // Access-path MECHANISMS — turning a WHERE filter into a bounded scan (spec/design/cost.md §3;
@@ -444,15 +445,50 @@ type ginBoundPlan struct {
 	// jsonb is true for a jsonb column (the jsonb_ops opclass, gin.md §2.1; elemType unused), false
 	// for an array column (array_ops). It selects which strategies ginMatch admits.
 	jsonb bool
-	// orArms is a disjunctive bound's per-arm strategies (gin.md §6.3): every arm of an OR conjunct
-	// (an IN list desugars to one) whose every disjunct holds an accelerable conjunct on this
-	// column, in source order. Empty for the ordinary single-conjunct bound; non-empty, strategy is
-	// the first arm's.
-	orArms []ginStrategy
+	// orArms is a disjunctive bound's arms (gin.md §6.3): every arm of an OR conjunct (an IN list
+	// desugars to one), in source order, each with the strategy, index and key column that serve
+	// it. Empty for the ordinary single-conjunct bound; non-empty, strategy is the first arm's. A
+	// single-column disjunction's arms all name this bound's index and column; a multi-arm bound's
+	// (query.gin_bitmap_or) use several, and nameKey is then their distinct names joined.
+	orArms []ginArm
 	// tag/tagged is a multi-column GIN index's column tag for the bound's column (gin.md §4.4),
 	// prefixed to every query term; untagged for a single-column index.
 	tag    byte
 	tagged bool
+}
+
+// ginArm is one arm of a disjunctive GIN bound (gin.md §6.3): its strategy and the (index, key
+// column) that serves it.
+type ginArm struct {
+	strategy ginStrategy
+	// nameKey is the serving index store's key — the exact index name.
+	nameKey string
+	opclass ginOpclass
+	// colGlobal is the arm's GIN-indexed column's global scope index.
+	colGlobal int
+	// tag/tagged is the column tag of the arm's key column in a multi-column index (gin.md §4.4).
+	tag    byte
+	tagged bool
+}
+
+// indexNames is the distinct indexes the bound reads, in first-arm order (gin.md §6.3): its own
+// index for a single-conjunct or single-column bound.
+func (gb *ginBoundPlan) indexNames() []string {
+	if len(gb.orArms) == 0 {
+		return []string{gb.nameKey}
+	}
+	var names []string
+	for _, arm := range gb.orArms {
+		if !slices.Contains(names, arm.nameKey) {
+			names = append(names, arm.nameKey)
+		}
+	}
+	return names
+}
+
+// singleArm is a single-conjunct bound as its one arm, on its own index and column.
+func (gb *ginBoundPlan) singleArm() ginArm {
+	return ginArm{strategy: gb.strategy, nameKey: gb.nameKey, opclass: gb.opclass(), colGlobal: gb.colGlobal, tag: gb.tag, tagged: gb.tagged}
 }
 
 // indexEqCol is one column of an index access predicate's equality prefix (indexes.md §5.1):
@@ -741,8 +777,17 @@ func inventoryScanCandidates(filter *rExpr, rel scopeRel, db *engine) []scanCand
 			candidates = append(candidates, storageOrderCandidate(scanCandidateGist, gb.nameKey, &scanBound{gist: gb}, filter))
 		}
 	}
+	anyGin := false
 	for _, idx := range rel.table.Indexes {
 		if gb := buildGinBoundForIndex(filter, idx, rel.table.Columns, rel.offset); gb != nil {
+			anyGin = true
+			candidates = append(candidates, storageOrderCandidate(scanCandidateGin, gb.nameKey, &scanBound{gin: gb}, filter))
+		}
+	}
+	// With no other GIN candidate, an OR whose arms several GIN indexes or key columns serve is one
+	// multi-arm bound (gin.md §6.3, query.gin_bitmap_or).
+	if !anyGin {
+		if gb := buildGinMultiArmBound(filter, rel); gb != nil {
 			candidates = append(candidates, storageOrderCandidate(scanCandidateGin, gb.nameKey, &scanBound{gin: gb}, filter))
 		}
 	}
@@ -1715,14 +1760,15 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 		if or == nil {
 			continue
 		}
-		var arms []ginStrategy
+		gb := newGinBoundPlan(idx.Name, at, 0, colGlobal)
+		gb.tag, gb.tagged = ginColumnTag(len(cols), pos)
+		var arms []ginArm
 		for _, arm := range ginOrArms(or) {
 			s, _, _ := ginMatch(arm, colGlobal, jsonb)
-			arms = append(arms, s)
+			arms = append(arms, ginArm{strategy: s, nameKey: idx.Name, opclass: gb.opclass(), colGlobal: colGlobal, tag: gb.tag, tagged: gb.tagged})
 		}
-		gb := newGinBoundPlan(idx.Name, at, arms[0], colGlobal)
+		gb.strategy = arms[0].strategy
 		gb.orArms = arms
-		gb.tag, gb.tagged = ginColumnTag(len(cols), pos)
 		return gb
 	}
 	return nil
@@ -1770,7 +1816,121 @@ func ginBoundQuery(filter *rExpr, gb *ginBoundPlan) *rExpr {
 		}
 		return nil
 	}
-	return ginOrMatch(filter, gb.colGlobal, gb.jsonb)
+	return ginOrMatchArms(filter, gb.orArms)
+}
+
+// ginOrMatchArms is the OR conjunct a disjunctive bound was built from, recovered at execution
+// (gin.md §6.3): the first conjunct of the AND-chain that is an OR whose disjuncts, flattened left
+// to right, are exactly the bound's arms, each accepted by its arm's (index, column) under the
+// arm's strategy. Plan time takes the first OR every arm of which resolves, so the two agree by
+// construction.
+func ginOrMatchArms(filter *rExpr, arms []ginArm) *rExpr {
+	if filter == nil {
+		return nil
+	}
+	switch filter.kind {
+	case reAnd:
+		if or := ginOrMatchArms(filter.lhs, arms); or != nil {
+			return or
+		}
+		return ginOrMatchArms(filter.rhs, arms)
+	case reOr, reInList:
+		disjuncts := ginOrArms(filter)
+		if len(disjuncts) != len(arms) {
+			return nil
+		}
+		for i, d := range disjuncts {
+			s, _, ok := ginMatch(d, arms[i].colGlobal, arms[i].opclass.jsonb)
+			if !ok || s != arms[i].strategy {
+				return nil
+			}
+		}
+		return filter
+	}
+	return nil
+}
+
+// ginKeyColumn is one GIN key column a multi-arm bound's disjunct may resolve to.
+type ginKeyColumn struct {
+	tag       byte
+	tagged    bool
+	colGlobal int
+	opclass   ginOpclass
+}
+
+// buildGinMultiArmBound is the multi-arm GIN bound of a relation with no other GIN candidate
+// (gin.md §6.3, query.gin_bitmap_or): the first OR conjunct of the AND-chain every disjunct of which
+// resolves to a GIN (index, key column) — the indexes in name byte order, each one's key columns in
+// key order, the first the single-bound matcher accepts. Each arm gathers through its own index.
+func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
+	if filter == nil {
+		return nil
+	}
+	type servingIndex struct {
+		name  string
+		keyed []ginKeyColumn
+	}
+	var serving []servingIndex
+	for _, idx := range rel.table.Indexes {
+		if idx.Kind != indexGin {
+			continue
+		}
+		cols := idx.columnOrdinals()
+		if cols == nil {
+			continue
+		}
+		var keyed []ginKeyColumn
+		for pos, ci := range cols {
+			opclass, ok := ginOpclassFor(rel.table.Columns[ci].Type)
+			if !ok {
+				continue
+			}
+			tag, tagged := ginColumnTag(len(cols), pos)
+			keyed = append(keyed, ginKeyColumn{tag: tag, tagged: tagged, colGlobal: rel.offset + ci, opclass: opclass})
+		}
+		serving = append(serving, servingIndex{name: idx.Name, keyed: keyed})
+	}
+	sort.SliceStable(serving, func(i, j int) bool {
+		return bytes.Compare([]byte(serving[i].name), []byte(serving[j].name)) < 0
+	})
+	resolve := func(d *rExpr) (ginArm, bool) {
+		for _, si := range serving {
+			for _, k := range si.keyed {
+				if s, _, ok := ginMatch(d, k.colGlobal, k.opclass.jsonb); ok {
+					return ginArm{strategy: s, nameKey: si.name, opclass: k.opclass, colGlobal: k.colGlobal, tag: k.tag, tagged: k.tagged}, true
+				}
+			}
+		}
+		return ginArm{}, false
+	}
+	var conjuncts []*rExpr
+	flattenEstimatorBoolean(filter, reAnd, &conjuncts)
+	for _, conjunct := range conjuncts {
+		if conjunct.kind != reOr && conjunct.kind != reInList {
+			continue
+		}
+		var arms []ginArm
+		for _, d := range ginOrArms(conjunct) {
+			arm, ok := resolve(d)
+			if !ok {
+				arms = nil
+				break
+			}
+			arms = append(arms, arm)
+		}
+		if len(arms) == 0 {
+			continue
+		}
+		first := arms[0]
+		gb := &ginBoundPlan{
+			strategy: first.strategy, colGlobal: first.colGlobal,
+			elemType: first.opclass.elem, jsonb: first.opclass.jsonb,
+			tag: first.tag, tagged: first.tagged, orArms: arms,
+		}
+		gb.nameKey = strings.Join(gb.indexNames(), ", ")
+		return gb
+	}
+	return nil
 }
 
 // newGinBoundPlan builds the plan for one GIN index over a column of type colTy (an array — array_ops
@@ -2742,30 +2902,33 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 	// combined left-hand row for an index-nested-loop sibling bound. A disjunctive bound's query is its
 	// OR node (gin.md §6.3): every arm's operand is extracted, in source order, before any posting
 	// list is read.
-	type ginArm struct {
-		strategy ginStrategy
-		operand  *rExpr
+	// Each arm gathers through its own (index, column) — several for a multi-arm bound.
+	type armQuery struct {
+		arm     ginArm
+		operand *rExpr
 	}
-	arms := []ginArm{{gb.strategy, query}}
+	arms := []armQuery{{gb.singleArm(), query}}
 	if len(gb.orArms) > 0 {
 		arms = arms[:0]
-		for _, arm := range ginOrArms(query) {
-			s, q, _ := ginMatch(arm, gb.colGlobal, gb.jsonb)
-			arms = append(arms, ginArm{s, q})
+		for i, d := range ginOrArms(query) {
+			arm := gb.orArms[i]
+			_, q, _ := ginMatch(d, arm.colGlobal, arm.opclass.jsonb)
+			arms = append(arms, armQuery{arm, q})
 		}
 	}
-	var queries []*ginTree
-	for _, arm := range arms {
-		qv, err := arm.operand.evalUnmetered(queryRow, env, meter)
+	var queries []ginArmTree
+	for _, aq := range arms {
+		arm := aq.arm
+		qv, err := aq.operand.evalUnmetered(queryRow, env, meter)
 		if err != nil {
 			return nil, 0, 0, 0, err
 		}
-		if gb.jsonb {
+		if arm.opclass.jsonb {
 			if qv, err = residentValue(qv); err != nil {
 				return nil, 0, 0, 0, err
 			}
 		}
-		q := ginQueryTerms(gb.opclass(), arm.strategy, qv)
+		q := ginQueryTerms(arm.opclass, arm.strategy, qv)
 		switch q.kind {
 		case ginQueryEmpty:
 			continue
@@ -2780,21 +2943,26 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 			// §2/§6). The empty item's prefix sorts after every element's.
 			prefixes := make([][]byte, 0, len(q.terms)+1)
 			for _, t := range q.terms {
-				prefixes = append(prefixes, ginPostingPrefix(gb.tag, gb.tagged, gb.opclass(), t))
+				prefixes = append(prefixes, ginPostingPrefix(arm.tag, arm.tagged, arm.opclass, t))
 			}
-			prefixes = append(prefixes, ginEmptyItemPrefix(gb.tag, gb.tagged))
-			queries = append(queries, ginTreeFromTerms(true, prefixes))
+			prefixes = append(prefixes, ginEmptyItemPrefix(arm.tag, arm.tagged))
+			queries = append(queries, ginArmTree{arm.nameKey, ginTreeFromTerms(true, prefixes)})
 			continue
 		}
 		tree := q.tree
 		if tree == nil {
 			tree = ginTreeFromTerms(arm.strategy.isAny(), q.terms)
 		}
-		opclass := gb.opclass()
-		tree = tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(gb.tag, gb.tagged, opclass, t) })
-		queries = append(queries, tree)
+		tree = tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(arm.tag, arm.tagged, arm.opclass, t) })
+		queries = append(queries, ginArmTree{arm.nameKey, tree})
 	}
-	return db.ginGather(store, gb, queries, meter, mask, keysOnly)
+	return db.ginGather(store, queries, meter, mask, keysOnly)
+}
+
+// ginArmTree is one arm's query tree and the index store it gathers from (gin.md §6.3).
+type ginArmTree struct {
+	nameKey string
+	tree    *ginTree
 }
 
 // isAny reports whether the strategy's posting lists combine by union (mode ANY: `<@`, `&&`, `?|`)
@@ -3004,19 +3172,21 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 // candidate storage keys, ascending byte (= storage-key) order, each point-looked-up so lookups and
 // emitted rows follow storage order exactly as a full scan (gin.md §6/§8). gin_entry (per posting
 // entry visited) is charged on meter; the (pages, slabs) block is returned for the caller.
-func (db *engine) ginGather(store *tableStore, gb *ginBoundPlan, arms []*ginTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
-	istore := db.lkpIndexStore(gb.nameKey)
-	g := ginGatherer{istore: istore}
+func (db *engine) ginGather(store *tableStore, arms []ginArmTree, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+	var g ginGatherer
 	var cand [][]byte
 	if len(arms) == 1 {
-		if cand, err = g.eval(arms[0]); err != nil {
+		g.istore = db.lkpIndexStore(arms[0].nameKey)
+		if cand, err = g.eval(arms[0].tree); err != nil {
 			return nil, 0, 0, 0, err
 		}
 	} else {
-		// A disjunction: each arm's candidates in source order, unioned (gin.md §6.3).
+		// A disjunction: each arm's candidates in source order, unioned (gin.md §6.3), each through
+		// its own index.
 		postings := make([][][]byte, 0, len(arms))
 		for _, arm := range arms {
-			keys, e := g.eval(arm)
+			g.istore = db.lkpIndexStore(arm.nameKey)
+			keys, e := g.eval(arm.tree)
 			if e != nil {
 				return nil, 0, 0, 0, e
 			}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/bits"
+	"slices"
 	"strings"
 )
 
@@ -1596,13 +1597,15 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 		selectivity := selectivities[i]
 		scanRows := estimateSelectivity(selectivity, rowCount)
 		accessNodes, accessHeight := int64(store.NodeCount()), tableHeight
-		if candidate.identity.kind == scanCandidateBtree || candidate.identity.kind == scanCandidateGin || candidate.identity.kind == scanCandidateIndexInterval {
+		if candidate.identity.kind == scanCandidateBtree || candidate.identity.kind == scanCandidateIndexInterval {
 			if indexStore := db.lkpIndexStoreScoped(rel.db, candidate.identity.indexName); indexStore != nil {
 				accessNodes, accessHeight = int64(indexStore.NodeCount()), int64(indexStore.Height())
 			}
 		}
 		accessPages := accessNodes
-		if candidate.identity.kind != scanCandidateFull {
+		if candidate.identity.kind == scanCandidateGin && candidate.bound != nil && candidate.bound.gin != nil {
+			accessPages = db.ginStructuralPages(candidate.bound.gin, selectivity, rel, accessNodes, accessHeight)
+		} else if candidate.identity.kind != scanCandidateFull {
 			pageRows := estimateSelectivity(selectivity, accessNodes)
 			accessPages = clampEstimatedPages(pageRows, accessNodes, accessHeight)
 		}
@@ -1633,7 +1636,7 @@ func (gb *ginBoundPlan) structuralSelectivity() selectivityExpr {
 	}
 	parts := make([]selectivityExpr, len(gb.orArms))
 	for i, arm := range gb.orArms {
-		parts[i] = arm.accessSelectivity()
+		parts[i] = arm.strategy.accessSelectivity()
 	}
 	return orSelectivities(parts)
 }
@@ -1679,70 +1682,135 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 		return ginCandidateTermOverride{}, false
 	}
 	gb := bound.gin
-	if gb.colGlobal < rel.offset {
-		return ginCandidateTermOverride{}, false
+	type armOperand struct {
+		arm     ginArm
+		operand *rExpr
 	}
-	column := gb.colGlobal - rel.offset
-	var estimate *ginTermEstimate
+	var arms []armOperand
 	if len(gb.orArms) == 0 {
+		// A single-conjunct bound is one arm on its own index and column.
 		strategy, operand, ok := ginMatch(residual, gb.colGlobal, gb.jsonb)
 		if !ok || strategy != gb.strategy {
 			return ginCandidateTermOverride{}, false
 		}
-		estimate = db.statisticsGinEstimate(rel, column, gb.opclass(), strategy, operand)
+		arms = append(arms, armOperand{gb.singleArm(), operand})
 	} else {
-		// A disjunctive bound (gin.md §6.3) prices every arm and sums them (the OR rule's
-		// disjoint-union upper estimate, estimator.md §7.1); any arm without a term estimate keeps
-		// the structural default for the whole bound.
-		or := ginOrMatch(residual, gb.colGlobal, gb.jsonb)
+		// A disjunctive bound (gin.md §6.3) prices every arm on its own column and sums them (the
+		// OR rule's disjoint-union upper estimate, estimator.md §7.1); any arm without a term
+		// estimate keeps the structural default for the whole bound.
+		or := ginOrMatchArms(residual, gb.orArms)
 		if or == nil {
 			return ginCandidateTermOverride{}, false
 		}
-		for _, arm := range ginOrArms(or) {
-			strategy, operand, _ := ginMatch(arm, gb.colGlobal, gb.jsonb)
-			e := db.statisticsGinEstimate(rel, column, gb.opclass(), strategy, operand)
-			if e == nil {
+		for i, d := range ginOrArms(or) {
+			arm := gb.orArms[i]
+			_, operand, ok := ginMatch(d, arm.colGlobal, arm.opclass.jsonb)
+			if !ok {
 				return ginCandidateTermOverride{}, false
 			}
-			if estimate == nil {
-				estimate = &ginTermEstimate{totalEntries: e.totalEntries}
-			}
-			estimate.rows = satEstimateAdd(estimate.rows, e.rows)
-			estimate.entries = satEstimateAdd(estimate.entries, e.entries)
+			arms = append(arms, armOperand{arm, operand})
 		}
-		current := db.currentColumnStatistics(rel, column)
-		if current == nil {
+	}
+	// Per distinct index, in first-arm order: its arms' summed entries and its total occurrences.
+	type indexEntries struct {
+		name           string
+		entries, total int64
+	}
+	var perIndex []indexEntries
+	var columns []int
+	var rows int64
+	for _, ao := range arms {
+		arm := ao.arm
+		if arm.colGlobal < rel.offset {
 			return ginCandidateTermOverride{}, false
 		}
-		estimate.rows = min64(estimate.rows, current.nonnullRows)
-	}
-	if estimate == nil {
-		return ginCandidateTermOverride{}, false
-	}
-	index := db.lkpIndexStoreScoped(rel.db, gb.nameKey)
-	if index == nil {
-		return ginCandidateTermOverride{}, false
-	}
-	// A multi-column index's entries span every key column (gin.md §4.4): its total is the sum of
-	// each column's term occurrences (a column without term facts contributes none).
-	totalEntries := estimate.totalEntries
-	if gb.tagged {
-		for _, idx := range rel.table.Indexes {
-			if idx.Name != gb.nameKey {
-				continue
+		column := arm.colGlobal - rel.offset
+		e := db.statisticsGinEstimate(rel, column, arm.opclass, arm.strategy, ao.operand)
+		if e == nil {
+			return ginCandidateTermOverride{}, false
+		}
+		rows = satEstimateAdd(rows, e.rows)
+		if !slices.Contains(columns, column) {
+			columns = append(columns, column)
+		}
+		found := false
+		for k := range perIndex {
+			if perIndex[k].name == arm.nameKey {
+				perIndex[k].entries = satEstimateAdd(perIndex[k].entries, e.entries)
+				found = true
+				break
 			}
-			totalEntries = 0
-			for _, c := range idx.columnOrdinals() {
-				if total, ok := db.statisticsGinTotalEntries(rel, c); ok {
-					totalEntries = satEstimateAdd(totalEntries, total)
+		}
+		if found {
+			continue
+		}
+		// A multi-column index's entries span every key column (gin.md §4.4): its total is the sum
+		// of each column's term occurrences (a column without term facts contributes none).
+		total := e.totalEntries
+		if arm.tagged {
+			for _, idx := range rel.table.Indexes {
+				if idx.Name != arm.nameKey {
+					continue
+				}
+				total = 0
+				for _, c := range idx.columnOrdinals() {
+					if t, ok := db.statisticsGinTotalEntries(rel, c); ok {
+						total = satEstimateAdd(total, t)
+					}
+				}
+				break
+			}
+		}
+		perIndex = append(perIndex, indexEntries{name: arm.nameKey, entries: e.entries, total: total})
+	}
+	if len(gb.orArms) > 0 {
+		// The union holds at most every non-NULL row of the arms' columns, and the table's rows.
+		var limit int64
+		for _, column := range columns {
+			current := db.currentColumnStatistics(rel, column)
+			if current == nil {
+				return ginCandidateTermOverride{}, false
+			}
+			limit = satEstimateAdd(limit, current.nonnullRows)
+		}
+		if len(columns) > 1 {
+			var tableRows int64
+			if store := db.lkpStoreScoped(rel.db, rel.table.Name); store != nil {
+				if n, known := store.Count(); known {
+					tableRows = n
 				}
 			}
-			break
+			limit = min64(limit, tableRows)
 		}
+		rows = min64(rows, limit)
 	}
-	nodes, height := int64(index.NodeCount()), int64(index.Height())
-	pages := clampEstimatedPages(statisticsScale(nodes, estimate.entries, max64(1, totalEntries)), nodes, height)
-	return ginCandidateTermOverride{rows: estimate.rows, entries: estimate.entries, pages: pages}, true
+	var entries, pages int64
+	for _, ie := range perIndex {
+		entries = satEstimateAdd(entries, ie.entries)
+		index := db.lkpIndexStoreScoped(rel.db, ie.name)
+		if index == nil {
+			return ginCandidateTermOverride{}, false
+		}
+		nodes, height := int64(index.NodeCount()), int64(index.Height())
+		pages = satEstimateAdd(pages, clampEstimatedPages(statisticsScale(nodes, ie.entries, max64(1, ie.total)), nodes, height))
+	}
+	return ginCandidateTermOverride{rows: rows, entries: entries, pages: pages}, true
+}
+
+// ginStructuralPages is a GIN bound's structural index pages (gin.md §6.3, estimator.md §8.1): for
+// each distinct index it reads, in first-arm order, selectivity applied to that index's node count
+// and clamped to [height, node_count], summed with saturation. A missing index store falls back to
+// the table's dimensions.
+func (db *engine) ginStructuralPages(gb *ginBoundPlan, selectivity selectivityExpr, rel scopeRel, tableNodes, tableHeight int64) int64 {
+	var pages int64
+	for _, name := range gb.indexNames() {
+		nodes, height := tableNodes, tableHeight
+		if index := db.lkpIndexStoreScoped(rel.db, name); index != nil {
+			nodes, height = int64(index.NodeCount()), int64(index.Height())
+		}
+		pages = satEstimateAdd(pages, clampEstimatedPages(estimateSelectivity(selectivity, nodes), nodes, height))
+	}
+	return pages
 }
 
 // --- P5 whole-plan propagation ---------------------------------------------------------------

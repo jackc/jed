@@ -387,6 +387,7 @@ var supportedCapabilities = []string{
 	// 128 bytes), accelerating @> / <@ / ? / ?| / ?& (gin.md §2.1/§4.1).
 	"query.gin_jsonb_ops",
 	"query.gin_disjunction",
+	"query.gin_bitmap_or",
 	"query.gin_jsonb_jsonpath",
 	"query.is_null",
 	"query.order_by",
