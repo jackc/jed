@@ -776,7 +776,10 @@ A **provably-empty** bound charges nothing — a NULL `Q` (or array-`=` against 
 element, a NULL `<@` query, or a NULL `= ANY` scalar. Two **full-scan fallbacks** charge the full
 scan (rows the index cannot enumerate, having no entry): `@> '{}'` (every non-NULL array contains the
 empty array), and array `=` whose non-empty `Q` has no non-NULL element (`col = ARRAY[NULL,…]`);
-`col = '{}'` reads the empty item's posting list alone. Deterministic and
+`col = '{}'` reads the empty item's posting list alone. An `IN` list or `OR` of GIN arms (gin.md
+§6.3) charges each arm's gather as above, in source order, then one candidate fetch per storage key
+of the union; a multi-arm bound whose arms use different GIN indexes or key columns
+(`query.gin_bitmap_or`) charges each arm against its own index. Deterministic and
 byte-identical across cores: the term extraction, the term encoding, the entry-tree shape, and the
 overlap rule are all §8 contracts (gin.md §8). With a non-blocking `LIMIT`, term scans and posting
 combine remain complete and charge every `page_read`/`gin_entry`; only candidate table point-lookups,

@@ -733,9 +733,35 @@ estimate (statistics.md §6.1) and the bound's rows, `gin_entry`, and pages use 
 at the column's non-NULL rows); one arm without a term estimate keeps the structural default for the
 whole bound.
 
+**Across indexes and columns** (capability `query.gin_bitmap_or`). An `OR` whose arms no single
+(index, column) serves — `a @> Q1 OR b && Q2` over two GIN-indexed columns, or `a @> Q1 OR b @> Q2`
+over two key columns of one multi-column GIN index — is PostgreSQL's general `BitmapOr`, one Bitmap
+Index Scan per arm (oracle-checked with `EXPLAIN`). Each disjunct, flattened left to right, is
+**resolved** to the first (index, key column) that accepts it under the single-bound matcher: the
+relation's GIN indexes in name byte order, each one's key columns in key order. When **the relation
+has no other GIN candidate** (no single accelerable conjunct and no single-column disjunction on any
+GIN index), the first `OR` conjunct of the AND-chain whose every disjunct resolves is a **multi-arm
+GIN bound**. (Its arms then use at least two (index, column) pairs, or the per-index rule above would
+have found it.) Each arm gathers exactly as an arm of the single-column form, through its own index
+and under its own column tag — same order, same charges, same provably-empty and full-scan-fallback
+rules (one arm that cannot enumerate its rows makes the whole bound a full scan) — and the candidate
+set is the union of every arm's storage keys, point-looked-up once each in storage-key order, with
+the complete `WHERE` as the residual filter. Its candidate identity and `EXPLAIN` name are the
+distinct index names in first-arm order, joined by `, ` (`GIN bound: using t_a_gin, t_b_gin`).
+
+Its estimate follows the single-column form: the structural selectivity is the OR fold of the arms'
+access-method classes in source order, and the structural index pages are, for each distinct index
+in first-arm order, the selectivity applied to that index's `node_count` and clamped to
+`[height, node_count]` (estimator.md §8.1), summed with saturation. With term statistics on every
+arm's column, each arm takes its own column's term estimate; rows and `gin_entry` are summed (rows
+capped at the sum of the distinct arm columns' non-NULL rows, then at the table's rows), and each
+index's pages scale its own arms' summed entries over its own total term occurrences, summed across
+the indexes. An arm without a term estimate keeps the structural default for the whole bound.
+
 Narrowings: constant operands only — a sibling index-nested-loop (§6.1) still uses only a single
-conjunct; one index per bound (an `OR` whose arms use two different indexes, which PostgreSQL also
-serves with `BitmapOr`, is not combined).
+conjunct; every arm must be a GIN arm (an `OR` mixing a GIN arm with an ordered-index or GiST arm,
+which PostgreSQL also serves with `BitmapOr`, is not combined); and a multi-arm bound is inventoried
+only when the relation has no other GIN candidate, so it is never weighed against one.
 
 ### 6.1 Join sibling query operands
 
@@ -964,10 +990,10 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   `0A000`: each needs a term rule for a non-scalar value (a composite key exists,
   [encoding.md §2.15](encoding.md); `jsonb` has none).
 - **More operators** — (`<@`, `const = ANY(col)` membership, array `=`, and `IN` lists / `OR`s of
-  GIN arms have landed — §1/§2/§6/§6.3.) An `OR` whose arms use different indexes (PostgreSQL's
-  general `BitmapOr`) is not combined.
+  GIN arms have landed — §1/§2/§6/§6.3, including an `OR` whose arms use different GIN indexes or
+  columns.) An `OR` mixing GIN arms with ordered-index or GiST arms is not combined.
 - **Multi-column combined scans** — one gather over conjuncts on several columns of one multi-column
-  index (§4.4), and an `OR` across its columns. (Multi-column GIN itself has landed.)
+  index (§4.4). (Multi-column GIN itself, and an `OR` across its columns, have landed.)
 - General correlated / expression / same-or-later-relation query operands.
   (Bare earlier-sibling operands, GIN and ordered-index bounds for `UPDATE`/`DELETE` scans, and
   bounded LIMIT streaming have landed — §6/§6.1 and

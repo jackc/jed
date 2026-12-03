@@ -224,6 +224,9 @@
 #              empty item (gin.md §2/§4, format 64), before and after churning rows to/from `{}`;
 #              `COALESCE(tags, tags) <@ Q` / `NOT (tags <> '{}')` full scan. Both must return the
 #              by-construction rows.
+#   gin_bitmap_or — an OR whose arms two GIN indexes, or two key columns of one multi-column GIN
+#              index, serve is one multi-arm bound (gin.md §6.3); the same OR over COALESCE-wrapped
+#              columns full scans. Both must return the by-construction rows.
 #   gin_float — GIN over f64[]/f32[] (gin.md §3/§6): `k = ANY(col)` / `col @> Q` / `col = Q`, incl.
 #              the cross-width `f64 = ANY(f32[])` / `f32 = ANY(f64[])` memberships, gather through the
 #              canonicalizing float key (-0 = +0, NaN = NaN); the equivalent `NOT (k <> ALL(col))` /
@@ -598,6 +601,11 @@ GIN_CONTAINED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_
                        query.gin_contained query.gin_mutation dml.insert dml.insert_multi_row dml.update
                        dml.delete query.select query.order_by query.logical_connectives types.i32
                        types.array func.array_containment].freeze
+GIN_BITMAP_OR_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index ddl.gin_multi_column query.gin_scan
+                       query.gin_any_eq query.gin_array_eq query.gin_contained query.gin_disjunction
+                       query.gin_bitmap_or dml.insert dml.insert_multi_row query.select query.order_by
+                       query.logical_connectives types.i32 types.array func.array_containment
+                       func.array_quantified].freeze
 GIN_FLOAT_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                    query.gin_array_eq query.gin_float_elements dml.insert dml.insert_multi_row
                    query.select query.order_by query.logical_connectives types.i32 types.f64
@@ -4171,6 +4179,70 @@ def gen_gin_contained(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GIN multi-arm OR (one bound across indexes/columns vs the wrapped full scan) ------
+# An `OR` whose arms different GIN indexes — or different key columns of one multi-column GIN index —
+# serve is one multi-arm GIN bound when the relation has no other GIN candidate (spec/design/gin.md
+# §6.3, query.gin_bitmap_or): each arm gathers through its own index and column tag, the candidate set
+# is the union, and the whole WHERE is the residual. The SEMANTICALLY IDENTICAL predicates with every
+# column wrapped in `COALESCE(col, col)` match no GIN strategy and full scan. Arms mix `@>`, `&&`,
+# `<@`, `= ANY` and `=`, and sometimes an arm is provably empty (a NULL query) or cannot enumerate its
+# rows (`@> '{}'`, the full-scan fallback). Expected rows are known by construction, so this catches a
+# per-arm index/tag mix-up or a union bug ALL cores might share.
+def gen_gin_bitmap_or(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(30, random: rng).sort
+  arr = lambda do
+    case rng.rand(8)
+    when 0 then nil
+    when 1 then []
+    else Array.new(rng.rand(1..3)) { rng.rand(0..6) }
+    end
+  end
+  rows = ids.map { |id| [id, arr.call, arr.call] }
+  lit = ->(t) { t.nil? ? "NULL" : "'{#{t.join(',')}}'" }
+  typed = ->(t) { "#{lit.call(t)}::i32[]" }
+  # One arm: [sql over column c, sql over the wrapped column, Ruby predicate over the value].
+  arm = lambda do |c|
+    w = "COALESCE(#{c}, #{c})"
+    qq = Array.new(rng.rand(1..2)) { rng.rand(0..7) }
+    k = rng.rand(0..7)
+    case rng.rand(7)
+    when 0 then ["#{c} @> #{typed.call(qq)}", "#{w} @> #{typed.call(qq)}", ->(v) { !v.nil? && qq.all? { |e| v.include?(e) } }]
+    when 1 then ["#{c} && #{typed.call(qq)}", "#{w} && #{typed.call(qq)}", ->(v) { !v.nil? && qq.any? { |e| v.include?(e) } }]
+    when 2 then ["#{c} <@ #{typed.call(qq)}", "#{w} <@ #{typed.call(qq)}", ->(v) { !v.nil? && v.all? { |e| qq.include?(e) } }]
+    when 3 then ["#{k} = ANY(#{c})", "#{k} = ANY(#{w})", ->(v) { !v.nil? && v.include?(k) }]
+    when 4 then ["#{c} = #{typed.call(qq)}", "#{w} = #{typed.call(qq)}", ->(v) { v == qq }]
+    when 5 then ["#{c} @> NULL::i32[]", "#{w} @> NULL::i32[]", ->(_v) { false }]
+    else ["#{c} @> '{}'::i32[]", "#{w} @> '{}'::i32[]", ->(v) { !v.nil? }]
+    end
+  end
+
+  out = header(seed, GIN_BITMAP_OR_REQ, "GIN multi-arm OR (one bound across indexes/columns vs wrapped full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b i32[])")
+  stmt(out, "CREATE INDEX t_a_gin ON t USING gin (a)")
+  stmt(out, "CREATE INDEX t_b_gin ON t USING gin (b)")
+  stmt(out, "CREATE TABLE m (id i32 PRIMARY KEY, a i32[], b i32[])")
+  stmt(out, "CREATE INDEX m_ab_gin ON m USING gin (a, b)")
+  values = rows.map { |id, a, b| "(#{id}, #{lit.call(a)}, #{lit.call(b)})" }.join(", ")
+  stmt(out, "INSERT INTO t VALUES #{values}")
+  stmt(out, "INSERT INTO m VALUES #{values}")
+
+  4.times do
+    cols = Array.new(rng.rand(2..3)) { |i| i.zero? ? "a" : (i == 1 ? "b" : %w[a b].sample(random: rng)) }
+    arms = cols.map { |c| [c, *arm.call(c)] }
+    exp = rows.select { |_id, a, b| arms.any? { |c, _, _, pr| pr.call(c == "a" ? a : b) } }.map { |id, _, _| id.to_s }
+    bound = arms.map { |a| a[1] }.join(" OR ")
+    wrapped = arms.map { |a| a[2] }.join(" OR ")
+    %w[t m].each do |tbl|
+      out << "# #{tbl}: #{bound} — one multi-arm GIN bound"
+      q(out, "I", "SELECT id FROM #{tbl} WHERE #{bound} ORDER BY id", exp)
+      out << "# full scan (every column wrapped) — MUST match"
+      q(out, "I", "SELECT id FROM #{tbl} WHERE #{wrapped} ORDER BY id", exp)
+    end
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN over float element arrays (bounded vs full-scan spellings) --------------------
 # A GIN term over `f64[]`/`f32[]` is the canonicalizing `float-order-preserving` key (encoding.md
 # §2.8), so `-0`/`+0` share a term and every NaN is one term — term equality must be exactly SQL
@@ -6421,6 +6493,7 @@ SCENARIOS = {
   "gin_any" => method(:gen_gin_any),
   "gin_eq" => method(:gen_gin_eq),
   "gin_contained" => method(:gen_gin_contained),
+  "gin_bitmap_or" => method(:gen_gin_bitmap_or),
   "gin_or" => method(:gen_gin_or),
   "gin_multi" => method(:gen_gin_multi),
   "gin_float" => method(:gen_gin_float),
