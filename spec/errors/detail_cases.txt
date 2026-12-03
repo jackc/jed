@@ -1143,6 +1143,59 @@ run: DROP SEQUENCE "S s"
 code: 2BP01
 detail: default value for column a of table t depends on sequence "S s"
 
+case: drop table with a view on its serial sequence
+setup: CREATE TABLE t (a serial, b int)
+setup: CREATE VIEW v AS SELECT nextval('t_a_seq') AS n
+run: DROP TABLE t
+code: 2BP01
+detail: view v depends on sequence t_a_seq
+
+case: drop table with a view on its identity sequence
+setup: CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY, b int)
+setup: CREATE VIEW v AS SELECT nextval('t_a_seq') AS n
+run: DROP TABLE t
+code: 2BP01
+detail: view v depends on sequence t_a_seq
+
+case: drop composite type with a domain column
+setup: CREATE TYPE ty AS (x int)
+setup: CREATE DOMAIN d AS ty
+setup: CREATE TABLE t (a d)
+run: DROP TYPE ty
+code: 2BP01
+detail: type d depends on type ty
+detail+: column a of table t depends on type d
+
+case: drop composite type a materialized view reads
+setup: CREATE TYPE ty AS (x int)
+setup: CREATE TABLE t (a ty)
+setup: CREATE MATERIALIZED VIEW m AS SELECT a FROM t
+run: DROP TYPE ty
+code: 2BP01
+detail: column a of table t depends on type ty
+detail+: materialized view m depends on column a of table t
+
+case: drop primary key column with a view
+setup: CREATE TABLE t (a int PRIMARY KEY, b int)
+setup: CREATE VIEW v AS SELECT a FROM t
+run: ALTER TABLE t DROP COLUMN a
+code: 2BP01
+detail: view v depends on column a of table t
+
+# Several targets are reported in reverse statement order, as PostgreSQL reports its deletion list.
+case: drop several tables with views
+setup: CREATE TABLE a (x int)
+setup: CREATE TABLE b (y int)
+setup: CREATE TABLE c (z int)
+setup: CREATE VIEW vc AS SELECT z FROM c
+setup: CREATE VIEW va AS SELECT x FROM a
+setup: CREATE VIEW vb AS SELECT y FROM b
+run: DROP TABLE b, c, a
+code: 2BP01
+detail: view va depends on table a
+detail+: view vc depends on table c
+detail+: view vb depends on table b
+
 case: drop table with more than 100 dependents
 setup: CREATE TABLE t (a int)
 setup: CREATE VIEW v000 AS SELECT a FROM t

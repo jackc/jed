@@ -576,10 +576,12 @@ identifier rule (grammar.md §3, `quote_identifier`); column and constraint name
 | type, domain | table columns of the type (or an array of it; a column declared with a domain is a column of that domain only, not of its base type); composite fields of it; domains over it (`type {d}`); stored expressions naming it — a column default, a generated column (`column {c} of table {t}`), a CHECK, an expression index's key or predicate (`index {i}`), a domain default (`type {d}`) or CHECK (`constraint {name}`); views reading it |
 | sequence | column defaults naming it (also a serial column's owned sequence); views reading it |
 
-A materialized view's column is described `column {c} of materialized view {m}`. The Detail of an
+A view's or materialized view's own columns are never listed as columns of a type: a view reaches the
+list through the table column it reads, or as a view naming the type. The Detail of an
 `ALTER TABLE` drop is built from the catalog as it was before the statement. A statement that drops
 several objects (`DROP TABLE a, b`) marks every target visited, so no target is listed as another's
-dependent, and walks the targets in statement order. `ALTER TABLE … DROP COLUMN` of a primary-key
+dependent, and walks the targets in reverse statement order (PostgreSQL reports its deletion list
+backwards). `ALTER TABLE … DROP COLUMN` of a primary-key
 column that has dependents is `2BP01` with this Detail before jed's own `0A000` for a primary-key
 column, PostgreSQL's order. `DROP CONSTRAINT {t}_pkey` stays `42704`, since jed has no
 primary-key constraint object ([alter.md](alter.md) §2.3); `DROP PRIMARY KEY` carries the Detail
@@ -587,8 +589,10 @@ PostgreSQL gives for that drop.
 
 A listed column's own dependents follow it: a view over a generated column that depends on the dropped
 column (`view v depends on column c of table t`), or a view over a column of the dropped type. A
-listed view's dependents are the views and materialized views reading it. Foreign keys, constraints,
-defaults, indexes, and domains list no further dependents.
+listed view's dependents are the views and materialized views reading it. A listed domain's
+dependents are those of a dropped domain, so `DROP TYPE ty` with `CREATE DOMAIN d AS ty` and a column
+of `d` lists `type d depends on type ty`, then `column a of table t depends on type d`. Foreign keys,
+constraints, defaults, and indexes list no further dependents.
 
 PostgreSQL's automatic dependents are never listed: an index or CHECK on a dropped column, a serial
 column's owned sequence when its table drops, and — when a `DROP TYPE` / `DROP DOMAIN` lists a column
