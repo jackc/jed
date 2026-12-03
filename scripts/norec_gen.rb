@@ -127,7 +127,7 @@
 #              later probes at LIMIT; wrapping the inner key and ORDER BY outer key in `+ 0` defeats
 #              both rules. The bounded and blocking spellings must return the same total-order window.
 #   gin_inl  — a GIN @> query operand from an earlier sibling bounds the inner once per outer row;
-#              the equivalent sibling <@ indexed-column spelling defeats the bound.
+#              the equivalent sibling <@ spelling over the wrapped COALESCE(col, col) defeats the bound.
 #   gist_inl — GiST range @> and fixed-width scalar = sibling operands bound the inner; equivalent
 #              <@ and paired-inequality spellings defeat the bounds.
 #   exclude_btree — an EXCLUDE USING btree constraint's ordered backing index (and a partial one's,
@@ -206,28 +206,32 @@
 #              optimized-vs-unoptimized pair — it is an independent oracle for the 3-valued NULL
 #              logic itself (comparison-with-NULL, Kleene AND/OR/NOT, IS NULL — the §8 hotspot).
 #   gin      — `tags @> Q` over a GIN-indexed array column gathers candidates via the index
-#              (spec/design/gin.md §6); the equivalent `Q <@ tags` is NOT GIN-accelerated (full
+#              (spec/design/gin.md §6); the equivalent `Q <@ COALESCE(tags, tags)` is NOT GIN-accelerated (full
 #              scan). Both must return identical rows (term gather/intersection oracle).
 #   gin_any  — `c = ANY(tags)` over a GIN-indexed array column gathers c's single posting list
-#              (gin.md §6); the equivalent `'{c}' <@ tags` is NOT GIN-accelerated (full scan). Both
+#              (gin.md §6); the equivalent `'{c}' <@ COALESCE(tags, tags)` is NOT GIN-accelerated (full scan). Both
 #              must return identical rows (single-term gather oracle).
 #   gin_or   — `tags IN (Q1, Q2)` / an OR of GIN arms on one column gathers the union of the arms
-#              (gin.md §6.3); the same predicates with one arm spelled `NOT (tags <> Q)` / `Q <@ tags`
+#              (gin.md §6.3); the same predicates with one arm spelled `NOT (tags <> Q)` / `Q <@ COALESCE(tags, tags)`
 #              hold an arm no GIN strategy matches, so they full scan. Both must return the
 #              by-construction rows.
 #   gin_multi — a multi-column GIN over (a, b) serves `b @> Q` / `k = ANY(b)` / `a && Q` through
-#              each column's tagged terms (gin.md §4.4); `Q <@ b` / `COALESCE(a, a) && Q` full scan.
+#              each column's tagged terms (gin.md §4.4); `Q <@ COALESCE(b, b)` / `COALESCE(a, a) && Q` full scan.
 #   gin_eq   — `tags = Q` over a GIN-indexed array column gathers candidates via the @>-superset
 #              bound + residual = (gin.md §6); the equivalent `NOT (tags <> Q)` is NOT GIN-accelerated
 #              (full scan). Both must return identical rows (exact-equality gather oracle).
+#   gin_contained — `tags <@ Q` / `Q @> tags` / `tags = '{}'` gather element postings plus the
+#              empty item (gin.md §2/§4, format 64), before and after churning rows to/from `{}`;
+#              `COALESCE(tags, tags) <@ Q` / `NOT (tags <> '{}')` full scan. Both must return the
+#              by-construction rows.
 #   gin_float — GIN over f64[]/f32[] (gin.md §3/§6): `k = ANY(col)` / `col @> Q` / `col = Q`, incl.
 #              the cross-width `f64 = ANY(f32[])` / `f32 = ANY(f64[])` memberships, gather through the
 #              canonicalizing float key (-0 = +0, NaN = NaN); the equivalent `NOT (k <> ALL(col))` /
-#              `Q <@ col` / `NOT (col <> Q)` are NOT GIN-accelerated (full scan). Both must return the
+#              `Q <@ COALESCE(col, col)` / `NOT (col <> Q)` are NOT GIN-accelerated (full scan). Both must return the
 #              by-construction rows under PostgreSQL's total float equality.
 #   gin_interval — GIN over interval[] (gin.md §3/§6): `k = ANY(col)` / `col @> Q` / `col = Q`
 #              gather through the 16-byte span key, so span-equal spellings (`1 mon` / `30 days` /
-#              `720:00:00`) are one term; the equivalent `NOT (k <> ALL(col))` / `Q <@ col` /
+#              `720:00:00`) are one term; the equivalent `NOT (k <> ALL(col))` / `Q <@ COALESCE(col, col)` /
 #              `NOT (col <> Q)` are NOT GIN-accelerated (full scan). Both must return the
 #              by-construction rows under PG's span equality (interval_cmp_value).
 #   gin_jsonb — GIN over a jsonb column (jsonb_ops, gin.md §2.1): `doc @> Q`, `doc ? k`, `doc ?| K`,
@@ -239,18 +243,18 @@
 #              `doc::text::jsonb` full scan. Both must return the by-construction rows.
 #   gin_skip — the GIN ALL-mode skip-scan (gin.md §6.2) over a multi-leaf entry tree: `tags @> Q`
 #              mixing a term in every row, frequent, rare, and absent terms reads only the shortest
-#              posting list whole and probes the rest leaf by leaf; the equivalent `Q <@ tags` is NOT
+#              posting list whole and probes the rest leaf by leaf; the equivalent `Q <@ COALESCE(tags, tags)` is NOT
 #              GIN-accelerated (full scan). Both must return the by-construction count and id sum.
 #   gin_runs — GIN posting runs under churn (gin.md §4.5): a scattered load then DELETE/UPDATE/INSERT
 #              batches; `@>` / `&&` / `= ANY` through the maintained runs vs `<@` full scans, against
 #              by-construction counts and sums.
 #   gin_text — GIN over text[] (gin.md §4.2): `tags @> Q` / `k = ANY(tags)` gather through each element's
 #              C text key cut at 128 bytes (long elements sharing a prefix share a term); the
-#              equivalent `Q <@ tags` / `ARRAY[k] <@ tags` are NOT GIN-accelerated (full scan). Both
+#              equivalent `Q <@ COALESCE(tags, tags)` / `ARRAY[k] <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Both
 #              must return the by-construction rows of byte-exact text equality.
 #   gin_dec  — GIN over decimal[] (gin.md §4.3): `d @> Q` / `c = ANY(d)` gather through each element's
 #              value-based key cut at 128 bytes (1.5 and 1.50 one term; an integer `c` converted to
-#              decimal); the equivalent `Q <@ d` / `ARRAY[c] <@ d` are NOT GIN-accelerated (full scan).
+#              decimal); the equivalent `Q <@ COALESCE(d, d)` / `ARRAY[c] <@ COALESCE(d, d)` are NOT GIN-accelerated (full scan).
 #              Both must return the by-construction rows of numeric equality.
 #   gin_bytea — GIN over bytea[] (gin.md §4.3): the same pair over each element's bytea key cut at 128
 #              bytes (embedded 0x00 bytes, the empty value, long values sharing a prefix). Both must
@@ -278,8 +282,8 @@
 #              index, the ordered index on n, and a full scan, plus the `<@` full-scan spellings. All
 #              must return the by-construction rows.
 #   gin_mut  — a GIN-bounded UPDATE/DELETE: `UPDATE … WHERE tags @> Q` / `DELETE … WHERE c = ANY(tags)`
-#              bound their scan through the index (gin.md §6); the SAME predicates spelled `Q <@ tags`
-#              / `'{c}' <@ tags` are NOT GIN-accelerated (full scan). Applied to two identically-seeded
+#              bound their scan through the index (gin.md §6); the SAME predicates spelled `Q <@ COALESCE(tags, tags)`
+#              / `'{c}' <@ COALESCE(tags, tags)` are NOT GIN-accelerated (full scan). Applied to two identically-seeded
 #              tables (one bounded, one not), both reach the SAME by-construction end state (the bound
 #              is transparent under mutation).
 #   window_share — the shared window partition/sort pass (window.md §5.2): functions over one named
@@ -590,6 +594,10 @@ GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan 
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
+GIN_CONTAINED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_array_eq
+                       query.gin_contained query.gin_mutation dml.insert dml.insert_multi_row dml.update
+                       dml.delete query.select query.order_by query.logical_connectives types.i32
+                       types.array func.array_containment].freeze
 GIN_FLOAT_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                    query.gin_array_eq query.gin_float_elements dml.insert dml.insert_multi_row
                    query.select query.order_by query.logical_connectives types.i32 types.f64
@@ -1319,7 +1327,7 @@ def gen_cost_plan_p6b(seed)
   out << "# mixed B-tree range and GIN bound versus a full-scan spelling"
   q(out, "I", "SELECT id FROM t WHERE a > #{cut} AND tags @> #{arr.call([term])} ORDER BY id",
     flat.call(expected))
-  q(out, "I", "SELECT id FROM t WHERE a + 0 > #{cut} AND #{arr.call([term])} <@ tags ORDER BY id",
+  q(out, "I", "SELECT id FROM t WHERE a + 0 > #{cut} AND #{arr.call([term])} <@ COALESCE(tags, tags) ORDER BY id",
     flat.call(expected))
 
   # GiST and GIN have equal intrinsic access weights; the complete residual estimate and canonical
@@ -1333,7 +1341,7 @@ def gen_cost_plan_p6b(seed)
     "SELECT id FROM t WHERE tags @> #{arr.call([term])} AND span @> #{range.call(qpoint, qpoint + 1)} ORDER BY id",
     flat.call(expected))
   q(out, "I",
-    "SELECT id FROM t WHERE #{arr.call([term])} <@ tags AND #{range.call(qpoint, qpoint + 1)} <@ span ORDER BY id",
+    "SELECT id FROM t WHERE #{arr.call([term])} <@ COALESCE(tags, tags) AND #{range.call(qpoint, qpoint + 1)} <@ span ORDER BY id",
     flat.call(expected))
 
   low, high = ids.values_at(2, 9)
@@ -1542,7 +1550,7 @@ def gen_cost_plan_dml(seed)
   cut = rows.map { |r| r[1] }.sort[8]
   term = rows.flat_map { |r| r[3] }.sample(random: rng)
   stmt(out, "UPDATE opt SET id = id + 1000 WHERE a > #{cut} AND tags @> #{arr.call([term])}")
-  stmt(out, "UPDATE ref SET id = id + 1000 WHERE a + 0 > #{cut} AND #{arr.call([term])} <@ tags")
+  stmt(out, "UPDATE ref SET id = id + 1000 WHERE a + 0 > #{cut} AND #{arr.call([term])} <@ COALESCE(tags, tags)")
   rows = rows.map { |r| r[1] > cut && r[3].include?(term) ? [r[0] + 1000, *r[1..]] : r }
   check.call(out, "B-tree range versus GIN rekeying UPDATE", rows)
 
@@ -1550,7 +1558,7 @@ def gen_cost_plan_dml(seed)
   term = rows.flat_map { |r| r[3] }.sample(random: rng)
   point = rng.rand(1..8)
   stmt(out, "DELETE FROM opt WHERE tags @> #{arr.call([term])} AND span @> #{range.call(point, point + 1)}")
-  stmt(out, "DELETE FROM ref WHERE #{arr.call([term])} <@ tags AND #{range.call(point, point + 1)} <@ span")
+  stmt(out, "DELETE FROM ref WHERE #{arr.call([term])} <@ COALESCE(tags, tags) AND #{range.call(point, point + 1)} <@ span")
   rows = rows.reject { |r| r[3].include?(term) && r[4][0] <= point && point + 1 <= r[4][1] }
   check.call(out, "GIN versus GiST DELETE", rows)
 
@@ -2351,7 +2359,7 @@ def gen_bounded_limit(seed)
   expected = admitted[off, k] || []
   out << "# GIN gather with a bounded PK-ordered result window"
   q(out, "II", "SELECT id, x FROM t WHERE tags @> ARRAY[#{term}]::i32[] ORDER BY id LIMIT #{k} OFFSET #{off}", flat.call(expected))
-  q(out, "II", "SELECT id, x FROM t WHERE ARRAY[#{term}]::i32[] <@ tags ORDER BY id LIMIT #{k} OFFSET #{off}", flat.call(expected))
+  q(out, "II", "SELECT id, x FROM t WHERE ARRAY[#{term}]::i32[] <@ COALESCE(tags, tags) ORDER BY id LIMIT #{k} OFFSET #{off}", flat.call(expected))
 
   out.join("\n") + "\n"
 end
@@ -2594,7 +2602,7 @@ def gen_gin_inl(seed)
 
   out << "# GIN sibling @> bound versus the equivalent non-accelerated <@ spelling"
   q(out, "II", "SELECT p.id, d.id FROM p JOIN d ON d.tags @> p.q ORDER BY p.id, d.id", flat.call(joined))
-  q(out, "II", "SELECT p.id, d.id FROM p JOIN d ON p.q <@ d.tags ORDER BY p.id, d.id", flat.call(joined))
+  q(out, "II", "SELECT p.id, d.id FROM p JOIN d ON p.q <@ COALESCE(d.tags, d.tags) ORDER BY p.id, d.id", flat.call(joined))
   out.join("\n") + "\n"
 end
 
@@ -2957,8 +2965,8 @@ end
 
 # --- scenario: GIN-bounded scan (@> via the GIN index vs <@ full scan) ------------------------
 # `col @> Q` over a GIN-indexed array column gathers candidates from the index (spec/design/gin.md
-# §6); the SEMANTICALLY IDENTICAL `Q <@ col` (contained-by) is NOT GIN-accelerated (§10) and full
-# scans. So the metamorphic pair is `tags @> Q` vs `Q <@ tags` — the same predicate, the bound
+# §6); the SEMANTICALLY IDENTICAL `Q <@ COALESCE(col, col)` (contained-by) matches no GIN strategy — the
+# wrapped column is not the indexed column — and full scans. So the metamorphic pair is `tags @> Q` vs `Q <@ COALESCE(tags, tags)` — the same predicate, the bound
 # taken on one side and not the other; both must return identical rows. Expected rows are known by
 # construction (a row matches iff its tags contain every distinct element of Q), so no oracle is
 # consulted — this catches a GIN gather/combine bug ALL cores might share, which differential
@@ -3001,8 +3009,8 @@ def gen_gin(seed)
     out << "# #{title}"
     out << "# GIN bound (col @> const -> term gather + intersection)"
     q(out, "I", "SELECT id FROM t WHERE tags @> #{arr.call(ks)} ORDER BY id", exp)
-    out << "# full scan (Q <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "I", "SELECT id FROM t WHERE #{arr.call(ks)} <@ tags ORDER BY id", exp)
+    out << "# full scan (Q <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{arr.call(ks)} <@ COALESCE(tags, tags) ORDER BY id", exp)
   end
 
   gpair.call("@> {#{present}} (present)", [present], matches.call([present]))
@@ -3015,7 +3023,7 @@ end
 # --- scenario: GIN over text[] (@> / = ANY via the GIN index vs <@ full scan) --------------------
 # A text element's GIN term is its C key over the first 128 bytes (spec/design/gin.md §4.2), so the
 # vocabulary mixes short words, the empty string, a multibyte word, case variants, and long strings
-# that share their first 128 bytes (one term, separated by the recheck). `Q <@ tags` is the same
+# that share their first 128 bytes (one term, separated by the recheck). `Q <@ COALESCE(tags, tags)` is the same
 # predicate and full scans. Expected rows: byte-exact containment, known by construction.
 GIN_TEXT_WORDS = ["red", "Red", "blue", "", "café", "a b", "x" * 128 + "1", "x" * 128 + "2",
                   "x" * 127 + "z", "é" * 65, "é" * 64 + "ex"].freeze
@@ -3043,14 +3051,14 @@ def gen_gin_text(seed)
   words.each do |w|
     out << "# = ANY #{w[0, 20].inspect}"
     q(out, "I", "SELECT id FROM t WHERE #{sql_str.call(w)} = ANY(tags) ORDER BY id", contains.call([w]))
-    out << "# full scan (ARRAY[k] <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ tags ORDER BY id", contains.call([w]))
+    out << "# full scan (ARRAY[k] <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ COALESCE(tags, tags) ORDER BY id", contains.call([w]))
   end
   pair = [present.sample(random: rng) || "red", present.sample(random: rng) || "blue"]
   out << "# @> #{pair.map { |w| w[0, 12] }.inspect}"
   q(out, "I", "SELECT id FROM t WHERE tags @> #{arr.call(pair)} ORDER BY id", contains.call(pair))
   out << "# full scan — MUST match"
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ tags ORDER BY id", contains.call(pair))
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ COALESCE(tags, tags) ORDER BY id", contains.call(pair))
   out.join("\n") + "\n"
 end
 
@@ -3085,19 +3093,19 @@ def gen_gin_decimal(seed)
   words.each do |w|
     out << "# = ANY #{w[0, 20]}"
     q(out, "I", "SELECT id FROM t WHERE #{w} = ANY(d) ORDER BY id", contains.call([w]))
-    out << "# full scan (ARRAY[c] <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ d ORDER BY id", contains.call([w]))
+    out << "# full scan (ARRAY[c] <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ COALESCE(d, d) ORDER BY id", contains.call([w]))
   end
   # an integer against decimal elements compares by value
   n = [2, -7, 0, 100, 3].sample(random: rng)
   out << "# integer = ANY #{n}"
   q(out, "I", "SELECT id FROM t WHERE #{n} = ANY(d) ORDER BY id", contains.call([n.to_s]))
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call([n.to_s])} <@ d ORDER BY id", contains.call([n.to_s]))
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call([n.to_s])} <@ COALESCE(d, d) ORDER BY id", contains.call([n.to_s]))
   pair = [present.sample(random: rng) || "1.5", present.sample(random: rng) || "2"]
   out << "# @> #{pair.map { |w| w[0, 12] }.inspect}"
   q(out, "I", "SELECT id FROM t WHERE d @> #{arr.call(pair)} ORDER BY id", contains.call(pair))
   out << "# full scan — MUST match"
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ d ORDER BY id", contains.call(pair))
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ COALESCE(d, d) ORDER BY id", contains.call(pair))
   out.join("\n") + "\n"
 end
 
@@ -3131,14 +3139,14 @@ def gen_gin_bytea(seed)
   words.each do |w|
     out << "# = ANY #{w[0, 20].inspect}"
     q(out, "I", "SELECT id FROM t WHERE #{lit.call(w)} = ANY(b) ORDER BY id", contains.call([w]))
-    out << "# full scan (ARRAY[k] <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ b ORDER BY id", contains.call([w]))
+    out << "# full scan (ARRAY[k] <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{arr.call([w])} <@ COALESCE(b, b) ORDER BY id", contains.call([w]))
   end
   pair = [present.sample(random: rng) || "61", present.sample(random: rng) || "00"]
   out << "# @> #{pair.map { |w| w[0, 12] }.inspect}"
   q(out, "I", "SELECT id FROM t WHERE b @> #{arr.call(pair)} ORDER BY id", contains.call(pair))
   out << "# full scan — MUST match"
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ b ORDER BY id", contains.call(pair))
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ COALESCE(b, b) ORDER BY id", contains.call(pair))
   out.join("\n") + "\n"
 end
 
@@ -3438,7 +3446,7 @@ end
 # A skewed tag column: 0 in every row, `g % a` in a fraction, and a per-row unique tag `1000 + g`,
 # beside an ordered index on `n = g % m`. Before ANALYZE every GIN strategy takes the default
 # selectivity; after it, rare tags pick the GIN index, the every-row tag a full scan, and the
-# conjunctions trade the GIN bound against the ordered one. `Q <@ tags` is the same predicate and
+# conjunctions trade the GIN bound against the ordered one. `Q <@ COALESCE(tags, tags)` is the same predicate and
 # never GIN-accelerated. Expected rows: modular arithmetic, known by construction.
 def gen_gin_stats(seed)
   rng = Random.new(seed)
@@ -3457,13 +3465,13 @@ def gen_gin_stats(seed)
   k = rng.rand(0...m)
   ids = ->(pred) { (1..n).select { |g| pred.call(g) }.map(&:to_s) }
   queries = [
-    ["tags @> '{#{rare}}'::i32[] AND n = #{k}", "'{#{rare}}'::i32[] <@ tags AND n = #{k}",
+    ["tags @> '{#{rare}}'::i32[] AND n = #{k}", "'{#{rare}}'::i32[] <@ COALESCE(tags, tags) AND n = #{k}",
      ->(g) { tags.call(g).include?(rare) && g % m == k }],
-    ["tags @> '{0}'::i32[] AND n = #{k}", "'{0}'::i32[] <@ tags AND n = #{k}", ->(g) { g % m == k }],
-    ["tags @> '{0,#{common}}'::i32[]", "'{0,#{common}}'::i32[] <@ tags", ->(g) { tags.call(g).include?(common) }],
-    ["#{common} = ANY(tags) AND n = #{k}", "'{#{common}}'::i32[] <@ tags AND n = #{k}",
+    ["tags @> '{0}'::i32[] AND n = #{k}", "'{0}'::i32[] <@ COALESCE(tags, tags) AND n = #{k}", ->(g) { g % m == k }],
+    ["tags @> '{0,#{common}}'::i32[]", "'{0,#{common}}'::i32[] <@ COALESCE(tags, tags)", ->(g) { tags.call(g).include?(common) }],
+    ["#{common} = ANY(tags) AND n = #{k}", "'{#{common}}'::i32[] <@ COALESCE(tags, tags) AND n = #{k}",
      ->(g) { tags.call(g).include?(common) && g % m == k }],
-    ["tags && '{#{rare},#{common}}'::i32[]", "('{#{rare}}'::i32[] <@ tags OR '{#{common}}'::i32[] <@ tags)",
+    ["tags && '{#{rare},#{common}}'::i32[]", "('{#{rare}}'::i32[] <@ COALESCE(tags, tags) OR '{#{common}}'::i32[] <@ COALESCE(tags, tags))",
      ->(g) { tags.call(g).include?(rare) || tags.call(g).include?(common) }]
   ]
   [false, true].each do |analyzed|
@@ -3471,7 +3479,7 @@ def gen_gin_stats(seed)
     queries.each do |gin_pred, scan_pred, pred|
       out << "# #{analyzed ? 'after' : 'before'} ANALYZE: #{gin_pred}"
       q(out, "I", "SELECT id FROM t WHERE #{gin_pred} ORDER BY id", ids.call(pred))
-      out << "# full scan (<@ is not GIN-accelerated) — MUST match"
+      out << "# full scan (<@ over the wrapped column is not GIN-accelerated) — MUST match"
       q(out, "I", "SELECT id FROM t WHERE #{scan_pred} ORDER BY id", ids.call(pred))
     end
   end
@@ -3481,7 +3489,7 @@ end
 # --- scenario: GIN ALL-mode skip-scan (multi-leaf @> via the GIN index vs <@ full scan) ----------
 # Over a table large enough for a multi-leaf entry tree, an intersection reads only its shortest
 # posting list whole (terms ordered by skeleton span) and probes the others in leaf groups at the
-# surviving candidates (spec/design/gin.md §6.2). `Q <@ tags` is the same predicate and full scans.
+# surviving candidates (spec/design/gin.md §6.2). `Q <@ COALESCE(tags, tags)` is the same predicate and full scans.
 # Each row's tags are modular functions of its id with seeded moduli, so the terms range from one in
 # every row to rare, and the expected count and id sum are known by construction.
 def gen_gin_skip(seed)
@@ -3512,8 +3520,8 @@ def gen_gin_skip(seed)
     out << "# @> #{q.inspect}"
     out << "# GIN bound (skip-scan intersection)"
     q(out, "II", "SELECT count(*), sum(id) FROM t WHERE tags @> #{arr}", exp)
-    out << "# full scan (Q <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "II", "SELECT count(*), sum(id) FROM t WHERE #{arr} <@ tags", exp)
+    out << "# full scan (Q <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "II", "SELECT count(*), sum(id) FROM t WHERE #{arr} <@ COALESCE(tags, tags)", exp)
   end
   out.join("\n") + "\n"
 end
@@ -3564,12 +3572,12 @@ def gen_gin_runs(seed)
   t1 = rng.rand(0...m)
   t2 = rng.rand(10...(m + 13))
   t3 = rng.rand(20...(u + 20))
-  pair.call("@> {#{t1}}", "tags @> '{#{t1}}'::i32[]", "'{#{t1}}'::i32[] <@ tags", agg.call(->(t) { t.include?(t1) }))
-  pair.call("@> {#{t1},#{t2}}", "tags @> '{#{t1},#{t2}}'::i32[]", "'{#{t1},#{t2}}'::i32[] <@ tags",
+  pair.call("@> {#{t1}}", "tags @> '{#{t1}}'::i32[]", "'{#{t1}}'::i32[] <@ COALESCE(tags, tags)", agg.call(->(t) { t.include?(t1) }))
+  pair.call("@> {#{t1},#{t2}}", "tags @> '{#{t1},#{t2}}'::i32[]", "'{#{t1},#{t2}}'::i32[] <@ COALESCE(tags, tags)",
             agg.call(->(t) { t.include?(t1) && t.include?(t2) }))
-  pair.call("&& {#{t2},#{t3}}", "tags && '{#{t2},#{t3}}'::i32[]", "'{#{t2}}'::i32[] <@ tags OR '{#{t3}}'::i32[] <@ tags",
+  pair.call("&& {#{t2},#{t3}}", "tags && '{#{t2},#{t3}}'::i32[]", "'{#{t2}}'::i32[] <@ COALESCE(tags, tags) OR '{#{t3}}'::i32[] <@ COALESCE(tags, tags)",
             agg.call(->(t) { t.include?(t2) || t.include?(t3) }))
-  pair.call("#{t3} = ANY", "#{t3} = ANY(tags)", "'{#{t3}}'::i32[] <@ tags", agg.call(->(t) { t.include?(t3) }))
+  pair.call("#{t3} = ANY", "#{t3} = ANY(tags)", "'{#{t3}}'::i32[] <@ COALESCE(tags, tags)", agg.call(->(t) { t.include?(t3) }))
   out.join("\n") + "\n"
 end
 
@@ -3838,9 +3846,9 @@ end
 
 # --- scenario: GIN-bounded `= ANY` membership (k = ANY via the GIN index vs '{k}' <@ full scan) ---
 # `c = ANY(col)` over a GIN-indexed array column gathers the single term c's posting list
-# (spec/design/gin.md §6; query.gin_any_eq); the SEMANTICALLY IDENTICAL `'{c}' <@ col` (contained-by)
-# is NOT GIN-accelerated (§10) and full scans. So the metamorphic pair is `c = ANY(tags)` vs
-# `'{c}' <@ tags` — both mean "tags contains c", the bound taken on one side and not the other; both
+# (spec/design/gin.md §6; query.gin_any_eq); the SEMANTICALLY IDENTICAL `'{c}' <@ COALESCE(col, col)` (contained-by)
+# matches no GIN strategy (the column is wrapped) and full scans. So the metamorphic pair is `c = ANY(tags)` vs
+# `'{c}' <@ COALESCE(tags, tags)` — both mean "tags contains c", the bound taken on one side and not the other; both
 # must return identical rows. Expected rows are known by construction (a row matches iff its tags are
 # non-NULL and contain c), so no oracle is consulted — this catches a GIN single-term gather bug ALL
 # cores might share, which differential testing alone cannot.
@@ -3856,7 +3864,7 @@ def gen_gin_any(seed)
 
     [id, Array.new(rng.rand(0..3)) { rng.rand(0..4) }]
   end
-  # The by-construction oracle: tags is non-NULL and contains k. `k = ANY(tags)` and `'{k}' <@ tags`
+  # The by-construction oracle: tags is non-NULL and contains k. `k = ANY(tags)` and `'{k}' <@ COALESCE(tags, tags)`
   # are both exactly this (a NULL tags → excluded; an empty/missing tags → excluded).
   matches = ->(k) { rows.select { |_id, t| !t.nil? && t.include?(k) }.map { |id, _| id.to_s } }
 
@@ -3873,8 +3881,8 @@ def gen_gin_any(seed)
     out << "# #{title}"
     out << "# GIN bound (k = ANY(col) -> single-term posting gather)"
     q(out, "I", "SELECT id FROM t WHERE #{k} = ANY(tags) ORDER BY id", exp)
-    out << "# full scan ('{k}' <@ col is the same predicate, not GIN-accelerated) — MUST match"
-    q(out, "I", "SELECT id FROM t WHERE '{#{k}}'::i32[] <@ tags ORDER BY id", exp)
+    out << "# full scan ('{k}' <@ COALESCE(col, col) is the same predicate; the wrapped column defeats the GIN bound) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE '{#{k}}'::i32[] <@ COALESCE(tags, tags) ORDER BY id", exp)
   end
 
   gpair.call("#{present} = ANY (present)", present, matches.call(present))
@@ -3886,7 +3894,7 @@ end
 # --- scenario: GIN disjunctions (IN / OR of GIN arms via the GIN index vs arms it cannot serve) --
 # `col IN (Q1, Q2)` and an OR whose every arm is a GIN-accelerable conjunct on one GIN-indexed column
 # bound the scan by the union of the arms' gathers (spec/design/gin.md §6.3; query.gin_disjunction).
-# The SEMANTICALLY IDENTICAL spellings `NOT (tags <> Q1) OR NOT (tags <> Q2)` and `Q <@ tags OR …` hold
+# The SEMANTICALLY IDENTICAL spellings `NOT (tags <> Q1) OR NOT (tags <> Q2)` and `Q <@ COALESCE(tags, tags) OR …` hold
 # arms no GIN strategy matches, so the OR is not a GIN candidate and full scans. Both must return the
 # by-construction rows. No NULL elements are generated; an empty `{}` row and a NULL row are, so the
 # `= '{}'` arm (which makes the whole disjunction fall back to the full scan) is exercised too.
@@ -3929,11 +3937,11 @@ def gen_gin_or(seed)
             ids_where.call(->(t) { t == q1 || t == q2 }))
   pair.call("@> #{a1.inspect} OR && #{a2.inspect} OR #{k1} = ANY",
             "tags @> #{arr.call(a1)} OR tags && #{arr.call(a2)} OR #{k1} = ANY(tags)",
-            "#{arr.call(a1)} <@ tags OR tags && #{arr.call(a2)} OR #{k1} = ANY(tags)",
+            "#{arr.call(a1)} <@ COALESCE(tags, tags) OR tags && #{arr.call(a2)} OR #{k1} = ANY(tags)",
             ids_where.call(->(t) { a1.all? { |e| t.include?(e) } || a2.any? { |e| t.include?(e) } || t.include?(k1) }))
   pair.call("#{k1} = ANY OR #{k2} = ANY",
             "#{k1} = ANY(tags) OR #{k2} = ANY(tags)",
-            "#{k1} = ANY(tags) OR #{arr.call([k2])} <@ tags",
+            "#{k1} = ANY(tags) OR #{arr.call([k2])} <@ COALESCE(tags, tags)",
             ids_where.call(->(t) { t.include?(k1) || t.include?(k2) }))
 
   out.join("\n") + "\n"
@@ -3941,8 +3949,8 @@ end
 
 # --- scenario: multi-column GIN (a query on any key column via the index vs a defeating spelling) --
 # A multi-column GIN index over (a, b) tags every entry with its key position (spec/design/gin.md
-# §4.4), so `b @> Q`, `k = ANY(b)`, and `a && Q` all gather through it; the equivalent `Q <@ b` /
-# `'{k}' <@ b` match no GIN strategy, and `&&` (symmetric) is defeated by wrapping the column in
+# §4.4), so `b @> Q`, `k = ANY(b)`, and `a && Q` all gather through it; the equivalent `Q <@ COALESCE(b, b)` /
+# `'{k}' <@ COALESCE(b, b)` match no GIN strategy, and `&&` (symmetric) is defeated by wrapping the column in
 # COALESCE, so those full scan. Both must return the by-construction rows. The two columns share
 # their element domain, so a tag mix-up would show.
 def gen_gin_multi(seed)
@@ -3968,14 +3976,14 @@ def gen_gin_multi(seed)
     out << "# full scan (a spelling no GIN strategy matches) — MUST match"
     q(out, "I", "SELECT id FROM t WHERE #{slow} ORDER BY id", exp)
   end
-  pair.call("b @> #{q2.inspect}", "b @> #{arr.call(q2)}", "#{arr.call(q2)} <@ b",
+  pair.call("b @> #{q2.inspect}", "b @> #{arr.call(q2)}", "#{arr.call(q2)} <@ COALESCE(b, b)",
             ids_where.call(->(r) { !r[2].nil? && q2.all? { |e| r[2].include?(e) } }))
-  pair.call("#{k} = ANY(b)", "#{k} = ANY(b)", "#{arr.call([k])} <@ b",
+  pair.call("#{k} = ANY(b)", "#{k} = ANY(b)", "#{arr.call([k])} <@ COALESCE(b, b)",
             ids_where.call(->(r) { !r[2].nil? && r[2].include?(k) }))
   pair.call("a && #{q2.inspect}", "a && #{arr.call(q2)}", "COALESCE(a, a) && #{arr.call(q2)}",
             ids_where.call(->(r) { !r[1].nil? && q2.any? { |e| r[1].include?(e) } }))
   pair.call("a @> #{q1.inspect} AND b && #{q2.inspect}", "a @> #{arr.call(q1)} AND b && #{arr.call(q2)}",
-            "#{arr.call(q1)} <@ a AND COALESCE(b, b) && #{arr.call(q2)}",
+            "#{arr.call(q1)} <@ COALESCE(a, a) AND COALESCE(b, b) && #{arr.call(q2)}",
             ids_where.call(->(r) { !r[1].nil? && !r[2].nil? && q1.all? { |e| r[1].include?(e) } && q2.any? { |e| r[2].include?(e) } }))
 
   out.join("\n") + "\n"
@@ -4081,7 +4089,84 @@ def gen_gin_eq(seed)
 
   gpair.call("= {#{present.join(',')}} (present)", present, matches.call(present))
   gpair.call("= {#{reordered.join(',')}} (miss)", reordered, matches.call(reordered))
-  gpair.call("= {} (empty -> full-scan fallback)", [], matches.call([]))
+  gpair.call("= {} (empty -> the empty item alone)", [], matches.call([]))
+
+  out.join("\n") + "\n"
+end
+
+# --- scenario: GIN-bounded contained-by (<@ via the GIN index vs wrapped <@ full scan) -----------
+# `col <@ Q` (and `Q @> col`) over a GIN-indexed array column gathers the union of Q's element
+# posting lists plus the EMPTY ITEM — the posting every row whose array has no element carries
+# (spec/design/gin.md §2/§4, format_version 64) — and the residual `<@` makes it exact
+# (query.gin_contained); `col = '{}'` gathers the empty item alone. The SEMANTICALLY IDENTICAL
+# `COALESCE(col, col) <@ Q` / `NOT (col <> '{}')` match no GIN strategy (the wrapped column is not
+# the indexed column; `<>` never gathers) and full scan. Rows hold NULL arrays, empty arrays and NULL
+# elements, and Q may carry a NULL element or be empty, so the empty-item and NULL-element rules are
+# all exercised. Expected rows are known by construction (a row matches iff its array is non-NULL
+# and every element is non-NULL and among Q's non-NULL elements), so this catches an empty-item
+# maintenance/gather bug ALL cores might share, which differential testing alone cannot. The checks
+# run again after rows move to and from `{}` and a `<@`-bounded DELETE, so the maintained empty-item
+# posting is checked too.
+def gen_gin_contained(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(24, random: rng).sort
+  # (id, tags): nil | [] | small arrays over 0..5, sometimes with a NULL element.
+  rows = ids.map do |id|
+    case rng.rand(10)
+    when 0 then [id, nil]
+    when 1, 2 then [id, []]
+    else
+      t = Array.new(rng.rand(1..3)) { rng.rand(0..5) }
+      t[rng.rand(t.size)] = nil if rng.rand(6).zero?
+      [id, t]
+    end
+  end
+  contained = ->(t, qq) { !t.nil? && t.all? { |e| !e.nil? && qq.compact.include?(e) } }
+  ids_of = ->(qq) { rows.select { |_id, t| contained.call(t, qq) }.map { |id, _| id.to_s } }
+  lit = ->(t) { t.nil? ? "NULL" : "'{#{t.map { |e| e.nil? ? 'NULL' : e }.join(',')}}'" }
+  arr = ->(qq) { "#{lit.call(qq)}::i32[]" }
+
+  out = header(seed, GIN_CONTAINED_REQ, "GIN-bounded contained-by (<@ via the GIN index vs wrapped <@ full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, tags i32[])")
+  stmt(out, "CREATE INDEX t_tags_gin ON t USING gin (tags)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, t| "(#{id}, #{lit.call(t)})" }.join(', ')}")
+
+  check = lambda do |phase|
+    qs = [Array.new(rng.rand(1..3)) { rng.rand(0..6) }, Array.new(rng.rand(2..4)) { rng.rand(0..5) }, [],
+          [rng.rand(0..5), nil]]
+    qs.each do |qq|
+      exp = ids_of.call(qq)
+      out << "# #{phase}: tags <@ #{lit.call(qq)} — GIN bound (element postings + empty item, residual <@)"
+      q(out, "I", "SELECT id FROM t WHERE tags <@ #{arr.call(qq)} ORDER BY id", exp)
+      out << "# the same with the @> operands swapped"
+      q(out, "I", "SELECT id FROM t WHERE #{arr.call(qq)} @> tags ORDER BY id", exp)
+      out << "# full scan (the wrapped column defeats the GIN bound) — MUST match"
+      q(out, "I", "SELECT id FROM t WHERE COALESCE(tags, tags) <@ #{arr.call(qq)} ORDER BY id", exp)
+    end
+    empty = rows.select { |_id, t| t == [] }.map { |id, _| id.to_s }
+    out << "# #{phase}: tags = '{}' — the empty item alone"
+    q(out, "I", "SELECT id FROM t WHERE tags = '{}'::i32[] ORDER BY id", empty)
+    out << "# full scan (NOT (col <> Q) is the same predicate, not GIN-accelerated) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE NOT (tags <> '{}'::i32[]) ORDER BY id", empty)
+  end
+  check.call("initial")
+
+  # Churn the empty item: move rows to and from {} and delete through the <@ bound.
+  to_empty = rows.reject { |_id, t| t == [] }.sample(3, random: rng)
+  from_empty = rows.select { |_id, t| t == [] }.sample(2, random: rng)
+  to_empty.each do |r|
+    stmt(out, "UPDATE t SET tags = '{}' WHERE id = #{r[0]}")
+    r[1] = []
+  end
+  from_empty.each do |r|
+    v = [rng.rand(0..5)]
+    stmt(out, "UPDATE t SET tags = #{lit.call(v)} WHERE id = #{r[0]}")
+    r[1] = v
+  end
+  dq = [rng.rand(0..5)]
+  stmt(out, "DELETE FROM t WHERE tags <@ #{arr.call(dq)}")
+  rows.reject! { |_id, t| contained.call(t, dq) }
+  check.call("after churn")
 
   out.join("\n") + "\n"
 end
@@ -4093,7 +4178,7 @@ end
 # (`f64 = ANY(f32[])` promotes the f32 elements) is converted to the element width before the gather
 # (gin.md §6). Each pair is a GIN-accelerated spelling vs a semantically identical one the GIN matcher
 # never takes: `k = ANY(col)` vs `NOT (k <> ALL(col))` (no NULL elements are generated, so both are
-# exactly "col holds an element equal to k"), `col @> Q` vs `Q <@ col`, and `col = Q` vs
+# exactly "col holds an element equal to k"), `col @> Q` vs `Q <@ COALESCE(col, col)`, and `col = Q` vs
 # `NOT (col <> Q)`. Expected rows come from a Ruby model of the float total-order equality (f32
 # values rounded through `pack('g')`), so this catches a canonicalization / width-conversion bug all
 # three cores might share, which differential testing alone cannot.
@@ -4169,7 +4254,7 @@ def gen_gin_float(seed)
   exp = contains.call(:f64, ks)
   out << "# v @> {#{pair.join(',')}} — GIN bound vs <@ full scan"
   q(out, "I", "SELECT id FROM t WHERE v @> #{arr.call(pair, 'f64')} ORDER BY id", exp)
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair, 'f64')} <@ v ORDER BY id", exp)
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair, 'f64')} <@ COALESCE(v, v) ORDER BY id", exp)
 
   exp = equal.call(:f32, eq_q.map { |s| f32.call(parse.call(s)) })
   out << "# w = {#{eq_q.join(',')}} — GIN bound + residual = vs NOT (<>) full scan"
@@ -4185,7 +4270,7 @@ end
 # spellings share one term, and term equality must be exactly SQL interval `=` (gin.md §3). Each
 # pair is a GIN-accelerated spelling vs a semantically identical one the GIN matcher never takes:
 # `k = ANY(col)` vs `NOT (k <> ALL(col))` (no NULL elements are generated, so both are exactly
-# "col holds an element equal to k"), `col @> Q` vs `Q <@ col`, and `col = Q` vs `NOT (col <> Q)`.
+# "col holds an element equal to k"), `col @> Q` vs `Q <@ COALESCE(col, col)`, and `col = Q` vs `NOT (col <> Q)`.
 # Query values are spelled independently of the stored values. Expected rows come from a Ruby
 # model of the span equality, so this catches a span/term bug all three cores might share, which
 # differential testing alone cannot.
@@ -4242,7 +4327,7 @@ def gen_gin_interval(seed)
   exp = contains.call(pair)
   out << "# v @> a two-span query — GIN bound vs <@ full scan"
   q(out, "I", "SELECT id FROM t WHERE v @> #{arr.call(pair)} ORDER BY id", exp)
-  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ v ORDER BY id", exp)
+  q(out, "I", "SELECT id FROM t WHERE #{arr.call(pair)} <@ COALESCE(v, v) ORDER BY id", exp)
 
   # An existing non-empty row, every element re-spelled (still equal under span =).
   eq_src = rows.filter_map { |_id, ss, _| ss }.reject(&:empty?).sample(random: rng) || [day]
@@ -4258,8 +4343,8 @@ end
 # A GIN-bounded UPDATE/DELETE bounds its TARGET-ROW scan through the index (spec/design/gin.md §6;
 # query.gin_mutation): `UPDATE … WHERE tags @> Q` takes the @> bound, `DELETE … WHERE c = ANY(tags)`
 # the single-term membership bound. The SEMANTICALLY IDENTICAL predicates spelled with `<@` —
-# `Q <@ tags` (= `tags @> Q`) and `'{c}' <@ tags` (= c ∈ tags) — are NOT GIN-accelerated (gin_match
-# never matches `<@`) and full-scan. So the metamorphic relation runs the SAME mutation sequence on
+# `Q <@ COALESCE(tags, tags)` (= `tags @> Q`) and `'{c}' <@ COALESCE(tags, tags)` (= c ∈ tags) — are NOT GIN-accelerated (the wrapped
+# column is not the indexed column) and full-scan. So the metamorphic relation runs the SAME mutation sequence on
 # two identically-seeded tables — t1 via the GIN-accelerable spellings (the new bound path), t2 via
 # the `<@` spellings (the old full-scan path) — and asserts BOTH reach the SAME end state, which is
 # the by-construction expected state (UPDATE m=1 on rows whose tags ⊇ Q, then DELETE rows containing
@@ -4307,9 +4392,9 @@ def gen_gin_mutation(seed)
   out << "# t1: GIN-bounded mutations — `tags @> Q` and `c = ANY(tags)` take the index bound"
   stmt(out, "UPDATE t1 SET m = 1 WHERE tags @> #{arr.call(qa)}")
   stmt(out, "DELETE FROM t1 WHERE #{c} = ANY(tags)")
-  out << "# t2: the SAME predicates spelled with <@ — NOT GIN-accelerated (full scan)"
-  stmt(out, "UPDATE t2 SET m = 1 WHERE #{arr.call(qa)} <@ tags")
-  stmt(out, "DELETE FROM t2 WHERE #{arr.call([c])} <@ tags")
+  out << "# t2: the SAME predicates spelled with <@ over the wrapped column — NOT GIN-accelerated (full scan)"
+  stmt(out, "UPDATE t2 SET m = 1 WHERE #{arr.call(qa)} <@ COALESCE(tags, tags)")
+  stmt(out, "DELETE FROM t2 WHERE #{arr.call([c])} <@ COALESCE(tags, tags)")
 
   out << "# both tables reach the SAME by-construction end state (the bound is transparent under mutation)"
   q(out, "II", "SELECT id, m FROM t1 ORDER BY id", expected)
@@ -6335,6 +6420,7 @@ SCENARIOS = {
   "gin" => method(:gen_gin),
   "gin_any" => method(:gen_gin_any),
   "gin_eq" => method(:gen_gin_eq),
+  "gin_contained" => method(:gen_gin_contained),
   "gin_or" => method(:gen_gin_or),
   "gin_multi" => method(:gen_gin_multi),
   "gin_float" => method(:gen_gin_float),

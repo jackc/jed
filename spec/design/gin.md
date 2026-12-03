@@ -4,14 +4,15 @@
 > *kind* beside the ordered B-tree ([indexes.md](indexes.md)) — that maps the **terms**
 > extracted from a value to the rows containing them, so a predicate over a multi-valued
 > column narrows its scan to matching rows instead of reading the whole table. Two operator
-> classes ship: **`array_ops`**, accelerating the array **containment `@>`**, **overlap `&&`**,
+> classes ship: **`array_ops`**, accelerating the array **containment `@>` / `<@`**, **overlap `&&`**,
 > membership, and equality operators ([array-functions.md §10](array-functions.md)) over an array
 > column of an admitted key-encodable element type (§1), and **`jsonb_ops`** (§2.1),
 > accelerating the `jsonb` containment `@>` and key-existence `?` / `?|` / `?&` operators
 > ([json-sql-functions.md §1](json-sql-functions.md)) over a `jsonb` column. This doc is the
 > contract all three cores implement in lockstep (CLAUDE.md §2); the grammar is in
 > [../grammar/grammar.ebnf](../grammar/grammar.ebnf) + [grammar.md §30](grammar.md), the
-> byte layout in [../fileformat/format.md](../fileformat/format.md) (`format_version` 13),
+> byte layout in [../fileformat/format.md](../fileformat/format.md) (`format_version` 13; the
+> `array_ops` category byte and empty item, 64),
 > the term encoding in [encoding.md](encoding.md), and the cost contract in
 > [cost.md §3](cost.md). PostgreSQL semantics are pinned against the live `postgres:18`
 > oracle (CLAUDE.md §1).
@@ -40,14 +41,15 @@ CREATE [UNIQUE] INDEX [name] ON table USING gin (col [, col …])
   accepts. Arrays of composite, `jsonb`, or other non-scalar elements are `0A000` this slice (§3,
   §10). A `json` column has no GIN operator class (`42704`, as in
   PostgreSQL).
-- **Accelerates `@>`, `&&`, `const = ANY(col)` membership, and array `=`.** A `WHERE`
-  conjunct `col @> const` (contains), `col && const` (overlaps), `const = ANY(col)` (the
+- **Accelerates `@>`, `<@`, `&&`, `const = ANY(col)` membership, and array `=`.** A `WHERE`
+  conjunct `col @> const` (contains, also spelled `const <@ col`), `col <@ const` (contained by,
+  also spelled `const @> col` — a broad gather plus the rows holding an empty array, §2), `col &&
+  const` (overlaps), `const = ANY(col)` (the
   array spelling of membership — semantically `col @> ARRAY[const]`), or `col = const`
   (exact array equality — a `col @> distinct(const)` bound + the residual `=` filter, §6)
   against a GIN-indexed column bounds the scan to candidate rows (§6). An `IN` list over the column
   (`col IN (Q1, Q2)`, which is `col = Q1 OR col = Q2`) and any `OR` of accelerable conjuncts on the
-  column bound it by the union of the arms' gathers (§6.3). `<@` (contained-by) is **not**
-  GIN-accelerated this slice (it still runs, by full scan — §10). On a `jsonb` column the accelerated conjuncts are `col @> const`
+  column bound it by the union of the arms' gathers (§6.3). On a `jsonb` column the accelerated conjuncts are `col @> const`
   (equivalently `const <@ col`), `col ? const`, `col ?| const`, and `col ?& const` (§2.1), and the
   jsonpath operators `col @? path` and `col @@ path` (§2.2).
 - **`UNIQUE` is meaningless for GIN and rejected.** An inverted index has many entries per
@@ -82,10 +84,22 @@ contract are shared. Only term extraction and the accelerated operator shapes di
 
 - `extract_index_terms(arr)` = the **distinct, non-NULL elements** of `arr`, flattened
   across any dimensionality, each encoded by the element type's key encoding
-  ([encoding.md §2.1](encoding.md)). A NULL element and a whole-NULL/empty array produce
-  **no** terms (§4).
+  ([encoding.md §2.1](encoding.md)). A NULL element and a whole-NULL array produce **no** terms.
+  An array with **no element at all** (`'{}'`) carries the **empty item** instead — PostgreSQL's
+  `GIN_CAT_EMPTY_ITEM`, one entry per such row under a posting prefix no element term can share
+  (§4) — so the rows the containment-by and empty-equality gathers need are enumerable. An array of
+  only NULL elements (`'{NULL}'`) carries neither (§4).
 - `extract_query_terms(Q, strategy)`:
-  - `@>` (`contains`): the distinct elements of `Q`, mode **ALL**.
+  - `@>` (`contains`): the distinct elements of `Q`, mode **ALL**. `Q <@ col` is the same strategy
+    (`<@` is `@>` with its operands swapped, [array-functions.md §10](array-functions.md)).
+  - `<@` (`contained`, `col <@ Q`, equivalently `Q @> col`): the distinct **non-NULL** elements of
+    `Q` **plus the empty item**, mode **ANY** — PostgreSQL's `GIN_SEARCH_MODE_INCLUDE_EMPTY`. A row
+    where `col <@ Q` is TRUE has only non-NULL elements (a NULL element is contained by nothing), each
+    equal to an element of `Q`: with at least one element it carries one of `Q`'s terms, and with
+    none it carries the empty item. So the union is a **superset** (it also holds every row sharing
+    just one element with `Q`), and the residual `<@` makes it exact — PostgreSQL rechecks `<@`
+    too. A NULL `Q` is provably empty; a `Q` with no non-NULL element (`'{}'`, `'{NULL}'`) gathers
+    only the empty item.
   - `&&` (`overlaps`): the distinct **non-NULL** elements of `Q`, mode **ANY**.
   - `= ANY` (`member`): `Q` is a **scalar** `const`, not an array — its single term
     `{ encode(const) }`, mode **ALL** (one term). A float `const` of the *other* float width is
@@ -106,11 +120,12 @@ contract are shared. Only term extraction and the accelerated operator shapes di
     *element* of `const` does **not** make the bound empty (unlike `@>`, where `@> {…,NULL}` is
     never TRUE) — `col = ARRAY[1,NULL]` legitimately matches a row `{1,NULL}`, which carries the
     term `1`, so the `@> {1}` bound finds it and the residual `=` confirms; **(b)** when `const`
-    has **no** non-NULL element (the empty array `'{}'` or an all-NULL `const`), the bound has no
-    term, and the rows it would match (`{}`, `{NULL}`, …) carry **no terms at all**, so the index
-    cannot enumerate them — this **falls back to the full scan** (like `@> '{}'`), not a
-    provably-empty bound. A whole-NULL `const` (`col = NULL`) is 3VL-NULL for every row → provably
-    empty (§6).
+    has **no** non-NULL element the bound has no element term. The empty array `'{}'` equals exactly
+    the rows holding an empty array, so `col = '{}'` gathers **the empty item alone** (PostgreSQL's
+    `GIN_SEARCH_MODE_INCLUDE_EMPTY` for `=`). An all-NULL `const` (`'{NULL}'`) matches rows that carry
+    no entry at all (`{NULL}`, `{NULL,NULL}`), so the index cannot enumerate them — this **falls
+    back to the full scan** (like `@> '{}'`), not a provably-empty bound. A whole-NULL `const`
+    (`col = NULL`) is 3VL-NULL for every row → provably empty (§6).
 - **Float terms.** A float element's term is its `float-order-preserving` key
   ([encoding.md §2.8](encoding.md)), which canonicalizes `-0 → +0` and every NaN payload to one
   NaN — so term equality is exactly SQL float `=` under PostgreSQL's total float order (`-0 = +0`,
@@ -310,13 +325,27 @@ records, same pages, same splits), but with **many entries per row**: one per te
 opclass extracts. An entry key is:
 
 ```
-entry_key = encode_element(term) ‖ row_storage_key
+entry_key = posting_prefix ‖ row_storage_key
+posting_prefix = 0x00 ‖ element_key      (array_ops: an element term — format_version 64)
+               │ 0x02                    (array_ops: the empty item — format_version 64)
+               │ term                    (jsonb_ops: the flagged term of §4.1)
 ```
 
-- For `array_ops`, `encode_element(term)` is the element type's order-preserving key encoding
+- **The `array_ops` category byte** (`format_version` 64) is PostgreSQL's `GinNullCategory`:
+  `0x00` (`GIN_CAT_NORM_KEY`) leads every element term, and `0x02` (`GIN_CAT_EMPTY_ITEM`) alone is the
+  posting prefix of the rows whose array has no element (§2). An element key may be any byte string
+  of its width — every 4-byte string is some `i32` key — so only a leading byte can keep the empty
+  item's postings out of every element's prefix range. `0x01` (`GIN_CAT_NULL_KEY`, a NULL element)
+  and `0x03` (`GIN_CAT_NULL_ITEM`, a NULL array) are **reserved, never written**: no accelerated
+  operator can be TRUE on a NULL array or because of a NULL element, so jed records neither (a record
+  under them is an entry no row derives, which the integrity check reports). The category frames the
+  term like the column tag of §4.4: the opclass's term (what §2 extracts and ANALYZE counts,
+  [statistics.md §4.5](statistics.md)) is the bare `element_key`. A `jsonb_ops` term needs no
+  category, because its flag byte (§4.1) already starts every term and it has no empty item.
+- For `array_ops`, `element_key` is the element type's order-preserving key encoding
   ([encoding.md §2.1](encoding.md)) — fixed-width for every admitted element type but `text`,
   `bytea`, and `decimal`, whose keys self-delimit too, also after the 128-byte cut (§4.2, §4.3), so
-  the term needs **no presence tag and no extra framing** (a GIN term is never NULL — §2). It is the *same* per-type key encoder a `PRIMARY KEY` /
+  the term needs **no presence tag and no further framing** (a GIN term is never NULL — §2). It is the *same* per-type key encoder a `PRIMARY KEY` /
   ordered-index key column uses, so a `uuid[]` term is the 16 raw bytes, a `date[]` term the
   i32 sign-flipped day count, a `timestamp[]` term the i64 sign-flipped microseconds, an
   `f64[]`/`f32[]` term the canonicalized `float-order-preserving` bits (§2 *Float terms*), an
@@ -326,10 +355,10 @@ entry_key = encode_element(term) ‖ row_storage_key
   128 bytes and a `decimal[]` term the first 128 bytes of its value-based key (§4.3).
 - The **row storage key** (the encoded PK, or the synthetic-rowid key) is the **suffix**,
   exactly as in an ordered index: it makes every entry unique, names the row, and — since
-  every term self-delimits — is recovered by skipping the term. So all rows
-  carrying a term `t` are the **contiguous entry range** `[encode_element(t),
-  byte-successor(encode_element(t)))` — the term's *posting list*, read by one prefix range
-  scan. No separate posting-tree structure exists; the inverted index *is* the ordered
+  every posting prefix self-delimits — is recovered by skipping the prefix. So all rows
+  carrying a term `t` are the **contiguous entry range** `[p, byte-successor(p))` of its posting
+  prefix `p` — the term's *posting list*, read by one prefix range scan. (In the rest of this doc a
+  gathered "term" means its posting prefix.) No separate posting-tree structure exists; the inverted index *is* the ordered
   entry B-tree.
 
 ### 4.1 `jsonb_ops` term bytes
@@ -431,12 +460,13 @@ by its **column tag** — the column's 0-based key position as one byte, Postgre
 attribute number (`gin_index_getattr`):
 
 ```
-entry_key = column_tag (u8) ‖ term ‖ row_storage_key      (a multi-column index)
-entry_key = term ‖ row_storage_key                          (a single-column index — unchanged)
+entry_key = column_tag (u8) ‖ posting_prefix ‖ row_storage_key   (a multi-column index)
+entry_key = posting_prefix ‖ row_storage_key                       (a single-column index)
 ```
 
-The term is the column's own opclass term (§4, §4.1–§4.3), so a multi-column index may mix an
-array and a `jsonb` column. The tag keeps the columns' posting lists apart — `tag ‖ term` is the
+The posting prefix is the column's own opclass prefix (§4, §4.1–§4.3: an `array_ops` column's
+category byte and element key, or its empty item; a `jsonb_ops` column's flagged term), so a
+multi-column index may mix an array and a `jsonb` column. The tag keeps the columns' posting lists apart — `tag ‖ term` is the
 posting prefix, self-delimiting because the tag is one byte and the term self-delimits — and a
 repeated column (`USING gin (a, a)`) stores the same terms under two tags. Entries ascend by tag,
 then term, then storage key, so the build's sort (§5) and the from-scratch tree shape stay a function
@@ -516,11 +546,12 @@ rows, never from the index, so they are unchanged.
 `{1, 1, 2}` yields the terms `{1, 2}` — one entry each. Two `1` entries for one row would
 be the identical key `encode(1) ‖ storage_key` and collide on insert (the index's
 uniqueness invariant — [indexes.md §3](indexes.md)); deduping the elements is what keeps
-each `(term, row)` pair unique. A whole-NULL array, an empty array `{}`, and a NULL array
-**column value** all yield **zero** entries — so they are absent from every posting list,
-which is exactly correct for `@>`/`&&` (a row with no indexed term can neither contain a
-non-empty query nor overlap anything). The same holds for `jsonb_ops`: a document's terms are
-deduplicated by bytes, and a NULL, `{}`, or `[]` document has no entry.
+each `(term, row)` pair unique. A NULL array **column value** and an array of only NULL
+elements yield **zero** entries — so they are absent from every posting list, which is exactly
+correct for `@>`/`<@`/`&&`/`= ANY` (a NULL array matches nothing, and a NULL element is contained by,
+contains, and overlaps nothing). An empty array `{}` yields exactly **one** entry, the empty item
+(§4, `format_version` 64), which only the `<@` and `= '{}'` gathers read. For `jsonb_ops` a
+document's terms are deduplicated by bytes, and a NULL, `{}`, or `[]` document has no entry.
 
 ## 5. Maintenance (every write path, phase 2)
 
@@ -552,8 +583,9 @@ write phase, deterministic, and cannot fail.
 The per-relation pushdown seam ([indexes.md §5](indexes.md), [cost.md §3](cost.md)) gains a
 **third bound kind**, after the PK bound and the ordered-index equality bound. For a base
 relation scanned by a **`SELECT`, `UPDATE`, or `DELETE`**, if the `WHERE` AND-chain has a conjunct
-`col @> Q` (contains), `col && Q` (overlaps), `c = ANY(col)` (membership), or `col = Q`
-(exact array equality) where `col` is a GIN-indexed array column — or `col @> Q` / `Q <@ col` /
+`col @> Q` / `Q <@ col` (contains), `col <@ Q` / `Q @> col` (contained by), `col && Q` (overlaps),
+`c = ANY(col)` (membership), or `col = Q` (exact array equality) where `col` is a GIN-indexed array
+column — or `col @> Q` / `Q <@ col` /
 `col ? k` / `col ?| K` / `col ?& K` / `col @? P` / `col @@ P` where `col` is a GIN-indexed `jsonb`
 column (§2.1, §2.2) — and **the
 query operand is a constant** — the plan bounds the scan through the GIN index. A constant is
@@ -589,7 +621,7 @@ PK/ordered/full choice stands.
 
 1. The opclass extracts the query terms and mode (§2; `jsonb_ops`' own provably-empty and
    full-scan-fallback shapes are listed in §2.1). Several `array_ops` **provably-empty** shapes
-   read nothing (like an ordered equality against NULL): `Q` is the NULL array (`@>`/`&&`/`=`
+   read nothing (like an ordered equality against NULL): `Q` is the NULL array (`@>`/`<@`/`&&`/`=`
    all → NULL for every row); `Q` contains a NULL element under `@>` (a NULL is found in no
    row → never TRUE — but **not** under `=`, see below); `&&` whose `Q` has no non-NULL element;
    and **`= ANY` whose `c` is NULL** (`NULL = ANY(col)` is NULL/FALSE for every row → never TRUE
@@ -601,15 +633,18 @@ PK/ordered/full choice stands.
    resolve, rejecting it `22003` — a documented divergence from PG, which promotes the elements to
    `c`'s wider type and returns no rows; the gather range-checks `c` defensively regardless, §2.)
    Two shapes **fall back to the full scan** (rows the index cannot enumerate, because they carry
-   no terms): `@> '{}'` (the empty array is contained by every non-NULL array); and **array `=`
-   whose `Q` has no non-NULL element** — `col = '{}'` (matches the empty-array rows) and
-   `col = ARRAY[NULL,…]` (matches whole-NULL-element rows), both of which have zero index entries.
+   no entry): `@> '{}'` (the empty array is contained by every non-NULL array, including the
+   all-NULL-element rows); and **array `=` whose `Q` is non-empty with no non-NULL element** —
+   `col = ARRAY[NULL,…]` (matches whole-NULL-element rows, which have zero index entries). Two
+   shapes gather **the empty item** (§4): `col = '{}'` alone, and `<@` beside `Q`'s element terms
+   (alone when `Q` has no non-NULL element).
    Array `=` with a NULL *element* but ≥ 1 non-NULL element does **not** fall back and is **not**
    empty — it gathers the non-NULL terms and lets the residual `=` confirm (`col = ARRAY[1,NULL]`
    gathers `@> {1}`, finds `{1,NULL}`, confirms). These are degenerate constant queries; the common
    case proceeds.
-2. **Mode ANY** (`&&`, `?|`): each query term's posting list is read whole by a **prefix range
-   scan** of the entry B-tree (§4), and the lists are **unioned**. **Mode ALL** with one term (`=
+2. **Mode ANY** (`&&`, `<@`, `?|`): each query term's posting list is read whole by a **prefix range
+   scan** of the entry B-tree (§4), and the lists are **unioned** — for `<@`, Q's element terms in
+   byte order and then the empty item, whose prefix `0x02` sorts after every element's. **Mode ALL** with one term (`=
    ANY`, `?`, a one-term `@>`) reads that term's list whole. **Mode ALL with two or more terms** is
    the **skip-scan intersection** (§6.2), which reads only the shortest list whole and probes the
    others at the surviving candidates.
@@ -665,7 +700,7 @@ advancing long lists by the short one's keys, expressed as leaf-local probes of 
 obligation — [conformance.md §8](conformance.md)): ordinary single-relation/mutation bounds require
 a **constant** query operand; join INL additionally admits the bare earlier-sibling operand in §6.1,
 but not an expression, the indexed relation's own column, a later sibling, or a correlated outer
-operand. The accelerated operators are **`@>`, `&&`, `= ANY`, and array `=` only** (no `<@`); `IN`
+operand. The accelerated array operators are **`@>`, `<@`, `&&`, `= ANY`, and array `=`**; `IN`
 lists and `OR`s of them are §6.3. With a non-blocking `LIMIT`, posting-list gather/combine remains complete
 and fully charged, then storage-key-ordered table point-lookups and residual work stop at the window
 (mutations have no `LIMIT`).
@@ -678,13 +713,13 @@ tree flattened left to right — holds a constant accelerable conjunct on that c
 matcher as a single bound, so a disjunct may be an `AND` that contains one). `col IN (Q1, …, Qn)`
 desugars to `col = Q1 OR … OR col = Qn` ([grammar.md §20](grammar.md)), so an `IN` list over a
 GIN-indexed array column is the common case. This is PostgreSQL's `BitmapOr` of GIN index scans
-(oracle-checked with `EXPLAIN`). Arms may mix strategies (`@>`, `&&`, `= ANY`, `=`, and on a `jsonb`
+(oracle-checked with `EXPLAIN`). Arms may mix strategies (`@>`, `<@`, `&&`, `= ANY`, `=`, and on a `jsonb`
 column `@>`, `?`, `?|`, `?&`). A single accelerable conjunct, when present, is preferred and the `OR`
 stays a residual filter. An `OR` with any arm the index cannot serve is not a GIN candidate.
 
 **Execution.** Every arm's operand is evaluated and its terms extracted first, in source order
 (unmetered, as for one bound). A provably-empty arm (§6 step 1) contributes nothing. An arm whose
-matches the index cannot enumerate (`col = '{}'`, `@> '{}'`, a term-less jsonb `@>`, a key-less `?&`)
+matches the index cannot enumerate (`col = '{NULL}'`, `@> '{}'`, a term-less jsonb `@>`, a key-less `?&`)
 makes the **whole** bound fall back to the full scan. Otherwise each remaining arm gathers as its own
 strategy — mode ANY a union of whole lists, mode ALL the skip-scan of §6.2 — in source order, charging
 its `page_read` and `gin_entry` exactly as a single bound would; arms whose term sets overlap are
@@ -704,7 +739,7 @@ serves with `BitmapOr`, is not combined).
 
 ### 6.1 Join sibling query operands
 
-For an INNER/CROSS/LEFT join's right base relation, the same GIN strategies (the four `array_ops` and
+For an INNER/CROSS/LEFT join's right base relation, the same GIN strategies (the five `array_ops` and
 four `jsonb_ops` shapes) may take their query
 operand from a **bare column of an earlier sibling relation**. This is the opclass form of the
 index-nested-loop rule: evaluate the sibling value once for the current combined left row, perform
@@ -782,6 +817,15 @@ GIN is byte-identical to v46 in its terms. The same version stores every GIN tre
 posting runs of §4.5, so every GIN golden's tree changed; `fixtures/gin_multi_table.jed` pins the
 tagged runs of a GIN over an `i32[]` and a `jsonb` column.
 
+**The `array_ops` category byte (`format_version` 64).** Every `array_ops` posting prefix gains the
+leading category byte of §4 — `0x00` before an element key, and `0x02` alone for the empty item
+that an element-less array now carries — so `<@` and `= '{}'` can gather the empty-array rows
+(§2). The catalog bytes are unchanged; every array GIN golden's tree changes (each run record grows
+by one byte, and `gin_array_table.jed`'s empty-array row gains its posting), while a `jsonb_ops`
+index is byte-identical to v63. Older readers would answer `<@` from a tree with no empty item,
+hence the bump. The integrity check derives the empty item like any entry, so a missing or extra one
+is a dropped or extra posting (`integrity/gin_empty_item_dropped.jed`).
+
 `jsonb_ops` needs no format change: the operator class follows from the indexed column's catalog
 type (`jsonb` → `jsonb_ops`, an array → `array_ops`), so a reader recovers it without a new byte.
 `fixtures/gin_jsonb_table.jed` pins its entry bytes: a GIN index over a `jsonb` column whose rows
@@ -849,9 +893,11 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
 - **Posting storage** — PostgreSQL keeps a short posting list inline in its entry tuple and a long
   one in a separate posting tree, varbyte-coding item pointers; jed keeps every posting list as 64-byte
   front-coded runs in the one entry tree (§4.5). Storage only; unobservable in results.
-- **`<@` not accelerated** — PG's `array_ops` GIN also serves `<@` (via a broad scan +
-  recheck); jed runs `<@` by full scan this slice (a cost/plan difference, never a result
-  difference — §10). `IN` lists and `OR`s of GIN arms on one index are accelerated as PG's
+- **`<@` IS accelerated as PostgreSQL does** — the union of `Q`'s element postings and the empty
+  item, rechecked (§2), PostgreSQL's `GIN_SEARCH_MODE_INCLUDE_EMPTY`. PostgreSQL also records a
+  NULL element (`GIN_CAT_NULL_KEY`) and a NULL array (`GIN_CAT_NULL_ITEM`) so a full-index scan can
+  enumerate every row; jed records neither, and keeps its full-table-scan fallback for the shapes
+  that need them (`@> '{}'`, `= '{NULL}'`, §6). Storage only; same rows. `IN` lists and `OR`s of GIN arms on one index are accelerated as PG's
   `BitmapOr` does (§6.3); a `BitmapOr` across different indexes is not. **Array `=` IS accelerated** (§1/§6) — a
   `col @> distinct(Q)` bound + the residual `=` filter; PG's `array_ops` GIN opclass includes
   the `=` strategy (`GinEqualStrategy`, strategy 4), so this **matches** PG (both can use the
@@ -917,9 +963,9 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   terms*). Every scalar key type is now admitted. Arrays of composite or `jsonb` elements remain
   `0A000`: each needs a term rule for a non-scalar value (a composite key exists,
   [encoding.md §2.15](encoding.md); `jsonb` has none).
-- **More operators** — `<@` (contained-by, a broad scan + recheck). (`const = ANY(col)`
-  membership, array `=`, and `IN` lists / `OR`s of GIN arms have landed — §1/§6/§6.3.) An `OR`
-  whose arms use different indexes (PostgreSQL's general `BitmapOr`) is not combined.
+- **More operators** — (`<@`, `const = ANY(col)` membership, array `=`, and `IN` lists / `OR`s of
+  GIN arms have landed — §1/§2/§6/§6.3.) An `OR` whose arms use different indexes (PostgreSQL's
+  general `BitmapOr`) is not combined.
 - **Multi-column combined scans** — one gather over conjuncts on several columns of one multi-column
   index (§4.4), and an `OR` across its columns. (Multi-column GIN itself has landed.)
 - General correlated / expression / same-or-later-relation query operands.

@@ -43,6 +43,7 @@ const (
 	accessGistEqual          = "equality"
 	accessGistRange          = "matching"
 	accessGinContains        = "matching"
+	accessGinContained       = "matching"
 	accessGinOverlaps        = "matching"
 	accessGinMember          = "matching"
 	accessGinEqual           = "matching"

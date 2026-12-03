@@ -46,6 +46,7 @@ module SimGen
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
     "bpchar" => 0,       # bpchar (format v60): `char(12)` / `bpchar` / `char(4)[]` columns, also added by ADD COLUMN and indexed
     "decimal_wide" => 0, # wide and signed-scale numeric (format v61): 16-byte slots, negative and above-precision scales
+    "gin" => 0,          # GIN (format v64): `i32[]` columns holding `{}`, NULL and element arrays, GIN-indexed
     "generated" => 0,    # generated columns (format v55/v62): stored and virtual columns over id, created and added, never written
     "replay_after_commit" => 0, # S13: the permille chance an encrypted trace replays right after a commit
     "steps" => 300,
@@ -799,7 +800,7 @@ module SimGen
       t.cols.drop(t.orig).each do |name, type, _|
         on("ALTER TABLE #{t.name} ADD COLUMN IF NOT EXISTS #{name} #{type}")
       end
-      t.indexes.sort.each { |n, (col, unique, gist)| on(index_sql(n, t.name, col, unique, gist)) }
+      t.indexes.sort.each { |n, (col, unique, am)| on(index_sql(n, t.name, col, unique, am)) }
       # A materialized view of an uncertain table may or may not exist, and may be unpopulated: it is
       # re-created if missing, its index likewise, and refreshed so it is populated for certain.
       (t.matviews || {}).sort.each do |name, m|
@@ -815,8 +816,9 @@ module SimGen
       cols.map { |name, type, _| name == "id" ? "id i64 PRIMARY KEY" : "#{name} #{type}" }.join(", ")
     end
 
-    def index_sql(name, table, col, unique, gist = false)
-      using = gist ? " USING gist" : ""
+    # am: nil (B-tree), true (GiST) or :gin.
+    def index_sql(name, table, col, unique, am = nil)
+      using = am == :gin ? " USING gin" : am ? " USING gist" : ""
       "CREATE #{unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS #{name} ON #{table}#{using} (#{col})"
     end
 
@@ -839,6 +841,7 @@ module SimGen
       types += ARRAY_TYPMOD_TYPES if @p["array_typmod"].positive?
       types += BPCHAR_TYPES if @p["bpchar"].positive?
       types += DECIMAL_WIDE_TYPES if @p["decimal_wide"].positive?
+      types += %w[i32[]] if @p["gin"].positive?
       n.times do |i|
         type = @rng.pick(types)
         cols << ["c#{i + 1}", type, type == "i64" ? :key : :plain]
@@ -917,18 +920,19 @@ module SimGen
       end
     end
 
-    # A GiST index on a range column (S13), otherwise a B-tree on an integer one.
+    # A GiST index on a range column (S13), a GIN index on an `i32[]` one (the `gin` knob), otherwise a
+    # B-tree on an integer one.
     def create_index
       t = pick_table or return
-      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4)].include?(type) }
+      cols = t.cols.drop(1).select { |_, type, _| %w[i32 i64 i32range mood posint char(12) numeric(30,4) i32[]].include?(type) }
       return if cols.empty?
 
       col, type, role = @rng.pick(cols)
-      gist = type == "i32range"
+      am = { "i32range" => true, "i32[]" => :gin }[type]
       unique = role == :key && type == "i64" && @rng.chance(500)
       name = fresh("ix")
-      t.indexes[name] = gist ? [col, unique, true] : [col, unique]
-      on(index_sql(name, t.name, col, unique, gist).sub(" IF NOT EXISTS", ""))
+      t.indexes[name] = am ? [col, unique, am] : [col, unique]
+      on(index_sql(name, t.name, col, unique, am).sub(" IF NOT EXISTS", ""))
     end
 
     def drop_index
@@ -946,7 +950,8 @@ module SimGen
 
       type = @rng.pick(%w[i32 text] + (@p["array_typmod"].positive? ? ARRAY_TYPMOD_TYPES : []) +
                        (@p["bpchar"].positive? ? BPCHAR_TYPES : []) +
-                       (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []))
+                       (@p["decimal_wide"].positive? ? DECIMAL_WIDE_TYPES : []) +
+                       (@p["gin"].positive? ? %w[i32[]] : []))
       name = "c#{t.cols.length}x#{@next['col'] += 1}"
       if @p["generated"].positive? && @rng.chance(400)
         t.cols << [name, generated_decl, :generated]
@@ -1141,6 +1146,12 @@ module SimGen
       when "numeric(5,-2)" then "(#{x}) % 9999900"
       when "numeric(3,5)" then "(#{x}) % 999 / 100000.0"
       when "numeric(4,-1)[]" then "ARRAY[(#{x}) % 99990, NULL]"
+      # A GIN-indexed array (gin.md §2, §4): an empty array carries the empty item, a NULL array or an
+      # all-NULL one no entry, the rest one entry per distinct element.
+      when "i32[]"
+        m = @rng.range(1, 9)
+        "CASE (#{x}) % 6 WHEN 0 THEN '{}'::i32[] WHEN 1 THEN NULL WHEN 2 THEN ARRAY[NULL::i32] " \
+          "ELSE ARRAY[(#{x}) % #{m}, (#{x} * 3) % 11, (#{x}) % #{m}] END"
       end
     end
 
@@ -1172,6 +1183,13 @@ module SimGen
       when "numeric(5,-2)" then "id * #{@rng.range(1, 97)} % 9999900"
       when "numeric(3,5)" then "-(id % 999) / 100000.0"
       when "numeric(4,-1)[]" then "ARRAY[id * #{@rng.range(1, 97)} % 99990]"
+      when "i32[]"
+        case @rng.range(0, 3)
+        when 0 then "'{}'::i32[]"
+        when 1 then "#{name} || (id % 13)::i32"
+        when 2 then "array_remove(#{name}, (id % 7)::i32)"
+        else "ARRAY[id % #{@rng.range(2, 20)}]::i32[]"
+        end
       end
     end
 

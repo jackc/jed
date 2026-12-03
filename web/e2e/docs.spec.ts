@@ -783,6 +783,19 @@ test('the indexes page runs the GIN = array-equality scan live', async ({ page }
   await expect(panel.getByTestId('result-rows')).not.toContainText('intro');
 });
 
+test('the indexes page runs the GIN <@ scan live', async ({ page }) => {
+  await page.goto('./docs/sql/indexes/');
+  // The GIN contained-by scan: tags <@ ARRAY[10,20,30] → intro, gin, and the empty array; arrays and
+  // storage hold 40, so the residual <@ drops them although they share an element with the query.
+  const panel = livePanel(page, 'containedQuery');
+  const rows = panel.getByTestId('result-rows');
+  await expect(rows).toContainText('intro');
+  await expect(rows).toContainText('gin');
+  await expect(rows).toContainText('empty');
+  await expect(rows).not.toContainText('arrays');
+  await expect(rows).not.toContainText('storage');
+});
+
 test('the indexes page runs the jsonb GIN @> and ? scans live', async ({ page }) => {
   await page.goto('./docs/sql/indexes/');
   // jsonb_ops containment: only event 3 is a login from ios (event 4's device is android).

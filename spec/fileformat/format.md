@@ -17,12 +17,21 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 63)
+## Version scope (`format_version` 64)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **64** — **GIN follow-ons** ([../design/gin.md §4/§7](../design/gin.md)). Every
+`array_ops` GIN posting prefix (the term part of a run key, after a multi-column index's column tag)
+gains a leading **category byte**, PostgreSQL's `GinNullCategory`: `0x00` then the element key for an
+element term, and `0x02` alone for the **empty item**, one posting per row whose array has no element
+(previously such a row had no entry). `0x01` and `0x03` are reserved and never written. A `jsonb_ops`
+posting prefix is unchanged. No catalog byte layout changes. A file with no array GIN index changes
+only by its version byte + meta CRC; every array GIN golden's index tree changes. Readers accept only
+the exact current version.
 
 `format_version` **63** — **materialized views**
 ([../design/materialized-views.md](../design/materialized-views.md) §5). The *View entry*'s

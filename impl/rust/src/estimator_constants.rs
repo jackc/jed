@@ -61,6 +61,7 @@ pub const SELECTIVITY_OPAQUE: EstimatorFraction = EstimatorFraction {
 pub const ACCESS_GIST_EQUAL: &str = "equality";
 pub const ACCESS_GIST_RANGE: &str = "matching";
 pub const ACCESS_GIN_CONTAINS: &str = "matching";
+pub const ACCESS_GIN_CONTAINED: &str = "matching";
 pub const ACCESS_GIN_OVERLAPS: &str = "matching";
 pub const ACCESS_GIN_MEMBER: &str = "matching";
 pub const ACCESS_GIN_EQUAL: &str = "matching";

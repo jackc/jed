@@ -738,19 +738,22 @@ accrued cost, storing unmetered (grammar.md §24) — and `WITH NO DATA` charges
 
 A **GIN index** ([gin.md](gin.md)) gives a third bound kind at the same per-relation seam (after
 the PK bound and the ordered-index equality bound). For a base relation of a **`SELECT`, `UPDATE`,
-or `DELETE`** scan whose WHERE has a conjunct `col @> Q` (contains), `col && Q` (overlaps),
-`c = ANY(col)` (membership), or `col = Q` (exact array equality) where `col` is GIN-indexed and the
+or `DELETE`** scan whose WHERE has a conjunct `col @> Q` (contains), `col <@ Q` (contained by),
+`col && Q` (overlaps), `c = ANY(col)` (membership), or `col = Q` (exact array equality) where `col` is
+GIN-indexed and the
 query operand is a **constant** (or, for the join-INL form below, a bare earlier-sibling column), the
 scan gathers candidates from the index instead of full-scanning. Gated by the `query.gin_scan`
 capability (with `query.gin_any_eq` for `= ANY`,
-`query.gin_array_eq` for array `=`, and `query.gin_mutation` for the `UPDATE`/`DELETE` bound), pinned
+`query.gin_array_eq` for array `=`, `query.gin_contained` for `<@`, and `query.gin_mutation` for the
+`UPDATE`/`DELETE` bound), pinned
 cross-core in `spec/conformance/suites/query/gin_scan.test` (and `gin_any_eq.test` /
 `gin_array_eq.test` / `gin_mutation.test`).
 
 A GIN-bounded scan accrues, in place of the full-scan block:
 
 - **`page_read` × the entry-tree nodes** each posting read overlaps — the same overlap-node rule as
-  the ordered index. A union (`&&`, `?|`) or a single-term gather reads each term's prefix range
+  the ordered index. A union (`&&`, `<@` — whose last term is the empty item, gin.md §4 — `?|`) or
+  a single-term gather reads each term's prefix range
   whole. An intersection of two or more terms (`@>`, array `=`, `?&`) first peeks every term whose
   posting range lies in one leaf (charging that path), reads only the shortest list whole, then probes
   each other term at the surviving candidates, charging the nodes each leaf group's run range overlaps
@@ -765,20 +768,21 @@ A GIN-bounded scan accrues, in place of the full-scan block:
   table-tree nodes on its descent + its touched-column `value_decompress` slabs + one
   **`index_fetch`** + **`storage_row_read`** — each candidate fetch costs a PK point lookup of that
   row plus `index_fetch`.
-- **The residual filter** — the original `@>` / `&&` / `= ANY` / `=` predicate stays the residual
+- **The residual filter** — the original `@>` / `<@` / `&&` / `= ANY` / `=` predicate stays the residual
   WHERE filter, so one `operator_eval` per candidate — and **`row_produced`**, unchanged.
 
 A **provably-empty** bound charges nothing — a NULL `Q` (or array-`=` against NULL), an `@>` whose
 `Q` holds a NULL element (never TRUE under strict equality), an `&&` whose `Q` has no non-NULL
-element, or a NULL `= ANY` scalar. Two **full-scan fallbacks** charge the full scan (rows the index
-cannot enumerate, having no terms): `@> '{}'` (every non-NULL array contains the empty array), and
-array `=` whose `Q` has no non-NULL element (`col = '{}'` / `col = ARRAY[NULL,…]`). Deterministic and
+element, a NULL `<@` query, or a NULL `= ANY` scalar. Two **full-scan fallbacks** charge the full
+scan (rows the index cannot enumerate, having no entry): `@> '{}'` (every non-NULL array contains the
+empty array), and array `=` whose non-empty `Q` has no non-NULL element (`col = ARRAY[NULL,…]`);
+`col = '{}'` reads the empty item's posting list alone. Deterministic and
 byte-identical across cores: the term extraction, the term encoding, the entry-tree shape, and the
 overlap rule are all §8 contracts (gin.md §8). With a non-blocking `LIMIT`, term scans and posting
 combine remain complete and charge every `page_read`/`gin_entry`; only candidate table point-lookups,
 `storage_row_read`, residual evaluation, and output after the window disappear. **Narrowings this
 slice** (gin.md §6): ordinary bounds require a constant query operand; join INL additionally admits
-a bare earlier-sibling operand; operators remain `@>`/`&&`/`= ANY`/`=` only. A **GIN-bounded
+a bare earlier-sibling operand; the array operators are `@>`/`<@`/`&&`/`= ANY`/`=`. A **GIN-bounded
 `UPDATE`/`DELETE`** accrues this same scan block in place of its full-scan block when the costed
 mutation selector ([estimator.md §9.3](estimator.md)) chooses it; so a
 `DELETE … WHERE col @> Q` costs the matching `SELECT`'s scan minus the `row_produced` a bare mutation
@@ -1125,7 +1129,7 @@ charged as the same sum of bounded scans; EXPLAIN shows `Index-nested-loop PK in
 
 The same rule admits **opclass sibling bounds** after the cheaper PK and ordered-B-tree checks:
 
-- GIN `@>` / `&&` / array `=` and scalar `= ANY(array)` evaluate a bare earlier-sibling query
+- GIN `@>` / `<@` / `&&` / array `=` and scalar `= ANY(array)` evaluate a bare earlier-sibling query
   operand once per outer row, then charge the ordinary posting-list `page_read` + `gin_entry` gather
   and candidate point-lookups for that value.
 - single-column GiST range `&&` / `@>` and fixed-width scalar `=` form one query per outer row, then

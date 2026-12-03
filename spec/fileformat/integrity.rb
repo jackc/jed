@@ -261,17 +261,8 @@ class IntegrityCheck
     when "gin"
       terms = []
       ix[:cols].each_with_index do |ci, pos|
-        v = row[ci]
-        next if v.nil?
-
         tag = ix[:cols].size > 1 ? [pos].pack("C") : "".b
-        type = t[:columns][ci][:type]
-        col_terms = if type == "jsonb"
-                      gin_jsonb_terms(v)
-                    else
-                      (v.is_a?(Hash) ? v[:elements] : v).compact.map { |e| gin_element_term(array_elem(type), e) }
-                    end
-        col_terms.map(&:b).uniq.each { |term| terms << (tag + term).b }
+        gin_posting_prefixes(t[:columns][ci][:type], row[ci]).each { |term| terms << (tag + term).b }
       end
       terms.sort.map { |term| [term, key] }
     when "gist"
@@ -1024,6 +1015,7 @@ INTEGRITY_FIXTURES = [
   { name: "gin_posting_dropped", damage: :gin_posting_dropped, table: INTEGRITY_U_TABLE },
   { name: "gin_posting_extra", damage: :gin_posting_extra, table: INTEGRITY_U_TABLE },
   { name: "gin_run_malformed", damage: :gin_run_malformed, table: INTEGRITY_U_TABLE },
+  { name: "gin_empty_item_dropped", damage: :gin_empty_item_dropped, table: INTEGRITY_U_TABLE },
   { name: "gist_entry_dropped", damage: :gist_entry_dropped, table: INTEGRITY_U_TABLE },
   { name: "gist_bound_shrunk", damage: :gist_bound_shrunk, table: INTEGRITY_U_TABLE },
   { name: "expr_entry_wrong", damage: :expr_entry_wrong, table: INTEGRITY_U_TABLE },
@@ -1213,20 +1205,34 @@ def integrity_u_damage(image, ps, roots, damage)
     nil
   when :gin_posting_dropped
     # The first run of three or more storage keys in the GIN's first leaf loses its second key.
+    # (A v64 i32 element's posting prefix is 5 bytes: the category byte 0x00 and the 4-byte key.)
     keys = integrity_index_keys(image, ps, gin_leaves[0])
-    at = keys.index { |run| gin_decode_run(4, run).size >= 3 }
-    postings = gin_decode_run(4, keys[at])
+    at = keys.index { |run| gin_decode_run(5, run).size >= 3 }
+    postings = gin_decode_run(5, keys[at])
     postings.delete_at(1)
-    keys[at] = gin_encode_run(keys[at].byteslice(0, 4), postings)
+    keys[at] = gin_encode_run(keys[at].byteslice(0, 5), postings)
     integrity_write_index_leaf(image, ps, gin_leaves[0], keys)
   when :gin_posting_extra
     # The first run of two or more keys in the GIN's second leaf gains an odd id no row has.
     keys = integrity_index_keys(image, ps, gin_leaves[1])
-    at = (1...keys.size).find { |i| gin_decode_run(4, keys[i]).size >= 2 } # not the leaf's first: its key is a separator
-    postings = gin_decode_run(4, keys[at])
+    at = (1...keys.size).find { |i| gin_decode_run(5, keys[i]).size >= 2 } # not the leaf's first: its key is a separator
+    postings = gin_decode_run(5, keys[at])
     postings.insert(1, key_body("i32", decode_int(4, postings[0]) + 1))
-    keys[at] = gin_encode_run(keys[at].byteslice(0, 4), postings)
+    keys[at] = gin_encode_run(keys[at].byteslice(0, 5), postings)
     integrity_write_index_leaf(image, ps, gin_leaves[1], keys)
+  when :gin_empty_item_dropped
+    # The empty item's run (posting prefix 0x02, v64 — gin.md §4) loses its first storage key, so an
+    # empty-array row's posting is missing. Its prefix sorts after every element's, so it lives in the
+    # GIN's last leaf; it is not that leaf's first run (whose key is a separator).
+    leaf = gin_leaves[-1]
+    keys = integrity_index_keys(image, ps, leaf)
+    at = (1...keys.size).find { |i| keys[i].getbyte(0) == 0x02 && gin_decode_run(1, keys[i]).size >= 2 }
+    raise "the GIN's last leaf needs a non-first empty-item run of two or more keys" unless at
+
+    postings = gin_decode_run(1, keys[at])
+    postings.delete_at(0)
+    keys[at] = gin_encode_run(GIN_CAT_EMPTY_ITEM, postings)
+    integrity_write_index_leaf(image, ps, leaf, keys)
   when :gin_run_malformed
     # The GIN's first leaf's second run records a body longer than the run itself.
     keys = integrity_index_keys(image, ps, gin_leaves[0])

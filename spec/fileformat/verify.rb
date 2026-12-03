@@ -27,7 +27,10 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 63 # v63: materialized views — view flags bit2 materialized, bit3 populated; a
+VERSION = 64 # v64: GIN follow-ons — every array_ops GIN posting prefix leads with a category byte
+# (0x00 ‖ element key for an element term; 0x02 alone, the empty item, for a row whose array has no
+# element); 0x01 / 0x03 are reserved (format.md, ../design/gin.md §4/§7).
+# v63: materialized views — view flags bit2 materialized, bit3 populated; a
 # materialized view entry pairs with a table definition and state of its name (format.md *View entry*,
 # ../design/materialized-views.md §5).
 # v62: virtual generated columns — column flags bit0 generated_virtual, only with bit7
@@ -4187,6 +4190,11 @@ end
 # first against the last). A from-scratch image is this greedy packing.
 GIN_RUN_MAX_BYTES = 64
 
+# The array_ops category byte (v64, gin.md §4): PostgreSQL's GinNullCategory. 0x01 (NULL key) and 0x03
+# (NULL item) are reserved and never written.
+GIN_CAT_NORM_KEY = "\x00".b.freeze
+GIN_CAT_EMPTY_ITEM = "\x02".b.freeze
+
 def gin_varint(v)
   out = "".b
   loop do
@@ -4228,6 +4236,20 @@ def gin_pack_runs(term, keys)
   runs
 end
 
+# One column value's distinct GIN posting prefixes (gin.md §4), before any column tag: a jsonb
+# document's flagged terms; for an array, v64's category byte 0x00 ‖ each distinct non-NULL element's
+# key, or the empty item 0x02 alone when the array has no element at all. A NULL value, and an array
+# of only NULL elements, carry none.
+def gin_posting_prefixes(col_type, value)
+  return [] if value.nil?
+  return gin_jsonb_terms(value).map(&:b).uniq if col_type == "jsonb"
+
+  elems = value.is_a?(Hash) ? value[:elements] : value
+  return [GIN_CAT_EMPTY_ITEM] if elems.empty?
+
+  elems.compact.map { |e| (GIN_CAT_NORM_KEY + gin_element_term(array_elem(col_type), e)).b }.uniq
+end
+
 def gin_index_entries(table, ix)
   postings = Hash.new { |h, k| h[k] = [] }
   ix[:cols].each_with_index do |ci, pos|
@@ -4237,14 +4259,7 @@ def gin_index_entries(table, ix)
     tag = ix[:cols].size > 1 ? [pos].pack("C") : "".b
     table_entries(table).each do |storage_key, row|
       av = row[ci]
-      next if av.nil? # a NULL array / document yields no terms
-      terms = if col_type == "jsonb"
-                gin_jsonb_terms(av)
-              else
-                elems = av.is_a?(Hash) ? av[:elements] : av
-                elems.compact.map { |e| gin_element_term(elem_type, e) }
-              end
-      terms.uniq.each { |term| postings[(tag + term).b] << storage_key.b }
+      gin_posting_prefixes(col_type, av).each { |term| postings[(tag + term).b] << storage_key.b }
     end
   end
   postings.keys.sort.flat_map do |term|

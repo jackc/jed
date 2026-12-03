@@ -30,6 +30,7 @@ EXPECTED_ACCESS_METHOD = {
   "gist_equal" => "equality",
   "gist_range" => "matching",
   "gin_contains" => "matching",
+  "gin_contained" => "matching",
   "gin_overlaps" => "matching",
   "gin_member" => "matching",
   "gin_equal" => "matching",

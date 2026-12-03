@@ -115,6 +115,10 @@ ORDER BY id;`;
 WHERE tags = ARRAY[10, 20]
 ORDER BY id;`;
 
+	const containedQuery = `SELECT title FROM post
+WHERE tags <@ ARRAY[10, 20, 30]
+ORDER BY id;`;
+
 	const jsonbSeed = `CREATE TABLE event (
   id   i32 PRIMARY KEY,
   body jsonb
@@ -141,7 +145,7 @@ SELECT name FROM city WHERE region = 2 ORDER BY name;`;
 
 <svelte:head>
 	<title>Indexes — jed</title>
-	<meta name="description" content="CREATE INDEX in jed — ordered B-tree indexes (with ASC/DESC and NULLS FIRST/LAST keys), expression and partial (WHERE) indexes, and GIN inverted indexes that accelerate array containment, overlap, membership, and exact equality, and jsonb containment and key existence, run live." />
+	<meta name="description" content="CREATE INDEX in jed — ordered B-tree indexes (with ASC/DESC and NULLS FIRST/LAST keys), expression and partial (WHERE) indexes, and GIN inverted indexes that accelerate array containment (both ways), overlap, membership, and exact equality, and jsonb containment and key existence, run live." />
 </svelte:head>
 
 # Indexes
@@ -359,10 +363,14 @@ the whole table. Add one with `USING gin`:
 CREATE INDEX post_tags_gin ON post USING gin (tags)
 ```
 
-It accelerates the two array set operators, array membership, and exact equality:
+It accelerates the array set operators, array membership, and exact equality:
 
 - **`tags @> ARRAY[10, 20]`** (contains) — rows whose `tags` contain **all** the query terms. jed
   gathers the rows for each term and **intersects** their lists.
+- **`tags <@ ARRAY[10, 20, 30]`** (contained by; `ARRAY[10, 20, 30] @> tags` is the same) — rows
+  whose `tags` hold **only** query terms, including every row whose array is empty. jed gathers the
+  rows of every term, plus the rows with an empty array (the index keeps one entry for each), and
+  the residual `<@` drops the rows that also hold other elements.
 - **`tags && ARRAY[30, 40]`** (overlaps) — rows whose `tags` share **any** query term. jed gathers
   the lists and takes their **union**.
 - **`20 = ANY(tags)`** (membership) — rows that have `20` among their `tags` (the array spelling of
@@ -407,6 +415,11 @@ Equality is stricter than containment — `tags = ARRAY[10, 20]` keeps only `gin
 *are* `{10, 20}`), not `intro` (whose `{10, 20, 30}` merely *contains* them):
 
 <LiveSql demo="equalQuery" seed={ginSeed} query={equalQuery} rows={6} />
+
+Containment the other way — `tags <@ ARRAY[10, 20, 30]` keeps `intro` and `gin`, whose elements are
+all among the query's, and `empty`, whose empty array is contained by any array:
+
+<LiveSql demo="containedQuery" seed={ginSeed} query={containedQuery} rows={6} />
 
 ## GIN indexes for `jsonb`
 
@@ -477,8 +490,9 @@ GIN this release covers a focused surface (it grows from here):
   counts as 30 days, a day as 24 hours), so `1 mon`, `30 days`, and `720:00:00` are one term:
   `'1 mon'::interval = ANY(col)` finds a stored `{30 days}`, exactly as the full scan would. The
   stored values keep their own spelling.
-- **For arrays, `@>`, `&&`, `= ANY`, and array `=`**, and `IN` lists or `OR`s of them — `<@`
-  (contained-by) still runs by full scan; it is not GIN-accelerated yet.
+- **For arrays, `@>`, `<@`, `&&`, `= ANY`, and array `=`**, and `IN` lists or `OR`s of them.
+  `tags = '{}'` finds the empty arrays through the index too; `tags @> '{}'` (true for every
+  non-NULL array) and `tags = '{NULL}'` read the whole table.
 - **Compact postings** — the rows that share a term are stored together, their keys front-coded, so a
   GIN index takes roughly a fifth of the pages one entry per row would.
 - **No `UNIQUE`** — an inverted index has many entries per row, so `CREATE UNIQUE INDEX … USING gin`

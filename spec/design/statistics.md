@@ -379,6 +379,9 @@ only its GIN candidate uses the terms (below). Then:
 - **Provably empty** (a NULL operand, an unmatchable element, `?|` with no non-NULL key): zero rows.
 - **Full-scan fallback** (`@> '{}'`, `?&` with no non-NULL key): no term estimate; §7 of
   [estimator.md](estimator.md) applies.
+- **The empty item** (`col <@ Q`, and array `=`'s candidate for `col = '{}'`): no term estimate,
+  since the facts count no empty arrays (an empty array has no term); §7 of
+  [estimator.md](estimator.md) applies. (`Q <@ col` is `col @> Q` and takes the ALL rule.)
 - **ALL** (`@>`, `= ANY`, `?`, `?&`, and array `=`'s candidate): order the distinct terms by
   ascending `term_rows`, then ascending bytes. With `r1` the first, fold the rest under independence:
 

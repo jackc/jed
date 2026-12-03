@@ -33,6 +33,7 @@ export const SELECTIVITY_OPAQUE: EstimatorFraction = { numerator: 1n, denominato
 export const ACCESS_GIST_EQUAL = "equality";
 export const ACCESS_GIST_RANGE = "matching";
 export const ACCESS_GIN_CONTAINS = "matching";
+export const ACCESS_GIN_CONTAINED = "matching";
 export const ACCESS_GIN_OVERLAPS = "matching";
 export const ACCESS_GIN_MEMBER = "matching";
 export const ACCESS_GIN_EQUAL = "matching";

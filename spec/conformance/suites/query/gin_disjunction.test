@@ -8,11 +8,11 @@
 # The `# cost:` assertions pin that the bound is taken: each arm's posting reads (page_read +
 # gin_entry), one point lookup (with its index_fetch) per candidate of the union, and the residual operator_eval per
 # candidate. An arm whose query is provably empty (a NULL `Q`) reads nothing; an arm whose matches the
-# index cannot enumerate (`col = '{}'`) makes the whole disjunction fall back to the full scan. An
+# index cannot enumerate (`col = '{NULL}'`) makes the whole disjunction fall back to the full scan. An
 # `OR` with an arm the index cannot serve is not a GIN candidate. Costs are cross-core identical
 # (CLAUDE.md §8); query/gin_disjunction_explain.test pins the plans.
 # Format: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_mutation, query.gin_jsonb_ops, query.gin_disjunction, query.logical_connectives, expr.in_list, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.order_by, types.i32, types.text, types.array, types.jsonb, func.array_containment, func.array_quantified, func.jsonb_contains, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.gin_jsonb_ops, query.gin_disjunction, query.logical_connectives, expr.in_list, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.order_by, types.i32, types.text, types.array, types.jsonb, func.array_containment, func.array_quantified, func.jsonb_contains, resource.cost_metering
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, tags i32[], n i32)
@@ -71,14 +71,22 @@ SELECT id FROM t WHERE tags IN (NULL, ARRAY[5]) ORDER BY id
 ----
 8
 
-# an arm with an empty array matches rows the index cannot enumerate: the whole bound falls back
-# to the full scan (cost includes every row)
-# cost: 282
+# an arm with an empty array gathers the empty item, the posting every empty-array row carries
+# (gin.md §4, format v64)
+# cost: 117
 query I nosort
 SELECT id FROM t WHERE tags IN ('{}'::i32[], ARRAY[3]) ORDER BY id
 ----
 3
 5
+
+# an arm with an all-NULL array matches rows the index cannot enumerate: the whole bound falls back
+# to the full scan (cost includes every row)
+# cost: 282
+query I nosort
+SELECT id FROM t WHERE tags IN ('{NULL}'::i32[], ARRAY[3]) ORDER BY id
+----
+3
 
 # an arm holding a NULL element still gathers its non-NULL terms (array `=` treats NULL elements as
 # equal, so row 9 matches)

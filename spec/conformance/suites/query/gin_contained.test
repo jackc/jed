@@ -1,0 +1,265 @@
+# GIN-bounded contained-by — `col <@ Q` (also spelled `Q @> col`) over a GIN-indexed array column
+# gathers the union of Q's element posting lists PLUS the empty item, the posting a row whose array has
+# no element carries (spec/design/gin.md §2/§4, format_version 64; PostgreSQL's
+# GIN_SEARCH_MODE_INCLUDE_EMPTY). The gather is a superset — it also holds rows sharing only one
+# element with Q — and the residual `<@` makes it exact, so the rows are the full scan's: the oracle
+# agrees. A NULL element is contained by nothing, so `{1,NULL}` and `{NULL}` never match; a NULL
+# array never matches; `{}` is contained by every non-NULL Q. `col = '{}'` gathers the empty item
+# alone; `Q <@ col` is `col @> Q`.
+#
+# The `# cost:` assertions pin that the bound is taken: each term's posting read (page_read +
+# gin_entry), one point lookup (with its index_fetch) per candidate, and the residual operator_eval
+# per candidate. A NULL Q reads nothing. Costs are cross-core identical (CLAUDE.md §8);
+# query/gin_contained_explain.test pins the plans. Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_array_eq, query.gin_mutation, query.gin_disjunction, query.gin_contained, query.logical_connectives, expr.in_list, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.order_by, types.i32, types.text, types.array, func.array_containment, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, tags i32[], n i32)
+
+statement ok
+CREATE INDEX t_tags_gin ON t USING gin (tags)
+
+statement ok
+INSERT INTO t VALUES
+  (1, '{1,2}', 1),
+  (2, '{2,1,2}', 2),
+  (3, '{3}', 3),
+  (4, '{1,2,3}', 4),
+  (5, '{}', 5),
+  (6, NULL, 6),
+  (7, '{4,5}', 7),
+  (8, '{5}', 8),
+  (9, '{1,NULL}', 9),
+  (10, '{NULL}', 10),
+  (11, '{}', 11),
+  (12, '{{1,2},{2,1}}', 12)
+
+# Filler rows no predicate below admits: they make the table large enough that the index bound's
+# point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
+# ---- col <@ Q: Q's element postings ∪ the empty item, rechecked ----------------------------------
+
+# cost: 264
+query I nosort
+SELECT id FROM t WHERE tags <@ '{1,2}' ORDER BY id
+----
+1
+2
+5
+11
+12
+
+# the same with the operands of @> swapped
+# cost: 264
+query I nosort
+SELECT id FROM t WHERE '{1,2}' @> tags ORDER BY id
+----
+1
+2
+5
+11
+12
+
+# a wider Q: every row of only 1/2/3 elements, and the empty ones
+# cost: 304
+query I nosort
+SELECT id FROM t WHERE tags <@ ARRAY[3,2,1] ORDER BY id
+----
+1
+2
+3
+4
+5
+11
+12
+
+# an element of Q no row holds contributes an empty posting list
+# cost: 150
+query I nosort
+SELECT id FROM t WHERE tags <@ ARRAY[5,99] ORDER BY id
+----
+5
+8
+11
+
+# a NULL element of Q matches nothing; the other elements still gather
+# cost: 264
+query I nosort
+SELECT id FROM t WHERE tags <@ ARRAY[1,NULL,2] ORDER BY id
+----
+1
+2
+5
+11
+12
+
+# an empty Q gathers the empty item alone
+# cost: 75
+query I nosort
+SELECT id FROM t WHERE tags <@ '{}' ORDER BY id
+----
+5
+11
+
+# an all-NULL Q is the same: only the empty arrays are contained by it
+# cost: 75
+query I nosort
+SELECT id FROM t WHERE tags <@ '{NULL}' ORDER BY id
+----
+5
+11
+
+# a NULL Q is provably empty: nothing is read
+# cost: 0
+query I nosort
+SELECT id FROM t WHERE tags <@ NULL::i32[] ORDER BY id
+----
+
+# the residual keeps the rest of the WHERE
+# cost: 316
+query I nosort
+SELECT id FROM t WHERE tags <@ ARRAY[1,2,3] AND n > 3 ORDER BY id
+----
+4
+5
+11
+12
+
+# ---- col = '{}' gathers the empty item --------------------------------------------------------------
+
+# cost: 75
+query I nosort
+SELECT id FROM t WHERE tags = '{}' ORDER BY id
+----
+5
+11
+
+# an all-NULL Q still falls back to the full scan: `{NULL}` rows carry no entry
+# cost: 146
+query I nosort
+SELECT id FROM t WHERE tags = '{NULL}' ORDER BY id
+----
+10
+
+# ---- Q <@ col is col @> Q ---------------------------------------------------------------------------
+
+# cost: 155
+query I nosort
+SELECT id FROM t WHERE '{2,1}' <@ tags ORDER BY id
+----
+1
+2
+4
+12
+
+# ---- disjunctions ---------------------------------------------------------------------------------
+
+# a `<@` arm unions with the others
+# cost: 233
+query I nosort
+SELECT id FROM t WHERE tags <@ '{5}' OR tags @> '{3}' ORDER BY id
+----
+3
+4
+5
+8
+11
+
+# an empty-array IN arm no longer falls back: it gathers the empty item
+# cost: 155
+query I nosort
+SELECT id FROM t WHERE tags IN ('{}'::i32[], ARRAY[3]) ORDER BY id
+----
+3
+5
+11
+
+# ---- UPDATE / DELETE bound by `<@` -------------------------------------------------------------------
+
+# cost: 156
+query II nosort
+UPDATE t SET n = n + 100 WHERE tags <@ '{4,5}' RETURNING id, n
+----
+5
+105
+7
+107
+8
+108
+11
+111
+
+# the maintained index: a row moved to and from the empty array
+statement ok
+UPDATE t SET tags = '{}' WHERE id = 3
+
+statement ok
+UPDATE t SET tags = '{9}' WHERE id = 5
+
+# cost: 112
+query I nosort
+SELECT id FROM t WHERE tags <@ '{3}' ORDER BY id
+----
+3
+11
+
+# cost: 113
+query I nosort
+SELECT id FROM t WHERE tags <@ '{9}' ORDER BY id
+----
+3
+5
+11
+
+# cost: 73
+statement ok
+DELETE FROM t WHERE tags <@ '{}'
+
+query I nosort
+SELECT id FROM t WHERE id < 1000 ORDER BY id
+----
+1
+2
+4
+5
+6
+7
+8
+9
+10
+12
+
+# cost: 228
+query I nosort
+SELECT id FROM t WHERE tags <@ '{1,2,9}' ORDER BY id
+----
+1
+2
+5
+12
+
+# ---- other element types share the empty item ----------------------------------------------------
+
+statement ok
+CREATE TABLE s (id i32 PRIMARY KEY, words text[])
+
+statement ok
+CREATE INDEX s_words_gin ON s USING gin (words)
+
+statement ok
+INSERT INTO s VALUES (1, '{a,b}'), (2, '{}'), (3, '{b}'), (4, '{c,a}'), (5, NULL), (6, '{""}')
+
+query I nosort
+SELECT id FROM s WHERE words <@ '{a,b,""}' ORDER BY id
+----
+1
+2
+3
+6
+
+query I nosort
+SELECT id FROM s WHERE words = '{}' ORDER BY id
+----
+2

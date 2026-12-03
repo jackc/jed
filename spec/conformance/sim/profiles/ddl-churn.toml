@@ -6,7 +6,8 @@
 # Wide and signed-scale numeric columns store 16-byte and negative-scale slots and i16 typmods
 # (decimal.md §2, §6a). Generated columns over id are stored (computed) or virtual (a NULL slot), and
 # never written (generated-columns.md). Materialized views over a table are created, refreshed (with
-# and without data, CONCURRENTLY), indexed, analyzed, and dropped (materialized-views.md).
+# and without data, CONCURRENTLY), indexed, analyzed, and dropped (materialized-views.md). GIN-indexed
+# i32[] columns hold empty arrays (the empty item), NULL arrays and element arrays (gin.md §2, §4).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
@@ -17,6 +18,7 @@ array_typmod = 1
 bpchar = 1
 decimal_wide = 1
 generated = 1
+gin = 1
 
 [weights]
 create_table = 6

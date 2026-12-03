@@ -1,0 +1,195 @@
+# GIN-bounded contained-by — the selected plan (jed-only: EXPLAIN is jed's own rendering, never
+# oracle-imported). Pins that `col <@ Q`, `Q @> col`, and `col = '{}'` over a GIN-indexed array column
+# take the GIN bound (spec/design/gin.md §2/§6) for SELECT, UPDATE, and DELETE, also on one column of
+# a multi-column index and as an `OR` arm; that `Q <@ col` is the `@>` bound; and that `<@` takes no
+# term-statistics estimate (the empty item has no term), keeping the structural `matching` default
+# after ANALYZE. The rows are oracle-checked in query/gin_contained.test.
+# Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, query.gin_scan, query.gin_array_eq, query.gin_mutation, query.gin_disjunction, query.gin_contained, query.logical_connectives, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, types.i32, types.array, func.array_containment, expr.arithmetic, cast.operator, maintenance.analyze, maintenance.analyze_gin_terms
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, tags i32[], n i32)
+
+statement ok
+CREATE INDEX t_tags_gin ON t USING gin (tags)
+
+statement ok
+INSERT INTO t SELECT g::i32, ARRAY[g % 10, g % 7]::i32[], g::i32 FROM generate_series(1, 200) AS g
+
+statement ok
+INSERT INTO t SELECT g::i32, '{}'::i32[], g::i32 FROM generate_series(201, 210) AS g
+
+# Filler rows with NULL tags: they carry no index entry and no predicate below admits them.
+statement ok
+INSERT INTO t SELECT g::i32, NULL, NULL FROM generate_series(1001, 1800) AS g
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE tags <@ ARRAY[1,2]
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE '{1,2}' @> tags
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE '{1,2}' <@ tags
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE tags = '{}'
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM t WHERE tags <@ ARRAY[3] OR tags @> ARRAY[4,5]
+----
+0
+Filter
+conjuncts=1
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+
+query ITT nosort
+EXPLAIN (COSTS false) UPDATE t SET n = 0 WHERE tags <@ ARRAY[1,1]
+----
+0
+Update t
+sets=1
+1
+Filter
+conjuncts=1
+2
+Scan t
+GIN bound: using t_tags_gin; touched=1
+
+query ITT nosort
+EXPLAIN (COSTS false) DELETE FROM t WHERE tags <@ '{}'
+----
+0
+Delete t
+-
+1
+Filter
+conjuncts=1
+2
+Scan t
+GIN bound: using t_tags_gin; touched=1
+
+# the estimates: the structural `matching` default before and after ANALYZE (the empty item has no
+# term statistics), against `@>`, which ANALYZE refines
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE tags <@ ARRAY[1,2]
+----
+0
+Filter
+conjuncts=1
+11
+408
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+11
+386
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE tags = '{}'
+----
+0
+Filter
+conjuncts=1
+6
+403
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+11
+386
+
+statement ok
+ANALYZE t
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE tags <@ ARRAY[1,2]
+----
+0
+Filter
+conjuncts=1
+11
+408
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+11
+386
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE tags = '{}'
+----
+0
+Filter
+conjuncts=1
+6
+403
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+11
+386
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE '{1,2}' <@ tags
+----
+0
+Filter
+conjuncts=1
+3
+201
+1
+Scan t
+GIN bound: using t_tags_gin; touched=2
+3
+195
+
+# one column of a multi-column index
+statement ok
+CREATE TABLE m (id i32 PRIMARY KEY, a i32[], b i32[])
+
+statement ok
+CREATE INDEX m_ab_gin ON m USING gin (a, b)
+
+statement ok
+INSERT INTO m SELECT g::i32, ARRAY[g % 10]::i32[], CASE WHEN g % 50 = 0 THEN '{}'::i32[] ELSE ARRAY[g % 9]::i32[] END FROM generate_series(1, 2000) AS g
+
+query ITT nosort
+EXPLAIN (COSTS false) SELECT id FROM m WHERE b <@ ARRAY[7]
+----
+0
+Filter
+conjuncts=1
+1
+Scan m
+GIN bound: using m_ab_gin; touched=2
