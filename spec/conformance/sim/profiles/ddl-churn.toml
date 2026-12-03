@@ -8,6 +8,7 @@
 # never written (generated-columns.md). Materialized views over a table are created, refreshed (with
 # and without data, CONCURRENTLY), indexed, analyzed, and dropped (materialized-views.md). GIN-indexed
 # i32[] columns hold empty arrays (the empty item), NULL arrays and element arrays (gin.md §2, §4).
+# GiST-indexed i32range columns are indexed whole or partially (WHERE id % 3 <> 0, gist.md §5.1).
 
 description = "CREATE/DROP/ALTER of tables, indexes, columns, and sequences; REINDEX; enum ADD VALUE; ALTER DOMAIN; materialized views"
 
@@ -19,6 +20,8 @@ bpchar = 1
 decimal_wide = 1
 generated = 1
 gin = 1
+gist = 1
+gist_partial = 500
 
 [weights]
 create_table = 6

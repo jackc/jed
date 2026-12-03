@@ -6319,12 +6319,12 @@ impl Engine {
         }
         // The optional `WHERE predicate` making the index PARTIAL (spec/design/indexes.md §9): a
         // boolean expression over the table's own columns, validated with PG-agreeing codes. B-tree
-        // only this slice (a partial GIN/GiST index is a follow-on). Validated after the key elements
+        // or GiST (gist.md §5.1); a partial GIN index is a follow-on. Validated after the key elements
         // (PG resolves the key list first) and stored as canonical text (format_version 27).
         let predicate: Option<IndexKeyExpr> = match &ci.predicate {
             None => None,
             Some(pred) => {
-                if kind != IndexKind::Btree {
+                if kind == IndexKind::Gin {
                     return Err(EngineError::new(
                         SqlState::FeatureNotSupported,
                         format!(

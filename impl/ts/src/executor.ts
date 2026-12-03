@@ -12801,11 +12801,12 @@ export class Engine {
       );
     }
     // The optional `WHERE predicate` making the index PARTIAL (spec/design/indexes.md §9): a boolean
-    // expression over the table's own columns, validated with PG-agreeing codes. B-tree only this slice.
-    // Validated after the key elements and stored as canonical text (format_version 27).
+    // expression over the table's own columns, validated with PG-agreeing codes. B-tree or GiST
+    // (gist.md §5.1); a partial GIN index is a follow-on. Validated after the key elements and
+    // stored as canonical text (format_version 27).
     let predicate: { exprText: string; expr: Expr } | undefined;
     if (ci.predicate) {
-      if (kind !== "btree") {
+      if (kind === "gin") {
         throw engineError(
           "feature_not_supported",
           `a partial (WHERE) ${ci.using} index is not supported yet`,
@@ -34186,7 +34187,7 @@ export function inventoryScanCandidates(
     }
   }
   for (const idx of rel.table.indexes) {
-    const bound = buildGistBoundForIndex(filter, idx, rel.table.columns, rel.offset);
+    const bound = buildGistBoundForIndex(filter, idx, rel, engine);
     if (bound !== null) {
       candidates.push(
         storageOrderCandidate("gist", bound.nameKey, { kind: "gist", gist: bound }, filter),
@@ -36470,6 +36471,9 @@ function partialIndexScanSelectivity(
     constrained = bound.index.eqCols.length + (bound.index.range !== null ? 1 : 0);
   } else if (bound !== null && bound.kind === "indexSet") {
     constrained = bound.indexSet.tuple.length;
+  } else if (bound !== null && bound.kind === "gist") {
+    // A GiST bound constrains its one key column (gist.md §5.1).
+    constrained = 1;
   } else {
     return access;
   }
@@ -37848,9 +37852,14 @@ export function inventoryINLCandidates(
   // matching ordinary SELECT planning; only a bare earlier-sibling column is admissible.
   const filters = [on, whereFilter].filter((f): f is RExpr => f !== null);
   for (const idx of rel.table.indexes) {
-    // A partial GiST index (a partial EXCLUDE's backing index — gist.md §7.1) holds only the
-    // predicate's rows, so it is constraint-only, never a candidate.
-    if (idx.kind !== "gist" || idx.keys.length !== 1 || idx.predicate !== undefined) continue;
+    // A partial GiST index holds only its predicate's rows, so it is an inner only under the
+    // indexes.md §9.3 index-nested-loop rule (gist.md §5.1).
+    if (
+      idx.kind !== "gist" ||
+      idx.keys.length !== 1 ||
+      (idx.predicate !== undefined && !inlPartialAdmissible(on, whereFilter, rel, idx, engine))
+    )
+      continue;
     const ci = indexFirstColumn(idx);
     const colGlobal = rel.offset + ci;
     const colType = rel.table.columns[ci]!.type;
@@ -38430,24 +38439,40 @@ function ginMatchOperand(
 }
 
 // buildGistBoundForIndex inventories one single-column GiST index. Multi-column GiST indexes are
-// EXCLUDE backing structures and remain constraint-only, never planner candidates.
+// EXCLUDE backing structures and remain constraint-only, never planner candidates. A PARTIAL GiST
+// index — a CREATE INDEX … USING gist … WHERE, or the backing index of a partial EXCLUDE … WHERE —
+// holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
+// (gist.md §5.1, the indexes.md §9.1 prover). The bound conjunct is a strict operator on this
+// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
 export function buildGistBoundForIndex(
   filter: RExpr,
   idx: IndexDef,
-  columns: Column[],
-  offset: number,
+  rel: ScopeRel,
+  engine: Engine,
 ): GistBound | null {
-  if (idx.kind !== "gist" || idx.keys.length !== 1 || idx.predicate !== undefined) return null;
+  if (idx.kind !== "gist" || idx.keys.length !== 1) return null;
   const ci = indexFirstColumn(idx);
-  const colGlobal = offset + ci;
-  const colType = columns[ci]!.type;
+  const colGlobal = rel.offset + ci;
+  const colType = rel.table.columns[ci]!.type;
+  const admissible = (): boolean => {
+    if (idx.predicate === undefined) return true;
+    let rindex: ResolvedIndex;
+    try {
+      rindex = engine.resolveIndex(rel.table, idx);
+    } catch {
+      return false;
+    }
+    return (
+      rindex.predicate !== undefined && filterImpliesPredicate(filter, rindex.predicate, rel.offset)
+    );
+  };
   if (colType.kind === "range") {
     const m = gistMatch(filter, colGlobal);
-    if (m !== null) {
+    if (m !== null && admissible()) {
       return { nameKey: idx.name, strategy: m.strategy, colGlobal };
     }
   } else if (isGistScalarType(colType)) {
-    if (gistScalarMatch(filter, colGlobal) !== null) {
+    if (gistScalarMatch(filter, colGlobal) !== null && admissible()) {
       return {
         nameKey: idx.name,
         strategy: "equal",

@@ -457,6 +457,21 @@ function excludeFollowonTableDB(): Engine {
   return db;
 }
 
+// gistFollowonTableDB is the v65 GiST follow-ons golden (spec/design/gist.md §5.1): a standalone
+// partial GiST index over a range column beside a plain scalar GiST index (Ruby GIST_FOLLOWON_TABLE).
+function gistFollowonTableDB(): Engine {
+  const db = goldenDb();
+  run(db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32, span i32range, live boolean)");
+  run(
+    db,
+    "INSERT INTO t VALUES (1, 7, '[1,5)', true), (2, 7, '[3,8)', false), " +
+      "(3, NULL, '[10,20)', true), (4, 9, NULL, true), (5, 9, '[2,4)', NULL)",
+  );
+  run(db, "CREATE INDEX t_room_gist ON t USING gist (room)");
+  run(db, "CREATE INDEX t_span_live ON t USING gist (span) WHERE live");
+  return db;
+}
+
 // ginUuidTableDB has a GIN index over a uuid[] column (kind 1) — the non-integer GIN element-type
 // golden (spec/design/gin.md §3/§4): each GIN term is the element's 16-byte uuid-raw16 key encoding,
 // so entries are encode_uuid(term) ‖ storage_key (empty payload). Rows mirror ginArrayTableDB: term
@@ -1620,6 +1635,7 @@ test("write matches goldens (byte-identical to Rust/Go/Ruby)", () => {
     { name: "gist_scalar_table.jed", build: gistScalarTableDB },
     { name: "gist_exclude_table.jed", build: gistExcludeTableDB },
     { name: "exclude_followon_table.jed", build: excludeFollowonTableDB },
+    { name: "gist_followon_table.jed", build: gistFollowonTableDB },
     { name: "array_composite_table.jed", build: arrayCompositeTableDB },
     { name: "composite_array_field_table.jed", build: compositeArrayFieldTableDB },
     { name: "composite_range_field_table.jed", build: compositeRangeFieldTableDB },
@@ -1720,6 +1736,7 @@ test("read goldens reproduces rows", () => {
     { name: "gist_scalar_table.jed", build: gistScalarTableDB, table: "t" },
     { name: "gist_exclude_table.jed", build: gistExcludeTableDB, table: "booking" },
     { name: "exclude_followon_table.jed", build: excludeFollowonTableDB, table: "t" },
+    { name: "gist_followon_table.jed", build: gistFollowonTableDB, table: "t" },
     { name: "array_composite_table.jed", build: arrayCompositeTableDB, table: "t" },
     { name: "composite_array_field_table.jed", build: compositeArrayFieldTableDB, table: "t" },
     { name: "composite_range_field_table.jed", build: compositeRangeFieldTableDB, table: "t" },

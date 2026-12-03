@@ -17,12 +17,22 @@ reader/fallback outcomes and production histories' cross-core byte equality are 
 A fourth independent encoder/decoder (the Ruby reference in
 [verify.rb](verify.rb)) pins the goldens so they are not merely self-certified.
 
-## Version scope (`format_version` 64)
+## Version scope (`format_version` 65)
 
 > **The encrypted variant** ([encrypted.md](encrypted.md)) is the same `format_version` with a
 > nonzero `suite` byte at meta offset 6; it amends this layout only where encrypted.md says (page
 > capacity, bound pointers, the key block at pages 2–3, the authenticated meta). A reader that
 > predates it rejects that byte as a nonzero reserved field.
+
+`format_version` **65** — **GiST follow-ons** ([../design/gist.md §5.1](../design/gist.md)). No byte
+layout change. The `index_flags` bit1 `has_predicate` (and the v31/v32 dependency lists after it) is
+legal on **any** GiST index, not only one an exclusion constraint names: `CREATE INDEX … USING gist …
+WHERE predicate` builds a standalone partial GiST index that serves reads. A v64 reader must reject such
+a file (it treats a partial GiST index that backs no exclusion as `XX001`; were it to accept the bytes
+it would still descend the index, but an older planner never checks the predicate's implication and
+would return only the qualifying rows). A partial GIN index remains `XX001`. The new
+`gist_followon_table` golden pins the shape; a file without one changes only by its version byte + meta
+CRC. Readers accept only the exact current version.
 
 `format_version` **64** — **GIN follow-ons** ([../design/gin.md §4/§7](../design/gin.md)). Every
 `array_ops` GIN posting prefix (the term part of a run key, after a multi-column index's column tag)
@@ -1226,7 +1236,7 @@ after the checks, and retires column-flag bit0; **v56** drops the name, and move
 | &nbsp;&nbsp;`key_col_count` | u16 — ≥ 1; per index key **element** (a column or, **v26**, an expression): |
 | &nbsp;&nbsp;`key_element` ×`key_col_count` | per element a `u16` in **index-key order**: a **column ordinal** (`< col_count`; duplicates allowed — indexes.md §1; an out-of-range non-sentinel ordinal is `XX001`), **or** the sentinel **`0xFFFF`** (**new in v26**) marking an **expression key**, immediately followed by a `u16 expr_len` + `expr_len` UTF-8 bytes of the expression's canonical text (*Check-expression text* below). An expression element re-parses at load (kept unparsed on failure — [unparsable-definitions.md](../design/unparsable-definitions.md)) and re-resolves against this table's columns to recover its result type; a plain column index writes no `0xFFFF` and is byte-identical to v6 |
 | &nbsp;&nbsp;`index_flags` | u8 — bit0 `unique` (**new in v6** — indexes.md §8); **bit1 `has_predicate`** (**new in v27** — a partial index, indexes.md §9; the predicate text follows `index_kind`); bit2 `has_host_deps` (v31), bit3 `has_timezone_deps` (v32), **bit4 `has_key_options`** (**new in v46** — indexes.md §11; B-tree only); **bit5 `is_constraint`** (**new in v50** — the index backs a `UNIQUE` constraint, constraints.md §5.5; only with bit0); bits 6–7 reserved, written 0 (a set reserved bit is `XX001`) |
-| &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint — `has_predicate` set on a GIN index, or on a GiST index no exclusion names, is `XX001` |
+| &nbsp;&nbsp;`index_kind` | u8 — **new in v13**: `0` = ordered B-tree, `1` = GIN ([../design/gin.md](../design/gin.md)); `2` = GiST (**new in v20** — a persisted R-tree, `index_root_page` points at its root, pages 5/6 above, [../design/gist.md](../design/gist.md)); `3…` reserved. At v20 a value `> 2` is `XX001`. A GIN/GiST index always has `index_flags` bit0 (`unique`) clear. A partial index (`index_flags` bit1) is B-tree, or (**v45**) the GiST index backing a partial exclusion constraint, or (**v65**) any GiST index — `has_predicate` set on a GIN index is `XX001` |
 | &nbsp;&nbsp;`index_pred_len` | u16 — **only present when `index_flags` bit1 (`has_predicate`)** (**new in v27**); written *after* `index_kind` |
 | &nbsp;&nbsp;`index_pred` | UTF-8 — the partial index's predicate text (*Check-expression text* below), `index_pred_len` bytes; re-parses at load (kept unparsed on failure) and re-resolves against this table's columns (indexes.md §9) |
 | &nbsp;&nbsp;`host_deps` | only when bit2 is set: the v31 dependency list described in Version scope above; follows the optional predicate |

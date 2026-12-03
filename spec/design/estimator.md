@@ -368,12 +368,14 @@ candidate's rows, `gin_entry`, and pages. Ordered/PK bounds derive their
 program from their equality prefix, optional trailing range, and interval disjunction. Unsupported
 access predicates use `opaque`.
 
-A **partial** B-tree index holds only its qualifying rows ([indexes.md](indexes.md) §9), so a bound
-or interval set over one (and the full partial-index scan, indexes.md §9.2) further ANDs into its
+A **partial** B-tree or GiST index holds only its qualifying rows ([indexes.md](indexes.md) §9,
+[gist.md §5.1](gist.md)), so a bound or interval set over one (and the full partial-index scan,
+indexes.md §9.2) further ANDs into its
 scan-row program, after the access predicate's own (statistics-refined) program, each top-level
 conjunct of the index predicate — in predicate order, with the structural (statistics-free) rules
 above — that reads no column of the key elements the access predicate constrains (the equality
-prefix and range element; for an interval set, its consumed members). A skipped conjunct usually
+prefix and range element; for an interval set, its consumed members; for a GiST bound, its one key
+column). A skipped conjunct usually
 restates the access predicate's own range (an index `ON t (amt) WHERE amt > 0` bounded by
 `amt > 50`). A `zero` or unique access program is unchanged. Output rows are unaffected.
 

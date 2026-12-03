@@ -433,6 +433,18 @@ func excludeFollowonTableDB(t *testing.T) *Session {
 	return db
 }
 
+// gistFollowonTableDB is the v65 GiST follow-ons golden (spec/design/gist.md §5.1): a standalone
+// partial GiST index over a range column beside a plain scalar GiST index (Ruby GIST_FOLLOWON_TABLE).
+func gistFollowonTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (id i32 PRIMARY KEY, room i32, span i32range, live boolean)")
+	run(t, db, "INSERT INTO t VALUES (1, 7, '[1,5)', true), (2, 7, '[3,8)', false), "+
+		"(3, NULL, '[10,20)', true), (4, 9, NULL, true), (5, 9, '[2,4)', NULL)")
+	run(t, db, "CREATE INDEX t_room_gist ON t USING gist (room)")
+	run(t, db, "CREATE INDEX t_span_live ON t USING gist (span) WHERE live")
+	return db
+}
+
 // ginUuidTableDB has a GIN index over a uuid[] column (kind 1) — the non-integer GIN element-type
 // golden (spec/design/gin.md §3/§4): each GIN term is the element's 16-byte uuid-raw16 key encoding,
 // so entries are encode_uuid(term) ‖ storage_key (empty payload). Rows mirror ginArrayTableDB: term
@@ -1514,6 +1526,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"gist_scalar_table.jed", gistScalarTableDB},
 		{"gist_exclude_table.jed", gistExcludeTableDB},
 		{"exclude_followon_table.jed", excludeFollowonTableDB},
+		{"gist_followon_table.jed", gistFollowonTableDB},
 		{"array_composite_table.jed", arrayCompositeTableDB},
 		{"composite_array_field_table.jed", compositeArrayFieldTableDB},
 		{"composite_range_field_table.jed", compositeRangeFieldTableDB},
@@ -1620,6 +1633,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"gist_scalar_table.jed", gistScalarTableDB, "t"},
 		{"gist_exclude_table.jed", gistExcludeTableDB, "booking"},
 		{"exclude_followon_table.jed", excludeFollowonTableDB, "t"},
+		{"gist_followon_table.jed", gistFollowonTableDB, "t"},
 		{"array_composite_table.jed", arrayCompositeTableDB, "t"},
 		{"composite_array_field_table.jed", compositeArrayFieldTableDB, "t"},
 		{"composite_range_field_table.jed", compositeRangeFieldTableDB, "t"},

@@ -1,0 +1,226 @@
+# Partial GiST plan selection (spec/design/gist.md §5.1): EXPLAIN pins that a partial GiST index is
+# descended exactly when the WHERE implies its predicate, for the range and scalar `=` opclasses, for
+# UPDATE/DELETE, for the backing index of a partial EXCLUDE, and as an index-nested-loop inner.
+# Cross-core-checked, not oracle-checked: EXPLAIN output and the scalar `=` opclass (jed's in-core
+# btree_gist, gist.md §10) are jed's own. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_scalar_index, ddl.gist_partial_index, ddl.exclusion_constraint, ddl.exclusion_partial, query.gist_scan, query.gist_scalar_scan, query.gist_index_nested_loop, query.join_inner, query.explain, dml.explain, dml.insert, dml.insert_select, dml.update, dml.delete, query.select, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, r int4range, room i32, live boolean)
+
+statement ok
+CREATE INDEX t_r_live ON t USING gist (r) WHERE live
+
+statement ok
+CREATE INDEX t_room_pos ON t USING gist (room) WHERE room > 0
+
+statement ok
+INSERT INTO t SELECT g, int4range(g, g + 2), g % 7 - 2, g % 3 = 0 FROM generate_series(1, 90) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE live AND r && int4range(4,6)
+----
+0
+Filter
+conjuncts=2
+1
+40
+1
+Scan t
+GiST bound: using t_r_live; touched=3
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE r && int4range(4,6)
+----
+0
+Filter
+conjuncts=1
+30
+301
+1
+Scan t
+Full scan; touched=2
+90
+91
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE room = 3
+----
+0
+Filter
+conjuncts=1
+1
+38
+1
+Scan t
+GiST bound: using t_room_pos; touched=2
+1
+36
+
+query ITTII nosort
+EXPLAIN SELECT id FROM t WHERE room = -1
+----
+0
+Filter
+conjuncts=1
+1
+182
+1
+Scan t
+Full scan; touched=2
+90
+91
+
+query ITTII nosort
+EXPLAIN UPDATE t SET room = room WHERE live AND r && int4range(4,6)
+----
+0
+Update t
+sets=1
+1
+39
+1
+Filter
+conjuncts=2
+1
+39
+2
+Scan t
+GiST bound: using t_r_live; touched=3
+1
+36
+
+query ITTII nosort
+EXPLAIN DELETE FROM t WHERE room = 4
+----
+0
+Delete t
+-
+1
+37
+1
+Filter
+conjuncts=1
+1
+37
+2
+Scan t
+GiST bound: using t_room_pos; touched=1
+1
+36
+
+statement ok
+CREATE TABLE q (id i32 PRIMARY KEY, w int4range, k i32)
+
+statement ok
+INSERT INTO q VALUES (1, '[4,6)', 3), (2, '[40,41)', -1)
+
+query ITTII nosort
+EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.room = q.k
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+1
+275
+1
+Scan q
+Full scan; touched=2
+2
+3
+1
+Scan t
+Full scan; touched=2
+90
+91
+
+query ITTII nosort
+EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.r && q.w AND t.live
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+2
+79
+1
+Scan q
+Full scan; touched=2
+2
+3
+1
+Scan t
+Index-nested-loop GiST bound: using t_r_live; touched=3; filter:conjuncts=1
+2
+72
+
+# the WHERE implies the NULL-rejecting `room > 0`, so the partial index may be the inner
+query ITTII nosort
+EXPLAIN SELECT q.id, t.id FROM q JOIN t ON t.room = q.k WHERE t.room > 0
+----
+0
+Nested Loop
+inner; on:conjuncts=1
+2
+81
+1
+Scan q
+Full scan; touched=2
+2
+3
+1
+Scan t
+Index-nested-loop GiST bound: using t_room_pos; touched=2; filter:conjuncts=1
+2
+74
+
+query II rowsort
+SELECT q.id, t.id FROM q JOIN t ON t.room = q.k WHERE t.room > 0
+----
+1
+12
+1
+19
+1
+26
+1
+33
+1
+40
+1
+47
+1
+5
+1
+54
+1
+61
+1
+68
+1
+75
+1
+82
+1
+89
+
+statement ok
+CREATE TABLE rsv (id i32 PRIMARY KEY, during int4range, active boolean, EXCLUDE USING gist (during WITH &&) WHERE (active))
+
+statement ok
+INSERT INTO rsv SELECT g, int4range(g * 10, g * 10 + 5), g % 2 = 0 FROM generate_series(1, 60) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM rsv WHERE active AND during && int4range(100,120)
+----
+0
+Filter
+conjuncts=2
+1
+40
+1
+Scan rsv
+GiST bound: using rsv_during_excl; touched=3
+1
+36

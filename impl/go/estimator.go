@@ -1337,6 +1337,9 @@ func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate 
 		}
 	case candidate.bound.indexSet != nil:
 		constrained = len(candidate.bound.indexSet.tuple)
+	case candidate.bound.gist != nil:
+		// A GiST bound constrains its one key column (gist.md §5.1).
+		constrained = 1
 	default:
 		return access
 	}

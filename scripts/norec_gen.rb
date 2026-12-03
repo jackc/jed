@@ -130,6 +130,8 @@
 #              the equivalent sibling <@ spelling over the wrapped COALESCE(col, col) defeats the bound.
 #   gist_inl — GiST range @> and fixed-width scalar = sibling operands bound the inner; equivalent
 #              <@ and paired-inequality spellings defeat the bounds.
+#   gist_partial — a partial GiST index (WHERE live) bounds `live AND r && Q` only when the WHERE
+#              implies its predicate; `live AND Q && COALESCE(r, r)` full-scans. Same rows.
 #   exclude_btree — an EXCLUDE USING btree constraint's ordered backing index (and a partial one's,
 #              under its predicate conjunct) bounds `code = c`; `code + 0 = c` full-scans. Same rows.
 #   where_pushdown — single-relation WHERE conjuncts over a join run as their (preserved) base
@@ -677,6 +679,10 @@ EXCLUDE_BTREE_REQ = %w[ddl.create_table ddl.primary_key ddl.exclusion_constraint
                        ddl.exclusion_partial dml.insert dml.insert_multi_row query.select
                        query.order_by query.where_eq query.logical_connectives expr.arithmetic
                        types.i32 types.text types.boolean types.boolean_storable].freeze
+GIST_PARTIAL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_partial_index
+                      query.gist_scan dml.insert dml.insert_multi_row dml.update query.select
+                      query.order_by query.logical_connectives types.i32 types.range types.boolean
+                      func.range_constructors func.range_operators expr.coalesce].freeze
 GIST_SCALAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index query.gist_scalar_scan
                      dml.insert dml.insert_multi_row query.select query.order_by
                      query.comparison_order query.logical_connectives types.i32 query.where_eq].freeze
@@ -3782,6 +3788,59 @@ def gen_gist(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: partial GiST index (gist.md §5.1) ----------------------------------------------------
+# A partial GiST index `USING gist (r) WHERE live` holds only the live rows. `live AND r && Q` implies
+# its predicate, so the planner descends it; `live AND Q && COALESCE(r, r)` is the same predicate with no
+# accelerable conjunct, so it full-scans. A plain `r && Q` must NOT use the partial index (the prover
+# rejects it) and must still see the non-live rows. Rows are known by construction (a non-empty r
+# overlaps a non-empty [qlo, qhi) iff r.lo < qhi and qlo < r.hi). An UPDATE then flips some rows' live,
+# moving them into and out of the index, and the pairs repeat.
+def gen_gist_partial(seed)
+  rng = Random.new(seed)
+  ids = (1..40).to_a.sample(14, random: rng).sort
+  rows = ids.map do |id|
+    r = case rng.rand(0..7)
+        when 0 then nil
+        when 1 then :empty
+        else
+          lo = rng.rand(0..10)
+          [lo, lo + rng.rand(1..5)]
+        end
+    live = [true, true, false, nil][rng.rand(0..3)]
+    [id, r, live]
+  end
+  overlaps = ->(r, qlo, qhi) { r.is_a?(Array) && r[0] < qhi && qlo < r[1] }
+  lit = ->(r) { r.nil? ? "NULL" : r == :empty ? "'empty'" : "'[#{r[0]},#{r[1]})'" }
+  blit = ->(b) { b.nil? ? "NULL" : b.to_s }
+
+  out = header(seed, GIST_PARTIAL_REQ, "partial GiST index (live AND r && Q vs a COALESCE full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, r int4range, live boolean)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, r, l| "(#{id}, #{lit.call(r)}, #{blit.call(l)})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_r_live ON t USING gist (r) WHERE live")
+
+  pairs = lambda do |qlo, qhi|
+    q = "int4range(#{qlo}, #{qhi})"
+    live_exp = rows.select { |_, r, l| l == true && overlaps.call(r, qlo, qhi) }.map { |id, _, _| id.to_s }
+    all_exp = rows.select { |_, r, _| overlaps.call(r, qlo, qhi) }.map { |id, _, _| id.to_s }
+    out << "# partial GiST bound (live AND r && #{q})"
+    q(out, "I", "SELECT id FROM t WHERE live AND r && #{q} ORDER BY id", live_exp)
+    out << "# full scan (COALESCE hides the column) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE live AND #{q} && COALESCE(r, r) ORDER BY id", live_exp)
+    out << "# no implication: the partial index must not serve, every overlapping row returns"
+    q(out, "I", "SELECT id FROM t WHERE r && #{q} ORDER BY id", all_exp)
+  end
+
+  pairs.call(2, 5)
+  pairs.call(7, 9)
+  flip = ids.sample(5, random: rng).sort
+  stmt(out, "UPDATE t SET live = NOT COALESCE(live, false) WHERE id IN (#{flip.join(', ')})")
+  rows = rows.map { |id, r, l| flip.include?(id) ? [id, r, !(l || false)] : [id, r, l] }
+  pairs.call(2, 5)
+  pairs.call(0, 20)
+
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GiST scalar `=` gather (col = c via the GiST index vs col >= c AND col <= c full scan)
 # A `scalar_col = const` over a GiST-indexed FIXED-WIDTH scalar column gathers via the scalar `=`
 # opclass's resident R-tree (spec/design/gist.md §6; query.gist_scalar_scan). The SEMANTICALLY
@@ -6848,6 +6907,7 @@ SCENARIOS = {
   "grouped_fold" => method(:gen_grouped_fold),
   "gist" => method(:gen_gist),
   "gist_scalar" => method(:gen_gist_scalar),
+  "gist_partial" => method(:gen_gist_partial),
   "exclude_btree" => method(:gen_exclude_btree),
   "tlp" => method(:gen_tlp),
   "cte" => method(:gen_cte),

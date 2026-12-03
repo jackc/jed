@@ -281,6 +281,39 @@ are deferred rather than risk an unsound prune — the GIN-`<@` precedent. Empty
 indexed and correct under `&&`/`@>` (they simply never match a non-empty query). Applies to SELECT
 and GiST-bounded UPDATE/DELETE.
 
+### 5.1 Partial GiST indexes ✅ LANDED
+
+```sql
+CREATE INDEX t_r_live ON t USING gist (r) WHERE live
+```
+
+`CREATE INDEX … USING gist (col) WHERE predicate` is a **partial** GiST index: it holds an entry only for
+the rows whose predicate is TRUE. Everything about the predicate is the partial B-tree index's
+([indexes.md §9](indexes.md)) — the validation order and codes, the canonical stored text re-resolved
+per statement, unparsable handling, `jed_indexes.predicate`, maintenance (a row enters or leaves the
+leaf store as its predicate changes), `REINDEX`, and the auto-name (`t_r_idx`, unaffected by the
+`WHERE`). A partial **GIN** index stays `0A000`.
+
+**Reads.** The index holds only the qualifying rows, so the planner offers its bound (§5's range
+`&&`/`@>`, §6's scalar `=`) only when the statement's WHERE **implies** the predicate under the
+[indexes.md §9.1](indexes.md) prover — the partial B-tree rule. `WHERE live AND r && Q` and
+`WHERE r && Q AND live = true` descend `t_r_live`; `WHERE r && Q` does not (another path serves, with the
+same rows). This covers SELECT, UPDATE/DELETE, and the bound of a multi-relation scope: the bound conjunct
+is a strict operator on the indexed column, so it rejects a NULL-extended row as a partial B-tree bound's
+range does. As an **index-nested-loop inner** (§6.1) a partial GiST index follows the indexes.md §9.3
+rule: the join's `ON` implies the predicate, or the `ON` with the WHERE implies a NULL-rejecting one. The
+backing index of a partial `EXCLUDE … WHERE` (§7.1) is a partial GiST index too and serves reads under
+the same rule.
+
+**Estimate.** A partial GiST bound's scan rows are its access selectivity ANDed with each predicate
+conjunct that does not read the indexed column, in predicate order ([estimator.md §7](estimator.md)),
+exactly as a partial B-tree bound's; the descent is costed over the partial index's own (smaller) tree.
+
+**Persistence.** `format_version` 65 admits the v27 predicate bit on a GiST index that no exclusion
+names (§8). Golden: `gist_followon_table.jed`. NoREC relation `gist_partial`; capability
+`ddl.gist_partial_index`; corpus `query/gist_partial_scan.test` (oracle-checked) and
+`query/gist_partial_explain.test`.
+
 ## 6. Scalar `=` opclasses — the in-core `btree_gist` equivalent (GX2) ✅ LANDED
 
 A GiST opclass over a **keyable scalar** whose bounding key is `[min, max]` over that type's
@@ -433,8 +466,8 @@ participating rows only. Everything a partial index's predicate obeys, this one 
 - **Unparsable text** ([unparsable-definitions.md](unparsable-definitions.md) §3.4): a predicate this
   binary cannot parse is kept unparsed; every write that maintains the backing index or checks the
   constraint is `XX003`; reads are unaffected; `ALTER TABLE … DROP CONSTRAINT` and `DROP TABLE` work.
-- **Reads.** A partial GiST backing index is constraint-only, never a read access path (the
-  multi-column backing-index precedent above; GiST has no predicate-implication gate yet). A partial
+- **Reads.** A single-column partial GiST backing index serves a read under the §5.1 rule (the WHERE
+  implies its predicate); a multi-column one stays constraint-only. A partial
   **btree** exclusion's backing index (§7.2) is an ordinary partial ordered index and is used under
   the same rule as any partial B-tree index: it serves a read only when the query's WHERE implies its
   predicate under the indexes.md §9.1 prover (so `WHERE live AND code = 'a'` may use the index
@@ -508,6 +541,10 @@ exclusion, a partial GIN index, a btree backing index that is unique or carries 
 (`XX001`). A v44 reader rejected both new shapes as corrupt, hence the version break. Golden:
 `exclude_followon_table.jed` (`rust == go == ts == ruby`).
 
+**The GiST follow-ons (`format_version` 65) — no byte layout change.** The v27 `has_predicate` bit is
+legal on any GiST index (§5.1), not only one an exclusion names; a v64 reader rejected a standalone
+partial GiST index as corrupt. Golden: `gist_followon_table.jed`.
+
 **GX3 — the exclusion-constraint catalog entry (`format_version` 21).** ✅ Unlike UNIQUE, an
 exclusion constraint must persist the **operator per column** (UNIQUE is always `=` and records
 nothing constraint-specific, [constraints.md §5.5](constraints.md)). GX3 adds a per-table exclusion
@@ -552,9 +589,8 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   index's `key_collation_ctx` precedent), so its sort-key bound matches the collated probe. Each is
   its own small slice; the codec already length-prefixes the bound, so no node-format change.
 - **General-expression** WITH operands. (The `WHERE (predicate)` partial form, §7.1, `EXCLUDE USING
-  btree`, §7.2, and `ALTER TABLE … ADD CONSTRAINT … EXCLUDE` have landed.) A GiST predicate-implication
-  gate, so a partial GiST index could serve reads (the indexes.md §9.1 prover, extended to GiST) — and with it
-  `CREATE INDEX … USING gist … WHERE`, still `0A000`.
+  btree`, §7.2, `ALTER TABLE … ADD CONSTRAINT … EXCLUDE`, and partial GiST indexes serving reads, §5.1,
+  have landed.)
 - **`DEFERRABLE` / `INITIALLY DEFERRED`** — jed has no deferred-constraint machinery yet; its own
   axis (a constraint queue checked at commit), not GiST-specific.
 - **Future opclasses, behind the §2 seam unchanged** — `multirange_ops` (once a multirange type

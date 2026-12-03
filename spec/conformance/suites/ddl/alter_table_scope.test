@@ -28,10 +28,14 @@ INSERT INTO temp.scope_target VALUES (1, 20)
 statement error 23503
 ALTER TABLE temp.scope_target ADD FOREIGN KEY (v) REFERENCES scope_target (id)
 
-# CREATE's unsupported-scope boundary also applies to ALTER, before constraint resolution.
-statement error 0A000
+# A temp table admits an EXCLUDE (gist.md §4.2): its backing GiST index lives in the temp domain.
+statement ok
 ALTER TABLE temp.scope_target ADD EXCLUDE USING gist (v WITH =)
 
+statement error 23P01
+INSERT INTO temp.scope_target VALUES (2, 20)
+
+# CREATE's unsupported-scope boundary also applies to ALTER, before constraint resolution.
 statement error 0A000
 ALTER TABLE work.scope_target ADD FOREIGN KEY (v) REFERENCES scope_target (id)
 

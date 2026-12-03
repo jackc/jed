@@ -41,6 +41,7 @@ module SimGen
     "encrypted" => [0],
     "conversion" => 0,   # S13: the permille chance a rekey decrypts its database instead
     "gist" => 0,         # S13: i32range columns with GiST indexes, for the GiST child pointer
+    "gist_partial" => 0, # partial GiST (format v65): the permille chance a GiST index is partial (WHERE id % 3 <> 0)
     "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
     "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
@@ -800,7 +801,7 @@ module SimGen
       t.cols.drop(t.orig).each do |name, type, _|
         on("ALTER TABLE #{t.name} ADD COLUMN IF NOT EXISTS #{name} #{type}")
       end
-      t.indexes.sort.each { |n, (col, unique, am)| on(index_sql(n, t.name, col, unique, am)) }
+      t.indexes.sort.each { |n, (col, unique, am, where)| on(index_sql(n, t.name, col, unique, am, where)) }
       # A materialized view of an uncertain table may or may not exist, and may be unpopulated: it is
       # re-created if missing, its index likewise, and refreshed so it is populated for certain.
       (t.matviews || {}).sort.each do |name, m|
@@ -816,10 +817,11 @@ module SimGen
       cols.map { |name, type, _| name == "id" ? "id i64 PRIMARY KEY" : "#{name} #{type}" }.join(", ")
     end
 
-    # am: nil (B-tree), true (GiST) or :gin.
-    def index_sql(name, table, col, unique, am = nil)
+    # am: nil (B-tree), true (GiST) or :gin; where: a partial index's predicate, or nil.
+    def index_sql(name, table, col, unique, am = nil, where = nil)
       using = am == :gin ? " USING gin" : am ? " USING gist" : ""
-      "CREATE #{unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS #{name} ON #{table}#{using} (#{col})"
+      "CREATE #{unique ? 'UNIQUE ' : ''}INDEX IF NOT EXISTS #{name} ON #{table}#{using} (#{col})" +
+        (where ? " WHERE #{where}" : "")
     end
 
     # max_tables bounds each database's tables.
@@ -931,8 +933,10 @@ module SimGen
       am = { "i32range" => true, "i32[]" => :gin }[type]
       unique = role == :key && type == "i64" && @rng.chance(500)
       name = fresh("ix")
-      t.indexes[name] = am ? [col, unique, am] : [col, unique]
-      on(index_sql(name, t.name, col, unique, am).sub(" IF NOT EXISTS", ""))
+      # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
+      where = am == true && @p["gist_partial"].positive? && @rng.chance(@p["gist_partial"]) ? "id % 3 <> 0" : nil
+      t.indexes[name] = where ? [col, unique, am, where] : am ? [col, unique, am] : [col, unique]
+      on(index_sql(name, t.name, col, unique, am, where).sub(" IF NOT EXISTS", ""))
     end
 
     def drop_index

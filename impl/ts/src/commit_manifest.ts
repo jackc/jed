@@ -2,6 +2,7 @@
 // manifest entries to CRC-32 and adds the page stamp and the remap list). This module is host-independent: recovery hashes raw
 // stored bytes before decoding any candidate catalog, tree, or free-list page.
 import { crc32Update } from "./crc32.ts";
+import { FORMAT_VERSION } from "./format.ts";
 import { engineError } from "./errors.ts";
 import { ioSteps, runSync, type Steps } from "./execution.ts";
 import { NO_TAG } from "./cap.ts";
@@ -235,7 +236,7 @@ export function parseCommitMeta(
   const dv = view(block);
   if (
     dv.getUint32(0, false) !== 0x4a454442 ||
-    dv.getUint16(4, false) !== 64 || // format_version (format.ts FORMAT_VERSION)
+    dv.getUint16(4, false) !== FORMAT_VERSION ||
     dv.getUint32(8, false) !== pageSize ||
     dv.getUint32(32, false) !== metaChecksum(block)
   )

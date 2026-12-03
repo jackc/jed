@@ -1,0 +1,171 @@
+# Partial GiST indexes serving reads (spec/design/gist.md §5.1): `CREATE INDEX … USING gist (col)
+# WHERE predicate` indexes only the rows whose predicate is TRUE, so the planner descends it only when
+# the query's WHERE implies the predicate (the indexes.md §9.1 prover); otherwise the query takes
+# another path. Either way the rows are the full-scan answer — this file pins that (PostgreSQL agrees:
+# the rows never depend on the index), and the `# cost:` lines pin which path is taken. The same holds
+# for the backing index of a partial `EXCLUDE … WHERE`. Maintenance moves a row into and out of the
+# index as its predicate changes. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_partial_index, ddl.exclusion_constraint, ddl.exclusion_partial, query.gist_scan, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, r int4range, live boolean)
+
+statement ok
+CREATE INDEX t_r_live ON t USING gist (r) WHERE live
+
+statement ok
+INSERT INTO t VALUES
+  (1, '[1,5)', true),
+  (2, '[10,20)', true),
+  (3, '[3,8)', false),
+  (4, '[100,200)', true),
+  (5, '[4,6)', NULL),
+  (6, '[15,25)', true),
+  (7, 'empty', true),
+  (8, NULL, true)
+
+# Filler rows no predicate below admits, so the index bound's point fetches beat a full scan.
+statement ok
+INSERT INTO t SELECT g, NULL, g % 2 = 0 FROM generate_series(1001, 1060) g
+
+# --- the WHERE implies the predicate: the partial index is descended -------------------------------
+# cost: 41
+query I nosort
+SELECT id FROM t WHERE live AND r && int4range(4,6) ORDER BY id
+----
+1
+
+# `live = true` implies `live` (the prover's bare-column atom)
+# cost: 42
+query I nosort
+SELECT id FROM t WHERE r && int4range(4,6) AND live = true ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM t WHERE live AND r @> int4range(16,18) ORDER BY id
+----
+2
+6
+
+# --- the WHERE does not imply the predicate: a full scan, every matching row -------------------------
+# cost: 208
+query I nosort
+SELECT id FROM t WHERE r && int4range(4,6) ORDER BY id
+----
+1
+3
+5
+
+query I nosort
+SELECT id FROM t WHERE (live OR id > 0) AND r && int4range(4,6) ORDER BY id
+----
+1
+3
+5
+
+query I nosort
+SELECT id FROM t WHERE NOT live AND r && int4range(4,6) ORDER BY id
+----
+3
+
+# --- maintenance: a row enters and leaves the index as its predicate changes ---------------------------
+statement ok
+UPDATE t SET live = true WHERE id = 3
+
+statement ok
+UPDATE t SET live = false WHERE id = 1
+
+query I nosort
+SELECT id FROM t WHERE live AND r && int4range(4,6) ORDER BY id
+----
+3
+
+statement ok
+UPDATE t SET live = true WHERE id = 5
+
+statement ok
+DELETE FROM t WHERE live AND r && int4range(7,8)
+
+query I nosort
+SELECT id FROM t WHERE live AND r && int4range(4,6) ORDER BY id
+----
+5
+
+query I nosort
+SELECT id FROM t WHERE r && int4range(4,6) ORDER BY id
+----
+1
+5
+
+# an UPDATE bounded by the partial index
+statement ok
+UPDATE t SET r = '[30,40)' WHERE live AND r && int4range(4,6)
+
+query IT nosort
+SELECT id, r FROM t WHERE r && int4range(0,50) ORDER BY id
+----
+1
+[1,5)
+2
+[10,20)
+5
+[30,40)
+6
+[15,25)
+
+# --- a range predicate on another column ------------------------------------------------------------------
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, span int4range, prio i32)
+
+statement ok
+CREATE INDEX ev_hot ON ev USING gist (span) WHERE prio > 5
+
+statement ok
+INSERT INTO ev SELECT g, int4range(g, g + 3), g % 10 FROM generate_series(1, 80) g
+
+# `prio >= 8` implies `prio > 5`; `prio > 3` does not
+query I nosort
+SELECT id FROM ev WHERE prio >= 8 AND span && int4range(10,30) ORDER BY id
+----
+8
+9
+18
+19
+28
+29
+
+query I nosort
+SELECT id FROM ev WHERE prio > 3 AND span && int4range(10,20) ORDER BY id
+----
+8
+9
+14
+15
+16
+17
+18
+19
+
+# --- the backing index of a partial EXCLUDE serves reads the same way -------------------------------------
+statement ok
+CREATE TABLE rsv (id i32 PRIMARY KEY, during int4range, active boolean, EXCLUDE USING gist (during WITH &&) WHERE (active))
+
+statement ok
+INSERT INTO rsv VALUES (1, '[1,5)', true), (2, '[3,8)', false), (3, '[10,20)', true), (4, '[2,4)', false)
+
+statement ok
+INSERT INTO rsv SELECT g, NULL, false FROM generate_series(1001, 1060) g
+
+# cost: 39
+query I nosort
+SELECT id FROM rsv WHERE active AND during && int4range(3,4) ORDER BY id
+----
+1
+
+query I nosort
+SELECT id FROM rsv WHERE during && int4range(3,4) ORDER BY id
+----
+1
+2
+4

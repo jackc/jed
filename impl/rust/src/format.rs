@@ -197,7 +197,9 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // v63: materialized views — view flags bit2 `materialized`, bit3 `populated` (spec/design/materialized-views.md §5).
 // v64: GIN follow-ons — an `array_ops` GIN posting prefix leads with a category byte: `0x00` ‖ the
 // element key, or `0x02` alone, the empty item an element-less array carries (spec/design/gin.md §4).
-pub(crate) const FORMAT_VERSION: u16 = 64;
+// v65: GiST follow-ons — the v27 `has_predicate` bit is legal on any GiST index, not only one that
+// backs a partial exclusion (a partial GiST index serves reads, spec/design/gist.md §5.1).
+pub(crate) const FORMAT_VERSION: u16 = 65;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]
@@ -8597,19 +8599,6 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                 )));
             }
         }
-        // A partial GiST index exists only as a partial exclusion's backing index (v45, gist.md
-        // §7.1).
-        for i in &t.indexes {
-            if i.kind == IndexKind::Gist
-                && i.predicate.is_some()
-                && !t.exclusions.iter().any(|e| e.index == i.name)
-            {
-                return Err(corrupt(&format!(
-                    "partial gist index {} backs no exclusion constraint",
-                    i.name
-                )));
-            }
-        }
         for ex in &t.exclusions {
             // The backing index is a GiST index (gist.md §7) or, for `EXCLUDE USING btree`
             // (v45, §7.2), a NON-unique ordered index whose every operator is `=`.
@@ -9429,9 +9418,8 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             return Err(corrupt("a non-btree index cannot have an expression key"));
         }
         let has_predicate = iflags & 0b10 != 0;
-        // A partial index is B-tree (indexes.md §9) or the GiST index of a partial exclusion
-        // constraint (v45, gist.md §7.1 — checked against the exclusion list once the table is
-        // decoded): bit1 with a GIN kind is corrupt.
+        // A partial index is B-tree (indexes.md §9) or GiST (v45 for a partial exclusion's backing
+        // index, v65 for any — gist.md §5.1): bit1 with a GIN kind is corrupt.
         if has_predicate && kind == IndexKind::Gin {
             return Err(corrupt("a gin index cannot be partial"));
         }
@@ -9449,7 +9437,7 @@ fn decode_table_entry(buf: &[u8], pos: &mut usize) -> Result<Table> {
             None
         };
         // v31: the host-function dependency list follows the predicate (bit2 set) —
-        // extensibility.md §8.1. Only a btree index or a partial GiST index (a partial exclusion, v45) carries one.
+        // extensibility.md §8.1. Only a btree index or a partial GiST index carries one.
         let has_host_deps = iflags & 0b100 != 0;
         if has_host_deps && kind != IndexKind::Btree && !(kind == IndexKind::Gist && has_predicate)
         {

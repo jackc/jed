@@ -74,6 +74,7 @@ var supportedCapabilities = []string{
 	// GiST indexes — CREATE INDEX ... USING gist over a range column (range_ops); the on-disk
 	// R-tree (pages 5/6, format_version 20). Query-side bound is query.gist_scan. spec/design/gist.md GX1
 	"ddl.gist_index",
+	"ddl.gist_partial_index",
 	// GiST scalar `=` opclass (the in-core btree_gist, spec/design/gist.md GX2): CREATE INDEX …
 	// USING gist over a fixed-width keyable scalar column; bounds are [min,max] over the
 	// order-preserving key encoding. The query-side planner bound is query.gist_scalar_scan.

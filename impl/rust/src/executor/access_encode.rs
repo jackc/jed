@@ -834,9 +834,7 @@ pub(crate) fn inventory_scan_candidates<'a>(
         }
     }
     for idx in &rel.table.indexes {
-        if let Some(bound) =
-            build_gist_bound_for_index(filter_expr, idx, &rel.table.columns, rel.offset)
-        {
+        if let Some(bound) = build_gist_bound_for_index(filter_expr, idx, rel, catalog) {
             let name = bound.name_key.clone();
             candidates.push(storage_order_candidate(
                 ScanCandidateKind::Gist,
@@ -2092,6 +2090,8 @@ fn partial_index_scan_selectivity(
     let constrained = match bound {
         Some(ScanBound::Index(b)) => b.eq_cols.len() + usize::from(b.range.is_some()),
         Some(ScanBound::IndexSet(b)) => b.tuple.len(),
+        // A GiST bound constrains its one key column (gist.md §5.1).
+        Some(ScanBound::Gist(_)) => 1,
         _ => return access,
     };
     let Some(idx) = rel
@@ -4072,7 +4072,11 @@ pub(crate) fn inventory_inl_candidates<'a>(
     // Opclass sibling bounds follow the cheaper primary-key and ordered-B-tree paths. GiST precedes
     // GIN, matching ordinary SELECT planning. Only a bare earlier-sibling column is admissible.
     for idx in &rel.table.indexes {
-        if idx.kind != IndexKind::Gist || idx.keys.len() != 1 || idx.predicate.is_some() {
+        if idx.kind != IndexKind::Gist
+            || idx.keys.len() != 1
+            || (idx.predicate.is_some()
+                && !inl_partial_admissible(on, where_filter, rel, idx, catalog))
+        {
             continue;
         }
         let ci = idx.first_column();
@@ -4693,22 +4697,40 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
 }
 
 /// Inventory one single-column GiST index. Multi-column GiST indexes are EXCLUDE backing structures
-/// and remain constraint-only, never planner candidates; so is the partial GiST index a partial
-/// `EXCLUDE … WHERE` builds (gist.md §7.1 — it holds only the predicate's rows).
+/// and remain constraint-only, never planner candidates. A PARTIAL GiST index — a `CREATE INDEX …
+/// USING gist … WHERE`, or the backing index of a partial `EXCLUDE … WHERE` — holds only its
+/// qualifying rows, so it is a candidate only when the WHERE implies its predicate (gist.md §5.1, the
+/// indexes.md §9.1 prover). The bound conjunct is a strict operator on this relation's column, so
+/// it rejects a NULL-extended row exactly as a partial B-tree bound's does.
 pub(crate) fn build_gist_bound_for_index(
     filter: &RExpr,
     idx: &IndexDef,
-    columns: &[Column],
-    offset: usize,
+    rel: &ScopeRel,
+    catalog: &Engine,
 ) -> Option<GistBound> {
-    if idx.kind != IndexKind::Gist || idx.keys.len() != 1 || idx.predicate.is_some() {
+    if idx.kind != IndexKind::Gist || idx.keys.len() != 1 {
         return None;
     }
+    let columns = &rel.table.columns;
     let ci = idx.first_column();
-    let col_global = offset + ci;
+    let col_global = rel.offset + ci;
     let col_ty = &columns[ci].ty;
+    let admissible = || {
+        if idx.predicate.is_none() {
+            return true;
+        }
+        let Ok(rindex) = catalog.resolve_index(rel.table, idx) else {
+            return false;
+        };
+        rindex
+            .predicate
+            .as_ref()
+            .is_some_and(|pred| filter_implies_predicate(filter, pred, rel.offset))
+    };
     if col_ty.range_element().is_some() {
-        if let Some((strategy, _)) = gist_match(filter, col_global) {
+        if let Some((strategy, _)) = gist_match(filter, col_global)
+            && admissible()
+        {
             return Some(GistBound {
                 name_key: idx.name.to_string(),
                 strategy,
@@ -4716,7 +4738,10 @@ pub(crate) fn build_gist_bound_for_index(
                 scalar_type: None,
             });
         }
-    } else if is_gist_scalar_type(col_ty) && gist_scalar_match(filter, col_global).is_some() {
+    } else if is_gist_scalar_type(col_ty)
+        && gist_scalar_match(filter, col_global).is_some()
+        && admissible()
+    {
         return Some(GistBound {
             name_key: idx.name.to_string(),
             strategy: crate::gist::GistStrategy::Equal,

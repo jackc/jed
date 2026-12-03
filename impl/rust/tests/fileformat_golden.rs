@@ -797,6 +797,33 @@ fn exclude_followon_table_db() -> Session {
     db
 }
 
+/// The v65 GiST follow-ons (spec/design/gist.md §5.1): a standalone partial GiST index over a range
+/// column beside a plain scalar GiST index. Mirrors the Ruby reference's `GIST_FOLLOWON_TABLE`.
+fn gist_followon_table_db() -> Session {
+    let mut db = Database::create(CreateOptions {
+        environment: golden_env(),
+        page_size: GOLDEN_PAGE_SIZE,
+        ..Default::default()
+    })
+    .unwrap()
+    .session(SessionOptions::default());
+    run(
+        &mut db,
+        "CREATE TABLE t (id i32 PRIMARY KEY, room i32, span i32range, live boolean)",
+    );
+    run(
+        &mut db,
+        "INSERT INTO t VALUES (1, 7, '[1,5)', true), (2, 7, '[3,8)', false), \
+         (3, NULL, '[10,20)', true), (4, 9, NULL, true), (5, 9, '[2,4)', NULL)",
+    );
+    run(&mut db, "CREATE INDEX t_room_gist ON t USING gist (room)");
+    run(
+        &mut db,
+        "CREATE INDEX t_span_live ON t USING gist (span) WHERE live",
+    );
+    db
+}
+
 /// `i_tags_gin` / `i_r_gin` — gIN indexes over f64[] and f32[] columns (kind 1) — the float GIN element golden
 /// (spec/design/gin.md §2/§4): each GIN term is the element's canonicalizing float-order-preserving
 /// key (encoding.md §2.8), so -0 and +0 share a term (row 1's tags) and every NaN is ONE term (row
@@ -2754,6 +2781,7 @@ fn write_matches_goldens() {
         ("gist_scalar_table.jed", gist_scalar_table_db),
         ("gist_exclude_table.jed", gist_exclude_table_db),
         ("exclude_followon_table.jed", exclude_followon_table_db),
+        ("gist_followon_table.jed", gist_followon_table_db),
         ("array_composite_table.jed", array_composite_table_db),
         (
             "composite_array_field_table.jed",
@@ -2875,6 +2903,7 @@ fn read_goldens_reproduces_rows() {
         ("gist_scalar_table.jed", gist_scalar_table_db, "t"),
         ("gist_exclude_table.jed", gist_exclude_table_db, "booking"),
         ("exclude_followon_table.jed", exclude_followon_table_db, "t"),
+        ("gist_followon_table.jed", gist_followon_table_db, "t"),
         ("array_composite_table.jed", array_composite_table_db, "t"),
         (
             "composite_array_field_table.jed",

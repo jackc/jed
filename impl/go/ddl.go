@@ -4624,11 +4624,12 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 		return outcome{}, newError(FeatureNotSupported, "a "+ci.Using+" index on an attached-database table is not supported yet")
 	}
 	// The optional `WHERE predicate` making the index PARTIAL (spec/design/indexes.md §9): a boolean
-	// expression over the table's own columns, validated with PG-agreeing codes. B-tree only this
-	// slice. Validated after the key elements and stored as canonical text (format_version 27).
+	// expression over the table's own columns, validated with PG-agreeing codes. B-tree or GiST
+	// (gist.md §5.1); a partial GIN index is a follow-on. Validated after the key elements and stored
+	// as canonical text (format_version 27).
 	var predicate *indexKeyExpr
 	if ci.Predicate != nil {
-		if kind != indexBtree {
+		if kind == indexGin {
 			return outcome{}, newError(FeatureNotSupported,
 				"a partial (WHERE) "+ci.Using+" index is not supported yet")
 		}

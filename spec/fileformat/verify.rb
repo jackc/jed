@@ -27,7 +27,9 @@ require "zlib"
 # Exit 0 = all fixtures conform; nonzero = mismatch (prints the offending case).
 
 MAGIC = "JEDB".b
-VERSION = 64 # v64: GIN follow-ons — every array_ops GIN posting prefix leads with a category byte
+VERSION = 65 # v65: GiST follow-ons — the v27 has_predicate bit is legal on any GiST index, not only
+# one that backs a partial exclusion (a partial GiST index serves reads, ../design/gist.md §5.1).
+# v64: GIN follow-ons — every array_ops GIN posting prefix leads with a category byte
 # (0x00 ‖ element key for an element term; 0x02 alone, the empty item, for a row whose array has no
 # element); 0x01 / 0x03 are reserved (format.md, ../design/gin.md §4/§7).
 # v63: materialized views — view flags bit2 materialized, bit3 populated; a
@@ -1951,6 +1953,25 @@ EXCLUDE_FOLLOWON_TABLE = {
          [4, nil, "x", rng(10, 20), 2], [5, 1, nil, rng(2, 4), -1]]
 }.freeze
 
+# The v65 GiST follow-ons (spec/design/gist.md §5.1): a standalone partial GiST index `t_span_live`
+# over a range column (the v27 predicate bit + text on a GiST index that backs no exclusion) holding
+# only the rows whose `live` is TRUE (rows 1 and 3), beside a plain scalar GiST index `t_room_gist`.
+# The cores build this via
+#   CREATE TABLE t (id i32 PRIMARY KEY, room i32, span i32range, live boolean)
+#   INSERT INTO t VALUES (1, 7, '[1,5)', true), (2, 7, '[3,8)', false), (3, NULL, '[10,20)', true),
+#     (4, 9, NULL, true), (5, 9, '[2,4)', NULL)
+#   CREATE INDEX t_room_gist ON t USING gist (room)
+#   CREATE INDEX t_span_live ON t USING gist (span) WHERE live
+GIST_FOLLOWON_TABLE = {
+  name: "t",
+  columns: [col("id", "i32", pk: true), col("room", "i32"), col("span", "i32range"), col("live", "boolean")],
+  indexes: [{ name: "t_room_gist", cols: [1], kind: "gist" },
+            { name: "t_span_live", cols: [2], kind: "gist", predicate: "live",
+              where: ->(row) { row[3] == true } }],
+  rows: [[1, 7, rng(1, 5), true], [2, 7, rng(3, 8), false], [3, nil, rng(10, 20), true],
+         [4, 9, nil, true], [5, 9, rng(2, 4), nil]]
+}.freeze
+
 # GIN indexes over f64[] and f32[] columns (the float GIN element golden, spec/design/gin.md §2/§4):
 # each GIN term is the element's canonicalizing float-order-preserving key (encoding.md §2.8), so
 # -0 and +0 share a term (row 1's tags), every NaN is ONE term (row 2's two NaNs; row 2's r), and
@@ -2760,6 +2781,7 @@ FIXTURES = ([
   { file: "gist_scalar_table.jed", page_size: 256, tables: [GIST_SCALAR_TABLE] },
   { file: "gist_exclude_table.jed", page_size: 256, tables: [GIST_EXCLUDE_TABLE] },
   { file: "exclude_followon_table.jed", page_size: 256, tables: [EXCLUDE_FOLLOWON_TABLE] },
+  { file: "gist_followon_table.jed", page_size: 256, tables: [GIST_FOLLOWON_TABLE] },
   { file: "json_table.jed", page_size: 256, tables: [JSON_TABLE] },
   { file: "jsonb_table.jed", page_size: 256, tables: [JSONB_TABLE] },
   { file: "composite_type_table.jed", page_size: 256,

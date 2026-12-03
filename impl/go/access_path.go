@@ -777,7 +777,7 @@ func inventoryScanCandidates(filter *rExpr, rel scopeRel, db *engine) []scanCand
 		}
 	}
 	for _, idx := range rel.table.Indexes {
-		if gb := buildGistBoundForIndex(filter, idx, rel.table.Columns, rel.offset); gb != nil {
+		if gb := db.buildGistBoundForIndex(filter, idx, rel); gb != nil {
 			candidates = append(candidates, storageOrderCandidate(scanCandidateGist, gb.nameKey, &scanBound{gist: gb}, filter))
 		}
 	}
@@ -1604,7 +1604,8 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 	// column from an earlier sibling, never the indexed relation itself or a later relation.
 	filters := []*rExpr{on, whereFilter}
 	for _, idx := range rel.table.Indexes {
-		if idx.Kind != indexGist || len(idx.Keys) != 1 || idx.Predicate != nil {
+		if idx.Kind != indexGist || len(idx.Keys) != 1 ||
+			(idx.Predicate != nil && !db.inlPartialAdmissible(on, whereFilter, rel, idx)) {
 			continue
 		}
 		ci := idx.firstColumn()
@@ -2074,24 +2075,33 @@ func ginMatchOperand(filter *rExpr, colGlobal int, jsonb bool, queryOK func(*rEx
 }
 
 // buildGistBoundForIndex inventories one single-column GiST index. Multi-column GiST indexes are
-// EXCLUDE backing structures and remain constraint-only, never planner candidates; so is the
-// partial GiST index a partial EXCLUDE … WHERE builds (gist.md §7.1 — it holds only the
-// predicate's rows).
-func buildGistBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, offset int) *gistBoundPlan {
-	if filter == nil || idx.Kind != indexGist || len(idx.Keys) != 1 || idx.Predicate != nil {
+// EXCLUDE backing structures and remain constraint-only, never planner candidates. A PARTIAL GiST
+// index — a CREATE INDEX … USING gist … WHERE, or the backing index of a partial EXCLUDE … WHERE —
+// holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
+// (gist.md §5.1, the indexes.md §9.1 prover). The bound conjunct is a strict operator on this
+// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
+func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeRel) *gistBoundPlan {
+	if filter == nil || idx.Kind != indexGist || len(idx.Keys) != 1 {
 		return nil
 	}
 	ci := idx.firstColumn()
-	colGlobal := offset + ci
-	colTy := columns[ci].Type
+	colGlobal := rel.offset + ci
+	colTy := rel.table.Columns[ci].Type
+	admissible := func() bool {
+		if idx.Predicate == nil {
+			return true
+		}
+		rindex, err := db.resolveIndex(rel.table, idx)
+		return err == nil && rindex.Predicate != nil && filterImpliesPredicate(filter, rindex.Predicate, rel.offset)
+	}
 	if colTy.IsRange() {
 		// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
-		if s, _, ok := gistMatch(filter, colGlobal); ok {
+		if s, _, ok := gistMatch(filter, colGlobal); ok && admissible() {
 			return &gistBoundPlan{nameKey: idx.Name, strategy: s, colGlobal: colGlobal}
 		}
 	} else if isGistScalarType(colTy) {
 		// scalar `=` opclass (GX2): a `col = Q` conjunct over a fixed-width keyable scalar.
-		if _, _, ok := gistScalarMatch(filter, colGlobal); ok {
+		if _, _, ok := gistScalarMatch(filter, colGlobal); ok && admissible() {
 			return &gistBoundPlan{nameKey: idx.Name, strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()}
 		}
 	}
