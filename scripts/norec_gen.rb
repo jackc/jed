@@ -60,7 +60,9 @@
 #              UNION of point probes (cost.md §3 "OR / IN-list"); `pk + 0 IN (...)` wraps each
 #              disjunct's key in a `BinaryOp`, so no disjunct is a bare column and it full-scans. Both
 #              must return identical rows — including a NULL list element (adds no match), an absent
-#              key, and across a PK-IN-list UPDATE/DELETE (the point-set DML path).
+#              key, and across a PK-IN-list UPDATE/DELETE (the point-set DML path). A 1505-element
+#              list (the flat IN node, cost.md §7f — past the old 1000-element cap) agrees across its
+#              point set, its full scan, the `= ANY(ARRAY[…])` spelling, and NOT IN.
 #   interval_set — same-key OR range leaves and IN∩range lower to canonical disjoint intervals;
 #              wrapping the key in `+ 0` defeats the rule. Query rows and mutation end states match.
 #   any_array — `key = ANY(array)` over a PK or leading index column lowers to one point per element
@@ -432,7 +434,9 @@ INDEX_KEY_ORDER_REQ = %w[ddl.index_key_order ddl.create_table ddl.primary_key dd
 OR_IN_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert dml.insert_multi_row
                dml.update dml.delete query.select query.where_eq query.order_by
                query.logical_connectives query.point_lookup query.or_in_point_lookup expr.in_list
-               expr.arithmetic expr.comparison_value types.i32 null.three_valued].freeze
+               expr.arithmetic expr.comparison_value types.i32 null.three_valued
+               resource.in_list_expansion query.any_array_point_lookup func.array_quantified
+               types.array].freeze
 INTERVAL_SET_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row dml.update
                       query.select query.where_eq query.comparison_order query.order_by
                       query.logical_connectives query.point_lookup query.or_in_point_lookup
@@ -1834,6 +1838,20 @@ def gen_or_in(seed)
   in_v = ->(set) { flat.call(rows.select { |_id, v, _w| set.include?(v) }) }
   pair.call("v IN (#{vals.join(', ')}) (secondary index)",
             "v IN (#{vals.join(', ')})", "v + 0 IN (#{vals.join(', ')})", in_v.call(vals))
+
+  # A long list — past the 1000 elements the resolve-time OR-chain desugar used to cap (cost.md §7f) —
+  # is one flat node: its merged point set, its full-scan evaluation, the equivalent `= ANY(ARRAY[…])`
+  # point set, and its NOT IN complement must all agree with the by-construction rows.
+  long = (1..40).to_a.sample(5, random: rng) + Array.new(1500) { rng.rand(41..100_000) }
+  long = long.shuffle(random: rng)
+  long_sql = long.join(", ")
+  in_long = in_pk.call(long)
+  pair.call("id IN (<#{long.size} elements>)", "id IN (#{long_sql})", "id + 0 IN (#{long_sql})", in_long)
+  pair.call("id = ANY(ARRAY[<#{long.size} elements>]) (the array spelling)",
+            "id = ANY(ARRAY[#{long_sql}])", "id + 0 IN (#{long_sql})", in_long)
+  not_long = flat.call(rows.reject { |id, _v, _w| long.include?(id) })
+  pair.call("id NOT IN (<#{long.size} elements>)", "id NOT IN (#{long_sql})",
+            "id + 0 NOT IN (#{long_sql})", not_long)
 
   # Maintenance under the metamorphic relation: a PK IN-list UPDATE (the point-set DML path) then a PK
   # IN-list DELETE change the state; the optimized and full-scan re-queries must keep agreeing with the
