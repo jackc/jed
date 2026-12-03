@@ -321,9 +321,13 @@ export function starHiddenCount(rel: ScopeRel, ctes: CteBinding[]): number {
 
 // withCarriedColumns returns the recursive term with the self-reference's added columns appended as
 // hidden trailing outputs (`self.seq`, `self.mark`, `self.path` — recursive-cte.md §9). The
-// self-reference is a direct FROM / JOIN relation of the term's SELECT (analyzeRecursiveCte verified
-// it); its label is its alias or the CTE's name.
+// self-reference is a direct FROM / JOIN relation of the term's SELECT, possibly under a WITH
+// (analyzeRecursiveCte verified it — searchCycleSelect); its label is its alias or the CTE's name.
 export function withCarriedColumns(term: QueryExpr, cteName: string, added: string[]): QueryExpr {
+  // A WITH wrapping the term's SELECT carries the columns through its body.
+  if (term.kind === "withExpr") {
+    return { ...term, body: withCarriedColumns(term.body, cteName, added) };
+  }
   if (term.kind !== "select") throw new Error("a SEARCH / CYCLE recursive term is a SELECT");
   const refs: TableRef[] = [];
   if (term.from !== null) refs.push(term.from);

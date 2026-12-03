@@ -844,6 +844,7 @@ import {
   addOutcomeCost,
   aggDetail,
   analyzeRecursiveCte,
+  recursiveCteOrder,
   applySeqAlter,
   bindParams,
   buildSequenceDef,
@@ -20414,15 +20415,25 @@ export class Engine {
     const bindings: CteBinding[] = [];
     // The static reference counts behind the inline-candidate decision, one walk per part.
     const refs = new CteRefTally(ctes, primary);
-    // Duplicate names are rejected as they are met, so a name indexes at most one binding.
+    // Duplicate names are rejected in list order, before anything is planned, so a name indexes at
+    // most one binding.
     const seen = new Set<string>();
-    for (let ci = 0; ci < ctes.length; ci++) {
+    for (const cte of ctes) {
+      if (seen.has(cte.name)) {
+        throw engineError(
+          "duplicate_alias",
+          `WITH query name ${cte.name} specified more than once`,
+        );
+      }
+      seen.add(cte.name);
+    }
+    // A RECURSIVE list is planned in dependency order, so a CTE may read one declared after it; a
+    // cycle between CTEs is mutual recursion, 0A000 (recursive-cte.md §3). The bindings keep that
+    // order, which is also their materialization order.
+    const order = recursive ? recursiveCteOrder(ctes) : ctes.map((_, i) => i);
+    for (const ci of order) {
       const cte = ctes[ci]!;
       const lname = cte.name;
-      if (seen.has(lname)) {
-        throw engineError("duplicate_alias", `WITH query name ${lname} specified more than once`);
-      }
-      seen.add(lname);
       const bodyQuery = cteBodyAsQuery(cte.body);
       const searchCycle = cte.search !== null || cte.cycle !== null;
       const shape =

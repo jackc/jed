@@ -1211,12 +1211,10 @@ export function analyzeRecursiveCte(
   if (body.limit !== null || body.offset !== null) {
     throw engineError("feature_not_supported", "LIMIT in a recursive query is not implemented");
   }
-  if (countSelfRefsQuery(body.lhs, name) > 0) {
-    throw engineError(
-      "invalid_recursion",
-      `recursive reference to query "${name}" must not appear within its non-recursive term`,
-    );
-  }
+  // The non-recursive (anchor) term — the UNION's left — must not reference the CTE; the
+  // recursive term must reference it exactly once, in a valid position (PostgreSQL's
+  // checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
+  new RecursionWalk(name).query(body.lhs, "nonRecursiveTerm", []);
   // SEARCH / CYCLE need each side of the UNION to be one SELECT (PostgreSQL's messages and codes).
   if (searchCycle) {
     if (body.lhs.kind === "setOp") {
@@ -1232,59 +1230,247 @@ export function analyzeRecursiveCte(
       );
     }
   }
-  if (body.rhs.kind === "withExpr") {
-    throw engineError(
-      "feature_not_supported",
-      "a nested WITH in the recursive term of a recursive query is not supported yet",
-    );
-  }
-  if (body.rhs.kind !== "select") {
-    throw engineError(
-      "feature_not_supported",
-      "a set operation in the recursive term of a recursive query is not supported yet",
-    );
-  }
-  validateRecursiveTerm(name, body.rhs);
-  return { recursive: true, unionAll: body.all };
-}
-
-// validateRecursiveTerm validates the recursive term (the UNION's right SELECT) of a recursive CTE
-// (recursive-cte.md §6). The self-reference must appear exactly once, as a direct FROM/JOIN
-// relation, not on the nullable side of an outer join; the term must contain no aggregate. The
-// checks fire in PostgreSQL's order — a self-reference in a bad CONTEXT (a sublink, an outer join)
-// is reported as that context even when a valid FROM reference also exists.
-export function validateRecursiveTerm(name: string, sel: Select): void {
-  if (countSublinkSelfRefs(sel, name) >= 1) {
-    throw engineError(
-      "invalid_recursion",
-      `recursive reference to query "${name}" must not appear within a subquery`,
-    );
-  }
-  if (countFromSubquerySelfRefs(sel, name) >= 1) {
-    throw engineError(
-      "feature_not_supported",
-      `recursive reference to query "${name}" inside a FROM subquery is not supported yet`,
-    );
-  }
-  const direct = countDirectFromSelfRefs(sel, name);
-  if (direct > 1) {
-    throw engineError(
-      "invalid_recursion",
-      `recursive reference to query "${name}" must not appear more than once`,
-    );
-  }
-  if (itemsHaveAggregate(sel.items) || (sel.having !== null && exprHasAggregate(sel.having))) {
+  const walk = new RecursionWalk(name);
+  walk.query(body.rhs, "ok", []);
+  // An aggregate in the query level that reads the self-reference directly is rejected after the
+  // structural walk (PostgreSQL's parse-analysis check, which follows it).
+  if (walk.aggregateLevel) {
     throw engineError(
       "invalid_recursion",
       "aggregate functions are not allowed in a recursive query's recursive term",
     );
   }
-  if (direct === 1 && directSelfRefOnNullableSide(sel, name)) {
+  // SEARCH / CYCLE carry their columns through the self-reference, which must therefore be a
+  // relation of the right-hand SELECT's own FROM (PostgreSQL's rewriter check, after analysis).
+  if (searchCycle && searchCycleSelect(body.rhs, name) === undefined) {
     throw engineError(
-      "invalid_recursion",
-      `recursive reference to query "${name}" must not appear within an outer join`,
+      "feature_not_supported",
+      `with a SEARCH or CYCLE clause, the recursive reference to WITH query "${name}" must be at the top level of its right-hand SELECT`,
     );
   }
+  return { recursive: true, unionAll: body.all };
+}
+
+// searchCycleSelect returns the SELECT whose own FROM / JOIN list holds the self-reference to `name`
+// in a SEARCH / CYCLE recursive term (recursive-cte.md §9): the term itself, or the body of a WITH
+// wrapping it whose list does not shadow `name`. undefined when the reference sits anywhere deeper.
+export function searchCycleSelect(term: QueryExpr, name: string): Select | undefined {
+  if (term.kind === "select") {
+    return fromRelations(term).some((t) => isPlainRelation(t) && t.name === name) ? term : undefined;
+  }
+  if (term.kind === "withExpr" && !term.ctes.some((c) => c.name === name)) {
+    return searchCycleSelect(term.body, name);
+  }
+  return undefined;
+}
+
+// RecursionContext is where a recursive self-reference sits during a RecursionWalk — PostgreSQL's
+// RecursionContext. Only "ok" admits it; each other context is its own 42P19 message.
+type RecursionContext =
+  | "ok"
+  | "nonRecursiveTerm"
+  | "sublink"
+  | "outerJoin"
+  | "intersect"
+  | "except";
+
+// RecursionWalk is one walk of a recursive CTE's term for self-references (PostgreSQL's
+// checkWellFormedRecursionWalker, recursive-cte.md §6). A reference in a disallowed context is that
+// context's 42P19; a second reference in an allowed one is `must not appear more than once`. The
+// walk visits a SELECT's parts in PostgreSQL's order — the select list, then the FROM items (each
+// join's right operand followed by its ON), then WHERE, GROUP BY, HAVING — so the first offending
+// reference is the one PostgreSQL reports.
+class RecursionWalk {
+  private readonly name: string;
+  private refs = 0;
+  // Whether the SELECT that reads the self-reference directly has an aggregate.
+  aggregateLevel = false;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+
+  private referenceError(ctx: RecursionContext): EngineError {
+    const name = this.name;
+    let msg: string;
+    switch (ctx) {
+      case "nonRecursiveTerm":
+        msg = `recursive reference to query "${name}" must not appear within its non-recursive term`;
+        break;
+      case "sublink":
+        msg = `recursive reference to query "${name}" must not appear within a subquery`;
+        break;
+      case "outerJoin":
+        msg = `recursive reference to query "${name}" must not appear within an outer join`;
+        break;
+      case "intersect":
+        msg = `recursive reference to query "${name}" must not appear within INTERSECT`;
+        break;
+      case "except":
+        msg = `recursive reference to query "${name}" must not appear within EXCEPT`;
+        break;
+      case "ok":
+        msg = `recursive reference to query "${name}" must not appear more than once`;
+        break;
+    }
+    return engineError("invalid_recursion", msg);
+  }
+
+  // visitor counts a reference to the CTE unless an inner WITH in `shadowed` hides its name.
+  private visitor(shadowed: readonly string[]): CteRefVisitor {
+    return (ref) => (ref === this.name && !shadowed.includes(ref) ? 1 : 0);
+  }
+
+  query(qe: QueryExpr, ctx: RecursionContext, shadowed: readonly string[]): void {
+    if (qe.kind === "select") {
+      this.select(qe, ctx, shadowed);
+      return;
+    }
+    if (qe.kind === "setOp") {
+      // Under a disallowed context the operands inherit it; in an allowed one, INTERSECT ALL and
+      // EXCEPT ALL disallow both operands, and EXCEPT always disallows its right.
+      let lhs = ctx;
+      let rhs = ctx;
+      if (ctx === "ok" && qe.op === "intersect" && qe.all) {
+        lhs = "intersect";
+        rhs = "intersect";
+      } else if (ctx === "ok" && qe.op === "except") {
+        lhs = qe.all ? "except" : "ok";
+        rhs = "except";
+      }
+      this.query(qe.lhs, lhs, shadowed);
+      this.query(qe.rhs, rhs, shadowed);
+      return;
+    }
+    // An inner WITH's names shadow the CTE: a RECURSIVE list's for every body, a plain list's for
+    // the bodies after each and the main query (cte.md §7).
+    const inner: string[] = [...shadowed];
+    if (qe.recursive) for (const c of qe.ctes) inner.push(c.name);
+    for (const cte of qe.ctes) {
+      const q = cteBodyAsQuery(cte.body);
+      if (q !== null) {
+        this.query(q, ctx, inner);
+      } else if (cteRefsDml(cte.body, this.visitor(inner)) > 0) {
+        throw this.referenceError("sublink");
+      }
+      if (!qe.recursive) inner.push(cte.name);
+    }
+    this.query(qe.body, ctx, inner);
+  }
+
+  private select(s: Select, ctx: RecursionContext, shadowed: readonly string[]): void {
+    if (s.items.kind === "list") {
+      for (const it of s.items.items) this.expr(it.expr, shadowed);
+    }
+    // A LEFT join makes its right operand nullable, a RIGHT join everything to its left, a FULL
+    // join both — the left-deep chain's outer-join contexts.
+    const rels = fromRelations(s);
+    const nullable = new Array<boolean>(rels.length).fill(false);
+    for (let j = 0; j < s.joins.length; j++) {
+      const right = j + 1;
+      switch (s.joins[j]!.kind) {
+        case "left":
+          nullable[right] = true;
+          break;
+        case "right":
+          for (let i = 0; i < right; i++) nullable[i] = true;
+          break;
+        case "full":
+          for (let i = 0; i <= right; i++) nullable[i] = true;
+          break;
+        default:
+          break;
+      }
+    }
+    for (let i = 0; i < rels.length; i++) {
+      const relCtx: RecursionContext = ctx === "ok" && nullable[i]! ? "outerJoin" : ctx;
+      this.tableRef(rels[i]!, relCtx, shadowed, s);
+      if (i > 0) {
+        const on = s.joins[i - 1]!.on;
+        if (on !== null) this.expr(on, shadowed);
+      }
+    }
+    if (s.filter !== null) this.expr(s.filter, shadowed);
+    for (const g of s.groupBy) {
+      const exprs: Expr[] = [];
+      forEachGroupExpr(g, (e) => exprs.push(e));
+      for (const e of exprs) this.expr(e, shadowed);
+    }
+    if (s.having !== null) this.expr(s.having, shadowed);
+  }
+
+  private tableRef(
+    tref: TableRef,
+    ctx: RecursionContext,
+    shadowed: readonly string[],
+    owner: Select,
+  ): void {
+    if (isPlainRelation(tref)) {
+      if (tref.name !== this.name || shadowed.includes(tref.name)) return;
+      if (ctx !== "ok") throw this.referenceError(ctx);
+      this.refs++;
+      if (this.refs > 1) throw this.referenceError("ok");
+      this.aggregateLevel =
+        itemsHaveAggregate(owner.items) ||
+        (owner.having !== null && exprHasAggregate(owner.having));
+      return;
+    }
+    // A derived table is walked in the item's own context; a table function's or VALUES list's
+    // expressions can reach the CTE only through a sublink.
+    if (tref.subquery !== undefined) this.query(tref.subquery, ctx, shadowed);
+    if (tref.args !== null && tref.args !== undefined) {
+      for (const a of tref.args) this.expr(a, shadowed);
+    }
+    if (tref.values !== undefined) {
+      for (const row of tref.values) for (const e of row) this.expr(e, shadowed);
+    }
+  }
+
+  // expr: an expression reaches the CTE only through a sublink, whose query is independent — any
+  // reference there is `within a subquery`, whatever the enclosing context.
+  private expr(e: Expr, shadowed: readonly string[]): void {
+    if (cteRefsExpr(e, this.visitor(shadowed)) > 0) throw this.referenceError("sublink");
+  }
+}
+
+// recursiveCteOrder is the order a WITH RECURSIVE list is planned in (recursive-cte.md §3):
+// PostgreSQL's topological sort, so a CTE may read one declared after it. Each CTE depends on every
+// other CTE of the list its body names (a self-reference is recursion, not a dependency). Position
+// by position, the first remaining CTE with no unplanned dependency is swapped into place; when
+// none is left, the list has a cycle — mutual recursion, 0A000 as in PostgreSQL. A list without
+// forward references keeps its order.
+export function recursiveCteOrder(ctes: Cte[]): number[] {
+  const index = new Map<string, number>();
+  // The first CTE of a name (the WITH planner rejects a duplicate before ordering).
+  ctes.forEach((c, i) => {
+    if (!index.has(c.name)) index.set(c.name, i);
+  });
+  const deps: Set<number>[] = ctes.map((cte, i) => {
+    const set = new Set<number>();
+    cteRefsDml(cte.body, (ref) => {
+      const j = index.get(ref);
+      if (j !== undefined && j !== i) set.add(j);
+      return 0;
+    });
+    return set;
+  });
+  const order: number[] = ctes.map((_, i) => i);
+  for (let i = 0; i < order.length; i++) {
+    let j = i;
+    while (j < order.length && deps[order[j]!]!.size > 0) j++;
+    if (j === order.length) {
+      throw engineError(
+        "feature_not_supported",
+        "mutual recursion between WITH items is not implemented",
+      );
+    }
+    const t = order[i]!;
+    order[i] = order[j]!;
+    order[j] = t;
+    const done = order[i]!;
+    for (let k = i + 1; k < order.length; k++) deps[order[k]!]!.delete(done);
+  }
+  return order;
 }
 
 // withHasDml reports whether a WITH statement contains any data-modifying part — a data-modifying CTE
@@ -1596,60 +1782,6 @@ function cteRefsExpr(e: Expr, visit: CteRefVisitor): number {
     default:
       return 0;
   }
-}
-
-// countDirectFromSelfRefs counts self-references that are DIRECT FROM/JOIN relations of this SELECT
-// (a plain table ref matching the name). This is the only valid position for a recursive reference.
-export function countDirectFromSelfRefs(s: Select, name: string): number {
-  let n = 0;
-  for (const tref of fromRelations(s)) {
-    if (isPlainRelation(tref) && tref.name === name) n++;
-  }
-  return n;
-}
-
-// countFromSubquerySelfRefs counts self-references nested inside a FROM-position subquery /
-// table-function args / VALUES of this SELECT (the deferred 0A000 shape).
-export function countFromSubquerySelfRefs(s: Select, name: string): number {
-  let n = 0;
-  for (const tref of fromRelations(s)) {
-    if (!isPlainRelation(tref)) n += cteRefsTableref(tref, matchCteName(name));
-  }
-  return n;
-}
-
-// countSublinkSelfRefs counts self-references reachable only through an expression sublink in this
-// SELECT's top-level expressions — the `within a subquery` position.
-export function countSublinkSelfRefs(s: Select, name: string): number {
-  let n = 0;
-  for (const e of selectExprs(s)) n += cteRefsExpr(e, matchCteName(name));
-  return n;
-}
-
-// directSelfRefOnNullableSide reports whether the SELECT's single direct self-reference sits on the
-// NULLABLE side of an outer join — the position PostgreSQL rejects. The FROM is a left-deep chain:
-// relation 0 is `from`, relation i+1 is joins[i].table, combined by joins[i].kind. A LEFT/FULL join
-// makes its right operand nullable; a RIGHT/FULL join makes the whole accumulated left nullable.
-export function directSelfRefOnNullableSide(s: Select, name: string): boolean {
-  const rels = fromRelations(s);
-  const nullable = new Array<boolean>(rels.length).fill(false);
-  for (let j = 0; j < s.joins.length; j++) {
-    const right = j + 1;
-    switch (s.joins[j]!.kind) {
-      case "left":
-        nullable[right] = true;
-        break;
-      case "right":
-        for (let i = 0; i <= j; i++) nullable[i] = true;
-        break;
-      case "full":
-        for (let i = 0; i <= right; i++) nullable[i] = true;
-        break;
-      default:
-        break;
-    }
-  }
-  return rels.some((tref, i) => isPlainRelation(tref) && tref.name === name && nullable[i]!);
 }
 
 // isPlainRelation reports whether a FROM relation is a plain table NAME — not a derived-table
