@@ -520,6 +520,10 @@ func flattenEstimatorBoolean(expr *rExpr, kind rExprKind, out *[]*rExpr) {
 	*out = append(*out, expr)
 }
 
+// estimatorDuplicateLinearMax is the longest disjunct list estimatorDuplicateEqualities compares
+// pairwise.
+const estimatorDuplicateLinearMax = 32
+
 // estimatorDuplicateKey is a literal that rexprEqShifted can find equal to another: an integer,
 // boolean, text or NULL constant.
 type estimatorDuplicateKey struct {
@@ -536,10 +540,28 @@ type estimatorDuplicateKey struct {
 // compared only with its bucket — the same answer as comparing it with every earlier disjunct,
 // without the quadratic walk over a long IN list (cost.md §7f).
 func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
-	// first holds each literal's first operand; more the rare later distinct ones.
-	first := make(map[estimatorDuplicateKey]*rExpr, len(disjuncts))
-	var more map[estimatorDuplicateKey][]*rExpr
 	out := make([]bool, len(disjuncts))
+	// A short list compares pairwise without allocating: the buckets pay off only on a long one.
+	if len(disjuncts) <= estimatorDuplicateLinearMax {
+		for i, disjunct := range disjuncts {
+			operand, literal, ok := estimatorEqualityParts(disjunct)
+			if !ok {
+				continue
+			}
+			for _, prior := range disjuncts[:i] {
+				pOperand, pLiteral, pok := estimatorEqualityParts(prior)
+				if pok && rexprEqShifted(operand, pOperand, 0) && rexprEqShifted(literal, pLiteral, 0) {
+					out[i] = true
+					break
+				}
+			}
+		}
+		return out
+	}
+	// first holds each literal's first operand (allocated at the first bucketable literal); more the
+	// rare later distinct ones.
+	var first map[estimatorDuplicateKey]*rExpr
+	var more map[estimatorDuplicateKey][]*rExpr
 	for i, disjunct := range disjuncts {
 		operand, literal, ok := estimatorEqualityParts(disjunct)
 		if !ok {
@@ -557,6 +579,9 @@ func estimatorDuplicateEqualities(disjuncts []*rExpr) []bool {
 			key = estimatorDuplicateKey{kind: reConstNull}
 		default:
 			continue
+		}
+		if first == nil {
+			first = make(map[estimatorDuplicateKey]*rExpr, len(disjuncts)-i)
 		}
 		head, ok := first[key]
 		if !ok {
