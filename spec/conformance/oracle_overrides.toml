@@ -2271,3 +2271,8 @@ reason = "jed has no storage parameters, access methods, or tablespaces, so CREA
 file = "ddl/matview_alter.test"
 sql = "ALTER VIEW mv RENAME COLUMN a TO x"
 reason = "ALTER VIEW names plain views only in jed (views.md §12, materialized-views.md §6): naming a materialized view is 42809 for every action, as PostgreSQL's ALTER VIEW mv RENAME TO already is. PostgreSQL's RENAME COLUMN accepts any relation kind under ALTER VIEW and renames the column."
+
+[[override]]
+file = "storage/matview_reopen.test"
+sql = "SELECT count(*) FROM jed_statistics WHERE table_name = 'mv'"
+reason = "jed_statistics is a jed catalog relation (introspection.md, statistics.md); PostgreSQL has no counterpart to describe. The record checks that a materialized view's statistics survive a reopen (materialized-views.md §5, §7)."
