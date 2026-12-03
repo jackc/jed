@@ -263,6 +263,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _decide (maintainer):_ the public backup API and CLI command. Each core has only a test-only
     entry point (`BackupForTesting` and equivalents).
   - [ ] _follow-on:_ back up a file attachment, and to an OPFS destination.
+  - [ ] _bug:_ `mise run sim:sweep 1..50` fails `service-relaxed` seed 42 on all three cores
+    (step 341: *commit jumped main from version 5 to 7*, `impl/go/sim_runner_test.go` commit
+    oracle). It reproduces on master 6faa2324b with the same trace, so it predates the GIN
+    follow-ons. CI's eight-seed sweep does not reach it. Find whether the relaxed service commit
+    path or the oracle is wrong, then add the shrunk trace to `spec/conformance/sim/regress`.
   - [ ] **Phase 7 — replication**: the tee, retained log, `subscribe`, lineage and timelines (a format
     change), replicas, and the encryption key-block item ([replication.md](spec/design/replication.md)).
 - [x] **Encryption at rest.** → [encryption.md](spec/design/encryption.md), [encrypted.md](spec/fileformat/encrypted.md)
