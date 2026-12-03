@@ -1,9 +1,8 @@
 # Error surface of recursive common table expressions (spec/design/recursive-cte.md §6). The
 # structural well-formedness of a self-referencing CTE is `42P19` (invalid_recursion), matching
 # PostgreSQL; the anchor-fixed column types give `42804`; PG-unimplemented shapes (ORDER BY in a
-# recursive query) are `0A000` in both. Codes verified against the live PostgreSQL 18 oracle except
-# the three deferred jed narrowings recorded in oracle_overrides.toml (a set-operation / FROM-subquery
-# recursive term, and mutual recursion — all of which PostgreSQL accepts or codes differently).
+# recursive query, mutual recursion) are `0A000` in both. Codes verified against the live PostgreSQL
+# 18 oracle. Set-operation and FROM-subquery recursive terms are in recursive_setop.test.
 # requires: ddl.create_table, ddl.primary_key, dml.insert, query.select, query.union, query.cross_join, query.join_left, query.aggregates, query.subquery_scalar, query.cte, query.cte_recursive, types.i32
 
 statement ok
@@ -49,19 +48,6 @@ WITH RECURSIVE c(n) AS (SELECT id FROM t UNION ALL SELECT (n + 1)::i64 FROM c WH
 statement error 0A000
 WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 ORDER BY n) SELECT n FROM c
 
-# --- deferred jed narrowings (overridden — PostgreSQL accepts or codes these differently) ---
-
-# A set-operation recursive term is a jed narrowing (0A000); PostgreSQL accepts the INTERSECT. The
-# recursive term `SELECT … FROM c … INTERSECT SELECT 99` is the UNION's right operand (INTERSECT
-# binds tighter than UNION), so it reaches the analyzer as a set-operation recursive term.
+# Mutual recursion between WITH items is not implemented (PostgreSQL also 0A000).
 statement error 0A000
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 INTERSECT SELECT 99) SELECT n FROM c
-
-# A self-reference inside a FROM derived table is a jed narrowing (0A000); PostgreSQL allows it.
-statement error 0A000
-WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM (SELECT n FROM c) s WHERE n < 3) SELECT n FROM c
-
-# Mutual recursion surfaces via forward-only visibility as 42P01 (a reference to a later CTE is out
-# of scope); PostgreSQL detects it specifically and raises 0A000.
-statement error 42P01
 WITH RECURSIVE a(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM b WHERE n < 3), b(n) AS (SELECT n FROM a) SELECT n FROM a
