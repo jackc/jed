@@ -1243,10 +1243,7 @@ func candidateAccessSelectivity(candidate scanCandidate, rel scopeRel) selectivi
 		}
 		return result
 	case scanCandidateGist:
-		if candidate.bound.gist.strategy == gistEqual {
-			return estimatorSelectivityClass(accessGistEqual)
-		}
-		return estimatorSelectivityClass(accessGistRange)
+		return candidate.bound.gist.structuralSelectivity()
 	case scanCandidateGin:
 		return candidate.bound.gin.structuralSelectivity()
 	case scanCandidatePKInterval:
@@ -1338,8 +1335,8 @@ func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate 
 	case candidate.bound.indexSet != nil:
 		constrained = len(candidate.bound.indexSet.tuple)
 	case candidate.bound.gist != nil:
-		// A GiST bound constrains its one key column (gist.md §5.1).
-		constrained = 1
+		// A GiST bound constrains every one of its key columns (gist.md §5.1/§5.2).
+		constrained = len(candidate.bound.gist.comps)
 	default:
 		return access
 	}

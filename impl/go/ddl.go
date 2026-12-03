@@ -4607,15 +4607,16 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 			return outcome{}, newError(TooManyColumns, fmt.Sprintf("cannot use more than %d columns in an index", ginMaxKeyColumns))
 		}
 	}
-	// GiST narrowings (gist.md §1/§5/§11): no uniqueness (express it as EXCLUDE … WITH =, GX3) and a
-	// single column only (multi-column GiST is GX2/GX3). A temp table's GiST index keeps its resident
-	// R-tree on the session temp snapshot (gist.md §4.2).
+	// GiST narrowings (gist.md §1/§5.2): no uniqueness (express it as EXCLUDE … WITH =, GX3). A
+	// multi-column GiST index takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with
+	// its own opclass. A temp table's GiST index keeps its resident R-tree on the session temp snapshot
+	// (gist.md §4.2).
 	if kind == indexGist {
 		if ci.Unique {
 			return outcome{}, newError(FeatureNotSupported, "access method gist does not support unique indexes")
 		}
-		if len(ciKeys) != 1 {
-			return outcome{}, newError(FeatureNotSupported, "a multi-column gist index is not supported yet")
+		if len(ciKeys) > ginMaxKeyColumns {
+			return outcome{}, newError(TooManyColumns, fmt.Sprintf("cannot use more than %d columns in an index", ginMaxKeyColumns))
 		}
 	}
 	// A non-btree (GIN / GiST) index on an attached-database table is a deferred narrowing this slice

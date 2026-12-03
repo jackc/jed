@@ -57,13 +57,9 @@ test("gist divergences (42704 / 0A000)", () => {
     errCode(() => db.execute("CREATE INDEX ON t USING brin (r)")),
     "42704",
   );
-  // UNIQUE and multi-column GiST → 0A000.
+  // UNIQUE GiST → 0A000 (a multi-column GiST index is supported, gist.md §5.2).
   assert.equal(
     errCode(() => db.execute("CREATE UNIQUE INDEX ON t USING gist (r)")),
-    "0A000",
-  );
-  assert.equal(
-    errCode(() => db.execute("CREATE INDEX ON t USING gist (r, s)")),
     "0A000",
   );
 });

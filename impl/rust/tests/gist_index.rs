@@ -268,7 +268,7 @@ fn scalar_gist_file_backed_round_trip() {
 }
 
 #[test]
-fn gist_unique_and_multicolumn_are_0a000() {
+fn gist_unique_is_0a000() {
     let mut db = Database::create(CreateOptions::default())
         .unwrap()
         .session(SessionOptions::default());
@@ -278,10 +278,6 @@ fn gist_unique_and_multicolumn_are_0a000() {
     );
     assert_eq!(
         err_code(&mut db, "CREATE UNIQUE INDEX ON t USING gist (r)"),
-        "0A000"
-    );
-    assert_eq!(
-        err_code(&mut db, "CREATE INDEX ON t USING gist (r, s)"),
         "0A000"
     );
 }

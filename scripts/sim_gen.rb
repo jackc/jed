@@ -42,6 +42,7 @@ module SimGen
     "conversion" => 0,   # S13: the permille chance a rekey decrypts its database instead
     "gist" => 0,         # S13: i32range columns with GiST indexes, for the GiST child pointer
     "gist_partial" => 0, # partial GiST (format v65): the permille chance a GiST index is partial (WHERE id % 3 <> 0)
+    "gist_multicol" => 0, # multi-column GiST (gist.md §5.2): the permille chance a GiST index also keys an integer column
     "enum" => 0,         # enum types (format v57): a `mood` enum created at bootstrap, `mood` columns, ADD VALUE
     "domain" => 0,       # domains (format v58): a `posint` domain created at bootstrap, `posint` / `posint[]` columns, ALTER DOMAIN
     "array_typmod" => 0, # array element typmods (format v59): `decimal(5,2)[]` / `varchar(8)[]` columns, also added by ADD COLUMN
@@ -935,6 +936,11 @@ module SimGen
       name = fresh("ix")
       # A partial GiST index (gist.md §5.1) holds only the rows its predicate admits.
       where = am == true && @p["gist_partial"].positive? && @rng.chance(@p["gist_partial"]) ? "id % 3 <> 0" : nil
+      # A multi-column GiST index (gist.md §5.2) adds an integer key column (the scalar `=` opclass).
+      if am == true && @p["gist_multicol"].positive? && @rng.chance(@p["gist_multicol"])
+        ints = t.cols.drop(1).select { |_, ty, _| %w[i32 i64].include?(ty) }
+        col = "#{@rng.pick(ints)[0]}, #{col}" unless ints.empty?
+      end
       t.indexes[name] = where ? [col, unique, am, where] : am ? [col, unique, am] : [col, unique]
       on(index_sql(name, t.name, col, unique, am, where).sub(" IF NOT EXISTS", ""))
     end

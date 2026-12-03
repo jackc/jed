@@ -91,6 +91,10 @@ enum GistBoundKey {
 pub enum GistQuery {
     Range(RangeVal),
     Scalar(Vec<u8>),
+    /// No constraint on this column: every component is consistent and every leaf matches. A
+    /// multi-column read bound uses it for a `col @> 'empty'` component (TRUE for every non-NULL
+    /// range, gist.md §5.2), whose overlap descent would wrongly prune.
+    Any,
 }
 
 /// One column's leaf-bound input, the executor → tree hand-off when building a row's leaf key
@@ -447,6 +451,7 @@ fn sort_children(children: &mut [ChildEntry]) {
 /// must lie within the subtree's `[min, max]`, so a query key outside it prunes safely.
 fn descend_comp(union: &GistBoundKey, query: &GistQuery, strat: GistStrategy) -> bool {
     match (union, query, strat) {
+        (_, GistQuery::Any, _) => true,
         (GistBoundKey::Range(u), GistQuery::Range(q), GistStrategy::Overlaps)
         | (GistBoundKey::Range(u), GistQuery::Range(q), GistStrategy::Contains) => {
             range_overlaps(u, q)
@@ -471,6 +476,7 @@ fn descend(union: &[GistBoundKey], query: &[GistQuery], strats: &[GistStrategy])
 /// The exact operator for one column, applied at the leaf to keep only true matches.
 fn leaf_match_comp(bound: &GistBoundKey, query: &GistQuery, strat: GistStrategy) -> bool {
     match (bound, query, strat) {
+        (_, GistQuery::Any, _) => true,
         (GistBoundKey::Range(b), GistQuery::Range(q), GistStrategy::Overlaps) => {
             range_overlaps(b, q)
         }

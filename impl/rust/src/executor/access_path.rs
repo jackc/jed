@@ -188,8 +188,11 @@ impl Engine {
                 self.gin_bound_rows(table_name, gb, query, &[], env, meter, mask, false)?
             }
             Some(ScanBound::Gist(gb)) => {
-                let query = filter.and_then(|f| gist_query_operand(f, gb));
-                self.gist_bound_rows(table_name, gb, query, &[], env, meter, mask, false)?
+                let queries = match filter {
+                    Some(f) => gist_query_operands(f, gb),
+                    None => Vec::new(),
+                };
+                self.gist_bound_rows(table_name, gb, &queries, &[], env, meter, mask, false)?
             }
             Some(ScanBound::PkSet(ks)) => {
                 self.pk_key_set_rows(store, ks, params, env.outer, mask, &[])?
@@ -431,7 +434,7 @@ impl Engine {
     }
 
     /// Gather a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
-    /// query operand, then **descends the index's resident R-tree** visiting only children
+    /// query operands (one per key column, §5.2), then **descends the index's resident R-tree** visiting only children
     /// `consistent` with the query, collecting candidate storage keys at the leaves; each candidate
     /// row is point-looked-up in storage-key order. The original `&&`/`@>` predicate stays the
     /// residual WHERE filter (always-recheck, re-applied downstream), so the result is exactly the
@@ -439,13 +442,14 @@ impl Engine {
     /// `(storage_key, row)` pairs + the up-front `(page_read, value_decompress)` block (tree nodes
     /// visited + each candidate's point-lookup); `gist_descent` (per interior node) is charged on
     /// `meter` directly here. Degenerate constant queries (gist.md §5): a NULL `Q` and an empty
-    /// `&&` query match nothing (read nothing); an empty `@>` query (`col @> 'empty'`) matches every
+    /// `&&` query match nothing (read nothing); an empty `@>` query (`col @> 'empty'`) leaves its
+    /// column unconstrained, and a bound with no constrained column left matches every
     /// row and falls back to the full scan (the empty bound is invisible to the overlap-descend).
     pub(crate) fn gist_bound_rows(
         &self,
         table_name: &str,
         gb: &GistBound,
-        query: Option<&RExpr>,
+        queries: &[Option<&RExpr>],
         query_row: &[Value],
         env: &EvalEnv,
         meter: &mut Meter,
@@ -455,56 +459,74 @@ impl Engine {
         use crate::gist::{GistQuery, GistStrategy};
         let store = self.store(table_name);
         // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered
-        // (cost.md §3), and uses a scratch meter.
-        let qv = match query {
-            Some(q) => q.eval_unmetered(query_row, env, meter)?,
-            None => return Ok((Vec::new(), (0, 0, 0))),
-        };
-        // Form the resident-tree search query from the constant, handling the strategy-specific
-        // degenerate cases. A NULL query is 3VL-unknown for every row → never TRUE (all strategies).
-        let gquery = match gb.strategy {
-            GistStrategy::Equal => {
-                // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
-                match qv {
-                    Value::Null => return Ok((Vec::new(), (0, 0, 0))),
-                    v => {
-                        let s = gb
-                            .scalar_type
-                            .expect("a scalar GiST bound carries its column scalar type");
-                        let key = encode_key_value(s, &v, None)
-                            .expect("a fixed-width GiST scalar key is infallible (no collation)");
-                        GistQuery::Scalar(key)
+        // (cost.md §3), and uses a scratch meter. Every component's operand is evaluated, in key
+        // order, before any degenerate case is decided.
+        let mut values = Vec::with_capacity(gb.comps.len());
+        for query in queries {
+            match query {
+                Some(q) => values.push(q.eval_unmetered(query_row, env, meter)?),
+                None => return Ok((Vec::new(), (0, 0, 0))),
+            }
+        }
+        if values.len() != gb.comps.len() {
+            return Ok((Vec::new(), (0, 0, 0)));
+        }
+        // Form the resident-tree search query from each constant, handling the strategy-specific
+        // degenerate cases. A NULL query is 3VL-unknown for every row → never TRUE (all strategies),
+        // and an empty `&&` query overlaps nothing, so either empties the whole conjunction.
+        let mut gquery = Vec::with_capacity(values.len());
+        let mut strats = Vec::with_capacity(values.len());
+        for (comp, qv) in gb.comps.iter().zip(values) {
+            strats.push(comp.strategy);
+            match comp.strategy {
+                GistStrategy::Equal => {
+                    // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
+                    match qv {
+                        Value::Null => return Ok((Vec::new(), (0, 0, 0))),
+                        v => {
+                            let s = comp
+                                .scalar_type
+                                .expect("a scalar GiST bound carries its column scalar type");
+                            let key = encode_key_value(s, &v, None).expect(
+                                "a fixed-width GiST scalar key is infallible (no collation)",
+                            );
+                            gquery.push(GistQuery::Scalar(key));
+                        }
                     }
                 }
-            }
-            GistStrategy::Overlaps | GistStrategy::Contains => {
-                let qrange = match qv {
-                    Value::Range(rv) => rv,
-                    Value::Null => return Ok((Vec::new(), (0, 0, 0))),
-                    _ => return Ok((Vec::new(), (0, 0, 0))), // not a range (impossible post-resolve)
-                };
-                if qrange.empty {
-                    return match gb.strategy {
-                        // `col @> 'empty'` is TRUE for every row (the empty range is contained in
-                        // every range), but an empty bound is absorbed by `range_merge`, so it is
-                        // invisible to the overlap-descend (a false-negative trap, gist.md §5). Fall
-                        // back to the full scan; the residual `@>` keeps every row.
-                        GistStrategy::Contains => {
-                            let (entries, pages, slabs) = store.scan_with_units(mask)?;
-                            Ok((entries, (pages, slabs, 0)))
+                GistStrategy::Overlaps | GistStrategy::Contains => {
+                    let qrange = match qv {
+                        Value::Range(rv) => rv,
+                        // NULL, or not a range (impossible post-resolve).
+                        _ => return Ok((Vec::new(), (0, 0, 0))),
+                    };
+                    if qrange.empty {
+                        if comp.strategy == GistStrategy::Contains {
+                            // `col @> 'empty'` is TRUE for every non-NULL row (the empty range is
+                            // contained in every range), but an empty bound is absorbed by
+                            // `range_merge`, so it is invisible to the overlap-descend (a
+                            // false-negative trap, gist.md §5): this column is unconstrained.
+                            gquery.push(GistQuery::Any);
+                            continue;
                         }
                         // `col && 'empty'` overlaps nothing.
-                        _ => Ok((Vec::new(), (0, 0, 0))),
-                    };
+                        return Ok((Vec::new(), (0, 0, 0)));
+                    }
+                    gquery.push(GistQuery::Range(qrange));
                 }
-                GistQuery::Range(qrange)
             }
-        };
+        }
+        // Every component unconstrained (a lone `col @> 'empty'`): fall back to the full scan; the
+        // residual `@>` keeps every row.
+        if gquery.iter().all(|q| matches!(q, GistQuery::Any)) {
+            let (entries, pages, slabs) = store.scan_with_units(mask)?;
+            return Ok((entries, (pages, slabs, 0)));
+        }
         // Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1), so the
         // gather visits only consistent nodes — no per-query build. An index with no tree yet (never
         // populated) yields no candidates. `page_read` per node touched + `gist_descent` per interior.
         let (mut skeys, nodes, interior) = match self.gist_tree(&gb.name_key) {
-            Some(tree) => tree.search(std::slice::from_ref(&gquery), &[gb.strategy]),
+            Some(tree) => tree.search(&gquery, &strats),
             None => (Vec::new(), 0, 0),
         };
         meter.charge(COSTS.gist_descent * interior as i64);

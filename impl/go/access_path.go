@@ -380,19 +380,44 @@ func intervalPlanHasRange(specs []intervalSpec, clip []boundTerm) bool {
 	return false
 }
 
-// gistBoundPlan is the plan-time result for one eligible GiST index (spec/design/gist.md §5): its
-// descent strategy and the column's global scope index. The inventory owns one plan per eligible
-// index; the selector chooses among them. Like ginBoundPlan, the constant query operand is NOT stored
-// (re-found in plan.filter at exec time by gistMatch). No element type is carried — the gather
-// descends the resident R-tree (gist.md §4.1), whose bounds are already decoded.
+// gistBoundPlan is the plan-time result for one eligible GiST index (spec/design/gist.md §5): one
+// component per index key column, in key order, each its descent strategy and column. A multi-column
+// index is a candidate only when the WHERE constrains every key column (gist.md §5.2), and its descent
+// is the per-column conjunction. The inventory owns one plan per eligible index; the selector chooses
+// among them. Like ginBoundPlan, the constant query operands are NOT stored (re-found in plan.filter
+// at exec time by gistQueryOperands). No element type is carried — the gather descends the resident
+// R-tree (gist.md §4.1), whose bounds are already decoded.
 type gistBoundPlan struct {
-	nameKey   string
+	nameKey string
+	comps   []gistComp // never empty
+}
+
+// gistComp is one key column's part of a gistBoundPlan.
+type gistComp struct {
 	strategy  gistStrategy
 	colGlobal int
 	// scalarType is the GiST-indexed column's scalar type for the scalar `=` opclass (strategy
 	// gistEqual, GX2): gistBoundRows encodes the equality constant to its order-preserving key bytes
 	// with it. Unused for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
 	scalarType scalarType
+}
+
+// structuralSelectivity is the access class (estimator.md §7): the AND of each component's class —
+// scalar `=` is equality, a range strategy matching.
+func (gb *gistBoundPlan) structuralSelectivity() selectivityExpr {
+	var out selectivityExpr
+	for i, c := range gb.comps {
+		class := estimatorSelectivityClass(accessGistRange)
+		if c.strategy == gistEqual {
+			class = estimatorSelectivityClass(accessGistEqual)
+		}
+		if i == 0 {
+			out = class
+		} else {
+			out = out.And(class)
+		}
+	}
+	return out
 }
 
 // ginStrategy is which array operator a GIN bound accelerates (spec/design/gin.md §6): @>
@@ -1614,13 +1639,13 @@ func inventoryINLCandidates(on *rExpr, whereFilter *rExpr, rel scopeRel, sibling
 		for _, filter := range filters {
 			if colTy.IsRange() {
 				if s, _, ok := gistSiblingMatch(filter, colGlobal, siblingColumns); ok {
-					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, strategy: s, colGlobal: colGlobal}}
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: s, colGlobal: colGlobal}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
 					break
 				}
 			} else if isGistScalarType(colTy) {
 				if _, _, ok := gistScalarSiblingMatch(filter, colGlobal, siblingColumns); ok {
-					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()}}
+					bound := &scanBound{gist: &gistBoundPlan{nameKey: idx.Name, comps: []gistComp{{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()}}}}
 					candidates = append(candidates, storageOrderCandidate(scanCandidateGist, bound.gist.nameKey, bound, whereFilter))
 					break
 				}
@@ -2074,38 +2099,50 @@ func ginMatchOperand(filter *rExpr, colGlobal int, jsonb bool, queryOK func(*rEx
 	return 0, nil, false
 }
 
-// buildGistBoundForIndex inventories one single-column GiST index. Multi-column GiST indexes are
-// EXCLUDE backing structures and remain constraint-only, never planner candidates. A PARTIAL GiST
-// index — a CREATE INDEX … USING gist … WHERE, or the backing index of a partial EXCLUDE … WHERE —
+// buildGistBoundForIndex inventories one GiST index. Every key column must have an accelerable WHERE
+// conjunct — `&&` / `@>` against a constant range for a range column, `=` against a constant for a
+// scalar column (the first such AND-chain conjunct per column) — because an index row exists only
+// when every key column is non-NULL (gist.md §4.1), so a bound leaving a column unconstrained would
+// miss rows whose value there is NULL (gist.md §5.2). The bound is the per-column conjunction. A
+// PARTIAL GiST index (a CREATE INDEX … USING gist … WHERE, or a partial EXCLUDE's backing index)
 // holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
-// (gist.md §5.1, the indexes.md §9.1 prover). The bound conjunct is a strict operator on this
-// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
+// (gist.md §5.1, the indexes.md §9.1 prover).
 func (db *engine) buildGistBoundForIndex(filter *rExpr, idx indexDef, rel scopeRel) *gistBoundPlan {
-	if filter == nil || idx.Kind != indexGist || len(idx.Keys) != 1 {
+	if filter == nil || idx.Kind != indexGist {
 		return nil
 	}
-	ci := idx.firstColumn()
-	colGlobal := rel.offset + ci
-	colTy := rel.table.Columns[ci].Type
-	admissible := func() bool {
-		if idx.Predicate == nil {
-			return true
+	cols := idx.columnOrdinals()
+	if cols == nil {
+		return nil
+	}
+	comps := make([]gistComp, 0, len(cols))
+	for _, ci := range cols {
+		colGlobal := rel.offset + ci
+		colTy := rel.table.Columns[ci].Type
+		if colTy.IsRange() {
+			// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
+			s, _, ok := gistMatch(filter, colGlobal)
+			if !ok {
+				return nil
+			}
+			comps = append(comps, gistComp{strategy: s, colGlobal: colGlobal})
+		} else if isGistScalarType(colTy) {
+			// scalar `=` opclass (GX2): a `col = Q` conjunct over a fixed-width keyable scalar.
+			if _, _, ok := gistScalarMatch(filter, colGlobal); !ok {
+				return nil
+			}
+			comps = append(comps, gistComp{strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()})
+		} else {
+			return nil
 		}
+	}
+	if idx.Predicate != nil {
 		rindex, err := db.resolveIndex(rel.table, idx)
-		return err == nil && rindex.Predicate != nil && filterImpliesPredicate(filter, rindex.Predicate, rel.offset)
-	}
-	if colTy.IsRange() {
-		// range_ops (GX1): a `col && Q` / `col @> Q` conjunct.
-		if s, _, ok := gistMatch(filter, colGlobal); ok && admissible() {
-			return &gistBoundPlan{nameKey: idx.Name, strategy: s, colGlobal: colGlobal}
-		}
-	} else if isGistScalarType(colTy) {
-		// scalar `=` opclass (GX2): a `col = Q` conjunct over a fixed-width keyable scalar.
-		if _, _, ok := gistScalarMatch(filter, colGlobal); ok && admissible() {
-			return &gistBoundPlan{nameKey: idx.Name, strategy: gistEqual, colGlobal: colGlobal, scalarType: colTy.ScalarTy()}
+		if err != nil || rindex.Predicate == nil || !filterImpliesPredicate(filter, rindex.Predicate, rel.offset) {
+			return nil
 		}
 	}
-	return nil
+	return &gistBoundPlan{nameKey: idx.Name, comps: comps}
 }
 
 // gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on colGlobal
@@ -2144,16 +2181,31 @@ func gistScalarMatchOperand(filter *rExpr, colGlobal int, queryOK func(*rExpr) b
 	return 0, nil, false
 }
 
-// gistQueryOperand recovers a GiST bound's constant query operand from the live filter at exec time
-// — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass. Centralizes the
-// strategy dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the operand uniformly.
-func gistQueryOperand(filter *rExpr, gb *gistBoundPlan) (*rExpr, bool) {
-	if gb.strategy == gistEqual {
-		_, q, ok := gistScalarMatch(filter, gb.colGlobal)
+// gistCompOperand recovers one GiST bound component's constant query operand from the live filter at
+// exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
+func gistCompOperand(filter *rExpr, c gistComp) (*rExpr, bool) {
+	if c.strategy == gistEqual {
+		_, q, ok := gistScalarMatch(filter, c.colGlobal)
 		return q, ok
 	}
-	_, q, ok := gistMatch(filter, gb.colGlobal)
+	_, q, ok := gistMatch(filter, c.colGlobal)
 	return q, ok
+}
+
+// gistQueryOperands recovers every component's operand, in key order (nil where the filter has none —
+// impossible for a planned bound; gistBoundRows then gathers nothing). Centralizes the strategy
+// dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the operands uniformly.
+func gistQueryOperands(filter *rExpr, gb *gistBoundPlan) []*rExpr {
+	out := make([]*rExpr, len(gb.comps))
+	if filter == nil {
+		return out
+	}
+	for i, c := range gb.comps {
+		if q, ok := gistCompOperand(filter, c); ok {
+			out[i] = q
+		}
+	}
+	return out
 }
 
 // gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates
@@ -2903,11 +2955,8 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.gist != nil {
-		var query *rExpr
-		if q, ok := gistQueryOperand(plan.filter, b.gist); ok {
-			query = q
-		}
-		entries, pages, slabs, fetches, err := db.gistBoundRows(tableName, b.gist, query, nil, env, meter, mask, false)
+		queries := gistQueryOperands(plan.filter, b.gist)
+		entries, pages, slabs, fetches, err := db.gistBoundRows(tableName, b.gist, queries, nil, env, meter, mask, false)
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.pkSet != nil {
@@ -3574,63 +3623,85 @@ func ginQueryTerm(elem colType, v Value) ([]byte, bool, error) {
 }
 
 // gistBoundRows gathers a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
-// query operand, then DESCENDS the index's resident R-tree visiting only children
-// consistent with the query, collecting candidate storage keys at the leaves; each candidate row is
-// point-looked-up in storage-key order. The original &&/@> predicate stays the residual WHERE filter
-// (always-recheck), so the result is exactly the full-scan result — the bound only narrows which rows
-// are fetched. Returns the candidate (key, row) Entry pairs + the up-front (page_read, value_decompress)
-// block (tree nodes visited + each candidate's lookup); gist_descent (per interior) is charged on meter
-// directly. Degenerate constant queries (gist.md §5): a NULL Q and an empty && query match nothing; an
-// empty @> query (col @> 'empty') matches every row → full-scan fallback (the empty bound is invisible
+// query operands (one per key column, §5.2), then DESCENDS the index's resident R-tree visiting only
+// children consistent with the query, collecting candidate storage keys at the leaves; each candidate
+// row is point-looked-up in storage-key order. The original &&/@>/= predicate stays the residual WHERE
+// filter (always-recheck), so the result is exactly the full-scan result — the bound only narrows which
+// rows are fetched. Returns the candidate (key, row) Entry pairs + the up-front (page_read,
+// value_decompress) block (tree nodes visited + each candidate's lookup); gist_descent (per interior)
+// is charged on meter directly. Degenerate constant queries (gist.md §5): a NULL Q and an empty &&
+// query match nothing; an empty @> query (col @> 'empty') leaves its column unconstrained, and a bound
+// with no constrained column left matches every row → full-scan fallback (the empty bound is invisible
 // to the overlap-descend).
-func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
+func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, queries []*rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	store := db.lkpStore(tableName)
-	if query == nil {
+	if len(queries) != len(gb.comps) {
 		return nil, 0, 0, 0, nil
 	}
-	// Extracting the constant or once-per-outer sibling query is a planning step, NOT metered.
-	qv, err := query.evalUnmetered(queryRow, env, meter)
-	if err != nil {
-		return nil, 0, 0, 0, err
-	}
-	// Form the resident-tree search query from the constant, handling strategy-specific degenerate
-	// cases. A NULL query is never TRUE for any row (all strategies).
-	var gq gistQuery
-	if gb.strategy == gistEqual {
-		// scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
-		if qv.kind == ValNull {
+	// Extracting the constant or once-per-outer sibling query is a planning step, NOT metered. Every
+	// component's operand is evaluated, in key order, before any degenerate case is decided.
+	values := make([]Value, len(queries))
+	for i, query := range queries {
+		if query == nil {
 			return nil, 0, 0, 0, nil
 		}
-		k, e := encodeKeyValue(gb.scalarType, qv, nil)
-		if e != nil {
-			panic("a fixed-width GiST scalar key is infallible (no collation)")
+		qv, err := query.evalUnmetered(queryRow, env, meter)
+		if err != nil {
+			return nil, 0, 0, 0, err
 		}
-		gq = gistQuery{skey: k}
-	} else {
+		values[i] = qv
+	}
+	// Form the resident-tree search query from each constant, handling strategy-specific degenerate
+	// cases. A NULL query is never TRUE for any row (all strategies), and an empty && query overlaps
+	// nothing, so either empties the whole conjunction.
+	gq := make([]gistQuery, len(values))
+	strats := make([]gistStrategy, len(values))
+	allAny := true
+	for i, c := range gb.comps {
+		qv := values[i]
+		strats[i] = c.strategy
+		if c.strategy == gistEqual {
+			// scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
+			if qv.kind == ValNull {
+				return nil, 0, 0, 0, nil
+			}
+			k, e := encodeKeyValue(c.scalarType, qv, nil)
+			if e != nil {
+				panic("a fixed-width GiST scalar key is infallible (no collation)")
+			}
+			gq[i] = gistQuery{skey: k}
+			allAny = false
+			continue
+		}
 		if qv.kind != ValRange {
 			return nil, 0, 0, 0, nil // a NULL (or non-range) query is never TRUE (both && and @>)
 		}
 		qr := qv.rangeVal()
 		if qr.Empty {
-			switch gb.strategy {
-			case gistContains:
-				// col @> 'empty' is TRUE for every row, but an empty bound is absorbed by the union, so
-				// it is invisible to the overlap-descend (a false-negative trap, gist.md §5). Fall back
-				// to the full scan; the residual @> keeps every row.
-				entries, p, sl, e := store.ScanWithUnits(mask)
-				return entries, p, sl, 0, e
-			default:
-				return nil, 0, 0, 0, nil // col && 'empty' overlaps nothing
+			if c.strategy == gistContains {
+				// col @> 'empty' is TRUE for every non-NULL row, but an empty bound is absorbed by the
+				// union, so it is invisible to the overlap-descend (a false-negative trap, gist.md §5):
+				// this column is unconstrained.
+				gq[i] = gistQuery{any: true}
+				continue
 			}
+			return nil, 0, 0, 0, nil // col && 'empty' overlaps nothing
 		}
-		gq = gistQuery{rng: qr}
+		gq[i] = gistQuery{rng: qr}
+		allAny = false
+	}
+	if allAny {
+		// No constrained column left (a lone col @> 'empty'): fall back to the full scan; the residual
+		// @> keeps every row.
+		entries, p, sl, e := store.ScanWithUnits(mask)
+		return entries, p, sl, 0, e
 	}
 	// Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
 	// build. page_read per node touched + gist_descent per interior node.
 	var skeys [][]byte
 	if tree := db.lkpGistTree(gb.nameKey); tree != nil {
 		nodes, interior := 0, 0
-		skeys, nodes, interior = tree.search([]gistQuery{gq}, []gistStrategy{gb.strategy})
+		skeys, nodes, interior = tree.search(gq, strats)
 		pages += nodes
 		meter.Charge(costs.GistDescent * int64(interior))
 	}

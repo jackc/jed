@@ -362,7 +362,8 @@ access-method false-positive statistics, and inventing a second reduction would 
 predicate's output cardinality depend on its physical path. This separation is deliberate.
 
 The initial access-method classifications are canonical data in `estimator.toml`: scalar GiST `=`
-uses `equality`; range GiST and every GIN strategy use `matching` — unless the column has GIN term
+uses `equality`; range GiST and every GIN strategy use `matching` (a multi-column GiST bound,
+[gist.md §5.2](gist.md), ANDs its components' classes in key order) — unless the column has GIN term
 facts and a literal query operand (or a bound one, §6.1), when [statistics.md §6.1](statistics.md) supplies the GIN
 candidate's rows, `gin_entry`, and pages. Ordered/PK bounds derive their
 program from their equality prefix, optional trailing range, and interval disjunction. Unsupported
@@ -374,8 +375,8 @@ indexes.md §9.2) further ANDs into its
 scan-row program, after the access predicate's own (statistics-refined) program, each top-level
 conjunct of the index predicate — in predicate order, with the structural (statistics-free) rules
 above — that reads no column of the key elements the access predicate constrains (the equality
-prefix and range element; for an interval set, its consumed members; for a GiST bound, its one key
-column). A skipped conjunct usually
+prefix and range element; for an interval set, its consumed members; for a GiST bound, its key
+columns). A skipped conjunct usually
 restates the access predicate's own range (an index `ON t (amt) WHERE amt > 0` bounded by
 `amt > 50`). A `zero` or unique access program is unchanged. Output rows are unaffected.
 

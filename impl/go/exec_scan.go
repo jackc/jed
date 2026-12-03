@@ -1367,13 +1367,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			}
 			entries, pages, slabs, _, err = db.ginBoundRows(plan.rels[0].tableName, sb.gin, query, nil, env, meter, plan.relMasks[0], true)
 		} else {
-			var query *rExpr
-			if plan.filter != nil {
-				if q, ok := gistQueryOperand(plan.filter, sb.gist); ok {
-					query = q
-				}
-			}
-			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].tableName, sb.gist, query, nil, env, meter, plan.relMasks[0], true)
+			queries := gistQueryOperands(plan.filter, sb.gist)
+			entries, pages, slabs, _, err = db.gistBoundRows(plan.rels[0].tableName, sb.gist, queries, nil, env, meter, plan.relMasks[0], true)
 		}
 		if err != nil {
 			return selectResult{}, err
@@ -2500,27 +2495,28 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		nodeCount, slabs, fetches = pages, sl, f
 	} else if sb != nil && sb.gist != nil {
 		// Re-find Q using the same operand class as planning. GiST remains always-recheck.
-		var query *rExpr
+		var queries []*rExpr
 		if inl {
+			// A sibling bound is single-column (gist.md §6.1).
+			comp := sb.gist.comps[0]
+			queries = []*rExpr{nil}
 			for _, filter := range inlFilters {
 				var q *rExpr
 				var ok bool
-				if sb.gist.strategy == gistEqual {
-					_, q, ok = gistScalarSiblingMatch(filter, sb.gist.colGlobal, siblingColumns)
+				if comp.strategy == gistEqual {
+					_, q, ok = gistScalarSiblingMatch(filter, comp.colGlobal, siblingColumns)
 				} else {
-					_, q, ok = gistSiblingMatch(filter, sb.gist.colGlobal, siblingColumns)
+					_, q, ok = gistSiblingMatch(filter, comp.colGlobal, siblingColumns)
 				}
 				if ok {
-					query = q
+					queries[0] = q
 					break
 				}
 			}
-		} else if access := plan.accessPredicate(); access != nil {
-			if q, ok := gistQueryOperand(access, sb.gist); ok {
-				query = q
-			}
+		} else {
+			queries = gistQueryOperands(plan.accessPredicate(), sb.gist)
 		}
-		entries, pages, sl, f, err := db.gistBoundRows(rel.tableName, sb.gist, query, left, env, meter, plan.relMasks[ri], false)
+		entries, pages, sl, f, err := db.gistBoundRows(rel.tableName, sb.gist, queries, left, env, meter, plan.relMasks[ri], false)
 		if err != nil {
 			return nil, err
 		}

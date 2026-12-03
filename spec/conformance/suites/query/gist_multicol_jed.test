@@ -1,0 +1,244 @@
+# Multi-column GiST plan selection (spec/design/gist.md §5.2): the booking shape `gist (room, during)`
+# — a scalar `=` column beside a range column — serves a read whose WHERE constrains both columns,
+# whether it is a standalone index or the backing index of an `EXCLUDE (room WITH =, during WITH &&)`;
+# a WHERE that leaves a key column unconstrained takes another path (a row whose value there is NULL
+# is not in the index). EXPLAIN pins the path. Cross-core-checked, not oracle-checked: EXPLAIN output
+# and the scalar `=` opclass (jed's in-core btree_gist, gist.md §10) are jed's own; the rows are the
+# full-scan answer. Format: ../../../design/conformance.md.
+# requires: ddl.create_table, ddl.primary_key, ddl.gist_index, ddl.gist_scalar_index, ddl.gist_multicolumn_index, ddl.gist_partial_index, ddl.exclusion_constraint, query.gist_scan, query.gist_scalar_scan, query.explain, dml.explain, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.where_eq, query.logical_connectives, types.i32, types.range, types.boolean, func.range_constructors, func.range_operators, resource.cost_metering
+
+statement ok
+CREATE TABLE booking (id i32 PRIMARY KEY, room i32, during int4range)
+
+statement ok
+CREATE INDEX booking_rd ON booking USING gist (room, during)
+
+statement ok
+INSERT INTO booking SELECT g, g % 9, int4range(g * 3, g * 3 + 4) FROM generate_series(1, 120) g
+
+statement ok
+INSERT INTO booking VALUES (1001, NULL, '[30,40)'), (1002, 3, NULL), (1003, 3, 'empty')
+
+query ITTII nosort
+EXPLAIN SELECT id FROM booking WHERE room = 3 AND during && int4range(20,60)
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan booking
+GiST bound: using booking_rd; touched=3
+1
+36
+
+# cost: 61
+query I nosort
+SELECT id FROM booking WHERE room = 3 AND during && int4range(20,60) ORDER BY id
+----
+12
+
+query I nosort
+SELECT id FROM booking WHERE during @> 31 AND room = 1 ORDER BY id
+----
+10
+
+query I nosort
+SELECT id FROM booking WHERE room = 3 AND during @> 'empty'::int4range AND id > 100 ORDER BY id
+----
+102
+111
+120
+1003
+
+# a NULL equality constant matches nothing
+query I nosort
+SELECT id FROM booking WHERE room = NULL AND during && int4range(20,60) ORDER BY id
+----
+
+# one key column unconstrained: not the multi-column index
+query ITTII nosort
+EXPLAIN SELECT id FROM booking WHERE during && int4range(30,32)
+----
+0
+Filter
+conjuncts=1
+41
+411
+1
+Scan booking
+Full scan; touched=2
+123
+124
+
+query I nosort
+SELECT id FROM booking WHERE during && int4range(30,32) ORDER BY id
+----
+9
+10
+1001
+
+query I nosort
+SELECT id FROM booking WHERE room = 3 ORDER BY id
+----
+3
+12
+21
+30
+39
+48
+57
+66
+75
+84
+93
+102
+111
+120
+1002
+1003
+
+# UPDATE and DELETE take the bound too
+query ITTII nosort
+EXPLAIN UPDATE booking SET during = int4range(1,2) WHERE room = 4 AND during && int4range(30,40)
+----
+0
+Update booking
+sets=1
+1
+40
+1
+Filter
+conjuncts=2
+1
+40
+2
+Scan booking
+GiST bound: using booking_rd; touched=2
+1
+36
+
+statement ok
+UPDATE booking SET during = int4range(1,2) WHERE room = 4 AND during && int4range(30,40)
+
+query ITTII nosort
+EXPLAIN DELETE FROM booking WHERE room = 4 AND during && int4range(0,3)
+----
+0
+Delete booking
+-
+1
+40
+1
+Filter
+conjuncts=2
+1
+40
+2
+Scan booking
+GiST bound: using booking_rd; touched=2
+1
+36
+
+statement ok
+DELETE FROM booking WHERE room = 4 AND during && int4range(0,3)
+
+query I nosort
+SELECT id FROM booking WHERE room = 4 AND during && int4range(0,60) ORDER BY id
+----
+4
+
+# --- the backing index of a multi-column EXCLUDE serves reads the same way ------------------------------
+statement ok
+CREATE TABLE rsv (id i32 PRIMARY KEY, room i32, during int4range, EXCLUDE USING gist (room WITH =, during WITH &&))
+
+statement ok
+INSERT INTO rsv SELECT g, g % 5, int4range(g * 10, g * 10 + 8) FROM generate_series(1, 80) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM rsv WHERE room = 2 AND during && int4range(100,200)
+----
+0
+Filter
+conjuncts=2
+1
+41
+1
+Scan rsv
+GiST bound: using rsv_room_during_excl; touched=3
+1
+36
+
+query I nosort
+SELECT id FROM rsv WHERE room = 2 AND during && int4range(100,200) ORDER BY id
+----
+12
+17
+
+# --- a partial multi-column index -----------------------------------------------------------------------
+statement ok
+CREATE TABLE ev (id i32 PRIMARY KEY, room i32, during int4range, live boolean)
+
+statement ok
+CREATE INDEX ev_live ON ev USING gist (room, during) WHERE live
+
+statement ok
+INSERT INTO ev SELECT g, g % 4, int4range(g, g + 6), g % 2 = 0 FROM generate_series(1, 80) g
+
+query ITTII nosort
+EXPLAIN SELECT id FROM ev WHERE live AND room = 2 AND during && int4range(10,20)
+----
+0
+Filter
+conjuncts=3
+1
+42
+1
+Scan ev
+GiST bound: using ev_live; touched=4
+1
+36
+
+query I nosort
+SELECT id FROM ev WHERE live AND room = 2 AND during && int4range(10,20) ORDER BY id
+----
+6
+10
+14
+18
+
+query ITTII nosort
+EXPLAIN SELECT id FROM ev WHERE room = 2 AND during && int4range(10,20)
+----
+0
+Filter
+conjuncts=2
+1
+402
+1
+Scan ev
+Full scan; touched=3
+80
+81
+
+query I nosort
+SELECT id FROM ev WHERE room = 2 AND during && int4range(10,20) ORDER BY id
+----
+6
+10
+14
+18
+
+# --- the key-column limit ---------------------------------------------------------------------------------
+statement ok
+CREATE TABLE wide (c1 i32, c2 i32, c3 i32, c4 i32, c5 i32, c6 i32, c7 i32, c8 i32, c9 i32, c10 i32, c11 i32, c12 i32, c13 i32, c14 i32, c15 i32, c16 i32, c17 i32, c18 i32, c19 i32, c20 i32, c21 i32, c22 i32, c23 i32, c24 i32, c25 i32, c26 i32, c27 i32, c28 i32, c29 i32, c30 i32, c31 i32, c32 i32, c33 i32)
+
+statement ok
+CREATE INDEX wide_32 ON wide USING gist (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32)
+
+statement error 54011
+CREATE INDEX wide_33 ON wide USING gist (c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33)
+
+statement error 0A000
+CREATE UNIQUE INDEX booking_u ON booking USING gist (room, during)

@@ -6287,10 +6287,10 @@ impl Engine {
                 ));
             }
         }
-        // GiST narrowings (spec/design/gist.md §1/§5/§11): no uniqueness (a bounding tree has no
-        // unique key — express it as EXCLUDE (… WITH =), GX3) and a single column only (multi-column
-        // GiST is GX2/GX3). A temp table's GiST index keeps its resident R-tree on the session temp
-        // snapshot (gist.md §4.1).
+        // GiST narrowings (spec/design/gist.md §1/§5.2): no uniqueness (a bounding tree has no
+        // unique key — express it as EXCLUDE (… WITH =), GX3). A multi-column GiST index takes up to
+        // 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each with its own opclass. A temp
+        // table's GiST index keeps its resident R-tree on the session temp snapshot (gist.md §4.2).
         if kind == IndexKind::Gist {
             if ci.unique {
                 return Err(EngineError::new(
@@ -6298,10 +6298,10 @@ impl Engine {
                     "access method gist does not support unique indexes".to_string(),
                 ));
             }
-            if ci_keys.len() != 1 {
+            if ci_keys.len() > GIN_MAX_KEY_COLUMNS {
                 return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "a multi-column gist index is not supported yet".to_string(),
+                    SqlState::TooManyColumns,
+                    format!("cannot use more than {GIN_MAX_KEY_COLUMNS} columns in an index"),
                 ));
             }
         }

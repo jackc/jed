@@ -70,12 +70,9 @@ func TestGistDivergences(t *testing.T) {
 	if got := errCode(t, db, "CREATE INDEX ON t USING brin (r)"); got != "42704" {
 		t.Errorf("unknown method: got %s, want 42704", got)
 	}
-	// UNIQUE and multi-column GiST → 0A000.
+	// UNIQUE GiST → 0A000 (a multi-column GiST index is supported, gist.md §5.2).
 	if got := errCode(t, db, "CREATE UNIQUE INDEX ON t USING gist (r)"); got != "0A000" {
 		t.Errorf("unique gist: got %s, want 0A000", got)
-	}
-	if got := errCode(t, db, "CREATE INDEX ON t USING gist (r, s)"); got != "0A000" {
-		t.Errorf("multi-column gist: got %s, want 0A000", got)
 	}
 }
 

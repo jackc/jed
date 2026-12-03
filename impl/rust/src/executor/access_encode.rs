@@ -26,15 +26,25 @@ impl ScanBound {
     }
 }
 
-/// The plan-time result for one eligible GiST index (spec/design/gist.md §5): its operator strategy
-/// and the column's global scope index. The inventory owns one plan per eligible index; the selector
-/// chooses among them. Like [`GinBound`], the constant query operand is NOT stored (re-found in
-/// `plan.filter` at exec time by `gist_match`). No element type is carried: the gather descends the
-/// resident R-tree (gist.md §4.1), whose bounds are already decoded.
+/// The plan-time result for one eligible GiST index (spec/design/gist.md §5): one component per
+/// index key column, in key order, each its operator strategy and column. A single-column index has
+/// one component; a multi-column index is a candidate only when the WHERE constrains every key column
+/// (gist.md §5.2), and its descent is the per-column conjunction. The inventory owns one plan per
+/// eligible index; the selector chooses among them. Like [`GinBound`], the constant query operands
+/// are NOT stored (re-found in `plan.filter` at exec time by `gist_query_operands`). No element type
+/// is carried: the gather descends the resident R-tree (gist.md §4.1), whose bounds are already
+/// decoded.
 #[derive(Clone)]
 pub(crate) struct GistBound {
     /// The index store's key — the exact index name (its resident R-tree lives under this key).
     pub(crate) name_key: String,
+    /// One per index key column, in key order (never empty).
+    pub(crate) comps: Vec<GistComp>,
+}
+
+/// One key column's part of a [`GistBound`].
+#[derive(Clone)]
+pub(crate) struct GistComp {
     pub(crate) strategy: crate::gist::GistStrategy,
     /// The GiST-indexed column's global scope index (`rel.offset + ci`).
     pub(crate) col_global: usize,
@@ -42,6 +52,28 @@ pub(crate) struct GistBound {
     /// can encode the equality constant to its order-preserving key bytes. `None` for `range_ops`,
     /// whose `&&`/`@>` query is a range constant the resident R-tree compares directly.
     pub(crate) scalar_type: Option<ScalarType>,
+}
+
+impl GistBound {
+    /// The structural access class (estimator.md §7): the AND of each component's class — scalar `=`
+    /// is `equality`, a range strategy `matching`.
+    pub(crate) fn structural_selectivity(&self) -> crate::estimator::Selectivity {
+        let mut out: Option<crate::estimator::Selectivity> = None;
+        for c in &self.comps {
+            let class = crate::estimator::selectivity_class(
+                if c.strategy == crate::gist::GistStrategy::Equal {
+                    crate::estimator_constants::ACCESS_GIST_EQUAL
+                } else {
+                    crate::estimator_constants::ACCESS_GIST_RANGE
+                },
+            );
+            out = Some(match out {
+                None => class,
+                Some(prev) => prev.and(class),
+            });
+        }
+        out.expect("a GiST bound has at least one component")
+    }
 }
 
 /// Which array operator a GIN bound accelerates (spec/design/gin.md §6): `@>` (contains, mode
@@ -1810,8 +1842,6 @@ fn estimator_candidate_selectivity(
     rel: &ScopeRel<'_>,
 ) -> crate::estimator::Selectivity {
     use crate::estimator::Selectivity;
-    use crate::estimator::selectivity_class;
-    use crate::estimator_constants::*;
     match bound {
         Some(ScanBound::Pk(bound)) => {
             if bound
@@ -1853,13 +1883,7 @@ fn estimator_candidate_selectivity(
             }
             result
         }
-        Some(ScanBound::Gist(bound)) => {
-            if bound.strategy == crate::gist::GistStrategy::Equal {
-                selectivity_class(ACCESS_GIST_EQUAL)
-            } else {
-                selectivity_class(ACCESS_GIST_RANGE)
-            }
-        }
+        Some(ScanBound::Gist(bound)) => bound.structural_selectivity(),
         Some(ScanBound::Gin(bound)) => bound.structural_selectivity(),
         Some(ScanBound::PkSet(bound)) => pk_set_structural_selectivity(bound),
         Some(ScanBound::IndexSet(bound)) => {
@@ -2090,8 +2114,8 @@ fn partial_index_scan_selectivity(
     let constrained = match bound {
         Some(ScanBound::Index(b)) => b.eq_cols.len() + usize::from(b.range.is_some()),
         Some(ScanBound::IndexSet(b)) => b.tuple.len(),
-        // A GiST bound constrains its one key column (gist.md §5.1).
-        Some(ScanBound::Gist(_)) => 1,
+        // A GiST bound constrains every one of its key columns (gist.md §5.1/§5.2).
+        Some(ScanBound::Gist(b)) => b.comps.len(),
         _ => return access,
     };
     let Some(idx) = rel
@@ -2947,13 +2971,7 @@ pub(crate) fn estimate_selected_scan(
                     }
                 }
             }
-            Some(ScanBound::Gist(bound)) => crate::estimator::selectivity_class(
-                if bound.strategy == crate::gist::GistStrategy::Equal {
-                    crate::estimator_constants::ACCESS_GIST_EQUAL
-                } else {
-                    crate::estimator_constants::ACCESS_GIST_RANGE
-                },
-            ),
+            Some(ScanBound::Gist(bound)) => bound.structural_selectivity(),
             Some(ScanBound::Gin(bound)) => bound.structural_selectivity(),
             Some(ScanBound::PkSet(bound)) => pk_set_structural_selectivity(bound),
             Some(ScanBound::IndexSet(bound)) => {
@@ -4092,9 +4110,11 @@ pub(crate) fn inventory_inl_candidates<'a>(
                         name_key.clone(),
                         Some(ScanBound::Gist(GistBound {
                             name_key,
-                            strategy,
-                            col_global,
-                            scalar_type: None,
+                            comps: vec![GistComp {
+                                strategy,
+                                col_global,
+                                scalar_type: None,
+                            }],
                         })),
                         where_filter,
                     ));
@@ -4109,9 +4129,11 @@ pub(crate) fn inventory_inl_candidates<'a>(
                     name_key.clone(),
                     Some(ScanBound::Gist(GistBound {
                         name_key,
-                        strategy: crate::gist::GistStrategy::Equal,
-                        col_global,
-                        scalar_type: Some(col_ty.scalar()),
+                        comps: vec![GistComp {
+                            strategy: crate::gist::GistStrategy::Equal,
+                            col_global,
+                            scalar_type: Some(col_ty.scalar()),
+                        }],
                     })),
                     where_filter,
                 ));
@@ -4696,60 +4718,59 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
     None
 }
 
-/// Inventory one single-column GiST index. Multi-column GiST indexes are EXCLUDE backing structures
-/// and remain constraint-only, never planner candidates. A PARTIAL GiST index — a `CREATE INDEX …
-/// USING gist … WHERE`, or the backing index of a partial `EXCLUDE … WHERE` — holds only its
-/// qualifying rows, so it is a candidate only when the WHERE implies its predicate (gist.md §5.1, the
-/// indexes.md §9.1 prover). The bound conjunct is a strict operator on this relation's column, so
-/// it rejects a NULL-extended row exactly as a partial B-tree bound's does.
+/// Inventory one GiST index. Every key column must have an accelerable WHERE conjunct — `&&` / `@>`
+/// against a constant range for a range column, `=` against a constant for a scalar column (the first
+/// such conjunct in AND-chain order, per column) — because an index row exists only when every key
+/// column is non-NULL (gist.md §4.1), so a bound leaving a column unconstrained would miss rows whose
+/// value there is NULL (gist.md §5.2). The bound is then the per-column conjunction. A PARTIAL GiST
+/// index — a `CREATE INDEX … USING gist … WHERE`, or the backing index of a partial `EXCLUDE … WHERE`
+/// — holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
+/// (gist.md §5.1, the indexes.md §9.1 prover). Each bound conjunct is a strict operator on this
+/// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
 pub(crate) fn build_gist_bound_for_index(
     filter: &RExpr,
     idx: &IndexDef,
     rel: &ScopeRel,
     catalog: &Engine,
 ) -> Option<GistBound> {
-    if idx.kind != IndexKind::Gist || idx.keys.len() != 1 {
+    if idx.kind != IndexKind::Gist {
         return None;
     }
     let columns = &rel.table.columns;
-    let ci = idx.first_column();
-    let col_global = rel.offset + ci;
-    let col_ty = &columns[ci].ty;
-    let admissible = || {
-        if idx.predicate.is_none() {
-            return true;
-        }
-        let Ok(rindex) = catalog.resolve_index(rel.table, idx) else {
-            return false;
-        };
-        rindex
-            .predicate
-            .as_ref()
-            .is_some_and(|pred| filter_implies_predicate(filter, pred, rel.offset))
-    };
-    if col_ty.range_element().is_some() {
-        if let Some((strategy, _)) = gist_match(filter, col_global)
-            && admissible()
-        {
-            return Some(GistBound {
-                name_key: idx.name.to_string(),
+    let cols = idx.column_ordinals()?;
+    let mut comps = Vec::with_capacity(cols.len());
+    for &ci in &cols {
+        let col_global = rel.offset + ci;
+        let col_ty = &columns[ci].ty;
+        if col_ty.range_element().is_some() {
+            let (strategy, _) = gist_match(filter, col_global)?;
+            comps.push(GistComp {
                 strategy,
                 col_global,
                 scalar_type: None,
             });
+        } else if is_gist_scalar_type(col_ty) {
+            gist_scalar_match(filter, col_global)?;
+            comps.push(GistComp {
+                strategy: crate::gist::GistStrategy::Equal,
+                col_global,
+                scalar_type: Some(col_ty.scalar()),
+            });
+        } else {
+            return None;
         }
-    } else if is_gist_scalar_type(col_ty)
-        && gist_scalar_match(filter, col_global).is_some()
-        && admissible()
-    {
-        return Some(GistBound {
-            name_key: idx.name.to_string(),
-            strategy: crate::gist::GistStrategy::Equal,
-            col_global,
-            scalar_type: Some(col_ty.scalar()),
-        });
     }
-    None
+    if idx.predicate.is_some() {
+        let rindex = catalog.resolve_index(rel.table, idx).ok()?;
+        let pred = rindex.predicate.as_ref()?;
+        if !filter_implies_predicate(filter, pred, rel.offset) {
+            return None;
+        }
+    }
+    Some(GistBound {
+        name_key: idx.name.to_string(),
+        comps,
+    })
 }
 
 /// Find the first WHERE AND-chain conjunct that a GiST `range_ops` index on `col_global`
@@ -4871,16 +4892,26 @@ where
     }
 }
 
-/// Recover a GiST bound's constant query operand from the live filter at exec time — `gist_match`
-/// for `range_ops` (`&&`/`@>`), `gist_scalar_match` for the scalar `=` opclass. Centralizes the
-/// strategy dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the operand uniformly.
-pub(crate) fn gist_query_operand<'a>(filter: &'a RExpr, gb: &GistBound) -> Option<&'a RExpr> {
-    match gb.strategy {
+/// Recover one GiST bound component's constant query operand from the live filter at exec time —
+/// `gist_match` for `range_ops` (`&&`/`@>`), `gist_scalar_match` for the scalar `=` opclass.
+/// Centralizes the strategy dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the
+/// operands uniformly.
+pub(crate) fn gist_comp_operand<'a>(filter: &'a RExpr, comp: &GistComp) -> Option<&'a RExpr> {
+    match comp.strategy {
         crate::gist::GistStrategy::Equal => {
-            gist_scalar_match(filter, gb.col_global).map(|(_, q)| q)
+            gist_scalar_match(filter, comp.col_global).map(|(_, q)| q)
         }
-        _ => gist_match(filter, gb.col_global).map(|(_, q)| q),
+        _ => gist_match(filter, comp.col_global).map(|(_, q)| q),
     }
+}
+
+/// Every component's query operand, in key order (`None` where the filter has none — impossible for
+/// a planned bound, kept total for safety: `gist_bound_rows` then gathers nothing).
+pub(crate) fn gist_query_operands<'a>(filter: &'a RExpr, gb: &GistBound) -> Vec<Option<&'a RExpr>> {
+    gb.comps
+        .iter()
+        .map(|c| gist_comp_operand(filter, c))
+        .collect()
 }
 
 /// Find the first WHERE AND-chain conjunct that a GIN index on `col_global` accelerates

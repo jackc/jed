@@ -493,14 +493,14 @@ impl Engine {
                 }
             }
             Some(ScanBound::Gist(gb)) => {
-                let query = plan
-                    .filter
-                    .get()
-                    .and_then(|filter| gist_query_operand(filter, gb));
+                let queries = match plan.filter.get() {
+                    Some(filter) => gist_query_operands(filter, gb),
+                    None => Vec::new(),
+                };
                 let (mut candidates, (pages, slabs, _)) = self.gist_bound_rows(
                     &plan.rels[0].table_name,
                     gb,
-                    query,
+                    &queries,
                     &[],
                     env,
                     meter,
@@ -2441,26 +2441,35 @@ impl Engine {
                     (pairs.into_iter().map(|(_, v)| v).collect(), units)
                 }
                 Some(ScanBound::Gist(gb)) => {
-                    let query = if inl {
-                        inl_filters
-                            .iter()
-                            .copied()
-                            .chain(plan.filter.get())
-                            .find_map(|f| match gb.strategy {
-                                crate::gist::GistStrategy::Equal => {
-                                    gist_scalar_sibling_match(f, gb.col_global, &sibling_columns)
-                                        .map(|(_, q)| q)
-                                }
-                                _ => gist_sibling_match(f, gb.col_global, &sibling_columns)
+                    let queries = if inl {
+                        // A sibling bound is single-column (gist.md §6.1).
+                        let comp = &gb.comps[0];
+                        vec![
+                            inl_filters
+                                .iter()
+                                .copied()
+                                .chain(plan.filter.get())
+                                .find_map(|f| match comp.strategy {
+                                    crate::gist::GistStrategy::Equal => gist_scalar_sibling_match(
+                                        f,
+                                        comp.col_global,
+                                        &sibling_columns,
+                                    )
                                     .map(|(_, q)| q),
-                            })
+                                    _ => gist_sibling_match(f, comp.col_global, &sibling_columns)
+                                        .map(|(_, q)| q),
+                                }),
+                        ]
                     } else {
-                        plan.filter.access().and_then(|f| gist_query_operand(f, gb))
+                        match plan.filter.access() {
+                            Some(f) => gist_query_operands(f, gb),
+                            None => Vec::new(),
+                        }
                     };
                     let (pairs, units) = self.gist_bound_rows(
                         &rel.table_name,
                         gb,
-                        query,
+                        &queries,
                         left,
                         &env,
                         meter,

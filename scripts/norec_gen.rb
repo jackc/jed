@@ -132,6 +132,9 @@
 #              <@ and paired-inequality spellings defeat the bounds.
 #   gist_partial — a partial GiST index (WHERE live) bounds `live AND r && Q` only when the WHERE
 #              implies its predicate; `live AND Q && COALESCE(r, r)` full-scans. Same rows.
+#   gist_multicol — a multi-column GiST index (room, during) bounds `room = c AND during && Q` (every
+#              key column constrained); `room + 0 = c AND during && Q` full-scans, and a lone
+#              `during && Q` must still find NULL-room rows. Same rows.
 #   exclude_btree — an EXCLUDE USING btree constraint's ordered backing index (and a partial one's,
 #              under its predicate conjunct) bounds `code = c`; `code + 0 = c` full-scans. Same rows.
 #   where_pushdown — single-relation WHERE conjuncts over a join run as their (preserved) base
@@ -683,6 +686,11 @@ GIST_PARTIAL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_p
                       query.gist_scan dml.insert dml.insert_multi_row dml.update query.select
                       query.order_by query.logical_connectives types.i32 types.range types.boolean
                       func.range_constructors func.range_operators expr.coalesce].freeze
+GIST_MULTICOL_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_index ddl.gist_scalar_index
+                       ddl.gist_multicolumn_index query.gist_scan query.gist_scalar_scan dml.insert
+                       dml.insert_multi_row dml.update dml.delete query.select query.order_by
+                       query.where_eq query.logical_connectives expr.arithmetic types.i32 types.range
+                       func.range_constructors func.range_operators].freeze
 GIST_SCALAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gist_scalar_index query.gist_scalar_scan
                      dml.insert dml.insert_multi_row query.select query.order_by
                      query.comparison_order query.logical_connectives types.i32 query.where_eq].freeze
@@ -3841,6 +3849,61 @@ def gen_gist_partial(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: multi-column GiST gather (room = c AND during && Q via gist (room, during) vs a full scan)
+# A multi-column GiST index serves a read only when the WHERE constrains every key column (spec/design/
+# gist.md §5.2). `room = c AND during && Q` takes the bound; `room + 0 = c AND during && Q` is the same
+# predicate with the scalar column hidden in arithmetic, so no bound applies and it full-scans. A lone
+# `during && Q` leaves `room` unconstrained and must still return rows whose room is NULL (they are not
+# in the index). Expected rows are known by construction.
+def gen_gist_multicol(seed)
+  rng = Random.new(seed)
+  ids = (1..50).to_a.sample(18, random: rng).sort
+  rows = ids.map do |id|
+    room = rng.rand(0..5).zero? ? nil : rng.rand(1..3)
+    r = case rng.rand(0..7)
+        when 0 then nil
+        when 1 then :empty
+        else
+          lo = rng.rand(0..12)
+          [lo, lo + rng.rand(1..5)]
+        end
+    [id, room, r]
+  end
+  overlaps = ->(r, qlo, qhi) { r.is_a?(Array) && r[0] < qhi && qlo < r[1] }
+  lit = ->(r) { r.nil? ? "NULL" : r == :empty ? "'empty'" : "'[#{r[0]},#{r[1]})'" }
+  ilit = ->(v) { v.nil? ? "NULL" : v.to_s }
+
+  out = header(seed, GIST_MULTICOL_REQ, "multi-column GiST (room = c AND during && Q vs room + 0 = c)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, room i32, during int4range)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, room, r| "(#{id}, #{ilit.call(room)}, #{lit.call(r)})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_rd ON t USING gist (room, during)")
+
+  check = lambda do |room, qlo, qhi|
+    q = "int4range(#{qlo}, #{qhi})"
+    both = rows.select { |_, rm, r| rm == room && overlaps.call(r, qlo, qhi) }.map { |id, _, _| id.to_s }
+    lone = rows.select { |_, _, r| overlaps.call(r, qlo, qhi) }.map { |id, _, _| id.to_s }
+    out << "# multi-column GiST bound (room = #{room} AND during && #{q})"
+    q(out, "I", "SELECT id FROM t WHERE room = #{room} AND during && #{q} ORDER BY id", both)
+    out << "# full scan (room + 0 hides the column) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE room + 0 = #{room} AND during && #{q} ORDER BY id", both)
+    out << "# room unconstrained: NULL-room rows must still be found"
+    q(out, "I", "SELECT id FROM t WHERE during && #{q} ORDER BY id", lone)
+  end
+
+  check.call(1, 2, 6)
+  check.call(2, 0, 20)
+  moved = ids.sample(6, random: rng).sort
+  stmt(out, "UPDATE t SET room = 3 WHERE id IN (#{moved.join(', ')})")
+  rows = rows.map { |id, room, r| moved.include?(id) ? [id, 3, r] : [id, room, r] }
+  gone = ids.sample(3, random: rng).sort
+  stmt(out, "DELETE FROM t WHERE id IN (#{gone.join(', ')})")
+  rows = rows.reject { |id, _, _| gone.include?(id) }
+  check.call(3, 4, 9)
+  check.call(1, 0, 20)
+
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GiST scalar `=` gather (col = c via the GiST index vs col >= c AND col <= c full scan)
 # A `scalar_col = const` over a GiST-indexed FIXED-WIDTH scalar column gathers via the scalar `=`
 # opclass's resident R-tree (spec/design/gist.md §6; query.gist_scalar_scan). The SEMANTICALLY
@@ -6908,6 +6971,7 @@ SCENARIOS = {
   "gist" => method(:gen_gist),
   "gist_scalar" => method(:gen_gist_scalar),
   "gist_partial" => method(:gen_gist_partial),
+  "gist_multicol" => method(:gen_gist_multicol),
   "exclude_btree" => method(:gen_exclude_btree),
   "tlp" => method(:gen_tlp),
   "cte" => method(:gen_cte),

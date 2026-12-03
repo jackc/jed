@@ -95,6 +95,9 @@ type gistBound struct {
 type gistQuery struct {
 	rng  *RangeVal
 	skey []byte
+	// any marks an unconstrained column: every component is consistent and every leaf matches. A
+	// multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
+	any bool
 }
 
 // encodeComp serializes one component bound to its self-delimiting bytes (no outer length prefix —
@@ -390,6 +393,9 @@ func gistSortChildren(children []gistChildEntry) {
 // union, so a non-overlapping union can hold no match. For =, a matching value must lie within the
 // subtree's [min,max] key interval.
 func gistDescendComp(union gistBound, query gistQuery, strat gistStrategy) bool {
+	if query.any {
+		return true
+	}
 	switch strat {
 	case gistOverlaps, gistContains:
 		return rangeOverlaps(union.rng, query.rng)
@@ -413,6 +419,9 @@ func gistDescend(union []gistBound, query []gistQuery, strats []gistStrategy) bo
 // gistLeafMatchComp is the exact operator for one column, applied at the leaf. A leaf's scalar
 // component is the degenerate [v,v], so equality is min == query key.
 func gistLeafMatchComp(bound gistBound, query gistQuery, strat gistStrategy) bool {
+	if query.any {
+		return true
+	}
 	switch strat {
 	case gistOverlaps:
 		return rangeOverlaps(bound.rng, query.rng)

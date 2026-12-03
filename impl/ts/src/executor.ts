@@ -12775,9 +12775,10 @@ export class Engine {
         );
       }
     }
-    // GiST narrowings (gist.md §1/§5/§11): no uniqueness (express it as EXCLUDE … WITH =, GX3) and a
-    // single column only (multi-column GiST is GX2/GX3). A GiST index on a TEMP table is 0A000 (its
-    // resident R-tree would live on the temp snapshot — deferred). File persistence landed in GX1b.
+    // GiST narrowings (gist.md §1/§5.2): no uniqueness (express it as EXCLUDE … WITH =, GX3). A
+    // multi-column GiST index takes up to 32 key columns (PostgreSQL's INDEX_MAX_KEYS, 54011), each
+    // with its own opclass. A temp table's GiST index keeps its resident R-tree on the session temp
+    // snapshot (gist.md §4.2).
     if (kind === "gist") {
       if (ci.unique) {
         throw engineError(
@@ -12785,10 +12786,10 @@ export class Engine {
           "access method gist does not support unique indexes",
         );
       }
-      if (ciKeys.length !== 1) {
+      if (ciKeys.length > GIN_MAX_KEY_COLUMNS) {
         throw engineError(
-          "feature_not_supported",
-          "a multi-column gist index is not supported yet",
+          "too_many_columns",
+          `cannot use more than ${GIN_MAX_KEY_COLUMNS} columns in an index`,
         );
       }
     }
@@ -14584,7 +14585,7 @@ export class Engine {
         return { ...r, empty: false };
       }
       case "gist": {
-        const q = filter !== null ? gistQueryOperand(filter, b.gist) : null;
+        const q = gistQueryOperands(filter, b.gist);
         const r = yield* this.gistBoundRowsSteps(tableName, b.gist, q, [], env, meter, mask);
         return { ...r, empty: false };
       }
@@ -14818,18 +14819,19 @@ export class Engine {
   }
 
   // gistBoundRows gathers a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the
-  // constant query operand, then DESCENDS the index's resident R-tree visiting only children
-  // consistent with the query, collecting candidate storage keys at the leaves; each candidate row is
-  // point-looked-up in storage-key order. The original &&/@> predicate stays the residual WHERE filter
-  // (always-recheck), so the result is exactly the full-scan result — the bound only narrows which
-  // rows are fetched. Returns the candidate (key, row) entries + the up-front (pages, slabs) block;
-  // gist_descent (per interior node) is charged on meter directly. Degenerate constant queries (gist.md
-  // §5): a NULL Q and an empty && query match nothing; an empty @> query (col @> 'empty') matches every
-  // row → full-scan fallback (the empty bound is invisible to the overlap-descend).
+  // constant query operands (one per key column, §5.2), then DESCENDS the index's resident R-tree
+  // visiting only children consistent with the query, collecting candidate storage keys at the leaves;
+  // each candidate row is point-looked-up in storage-key order. The original &&/@>/= predicate stays
+  // the residual WHERE filter (always-recheck), so the result is exactly the full-scan result — the
+  // bound only narrows which rows are fetched. Returns the candidate (key, row) entries + the up-front
+  // (pages, slabs) block; gist_descent (per interior node) is charged on meter directly. Degenerate
+  // constant queries (gist.md §5): a NULL Q and an empty && query match nothing; an empty @> query
+  // (col @> 'empty') leaves its column unconstrained, and a bound with no constrained column left
+  // matches every row → full-scan fallback (the empty bound is invisible to the overlap-descend).
   gistBoundRows(
     tableName: string,
     gb: GistBound,
-    query: RExpr | null,
+    queries: (RExpr | null)[],
     queryRow: Row,
     env: EvalEnv,
     meter: Meter,
@@ -14837,14 +14839,14 @@ export class Engine {
     keysOnly = false,
   ): { entries: Entry[]; pages: number; slabs: number; fetches: number } {
     return runSync(
-      this.gistBoundRowsSteps(tableName, gb, query, queryRow, env, meter, mask, keysOnly),
+      this.gistBoundRowsSteps(tableName, gb, queries, queryRow, env, meter, mask, keysOnly),
     );
   }
 
   *gistBoundRowsSteps(
     tableName: string,
     gb: GistBound,
-    query: RExpr | null,
+    queries: (RExpr | null)[],
     queryRow: Row,
     env: EvalEnv,
     meter: Meter,
@@ -14852,29 +14854,51 @@ export class Engine {
     keysOnly = false,
   ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
     const store = this.lkpStore(tableName);
-    if (query === null) return { entries: [], pages: 0, slabs: 0, fetches: 0 };
-    // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered.
-    const qv = yield* evalUnmeteredSteps(query, queryRow, env, meter);
-    // Form the resident-tree search query from the constant, handling strategy-specific degenerate
-    // cases. A NULL query is never TRUE for any row (all strategies).
-    let gq: GistQuery;
-    if (gb.strategy === "equal") {
-      // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
-      if (qv.kind === "null") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
-      gq = { skey: encodeKeyValue(gb.scalarType!, qv, null) };
-    } else {
-      if (qv.kind !== "range") return { entries: [], pages: 0, slabs: 0, fetches: 0 }; // NULL/non-range never TRUE
-      if (qv.empty) {
-        if (gb.strategy === "contains") {
-          // col @> 'empty' is TRUE for every row, but an empty bound is absorbed by the union, so it
-          // is invisible to the overlap-descend (a false-negative trap, gist.md §5). Fall back to the
-          // full scan; the residual @> keeps every row.
-          const u = yield* store.scanWithUnitsSteps(mask);
-          return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
-        }
-        return { entries: [], pages: 0, slabs: 0, fetches: 0 }; // col && 'empty' overlaps nothing
+    const none = { entries: [], pages: 0, slabs: 0, fetches: 0 };
+    if (queries.length !== gb.comps.length) return none;
+    // Extracting a constant or once-per-outer sibling query is a planning step, NOT metered. Every
+    // component's operand is evaluated, in key order, before any degenerate case is decided.
+    const values: Value[] = [];
+    for (const query of queries) {
+      if (query === null) return none;
+      values.push(yield* evalUnmeteredSteps(query, queryRow, env, meter));
+    }
+    // Form the resident-tree search query from each constant, handling strategy-specific degenerate
+    // cases. A NULL query is never TRUE for any row (all strategies), and an empty && query overlaps
+    // nothing, so either empties the whole conjunction.
+    const gq: GistQuery[] = [];
+    const strats: GistStrategy[] = [];
+    let allAny = true;
+    for (let i = 0; i < gb.comps.length; i++) {
+      const c = gb.comps[i]!;
+      const qv = values[i]!;
+      strats.push(c.strategy);
+      if (c.strategy === "equal") {
+        // scalar `=` (gist.md §6): encode the constant to its order-preserving key bytes.
+        if (qv.kind === "null") return none;
+        gq.push({ skey: encodeKeyValue(c.scalarType!, qv, null) });
+        allAny = false;
+        continue;
       }
-      gq = { rng: qv };
+      if (qv.kind !== "range") return none; // NULL/non-range never TRUE
+      if (qv.empty) {
+        if (c.strategy === "contains") {
+          // col @> 'empty' is TRUE for every non-NULL row, but an empty bound is absorbed by the
+          // union, so it is invisible to the overlap-descend (a false-negative trap, gist.md §5):
+          // this column is unconstrained.
+          gq.push({ any: true });
+          continue;
+        }
+        return none; // col && 'empty' overlaps nothing
+      }
+      gq.push({ rng: qv });
+      allAny = false;
+    }
+    if (allAny) {
+      // No constrained column left (a lone col @> 'empty'): fall back to the full scan; the residual
+      // @> keeps every row.
+      const u = yield* store.scanWithUnitsSteps(mask);
+      return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
     }
     // Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
     // build. page_read per node touched + gist_descent per interior node.
@@ -14882,7 +14906,7 @@ export class Engine {
     let skeys: Uint8Array[] = [];
     const tree = this.lkpGistTree(gb.nameKey);
     if (tree !== undefined) {
-      const r = gistSearch(tree, [gq], [gb.strategy]);
+      const r = gistSearch(tree, gq, strats);
       skeys = r.keys;
       pages += r.nodes;
       meter.charge(COSTS.gistDescent * BigInt(r.interior));
@@ -28160,7 +28184,7 @@ export class Engine {
             : yield* this.gistBoundRowsSteps(
                 plan.rels[0]!.tableName,
                 sb.gist,
-                plan.filter === null ? null : gistQueryOperand(plan.filter, sb.gist),
+                gistQueryOperands(plan.filter, sb.gist),
                 [],
                 env,
                 meter,
@@ -29394,21 +29418,23 @@ export class Engine {
       slabs = r.slabs;
       fetches = r.fetches;
     } else if (relBound !== null && relBound.kind === "gist") {
-      let q: RExpr | null = null;
+      let q: (RExpr | null)[];
       if (inl) {
+        // A sibling bound is single-column (gist.md §6.1).
+        const comp = relBound.gist.comps[0]!;
+        let one: RExpr | null = null;
         for (const filter of [...inlFilters, plan.filter]) {
           if (shouldCooperate()) yield COOPERATE;
           if (filter === null) continue;
-          q =
-            relBound.gist.strategy === "equal"
-              ? (gistScalarSiblingMatch(filter, relBound.gist.colGlobal, siblingRange)?.query ??
-                null)
-              : (gistSiblingMatch(filter, relBound.gist.colGlobal, siblingRange)?.query ?? null);
-          if (q !== null) break;
+          one =
+            comp.strategy === "equal"
+              ? (gistScalarSiblingMatch(filter, comp.colGlobal, siblingRange)?.query ?? null)
+              : (gistSiblingMatch(filter, comp.colGlobal, siblingRange)?.query ?? null);
+          if (one !== null) break;
         }
+        q = [one];
       } else {
-        const access = accessPredicate(plan);
-        if (access !== null) q = gistQueryOperand(access, relBound.gist);
+        q = gistQueryOperands(accessPredicate(plan), relBound.gist);
       }
       const r = yield* this.gistBoundRowsSteps(
         rel.tableName,
@@ -33449,13 +33475,20 @@ export type IndexKeySet = {
 // length skipped first, then the self-delimiting member slots after it (indexes.md §5.1).
 export type IndexProbe = { bound: KeyBound; prefixLen: number; suffix: KeySlot[] };
 
-// GistBound is the plan-time result for one eligible GiST index (spec/design/gist.md §5): its descent
-// strategy and the column's global scope index. The inventory owns one plan per eligible index; the
-// selector chooses among them. Like GinBound, the constant query operand is NOT stored (re-found in
-// plan.filter at exec time by gistMatch). No element type — the gather
-// descends the resident R-tree (gist.md §4.1), whose bounds are already decoded.
+// GistBound is the plan-time result for one eligible GiST index (spec/design/gist.md §5): one
+// component per index key column, in key order, each its descent strategy and column. A multi-column
+// index is a candidate only when the WHERE constrains every key column (gist.md §5.2), and its descent
+// is the per-column conjunction. The inventory owns one plan per eligible index; the selector chooses
+// among them. Like GinBound, the constant query operands are NOT stored (re-found in plan.filter at
+// exec time by gistQueryOperands). No element type — the gather descends the resident R-tree
+// (gist.md §4.1), whose bounds are already decoded.
 export type GistBound = {
   nameKey: string;
+  comps: GistComp[]; // never empty
+};
+
+// GistComp is one key column's part of a GistBound.
+export type GistComp = {
   strategy: GistStrategy;
   colGlobal: number;
   // scalarType is the GiST-indexed column's scalar type for the scalar `=` opclass (strategy "equal",
@@ -33463,6 +33496,17 @@ export type GistBound = {
   // Undefined for range_ops, whose &&/@> query is a range constant the R-tree compares directly.
   scalarType?: ScalarType;
 };
+
+// gistStructuralSelectivity is a GiST bound's access class (estimator.md §7): the AND of each
+// component's class — scalar `=` is equality, a range strategy matching.
+function gistStructuralSelectivity(gb: GistBound): Selectivity {
+  let out: Selectivity | null = null;
+  for (const c of gb.comps) {
+    const cls = selectivityClass(c.strategy === "equal" ? ACCESS_GIST_EQUAL : ACCESS_GIST_RANGE);
+    out = out === null ? cls : andSelectivity(out, cls);
+  }
+  return out!;
+}
 
 // GinStrategy is which array operator a GIN bound accelerates (spec/design/gin.md §6): @>
 // (contains, mode ALL → posting-list intersection), && (overlaps, mode ANY → union), = ANY
@@ -36273,9 +36317,7 @@ function estimatorCandidateSelectivity(candidate: ScanCandidate, rel: ScopeRel):
       return result;
     }
     case "gist":
-      return selectivityClass(
-        bound.gist.strategy === "equal" ? ACCESS_GIST_EQUAL : ACCESS_GIST_RANGE,
-      );
+      return gistStructuralSelectivity(bound.gist);
     case "gin":
       return ginStructuralSelectivity(bound.gin);
     case "pkSet":
@@ -36472,8 +36514,8 @@ function partialIndexScanSelectivity(
   } else if (bound !== null && bound.kind === "indexSet") {
     constrained = bound.indexSet.tuple.length;
   } else if (bound !== null && bound.kind === "gist") {
-    // A GiST bound constrains its one key column (gist.md §5.1).
-    constrained = 1;
+    // A GiST bound constrains every one of its key columns (gist.md §5.1/§5.2).
+    constrained = bound.gist.comps.length;
   } else {
     return access;
   }
@@ -37873,7 +37915,7 @@ export function inventoryINLCandidates(
               idx.name,
               {
                 kind: "gist",
-                gist: { nameKey: idx.name, strategy: m.strategy, colGlobal },
+                gist: { nameKey: idx.name, comps: [{ strategy: m.strategy, colGlobal }] },
               },
               whereFilter,
             ),
@@ -37888,9 +37930,7 @@ export function inventoryINLCandidates(
                 kind: "gist",
                 gist: {
                   nameKey: idx.name,
-                  strategy: "equal",
-                  colGlobal,
-                  scalarType: typeScalar(colType),
+                  comps: [{ strategy: "equal", colGlobal, scalarType: typeScalar(colType) }],
                 },
               },
               whereFilter,
@@ -38438,50 +38478,52 @@ function ginMatchOperand(
   return null;
 }
 
-// buildGistBoundForIndex inventories one single-column GiST index. Multi-column GiST indexes are
-// EXCLUDE backing structures and remain constraint-only, never planner candidates. A PARTIAL GiST
-// index — a CREATE INDEX … USING gist … WHERE, or the backing index of a partial EXCLUDE … WHERE —
+// buildGistBoundForIndex inventories one GiST index. Every key column must have an accelerable WHERE
+// conjunct — `&&` / `@>` against a constant range for a range column, `=` against a constant for a
+// scalar column (the first such AND-chain conjunct per column) — because an index row exists only
+// when every key column is non-NULL (gist.md §4.1), so a bound leaving a column unconstrained would
+// miss rows whose value there is NULL (gist.md §5.2). The bound is the per-column conjunction. A
+// PARTIAL GiST index (a CREATE INDEX … USING gist … WHERE, or a partial EXCLUDE's backing index)
 // holds only its qualifying rows, so it is a candidate only when the WHERE implies its predicate
-// (gist.md §5.1, the indexes.md §9.1 prover). The bound conjunct is a strict operator on this
-// relation's column, so it rejects a NULL-extended row exactly as a partial B-tree bound's does.
+// (gist.md §5.1, the indexes.md §9.1 prover).
 export function buildGistBoundForIndex(
   filter: RExpr,
   idx: IndexDef,
   rel: ScopeRel,
   engine: Engine,
 ): GistBound | null {
-  if (idx.kind !== "gist" || idx.keys.length !== 1) return null;
-  const ci = indexFirstColumn(idx);
-  const colGlobal = rel.offset + ci;
-  const colType = rel.table.columns[ci]!.type;
-  const admissible = (): boolean => {
-    if (idx.predicate === undefined) return true;
+  if (idx.kind !== "gist") return null;
+  const cols = indexColumnOrdinals(idx);
+  if (cols === null) return null;
+  const comps: GistComp[] = [];
+  for (const ci of cols) {
+    const colGlobal = rel.offset + ci;
+    const colType = rel.table.columns[ci]!.type;
+    if (colType.kind === "range") {
+      const m = gistMatch(filter, colGlobal);
+      if (m === null) return null;
+      comps.push({ strategy: m.strategy, colGlobal });
+    } else if (isGistScalarType(colType)) {
+      if (gistScalarMatch(filter, colGlobal) === null) return null;
+      comps.push({ strategy: "equal", colGlobal, scalarType: typeScalar(colType) });
+    } else {
+      return null;
+    }
+  }
+  if (idx.predicate !== undefined) {
     let rindex: ResolvedIndex;
     try {
       rindex = engine.resolveIndex(rel.table, idx);
     } catch {
-      return false;
+      return null;
     }
-    return (
-      rindex.predicate !== undefined && filterImpliesPredicate(filter, rindex.predicate, rel.offset)
-    );
-  };
-  if (colType.kind === "range") {
-    const m = gistMatch(filter, colGlobal);
-    if (m !== null && admissible()) {
-      return { nameKey: idx.name, strategy: m.strategy, colGlobal };
-    }
-  } else if (isGistScalarType(colType)) {
-    if (gistScalarMatch(filter, colGlobal) !== null && admissible()) {
-      return {
-        nameKey: idx.name,
-        strategy: "equal",
-        colGlobal,
-        scalarType: typeScalar(colType),
-      };
-    }
+    if (
+      rindex.predicate === undefined ||
+      !filterImpliesPredicate(filter, rindex.predicate, rel.offset)
+    )
+      return null;
   }
-  return null;
+  return { nameKey: idx.name, comps };
 }
 
 // gistScalarMatch finds the first WHERE AND-chain conjunct a GiST scalar `=` opclass on colGlobal
@@ -38523,12 +38565,18 @@ function gistScalarMatchOperand(
   return null;
 }
 
-// gistQueryOperand recovers a GiST bound's constant query operand from the live filter at exec time —
-// gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass. Centralizes the
-// strategy dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the operand uniformly.
-export function gistQueryOperand(filter: RExpr, gb: GistBound): RExpr | null {
-  if (gb.strategy === "equal") return gistScalarMatch(filter, gb.colGlobal)?.query ?? null;
-  return gistMatch(filter, gb.colGlobal)?.query ?? null;
+// gistCompOperand recovers one GiST bound component's constant query operand from the live filter
+// at exec time — gistMatch for range_ops (&&/@>), gistScalarMatch for the scalar `=` opclass.
+function gistCompOperand(filter: RExpr, c: GistComp): RExpr | null {
+  if (c.strategy === "equal") return gistScalarMatch(filter, c.colGlobal)?.query ?? null;
+  return gistMatch(filter, c.colGlobal)?.query ?? null;
+}
+
+// gistQueryOperands recovers every component's operand, in key order (null where the filter has none
+// — impossible for a planned bound; gistBoundRows then gathers nothing). Centralizes the strategy
+// dispatch so every scan site (SELECT / UPDATE / DELETE) recovers the operands uniformly.
+export function gistQueryOperands(filter: RExpr | null, gb: GistBound): (RExpr | null)[] {
+  return gb.comps.map((c) => (filter === null ? null : gistCompOperand(filter, c)));
 }
 
 // gistMatch finds the first WHERE AND-chain conjunct a GiST range_ops index on colGlobal accelerates

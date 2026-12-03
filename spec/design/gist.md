@@ -314,6 +314,48 @@ names (§8). Golden: `gist_followon_table.jed`. NoREC relation `gist_partial`; c
 `ddl.gist_partial_index`; corpus `query/gist_partial_scan.test` (oracle-checked) and
 `query/gist_partial_explain.test`.
 
+### 5.2 Multi-column GiST indexes serving reads ✅ LANDED
+
+```sql
+CREATE INDEX booking_rd ON booking USING gist (room, during)
+```
+
+`CREATE INDEX … USING gist (a, b, …)` takes up to **32** key columns (PostgreSQL's `INDEX_MAX_KEYS`; a
+33rd is `54011`, the multi-column GIN rule), each a supported GiST column (§5/§6) with its own opclass,
+duplicates allowed. Its bound is the tuple bound an `EXCLUDE` backing index already uses (§7) — the
+per-column components concatenated — so it needs no format change: a reader has always accepted a
+multi-column GiST index. `UNIQUE` stays `0A000`.
+
+**Which rows are in it.** Exactly as for an exclusion's backing index, a row has a leaf entry only when
+**every** key column is non-NULL (a partial index further requires its predicate).
+
+**Reads.** Because of that NULL rule, the planner offers a multi-column GiST bound only when the WHERE
+constrains **every** key column with an accelerable conjunct: `col && Q` / `col @> Q` (a constant range
+`Q`, §5) for a range column, `col = q` (a constant, §6) for a scalar column — per column, the first such
+AND-chain conjunct. Each such conjunct is strict, so every row the WHERE can accept has a leaf entry, and
+the bound is sound; a WHERE that leaves a column unconstrained (`WHERE during && Q` over
+`gist (room, during)`) must still find rows whose `room` is NULL, so it takes another path (with the same
+rows). The descent is the **per-column conjunction** — a node is descended iff every component is
+consistent with its column's query, and a leaf is a candidate iff every component's exact operator holds
+(the §7 exclusion probe's rule); the residual WHERE is rechecked as always. Degenerate operands: any
+component's NULL query, or an empty `&&` query, gathers nothing; an empty `@>` query leaves its column
+unconstrained (it is TRUE for every non-NULL range, and an empty bound is invisible to the overlap
+descent, §5), and a bound with no constrained column left falls back to the full scan, as the
+single-column `col @> 'empty'` does. Every component's query operand is evaluated, in key order, before
+any degenerate case is decided. This covers SELECT and GiST-bounded UPDATE/DELETE; a partial
+multi-column index follows §5.1; the backing index of a multi-column `EXCLUDE` now serves reads under the
+same rule. An index-nested-loop sibling bound (§6.1) stays single-column. A single-column bound is the
+one-component case, byte- and cost-unchanged.
+
+**Estimate.** A multi-column GiST bound's access program is the AND (in key order) of its components'
+classes — scalar `=` `equality`, a range strategy `matching` ([estimator.md §7](estimator.md)); the
+descent is costed as any GiST descent (§9).
+
+**Coverage.** NoREC relation `gist_multicol`; capability `ddl.gist_multicolumn_index`; corpus
+`query/gist_multicol_scan.test` (two range columns, oracle-checked) and `query/gist_multicol_jed.test`
+(the booking shape, EXPLAIN, the backing index of an exclusion, a partial multi-column index, the
+32-column limit).
+
 ## 6. Scalar `=` opclasses — the in-core `btree_gist` equivalent (GX2) ✅ LANDED
 
 A GiST opclass over a **keyable scalar** whose bounding key is `[min, max]` over that type's
@@ -360,8 +402,8 @@ encoding behave exactly as for a constant query **per outer row**. A LEFT join N
 empty bound. The always-recheck posture covers lossy candidates unchanged.
 
 The query node must itself be the earlier column: expressions, a column from the indexed relation,
-later siblings, and correlated outers do not qualify. Multi-column exclusion GiST indexes remain
-constraint-only. PK and ordered-B-tree sibling bounds win first; GiST then precedes GIN. A usable
+later siblings, and correlated outers do not qualify. A multi-column GiST index (§5.2) is not a sibling
+bound. PK and ordered-B-tree sibling bounds win first; GiST then precedes GIN. A usable
 sibling GiST bound overrides an ordinary once-materialized constant bound. Because candidates are in
 storage-key order, the bound also composes with the two-table join top-N rule. Capability
 `query.gist_index_nested_loop` and the `gist*_index_nested_loop.test` suites pin both opclasses,
@@ -420,8 +462,8 @@ exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1.
   concatenated; a single-column index is the degenerate one-component case, byte-unchanged) plus a
   per-table exclusion catalog entry recording the `(column, operator)` vector (§8). Each write's
   `gist_entries` builds the row's tuple leaf key (skipping a row with any NULL excluded column); a
-  read never uses the multi-column index (the planner gather is single-operator), so the backing
-  tree is probed **only** by the constraint. The probe builds the per-column `(query, strategy)`
+  read uses the backing index only under the multi-column rule of §5.2 (every key column
+  constrained). The probe builds the per-column `(query, strategy)`
   conjunction and descends the resident tree (whose leaf recheck IS the full conjunction, so a hit
   is a genuine conflict); the in-batch new-row-vs-new-row case is a direct pairwise conjunction
   (the resident tree holds only stored rows). Both the empty-range exemption and the NULL rule
@@ -466,8 +508,8 @@ participating rows only. Everything a partial index's predicate obeys, this one 
 - **Unparsable text** ([unparsable-definitions.md](unparsable-definitions.md) §3.4): a predicate this
   binary cannot parse is kept unparsed; every write that maintains the backing index or checks the
   constraint is `XX003`; reads are unaffected; `ALTER TABLE … DROP CONSTRAINT` and `DROP TABLE` work.
-- **Reads.** A single-column partial GiST backing index serves a read under the §5.1 rule (the WHERE
-  implies its predicate); a multi-column one stays constraint-only. A partial
+- **Reads.** A partial GiST backing index serves a read under the §5.1 rule (the WHERE implies its
+  predicate) — a multi-column one also under §5.2 (every key column constrained). A partial
   **btree** exclusion's backing index (§7.2) is an ordinary partial ordered index and is used under
   the same rule as any partial B-tree index: it serves a read only when the query's WHERE implies its
   predicate under the indexes.md §9.1 prover (so `WHERE live AND code = 'a'` may use the index

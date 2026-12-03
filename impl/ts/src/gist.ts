@@ -60,7 +60,9 @@ export type GistBound = { rng: RangeVal } | { smin: Uint8Array; smax: Uint8Array
 
 // One column's search operand: a range constant (rng) for &&/@>, or a scalar equality constant's
 // order-preserving KEY bytes (skey) for =. A multi-column probe supplies one per column.
-export type GistQuery = { rng: RangeVal } | { skey: Uint8Array };
+// `any` marks an unconstrained column: every component is consistent and every leaf matches. A
+// multi-column read bound uses it for a `col @> 'empty'` component (gist.md §5.2).
+export type GistQuery = { rng: RangeVal } | { skey: Uint8Array } | { any: true };
 
 type GistLeafEntry = { bound: GistBound[]; skey: Uint8Array };
 type GistChildEntry = { bound: GistBound[]; node: GistNode };
@@ -311,6 +313,7 @@ function sortChildren(children: GistChildEntry[]): void {
 // non-overlapping union holds no match — overlaps prunes safely. For =, a matching value must lie
 // within the subtree's [min,max] key interval, so a query key outside it prunes safely.
 function descendComp(union: GistBound, query: GistQuery, strat: GistStrategy): boolean {
+  if ("any" in query) return true;
   if (strat === "equal") {
     const u = union as { smin: Uint8Array; smax: Uint8Array };
     const q = (query as { skey: Uint8Array }).skey;
@@ -331,6 +334,7 @@ function tupleDescend(union: GistBound[], query: GistQuery[], strats: GistStrate
 // leafMatchComp is the exact operator for one column, applied at the leaf. A leaf's scalar component
 // is the degenerate [v,v], so equality is min == query key.
 function leafMatchComp(bound: GistBound, query: GistQuery, strat: GistStrategy): boolean {
+  if ("any" in query) return true;
   if (strat === "equal") {
     return (
       cmpBytes((bound as { smin: Uint8Array }).smin, (query as { skey: Uint8Array }).skey) === 0
