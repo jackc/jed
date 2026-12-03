@@ -1,6 +1,8 @@
 package jed
 
 import (
+	"bytes"
+	"slices"
 	"sync"
 	"sync/atomic"
 )
@@ -1257,6 +1259,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 		return keepGoing, err
 	}
 
+	// A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
+	reverseIndex := plan.phys.indexOrder != nil && plan.phys.indexOrder.reverse
 	scanIndexInterval := func(nameKey string, b keyBound, prefixLen int, suffix []keySlot, charge bool) (bool, error) {
 		istore := db.lkpIndexStore(nameKey)
 		if charge {
@@ -1270,7 +1274,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			return false, nil
 		}
 		keepGoing := true
-		err := istore.ScanRange(b, func(ekey []byte, _ storedRow) (bool, error) {
+		visit := func(ekey []byte, _ storedRow) (bool, error) {
 			if err := meter.Step(); err != nil {
 				return false, err
 			}
@@ -1285,7 +1289,16 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			meter.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch)
 			keepGoing, err = visitRow(row, true, -1)
 			return keepGoing, err
-		})
+		}
+		var err error
+		if reverseIndex {
+			// A tie group is the entry key minus its slot-skipped row-key suffix.
+			err = walkIndexReverseGrouped(istore, b, func(ekey []byte) int {
+				return len(ekey) - len(indexEntryRowKey(ekey, prefixLen, suffix))
+			}, visit)
+		} else {
+			err = istore.ScanRange(b, visit)
+		}
 		return keepGoing, err
 	}
 
@@ -1328,7 +1341,12 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	case sb.indexSet != nil:
 		if canPull {
 			ks := sb.indexSet
-			for _, pr := range ks.probes(params, env.outer, nil) {
+			probes := ks.probes(params, env.outer, nil)
+			// A backward walk takes the probes (emitted in physical byte order) high to low.
+			if reverseIndex {
+				slices.Reverse(probes)
+			}
+			for _, pr := range probes {
 				more, err := scanIndexInterval(ks.nameKey, pr.bound, pr.prefixLen, pr.suffix, true)
 				if err != nil {
 					return selectResult{}, err
@@ -1531,7 +1549,8 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 
 // execIndexOrderScan is the streaming secondary-index-order scan (cost.md §3 "secondary-index
 // order"): an ORDER BY the PK scan does NOT satisfy but a B-tree index does, with a LIMIT (the gate
-// — plan.indexOrder non-nil). It walks the index store forward in key order, peels the fixed-width
+// — plan.indexOrder non-nil). It walks the index store forward in key order (or backward by tie
+// group for a reverse order — walkIndexReverseGrouped, indexes.md §11.1), peels the fixed-width
 // PK suffix off the END of each entry key (the "key-suffix skip"), point-looks-up the row, applies
 // the residual filter, and STOPS once the LIMIT/OFFSET window is filled — a top-N that elides the
 // blocking sort (and, for a collated index, the collate units). The index-tree page_read is charged
@@ -1553,7 +1572,7 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 	out := make([][]Value, 0)
 	if plan.limit == nil || *plan.limit > 0 {
 		var passed int64
-		err := istore.ScanRange(unboundedBound(), func(ekey []byte, _ storedRow) (bool, error) {
+		visit := func(ekey []byte, _ storedRow) (bool, error) {
 			if err := meter.Step(); err != nil { // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
 				return false, err
 			}
@@ -1611,7 +1630,21 @@ func (db *engine) execIndexOrderScan(plan *selectPlan, io *indexOrderPlan, env *
 				return int64(len(out)) < *plan.limit, nil
 			}
 			return true, nil
-		})
+		}
+		var err error
+		if io.reverse {
+			// A backward walk (indexes.md §11.1): a tie group is the entry key minus its fixed-width
+			// PK suffix.
+			pkWidth := io.pkWidth
+			err = walkIndexReverseGrouped(istore, unboundedBound(), func(ekey []byte) int {
+				if len(ekey) < pkWidth {
+					return 0
+				}
+				return len(ekey) - pkWidth
+			}, visit)
+		} else {
+			err = istore.ScanRange(unboundedBound(), visit)
+		}
 		if err != nil {
 			return selectResult{}, err
 		}
@@ -2610,4 +2643,65 @@ func (db *engine) execSelectPlan(plan *selectPlan, outer []storedRow, params []V
 	}
 	db.explainActual.recordParent(selectActualRootNode(plan), meter.Accrued)
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: out, cost: meter.Accrued}, nil
+}
+
+// walkIndexReverseGrouped walks the index entries within b BACKWARD by tie group, FORWARD within each
+// group (indexes.md §11.1): a tie group is the run of entries whose key bytes before the storage-key
+// suffix are equal (groupLen(entry) is that prefix's length). The groups are visited from the high
+// end of the bound, and each group's entries in ascending storage-key order — so the rows come out in
+// the inverse of the index order with ties broken PK-ascending, exactly the eager stable sort's
+// order. Memory stays O(1): the reverse cursor finds a group's high entry and runs on to the first
+// entry of the next group, and a forward range scan [group prefix, high entry] (which holds exactly
+// the group) then emits it. Stops (without reading further) once visit returns false. The index
+// tree's page_read is the caller's up-front block, so the second pass over a group's entries is not
+// metered (cost.md §3).
+func walkIndexReverseGrouped(istore *tableStore, b keyBound, groupLen func(key []byte) int, visit func(key []byte, row storedRow) (bool, error)) error {
+	// emitGroup emits one group: the entries extending prefix up to and including high.
+	emitGroup := func(prefix, high []byte) (bool, error) {
+		more := true
+		group := keyBound{lo: prefix, loInc: true, hi: high, hiInc: true}
+		err := istore.ScanRange(group, func(k []byte, row storedRow) (bool, error) {
+			var err error
+			more, err = visit(k, row)
+			return more, err
+		})
+		return more, err
+	}
+	// The group being collected: its key prefix and its highest entry key (copies — the scan's key
+	// slice is valid only during the callback).
+	var curPrefix, curHigh []byte
+	have := false
+	stopped := false
+	err := istore.ScanRangeRev(b, func(k []byte, _ storedRow) (bool, error) {
+		n := groupLen(k)
+		if n > len(k) {
+			n = len(k)
+		}
+		prefix := k[:n]
+		if have && bytes.Equal(curPrefix, prefix) {
+			return true, nil
+		}
+		if have {
+			have = false
+			more, err := emitGroup(curPrefix, curHigh)
+			if err != nil {
+				return false, err
+			}
+			if !more {
+				stopped = true
+				return false, nil
+			}
+		}
+		curPrefix = append([]byte(nil), prefix...)
+		curHigh = append([]byte(nil), k...)
+		have = true
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !stopped && have {
+		_, err = emitGroup(curPrefix, curHigh)
+	}
+	return err
 }

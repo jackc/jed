@@ -815,6 +815,9 @@ func (db *engine) renderSelectPlan(r *explainRender, sp *selectPlan, depth int) 
 			}
 		case sp.phys.indexOrder != nil:
 			orderNote = "index order: " + sp.phys.indexOrder.nameKey
+			if sp.phys.indexOrder.reverse {
+				orderNote += " (reverse)"
+			}
 		case sp.phys.joinPkOrdered:
 			orderNote = "join pk ordered"
 		default:

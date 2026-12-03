@@ -4176,22 +4176,51 @@ func pkStorageWidth(table *catTable) (int, bool) {
 type indexOrderPlan struct {
 	nameKey string // the index store's key — the exact index name
 	pkWidth int    // the fixed PK-suffix byte width to peel off the END of each index entry key
+	// reverse is a BACKWARD walk (indexes.md §11.1): the ORDER BY reverses every key element's
+	// declared order, so the walk visits the index's tie groups (entries with equal key bytes) from
+	// the high end, each group in ascending storage-key order — the eager stable sort's PK-ascending
+	// tie-break.
+	reverse bool
 }
 
-// orderSatisfiedByIndex reports whether a single base relation's ORDER BY is satisfied by walking one
-// of its B-tree SECONDARY indexes in key order (cost.md §3 "secondary-index order"), and which index.
-// The index store holds its entries in (indexed columns, storage key) order, so a forward walk
-// delivers rows in ORDER BY <indexed columns> ASC NULLS LAST order, ties broken by the PK — exactly
-// the eager stable sort's tie-break. Returns non-nil iff the ORDER BY keys are EXACTLY a B-tree
-// index's columns (same count, same columns in key order), each with the index element's declared
-// direction and NULL placement (indexes.md §11 — the §2.16 ordered slot realizes it) and sorting by the column's stored key collation (Skewed/unresolvable → refuse, §12), AND
-// the table's PK is fixed-width. The exact-match requirement is load-bearing: a strict prefix of a
-// multi-column index would tie-break by the remaining index columns, not the PK.
+// orderSatisfiedByIndexes reports whether a single base relation's ORDER BY is satisfied by walking
+// one of its B-tree SECONDARY indexes (cost.md §3 "secondary-index order"), and which index, in which
+// direction. The index store holds its entries in (indexed columns, storage key) order, so a forward
+// walk delivers rows in each key element's declared order, ties broken by the storage key (= the PK
+// columns ascending) — exactly the eager stable sort's tie-break.
+//
+// Returns every index whose key elements (column keys only) are the leading ORDER BY keys, in key
+// order, sorting by the column's stored key collation (Skewed/unresolvable → refuse, the §12
+// read-safety rule), when the table's PK is fixed-width (pkStorageWidth), where:
+//   - forward: every element key matches the element's declared direction and effective NULL
+//     placement (indexes.md §11);
+//   - reverse (indexes.md §11.1): every element key is the element's order inverted (direction and
+//     NULL placement both flipped). The walk is backward over tie groups, forward within each, so
+//     ties still break PK-ascending.
+//
+// Either direction admits trailing ORDER BY keys past the index elements only as a leading prefix of
+// the PK columns, each ASC, by the stored key collation: the walk breaks every index tie by the
+// storage key ascending, so those keys sort exactly as the walk already does. Any other trailing key,
+// or fewer keys than elements (a strict prefix of a multi-column index ties by the remaining
+// elements, not the PK), refuses.
 func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []orderSlot, filter *rExpr) []indexOrderPlan {
 	pkWidth, ok := pkStorageWidth(table)
 	if !ok {
 		return nil
 	}
+	// collationMatches reports whether the ORDER BY key o sorts by the stored key form of column ci
+	// (§12 read safety).
+	collationMatches := func(ci int, o orderSlot) bool {
+		coll, push := db.keyCollationCtx(table.Columns[ci])
+		if !push {
+			return false // Skewed / unresolvable — never walked for order (§12)
+		}
+		if coll == nil {
+			return o.collation == nil
+		}
+		return o.collation != nil && o.collation.Name == coll.Name
+	}
+	pk := table.PKIndices()
 	var matches []indexOrderPlan
 	for _, idx := range table.Indexes {
 		if idx.Kind != indexBtree {
@@ -4211,38 +4240,45 @@ func (db *engine) orderSatisfiedByIndexes(table *catTable, offset int, order []o
 		if cols == nil {
 			continue
 		}
-		if len(order) != len(cols) {
-			continue // the ORDER BY must be EXACTLY the index columns (see the doc — tie-break)
+		if len(order) < len(cols) || len(order)-len(cols) > len(pk) {
+			continue // every element, then at most the PK columns (see the doc — tie-break)
+		}
+		// The direction comes from the first element: forward iff its key matches the declared
+		// order, reverse iff it matches the inverted order.
+		first := idx.keyOrder(0)
+		var reverse bool
+		switch {
+		case order[0].descending == first.Desc && order[0].nullsFirst == first.NullsFirst:
+			reverse = false
+		case order[0].descending != first.Desc && order[0].nullsFirst != first.NullsFirst:
+			reverse = true
+		default:
+			continue
 		}
 		matchesOrder := true
-		for i, o := range order {
-			// A forward walk realizes each key element's declared order (indexes.md §11): the ORDER BY
-			// key's direction and effective NULL placement must both match.
-			if ko := idx.keyOrder(i); o.descending != ko.Desc || o.nullsFirst != ko.NullsFirst {
+		for i, ci := range cols {
+			o := order[i]
+			declared := idx.keyOrder(i)
+			// A forward walk realizes each element's declared order, a backward walk its inverse
+			// (indexes.md §11/§11.1): direction and effective NULL placement must both match.
+			if o.descending != (declared.Desc != reverse) || o.nullsFirst != (declared.NullsFirst != reverse) ||
+				o.idx != offset+ci || !collationMatches(ci, o) {
 				matchesOrder = false
 				break
 			}
-			if o.idx != offset+cols[i] {
-				matchesOrder = false
-				break
-			}
-			coll, push := db.keyCollationCtx(table.Columns[cols[i]])
-			if !push { // Skewed / unresolvable — never walked for order (§12)
-				matchesOrder = false
-				break
-			}
-			if coll == nil {
-				if o.collation != nil {
+		}
+		// Trailing keys: a leading PK prefix, ascending — the walk's tie-break (PK columns are NOT
+		// NULL, so the NULL placement is a no-op).
+		if matchesOrder {
+			for j, o := range order[len(cols):] {
+				if o.descending || o.idx != offset+pk[j] || !collationMatches(pk[j], o) {
 					matchesOrder = false
 					break
 				}
-			} else if o.collation == nil || o.collation.Name != coll.Name {
-				matchesOrder = false
-				break
 			}
 		}
 		if matchesOrder {
-			matches = append(matches, indexOrderPlan{nameKey: idx.Name, pkWidth: pkWidth})
+			matches = append(matches, indexOrderPlan{nameKey: idx.Name, pkWidth: pkWidth, reverse: reverse})
 		}
 	}
 	sort.SliceStable(matches, func(i, j int) bool {
