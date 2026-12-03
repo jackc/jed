@@ -288,7 +288,6 @@ import {
   collectColumnStatisticsSteps,
   type ColumnStatistics,
   type StatisticsValue,
-  termEligible,
 } from "./statistics.ts";
 import {
   andSelectivity,
@@ -576,7 +575,6 @@ import {
   typeIsInteger,
   typeIsJson,
   typeIsCollatable,
-  typeIsText,
   typeIsTextLike,
   typeIsTimestamp,
   typeIsTimestamptz,
@@ -591,6 +589,7 @@ import {
   isFixedWidth,
   ALL_SCALAR_TYPES,
   btreeOpclass,
+  scalarIsKeyable,
 } from "./types.ts";
 import { StmtRng } from "./seam.ts";
 import { ginJsonbIndexTerms, ginJsonbKeyTerm } from "./gin_jsonb.ts";
@@ -681,6 +680,7 @@ import {
   jsonCompactOut,
   jsonbDistinctKey,
   jsonbIn,
+  jsonbKey,
   jsonbOut,
   makeObject as jsonMakeObject,
   nodeToText,
@@ -3769,11 +3769,10 @@ export class Engine {
   // checkIndexColumnType is the CREATE INDEX per-kind column-type gate (indexes.md §1, gin.md §3,
   // gist.md §6), shared with ALTER COLUMN … TYPE, which re-applies it to every surviving index that
   // keys a retyped column (alter.md §3.3):
-  //   - gin: a `jsonb` column takes jsonb_ops; an array of an admitted key-encodable element takes
-  //     array_ops (the GIN term IS that element's key encoding — the integers, boolean, uuid, date,
-  //     timestamp, timestamptz, f32, f64, interval, text, bytea, decimal; isGinElementType); any
-  //     other array (jsonb, composite, …) is 0A000; any other type (including `json`) has no GIN
-  //     operator class — 42704.
+  //   - gin: a `jsonb` column takes jsonb_ops; an array of an admitted element takes array_ops (the
+  //     GIN term IS that element's key encoding — every key scalar, an enum, a keyable composite,
+  //     jsonb; ginElementAdmitted); a json[] has no element comparison (42883); any other array is
+  //     0A000; any other type (including `json`) has no GIN operator class — 42704.
   //   - gist: range_ops over a range column, or the in-core btree_gist-equivalent scalar `=` opclass
   //     over a fixed-width keyable scalar; a keyable-but-deferred scalar (text / bytea / decimal /
   //     interval) is 0A000; any other type has no GiST opclass — 42704 (PG's wording).
@@ -3789,7 +3788,13 @@ export class Engine {
             " has no default operator class for access method gin",
         );
       }
-      if (!isGinElementType(ty.elem)) {
+      if (typeIsJson(ty.elem)) {
+        throw engineError(
+          "undefined_function",
+          "could not identify a comparison function for type " + typeCanonicalName(ty.elem),
+        );
+      }
+      if (!ginElementAdmitted(this.colTypeOf(ty.elem))) {
         throw engineError(
           "feature_not_supported",
           "a gin index on " + typeCanonicalName(ty) + " is not supported yet",
@@ -14615,6 +14620,22 @@ export class Engine {
     }
   }
 
+  // ginKeyColType is the resolved type of the key column a GIN arm reads — its index's key column at
+  // the arm's column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the
+  // query terms (gin.md §4.6).
+  private ginKeyColType(
+    store: TableStore,
+    tableName: string,
+    index: string,
+    tag: number | null,
+  ): ColType {
+    const idx = this.lkpTable(tableName)?.indexes.find((i) => i.name === index);
+    if (idx === undefined) throw new Error("a GIN bound names an index of its table");
+    const cols = indexColumnOrdinals(idx);
+    if (cols === null) throw new Error("a GIN index keys plain columns");
+    return store.columnTypes()[cols[tag ?? 0]!]!;
+  }
+
   // ginBoundRows executes a GIN-bounded scan (spec/design/gin.md §6, cost.md §3). Evaluates the
   // query operand, extracts its terms + mode via the array_ops opclass (an array for @>/&&/=;
   // a single scalar term for = ANY — "member"; the array's distinct non-NULL terms for = — "equal"),
@@ -14668,7 +14689,8 @@ export class Engine {
         if (m === null)
           throw new Error("a combined GIN bound's columns each match (plan-time detection)");
         const qv = yield* evalUnmeteredSteps(m.query, queryRow, env, meter);
-        const extracted = ginQueryTerms(m.strategy, col.elemType, qv);
+        const ct = this.ginKeyColType(store, tableName, col.nameKey, col.tag);
+        const extracted = ginQueryTerms(m.strategy, ct, qv);
         // One provably-empty column empties the whole conjunction.
         if (extracted.kind === "empty") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
         // Rows the index cannot enumerate: this column bounds nothing (the residual filter applies
@@ -14710,7 +14732,8 @@ export class Engine {
     for (const { arm, query: operand } of arms) {
       if (shouldCooperate()) yield COOPERATE;
       const qv = yield* evalUnmeteredSteps(operand, queryRow, env, meter);
-      const extracted = ginQueryTerms(arm.strategy, arm.elemType, qv);
+      const ct = this.ginKeyColType(store, tableName, arm.nameKey, arm.tag);
+      const extracted = ginQueryTerms(arm.strategy, ct, qv);
       if (extracted.kind === "empty") continue;
       if (extracted.kind === "fullScan") {
         // Rows the index cannot enumerate (they carry no terms) may match: scan them all and let the
@@ -33527,15 +33550,14 @@ function ginAccessClass(s: GinStrategy): string {
   }
 }
 
-// GinBound is the plan-time result for one eligible GIN index (spec/design/gin.md §6): its array
-// ELEMENT type (for encode(term) — the term bytes; the column's own scalar type, unused, for a jsonb
-// column), operator strategy (which implies the opclass), and column's global scope index. The
+// GinBound is the plan-time result for one eligible GIN index (spec/design/gin.md §6): its operator
+// strategy (which implies the opclass) and column's global scope index. The gather reads the key
+// column's resolved type from the table's store (ginKeyColType) for the term encoding. The
 // inventory owns one plan per eligible index; the selector chooses among them. The
 // constant query Q is NOT stored; it is re-found in plan.filter at exec time by ginMatch and
 // evaluated there.
 export type GinBound = {
   nameKey: string;
-  elemType: ScalarType;
   strategy: GinStrategy;
   colGlobal: number;
   // A disjunctive bound's arms (gin.md §6.3): every arm of an OR conjunct (an IN list desugars to
@@ -33559,8 +33581,6 @@ export type GinArm = {
   strategy: GinStrategy;
   // The serving index store's key — the exact index name.
   nameKey: string;
-  // The arm's column's array element type (its own scalar type for a jsonb column).
-  elemType: ScalarType;
   // The arm's GIN-indexed column's global scope index.
   colGlobal: number;
   // The column tag of the arm's key column in a multi-column index (gin.md §4.4).
@@ -33572,7 +33592,6 @@ function ginBoundSelfArm(gb: GinBound, strategy: GinStrategy): GinArm {
   return {
     strategy,
     nameKey: gb.nameKey,
-    elemType: gb.elemType,
     colGlobal: gb.colGlobal,
     tag: gb.tag,
   };
@@ -34850,9 +34869,14 @@ function statisticsGinEstimate(
   if (current === null) return null;
   const n = current.rows;
   const totalEntries = statisticsScale(n, termFacts.occurrences, fact.analyzedRows);
-  const colType = rel.table.columns[column]!.type;
-  const elemType = colType.kind === "array" ? typeScalar(colType.elem) : typeScalar(colType);
-  const query = ginQueryTerms(strategy, elemType, value);
+  const col = engine.estimatorStore(rel.db, rel.table.name).columnTypes()[column]!;
+  // A term failure (a query value whose kind disagrees with the column) prices nothing.
+  let query: GinQuery;
+  try {
+    query = ginQueryTerms(strategy, col, value);
+  } catch {
+    return null;
+  }
   if (query.kind === "empty") return { rows: 0n, entries: 0n, totalEntries };
   // The empty item has no term statistics (an empty array has no term): no estimate (statistics.md
   // §6.1).
@@ -34982,9 +35006,9 @@ function statisticsGinLeafSelectivity(
     return null;
   for (let column = 0; column < rel.table.columns.length; column++) {
     const declared = rel.table.columns[column]!;
-    if (!termEligible(declared.type)) continue;
+    // A column without term facts (not term-eligible when analyzed) prices nothing below.
     const opclass = ginOpclassOf(declared.type);
-    if (opclass === null) return null;
+    if (opclass === null) continue;
     const m = ginMatch(expr, rel.offset + column, opclass);
     if (m === null) continue;
     if (m.strategy === "equal") return null;
@@ -37887,7 +37911,7 @@ export function inventoryINLCandidates(
         const m = ginSiblingMatch(filter, colGlobal, opclass, siblingRange);
         if (m !== null) {
           const gin = {
-            ...ginBoundOf(idx.name, colType, m.strategy, colGlobal),
+            ...ginBoundOf(idx.name, m.strategy, colGlobal),
             tag: ginColumnTag(cols.length, pos),
           };
           candidates.push(
@@ -38120,7 +38144,6 @@ export function buildGinBoundForIndex(
       matched.push({
         strategy: m.strategy,
         nameKey: idx.name,
-        elemType: ginBoundOf(idx.name, colType, m.strategy, offset + ci).elemType,
         colGlobal: offset + ci,
         tag: ginColumnTag(cols.length, pos),
       });
@@ -38129,7 +38152,6 @@ export function buildGinBoundForIndex(
   if (first !== undefined)
     return {
       nameKey: idx.name,
-      elemType: first.elemType,
       strategy: first.strategy,
       colGlobal: first.colGlobal,
       orArms: [],
@@ -38147,11 +38169,10 @@ export function buildGinBoundForIndex(
     const or = ginOrMatch(filter, colGlobal, opclass);
     if (or === null) continue;
     const tag = ginColumnTag(cols.length, pos);
-    const base = ginBoundOf(idx.name, colType, "contains", colGlobal);
+    const base = ginBoundOf(idx.name, "contains", colGlobal);
     const arms: GinArm[] = ginOrArms(or).map((arm) => ({
       strategy: ginMatch(arm, colGlobal, opclass)!.strategy,
       nameKey: idx.name,
-      elemType: base.elemType,
       colGlobal,
       tag,
     }));
@@ -38180,16 +38201,10 @@ export function ginOrArms(or: RExpr): RExpr[] {
   return arms;
 }
 
-// ginBoundOf builds a GinBound for a GIN index over a column of type colType.
-export function ginBoundOf(
-  nameKey: string,
-  colType: Type,
-  strategy: GinStrategy,
-  colGlobal: number,
-): GinBound {
+// ginBoundOf builds a single-conjunct GinBound for a GIN index over the column at colGlobal.
+export function ginBoundOf(nameKey: string, strategy: GinStrategy, colGlobal: number): GinBound {
   return {
     nameKey,
-    elemType: colType.kind === "array" ? typeScalar(colType.elem) : typeScalar(colType),
     strategy,
     colGlobal,
     orArms: [],
@@ -38271,7 +38286,7 @@ export function ginOrMatchArms(filter: RExpr, arms: GinArm[]): RExpr | null {
 // to a GIN (index, key column) — the indexes in name byte order, each one's key columns in key order,
 // the first the single-bound matcher accepts. Each arm gathers through its own index.
 export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | null {
-  type Keyed = { tag: number | null; colGlobal: number; opclass: GinOpclass; colType: Type };
+  type Keyed = { tag: number | null; colGlobal: number; opclass: GinOpclass };
   const serving: { name: string; keyed: Keyed[] }[] = [];
   for (const idx of rel.table.indexes) {
     if (idx.kind !== "gin") continue;
@@ -38280,11 +38295,10 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
     const keyed: Keyed[] = [];
     for (let pos = 0; pos < cols.length; pos++) {
       const ci = cols[pos]!;
-      const colType = rel.table.columns[ci]!.type;
-      const opclass = ginOpclassOf(colType);
+      const opclass = ginOpclassOf(rel.table.columns[ci]!.type);
       if (opclass === null) continue;
       const tag = ginColumnTag(cols.length, pos);
-      keyed.push({ tag, colGlobal: rel.offset + ci, opclass, colType });
+      keyed.push({ tag, colGlobal: rel.offset + ci, opclass });
     }
     serving.push({ name: idx.name, keyed });
   }
@@ -38297,7 +38311,6 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
           return {
             strategy: m.strategy,
             nameKey: name,
-            elemType: ginBoundOf(name, k.colType, m.strategy, k.colGlobal).elemType,
             colGlobal: k.colGlobal,
             tag: k.tag,
           };
@@ -38323,7 +38336,6 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
     const first = arms[0]!;
     const bound: GinBound = {
       nameKey: "",
-      elemType: first.elemType,
       strategy: first.strategy,
       colGlobal: first.colGlobal,
       orArms: arms,
@@ -38895,7 +38907,13 @@ export function* indexEntryKeysSteps(
 ): Steps<Uint8Array[]> {
   if (!(yield* indexRowQualifiesSteps(rindex, row, env))) return []; // partial index: a non-qualifying row → no entry
   if (rindex.kind === "gin")
-    return yield* ginEntriesSteps(columns, resolvedIndexColumnOrdinals(rindex), storageKey, row);
+    return yield* ginEntriesSteps(
+      columns,
+      colTypes,
+      resolvedIndexColumnOrdinals(rindex),
+      storageKey,
+      row,
+    );
   if (rindex.kind === "gist")
     return yield* gistEntriesSteps(columns, resolvedIndexColumnOrdinals(rindex), storageKey, row);
   return [yield* indexEntryKeySteps(colTypes, colls, rindex, storageKey, row, env)];
@@ -38927,7 +38945,7 @@ export function* indexEntryKeysColumnsSteps(
 ): Steps<Uint8Array[]> {
   const cols = indexColumnOrdinals(def);
   if (cols === null) throw new Error("indexEntryKeysColumns called on an expression index");
-  if (def.kind === "gin") return yield* ginEntriesSteps(columns, cols, storageKey, row);
+  if (def.kind === "gin") return yield* ginEntriesSteps(columns, colTypes, cols, storageKey, row);
   if (def.kind === "gist") return yield* gistEntriesSteps(columns, cols, storageKey, row);
   const parts: Uint8Array[] = [];
   for (let i = 0; i < cols.length; i++) {
@@ -39102,30 +39120,30 @@ export function* exclusionPairConflictsSteps(
   return true;
 }
 
-// isGinElementType reports whether elem is an element type a GIN (array_ops) index admits — the
-// integers, boolean, uuid, date, timestamp, timestamptz, f32, f64, interval, and text
-// (spec/design/gin.md §3): a GIN term IS the element's order-preserving key encoding (§4),
-// self-delimiting for every one of them. A float term is the canonicalizing float-order-preserving
-// key (encoding.md §2.8: -0 → +0, every NaN → one NaN), and an interval term the 16-byte
-// interval-span-i128 span key (encoding.md §2.10: 1 mon, 30 days, 720:00:00 share one key), so term
-// equality is exactly SQL = for both. A text term is the C (byte) key of its first 128 bytes (§4.2)
-// whatever the column's collation — every collation is deterministic, so text = is byte identity. A
-// bytea term is its key over its first 128 bytes, and a decimal term its value-based key (1.5 and 1.50
-// share it) cut at 128 bytes (§4.3).
-export function isGinElementType(elem: Type): boolean {
-  return (
-    typeIsText(elem) ||
-    typeIsBytea(elem) ||
-    typeIsDecimal(elem) ||
-    typeIsInteger(elem) ||
-    typeIsBoolean(elem) ||
-    typeIsUuid(elem) ||
-    typeIsTimestamp(elem) ||
-    typeIsTimestamptz(elem) ||
-    typeIsDate(elem) ||
-    typeIsFloat(elem) ||
-    typeIsInterval(elem)
-  );
+// ginElementAdmitted reports whether elem (a resolved array element type) is one a GIN (array_ops)
+// index admits (spec/design/gin.md §3): every key scalar — the integers, boolean, uuid, date,
+// timestamp, timestamptz, f32, f64, interval, text, bpchar, bytea, decimal — plus an enum, a keyable
+// composite (every field, recursively, a key type), and jsonb. The GIN term IS the element's
+// order-preserving key encoding (§4), self-delimiting for every one of them. A float term is the
+// canonicalizing float-order-preserving key (encoding.md §2.8: -0 → +0, every NaN → one NaN), and an
+// interval term the 16-byte interval-span-i128 span key (encoding.md §2.10: 1 mon, 30 days, 720:00:00
+// share one key), so term equality is exactly SQL = for both. A text term is the C (byte) key of its
+// first 128 bytes (§4.2) whatever the column's collation — every collation is deterministic, so text
+// = is byte identity — and a bpchar term the same over the value with its trailing spaces stripped.
+// A bytea term is its key over its first 128 bytes, and a decimal term its value-based key (1.5 and
+// 1.50 share it) cut at 128 bytes (§4.3). An enum, composite, or jsonb term is its key cut at 128
+// bytes (§4.6).
+export function ginElementAdmitted(elem: ColType): boolean {
+  switch (elem.kind) {
+    case "scalar":
+      return elem.scalar === "jsonb" || scalarIsKeyable(elem.scalar);
+    case "enum":
+      return true;
+    case "composite":
+      return colTypeKeyable(elem);
+    default:
+      return false;
+  }
 }
 
 // GinQuery is the outcome of a GIN opclass's extract_query_terms (gin.md §2/§6): the distinct query
@@ -39148,18 +39166,31 @@ export function ginStrategyIsAny(s: GinStrategy): boolean {
 
 // ginQueryTerms is a GIN query value's terms under its strategy (which implies the opclass) — what
 // the gather reads, and what the planner prices from GIN term statistics (statistics.md §6.1).
-// elemType is the indexed array's element type (unused for jsonb_ops).
-export function ginQueryTerms(strategy: GinStrategy, elemType: ScalarType, qv: Value): GinQuery {
-  return ginStrategyOpclass(strategy) === "jsonb"
-    ? jsonbQueryTerms(strategy, qv)
-    : arrayQueryTerms(strategy, elemType, qv);
+// col is the indexed column's resolved type (an array's element type keys its terms). Throws only on
+// a query value whose kind disagrees with it, which resolution rules out.
+export function ginQueryTerms(strategy: GinStrategy, col: ColType, qv: Value): GinQuery {
+  if (ginStrategyOpclass(strategy) === "jsonb") return jsonbQueryTerms(strategy, qv);
+  if (col.kind !== "array") throw new Error("an array_ops column is an array");
+  return arrayQueryTerms(strategy, col.elem, qv);
 }
 
 // arrayQueryTerms is the array_ops query terms (gin.md §2/§6). Each term is the element's
 // order-preserving key encoding (§4) — the SAME bytes the entries carry, so a term doubles as its
 // posting-list prefix. Encoding now lets us dedup distinct terms by bytes (a bijection: byte-dedup ==
 // value-dedup, byte-sort == value-sort) generically over every admitted element type.
-function arrayQueryTerms(strategy: GinStrategy, elemType: ScalarType, qv: Value): GinQuery {
+function arrayQueryTerms(strategy: GinStrategy, elemType: ColType, qv: Value): GinQuery {
+  // A composite query element whose fields are not of the column's field types (an anonymous ROW(…)
+  // compared field by field) would not key like the stored elements it may equal, so the bound reads
+  // every row and the residual decides (gin.md §4.6).
+  if (elemType.kind === "composite") {
+    const fits =
+      strategy === "member"
+        ? ginValueFits(elemType, qv)
+        : qv.kind === "array"
+          ? qv.elements.every((v) => ginValueFits(elemType, v))
+          : true;
+    if (!fits) return { kind: "fullScan" };
+  }
   const terms: Uint8Array[] = [];
   let hasNull = false;
   let isEmpty = false;
@@ -39284,7 +39315,10 @@ function jsonbQueryTerms(strategy: GinStrategy, qv: Value): GinQuery {
 // decimal becomes an integer only when it is integral and in the element's range, else no element can
 // equal it. An integer outside a narrower element's range equals no element either. Every other value
 // takes the shared element term (ginElementTerm), which never collates.
-function ginQueryTerm(elem: ScalarType, v: Value): Uint8Array | null {
+function ginQueryTerm(elemType: ColType, v: Value): Uint8Array | null {
+  // An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
+  if (elemType.kind !== "scalar") return ginElementTerm(elemType, v);
+  const elem = elemType.scalar;
   if (elem === "f32" && v.kind === "f64") {
     const narrowed = Math.fround(v.value);
     if (!Number.isNaN(v.value) && narrowed !== v.value) return null;
@@ -39292,15 +39326,75 @@ function ginQueryTerm(elem: ScalarType, v: Value): Uint8Array | null {
   }
   if (elem === "f64" && v.kind === "f32") return encodeFloat64Key(v.value);
   if (elem === "decimal" && v.kind === "int")
-    return ginElementTerm(elem, { kind: "decimal", dec: Decimal.fromBigInt(v.int) });
+    return ginElementTerm(elemType, { kind: "decimal", dec: Decimal.fromBigInt(v.int) });
   if (isInteger(elem) && v.kind === "decimal") {
     if (v.dec.truncToScale(0).cmpValue(v.dec) !== 0) return null;
     const n = v.dec.toBigIntRound();
     if (n === null || !inRange(elem, n)) return null;
-    return ginElementTerm(elem, { kind: "int", int: n });
+    return ginElementTerm(elemType, { kind: "int", int: n });
   }
   if (isInteger(elem) && v.kind === "int" && !inRange(elem, v.int)) return null;
-  return ginElementTerm(elem, v);
+  return ginElementTerm(elemType, v);
+}
+
+// ginValueFits reports whether v is a value of the resolved type ct exactly — the kind the column
+// stores, an integer within its width — so its key is the key of an equal stored value (gin.md
+// §4.6). NULL fits anywhere (a NULL field keys as the NULL slot).
+function ginValueFits(ct: ColType, v: Value): boolean {
+  if (v.kind === "null") return true;
+  switch (ct.kind) {
+    case "composite":
+      return (
+        v.kind === "composite" &&
+        ct.fields.length === v.fields.length &&
+        ct.fields.every((f, i) => ginValueFits(f.type, v.fields[i]!))
+      );
+    case "array":
+      return v.kind === "array" && v.elements.every((e) => ginValueFits(ct.elem, e));
+    case "range":
+      return (
+        v.kind === "range" &&
+        (v.lower === null || ginValueFits(ct.elem, v.lower)) &&
+        (v.upper === null || ginValueFits(ct.elem, v.upper))
+      );
+    case "enum":
+      return v.kind === "enum";
+    case "scalar": {
+      const s = ct.scalar;
+      // A composite field is never the top-level fixed-width decimal slot.
+      if (ct.fixedDec !== undefined) return v.kind === "decimal";
+      switch (v.kind) {
+        case "int":
+          return isInteger(s) && inRange(s, v.int);
+        case "text":
+          return s === "text";
+        case "bpchar":
+          return s === "bpchar";
+        case "bool":
+          return s === "boolean";
+        case "decimal":
+          return s === "decimal";
+        case "bytea":
+          return s === "bytea";
+        case "uuid":
+          return s === "uuid";
+        case "timestamp":
+          return s === "timestamp";
+        case "timestamptz":
+          return s === "timestamptz";
+        case "date":
+          return s === "date";
+        case "interval":
+          return s === "interval";
+        case "f32":
+          return s === "f32";
+        case "f64":
+          return s === "f64";
+        default:
+          return false;
+      }
+    }
+  }
 }
 
 // ginElementTerm is the array_ops term of one non-NULL element (gin.md §4): the element type's
@@ -39309,19 +39403,31 @@ function ginQueryTerm(elem: ScalarType, v: Value): Uint8Array | null {
 // units, and may split a character — never the column collation's sort key, since text = is byte
 // identity under every collation. So the key encoding never collates. A bytea element keys its first
 // GIN_MAX_TERM_BYTES raw bytes the same way, and a decimal element keeps the first GIN_MAX_TERM_BYTES
-// bytes of its value-based key (§4.3).
-export function ginElementTerm(elem: ScalarType, v: Value): Uint8Array {
-  if (v.kind === "text" || v.kind === "bytea") {
-    const bytes = v.kind === "text" ? SQL_BYTE_ENCODER.encode(v.text) : v.bytes;
-    return encodeTerminated(
-      bytes.length > GIN_MAX_TERM_BYTES ? bytes.subarray(0, GIN_MAX_TERM_BYTES) : bytes,
-    );
-  }
-  if (v.kind === "decimal") {
-    const key = v.dec.encodeKey();
-    return key.length > GIN_MAX_TERM_BYTES ? key.subarray(0, GIN_MAX_TERM_BYTES) : key;
-  }
-  return encodeKeyValue(elem, v, null);
+// bytes of its value-based key (§4.3); a bpchar element is stripped of its trailing spaces before the
+// text rule; an enum, composite (its fields from elem), or jsonb element the first GIN_MAX_TERM_BYTES
+// bytes of its key (§4.6). It throws only on a value whose kind disagrees with elem (XX001, a
+// corrupt page).
+export function ginElementTerm(elem: ColType, v: Value): Uint8Array {
+  const cut = (b: Uint8Array): Uint8Array =>
+    b.length > GIN_MAX_TERM_BYTES ? b.subarray(0, GIN_MAX_TERM_BYTES) : b;
+  // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so does a
+  // text query value against one: equal under either comparison, equal stripped.
+  if (
+    elem.kind === "scalar" &&
+    elem.scalar === "bpchar" &&
+    (v.kind === "bpchar" || v.kind === "text")
+  )
+    return encodeTerminated(cut(SQL_BYTE_ENCODER.encode(bpcharTrim(v.text))));
+  if (v.kind === "text") return encodeTerminated(cut(SQL_BYTE_ENCODER.encode(v.text)));
+  if (v.kind === "bytea") return encodeTerminated(cut(v.bytes));
+  let key: Uint8Array;
+  if (v.kind === "decimal") key = v.dec.encodeKey();
+  else if (v.kind === "jsonb") key = jsonbKey(v.node);
+  else if (elem.kind === "composite" || elem.kind === "enum") key = encodeColTypeKey(elem, v, null);
+  else key = encodeKeyValue(colTypeScalar(elem), v, null);
+  // A decimal, enum, composite, or jsonb key keeps its first GIN_MAX_TERM_BYTES bytes (gin.md
+  // §4.3/§4.6); every other key is fixed-width and shorter.
+  return cut(key);
 }
 
 // tableConstraintNameTaken reports whether table t holds a constraint named name — a CHECK, a
@@ -39395,7 +39501,7 @@ function gistExclusionOp(ty: Type, operator: string): ExclusionOp {
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
 // the FIXED-WIDTH keyables — integers, boolean, uuid, date, timestamp, timestamptz — whose bound is
 // [min,max] over the order-preserving key encoding, compared as raw bytes (no decode, no collation).
-// isGinElementType's set minus the floats, interval, and text, kept a separate predicate so the two
+// ginElementAdmitted's scalars minus the floats, interval, and text, kept a separate predicate so the two
 // surfaces evolve independently.
 export function isGistScalarType(ty: Type): boolean {
   return (
@@ -39428,15 +39534,17 @@ export function isGistDeferredScalarType(ty: Type): boolean {
 // the 0-based key position as one byte — so the entries are tag ‖ prefix ‖ storage key.
 export function ginEntries(
   columns: Column[],
+  colTypes: ColType[],
   cols: number[],
   storageKey: Uint8Array,
   row: Row,
 ): Uint8Array[] {
-  return runSync(ginEntriesSteps(columns, cols, storageKey, row));
+  return runSync(ginEntriesSteps(columns, colTypes, cols, storageKey, row));
 }
 
 export function* ginEntriesSteps(
   columns: Column[],
+  colTypes: ColType[],
   cols: number[],
   storageKey: Uint8Array,
   row: Row,
@@ -39459,7 +39567,7 @@ export function* ginEntriesSteps(
     const prefixes =
       value.kind === "array" && value.elements.length === 0
         ? [ginEmptyItemPrefix(tag)]
-        : ginValueTerms(colType, value).map((term) =>
+        : ginValueTerms(colTypes[ci]!, value).map((term) =>
             ginPostingPrefix(tag, typeIsJsonb(colType) ? "jsonb" : "array", term),
           );
     for (const prefix of prefixes) {
@@ -39528,17 +39636,18 @@ export function ginEmptyItemPrefix(tag: number | null): Uint8Array {
 // an array's non-NULL element terms, or a jsonb document's jsonb_ops terms (gin.md §2.1/§4.1). A NULL
 // value has none. The entries of a GIN index and ANALYZE's term counts (statistics.md §4.5) share
 // this one extraction.
-export function ginValueTerms(colType: Type, value: Value): Uint8Array[] {
+export function ginValueTerms(colType: ColType, value: Value): Uint8Array[] {
   // jsonb_ops: the document's term set, already deduplicated and byte-sorted.
-  if (typeIsJsonb(colType)) return value.kind === "jsonb" ? ginJsonbIndexTerms(value.node) : [];
+  if (colType.kind === "scalar" && colType.scalar === "jsonb")
+    return value.kind === "jsonb" ? ginJsonbIndexTerms(value.node) : [];
   if (colType.kind !== "array" || value.kind !== "array") return [];
-  const elemTy = typeScalar(colType.elem);
+  const elemTy = colType.elem;
   // Dedup by the encoded term (the key is canonical under SQL =, so byte-dedup == =-dedup, and
   // byte-sort == value-sort) generically over every admitted element type.
   const seen = new Set<string>();
   const terms: Uint8Array[] = [];
   for (const el of value.elements) {
-    if (el.kind === "null") continue; // a NULL element carries no term; a non-keyable element is impossible
+    if (el.kind === "null") continue; // a NULL element carries no term; a non-admitted element is impossible
     // the shared element term — a text element is its C key (gin.md §4.2), so it never collates.
     const term = ginElementTerm(elemTy, el);
     const k = byteKey(term);

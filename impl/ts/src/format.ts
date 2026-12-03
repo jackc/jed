@@ -135,7 +135,6 @@ import {
   encodeTypedKey,
   Engine,
   fkTypesComparable,
-  isGinElementType,
   isGistScalarType,
   sameSet,
   Snapshot,
@@ -218,7 +217,6 @@ import {
   isJsonb,
   rangeT,
   scalarT,
-  typeIsJsonb,
   typeScalar,
   widthBytes,
   isInteger,
@@ -5233,7 +5231,7 @@ function decodeStatisticsEntry(
       (distribution && distinctRaw > analyzedRows - nullCount) ||
       (histogramCount !== 0 && histogramCount < 2) ||
       distribution !== statisticsDistributionEligible(table.columns[column]!.type) ||
-      termFlag !== termEligible(table.columns[column]!.type) ||
+      termFlag !== termEligible(snap.stores.get(tableKey)!.columnTypes()[column]!) ||
       termOccurrences < 0n ||
       untrackedRows < 0n ||
       untrackedRows > analyzedRows - nullCount ||
@@ -8361,8 +8359,7 @@ function validateLoadedReferences(snap: Snapshot): void {
           "GIN index " + idx.name + " has " + idx.keys.length + " key columns",
         );
       for (const key of idx.keys) {
-        const ty = key.kind === "column" ? t.columns[key.column]!.type : null;
-        if (ty === null || !(typeIsJsonb(ty) || (ty.kind === "array" && isGinElementType(ty.elem))))
+        if (key.kind !== "column" || !termEligible(colTypes[key.column]!))
           throw engineError(
             "data_corrupted",
             "GIN index " + idx.name + " column has no operator class",

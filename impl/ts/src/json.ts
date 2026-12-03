@@ -13,6 +13,7 @@
 // same C-collation byte order text uses), and the parser iterates over UTF-8 bytes.
 
 import { Decimal, EXP_LIMIT, decimalFromParts } from "./decimal.ts";
+import { encodeTerminated } from "./encoding.ts";
 import { type EngineError, engineError } from "./errors.ts";
 import { utf8Length } from "./memsize.ts";
 
@@ -284,6 +285,60 @@ export function unicodeZeroError(): EngineError {
   return engineError("untranslatable_character", "unsupported Unicode escape sequence").withDetail(
     "\\u0000 cannot be converted to text.",
   );
+}
+
+// jsonbKey is the jsonb-order-preserving key of a document (encoding.md §2.13): a rank byte then a
+// self-delimiting body, recursively — 0x01 the root empty array, 0x02 null, 0x03 string
+// (text-terminated-escape), 0x04 number (the value's decimal key, scale-independent), 0x05 false,
+// 0x06 true, 0x07 array (u32 BE count, then each element's node), 0x08 object (u32 BE count, then each
+// member's terminated key and value node in canonical key order). Two documents share a key exactly
+// when they are =. Exercised as the jsonb[] GIN element term (gin.md §4.6).
+export function jsonbKey(doc: JsonNode): Uint8Array {
+  if (doc.kind === "array" && doc.elements.length === 0) return Uint8Array.of(0x01);
+  const out: number[] = [];
+  jsonbKeyNode(doc, out);
+  return Uint8Array.from(out);
+}
+
+function pushBytes(out: number[], bytes: Uint8Array): void {
+  for (const b of bytes) out.push(b);
+}
+
+function pushU32(out: number[], n: number): void {
+  out.push((n >>> 24) & 0xff, (n >>> 16) & 0xff, (n >>> 8) & 0xff, n & 0xff);
+}
+
+function jsonbKeyNode(node: JsonNode, out: number[]): void {
+  switch (node.kind) {
+    case "null":
+      out.push(0x02);
+      return;
+    case "string":
+      out.push(0x03);
+      pushBytes(out, encodeTerminated(UTF8.encode(node.value)));
+      return;
+    case "number":
+      out.push(0x04);
+      pushBytes(out, node.dec.encodeKey());
+      return;
+    case "bool":
+      out.push(node.value ? 0x06 : 0x05);
+      return;
+    case "array":
+      out.push(0x07);
+      pushU32(out, node.elements.length);
+      for (const e of node.elements) jsonbKeyNode(e, out);
+      return;
+    case "object":
+      // A jsonb object's members are already in canonical key order with unique keys.
+      out.push(0x08);
+      pushU32(out, node.members.length);
+      for (const m of node.members) {
+        pushBytes(out, encodeTerminated(UTF8.encode(m.key)));
+        jsonbKeyNode(m.value, out);
+      }
+      return;
+  }
 }
 
 // jsonbIn parses + canonicalizes JSON text into a jsonb node tree (`jsonb_in` — spec/design/json.md

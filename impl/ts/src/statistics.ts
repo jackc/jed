@@ -1,6 +1,6 @@
 // P9 deterministic column statistics collection and snapshot state.
 
-import { singleValueColType, type Table } from "./catalog.ts";
+import { type ColType, singleValueColType, type Table } from "./catalog.ts";
 import type { Collation } from "./collation.ts";
 import type { Meter } from "./cost.ts";
 import type { Steps } from "./execution.ts";
@@ -17,9 +17,9 @@ import {
 import { encodeValue } from "./format.ts";
 import { compareBytes, unboundedBound } from "./pmap.ts";
 import type { TableStore } from "./storage.ts";
-import { type Type, typeIsJsonb } from "./types.ts";
+import type { Type } from "./types.ts";
 import type { Value } from "./value.ts";
-import { encodeTypedKey, ginValueTerms, isGinElementType } from "./executor.ts";
+import { encodeTypedKey, ginElementAdmitted, ginValueTerms } from "./executor.ts";
 
 export type StatisticsValue = { value: Value; key: Uint8Array };
 export type StatisticsMcv = { value: StatisticsValue; frequency: number };
@@ -46,10 +46,11 @@ export type TermStatistics = {
   entries: [Uint8Array, bigint][];
 };
 
-// termEligible reports whether a column type has a GIN operator class (statistics.md §4.5): jsonb,
-// or an array whose element type a GIN index admits.
-export function termEligible(type: Type): boolean {
-  return typeIsJsonb(type) || (type.kind === "array" && isGinElementType(type.elem));
+// termEligible reports whether a resolved column type has a GIN operator class (statistics.md §4.5):
+// jsonb, or an array whose element type a GIN index admits.
+export function termEligible(ct: ColType): boolean {
+  if (ct.kind === "scalar") return ct.scalar === "jsonb";
+  return ct.kind === "array" && ginElementAdmitted(ct.elem);
 }
 
 type SampleRow = {
@@ -292,7 +293,8 @@ export function* collectColumnStatisticsSteps(
   const columnType = table.columns[column]!.type;
   const valueType = singleValueColType(store.columnTypes()[column]!);
   const eligible = distributionEligible(columnType);
-  const termCounter = termEligible(columnType) ? new TermCounter() : null;
+  const storeType = store.columnTypes()[column]!;
+  const termCounter = termEligible(storeType) ? new TermCounter() : null;
   const sample: SampleRow[] = [];
   const kmv: bigint[] = [];
   const kmvSeen = new Set<bigint>();
@@ -347,7 +349,7 @@ export function* collectColumnStatisticsSteps(
       meter.charge(COSTS.statisticsValue * BigInt(Math.max(1, width)));
       if (key !== null) kmvOverflow = retainKmv(kmv, kmvSeen, statsHash(key)) || kmvOverflow;
       if (termCounter !== null) {
-        for (const term of ginValueTerms(columnType, value)) {
+        for (const term of ginValueTerms(storeType, value)) {
           meter.charge(COSTS.statisticsValue * BigInt(Math.max(1, term.length)));
           termCounter.add(term);
         }
