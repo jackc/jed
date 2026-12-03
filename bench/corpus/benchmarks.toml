@@ -3265,6 +3265,117 @@ gen = "int_uniform"
 min = 1
 max = 500
 
+# GIN follow-ons (spec/design/gin.md §2, §4.4, §6, §6.3). A 100k-row scratch table with two bigint[]
+# columns behind ONE multi-column GIN index: a = {g % 101, g % 997}, b = {g % 89, g % 1009}, so a
+# term of g % 101 or g % 89 holds ~1000 rows and one of g % 997 or g % 1009 ~100. `gin_pair_and`
+# constrains both columns: the combined gather intersects the two ~1000-row lists to ~11 rows, where
+# a one-column bound fetched ~1000 rows and filtered them (query.gin_multi_column_and).
+# `gin_pair_or` ORs one term per column, a multi-arm bound that unions two ~100-row gathers, where
+# an OR across columns used to full-scan (query.gin_bitmap_or). `gin_pair_contained` is `<@`: the
+# union of the query terms' lists, rechecked (query.gin_contained), where it used to full-scan.
+# Answers are index-independent, so the cross-engine checksum holds.
+[[bench]]
+name = "gin_pair_and"
+description = "GIN multi-column AND: a @> one term AND b @> one term, one combined gather intersecting two ~1000-row lists to ~11 rows over a 100k-row two-array table"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_pair WHERE a @> ARRAY[$1::bigint] AND b @> ARRAY[$2::bigint] ORDER BY id"
+warmup = 100
+iterations = 1000
+seed = 4701
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_pair",
+  "CREATE TABLE gin_pair (id bigint PRIMARY KEY, a bigint[], b bigint[])",
+  "INSERT INTO gin_pair SELECT g, ARRAY[g % 101, g % 997], ARRAY[g % 89, g % 1009] FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX gin_pair_ab_gin ON gin_pair USING gin (a, b)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 100
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 88
+
+[[bench]]
+name = "gin_pair_or"
+description = "GIN OR across columns: a @> one term OR b @> one term, two ~100-row gathers unioned over a 100k-row two-array table"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_pair WHERE a @> ARRAY[$1::bigint] OR b @> ARRAY[$2::bigint] ORDER BY id"
+warmup = 100
+iterations = 1000
+seed = 4702
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_pair",
+  "CREATE TABLE gin_pair (id bigint PRIMARY KEY, a bigint[], b bigint[])",
+  "INSERT INTO gin_pair SELECT g, ARRAY[g % 101, g % 997], ARRAY[g % 89, g % 1009] FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX gin_pair_ab_gin ON gin_pair USING gin (a, b)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 101
+max = 996
+
+[[bench.param]]
+gen = "int_uniform"
+min = 89
+max = 1008
+
+[[bench]]
+name = "gin_pair_contained"
+description = "GIN <@ (contained by): rows whose a holds only query terms, the union of four ~1000-row lists rechecked, over a 100k-row two-array table"
+dataset = "scratch"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT id FROM gin_pair WHERE a <@ ARRAY[$1::bigint, $2::bigint, $1::bigint + 101, $2::bigint + 101] ORDER BY id"
+warmup = 30
+iterations = 300
+seed = 4703
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_pair",
+  "CREATE TABLE gin_pair (id bigint PRIMARY KEY, a bigint[], b bigint[])",
+  "INSERT INTO gin_pair SELECT g, ARRAY[g % 101, g % 997], ARRAY[g % 89, g % 1009] FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX gin_pair_ab_gin ON gin_pair USING gin (a, b)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 100
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 100
+
+# A correlated GIN operand (query.gin_correlated): each of ten outer rows runs a scalar subquery
+# whose `@>` reads the outer row's array, so the inner bound is rebuilt per execution instead of
+# full-scanning the 200k-row GIN dataset ten times. PostgreSQL runs a parameterized Bitmap Index
+# Scan in a SubPlan.
+[[bench]]
+name = "gin_correlated"
+description = "GIN correlated operand: 10 scalar subqueries, each a one-term @> gather into the 200k-row array dataset"
+dataset = "gin"
+kind = "query"
+engines = ["jed", "postgres"]
+sql = "SELECT o.id, (SELECT count(*) FROM docs d WHERE d.tags @> o.q) AS n FROM gin_corr_outer o ORDER BY o.id"
+warmup = 4
+iterations = 45
+seed = 4704
+expect_rows_per_iter = 10
+setup_sql = [
+  "DROP TABLE IF EXISTS gin_corr_outer",
+  "CREATE TABLE gin_corr_outer (id bigint PRIMARY KEY, q bigint[])",
+  "INSERT INTO gin_corr_outer VALUES (1, '{11}'), (2, '{22}'), (3, '{33}'), (4, '{44}'), (5, '{55}'), (6, '{66}'), (7, '{77}'), (8, '{88}'), (9, '{99}'), (10, '{110}')"
+]
+
 # Regex `~` filter over the 1M-row `note` text column (spec/design/regex.md). The hand-written
 # linear-time Pike VM, scanned over every row — the perf-relevant regex path. jed + PostgreSQL only:
 # SQLite has no `~` operator (its regex is an optional extension with a different flavor). The

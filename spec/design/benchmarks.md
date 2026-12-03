@@ -2157,6 +2157,29 @@ noisy: on 100,000 rows the posting runs shrink a three-element `i64[]` GIN from 
 a four-key `jsonb` GIN from 2,560 to 512 (4 KiB pages). Every answer checksum agreed across cores and
 builds.
 
+### GIN follow-ons (format_version 64)
+
+The `<@`, cross-index `OR`, multi-column `AND`, correlated-operand, and container/`bpchar` element
+slices (gin.md §2, §4.6, §6, §6.3) add four lanes. `gin_pair_and`, `gin_pair_or` and
+`gin_pair_contained` run over a 100k-row table with two `bigint[]` columns behind one multi-column
+GIN index. `gin_correlated` runs ten scalar subqueries, each a one-term `@>` into the 200k-row `gin`
+dataset. Measured with the three jed harnesses over a GIN-only copy of the corpus, alternating base
+(master `6faa2324b`) and branch builds (base, after, base, after), each variant on its own data
+(the base reads format 63). p50 per query, both rounds:
+
+| lane | Go base → after | Rust base → after | TS base → after |
+|---|---|---|---|
+| `gin_pair_and` | 901–902 → 215–240 µs | 768–783 → 277–279 µs | 2.7 ms → 863–866 µs |
+| `gin_pair_or` | 54.7–56.2 ms → 179–185 µs | 45.4–47.3 ms → 161–163 µs | 184–194 ms → 698–712 µs |
+| `gin_pair_contained` | 48.1–48.6 → 2.1–2.3 ms | 41.3–41.8 → 1.7 ms | 181–196 → 7.4–7.5 ms |
+| `gin_correlated` | 295–298 → 7.8–7.9 ms | 266–267 → 8.7 ms | 621–624 → 23.5–23.7 ms |
+
+Every other `gin_*` / `custom_plan_gin_*` lane stayed within run-to-run noise in Rust and TS. In the
+full Go run, `gin_overlaps`, `gin_contains` and `gin_text_contains` measured 5–20% slower after.
+Re-run alone, alternating three times, they matched base (overlaps 1.95–2.02 ms vs 1.95–2.07 ms,
+contains 247–248 vs 246–248 µs, text 204–222 vs 223–228 µs). Every answer checksum agreed across
+cores, builds and rounds.
+
 ### Unchanged writable commit regression
 
 `go test -C impl/go -run '^$' -bench BenchmarkWritableNoopCommit -benchtime=300x -count=3`
