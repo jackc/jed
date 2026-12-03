@@ -15,7 +15,7 @@ import { Decimal, floatShortestExact } from "./decimal.ts";
 import { type Interval, intervalCmp, renderInterval } from "./interval.ts";
 import { NEG_INFINITY, POS_INFINITY, renderTimestamp, renderTimestamptz } from "./timestamp.ts";
 import { renderDate } from "./date.ts";
-import { engineError } from "./errors.ts";
+import { type EngineError, engineError } from "./errors.ts";
 import { rangeOut, rangeOutZoned, rangeTotalCmp } from "./range.ts";
 import { type ZoneRef, renderTimestamptzIn } from "./timezone.ts";
 import { type JsonNode, jsonNodeCmp, jsonbOut } from "./json.ts";
@@ -478,27 +478,6 @@ export function checkArrayBounds(dims: number[], lbounds: number[]): void {
     if (lbounds[d]! + dims[d]! > 2147483647) {
       throw engineError("program_limit_exceeded", `array lower bound is too large: ${lbounds[d]}`);
     }
-  }
-}
-
-// arrayInError maps a parseArrayLiteral failure to its error: a malformed literal is 22P02, an
-// inverted bound 2202E, and the three PG dimension-limit failures 54000 with PG's messages
-// (spec/design/array.md §7).
-export function arrayInError(err: ArrayInErr): Error {
-  switch (err) {
-    case "malformed":
-      return engineError("invalid_text_representation", "malformed array literal");
-    case "boundflip":
-      return engineError("array_subscript_error", "upper bound cannot be less than lower bound");
-    case "boundoutofint":
-      return engineError("program_limit_exceeded", "array bound is out of integer range");
-    case "uppermax":
-      return engineError("program_limit_exceeded", "array upper bound is too large: 2147483647");
-    case "sizeoverflow":
-      return engineError(
-        "program_limit_exceeded",
-        `array size exceeds the maximum allowed (${ARRAY_MAX_SIZE})`,
-      );
   }
 }
 
@@ -1014,235 +993,295 @@ function arrayElemNeedsQuote(s: string): boolean {
   return false;
 }
 
-// ParsedArray is the structured result of parseArrayLiteral: the shape (dims/lbounds) and the
-// flattened row-major element tokens (null = a NULL element).
-export interface ParsedArray {
+// ParsedArray is the result of parseArrayLiteral: the shape (dims/lbounds) and the flattened
+// row-major elements, each already converted by the caller's convert function.
+export interface ParsedArray<V> {
   dims: number[];
   lbounds: number[];
-  tokens: (string | null)[];
-}
-
-// ArrayInErr classifies why an array literal failed to parse (mapped to a SQLSTATE by arrayInError):
-// "malformed" (→ 22P02), "boundflip" (a declared [l:u] with u<l → 2202E), "boundoutofint" (a declared
-// bound outside the i32 domain → 54000), "uppermax" (a declared upper bound of exactly i32::MAX →
-// 54000), "sizeoverflow" (a declared dimension's length u−l+1 overflows an i32 → 54000).
-export type ArrayInErr = "malformed" | "boundflip" | "boundoutofint" | "uppermax" | "sizeoverflow";
-
-// ArrayInResult is parseArrayLiteral's result: a parsed array, or a classified failure.
-export type ArrayInResult = { ok: true; value: ParsedArray } | { ok: false; err: ArrayInErr };
-
-// ArrNode is a parsed brace node: a leaf scalar token (leaf, null = the NULL token) or a braced level.
-type ArrNode = { leaf: string | null; isLeaf: true } | { children: ArrNode[]; isLeaf: false };
-
-// parseArrayLiteral is PostgreSQL array_in (spec/design/array.md §7) — the inverse of arrayOut. It
-// parses an optional dimension prefix `[l1:u1][l2:u2]…=`, then a (possibly nested) brace structure
-// `{…}`, returning the shape (dims/lbounds) and flattened row-major raw element tokens (no coercion).
-// An element is quoted (`"…"`, `\"`→`"`, `\\`→`\`) or unquoted (to the next top-level `,`/`}`,
-// whitespace trimmed, `\x`→`x`); an unquoted `NULL` (any case) is a NULL element (null), a quoted
-// `"NULL"` the 4-char string. `{}` is the empty array (ndim 0). A multidim literal must be
-// rectangular and, if a prefix is given, the contents must match the declared dims (else
-// "malformed"); a prefix with u<l is "boundflip".
-export function parseArrayLiteral(input: string): ArrayInResult {
-  const s = input.replace(/^[\t\n\v\f\r ]+/, "").replace(/[\t\n\v\f\r ]+$/, "");
-  const p = new ArrParser(s);
-  const malformed: ArrayInResult = { ok: false, err: "malformed" };
-
-  const prefixLb: number[] = [];
-  const prefixDims: number[] = [];
-  if (p.peek() === "[") {
-    while (p.peek() === "[") {
-      p.bump(); // [
-      const lb = p.parseInt();
-      if (typeof lb === "string") return { ok: false, err: lb };
-      if (p.peek() !== ":") return malformed;
-      p.bump(); // :
-      const ub = p.parseInt();
-      if (typeof ub === "string") return { ok: false, err: ub };
-      if (p.peek() !== "]") return malformed;
-      p.bump(); // ]
-      // PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly i32::MAX
-      // (disallowed so `lb + len` stays computable — checkArrayBounds), then a dimension length that
-      // overflows an i32.
-      if (ub < lb) return { ok: false, err: "boundflip" };
-      if (ub === 2147483647) return { ok: false, err: "uppermax" };
-      if (ub - lb + 1 > 2147483647) return { ok: false, err: "sizeoverflow" };
-      prefixLb.push(lb);
-      prefixDims.push(ub - lb + 1);
-    }
-    if (p.peek() !== "=") return malformed;
-    p.bump(); // =
-    p.skipWs();
-  }
-
-  const node = p.parseNode(0);
-  if (node === null) return malformed;
-  p.skipWs();
-  if (!p.atEnd()) return malformed; // trailing junk
-  if (node.isLeaf) return malformed; // a literal must start with a brace
-  // The bare top-level empty brace `{}` is the empty array (ndim 0).
-  if (node.children.length === 0) {
-    if (prefixDims.length !== 0) return malformed;
-    return { ok: true, value: { dims: [], lbounds: [], tokens: [] } };
-  }
-  const dims = nodeDims(node);
-  if (dims === null || dims.length > ARRAY_MAXDIM) return malformed;
-  const tokens: (string | null)[] = [];
-  flattenNodes(node, tokens);
-  let lbounds: number[];
-  if (prefixDims.length === 0) {
-    lbounds = dims.map(() => 1);
-  } else {
-    if (prefixDims.length !== dims.length || prefixDims.some((d, i) => d !== dims[i]))
-      return malformed;
-    lbounds = prefixLb;
-  }
-  return { ok: true, value: { dims, lbounds, tokens } };
+  elements: V[];
 }
 
 // ARRAY_MAXDIM is PostgreSQL's MAXDIM — the most dimensions an array literal may have
 // (spec/design/array.md §7).
 const ARRAY_MAXDIM = 6;
 
-// ArrParser is a string cursor for parseArrayLiteral.
-class ArrParser {
-  private s: string;
-  private i = 0;
-  constructor(s: string) {
-    this.s = s;
-  }
-  peek(): string | undefined {
-    return this.s[this.i];
-  }
-  bump(): void {
-    this.i++;
-  }
-  atEnd(): boolean {
-    return this.i >= this.s.length;
-  }
-  skipWs(): void {
-    while (this.i < this.s.length && isArrWs(this.s[this.i]!)) this.i++;
-  }
-  // parseInt parses a signed decimal integer (a dimension bound): "malformed" on no digits, and
-  // "boundoutofint" when the value lies outside the i32 domain (PG ReadDimensionInt — a digit string
-  // of any length is the same out-of-range bound, not a malformed literal).
-  parseInt(): number | ArrayInErr {
-    let buf = "";
-    if (this.peek() === "-") {
-      buf += "-";
-      this.bump();
+// malformedArray is the 22P02 `malformed array literal: "{input}"` error with PostgreSQL's Detail
+// naming where the scan stopped (spec/design/error-fields.md §9.9.2); undefined leaves no Detail
+// (jed's seventh-dimension case).
+function malformedArray(input: string, detail: string | undefined): EngineError {
+  return engineError(
+    "invalid_text_representation",
+    `malformed array literal: "${input}"`,
+  ).withDetail(detail);
+}
+
+// ArrayToken is one token of the array contents (PostgreSQL's ReadArrayToken): a level start or
+// end, a delimiter, or an element (text, or null for the unquoted NULL).
+type ArrayToken =
+  | { kind: "levelStart" }
+  | { kind: "levelEnd" }
+  | { kind: "delim" }
+  | { kind: "elem"; text: string | null };
+
+// parseArrayLiteral is PostgreSQL 18's array_in, step for step (spec/design/array.md §7,
+// error-fields.md §9.9.2) — the inverse of arrayOut. It reads an optional dimension prefix
+// `[l1:u1][l2:u2]…=` (or `[u]`), then the (possibly nested) brace contents as tokens, converting each
+// element with convert AS IT IS READ (null = the unquoted NULL), so an element's own error precedes
+// a later structural one. A malformed literal throws 22P02 with PostgreSQL's Detail; a declared bound
+// with u<l is 2202E and the dimension-limit failures 54000. Empty braces at any depth with no element
+// are the empty array (ndim 0).
+export function parseArrayLiteral<V>(
+  input: string,
+  convert: (tok: string | null) => V,
+): ParsedArray<V> {
+  const s = input;
+  let p = 0;
+
+  // 1. Dimensions (ReadArrayDimensions).
+  const dims: number[] = [];
+  const lbounds: number[] = [];
+  for (;;) {
+    while (p < s.length && isArrWs(s[p]!)) p++;
+    if (s[p] !== "[") break;
+    p++;
+    if (dims.length >= ARRAY_MAXDIM) throw malformedArray(input, undefined);
+    const lowerRead = readDimensionInt(s, p);
+    if (lowerRead === null) {
+      throw malformedArray(input, '"[" must introduce explicitly-specified array dimensions.');
     }
-    while (this.i < this.s.length && this.s[this.i]! >= "0" && this.s[this.i]! <= "9") {
-      buf += this.s[this.i]!;
-      this.bump();
+    p = lowerRead.next;
+    let lb: number;
+    let ub: number;
+    if (s[p] === ":") {
+      lb = lowerRead.value;
+      p++;
+      const upperRead = readDimensionInt(s, p);
+      if (upperRead === null) throw malformedArray(input, "Missing array dimension value.");
+      p = upperRead.next;
+      ub = upperRead.value;
+    } else {
+      lb = 1;
+      ub = lowerRead.value;
     }
-    if (buf === "" || buf === "-") return "malformed";
-    const n = Number(buf);
-    if (!Number.isFinite(n) || n < -2147483648 || n > 2147483647) return "boundoutofint";
-    return n;
-  }
-  // parseNode parses one element: a nested `{…}` (a braced level) or a scalar token (a leaf).
-  // `depth` is the number of enclosing braces: a brace past ARRAY_MAXDIM is rejected as it is read —
-  // the same malformed result the post-parse dimension check gives — so the recursion never exceeds
-  // ARRAY_MAXDIM + 1 levels on a deeply nested literal (spec/design/json.md §6.4).
-  parseNode(depth: number): ArrNode | null {
-    this.skipWs();
-    if (this.peek() === "{") {
-      if (depth >= ARRAY_MAXDIM) return null;
-      this.bump(); // {
-      this.skipWs();
-      const children: ArrNode[] = [];
-      if (this.peek() === "}") {
-        this.bump(); // empty braces
-        return { children, isLeaf: false };
-      }
-      for (;;) {
-        const child = this.parseNode(depth + 1);
-        if (child === null) return null;
-        children.push(child);
-        this.skipWs();
-        const c = this.peek();
-        if (c === undefined) return null;
-        this.bump();
-        if (c === ",") continue;
-        if (c === "}") break;
-        return null;
-      }
-      return { children, isLeaf: false };
+    if (s[p] !== "]") throw malformedArray(input, 'Missing "]" after array dimensions.');
+    p++;
+    // PG's order: an inverted bound, an upper bound of exactly i32::MAX (disallowed so `lb + len`
+    // stays computable — checkArrayBounds), then a dimension length that overflows an i32.
+    if (ub < lb) {
+      throw engineError("array_subscript_error", "upper bound cannot be less than lower bound");
     }
-    const tok = this.parseScalar();
-    if (tok === undefined) return null;
-    return { leaf: tok, isLeaf: true };
+    if (ub === 2147483647) {
+      throw engineError("program_limit_exceeded", "array upper bound is too large: 2147483647");
+    }
+    if (ub - lb + 1 > 2147483647) {
+      throw engineError(
+        "program_limit_exceeded",
+        `array size exceeds the maximum allowed (${ARRAY_MAX_SIZE})`,
+      );
+    }
+    lbounds.push(lb);
+    dims.push(ub - lb + 1);
   }
-  // parseScalar parses one scalar token (quoted or unquoted); null is the unquoted NULL token,
-  // undefined signals a malformed token.
-  parseScalar(): string | null | undefined {
-    let buf = "";
-    if (this.peek() === '"') {
-      this.bump(); // opening quote
-      for (;;) {
-        const c = this.peek();
-        if (c === undefined) return undefined; // unterminated
-        this.bump();
-        if (c === '"') break;
-        if (c === "\\") {
-          const c2 = this.peek();
-          if (c2 === undefined) return undefined;
-          buf += c2;
-          this.bump();
-        } else {
-          buf += c;
+
+  // 2. The opening brace.
+  const dimensionsSpecified = dims.length > 0;
+  if (!dimensionsSpecified) {
+    if (s[p] !== "{") {
+      throw malformedArray(input, 'Array value must start with "{" or dimension information.');
+    }
+  } else {
+    if (s[p] !== "=") throw malformedArray(input, 'Missing "=" after array dimensions.');
+    p++;
+    while (p < s.length && isArrWs(s[p]!)) p++;
+    if (s[p] !== "{") throw malformedArray(input, 'Array contents must start with "{".');
+  }
+
+  // 3. The contents (ReadArrayStr). dimLen[d] is level d's length, -1 while unknown.
+  let ndim = dims.length;
+  const dimLen: number[] = [];
+  for (let d = 0; d < ARRAY_MAXDIM; d++) dimLen.push(d < dims.length ? dims[d]! : -1);
+  const nelems: number[] = new Array(ARRAY_MAXDIM).fill(0);
+  const elements: V[] = [];
+  let nestLevel = 0;
+  let frozen = dimensionsSpecified;
+  let expectDelim = false;
+  const dimensionError = (): EngineError =>
+    malformedArray(
+      input,
+      dimensionsSpecified
+        ? "Specified array dimensions do not match array contents."
+        : "Multidimensional arrays must have sub-arrays with matching dimensions.",
+    );
+  do {
+    const read = readArrayToken(s, p, input);
+    p = read.next;
+    const tok = read.tok;
+    switch (tok.kind) {
+      case "levelStart":
+        if (expectDelim) throw malformedArray(input, 'Unexpected "{" character.');
+        if (nestLevel >= ARRAY_MAXDIM) throw malformedArray(input, undefined);
+        nelems[nestLevel] = 0;
+        nestLevel++;
+        if (nestLevel > ndim) {
+          if (frozen) throw dimensionError();
+          ndim = nestLevel;
         }
-      }
-      return buf;
+        break;
+      case "levelEnd":
+        if (nelems[nestLevel - 1]! > 0 && !expectDelim) {
+          throw malformedArray(input, 'Unexpected "}" character.');
+        }
+        nestLevel--;
+        if (nestLevel > 0) nelems[nestLevel - 1]!++;
+        if (dimLen[nestLevel]! < 0) dimLen[nestLevel] = nelems[nestLevel]!;
+        else if (nelems[nestLevel] !== dimLen[nestLevel]) throw dimensionError();
+        expectDelim = true;
+        break;
+      case "delim":
+        if (!expectDelim) throw malformedArray(input, 'Unexpected "," character.');
+        expectDelim = false;
+        break;
+      case "elem":
+        if (expectDelim) throw malformedArray(input, "Unexpected array element.");
+        elements.push(convert(tok.text));
+        frozen = true;
+        if (nestLevel !== ndim) throw dimensionError();
+        nelems[nestLevel - 1]!++;
+        expectDelim = true;
+        break;
     }
-    // Unquoted: read until a top-level `,`/`}`/`{`, processing `\x`→`x`.
-    for (;;) {
-      const c = this.peek();
-      if (c === undefined) return undefined;
-      if (c === "," || c === "}" || c === "{") break;
-      if (c === "\\") {
-        this.bump();
-        const c2 = this.peek();
-        if (c2 === undefined) return undefined;
-        buf += c2;
-        this.bump();
-      } else {
-        buf += c;
-        this.bump();
-      }
+  } while (nestLevel > 0);
+
+  // 4. Trailing text.
+  while (p < s.length) {
+    if (!isArrWs(s[p]!)) throw malformedArray(input, "Junk after closing right brace.");
+    p++;
+  }
+
+  // 5. No elements: the empty array, however many empty braces nested.
+  if (elements.length === 0) return { dims: [], lbounds: [], elements: [] };
+  const outDims = dimLen.slice(0, ndim);
+  const outLbounds: number[] = [];
+  for (let d = 0; d < ndim; d++) outLbounds.push(d < lbounds.length ? lbounds[d]! : 1);
+  return { dims: outDims, lbounds: outLbounds, elements };
+}
+
+// readDimensionInt is PostgreSQL's ReadDimensionInt: an optional `+`/`-` then decimal digits at
+// offset p. null when there is no integer (the next character is not a digit or sign, or no digit
+// follows the sign); a value outside the i32 domain is 54000.
+function readDimensionInt(s: string, p: number): { value: number; next: number } | null {
+  let i = p;
+  let negative = false;
+  if (s[i] === "+" || s[i] === "-") {
+    negative = s[i] === "-";
+    i++;
+  }
+  const digitsStart = i;
+  while (i < s.length && s[i]! >= "0" && s[i]! <= "9") i++;
+  if (i === digitsStart) return null;
+  const n = Number(s.slice(digitsStart, i));
+  const value = negative ? -n : n;
+  if (!Number.isFinite(value) || value < -2147483648 || value > 2147483647) {
+    throw engineError("program_limit_exceeded", "array bound is out of integer range");
+  }
+  return { value: value === 0 ? 0 : value, next: i };
+}
+
+// readArrayToken is PostgreSQL's ReadArrayToken: skip whitespace, then read one token at offset p.
+// A quoted element runs to its closing `"` (`\` copies the next character) and must be followed,
+// past whitespace, by `,`, `{` or `}`; an unquoted element runs to the next `,` or `}`, drops its
+// trailing unescaped whitespace, and is the NULL element when it is `NULL` (any case) with no
+// backslash. The end of input anywhere is "Unexpected end of input.".
+function readArrayToken(
+  s: string,
+  start: number,
+  input: string,
+): { tok: ArrayToken; next: number } {
+  let p = start;
+  for (;;) {
+    if (p >= s.length) throw malformedArray(input, "Unexpected end of input.");
+    const c = s[p]!;
+    if (c === "{") return { tok: { kind: "levelStart" }, next: p + 1 };
+    if (c === "}") return { tok: { kind: "levelEnd" }, next: p + 1 };
+    if (c === ",") return { tok: { kind: "delim" }, next: p + 1 };
+    if (c === '"') {
+      p++;
+      return readQuotedElement(s, p, input);
     }
-    const trimmed = buf.replace(/^[\t\n\v\f\r ]+/, "").replace(/[\t\n\v\f\r ]+$/, "");
-    if (trimmed.length === 0) return undefined; // a bare empty unquoted element is malformed (PG)
-    return trimmed.toUpperCase() === "NULL" ? null : trimmed;
+    if (isArrWs(c)) {
+      p++;
+      continue;
+    }
+    break;
+  }
+
+  // An unquoted element. keep is how much of buf is known not to be trailing whitespace.
+  let buf = "";
+  let keep = 0;
+  let hasEscapes = false;
+  for (;;) {
+    if (p >= s.length) throw malformedArray(input, "Unexpected end of input.");
+    const c = s[p]!;
+    if (c === "{") throw malformedArray(input, 'Unexpected "{" character.');
+    if (c === '"') throw malformedArray(input, "Incorrectly quoted array element.");
+    if (c === "\\") {
+      p++;
+      if (p >= s.length) throw malformedArray(input, "Unexpected end of input.");
+      buf += s[p]!;
+      p++;
+      keep = buf.length;
+      hasEscapes = true;
+      continue;
+    }
+    if (c === "," || c === "}") {
+      const text = buf.slice(0, keep);
+      if (!hasEscapes && text.toUpperCase() === "NULL") {
+        return { tok: { kind: "elem", text: null }, next: p };
+      }
+      return { tok: { kind: "elem", text }, next: p };
+    }
+    buf += c;
+    if (!isArrWs(c)) keep = buf.length;
+    p++;
+  }
+}
+
+// readQuotedElement reads a quoted array element's body starting just past its opening quote.
+function readQuotedElement(
+  s: string,
+  start: number,
+  input: string,
+): { tok: ArrayToken; next: number } {
+  let p = start;
+  let buf = "";
+  for (;;) {
+    if (p >= s.length) throw malformedArray(input, "Unexpected end of input.");
+    const c = s[p]!;
+    if (c === "\\") {
+      p++;
+      if (p >= s.length) throw malformedArray(input, "Unexpected end of input.");
+      buf += s[p]!;
+      p++;
+      continue;
+    }
+    if (c === '"') {
+      p++;
+      while (p < s.length) {
+        const d = s[p]!;
+        if (d === "," || d === "}" || d === "{")
+          return { tok: { kind: "elem", text: buf }, next: p };
+        if (!isArrWs(d)) throw malformedArray(input, "Incorrectly quoted array element.");
+        p++;
+      }
+      throw malformedArray(input, "Unexpected end of input.");
+    }
+    buf += c;
+    p++;
   }
 }
 
 function isArrWs(c: string): boolean {
   return c === " " || c === "\t" || c === "\n" || c === "\v" || c === "\f" || c === "\r";
-}
-
-// nodeDims returns the dimensions of a parsed brace node (recursing), or null if non-rectangular
-// (all sub-arrays at a level must share the same shape and kind — a leaf-vs-array mix is malformed).
-function nodeDims(node: ArrNode): number[] | null {
-  if (node.isLeaf) return [];
-  if (node.children.length === 0) return null; // a nested empty brace is not a valid sub-array
-  const child0 = nodeDims(node.children[0]!);
-  if (child0 === null) return null;
-  for (const c of node.children.slice(1)) {
-    const cd = nodeDims(c);
-    if (cd === null || cd.length !== child0.length || cd.some((d, i) => d !== child0[i]))
-      return null;
-  }
-  return [node.children.length, ...child0];
-}
-
-// flattenNodes collects the leaf tokens of a parsed brace node in row-major order (left-to-right DFS).
-function flattenNodes(node: ArrNode, out: (string | null)[]): void {
-  if (node.isLeaf) {
-    out.push(node.leaf);
-    return;
-  }
-  for (const c of node.children) flattenNodes(c, out);
 }
 
 // parseRecordTokens is the PostgreSQL record_in tokenizer (spec/design/composite.md §8) — the exact

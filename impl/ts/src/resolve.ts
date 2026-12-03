@@ -59,6 +59,7 @@ import type {
   OrderKey,
   QueryExpr,
   SelectItems,
+  SrcLoc,
 } from "./ast.ts";
 import type {
   AggCtx,
@@ -97,6 +98,8 @@ import {
   scalarForParamHint,
   unifyCaseTypes,
   adaptLiteralsToEnum,
+  castLocationDecided,
+  castNoopVerdicts,
 } from "./eval_ops.ts";
 import { starHiddenCount } from "./search_cycle.ts";
 import { castTrapClass } from "./trap_class.ts";
@@ -197,6 +200,22 @@ export type Projections = {
   typmods: Typmod[];
 };
 
+// starColumnDeriv is the derivation of a column a `*` or `t.*` expanded, located at the `*` or the
+// qualifier (PostgreSQL's expanded Var carries that location — spec/design/error-fields.md §10.2).
+function starColumnDeriv(c: Column, loc: SrcLoc | undefined): Deriv {
+  const d = catColumnDeriv(c);
+  return d.kind === "implicit" ? { kind: "implicit", name: d.name, loc } : d;
+}
+
+// locateDerivs locates the implicit derivations derivs[from…] — columns a `*` or `t.*` expanded —
+// at loc (see starColumnDeriv).
+function locateDerivs(derivs: Deriv[], from: number, loc: SrcLoc | undefined): void {
+  for (let i = from; i < derivs.length; i++) {
+    const d = derivs[i]!;
+    if (d.kind === "implicit") derivs[i] = { kind: "implicit", name: d.name, loc };
+  }
+}
+
 export function resolveProjections(
   scope: Scope,
   items: SelectItems,
@@ -226,7 +245,7 @@ export function resolveProjections(
         nodes.push(collectColumn(scope, ag, idx, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
-        derivs.push(catColumnDeriv(c));
+        derivs.push(starColumnDeriv(c, items.loc));
         typmods.push(typmodOfColumn(c));
         scope.traceFlat(idx);
       }
@@ -250,7 +269,9 @@ export function resolveProjections(
       if (r.qualifierOnly) continue;
       // A write through a view returns the view's columns (views.md §15.2).
       if (r.layer !== undefined) {
+        const from = derivs.length;
         expandLayerColumns(scope, ri, ag, { nodes, names, types, derivs, typmods });
+        locateDerivs(derivs, from, items.loc);
         continue;
       }
       const shown = r.table.columns.length - starHiddenCount(r, scope.ctes);
@@ -261,7 +282,7 @@ export function resolveProjections(
         nodes.push(collectColumn(scope, ag, idx, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
-        derivs.push(catColumnDeriv(c));
+        derivs.push(starColumnDeriv(c, items.loc));
         typmods.push(typmodOfColumn(c));
       });
     }
@@ -279,10 +300,13 @@ export function resolveProjections(
     // exactly as a qualified column ref.
     if (it.expr.kind === "qualifiedStar") {
       const want = it.expr.qualifier;
+      const starLoc = it.expr.loc;
       // `v.*` (or `old.*` / `new.*`) over a write through a view (views.md §15.2).
       const layered = scope.rels.findIndex((r) => r.label === want && r.layer !== undefined);
       if (layered >= 0) {
+        const from = derivs.length;
         expandLayerColumns(scope, layered, ag, { nodes, names, types, derivs, typmods });
+        locateDerivs(derivs, from, starLoc);
         continue;
       }
       let table: Table | undefined;
@@ -317,7 +341,7 @@ export function resolveProjections(
         nodes.push(collectColumn(scope, ag, slots[i]!, c.name).node);
         names.push(c.name);
         types.push(resolvedTypeOfCol(c.type, scope.catalog));
-        derivs.push(catColumnDeriv(c));
+        derivs.push(starColumnDeriv(c, starLoc));
         typmods.push(typmodOfColumn(c));
         scope.traceFlat(slots[i]!);
       });
@@ -763,11 +787,87 @@ export function resolve(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   cancellationCheckpoint();
+  // A CAST(x AS t) of a non-literal is located by whether it is a no-op, decided from x's resolved
+  // type (spec/design/error-fields.md §10.2): x's own resolution below records its type.
+  const decide = e.kind === "cast" && castLocationDecided(e);
+  if (decide) {
+    castOperandWatch.add(e.inner);
+    castOperandTypes.delete(e.inner);
+  }
+  let r: { node: RExpr; type: ResolvedType };
   try {
-    return resolveNode(scope, e, ctx, ag, params);
+    r = resolveNode(scope, e, ctx, ag, params);
   } catch (err) {
     if (err instanceof EngineError) throw locateNodeError(err, e);
     throw err;
+  }
+  if (castOperandWatch.has(e)) castOperandTypes.set(e, r.type);
+  if (decide) {
+    const verdict = castVerdict(scope, e, r.type);
+    if (verdict === undefined) castNoopVerdicts.delete(e);
+    else castNoopVerdicts.set(e, verdict);
+  }
+  return r;
+}
+
+// castOperandWatch holds the operands of the CAST(x AS t) nodes whose location resolve decides;
+// castOperandTypes records each one's resolved type once it has resolved.
+const castOperandWatch = new WeakSet<Expr>();
+const castOperandTypes = new WeakMap<Expr, ResolvedType>();
+
+// castVerdict decides whether the CAST(x AS t) e, resolved to castTy, is a no-op — PostgreSQL's
+// coerce_to_target_type returning x itself (spec/design/error-fields.md §10.2): x's type is exactly
+// the target's and its typmod equals the target's. A numeric literal has PostgreSQL's literal type,
+// a bind parameter is never a no-op, and a domain is its own type: a cast to domain d is a no-op only
+// for an operand of d, and an operand of a domain is never a no-op to another type. undefined when
+// x's type was not recorded.
+function castVerdict(scope: Scope, e: Of<"cast">, castTy: ResolvedType): boolean | undefined {
+  const inner = e.inner;
+  if (isDomainCastTarget(scope.catalog.typeCatalogSnap(), e.typeName)) {
+    return operandDomain(scope, inner) === e.typeName;
+  }
+  let inTy: ResolvedType;
+  if (inner.kind === "param") {
+    return false;
+  } else if (inner.kind === "literal" && inner.literal.kind === "int") {
+    const v = inner.literal.int;
+    if (v >= -2147483648n && v <= 2147483647n) inTy = resolvedTypeOf("i32");
+    else if (v >= -9223372036854775808n && v <= 9223372036854775807n) inTy = resolvedTypeOf("i64");
+    else inTy = { kind: "decimal" };
+  } else if (inner.kind === "literal" && inner.literal.kind === "decimal") {
+    inTy = { kind: "decimal" };
+  } else {
+    const seen = castOperandTypes.get(inner);
+    if (seen === undefined) return undefined;
+    inTy = seen;
+  }
+  if (operandDomain(scope, inner) !== "") return false;
+  return (
+    resolvedTypeEqual(inTy, castTy) &&
+    typmodEqual(deriveTypmod(scope, inner), deriveTypmod(scope, e))
+  );
+}
+
+// operandDomain is the domain e is typed by syntactically — a column declared with a domain, or a
+// cast to one — or "" (spec/design/error-fields.md §10.2).
+function operandDomain(scope: Scope, e: Expr): string {
+  const ofColumn = (res: () => Resolved): string => {
+    try {
+      const d = scope.columnOf(res()).domain;
+      return d === undefined || d === null ? "" : domainUseText(d);
+    } catch {
+      return "";
+    }
+  };
+  switch (e.kind) {
+    case "column":
+      return ofColumn(() => scope.resolveBare(e.name));
+    case "qualifiedColumn":
+      return ofColumn(() => scope.resolveQualified(e.qualifier, e.name));
+    case "cast":
+      return isDomainCastTarget(scope.catalog.typeCatalogSnap(), e.typeName) ? e.typeName : "";
+    default:
+      return "";
   }
 }
 
@@ -3209,11 +3309,14 @@ export function resolveCollationName(catalog: Engine, name: string): Collation |
 // "conflicted" = a collatable column whose inputs settled to NO collation (PostgreSQL's InvalidOid —
 // a UNION ALL / VALUES column over conflicting implicit collations, or a derived column over an
 // indeterminate body output): it yields to any neighbour, but consuming it alone is 42P22.
+// Each derivation carries a location (spec/design/error-fields.md §10.2): an implicit or explicit one
+// the reference or COLLATE keyword it came from, an indeterminate one the input that brought the
+// second implicit collation (undefined when it reached here through a derived relation).
 export type Deriv =
   | { kind: "none" }
-  | { kind: "implicit"; name: string }
-  | { kind: "explicit"; name: string }
-  | { kind: "indeterminate" }
+  | { kind: "implicit"; name: string; loc?: SrcLoc }
+  | { kind: "explicit"; name: string; loc?: SrcLoc }
+  | { kind: "indeterminate"; loc?: SrcLoc }
   | { kind: "conflicted" };
 
 // deriveCollation derives the collation + derivation level of a (text) expression subtree. A
@@ -3225,10 +3328,10 @@ export type Deriv =
 // and every other shape derive none (no collation — takes a neighbour's). A persisted index
 // expression's scope (storageCollation) keeps the earlier rule (column, COLLATE, ||).
 export function deriveCollation(scope: Scope, e: Expr): Deriv {
-  if (e.kind === "collate") return { kind: "explicit", name: e.collation };
-  if (e.kind === "column") return columnDeriv(scope, () => scope.resolveBare(e.name));
+  if (e.kind === "collate") return { kind: "explicit", name: e.collation, loc: e.loc };
+  if (e.kind === "column") return columnDeriv(scope, () => scope.resolveBare(e.name), e.loc);
   if (e.kind === "qualifiedColumn") {
-    return columnDeriv(scope, () => scope.resolveQualified(e.qualifier, e.name));
+    return columnDeriv(scope, () => scope.resolveQualified(e.qualifier, e.name), e.loc);
   }
   if (e.kind === "binary" && e.op === "concat") {
     return combineDeriv(deriveCollation(scope, e.lhs), deriveCollation(scope, e.rhs));
@@ -3293,7 +3396,8 @@ export function deriveCollation(scope: Scope, e: Expr): Deriv {
     }
     return { kind: "none" };
   }
-  // A scalar subquery: its output column's collation, recorded when resolve planned it.
+  // A scalar subquery: its output column's collation, recorded when resolve planned it, located at
+  // that column's expression (spec/design/error-fields.md §10.2).
   if (e.kind === "scalarSubquery") {
     return scope.subqueryDerivs.get(e.query)?.deriv ?? { kind: "none" };
   }
@@ -3467,9 +3571,9 @@ export function orderKeyDeriv(scope: Scope, key: OrderKey): Deriv {
   if (key.expr !== null && key.expr !== undefined) return deriveCollation(scope, key.expr);
   const q = key.qualifier;
   if (q !== null && q !== undefined && q !== "") {
-    return columnDeriv(scope, () => scope.resolveQualified(q, key.column));
+    return columnDeriv(scope, () => scope.resolveQualified(q, key.column), key.loc);
   }
-  return columnDeriv(scope, () => scope.resolveBare(key.column));
+  return columnDeriv(scope, () => scope.resolveBare(key.column), key.loc);
 }
 
 // aggResultCollatableNames is the (ASCII-lowercased) set of aggregate / window-only function names
@@ -3506,7 +3610,7 @@ function subqueryOutputDeriv(body: Deriv): Deriv {
   switch (body.kind) {
     case "implicit":
     case "explicit":
-      return { kind: "implicit", name: body.name };
+      return { kind: "implicit", name: body.name, loc: body.loc };
     case "none":
       return { kind: "none" };
     default:
@@ -3547,10 +3651,9 @@ export function sortTargetCollation(catalog: Engine, d: Deriv): Collation | null
 // sortTargetCollation).
 export function rejectIndeterminateTarget(d: Deriv): void {
   if (d.kind === "indeterminate") {
-    throw engineError(
-      "collation_mismatch",
-      "collation mismatch between implicit collations",
-    ).hinted(COLLATION_IMPLICIT_MISMATCH);
+    throw engineError("collation_mismatch", "collation mismatch between implicit collations")
+      .hinted(COLLATION_IMPLICIT_MISMATCH)
+      .withPosition(d.loc);
   }
 }
 
@@ -3593,7 +3696,7 @@ function functionResultCollatable(name: string): boolean {
 export function commonCollation(inputs: Deriv[], noneOk: boolean): Deriv {
   let d: Deriv = { kind: "none" };
   for (const x of inputs) d = combineDeriv(d, x);
-  if (d.kind === "explicit") return { kind: "implicit", name: d.name };
+  if (d.kind === "explicit") return { kind: "implicit", name: d.name, loc: d.loc };
   if (d.kind === "indeterminate") {
     if (noneOk) return { kind: "conflicted" };
     const names: string[] = [];
@@ -3604,22 +3707,25 @@ export function commonCollation(inputs: Deriv[], noneOk: boolean): Deriv {
       names.length >= 2 && names[0] !== names[1]
         ? `collation mismatch between implicit collations "${names[0]}" and "${names[1]}"`
         : "collation mismatch between implicit collations";
-    throw engineError("collation_mismatch", msg).hinted(COLLATION_IMPLICIT_MISMATCH);
+    throw engineError("collation_mismatch", msg)
+      .hinted(COLLATION_IMPLICIT_MISMATCH)
+      .withPosition(d.loc);
   }
   return d;
 }
 
-// columnDeriv is the implicit derivation of a resolved column reference: a text column carries its
-// frozen collation (C → "C", a distinct implicit collation); a non-text or unresolvable reference
-// is "none".
-export function columnDeriv(scope: Scope, resolve: () => Resolved): Deriv {
+// columnDeriv is the implicit derivation of a resolved column reference written at loc: a text
+// column carries its frozen collation (C → "C", a distinct implicit collation); a non-text or
+// unresolvable reference is "none".
+export function columnDeriv(scope: Scope, resolve: () => Resolved, loc?: SrcLoc): Deriv {
   let col: Column;
   try {
     col = scope.columnOf(resolve());
   } catch {
     return { kind: "none" };
   }
-  return catColumnDeriv(col);
+  const d = catColumnDeriv(col);
+  return d.kind === "implicit" ? { kind: "implicit", name: d.name, loc } : d;
 }
 
 // catColumnDeriv is a column's derivation: implicit for a text / text[] column (its frozen
@@ -3642,6 +3748,10 @@ export function columnCollation(scope: Scope, r: Resolved): Collation | null {
 // combineDeriv combines two operands' derivations (spec/design/collation.md §1/§7, PG's rules).
 // Explicit dominates; two DIFFERENT explicit collations conflict eagerly (42P21); two different
 // implicit collations yield "indeterminate" (deferred to 42P22 on use); explicit resolves it.
+// a is the state so far and b the next input, PostgreSQL's merge_collation_state: a stronger input
+// brings its own location, an equal one keeps the state's, and two different implicit collations
+// record b's location — the input that brought the second (spec/design/error-fields.md §10.2). The
+// explicit conflict is located at b's COLLATE.
 export function combineDeriv(a: Deriv, b: Deriv): Deriv {
   // A conflicted (no-collation) input yields to anything — PostgreSQL's InvalidOid strength.
   if (a.kind === "conflicted") return b;
@@ -3651,17 +3761,18 @@ export function combineDeriv(a: Deriv, b: Deriv): Deriv {
       throw engineError(
         "collation_mismatch",
         `collation mismatch between explicit collations "${a.name}" and "${b.name}"`,
-      ).noHint();
+      )
+        .noHint()
+        .withPosition(b.loc);
     }
     return a;
   }
   if (a.kind === "explicit") return a;
   if (b.kind === "explicit") return b;
-  if (a.kind === "indeterminate" || b.kind === "indeterminate") {
-    return { kind: "indeterminate" };
-  }
+  if (a.kind === "indeterminate") return a;
+  if (b.kind === "indeterminate") return b;
   if (a.kind === "implicit" && b.kind === "implicit") {
-    return a.name === b.name ? a : { kind: "indeterminate" };
+    return a.name === b.name ? a : { kind: "indeterminate", loc: b.loc };
   }
   if (a.kind === "implicit") return a;
   return b;

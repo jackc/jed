@@ -1181,6 +1181,22 @@ export function exprEqual(a: Expr, b: Expr): boolean {
   return astDeepEqual(a, b);
 }
 
+// castNoopVerdicts holds the resolver's verdict on whether a CAST(x AS t) node is a no-op, which
+// decides its location (spec/design/error-fields.md §10.2): true when it is, false when it converts.
+// Keyed by the AST node; a node never resolved has none.
+export const castNoopVerdicts = new WeakMap<Expr, boolean>();
+
+// castLocationDecided reports whether the cast e is a CAST(x AS t) whose location depends on whether
+// it is a no-op: not a `::` cast (located at its operand) and not of a string or NULL literal
+// (coerced in place, located at the literal).
+export function castLocationDecided(e: Extract<Expr, { kind: "cast" }>): boolean {
+  const inner = e.inner;
+  return (
+    e.loc !== undefined &&
+    !(inner.kind === "literal" && (inner.literal.kind === "text" || inner.literal.kind === "null"))
+  );
+}
+
 // exprLocation is an expression's location for an error that names the whole expression —
 // PostgreSQL's exprLocation, the leftmost character the expression was written at, its folded
 // grouping parentheses excluded (spec/design/error-fields.md §10.2). undefined when jed did not record
@@ -1210,17 +1226,13 @@ export function exprLocation(e: Expr): number | undefined {
       return e.loc;
     case "cast": {
       // A `::` cast is located at its operand (the leftmost token). CAST(x AS t) is located at a
-      // string or NULL literal operand (PostgreSQL coerces it in place); any other operand's location
-      // depends on whether the coercion is a no-op, so it is unknown.
-      const inner = e.inner;
-      if (
-        e.loc === undefined ||
-        (inner.kind === "literal" &&
-          (inner.literal.kind === "text" || inner.literal.kind === "null"))
-      ) {
-        return exprLocation(inner);
-      }
-      return undefined;
+      // string or NULL literal operand (PostgreSQL coerces it in place); any other CAST(x AS t) at x
+      // when the resolver found it a no-op and at CAST otherwise — unlocated if it was never
+      // resolved (spec/design/error-fields.md §10.2).
+      if (!castLocationDecided(e)) return exprLocation(e.inner);
+      const noop = castNoopVerdicts.get(e);
+      if (noop === undefined) return undefined;
+      return noop ? exprLocation(e.inner) : e.loc;
     }
     case "collate":
       return exprLocation(e.inner);

@@ -76,6 +76,18 @@ function overflow(): EngineError {
   ).withDataType("decimal");
 }
 
+// numericFieldOverflow is 22003 for a value whose rounded value does not fit numeric(precision,
+// scale): PostgreSQL's apply_typmod message and Detail (spec/design/error-fields.md §9.10). The bound
+// is 10^(p−s), written `1` when p − s is 0. DataTypeName is left to the caller (a typmod coercion
+// sets decimal; to_number's template typmod keeps it unset).
+export function numericFieldOverflow(precision: number, scale: number): EngineError {
+  const digits = precision - scale;
+  const bound = digits === 0 ? "1" : `10^${digits}`;
+  return engineError("numeric_value_out_of_range", "numeric field overflow").withDetail(
+    `A field with precision ${precision}, scale ${scale} must round to an absolute value less than ${bound}.`,
+  );
+}
+
 function divByZero(): EngineError {
   return engineError("division_by_zero", "division by zero");
 }
@@ -511,7 +523,9 @@ export class Decimal {
     const rounded = scale >= 0 ? this.roundToScale(scale) : this.roundPlaces(scale);
     const zeros = scale >= 0 ? 0 : -scale;
     // |value × 10^scale| < 10^precision; zero always fits.
-    if (!rounded.isZero() && rounded.precision() > precision + zeros) throw overflow();
+    if (!rounded.isZero() && rounded.precision() > precision + zeros) {
+      throw numericFieldOverflow(precision, scale).withDataType("decimal");
+    }
     return rounded;
   }
 

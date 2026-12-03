@@ -254,13 +254,6 @@ export function checkTextDepth(text: string): void {
   }
 }
 
-function malformed(detail: string): Error {
-  return engineError(
-    "invalid_text_representation",
-    "invalid input syntax for type json: " + detail,
-  );
-}
-
 // escapeSyntaxError is PostgreSQL's 22P02 `invalid input syntax for type {typeName}` carrying one of
 // its json_errdetail / jsonpath-scanner sentences as the Detail (error-fields.md §9.2) — the
 // `\u`-escape family, whose text jed matches byte-for-byte.
@@ -358,9 +351,75 @@ function utf8Len(lead: number): number {
 // Each decode is one string code point, so U+FEFF is content, never a stream BOM.
 const ASCII_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+// JsonTokType is one of PostgreSQL's JSON token types (src/common/jsonapi.c JsonTokenType).
+type JsonTokType =
+  | "objStart"
+  | "objEnd"
+  | "arrStart"
+  | "arrEnd"
+  | "comma"
+  | "colon"
+  | "string"
+  | "number"
+  | "true"
+  | "false"
+  | "null"
+  | "end";
+
+// JsonParseContext names where the parser stood when it met an unexpected token (PostgreSQL's
+// JsonParseContext); it picks the `Expected …` Detail (error-fields.md §9.9.3).
+type JsonParseContext =
+  | "end"
+  | "value"
+  | "string"
+  | "objectStart"
+  | "objectLabel"
+  | "objectNext"
+  | "arrayNext";
+
+const EXPECTED_DETAIL: Record<JsonParseContext, string> = {
+  end: "Expected end of input, but found",
+  value: "Expected JSON value, but found",
+  string: "Expected string, but found",
+  objectStart: 'Expected string or "}", but found',
+  objectLabel: 'Expected ":", but found',
+  objectNext: 'Expected "," or "}", but found',
+  arrayNext: 'Expected "," or "]", but found',
+};
+
+const TOKEN_DECODER = new TextDecoder();
+
+// jsonSyntaxError is PostgreSQL's 22P02 `invalid input syntax for type json` with a json_errdetail
+// sentence (error-fields.md §9.9.3).
+function jsonSyntaxError(detail: string): EngineError {
+  return escapeSyntaxError("json", detail);
+}
+
+// isJsonAlnum is PostgreSQL's JSON_ALPHANUMERIC_CHAR: a letter, digit, `_`, or a non-ASCII byte.
+function isJsonAlnum(c: number): boolean {
+  return (
+    (c >= 0x61 && c <= 0x7a) ||
+    (c >= 0x41 && c <= 0x5a) ||
+    (c >= 0x30 && c <= 0x39) ||
+    c === 0x5f ||
+    c >= 0x80
+  );
+}
+
+// JsonParser is PostgreSQL's recursive-descent JSON parser over its lexer (src/common/jsonapi.c
+// pg_parse_json / json_lex), so the first error it meets — and its json_errdetail sentence — is
+// PostgreSQL's (error-fields.md §9.9.3). The current token is lexed when the previous one is
+// consumed. It iterates over UTF-8 bytes.
 class JsonParser {
   private buf: Uint8Array;
+  // pos is the lexer's cursor: the end of the current token.
   private pos = 0;
+  // The current token: its type and its byte span [tokStart, tokEnd).
+  private tokType: JsonTokType = "end";
+  private tokStart = 0;
+  private tokEnd = 0;
+  // tokString is the current string token's de-escaped content (empty without needEscapes).
+  private tokString = "";
   // canonicalize: when true (jsonb), objects dedup last-wins and sort keys; when false (json
   // validation / on-demand parse), members are kept in input order with duplicates.
   private canonicalize: boolean;
@@ -380,35 +439,55 @@ class JsonParser {
 
   // checkStringEscapes de-escapes every string token of well-formed JSON (checkJsonEscapes).
   checkStringEscapes(): void {
-    while (this.pos < this.buf.length) {
-      if (this.buf[this.pos] === 0x22 /* " */) this.parseString();
-      else this.pos++;
+    let p = 0;
+    while (p < this.buf.length) {
+      if (this.buf[p] === 0x22 /* " */) p = this.lexString(p).end;
+      else p++;
     }
   }
 
-  // parseDocument: a full JSON document — one value, surrounded by optional whitespace, nothing
-  // trailing.
+  // decodeStringToken decodes a buffer holding exactly one string token (verbatim navigation).
+  decodeStringToken(): string {
+    return this.lexString(0).value;
+  }
+
+  // parseDocument: a full JSON document — the first token, one value, then the end of input
+  // (PostgreSQL's pg_parse_json).
   parseDocument(): JsonNode {
-    this.skipWs();
+    this.lex();
     const node = this.parseValue();
-    this.skipWs();
-    if (this.pos !== this.buf.length) {
-      throw malformed("trailing characters after JSON value");
-    }
+    if (this.tokType !== "end") throw this.parseError("end");
     return node;
   }
 
-  private skipWs(): void {
-    while (this.pos < this.buf.length) {
-      const c = this.buf[this.pos]!;
-      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) this.pos++;
-      else break;
-    }
+  // tokenText is the current token's text as written.
+  private tokenText(): string {
+    return TOKEN_DECODER.decode(this.buf.subarray(this.tokStart, this.tokEnd));
   }
 
-  // peek returns the current byte, or -1 at end of input.
-  private peek(): number {
-    return this.pos < this.buf.length ? this.buf[this.pos]! : -1;
+  // parseError is PostgreSQL's report_parse_error + json_errdetail: at the end of input "The input
+  // string ended unexpectedly.", else the context's `Expected …` sentence naming the current token.
+  private parseError(ctx: JsonParseContext): EngineError {
+    if (this.tokType === "end") return jsonSyntaxError("The input string ended unexpectedly.");
+    return jsonSyntaxError(`${EXPECTED_DETAIL[ctx]} "${this.tokenText()}".`);
+  }
+
+  // invalidToken is JSON_INVALID_TOKEN over the byte span [start, end).
+  private invalidToken(start: number, end: number): EngineError {
+    const text = TOKEN_DECODER.decode(this.buf.subarray(start, end));
+    return jsonSyntaxError(`Token "${text}" is invalid.`);
+  }
+
+  // at reports whether the current token is of type `type` (a method, so a loop re-reads the field
+  // after lex() moves it).
+  private at(type: JsonTokType): boolean {
+    return this.tokType === type;
+  }
+
+  // expect consumes the current token when it is of type `type`, else reports ctx.
+  private expect(ctx: JsonParseContext, type: JsonTokType): void {
+    if (this.tokType !== type) throw this.parseError(ctx);
+    this.lex();
   }
 
   // descend enters one container level, enforcing MAX_JSON_DEPTH (json.md §6.4).
@@ -417,145 +496,183 @@ class JsonParser {
     if (this.depth > MAX_JSON_DEPTH) throw tooDeep();
   }
 
+  // lex reads the next token (PostgreSQL's json_lex). A lexing error is raised here, where the
+  // token is reached.
+  private lex(): void {
+    let p = this.pos;
+    while (p < this.buf.length) {
+      const c = this.buf[p]!;
+      if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) p++;
+      else break;
+    }
+    this.tokStart = p;
+    if (p >= this.buf.length) {
+      this.tokType = "end";
+      this.tokEnd = p;
+      this.pos = p;
+      return;
+    }
+    const c = this.buf[p]!;
+    let punct: JsonTokType | null = null;
+    if (c === 0x7b) punct = "objStart";
+    else if (c === 0x7d) punct = "objEnd";
+    else if (c === 0x5b) punct = "arrStart";
+    else if (c === 0x5d) punct = "arrEnd";
+    else if (c === 0x2c) punct = "comma";
+    else if (c === 0x3a) punct = "colon";
+    if (punct !== null) {
+      this.tokType = punct;
+      this.tokEnd = p + 1;
+      this.pos = p + 1;
+      return;
+    }
+    if (c === 0x22 /* " */) {
+      const r = this.lexString(p);
+      this.tokType = "string";
+      this.tokString = r.value;
+      this.tokEnd = r.end;
+      this.pos = r.end;
+      return;
+    }
+    if (c === 0x2d /* - */ || (c >= 0x30 && c <= 0x39)) {
+      const end = this.lexNumber(p, c === 0x2d ? p + 1 : p);
+      this.tokType = "number";
+      this.tokEnd = end;
+      this.pos = end;
+      return;
+    }
+    // A word: the run of alphanumeric bytes. Only true, false, and null are tokens; an empty run is
+    // the one unexpected character.
+    let q = p;
+    while (q < this.buf.length && isJsonAlnum(this.buf[q]!)) q++;
+    if (q === p) throw this.invalidToken(p, p + 1);
+    const word = TOKEN_DECODER.decode(this.buf.subarray(p, q));
+    if (word === "true") this.tokType = "true";
+    else if (word === "false") this.tokType = "false";
+    else if (word === "null") this.tokType = "null";
+    else throw this.invalidToken(p, q);
+    this.tokEnd = q;
+    this.pos = q;
+  }
+
+  // parseValue parses one value by its first token: an object, an array, or a scalar.
   private parseValue(): JsonNode {
-    const c = this.peek();
-    if (c === -1) throw malformed("unexpected end of input");
-    if (c === 0x7b /* { */) {
-      this.descend();
-      const node = this.parseObject();
-      this.depth--;
-      return node;
-    }
-    if (c === 0x5b /* [ */) {
-      this.descend();
-      const node = this.parseArray();
-      this.depth--;
-      return node;
-    }
-    if (c === 0x22 /* " */) return { kind: "string", value: this.parseString() };
-    if (c === 0x74 /* t */) {
-      this.expectKeyword("true");
-      return { kind: "bool", value: true };
-    }
-    if (c === 0x66 /* f */) {
-      this.expectKeyword("false");
-      return { kind: "bool", value: false };
-    }
-    if (c === 0x6e /* n */) {
-      this.expectKeyword("null");
-      return { kind: "null" };
-    }
-    if (c === 0x2d /* - */ || (c >= 0x30 && c <= 0x39)) return this.parseNumber();
-    throw malformed("unexpected character '" + String.fromCharCode(c) + "'");
+    if (this.tokType === "objStart") return this.parseObject();
+    if (this.tokType === "arrStart") return this.parseArray();
+    return this.parseScalar();
   }
 
-  private expectKeyword(kw: string): void {
-    const end = this.pos + kw.length;
-    if (end <= this.buf.length) {
-      let ok = true;
-      for (let i = 0; i < kw.length; i++) {
-        if (this.buf[this.pos + i] !== kw.charCodeAt(i)) {
-          ok = false;
-          break;
-        }
+  // parseScalar consumes a string, number, or keyword token (PostgreSQL's parse_scalar). A number's
+  // value is built after the next token is lexed, as PostgreSQL's semantic action runs then.
+  private parseScalar(): JsonNode {
+    switch (this.tokType) {
+      case "string": {
+        const value = this.tokString;
+        this.lex();
+        return { kind: "string", value };
       }
-      if (ok) {
-        this.pos = end;
-        return;
+      case "number": {
+        const start = this.tokStart;
+        const end = this.tokEnd;
+        this.lex();
+        return this.numberNode(start, end);
       }
+      case "true":
+        this.lex();
+        return { kind: "bool", value: true };
+      case "false":
+        this.lex();
+        return { kind: "bool", value: false };
+      case "null":
+        this.lex();
+        return { kind: "null" };
+      default:
+        throw this.parseError("value");
     }
-    throw malformed("expected '" + kw + "'");
   }
 
+  // parseObject: past `{`, a `}` ends it; a string starts a member, and members repeat while a `,`
+  // follows; then the token must be `}` (PostgreSQL's parse_object).
   private parseObject(): JsonNode {
-    this.pos++; // consume '{'
+    this.descend();
+    this.lex(); // consume '{'
     let members: JsonMember[] = [];
-    this.skipWs();
-    if (this.peek() === 0x7d /* } */) {
-      this.pos++;
-      return { kind: "object", members };
-    }
-    for (;;) {
-      this.skipWs();
-      if (this.peek() !== 0x22 /* " */) throw malformed("expected string key in object");
-      const key = this.parseString();
-      this.skipWs();
-      if (this.peek() !== 0x3a /* : */) throw malformed("expected ':' after object key");
-      this.pos++;
-      this.skipWs();
-      const value = this.parseValue();
-      members.push({ key, value });
-      this.skipWs();
-      const c = this.peek();
-      if (c === 0x2c /* , */) {
-        this.pos++;
-      } else if (c === 0x7d /* } */) {
-        this.pos++;
-        break;
-      } else {
-        throw malformed("expected ',' or '}' in object");
+    if (this.tokType === "string") {
+      members.push(this.parseMember());
+      while (this.at("comma")) {
+        this.lex();
+        members.push(this.parseMember());
       }
+    } else if (this.tokType !== "objEnd") {
+      throw this.parseError("objectStart");
     }
+    this.expect("objectNext", "objEnd");
+    this.depth--;
     if (this.canonicalize) members = canonicalizeObject(members);
     return { kind: "object", members };
   }
 
+  // parseMember: a string key, a `:`, then a value (PostgreSQL's parse_object_field).
+  private parseMember(): JsonMember {
+    if (this.tokType !== "string") throw this.parseError("string");
+    const key = this.tokString;
+    this.lex();
+    this.expect("objectLabel", "colon");
+    const value = this.parseValue();
+    return { key, value };
+  }
+
+  // parseArray: past `[`, unless `]` follows, elements repeat while a `,` follows; then the token
+  // must be `]` (PostgreSQL's parse_array).
   private parseArray(): JsonNode {
-    this.pos++; // consume '['
+    this.descend();
+    this.lex(); // consume '['
     const elements: JsonNode[] = [];
-    this.skipWs();
-    if (this.peek() === 0x5d /* ] */) {
-      this.pos++;
-      return { kind: "array", elements };
-    }
-    for (;;) {
-      this.skipWs();
+    if (this.tokType !== "arrEnd") {
       elements.push(this.parseValue());
-      this.skipWs();
-      const c = this.peek();
-      if (c === 0x2c /* , */) {
-        this.pos++;
-      } else if (c === 0x5d /* ] */) {
-        this.pos++;
-        break;
-      } else {
-        throw malformed("expected ',' or ']' in array");
+      while (this.at("comma")) {
+        this.lex();
+        elements.push(this.parseValue());
       }
     }
+    this.expect("arrayNext", "arrEnd");
+    this.depth--;
     return { kind: "array", elements };
   }
 
-  // decodeStringToken decodes a buffer holding exactly one string token (verbatim navigation).
-  decodeStringToken(): string {
-    return this.parseString();
-  }
-
-  // parseString parses a JSON string token (the leading `"` is at this.pos) — a port of PostgreSQL's
-  // json_lex_string (src/common/jsonapi.c). RFC 8259: `\" \\ \/ \b \f \n \r \t` and `\uXXXX`;
-  // unescaped control characters (< 0x20) are rejected. With needEscapes the content is decoded: a
-  // high surrogate must be followed directly by a `\u` low surrogate (the pair combines), anything
-  // else after it — and a low surrogate without one — is 22P02 with PG's Detail, and a decoded
-  // `\u0000` is 22P05. Without it the content is not built (an empty string is returned).
-  private parseString(): string {
-    this.pos++; // consume opening '"'
+  // lexString lexes the string token whose opening `"` is at start — a port of PostgreSQL's
+  // json_lex_string. RFC 8259: `\" \\ \/ \b \f \n \r \t` and `\uXXXX`; unescaped control characters
+  // (< 0x20) are rejected. With needEscapes the content is decoded: a high surrogate must be followed
+  // directly by a `\u` low surrogate (the pair combines), anything else after it — and a low
+  // surrogate without one — is 22P02 with PG's Detail, and a decoded `\u0000` is 22P05. Without it
+  // the content is not built (an empty string is returned). Returns the content and the token's end.
+  private lexString(start: number): { value: string; end: number } {
+    const buf = this.buf;
+    let p = start + 1; // past the opening '"'
     let out = "";
     // hiSurrogate: a pending high surrogate awaiting its low half (PG's hi_surrogate); -1 = none.
     let hiSurrogate = -1;
     for (;;) {
-      const c = this.peek();
-      if (c === -1) throw malformed("unterminated string");
+      if (p >= buf.length) throw this.invalidToken(start, buf.length);
+      const c = buf[p]!;
       if (c === 0x22 /* " */) {
         if (hiSurrogate !== -1) throw escapeSyntaxError("json", LOW_SURROGATE_DETAIL);
-        this.pos++;
-        return out;
+        return { value: out, end: p + 1 };
       }
       if (c === 0x5c /* \ */) {
-        this.pos++;
-        const e = this.peek();
-        if (e === -1) throw malformed("unterminated escape");
+        p++;
+        if (p >= buf.length) throw this.invalidToken(start, buf.length);
+        const e = buf[p]!;
         if (e === 0x75 /* u */) {
-          this.pos++;
-          let ch = this.parseHex4();
+          let ch = 0;
+          for (let i = 0; i < 4; i++) {
+            p++;
+            if (p >= buf.length) throw this.invalidToken(start, buf.length);
+            const nib = hexNibble(buf[p]!);
+            if (nib < 0) throw escapeFormatError();
+            ch = (ch << 4) | nib;
+          }
+          p++;
           if (!this.needEscapes) continue;
           if (ch >= 0xd800 && ch <= 0xdbff) {
             if (hiSurrogate !== -1) throw escapeSyntaxError("json", HIGH_SURROGATE_DETAIL);
@@ -569,9 +686,11 @@ class JsonParser {
           if (hiSurrogate !== -1) throw escapeSyntaxError("json", LOW_SURROGATE_DETAIL);
           if (ch === 0) throw unicodeZeroError();
           out += String.fromCodePoint(ch);
-          continue; // parseHex4 already advanced pos past the 4 digits
+          continue;
         }
-        if (hiSurrogate !== -1) throw escapeSyntaxError("json", LOW_SURROGATE_DETAIL);
+        if (this.needEscapes && hiSurrogate !== -1) {
+          throw escapeSyntaxError("json", LOW_SURROGATE_DETAIL);
+        }
         let decoded: string;
         switch (e) {
           case 0x22: // "
@@ -598,114 +717,113 @@ class JsonParser {
           case 0x74: // t
             decoded = "\t";
             break;
-          default:
-            throw malformed("invalid escape sequence");
+          default: {
+            // Not a valid escape: the Detail names the backslash and the one character after it.
+            const end = Math.min(p + utf8Len(e), buf.length);
+            const text = TOKEN_DECODER.decode(buf.subarray(p, end));
+            throw jsonSyntaxError(`Escape sequence "\\${text}" is invalid.`);
+          }
         }
         if (this.needEscapes) out += decoded;
-        this.pos++;
+        p++;
       } else if (hiSurrogate !== -1) {
         throw escapeSyntaxError("json", LOW_SURROGATE_DETAIL);
       } else if (c <= 0x1f) {
-        throw malformed("control character in string must be escaped");
+        const hex = c.toString(16).padStart(2, "0");
+        throw jsonSyntaxError(`Character with value 0x${hex} must be escaped.`);
       } else {
         // Copy one UTF-8 code point verbatim. Determine its byte length, decode-check it (fatal), and
-        // append the decoded text.
+        // append the decoded text. The input is UTF-8 encoded from a JS string, so it is well formed.
         const len = utf8Len(c);
-        const end = this.pos + len;
-        if (end > this.buf.length) throw malformed("truncated UTF-8 sequence in string");
-        let text: string;
-        try {
-          text = ASCII_DECODER.decode(this.buf.subarray(this.pos, end));
-        } catch {
-          throw malformed("invalid UTF-8 in string");
+        const end = Math.min(p + len, buf.length);
+        if (this.needEscapes) {
+          let text: string;
+          try {
+            text = ASCII_DECODER.decode(buf.subarray(p, end));
+          } catch {
+            throw this.invalidToken(start, end);
+          }
+          out += text;
         }
-        if (this.needEscapes) out += text;
-        this.pos = end;
+        p = end;
       }
     }
   }
 
-  // parseHex4 reads exactly four hex digits as a code-unit (the cursor is just past `\u`). A non-hex
-  // digit is PG's JSON_UNICODE_ESCAPE_FORMAT (22P02 with its Detail); running out of input first is a
-  // truncated token.
-  private parseHex4(): number {
-    let v = 0;
-    for (let i = 0; i < 4; i++) {
-      if (this.pos + i >= this.buf.length) throw malformed("truncated \\u escape");
-      const d = this.buf[this.pos + i]!;
-      let nib: number;
-      if (d >= 0x30 && d <= 0x39)
-        nib = d - 0x30; // 0-9
-      else if (d >= 0x61 && d <= 0x66)
-        nib = d - 0x61 + 10; // a-f
-      else if (d >= 0x41 && d <= 0x46)
-        nib = d - 0x41 + 10; // A-F
-      else throw escapeFormatError();
-      v = (v << 4) | nib;
-    }
-    this.pos += 4;
-    return v;
-  }
-
-  // parseNumber parses a JSON number token (RFC 8259 grammar) into an exact Decimal. No leading zeros
-  // (`01` is malformed), a `.` requires fractional digits, `e`/`E` an exponent. The value is built via
-  // the shared decimal-from-parts path so a jsonb number reads identically to a numeric literal (`1e2`
-  // → `100`, `1.50` keeps scale 2). An out-of-cap magnitude → 22003.
-  private parseNumber(): JsonNode {
-    const start = this.pos;
-    let neg = false;
-    if (this.peek() === 0x2d /* - */) {
-      this.pos++;
-      neg = true;
-    }
-    // Integer part: `0` alone, or a nonzero digit followed by more digits.
-    const c = this.peek();
-    if (c === 0x30 /* 0 */) {
-      this.pos++;
-    } else if (c >= 0x31 && c <= 0x39) {
-      while (this.isDigit(this.peek())) this.pos++;
+  // lexNumber lexes the number token starting at start (its `-` or first digit; s is past any `-`)
+  // — PostgreSQL's json_lex_number: `0` or `1-9` digits, an optional `.` and digits, an optional
+  // exponent; a missing digit sequence marks the token invalid without ending it, and trailing
+  // alphanumeric bytes are taken into it (and make it invalid). Returns the token's end.
+  private lexNumber(start: number, s: number): number {
+    const buf = this.buf;
+    let p = s;
+    let error = false;
+    if (p < buf.length && buf[p] === 0x30) {
+      p++;
+    } else if (p < buf.length && buf[p]! >= 0x31 && buf[p]! <= 0x39) {
+      while (p < buf.length && this.isDigit(buf[p]!)) p++;
     } else {
-      throw malformed("invalid number");
+      error = true;
     }
-    const intEnd = this.pos;
-    const intPart = this.asciiSlice(start + (neg ? 1 : 0), intEnd);
+    if (p < buf.length && buf[p] === 0x2e /* . */) {
+      p++;
+      if (p >= buf.length || !this.isDigit(buf[p]!)) error = true;
+      else while (p < buf.length && this.isDigit(buf[p]!)) p++;
+    }
+    if (p < buf.length && (buf[p] === 0x65 || buf[p] === 0x45) /* e E */) {
+      p++;
+      if (p < buf.length && (buf[p] === 0x2b || buf[p] === 0x2d)) p++;
+      if (p >= buf.length || !this.isDigit(buf[p]!)) error = true;
+      else while (p < buf.length && this.isDigit(buf[p]!)) p++;
+    }
+    while (p < buf.length && isJsonAlnum(buf[p]!)) {
+      p++;
+      error = true;
+    }
+    if (error) throw this.invalidToken(start, p);
+    return p;
+  }
 
-    // Fractional part.
+  // numberNode builds the exact Decimal of a well-formed number token [start, end). The value is
+  // built via the shared decimal-from-parts path so a jsonb number reads identically to a numeric
+  // literal (`1e2` → `100`, `1.50` keeps scale 2). An out-of-cap magnitude → 22003.
+  private numberNode(start: number, end: number): JsonNode {
+    const buf = this.buf;
+    let p = start;
+    let neg = false;
+    if (buf[p] === 0x2d /* - */) {
+      neg = true;
+      p++;
+    }
+    const intStart = p;
+    while (p < end && this.isDigit(buf[p]!)) p++;
+    const intPart = this.asciiSlice(intStart, p);
     let frac = "";
-    if (this.peek() === 0x2e /* . */) {
-      this.pos++;
-      const fs = this.pos;
-      while (this.isDigit(this.peek())) this.pos++;
-      if (this.pos === fs) throw malformed("expected digits after decimal point");
-      frac = this.asciiSlice(fs, this.pos);
+    if (p < end && buf[p] === 0x2e /* . */) {
+      p++;
+      const fs = p;
+      while (p < end && this.isDigit(buf[p]!)) p++;
+      frac = this.asciiSlice(fs, p);
     }
-
-    // Exponent.
     let exp: number | null = null;
-    const ec = this.peek();
-    if (ec === 0x65 /* e */ || ec === 0x45 /* E */) {
-      this.pos++;
+    if (p < end && (buf[p] === 0x65 || buf[p] === 0x45) /* e E */) {
+      p++;
       let esign = 1;
-      const sc = this.peek();
-      if (sc === 0x2d /* - */) {
-        this.pos++;
+      if (buf[p] === 0x2d /* - */) {
         esign = -1;
-      } else if (sc === 0x2b /* + */) {
-        this.pos++;
+        p++;
+      } else if (buf[p] === 0x2b /* + */) {
+        p++;
       }
-      const es = this.pos;
       let mag = 0;
-      while (this.isDigit(this.peek())) {
-        const d = this.buf[this.pos]! - 0x30;
+      while (p < end && this.isDigit(buf[p]!)) {
         // Clamp to the decimal exponent limit while scanning (decimal.ts EXP_LIMIT); an exponent this
         // large already drives the value past the caps → 22003.
-        mag = Math.min(mag * 10 + d, EXP_LIMIT);
-        this.pos++;
+        mag = Math.min(mag * 10 + (buf[p]! - 0x30), EXP_LIMIT);
+        p++;
       }
-      if (this.pos === es) throw malformed("expected digits in exponent");
       exp = esign * mag;
     }
-
     const [digits, scale] = decimalFromParts(intPart, frac, exp);
     const d = Decimal.fromDigitsScale(neg, digits, scale).checkCap();
     return { kind: "number", dec: d };
@@ -721,6 +839,14 @@ class JsonParser {
     for (let i = from; i < to; i++) s += String.fromCharCode(this.buf[i]!);
     return s;
   }
+}
+
+// hexNibble is one hex digit's value (0–15) from its byte, or -1.
+function hexNibble(d: number): number {
+  if (d >= 0x30 && d <= 0x39) return d - 0x30;
+  if (d >= 0x61 && d <= 0x66) return d - 0x61 + 10;
+  if (d >= 0x41 && d <= 0x46) return d - 0x41 + 10;
+  return -1;
 }
 
 // makeObject builds a canonical `jsonb` object node from (key, value) members — last-wins dedup then

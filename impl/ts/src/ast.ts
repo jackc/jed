@@ -188,7 +188,9 @@ export type Expr =
   // postfix/typecast level (tighter than || and the comparisons — PG precedence). `collation` is a
   // quoted identifier (case-sensitive, e.g. "C", "en-US"). A non-text inner is 42804, an unloaded
   // name 42704, two different explicit collations in one comparison 42P21.
-  | { kind: "collate"; inner: Expr; collation: string }
+  // `loc` is the COLLATE keyword's source character position — where an explicit collation's
+  // derivation is located (spec/design/error-fields.md §10.2).
+  | { kind: "collate"; inner: Expr; collation: string; loc?: SrcLoc }
   // An operator node's `loc` is the operator token's source character position — the NOT of NOT IN /
   // NOT BETWEEN / NOT LIKE, the IS of IS DISTINCT FROM (spec/design/error-fields.md §10.2).
   | { kind: "unary"; op: UnaryOp; operand: Expr; loc?: SrcLoc }
@@ -431,7 +433,8 @@ export type Expr =
   // is 42P01. Distinct from the composite `(expr).*` (fieldStar): `t.*` names a relation.
   // `pos` is the qualifier token's position (views.md §5) — set by the parser for a written `rel.*`,
   // used only when freezing a view body's `*`; ignored by structural AST equality (astDeepEqual).
-  | { kind: "qualifiedStar"; qualifier: string; pos?: number }
+  // `loc` is the qualifier's source character position (spec/design/error-fields.md §10.2).
+  | { kind: "qualifiedStar"; qualifier: string; pos?: number; loc?: SrcLoc }
   // Array subscript `base[..][..]` (spec/design/array.md §6) — one or more bracketed specs applied
   // to an array `base`. Each spec is an index `[i]` or a slice `[m:n]` (with optionally-omitted
   // bounds). All-index access reads a single 1-based element (the element type); if any spec is a
@@ -455,8 +458,12 @@ export type SelectItem = { expr: Expr; alias: string | null };
 
 // SelectItems is either all columns (*) or a list of projected expressions. `pos` is the written
 // `*` token's position (views.md §5); absent for a star the parser synthesized (an unparenthesized
-// join group's `SELECT *`), which is never frozen. Ignored by structural AST equality.
-export type SelectItems = { kind: "all"; pos?: number } | { kind: "list"; items: SelectItem[] };
+// join group's `SELECT *`), which is never frozen. `loc` is the `*`'s source character position,
+// where an expanded column's collation derivation is located (spec/design/error-fields.md §10.2).
+// Both are ignored by structural AST equality.
+export type SelectItems =
+  | { kind: "all"; pos?: number; loc?: SrcLoc }
+  | { kind: "list"; items: SelectItem[] };
 
 // OrderKey is one ORDER BY sort key, in one of three modes resolved at parse time
 // (spec/design/grammar.md §10): an output-column ordinal (ordinal != null), a general expression

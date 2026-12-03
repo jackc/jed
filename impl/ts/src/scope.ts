@@ -882,21 +882,46 @@ export class Scope {
     return e;
   }
 
-  // hintRelations is the labeled relations this level can see, in the §11.1 walk order: the FROM
-  // relations in order, then the inner relations of an unaliased parenthesized join. Each yields its
-  // label, column names (a write through a view: the view's columns), and the base table or view it
-  // names (§11.2).
-  private hintRelations(): { label: string; cols: string[]; catalog: string | undefined }[] {
-    const out: { label: string; cols: string[]; catalog: string | undefined }[] = [];
+  // hintRelations is the labeled relations this level holds, in the §11.1 walk order: the FROM
+  // relations in order — an aliased parenthesized join replaced by its hidden inner relations, the
+  // join itself never a candidate (§11.8) — then the inner relations of an unaliased parenthesized
+  // join. Each yields its label, column names (a write through a view: the view's columns), the base
+  // table or view it names (§11.2), and whether a reference here can see it.
+  private hintRelations(): HintEntry[] {
+    const out: HintEntry[] = [];
+    const visible = (label: string, cols: string[], catalog: string | undefined): HintEntry => ({
+      label,
+      columns: cols,
+      catalog,
+      visible: true,
+      lateralOk: false,
+      qualifiedOnly: false,
+    });
     for (const r of this.rels) {
+      if (r.joinInner !== undefined) {
+        for (const u of r.joinInner) out.push({ ...u, visible: false });
+        continue;
+      }
       if (r.label === "") continue;
       const cols = r.layer !== undefined ? r.layer.columns : r.table.columns;
       const catalog = r.view !== undefined ? r.view : r.base === true ? r.table.name : undefined;
-      out.push({ label: r.label, cols: cols.map((c) => c.name), catalog });
+      out.push(
+        visible(
+          r.label,
+          cols.map((c) => c.name),
+          catalog,
+        ),
+      );
     }
     for (const sr of this.subRels) {
       if (sr.label === "") continue;
-      out.push({ label: sr.label, cols: sr.table.columns.map((c) => c.name), catalog: undefined });
+      out.push(
+        visible(
+          sr.label,
+          sr.table.columns.map((c) => c.name),
+          undefined,
+        ),
+      );
     }
     return out;
   }
@@ -925,16 +950,7 @@ export class Scope {
     let depth = this.depth();
     for (let s: Scope | null = this; s !== null; s = s.parent) {
       for (const u of s.hints.unseen) out.push(unseen(u, true));
-      for (const { label, cols, catalog } of s.hintRelations()) {
-        out.push({
-          label,
-          columns: cols,
-          catalog,
-          visible: true,
-          lateralOk: false,
-          qualifiedOnly: false,
-        });
-      }
+      for (const e of s.hintRelations()) out.push(e);
       depth--;
       for (let fi = frames.length - 1; fi >= 0; fi--) {
         const f = frames[fi]!;

@@ -190,6 +190,7 @@ function parseDetailCases(text: string): DetailCase[] {
     else if (key === "run") c.run = v;
     else if (key === "code") c.code = v;
     else if (key === "detail") c.detail = v;
+    else if (key === "detail+") c.detail = `${c.detail ?? ""}\n${v}`;
     else if (key === "message") c.message = v;
     else if (line !== "no-detail") throw new Error(`unknown detail_cases directive: ${line}`);
   }
@@ -292,6 +293,7 @@ function parsePositionCases(text: string): PositionCase[] {
     else if (key === "position") c.position = Number(v);
     else if (key === "hint") c.hint = v;
     else if (key === "detail") c.detail = v;
+    else if (key === "detail+") c.detail = `${c.detail ?? ""}\n${v}`;
     else if (key === "database") c.database = v;
     else if (line === "load-unicode") c.unicode = true;
     else if (line !== "no-position") throw new Error(`unknown position_cases directive: ${line}`);

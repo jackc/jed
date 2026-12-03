@@ -7,7 +7,7 @@
 // strings / byte arrays, never UTF-16 code units.
 
 import type { Meter } from "./cost.ts";
-import { Decimal } from "./decimal.ts";
+import { Decimal, numericFieldOverflow } from "./decimal.ts";
 import { engineError, type EngineError } from "./errors.ts";
 import {
   NUM_0,
@@ -1187,7 +1187,7 @@ function applyNumericTypmod(d: Decimal, precision: number, scale: number): Decim
   if (r.isZero()) return r;
   const [, digits, rs] = canonicalParts(r);
   if (digits.length - rs > precision - scale) {
-    throw engineError("numeric_value_out_of_range", "numeric field overflow");
+    throw numericFieldOverflow(precision, scale);
   }
   return r;
 }

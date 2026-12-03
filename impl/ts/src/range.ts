@@ -54,77 +54,92 @@ export type ParsedRange = {
   upperInc: boolean;
 };
 
-function malformedRange(input: string): EngineErrorLike {
-  return engineError("invalid_text_representation", `malformed range literal: "${input}"`);
+function malformedRange(input: string, detail: string): EngineErrorLike {
+  return engineError(
+    "invalid_text_representation",
+    `malformed range literal: "${input}"`,
+  ).withDetail(detail);
 }
 type EngineErrorLike = ReturnType<typeof engineError>;
 
-// parseRangeText parses a range text literal into its lexical parts (spec/design/ranges.md §5), PG
-// range_in: optional surrounding whitespace; `empty` (case-insensitive); or [/( lower , upper )/]
-// with each bound possibly double-quoted ("" / \ escapes) and an empty bound meaning infinite. A
-// malformed literal throws 22P02.
+// isRangeSpace is PostgreSQL's isspace in the C locale (error-fields.md §9.9): space, \t, \n, \r,
+// \v, \f.
+function isRangeSpace(c: string): boolean {
+  return c === " " || c === "\t" || c === "\n" || c === "\r" || c === "\v" || c === "\f";
+}
+
+// parseRangeText parses a range text literal into its lexical parts — PostgreSQL's range_parse,
+// step for step (spec/design/ranges.md §5, error-fields.md §9.9.1): optional leading whitespace;
+// `empty` (case-insensitive) then only whitespace; or [/( lower , upper )/] then only whitespace. A
+// bound is absent (infinite) when the next character is , ) or ]; otherwise it runs to the next
+// unquoted , ) ] with \ escaping one character and " quoting anywhere in it. The bound text is
+// returned untrimmed. A malformed literal throws 22P02 with PostgreSQL's Detail.
 export function parseRangeText(input: string): ParsedRange {
-  const s = input.trim();
-  if (s.toLowerCase() === "empty") {
+  const s = input;
+  let pos = 0;
+  while (pos < s.length && isRangeSpace(s[pos] as string)) pos++;
+  if (s.slice(pos, pos + 5).toLowerCase() === "empty") {
+    pos += 5;
+    while (pos < s.length && isRangeSpace(s[pos] as string)) pos++;
+    if (pos < s.length) throw malformedRange(input, 'Junk after "empty" key word.');
     return { empty: true, lower: null, upper: null, lowerInc: false, upperInc: false };
   }
-  if (s.length === 0) throw malformedRange(input);
   let lowerInc: boolean;
-  if (s[0] === "[") lowerInc = true;
-  else if (s[0] === "(") lowerInc = false;
-  else throw malformedRange(input);
+  if (s[pos] === "[") lowerInc = true;
+  else if (s[pos] === "(") lowerInc = false;
+  else throw malformedRange(input, "Missing left parenthesis or bracket.");
+  pos++;
 
-  let pos = 1;
-  const low = scanBound(s, pos);
-  if (low === null) throw malformedRange(input);
+  const low = scanBound(input, pos);
   pos = low.next;
-  if (pos >= s.length || s[pos] !== ",") throw malformedRange(input);
+  if (s[pos] !== ",") throw malformedRange(input, "Missing comma after lower bound.");
   pos++; // the comma
-  const up = scanBound(s, pos);
-  if (up === null) throw malformedRange(input);
+  const up = scanBound(input, pos);
   pos = up.next;
-  if (pos !== s.length - 1) throw malformedRange(input);
   let upperInc: boolean;
   if (s[pos] === "]") upperInc = true;
   else if (s[pos] === ")") upperInc = false;
-  else throw malformedRange(input);
+  else throw malformedRange(input, "Too many commas.");
+  pos++;
+  while (pos < s.length && isRangeSpace(s[pos] as string)) pos++;
+  if (pos < s.length) throw malformedRange(input, "Junk after right parenthesis or bracket.");
 
   return { empty: false, lower: low.bound, upper: up.bound, lowerInc, upperInc };
 }
 
-// scanBound scans one bound starting at offset start, returning { bound, next } where bound is null
-// for an empty (infinite) bound and next points at the delimiter. A quoted bound ("…") unescapes ""
-// → " and \x → x; an unquoted bound runs to the next top-level , / ) / ]. null = a malformed literal
-// (an unterminated quote).
-function scanBound(s: string, start: number): { bound: string | null; next: number } | null {
-  if (start >= s.length) return null;
-  if (s[start] === '"') {
-    let out = "";
-    let i = start + 1;
-    for (;;) {
-      if (i >= s.length) return null; // unterminated quote
-      const c = s[i];
-      if (c === '"') {
-        if (i + 1 < s.length && s[i + 1] === '"') {
-          out += '"';
-          i += 2;
-        } else {
-          return { bound: out, next: i + 1 };
-        }
-      } else if (c === "\\") {
-        if (i + 1 >= s.length) return null;
-        out += s[i + 1];
-        i += 2;
-      } else {
-        out += c;
+// scanBound scans one bound starting at offset start (PostgreSQL's range_parse_bound), returning
+// { bound, next } where bound is null for an absent (infinite) bound and next points at the
+// delimiter. Outside quotes the bound ends at , ) or ]; \ copies the next character; " opens or
+// closes quoting, and "" inside quotes is one ". The end of input is "Unexpected end of input.".
+function scanBound(s: string, start: number): { bound: string | null; next: number } {
+  const first = s[start];
+  if (first === "," || first === ")" || first === "]") return { bound: null, next: start };
+  let out = "";
+  let inQuote = false;
+  let i = start;
+  for (;;) {
+    if (!inQuote) {
+      const d = s[i];
+      if (d === "," || d === ")" || d === "]") break;
+    }
+    if (i >= s.length) throw malformedRange(s, "Unexpected end of input.");
+    const c = s[i] as string;
+    i++;
+    if (c === "\\") {
+      if (i >= s.length) throw malformedRange(s, "Unexpected end of input.");
+      out += s[i];
+      i++;
+    } else if (c === '"') {
+      if (!inQuote) inQuote = true;
+      else if (s[i] === '"') {
+        out += '"';
         i++;
-      }
+      } else inQuote = false;
+    } else {
+      out += c;
     }
   }
-  let i = start;
-  while (i < s.length && s[i] !== "," && s[i] !== ")" && s[i] !== "]") i++;
-  const raw = s.slice(start, i).trim();
-  return { bound: raw === "" ? null : raw, next: i };
+  return { bound: out, next: i };
 }
 
 // --- canonicalization ------------------------------------------------------

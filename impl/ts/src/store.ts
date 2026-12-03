@@ -4,8 +4,7 @@
 // a decimal column coerces to the typmod (rounds, precision-checks → 22003); a boolean into a
 // boolean column is accepted as-is; a cross-family value (decimal→int, text→int, etc.) is 42804.
 import { codePointCount } from "./memsize.ts";
-import type { ArrayInResult, Value } from "./value.ts";
-import { arrayInError } from "./value.ts";
+import type { Value } from "./value.ts";
 import type { DecimalTypmod, ScalarType, TemporalTypmod } from "./types.ts";
 import { EngineError, engineError, notNullViolation } from "./errors.ts";
 import { ASSIGNMENT_MISMATCH } from "./error_hint.ts";
@@ -688,12 +687,11 @@ export function materializeInsertValue(
 }
 
 // coerceStringToArray parses a text array literal into an array Value against the element ColType
-// via array_in (spec/design/array.md §7): each token is coerced to the element type (an unquoted
-// NULL token → NULL element). A malformed literal is 22P02.
+// via array_in (spec/design/array.md §7): each element is coerced to the element type as it is read
+// (an unquoted NULL token → NULL element), so its own error precedes a later structural one. A
+// malformed literal is 22P02 with PostgreSQL's Detail (error-fields.md §9.9.2).
 export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Value {
-  const parsed: ArrayInResult = parseArrayLiteral(s);
-  if (!parsed.ok) throw arrayInError(parsed.err);
-  const vals = parsed.value.tokens.map((tok) => {
+  const parsed = parseArrayLiteral(s, (tok): Value => {
     if (tok === null) return nullValue();
     // Coerce the token to the element type (a scalar via the string-literal coercion, a composite
     // via record_in — array-of-composite, spec/design/array.md §12 AC1 / §7).
@@ -701,9 +699,9 @@ export function coerceStringToArray(s: string, elem: ColType, iz: InputZone): Va
   });
   return {
     kind: "array",
-    dims: parsed.value.dims,
-    lbounds: parsed.value.lbounds,
-    elements: vals,
+    dims: parsed.dims,
+    lbounds: parsed.lbounds,
+    elements: parsed.elements,
   };
 }
 

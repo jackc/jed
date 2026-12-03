@@ -439,6 +439,14 @@ import {
   dropOwnerInstead,
 } from "./error_hint.ts";
 import {
+  type DepCatalog,
+  type DepEdge,
+  type DepObject,
+  dependentsDetail,
+  edgesDetail,
+  viewsReading,
+} from "./dependents.ts";
+import {
   DETAIL_DUPLICATED,
   DETAIL_EXISTS,
   exclusionDetailSteps,
@@ -9887,7 +9895,11 @@ export class Engine {
           d.fkName +
           " on table " +
           d.refTableName,
-      ).hinted(DROP_CASCADE);
+      )
+        .withDetail(
+          this.dropDetail(targets.map((t): DepObject => ({ kind: "table", name: t.key }))),
+        )
+        .hinted(DROP_CASCADE);
     }
     // ---- Phase 3: apply. CASCADE first drops the dependent views and each surviving table's
     // now-dangling FK constraint (in place, preserving its rows), each in its own domain: views live
@@ -10380,11 +10392,40 @@ export class Engine {
               if (action.ifExists) continue;
               throw engineError("undefined_column", `column does not exist: ${action.name}`);
             }
-            if (table.pk.includes(ci))
+            // The 2BP01 Detail walks the pre-statement catalog from the dropped column
+            // (error-fields.md §9.11).
+            const dropColSource = columnSources[ci]!;
+            const columnDetail = () =>
+              this.dropDetail(
+                [
+                  {
+                    kind: "column",
+                    table: original.name,
+                    column:
+                      dropColSource.kind === "original"
+                        ? original.columns[dropColSource.column]!.name
+                        : action.name,
+                  },
+                ],
+                snap,
+              );
+            // A primary-key column cannot be dropped yet (0A000). Under RESTRICT a column other
+            // objects depend on is refused first with 2BP01, as PostgreSQL's dependency check runs
+            // before anything is dropped.
+            if (table.pk.includes(ci)) {
+              const detail = action.cascade ? undefined : columnDetail();
+              if (detail !== undefined)
+                throw engineError(
+                  "dependent_objects_still_exist",
+                  `cannot drop column ${action.name} of table ${table.name} because other objects depend on it`,
+                )
+                  .withDetail(detail)
+                  .hinted(DROP_CASCADE);
               throw engineError(
                 "feature_not_supported",
                 "dropping a primary-key column is not supported yet",
               );
+            }
             // A generated column reading this one is a dependent (generated-columns.md §6.6): 2BP01
             // under RESTRICT; under CASCADE each such column is dropped first (requeued ahead of
             // this drop), so no stored expression is left naming the removed column.
@@ -10395,9 +10436,7 @@ export class Engine {
                   "dependent_objects_still_exist",
                   `cannot drop column ${action.name} of table ${table.name} because other objects depend on it`,
                 )
-                  .withDetail(
-                    `column ${genDeps[0]} of table ${table.name} depends on column ${action.name} of table ${table.name}`,
-                  )
+                  .withDetail(columnDetail())
                   .hinted(DROP_CASCADE);
               }
               actions.unshift(
@@ -10419,7 +10458,9 @@ export class Engine {
                   throw engineError(
                     "dependent_objects_still_exist",
                     `cannot drop column ${action.name} of table ${original.name} because view ${users[0]} depends on it`,
-                  ).hinted(DROP_CASCADE);
+                  )
+                    .withDetail(columnDetail())
+                    .hinted(DROP_CASCADE);
                 }
                 const closure = this.viewDropClosureAny(users);
                 forgetViews(viewPlan, closure);
@@ -10476,7 +10517,9 @@ export class Engine {
               throw engineError(
                 "dependent_objects_still_exist",
                 `cannot drop column ${action.name} because other objects depend on it`,
-              ).hinted(DROP_CASCADE);
+              )
+                .withDetail(columnDetail())
+                .hinted(DROP_CASCADE);
             if (action.cascade) {
               if (source.kind === "original")
                 for (const [key, child] of snap.tables)
@@ -10555,6 +10598,7 @@ export class Engine {
                 owned,
                 action.cascade,
                 `column ${action.name} of table ${original.name}`,
+                columnDetail,
               );
               if (closure.size > 0) {
                 if (viewPlan !== null) forgetViews(viewPlan, closure);
@@ -10619,11 +10663,17 @@ export class Engine {
                     fk.refTable === original.name && sameSet(sortedUnique(fk.refColumns), oldPk),
                 ),
             );
-            if (!action.cascade && (localDeps || incomingDeps))
+            if (!action.cascade && (localDeps || incomingDeps)) {
+              // The Detail lists each foreign key the key backs, against its derived index name
+              // (error-fields.md §9.11).
+              const edges = primaryKeyFkEdges(table, original, oldKey, snap);
               throw engineError(
                 "dependent_objects_still_exist",
                 "cannot drop primary key because other objects depend on it",
-              ).hinted(DROP_CASCADE);
+              )
+                .withDetail(edgesDetail(this.depCatalog(snap), edges))
+                .hinted(DROP_CASCADE);
+            }
             if (action.cascade) {
               table.fks = table.fks.filter(
                 (fk) => fk.refTable !== table.name || !sameSet(sortedUnique(fk.refColumns), oldPk),
@@ -10941,11 +10991,28 @@ export class Engine {
                     ),
                   );
               const deps = [...localDeps, ...externalDeps];
-              if (deps.length && !action.cascade)
+              if (deps.length && !action.cascade) {
+                // The Detail lists each foreign key the constraint's index backs
+                // (error-fields.md §9.11).
+                const uxIndex: DepObject = { kind: "index", name: ux.name };
+                const edges: DepEdge[] = localDeps.map((f) => ({
+                  dep: { kind: "constraint", table: table.name, name: f.name },
+                  ref: uxIndex,
+                }));
+                for (const ot of snap.tables.values())
+                  for (const f of externalDeps)
+                    if (ot.fks.includes(f))
+                      edges.push({
+                        dep: { kind: "constraint", table: ot.name, name: f.name },
+                        ref: uxIndex,
+                      });
                 throw engineError(
                   "dependent_objects_still_exist",
                   `cannot drop constraint ${action.name} because other objects depend on it`,
-                ).hinted(DROP_CASCADE);
+                )
+                  .withDetail(edgesDetail(this.depCatalog(snap), edges))
+                  .hinted(DROP_CASCADE);
+              }
               if (action.cascade && hasOriginalCols)
                 cascadeUniqueCols.push(sortedUnique(originalCols));
               if (action.cascade)
@@ -11155,8 +11222,13 @@ export class Engine {
               const slot = identitySequenceSlot(ci);
               if (slot.kind === "pending") pendingSerials.splice(slot.index, 1);
               else {
-                // A view depending on the sequence blocks the drop (2BP01; views.md §6.2).
-                this.ownedSequenceViews([slot.key], false, `sequence ${slot.key}`);
+                // A view depending on the sequence blocks the drop (2BP01; views.md §6.2). The
+                // sequence goes with the identity, so its Detail lists the views reading it.
+                const seqObj: DepObject = { kind: "sequence", name: slot.key };
+                this.ownedSequenceViews([slot.key], false, `sequence ${slot.key}`, () => {
+                  const cat = this.depCatalog(snap);
+                  return edgesDetail(cat, viewsReading(cat, seqObj, "sequence", slot.key, null));
+                });
                 scopeWriteSnap().removeSequence(slot.key);
               }
               table.columns[ci] = { ...col, identity: null, default: null, defaultExpr: null };
@@ -13140,21 +13212,30 @@ export class Engine {
     }
     const snap = this.isTempTable(tableKey) ? this.tempSnap() : this.readSnap();
     const tableKeys = [...snap.tables.keys()].sort(compareTextC);
+    // Every foreign key the index backs is a dependent (the Detail, error-fields.md §9.11); the
+    // message names the first.
+    const indexObj: DepObject = { kind: "index", name: def.name };
+    const edges: DepEdge[] = [];
+    let first: { fk: string; table: string } | null = null;
     for (const tk of tableKeys) {
       const child = snap.tables.get(tk)!;
       for (const fk of child.fks) {
         if (fk.refTable === t.name && sameSet(sortedUnique(fk.refColumns), set)) {
-          throw engineError(
-            "dependent_objects_still_exist",
-            "cannot drop index " +
-              def.name +
-              " because other objects depend on it: constraint " +
-              fk.name +
-              " on table " +
-              child.name,
-          );
+          if (first === null) first = { fk: fk.name, table: child.name };
+          edges.push({ dep: { kind: "constraint", table: child.name, name: fk.name }, ref: indexObj });
         }
       }
+    }
+    if (first !== null) {
+      throw engineError(
+        "dependent_objects_still_exist",
+        "cannot drop index " +
+          def.name +
+          " because other objects depend on it: constraint " +
+          first.fk +
+          " on table " +
+          first.table,
+      ).withDetail(edgesDetail(this.depCatalog(snap), edges));
     }
   }
 
@@ -13301,7 +13382,7 @@ export class Engine {
       throw engineError(
         "dependent_objects_still_exist",
         "cannot drop type " + dt.name + " because other objects depend on it: " + dep,
-      );
+      ).withDetail(this.dropDetail([{ kind: "type", name: dt.name }]));
     }
     // A stored expression that names the type in a cast or typed literal depends on it
     // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
@@ -13316,11 +13397,17 @@ export class Engine {
       throw engineError(
         "dependent_objects_still_exist",
         "cannot drop type " + dt.name + " because other objects depend on it: " + exprDep,
-      );
+      ).withDetail(this.dropDetail([{ kind: "type", name: dt.name }]));
     }
     // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
     // every view that depends on it (views.md §6.1).
-    const views = this.dropDependentViews([["type", dt.name]], dt.cascade, (d) => `type ${d.name}`);
+    const typeDetail = () => this.dropDetail([{ kind: "type", name: dt.name }]);
+    const views = this.dropDependentViews(
+      [["type", dt.name]],
+      dt.cascade,
+      (d) => `type ${d.name}`,
+      typeDetail,
+    );
     for (const name of views) this.removeViewScoped(name);
     if (this.readSnap().enumType(dt.name) !== undefined) {
       this.working().removeEnum(dt.name);
@@ -13828,6 +13915,8 @@ export class Engine {
       }
       if (!names.includes(n)) names.push(n);
     }
+    const domainDetail = () =>
+      this.dropDetail(names.map((n): DepObject => ({ kind: "type", name: n })));
     for (const n of names) {
       const dep = this.domainDependent(n, names);
       if (dep !== null) {
@@ -13840,7 +13929,7 @@ export class Engine {
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop type ${n} because other objects depend on it: ${dep}`,
-        );
+        ).withDetail(domainDetail());
       }
     }
     // A stored expression that names a domain in a cast or typed literal depends on it
@@ -13857,13 +13946,14 @@ export class Engine {
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop type ${n} because other objects depend on it: ${dep}`,
-        );
+        ).withDetail(domainDetail());
       }
     }
     const views = this.dropDependentViews(
       names.map((n): [ViewDepKind, string] => ["type", n]),
       dd.cascade,
       (d) => `type ${d.name}`,
+      domainDetail,
     );
     for (const v of views) this.removeViewScoped(v);
     for (const n of names) this.working().removeDomain(n);
@@ -13968,6 +14058,7 @@ export class Engine {
         if (ds.ifExists) continue;
         throw engineError("undefined_table", `sequence does not exist: ${name}`);
       }
+      const seqDetail = () => this.dropDetail([{ kind: "sequence", name: seq.name }]);
       if (seq.ownedBy !== undefined) {
         if (ds.cascade) {
           throw engineError(
@@ -13985,7 +14076,7 @@ export class Engine {
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop sequence ${seq.name} because other objects depend on it: default value for column ${colName} of table ${tableName} depends on sequence ${seq.name}`,
-        );
+        ).withDetail(seqDetail());
       }
       // A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
       // PostgreSQL. Its CASCADE would drop the default too: not supported.
@@ -14002,7 +14093,7 @@ export class Engine {
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop sequence ${seq.name} because other objects depend on it: ${dep} depends on sequence ${seq.name}`,
-        );
+        ).withDetail(seqDetail());
       }
       // A view that depends on the sequence blocks the drop under RESTRICT (2BP01); CASCADE drops
       // it, with every view that depends on it (views.md §6.1).
@@ -14010,6 +14101,7 @@ export class Engine {
         [["sequence", name]],
         ds.cascade,
         (d) => `sequence ${d.name}`,
+        seqDetail,
       );
       for (const view of views) this.removeViewScoped(view);
       // Not owned: remove from whichever scope owns it (a temp sequence is always owned, so this
@@ -22031,6 +22123,35 @@ export class Engine {
     return this.tempSnap().view(name) !== undefined;
   }
 
+  // depCatalog is the catalog the 2BP01 dependent-object walk reads (error-fields.md §9.11): the main
+  // database's tables then the session's temporary ones, every view of both domains, every sequence,
+  // and the user types. An attached database's ALTER TABLE passes its own snapshot: its tables only.
+  private depCatalog(attached?: Snapshot): DepCatalog {
+    const snaps =
+      attached !== undefined && attached !== this.readSnap() && attached !== this.tempSnap()
+        ? [attached]
+        : [this.readSnap(), this.tempSnap()];
+    const main = this.readSnap();
+    return {
+      tables: snaps.flatMap((sn) => sn.tablesSorted()),
+      views: snaps.length === 1 ? [] : this.sessionViews(),
+      sequences: snaps.flatMap((sn) => sn.sequencesSorted()),
+      composites: main.compositeTypesSorted(),
+      domains: main.domainsSorted(),
+      namesSequence: exprTextNamesSequence,
+    };
+  }
+
+  // dependentsDetail is the 2BP01 Detail of dropping `roots` (error-fields.md §9.11).
+  private dropDetail(roots: DepObject[], attached?: Snapshot): string | undefined {
+    return dependentsDetail(this.depCatalog(attached), roots);
+  }
+
+  // viewObject is the dependent-walk object of the view or materialized view `name`.
+  private viewDepObject(name: string): DepObject {
+    return { kind: "view", name, materialized: this.matview(name) !== undefined };
+  }
+
   // sessionViews is every view visible to the session — the main database's and the session's
   // temporary ones — in name byte order (views.md §10).
   private sessionViews(): ViewDef[] {
@@ -22104,6 +22225,7 @@ export class Engine {
     dropped: [ViewDepKind, string][],
     cascade: boolean,
     describe: (d: ViewDep) => string,
+    detail: () => string | undefined,
   ): Set<string> {
     const users = this.viewsDependingOnSet(dropped);
     if (users.length > 0 && !cascade) {
@@ -22111,7 +22233,9 @@ export class Engine {
       throw engineError(
         "dependent_objects_still_exist",
         `cannot drop ${describe(dep)} because ${this.viewKindWord(view)} ${view} depends on it`,
-      ).hinted(DROP_CASCADE);
+      )
+        .withDetail(detail())
+        .hinted(DROP_CASCADE);
     }
     return this.viewDropClosureAny(users.map(([v]) => v));
   }
@@ -22119,12 +22243,18 @@ export class Engine {
   // ownedSequenceViews is the view check of an ALTER TABLE action that drops the sequences a column
   // owns — DROP COLUMN and DROP IDENTITY (views.md §6.2): a view depending on one of them blocks the
   // action (2BP01, naming describe) unless cascade, which returns the views to drop with it.
-  private ownedSequenceViews(seqs: string[], cascade: boolean, describe: string): Set<string> {
+  private ownedSequenceViews(
+    seqs: string[],
+    cascade: boolean,
+    describe: string,
+    detail: () => string | undefined,
+  ): Set<string> {
     if (seqs.length === 0) return new Set();
     return this.dropDependentViews(
       seqs.map((s): [ViewDepKind, string] => ["sequence", s]),
       cascade,
       () => describe,
+      detail,
     );
   }
 
@@ -22544,7 +22674,9 @@ export class Engine {
       throw engineError(
         "dependent_objects_still_exist",
         `cannot drop ${this.viewKindWord(dep.name)} ${dep.name} because ${this.viewKindWord(dependent.name)} ${dependent.name} depends on it`,
-      ).hinted(DROP_CASCADE);
+      )
+        .withDetail(this.dropDetail(targets.map((t) => this.viewDepObject(t))))
+        .hinted(DROP_CASCADE);
     }
     // Phase 3: remove.
     for (const name of targets) this.removeViewScoped(name);
@@ -23084,8 +23216,11 @@ export class Engine {
         dropped.push(["sequence", sq]);
       }
     }
-    return this.dropDependentViews(dropped, cascade, (d) =>
-      d.kind === "sequence" ? `table ${owner.get(d.name)}` : `table ${d.name}`,
+    return this.dropDependentViews(
+      dropped,
+      cascade,
+      (d) => (d.kind === "sequence" ? `table ${owner.get(d.name)}` : `table ${d.name}`),
+      () => this.dropDetail(targets.map((t): DepObject => ({ kind: "table", name: t }))),
     );
   }
 
@@ -24368,6 +24503,7 @@ export class Engine {
         // A base table or view keeps its catalog names as its whole-row field names under a column
         // alias list (grammar.md §15 "Whole-row references").
         rowNames,
+        joinInner: derived?.kind === "select" ? derived.joinInner : undefined,
       });
       // The join attaching this item NULL-extends the relations it names (the left-deep rule
       // rewrite.ts's pushdown uses): its own item for LEFT/FULL, every earlier one for RIGHT/FULL.
@@ -24717,6 +24853,8 @@ export class Engine {
       limit: this.resolveRowCount(sel.limit, true, ptypes),
       offset: this.resolveRowCount(sel.offset, false, ptypes),
       group,
+      joinInner:
+        sel.parenJoin === true && sel.joinGroup !== true ? aliasedJoinInner(scope) : undefined,
       relMasks: [],
       pushdown: null,
       phys: {
@@ -41601,6 +41739,35 @@ function relCatalogName(r: ScopeRel): string | undefined {
   return r.base === true ? r.table.name : undefined;
 }
 
+// aliasedJoinInner is the inner relations of an aliased parenthesized join, from its body's FROM
+// scope, in FROM order (spec/design/error-fields.md §11.8): recursively through nested joins — an
+// aliased one by its own inner relations, an unaliased one by its inner labels. Each is hidden where
+// the join is visible: no LATERAL or qualifier reaches it.
+function aliasedJoinInner(scope: Scope): UnseenRel[] {
+  const out: UnseenRel[] = [];
+  const hidden = (label: string, table: Table, catalog: string | undefined): UnseenRel => ({
+    label,
+    columns: table.columns.map((c) => c.name),
+    catalog,
+    lateralOk: false,
+    qualifiedOnly: false,
+  });
+  scope.rels.forEach((r, i) => {
+    if (r.joinInner !== undefined) {
+      out.push(...r.joinInner);
+      return;
+    }
+    if (r.label === "") {
+      for (const sr of scope.subRels) {
+        if (sr.rel === i && sr.label !== "") out.push(hidden(sr.label, sr.table, undefined));
+      }
+      return;
+    }
+    out.push(hidden(r.label, r.table, relCatalogName(r)));
+  });
+  return out;
+}
+
 // unseenFrame is the relations to the left of FROM item i (i ≥ 1), which a non-LATERAL derived table
 // or parenthesized join there cannot see, as PostgreSQL's hint search sees them
 // (spec/design/error-fields.md §11.8). A relation before i's join segment (a comma item) would be
@@ -41628,7 +41795,12 @@ function unseenFrame(
     const tref = fromItems[k]!;
     const lateralOk = k < seg || segLateralOk;
     if (isParenJoin(tref)) {
-      if (tref.alias !== null) continue;
+      // An aliased join is itself skipped; its hidden inner relations stand in its place, which no
+      // LATERAL or qualifier reaches (§11.8).
+      if (tref.alias !== null) {
+        out.push(...(rels[k]!.joinInner ?? []));
+        continue;
+      }
       for (const sr of subRels) {
         if (sr.rel !== k) continue;
         out.push({
@@ -41667,7 +41839,10 @@ function onClauseUnseen(
   for (let k = 0; k < seg; k++) {
     const tref = fromItems[k]!;
     if (isParenJoin(tref)) {
-      if (tref.alias !== null) continue;
+      if (tref.alias !== null) {
+        out.push(...(rels[k]!.joinInner ?? []));
+        continue;
+      }
       for (const sr of subRels) {
         if (sr.rel !== k) continue;
         out.push({
@@ -45224,6 +45399,9 @@ export type SelectPlan = {
   // group is the output layout of an unaliased parenthesized join's body (joinGroupOutputs;
   // spec/design/grammar.md §15); null for every written SELECT.
   group: JoinGroupLayout | null;
+  // joinInner is the inner relations of an ALIASED parenthesized join's body, which the alias hides
+  // (aliasedJoinInner; for a hint only — spec/design/error-fields.md §11.8). Undefined otherwise.
+  joinInner?: UnseenRel[];
   // phys is the plan's physical / access-path decisions — set ONLY by the optimizeSelect pass
   // (optimize.ts); zero-valued when resolve hands the plan over (spec/design/planner.md §4).
   phys: PhysicalPlan;
@@ -51409,6 +51587,29 @@ export function containsTimestamptz(t: ResolvedType): boolean {
   }
 }
 
+// primaryKeyFkEdges are the foreign keys whose referenced columns are exactly table's primary key,
+// each against the key's derived index name (error-fields.md §9.11): its own self-references, then
+// the other tables' (snap, referencing the pre-statement table original keyed oldKey).
+function primaryKeyFkEdges(
+  table: Table,
+  original: Table,
+  oldKey: string,
+  snap: Snapshot,
+): DepEdge[] {
+  const pk = sortedUnique(table.pk);
+  const pkIndex: DepObject = { kind: "index", name: pkeyName(original.name) };
+  const edges: DepEdge[] = [];
+  for (const fk of table.fks)
+    if (fk.refTable === table.name && sameSet(sortedUnique(fk.refColumns), pk))
+      edges.push({ dep: { kind: "constraint", table: table.name, name: fk.name }, ref: pkIndex });
+  for (const [key, child] of snap.tables)
+    if (key !== oldKey)
+      for (const fk of child.fks)
+        if (fk.refTable === original.name && sameSet(sortedUnique(fk.refColumns), pk))
+          edges.push({ dep: { kind: "constraint", table: child.name, name: fk.name }, ref: pkIndex });
+  return edges;
+}
+
 export function resolvedTypeEqual(a: ResolvedType, b: ResolvedType): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === "int" || a.kind === "float") return a.ty === (b as { ty: ScalarType }).ty;
@@ -51983,6 +52184,10 @@ export type ScopeRel = {
   // it exposes: a base table or view under a column alias list keeps its catalog names, as in
   // PostgreSQL (its row type is the table's). Undefined = the exposed column names.
   rowNames?: string[];
+  // joinInner marks an ALIASED parenthesized join (spec/design/error-fields.md §11.8): the inner
+  // relations its alias hides. A hint's walk skips the join itself and visits these in its place.
+  // Undefined for every other relation; never affects resolution.
+  joinInner?: UnseenRel[];
 };
 
 // Resolved is how a column reference resolved against the scope CHAIN (spec/design/grammar.md
@@ -52965,7 +53170,7 @@ function sequenceDefaultDependent(snap: Snapshot, seq: string): string | null {
 // with a lone string-literal first argument that names seq — a constant argument, which is what
 // PostgreSQL reads as a regclass (an expression such as 'a' || 'b' is a text value resolved at run
 // time, and records nothing). Token-level, so it reads unparsable stored text too.
-function exprTextNamesSequence(text: string, seq: string): boolean {
+export function exprTextNamesSequence(text: string, seq: string): boolean {
   let tokens: ReturnType<typeof lex>;
   try {
     tokens = lex(text);

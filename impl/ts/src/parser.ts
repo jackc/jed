@@ -5471,8 +5471,9 @@ class Parser {
   private parseSelectItems(): SelectItems {
     if (this.peek().kind === "star") {
       const pos = this.pos;
+      const loc = this.here();
       this.advance();
-      return { kind: "all", pos };
+      return { kind: "all", pos, loc };
     }
     const items: SelectItem[] = [];
     for (;;) {
@@ -5486,10 +5487,11 @@ class Parser {
         this.peekKindAt(2) === "star"
       ) {
         const pos = this.pos;
+        const loc = this.here();
         const qualifier = this.expectIdentifier();
         this.advance(); // .
         this.advance(); // *
-        items.push({ expr: { kind: "qualifiedStar", qualifier, pos }, alias: null });
+        items.push({ expr: { kind: "qualifiedStar", qualifier, pos, loc }, alias: null });
         if (this.peek().kind === "comma") {
           this.advance();
           continue;
@@ -6077,9 +6079,10 @@ class Parser {
       if (!isPostfix) break;
       this.deepen();
       if (isCollate) {
+        const loc = this.here();
         this.advance(); // COLLATE
         const collation = this.expectCollationName();
-        expr = { kind: "collate", inner: expr, collation };
+        expr = { kind: "collate", inner: expr, collation, loc };
         fieldAccessible = false;
       } else if (k === "doubleColon") {
         expr = this.parseCastSuffix(expr);
