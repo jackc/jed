@@ -341,6 +341,7 @@ import {
   ACCESS_GIN_JSONB_EXISTS_ANY,
   ACCESS_GIN_MEMBER,
   ACCESS_GIN_OVERLAPS,
+  ACCESS_GIN_CONTAINED,
   ACCESS_GIST_EQUAL,
   ACCESS_GIST_RANGE,
   ACCESS_UNSUPPORTED,
@@ -14674,11 +14675,20 @@ export class Engine {
         const u = yield* store.scanWithUnitsSteps(mask);
         return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
       }
+      const opclass = ginStrategyOpclass(arm.strategy);
+      if (extracted.kind === "withEmpty") {
+        // <@ / = '{}': the element terms (if any) and then the empty item, one union (gin.md §2/§6).
+        // The empty item's prefix sorts after every element's.
+        const prefixes = extracted.terms.map((t) => ginPostingPrefix(gb.tag, opclass, t));
+        prefixes.push(ginEmptyItemPrefix(gb.tag));
+        queries.push(ginTreeFromTerms(true, prefixes));
+        continue;
+      }
       const tree =
         extracted.kind === "tree"
           ? extracted.tree
           : ginTreeFromTerms(ginStrategyIsAny(arm.strategy), extracted.terms);
-      queries.push(ginTreeMapTerms(tree, (t) => ginTaggedTerm(gb.tag, t)));
+      queries.push(ginTreeMapTerms(tree, (t) => ginPostingPrefix(gb.tag, opclass, t)));
     }
 
     // Gather each term's posting list: the entry range [encode(term), successor) of the GIN tree
@@ -33385,6 +33395,9 @@ export type GistBound = {
 // key terms), "jsonHasAllKeys" (`col ?& K`, mode ALL over K's non-NULL key terms).
 export type GinStrategy =
   | "contains"
+  // `col <@ Q` (or `Q @> col`) — contained by: Q's distinct non-NULL element terms plus the empty
+  // item, mode ANY; the residual <@ makes the superset exact (gin.md §2).
+  | "containedBy"
   | "overlaps"
   | "member"
   | "equal"
@@ -33426,6 +33439,8 @@ function ginAccessClass(s: GinStrategy): string {
   switch (s) {
     case "contains":
       return ACCESS_GIN_CONTAINS;
+    case "containedBy":
+      return ACCESS_GIN_CONTAINED;
     case "overlaps":
       return ACCESS_GIN_OVERLAPS;
     case "member":
@@ -34716,7 +34731,9 @@ function statisticsGinEstimate(
   const elemType = colType.kind === "array" ? typeScalar(colType.elem) : typeScalar(colType);
   const query = ginQueryTerms(strategy, elemType, value);
   if (query.kind === "empty") return { rows: 0n, entries: 0n, totalEntries };
-  if (query.kind === "fullScan") return null;
+  // The empty item has no term statistics (an empty array has no term): no estimate (statistics.md
+  // §6.1).
+  if (query.kind === "fullScan" || query.kind === "withEmpty") return null;
   const termRows = (term: Uint8Array): bigint => {
     if (current.nonnullRows === 0n) return 0n;
     const listed = termFacts.entries.find(([t]) => compareBytes(t, term) === 0);
@@ -37944,10 +37961,10 @@ export function ginBoundOf(
 }
 
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
-// (spec/design/gin.md §6): `col @> Q` (contains), `col && Q` (overlaps), `c = ANY(col)`
-// (membership), or `col = Q` (exact array equality) where the query operand is a constant
-// (references no column / outer / subquery). @> is asymmetric (the indexed column must be the LEFT
-// operand — `Q @> col` is the non-accelerated <@); && and array = are symmetric; = ANY requires the
+// (spec/design/gin.md §6): `col @> Q` / `Q <@ col` (contains), `col <@ Q` / `Q @> col` (contained
+// by), `col && Q` (overlaps), `c = ANY(col)` (membership), or `col = Q` (exact array equality) where
+// the query operand is a constant (references no column / outer / subquery). && and array = are
+// symmetric; = ANY requires the
 // column be ANY's array operand and c the scalar. Returns the strategy and the constant query
 // operand (the scalar c for "member", the array Q otherwise). Used at plan time (strategy) and exec
 // time (recover the operand from plan.filter), so the two agree on the same conjunct by construction.
@@ -38035,8 +38052,14 @@ function ginMatchOperand(
   if (filter.kind === "arrayFunc" && filter.args.length === 2) {
     const a = filter.args[0]!;
     const b = filter.args[1]!;
-    if (filter.func === "contains") {
-      if (isColumnRef(a, colGlobal) && queryOK(b)) return { strategy: "contains", query: b };
+    if (filter.func === "contains" || filter.func === "contained_by") {
+      // `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). <@ is @> with its
+      // operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
+      const [container, contained] = filter.func === "contains" ? [a, b] : [b, a];
+      if (isColumnRef(container, colGlobal) && queryOK(contained))
+        return { strategy: "contains", query: contained };
+      if (isColumnRef(contained, colGlobal) && queryOK(container))
+        return { strategy: "containedBy", query: container };
     } else if (filter.func === "overlaps") {
       if (isColumnRef(a, colGlobal) && queryOK(b)) return { strategy: "overlaps", query: b };
       if (isColumnRef(b, colGlobal) && queryOK(a)) return { strategy: "overlaps", query: a };
@@ -38756,6 +38779,9 @@ export function isGinElementType(elem: Type): boolean {
 // matches the index cannot enumerate.
 export type GinQuery =
   | { kind: "terms"; terms: Uint8Array[] }
+  // The distinct element terms (sorted, possibly none) plus the empty item, mode ANY: <@, and array
+  // = against an empty array (gin.md §2, format v64).
+  | { kind: "withEmpty"; terms: Uint8Array[] }
   // A jsonpath strategy's AND/OR term tree (gin.md §2.2).
   | { kind: "tree"; tree: GinTree }
   | { kind: "empty" }
@@ -38763,7 +38789,7 @@ export type GinQuery =
 
 // ginStrategyIsAny reports whether the strategy's posting lists combine by union (mode ANY: &&, ?|).
 export function ginStrategyIsAny(s: GinStrategy): boolean {
-  return s === "overlaps" || s === "jsonHasAnyKey";
+  return s === "overlaps" || s === "containedBy" || s === "jsonHasAnyKey";
 }
 
 // ginQueryTerms is a GIN query value's terms under its strategy (which implies the opclass) — what
@@ -38817,7 +38843,9 @@ function arrayQueryTerms(strategy: GinStrategy, elemType: ScalarType, qv: Value)
       else push(t);
     }
     isEmpty = qv.elements.length === 0;
-    if (unmatchable && strategy !== "overlaps") return { kind: "empty" };
+    // <@ and && merely skip an unmatchable query element; @> and = need every one.
+    if (unmatchable && strategy !== "overlaps" && strategy !== "containedBy")
+      return { kind: "empty" };
   }
   terms.sort(cmpBytes);
   // @> '{}': every non-NULL array contains the empty array — not derivable from the index (which
@@ -38825,10 +38853,15 @@ function arrayQueryTerms(strategy: GinStrategy, elemType: ScalarType, qv: Value)
   if (strategy === "contains" && isEmpty) return { kind: "fullScan" };
   // @> a query containing a NULL element is never TRUE (strict element equality).
   if (strategy === "contains" && hasNull) return { kind: "empty" };
-  // col = Q with NO non-NULL term — '{}' or an all-NULL Q. The rows it matches ({}, {NULL}, …) carry
-  // NO index terms, so the index cannot enumerate them: fall back to the full scan (gin.md §6). NOT a
-  // provably-empty bound — and a Q with ≥1 non-NULL element is NOT caught here (it gathers, even when
-  // it also has a NULL element).
+  // col <@ Q: Q's element terms and the empty item (a NULL element of Q matches nothing, so it is
+  // skipped like &&'s) — gin.md §2.
+  if (strategy === "containedBy") return { kind: "withEmpty", terms };
+  // col = '{}' equals exactly the rows holding an empty array, which carry the empty item.
+  if (strategy === "equal" && isEmpty) return { kind: "withEmpty", terms };
+  // col = Q with NO non-NULL term and some NULL element ('{NULL}'). The rows it matches ({NULL}, …)
+  // carry NO index entry, so the index cannot enumerate them: fall back to the full scan (gin.md §6).
+  // NOT a provably-empty bound — and a Q with ≥1 non-NULL element is NOT caught here (it gathers,
+  // even when it also has a NULL element).
   if (strategy === "equal" && terms.length === 0) return { kind: "fullScan" };
   // && with no non-NULL term (empty or all-NULL Q) overlaps nothing.
   if (strategy === "overlaps" && terms.length === 0) return { kind: "empty" };
@@ -39029,14 +39062,16 @@ export function isGistDeferredScalarType(ty: Type): boolean {
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per
-// DISTINCT non-NULL array element — encode(element) ‖ storage_key, NO presence tag (a term is never
-// NULL) and an empty payload. A NULL array column value and an empty array yield no entries (so
-// they appear in no posting list). Returned sorted by term (= encoded-byte order, order-preserving
-// for every admitted element type); terms dedup by their canonical encoded bytes (so a float -0/+0,
-// two NaNs, or span-equal intervals like 1 mon/30 days are one term).
+// DISTINCT non-NULL array element — 0x00 ‖ encode(element) ‖ storage_key, NO presence tag (a term is
+// never NULL) and an empty payload — or one jsonb_ops term each. An array with no element carries the
+// empty item 0x02 ‖ storage_key instead (format v64, so <@ can enumerate it); a NULL array column
+// value and an array of only NULL elements yield no entries (no accelerated operator can be TRUE on
+// them). Returned sorted by posting prefix (= encoded-byte order, order-preserving for every
+// admitted element type); terms dedup by their canonical encoded bytes (so a float -0/+0, two NaNs,
+// or span-equal intervals like 1 mon/30 days are one term).
 //
-// A multi-column index (gin.md §4.4) prefixes each column's terms with its column tag — the 0-based
-// key position as one byte — so the entries are tag ‖ term ‖ storage key.
+// A multi-column index (gin.md §4.4) prefixes each column's posting prefixes with its column tag —
+// the 0-based key position as one byte — so the entries are tag ‖ prefix ‖ storage key.
 export function ginEntries(
   columns: Column[],
   cols: number[],
@@ -39064,13 +39099,21 @@ export function* ginEntriesSteps(
     // A large array or document spills like any variable-width value, so a stored row's value may
     // be deferred; it must be resolved — skipping it would silently drop (or fail to remove) its
     // posting entries.
-    for (const term of ginValueTerms(colType, yield* residentValueSteps(row[ci]!))) {
+    const value = yield* residentValueSteps(row[ci]!);
+    // An array with no element at all carries the empty item (gin.md §4, format v64); an array of
+    // only NULL elements and a NULL value carry nothing.
+    const prefixes =
+      value.kind === "array" && value.elements.length === 0
+        ? [ginEmptyItemPrefix(tag)]
+        : ginValueTerms(colType, value).map((term) =>
+            ginPostingPrefix(tag, typeIsJsonb(colType) ? "jsonb" : "array", term),
+          );
+    for (const prefix of prefixes) {
       if (shouldCooperate()) yield COOPERATE;
 
-      const tagged = ginTaggedTerm(tag, term);
-      const entry = new Uint8Array(tagged.length + storageKey.length);
-      entry.set(tagged, 0);
-      entry.set(storageKey, tagged.length);
+      const entry = new Uint8Array(prefix.length + storageKey.length);
+      entry.set(prefix, 0);
+      entry.set(storageKey, prefix.length);
       out.push(entry);
     }
   }
@@ -39096,13 +39139,35 @@ export function ginColumnTag(keyCount: number, pos: number): number | null {
   return keyCount > 1 ? pos : null;
 }
 
-// ginTaggedTerm is tag ‖ term, or the bare term when untagged.
-export function ginTaggedTerm(tag: number | null, term: Uint8Array): Uint8Array {
-  if (tag === null) return term;
-  const out = new Uint8Array(term.length + 1);
-  out[0] = tag;
-  out.set(term, 1);
+// GIN_CAT_NORM_KEY is the array_ops category byte of an element term (gin.md §4, format v64):
+// PostgreSQL's GIN_CAT_NORM_KEY.
+export const GIN_CAT_NORM_KEY = 0x00;
+// GIN_CAT_EMPTY_ITEM is the array_ops empty item's whole posting prefix (gin.md §4, format v64):
+// PostgreSQL's GIN_CAT_EMPTY_ITEM, carried by a row whose array has no element.
+export const GIN_CAT_EMPTY_ITEM = 0x02;
+
+// ginPostingPrefix is an opclass term's posting prefix in an index (gin.md §4/§4.4): a multi-column
+// index's column tag, then — for array_ops — the element category byte, then the term. A jsonb_ops
+// term is its own prefix.
+export function ginPostingPrefix(
+  tag: number | null,
+  opclass: GinOpclass,
+  term: Uint8Array,
+): Uint8Array {
+  const head = (tag === null ? 0 : 1) + (opclass === "array" ? 1 : 0);
+  if (head === 0) return term;
+  const out = new Uint8Array(head + term.length);
+  let i = 0;
+  if (tag !== null) out[i++] = tag;
+  if (opclass === "array") out[i++] = GIN_CAT_NORM_KEY;
+  out.set(term, i);
   return out;
+}
+
+// ginEmptyItemPrefix is the empty item's posting prefix under a multi-column index's column tag
+// (gin.md §4/§4.4).
+export function ginEmptyItemPrefix(tag: number | null): Uint8Array {
+  return tag === null ? Uint8Array.of(GIN_CAT_EMPTY_ITEM) : Uint8Array.of(tag, GIN_CAT_EMPTY_ITEM);
 }
 
 // ginValueTerms is one value's GIN term set (gin.md §4): its distinct terms in ascending byte order —
