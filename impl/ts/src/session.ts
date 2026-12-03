@@ -27,6 +27,7 @@ import type { Acc, AggSpec, EvalEnv, ResolvedFrame, RExpr, SelectPlan } from "./
 import type { Value } from "./value.ts";
 import type { Row } from "./storage.ts";
 import { nullValue } from "./value.ts";
+import { DistinctOnRuns } from "./window.ts";
 import {
   evalExpressionsMaybeSteps,
   evalExprMaybeSteps,
@@ -755,6 +756,8 @@ function* streamRowsSequence(
   const offset = sp.offset ?? 0n;
   const distinct = sp.distinct;
   const seen = new SpillSet(env.exec.session.workMem, env.exec.spillSink, meter.stateCharge());
+  // DISTINCT ON over the scan's own order (planner.md §4): the last kept key.
+  const onRuns = sp.distinctOn > 0 ? new DistinctOnRuns(sp.order.slice(0, sp.distinctOn)) : null;
   // A pkReverse plan (ORDER BY the full PK all-DESC) walks the tree backward; everything else forward.
   const input =
     point === null
@@ -800,6 +803,9 @@ function* streamRowsSequence(
         const passes = evalFilterMaybeSteps(sp.filter, row, filterEnv, meter);
         if (!(isPendingEval(passes) ? yield* passes : passes)) continue;
       }
+      // A row of the previous kept row's ON-key run is dropped unprojected, as after the sort
+      // (grammar.md §11.1).
+      if (onRuns !== null && !onRuns.onNewRun(row)) continue;
       if (distinct) {
         // DISTINCT (cost.md §3): project EVERY scanned filtered row (the dedup key, charged even for a
         // duplicate — the §3 asymmetry), drop a value already seen, then OFFSET/LIMIT window the survivors.

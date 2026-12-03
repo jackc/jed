@@ -85,6 +85,44 @@ test("streaming matches eager rows and cost", () => {
   }
 });
 
+// DISTINCT ON over a primary-key order dedups as the cursor pulls (planner.md §4): a row of the
+// previous kept row's key run is dropped unprojected, and LIMIT stops the scan, exactly as the eager
+// streaming scan does.
+test("streaming DISTINCT ON matches eager rows and cost", () => {
+  const db = memDb();
+  const w = db.writeSession();
+  w.execute("CREATE TABLE g (a i32, b i32, c i32, PRIMARY KEY (a, b))");
+  for (let a = 1; a <= 8; a++) {
+    for (let b = 1; b <= 5; b++) w.execute(`INSERT INTO g VALUES (${a}, ${b}, ${a * 100 + b})`);
+  }
+  w.commit();
+  const s = db.session();
+  try {
+    for (const sql of [
+      "SELECT DISTINCT ON (a) a, b, c + 1 FROM g ORDER BY a, b",
+      "SELECT DISTINCT ON (a) a, b, c + 1 FROM g ORDER BY a, b LIMIT 3",
+      "SELECT DISTINCT ON (a) a, b, c + 1 FROM g ORDER BY a, b LIMIT 2 OFFSET 3",
+      "SELECT DISTINCT ON (a) a, b, c + 1 FROM g WHERE c % 2 = 0 ORDER BY a DESC, b DESC LIMIT 4",
+    ]) {
+      const eager = eagerResult(s, sql);
+      const stream = streamResult(s, sql);
+      assert.deepEqual(stream.rows, eager.rows, `rows mismatch: ${sql}`);
+      assert.equal(stream.cost, eager.cost, `cost mismatch: ${sql}`);
+    }
+    const kept = eagerResult(s, "SELECT DISTINCT ON (a) a, b FROM g ORDER BY a, b LIMIT 3");
+    assert.deepEqual(
+      kept.rows.map((r) => r.map((v) => (v.kind === "int" ? Number(v.int) : null))),
+      [
+        [1, 1],
+        [2, 1],
+        [3, 1],
+      ],
+    );
+  } finally {
+    s.close();
+  }
+});
+
 // A non-streamable shape still works through query() — it falls back to the buffered cursor.
 test("non-streamable falls back and matches", () => {
   const db = seededKV(20);

@@ -971,6 +971,38 @@ export function dedupSortedRuns<R extends Row>(
   return out;
 }
 
+// DistinctOnRuns is a streaming scan's DISTINCT ON state over an input that already arrives in its
+// sort order (planner.md §4): the previous kept row's ON key.
+export class DistinctOnRuns {
+  private prev: Value[] | null = null;
+  private readonly keys: OrderSlot[];
+
+  constructor(keys: OrderSlot[]) {
+    this.keys = keys;
+  }
+
+  // onNewRun reports whether row starts a new run of the ON key — the compare dedupSortedRuns makes
+  // after the sort, against the previous kept row's key. A new run's key is kept for the next row.
+  // Unmetered, like that compare.
+  onNewRun(row: Row): boolean {
+    const keys = this.keys;
+    const prev = this.prev;
+    if (prev !== null) {
+      let same = true;
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i]!;
+        if (keyCmp(prev[i]!, row[k.idx]!, k.descending, k.nullsFirst) !== 0) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return false;
+    }
+    this.prev = keys.map((k) => row[k.idx]!);
+    return true;
+  }
+}
+
 // cmpRowsByOrder compares two rows by the (all-C) ORDER BY keys — the first non-equal key decides; a
 // full tie is 0 (the stable sort then keeps input order). Only used when no key is collated.
 export function cmpRowsByOrder(a: Row, b: Row, order: OrderSlot[]): number {

@@ -59,16 +59,19 @@ export function optimizeSelect(
   snap: Snapshot,
   eng: Engine,
 ): void {
-  // A DISTINCT ON plan always sorts and then dedups, so no rule may elide its sort or stop its input
-  // early: it is optimized as the unordered, unlimited query (planner.md §4).
+  // A DISTINCT ON plan's LIMIT/OFFSET window its deduplicated rows, so no rule may stop its input at
+  // them: it is optimized without them (planner.md §4). A single-relation plain plan keeps its sort,
+  // which the PK or an index walk may satisfy — the executor then dedups as the rows stream and the
+  // window stops the scan; any other plan is optimized unordered too, and sorts and then dedups.
   if (plan.distinctOn > 0) {
+    const keepOrder = plan.rels.length === 1 && !plan.isAgg && !plan.hasWindow;
     const { order, limit, offset, distinctOn } = plan;
-    plan.order = [];
+    if (!keepOrder) plan.order = [];
     plan.limit = null;
     plan.offset = null;
     plan.distinctOn = 0;
     optimizeSelectRules(plan, rels, snap, eng);
-    plan.order = order;
+    if (!keepOrder) plan.order = order;
     plan.limit = limit;
     plan.offset = offset;
     plan.distinctOn = distinctOn;

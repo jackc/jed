@@ -921,6 +921,7 @@ import {
   applyWindowStageSteps,
   checkAssign,
   dedupSortedRuns,
+  DistinctOnRuns,
   keyCmp,
   materializeOrderExprsSteps,
   sortRows,
@@ -27837,6 +27838,9 @@ export class Engine {
     // elided; the projection is charged per scanned filtered row (the §3 asymmetry).
     const distinct = plan.distinct;
     const seen = new SpillSet(this.session.workMem, this.spillSink, meter.stateCharge());
+    // DISTINCT ON over a scan that already yields its sort order (planner.md §4): the last kept key.
+    const onRuns =
+      plan.distinctOn > 0 ? new DistinctOnRuns(plan.order.slice(0, plan.distinctOn)) : null;
     try {
       let passed = 0n;
       // A host call in the WHERE or projection reads each table interval ahead into a window and replays
@@ -27865,6 +27869,9 @@ export class Engine {
           filterWork += meter.accrued - before;
           if (!keep) return true;
         }
+        // A row whose ON key equals the previous kept row's is dropped unprojected, as
+        // dedupSortedRuns drops it after the sort (grammar.md §11.1).
+        if (onRuns !== null && !onRuns.onNewRun(row)) return true;
         if (distinct) {
           // Project per scanned filtered row (the dedup key) and drop duplicates by first occurrence;
           // the OFFSET/LIMIT then window the DISTINCT rows.
@@ -28059,7 +28066,7 @@ export class Engine {
       const throughFilter = scanWork + filterWork;
       if (plan.filter !== null && selectActualRootNode(plan) !== "Filter")
         this.recordExplainActualParent("Filter", throughFilter);
-      if (plan.distinct && selectActualRootNode(plan) !== "Distinct")
+      if ((plan.distinct || plan.distinctOn > 0) && selectActualRootNode(plan) !== "Distinct")
         this.recordExplainActualParent("Distinct", throughFilter + distinctWork);
       return {
         columnNames: plan.columnNames,
