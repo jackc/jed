@@ -609,6 +609,11 @@ GIN_CONTAINER_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_
                        dml.delete query.select query.order_by types.composite types.array_composite
                        types.enum types.jsonb types.i32 types.text types.array func.array_containment
                        func.array_quantified cast.operator].freeze
+GIN_BPCHAR_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_element_types
+                    query.gin_bpchar_elements query.gin_scan query.gin_any_eq query.gin_contained
+                    query.gin_mutation dml.insert dml.insert_multi_row dml.update dml.delete
+                    query.select query.order_by types.bpchar types.text types.i32 types.array
+                    func.array_containment func.array_quantified expr.text_concat cast.operator].freeze
 GIN_CONTAINED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_array_eq
                        query.gin_contained query.gin_mutation dml.insert dml.insert_multi_row dml.update
                        dml.delete query.select query.order_by query.logical_connectives types.i32
@@ -4311,6 +4316,86 @@ def gen_gin_container(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GIN over bpchar element arrays (index vs wrapped full scan) ----------------------
+# A GIN index over a `bpchar[]` column terms each element by its text key with the trailing spaces
+# stripped (spec/design/gin.md §4.2, query.gin_bpchar_elements): 'a', 'a ', and 'a  ' are one term,
+# while a leading space, an interior space, and a trailing tab are kept. `@>`, `&&`, `<@`, and `= ANY`
+# take the GIN bound; the SEMANTICALLY IDENTICAL predicates over `COALESCE(col, col)` full scan.
+# Expected rows are computed here from the stripped values.
+GIN_BPCHAR_VALUES = ["a", "a ", "a  ", " a", "b", "a b", "ab", "", "  ", "a\t"].freeze
+
+def gen_gin_bpchar(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(24, random: rng).sort
+  pick = lambda do
+    case rng.rand(10)
+    when 0 then nil
+    when 1 then []
+    else
+      a = Array.new(rng.rand(1..3)) { GIN_BPCHAR_VALUES.sample(random: rng) }
+      a[rng.rand(a.size)] = :null if rng.rand(7).zero?
+      a
+    end
+  end
+  rows = ids.map { |id| [id, pick.call] }
+  el = lambda do |v|
+    next "NULL::bpchar" if v == :null
+
+    v.include?("\t") ? "('#{v.delete("\t")}' || chr(9))::bpchar" : "'#{v}'::bpchar"
+  end
+  arr = lambda do |a|
+    next "NULL::bpchar[]" if a.nil?
+    next "'{}'::bpchar[]" if a.empty?
+
+    "ARRAY[#{a.map { |v| el.call(v) }.join(', ')}]"
+  end
+  canon = ->(a) { a.reject { |v| v == :null }.map { |v| v.sub(/ +\z/, "") } }
+  preds = {
+    "@>" => ->(t, qq) { !t.nil? && !qq.include?(:null) && (canon.call(qq) - canon.call(t)).empty? },
+    "&&" => ->(t, qq) { !t.nil? && !(canon.call(t) & canon.call(qq)).empty? },
+    "<@" => ->(t, qq) { !t.nil? && !t.include?(:null) && (canon.call(t) - canon.call(qq)).empty? },
+  }
+  ids_where = ->(&blk) { rows.select { |_id, t| blk.call(t) }.map { |id, _| id.to_s } }
+
+  out = header(seed, GIN_BPCHAR_REQ, "GIN over bpchar elements (stripped terms via the index vs wrapped full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, c bpchar[])")
+  stmt(out, "CREATE INDEX t_c_gin ON t USING gin (c)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, t| "(#{id}, #{arr.call(t)})" }.join(', ')}")
+
+  check = lambda do |phase|
+    3.times do
+      qq = Array.new(rng.rand(1..3)) { GIN_BPCHAR_VALUES.sample(random: rng) }
+      qq << :null if rng.rand(8).zero?
+      preds.each do |op, pred|
+        exp = ids_where.call { |t| pred.call(t, qq) }
+        out << "# #{phase}: c #{op} Q — GIN bound"
+        q(out, "I", "SELECT id FROM t WHERE c #{op} #{arr.call(qq)} ORDER BY id", exp)
+        out << "# full scan (the wrapped column defeats the GIN bound) — MUST match"
+        q(out, "I", "SELECT id FROM t WHERE COALESCE(c, c) #{op} #{arr.call(qq)} ORDER BY id", exp)
+      end
+    end
+    v = GIN_BPCHAR_VALUES.sample(random: rng)
+    exp = ids_where.call { |t| preds["&&"].call(t, [v]) }
+    out << "# #{phase}: #{el.call(v)} = ANY(c) — GIN bound"
+    q(out, "I", "SELECT id FROM t WHERE #{el.call(v)} = ANY(c) ORDER BY id", exp)
+    out << "# full scan — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{el.call(v)} = ANY(COALESCE(c, c)) ORDER BY id", exp)
+  end
+  check.call("initial")
+
+  rows.sample(4, random: rng).each do |r|
+    v = pick.call
+    stmt(out, "UPDATE t SET c = #{arr.call(v)} WHERE id = #{r[0]}")
+    r[1] = v
+  end
+  dq = [GIN_BPCHAR_VALUES.sample(random: rng)]
+  stmt(out, "DELETE FROM t WHERE c && #{arr.call(dq)}")
+  rows.reject! { |_id, t| preds["&&"].call(t, dq) }
+  check.call("after churn")
+
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN multi-arm OR (one bound across indexes/columns vs the wrapped full scan) ------
 # An `OR` whose arms different GIN indexes — or different key columns of one multi-column GIN index —
 # serve is one multi-arm GIN bound when the relation has no other GIN candidate (spec/design/gin.md
@@ -6741,6 +6826,7 @@ SCENARIOS = {
   "gin_eq" => method(:gen_gin_eq),
   "gin_contained" => method(:gen_gin_contained),
   "gin_container" => method(:gen_gin_container),
+  "gin_bpchar" => method(:gen_gin_bpchar),
   "gin_bitmap_or" => method(:gen_gin_bitmap_or),
   "gin_multi_and" => method(:gen_gin_multi_and),
   "gin_correlated" => method(:gen_gin_correlated),

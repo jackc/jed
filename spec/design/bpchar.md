@@ -219,9 +219,9 @@ preserve equality.
 4. **The composite text literal** (`'(abcd)'::t` with a `char(3)` field) cuts by the explicit rule,
    where PostgreSQL's `record_in` raises `22001` — the open `varchar(n)` follow-on covers both.
 5. **`jed_columns` spells `bpchar(3)`** where `format_type` spells `character(3)` (§9).
-6. **No GIN index over `bpchar[]`** (`0A000`, PostgreSQL's `array_ops` builds one) — a TODO
-   follow-on; a GiST scalar index over `bpchar` is `0A000` like one over `text`
-   ([gist.md §6](gist.md)).
+6. **A GiST scalar index over `bpchar`** is `0A000` like one over `text` ([gist.md §6](gist.md)). (A
+   GIN index over `bpchar[]` is built as PostgreSQL builds one: each element's term is its stripped
+   text key, [gin.md §4.2](gin.md).)
 
 ## 11. Cost and memory
 

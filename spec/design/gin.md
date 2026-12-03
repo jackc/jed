@@ -34,7 +34,7 @@ CREATE [UNIQUE] INDEX [name] ON table USING gin (col [, col …])
   A GIN index may list up to 32 key columns, each with its own operator class (§4.4).
   For an array, a single column whose element type is one of the integers (`i16[]` / `i32[]` /
   `i64[]`), `boolean[]`, `uuid[]`, `date[]`, `timestamp[]`, `timestamptz[]`, the binary floats
-  `f32[]` / `f64[]`, `interval[]`, `text[]`, `bytea[]`, or `decimal[]` — every scalar element type
+  `f32[]` / `f64[]`, `interval[]`, `text[]`, `bpchar[]`, `bytea[]`, or `decimal[]` — every scalar element type
   whose order-preserving key encoding has landed ([encoding.md §2.1](encoding.md), [§2.4](encoding.md)
   for text, [§2.5](encoding.md) for decimal, [§2.6](encoding.md) for bytea, [§2.8](encoding.md) for
   floats, [§2.10](encoding.md) for interval), the keys an ordered-index / `PRIMARY KEY` column
@@ -296,9 +296,9 @@ like a type name.
      matches the code, house-style message);
    - an array whose element type is **not admitted** is **0A000** this slice. The admitted
      element types are the integers (`i16`/`i32`/`i64`), `boolean`, `uuid`, `date`, `timestamp`,
-     `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` — the scalar keys a
-     `PRIMARY KEY` / ordered-index key column accepts ([indexes.md §1](indexes.md)), because a GIN
-     term is that key encoding (§4, §4.2, §4.3) — plus an **enum**, a **keyable composite** (every
+     `timestamptz`, `f32`, `f64`, `interval`, `text`, `bpchar`, `bytea`, and `decimal` — the scalar
+     keys a `PRIMARY KEY` / ordered-index key column accepts ([indexes.md §1](indexes.md)), because a
+     GIN term is that key encoding (§4, §4.2, §4.3) — plus an **enum**, a **keyable composite** (every
      field, recursively, a key type — the gate a composite `PRIMARY KEY` passes,
      [composite.md §6](composite.md)), and **`jsonb`**, each termed by its key (§4.6). A composite
      with a `jsonb`, `json`, or array-of-composite field stays **0A000** (§10; PG builds the first and
@@ -430,6 +430,20 @@ term = text-terminated-escape(utf8(element)[0 .. min(n, 128)])
   separates them. PostgreSQL's `array_ops` stores whole elements and has no cut.
 - **Self-delimiting.** The `0x00 0x01` terminator never occurs inside an escaped body, so no term is
   a proper prefix of another; the posting list and storage-key suffix rules are the ones above.
+
+- **`bpchar[]`.** A `bpchar` element's term is the text term of the element with its trailing
+  U+0020 spaces stripped — its `bpchar-trimmed-terminated-escape` key ([encoding.md §2.18](encoding.md))
+  cut like text's:
+
+  ```
+  term = text-terminated-escape(utf8(rtrim_spaces(element))[0 .. min(n, 128)])
+  ```
+
+  `bpchar` `=` ignores trailing spaces ([bpchar.md §4](bpchar.md)), so `'a'` and `'a  '` share a term,
+  and the strip comes before the cut. A query value is stripped the same way whether it arrives as
+  `bpchar` or `text`: two values equal under either comparison have equal stripped prefixes, so the
+  gather stays a superset and the residual decides. A collated `bpchar[]` column keys raw bytes, as
+  `text[]` does.
 
 ### 4.3 `bytea[]` and `decimal[]` element terms
 
@@ -979,12 +993,11 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   per-core tests), as for the ordered index ([indexes.md §7](indexes.md)).
 - **Element-type subset** — PG's `array_ops` GIN indexes an array of any element type with a
   btree operator class; jed covers every scalar key type: the integers, `boolean`, `uuid`, `date`,
-  `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` (§3), plus
-  enum, keyable-composite, and `jsonb` elements (§4.6). An array of a composite with a `jsonb` or
-  array-of-composite field is `0A000` (PG builds), and one with a `json` field is `0A000` where PG
-  raises `42883`; both oracle-override-ledgered, and so is `bpchar[]` ([bpchar.md](bpchar.md), a TODO
-  follow-on).
-- **`text[]`, `bytea[]`, `decimal[]`, enum, composite, and `jsonb` element terms are cut at 128
+  `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, `text`, `bpchar`, `bytea`, and `decimal`
+  (§3), plus enum, keyable-composite, and `jsonb` elements (§4.6). An array of a composite with a
+  `jsonb` or array-of-composite field is `0A000` (PG builds), and one with a `json` field is `0A000`
+  where PG raises `42883`; both oracle-override-ledgered.
+- **`text[]`, `bpchar[]`, `bytea[]`, `decimal[]`, enum, composite, and `jsonb` element terms are cut at 128
   bytes** (§4.2, §4.3, §4.6) — PG keeps the whole element. Lossy and rechecked; unobservable in
   results.
 - **Multi-column GIN** matches PostgreSQL's surface (§4.4): conjuncts on several columns of one index
@@ -1058,7 +1071,8 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   term is their existing key encoding, so the inverted core was unchanged — only the DDL gate
   and the per-element encoder generalized. The binary floats `f32[]`/`f64[]` have landed the same
   way, plus the cross-width query-value conversion (§2 *Float terms*), and `interval[]` over its
-  span key (§2 *Interval terms*), `text[]` over its cut `C` key (§4.2), and `bytea[]` and
+  span key (§2 *Interval terms*), `text[]` over its cut `C` key and `bpchar[]` over its stripped
+  one (§4.2), and `bytea[]` and
   `decimal[]` over their cut keys (§4.3), with integer↔decimal query-value conversion (§2 *Numeric
   terms*). Every scalar key type is now admitted, and enum, keyable-composite, and `jsonb` elements
   over their cut keys (§4.6). A composite with a `jsonb`, `json`, or array-of-composite field remains
