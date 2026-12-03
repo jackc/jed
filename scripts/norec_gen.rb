@@ -227,6 +227,9 @@
 #   gin_bitmap_or — an OR whose arms two GIN indexes, or two key columns of one multi-column GIN
 #              index, serve is one multi-arm bound (gin.md §6.3); the same OR over COALESCE-wrapped
 #              columns full scans. Both must return the by-construction rows.
+#   gin_multi_and — conjuncts on two or three key columns of one multi-column GIN index are one
+#              combined gather (gin.md §4.4); the same conjunction over COALESCE-wrapped columns full
+#              scans. Both must return the by-construction rows.
 #   gin_float — GIN over f64[]/f32[] (gin.md §3/§6): `k = ANY(col)` / `col @> Q` / `col = Q`, incl.
 #              the cross-width `f64 = ANY(f32[])` / `f32 = ANY(f64[])` memberships, gather through the
 #              canonicalizing float key (-0 = +0, NaN = NaN); the equivalent `NOT (k <> ALL(col))` /
@@ -604,6 +607,11 @@ GIN_CONTAINED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_
 GIN_BITMAP_OR_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index ddl.gin_multi_column query.gin_scan
                        query.gin_any_eq query.gin_array_eq query.gin_contained query.gin_disjunction
                        query.gin_bitmap_or dml.insert dml.insert_multi_row query.select query.order_by
+                       query.logical_connectives types.i32 types.array func.array_containment
+                       func.array_quantified].freeze
+GIN_MULTI_AND_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index ddl.gin_multi_column query.gin_scan
+                       query.gin_any_eq query.gin_array_eq query.gin_contained query.gin_multi_column_and
+                       dml.insert dml.insert_multi_row query.select query.order_by
                        query.logical_connectives types.i32 types.array func.array_containment
                        func.array_quantified].freeze
 GIN_FLOAT_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
@@ -4243,6 +4251,61 @@ def gen_gin_bitmap_or(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GIN combined multi-column AND (one gather vs the wrapped full scan) ---------------
+# Conjuncts on two or more key columns of one multi-column GIN index are ONE combined gather — the
+# AND of the columns' tagged term trees (spec/design/gin.md §4.4, query.gin_multi_column_and) — with
+# the whole WHERE as the residual. The SEMANTICALLY IDENTICAL conjunction over COALESCE-wrapped
+# columns matches no GIN strategy and full scans. Conjuncts mix `@>`, `&&`, `<@`, `= ANY` and `=`,
+# and sometimes a column is provably empty (a NULL query) or cannot enumerate its rows (`@> '{}'`,
+# left to the residual). Expected rows are known by construction, so this catches a cross-column
+# skip-scan or tag mix-up ALL cores might share.
+def gen_gin_multi_and(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(36, random: rng).sort
+  arr = lambda do
+    case rng.rand(8)
+    when 0 then nil
+    when 1 then []
+    else Array.new(rng.rand(1..3)) { rng.rand(0..5) }
+    end
+  end
+  rows = ids.map { |id| [id, arr.call, arr.call, arr.call] }
+  lit = ->(t) { t.nil? ? "NULL" : "'{#{t.join(',')}}'" }
+  typed = ->(t) { "#{lit.call(t)}::i32[]" }
+  conj = lambda do |c|
+    w = "COALESCE(#{c}, #{c})"
+    qq = Array.new(rng.rand(1..2)) { rng.rand(0..6) }
+    k = rng.rand(0..6)
+    case rng.rand(8)
+    when 0, 1 then ["#{c} @> #{typed.call(qq)}", "#{w} @> #{typed.call(qq)}", ->(v) { !v.nil? && qq.all? { |e| v.include?(e) } }]
+    when 2 then ["#{c} && #{typed.call(qq)}", "#{w} && #{typed.call(qq)}", ->(v) { !v.nil? && qq.any? { |e| v.include?(e) } }]
+    when 3 then ["#{c} <@ #{typed.call(qq)}", "#{w} <@ #{typed.call(qq)}", ->(v) { !v.nil? && v.all? { |e| qq.include?(e) } }]
+    when 4 then ["#{k} = ANY(#{c})", "#{k} = ANY(#{w})", ->(v) { !v.nil? && v.include?(k) }]
+    when 5 then ["#{c} = #{typed.call(qq)}", "#{w} = #{typed.call(qq)}", ->(v) { v == qq }]
+    when 6 then ["#{c} @> NULL::i32[]", "#{w} @> NULL::i32[]", ->(_v) { false }]
+    else ["#{c} @> '{}'::i32[]", "#{w} @> '{}'::i32[]", ->(v) { !v.nil? }]
+    end
+  end
+
+  out = header(seed, GIN_MULTI_AND_REQ, "GIN combined multi-column AND (one gather vs wrapped full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b i32[], c i32[])")
+  stmt(out, "CREATE INDEX t_abc_gin ON t USING gin (a, b, c)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, a, b, c| "(#{id}, #{lit.call(a)}, #{lit.call(b)}, #{lit.call(c)})" }.join(', ')}")
+  5.times do
+    cols = %w[a b c].sample(rng.rand(2..3), random: rng)
+    conjs = cols.map { |c| [c, *conj.call(c)] }
+    exp = rows.select { |_id, a, b, c| conjs.all? { |col, _, _, pr| pr.call({ "a" => a, "b" => b, "c" => c }[col]) } }
+              .map { |id, *| id.to_s }
+    bound = conjs.map { |x| x[1] }.join(" AND ")
+    wrapped = conjs.map { |x| x[2] }.join(" AND ")
+    out << "# #{bound} — one combined GIN gather"
+    q(out, "I", "SELECT id FROM t WHERE #{bound} ORDER BY id", exp)
+    out << "# full scan (every column wrapped) — MUST match"
+    q(out, "I", "SELECT id FROM t WHERE #{wrapped} ORDER BY id", exp)
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN over float element arrays (bounded vs full-scan spellings) --------------------
 # A GIN term over `f64[]`/`f32[]` is the canonicalizing `float-order-preserving` key (encoding.md
 # §2.8), so `-0`/`+0` share a term and every NaN is one term — term equality must be exactly SQL
@@ -6494,6 +6557,7 @@ SCENARIOS = {
   "gin_eq" => method(:gen_gin_eq),
   "gin_contained" => method(:gen_gin_contained),
   "gin_bitmap_or" => method(:gen_gin_bitmap_or),
+  "gin_multi_and" => method(:gen_gin_multi_and),
   "gin_or" => method(:gen_gin_or),
   "gin_multi" => method(:gen_gin_multi),
   "gin_float" => method(:gen_gin_float),

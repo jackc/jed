@@ -1,0 +1,155 @@
+# Combined multi-column GIN gathers — conjuncts on two or more key columns of one multi-column GIN
+# index bound the scan by ONE gather of the AND of the columns' tagged term trees (spec/design/gin.md
+# §4.4; PostgreSQL's single Bitmap Index Scan with one Index Cond per key column). ALL-mode terms of
+# every column merge into one skip-scan; a mode ANY column (`&&`, `<@`) is an OR child intersected
+# after it. A provably-empty column empties the bound; a column whose rows the index cannot enumerate
+# (`@> '{}'`) is left to the residual, and only when every column falls back is the bound a full scan.
+# The whole WHERE stays the residual filter, so the rows are the full scan's — the oracle agrees.
+#
+# The `# cost:` assertions pin the combined gather's charges (page_read + gin_entry, one point lookup
+# with its index_fetch per surviving candidate, the residual operator_eval per candidate). Costs are
+# cross-core identical (CLAUDE.md §8); query/gin_multi_column_and_explain.test pins the plans.
+# Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, ddl.gin_multi_column, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_mutation, query.gin_jsonb_ops, query.gin_multi_column_and, query.logical_connectives, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.order_by, types.i32, types.text, types.array, types.jsonb, func.array_containment, func.array_quantified, func.jsonb_contains, resource.cost_metering
+
+statement ok
+CREATE TABLE t (id i32 PRIMARY KEY, a i32[], b text[], d jsonb, n i32)
+
+statement ok
+CREATE INDEX t_abd_gin ON t USING gin (a, b, d)
+
+statement ok
+INSERT INTO t VALUES
+  (1, '{1,2}', '{x}', '{"k": 1}', 1),
+  (2, '{1}', '{y}', '{"k": 2}', 2),
+  (3, '{1,2,3}', '{x,y}', NULL, 3),
+  (4, '{2}', '{x}', '{"j": 4}', 4),
+  (5, '{}', '{x}', '{}', 5),
+  (6, NULL, '{x,z}', '{"k": 1}', 6),
+  (7, '{1,7}', NULL, '{"k": 1}', 7),
+  (8, '{7}', '{y}', '{"j": 8}', 8),
+  (9, '{1,NULL}', '{x}', NULL, 9),
+  (10, '{1,2}', '{}', '{"k": 10}', 10)
+
+# Filler rows no predicate below admits: they make the table large enough that the index bound's
+# point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO t SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 1060) g
+
+# ---- ALL-mode columns: one skip-scan over every column's terms --------------------------------------
+
+# cost: 129
+query I nosort
+SELECT id FROM t WHERE a @> '{1}' AND b @> '{x}' ORDER BY id
+----
+1
+3
+9
+
+# cost: 91
+query I nosort
+SELECT id FROM t WHERE a @> '{1,2}' AND d ? 'k' ORDER BY id
+----
+1
+10
+
+# cost: 62
+query I nosort
+SELECT id FROM t WHERE 1 = ANY(a) AND b = '{x}' AND d @> '{"k": 1}' ORDER BY id
+----
+1
+
+# ---- a mode ANY column is intersected after -------------------------------------------------------
+
+# cost: 85
+query I nosort
+SELECT id FROM t WHERE a && '{3,7}' AND b @> '{y}' ORDER BY id
+----
+3
+8
+
+# `<@` gathers its elements and the empty item
+# cost: 209
+query I nosort
+SELECT id FROM t WHERE a <@ '{1,2}' AND b && '{x,z}' ORDER BY id
+----
+1
+4
+5
+
+# ---- degenerate columns ---------------------------------------------------------------------------
+
+# a provably-empty column reads nothing
+# cost: 0
+query I nosort
+SELECT id FROM t WHERE a @> NULL::i32[] AND b @> '{x}' ORDER BY id
+----
+
+# a column the index cannot enumerate is left to the residual; the other still gathers
+# cost: 233
+query I nosort
+SELECT id FROM t WHERE a @> '{}' AND b @> '{x}' ORDER BY id
+----
+1
+3
+4
+5
+9
+
+# every column falls back: the full scan
+# cost: 227
+query I nosort
+SELECT id FROM t WHERE a @> '{}' AND d @> '{}' ORDER BY id
+----
+1
+2
+4
+5
+7
+8
+10
+
+# a column's first conjunct bounds it; the second is residual
+# cost: 131
+query I nosort
+SELECT id FROM t WHERE a @> '{1}' AND a && '{3,7}' AND b @> '{x}' ORDER BY id
+----
+3
+
+# a non-GIN conjunct stays residual
+# cost: 172
+query I nosort
+SELECT id FROM t WHERE n > 2 AND a @> '{1}' AND b && '{x,y}' ORDER BY id
+----
+3
+9
+
+# ---- UPDATE / DELETE --------------------------------------------------------------------------------
+
+# cost: 128
+query II nosort
+UPDATE t SET n = n + 100 WHERE a @> '{2}' AND b @> '{x}' RETURNING id, n
+----
+1
+101
+3
+103
+4
+104
+
+# cost: 44
+statement ok
+DELETE FROM t WHERE a @> '{7}' AND d ? 'j'
+
+query I nosort
+SELECT id FROM t WHERE id < 1000 ORDER BY id
+----
+1
+2
+3
+4
+5
+6
+7
+9
+10

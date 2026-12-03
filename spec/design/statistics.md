@@ -407,8 +407,11 @@ as its scan rows, `entries` as its `gin_entry` estimate, and
 `total_entries` for a single-column index; a multi-column index's entries span every key column
 ([gin.md §4.4](gin.md)), so its `T` is the saturating sum of each key column's `total_entries`, a key
 column without term facts contributing zero. A disjunctive bound ([gin.md §6.3](gin.md)) sums its
-arms' `rows` and `entries` (rows capped at `current_nonnull`) and keeps the structural default when
-any arm has no term estimate. An unbound parameter or a sibling-column
+arms' `rows` and `entries` (rows capped at `current_nonnull`; a multi-arm bound over several columns
+caps at the sum of their `current_nonnull`, then at `N`), prices each index's pages from its own
+arms' entries, sums the pages, and keeps the structural default when any arm has no term estimate. A
+combined multi-column bound ([gin.md §4.4](gin.md)) folds its key columns' estimates in key order
+like an AND node above and keeps the structural default when any column has none. An unbound parameter or a sibling-column
 operand keeps the structural `matching` default; a bound parameter is a literal in its custom plan
 ([estimator.md §6.1](estimator.md)).
 

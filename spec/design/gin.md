@@ -472,18 +472,33 @@ repeated column (`USING gin (a, a)`) stores the same terms under two tags. Entri
 then term, then storage key, so the build's sort (§5) and the from-scratch tree shape stay a function
 of the entry set. A single-column index has no tag, as in PostgreSQL, so its bytes are unchanged.
 
-**Queries.** A query on any key column can use the index (PostgreSQL's multicolumn GIN). The bound
-takes the first key column, in key order, with an accelerable conjunct, then — failing any — the
-first with an accelerable disjunction (§6.3); its query terms are prefixed with that column's tag
-and gathered exactly as for a single-column index (the skip-scan's spans and leaf groups read the
-tagged ranges). The sibling index-nested-loop bound (§6.1) tries each key column likewise. Conjuncts
-on two columns of one index are not combined into one gather — one column bounds, the residual
-filter applies the rest — and an `OR` across two columns is not a GIN bound (narrowings, §10).
+**Queries.** A query on any key column can use the index (PostgreSQL's multicolumn GIN). For each
+key column, in key order, the bound looks for that column's first accelerable conjunct of the
+`WHERE` AND-chain (the single-bound matcher, §6). With one such column, its query terms are prefixed
+with that column's tag and gathered exactly as for a single-column index (the skip-scan's spans and
+leaf groups read the tagged ranges). With **two or more** (capability `query.gin_multi_column_and`)
+the bound is **combined**: one gather of the AND of the columns' term trees, PostgreSQL's single
+Bitmap Index Scan with one `Index Cond` per key column (`a @> '{1}' AND b && '{2,3}'`). Each column's
+operand is evaluated and its terms extracted in key order (unmetered); a column whose query is
+provably empty (§6 step 1) makes the whole bound read nothing; a column whose matches the index
+cannot enumerate (the full-scan fallbacks) contributes no tree and is left to the residual filter,
+and only when every column falls back is the bound a full scan. The remaining trees are tagged and
+joined under one AND, normalized as a term tree (§2.2), so ALL-mode terms from every column merge
+into one skip-scan (§6.2) and each mode ANY column (`&&`, `<@` with its empty item, `?|`) is an OR
+child intersected after it. The whole `WHERE` stays the residual filter. Failing any single conjunct,
+the first key column with an accelerable disjunction (§6.3) bounds the scan, and an `OR` across key
+columns is a multi-arm bound (§6.3). The sibling index-nested-loop bound (§6.1) tries each key column
+alone, in key order.
 
 **Estimates.** Term statistics are per column ([statistics.md §4.5](statistics.md)), so a multi-column
 bound's rows and `gin_entry` come from its column's facts unchanged; only its page estimate scales
 against the index's total entries, the sum of every key column's estimated term occurrences (a column
-without term facts contributes none).
+without term facts contributes none). A combined bound's structural selectivity is the AND fold of its
+columns' access-method classes in key order ([estimator.md §7.1](estimator.md)); with term statistics
+on every combined column it folds the columns' estimates in key order like a term tree's AND node
+([statistics.md §6.1](statistics.md)) — the first column's rows and entries, then each later column
+adds its entries and scales the rows by its `rows / N` — and any column without a term estimate keeps
+the structural default for the whole bound.
 
 ### 4.5 Posting runs (`format_version` 47)
 
@@ -992,8 +1007,10 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
 - **More operators** — (`<@`, `const = ANY(col)` membership, array `=`, and `IN` lists / `OR`s of
   GIN arms have landed — §1/§2/§6/§6.3, including an `OR` whose arms use different GIN indexes or
   columns.) An `OR` mixing GIN arms with ordered-index or GiST arms is not combined.
-- **Multi-column combined scans** — one gather over conjuncts on several columns of one multi-column
-  index (§4.4). (Multi-column GIN itself, and an `OR` across its columns, have landed.)
+- **Multi-column combined scans** — one gather over conjuncts on several key columns of one
+  multi-column index, and an `OR` across its columns, have landed (§4.4, §6.3); a combined bound does
+  not also take a second conjunct on the same column, and the sibling index-nested-loop bound uses one
+  column.
 - General correlated / expression / same-or-later-relation query operands.
   (Bare earlier-sibling operands, GIN and ordered-index bounds for `UPDATE`/`DELETE` scans, and
   bounded LIMIT streaming have landed — §6/§6.1 and
