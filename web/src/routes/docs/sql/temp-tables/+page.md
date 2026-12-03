@@ -20,7 +20,7 @@ INSERT INTO scratch VALUES (1, 'alpha', 10), (2, 'beta', 20), (3, 'gamma', 30);`
 
 `CREATE TEMP TABLE` (or `CREATE TEMPORARY TABLE` — they are synonyms) declares a **session-local**
 scratch table. It behaves like an ordinary table — full `INSERT` / `SELECT` / `UPDATE` / `DELETE`,
-plus `PRIMARY KEY`, `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE`, and `FOREIGN KEY` constraints (a
+plus `PRIMARY KEY`, `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE`, `EXCLUDE`, and `FOREIGN KEY` constraints (a
 foreign key between temp tables only, below) — with three deliberate differences:
 
 - **It makes zero writes to the database file.** A temp table lives outside the durable on-disk
@@ -123,9 +123,15 @@ budgets do not cap all process memory.
 
 ## Indexes
 
-A standalone `CREATE INDEX` works on a temp table — the index lives in the same in-memory temp
+A standalone `CREATE INDEX` — B-tree, `USING gin`, or `USING gist` — works on a temp table — the index lives in the same in-memory temp
 snapshot, so it makes no writes to the file, is built and used to speed up queries, and is dropped
-with its table. Its DDL is gated by the same `allow_temp_ddl` capability as the table.
+with its table. An `EXCLUDE` constraint's backing index lives there too:
+
+```sql
+CREATE TEMP TABLE hold (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&));
+INSERT INTO hold VALUES (1, '[1,10)');
+INSERT INTO hold VALUES (2, '[5,6)');   -- error 23P01: overlaps hold 1
+``` Its DDL is gated by the same `allow_temp_ddl` capability as the table.
 
 ## Auto-numbered columns
 

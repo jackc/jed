@@ -220,6 +220,22 @@ fresh, content-deterministic tree (the `gist_descent` cost is then a pure functi
 sound for the untrusted SELECT-only surface, which never triggers a rebuild — CLAUDE.md §13). Both
 rewrites are O(rows); incremental GiST COW (and demand-paging) are follow-ons (§11).
 
+### 4.2 GiST on a temporary table ✅ LANDED
+
+A GiST index on a session-local temporary table ([temp-tables.md](temp-tables.md)) — `CREATE INDEX …
+USING gist`, or the backing index of an `EXCLUDE` constraint (either method) — is the same index: its
+leaf store is an ordinary temp index store (staged and spilled with the rest of the temp domain,
+temp-tables.md §6), and its resident R-tree lives on the session's **temp** snapshot beside it. Name
+resolution routes the tree like the store (temp first, then main), so the planner gather (§5) and the
+exclusion probe (§7) descend it unchanged. The tree is rebuilt canonically after every statement that
+wrote the temp domain (the `main_dirty` rule of §4.1, with `temp_dirty`), and once more at commit when
+an `ON COMMIT DELETE ROWS` truncation emptied the store (temp-tables.md §5.1), so the committed temp
+snapshot never carries a tree over rows it no longer has. A rolled-back transaction or savepoint
+restores the temp snapshot, tree included. Nothing persists: a temp domain writes no main-file pages,
+so no format change. Corpus: `ddl/exclusion_temp.test` (oracle-checked), `ddl/exclusion_temp_txn.test`
+(transaction boundaries, checked by hand), `ddl/exclusion_temp_jed.test` (the btree_gist booking
+shape).
+
 ## 5. `range_ops` — the first opclass (GX1)
 
 `CREATE INDEX … USING gist (range_col)` over a column of one of the six range types
@@ -365,8 +381,7 @@ exclusion (`EXCLUDE USING gist (during WITH &&)`) needs only GX1.
   no-opclass type is `42704`; a `=` over a deferred keyable (`text`/`bytea`/`decimal`/`interval`) is
   `0A000`; any other operator is `0A000` (the broader operator set is a §11 follow-on). The backing
   GiST index cannot be `DROP INDEX`'d directly (it is owned by the constraint — `2BP01`, the
-  UNIQUE-backing precedent; jed has no `ALTER TABLE … DROP CONSTRAINT` yet). `EXCLUDE` on a TEMP
-  table is `0A000` (the GiST-on-temp narrowing, §11).
+  UNIQUE-backing precedent). `EXCLUDE` on a TEMP table is supported like any temp-table index (§4.2).
 - **Implementation.** The constraint resolves at `CREATE TABLE` into a **multi-column GiST index**
   (one opclass per `WITH` column, §2 generalized to a tuple bound — the per-column component bounds
   concatenated; a single-column index is the degenerate one-component case, byte-unchanged) plus a
@@ -463,8 +478,7 @@ a unique constraint, and what jed matches:
   method (`hash` included — jed has no hash access method) is `42704`.
 - **Everything else is shared with §7**: the two-phase enforcement position, end-state UPDATE
   semantics (the documented divergence), the partial form (§7.1), `DROP INDEX` of the backing index
-  `2BP01`, `ALTER TABLE … DROP CONSTRAINT`, `ON CONFLICT` arbitration, and the temp-table narrowing
-  (`0A000` for either method — §11).
+  `2BP01`, `ALTER TABLE … DROP CONSTRAINT`, `ON CONFLICT` arbitration, and temp tables (§4.2).
 
 ## 8. Persistence
 
@@ -556,9 +570,6 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
 - **General expression, correlated, same-relation, or later-sibling planner query operands** — the
   bare earlier-sibling form has landed (§6.1); broader operands need their own evaluation-order and
   soundness contract.
-- **GiST on a TEMP table** — `0A000` in GX1: the resident R-tree (§4.1) would live on the temp
-  snapshot, deferred with the rest of the container-on-temp work
-  ([temp-tables.md](temp-tables.md)). A persistent table's GiST index is fully supported.
 - **Quality / perf refinements** — a better (still deterministic) split than median-linear;
   bulk-load packing for `CREATE INDEX`; node-level skip during descent. GX1's resident tree is
   rebuilt **canonically and whole** at each mutating statement (§4.1) — content-deterministic and

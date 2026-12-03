@@ -1,7 +1,7 @@
 //! GiST indexes (spec/design/gist.md) — GX1: `CREATE INDEX … USING gist` over a range column, its
 //! maintenance, the planner `&&`/`@>` gather (descending the resident R-tree), and file persistence
 //! (the page-5/6 R-tree, format_version 20, the close/reopen round-trip). Covers what the corpus
-//! cannot: the deliberate divergences (UNIQUE/multi-column/temp → 0A000), introspection (DROP), and
+//! cannot: the deliberate divergences (UNIQUE/multi-column → 0A000), introspection (DROP), and
 //! the on-disk round-trip. Mirrored in Go/TS by the shared conformance corpus + each core's harness.
 
 use std::path::PathBuf;
@@ -298,24 +298,6 @@ fn gist_unknown_access_method_is_42704() {
     );
 }
 
-/// GX1 narrowing (gist.md §11): a GiST index on a TEMP table is 0A000 — its resident R-tree would
-/// live on the temp/shared-temp snapshot (deferred). It fails closed rather than silently dropping
-/// the acceleration. (File persistence, by contrast, landed in GX1b — see the round-trip below.)
-#[test]
-fn gist_on_temp_table_is_0a000() {
-    let mut db = Database::create(CreateOptions::default())
-        .unwrap()
-        .session(SessionOptions::default());
-    run(
-        &mut db,
-        "CREATE TEMP TABLE t (id i32 PRIMARY KEY, r i32range)",
-    );
-    assert_eq!(
-        err_code(&mut db, "CREATE INDEX ON t USING gist (r)"),
-        "0A000"
-    );
-}
-
 /// GX1b: a GiST index persists to the page-5/6 R-tree (format_version 20) and reloads correctly —
 /// the index survives a close/reopen and still accelerates `&&`/`@>` to the same rows. Exercises the
 /// serialize path (commit), the demand-paged load path (`open` → `open_paged`'s eager GiST load),
@@ -590,14 +572,6 @@ fn exclude_type_errors() {
         err_code(
             &mut db,
             "CREATE TABLE d (id i32 PRIMARY KEY, n i32, EXCLUDE USING gist (n WITH <))"
-        ),
-        "0A000"
-    );
-    // EXCLUDE on a TEMP table → 0A000 (the GiST-on-temp narrowing).
-    assert_eq!(
-        err_code(
-            &mut db,
-            "CREATE TEMP TABLE e (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&))"
         ),
         "0A000"
     );

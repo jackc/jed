@@ -893,7 +893,17 @@ impl Engine {
         // their result.
         // A DELETE ROWS table referenced from outside the set fails the commit (0A000), which then
         // discards the transaction like any other failed commit.
-        match tx.temp_working.apply_on_commit_actions() {
+        match tx
+            .temp_working
+            .apply_on_commit_actions()
+            .and_then(|changed| {
+                // A DELETE ROWS truncation empties a GiST index's leaf store; rebuild its resident
+                // tree so the committed temp snapshot descends the emptied tree (gist.md §4.1).
+                if changed {
+                    tx.temp_working.rebuild_gist_trees()?;
+                }
+                Ok(changed)
+            }) {
             Ok(true) => tx.temp_dirty = true,
             Ok(false) => {}
             Err(e) => {

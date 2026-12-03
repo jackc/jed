@@ -273,13 +273,16 @@ impl Engine {
     /// fresh, canonically-rebuilt tree. Gated on `main_dirty` (set by the statement's own
     /// `working_mut` writes): a read or a temp-only write leaves it unset, so this is a no-op and
     /// never forces a spurious main-image persist (the temp-no-file-write invariant, temp-tables.md
-    /// §2). Trees on temp snapshots are out of scope this slice (GiST on a temp table is
-    /// `0A000`, gist.md §11), so only the main working snapshot is refreshed.
+    /// §2). A temp table's GiST trees live on the session temp snapshot and are refreshed the same
+    /// way, gated on `temp_dirty` (gist.md §4.1).
     pub(crate) fn rebuild_main_gist_trees_if_dirty(&mut self) -> Result<()> {
-        if let Some(tx) = self.session.tx.as_mut()
-            && tx.main_dirty
-        {
-            tx.working.rebuild_gist_trees()?;
+        if let Some(tx) = self.session.tx.as_mut() {
+            if tx.main_dirty {
+                tx.working.rebuild_gist_trees()?;
+            }
+            if tx.temp_dirty {
+                tx.temp_working.rebuild_gist_trees()?;
+            }
         }
         Ok(())
     }

@@ -1029,15 +1029,6 @@ impl Engine {
                 "ON COMMIT can only be used on temporary tables",
             ));
         }
-        if target_temp && !ct.excludes.is_empty() {
-            // An EXCLUDE constraint's backing GiST index would live on the temp snapshot — deferred
-            // with the rest of the GiST-on-temp narrowing (spec/design/gist.md §11), a clean 0A000
-            // before any column resolves.
-            return Err(EngineError::new(
-                SqlState::FeatureNotSupported,
-                "an EXCLUDE constraint on a temporary table is not yet supported",
-            ));
-        }
         // Deferred narrowings on an attached-database table this slice (attached-databases.md §8), each a
         // clean 0A000 before any column work: FOREIGN KEY and EXCLUDE (their probe/backing structures
         // would need cross-scope catalog access this slice does not thread). Serial/IDENTITY and
@@ -3136,12 +3127,6 @@ impl Engine {
                             &def,
                             AlterConstraintDef::ForeignKey(_) | AlterConstraintDef::Exclude(_)
                         ) {
-                            if temp_scope && matches!(&def, AlterConstraintDef::Exclude(_)) {
-                                return Err(EngineError::new(
-                                    SqlState::FeatureNotSupported,
-                                    "this constraint is not supported on a temporary table",
-                                ));
-                            }
                             if attachment_scope {
                                 return Err(EngineError::new(
                                     SqlState::FeatureNotSupported,
@@ -6304,10 +6289,8 @@ impl Engine {
         }
         // GiST narrowings (spec/design/gist.md §1/§5/§11): no uniqueness (a bounding tree has no
         // unique key — express it as EXCLUDE (… WITH =), GX3) and a single column only (multi-column
-        // GiST is GX2/GX3). File persistence (the page-5/6 R-tree + format_version 20) landed in
-        // GX1b, so a file-backed GiST index is now supported; only a GiST index on a TEMP table is
-        // still 0A000 (its resident R-tree would live on the temp snapshot — deferred,
-        // gist.md §11), failing closed rather than silently dropping the acceleration.
+        // GiST is GX2/GX3). A temp table's GiST index keeps its resident R-tree on the session temp
+        // snapshot (gist.md §4.1).
         if kind == IndexKind::Gist {
             if ci.unique {
                 return Err(EngineError::new(
@@ -6319,12 +6302,6 @@ impl Engine {
                 return Err(EngineError::new(
                     SqlState::FeatureNotSupported,
                     "a multi-column gist index is not supported yet".to_string(),
-                ));
-            }
-            if self.is_temp_table(&ci.table) {
-                return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "a gist index on a temporary table is not supported yet".to_string(),
                 ));
             }
         }

@@ -2108,13 +2108,16 @@ impl Engine {
         self.read_snap().index_store(name_key)
     }
 
-    /// The resident GiST R-tree of the named index, for the planner gather (spec/design/gist.md
-    /// §5). GiST on a temp table is `0A000` this slice (gist.md §11), so only the main snapshot
-    /// carries trees — read straight from `read_snap`.
+    /// The resident GiST R-tree of the named index, for the planner gather and the exclusion probe
+    /// (spec/design/gist.md §5/§7). Routed like [`Self::index_store`]: a temp table's index keeps
+    /// its tree on the session temp snapshot (temp-first), every other on the main read snapshot.
     pub(crate) fn gist_tree(
         &self,
         name_key: &str,
     ) -> Option<&std::sync::Arc<crate::gist::GistTree>> {
+        if self.temp_read_snap().has_index_store(name_key) {
+            return self.temp_read_snap().gist_tree(name_key);
+        }
         self.read_snap().gist_tree(name_key)
     }
 
