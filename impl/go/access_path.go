@@ -1980,14 +1980,16 @@ func newGinBoundPlan(name string, colTy dataType, s ginStrategy, colGlobal int) 
 // `col @> Q` / `Q <@ col`, `col ? k`, `col ?| K`, `col ?& K`), on an array column only the array_ops
 // shapes (so `jsonbcol = Q` never becomes an array-equality bound).
 func ginMatch(filter *rExpr, colGlobal int, jsonb bool) (ginStrategy, *rExpr, bool) {
-	return ginMatchOperand(filter, colGlobal, jsonb, rexprIsConstant)
+	// A correlated subquery's outer columns are fixed for one execution (gin.md §6).
+	return ginMatchOperand(filter, colGlobal, jsonb, rexprIsCorrelatedConstant)
 }
 
-// ginSiblingMatch is the join counterpart of ginMatch: Q must be a bare column from an earlier
-// sibling relation. Expressions, the indexed inner column, and later-sibling columns are rejected.
+// ginSiblingMatch is the join counterpart of ginMatch: Q must be an expression over earlier-sibling
+// columns (and outer columns, params, literals) reading at least one sibling column (gin.md §6.1).
+// The indexed inner column and later-sibling columns are rejected.
 func ginSiblingMatch(filter *rExpr, colGlobal int, jsonb bool, siblingColumns columnRanges) (ginStrategy, *rExpr, bool) {
 	return ginMatchOperand(filter, colGlobal, jsonb, func(e *rExpr) bool {
-		return e != nil && e.kind == reColumn && siblingColumns.contains(e.index)
+		return e != nil && rexprIsSiblingExpression(e, siblingColumns.contains)
 	})
 }
 
@@ -2204,16 +2206,46 @@ func isColumn(e *rExpr, colGlobal int) bool {
 // operand Q (spec/design/gin.md §6: a constant query only this slice). Mirrors the traversal of
 // rexprReferencesOuter.
 func rexprIsConstant(e *rExpr) bool {
+	return rexprAvailable(e, noColumns, false)
+}
+
+// noColumns admits no column (rexprAvailable).
+func noColumns(int) bool { return false }
+
+// rexprIsCorrelatedConstant reports whether e is a correlated constant — constant except for outer
+// columns of an enclosing query (spec/design/gin.md §6, query.gin_correlated). An outer column is
+// fixed for one execution of a correlated subquery, so a GIN bound evaluates such an operand once
+// per execution, at scan open.
+func rexprIsCorrelatedConstant(e *rExpr) bool {
+	return rexprAvailable(e, noColumns, true)
+}
+
+// rexprIsSiblingExpression reports whether e is an earlier-sibling expression of an
+// index-nested-loop inner (gin.md §6.1, query.gin_sibling_expression): every column it reads is an
+// earlier sibling's (colOK), it may read outer columns, and it reads at least one sibling column
+// (else it is a constant operand).
+func rexprIsSiblingExpression(e *rExpr, colOK func(int) bool) bool {
+	return rexprAvailable(e, colOK, true) && !rexprIsCorrelatedConstant(e)
+}
+
+// rexprAvailable reports whether e is evaluable once before the scan — reading only the columns
+// colOK admits, outer columns when outer, literals, params, and pure (non-volatile, non-host)
+// operations over them.
+func rexprAvailable(e *rExpr, colOK func(int) bool, outer bool) bool {
 	if e == nil {
 		return true
 	}
 	switch e.kind {
-	case reColumn, reOuterColumn, reSubquery:
+	case reColumn:
+		return colOK(e.index)
+	case reOuterColumn:
+		return outer
+	case reSubquery:
 		return false
 	case reInitPlan:
 		// An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
 		// quantified one is constant when its left operand is.
-		return e.lhs == nil || rexprIsConstant(e.lhs)
+		return e.lhs == nil || rexprAvailable(e.lhs, colOK, outer)
 	case reDomainCoerce, reAssignCoerce:
 		// A domain cast is never folded: its check runs where it is evaluated (domain.md §4); nor is
 		// a virtual column's assignment coercion (generated-columns.md §5.2).
@@ -2236,30 +2268,30 @@ func rexprIsConstant(e *rExpr) bool {
 			return false
 		}
 	}
-	if e.operand != nil && !rexprIsConstant(e.operand) {
+	if e.operand != nil && !rexprAvailable(e.operand, colOK, outer) {
 		return false
 	}
-	if e.lhs != nil && !rexprIsConstant(e.lhs) {
+	if e.lhs != nil && !rexprAvailable(e.lhs, colOK, outer) {
 		return false
 	}
-	if e.rhs != nil && !rexprIsConstant(e.rhs) {
+	if e.rhs != nil && !rexprAvailable(e.rhs, colOK, outer) {
 		return false
 	}
 	for _, arm := range e.caseArms {
-		if !rexprIsConstant(arm.cond) || !rexprIsConstant(arm.result) {
+		if !rexprAvailable(arm.cond, colOK, outer) || !rexprAvailable(arm.result, colOK, outer) {
 			return false
 		}
 	}
-	if e.caseEls != nil && !rexprIsConstant(e.caseEls) {
+	if e.caseEls != nil && !rexprAvailable(e.caseEls, colOK, outer) {
 		return false
 	}
 	for _, a := range e.sargs {
-		if !rexprIsConstant(a) {
+		if !rexprAvailable(a, colOK, outer) {
 			return false
 		}
 	}
 	for _, s := range e.subs {
-		if !rexprIsConstant(s.index) || !rexprIsConstant(s.lower) || !rexprIsConstant(s.upper) {
+		if !rexprAvailable(s.index, colOK, outer) || !rexprAvailable(s.lower, colOK, outer) || !rexprAvailable(s.upper, colOK, outer) {
 			return false
 		}
 	}
