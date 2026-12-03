@@ -98,6 +98,8 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // numeric(p,s) scales -1000..1000 independent of p (decimal.md §2, format_version 61).
   "types.decimal_signed_scale",
   "types.domain",
+  // DROP TYPE / DROP DOMAIN dependencies from stored expressions (composite.md §7).
+  "ddl.type_expression_dependencies",
   "func.enum_support",
   // The bare row constructor (a, b, …) — the implicit-ROW spelling (composite.md §1).
   "types.composite_bare_row",

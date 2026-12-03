@@ -76,6 +76,20 @@ export function rejectGeneratedStructure(e: Expr): void {
   for (const c of exprChildren(e)) rejectGeneratedStructure(c);
 }
 
+// exprNamesType reports whether expression e names the user-defined type `name` as a type: a cast
+// target (`::name`, `CAST(… AS name[])`, every array suffix stripped) or a typed literal
+// (`name '…'`) — the positions a view body's trace records (views.md §6.2) and the DROP TYPE /
+// DROP DOMAIN dependency of a stored expression (composite.md §7). A stored expression holds no
+// subquery, so the row-level walk reaches every position.
+export function exprNamesType(e: Expr, name: string): boolean {
+  if (e.kind === "cast" || e.kind === "typedLiteral") {
+    let base = e.typeName;
+    while (base.endsWith("[]")) base = base.slice(0, -2);
+    if (base === name) return true;
+  }
+  return exprChildren(e).some((c) => exprNamesType(c, name));
+}
+
 // exprChildren is the direct sub-expressions of e a row-level walk descends into (a subquery's body
 // is not one: it is rejected before its children matter).
 function exprChildren(e: Expr): Expr[] {

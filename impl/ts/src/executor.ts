@@ -217,6 +217,7 @@ import {
   virtualUseError,
   groupKeyNames,
   generatedExprChildren,
+  exprNamesType,
   UDT_DETAIL,
   insertTargetedError,
   rejectGeneratedStructure,
@@ -13302,6 +13303,21 @@ export class Engine {
         "cannot drop type " + dt.name + " because other objects depend on it: " + dep,
       );
     }
+    // A stored expression that names the type in a cast or typed literal depends on it
+    // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+    const exprDep = this.storedExprTypeDependent(dt.name, []);
+    if (exprDep !== null) {
+      if (dt.cascade) {
+        throw engineError(
+          "feature_not_supported",
+          `DROP TYPE ... CASCADE of a type a stored expression uses is not supported: ${exprDep}`,
+        );
+      }
+      throw engineError(
+        "dependent_objects_still_exist",
+        "cannot drop type " + dt.name + " because other objects depend on it: " + exprDep,
+      );
+    }
     // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
     // every view that depends on it (views.md §6.1).
     const views = this.dropDependentViews([["type", dt.name]], dt.cascade, (d) => `type ${d.name}`);
@@ -13697,8 +13713,8 @@ export class Engine {
     if (this.viewsDependingOnSet([["type", old]]).length > 0) {
       throw renameDomainBlocked(old, "a view depends on it");
     }
-    const what = this.storedTextNaming(old);
-    if (what !== null) throw renameDomainBlocked(old, what);
+    const what = this.storedExprTypeDependent(old, []);
+    if (what !== null) throw renameDomainBlocked(old, `${what} names it in its stored expression text`);
     const renameUse = (u: DomainUse | null | undefined): DomainUse | null | undefined =>
       u != null && u.name === old ? { ...u, name: newName } : u;
     for (const o of this.readSnap().domainsSorted()) {
@@ -13732,29 +13748,42 @@ export class Engine {
     return { kind: "statement", cost: 0n, rowsAffected: null };
   }
 
-  // storedTextNaming is the first stored expression text containing an identifier token spelled
-  // `name` — a table's CHECK, DEFAULT, generation expression, expression index key or partial-index
-  // predicate, or a domain's check or default (domain.md §5) — described for the error, or null.
-  private storedTextNaming(name: string): string | null {
-    const names = (text: string) => textNamesIdentifier(text, name);
-    for (const d of this.readSnap().domainsSorted()) {
-      if ((d.default !== null && names(d.default.exprText)) || d.checks.some((c) => names(c.exprText))) {
-        return `domain ${d.name} names it`;
-      }
-    }
+  // storedExprTypeDependent is the first stored expression that names the user-defined type `name`
+  // as a type — a cast target or a typed literal (exprNamesType) — described as PostgreSQL's 2BP01
+  // detail names the dependent (composite.md §7). Scanned in a fixed order (CLAUDE.md §8): the main
+  // then the session-temporary tables in name byte order, each table's columns in ordinal order
+  // (DEFAULT, then generation expression), its CHECKs in stored order, its indexes' key expressions
+  // and predicates in index-name order; then the domains in name order (default, then checks),
+  // skipping the domains in `dropping`. Stored text this binary cannot parse falls back to the
+  // conservative identifier-token scan.
+  storedExprTypeDependent(name: string, dropping: string[]): string | null {
+    const names = (s: { exprText: string; expr: Expr; unparsed?: true }): boolean =>
+      s.unparsed ? textNamesIdentifier(s.exprText, name) : exprNamesType(s.expr, name);
     for (const snap of [this.readSnap(), this.tempSnap()]) {
       for (const t of snap.tablesSorted()) {
-        const texts: string[] = [];
         for (const c of t.columns) {
-          if (c.defaultExpr) texts.push(c.defaultExpr.exprText);
-          if (c.generated) texts.push(c.generated.exprText);
+          if (c.defaultExpr && names(c.defaultExpr)) {
+            return `default value for column ${c.name} of table ${t.name}`;
+          }
+          if (c.generated && names(c.generated)) return `column ${c.name} of table ${t.name}`;
         }
-        for (const c of t.checks) texts.push(c.exprText);
-        for (const ix of t.indexes) {
-          for (const k of ix.keys) if (k.kind === "expr") texts.push(k.exprText);
-          if (ix.predicate) texts.push(ix.predicate.exprText);
+        for (const ck of t.checks) {
+          if (names(ck)) return `constraint ${ck.name} on table ${t.name}`;
         }
-        if (texts.some(names)) return `a stored expression of table ${t.name} names it`;
+        const indexes = [...t.indexes].sort((a, b) => compareTextC(a.name, b.name));
+        for (const ix of indexes) {
+          const hit =
+            ix.keys.some((k) => k.kind === "expr" && names(k)) ||
+            (ix.predicate !== undefined && names(ix.predicate));
+          if (hit) return `index ${ix.name}`;
+        }
+      }
+    }
+    for (const d of this.readSnap().domainsSorted()) {
+      if (dropping.includes(d.name)) continue;
+      if (d.default !== null && names(d.default)) return `type ${d.name}`;
+      for (const ck of d.checks) {
+        if (names(ck)) return `constraint ${ck.name}`;
       }
     }
     return null;
@@ -13806,6 +13835,23 @@ export class Engine {
           throw engineError(
             "feature_not_supported",
             `DROP DOMAIN ... CASCADE of a domain a column, field, or domain uses is not supported: ${dep}`,
+          );
+        }
+        throw engineError(
+          "dependent_objects_still_exist",
+          `cannot drop type ${n} because other objects depend on it: ${dep}`,
+        );
+      }
+    }
+    // A stored expression that names a domain in a cast or typed literal depends on it
+    // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+    for (const n of names) {
+      const dep = this.storedExprTypeDependent(n, names);
+      if (dep !== null) {
+        if (dd.cascade) {
+          throw engineError(
+            "feature_not_supported",
+            `DROP DOMAIN ... CASCADE of a domain a stored expression uses is not supported: ${dep}`,
           );
         }
         throw engineError(
@@ -52763,7 +52809,7 @@ function missingDomainConstraint(c: string, d: string): EngineError {
 function renameDomainBlocked(name: string, why: string): EngineError {
   return engineError(
     "feature_not_supported",
-    `cannot rename domain ${name}: ${why} (stored expression text names it)`,
+    `cannot rename domain ${name}: ${why}`,
   );
 }
 
