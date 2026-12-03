@@ -276,11 +276,20 @@ impl Engine {
                 }
                 GinQuery::Terms(terms) => queries.push(
                     GinTree::from_terms(strategy.is_any(), terms)
-                        .map_terms(&|term| gin_tagged_term(gb.tag, term)),
+                        .map_terms(&|term| gin_posting_prefix(gb.tag, gb.opclass, &term)),
                 ),
-                GinQuery::Tree(tree) => {
-                    queries.push(tree.map_terms(&|term| gin_tagged_term(gb.tag, term)))
+                // `<@` / `= '{}'`: the element terms (if any) and then the empty item, one union
+                // (gin.md §2/§6). The empty item's prefix sorts after every element's.
+                GinQuery::WithEmpty(terms) => {
+                    let mut prefixes: Vec<Vec<u8>> = terms
+                        .iter()
+                        .map(|term| gin_posting_prefix(gb.tag, gb.opclass, term))
+                        .collect();
+                    prefixes.push(gin_empty_item_prefix(gb.tag));
+                    queries.push(GinTree::from_terms(true, prefixes));
                 }
+                GinQuery::Tree(tree) => queries
+                    .push(tree.map_terms(&|term| gin_posting_prefix(gb.tag, gb.opclass, &term))),
             }
         }
 
@@ -724,6 +733,9 @@ fn probe_group_scan(
 /// index cannot enumerate.
 pub(crate) enum GinQuery {
     Terms(Vec<Vec<u8>>),
+    /// The distinct element terms (sorted, possibly none) plus the empty item, mode ANY: `<@`, and
+    /// array `=` against an empty array (gin.md §2, format v64).
+    WithEmpty(Vec<Vec<u8>>),
     /// A jsonpath strategy's AND/OR term tree (gin.md §2.2).
     Tree(GinTree),
     Empty,
@@ -779,7 +791,8 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
             }
         }
         is_empty = arr.elements.is_empty();
-        if unmatchable && strategy != GinStrategy::Overlaps {
+        // `<@` and `&&` merely skip an unmatchable query element; `@>` and `=` need every one.
+        if unmatchable && !matches!(strategy, GinStrategy::Overlaps | GinStrategy::ContainedBy) {
             return GinQuery::Empty;
         }
     }
@@ -791,8 +804,13 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
         GinStrategy::Contains if is_empty => GinQuery::FullScan,
         // `@>` a query containing a NULL element is never TRUE (strict element equality).
         GinStrategy::Contains if has_null => GinQuery::Empty,
-        // `col = Q` with NO non-NULL term — `'{}'` or an all-NULL `Q`. The rows it matches (`{}`,
-        // `{NULL}`, …) carry NO index terms, so the index cannot enumerate them: fall back to the
+        // `col <@ Q`: Q's element terms and the empty item (a NULL element of Q matches nothing, so
+        // it is skipped like `&&`'s) — gin.md §2.
+        GinStrategy::ContainedBy => GinQuery::WithEmpty(terms),
+        // `col = '{}'` equals exactly the rows holding an empty array, which carry the empty item.
+        GinStrategy::Equal if is_empty => GinQuery::WithEmpty(terms),
+        // `col = Q` with NO non-NULL term and some NULL element (`'{NULL}'`). The rows it matches
+        // (`{NULL}`, …) carry NO index entry, so the index cannot enumerate them: fall back to the
         // full scan (gin.md §6). NOT a provably-empty bound — and a `Q` with ≥1 non-NULL element is
         // NOT caught here (it gathers, even when it also has a NULL element).
         GinStrategy::Equal if terms.is_empty() => GinQuery::FullScan,

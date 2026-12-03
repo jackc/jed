@@ -194,7 +194,10 @@ const MAGIC: [u8; 4] = *b"JEDB";
 // display scale `max(s, 0)` (spec/design/decimal.md §2, §6a).
 // v62: virtual generated columns — column flags bit0 `generated_virtual`, only with bit7, on a
 // scalar, array or range column entry (spec/design/generated-columns.md §9).
-pub(crate) const FORMAT_VERSION: u16 = 63;
+// v63: materialized views — view flags bit2 `materialized`, bit3 `populated` (spec/design/materialized-views.md §5).
+// v64: GIN follow-ons — an `array_ops` GIN posting prefix leads with a category byte: `0x00` ‖ the
+// element key, or `0x02` alone, the empty item an element-less array carries (spec/design/gin.md §4).
+pub(crate) const FORMAT_VERSION: u16 = 64;
 #[path = "commit_manifest.rs"]
 mod commit_manifest;
 #[path = "remap.rs"]

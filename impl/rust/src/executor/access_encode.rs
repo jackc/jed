@@ -51,6 +51,9 @@ pub(crate) struct GistBound {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GinStrategy {
     Contains,
+    /// `col <@ Q` (or `Q @> col`) — contained by: `Q`'s distinct non-NULL element terms plus the
+    /// empty item, mode ANY; the residual `<@` makes the superset exact (gin.md §2).
+    ContainedBy,
     Overlaps,
     /// `c = ANY(col)` — `c` is a constant SCALAR (not an array); its single term is gathered like
     /// a one-element `@>`. The query operand recovered by `gin_match` is the scalar `c`.
@@ -81,7 +84,10 @@ pub(crate) enum GinStrategy {
 impl GinStrategy {
     /// Whether the posting lists combine by union (mode ANY) rather than intersection (mode ALL).
     pub(crate) fn is_any(self) -> bool {
-        matches!(self, GinStrategy::Overlaps | GinStrategy::JsonHasAnyKey)
+        matches!(
+            self,
+            GinStrategy::Overlaps | GinStrategy::ContainedBy | GinStrategy::JsonHasAnyKey
+        )
     }
 
     /// The estimator's access-method class for this strategy (spec/cost/estimator.toml).
@@ -89,6 +95,7 @@ impl GinStrategy {
         use crate::estimator_constants::*;
         match self {
             GinStrategy::Contains => ACCESS_GIN_CONTAINS,
+            GinStrategy::ContainedBy => ACCESS_GIN_CONTAINED,
             GinStrategy::Overlaps => ACCESS_GIN_OVERLAPS,
             GinStrategy::Member => ACCESS_GIN_MEMBER,
             GinStrategy::Equal => ACCESS_GIN_EQUAL,
@@ -4326,17 +4333,32 @@ pub(crate) fn gin_column_tag(key_count: usize, pos: usize) -> Option<u8> {
     (key_count > 1).then(|| u8::try_from(pos).expect("a GIN index has at most 32 key columns"))
 }
 
-/// `term` under a multi-column index's column `tag` (gin.md §4.4): `tag ‖ term`, or the bare term.
-pub(crate) fn gin_tagged_term(tag: Option<u8>, term: Vec<u8>) -> Vec<u8> {
-    match tag {
-        None => term,
-        Some(tag) => {
-            let mut tagged = Vec::with_capacity(term.len() + 1);
-            tagged.push(tag);
-            tagged.extend_from_slice(&term);
-            tagged
-        }
+/// The `array_ops` category byte of an element term (gin.md §4, format v64): PostgreSQL's
+/// `GIN_CAT_NORM_KEY`.
+pub(crate) const GIN_CAT_NORM_KEY: u8 = 0x00;
+/// The `array_ops` empty item's whole posting prefix (gin.md §4, format v64): PostgreSQL's
+/// `GIN_CAT_EMPTY_ITEM`, carried by a row whose array has no element.
+pub(crate) const GIN_CAT_EMPTY_ITEM: u8 = 0x02;
+
+/// An opclass `term`'s posting prefix in an index (gin.md §4/§4.4): a multi-column index's column
+/// `tag`, then — for `array_ops` — the element category byte, then the term. A `jsonb_ops` term is
+/// its own prefix.
+pub(crate) fn gin_posting_prefix(tag: Option<u8>, opclass: GinOpclass, term: &[u8]) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(term.len() + 2);
+    prefix.extend(tag);
+    if let GinOpclass::Array(_) = opclass {
+        prefix.push(GIN_CAT_NORM_KEY);
     }
+    prefix.extend_from_slice(term);
+    prefix
+}
+
+/// The empty item's posting prefix under a multi-column index's column `tag` (gin.md §4/§4.4).
+pub(crate) fn gin_empty_item_prefix(tag: Option<u8>) -> Vec<u8> {
+    let mut prefix = Vec::with_capacity(2);
+    prefix.extend(tag);
+    prefix.push(GIN_CAT_EMPTY_ITEM);
+    prefix
 }
 
 /// The disjunctive GIN conjunct (gin.md §6.3): the first conjunct of the `WHERE` AND-chain that is an
@@ -4631,11 +4653,25 @@ where
     match filter {
         RExpr::And(l, r) => gin_match_operand(l, col_global, query_ok)
             .or_else(|| gin_match_operand(r, col_global, query_ok)),
+        // `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). `<@` is `@>` with
+        // its operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
         RExpr::ArrayFunc {
-            func: ArrayFunc::Contains,
+            func: func @ (ArrayFunc::Contains | ArrayFunc::ContainedBy),
             args,
-        } if args.len() == 2 => (is_column(&args[0], col_global) && query_ok(&args[1]))
-            .then_some((GinStrategy::Contains, &args[1])),
+        } if args.len() == 2 => {
+            let (container, contained) = if matches!(func, ArrayFunc::Contains) {
+                (&args[0], &args[1])
+            } else {
+                (&args[1], &args[0])
+            };
+            if is_column(container, col_global) && query_ok(contained) {
+                Some((GinStrategy::Contains, contained))
+            } else if is_column(contained, col_global) && query_ok(container) {
+                Some((GinStrategy::ContainedBy, container))
+            } else {
+                None
+            }
+        }
         RExpr::ArrayFunc {
             func: ArrayFunc::Overlaps,
             args,
@@ -5265,11 +5301,11 @@ pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
 }
 
 /// A GIN index's entry keys for one row (spec/design/gin.md §4): one entry per DISTINCT non-NULL
-/// array element — `encode_element(term) ‖ storage_key`, with NO presence tag (a term is never
-/// NULL) and an empty payload. A NULL array column value and an empty array both yield no entries
-/// (so they never appear in any posting list — correct for `@>`/`&&`). Returned sorted by encoded
-/// term (= key-encoding byte order, which is order-preserving for every admitted element type), so
-/// the per-row order is deterministic. `array_ops` over any admitted element type (§3).
+/// array element — `[tag] ‖ 0x00 ‖ element_key ‖ storage_key`, with NO presence tag (a term is never
+/// NULL) and an empty payload — or one `jsonb_ops` term each. An array with no element carries the
+/// empty item `[tag] ‖ 0x02 ‖ storage_key` instead (format v64, so `<@` can enumerate it); a NULL
+/// array column value and an array of only NULL elements yield no entries (no accelerated operator
+/// can be TRUE on them). Returned sorted by posting prefix, so the per-row order is deterministic.
 pub(crate) fn gin_entries(
     columns: &[Column],
     cols: &[usize],
@@ -5284,10 +5320,17 @@ pub(crate) fn gin_entries(
         let opclass = GinOpclass::for_type(&columns[ci].ty)
             .expect("a GIN index column has an operator class (CREATE INDEX / ALTER gate)");
         let tag = gin_column_tag(cols.len(), pos);
-        let terms = gin_value_terms(opclass, &*resident(&row[ci])?)
-            .into_iter()
-            .map(|term| gin_tagged_term(tag, term))
-            .collect();
+        let value = resident(&row[ci])?;
+        // An array with no element at all carries the empty item (gin.md §4, format v64); an array
+        // of only NULL elements and a NULL value carry nothing.
+        let terms = if matches!(&*value, Value::Array(arr) if arr.elements.is_empty()) {
+            vec![gin_empty_item_prefix(tag)]
+        } else {
+            gin_value_terms(opclass, &value)
+                .iter()
+                .map(|term| gin_posting_prefix(tag, opclass, term))
+                .collect()
+        };
         entries.extend(gin_entry_keys(terms, storage_key));
     }
     // A multi-column index's entries ascend by tag, then term; a duplicate key column yields the

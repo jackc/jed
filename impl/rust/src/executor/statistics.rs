@@ -530,7 +530,9 @@ pub(crate) fn statistics_gin_estimate(
                 total_entries,
             });
         }
-        GinQuery::FullScan => return None,
+        // The empty item has no term statistics (an empty array has no term): no estimate
+        // (statistics.md §6.1).
+        GinQuery::FullScan | GinQuery::WithEmpty(_) => return None,
         GinQuery::Terms(terms) => {
             crate::gin_jsonpath::GinTree::from_terms(strategy.is_any(), terms)
         }
