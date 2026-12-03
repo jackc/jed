@@ -103,6 +103,11 @@
 #   distinct_order — `SELECT DISTINCT a ... ORDER BY a` over a composite PK (a, b) dedups STREAMING in
 #              PK scan order (the sort elided, cost.md §3 "DISTINCT"); with a LIMIT it short-circuits a
 #              top-N. The distinct-`a` windows must reconstruct the by-construction sorted distinct set.
+#   distinct_on_order — `SELECT DISTINCT ON (a) a, b ... ORDER BY a, b` over a composite PK (a, b)
+#              dedups STREAMING in PK scan order, forward and reverse (the sort elided, planner.md §4);
+#              with a LIMIT the scan stops early. `ON (c)` over an index on (c, b) bounded by `c >= lo`
+#              may walk the index. Every window must match the by-construction first row of each key
+#              run, and the `+ 0`-defeated key (always sorted) must agree.
 #   join_order — a two-table INNER join `... ORDER BY a.id LIMIT k` whose ORDER BY is the OUTER PK is
 #              served by the nested loop in (outer PK, inner key) order (the sort elided, cost.md §3
 #              "JOIN"); with a LIMIT it short-circuits the loop. The windows + the no-LIMIT eager full
@@ -483,6 +488,12 @@ DISTINCT_ORDER_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_k
                         dml.insert_multi_row query.select query.distinct query.order_by
                         query.order_by_keys query.limit query.offset query.order_by_pk_scan
                         types.i32].freeze
+DISTINCT_ON_ORDER_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key
+                           ddl.secondary_index dml.insert dml.insert_multi_row query.select
+                           query.distinct_on query.distinct_on_streaming query.order_by
+                           query.order_by_keys query.limit query.offset
+                           query.order_by_pk_scan query.comparison_order expr.arithmetic
+                           types.i32].freeze
 JOIN_ORDER_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                     query.join_inner query.qualified_column query.table_alias query.where_eq
                     query.comparison_order query.order_by query.order_by_keys query.limit
@@ -2500,6 +2511,59 @@ def gen_distinct_order(seed)
     out << "# SELECT DISTINCT a ORDER BY a #{clause.empty? ? '(full)' : clause}"
     q(out, "I", "SELECT DISTINCT a FROM t ORDER BY a #{clause}".strip, flat.call(exp))
   end
+
+  out.join("\n") + "\n"
+end
+
+# --- scenario: DISTINCT ON over an order-serving scan vs the sorted answer -----------------------
+def gen_distinct_on_order(seed)
+  rng = Random.new(seed)
+  avals = (1..30).to_a.sample(rng.rand(5..8), random: rng).sort
+  rows = []
+  avals.each do |a|
+    # 1..4 distinct b's per a, so (a, b) is the unique PK and `a` has runs to dedup; c repeats.
+    (1..12).to_a.sample(rng.rand(1..4), random: rng).each { |b| rows << [a, b, rng.rand(1..6)] }
+  end
+  flat = ->(pairs) { pairs.flat_map { |x, y| [x.to_s, y.to_s] } }
+  # The first row of each run of `key` in the order `cmp` (the sort-then-dedup answer).
+  firsts = lambda do |src, key, cmp|
+    src.sort(&cmp).chunk_while { |x, y| key.call(x) == key.call(y) }.map(&:first)
+  end
+  asc = firsts.call(rows, ->(r) { r[0] }, ->(x, y) { [x[0], x[1]] <=> [y[0], y[1]] }).map { |r| r[0, 2] }
+  desc = firsts.call(rows, ->(r) { r[0] }, ->(x, y) { [y[0], y[1]] <=> [x[0], x[1]] }).map { |r| r[0, 2] }
+  even = firsts.call(rows.select { |r| r[1].even? }, ->(r) { r[0] },
+                     ->(x, y) { [x[0], x[1]] <=> [y[0], y[1]] }).map { |r| r[0, 2] }
+  lo = rng.rand(2..5)
+  by_c = firsts.call(rows.select { |r| r[2] >= lo }, ->(r) { r[2] },
+                     ->(x, y) { [x[2], x[1]] <=> [y[2], y[1]] }).map { |r| [r[2], r[1]] }
+  n = asc.size
+  k = rng.rand(1..n - 1)
+
+  out = header(seed, DISTINCT_ON_ORDER_REQ, "DISTINCT ON over an order-serving scan (streaming dedup)")
+  stmt(out, "CREATE TABLE t (a i32, b i32, c i32, PRIMARY KEY (a, b))")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |r| "(#{r.join(', ')})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_c_b ON t (c, b)")
+
+  [["LIMIT #{k}", asc[0, k]], ["LIMIT #{k} OFFSET 1", asc[1, k] || []], ["", asc]].each do |clause, exp|
+    out << "# DISTINCT ON (a) ORDER BY a, b #{clause.empty? ? '(full)' : clause}: PK order"
+    q(out, "II", "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b #{clause}".strip, flat.call(exp))
+    out << "# ... the same window through the sort (`a + 0` defeats the PK order)"
+    q(out, "II", "SELECT DISTINCT ON (a + 0) a, b FROM t ORDER BY a + 0, b #{clause}".strip, flat.call(exp))
+  end
+  out << "# DISTINCT ON (a) ORDER BY a DESC, b DESC LIMIT #{k}: the reverse PK scan"
+  q(out, "II", "SELECT DISTINCT ON (a) a, b FROM t ORDER BY a DESC, b DESC LIMIT #{k}", flat.call(desc[0, k]))
+  q(out, "II", "SELECT DISTINCT ON (a + 0) a, b FROM t ORDER BY a + 0 DESC, b DESC LIMIT #{k}",
+    flat.call(desc[0, k]))
+  out << "# a WHERE filters before the dedup"
+  q(out, "II", "SELECT DISTINCT ON (a) a, b FROM t WHERE b % 2 = 0 ORDER BY a, b LIMIT #{k}",
+    flat.call(even[0, k]))
+  q(out, "II", "SELECT DISTINCT ON (a + 0) a, b FROM t WHERE b % 2 = 0 ORDER BY a + 0, b LIMIT #{k}",
+    flat.call(even[0, k]))
+  out << "# DISTINCT ON (c) over `c >= #{lo}`: the (c, b) index may serve the order"
+  q(out, "II", "SELECT DISTINCT ON (c) c, b FROM t WHERE c >= #{lo} ORDER BY c, b", flat.call(by_c))
+  q(out, "II", "SELECT DISTINCT ON (c) c, b FROM t WHERE c >= #{lo} ORDER BY c, b LIMIT 2", flat.call(by_c[0, 2]))
+  q(out, "II", "SELECT DISTINCT ON (c + 0) c, b FROM t WHERE c + 0 >= #{lo} ORDER BY c + 0, b LIMIT 2",
+    flat.call(by_c[0, 2]))
 
   out.join("\n") + "\n"
 end
@@ -6004,6 +6068,7 @@ SCENARIOS = {
   "index_order" => method(:gen_index_order),
   "index_key_order" => method(:gen_index_key_order),
   "distinct_order" => method(:gen_distinct_order),
+  "distinct_on_order" => method(:gen_distinct_on_order),
   "agg_order" => method(:gen_agg_order),
   "join_order" => method(:gen_join_order),
   "join_inl_topn" => method(:gen_join_inl_topn),
