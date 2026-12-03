@@ -251,6 +251,47 @@ impl Engine {
         };
         // A disjunctive bound's query is its `OR` node (gin.md §6.3): every arm's operand is
         // extracted, in source order, before any posting list is read.
+        // A combined multi-column bound (gin.md §4.4): every column's tree, tagged, under one AND
+        // on the one index — ALL-mode terms of every column merge into one skip-scan.
+        if !gb.and_cols.is_empty() {
+            let mut trees: Vec<GinTree> = Vec::with_capacity(gb.and_cols.len());
+            for col in &gb.and_cols {
+                let (strategy, operand) = gin_match(query, col.col_global, col.opclass)
+                    .expect("a combined GIN bound's columns each match (plan-time detection)");
+                let qv = operand.eval_unmetered(query_row, env, meter)?;
+                match gin_query_terms(col.opclass, strategy, &qv) {
+                    // One provably-empty column empties the whole conjunction.
+                    GinQuery::Empty => return Ok((Vec::new(), (0, 0, 0))),
+                    // Rows the index cannot enumerate: this column bounds nothing (the residual
+                    // filter applies it).
+                    GinQuery::FullScan => {}
+                    GinQuery::Terms(terms) => trees.push(
+                        GinTree::from_terms(strategy.is_any(), terms)
+                            .map_terms(&|term| gin_posting_prefix(col.tag, col.opclass, &term)),
+                    ),
+                    GinQuery::WithEmpty(terms) => {
+                        let mut prefixes: Vec<Vec<u8>> = terms
+                            .iter()
+                            .map(|term| gin_posting_prefix(col.tag, col.opclass, term))
+                            .collect();
+                        prefixes.push(gin_empty_item_prefix(col.tag));
+                        trees.push(GinTree::from_terms(true, prefixes));
+                    }
+                    GinQuery::Tree(tree) => trees.push(
+                        tree.map_terms(&|term| gin_posting_prefix(col.tag, col.opclass, &term)),
+                    ),
+                }
+            }
+            if trees.is_empty() {
+                let (entries, pages, slabs) = store.scan_with_units(mask)?;
+                return Ok((entries, (pages, slabs, 0)));
+            }
+            let tree = GinTree::and_of(trees);
+            let mut gather = GinGather::default();
+            let candidates = gather.eval(self.index_store(&gb.name_key), &tree)?;
+            meter.charge(COSTS.gin_entry * gather.entries as i64);
+            return self.gin_fetch_candidates(store, candidates, gather.pages, mask, keys_only);
+        }
         // Each arm gathers through its own (index, column) — several for a multi-arm bound.
         let single;
         let arm_defs: &[GinArm] = if gb.or_arms.is_empty() {
@@ -332,8 +373,19 @@ impl Engine {
             union.into_iter().collect()
         };
         meter.charge(COSTS.gin_entry * gather.entries as i64);
-        let mut pages = gather.pages;
+        self.gin_fetch_candidates(store, candidates, gather.pages, mask, keys_only)
+    }
 
+    /// Point-look-up a GIN gather's candidates in storage-key order (gin.md §6 step 4), adding each
+    /// lookup's nodes to the gather's `pages`.
+    fn gin_fetch_candidates(
+        &self,
+        store: &TableStore,
+        candidates: Vec<Vec<u8>>,
+        mut pages: usize,
+        mask: &[bool],
+        keys_only: bool,
+    ) -> Result<(Vec<(Vec<u8>, Row)>, ScanUnits)> {
         let mut slabs = 0usize;
         let mut fetches = 0usize;
         let mut rows = Vec::with_capacity(candidates.len());

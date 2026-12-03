@@ -49,6 +49,11 @@ impl GinTree {
         }
     }
 
+    /// The AND of non-empty `nodes`, normalized (a combined multi-column gather, gin.md §4.4).
+    pub(crate) fn and_of(nodes: Vec<GinTree>) -> GinTree {
+        GinTree::normalize_and(nodes)
+    }
+
     fn normalize_and(nodes: Vec<GinTree>) -> GinTree {
         GinTree::normalize(true, nodes)
     }

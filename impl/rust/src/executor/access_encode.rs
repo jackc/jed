@@ -148,6 +148,10 @@ pub(crate) struct GinBound {
     /// disjunction's arms all name this bound's index and column; a multi-arm bound's
     /// (`query.gin_bitmap_or`) use several, and `name_key` is then their distinct names joined.
     pub(crate) or_arms: Vec<GinArm>,
+    /// A combined multi-column bound (gin.md §4.4, `query.gin_multi_column_and`): every key column
+    /// of the index, in key order, with an accelerable conjunct — two or more — each with its
+    /// strategy. Empty otherwise; non-empty, `strategy`, `col_global` and `tag` are the first's.
+    pub(crate) and_cols: Vec<GinArm>,
     /// The column tag of a multi-column GIN index (gin.md §4.4): the key position of the bound's
     /// column, prefixed to every query term. `None` for a single-column index, whose entries carry
     /// no tag.
@@ -188,6 +192,12 @@ impl GinBound {
     /// class, or for a disjunctive bound the OR fold of every arm's class in source order.
     pub(crate) fn structural_selectivity(&self) -> crate::estimator::Selectivity {
         use crate::estimator::{or_selectivities, selectivity_class};
+        if !self.and_cols.is_empty() {
+            return self.and_cols.iter().skip(1).fold(
+                selectivity_class(self.and_cols[0].strategy.access_method()),
+                |acc, col| acc.and(selectivity_class(col.strategy.access_method())),
+            );
+        }
         if self.or_arms.is_empty() {
             return selectivity_class(self.strategy.access_method());
         }
@@ -2612,6 +2622,9 @@ fn gin_candidate_term_estimate(
     let Some(ScanBound::Gin(bound)) = bound else {
         return None;
     };
+    if !bound.and_cols.is_empty() {
+        return gin_combined_term_estimate(bound, residual?, rel, catalog);
+    }
     // A single-conjunct bound is one arm on its own index and column.
     let arms: Vec<(GinArm, &RExpr)> = if bound.or_arms.is_empty() {
         let (strategy, operand) = gin_match(residual?, bound.col_global, bound.opclass)?;
@@ -2708,6 +2721,59 @@ fn gin_candidate_term_estimate(
             height,
         ));
     }
+    Some((rows, entries, pages))
+}
+
+/// A combined multi-column bound's term estimate (gin.md §4.4, statistics.md §6.1): its key columns'
+/// estimates folded in key order like a term tree's AND node — the first column's rows and entries,
+/// then each later column adds its entries and scales the rows by its `rows / N` — or `None` when any
+/// column has no term estimate. Pages scale the summed entries over the index's total occurrences.
+fn gin_combined_term_estimate(
+    bound: &GinBound,
+    filter: &RExpr,
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+) -> Option<(i64, i64, i64)> {
+    let mut folded: Option<(i64, i64)> = None;
+
+    for col in &bound.and_cols {
+        let (strategy, operand) = gin_match(filter, col.col_global, col.opclass)?;
+        if strategy != col.strategy {
+            return None;
+        }
+        let column = col.col_global.checked_sub(rel.offset)?;
+        let e = statistics_gin_estimate(rel, column, col.opclass, strategy, operand, catalog)?;
+        let n = current_column_statistics(rel, column, catalog)?.rows;
+        folded = Some(match folded {
+            None => (e.rows, e.entries),
+            Some((rows, entries)) => (
+                statistics_scale(rows, e.rows, n),
+                crate::estimator::sat_add(entries, e.entries),
+            ),
+        });
+    }
+    let (rows, entries) = folded?;
+    let total = rel
+        .table
+        .indexes
+        .iter()
+        .find(|idx| idx.name == bound.name_key)
+        .and_then(IndexDef::column_ordinals)
+        .map_or(0, |cols| {
+            cols.iter().fold(0i64, |acc, &c| {
+                crate::estimator::sat_add(
+                    acc,
+                    statistics_gin_total_entries(rel, c, catalog).unwrap_or(0),
+                )
+            })
+        });
+    let index = catalog.index_store_scoped(rel.db.as_deref(), &bound.name_key);
+    let (nodes, height) = (index.node_count() as i64, index.height() as i64);
+    let pages = estimator_clamp_pages(
+        statistics_scale(nodes, entries, total.max(1)),
+        nodes,
+        height,
+    );
     Some((rows, entries, pages))
 }
 
@@ -4076,6 +4142,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
                             strategy,
                             col_global,
                             or_arms: Vec::new(),
+                            and_cols: Vec::new(),
                             tag: gin_column_tag(cols.len(), pos),
                         })),
                         where_filter,
@@ -4392,17 +4459,34 @@ pub(crate) fn build_gin_bound_for_index(
             Some((gin_column_tag(cols.len(), pos), offset + ci, opclass))
         })
         .collect();
-    for &(tag, col_global, opclass) in &keyed {
-        if let Some((strategy, _)) = gin_match(filter, col_global, opclass) {
-            return Some(GinBound {
+    // Every key column with an accelerable conjunct, in key order: one is the ordinary bound, two or
+    // more one combined gather (gin.md §4.4).
+    let matched: Vec<GinArm> = keyed
+        .iter()
+        .filter_map(|&(tag, col_global, opclass)| {
+            gin_match(filter, col_global, opclass).map(|(strategy, _)| GinArm {
+                strategy,
                 name_key: idx.name.to_string(),
                 opclass,
-                strategy,
                 col_global,
-                or_arms: Vec::new(),
                 tag,
-            });
-        }
+            })
+        })
+        .collect();
+    if let Some(first) = matched.first() {
+        return Some(GinBound {
+            name_key: idx.name.to_string(),
+            opclass: first.opclass,
+            strategy: first.strategy,
+            col_global: first.col_global,
+            or_arms: Vec::new(),
+            tag: first.tag,
+            and_cols: if matched.len() > 1 {
+                matched
+            } else {
+                Vec::new()
+            },
+        });
     }
     // No single accelerable conjunct: an `OR` conjunct whose every arm is one (an `IN` list over the
     // column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
@@ -4428,6 +4512,7 @@ pub(crate) fn build_gin_bound_for_index(
             strategy: or_arms[0].strategy,
             col_global,
             or_arms,
+            and_cols: Vec::new(),
             tag,
         });
     }
@@ -4505,6 +4590,14 @@ pub(crate) fn gin_or_arms(or: &RExpr) -> Vec<&RExpr> {
 /// the single conjunct's query operand, or a disjunctive bound's `OR` node (gin.md §6.3). Plan time
 /// and execution use the same matchers, so they agree on the conjunct by construction.
 pub(crate) fn gin_bound_query<'a>(filter: &'a RExpr, gb: &GinBound) -> Option<&'a RExpr> {
+    if !gb.and_cols.is_empty() {
+        // A combined bound re-finds each column's conjunct in the whole filter (gin.md §4.4).
+        return gb
+            .and_cols
+            .iter()
+            .all(|col| gin_match(filter, col.col_global, col.opclass).is_some())
+            .then_some(filter);
+    }
     if gb.or_arms.is_empty() {
         gin_match(filter, gb.col_global, gb.opclass).map(|(_, q)| q)
     } else {
@@ -4589,6 +4682,7 @@ pub(crate) fn build_gin_multi_arm_bound(filter: &RExpr, rel: &ScopeRel) -> Optio
             strategy: first.strategy,
             col_global: first.col_global,
             or_arms: Vec::new(),
+            and_cols: Vec::new(),
             tag: first.tag,
         };
         bound.or_arms = or_arms;
