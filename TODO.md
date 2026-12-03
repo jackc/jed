@@ -136,9 +136,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     take the predicate's *structural* selectivity (estimator.md §7 — 0.005 for an equality or
     `IS NULL`) even on an analyzed table, so on `query/index_partial_access_paths.test`
     (`po JOIN pa ON pa.amt = po.want AND pa.status = 'active'`) it estimated 2 rows against 40 and
-    displaced the index-nested-loop (cost 177 → 1770). It needs a statistics-aware row estimate for
-    a partial scan, and a decision for un-analyzed tables, where a soft-delete predicate
-    (`deleted_at IS NULL`) is usually not selective. Outer-joined relations also keep the structural
+    displaced the index-nested-loop (cost 177 → 1770). An analyzed table now has the
+    statistics-aware row estimate it needed (estimator.md §7 refines the predicate per conjunct;
+    `pa.status = 'active'` would estimate 40 of 400), so the analyzed half is unblocked; what remains
+    is a decision for un-analyzed tables, where the structural estimate stands and a soft-delete
+    predicate (`deleted_at IS NULL`) is usually not selective. Outer-joined relations also keep the structural
     access selector, so only inner-join islands would gain it; that needs its own NULL-extension
     guard (a predicate a NULL-extended row satisfies).
   - [ ] _follow-on (its own slice + NoREC relation):_ equality or a range *on* a container or enum key
@@ -220,12 +222,17 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] **Rust cached typed programs** — [proposal](spec/design/rust-expression-specialization.md).
   - [ ] **TS CSP-compatible specialization** — [proposal](spec/design/ts-expression-specialization.md).
 - [x] **Cost as a plan input.** → [estimator.md](spec/design/estimator.md), [statistics.md](spec/design/statistics.md), [explain.md](spec/design/explain.md)
-  - [ ] _follow-on:_ subqueries in a top-level `INSERT … VALUES` slot plan unbound by the custom-plan
-    pass ([estimator.md §6.1](spec/design/estimator.md)).
-  - [ ] _follow-on:_ `key = ANY(f32[])` against an `f64` key still full-scans. _(size: S)_
-  - [ ] _follow-on:_ fold an uncorrelated subquery inside a derived-table, view or CTE body once,
-    as everywhere else; it now runs with the body per row, so its `IN` point set widens to every key
-    (cost.md "Where an uncorrelated subquery is not folded"). _(size: S)_
+  - [ ] _follow-on:_ EXPLAIN given values fails with 42601 ("statement expects 0") when a `$N`
+    appears only where estimation does not resolve — an `INSERT … VALUES` slot, and likely an
+    `UPDATE … SET` value or a RETURNING item: the typing pass of `estimate_explain` /
+    `estimateExplain` types only what it estimates. Type the whole statement there, in every core.
+    _(size: S)_
+  - [ ] _follow-on:_ `f64key IN (SELECT f32col)` (and the reverse) still full-scans: a membership
+    subquery's point set keeps the same-width lane rule ([memory.md §5.4](spec/design/memory.md));
+    the `= ANY(array)` float pair is landed. _(size: S)_
+  - [ ] _follow-on:_ fold an uncorrelated subquery inside a nested `WITH` node's body once; it still
+    runs per evaluation of the node (cost.md "Where an uncorrelated subquery is not folded"). Needs a
+    per-subquery test that it reads none of the node's own CTEs. _(size: S)_
   - [ ] _follow-on:_ statistics quality — pattern selectivity, multi-column correlation, configurable
     targets, MCV-aware join skew, automatic analyze, facts for composite/array/json, GIN term
     statistics for `<@`, an element-count histogram for array `=`, and histogram interpolation for
@@ -235,9 +242,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ price PK point descents like secondary-index fetches (`index_fetch`,
     [cost.md §3](spec/design/cost.md)); a large PK `IN` list or PK index-nested-loop now looks
     cheaper than it runs. Re-pins every point-lookup cost. _(size: M)_
-  - [ ] _follow-on:_ refine a partial index's predicate with column statistics; today a full scan of
-    `… WHERE hot` estimates half the table however rare `hot` is ([estimator.md §7](spec/design/estimator.md),
-    `query/index_partial_full_scan.test`). _(size: S)_
 - [ ] **Parallel execution within a query** — scans, joins, aggregation and sorts across threads over
   the pinned snapshot, with results, cost and errors identical to serial execution
   ([determinism.md](spec/design/determinism.md)). Needs the thread-count `CreateOptions` knob and a

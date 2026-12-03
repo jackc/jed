@@ -182,3 +182,35 @@ test("custom plans: a LIMIT / OFFSET parameter is sensitive", () => {
     (e: unknown) => (e as { state?: string }).state === "invalid_row_count_in_limit_clause",
   );
 });
+
+// A subquery in a prepared INSERT ... VALUES slot plans with each execution's bound value
+// (estimator.md §6.1): every run costs what its literal twin does, whichever value ran before it.
+test("custom plans: an INSERT ... VALUES slot subquery plans per value", () => {
+  const db = seed();
+  execute(db, "CREATE TABLE picked (id i32 PRIMARY KEY)");
+  const stmt = prepare(
+    db,
+    "INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1))",
+  );
+  const literal = (v: string): bigint => {
+    execute(db, "DELETE FROM picked");
+    const { cost } = run(
+      db,
+      `INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = ${v}))`,
+    );
+    execute(db, "DELETE FROM picked");
+    return cost;
+  };
+  const common = literal("1");
+  const rare = literal("70");
+  assert.notEqual(common, rare, "the two values should plan differently");
+  for (let i = 0; i < 2; i++) {
+    for (const [v, want] of [
+      [1n, common],
+      [70n, rare],
+    ] as const) {
+      assert.equal(drain(db, stmt, [intValue(v)]).cost, want, `cat = ${v}`);
+      execute(db, "DELETE FROM picked");
+    }
+  }
+});

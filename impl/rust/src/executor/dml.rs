@@ -206,7 +206,7 @@ impl Engine {
     ) -> Result<Outcome> {
         // The general path (a SELECT source, ON CONFLICT, or a write through a view) is planned
         // before the values are bound; a probe that read one restarts the statement with the values
-        // visible (estimator.md §6.1). The plain-VALUES fast path opens no boundary, as in Go/TS.
+        // visible (estimator.md §6.1). The plain-VALUES path opens its own on a plan-cache miss.
         let general = matches!(&ins.source, InsertSource::Query(_))
             || ins.on_conflict.is_some()
             || self
@@ -1009,10 +1009,22 @@ impl Engine {
             }
         }
 
+        // A value slot's subquery is planned during resolution, so a miss opens a plan→bind
+        // boundary (estimator.md §6.1): a probe that read a parameter's value restarts the statement
+        // with the values visible. A plan with no subquery is cacheable and reads no value, so it
+        // leaves the boundary before executing.
+        let mut planning = plan_params::begin();
         let plan = self.resolve_insert_values_plan(ins, ctx)?;
         if !plan.cacheable {
-            return self.execute_insert_values_uncached(ins, params, ctx, plan);
+            let bound = self.bind_insert_values_params(params, &plan)?;
+            if planning.bind(&bound) {
+                return plan_params::restart(&bound, || {
+                    self.execute_insert_values_cached(ins, params, ctx, None, false)
+                });
+            }
+            return self.execute_insert_values_uncached(ins, bound, ctx, plan);
         }
+        drop(planning);
         let signature = self.insert_target_signature(ins.db.as_deref(), &ins.table);
         let committed_signature =
             self.committed_insert_target_signature(ins.db.as_deref(), &ins.table);
@@ -1234,11 +1246,10 @@ impl Engine {
     fn execute_insert_values_uncached(
         &mut self,
         ins: &Insert,
-        params: &[Value],
+        bound: Vec<Value>,
         ctx: CteCtx,
         mut plan: InsertValuesPlan,
     ) -> Result<Outcome> {
-        let bound = self.bind_insert_values_params(params, &plan)?;
         let mut meter = self.session.new_meter();
         self.fold_value_exprs(&mut plan.value_exprs, &bound, ctx, &mut meter)?;
         // The RETURNING sublinks fold after the rows materialize (below), so a VALUES evaluation

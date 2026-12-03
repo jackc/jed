@@ -312,3 +312,35 @@ fn limit_offset_parameter_is_sensitive() {
         .unwrap_err();
     assert_eq!(err.code(), "2201W");
 }
+
+/// A subquery in a prepared `INSERT ... VALUES` slot plans with each execution's bound value
+/// (estimator.md §6.1): every run costs what its literal twin does, whichever value ran before it.
+#[test]
+fn insert_values_slot_subquery_plans_per_value() {
+    let mut s = mem();
+    seed(&mut s);
+    exec(&mut s, "CREATE TABLE picked (id i32 PRIMARY KEY)");
+    let stmt = s
+        .prepare("INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1))")
+        .unwrap();
+    let literal = |s: &mut Session, v: &str| -> i64 {
+        exec(s, "DELETE FROM picked");
+        let c = drain_sql(
+            s,
+            &format!("INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = {v}))"),
+            &[],
+        )
+        .1;
+        exec(s, "DELETE FROM picked");
+        c
+    };
+    let common = literal(&mut s, "1");
+    let rare = literal(&mut s, "70");
+    assert_ne!(common, rare, "the two values should plan differently");
+    for _ in 0..2 {
+        for (v, want) in [(1, common), (70, rare)] {
+            assert_eq!(drain(&mut s, &stmt, &[Value::Int(v)]).1, want, "cat = {v}");
+            exec(&mut s, "DELETE FROM picked");
+        }
+    }
+}

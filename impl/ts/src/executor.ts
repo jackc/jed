@@ -15188,6 +15188,7 @@ export class Engine {
 
     const signature = this.insertTargetSignature(ins.db, ins.table);
     let plan: InsertValuesPlan;
+    let bound: Value[];
     if (
       signature !== null &&
       holder?.cache !== null &&
@@ -15195,12 +15196,30 @@ export class Engine {
       this.insertSignatureMatches(holder.cache.signature, signature)
     ) {
       plan = holder.cache.plan;
+      bound = this.bindInsertValuesParams(params, plan);
     } else {
-      plan = this.resolveInsertValuesPlan(ins, table, ctx);
+      // A value slot's subquery is planned during resolution, so a miss opens a plan→bind boundary
+      // (estimator.md §6.1): a probe that read a parameter's value restarts the statement with the
+      // values visible. A plan with no subquery is cacheable and reads no value, so it leaves the
+      // boundary before executing.
+      const planning = Planning.begin();
+      try {
+        plan = this.resolveInsertValuesPlan(ins, table, ctx);
+        bound = this.bindInsertValuesParams(params, plan);
+        if (!plan.cacheable && planning.bind(bound)) {
+          return yield* restartPlanningSteps(bound, () =>
+            this.executeInsertValuesCachedSteps(ins, params, ctx, null, false),
+          );
+        }
+        if (plan.cacheable) planning.end();
+        else return yield* this.executeInsertValuesPlanSteps(ins, plan, bound, ctx);
+      } finally {
+        planning.end();
+      }
     }
 
     const committedSignature = this.committedInsertTargetSignature(ins.db, ins.table);
-    const outcome = yield* this.executeInsertValuesPlanSteps(ins, plan, params, ctx);
+    const outcome = yield* this.executeInsertValuesPlanSteps(ins, plan, bound, ctx);
     // A working transaction may consume an exactly matching committed entry and may publish only
     // while its visible schema signature still equals committed state. Uncacheable expression
     // shapes, temp targets, and working DDL leave the existing slot untouched.
@@ -15331,25 +15350,20 @@ export class Engine {
     };
   }
 
-  private executeInsertValuesPlan(
-    ins: Insert,
-    plan: InsertValuesPlan,
-    params: Value[],
-    ctx: CteCtx,
-  ): Outcome {
-    return runSync(this.executeInsertValuesPlanSteps(ins, plan, params, ctx));
+  // Binds a VALUES plan's parameters — through the statement-wide state for a part of a WITH with
+  // data-modifying parts.
+  private bindInsertValuesParams(params: Value[], plan: InsertValuesPlan): Value[] {
+    return plan.partTypes !== null
+      ? this.bindPartParams(params, plan.partTypes)
+      : bindParams(params, plan.ptys, this.inputZone());
   }
 
   private *executeInsertValuesPlanSteps(
     ins: Insert,
     plan: InsertValuesPlan,
-    params: Value[],
+    bound: Value[],
     ctx: CteCtx,
   ): Steps<Outcome> {
-    const bound =
-      plan.partTypes !== null
-        ? this.bindPartParams(params, plan.partTypes)
-        : bindParams(params, plan.ptys, this.inputZone());
     const meter = this.session.newMeter();
     const rng = new StmtRng();
     const store = this.writeStoreScoped(ins.db, ins.table);

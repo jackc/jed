@@ -300,3 +300,37 @@ func TestCustomPlanPartialIndexProverReadsParameters(t *testing.T) {
 		t.Fatalf("only the implied value uses the index: %d vs %d", impliedCost, fullCost)
 	}
 }
+
+// A subquery in a prepared INSERT ... VALUES slot plans with each execution's bound value
+// (estimator.md §6.1): every run costs what its literal twin does, whichever value ran before it.
+func TestCustomPlanInsertValuesSlotSubquery(t *testing.T) {
+	t.Parallel()
+	s := mustSession(memDB(), SessionOptions{})
+	seedItems(t, s)
+	mustExec(t, s, "CREATE TABLE picked (id i32 PRIMARY KEY)")
+	stmt, err := s.Prepare("INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = $1))")
+	if err != nil {
+		t.Fatal(err)
+	}
+	literal := func(v string) int64 {
+		mustExec(t, s, "DELETE FROM picked")
+		_, c := runValues(t, s, "INSERT INTO picked VALUES ((SELECT min(id) FROM items WHERE cat = "+v+"))")
+		mustExec(t, s, "DELETE FROM picked")
+		return c
+	}
+	common, rare := literal("1"), literal("70")
+	if common == rare {
+		t.Fatalf("the two values should plan differently: %d", common)
+	}
+	for range 2 {
+		for _, c := range []struct {
+			v    int64
+			want int64
+		}{{1, common}, {70, rare}} {
+			if _, got := drainValues(t, s, stmt, &stmt.sc, IntValue(c.v)); got != c.want {
+				t.Fatalf("cat = %d: cost %d, literal twin %d", c.v, got, c.want)
+			}
+			mustExec(t, s, "DELETE FROM picked")
+		}
+	}
+}

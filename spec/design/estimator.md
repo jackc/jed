@@ -238,9 +238,10 @@ constant a literal of its resolved type would be — but only when the probe rea
 a parameter non-NULL that the binding makes NULL. Otherwise the probe plan already is the custom
 plan: nothing in it depended on a value. An INSERT/UPDATE/DELETE plans its target scan after binding,
 with the values; one whose resolution planned a value-reading subquery (or an `INSERT ... SELECT`
-source) restarts from resolution in a custom frame. A plain `INSERT ... VALUES` that is not written
-through a view plans nothing at the boundary, so a subquery in one of its value slots keeps the
-generic estimate, in every core.
+source) restarts from resolution in a custom frame. A plain `INSERT ... VALUES` is a boundary too: a
+subquery in one of its value slots is planned during resolution, so a probe that read a value
+restarts it in a custom frame. A VALUES list with no subquery plans nothing and reads no value, so
+its cached entry ([api.md](api.md) *Prepared INSERT cache*) is value-blind.
 
 **Sensitivity** is therefore exact with respect to the estimator: a statement is parameter-sensitive
 when its probe read a value. The reads are:

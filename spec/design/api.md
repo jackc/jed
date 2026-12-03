@@ -465,7 +465,8 @@ a host that wants to retry closes a clone.)
   eligibility is a top-level plain `INSERT ... VALUES` with one or more VALUES candidates and a
   persistent (main or attached) target. `ON CONFLICT`, writable-CTE wrappers, `INSERT ... SELECT`,
   temporary targets, and resolved structures containing an uncorrelated subquery or a
-  precompiled-regex per-execution cost flag are re-resolved on every execution. The last exclusion
+  precompiled-regex per-execution cost flag are re-resolved on every execution (a subquery planned
+  with that execution's values, [estimator.md §6.1](estimator.md)). The last exclusion
   is the same mutable-plan-state rule as SELECT; a later slice may admit it by separating that state
   from the immutable entry.
 

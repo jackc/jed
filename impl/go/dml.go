@@ -2041,16 +2041,42 @@ func (db *engine) executeInsertValuesCached(ins *insert, params []Value, ctx cte
 			if err := db.ensureCollationsWritable(cached.plan.table.Columns); err != nil {
 				return outcome{}, err
 			}
-			return db.executeInsertValuesPlan(ins, params, ctx, cached.plan, false)
+			bound, err := db.bindInsertValuesParams(params, cached.plan)
+			if err != nil {
+				return outcome{}, err
+			}
+			return db.executeInsertValuesPlan(ins, bound, ctx, cached.plan, false)
 		}
 	}
 
+	// A value slot's subquery is planned during resolution, so a miss opens a plan→bind boundary
+	// (estimator.md §6.1): a probe that read a parameter's value restarts the statement with the
+	// values visible. A plan with no subquery is cacheable and reads no value, so it leaves the
+	// boundary before executing.
+	planning := db.beginPlanning()
+	defer planning.end()
 	plan, err := db.resolveInsertValuesPlan(ins, ctx, vw)
 	if err != nil {
 		return outcome{}, err
 	}
+	bound, err := db.bindInsertValuesParams(params, plan)
+	if err != nil {
+		return outcome{}, err
+	}
+	if !plan.cacheable {
+		if planning.bind(bound) {
+			var out outcome
+			err := db.restartPlanning(bound, func() (err error) {
+				out, err = db.executeInsertValuesCached(ins, params, ctx, nil, false, vw)
+				return err
+			})
+			return out, err
+		}
+	} else {
+		planning.end()
+	}
 	sig, hasSig := db.insertTargetSignature(ins.DB, ins.Table)
-	out, err := db.executeInsertValuesPlan(ins, params, ctx, plan, !plan.cacheable)
+	out, err := db.executeInsertValuesPlan(ins, bound, ctx, plan, !plan.cacheable)
 	if err != nil {
 		return outcome{}, err
 	}
@@ -2222,17 +2248,20 @@ func (db *engine) resolveInsertValuesPlan(ins *insert, ctx cteCtx, vw *viewWrite
 	}, nil
 }
 
-// fold is set for an uncacheable plan, which this execution alone uses: its VALUES expression slots
-// (before materialization) and RETURNING list (after it) fold their uncorrelated subqueries in place
-// against this execution's params (a cacheable plan has no subquery to fold).
-func (db *engine) executeInsertValuesPlan(ins *insert, params []Value, ctx cteCtx, plan *insertValuesPlan, fold bool) (outcome, error) {
+// bindInsertValuesParams binds a VALUES plan's parameters — through the statement-wide state for a
+// part of a WITH with data-modifying parts.
+func (db *engine) bindInsertValuesParams(params []Value, plan *insertValuesPlan) ([]Value, error) {
 	bound, ok, err := db.stmtParams.take(plan.partTypes)
 	if !ok {
 		bound, err = bindParams(params, plan.ptys, db.inputZone())
 	}
-	if err != nil {
-		return outcome{}, err
-	}
+	return bound, err
+}
+
+// fold is set for an uncacheable plan, which this execution alone uses: its VALUES expression slots
+// (before materialization) and RETURNING list (after it) fold their uncorrelated subqueries in place
+// against this execution's params (a cacheable plan has no subquery to fold).
+func (db *engine) executeInsertValuesPlan(ins *insert, bound []Value, ctx cteCtx, plan *insertValuesPlan, fold bool) (outcome, error) {
 	store := db.writeStoreScoped(ins.DB, ins.Table)
 	stmtRng := newStmtRng()
 	meter := db.session.newMeter()
@@ -2308,6 +2337,7 @@ func (db *engine) executeInsertValuesPlan(ins *insert, params []Value, ctx cteCt
 	}
 	var affected int64
 	var returned [][]Value
+	var err error
 	if useSingle {
 		returned, err = db.insertOne(plan.table, store, ins.DB, plan.pk, plan.checks, plan.viewChecks, plan.defaultExprs,
 			plan.rindexes, plan.colls, stmtRng, plan.provided, singleValues, plan.retNodes, bound, ctx, meter)

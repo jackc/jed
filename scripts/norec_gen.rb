@@ -82,6 +82,9 @@
 #   body_fold — a key-bound IN / = ANY (SELECT …) inside a derived-table, view, CTE, or LATERAL body
 #              runs when the body is set up, so the body probes its values; `id + 0` full-scans. A
 #              scalar subquery in a body runs once (cost.md §3 "Subqueries").
+#   values_slot_params — a subquery in an INSERT ... VALUES slot is planned with the bound values
+#              (estimator.md §6.1): the bound slot, its literal twin, and a `c + 0` full-scan twin
+#              over a skewed, indexed, analyzed column insert the same rows.
 #   composite_key_set — IN / OR / `= ANY` sets on a composite PK's members lower to a tuple
 #              interval set (cost.md §3 "Composite primary keys"): the cartesian product of the
 #              point members' keys, with a final range member mapped under each prefix. Spelling
@@ -770,6 +773,10 @@ BODY_FOLD_REQ = %w[ddl.create_table ddl.primary_key ddl.view dml.insert dml.inse
                    query.or_in_point_lookup query.interval_set query.subquery_scalar query.subquery_in
                    query.subquery_quantified query.aggregates query.cte query.derived_table query.lateral
                    query.cross_join expr.arithmetic types.i32].freeze
+VALUES_SLOT_PARAMS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
+                            dml.insert_multi_row maintenance.analyze harness.params query.select
+                            query.where_eq query.order_by query.subquery_scalar query.aggregates
+                            expr.arithmetic types.i32 types.i64].freeze
 VIEW_REQ = %w[ddl.view ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
               query.where_eq query.comparison_order query.logical_connectives query.order_by
               query.order_by_keys query.qualified_column query.join_inner query.aggregates
@@ -2324,6 +2331,41 @@ def gen_body_fold(seed)
     rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
   q(out, "II", "SELECT d.id, d.m FROM (SELECT id, #{mx} AS m FROM t) AS d ORDER BY d.id",
     rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
+  out.join("\n") + "\n"
+end
+
+# --- scenario: INSERT ... VALUES slot subqueries planned with bound values -------------------------
+# A subquery in a VALUES slot is planned during resolution, so a bound value restarts it in a custom
+# frame (estimator.md §6.1): over a skewed, indexed, analyzed column the bound form may plan a
+# different scan than the generic estimate would. The bound slot, its literal twin, and a `c + 0`
+# twin (which never uses the index) must insert the rows computed here.
+def gen_values_slot_params(seed)
+  rng = Random.new(seed)
+  rows = (1..200).map { |id| [id, rng.rand < 0.85 ? 1 : rng.rand(2..400), rng.rand(-100..100)] }
+  out = header(seed, VALUES_SLOT_PARAMS_REQ, "INSERT ... VALUES slot subqueries (bound vs literal vs full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, c i32, v i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |r| "(#{r.join(', ')})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_c ON t (c)")
+  stmt(out, "ANALYZE t")
+  stmt(out, "CREATE TABLE dst (r i32 PRIMARY KEY, n i64, m i32)")
+  present = rows.map { |_id, c, _v| c }.uniq - [1]
+  picks = [1, present.sample(random: rng), present.sample(random: rng), 401, nil]
+  exp = []
+  r = 0
+  picks.each do |k|
+    hit = k.nil? ? [] : rows.select { |_id, c, _v| c == k }
+    n = hit.size
+    m = hit.map { |_id, _c, v| v }.min
+    lit = k.nil? ? "NULL" : k.to_s
+    [["c = $1", true], ["c = #{lit}", false], ["c + 0 = #{lit}", false]].each do |key, bound|
+      r += 1
+      out << "# params: #{lit}" if bound
+      stmt(out, "INSERT INTO dst VALUES (#{r}, (SELECT count(*) FROM t WHERE #{key}), " \
+                "(SELECT min(v) FROM t WHERE #{key}))")
+      exp.concat([r.to_s, n.to_s, m.nil? ? "NULL" : m.to_s])
+    end
+  end
+  q(out, "III", "SELECT r, n, m FROM dst ORDER BY r", exp)
   out.join("\n") + "\n"
 end
 
@@ -7031,6 +7073,7 @@ SCENARIOS = {
   "interval_set" => method(:gen_interval_set),
   "any_array" => method(:gen_any_array),
   "body_fold" => method(:gen_body_fold),
+  "values_slot_params" => method(:gen_values_slot_params),
   "composite_key_set" => method(:gen_composite_key_set),
   "index_key_set" => method(:gen_index_key_set),
   "bounded_limit" => method(:gen_bounded_limit),
