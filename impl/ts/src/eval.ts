@@ -749,6 +749,8 @@ export function evalExprMaybeSteps(e: RExpr, row: Row, env: EvalEnv, m: Meter): 
       return evalBooleanNode(e, row, env, m);
     case "or":
       return evalBooleanNode(e, row, env, m);
+    case "inList":
+      return evalInList(e, row, env, m);
     case "jsonGet":
       return evalJsonGetNodeSteps(e, row, env, m);
     case "jsonContains":
@@ -1446,6 +1448,61 @@ function* resumeOrChainRight(
   m: Meter,
 ): Steps<Value> {
   const result = foldOrChain(spine, i - 1, boolOr(acc, yield* right), row, env, m);
+  return isPendingEval(result) ? yield* result : result;
+}
+
+// evalInList evaluates an `inList` (`x IN (…)`, grammar.md §20) exactly as its left-deep OR chain
+// evaluates (cost.md §7f): one `or` charge per chain node — `n − 1` — before any operand, then the
+// operands left to right, folding with the Kleene OR and stopping at the first TRUE, which is
+// returned as is. A pending operand retains the fold as a continuation, as evalOrChain's does.
+function evalInList(e: Of<"inList">, row: Row, env: EvalEnv, m: Meter): EvalResult<Value> {
+  const operands = e.operands;
+  for (let i = 1; i < operands.length; i++) m.charge(operatorCost("or"));
+  const left = evalExprMaybeSteps(operands[0]!, row, env, m);
+  return isPendingEval(left)
+    ? resumeInList(operands, left, row, env, m)
+    : foldInList(operands, 1, left, row, env, m);
+}
+
+// foldInList folds acc (the value of operands before i) through operands i onward.
+function foldInList(
+  operands: RExpr[],
+  i: number,
+  acc: Value,
+  row: Row,
+  env: EvalEnv,
+  m: Meter,
+): EvalResult<Value> {
+  for (; i < operands.length; i++) {
+    if (acc.kind === "bool" && acc.value === true) return acc;
+    const right = evalExprMaybeSteps(operands[i]!, row, env, m);
+    if (isPendingEval(right)) return resumeInListRight(operands, i, acc, right, row, env, m);
+    acc = boolOr(acc, right);
+  }
+  return acc;
+}
+
+function* resumeInList(
+  operands: RExpr[],
+  left: Steps<Value>,
+  row: Row,
+  env: EvalEnv,
+  m: Meter,
+): Steps<Value> {
+  const result = foldInList(operands, 1, yield* left, row, env, m);
+  return isPendingEval(result) ? yield* result : result;
+}
+
+function* resumeInListRight(
+  operands: RExpr[],
+  i: number,
+  acc: Value,
+  right: Steps<Value>,
+  row: Row,
+  env: EvalEnv,
+  m: Meter,
+): Steps<Value> {
+  const result = foldInList(operands, i + 1, boolOr(acc, yield* right), row, env, m);
   return isPendingEval(result) ? yield* result : result;
 }
 

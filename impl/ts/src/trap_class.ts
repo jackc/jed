@@ -118,6 +118,8 @@ export function conjunctLossy(e: RExpr): boolean {
     case "distinct":
     case "like":
       return conjunctLossy(e.lhs) || conjunctLossy(e.rhs);
+    case "inList":
+      return e.operands.some(conjunctLossy);
     case "not":
     case "isNull":
       return conjunctLossy(e.operand);

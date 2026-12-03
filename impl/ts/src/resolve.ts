@@ -2918,16 +2918,16 @@ function resolveInExpr(
   // machinery verbatim, so the per-element operand typing (a too-wide literal → 22003, a
   // cross-family element → 42804) falls out; the OR / NOT nodes are built here exactly as
   // resolveBinary / resolveUnaryExpr build them (both operands bool — an `=` always is), so the
-  // three-valued NULL semantics and cost fall out too. The chain is assembled in a loop, not
-  // resolved as one tree: it is as deep as the list is long, and resolving it recursively would
-  // use native stack per element (cost.md §7). The LHS is evaluated once per element (the
-  // OR-chain model — a documented cost consequence, cost.md §3).
+  // three-valued NULL semantics and cost fall out too. The chain is held flat, as one `inList`
+  // node over the per-element `=` resolutions — the chain in every observable, but no walk
+  // descends once per element (cost.md §7f). The LHS is evaluated once per element (the OR-chain
+  // model — a documented cost consequence, cost.md §3).
   // A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
   // select_common_type over the operand and the list, the left operand first), so a text element is
   // read as bpchar rather than comparing as text (bpchar.md §5).
   const bpcharLhs =
     !isAdaptableOperand(e.lhs) && resolve(scope, e.lhs, null, ag, params).type.kind === "bpchar";
-  let folded: RExpr | null = null;
+  const operands: RExpr[] = [];
   for (const listElem of e.list) {
     const elem: Expr =
       bpcharLhs &&
@@ -2938,10 +2938,10 @@ function resolveInExpr(
     // The desugared comparisons carry the IN's operator position (PostgreSQL's).
     const eq: Expr = { kind: "binary", op: "eq", lhs: e.lhs, rhs: elem, loc: e.loc };
     const { node } = resolve(scope, eq, null, ag, params);
-    folded = folded === null ? node : { kind: "or", lhs: folded, rhs: node };
+    operands.push(node);
   }
-  // folded is non-null: the parser guarantees a non-empty list.
-  let node = folded as RExpr;
+  // The list is non-empty: the parser guarantees it.
+  let node: RExpr = operands.length === 1 ? (operands[0] as RExpr) : { kind: "inList", operands };
   if (e.negated) node = { kind: "not", operand: node };
   return { node, type: { kind: "bool" } };
 }

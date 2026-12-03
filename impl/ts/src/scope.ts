@@ -3580,6 +3580,14 @@ function explainCall(name: string, args: RExpr[]): string {
   return `${name}(${args.map(renderRExpr).join(", ")})`;
 }
 
+// renderInList renders an `inList` as its left-deep OR chain renders, built in one pass (cost.md
+// §7f): every chain node's opening parenthesis, then each operand closing one.
+function renderInList(operands: RExpr[]): string {
+  const parts: string[] = ["(".repeat(operands.length - 1), renderRExpr(operands[0]!)];
+  for (let i = 1; i < operands.length; i++) parts.push(" or ", renderRExpr(operands[i]!), ")");
+  return parts.join("");
+}
+
 // renderRExpr is EXPLAIN's canonical resolved-expression printer. Slots are structural (`#N`) so
 // aliases and host map order cannot affect the spelling; every compound is fully parenthesized.
 export function renderRExpr(e: RExpr): string {
@@ -3668,6 +3676,8 @@ export function renderRExpr(e: RExpr): string {
       return binary(e.lhs, "and", e.rhs);
     case "or":
       return binary(e.lhs, "or", e.rhs);
+    case "inList":
+      return renderInList(e.operands);
     case "jsonGet":
       return binary(
         e.base,

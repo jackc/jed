@@ -5388,6 +5388,9 @@ export class Engine {
       case "row":
         addMany(expr.fields);
         return;
+      case "inList":
+        addMany(expr.operands);
+        return;
       case "array":
         addMany(expr.elements);
         return;
@@ -5563,20 +5566,9 @@ export class Engine {
     return null;
   }
 
-  private estimateExpressionOwner(
-    sp: SelectPlan,
-    expr: RExpr | null,
-  ): { kind: "none" } | { kind: "one"; ordinal: number } | { kind: "mixed" } {
+  private estimateExpressionOwner(sp: SelectPlan, expr: RExpr | null): ExpressionOwner {
     if (expr === null) return { kind: "none" };
-    const merge = (
-      a: ReturnType<Engine["estimateExpressionOwner"]>,
-      b: ReturnType<Engine["estimateExpressionOwner"]>,
-    ): ReturnType<Engine["estimateExpressionOwner"]> => {
-      if (a.kind === "mixed" || b.kind === "mixed") return { kind: "mixed" };
-      if (a.kind === "one" && b.kind === "one")
-        return a.ordinal === b.ordinal ? a : { kind: "mixed" };
-      return a.kind === "one" ? a : b;
-    };
+    const merge = mergeExpressionOwner;
     if (expr.kind === "column") {
       const ordinal = sp.rels.findIndex(
         (rel) => expr.index >= rel.offset && expr.index < rel.offset + rel.colCount,
@@ -5595,6 +5587,14 @@ export class Engine {
       case "not":
       case "isNull":
         return this.estimateExpressionOwner(sp, expr.operand);
+      // The chain's owner: its operands merged left to right, as the nested pairs merge.
+      case "inList": {
+        let owner = this.estimateExpressionOwner(sp, expr.operands[0]!);
+        for (let i = 1; i < expr.operands.length; i++) {
+          owner = merge(owner, this.estimateExpressionOwner(sp, expr.operands[i]!));
+        }
+        return owner;
+      }
       case "inValues":
         return this.estimateExpressionOwner(sp, expr.lhs);
       // The GIN-served shapes, which GIN term statistics price (statistics.md §6.1).
@@ -5672,11 +5672,49 @@ export class Engine {
           this.estimatePredicateSelectivityWithStatistics(sp, expr.lhs),
           this.estimatePredicateSelectivityWithStatistics(sp, expr.rhs),
         );
+      case "inList":
+        return this.estimateInListSelectivityWithStatistics(sp, expr.operands);
       case "not":
         return notSelectivity(this.estimatePredicateSelectivityWithStatistics(sp, expr.operand));
       default:
         return estimatorPredicateSelectivity(expr);
     }
+  }
+
+  // estimateInListSelectivityWithStatistics is the left-deep chain's recursion, unrolled, for an
+  // `inList` no single relation owns: descend the prefixes `o1 … ok` until one has a single owning
+  // relation (priced by its statistics, as the chain's node is) or only `o1` is left, then OR in
+  // each later operand. The OR rule's capped sum is associative, so the parts fold as a balanced
+  // tree (orSelectivities).
+  private estimateInListSelectivityWithStatistics(sp: SelectPlan, operands: RExpr[]): Selectivity {
+    const owners: ExpressionOwner[] = [];
+    for (let i = 0; i < operands.length; i++) {
+      const own = this.estimateExpressionOwner(sp, operands[i]!);
+      owners.push(i === 0 ? own : mergeExpressionOwner(owners[i - 1]!, own));
+    }
+    let k = operands.length - 1; // the whole list was not single-owned
+    const parts: Selectivity[] = [];
+    for (;;) {
+      if (k === 1) {
+        parts.push(this.estimatePredicateSelectivityWithStatistics(sp, operands[0]!));
+        break;
+      }
+      const owner = owners[k - 1]!;
+      if (owner.kind === "one") {
+        const scope = this.estimatePlanRelScope(sp.rels[owner.ordinal]!);
+        if (scope !== null) {
+          parts.push(
+            estimatorDisjunctionSelectivityWithStatistics(operands.slice(0, k), scope, this),
+          );
+          break;
+        }
+      }
+      k--;
+    }
+    for (let i = k; i < operands.length; i++) {
+      parts.push(this.estimatePredicateSelectivityWithStatistics(sp, operands[i]!));
+    }
+    return orSelectivities(parts);
   }
 
   private estimateSimpleDistinctRows(
@@ -32607,6 +32645,8 @@ export class Engine {
       if (e.kind === "and" || e.kind === "or") {
         stack.push(e.rhs);
         stack.push(e.lhs);
+      } else if (e.kind === "inList") {
+        for (let i = e.operands.length - 1; i >= 0; i--) stack.push(e.operands[i]!);
       } else if (
         e.kind === "initPlan" &&
         e.lhs !== null &&
@@ -32896,6 +32936,17 @@ export class Engine {
         }
         return e;
       }
+      // The chain's order: each operand in list order, stopping at the first error.
+      case "inList":
+        for (let i = 0; i < e.operands.length; i++) {
+          e.operands[i] = yield* this.foldUncorrelatedInRExprSteps(
+            e.operands[i]!,
+            bound,
+            ctes,
+            cost,
+          );
+        }
+        return e;
       case "arith":
       case "compare":
       case "distinct":
@@ -34827,6 +34878,8 @@ function collectStatisticsEqualityDisjunction(
       collectStatisticsEqualityDisjunction(expr.lhs, rel, out) &&
       collectStatisticsEqualityDisjunction(expr.rhs, rel, out)
     );
+  if (expr.kind === "inList")
+    return expr.operands.every((o) => collectStatisticsEqualityDisjunction(o, rel, out));
   const comparison = statisticsComparison(expr, rel);
   if (
     comparison === null ||
@@ -34839,13 +34892,19 @@ function collectStatisticsEqualityDisjunction(
   return true;
 }
 
+// statisticsEqualityDisjunctionSelectivity is the statistics estimate of the OR of exprs, in order
+// (each an OR, an `inList`, or a disjunct — an `inList` prefix is its operands, estimate_plan),
+// null when they are not all equalities of one column against literals.
 function statisticsEqualityDisjunctionSelectivity(
-  expr: RExpr,
+  exprs: RExpr[],
   rel: ScopeRel,
   engine: Engine,
 ): Selectivity | null {
   const disjunction: { column: number | null; literals: RExpr[] } = { column: null, literals: [] };
-  if (!collectStatisticsEqualityDisjunction(expr, rel, disjunction) || disjunction.column === null)
+  if (
+    !exprs.every((e) => collectStatisticsEqualityDisjunction(e, rel, disjunction)) ||
+    disjunction.column === null
+  )
     return null;
   const current = currentColumnStatistics(engine, rel, disjunction.column);
   if (current === null) return null;
@@ -35070,30 +35129,19 @@ function estimatorPredicateSelectivity(expr: RExpr | null): Selectivity {
       }
       return result;
     }
-    case "or": {
+    case "or":
+    case "inList": {
       const disjuncts: RExpr[] = [];
       estimatorFlattenBoolean(expr, "or", disjuncts);
-      let result: Selectivity | null = null;
+      const duplicates = estimatorDuplicateEqualities(disjuncts);
+      const parts: Selectivity[] = [];
       for (let i = 0; i < disjuncts.length; i++) {
-        const part = disjuncts[i]!;
-        const equality = estimatorEqualityParts(part);
-        if (
-          equality !== null &&
-          disjuncts.slice(0, i).some((prior) => {
-            const before = estimatorEqualityParts(prior);
-            return (
-              before !== null &&
-              rexprEqShifted(equality.operand, before.operand, 0) &&
-              rexprEqShifted(equality.literal, before.literal, 0)
-            );
-          })
-        ) {
-          continue;
-        }
-        const estimated = estimatorPredicateSelectivity(part);
-        result = result === null ? estimated : orSelectivity(result, estimated);
+        if (duplicates[i]) continue;
+        parts.push(estimatorPredicateSelectivity(disjuncts[i]!));
       }
-      return result ?? { kind: "zero" };
+      // The OR rule's capped sum is associative: a balanced fold keeps a long IN list's program
+      // shallow (orSelectivities).
+      return orSelectivities(parts);
     }
     case "not":
       return notSelectivity(estimatorPredicateSelectivity(expr.operand));
@@ -35203,32 +35251,9 @@ function estimatorPredicateSelectivityWithStatistics(
       }
       return result;
     }
-    case "or": {
-      const equality = statisticsEqualityDisjunctionSelectivity(expr, rel, engine);
-      if (equality !== null) return equality;
-      const disjuncts: RExpr[] = [];
-      estimatorFlattenBoolean(expr, "or", disjuncts);
-      let result: Selectivity | null = null;
-      for (let i = 0; i < disjuncts.length; i++) {
-        const part = disjuncts[i]!;
-        const equality = estimatorEqualityParts(part);
-        if (
-          equality !== null &&
-          disjuncts.slice(0, i).some((prior) => {
-            const before = estimatorEqualityParts(prior);
-            return (
-              before !== null &&
-              rexprEqShifted(equality.operand, before.operand, 0) &&
-              rexprEqShifted(equality.literal, before.literal, 0)
-            );
-          })
-        )
-          continue;
-        const estimated = estimatorPredicateSelectivityWithStatistics(part, rel, engine);
-        result = result === null ? estimated : orSelectivity(result, estimated);
-      }
-      return result ?? { kind: "zero" };
-    }
+    case "or":
+    case "inList":
+      return estimatorDisjunctionSelectivityWithStatistics([expr], rel, engine);
     case "not":
       return (
         statisticsNegatedLeafSelectivity(expr.operand, rel, engine) ??
@@ -35239,13 +35264,91 @@ function estimatorPredicateSelectivityWithStatistics(
   }
 }
 
+// estimatorDisjunctionSelectivityWithStatistics is the relation-aware selectivity of the OR of
+// sources in order (each an OR, an `inList`, or a disjunct): the OR arm of
+// estimatorPredicateSelectivityWithStatistics, also used for an `inList` prefix (the plan-level
+// selectivity's inList arm).
+export function estimatorDisjunctionSelectivityWithStatistics(
+  sources: RExpr[],
+  rel: ScopeRel,
+  engine: Engine,
+): Selectivity {
+  const equality = statisticsEqualityDisjunctionSelectivity(sources, rel, engine);
+  if (equality !== null) return equality;
+  const disjuncts: RExpr[] = [];
+  for (const source of sources) estimatorFlattenBoolean(source, "or", disjuncts);
+  const duplicates = estimatorDuplicateEqualities(disjuncts);
+  const parts: Selectivity[] = [];
+  for (let i = 0; i < disjuncts.length; i++) {
+    if (duplicates[i]) continue;
+    parts.push(estimatorPredicateSelectivityWithStatistics(disjuncts[i]!, rel, engine));
+  }
+  return orSelectivities(parts);
+}
+
 export function estimatorFlattenBoolean(expr: RExpr, kind: "and" | "or", out: RExpr[]): void {
   if (expr.kind === kind) {
     estimatorFlattenBoolean(expr.lhs, kind, out);
     estimatorFlattenBoolean(expr.rhs, kind, out);
+  } else if (kind === "or" && expr.kind === "inList") {
+    for (const operand of expr.operands) estimatorFlattenBoolean(operand, kind, out);
   } else {
     out.push(expr);
   }
+}
+
+// estimatorDuplicateEqualities reports, for each disjunct, whether an earlier one is the same
+// equality: both `operand = literal` (estimatorEqualityParts) with structurally equal operands and
+// literals (rexprEqShifted). Only an integer, boolean, text or NULL literal is ever structurally
+// equal to another, so the earlier equalities are bucketed by that literal (one map per literal
+// family, keyed by its value; a map is only ever probed, never iterated) and a disjunct is compared
+// only with its bucket — the same answer as comparing it with every earlier disjunct, without the
+// quadratic walk over a long `IN` list (cost.md §7f).
+function estimatorDuplicateEqualities(disjuncts: RExpr[]): boolean[] {
+  const ints = new Map<bigint, EqualityBucket>();
+  const texts = new Map<string, EqualityBucket>();
+  const others = new Map<string, EqualityBucket>(); // booleans and NULL
+  const out: boolean[] = [];
+  for (const disjunct of disjuncts) {
+    const equality = estimatorEqualityParts(disjunct);
+    let duplicate = false;
+    if (equality !== null) {
+      const literal = equality.literal;
+      if (literal.kind === "constInt") {
+        duplicate = equalityBucketSeen(ints, literal.value, equality.operand);
+      } else if (literal.kind === "constText") {
+        duplicate = equalityBucketSeen(texts, literal.value, equality.operand);
+      } else if (literal.kind === "constBool") {
+        duplicate = equalityBucketSeen(others, literal.value ? "t" : "f", equality.operand);
+      } else if (literal.kind === "constNull") {
+        duplicate = equalityBucketSeen(others, "n", equality.operand);
+      }
+    }
+    out.push(duplicate);
+  }
+  return out;
+}
+
+// EqualityBucket is the distinct operands seen with one literal: the first alone (no allocation for
+// the common single-operand bucket), then an array once a second distinct operand arrives.
+type EqualityBucket = RExpr | RExpr[];
+
+// equalityBucketSeen reports whether operand is structurally equal (rexprEqShifted) to an operand
+// already in key's bucket, adding it to the bucket when it is not.
+function equalityBucketSeen<K>(seen: Map<K, EqualityBucket>, key: K, operand: RExpr): boolean {
+  const bucket = seen.get(key);
+  if (bucket === undefined) {
+    seen.set(key, operand);
+    return false;
+  }
+  if (!Array.isArray(bucket)) {
+    if (rexprEqShifted(operand, bucket, 0)) return true;
+    seen.set(key, [bucket, operand]);
+    return false;
+  }
+  if (bucket.some((prior) => rexprEqShifted(operand, prior, 0))) return true;
+  bucket.push(operand);
+  return false;
 }
 
 export function estimatorLiteral(expr: RExpr): boolean {
@@ -35512,6 +35615,16 @@ function estimatorEqualityPrefix(count: number): Selectivity {
     result = andSelectivity(result, fractionSelectivity(SELECTIVITY_EQUALITY));
   }
   return result;
+}
+
+// ExpressionOwner is the relation a plan-level predicate reads (Engine.estimateExpressionOwner):
+// none, exactly one (by ordinal), or several.
+type ExpressionOwner = { kind: "none" } | { kind: "one"; ordinal: number } | { kind: "mixed" };
+
+function mergeExpressionOwner(a: ExpressionOwner, b: ExpressionOwner): ExpressionOwner {
+  if (a.kind === "mixed" || b.kind === "mixed") return { kind: "mixed" };
+  if (a.kind === "one" && b.kind === "one") return a.ordinal === b.ordinal ? a : { kind: "mixed" };
+  return a.kind === "one" ? a : b;
 }
 
 // orSelectivities folds disjunct estimates with the OR rule as a balanced tree (the halves split
@@ -36114,6 +36227,13 @@ function estimatorOperatorNodes(expr: RExpr | null): bigint {
     case "jsonCtor":
       children = sum(expr.operand);
       break;
+    // The chain's `n − 1` OR nodes (this one is counted below) and every operand.
+    case "inList":
+      children = expr.operands.reduce<bigint>(
+        (total, operand) => saturatingEstimateAdd(total, estimatorOperatorNodes(operand)),
+        BigInt(expr.operands.length - 2),
+      );
+      break;
     case "and":
     case "or": {
       // A left-deep AND / OR chain (an IN list's desugar, grammar.md §20) is summed along its left
@@ -36286,6 +36406,8 @@ function estimatorExpressionChildren(expr: RExpr): RExpr[] {
       return expr.args;
     case "row":
       return expr.fields;
+    case "inList":
+      return expr.operands;
     case "array":
       return expr.elements;
     case "field":
@@ -36757,6 +36879,15 @@ export function reduceIntervalUnion(
     if (r === null) return null;
     return l.concat(r);
   }
+  if (e.kind === "inList") {
+    const specs: IntervalSpec[] = [];
+    for (const operand of e.operands) {
+      const s = reduceIntervalUnion(operand, keyIdx, keyType, colColl, siblingRange);
+      if (s === null) return null;
+      for (const spec of s) specs.push(spec);
+    }
+    return specs;
+  }
   const arraySpec = asArrayPointSpec(e, keyIdx, keyType, colColl, siblingRange);
   if (arraySpec !== null) return [arraySpec];
   // A leaf is an AND of same-key comparisons (BETWEEN's resolved shape) and at most one `= ANY`
@@ -36817,6 +36948,7 @@ function keySetUsesSibling(
 function intervalSetConjunctKind(e: RExpr): boolean {
   return (
     e.kind === "or" ||
+    e.kind === "inList" ||
     e.kind === "quantified" ||
     e.kind === "subquery" ||
     e.kind === "initPlan" ||
@@ -37566,15 +37698,17 @@ export function buildGinBoundForIndex(
 export function ginOrMatch(filter: RExpr, colGlobal: number, opclass: GinOpclass): RExpr | null {
   if (filter.kind === "and")
     return ginOrMatch(filter.lhs, colGlobal, opclass) ?? ginOrMatch(filter.rhs, colGlobal, opclass);
-  if (filter.kind !== "or") return null;
+  if (filter.kind !== "or" && filter.kind !== "inList") return null;
   return ginOrArms(filter).every((arm) => ginMatch(arm, colGlobal, opclass) !== null)
     ? filter
     : null;
 }
 
-// ginOrArms is the disjuncts of an OR node, flattened in source order.
+// ginOrArms is the disjuncts of an OR node (or an `inList`, its chain), flattened in source order.
 export function ginOrArms(or: RExpr): RExpr[] {
-  return or.kind === "or" ? [...ginOrArms(or.lhs), ...ginOrArms(or.rhs)] : [or];
+  const arms: RExpr[] = [];
+  estimatorFlattenBoolean(or, "or", arms);
+  return arms;
 }
 
 // ginBoundOf builds a GinBound for a GIN index over a column of type colType.
@@ -37903,6 +38037,8 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "like":
     case "regex":
       return rexprIsConstant(e.lhs) && rexprIsConstant(e.rhs);
+    case "inList":
+      return e.operands.every(rexprIsConstant);
     case "jsonGet":
     case "jsonHasKey":
     case "jsonDelete":
@@ -40395,12 +40531,16 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
         rexprEqShifted(a.lhs, b.lhs, offset) &&
         rexprEqShifted(a.rhs, b.rhs, offset)
       );
+    // An `inList` is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by their
+    // left spines: the same disjuncts in the same order. For two `or` nodes this is the pairwise
+    // rule, unrolled.
     case "or":
-      return (
-        b.kind === "or" &&
-        rexprEqShifted(a.lhs, b.lhs, offset) &&
-        rexprEqShifted(a.rhs, b.rhs, offset)
-      );
+    case "inList": {
+      if (b.kind !== "or" && b.kind !== "inList") return false;
+      const sa = orSpine(a);
+      const sb = orSpine(b);
+      return sa.length === sb.length && sa.every((x, i) => rexprEqShifted(x, sb[i]!, offset));
+    }
     case "isNull":
       return (
         b.kind === "isNull" &&
@@ -40410,6 +40550,27 @@ export function rexprEqShifted(a: RExpr, b: RExpr, offset: number): boolean {
     default:
       return false;
   }
+}
+
+// orSpine is the disjuncts of an OR's left spine in order — an `inList`'s operands are its own
+// left-deep chain's — with the leftmost being no OR. A right operand stays whole.
+function orSpine(e: RExpr): RExpr[] {
+  const rights: RExpr[] = [];
+  let node = e;
+  for (;;) {
+    if (node.kind === "or") {
+      rights.push(node.rhs);
+      node = node.lhs;
+    } else if (node.kind === "inList") {
+      for (let i = node.operands.length - 1; i >= 1; i--) rights.push(node.operands[i]!);
+      node = node.operands[0]!;
+    } else {
+      break;
+    }
+  }
+  rights.push(node);
+  rights.reverse();
+  return rights;
 }
 
 // asBoundTerm recognizes a single comparison conjunct: a comparison (=,<,<=,>,>=) with the bound's
@@ -41409,6 +41570,8 @@ export function rexprReferencesOuter(e: RExpr, depth: number): boolean {
     case "like":
     case "regex":
       return rexprReferencesOuter(e.lhs, depth) || rexprReferencesOuter(e.rhs, depth);
+    case "inList":
+      return e.operands.some((o) => rexprReferencesOuter(o, depth));
     case "jsonGet":
     case "jsonHasKey":
     case "jsonDelete":
@@ -42053,6 +42216,9 @@ function collectHostFuncNodes(e: RExpr, out: HostFuncNode[]): void {
       collectHostFuncNodes(e.lhs, out);
       collectHostFuncNodes(e.rhs, out);
       return;
+    case "inList":
+      for (const o of e.operands) collectHostFuncNodes(o, out);
+      return;
     case "jsonGet":
     case "jsonHasKey":
     case "jsonDelete":
@@ -42339,6 +42505,9 @@ export function collectTouched(e: RExpr, depth: number, touched: boolean[]): voi
     case "regex":
       collectTouched(e.lhs, depth, touched);
       collectTouched(e.rhs, depth, touched);
+      return;
+    case "inList":
+      for (const o of e.operands) collectTouched(o, depth, touched);
       return;
     case "jsonGet":
     case "jsonHasKey":
@@ -42807,6 +42976,9 @@ export function rebasePlaceholderCols(e: RExpr, from: number, target: number): v
     case "regex":
       rebasePlaceholderCols(e.lhs, from, target);
       rebasePlaceholderCols(e.rhs, from, target);
+      return;
+    case "inList":
+      for (const o of e.operands) rebasePlaceholderCols(o, from, target);
       return;
     case "casing":
       rebasePlaceholderCols(e.arg, from, target);
@@ -43357,6 +43529,12 @@ export type RExpr =
     }
   | { kind: "and"; lhs: RExpr; rhs: RExpr }
   | { kind: "or"; lhs: RExpr; rhs: RExpr }
+  // A literal `x IN (v1, …, vn)` list with `n ≥ 2` (grammar.md §20, cost.md §7f): the operands are
+  // the resolved `x = vi`, in list order, and the node is exactly the left-deep OR chain
+  // `((x = v1 OR x = v2) OR …) OR x = vn` — its value, charges, folding, estimate, rendering and
+  // point extraction are the chain's — held flat, so no walk descends once per element. A
+  // one-element list resolves to its single `=`. `NOT IN` wraps it in `not`.
+  | { kind: "inList"; operands: RExpr[] }
   // A jsonb accessor operator (`-> ->> #> #>>`, spec/design/json-sql-functions.md §1, J4). `op`
   // selects field/index vs path and text-vs-jsonb; `base` evaluates to a jsonb document; `arg` is
   // the key (text), array index (integer), or path (`text[]`). The result is jsonb (`-> #>`) or
@@ -52476,6 +52654,8 @@ export function discardSafe(e: RExpr): boolean {
     case "distinct":
     case "like":
       return discardSafe(e.lhs) && discardSafe(e.rhs);
+    case "inList":
+      return e.operands.every(discardSafe);
     case "case":
       return (
         e.arms.every((arm) => discardSafe(arm.cond) && discardSafe(arm.result)) &&

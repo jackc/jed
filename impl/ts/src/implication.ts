@@ -59,6 +59,8 @@ export function predicateRejectsNull(pred: RExpr): boolean {
       return predicateRejectsNull(pred.lhs) || predicateRejectsNull(pred.rhs);
     case "or":
       return predicateRejectsNull(pred.lhs) && predicateRejectsNull(pred.rhs);
+    case "inList":
+      return pred.operands.every(predicateRejectsNull);
     case "compare":
       return bare(pred.lhs) || bare(pred.rhs);
     case "isNull":
@@ -296,6 +298,7 @@ class Prover {
     if (p.kind === "or") {
       return this.impliedByConjuncts(ws, p.lhs) || this.impliedByConjuncts(ws, p.rhs);
     }
+    if (p.kind === "inList") return p.operands.some((o) => this.impliedByConjuncts(ws, o));
     return false;
   }
 
@@ -305,6 +308,7 @@ class Prover {
     if (rexprEqShifted(w, p, this.offset)) return true;
     if (p.kind === "and") return this.clauseImplies(w, p.lhs) && this.clauseImplies(w, p.rhs);
     if (w.kind === "or") return this.clauseImplies(w.lhs, p) && this.clauseImplies(w.rhs, p);
+    if (w.kind === "inList") return w.operands.every((o) => this.clauseImplies(o, p));
     if (w.kind === "and") return this.clauseImplies(w.lhs, p) || this.clauseImplies(w.rhs, p);
     const anyPremise = anyArrayPremise(w);
     if (anyPremise !== null) {
@@ -327,6 +331,7 @@ class Prover {
     if (p.kind === "or") {
       if (this.clauseImplies(w, p.lhs) || this.clauseImplies(w, p.rhs)) return true;
     }
+    if (p.kind === "inList" && p.operands.some((o) => this.clauseImplies(w, o))) return true;
     const premise = comparisonAtom(w);
     return premise !== null && this.atomImplies(premise, p);
   }
@@ -338,6 +343,7 @@ class Prover {
       return this.atomImplies(premise, p.lhs) && this.atomImplies(premise, p.rhs);
     if (p.kind === "or")
       return this.atomImplies(premise, p.lhs) || this.atomImplies(premise, p.rhs);
+    if (p.kind === "inList") return p.operands.some((o) => this.atomImplies(premise, o));
     // A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
     if (p.kind === "isNull" && p.negated) {
       return rexprEqShifted(premise.operand, p.operand, this.offset);

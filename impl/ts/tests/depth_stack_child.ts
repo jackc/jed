@@ -4,7 +4,8 @@
 // (or the named ones) at the deepest depth the parser accepts, and just past it, on a fresh session,
 // and prints one JSON line per shape: { name, depth, deepest, past }. `deepest` is "ok" when the
 // accepted form runs end to end, `past` is "54001" when the over-limit form is rejected, and either
-// is "overflow" when V8 throws a RangeError (the stack budget is exceeded).
+// is "overflow" when V8 throws a RangeError (the stack budget is exceeded). The argument `long in
+// list` instead runs longInList's statements, one JSON line each: { sql, code, ms }.
 
 import { EngineError, type Session } from "../src/tooling.ts";
 import { MAX_EXPR_DEPTH, parseSQL } from "../src/parser.ts";
@@ -200,7 +201,38 @@ function viewChain(): { name: string; depth: number; deepest: string; past: stri
   }
 }
 
+// longInList runs a 200 000-element IN list — far longer than any nesting limit — on a bound column
+// (so it neither folds nor lowers to a point set), negated, on the primary key (so it does), and
+// rendered by EXPLAIN (VERBOSE), each on the budgeted stack (spec/design/cost.md §7f): the list
+// resolves to one flat node, so no walk descends once per element. Each line reports the statement's
+// outcome ("ok", a SQLSTATE, or "overflow") and its wall time, which catches quadratic planning.
+function longInList(): void {
+  const db = session();
+  db.setMaxSqlLength(0);
+  db.execute("INSERT INTO t VALUES (199999, 2)");
+  const list = Array.from({ length: 200_000 }, (_, i) => String(i + 1)).join(", ");
+  for (const sql of [
+    `SELECT count(*) FROM t WHERE v + 0 IN (${list})`,
+    `SELECT count(*) FROM t WHERE v NOT IN (${list})`,
+    `SELECT count(*) FROM t WHERE id IN (${list})`,
+    `EXPLAIN (VERBOSE) SELECT id FROM t WHERE v IN (${list}) OR id IN (${list})`,
+  ]) {
+    const started = performance.now();
+    let code = "ok";
+    try {
+      db.execute(sql);
+    } catch (e) {
+      if (e instanceof RangeError) code = "overflow";
+      else if (e instanceof EngineError) code = e.code();
+      else throw e;
+    }
+    const ms = Math.round(performance.now() - started);
+    console.log(JSON.stringify({ sql: sql.slice(0, 60), code, ms }));
+  }
+}
+
 const wanted = new Set(process.argv.slice(2));
+if (wanted.has("long in list")) longInList();
 for (const sh of SHAPES) {
   if (wanted.size > 0 && !wanted.has(sh.name)) continue;
   try {

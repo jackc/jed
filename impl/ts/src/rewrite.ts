@@ -433,6 +433,8 @@ function pushedChildren(e: RExpr): RExpr[] {
     case "distinct":
     case "like":
       return [e.lhs, e.rhs];
+    case "inList":
+      return e.operands;
     case "not":
     case "isNull":
     case "cast":
@@ -457,6 +459,8 @@ function mapPushedColumns(e: RExpr, column: (col: RExpr & { kind: "column" }) =>
     case "and":
     case "or":
       return { kind: e.kind, lhs: map(e.lhs), rhs: map(e.rhs) };
+    case "inList":
+      return { kind: "inList", operands: e.operands.map(map) };
     case "compare":
     case "distinct":
     case "like":
@@ -578,6 +582,8 @@ function pushdownSafe(e: RExpr): boolean {
     case "and":
     case "or":
       return pushdownSafe(e.lhs) && pushdownSafe(e.rhs);
+    case "inList":
+      return e.operands.every(pushdownSafe);
     case "not":
       return pushdownSafe(e.operand);
     case "compare":

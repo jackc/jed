@@ -22,6 +22,12 @@ const FOLD_COST_LIMIT = 10000n;
 // binds no parameters and no outer rows.
 export function foldConstants(e: RExpr, env: EvalEnv): RExpr {
   foldChildren(e, env);
+  if (e.kind === "inList") return foldInList(e.operands, env);
+  return foldNode(e, env);
+}
+
+// foldNode folds e itself, its children already folded.
+function foldNode(e: RExpr, env: EvalEnv): RExpr {
   if (!foldAdmitted(e)) return e;
   if (foldOperandsConstant(e)) {
     let v: Value | null = null;
@@ -66,6 +72,9 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     case "regex":
       e.lhs = f(e.lhs);
       e.rhs = f(e.rhs);
+      return;
+    case "inList":
+      e.operands = e.operands.map(f);
       return;
     case "jsonGet":
     case "jsonHasKey":
@@ -156,6 +165,26 @@ function foldChildren(e: RExpr, env: EvalEnv): void {
     default:
       return; // leaves: column, outerColumn, param, const*, dateClock
   }
+}
+
+// foldInList folds an `inList` (its operands already folded) exactly as its left-deep OR chain
+// folds bottom-up (cost.md §7f). While the folded prefix is a single operand, the next chain node
+// `prefix OR o` is folded as an `or` is — evaluated when both are constants, else reduced by
+// foldConnective. Once the prefix is a chain it is no constant, so a node only drops a FALSE right
+// operand. A list left with one operand becomes it.
+function foldInList(operands: RExpr[], env: EvalEnv): RExpr {
+  const acc: RExpr[] = [operands[0]!];
+  for (let i = 1; i < operands.length; i++) {
+    const r = operands[i]!;
+    if (acc.length === 1) {
+      const node = foldNode({ kind: "or", lhs: acc.pop()!, rhs: r }, env);
+      if (node.kind === "or") acc.push(node.lhs, node.rhs);
+      else acc.push(node);
+    } else if (!(r.kind === "constBool" && !r.value)) {
+      acc.push(r);
+    }
+  }
+  return acc.length === 1 ? acc[0]! : { kind: "inList", operands: acc };
 }
 
 // foldConnective drops a constant operand of AND/OR that cannot change the value (planner.md §3.7):

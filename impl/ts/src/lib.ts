@@ -980,10 +980,10 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // with 54001 before it can overflow the native stack (CLAUDE.md §13; cost.md §7).
   "resource.depth_limit",
   // Bind-parameter index limit — $N is at most $65535 (MAX_PARAM_INDEX), else 42601 at the lexer;
-  // IN-list element limit — at most 1000 elements (MAX_IN_LIST_ELEMENTS), else 54001 at the parser
-  // (CLAUDE.md §13; api.md §5, cost.md §7f).
+  // IN-list expansion limit — the left operand's tokens times the elements is at most 1 048 576
+  // (MAX_IN_LIST_EXPANSION), else 54001 at the parser (CLAUDE.md §13; api.md §5, cost.md §7f).
   "resource.param_index_limit",
-  "resource.in_list_limit",
+  "resource.in_list_expansion",
   // Input-size limit — a per-handle max_sql_length (default 1 MiB, 0 = unlimited) aborts an
   // over-long statement with 54000 at parse entry, before lexing; the `# max_sql_length:`
   // directive runs a record under a small cap (CLAUDE.md §13; cost.md §7, api.md §8).

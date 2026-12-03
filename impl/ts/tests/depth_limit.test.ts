@@ -136,3 +136,26 @@ test("every nesting vector fits the stack budget", () => {
     assert.ok(depth >= MAX_EXPR_DEPTH / 2 - 1, `${name} reached only depth ${depth}`);
   }
 });
+
+test("a long IN list fits the stack budget", () => {
+  // An IN list has no element cap (spec/design/cost.md §7f): it resolves to one flat node, so no walk
+  // descends once per element. A list far longer than any nesting limit — on a bound column, so it
+  // neither folds nor lowers to a point set, and on the primary key, so it does — plans, estimates,
+  // renders and evaluates in a child Node with the budgeted stack, each statement in linear time.
+  const child = fileURLToPath(new URL("./depth_stack_child.ts", import.meta.url));
+  const args = [`--stack-size=${STACK_BUDGET_KB}`, child, "long in list"];
+  const r = spawnSync(process.execPath, args, { encoding: "utf8" });
+  assert.strictEqual(r.status, 0, r.stderr);
+  const results = r.stdout
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { sql: string; code: string; ms: number });
+  assert.strictEqual(results.length, 4);
+  // Each statement takes under 2 s on an idle machine (EXPLAIN, over both 200 000-element lists, the
+  // longest, ~1.4 s). The bound is loose so a loaded gate never trips it: a walk quadratic in the
+  // list length would take minutes.
+  for (const { sql, code, ms } of results) {
+    assert.strictEqual(code, "ok", sql);
+    assert.ok(ms < 15_000, `${sql} took ${ms} ms`);
+  }
+});

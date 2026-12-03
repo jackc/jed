@@ -376,12 +376,13 @@ function classifyOrderKey(
 // Exceeding it throws 54001 statement_too_complex.
 export const MAX_EXPR_DEPTH = 256;
 
-// MAX_IN_LIST_ELEMENTS is the maximum number of elements in an `IN (…)` value list (spec/design/
-// cost.md §7f, grammar.md §20). The list is parsed flat, so MAX_EXPR_DEPTH never counts it, but it
-// resolves to a left-deep OR chain of as many levels — the one place a statement's resolved depth is
-// not bounded by its written nesting — and the walks below the parser recurse down that chain. The
-// cap bounds it at 54001, like the depth limit: a fixed, cross-core-identical constant.
-export const MAX_IN_LIST_ELEMENTS = 1000;
+// MAX_IN_LIST_EXPANSION is the largest `IN (…)` value list expansion (spec/design/cost.md §7f,
+// grammar.md §20): the left operand's token count times the number of elements. An IN list resolves
+// to one `x = vi` per element, each holding its own copy of `x`, so the resolved size grows as that
+// product — the one place it is not linear in the statement's text. A larger product is 54001 at
+// parse time, like the depth limit: a fixed, cross-core-identical constant. A bare-column list stays
+// within it up to 1 048 576 elements.
+export const MAX_IN_LIST_EXPANSION = 1 << 20;
 
 // MAX_IDENTIFIER_LENGTH is enforced in the lexer (the identifier-token producer); re-exported here
 // so the two parser-level limits sit together (spec/design/cost.md §7; CLAUDE.md §13).
@@ -5600,11 +5601,13 @@ class Parser {
   // dispatches on the NULL vs DISTINCT FROM keyword (spec/grammar/grammar.ebnf
   // `comparison`).
   private parseComparison(): Expr {
-    return this.parseComparisonTail(this.parseConcat());
+    const start = this.pos;
+    return this.parseComparisonTail(this.parseConcat(), start);
   }
 
-  // parseComparisonTail parses whatever comparison follows lhs, if any.
-  private parseComparisonTail(lhs: Expr): Expr {
+  // parseComparisonTail parses whatever comparison follows lhs, if any. start is the token index
+  // where lhs began (an IN list's expansion bound).
+  private parseComparisonTail(lhs: Expr, start: number): Expr {
     if (this.peekKeyword() === "is") return this.parseIsPredicate(lhs);
     // `NOT`? (`IN` (...) | `BETWEEN` lo `AND` hi) — a `NOT` here is consumed only when followed
     // by one of these postfix-predicate keywords (two-token lookahead; the prefix `NOT` was
@@ -5621,7 +5624,7 @@ class Parser {
     if (predNegated) {
       this.advance(); // NOT
     }
-    if (this.peekKeyword() === "in") return this.parseInPredicate(lhs, predNegated, opLoc);
+    if (this.peekKeyword() === "in") return this.parseInPredicate(lhs, predNegated, opLoc, start);
     if (this.peekKeyword() === "between") {
       this.advance();
       // Both bounds parse at the CONCAT level (one tighter than comparison), which never
@@ -5752,7 +5755,12 @@ class Parser {
   }
 
   // parseInPredicate parses `[NOT] IN (…)` on lhs (a parseComparison arm).
-  private parseInPredicate(lhs: Expr, predNegated: boolean, opLoc: SrcLoc | undefined): Expr {
+  private parseInPredicate(
+    lhs: Expr,
+    predNegated: boolean,
+    opLoc: SrcLoc | undefined,
+    start: number,
+  ): Expr {
     this.advance();
     this.expect("lparen");
     // `IN (SELECT ...)` is the uncorrelated IN-subquery (grammar.md §26), disambiguated by a
@@ -5763,18 +5771,19 @@ class Parser {
       this.expect("rparen");
       return { kind: "inSubquery", lhs, query, negated: predNegated, loc: opLoc };
     }
+    // The list is parsed flat and resolves to one flat node (grammar.md §20), but each element holds
+    // its own copy of the left operand, so the operand's token count times the element count is
+    // bounded (spec/design/cost.md §7f): 54001, no position. The tokens before the list are the
+    // operand's, the NOT of a negated form, `IN` and `(`.
+    const lhsTokens = Math.max(1, this.pos - start - (predNegated ? 1 : 0) - 2);
     const list = [this.parseConcat()];
     while (this.peek().kind === "comma") {
       this.advance();
       list.push(this.parseConcat());
-      // The list is parsed flat, so the nesting counter never sees it — but it resolves to an OR
-      // chain as deep as the list is long (grammar.md §20), which the recursive walks below the
-      // parser descend. The element cap bounds that depth the way MAX_EXPR_DEPTH bounds written
-      // nesting (spec/design/cost.md §7f): 54001, no position.
-      if (list.length > MAX_IN_LIST_ELEMENTS) {
+      if (lhsTokens * list.length > MAX_IN_LIST_EXPANSION) {
         throw engineError(
           "statement_too_complex",
-          `statement too complex: IN list exceeds the maximum of ${MAX_IN_LIST_ELEMENTS} elements`,
+          `statement too complex: IN list expansion exceeds the maximum of ${MAX_IN_LIST_EXPANSION}`,
         );
       }
     }
