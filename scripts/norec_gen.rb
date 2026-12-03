@@ -59,6 +59,10 @@
 #              comparison implication, the full partial-index scan and its ORDER BY walk, OR/IN sets,
 #              and INL inners (ON-implied; a LEFT JOIN whose WHERE alone implies a predicate a
 #              NULL-extended row satisfies must not use the index). Wrapped spellings defeat them all.
+#   partial_refutation — the prover's negation / boolean / cross-family rules (indexes.md §9.1): a
+#              bare boolean premise, `NOT col` / `NOT (x IN …)` / `NOT (x < c)` / `NOT (a OR b)`
+#              predicates proven by refutation, and a decimal premise against an integer predicate
+#              constant. CASE-wrapped booleans and `x + 0` / `x || ''` defeat every proof.
 #   or_in    — `pk IN (a,b,c)` / `pk = a OR pk = b` (and the secondary-index equivalent) lower to a
 #              UNION of point probes (cost.md §3 "OR / IN-list"); `pk + 0 IN (...)` wraps each
 #              disjunct's key in a `BinaryOp`, so no disjunct is a bare column and it full-scans. Both
@@ -444,6 +448,14 @@ PARTIAL_INDEX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.
                        query.index_partial_full_scan query.index_partial_access_paths expr.in_list
                        expr.arithmetic expr.comparison_value expr.text_concat types.i32 types.text
                        null.three_valued].freeze
+PARTIAL_REFUTATION_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_partial
+                            dml.insert dml.insert_multi_row query.select query.where_eq
+                            query.comparison_order query.logical_connectives query.order_by
+                            query.is_null query.index_partial query.index_partial_implication
+                            query.index_partial_full_scan query.index_partial_refutation expr.in_list
+                            expr.case expr.arithmetic expr.text_concat dml.insert_select
+                            query.set_returning types.i32 types.text types.decimal types.boolean
+                            null.three_valued].freeze
 INDEX_ORDER_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.insert
                      dml.insert_multi_row query.select query.order_by query.order_by_keys
                      query.limit query.offset query.order_by_index_scan types.i32
@@ -1870,6 +1882,80 @@ def gen_partial_index(seed)
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w = u.x WHERE t.st IS NULL ORDER BY u.k, t.id",
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w + 0 = u.x WHERE t.st || '' IS NULL ORDER BY u.k, t.id",
            jflat.call(join.call(true, ->(x, r) { r[3] == x }).select { |_k, id| id.nil? || rows.find { |r| r[0] == id }[1].nil? }))
+
+  out.join("\n") + "\n"
+end
+
+# --- scenario: the partial-index prover's negation / boolean / cross-family rules ------------------
+# Each partial index is keyed on `w` with a predicate only the indexes.md §9.1 extensions prove: a bare
+# boolean, `NOT col`, `NOT (x IN …)`, `NOT (x < c)`, `NOT (a OR b)` (pushed across two conjuncts), and
+# an integer constant against a decimal premise. The defeated twin spells each premise column through
+# a CASE / `x + 0` / `x || ''`, which no rule sees through, so it full-scans. Both must return the
+# by-construction rows.
+def gen_partial_refutation(seed)
+  rng = Random.new(seed)
+  ids = (1..90).to_a.sample(45, random: rng).sort
+  stats = ["a", "b", "c", nil]
+  bools = [true, false, nil]
+  rows = ids.map do |id|
+    [id, stats.sample(random: rng), rng.rand(6).zero? ? nil : rng.rand(-6..20),
+     rng.rand(7).zero? ? nil : rng.rand(-4..8) * 0.5, bools.sample(random: rng),
+     bools.sample(random: rng), rng.rand(-30..30)]
+  end
+  lit = ->(x) { x.nil? ? "NULL" : "'#{x}'" }
+  num = ->(x) { x.nil? ? "NULL" : x.to_s }
+  bool = ->(x) { x.nil? ? "NULL" : x.to_s }
+
+  out = header(seed, PARTIAL_REFUTATION_REQ, "partial-index prover: NOT, booleans, cross-family constants")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, st text, amt i32, price decimal, live boolean, del boolean, w i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, st, amt, pr, lv, dl, w| "(#{id}, #{lit.call(st)}, #{num.call(amt)}, #{num.call(pr)}, #{bool.call(lv)}, #{bool.call(dl)}, #{w})" }.join(', ')}")
+  # NULL filler rows no predicate admits and no partial index holds: they make the partial indexes
+  # the cheaper source, so the optimized form really uses them.
+  stmt(out, "INSERT INTO t SELECT g, NULL, NULL, NULL, NULL, NULL, NULL FROM generate_series(1001, 3000) AS g")
+  stmt(out, "CREATE INDEX t_live ON t (w) WHERE live = true")
+  stmt(out, "CREATE INDEX t_nodel ON t (w) WHERE NOT del")
+  stmt(out, "CREATE INDEX t_notin ON t (w) WHERE NOT (st IN ('c', 'z'))")
+  stmt(out, "CREATE INDEX t_nonneg ON t (w) WHERE NOT (amt < 0)")
+  stmt(out, "CREATE INDEX t_notor ON t (w) WHERE NOT (st = 'c' OR amt IS NULL)")
+  stmt(out, "CREATE INDEX t_price ON t (w) WHERE price > 0")
+
+  # Each pair also bounds the index key `w` to a window, so a proven partial index is the cheapest
+  # path; the defeated twin bounds `w + 0` (no index) and full-scans.
+  two = lambda do |title, opt, plus, f|
+    lo = rng.rand(-30..15)
+    hi = lo + rng.rand(4..15)
+    exp = rows.select { |r| f.call(r) && r[6].between?(lo, hi) }.flat_map { |r| [r[0].to_s, r[6].to_s] }
+    out << "# #{title}"
+    q(out, "II", "SELECT id, w FROM t WHERE #{opt} AND w BETWEEN #{lo} AND #{hi} ORDER BY id", exp)
+    out << "# without the proof — MUST match"
+    q(out, "II", "SELECT id, w FROM t WHERE #{plus} AND w + 0 BETWEEN #{lo} AND #{hi} ORDER BY id", exp)
+  end
+  # A CASE that is TRUE / FALSE / NULL exactly as the boolean column is.
+  wrap = ->(c) { "CASE WHEN #{c} THEN true WHEN NOT #{c} THEN false END" }
+
+  two.call("live (bare boolean) implies live = true", "live", wrap.call("live"), ->(r) { r[4] == true })
+  dv = [true, false].sample(random: rng)
+  two.call("del = #{dv} vs NOT del", "del = #{dv}", "#{wrap.call('del')} = #{dv}", ->(r) { r[5] == dv })
+  two.call("del <> true vs NOT del", "del <> true", "#{wrap.call('del')} <> true", ->(r) { r[5] == false })
+  pick = [%w[a], %w[a b], %w[c], %w[b c]].sample(random: rng)
+  two.call("st IN (#{pick.join(', ')}) vs NOT (st IN ('c', 'z'))",
+           "st IN (#{pick.map { |x| "'#{x}'" }.join(', ')})",
+           "st || '' IN (#{pick.map { |x| "'#{x}'" }.join(', ')})", ->(r) { pick.include?(r[1]) })
+  ka = rng.rand(-6..12)
+  op = %w[> = >=].sample(random: rng)
+  cmp = ->(a, b) { a.nil? ? false : (op == ">" ? a > b : op == "=" ? a == b : a >= b) }
+  two.call("amt #{op} #{ka} vs NOT (amt < 0)", "amt #{op} #{ka}", "amt + 0 #{op} #{ka}", ->(r) { cmp.call(r[2], ka) })
+  sx = %w[a b c].sample(random: rng)
+  kb = rng.rand(-3..10)
+  two.call("st = '#{sx}' AND amt > #{kb} vs NOT (st = 'c' OR amt IS NULL)",
+           "st = '#{sx}' AND amt > #{kb}", "st || '' = '#{sx}' AND amt + 0 > #{kb}",
+           ->(r) { r[1] == sx && r[2] && r[2] > kb })
+  kp = rng.rand(-2..6) * 0.5
+  two.call("price > #{kp} vs the integer constant of price > 0", "price > #{kp}", "price + 0 > #{kp}",
+           ->(r) { r[3] && r[3] > kp })
+  ki = rng.rand(-2..10) + 0.5
+  two.call("amt > #{ki} (a decimal constant) vs NOT (amt < 0)", "amt > #{ki}", "amt + 0 > #{ki}",
+           ->(r) { r[2] && r[2] > ki })
 
   out.join("\n") + "\n"
 end
@@ -6226,6 +6312,7 @@ SCENARIOS = {
   "index_vartail" => method(:gen_index_vartail),
   "index_container_tail" => method(:gen_index_container_tail),
   "partial_index" => method(:gen_partial_index),
+  "partial_refutation" => method(:gen_partial_refutation),
   "or_in" => method(:gen_or_in),
   "interval_set" => method(:gen_interval_set),
   "any_array" => method(:gen_any_array),

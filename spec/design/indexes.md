@@ -452,9 +452,12 @@ The catalog reshape (v5) + the unique flag (v6)
   index only when a WHERE operand is structurally equal to the key expression, not
   whenever they are semantically equivalent (`b + a` does not match an index on `a + b`).
 - **Partial-index implication is a bounded subset of PostgreSQL's** (§9.1): jed proves
-  implication with a deterministic, step-bounded subset of `predtest.c` (no refutation, no
-  cross-family constants, no `NOT` reasoning, a `$N` never a known value). A jed miss is a correct
-  scan without the index.
+  implication with a deterministic, step-bounded subset of `predtest.c` (no operator families beyond
+  the listed constant families, no strictness reasoning beyond `IS NOT NULL`, no weak implication).
+  A jed miss is a correct scan without the index. Conversely jed orders an integer against a
+  decimal constant directly, where PostgreSQL compares an integer column with a `numeric` constant
+  through a cast and proves nothing, so jed infers a partial `ON CONFLICT` arbiter from `WHERE amt >
+  0.5` over `… WHERE amt > 0` where PostgreSQL raises `42P10` (upsert.md §2).
 - PG's index machinery (btree opclasses, `USING`, collations, opfamilies) is owned
   surface jed does not implement — we own our surface (CLAUDE.md §1).
 - Error **messages** differ in jed's house style (no identifier quoting); codes match.
@@ -584,47 +587,94 @@ are estimated with the predicate's selectivity ([estimator.md §7](estimator.md)
 `implies(W, P)` decides whether a WHERE implies a partial index's resolved predicate `P`. `W` is the
 list of the filter's top-level `AND` conjuncts (the conjuncts of every filter the caller supplies,
 in order); `P`'s columns are table-local and match a filter column shifted by the relation's
-offset. Three procedures, each consuming **one step** of a budget of **10,000** per call of the
-prover (a procedure entered with the budget exhausted answers `false`). Every procedure
-short-circuits left to right in the order written:
+offset. Six procedures — four proving a predicate TRUE, two proving it FALSE (*refutation*: `W`
+implies `NOT q` exactly when it makes `q` FALSE) — each consuming **one step** of a budget of
+**10,000** per call of the prover (a procedure entered with the budget exhausted answers `false`).
+Every procedure short-circuits left to right in the order written:
 
 1. **`conj(W, P)`** — if `P` is `A AND B`: `conj(W, A) && conj(W, B)`. Otherwise `true` if some
    `w ∈ W` (in order) has `clause(w, P)`; else, if `P` is `A OR B`: `conj(W, A) || conj(W, B)`;
-   else `false`.
-2. **`clause(w, p)`** — `true` if `w` is structurally equal to `p` (the §5.1 expression match;
+   else, if `P` is `NOT q`: `conj⁻(W, q)`; else `false`.
+2. **`conj⁻(W, q)`** — `W` makes `q` FALSE (PostgreSQL pushes `NOT` down before proving; this is
+   that push, across conjuncts). If `q` is `A OR B`: `conj⁻(W, A) && conj⁻(W, B)`. Otherwise `true`
+   if some `w ∈ W` (in order) has `clause⁻(w, q)`; else, if `q` is `A AND B`:
+   `conj⁻(W, A) || conj⁻(W, B)`; else, if `q` is `NOT r`: `conj(W, r)`; else `false`.
+3. **`clause(w, p)`** — `true` if `w` is structurally equal to `p` (the §5.1 expression match;
    comparisons agree on operator and, for an ordering operator, collation). Else: if `p` is
    `A AND B`, `clause(w, A) && clause(w, B)`; if `w` is `A OR B`, `clause(A, p) && clause(B, p)`;
    if `w` is `A AND B` (nested under an OR), `clause(A, p) || clause(B, p)`; if `w` is an
    **`x = ANY(array)` premise** — a non-row-wise, non-`ALL` `=` quantified comparison whose array is
-   a constant array or a one-dimensional `ARRAY[…]`, at most **100** elements, every element NULL or
-   a prover constant — then every non-NULL element `e` (in order) must satisfy `atom(x = e, p)`, and
-   at least one element must be non-NULL (a NULL element never makes `ANY` TRUE); the premise's
-   ordering-collation flag is the quantifier's. Else, if `p` is `A OR B` and
-   `clause(w, A) || clause(w, B)`, `true`. Else, if `w` is a **comparison atom**, `atom(w, p)`;
+   a constant array, a one-dimensional `ARRAY[…]`, or a parameter `$N`, at most **100** elements,
+   every element NULL, a prover constant, or (in `ARRAY[…]`) a parameter — then every non-NULL
+   element `e` (in order) must satisfy `atom(x = e, p)`, and at least one element must be non-NULL
+   (a NULL element never makes `ANY` TRUE); the premise's ordering-collation flag is the
+   quantifier's. Else, if `p` is `A OR B` and `clause(w, A) || clause(w, B)`, `true`. Else, if `p`
+   is `NOT q` and `clause⁻(w, q)`, `true`. Else, if `w` is a **comparison atom**, `atom(w, p)`;
    else `false`.
-3. **`atom(x op₁ c₁, p)`** — if `p` is `A AND B`: `atom(…, A) && atom(…, B)`; if `A OR B`:
+4. **`atom(x op₁ c₁, p)`** — if `p` is `A AND B`: `atom(…, A) && atom(…, B)`; if `A OR B`:
    `atom(…, A) || atom(…, B)`. If `p` is `y IS NOT NULL` with `y` structurally equal to `x`: `true`
-   (a TRUE comparison with a constant has a non-NULL operand). If `p` is a comparison atom
-   `y op₂ c₂` with `y` structurally equal to `x` and `c₁`, `c₂` of the same constant family: the
-   implication table below on the order of `c₁` vs `c₂`, where an ordering operator (`< <= > >=`)
-   on either side requires both comparisons to carry no collation (`C` text or a non-text family).
-   Otherwise `false`.
+   (a TRUE comparison with a constant has a non-NULL operand). If `p` is `NOT q`: `atom⁻(…, q)`. If
+   `p` is a comparison atom `y op₂ c₂` with `y` structurally equal to `x`: the **implication table**
+   below on the order of `c₁` vs `c₂` (*the comparison step*). Otherwise `false`.
+5. **`clause⁻(w, q)`** — `w` makes `q` FALSE. If `q` is `A OR B`: `clause⁻(w, A) && clause⁻(w, B)`;
+   if `A AND B`: `clause⁻(w, A) || clause⁻(w, B)`. Else, if `w` is `A AND B`:
+   `clause⁻(A, q) || clause⁻(B, q)`; if `A OR B`: `clause⁻(A, q) && clause⁻(B, q)`. Else `true` if
+   `w` is `NOT r` with `r` structurally equal to `q`, or `w` and `q` are `x IS NULL` and
+   `x IS NOT NULL` (either way round) over structurally equal operands. Else, if `w` is an
+   `x = ANY(array)` premise: every non-NULL element `e` must satisfy `atom⁻(x = e, q)`, and at least
+   one element must be non-NULL. Else, if `q` is `NOT r` and `clause(w, r)`, `true`. Else, if `w` is
+   a comparison atom, `atom⁻(w, q)`; else `false`.
+6. **`atom⁻(x op₁ c₁, q)`** — if `q` is `A OR B`: `atom⁻(…, A) && atom⁻(…, B)`; if `A AND B`:
+   `atom⁻(…, A) || atom⁻(…, B)`. If `q` is `y IS NULL` with `y` structurally equal to `x`: `true`.
+   If `q` is `NOT r`: `atom(…, r)`. If `q` is a comparison atom on `x`: the comparison step with the
+   **refutation table**. Otherwise `false`.
 
-A **comparison atom** is a comparison (`= <> < <= > >=`) with a **prover constant** on one side
-(normalized to the right, the operator flipped when the constant is on the left; the right side is
-tried first). The prover constant families, each ordered within itself only: integer literals (by
-value), `text` (byte order — `C`), `decimal` (by value), `date`, `timestamp`, `timestamptz`,
-`boolean` (`false < true`), `uuid` (byte order). A NULL literal, a parameter `$N`, a float, an
-interval, a cast, or any other expression is not a prover constant. `BETWEEN` is its AND of two
-comparisons. An `IN (…)` list (its flat node, [cost.md §7f](cost.md)) is an **n-ary OR** of its
-equalities: wherever a procedure above takes `A OR B` apart, it takes the list apart into its
-elements in order — `conj(W, P)` for a list `P` tries every `w ∈ W` against the whole list, then
-`conj(W, e)` for each element `e` until one holds; `clause(w, p)` requires `clause(e, p)` for every
-element of a list `w`, and accepts when `clause(w, e)` holds for some element of a list `p`;
-`atom(…, p)` accepts when some element does. The answer is the binary chain's except when the
-budget runs out (a list's prefixes are not visited).
+*The comparison step* requires `c₁` and `c₂` to be ordered against each other (one constant family,
+or an integer against a decimal) and an ordering operator (`< <= > >=`) on either side to come with
+both comparisons carrying no collation (`C` text or a non-text family); it then reads the table at
+`op₁`, `op₂` and the order of `c₁` vs `c₂`.
 
-The comparison implication table (PostgreSQL's btree `BT_implic_table`): `x op₁ c₁` implies
+A **comparison atom** is one of:
+
+- a comparison (`= <> < <= > >=`) with a **prover constant** or a **parameter** `$N` on one side
+  (normalized to the right, the operator flipped when it is on the left; the right side is tried
+  first);
+- `NOT` of such a comparison — the comparison with its operator negated (`=`↔`<>`, `<`↔`>=`,
+  `>`↔`<=`), exact for a TRUE `NOT`, whose operand is non-NULL;
+- a bare column `x` — the atom `x = true` — and `NOT x` — the atom `x = false` (a bare column in a
+  boolean position is boolean), so `WHERE live` implies `live = true` and back.
+
+The prover constant families, each ordered within itself: integer literals (by value), `text` (byte
+order — `C`), `decimal` (by value), `date`, `timestamp`, `timestamptz`, `boolean` (`false < true`),
+`uuid` (byte order). An integer and a decimal are also ordered against each other, by value: jed
+compares an integer column with a decimal constant directly, and keeps a predicate's integer literal
+on a decimal column as written, so `price > 2.5` implies `price > 0` and `amt > 30.5` implies
+`amt > 0`. No other pair of families is ordered (jed has no implicit `date`/`timestamp` comparison,
+date.md §3). A NULL literal, a float, an interval, a cast, or any other expression is not a prover
+constant. `BETWEEN` is its AND of two comparisons. An `IN (…)` list (its flat node,
+[cost.md §7f](cost.md)) is an **n-ary OR** of its equalities: wherever a procedure above takes `A OR
+B` apart, it takes the list apart into its elements in order — `conj(W, P)` for a list `P` tries
+every `w ∈ W` against the whole list, then `conj(W, e)` for each element `e` until one holds;
+`clause(w, p)` requires `clause(e, p)` for every element of a list `w`, and accepts when
+`clause(w, e)` holds for some element of a list `p`; `atom(…, p)` accepts when some element does;
+the refuting procedures require every element of a list `q` (and `clause⁻` every element of a list
+`w`). The answer is the binary chain's except when the budget runs out (a list's prefixes are not
+visited). `NOT (x IN (…))` is `NOT` of the list, so `status = 'a'` implies `NOT (status IN ('c',
+'z'))` by refuting each element.
+
+**Parameters** ([estimator.md §6.1](estimator.md)). A premise's parameter — a comparison atom's
+`$N`, an `x = ANY($N)` array, or a `$N` element of `ARRAY[…]` — reads as the constant a literal of
+its resolved type would be, which in a probe frame is "unknown" and marks the statement
+parameter-sensitive. It is read only where a proof could use it: when `clause` / `clause⁻` reach a
+comparison atom or an `x = ANY(…)` premise with a parameter, they read it only if `p` (or `q`)
+**mentions** `x` — a sub-expression structurally equal to `x` reached through `AND` / `OR` / `NOT` /
+IN-list operands, a comparison's two sides, or a NULL test's operand — and otherwise answer `false`
+without reading. A comparison atom whose bound value has no prover constant (NULL included) answers
+`false`; an array element bound NULL is a NULL element, and any other non-prover element makes the
+whole `ANY` premise answer `false`. So `SELECT … WHERE id = $1` on a table with a partial index on
+`amt > 0` stays value-blind, while `WHERE amt > $1` is planned per value.
+
+The comparison **implication table** (PostgreSQL's btree `BT_implic_table`): `x op₁ c₁` implies
 `x op₂ c₂` when
 
 | `op₁` | `op₂` and the condition on `c₁` vs `c₂` |
@@ -636,11 +686,27 @@ The comparison implication table (PostgreSQL's btree `BT_implic_table`): `x op�
 | `>=` | `op₂ ∈ {>, <>}` and `c₁ > c₂`; or `op₂` is `>=` and `c₁ >= c₂` |
 | `<>` | `op₂` is `<>` and `c₁ = c₂` |
 
+The comparison **refutation table** (PostgreSQL's btree `BT_refute_table`; the premise's operand is
+non-NULL, so the predicate is FALSE exactly when it is not TRUE): `x op₁ c₁` makes `x op₂ c₂` FALSE
+when
+
+| `op₁` | `op₂` and the condition on `c₁` vs `c₂` |
+|---|---|
+| `=` | `c₁ op₂ c₂` does not hold |
+| `<` | `op₂ ∈ {=, >=, >}` and `c₁ <= c₂` |
+| `<=` | `op₂ ∈ {=, >=}` and `c₁ < c₂`; or `op₂` is `>` and `c₁ <= c₂` |
+| `>` | `op₂ ∈ {<, <=, =}` and `c₁ >= c₂` |
+| `>=` | `op₂ ∈ {<=, =}` and `c₁ > c₂`; or `op₂` is `<` and `c₁ >= c₂` |
+| `<>` | `op₂` is `=` and `c₁ = c₂` |
+
 So `amt > 50` implies `amt > 0`, `amt = 5` implies `amt <> 3`, `status IN ('a','b')` implies
-`status IN ('a','b','c')`, `status > 'b'` implies `status IS NOT NULL`, and `amt = ANY(ARRAY[4,
-33])` implies `amt > 0`; `amt >= 0` does not imply `amt > 0`. Every rule is sound for any row,
-including one whose columns are all NULL (a NULL-extended outer-join row): a TRUE premise never
-holds of a NULL operand.
+`status IN ('a','b','c')`, `status > 'b'` implies `status IS NOT NULL`, `amt = ANY(ARRAY[4,
+33])` implies `amt > 0`, `amt > 30` implies `NOT (amt < 0)`, `deleted = false` implies `NOT
+deleted`, and `status = 'a' AND amt > 0` implies `NOT (status = 'c' OR amt IS NULL)`; `amt >= 0`
+does not imply `amt > 0`. Every rule is sound for any row, including one whose columns are all NULL
+(a NULL-extended outer-join row): a TRUE premise never holds of a NULL operand, and a refutation
+proves its target FALSE, never merely not TRUE (`x IS NULL` refutes no comparison — the comparison
+is NULL).
 
 **NULL-rejecting predicates.** A predicate is *NULL-rejecting* when it cannot be TRUE for a row whose
 columns are all NULL. The syntactic test: a comparison with a bare column on either side; a `LIKE`
@@ -686,9 +752,9 @@ rows: `CREATE INDEX t_live ON t (k) WHERE deleted_at IS NULL` serves `WHERE dele
   still uses only non-partial indexes (it has no query predicate to imply the index predicate).
 
 **Divergences from PostgreSQL** (§7): the prover is a bounded subset of PostgreSQL's
-(`predtest.c`): no refutation, no cross-family constants, no `NOT` reasoning, and a parameter
-`$N` is never a known constant (PostgreSQL's custom plans see the value), so a jed miss is a
-correct scan without the index. A partial unique index arbitrates `ON CONFLICT` only through an
+(`predtest.c`), so a jed miss is a correct scan without the index; a bound `$N` is the custom
+plan's value, as PostgreSQL's custom plans see it, but in every execution rather than PostgreSQL's
+first five ([estimator.md §6.1](estimator.md)). A partial unique index arbitrates `ON CONFLICT` only through an
 implying `WHERE index_predicate` ([upsert.md §2](upsert.md)), as in PostgreSQL.
 
 **Introspection.** `jed_indexes` gains a `predicate text` column carrying the canonical predicate

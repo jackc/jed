@@ -2264,3 +2264,13 @@ reason = "jed: DROP TYPE ... CASCADE is 0A000 while a stored expression (a DEFAU
 file = "ddl/type_expression_dependencies.test"
 sql = "DROP DOMAIN pos CASCADE"
 reason = "jed: DROP DOMAIN ... CASCADE is 0A000 while a stored expression names the domain in a cast (composite.md §7, domain.md §6); PostgreSQL drops the dependent constraint."
+
+[[override]]
+file = "query/index_partial_refutation.test"
+sql = "INSERT INTO pd VALUES (1, 6, 2.5) ON CONFLICT (k) WHERE amt > 0.5 DO UPDATE SET amt = 7"
+reason = "jed compares an integer column with a decimal constant directly and its partial-index prover orders an integer against a decimal constant by value (indexes.md §9.1), so `WHERE amt > 0.5` implies the arbiter's `amt > 0` and the upsert updates. PostgreSQL compares through a numeric cast of the column, which predtest.c cannot match to the predicate's `amt > 0`, and raises 42P10. Divergence recorded in indexes.md §7."
+
+[[override]]
+file = "query/index_partial_refutation.test"
+sql = "SELECT k, amt, price FROM pd"
+reason = "Follows from the previous record's divergence: jed's upsert inferred the `amt > 0` arbiter and updated amt to 7, where PostgreSQL raised 42P10 and left the row (1, 5, 1.5)."

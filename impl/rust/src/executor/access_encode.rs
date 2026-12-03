@@ -8159,7 +8159,7 @@ mod key_slot_ordered_vector_tests {
                     let n = bytes.len();
                     bytes.extend_from_slice(&[0x00, 0x01, 0xFE, 0xFF]);
                     assert_eq!(
-                        slot.with_order(order).slot_len(&bytes, 0),
+                        slot.clone().with_order(order).slot_len(&bytes, 0),
                         Some(n),
                         "{name} {field} {case:?}"
                     );

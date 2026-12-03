@@ -1,0 +1,408 @@
+# Bound parameters in the partial-index prover (spec/design/indexes.md §9.1, estimator.md §6.1): a
+# `$N` premise reads as its bound value in a custom plan, exactly where a literal would, so a bound
+# query uses a partial index whenever its literal twin does. Each bound record is paired with its
+# literal twin, whose plan, estimates and cost it must equal; only EXPLAIN's detail differs, where a
+# $N still renders symbolically. The plan cache's classification (a parameter the prover reads makes
+# the statement parameter-sensitive; one on a column no predicate mentions does not) is a per-core
+# host-API test (custom_plans). The plans are jed-owned, so this file is cross-core checked, not
+# oracle-checked.
+# Format + the `requires` directive: ../../../design/conformance.md.
+# requires: harness.params, query.index_partial_refutation, query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.set_returning, query.index_range, query.index_partial, query.index_partial_implication, func.array_quantified, maintenance.analyze, query.explain, types.i32, types.text, types.decimal, types.boolean, types.array, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE pp (id i32 PRIMARY KEY, amt i32, price decimal, deleted boolean, n i32)
+
+statement ok
+INSERT INTO pp SELECT g, g % 50 - 10, (g % 7) * 0.5, g % 5 = 0, g % 37 FROM generate_series(1, 400) AS g
+
+statement ok
+INSERT INTO pp SELECT g, NULL, NULL, NULL, NULL FROM generate_series(1001, 3000) AS g
+
+statement ok
+ANALYZE pp
+
+statement ok
+CREATE INDEX pp_amt_pos ON pp (n) WHERE amt > 0
+
+statement ok
+CREATE INDEX pp_price_pos ON pp (n) WHERE price > 0
+
+statement ok
+CREATE INDEX pp_live ON pp (n) WHERE NOT deleted
+
+# `amt > 30` implies `amt > 0`: the partial index
+# params: 30
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt > $1 AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+154
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt > 30 AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+154
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+# params: 30
+# cost: 301
+query I rowsort
+SELECT id FROM pp WHERE amt > $1 AND n = 7
+----
+192
+44
+
+# cost: 301
+query I rowsort
+SELECT id FROM pp WHERE amt > 30 AND n = 7
+----
+192
+44
+
+# `amt > -5` does not: the full scan
+# params: -5
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt > $1 AND n = 7
+----
+0
+Filter
+conjuncts=2
+2
+9606
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt > -5 AND n = 7
+----
+0
+Filter
+conjuncts=2
+2
+9606
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+# params: -5
+# cost: 7565
+query I rowsort
+SELECT id FROM pp WHERE amt > $1 AND n = 7
+----
+118
+192
+229
+266
+340
+377
+44
+7
+81
+
+# cost: 7565
+query I rowsort
+SELECT id FROM pp WHERE amt > -5 AND n = 7
+----
+118
+192
+229
+266
+340
+377
+44
+7
+81
+
+# a bound array: every element of `amt = ANY(ARRAY[4, 33])` implies `amt > 0`
+# params: ARRAY[4, 33]
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+162
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+162
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+# params: ARRAY[4, 33]
+# cost: 321
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
+----
+
+# cost: 321
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
+----
+
+# an element `-1` does not
+# params: ARRAY[-1, 4]
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+14405
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[-1, 4]) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+14405
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+# params: ARRAY[-1, 4]
+# cost: 7237
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
+----
+
+# cost: 7237
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY(ARRAY[-1, 4]) AND n = 7
+----
+
+# parameters as array elements: the same plan; the residual filter builds the array per row where the
+# literal twin's is folded, so its cost is a little higher
+# params: 4, 33
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[$1, $2]) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+166
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+162
+1
+Scan pp
+Index bound: using pp_amt_pos; touched=3
+4
+141
+
+# params: 4, 33
+# cost: 329
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY(ARRAY[$1, $2]) AND n = 7
+----
+
+# cost: 321
+query I rowsort
+SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
+----
+
+# a decimal value against the integer constant of `price > 0`
+# params: 2.5
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE price > $1 AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+154
+1
+Scan pp
+Index bound: using pp_price_pos; touched=3
+4
+141
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE price > 2.5 AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+154
+1
+Scan pp
+Index bound: using pp_price_pos; touched=3
+4
+141
+
+# params: 2.5
+# cost: 338
+query I rowsort
+SELECT id FROM pp WHERE price > $1 AND n = 7
+----
+118
+377
+
+# cost: 338
+query I rowsort
+SELECT id FROM pp WHERE price > 2.5 AND n = 7
+----
+118
+377
+
+# `deleted = false` refutes `deleted`, implying `NOT deleted`
+# params: false
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE deleted = $1 AND n = 7
+----
+0
+Filter
+conjuncts=2
+2
+192
+1
+Scan pp
+Index bound: using pp_live; touched=3
+5
+175
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE deleted = false AND n = 7
+----
+0
+Filter
+conjuncts=2
+2
+192
+1
+Scan pp
+Index bound: using pp_live; touched=3
+5
+175
+
+# params: false
+# cost: 352
+query I rowsort
+SELECT id FROM pp WHERE deleted = $1 AND n = 7
+----
+118
+192
+229
+266
+303
+377
+44
+7
+81
+
+# cost: 352
+query I rowsort
+SELECT id FROM pp WHERE deleted = false AND n = 7
+----
+118
+192
+229
+266
+303
+377
+44
+7
+81
+
+# `deleted = true` does not
+# params: true
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE deleted = $1 AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+9605
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+query ITTII nosort
+EXPLAIN SELECT id FROM pp WHERE deleted = true AND n = 7
+----
+0
+Filter
+conjuncts=2
+1
+9605
+1
+Scan pp
+Full scan; touched=3
+2400
+2404
+
+# params: true
+# cost: 7286
+query I rowsort
+SELECT id FROM pp WHERE deleted = $1 AND n = 7
+----
+155
+340
+
+# cost: 7286
+query I rowsort
+SELECT id FROM pp WHERE deleted = true AND n = 7
+----
+155
+340

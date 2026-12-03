@@ -256,7 +256,11 @@ when its probe read a value. The reads are:
 - a contradiction proof that compares two literals: two comparisons on one operand, a comparison
   between two literals, or two scan-bound sources of one key (§7, [planner.md](planner.md) §3.1);
   and a bare boolean parameter conjunct;
-- the bounds of `generate_series` (§7.2).
+- the bounds of `generate_series` (§7.2);
+- a premise of the partial-index implication prover ([indexes.md §9.1](indexes.md)): a comparison
+  atom's parameter, an `x = ANY($N)` array, or a `$N` element of `ARRAY[…]`, read only when the
+  predicate being proven mentions the premise's operand — so a parameter on a column no partial
+  predicate mentions stays value-blind.
 
 Full primary-key or unique-key equality is not a read: it estimates `min(N, 1)` whatever the value,
 so `SELECT … WHERE id = $1` stays value-blind — also on an analyzed table, by the MCV-free equality

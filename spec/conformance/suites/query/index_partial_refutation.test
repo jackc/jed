@@ -1,0 +1,435 @@
+# The partial-index prover's negation, boolean, cross-family and refutation rules (spec/design/
+# indexes.md §9.1). A bare boolean column is the atom `col = true` and `NOT col` is `col = false`;
+# `NOT` of a comparison negates its operator; a predicate `NOT q` is implied when the WHERE makes `q`
+# FALSE (strong refutation, PostgreSQL's btree refutation table), with `NOT` over `OR` / `AND` / an
+# IN list pushed down across the WHERE's conjuncts; and an integer constant orders against a
+# decimal one by value. Rows never change with or without the index (the WHERE stays the residual
+# filter); the `# cost:` lines pin which queries use it — each implied query reads the partial index
+# on `n`, each non-implied one costs the full scan.
+# Format: ../../../design/conformance.md.
+# requires: query.index_partial_refutation, query.constant_folding, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, ddl.unique, dml.insert, dml.insert_multi_row, dml.insert_select, dml.insert_on_conflict, dml.upsert_partial_arbiter, query.select, query.where_eq, query.comparison_order, query.logical_connectives, expr.in_list, query.set_returning, query.is_null, query.index_range, query.index_partial, query.index_partial_implication, maintenance.analyze, types.i32, types.text, types.decimal, types.boolean, null.three_valued, resource.cost_metering
+
+statement ok
+CREATE TABLE pr (id i32 PRIMARY KEY, status text, amt i32, price decimal, live boolean, deleted boolean, n i32)
+
+statement ok
+INSERT INTO pr SELECT g, CASE g % 4 WHEN 0 THEN 'a' WHEN 1 THEN 'b' WHEN 2 THEN 'c' ELSE NULL END, g % 50 - 10, (g % 7) * 0.5, g % 3 = 0, g % 5 = 0, g % 37 FROM generate_series(1, 400) AS g
+
+# Filler rows with NULL in every column but id: no predicate below admits them, and no partial index
+# holds them. They make the table large enough that the partial index's point fetches beat a full
+# scan.
+statement ok
+INSERT INTO pr SELECT g, NULL, NULL, NULL, NULL, NULL, NULL FROM generate_series(1001, 3000) AS g
+
+statement ok
+ANALYZE pr
+
+# --- bare boolean: predicate `live = true` ----------------------------------------------------------
+
+statement ok
+CREATE INDEX pr_live_eq ON pr (n) WHERE live = true
+
+# a bare `live` is the atom `live = true`
+# cost: 115
+query I rowsort
+SELECT id FROM pr WHERE live AND n = 7
+----
+192
+303
+81
+
+# `NOT live` is `live = false`: not implied
+# cost: 7479
+query I rowsort
+SELECT id FROM pr WHERE NOT live AND n = 7
+----
+118
+155
+229
+266
+340
+377
+44
+7
+
+statement ok
+DROP INDEX pr_live_eq
+
+# --- bare boolean: predicate `live` -----------------------------------------------------------------
+
+statement ok
+CREATE INDEX pr_live ON pr (n) WHERE live
+
+# `live = true` implies the bare column
+# cost: 118
+query I rowsort
+SELECT id FROM pr WHERE live = true AND n = 7
+----
+192
+303
+81
+
+# `live IS NOT NULL` does not
+# cost: 7615
+query I rowsort
+SELECT id FROM pr WHERE live IS NOT NULL AND n = 7
+----
+118
+155
+192
+229
+266
+303
+340
+377
+44
+7
+81
+
+statement ok
+DROP INDEX pr_live
+
+# --- NOT of a column: predicate `NOT deleted` -------------------------------------------------------
+
+statement ok
+CREATE INDEX pr_not_deleted ON pr (n) WHERE NOT deleted
+
+# `deleted = false` refutes `deleted` (the atom `deleted = true`)
+# cost: 352
+query I rowsort
+SELECT id FROM pr WHERE deleted = false AND n = 7
+----
+118
+192
+229
+266
+303
+377
+44
+7
+81
+
+# `deleted <> true` refutes it too
+# cost: 352
+query I rowsort
+SELECT id FROM pr WHERE deleted <> true AND n = 7
+----
+118
+192
+229
+266
+303
+377
+44
+7
+81
+
+# no premise on `deleted`: not implied
+# cost: 4815
+query I rowsort
+SELECT id FROM pr WHERE n = 7
+----
+118
+155
+192
+229
+266
+303
+340
+377
+44
+7
+81
+
+statement ok
+DROP INDEX pr_not_deleted
+
+# --- NOT of an IN list: predicate `NOT (status IN ('c', 'z'))` --------------------------------------
+
+statement ok
+CREATE INDEX pr_not_in ON pr (n) WHERE NOT (status IN ('c', 'z'))
+
+# `status = 'a'` refutes every element
+# cost: 229
+query I rowsort
+SELECT id FROM pr WHERE status = 'a' AND n = 7
+----
+192
+340
+44
+
+# so does each element of `status IN ('a', 'b')`
+# cost: 244
+query I rowsort
+SELECT id FROM pr WHERE status IN ('a', 'b') AND n = 7
+----
+192
+229
+340
+377
+44
+81
+
+# `status = 'c'` refutes no element: not implied
+# cost: 7306
+query I rowsort
+SELECT id FROM pr WHERE status = 'c' AND n = 7
+----
+118
+266
+
+statement ok
+DROP INDEX pr_not_in
+
+# --- NOT of a comparison: predicate `NOT (amt < 0)` -------------------------------------------------
+
+statement ok
+CREATE INDEX pr_amt_nonneg ON pr (n) WHERE NOT (amt < 0)
+
+# `amt > 30` refutes `amt < 0`
+# cost: 301
+query I rowsort
+SELECT id FROM pr WHERE amt > 30 AND n = 7
+----
+192
+44
+
+# `amt = 0` refutes it
+# cost: 334
+query I rowsort
+SELECT id FROM pr WHERE amt = 0 AND n = 3
+----
+
+# `amt > -5` does not
+# cost: 7565
+query I rowsort
+SELECT id FROM pr WHERE amt > -5 AND n = 7
+----
+118
+192
+229
+266
+340
+377
+44
+7
+81
+
+statement ok
+DROP INDEX pr_amt_nonneg
+
+# --- NOT over OR, pushed across conjuncts: predicate `NOT (status = 'c' OR amt IS NULL)` ------------
+
+statement ok
+CREATE INDEX pr_not_or ON pr (n) WHERE NOT (status = 'c' OR amt IS NULL)
+
+# `status = 'a'` refutes the first disjunct and `amt > 0` the second
+# cost: 238
+query I rowsort
+SELECT id FROM pr WHERE status = 'a' AND amt > 0 AND n = 7
+----
+192
+340
+44
+
+# nothing refutes `amt IS NULL`: not implied
+# cost: 7307
+query I rowsort
+SELECT id FROM pr WHERE status = 'a' AND n = 7
+----
+192
+340
+44
+
+statement ok
+DROP INDEX pr_not_or
+
+# --- NOT over AND: predicate `NOT (status = 'c' AND amt > 0)` ---------------------------------------
+
+statement ok
+CREATE INDEX pr_not_and ON pr (n) WHERE NOT (status = 'c' AND amt > 0)
+
+# refuting one conjunct is enough: `amt < 0` refutes `amt > 0`
+# cost: 340
+query I rowsort
+SELECT id FROM pr WHERE amt < 0 AND n = 7
+----
+155
+303
+7
+
+# `status = 'b'` refutes `status = 'c'`
+# cost: 340
+query I rowsort
+SELECT id FROM pr WHERE status = 'b' AND n = 7
+----
+229
+377
+81
+
+# `amt > 5` refutes neither: not implied
+# cost: 7484
+query I rowsort
+SELECT id FROM pr WHERE amt > 5 AND n = 7
+----
+118
+192
+229
+266
+340
+377
+44
+81
+
+statement ok
+DROP INDEX pr_not_and
+
+# --- NOT of a NULL test: predicate `NOT (amt IS NULL)` ----------------------------------------------
+
+statement ok
+CREATE INDEX pr_amt_known ON pr (n) WHERE NOT (amt IS NULL)
+
+# a TRUE comparison makes `amt IS NULL` FALSE
+# cost: 410
+query I rowsort
+SELECT id FROM pr WHERE amt = 5 AND n = 15
+----
+15
+
+# `amt IS NOT NULL` refutes `amt IS NULL`
+# cost: 430
+query I rowsort
+SELECT id FROM pr WHERE amt IS NOT NULL AND n = 7
+----
+118
+155
+192
+229
+266
+303
+340
+377
+44
+7
+81
+
+statement ok
+DROP INDEX pr_amt_known
+
+# --- integer against decimal: predicate `price > 0` (an integer constant) ---------------------------
+
+statement ok
+CREATE INDEX pr_price_pos ON pr (n) WHERE price > 0
+
+# `price > 2.5` implies `price > 0`, comparing 2.5 with 0 by value
+# cost: 338
+query I rowsort
+SELECT id FROM pr WHERE price > 2.5 AND n = 7
+----
+118
+377
+
+# `price >= 0.0` does not (`>=` never implies `>` at an equal constant)
+# cost: 7615
+query I rowsort
+SELECT id FROM pr WHERE price >= 0.0 AND n = 7
+----
+118
+155
+192
+229
+266
+303
+340
+377
+44
+7
+81
+
+statement ok
+DROP INDEX pr_price_pos
+
+# --- decimal against integer: predicate `amt > 0` on an integer column ------------------------------
+
+statement ok
+CREATE INDEX pr_amt_pos ON pr (n) WHERE amt > 0
+
+# `amt > 30.5` implies `amt > 0`
+# cost: 301
+query I rowsort
+SELECT id FROM pr WHERE amt > 30.5 AND n = 7
+----
+192
+44
+
+# `amt > -0.5` does not
+# cost: 7532
+query I rowsort
+SELECT id FROM pr WHERE amt > -0.5 AND n = 7
+----
+118
+192
+229
+266
+340
+377
+44
+81
+
+statement ok
+DROP INDEX pr_amt_pos
+
+# --- ON CONFLICT arbiter inference shares the prover ------------------------------------------------
+
+statement ok
+CREATE TABLE pu (k i32, deleted boolean, v text)
+
+statement ok
+CREATE UNIQUE INDEX pu_k_live ON pu (k) WHERE NOT deleted
+
+statement ok
+INSERT INTO pu VALUES (1, false, 'a'), (1, true, 'old')
+
+# `deleted = false` implies `NOT deleted`: the partial unique index is the arbiter
+statement ok
+INSERT INTO pu VALUES (1, false, 'x') ON CONFLICT (k) WHERE deleted = false DO UPDATE SET v = 'b'
+
+query IBT rowsort
+SELECT k, deleted, v FROM pu
+----
+1
+false
+b
+1
+true
+old
+
+# A decimal constant against the integer literal of a decimal column's predicate: implied (as in
+# PostgreSQL, which types the predicate's 0 as numeric)
+statement ok
+CREATE TABLE pd (k i32, amt i32, price decimal)
+
+statement ok
+CREATE UNIQUE INDEX pd_k_price ON pd (k) WHERE price > 0
+
+statement ok
+INSERT INTO pd VALUES (1, 5, 1.5) ON CONFLICT (k) WHERE price > 0.5 DO NOTHING
+
+statement ok
+DROP INDEX pd_k_price
+
+# On an integer column jed orders the decimal constant against the predicate's integer directly and
+# infers the arbiter; PostgreSQL compares through a cast, proves nothing, and raises 42P10
+# (indexes.md §7, the override ledger).
+statement ok
+CREATE UNIQUE INDEX pd_k_amt ON pd (k) WHERE amt > 0
+
+statement ok
+INSERT INTO pd VALUES (1, 6, 2.5) ON CONFLICT (k) WHERE amt > 0.5 DO UPDATE SET amt = 7
+
+query IIT rowsort
+SELECT k, amt, price FROM pd
+----
+1
+7
+1.5

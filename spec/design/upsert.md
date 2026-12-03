@@ -96,7 +96,9 @@ is never an arbiter.)
   keys match the elements, a non-partial one is inferable whether or not a `WHERE` is given,
   and a partial one iff the `WHERE` implies its predicate under the [indexes.md §9.1](indexes.md)
   prover (`WHERE status = 'active' AND amt > 0` implies `status = 'active'`; `WHERE n > 3` implies
-  `n > 0`). Several partial indexes over the same keys may all be implied (`WHERE b > 0 AND b < 10`
+  `n > 0`; `WHERE deleted = false` implies `NOT deleted`). Where jed's prover proves what
+  PostgreSQL's cannot — an integer column against a decimal constant — jed infers an arbiter
+  PostgreSQL rejects with `42P10` ([indexes.md §7](indexes.md)). Several partial indexes over the same keys may all be implied (`WHERE b > 0 AND b < 10`
   implies both `… WHERE b > 0` and `… WHERE b < 10`); each is an arbiter. A proposed row whose
   predicate is **not TRUE** has no entry in that partial index, so its arbiter key there is
   NULL-like: it never conflicts on that arbiter and never counts as a duplicate proposal on it (§4);

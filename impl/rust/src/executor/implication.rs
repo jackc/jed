@@ -7,6 +7,7 @@
 //! `offset` (the relation's global column base), exactly as [`rexpr_eq_shifted`] does.
 
 use super::*;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// The prover's step budget (indexes.md §9.1): every invocation of one of its three procedures
@@ -65,29 +66,31 @@ fn flatten_and<'a>(e: &'a RExpr, out: &mut Vec<&'a RExpr>) {
     }
 }
 
-/// A comparison constant the prover can order: one scalar family, compared within its own variant.
+/// A comparison constant the prover can order: one scalar family, compared within its own variant
+/// (and integer against decimal, by value). A bound parameter's value is owned; a literal's is
+/// borrowed.
 enum ProverConst<'a> {
     Int(i64),
-    Text(&'a str),
-    Decimal(&'a Decimal),
+    Text(Cow<'a, str>),
+    Decimal(Cow<'a, Decimal>),
     Date(i32),
     Timestamp(i64),
     Timestamptz(i64),
     Bool(bool),
-    Uuid(&'a [u8; 16]),
+    Uuid([u8; 16]),
 }
 
 impl<'a> ProverConst<'a> {
     fn from_rexpr(e: &'a RExpr) -> Option<Self> {
         Some(match e {
             RExpr::ConstInt(n) => ProverConst::Int(*n),
-            RExpr::ConstText(s) => ProverConst::Text(s),
-            RExpr::ConstDecimal(d) => ProverConst::Decimal(d),
+            RExpr::ConstText(s) => ProverConst::Text(Cow::Borrowed(s)),
+            RExpr::ConstDecimal(d) => ProverConst::Decimal(Cow::Borrowed(d)),
             RExpr::ConstDate(d) => ProverConst::Date(*d),
             RExpr::ConstTimestamp(t) => ProverConst::Timestamp(*t),
             RExpr::ConstTimestamptz(t) => ProverConst::Timestamptz(*t),
             RExpr::ConstBool(b) => ProverConst::Bool(*b),
-            RExpr::ConstUuid(u) => ProverConst::Uuid(u),
+            RExpr::ConstUuid(u) => ProverConst::Uuid(*u),
             _ => return None,
         })
     }
@@ -95,24 +98,41 @@ impl<'a> ProverConst<'a> {
     fn from_value(v: &'a Value) -> Option<Self> {
         Some(match v {
             Value::Int(n) => ProverConst::Int(*n),
-            Value::Text(s) => ProverConst::Text(s),
-            Value::Decimal(d) => ProverConst::Decimal(d),
+            Value::Text(s) => ProverConst::Text(Cow::Borrowed(s)),
+            Value::Decimal(d) => ProverConst::Decimal(Cow::Borrowed(d)),
             Value::Date(d) => ProverConst::Date(*d),
             Value::Timestamp(t) => ProverConst::Timestamp(*t),
             Value::Timestamptz(t) => ProverConst::Timestamptz(*t),
             Value::Bool(b) => ProverConst::Bool(*b),
-            Value::Uuid(u) => ProverConst::Uuid(u),
+            Value::Uuid(u) => ProverConst::Uuid(*u),
             _ => return None,
         })
     }
 
-    /// The order of two constants of the SAME family; `None` across families (never compared).
+    fn into_owned(self) -> ProverConst<'static> {
+        use ProverConst::*;
+        match self {
+            Int(n) => Int(n),
+            Text(s) => Text(Cow::Owned(s.into_owned())),
+            Decimal(d) => Decimal(Cow::Owned(d.into_owned())),
+            Date(d) => Date(d),
+            Timestamp(t) => Timestamp(t),
+            Timestamptz(t) => Timestamptz(t),
+            Bool(b) => Bool(b),
+            Uuid(u) => Uuid(u),
+        }
+    }
+
+    /// The order of two constants of the same family, or of an integer and a decimal (by value);
+    /// `None` across any other pair of families (never compared).
     fn cmp(&self, other: &Self) -> Option<Ordering> {
         use ProverConst::*;
         Some(match (self, other) {
             (Int(a), Int(b)) => a.cmp(b),
             (Text(a), Text(b)) => a.as_bytes().cmp(b.as_bytes()),
             (Decimal(a), Decimal(b)) => a.cmp_value(b),
+            (Int(a), Decimal(b)) => crate::decimal::Decimal::from_i64(*a).cmp_value(b),
+            (Decimal(a), Int(b)) => a.cmp_value(&crate::decimal::Decimal::from_i64(*b)),
             (Date(a), Date(b)) => a.cmp(b),
             (Timestamp(a), Timestamp(b)) => a.cmp(b),
             (Timestamptz(a), Timestamptz(b)) => a.cmp(b),
@@ -123,36 +143,109 @@ impl<'a> ProverConst<'a> {
     }
 }
 
-/// A premise atom `operand op value` known TRUE for every row the filter admits. `ordering` is
-/// whether the source comparison carried no collation (a `C`/byte or non-text comparison) — only then
-/// may an ordering operator take part in a comparison implication.
-struct Premise<'a> {
+/// Where a premise atom's constant comes from: a literal, or a bound parameter `$N` read only when
+/// the comparison needs its value (estimator.md §6.1).
+#[derive(Clone, Copy)]
+enum ConstSrc<'a> {
+    Lit(&'a RExpr),
+    Param(usize),
+    /// The `true` / `false` of a bare boolean atom.
+    Bool(bool),
+}
+
+impl<'a> ConstSrc<'a> {
+    fn of(e: &'a RExpr) -> Option<Self> {
+        match e {
+            RExpr::Param(i) => Some(ConstSrc::Param(*i)),
+            _ => ProverConst::from_rexpr(e).map(|_| ConstSrc::Lit(e)),
+        }
+    }
+
+    /// The constant; a parameter reads its bound value (`None` in a probe frame, which marks the
+    /// statement parameter-sensitive, and for a NULL or non-prover value).
+    fn read(self) -> Option<ProverConst<'a>> {
+        match self {
+            ConstSrc::Lit(e) => ProverConst::from_rexpr(e),
+            ConstSrc::Bool(b) => Some(ProverConst::Bool(b)),
+            ConstSrc::Param(i) => {
+                let v = plan_params::param_bound_value(i)?;
+                ProverConst::from_value(&v).map(ProverConst::into_owned)
+            }
+        }
+    }
+}
+
+/// A comparison atom `operand op const` (indexes.md §9.1): a comparison with a prover constant or
+/// a parameter on one side (normalized to the right, the operator flipped when it is on the left;
+/// the right side tried first), `NOT` of one (the operator negated), a bare column (`col = true`),
+/// or `NOT` of a bare column (`col = false`). `c_order` is whether the comparison carried no
+/// collation — only then may an ordering operator take part in a proof.
+#[derive(Clone, Copy)]
+struct Atom<'a> {
     operand: &'a RExpr,
     op: CmpOp,
-    value: ProverConst<'a>,
+    value: ConstSrc<'a>,
     c_order: bool,
 }
 
-/// Normalize `w` to `operand op const` when it is a comparison with a non-NULL prover constant on
-/// one side (the operator flipped when the constant is on the left).
-fn comparison_atom(w: &RExpr) -> Option<(&RExpr, CmpOp, ProverConst<'_>, bool)> {
-    let RExpr::Compare {
-        op,
-        lhs,
-        rhs,
-        collation,
-    } = w
-    else {
-        return None;
-    };
-    let c_order = collation.is_none();
-    if let Some(c) = ProverConst::from_rexpr(rhs) {
-        return Some((lhs, *op, c, c_order));
+fn comparison_atom(w: &RExpr) -> Option<Atom<'_>> {
+    match w {
+        RExpr::Compare {
+            op,
+            lhs,
+            rhs,
+            collation,
+        } => {
+            let c_order = collation.is_none();
+            if let Some(value) = ConstSrc::of(rhs) {
+                return Some(Atom {
+                    operand: lhs,
+                    op: *op,
+                    value,
+                    c_order,
+                });
+            }
+            ConstSrc::of(lhs).map(|value| Atom {
+                operand: rhs,
+                op: flip_cmp(*op),
+                value,
+                c_order,
+            })
+        }
+        RExpr::Column(_) => Some(Atom {
+            operand: w,
+            op: CmpOp::Eq,
+            value: ConstSrc::Bool(true),
+            c_order: true,
+        }),
+        RExpr::Not(inner) => match inner.as_ref() {
+            RExpr::Column(_) => Some(Atom {
+                operand: inner,
+                op: CmpOp::Eq,
+                value: ConstSrc::Bool(false),
+                c_order: true,
+            }),
+            RExpr::Compare { .. } => comparison_atom(inner).map(|a| Atom {
+                op: negate_cmp(a.op),
+                ..a
+            }),
+            _ => None,
+        },
+        _ => None,
     }
-    if let Some(c) = ProverConst::from_rexpr(lhs) {
-        return Some((rhs, flip_cmp(*op), c, c_order));
+}
+
+/// The operator whose result is the negation of `op`'s for non-NULL operands.
+fn negate_cmp(op: CmpOp) -> CmpOp {
+    use CmpOp::*;
+    match op {
+        Eq => Ne,
+        Ne => Eq,
+        Lt => Ge,
+        Le => Gt,
+        Gt => Le,
+        Ge => Lt,
     }
-    None
 }
 
 /// Does `x op1 c1` (TRUE) imply `x op2 c2`, given `ord = cmp(c1, c2)`? PostgreSQL's btree
@@ -185,9 +278,61 @@ fn comparison_implies(op1: CmpOp, op2: CmpOp, ord: Ordering) -> bool {
     }
 }
 
+/// Does `x op1 c1` (TRUE) make `x op2 c2` FALSE, given `ord = cmp(c1, c2)`? PostgreSQL's btree
+/// refutation table (predtest.c `BT_refute_table`): `x` is non-NULL, so the predicate is FALSE
+/// exactly when it is not TRUE.
+fn comparison_refutes(op1: CmpOp, op2: CmpOp, ord: Ordering) -> bool {
+    use CmpOp::*;
+    use Ordering::*;
+    match op1 {
+        Eq => !comparison_implies(Eq, op2, ord),
+        Lt => matches!(op2, Eq | Ge | Gt) && ord != Greater,
+        Le => match op2 {
+            Eq | Ge => ord == Less,
+            Gt => ord != Greater,
+            _ => false,
+        },
+        Gt => matches!(op2, Lt | Le | Eq) && ord != Less,
+        Ge => match op2 {
+            Lt => ord != Less,
+            Le | Eq => ord == Greater,
+            _ => false,
+        },
+        Ne => op2 == Eq && ord == Equal,
+    }
+}
+
 struct Prover {
     offset: usize,
     steps: usize,
+}
+
+/// Whether the prover's descent through `p` (AND / OR / NOT / IN-list / comparison / NULL test)
+/// reaches a sub-expression structurally equal to `x` — the gate before a parameter premise is
+/// read: without such an atom no proof could use the value.
+fn mentions(p: &RExpr, x: &RExpr, offset: usize) -> bool {
+    if rexpr_eq_shifted(x, p, offset) {
+        return true;
+    }
+    match p {
+        RExpr::And(a, b) | RExpr::Or(a, b) => mentions(a, x, offset) || mentions(b, x, offset),
+        RExpr::InList(operands) => operands.iter().any(|o| mentions(o, x, offset)),
+        RExpr::Not(inner) => mentions(inner, x, offset),
+        RExpr::Compare { lhs, rhs, .. } => {
+            rexpr_eq_shifted(x, lhs, offset) || rexpr_eq_shifted(x, rhs, offset)
+        }
+        RExpr::IsNull { operand, .. } => rexpr_eq_shifted(x, operand, offset),
+        _ => false,
+    }
+}
+
+/// A premise's constant, read for a proof against `p`: a parameter is read only when `p` mentions
+/// the premise's operand.
+fn premise_value<'a>(a: &Atom<'a>, p: &RExpr, offset: usize) -> Option<ProverConst<'a>> {
+    if matches!(a.value, ConstSrc::Param(_)) && !mentions(p, a.operand, offset) {
+        return None;
+    }
+    a.value.read()
 }
 
 impl Prover {
@@ -218,7 +363,39 @@ impl Prover {
         if let RExpr::InList(operands) = p {
             return operands.iter().any(|o| self.implied_by_conjuncts(ws, o));
         }
+        if let RExpr::Not(q) = p {
+            return self.refuted_by_conjuncts(ws, q);
+        }
         false
+    }
+
+    /// Procedure 1′ — the filter's top-level conjunct list `ws` makes `q` FALSE, so implies
+    /// `NOT q` (PostgreSQL pushes `NOT` down before proving; this is that push, taken lazily).
+    fn refuted_by_conjuncts(&mut self, ws: &[&RExpr], q: &RExpr) -> bool {
+        if !self.tick() {
+            return false;
+        }
+        match q {
+            RExpr::Or(a, b) => {
+                return self.refuted_by_conjuncts(ws, a) && self.refuted_by_conjuncts(ws, b);
+            }
+            RExpr::InList(operands) => {
+                return operands.iter().all(|o| self.refuted_by_conjuncts(ws, o));
+            }
+            _ => {}
+        }
+        for w in ws {
+            if self.clause_refutes(w, q) {
+                return true;
+            }
+        }
+        match q {
+            RExpr::And(a, b) => {
+                self.refuted_by_conjuncts(ws, a) || self.refuted_by_conjuncts(ws, b)
+            }
+            RExpr::Not(r) => self.implied_by_conjuncts(ws, r),
+            _ => false,
+        }
     }
 
     /// Procedure 2 — one filter clause `w` implies `p`.
@@ -238,20 +415,13 @@ impl Prover {
             RExpr::And(a, b) => return self.clause_implies(a, p) || self.clause_implies(b, p),
             _ => {}
         }
-        if let Some((operand, elems, c_order)) = any_array_premise(w) {
+        if let Some((operand, elems, c_order)) = self.any_array_premise(w, p) {
             // `x = ANY(array)` is TRUE only when x equals some non-NULL element, so it implies `p`
             // iff every non-NULL element's `x = e` does (and at least one element is non-NULL).
             let mut any = false;
-            for e in elems {
-                let Some(value) = e else { continue };
+            for value in elems.into_iter().flatten() {
                 any = true;
-                let premise = Premise {
-                    operand,
-                    op: CmpOp::Eq,
-                    value,
-                    c_order,
-                };
-                if !self.atom_implies(&premise, p) {
+                if !self.atom_implies(operand, CmpOp::Eq, &value, c_order, p) {
                     return false;
                 }
             }
@@ -267,106 +437,266 @@ impl Prover {
         {
             return true;
         }
+        if let RExpr::Not(q) = p
+            && self.clause_refutes(w, q)
+        {
+            return true;
+        }
         match comparison_atom(w) {
-            Some((operand, op, value, c_order)) => {
-                let premise = Premise {
-                    operand,
-                    op,
-                    value,
-                    c_order,
-                };
-                self.atom_implies(&premise, p)
-            }
+            Some(a) => match premise_value(&a, p, self.offset) {
+                Some(value) => self.atom_implies(a.operand, a.op, &value, a.c_order, p),
+                None => false,
+            },
             None => false,
         }
     }
 
-    /// Procedure 3 — a premise atom implies `p`.
-    fn atom_implies(&mut self, premise: &Premise<'_>, p: &RExpr) -> bool {
+    /// Procedure 3 — a premise atom `x op₁ c₁` implies `p`.
+    fn atom_implies(
+        &mut self,
+        x: &RExpr,
+        op1: CmpOp,
+        c1: &ProverConst<'_>,
+        c_order1: bool,
+        p: &RExpr,
+    ) -> bool {
         if !self.tick() {
             return false;
         }
         match p {
             RExpr::And(a, b) => {
-                return self.atom_implies(premise, a) && self.atom_implies(premise, b);
+                return self.atom_implies(x, op1, c1, c_order1, a)
+                    && self.atom_implies(x, op1, c1, c_order1, b);
             }
             RExpr::Or(a, b) => {
-                return self.atom_implies(premise, a) || self.atom_implies(premise, b);
+                return self.atom_implies(x, op1, c1, c_order1, a)
+                    || self.atom_implies(x, op1, c1, c_order1, b);
             }
             RExpr::InList(operands) => {
-                return operands.iter().any(|o| self.atom_implies(premise, o));
+                return operands
+                    .iter()
+                    .any(|o| self.atom_implies(x, op1, c1, c_order1, o));
             }
             // A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
             RExpr::IsNull {
                 operand,
                 negated: true,
-            } => return rexpr_eq_shifted(premise.operand, operand, self.offset),
+            } => return rexpr_eq_shifted(x, operand, self.offset),
+            RExpr::Not(q) => return self.atom_refutes(x, op1, c1, c_order1, q),
             _ => {}
         }
-        let Some((operand, op2, c2, c_order2)) = comparison_atom(p) else {
+        self.atom_compare(x, op1, c1, c_order1, p, comparison_implies)
+    }
+
+    /// The comparison step shared by procedures 3 and 5: `p` is a comparison atom `y op₂ c₂` on the
+    /// premise's operand, with an ordering operator only between uncollated comparisons, and
+    /// `table(op₁, op₂, cmp(c₁, c₂))`.
+    fn atom_compare(
+        &self,
+        x: &RExpr,
+        op1: CmpOp,
+        c1: &ProverConst<'_>,
+        c_order1: bool,
+        p: &RExpr,
+        table: fn(CmpOp, CmpOp, Ordering) -> bool,
+    ) -> bool {
+        let Some(b) = comparison_atom(p) else {
             return false;
         };
-        if !rexpr_eq_shifted(premise.operand, operand, self.offset) {
+        if !rexpr_eq_shifted(x, b.operand, self.offset) {
             return false;
         }
         let ordering = |op: CmpOp| !matches!(op, CmpOp::Eq | CmpOp::Ne);
-        if (ordering(premise.op) || ordering(op2)) && !(premise.c_order && c_order2) {
+        if (ordering(op1) || ordering(b.op)) && !(c_order1 && b.c_order) {
             return false;
         }
-        match premise.value.cmp(&c2) {
-            Some(ord) => comparison_implies(premise.op, op2, ord),
+        // The predicate is stored DDL: its constants are literals, never parameters.
+        let Some(c2) = b.value.read() else {
+            return false;
+        };
+        match c1.cmp(&c2) {
+            Some(ord) => table(op1, b.op, ord),
             None => false,
         }
     }
+
+    /// Procedure 4 — one filter clause `w` makes `q` FALSE (strong refutation, so `w` implies
+    /// `NOT q`).
+    fn clause_refutes(&mut self, w: &RExpr, q: &RExpr) -> bool {
+        if !self.tick() {
+            return false;
+        }
+        match q {
+            RExpr::Or(a, b) => return self.clause_refutes(w, a) && self.clause_refutes(w, b),
+            RExpr::InList(operands) => return operands.iter().all(|o| self.clause_refutes(w, o)),
+            RExpr::And(a, b) => return self.clause_refutes(w, a) || self.clause_refutes(w, b),
+            _ => {}
+        }
+        match w {
+            RExpr::And(a, b) => return self.clause_refutes(a, q) || self.clause_refutes(b, q),
+            RExpr::Or(a, b) => return self.clause_refutes(a, q) && self.clause_refutes(b, q),
+            RExpr::InList(operands) => return operands.iter().all(|o| self.clause_refutes(o, q)),
+            _ => {}
+        }
+        // `NOT r` TRUE makes `r` FALSE.
+        if let RExpr::Not(r) = w
+            && rexpr_eq_shifted(r, q, self.offset)
+        {
+            return true;
+        }
+        // `x IS NULL` and `x IS NOT NULL` make each other FALSE.
+        if let (
+            RExpr::IsNull {
+                operand: a,
+                negated: na,
+            },
+            RExpr::IsNull {
+                operand: b,
+                negated: nb,
+            },
+        ) = (w, q)
+            && na != nb
+            && rexpr_eq_shifted(a, b, self.offset)
+        {
+            return true;
+        }
+        if let Some((operand, elems, c_order)) = self.any_array_premise(w, q) {
+            let mut any = false;
+            for value in elems.into_iter().flatten() {
+                any = true;
+                if !self.atom_refutes(operand, CmpOp::Eq, &value, c_order, q) {
+                    return false;
+                }
+            }
+            return any;
+        }
+        if let RExpr::Not(r) = q
+            && self.clause_implies(w, r)
+        {
+            return true;
+        }
+        match comparison_atom(w) {
+            Some(a) => match premise_value(&a, q, self.offset) {
+                Some(value) => self.atom_refutes(a.operand, a.op, &value, a.c_order, q),
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Procedure 5 — a premise atom `x op₁ c₁` makes `q` FALSE.
+    fn atom_refutes(
+        &mut self,
+        x: &RExpr,
+        op1: CmpOp,
+        c1: &ProverConst<'_>,
+        c_order1: bool,
+        q: &RExpr,
+    ) -> bool {
+        if !self.tick() {
+            return false;
+        }
+        match q {
+            RExpr::Or(a, b) => {
+                return self.atom_refutes(x, op1, c1, c_order1, a)
+                    && self.atom_refutes(x, op1, c1, c_order1, b);
+            }
+            RExpr::InList(operands) => {
+                return operands
+                    .iter()
+                    .all(|o| self.atom_refutes(x, op1, c1, c_order1, o));
+            }
+            RExpr::And(a, b) => {
+                return self.atom_refutes(x, op1, c1, c_order1, a)
+                    || self.atom_refutes(x, op1, c1, c_order1, b);
+            }
+            // The premise's operand is non-NULL.
+            RExpr::IsNull {
+                operand,
+                negated: false,
+            } => return rexpr_eq_shifted(x, operand, self.offset),
+            RExpr::Not(r) => return self.atom_implies(x, op1, c1, c_order1, r),
+            _ => {}
+        }
+        self.atom_compare(x, op1, c1, c_order1, q, comparison_refutes)
+    }
+
+    /// `x = ANY(array)` over a constant array — or a bound array parameter, read only when `p`
+    /// mentions `x` — of at most [`IMPLICATION_MAX_ARRAY`] elements, as its operand and the elements
+    /// (`None` for a NULL element, which never makes the ANY TRUE; any other non-prover element makes
+    /// the whole premise unusable), plus whether the quantifier carried no collation.
+    #[allow(clippy::type_complexity)]
+    fn any_array_premise<'a>(
+        &self,
+        w: &'a RExpr,
+        p: &RExpr,
+    ) -> Option<(&'a RExpr, Vec<Option<ProverConst<'a>>>, bool)> {
+        let RExpr::Quantified {
+            op: CmpOp::Eq,
+            all: false,
+            row_wise: false,
+            lhs,
+            array,
+            collation,
+            ..
+        } = w
+        else {
+            return None;
+        };
+        let mut out = Vec::new();
+        match array.as_ref() {
+            RExpr::ConstArray(a) => out = array_elems(&a.elements)?,
+            RExpr::Param(i) => {
+                if !mentions(p, lhs, self.offset) {
+                    return None;
+                }
+                let Value::Array(a) = plan_params::param_bound_value(*i)? else {
+                    return None;
+                };
+                out = array_elems(&a.elements)?
+                    .into_iter()
+                    .map(|e| e.map(ProverConst::into_owned))
+                    .collect();
+            }
+            RExpr::Array {
+                elems,
+                nested: false,
+            } => {
+                if elems.len() > IMPLICATION_MAX_ARRAY {
+                    return None;
+                }
+                for e in elems {
+                    match e {
+                        RExpr::ConstNull => out.push(None),
+                        RExpr::Param(i) => {
+                            if !mentions(p, lhs, self.offset) {
+                                return None;
+                            }
+                            match plan_params::param_bound_value(*i)? {
+                                Value::Null => out.push(None),
+                                v => out.push(Some(ProverConst::from_value(&v)?.into_owned())),
+                            }
+                        }
+                        _ => out.push(Some(ProverConst::from_rexpr(e)?)),
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((lhs, out, collation.is_none()))
+    }
 }
 
-/// `x = ANY(array)` over a constant array of at most [`IMPLICATION_MAX_ARRAY`] elements, as its
-/// operand and the elements (`None` for a NULL or non-prover element — a NULL never makes the ANY
-/// TRUE; any other non-prover element makes the whole premise unusable), plus whether the
-/// quantifier carried no collation.
-fn any_array_premise(w: &RExpr) -> Option<(&RExpr, Vec<Option<ProverConst<'_>>>, bool)> {
-    let RExpr::Quantified {
-        op: CmpOp::Eq,
-        all: false,
-        row_wise: false,
-        lhs,
-        array,
-        collation,
-        ..
-    } = w
-    else {
+/// The elements of a constant array premise, at most [`IMPLICATION_MAX_ARRAY`].
+fn array_elems(elements: &[Value]) -> Option<Vec<Option<ProverConst<'_>>>> {
+    if elements.len() > IMPLICATION_MAX_ARRAY {
         return None;
-    };
-    let mut out = Vec::new();
-    match array.as_ref() {
-        RExpr::ConstArray(a) => {
-            if a.elements.len() > IMPLICATION_MAX_ARRAY {
-                return None;
-            }
-            for v in &a.elements {
-                if matches!(v, Value::Null) {
-                    out.push(None);
-                } else {
-                    out.push(Some(ProverConst::from_value(v)?));
-                }
-            }
-        }
-        RExpr::Array {
-            elems,
-            nested: false,
-        } => {
-            if elems.len() > IMPLICATION_MAX_ARRAY {
-                return None;
-            }
-            for e in elems {
-                if matches!(e, RExpr::ConstNull) {
-                    out.push(None);
-                } else {
-                    out.push(Some(ProverConst::from_rexpr(e)?));
-                }
-            }
-        }
-        _ => return None,
     }
-    Some((lhs, out, collation.is_none()))
+    elements
+        .iter()
+        .map(|v| match v {
+            Value::Null => Some(None),
+            _ => ProverConst::from_value(v).map(Some),
+        })
+        .collect()
 }
