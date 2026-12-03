@@ -6,7 +6,7 @@
 # statement as written, CONCURRENTLY as the ordinary refresh (23505 for duplicate rows), the ALTER
 # actions jed has no objects for, EXPLAIN REFRESH, bind parameters, and transactional DDL.
 # CROSS-CORE-checked, NOT PostgreSQL-oracle-checked.
-# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, ddl.temp_table, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.order_by, query.aggregates, query.cte, query.union, query.explain, txn.explicit, types.i32, types.i64, types.text
+# requires: ddl.materialized_view, ddl.view, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.sequence, ddl.temp_table, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.where_eq, query.order_by, query.aggregates, query.cte, query.union, query.explain, txn.explicit, harness.params, types.i32, types.i64, types.text
 
 statement ok
 CREATE TABLE t (a i32 PRIMARY KEY, b text)
