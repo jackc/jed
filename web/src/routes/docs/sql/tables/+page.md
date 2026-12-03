@@ -528,6 +528,15 @@ arbitrate on (matched by column set; you can also write `ON CONSTRAINT account_p
 - **Changing the key** — `INSERT INTO account VALUES (1, 'Ada', 0) ON CONFLICT (id) DO UPDATE SET
   id = 100;` moves the existing row to key `100`, as `UPDATE … SET id = …` would: its indexes and any
   foreign keys that reference it follow, and a key another row already holds raises `23505`.
+- **An expression target** — with `CREATE UNIQUE INDEX account_owner_ci ON account (lower(owner))`,
+  `INSERT … ON CONFLICT (lower(owner)) DO UPDATE …` arbitrates on that index. The target is written
+  like the index key (a function call, or any expression in parentheses) and must match it
+  exactly, as in PostgreSQL: `upper(owner)` or a reordered `(b + a)` for an index on `(a + b)`
+  matches nothing (`42P10`).
+- **Several arbiters** — every unique index the target matches is an arbiter. If two partial unique
+  indexes cover `(owner)` with predicates `balance > 0` and `balance < 100`, then
+  `ON CONFLICT (owner) WHERE balance > 0 AND balance < 100` implies both, and a row that conflicts
+  on either takes the action.
 - **Collation and operator-class decorations** — a target element may name the collation or
   B-tree operator class its unique index must use, as in PostgreSQL: `ON CONFLICT (email COLLATE "C")`
   or `ON CONFLICT (id int4_ops)`. jed keys each column under its own collation and its type's

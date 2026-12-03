@@ -3572,7 +3572,8 @@ stay `0A000`.
 constraint takes a **conflict action** instead of trapping `23505`.
 
 ```
-ON CONFLICT [ ( col [COLLATE "c"] [opclass] [, …] ) | ON CONSTRAINT name ] { DO NOTHING | DO UPDATE SET … [WHERE …] }
+ON CONFLICT [ ( { col | f(…) | (expr) } [COLLATE "c"] [opclass] [, …] ) [WHERE …] | ON CONSTRAINT name ]
+  { DO NOTHING | DO UPDATE SET … [WHERE …] }
 ```
 
 The target may carry an alias (`INSERT INTO t AS a …`, `AS` required): it replaces the table's
@@ -3585,17 +3586,19 @@ name as the qualifier for the existing row in `SET`/`WHERE` (and in `RETURNING`)
   the **existing** row — the `SET`/`WHERE` reuse the `UPDATE` `update_assignment`/`where_clause`
   productions (so `SET col = DEFAULT` resets the existing row's column to its default, §16), and
   `excluded` is a **qualifier-only** pseudo-relation exactly like `old`/`new` in `RETURNING` (§32).
-- The optional **conflict target** names the **arbiter** constraint. A **column list** is
-  matched as an order-independent **set** against a unique index / the primary key
-  (`ON CONFLICT (b, a)` matches `UNIQUE (a, b)`); no match is **`42P10`**. **`ON CONSTRAINT
+- The optional **conflict target** names the **arbiter** constraints. An **inference list** of
+  columns and expressions, each spelled like a `CREATE INDEX` key (§30), is matched as an
+  order-independent **set** against the keys of a unique index / the primary key
+  (`ON CONFLICT (b, a)` matches `UNIQUE (a, b)`, `ON CONFLICT (lower(email))` a unique index on
+  `lower(email)`); every match is an arbiter, and no match is **`42P10`**. **`ON CONSTRAINT
   name`** names a unique index, or the synthesized **`<table>_pkey`** for the primary key; a
   miss is **`42704`**. An unknown column in the list is **`42703`**. A list element may carry
   PostgreSQL's inference decorations — `COLLATE "name"` and a bare B-tree operator-class name
   (`text_ops`, `int4_ops`, …) — which keep only the indexes keyed under that collation / class
   (else `42P10`); an unknown collation or class is `42704`, and `ASC`/`DESC`/`NULLS FIRST|LAST`
   on an element is `42P10` (upsert.md §2). The class is recognized positionally (any word after
-  the column and its `COLLATE` other than `ASC`/`DESC`/`NULLS`), so it stays non-reserved. A
-  column list may be followed by **`WHERE index_predicate`**, which lets a **partial** unique
+  the key and its `COLLATE` other than `ASC`/`DESC`/`NULLS`), so it stays non-reserved. An
+  inference list may be followed by **`WHERE index_predicate`**, which lets a **partial** unique
   index whose predicate it implies be inferred ([upsert.md](upsert.md) §2); `ON CONSTRAINT` takes
   no `WHERE`.
 - **`DO UPDATE` requires a target** (**`42601`** without one); **`DO NOTHING`** may omit it,

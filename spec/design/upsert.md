@@ -25,10 +25,11 @@ INSERT INTO t [ AS alias ] [(cols)] { VALUES ... | SELECT ... }
   [ RETURNING ... ]
 
 conflict_target ::= ( element [, ...] ) [ WHERE index_predicate ]
-                                               -- index inference (column SET)
+                                               -- index inference (key SET)
                   | ON CONSTRAINT name          -- a named unique index, or <table>_pkey
 
-element         ::= col [ COLLATE "collation" ] [ opclass ]   -- §2 inference decorations
+element         ::= { col | func_call | ( expr ) } [ COLLATE "collation" ] [ opclass ]
+                                               -- CREATE INDEX's index_element, §2 decorations
 
 conflict_action ::= DO NOTHING
                   | DO UPDATE SET col = expr [, ...] [ WHERE condition ]
@@ -58,14 +59,32 @@ is never an arbiter.)
 
 **Resolution (at plan time, before execution — so an arbiter error precedes any `23505`):**
 
-- **`( col [, ...] )` — index inference.** Each named column must exist (`42703` otherwise).
-  The arbiter is the unique index / primary key whose **key-column set equals** the named
-  set — **order-independent** (`ON CONFLICT (b, a)` matches `UNIQUE (a, b)`, probed). If no
-  unique index / PK has exactly that column set → **`42P10`** (*there is no unique or
-  exclusion constraint matching the ON CONFLICT specification*). When more than one matches
-  (jed folds identical-list uniques, so this is rare), the **primary key wins**, then unique
-  indexes in ascending name byte order (the catalog's standing deterministic order,
-  constraints.md §5.4).
+- **`( element [, ...] )` — index inference.** An element is a **column** or an
+  **expression**, spelled like a `CREATE INDEX` key element ([indexes.md §1](indexes.md)): a bare
+  column, a bare function call (`lower(email)`), or a parenthesized expression (`((a + b))`). A
+  column must exist (`42703` otherwise). An expression resolves against the target table's
+  columns like an index expression key: a subquery is `0A000`, a parameter `$N` `42P02`, an unknown
+  column `42703`, `excluded.col` `42P01`, an aggregate `42803`, a window function `42P20`; its
+  result type and mutability are **not** checked (PostgreSQL's — `(random()::i32)` merely matches
+  nothing). An expression that is just a column (`((email))`) is a column element. A unique index
+  or the primary key is **inferable** when (PostgreSQL's `infer_arbiter_indexes`, probed):
+  - its plain-column keys are **exactly** the column elements, as a set (`ON CONFLICT (b, a)`
+    matches `UNIQUE (a, b)`);
+  - every expression element **equals** one of its expression keys, and every expression key
+    equals some expression element — so `(lower(email))` matches `UNIQUE (lower(email))` and
+    `(id, lower(email))` matches `UNIQUE (lower(email), id)`, while `(lower(email))` alone does not
+    match the latter, nor `(lower(email), id)` the former. Equality is the planner's
+    **structural** index-expression match ([indexes.md §5.1](indexes.md)) on the resolved,
+    constant-folded trees: the same operators and functions over the same columns and constants.
+    It is syntactic, as in PostgreSQL — `(b + a)` does not match a key on `a + b`, nor `(a + b +
+    0)` one on `a + b`.
+
+  The primary key has no expression keys, so an expression element rules it out. No inferable
+  index → **`42P10`** (*there is no unique or exclusion constraint matching the ON CONFLICT
+  specification*). **Every** inferable index is an arbiter (§3); jed folds identical-list unique
+  indexes, so several arise only with partial indexes (below) or an index duplicating the
+  primary key's columns. The arbiters are ordered **primary key first, then unique indexes in
+  ascending name byte order** (the catalog's standing deterministic order, constraints.md §5.4).
 - **`( col [, ...] ) WHERE index_predicate` — partial-index inference.** A **partial** unique
   index ([indexes.md §9](indexes.md)) is never inferred from a bare column list (`42P10` when it is
   the only match, as in PostgreSQL); restating its predicate makes it inferable. The
@@ -74,14 +93,15 @@ is never an arbiter.)
   `42P02`, an unknown column `42703`, `excluded.col` `42P01`, an aggregate `42803`, a window
   function `42P20`; its type and mutability are **not** checked (PostgreSQL's — a non-boolean
   predicate is no error, it merely implies nothing). Among the unique indexes / primary key whose
-  column set equals the list, a non-partial one is inferable whether or not a `WHERE` is given,
+  keys match the elements, a non-partial one is inferable whether or not a `WHERE` is given,
   and a partial one iff the `WHERE` implies its predicate under the [indexes.md §9.1](indexes.md)
   prover (`WHERE status = 'active' AND amt > 0` implies `status = 'active'`; `WHERE n > 3` implies
-  `n > 0`). Precedence: the primary key, then the non-partial unique indexes, then the implied
-  partial ones, each group in name byte order. A proposed row whose predicate is **not TRUE** has no
-  entry in the partial index, so its arbiter key is NULL-like: it never conflicts on that arbiter,
-  never counts as a duplicate proposal (§4), and is an ordinary insert (probed). The `WHERE` is not
-  allowed through an updatable view (`0A000`, a narrowing).
+  `n > 0`). Several partial indexes over the same keys may all be implied (`WHERE b > 0 AND b < 10`
+  implies both `… WHERE b > 0` and `… WHERE b < 10`); each is an arbiter. A proposed row whose
+  predicate is **not TRUE** has no entry in that partial index, so its arbiter key there is
+  NULL-like: it never conflicts on that arbiter and never counts as a duplicate proposal on it (§4);
+  with no other arbiter claiming it, it is an ordinary insert (probed). Through an updatable view
+  the `WHERE` is written in the view's columns ([views.md](views.md) §15.7).
 - **Inference decorations** (PostgreSQL's `infer_collation_opclass_match`, probed). A target
   element may carry a **`COLLATE "name"`** and/or an **operator-class name** (`(name COLLATE
   "unicode")`, `(n int4_ops)`, `(name COLLATE "C" text_ops)`). A decoration does not change
@@ -95,14 +115,17 @@ is never an arbiter.)
   operator classes (**`42704`**, *operator class "x" does not exist for access method "btree"*).
   Only after every element resolves — and then the `WHERE index_predicate` — does the index search
   run, so a decoration no index satisfies is the ordinary **`42P10`**. The decorations narrow
-  partial and non-partial candidates alike: a partial unique index is inferable iff the column set
-  equals, every decoration holds, and the `WHERE` implies its predicate.
+  partial and non-partial candidates alike: a partial unique index is inferable iff its keys match,
+  every decoration holds, and the `WHERE` implies its predicate.
   - **Collation.** jed keys a column under its frozen collation (a key element takes no
     `COLLATE` of its own, indexes.md §1), so an element's `COLLATE "x"` is satisfied iff the
     column is collatable (`text`, `varchar`, `text[]`) and its collation is `x`. `COLLATE` on a
     non-collatable column (`(n COLLATE "C")` over `i32`) is `42P10`, as in PostgreSQL (an index
     attribute of a non-collatable type has no collation, so none matches) — not the `42804` the
-    `COLLATE` *operator* raises.
+    `COLLATE` *operator* raises. On an **expression** element the decoration is satisfied iff an
+    index expression key equal to it is keyed under that collation — the expression's own
+    collation, derived by the storage rule ([indexes.md §4](indexes.md)), when its result is
+    collatable.
   - **Operator class.** Every jed B-tree key uses its type's **default** B-tree operator class
     (there is no per-key opclass, indexes.md §1). The names are PostgreSQL's: each scalar's is
     data (`btree_opclass` in [../types/scalars.toml](../types/scalars.toml): `int2_ops`,
@@ -113,7 +136,8 @@ is never an arbiter.)
     `record_ops`. `varchar_ops` is PostgreSQL's non-default alias of `text_ops` (same family,
     same input type) and is accepted as one. An element's opclass is satisfied iff it is the
     column's class (`(n int8_ops)` over an `i32` column is `42P10` — `int4_ops` and `int8_ops`
-    share a family but not an input type, PostgreSQL's test). The decoration names the class
+    share a family but not an input type, PostgreSQL's test); on an expression element, iff it is
+    the class of the expression's result type. The decoration names the class
     *bare*; a schema-qualified name (`pg_catalog.text_ops`) is not in jed's grammar (`42601`).
   - Two elements may name the same column (`(name, name COLLATE "C")`); the target is still a
     set, and each decoration must hold.
@@ -124,7 +148,7 @@ is never an arbiter.)
   ([gist.md §7](gist.md)), which arbitrates `DO NOTHING` only — `DO UPDATE` with an exclusion
   arbiter is **`42809`** (*ON CONFLICT DO UPDATE not supported with exclusion constraints*,
   PostgreSQL's). A name matching none — including a *non-unique* index — is **`42704`**
-  (*constraint "name" for table "table" does not exist*). A column-list target never infers an
+  (*constraint "name" for table "table" does not exist*). An inference target never infers an
   exclusion constraint (its backing index is not unique, even an all-`=` btree one), so it is
   `42P10` as above.
 - **No target.** Legal **only** with `DO NOTHING`, where the arbiter is **any** uniqueness
@@ -134,8 +158,8 @@ is never an arbiter.)
   with no target is **`42601`** (*ON CONFLICT DO UPDATE requires inference specification or
   constraint name*) — PostgreSQL's message, raised at plan time.
 
-**The arbiter only arbitrates its own constraint.** A conflict on a *different* uniqueness
-constraint than the arbiter is **not** caught by `ON CONFLICT` — it traps **`23505`** as a
+**The arbiters only arbitrate their own constraints.** A conflict on a uniqueness constraint
+that is not an arbiter is **not** caught by `ON CONFLICT` — it traps **`23505`** as a
 normal violation (probed: `ON CONFLICT (id) DO UPDATE` on a row whose `email` duplicates an
 existing row's still errors on `t_email_key`). This holds for `DO NOTHING` *with a target*
 too (a non-arbiter conflict is `23505`, not a skip — probed). Only the no-target `DO NOTHING`
@@ -151,9 +175,9 @@ visibility while still writing nothing until all rows are planned and validated.
 **Phase 1 walks the candidate rows in source order**, maintaining an overlay on the committed
 snapshot that later rows' conflict probes consult:
 
-- the **affected arbiter keys** — the arbiter key of every row this statement has already
-  inserted or updated (an updated row's key as of its *new* values), the rows a later proposal
-  may not affect again (§4);
+- the **affected arbiter keys**, per arbiter — the arbiter key of every row this statement has
+  already inserted or updated (an updated row's key as of its *new* values), the rows a later
+  proposal may not affect again (§4);
 - the **affected stored rows** — the storage keys of committed rows this statement has already
   updated (their committed arbiter-index entry no longer describes them);
 - the planned **inserts** and **updates** (an update records the existing row's old storage key,
@@ -162,9 +186,14 @@ snapshot that later rows' conflict probes consult:
 For each candidate row `R` (built with defaults filled, coerced, `NOT NULL` `23502` and
 `CHECK` `23514` applied first — the existing per-row order, constraints.md §4.4):
 
-1. Compute `R`'s **arbiter key** `ak` (the arbiter index/PK prefix over `R`'s values). A
-   **NULL-bearing** `ak` (a nullable arbiter column is NULL) never conflicts (NULLS DISTINCT,
-   indexes.md §8) — `R` is an ordinary insert, never a conflict.
+1. Compute `R`'s **arbiter key** `ak` on each arbiter (the arbiter index/PK prefix over `R`'s
+   values). A **NULL-bearing** `ak` (a nullable arbiter column is NULL), or one on a partial
+   arbiter whose predicate `R` does not satisfy, never conflicts on that arbiter (NULLS DISTINCT,
+   indexes.md §8); an `R` with no such key on any arbiter is an ordinary insert, never a conflict.
+   Steps 2–3 then visit the arbiters **in their §2 order**, and the first arbiter on which `R`
+   conflicts (step 2 or 3) decides; one on which it conflicts with neither moves to the next
+   arbiter, and with every arbiter passed `R` goes to step 4. (PostgreSQL checks its arbiter
+   indexes one at a time the same way.)
 2. **Look up `ak` in the committed snapshot**, ignoring a committed row this statement already
    updated (step 2 finds it, if at all, through its new key in step 3):
    - **Conflict with an unaffected existing row `E`:**
@@ -173,13 +202,14 @@ For each candidate row `R` (built with defaults filled, coerced, `NOT NULL` `235
        skip the update (`E` unchanged, not returned by `RETURNING`, and still unaffected — a
        later proposal may conflict with it again); if true/absent, apply the `SET` to `E` (§5)
        → `E'`, plan an **update** of `E` (re-keyed to `E'`'s storage key when a primary-key
-       column was assigned, §5), and record `E'`'s arbiter key (when not NULL-bearing) and `E`'s
-       storage key as affected.
-3. **Else, is `ak` an affected arbiter key?** (`R` conflicts with a row this statement inserted
-   or updated):
+       column was assigned, §5), and record `E'`'s arbiter key on every arbiter (when not
+       NULL-like) and `E`'s storage key as affected.
+3. **Else, is `ak` an affected arbiter key of this arbiter?** (`R` conflicts with a row this
+   statement inserted or updated):
    - `DO UPDATE` → **`21000`** (§4).
    - `DO NOTHING` → **skip** `R`.
-4. **Else** → `R` is an **insert**; record `ak` as affected. It still passes the ordinary
+4. **Else** → `R` is an **insert**; record its arbiter key on every arbiter (when not NULL-like)
+   as affected. It still passes the ordinary
    PK + every-unique-index validation (against the end state), so a conflict on a
    **non-arbiter** constraint traps **`23505`** (§2). Plan an **insert**.
 
@@ -232,7 +262,11 @@ proposal whose arbiter key is an **affected** key with no unaffected committed r
   suppress it when the first proposal inserted the row; but a row whose update a `WHERE`
   **skipped** was not affected, so a second proposal for it is evaluated again (`VALUES
   (5,…),(5,…) … WHERE false` over an existing row 5 succeeds, changing nothing);
-- a proposal for a key an earlier update **vacated** conflicts with nothing and is inserted.
+- a proposal for a key an earlier update **vacated** conflicts with nothing and is inserted;
+- with several arbiters the rule holds per arbiter: over partial arbiters `UNIQUE (k) WHERE b > 0`
+  and `UNIQUE (k) WHERE b < 10`, `VALUES (7,3,-1),(8,3,50),(9,3,5) ON CONFLICT (k) WHERE b > 0 AND
+  b < 10 DO UPDATE …` inserts the first two rows (each lies in one arbiter only) and is `21000` at
+  the third, which meets the second on the first arbiter.
 
 Under `DO NOTHING` a conflict with an affected row is simply **skipped** (probed: `VALUES
 (6,1),(6,2) ON CONFLICT (id) DO NOTHING` keeps `(6,1)`), which is why `DO NOTHING` needs no
@@ -351,12 +385,13 @@ except `42P09` (`ambiguous_alias`), added with the target alias (§5). The codes
 |---|---|
 | `21000` | `DO UPDATE` would affect a row a second time (§4). Message: *ON CONFLICT DO UPDATE command cannot affect row a second time*. |
 | `42601` | `DO UPDATE` with no conflict target (§2). Message: *ON CONFLICT DO UPDATE requires inference specification or constraint name*. |
-| `42P10` | A column-list target matches no unique index / PK, including one whose `COLLATE` / operator-class decoration no index satisfies (§2). Message: *there is no unique or exclusion constraint matching the ON CONFLICT specification*. Also `ASC`/`DESC` or `NULLS FIRST`/`LAST` on a target element (*ASC/DESC is not allowed in ON CONFLICT clause*, *NULLS FIRST/LAST is not allowed in ON CONFLICT clause*). |
+| `42P10` | An inference target matches no unique index / PK, including one whose `COLLATE` / operator-class decoration no index satisfies (§2). Message: *there is no unique or exclusion constraint matching the ON CONFLICT specification*. Also `ASC`/`DESC` or `NULLS FIRST`/`LAST` on a target element (*ASC/DESC is not allowed in ON CONFLICT clause*, *NULLS FIRST/LAST is not allowed in ON CONFLICT clause*). |
 | `42704` | `ON CONSTRAINT name` names no unique or exclusion constraint (§2). Message: *constraint "name" for table "table" does not exist*. Also an element's unknown collation (*collation "x" does not exist*) or operator class (*operator class "x" does not exist for access method "btree"*). |
 | `42809` | `ON CONSTRAINT` names an exclusion constraint with `DO UPDATE` (§2). Message: *ON CONFLICT DO UPDATE not supported with exclusion constraints*. |
 | `23P01` | An exclusion conflict the arbiter does not cover (§3, [gist.md §7](gist.md)). |
-| `42703` | An unknown column in the target list or `SET` (§2, §5). |
-| `42P01` | A `SET`/`WHERE`/`RETURNING` reference qualified by the table's name under an `AS alias` (§5). |
+| `42703` | An unknown column in the target list, an expression element, the `WHERE index_predicate`, or `SET` (§2, §5). |
+| `0A000` / `42P02` / `42803` / `42P20` | A subquery / parameter / aggregate / window function in an expression element or the `WHERE index_predicate` (§2). |
+| `42P01` | A `SET`/`WHERE`/`RETURNING` reference qualified by the table's name under an `AS alias` (§5); `excluded.col` in an expression element or the `WHERE index_predicate` (§2). |
 | `42P09` | `excluded.col` in `DO UPDATE` when the target is itself labeled `excluded` (§5). |
 | `23505` | A conflict on a **non-arbiter** constraint (§2), any conflict with no `ON CONFLICT` clause, or a `DO UPDATE` re-key onto another row's primary key (§3, §5). |
 | `23502` / `23514` / `22003` / `42804` / `23503` / `0A000` / `428C9` | The ordinary `INSERT`/`UPDATE` per-row checks, applied to proposed and updated rows (§3, §5). |
@@ -370,8 +405,8 @@ except `42P09` (`ambiguous_alias`), added with the target alias (§5). The codes
   (`VALUES (2,…),(101,…) … DO UPDATE SET id = CASE …` exchanging the keys of rows 2 and 101
   succeeds; PostgreSQL's first update collides with row 101, `23505`), as for the standalone
   re-keying `UPDATE` (constraints.md §6.5).
-- **No PostgreSQL `"default"` collation in a decoration.** A jed column's collation is the
-  concrete name frozen at `CREATE TABLE` (collation.md §1/§15 — the database default is a
+- **No PostgreSQL `"default"` collation in a decoration.** A jed column's collation (and so an
+  expression's over it) is the concrete name frozen at `CREATE TABLE` (collation.md §1/§15 — the database default is a
   recorded name, not a distinct `"default"` collation object), so `ON CONFLICT (name COLLATE
   "C")` matches an un-annotated column of a `C`-default database, and `COLLATE "default"` is an
   unknown collation (`42704`). PostgreSQL keys such a column under its `"default"` collation,
@@ -384,23 +419,22 @@ except `42P09` (`ambiguous_alias`), added with the target alias (§5). The codes
 - **Which constraint name a `23505` reports** when several are violated follows jed's standing
   deterministic order (PK first, then unique indexes by name byte order), not PG's
   index-creation order (constraints.md §5.4). The code is identical.
-- **One arbiter where PostgreSQL may take several.** PostgreSQL treats *every* inferable unique
-  index as an arbiter; jed takes the first by the §2 precedence. The two agree whenever a
-  non-partial unique index or the primary key matches (any conflict on an implied partial index
-  is also a conflict on it, with the same existing row); they can differ only when two or more
-  *partial* unique indexes over the same columns are all implied — a conflict on a later one is
-  then a `23505` in jed rather than the action.
-- **`ON CONFLICT (…) WHERE …` through an updatable view** is `0A000` (PostgreSQL rewrites the
-  predicate onto the base table).
+- **Arbiter order is name order, not creation order.** Both take every inferable index as an
+  arbiter and check them one at a time (§3), but PostgreSQL visits its arbiter indexes in creation
+  (OID) order, jed in the §2 order (primary key, then name byte order). The order matters only when
+  a proposed row conflicts on two *partial* arbiters with two different existing rows — any
+  conflict on a non-partial arbiter is with the one row that holds the key — and then `DO UPDATE`
+  updates the row the first arbiter finds.
+- **Expression elements match structurally**, by the planner's index-expression match
+  ([indexes.md §5.1](indexes.md)), where PostgreSQL compares the analyzed trees. Both are
+  syntactic; a key shape the structural match does not cover (a typmod-bearing cast such as
+  `(x::varchar(5))`) never matches in jed (`42P10`) though PostgreSQL may infer the index.
 - **No `DETAIL` line in the message.** jed's messages are single-line house style; the codes match.
   The `Key (…)=(…) already exists.` text is the structured `Detail` field
   ([error-fields.md](error-fields.md) §9).
 
 ## 10. Deferred (each its own later slice)
 
-The `WHERE index_predicate` through an updatable view; several partial arbiters at once (§9);
-**expression** inference elements (`ON CONFLICT (lower(email))`, `((name) COLLATE "C")` — an
-expression unique index is arbitrated by `ON CONSTRAINT` today); multi-column `SET (a,b) =
-(...)`; and the GIN /
+Multi-column `SET (a,b) = (...)`; and the GIN /
 ordered-index acceleration of the arbiter probe (the probe reuses the unique-index point/range
 lookup, which is already a probe, so this is a non-issue for unique arbiters).

@@ -147,8 +147,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on (each once its type/operator surface exists):_ opclasses for multiranges, a future
     map type, `pg_trgm`-style trigram `text`, and `intarray`-style array signatures.
 - [x] **`ON CONFLICT`.** → [upsert.md](spec/design/upsert.md)
-  - [ ] _follow-on:_ `WHERE index_predicate` through an updatable view; several partial arbiters at
-    once; expression inference elements (`ON CONFLICT (lower(email))`) ([upsert.md §10](spec/design/upsert.md)).
 - [x] **`ALTER TABLE`.** → [alter.md](spec/design/alter.md)
   - [ ] _follow-on:_ the CLI dump writes neither standalone sequences nor a `serial` column's owned
     sequence, so a replayed `serial` default names a missing sequence (cli.md §3).

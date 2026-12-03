@@ -56,6 +56,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`ON CONFLICT` inference follows PostgreSQL further:** a target element may be an expression
+  matched against a unique expression index (`ON CONFLICT (lower(email))`, `((a + b))`), every
+  inferable unique index is an arbiter (so several partial unique indexes implied by one `WHERE`
+  arbitrate together, where jed used to take only the first), and through an updatable view the
+  elements and the `WHERE index_predicate` are written in the view's columns — a computed view
+  column now infers a unique index on its expression, and the `WHERE` no longer raises `0A000`
+  ([upsert.md §2](spec/design/upsert.md)).
 - **`WITH RECURSIVE` accepts PostgreSQL's wider recursive terms:** a set operation
   (`anchor UNION (SELECT … FROM c UNION SELECT …)`, `INTERSECT`, and `EXCEPT` with the reference on
   its left), and a self-reference inside a `FROM` derived table or a nested `WITH`, with

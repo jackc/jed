@@ -382,8 +382,10 @@ Everything in the clause is written in the view's columns:
 <LiveSql demo="upsertQuery" seed={writeSeed} query={upsertQuery} rows={2} />
 
 - The conflict target `(id)` names view columns, each mapped to its table column, and must match the
-  table's primary key or a `UNIQUE` constraint. A computed column such as `owner_tag` matches none
-  (`42P10`), and `ON CONSTRAINT` is `42704`, because a view has no constraints.
+  table's primary key or a `UNIQUE` constraint. A computed column stands for its expression, so it
+  matches only a unique index on that expression (`owner_tag` matches none, `42P10`). An expression
+  target and a `WHERE` for a partial index are written in the view's columns too. `ON CONSTRAINT` is
+  `42704`, because a view has no constraints.
 - `DO UPDATE SET` assigns view columns (a computed one is `0A000`, and `= DEFAULT` sets the view
   column's default, or `NULL`).
   `excluded.col` and the view's name (or the `AS` alias) read the proposed and the existing row

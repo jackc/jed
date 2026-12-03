@@ -732,7 +732,6 @@ Recorded divergences from PostgreSQL (CLAUDE.md §1):
 | A write to a view that is not updatable is `55000` before any column or expression error; PG reports its parse-analysis errors (`42703`, `42601`, a bad literal) first | updatability is checked when the target resolves (§15.3) |
 | Assigning a read-only view column is `0A000` before the statement's expressions are resolved; PG reports it after them | the check belongs to the target columns (§15.3) |
 | Two view columns that reach the same base column, assigned together, are `42701`; PG says `42601` | jed's duplicate-assignment code for tables (`UPDATE t SET a = 1, a = 2`) |
-| `ON CONFLICT (c)` naming a read-only view column is `42P10` even when a unique expression index matches its select item; PG infers that index | a conflict target's column list matches column-list unique indexes only ([upsert.md](upsert.md) §2), on a table too |
 | In an `INSERT … ON CONFLICT` through a view with a check option, a row that fails the check option, or one that follows it, reports `44000` where PG reports a `23505` for a non-arbiter `UNIQUE` or primary-key conflict of the same or an earlier row | the conflict path checks non-arbiter uniqueness over the statement's end state ([upsert.md](upsert.md) §3), so its check option runs as each row is decided (§15.7) |
 | A row that violates both an `EXCLUDE` constraint and a check option is `44000`; PG reports `23P01` | jed checks `EXCLUDE` over the statement's end state, after the check option (§15.6) |
 | An `UPDATE` in which one row fails a check option and a later row fails a `CHECK`, primary-key, or `UNIQUE` check reports the later failure; PG reports `44000` for the earlier row | jed's `UPDATE` checks keys over its end state, so its check option is a pass over the new rows after those checks (§15.6) |
@@ -1049,14 +1048,18 @@ CONFLICT` ([upsert.md](upsert.md)), with every part of the clause written in `v`
 PostgreSQL's rewriter does it. Behavior below was pinned against the PostgreSQL 18 oracle; the
 divergences are in §12.
 
-**The conflict target.** A column list names view columns. Each must be an output column of `v`
-(`42703` otherwise, also for a base column `v` does not output), and maps to its base column through
-the chain. The mapped list then selects the arbiter on the table exactly as on a direct `INSERT`
-([upsert.md](upsert.md) §2). A read-only column maps to its select item, an expression, which no
-column-list unique index matches, so a target naming one is `42P10`. `ON CONSTRAINT name` is always
-`42704` (*constraint name for table v does not exist*): a view has no constraints, and the table's
-are not visible through it. The target resolves where a table's does, after `RETURNING`; every name
-is checked for `42703` before any `42P10`.
+**The conflict target.** An inference target is written in view columns: a column element must be
+an output column of `v` (`42703` otherwise, also for a base column `v` does not output), and an
+expression element and the `WHERE index_predicate` may name only `v`'s columns. Each view column
+denotes what it maps to through the chain — an updatable one its base column, a read-only one its
+select item over the base row — so the elements and the predicate become base-table expressions, as
+PostgreSQL's rewriter substitutes them. The mapped target then selects the arbiters on the table
+exactly as on a direct `INSERT` ([upsert.md](upsert.md) §2): `ON CONFLICT (lc)` over a read-only
+column `lc` defined as `lower(email)` infers a unique index on `lower(email)`, as does `ON CONFLICT
+(lower(mail))` over a column `mail` renaming `email`. `ON CONSTRAINT name` is always `42704`
+(*constraint name for table v does not exist*): a view has no constraints, and the table's are not
+visible through it. The target resolves where a table's does, after `RETURNING`; every element and
+then the predicate resolves before any `42P10`.
 
 **`DO UPDATE SET`** assigns view columns. They are targets of the statement (§15.3 steps 4–6): an
 unknown one is `42703`, a read-only one `0A000` (*cannot insert into column "c" of view "v"*, the
