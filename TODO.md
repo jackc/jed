@@ -256,6 +256,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] **Node prebuilt matrix** for `impl/ts/native-lock` — no-install-script Node-API-8 artifacts
     for Linux glibc/musl x64+arm64, macOS x64+arm64 and Windows x64, with checksums, provenance and
     packaging tests. Missing artifacts fail closed `0A000`.
+  - [ ] _follow-on:_ a deterministic per-core test for the owner `hello` / post-commit-finish race
+    (page-service.md §8.4). Today the `service-relaxed-lost-ack-maintenance.sim` trace catches the
+    race only intermittently (about 1 run in 15 in Go, via its run-twice check), and the
+    `service_commit_resolution_maintenance` process test pins the rule but not the race; a
+    deterministic test needs a test hook in each core that holds the finish open.
   - [ ] **Wider multi-process fault/platform matrix** — body-sync/meta-publish fault hooks, a joiner
     arriving mid-compaction, symlink/hard-link lanes, and every Windows/macOS packaging lane.
   - [ ] _decide (maintainer):_ how to configure the remote `jed` binary and the `ssh` command (both
