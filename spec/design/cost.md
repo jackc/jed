@@ -557,18 +557,19 @@ point-set/range intersection).
   `ALL`, not another operator, not the row-valued subquery form; (b) the array's resolved element type
   is the key's scalar type (a bare `ARRAY[…]` and a `$N` adapt to the key's type), or a **promoted**
   type whose every value either converts exactly to the key's type or equals no key value: an integer
-  of another width against an integer key, an integer against a decimal key, or a decimal against an
-  integer key; (c) its comparison collation is the key's (as for a comparison leaf); and (d) the array
+  of another width against an integer key, an integer against a decimal key, a decimal against an
+  integer key, or the float pair (an `f32` element against an `f64` key, an `f64` element against an
+  `f32` key); (c) its comparison collation is the key's (as for a comparison leaf); and (d) the array
   is constant for the scan and readable without evaluation: a bind parameter, a folded array constant
   (a cast literal such as `'{1,2}'::i32[]`), a correlated outer column, or — for an exact element type
   only — a one-dimensional `ARRAY[…]` whose every element is itself a constant key source (a literal,
   `$N`, or outer column). A promoted `ARRAY[…]` is a source only once it folds to an array constant at
-  plan time ([planner.md](planner.md) §3.7; `ARRAY[1::i32, 3::i32]` against an `i64` key does), and a
-  promoted float pair (`f32[]` against an `f64` key) falls back
-  to the scan it had. An uncorrelated
+  plan time ([planner.md](planner.md) §3.7; `ARRAY[1::i32, 3::i32]` against an `i64` key does). An uncorrelated
   membership subquery is a source too — `key IN (SELECT …)` or `key = ANY(SELECT …)` whose single
   column is of the key's type or a promoted integer/decimal one (an `IN`, which compares by byte
-  identity, only on a key with no collation): the fold runs it once before the scan opens, and its
+  identity, only on a key with no collation; the float pair is an array-only promotion, so
+  `f64key IN (SELECT f32col)` does not bound — memory.md §5.4 *Folded membership lists* keys its lane
+  rule to the integer/decimal pairs): the fold runs it once before the scan opens, and its
   value list is the array. One inside a derived-table, view, or CTE body is not folded (§ "Subqueries
   — Where an uncorrelated subquery is not folded", a pin marked artifact), so it has no values when
   the scan opens and its disjunct widens to every key; NOT IN and
@@ -578,8 +579,10 @@ point-set/range intersection).
   none. A promoted element is first converted to the key's type: an integer of another width is the
   same integer when the key's width holds it; an integer against a decimal key is the equal decimal
   (the decimal key encodes the value, not its scale, so `1` finds a stored `1.0`); a decimal against
-  an integer key is that integer when it has no fractional part and lies in the key's range. Any other
-  element — out of range, fractional — equals no key and contributes no point, exactly as an
+  an integer key is that integer when it has no fractional part and lies in the key's range; an `f32`
+  element against an `f64` key is its exact widening; an `f64` element against an `f32` key is the
+  `f32` that holds it exactly (a NaN is the NaN). Any other
+  element — out of range, fractional, not exactly an `f32` — equals no key and contributes no point, exactly as an
   out-of-range IN-list constant does. The points are then canonicalized with every
   other disjunct exactly as an IN-list's equalities are — clipped, sorted, de-duplicated, merged — so
   `key = ANY('{1,3}')` and `key IN (1, 3)` read the same intervals and charge the same access cost

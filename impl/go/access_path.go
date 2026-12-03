@@ -1329,10 +1329,19 @@ func pointPromotable(key, elem scalarType) bool {
 		!(key.IsDecimal() && elem.IsDecimal())
 }
 
+// arrayPointPromotable is pointPromotable for the array form `key = ANY(elem[])` only: it adds the
+// float pair (an f32[] against an f64 key, or an f64[] against an f32 key), whose every element
+// widens or narrows exactly to the key's type or equals no key value. A membership subquery keeps
+// the integer/decimal rule (memory.md §5.4 *Folded membership lists*).
+func arrayPointPromotable(key, elem scalarType) bool {
+	return pointPromotable(key, elem) || (key.IsFloat() && elem.IsFloat() && key != elem)
+}
+
 // pointValue converts an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR /
 // IN-list"). ok=false means no key value can equal the element — an integer outside the key's width,
 // a decimal with a fractional part or outside i64 — so it contributes no point. A NULL, and a value
-// already of the key's type, pass through unchanged.
+// already of the key's type, pass through unchanged. A float element of the other width widens
+// (f32 → f64, always exact) or narrows (f64 → f32, only when exact; a NaN maps to NaN).
 func pointValue(keyType scalarType, v Value) (Value, bool) {
 	switch {
 	case v.kind == ValNull:
@@ -1348,6 +1357,15 @@ func pointValue(keyType scalarType, v Value) (Value, bool) {
 		return IntValue(n), true
 	case keyType.IsDecimal() && v.kind == ValInt:
 		return DecimalValue(decimalFromInt64(v.num)), true
+	case keyType.IsFloat64() && v.kind == ValFloat32:
+		return Float64Value(float64(v.f32())), true
+	case keyType.IsFloat32() && v.kind == ValFloat64:
+		f := v.f64()
+		n := float32(f)
+		if !math.IsNaN(f) && float64(n) != f {
+			return Value{}, false
+		}
+		return Float32Value(n), true
 	}
 	return v, true
 }

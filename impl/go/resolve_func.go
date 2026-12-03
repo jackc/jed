@@ -2169,7 +2169,7 @@ func resolveQuantified(s *scope, q *quantifiedExpr, ag *aggCtx, params *paramTyp
 	}
 	lc, ec := ctxOf(lt), ctxOf(*at.elem)
 	elemExact := lc != nil && ec != nil && *lc == *ec
-	elemPromoted := !elemExact && lc != nil && ec != nil && pointPromotable(*lc, *ec)
+	elemPromoted := !elemExact && lc != nil && ec != nil && arrayPointPromotable(*lc, *ec)
 	return &rExpr{kind: reQuantified, op: q.Op, quantAll: q.All, lhs: rl, rhs: ra, collation: coll, elemExact: elemExact, elemPromoted: elemPromoted}, resolvedType{kind: rtBool}, nil
 }
 

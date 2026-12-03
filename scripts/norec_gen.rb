@@ -505,7 +505,7 @@ ANY_ARRAY_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.inse
                    dml.update query.select query.where_eq query.comparison_order query.order_by
                    query.logical_connectives query.point_lookup query.or_in_point_lookup
                    query.interval_set query.any_array_point_lookup func.array_quantified types.array
-                   types.array_multidim cast.array expr.arithmetic types.i32 types.i64 types.decimal
+                   types.array_multidim cast.array expr.arithmetic types.i32 types.i64 types.decimal types.f32 types.f64
                    null.three_valued query.subquery_in query.subquery_quantified].freeze
 COMPOSITE_KEY_SET_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key dml.insert
                            dml.insert_multi_row dml.update query.select query.where_eq
@@ -2200,6 +2200,21 @@ def gen_any_array(seed)
   td_exp = rows.select { |id, _v, _w| pick.first(2).include?(id) }.flat_map { |id, _v, w| [scaled.call(id), w.to_s] }
   q(out, "DI", "SELECT id, w FROM td WHERE id = ANY('{#{pick[0]},#{pick[1]},#{absent}}'::i32[]) ORDER BY id", td_exp)
   q(out, "DI", "SELECT id, w FROM td WHERE id + 0 = ANY('{#{pick[0]},#{pick[1]},#{absent}}'::i32[]) ORDER BY id", td_exp)
+
+  # The float pair: f32 elements widen exactly to f64 key points, and f64 elements narrow to f32 key
+  # points only when exact (0.1 equals neither key). Each id/4 is exact in both widths.
+  quarter = ->(id) { (id / 4.0).to_s }
+  stmt(out, "CREATE TABLE tf (id f64 PRIMARY KEY, w i32)")
+  stmt(out, "INSERT INTO tf VALUES #{rows.map { |id, _v, w| "(#{quarter.call(id)}, #{w})" }.join(', ')}")
+  stmt(out, "CREATE TABLE tf32 (id f32 PRIMARY KEY, w i32)")
+  stmt(out, "INSERT INTO tf32 VALUES #{rows.map { |id, _v, w| "(#{quarter.call(id)}, #{w})" }.join(', ')}")
+  f_elems = "#{quarter.call(pick[0])},#{quarter.call(pick[1])},#{quarter.call(absent)},0.1"
+  f_exp = rows.select { |id, _v, _w| pick.first(2).include?(id) }.map { |_id, _v, w| w.to_s }
+  out << "# an f32[] against an f64 key, and an f64[] against an f32 key"
+  q(out, "I", "SELECT w FROM tf WHERE id = ANY('{#{f_elems}}'::f32[]) ORDER BY id", f_exp)
+  q(out, "I", "SELECT w FROM tf WHERE id + 0 = ANY('{#{f_elems}}'::f32[]) ORDER BY id", f_exp)
+  q(out, "I", "SELECT w FROM tf32 WHERE id = ANY('{#{f_elems}}'::f64[]) ORDER BY id", f_exp)
+  q(out, "I", "SELECT w FROM tf32 WHERE id + 0 = ANY('{#{f_elems}}'::f64[]) ORDER BY id", f_exp)
 
   cut = pick.sort[1]
   pair.call("a range clip", "id", "ARRAY[#{pick.join(', ')}]", by_id.call(pick.select { |id| id > cut }), " AND KEY > #{cut}")

@@ -44,6 +44,7 @@ import {
   rtName,
   scalarPairCastable,
   pointPromotable,
+  arrayPointPromotable,
   undefinedColumn,
   valueToRExpr,
 } from "./executor.ts";
@@ -5640,7 +5641,7 @@ export function resolveQuantified(
   const lc = ctxOf(rl.type);
   const ec = ctxOf(elem);
   const elemExact = lc !== null && ec !== null && lc === ec;
-  const elemPromoted = !elemExact && lc !== null && ec !== null && pointPromotable(lc, ec);
+  const elemPromoted = !elemExact && lc !== null && ec !== null && arrayPointPromotable(lc, ec);
   return {
     node: {
       kind: "quantified",

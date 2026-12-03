@@ -85,11 +85,15 @@ fn main() -> ExitCode {
     // cost-schedule change (e.g. P6.3's `page_read`). The Rust harness is the **writer**;
     // the Go and TS harnesses stay pure verifiers, so running them afterwards is the
     // independent cross-core check that every core agrees on the new costs (CLAUDE.md §8).
-    if std::env::args().any(|a| a == "--rebaseline") {
+    // `--rebaseline-explain` additionally rewrites the expected rows of every `EXPLAIN` query record
+    // to the plan this core renders — for a change that re-pins estimates (a cost-schedule or
+    // estimator change). Only EXPLAIN records are rewritten; every other result stays a check.
+    let explain_too = std::env::args().any(|a| a == "--rebaseline-explain");
+    if explain_too || std::env::args().any(|a| a == "--rebaseline") {
         let mut rewritten = 0u32;
         for file in &files {
             let text = std::fs::read_to_string(file).expect("read .test file");
-            if let Some(updated) = rebaseline_file(&text) {
+            if let Some(updated) = rebaseline_file(&text, explain_too) {
                 std::fs::write(file, updated).expect("write .test file");
                 let rel = file.strip_prefix(&suites).unwrap_or(file).display();
                 println!("rebaselined {rel}");
@@ -1479,7 +1483,7 @@ fn run_file(text: &str, disk: bool) -> std::result::Result<(), String> {
 /// skipped (only costs change); each statement still runs so later records see the same
 /// database state. A `# cost:` that binds to a record producing no cost (a `statement error`)
 /// is consumed but left untouched, exactly as `run_file` would ignore it.
-fn rebaseline_file(text: &str) -> Option<String> {
+fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
     // A `# format: concurrency` schedule carries no `# cost:` directives and is not an ordinary
     // record stream — never rewrite it (its `open`/`on`/… directives would mis-parse as records).
     if is_concurrency_format(text) {
@@ -1587,6 +1591,8 @@ fn rebaseline_file(text: &str) -> Option<String> {
                 }
             }
             "query" => {
+                let coltypes = parts.next().unwrap_or("");
+                let sortmode = parts.next().unwrap_or("nosort");
                 i += 1;
                 let mut sql = Vec::new();
                 while i < out.len() && out[i].trim() != "----" {
@@ -1597,12 +1603,37 @@ fn rebaseline_file(text: &str) -> Option<String> {
                 if i < out.len() {
                     i += 1;
                 }
+                let rows_start = i;
                 while i < out.len() && !out[i].trim().is_empty() {
                     i += 1;
                 }
-                drain_query(&mut sess, &sql.join("\n"), &params)
-                    .ok()
-                    .map(|o| o.cost())
+                let sql = sql.join("\n");
+                let drained = drain_query(&mut sess, &sql, &params).ok();
+                if explain_too
+                    && is_explain(&sql)
+                    && let Some(d) = &drained
+                {
+                    let actual = render_drained(d, coltypes.len().max(1), sortmode);
+                    // A cell that would not round-trip through the line format (empty, multi-line,
+                    // or padded) is left for a hand check rather than written wrongly.
+                    if actual
+                        .iter()
+                        .all(|c| !c.is_empty() && !c.contains('\n') && c.trim() == c)
+                    {
+                        let current: Vec<String> = out[rows_start..i]
+                            .iter()
+                            .map(|l| l.trim().to_string())
+                            .collect();
+                        if current != actual {
+                            out.splice(rows_start..i, actual.iter().cloned());
+                            i = rows_start + actual.len();
+                            changed = true;
+                        }
+                    } else {
+                        eprintln!("not rewritten (cell shape): {sql}");
+                    }
+                }
+                drained.map(|o| o.cost())
             }
             _ => {
                 i += 1;

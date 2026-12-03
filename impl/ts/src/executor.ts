@@ -37579,10 +37579,20 @@ export function pointPromotable(key: ScalarType, elem: ScalarType): boolean {
   );
 }
 
+// arrayPointPromotable is pointPromotable for the array form `key = ANY(elem[])` only: it adds the
+// float pair (an f32[] against an f64 key, or an f64[] against an f32 key), whose every element
+// widens or narrows exactly to the key's type or equals no key value. A membership subquery keeps
+// the integer/decimal rule (memory.md §5.4 *Folded membership lists*).
+export function arrayPointPromotable(key: ScalarType, elem: ScalarType): boolean {
+  return pointPromotable(key, elem) || (isFloat(key) && isFloat(elem) && key !== elem);
+}
+
 // pointValue converts an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR /
 // IN-list"). null means no key value can equal the element — an integer outside the key's width,
 // a decimal with a fractional part or outside i64 — so it contributes no point. A NULL, and a
-// value already of the key's type, pass through unchanged (the same object).
+// value already of the key's type, pass through unchanged (the same object). A float element of
+// the other width widens (f32 → f64, always exact) or narrows (f64 → f32, only when exact; a NaN
+// maps to NaN).
 function pointValue(keyType: ScalarType, v: Value): Value | null {
   if (isInteger(keyType) && v.kind === "int") return inRange(keyType, v.int) ? v : null;
   if (isInteger(keyType) && v.kind === "decimal") {
@@ -37593,6 +37603,12 @@ function pointValue(keyType: ScalarType, v: Value): Value | null {
     return intValue(n);
   }
   if (isDecimal(keyType) && v.kind === "int") return decimalValue(Decimal.fromBigInt(v.int));
+  if (keyType === "f64" && v.kind === "f32") return float64Value(v.value);
+  if (keyType === "f32" && v.kind === "f64") {
+    const n = Math.fround(v.value);
+    if (!Number.isNaN(v.value) && n !== v.value) return null;
+    return float32Value(n);
+  }
   return v;
 }
 

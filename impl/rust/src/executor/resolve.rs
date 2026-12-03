@@ -1625,7 +1625,7 @@ pub(crate) fn resolve_quantified(
         None
     };
     let (elem_exact, elem_promoted) = match (ctx_of(&lt), ctx_of(&elem)) {
-        (Some(l), Some(e)) => (l == e, l != e && point_promotable(l, e)),
+        (Some(l), Some(e)) => (l == e, l != e && array_point_promotable(l, e)),
         _ => (false, false),
     };
     Ok((

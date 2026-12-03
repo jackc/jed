@@ -3744,10 +3744,19 @@ pub(crate) fn point_promotable(key: ScalarType, elem: ScalarType) -> bool {
         && !(key.is_decimal() && elem.is_decimal())
 }
 
+/// [`point_promotable`] for the array form `key = ANY(elem[])` only: it adds the float pair (an
+/// `f32[]` against an `f64` key, or an `f64[]` against an `f32` key), whose every element widens or
+/// narrows exactly to the key's type or equals no key value. A membership subquery keeps the
+/// integer/decimal rule (memory.md §5.4 *Folded membership lists*).
+pub(crate) fn array_point_promotable(key: ScalarType, elem: ScalarType) -> bool {
+    point_promotable(key, elem) || (key.is_float() && elem.is_float() && key != elem)
+}
+
 /// Convert an element value of a `key = ANY(array)` to the key's type (cost.md §3 "OR / IN-list").
 /// `None` means no key value can equal the element — an integer outside the key's width, a decimal
 /// with a fractional part or outside `i64` — so it contributes no point. A NULL, and a value
-/// already of the key's type, pass through unchanged.
+/// already of the key's type, pass through unchanged. A float element of the other width widens
+/// (`f32` → `f64`, always exact) or narrows (`f64` → `f32`, only when exact; a NaN maps to NaN).
 pub(crate) fn point_value(key_type: ScalarType, v: &Value) -> Option<Cow<'_, Value>> {
     match v {
         Value::Int(n) if key_type.is_integer() => key_type.in_range(*n).then_some(Cow::Borrowed(v)),
@@ -3758,6 +3767,13 @@ pub(crate) fn point_value(key_type: ScalarType, v: &Value) -> Option<Cow<'_, Val
         }
         Value::Int(n) if key_type.is_decimal() => {
             Some(Cow::Owned(Value::Decimal(Decimal::from_i64(*n))))
+        }
+        Value::Float32(f) if key_type.is_float64() => {
+            Some(Cow::Owned(Value::Float64(f64::from(*f))))
+        }
+        Value::Float64(f) if key_type.is_float32() => {
+            let n = *f as f32;
+            (f.is_nan() || f64::from(n) == *f).then_some(Cow::Owned(Value::Float32(n)))
         }
         _ => Some(Cow::Borrowed(v)),
     }
