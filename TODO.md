@@ -160,13 +160,23 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     gin.md §3/§10; PostgreSQL builds the `jsonb` and array cases and raises 42883 for `json`).
   - [ ] _follow-on:_ a `ROW(...)` constructor query operand is not constant-folded, so a composite
     GIN bound gets the structural estimate instead of term statistics (gin.md §4.6).
-  - [ ] _follow-on:_ TS `commit_manifest.ts` hard-codes the format version (64) instead of reading
-    the shared constant.
 - [x] **GiST and `EXCLUDE` constraints.** → [gist.md](spec/design/gist.md), [constraints.md §5](spec/design/constraints.md)
-  - [ ] _follow-on (each its own slice):_ `DEFERRABLE` constraints (jed has no deferred-constraint
-    machinery); SP-GiST and KNN `ORDER BY col <-> const`; general-expression `WITH` operands;
-    multi-column GiST beyond the exclusion shape; partial GiST indexes serving reads; `EXCLUDE` on a
-    temporary table.
+  - [ ] _follow-on, needs a decision:_ general-expression `WITH` operands. Blocked on GiST
+    expression keys, whose opclass must be known when the resident tree is rebuilt at file open,
+    where no expression resolver exists: persist the key type (format change), resolve with builtins
+    only, or build expression-keyed trees lazily (gist.md §11).
+  - [ ] _follow-on, needs a decision:_ KNN `ORDER BY col <-> const [LIMIT n]`. PostgreSQL core has
+    `<->` only for geometric types; adopting `btree_gist`'s scalar distance operators into jed's core
+    surface is the call to make before the ordered-descent slice (gist.md §11).
+  - [ ] _follow-on, needs decisions:_ `DEFERRABLE` constraints and `SET CONSTRAINTS` — designed in
+    [deferrable-constraints.md](spec/design/deferrable-constraints.md); §9 lists the four questions
+    (deferrable primary key, pending-set granularity, which meter pays at COMMIT, worth it now).
+  - [ ] _follow-on:_ a multi-column GiST read that leaves a key column unconstrained (NULL leaf
+    components, a format change) and a multi-column index-nested-loop sibling bound (gist.md §5.2,
+    §11).
+  - _not planned:_ SP-GiST — a fourth access method whose PostgreSQL opclasses target types jed lacks
+    (points, `inet`) or duplicate the B-tree and GiST `range_ops`; revisit with a space-partitioned
+    type (gist.md §11).
   - [ ] _follow-on (each once its type/operator surface exists):_ opclasses for multiranges, a future
     map type, `pg_trgm`-style trigram `text`, and `intarray`-style array signatures.
 - [x] **`ON CONFLICT`.** → [upsert.md](spec/design/upsert.md)

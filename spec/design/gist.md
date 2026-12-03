@@ -630,21 +630,46 @@ Each is its own vertical slice with a NoREC/oracle obligation ([conformance.md �
   §6). `text` additionally needs the column collation threaded into the key encoding (the ordered
   index's `key_collation_ctx` precedent), so its sort-key bound matches the collated probe. Each is
   its own small slice; the codec already length-prefixes the bound, so no node-format change.
-- **General-expression** WITH operands. (The `WHERE (predicate)` partial form, §7.1, `EXCLUDE USING
-  btree`, §7.2, `ALTER TABLE … ADD CONSTRAINT … EXCLUDE`, and partial GiST indexes serving reads, §5.1,
-  have landed.)
-- **`DEFERRABLE` / `INITIALLY DEFERRED`** — jed has no deferred-constraint machinery yet; its own
-  axis (a constraint queue checked at commit), not GiST-specific.
+- **General-expression** WITH operands (`EXCLUDE USING gist ((lower(name)) WITH =)`). Landed so far:
+  the `WHERE (predicate)` partial form (§7.1), `EXCLUDE USING btree` (§7.2), `ALTER TABLE … ADD
+  CONSTRAINT … EXCLUDE`, partial GiST indexes serving reads (§5.1), multi-column GiST serving reads
+  (§5.2), and GiST/EXCLUDE on temporary tables (§4.2). This one needs GiST **expression keys** first
+  (`CREATE INDEX … USING gist ((expr))` is `0A000` today), and those need a decision: a column's opclass
+  is chosen from its type (`opclass_for`), and the resident tree is rebuilt at snapshot level — after
+  each mutating statement and when a file is opened — where no expression resolver exists. Options:
+  (a) persist each GiST key's resolved type in the index entry (a format change), so a load needs no
+  resolver; (b) resolve with a builtins-only resolver at load (a host function in the key then fails
+  the open); (c) build expression-keyed trees lazily at the engine level on first use. Beyond that:
+  the exclusion entry stores a column ordinal per element (a format change to name a key position),
+  the `23P01` `Detail` must render an expression key, `RENAME`/`DROP COLUMN` must track expression
+  dependencies, and the Ruby golden must evaluate the expression.
+- **Multi-column GiST, the rest** — a read that leaves a key column unconstrained (§5.2) needs a
+  NULL component in the leaf bound, so a row with a NULL key column is indexed as PostgreSQL indexes
+  it (a format change); a multi-column index-nested-loop sibling bound (§6.1).
+- **`DEFERRABLE` / `INITIALLY DEFERRED`** — its own axis, not GiST-specific: designed in
+  [deferrable-constraints.md](deferrable-constraints.md), awaiting maintainer decisions.
 - **Future opclasses, behind the §2 seam unchanged** — `multirange_ops` (once a multirange type
   lands, [ranges.md §10](ranges.md)); an `hstore`/dictionary-type opclass (`@>`/`?`/`?&`/`?|`, also
   a GIN opclass, [gin.md §10](gin.md)); a `pg_trgm`-style trigram `text` opclass (similarity `%` /
   `LIKE` / `ILIKE` — jed's regex is its own flavor, [regex.md](regex.md), so accelerating it needs
   care); an `intarray`-style signature opclass over array columns (an alternative to the GIN
   `array_ops`). jed ships no geometric types, so the PG built-in `point`/`box`/`poly`/`circle`
-  opclasses and GiST **KNN** (`ORDER BY col <-> const`, needs a distance scalar) are absent until
-  such a type lands — at which point it slots into the same seam.
-- **SP-GiST** (`index_kind = 3`) — a space-partitioning sibling, a separate access method, not
-  scheduled.
+  opclasses are absent until such a type lands — at which point it slots into the same seam.
+- **KNN `ORDER BY col <-> const [LIMIT n]` — needs a surface decision.** PostgreSQL core defines `<->`
+  only for its geometric types; the scalar distance operators (`int2`/`int4`/`int8`/`float4`/`float8`
+  → the same type, `date` → `int4`, `timestamp`/`timestamptz`/`interval` → `interval`) come from the
+  `btree_gist` extension. jed already ships btree_gist's `=` opclass in-core (§6, a documented
+  divergence); adopting its `<->` operators too is the decision to make. If adopted, the slice is: the
+  operators as function-catalog data (overflow `22003`), a best-first ordered descent keyed by
+  `(distance, storage key)` (a tie order the blocking sort path must reproduce, so both paths agree), the
+  `ORDER BY col <-> const [LIMIT n]` planner rule with top-N cost and estimate, EXPLAIN, a NoREC relation
+  against `ORDER BY abs(col - c)`, and a benchmark lane.
+- **SP-GiST** (`index_kind = 3`) — judged not worth starting. It is a fourth access method (new page
+  types, integrity rules, goldens, and per-core tree code), and PostgreSQL's SP-GiST opclasses cover
+  geometric points (quad-tree, k-d tree) and `inet`, which jed lacks; a radix trie over `text`, which the
+  ordered B-tree already serves for equality and prefix ranges; and a range quad-tree, which duplicates
+  GiST `range_ops` (§5, now partial and multi-column too). Revisit when a type whose natural index is
+  space-partitioning (points, `inet`) lands.
 - **General expression, correlated, same-relation, or later-sibling planner query operands** — the
   bare earlier-sibling form has landed (§6.1); broader operands need their own evaluation-order and
   soundness contract.
