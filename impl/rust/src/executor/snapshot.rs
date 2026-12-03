@@ -1910,7 +1910,7 @@ impl Snapshot {
 /// string-literal first argument that names `seq` — a constant argument, which is what PostgreSQL
 /// reads as a `regclass` (an expression such as `'a' || 'b'` is a text value resolved at run time,
 /// and records nothing). Token-level, so it reads unparsable stored text too.
-fn expr_text_names_sequence(text: &str, seq: &str) -> bool {
+pub(crate) fn expr_text_names_sequence(text: &str, seq: &str) -> bool {
     let Ok(tokens) = crate::lexer::lex(text) else {
         return false;
     };

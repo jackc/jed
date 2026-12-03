@@ -473,9 +473,9 @@ pub(crate) fn typmod_type_name(ty: &ResolvedType, typmod: Typmod) -> String {
 /// collation — a literal's), `(null)` for a conflicted / indeterminate one (PG's InvalidOid).
 pub(crate) fn collation_identity(d: &Deriv) -> &str {
     match d {
-        Deriv::Implicit(n) | Deriv::Explicit(n) => n,
+        Deriv::Implicit(n, _) | Deriv::Explicit(n, _) => n,
         Deriv::None => "default",
-        Deriv::Indeterminate | Deriv::Conflicted => "(null)",
+        Deriv::Indeterminate(_) | Deriv::Conflicted => "(null)",
     }
 }
 
@@ -917,13 +917,13 @@ pub(crate) fn cte_synthetic_table_cols(
 /// alone is 42P22.
 pub(crate) fn set_synthetic_collation(col: &mut Column, d: &Deriv) {
     match d {
-        Deriv::Implicit(name) | Deriv::Explicit(name) => {
+        Deriv::Implicit(name, _) | Deriv::Explicit(name, _) => {
             if name != "C" {
                 col.collation = Some(name.clone());
             }
         }
         Deriv::None => col.no_collation = true,
-        Deriv::Indeterminate | Deriv::Conflicted => col.collation_conflict = true,
+        Deriv::Indeterminate(_) | Deriv::Conflicted => col.collation_conflict = true,
     }
 }
 

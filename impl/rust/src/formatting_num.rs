@@ -1367,10 +1367,7 @@ fn apply_numeric_typmod(d: &Decimal, precision: i64, scale: i64) -> Result<Decim
     let (_, digits, rs) = r.canonical_digits();
     let int_digits = digits.len() as i64 - rs as i64;
     if int_digits > precision - scale {
-        return Err(EngineError::new(
-            SqlState::NumericValueOutOfRange,
-            "numeric field overflow",
-        ));
+        return Err(crate::decimal::typmod_overflow(precision, scale));
     }
     Ok(r)
 }

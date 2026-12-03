@@ -149,7 +149,7 @@ impl Engine {
         // in a UNION ALL, VALUES, or expression) cannot be created: PostgreSQL would otherwise give it
         // a default it never chose.
         for (i, t) in types.iter().enumerate() {
-            if t.collatable() && matches!(derivs[i], Deriv::Indeterminate | Deriv::Conflicted) {
+            if t.collatable() && matches!(derivs[i], Deriv::Indeterminate(_) | Deriv::Conflicted) {
                 return Err(EngineError::new(
                     SqlState::IndeterminateCollation,
                     format!(
@@ -194,7 +194,7 @@ impl Engine {
                 None
             } else {
                 match &derivs[i] {
-                    Deriv::Implicit(n) | Deriv::Explicit(n) => (n != "C").then(|| n.clone()),
+                    Deriv::Implicit(n, _) | Deriv::Explicit(n, _) => (n != "C").then(|| n.clone()),
                     // A column that derives no collation (a literal, an untyped NULL) takes the
                     // database's default, as a declared column without COLLATE does.
                     _ => self.read_snap().default_collation().map(str::to_string),

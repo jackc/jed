@@ -761,6 +761,7 @@ impl Engine {
                         view: view_items[i].as_ref().map(|(_, name, _)| name.clone()),
                         nullable: false,
                         row_names,
+                        join_hidden: derived_join_hidden(derived_plans[i].as_ref()),
                     });
                     // The join attaching this item NULL-extends the relations it names (the left-deep
                     // rule rewrite.rs's pushdown uses): its own item for LEFT/FULL, every earlier one
@@ -800,6 +801,7 @@ impl Engine {
                     layer: None,
                     nullable: fr.nullable,
                     row_names: fr.row_names.clone(),
+                    join_hidden: fr.join_hidden.clone(),
                 })
                 .collect();
 
@@ -1025,6 +1027,7 @@ impl Engine {
                                     layer: None,
                                     nullable: false,
                                     row_names: None,
+                                    join_hidden: None,
                                 })
                                 .collect(),
                             parent: None,
@@ -1377,6 +1380,10 @@ impl Engine {
                     None
                 })
             })?;
+            // An aliased parenthesized join hides its inner relations behind its alias; a hint
+            // still walks them (error-fields.md §11.8).
+            let join_hidden =
+                (sel.paren_join && !sel.join_group).then(|| scope.join_inner_relations());
             // Validate every WINDOW-clause entry's keys and frame, referenced or not (window.md §5.3).
             if !windows_ref.is_empty() {
                 validate_window_clause(&scope, windows_ref, &mut agg_ctx, ptypes)?;
@@ -2119,6 +2126,7 @@ impl Engine {
                     rel_masks: Vec::new(),
                     pushdown: None,
                     group,
+                    join_hidden,
                     phys: PhysicalPlan::default(),
                 },
             );
@@ -2499,9 +2507,9 @@ fn is_paren_join(tref: &TableRef) -> bool {
 /// parenthesized join there cannot see, as PostgreSQL's hint search sees them
 /// (spec/design/error-fields.md §11.8). A relation before `i`'s join segment (a comma item) would
 /// be visible to a LATERAL item; one in the segment would be unless the join to `i` is RIGHT or FULL,
-/// and then, past the segment's first join, it is reachable only by its qualifier. An aliased
-/// parenthesized join hides its inner relations and is itself a join, so it adds none; an unaliased
-/// one adds its inner relations.
+/// and then, past the segment's first join, it is reachable only by its qualifier. A parenthesized
+/// join is itself a join, which the search skips: an unaliased one adds its inner relations, and an
+/// aliased one the inner relations its alias hides, neither LATERAL-reachable nor qualifier-only.
 fn unseen_frame(
     from_items: &[&TableRef],
     joins: &[crate::ast::JoinClause],
@@ -2524,6 +2532,7 @@ fn unseen_frame(
         let lateral_ok = k < seg || seg_lateral_ok;
         if is_paren_join(tref) {
             if tref.alias.is_some() {
+                rels.extend(join_hidden_unseen(finalized[k].join_hidden.as_deref()));
                 continue;
             }
             for gs in group_subs.iter().filter(|gs| gs.rel == k) {
@@ -2573,7 +2582,9 @@ fn on_clause_unseen(
     let mut out = Vec::new();
     for (k, tref) in from_items.iter().enumerate().take(seg) {
         if is_paren_join(tref) {
-            if tref.alias.is_none() {
+            if tref.alias.is_some() {
+                out.extend(join_hidden_unseen(rels[k].join_hidden.as_deref()));
+            } else {
                 for gs in group_subs.iter().filter(|gs| gs.rel == k) {
                     out.push(UnseenRel {
                         label: gs.label.clone(),
@@ -2604,6 +2615,20 @@ fn on_clause_unseen(
         });
     }
     out
+}
+
+/// The inner relations an aliased parenthesized join hides, as unseen relations no `LATERAL` or
+/// qualifier reaches (spec/design/error-fields.md §11.8).
+fn join_hidden_unseen(hidden: Option<&[UnseenRel]>) -> Vec<UnseenRel> {
+    hidden
+        .unwrap_or(&[])
+        .iter()
+        .map(|u| UnseenRel {
+            lateral_ok: false,
+            qualified_only: false,
+            ..u.clone()
+        })
+        .collect()
 }
 
 fn paren_join_reaches_left(tref: &TableRef) -> bool {
@@ -2738,6 +2763,15 @@ fn join_group_outputs(
         });
     }
     Ok(group)
+}
+
+/// The inner relations an aliased parenthesized join's body hides behind its alias
+/// (spec/design/error-fields.md §11.8), else `None`.
+fn derived_join_hidden(plan: Option<&QueryPlan>) -> Option<Vec<UnseenRel>> {
+    match plan {
+        Some(QueryPlan::Select(sel)) => sel.join_hidden.clone(),
+        _ => None,
+    }
 }
 
 /// The layout of a FROM item's derived body when it is an unaliased parenthesized join, else

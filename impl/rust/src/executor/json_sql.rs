@@ -231,6 +231,7 @@ pub(crate) fn resolve_json_behavior(
                 pos: SrcPos::NONE,
                 cast_pos: SrcPos::NONE,
                 type_pos: SrcPos::NONE,
+                noop: Default::default(),
             };
             match resolve(scope, &cast, None, &mut AggCtx::Forbidden, params) {
                 Ok((r, _)) => r,

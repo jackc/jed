@@ -242,6 +242,7 @@ impl Engine {
                     pos: SrcPos::NONE,
                     cast_pos: SrcPos::NONE,
                     type_pos: SrcPos::NONE,
+                    noop: Default::default(),
                 }
             };
             anchor_exprs.push(default);

@@ -1820,6 +1820,7 @@ pub(crate) fn resolve_row_to_composite(
                     pos: SrcPos::NONE,
                     cast_pos: SrcPos::NONE,
                     type_pos: SrcPos::NONE,
+                    noop: Default::default(),
                 };
                 resolve(scope, &cast, None, agg, params)?.0
             }

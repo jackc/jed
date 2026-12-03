@@ -5858,6 +5858,7 @@ impl Parser {
             Expr::Collate {
                 inner,
                 collation: c,
+                pos: collate_pos,
             } => match *inner {
                 Expr::Column(name, pos) => mk(None, None, None, name, pos, Some(c)),
                 Expr::QualifiedColumn {
@@ -5870,6 +5871,7 @@ impl Parser {
                     Some(Expr::Collate {
                         inner: Box::new(other),
                         collation: c,
+                        pos: collate_pos,
                     }),
                     None,
                     String::new(),
@@ -6154,7 +6156,7 @@ impl Parser {
             let source = QueryExpr::Select(Box::new(Select {
                 distinct: false,
                 distinct_on: Vec::new(),
-                items: SelectItems::All(StarPos(None)),
+                items: SelectItems::All(StarPos(None, SrcPos::NONE)),
                 from: Some(from),
                 joins: Vec::new(),
                 filter: None,
@@ -6481,7 +6483,7 @@ impl Parser {
         if matches!(self.peek(), Token::Star) {
             let pos = self.pos;
             self.bump();
-            return Ok(SelectItems::All(StarPos(Some(pos))));
+            return Ok(SelectItems::All(StarPos(Some(pos), self.src_pos(pos))));
         }
         let mut items = Vec::new();
         loop {
@@ -6501,7 +6503,7 @@ impl Parser {
                 items.push(SelectItem {
                     expr: Expr::QualifiedStar {
                         qualifier,
-                        pos: StarPos(Some(pos)),
+                        pos: StarPos(Some(pos), self.src_pos(pos)),
                     },
                     alias: None,
                 });
@@ -7271,11 +7273,13 @@ impl Parser {
             self.deepen()?;
             match self.peek() {
                 _ if is_collate => {
+                    let collate_pos = self.here();
                     self.bump(); // COLLATE
                     let collation = self.expect_collation_name()?;
                     expr = Expr::Collate {
                         inner: Box::new(expr),
                         collation,
+                        pos: collate_pos,
                     };
                     field_accessible = false;
                 }
@@ -7298,6 +7302,7 @@ impl Parser {
                         pos: SrcPos::NONE,
                         cast_pos,
                         type_pos,
+                        noop: Default::default(),
                     };
                     field_accessible = false;
                 }
@@ -7457,6 +7462,7 @@ impl Parser {
                     pos: cast_pos,
                     cast_pos,
                     type_pos,
+                    noop: Default::default(),
                 })
             });
         }
@@ -7585,6 +7591,7 @@ impl Parser {
                 pos,
                 cast_pos: type_pos,
                 type_pos,
+                noop: Default::default(),
             });
         }
         if is_ident(self.peek())
@@ -7609,6 +7616,7 @@ impl Parser {
                             pos,
                             cast_pos: type_pos,
                             type_pos,
+                            noop: Default::default(),
                         });
                     }
                     return Ok(Expr::TypedLiteral {
@@ -7646,6 +7654,7 @@ impl Parser {
                         pos,
                         cast_pos: type_pos,
                         type_pos,
+                        noop: Default::default(),
                     });
                 }
                 unreachable!("peeked a string literal after the type modifier");
@@ -8934,7 +8943,7 @@ fn join_group_body(from: TableRef, joins: Vec<JoinClause>) -> QueryExpr {
     QueryExpr::Select(Box::new(Select {
         distinct: false,
         distinct_on: Vec::new(),
-        items: SelectItems::All(StarPos(None)),
+        items: SelectItems::All(StarPos(None, SrcPos::NONE)),
         from: Some(from),
         joins,
         filter: None,
@@ -9042,7 +9051,7 @@ fn values_query(
     QueryExpr::Select(Box::new(Select {
         distinct: false,
         distinct_on: Vec::new(),
-        items: SelectItems::All(StarPos(None)),
+        items: SelectItems::All(StarPos(None, SrcPos::NONE)),
         from: Some(inner),
         joins: Vec::new(),
         filter: None,

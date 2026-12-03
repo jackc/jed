@@ -62,21 +62,40 @@ pub struct ParsedRange {
     pub upper_inc: bool,
 }
 
-fn malformed(input: &str) -> EngineError {
+/// A malformed range literal: `22P02` `malformed range literal: "{input}"` with PostgreSQL's
+/// `range_parse` Detail naming where the scan stopped (spec/design/error-fields.md §9.9.1).
+fn malformed(input: &str, detail: &str) -> EngineError {
     EngineError::new(
         SqlState::InvalidTextRepresentation,
         format!("malformed range literal: \"{input}\""),
     )
+    .with_detail(Some(detail.to_string()))
 }
 
-/// Parse a range text literal into its lexical parts (spec/design/ranges.md §5), PG `range_in`:
-/// optional surrounding whitespace; `empty` (case-insensitive); or `[`/`(` lower `,` upper `)`/`]`
-/// with each bound possibly double-quoted (`""`/`\` escapes) and an empty bound meaning infinite.
-/// A malformed literal is `22P02`. The bound texts are returned for the caller to coerce to the
-/// element type.
+/// PostgreSQL's `scanner_isspace` set (spec/design/error-fields.md §9.9).
+fn is_range_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Parse a range text literal into its lexical parts (spec/design/ranges.md §5), PostgreSQL's
+/// `range_parse` step for step (spec/design/error-fields.md §9.9.1): optional leading whitespace;
+/// `empty` (case-insensitive) then only whitespace; or `[`/`(` lower `,` upper `)`/`]` then only
+/// whitespace. A malformed literal is `22P02` with the Detail of the step that stopped the scan.
+/// The bound texts are returned untrimmed for the caller to coerce to the element type.
 pub fn parse_range_text(input: &str) -> Result<ParsedRange> {
-    let s = input.trim();
-    if s.eq_ignore_ascii_case("empty") {
+    let bytes = input.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() && is_range_space(bytes[pos]) {
+        pos += 1;
+    }
+    if bytes.len() - pos >= 5 && bytes[pos..pos + 5].eq_ignore_ascii_case(b"empty") {
+        pos += 5;
+        while pos < bytes.len() && is_range_space(bytes[pos]) {
+            pos += 1;
+        }
+        if pos < bytes.len() {
+            return Err(malformed(input, "Junk after \"empty\" key word."));
+        }
         return Ok(ParsedRange {
             empty: true,
             lower: None,
@@ -85,34 +104,33 @@ pub fn parse_range_text(input: &str) -> Result<ParsedRange> {
             upper_inc: false,
         });
     }
-    let bytes = s.as_bytes();
-    if bytes.is_empty() {
-        return Err(malformed(input));
-    }
-    let lower_inc = match bytes[0] {
-        b'[' => true,
-        b'(' => false,
-        _ => return Err(malformed(input)),
+    let lower_inc = match bytes.get(pos) {
+        Some(b'[') => true,
+        Some(b'(') => false,
+        _ => return Err(malformed(input, "Missing left parenthesis or bracket.")),
     };
-    // Scan from just after the opening bracket: the lower bound, a comma, the upper bound, the
-    // closing bracket. `pos` walks the byte string; quoted bounds consume their quotes.
-    let mut pos = 1;
-    let (lower, after_lower) = scan_bound(s, pos).ok_or_else(|| malformed(input))?;
+    pos += 1;
+    let (lower, after_lower) = scan_bound(input, pos)?;
     pos = after_lower;
-    if pos >= bytes.len() || bytes[pos] != b',' {
-        return Err(malformed(input));
+    if bytes.get(pos) != Some(&b',') {
+        return Err(malformed(input, "Missing comma after lower bound."));
     }
-    pos += 1; // the comma
-    let (upper, after_upper) = scan_bound(s, pos).ok_or_else(|| malformed(input))?;
+    pos += 1;
+    let (upper, after_upper) = scan_bound(input, pos)?;
     pos = after_upper;
-    if pos != bytes.len() - 1 {
-        return Err(malformed(input));
-    }
+    // `scan_bound` stops only at `,`, `)`, or `]`.
     let upper_inc = match bytes[pos] {
         b']' => true,
         b')' => false,
-        _ => return Err(malformed(input)),
+        _ => return Err(malformed(input, "Too many commas.")),
     };
+    pos += 1;
+    while pos < bytes.len() && is_range_space(bytes[pos]) {
+        pos += 1;
+    }
+    if pos < bytes.len() {
+        return Err(malformed(input, "Junk after right parenthesis or bracket."));
+    }
     Ok(ParsedRange {
         empty: false,
         lower,
@@ -122,61 +140,54 @@ pub fn parse_range_text(input: &str) -> Result<ParsedRange> {
     })
 }
 
-/// Scan one bound starting at byte offset `start`, returning `(bound, next_offset)` where `bound`
-/// is `None` for an empty (infinite) bound, `Some(text)` otherwise, and `next_offset` points at the
-/// delimiter (`,` after a lower bound, `]`/`)` after an upper). A quoted bound (`"…"`) unescapes
-/// `""`→`"` and `\x`→`x`; an unquoted bound runs to the next top-level `,`/`)`/`]`. `None` (the
-/// outer result) signals a malformed literal (an unterminated quote).
-fn scan_bound(s: &str, start: usize) -> Option<(Option<String>, usize)> {
-    let bytes = s.as_bytes();
-    if start >= bytes.len() {
-        return None;
+/// Scan one bound starting at byte offset `start` (PostgreSQL's `range_parse_bound`), returning
+/// `(bound, next_offset)` where `bound` is `None` for an absent (infinite) bound — the next
+/// character is `,`, `)`, or `]` — and `next_offset` points at the delimiter that ended it. A bound
+/// runs to the next `,`/`)`/`]` outside double quotes: `\` copies the next character, `"` opens or
+/// closes quoting, `""` inside quotes is one `"`. The text is not trimmed. The end of input is
+/// `Unexpected end of input.`
+fn scan_bound(input: &str, start: usize) -> Result<(Option<String>, usize)> {
+    let bytes = input.as_bytes();
+    let is_delim = |b: u8| b == b',' || b == b')' || b == b']';
+    if start < bytes.len() && is_delim(bytes[start]) {
+        return Ok((None, start));
     }
-    if bytes[start] == b'"' {
-        // Quoted bound: read until the closing unescaped quote.
-        let mut out = String::new();
-        let mut i = start + 1;
-        loop {
+    let mut out: Vec<u8> = Vec::new();
+    let mut in_quote = false;
+    let mut i = start;
+    loop {
+        if i >= bytes.len() {
+            return Err(malformed(input, "Unexpected end of input."));
+        }
+        let c = bytes[i];
+        if !in_quote && is_delim(c) {
+            break;
+        }
+        i += 1;
+        if c == b'\\' {
             if i >= bytes.len() {
-                return None; // unterminated quote
+                return Err(malformed(input, "Unexpected end of input."));
             }
-            match bytes[i] {
-                b'"' => {
-                    // `""` is an escaped quote; a lone `"` ends the bound.
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
-                        out.push('"');
-                        i += 2;
-                    } else {
-                        return Some((Some(out), i + 1));
-                    }
-                }
-                b'\\' => {
-                    if i + 1 >= bytes.len() {
-                        return None;
-                    }
-                    out.push(bytes[i + 1] as char);
-                    i += 2;
-                }
-                c => {
-                    out.push(c as char);
-                    i += 1;
-                }
-            }
-        }
-    } else {
-        // Unquoted bound: up to the next top-level delimiter. An empty span is an infinite bound.
-        let mut i = start;
-        while i < bytes.len() && bytes[i] != b',' && bytes[i] != b')' && bytes[i] != b']' {
+            out.push(bytes[i]);
             i += 1;
-        }
-        let raw = s[start..i].trim();
-        let bound = if raw.is_empty() {
-            None
+        } else if c == b'"' {
+            if !in_quote {
+                in_quote = true;
+            } else if i < bytes.len() && bytes[i] == b'"' {
+                out.push(b'"');
+                i += 1;
+            } else {
+                in_quote = false;
+            }
         } else {
-            Some(raw.to_string())
-        };
-        Some((bound, i))
+            out.push(c);
+        }
     }
+    let text = match String::from_utf8(out) {
+        Ok(t) => t,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    Ok((Some(text), i))
 }
 
 // --- canonicalization ------------------------------------------------------

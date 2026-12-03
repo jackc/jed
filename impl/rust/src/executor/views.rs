@@ -940,9 +940,9 @@ impl Engine {
     /// `default`), and `None` for an indeterminate one.
     fn view_collation(&self, d: &Deriv) -> Option<String> {
         match d {
-            Deriv::Implicit(n) | Deriv::Explicit(n) => Some(n.clone()),
+            Deriv::Implicit(n, _) | Deriv::Explicit(n, _) => Some(n.clone()),
             Deriv::None => Some(self.default_collation()),
-            Deriv::Indeterminate | Deriv::Conflicted => None,
+            Deriv::Indeterminate(_) | Deriv::Conflicted => None,
         }
     }
 
@@ -1186,6 +1186,7 @@ impl Engine {
             let closure = self.view_drop_closure_any(targets.iter().cloned());
             targets = closure.into_iter().collect();
         }
+        let roots: Vec<DepObject> = targets.iter().cloned().map(DepObject::View).collect();
         for (dependent, _) in self.session_views() {
             if targets.contains(&dependent.name) {
                 continue;
@@ -1207,6 +1208,7 @@ impl Engine {
                     dependent.name
                 ),
             )
+            .with_detail(self.dependents_detail(&roots))
             .hinted(error_hint::DROP_CASCADE));
         }
         // Phase 3: remove.
@@ -1227,6 +1229,7 @@ impl Engine {
         seqs: &[String],
         cascade: bool,
         describe: &str,
+        roots: &[DepObject],
     ) -> Result<BTreeSet<String>> {
         if seqs.is_empty() {
             return Ok(BTreeSet::new());
@@ -1235,7 +1238,7 @@ impl Engine {
             .iter()
             .map(|s| (ViewDepKind::Sequence, s.clone()))
             .collect();
-        self.drop_dependent_views(&dropped, cascade, |_| describe.to_string())
+        self.drop_dependent_views(&dropped, cascade, roots, |_| describe.to_string())
     }
 
     /// The views a drop of the objects `dropped` (`(kind, name)`) reaches (views.md §6/§6.1): under
@@ -1247,6 +1250,7 @@ impl Engine {
         &self,
         dropped: &[(ViewDepKind, String)],
         cascade: bool,
+        roots: &[DepObject],
         describe: impl Fn(&ViewDep) -> String,
     ) -> Result<BTreeSet<String>> {
         let users = self.views_depending_on_set(dropped);
@@ -1261,6 +1265,7 @@ impl Engine {
                     self.view_kind_word(view)
                 ),
             )
+            .with_detail(self.dependents_detail(roots))
             .hinted(error_hint::DROP_CASCADE));
         }
         Ok(self.view_drop_closure_any(users.into_iter().map(|(v, _)| v)))
@@ -1671,7 +1676,8 @@ impl Engine {
                 dropped.push((ViewDepKind::Sequence, s));
             }
         }
-        self.drop_dependent_views(&dropped, cascade, |d| match d.kind {
+        let roots: Vec<DepObject> = targets.iter().cloned().map(DepObject::Table).collect();
+        self.drop_dependent_views(&dropped, cascade, &roots, |d| match d.kind {
             ViewDepKind::Sequence => format!("table {}", owner[&d.name]),
             _ => format!("table {}", d.name),
         })

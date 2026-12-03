@@ -730,6 +730,7 @@ pub(crate) fn resolve_virtual_column(
         layer: None,
         nullable: false,
         row_names: None,
+        join_hidden: None,
     });
     let typmod = Typmod::of_column(col);
     let col_type = scope.catalog.read_snap().resolve_col_type(&col.ty);

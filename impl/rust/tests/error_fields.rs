@@ -236,6 +236,8 @@ fn parse_detail_cases(text: &str) -> Vec<DetailCase> {
             c.code = v.to_string();
         } else if let Some(v) = line.strip_prefix("detail: ") {
             c.detail = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("detail+: ") {
+            append_detail_line(&mut c.detail, v);
         } else if let Some(v) = line.strip_prefix("message: ") {
             c.message = Some(v.to_string());
         } else if line != "no-detail" {
@@ -243,6 +245,16 @@ fn parse_detail_cases(text: &str) -> Vec<DetailCase> {
         }
     }
     cases
+}
+
+/// A `detail+:` directive: append a newline and `line` to the expected Detail (a multi-line
+/// Detail, such as the 2BP01 dependent list — error-fields.md §9.11).
+fn append_detail_line(detail: &mut Option<String>, line: &str) {
+    let d = detail
+        .as_mut()
+        .expect("a detail+: directive must follow a detail: directive");
+    d.push('\n');
+    d.push_str(line);
 }
 
 fn privilege_set(list: &str) -> PrivilegeSet {
@@ -350,6 +362,8 @@ fn parse_position_cases(text: &str) -> Vec<PositionCase> {
             c.hint = Some(v.to_string());
         } else if let Some(v) = line.strip_prefix("detail: ") {
             c.detail = Some(v.to_string());
+        } else if let Some(v) = line.strip_prefix("detail+: ") {
+            append_detail_line(&mut c.detail, v);
         } else if let Some(v) = line.strip_prefix("database: ") {
             c.database = Some(v.to_string());
         } else if line == "load-unicode" {

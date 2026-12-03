@@ -203,11 +203,11 @@ pub fn check_text_depth(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn malformed(detail: &str) -> EngineError {
-    EngineError::new(
-        SqlState::InvalidTextRepresentation,
-        format!("invalid input syntax for type json: {detail}"),
-    )
+/// Malformed JSON text: `22P02` `invalid input syntax for type json` (for `json` and `jsonb`
+/// alike) with one of PostgreSQL's `json_errdetail` sentences as the Detail
+/// (spec/design/error-fields.md §9.9.3).
+fn malformed(detail: String) -> EngineError {
+    escape_syntax_error("json", &detail)
 }
 
 /// PostgreSQL's `22P02` `invalid input syntax for type {type_name}` carrying one of its
@@ -322,8 +322,46 @@ pub fn check_escapes(text: &str) -> Result<()> {
     Ok(())
 }
 
+/// A token of PostgreSQL's JSON lexer (`JsonTokenType`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tok {
+    ObjectStart,
+    ObjectEnd,
+    ArrayStart,
+    ArrayEnd,
+    Comma,
+    Colon,
+    String,
+    Number,
+    True,
+    False,
+    Null,
+    End,
+}
+
+/// The parsing context an `Expected …` error is reported in (PostgreSQL's `JsonParseContext`).
+#[derive(Clone, Copy)]
+enum Ctx {
+    Value,
+    String,
+    ArrayNext,
+    ObjectStart,
+    ObjectLabel,
+    ObjectNext,
+    End,
+}
+
+/// PostgreSQL's `JSON_ALPHANUMERIC_CHAR`: a letter, digit, `_`, or any non-ASCII byte.
+fn is_json_alnum(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+}
+
+/// PostgreSQL's recursive-descent JSON parser over its lexer (`pg_parse_json`, `json_lex`;
+/// spec/design/error-fields.md §9.9.3). The current token is lexed when the previous one is
+/// consumed, so a lexing error is reported where that token is reached.
 struct Parser<'a> {
     buf: &'a [u8],
+    /// The lexer position: the end of the current token.
     pos: usize,
     /// When true (jsonb), objects dedup last-wins and sort keys; when false (json validation /
     /// on-demand parse), members are kept in input order with duplicates.
@@ -335,6 +373,11 @@ struct Parser<'a> {
     /// The current container nesting depth (spec/design/json.md §6.4): entering the
     /// `MAX_JSON_DEPTH + 1`-th `[`/`{` aborts `54001` before parsing anything inside it.
     depth: usize,
+    /// The current token, its byte span, and (for a string with `need_escapes`) its content.
+    tok: Tok,
+    tok_start: usize,
+    tok_end: usize,
+    strval: String,
 }
 
 impl<'a> Parser<'a> {
@@ -345,31 +388,172 @@ impl<'a> Parser<'a> {
             canonicalize,
             need_escapes,
             depth: 0,
+            tok: Tok::End,
+            tok_start: 0,
+            tok_end: 0,
+            strval: String::new(),
         }
     }
 
-    /// A full JSON document: one value, surrounded by optional whitespace, nothing trailing.
+    /// The input bytes `start..end` as text, for an error Detail.
+    fn text(&self, start: usize, end: usize) -> String {
+        String::from_utf8_lossy(&self.buf[start..end]).into_owned()
+    }
+
+    /// `Token "{text}" is invalid.` over `start..end`.
+    fn invalid_token(&self, start: usize, end: usize) -> EngineError {
+        malformed(format!("Token \"{}\" is invalid.", self.text(start, end)))
+    }
+
+    /// A full JSON document: one value, then the end of input (`pg_parse_json`).
     fn parse_document(&mut self) -> Result<JsonNode> {
-        self.skip_ws();
+        self.lex()?;
         let node = self.parse_value()?;
-        self.skip_ws();
-        if self.pos != self.buf.len() {
-            return Err(malformed("trailing characters after JSON value"));
-        }
+        self.expect(Tok::End, Ctx::End)?;
         Ok(node)
     }
 
-    fn skip_ws(&mut self) {
-        while self.pos < self.buf.len() {
-            match self.buf[self.pos] {
-                b' ' | b'\t' | b'\n' | b'\r' => self.pos += 1,
-                _ => break,
-            }
+    /// PostgreSQL's `json_lex`: lex the token at `self.pos`.
+    fn lex(&mut self) -> Result<()> {
+        while self.pos < self.buf.len() && is_json_ws(self.buf[self.pos]) {
+            self.pos += 1;
         }
+        let s = self.pos;
+        self.tok_start = s;
+        let Some(&c) = self.buf.get(s) else {
+            self.tok = Tok::End;
+            self.tok_end = s;
+            return Ok(());
+        };
+        let punct = match c {
+            b'{' => Some(Tok::ObjectStart),
+            b'}' => Some(Tok::ObjectEnd),
+            b'[' => Some(Tok::ArrayStart),
+            b']' => Some(Tok::ArrayEnd),
+            b',' => Some(Tok::Comma),
+            b':' => Some(Tok::Colon),
+            _ => None,
+        };
+        if let Some(t) = punct {
+            self.tok = t;
+            self.tok_end = s + 1;
+            self.pos = s + 1;
+            return Ok(());
+        }
+        if c == b'"' {
+            let (content, end) = self.lex_string(s)?;
+            self.strval = content;
+            self.tok = Tok::String;
+            self.tok_end = end;
+            self.pos = end;
+            return Ok(());
+        }
+        if c == b'-' || c.is_ascii_digit() {
+            let start = if c == b'-' { s + 1 } else { s };
+            let (end, error) = self.lex_number(start);
+            if error {
+                return Err(self.invalid_token(s, end));
+            }
+            self.tok = Tok::Number;
+            self.tok_end = end;
+            self.pos = end;
+            return Ok(());
+        }
+        // A word: the run of alphanumeric bytes; only `true`, `false`, `null` are tokens.
+        let mut p = s;
+        while p < self.buf.len() && is_json_alnum(self.buf[p]) {
+            p += 1;
+        }
+        if p == s {
+            // Unexpected punctuation: that one (ASCII) character.
+            return Err(self.invalid_token(s, s + 1));
+        }
+        self.tok = match &self.buf[s..p] {
+            b"true" => Tok::True,
+            b"false" => Tok::False,
+            b"null" => Tok::Null,
+            _ => return Err(self.invalid_token(s, p)),
+        };
+        self.tok_end = p;
+        self.pos = p;
+        Ok(())
     }
 
-    fn peek(&self) -> Option<u8> {
-        self.buf.get(self.pos).copied()
+    /// PostgreSQL's `json_lex_number` from `s` (just past any `-`): returns the token's end and
+    /// whether it is malformed. A missing digit sequence marks the token invalid without ending
+    /// it, and trailing alphanumerics are taken into it (and mark it invalid).
+    fn lex_number(&self, mut s: usize) -> (usize, bool) {
+        let b = self.buf;
+        let digit = |i: usize| i < b.len() && b[i].is_ascii_digit();
+        let mut error = false;
+        if s < b.len() && b[s] == b'0' {
+            s += 1;
+        } else if digit(s) {
+            while digit(s) {
+                s += 1;
+            }
+        } else {
+            error = true;
+        }
+        if s < b.len() && b[s] == b'.' {
+            s += 1;
+            if !digit(s) {
+                error = true;
+            } else {
+                while digit(s) {
+                    s += 1;
+                }
+            }
+        }
+        if s < b.len() && (b[s] == b'e' || b[s] == b'E') {
+            s += 1;
+            if s < b.len() && (b[s] == b'+' || b[s] == b'-') {
+                s += 1;
+            }
+            if !digit(s) {
+                error = true;
+            } else {
+                while digit(s) {
+                    s += 1;
+                }
+            }
+        }
+        while s < b.len() && is_json_alnum(b[s]) {
+            error = true;
+            s += 1;
+        }
+        (s, error)
+    }
+
+    /// Advance past the current token when it is `want`, else report the `Expected …` error of
+    /// `ctx` (PostgreSQL's `lex_expect`).
+    fn expect(&mut self, want: Tok, ctx: Ctx) -> Result<()> {
+        if self.tok != want {
+            return Err(self.report(ctx));
+        }
+        if want != Tok::End {
+            self.lex()?;
+        }
+        Ok(())
+    }
+
+    /// PostgreSQL's `report_parse_error`: an `Expected …` sentence naming the current token, or
+    /// `The input string ended unexpectedly.` at the end of input.
+    fn report(&self, ctx: Ctx) -> EngineError {
+        if self.tok == Tok::End {
+            return malformed("The input string ended unexpectedly.".to_string());
+        }
+        let tok = self.text(self.tok_start, self.tok_end);
+        let detail = match ctx {
+            Ctx::Value => format!("Expected JSON value, but found \"{tok}\"."),
+            Ctx::String => format!("Expected string, but found \"{tok}\"."),
+            Ctx::ArrayNext => format!("Expected \",\" or \"]\", but found \"{tok}\"."),
+            Ctx::ObjectStart => format!("Expected string or \"}}\", but found \"{tok}\"."),
+            Ctx::ObjectLabel => format!("Expected \":\", but found \"{tok}\"."),
+            Ctx::ObjectNext => format!("Expected \",\" or \"}}\", but found \"{tok}\"."),
+            Ctx::End => format!("Expected end of input, but found \"{tok}\"."),
+        };
+        malformed(detail)
     }
 
     /// Enter one container level, enforcing [`MAX_JSON_DEPTH`] (json.md §6.4).
@@ -381,147 +565,159 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    /// A value by its first (current) token: an object, an array, or a scalar.
     fn parse_value(&mut self) -> Result<JsonNode> {
-        match self.peek() {
-            None => Err(malformed("unexpected end of input")),
-            Some(b'{') => {
+        match self.tok {
+            Tok::ObjectStart => {
                 self.descend()?;
                 let node = self.parse_object()?;
                 self.depth -= 1;
                 Ok(node)
             }
-            Some(b'[') => {
+            Tok::ArrayStart => {
                 self.descend()?;
                 let node = self.parse_array()?;
                 self.depth -= 1;
                 Ok(node)
             }
-            Some(b'"') => Ok(JsonNode::String(self.parse_string()?)),
-            Some(b't') => {
-                self.expect_keyword("true")?;
+            _ => self.parse_scalar(),
+        }
+    }
+
+    /// PostgreSQL's `parse_scalar`. The next token is lexed before a number is converted (its
+    /// semantic action runs after the lex, as in PostgreSQL).
+    fn parse_scalar(&mut self) -> Result<JsonNode> {
+        match self.tok {
+            Tok::String => {
+                let s = std::mem::take(&mut self.strval);
+                self.lex()?;
+                Ok(JsonNode::String(s))
+            }
+            Tok::Number => {
+                let (start, end) = (self.tok_start, self.tok_end);
+                self.lex()?;
+                number_node(&self.buf[start..end])
+            }
+            Tok::True => {
+                self.lex()?;
                 Ok(JsonNode::Bool(true))
             }
-            Some(b'f') => {
-                self.expect_keyword("false")?;
+            Tok::False => {
+                self.lex()?;
                 Ok(JsonNode::Bool(false))
             }
-            Some(b'n') => {
-                self.expect_keyword("null")?;
+            Tok::Null => {
+                self.lex()?;
                 Ok(JsonNode::Null)
             }
-            Some(c) if c == b'-' || c.is_ascii_digit() => self.parse_number(),
-            Some(c) => Err(malformed(&format!("unexpected character '{}'", c as char))),
+            _ => Err(self.report(Ctx::Value)),
         }
     }
 
-    fn expect_keyword(&mut self, kw: &str) -> Result<()> {
-        let end = self.pos + kw.len();
-        if end <= self.buf.len() && &self.buf[self.pos..end] == kw.as_bytes() {
-            self.pos = end;
-            Ok(())
-        } else {
-            Err(malformed(&format!("expected '{kw}'")))
-        }
-    }
-
+    /// PostgreSQL's `parse_object` (the current token is `{`).
     fn parse_object(&mut self) -> Result<JsonNode> {
-        self.pos += 1; // consume '{'
+        self.lex()?; // consume '{'
         let mut members: Vec<(String, JsonNode)> = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            return Ok(JsonNode::Object(members));
-        }
-        loop {
-            self.skip_ws();
-            if self.peek() != Some(b'"') {
-                return Err(malformed("expected string key in object"));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            if self.peek() != Some(b':') {
-                return Err(malformed("expected ':' after object key"));
-            }
-            self.pos += 1;
-            self.skip_ws();
-            let val = self.parse_value()?;
-            members.push((key, val));
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
+        match self.tok {
+            Tok::String => {
+                self.parse_object_field(&mut members)?;
+                while self.tok == Tok::Comma {
+                    self.lex()?;
+                    self.parse_object_field(&mut members)?;
                 }
-                Some(b'}') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(malformed("expected ',' or '}' in object")),
             }
+            Tok::ObjectEnd => {}
+            _ => return Err(self.report(Ctx::ObjectStart)),
         }
+        self.expect(Tok::ObjectEnd, Ctx::ObjectNext)?;
         if self.canonicalize {
             members = canonicalize_object(members);
         }
         Ok(JsonNode::Object(members))
     }
 
-    fn parse_array(&mut self) -> Result<JsonNode> {
-        self.pos += 1; // consume '['
-        let mut elems = Vec::new();
-        self.skip_ws();
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            return Ok(JsonNode::Array(elems));
+    /// PostgreSQL's `parse_object_field`: a string, `:`, a value.
+    fn parse_object_field(&mut self, members: &mut Vec<(String, JsonNode)>) -> Result<()> {
+        if self.tok != Tok::String {
+            return Err(self.report(Ctx::String));
         }
-        loop {
-            self.skip_ws();
-            let val = self.parse_value()?;
-            elems.push(val);
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    break;
-                }
-                _ => return Err(malformed("expected ',' or ']' in array")),
+        let key = std::mem::take(&mut self.strval);
+        self.lex()?;
+        self.expect(Tok::Colon, Ctx::ObjectLabel)?;
+        let val = self.parse_value()?;
+        members.push((key, val));
+        Ok(())
+    }
+
+    /// PostgreSQL's `parse_array` (the current token is `[`).
+    fn parse_array(&mut self) -> Result<JsonNode> {
+        self.lex()?; // consume '['
+        let mut elems = Vec::new();
+        if self.tok != Tok::ArrayEnd {
+            elems.push(self.parse_value()?);
+            while self.tok == Tok::Comma {
+                self.lex()?;
+                elems.push(self.parse_value()?);
             }
         }
+        self.expect(Tok::ArrayEnd, Ctx::ArrayNext)?;
         Ok(JsonNode::Array(elems))
     }
 
-    /// Parse a JSON string token (the leading `"` is at `self.pos`) — a port of PostgreSQL's
-    /// `json_lex_string` (src/common/jsonapi.c). RFC 8259: `\" \\ \/ \b \f \n \r \t` and `\uXXXX`;
-    /// unescaped control characters (< 0x20) are rejected. With `need_escapes` the content is decoded:
-    /// a high surrogate must be followed directly by a `\u` low surrogate (the pair combines), anything
-    /// else after it — and a low surrogate without one — is `22P02` with PG's Detail, and a decoded
-    /// `\u0000` is `22P05`. Without it the content is not built (an empty string is returned).
+    /// Lex a JSON string token at `self.pos` (its opening `"`), returning its content (empty
+    /// without `need_escapes`) and advancing `self.pos` past it.
     fn parse_string(&mut self) -> Result<String> {
-        self.pos += 1; // consume opening '"'
+        let (content, end) = self.lex_string(self.pos)?;
+        self.pos = end;
+        Ok(content)
+    }
+
+    /// Lex the string token whose opening `"` is at `start` — a port of PostgreSQL's
+    /// `json_lex_string` (src/common/jsonapi.c). Returns the content and the token's end. RFC
+    /// 8259: `\" \\ \/ \b \f \n \r \t` and `\uXXXX`; unescaped control characters (< 0x20) are
+    /// rejected. With `need_escapes` the content is decoded: a high surrogate must be followed
+    /// directly by a `\u` low surrogate (the pair combines), anything else after it — and a low
+    /// surrogate without one — is `22P02` with PG's Detail, and a decoded `\u0000` is `22P05`.
+    /// Without it the content is not built (an empty string is returned). Running out of input
+    /// is `Token "{text}" is invalid.` over the opening `"` to the end.
+    fn lex_string(&self, start: usize) -> Result<(String, usize)> {
+        let b = self.buf;
+        let mut s = start + 1;
         let mut out = String::new();
         // A pending high surrogate awaiting its low half (PG's `hi_surrogate`).
         let mut hi_surrogate: Option<u32> = None;
         loop {
-            let c = self
-                .peek()
-                .ok_or_else(|| malformed("unterminated string"))?;
+            let Some(&c) = b.get(s) else {
+                return Err(self.invalid_token(start, b.len()));
+            };
             match c {
                 b'"' => {
                     if hi_surrogate.is_some() {
                         return Err(escape_syntax_error("json", LOW_SURROGATE_DETAIL));
                     }
-                    self.pos += 1;
-                    return Ok(out);
+                    return Ok((out, s + 1));
                 }
                 b'\\' => {
-                    self.pos += 1;
-                    let e = self
-                        .peek()
-                        .ok_or_else(|| malformed("unterminated escape"))?;
+                    s += 1;
+                    let Some(&e) = b.get(s) else {
+                        return Err(self.invalid_token(start, b.len()));
+                    };
                     if e == b'u' {
-                        self.pos += 1;
-                        let mut ch = self.parse_hex4()?;
+                        s += 1;
+                        let mut ch: u32 = 0;
+                        for _ in 0..4 {
+                            let Some(&d) = b.get(s) else {
+                                return Err(self.invalid_token(start, b.len()));
+                            };
+                            let nib = match d {
+                                b'0'..=b'9' => (d - b'0') as u32,
+                                b'a'..=b'f' => (d - b'a' + 10) as u32,
+                                b'A'..=b'F' => (d - b'A' + 10) as u32,
+                                _ => return Err(escape_format_error()),
+                            };
+                            ch = (ch << 4) | nib;
+                            s += 1;
+                        }
                         if !self.need_escapes {
                             continue;
                         }
@@ -546,7 +742,7 @@ impl<'a> Parser<'a> {
                         out.push(
                             char::from_u32(ch).expect("a non-surrogate code point ≤ 0x10FFFF"),
                         );
-                        continue; // parse_hex4 already advanced pos past the 4 digits
+                        continue;
                     }
                     if hi_surrogate.is_some() {
                         return Err(escape_syntax_error("json", LOW_SURROGATE_DETAIL));
@@ -560,133 +756,76 @@ impl<'a> Parser<'a> {
                         b'n' => '\n',
                         b'r' => '\r',
                         b't' => '\t',
-                        _ => return Err(malformed("invalid escape sequence")),
+                        _ => {
+                            // `Escape sequence "\{c}" is invalid.` — the one character after `\`.
+                            let end = (s + utf8_len(e)).min(b.len());
+                            return Err(malformed(format!(
+                                "Escape sequence \"\\{}\" is invalid.",
+                                self.text(s, end)
+                            )));
+                        }
                     };
                     if self.need_escapes {
                         out.push(decoded);
                     }
-                    self.pos += 1;
+                    s += 1;
                 }
                 _ if hi_surrogate.is_some() => {
                     return Err(escape_syntax_error("json", LOW_SURROGATE_DETAIL));
                 }
                 0x00..=0x1F => {
-                    return Err(malformed("control character in string must be escaped"));
+                    return Err(malformed(format!(
+                        "Character with value 0x{c:02x} must be escaped."
+                    )));
                 }
                 _ => {
-                    // Copy one UTF-8 code point verbatim. Determine its byte length.
-                    let len = utf8_len(c);
-                    let end = self.pos + len;
-                    if end > self.buf.len() {
-                        return Err(malformed("truncated UTF-8 sequence in string"));
+                    // Copy one UTF-8 code point verbatim (the input is valid UTF-8 text).
+                    let end = (s + utf8_len(c)).min(b.len());
+                    if self.need_escapes {
+                        out.push_str(&String::from_utf8_lossy(&b[s..end]));
                     }
-                    match std::str::from_utf8(&self.buf[self.pos..end]) {
-                        Ok(s) if self.need_escapes => out.push_str(s),
-                        Ok(_) => {}
-                        Err(_) => return Err(malformed("invalid UTF-8 in string")),
-                    }
-                    self.pos = end;
+                    s = end;
                 }
             }
         }
     }
+}
 
-    /// Read exactly four hex digits as a u32 code-unit (the cursor is just past `\u`). A non-hex
-    /// digit is PG's `JSON_UNICODE_ESCAPE_FORMAT` (`22P02` with its Detail); running out of input
-    /// first is a truncated token.
-    fn parse_hex4(&mut self) -> Result<u32> {
-        let mut v: u32 = 0;
-        for i in 0..4 {
-            let Some(&d) = self.buf.get(self.pos + i) else {
-                return Err(malformed("truncated \\u escape"));
-            };
-            let nib = match d {
-                b'0'..=b'9' => (d - b'0') as u32,
-                b'a'..=b'f' => (d - b'a' + 10) as u32,
-                b'A'..=b'F' => (d - b'A' + 10) as u32,
-                _ => return Err(escape_format_error()),
-            };
-            v = (v << 4) | nib;
-        }
-        self.pos += 4;
-        Ok(v)
-    }
-
-    /// Parse a JSON number token (RFC 8259 grammar) into an exact `Decimal`. No leading zeros
-    /// (`01` is malformed), a `.` requires fractional digits, `e`/`E` an exponent. The value is
-    /// built via the shared decimal-from-parts path so a `jsonb` number reads identically to a
-    /// `numeric` literal (`1e2` → `100`, `1.50` keeps scale 2). An out-of-cap magnitude → 22003.
-    fn parse_number(&mut self) -> Result<JsonNode> {
-        let start = self.pos;
-        let neg = if self.peek() == Some(b'-') {
-            self.pos += 1;
-            true
-        } else {
-            false
+/// A well-formed JSON number token as an exact `Decimal`. The value is built via the shared
+/// decimal-from-parts path so a `jsonb` number reads identically to a `numeric` literal (`1e2` →
+/// `100`, `1.50` keeps scale 2). An out-of-cap magnitude → 22003.
+fn number_node(tok: &[u8]) -> Result<JsonNode> {
+    let text = std::str::from_utf8(tok).expect("a number token is ASCII");
+    let (neg, rest) = match text.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, text),
+    };
+    let (mantissa, exp_text) = match rest.find(['e', 'E']) {
+        Some(i) => (&rest[..i], Some(&rest[i + 1..])),
+        None => (rest, None),
+    };
+    let (int_part, frac) = match mantissa.find('.') {
+        Some(i) => (&mantissa[..i], &mantissa[i + 1..]),
+        None => (mantissa, ""),
+    };
+    let exp = exp_text.map(|e| {
+        let (esign, digits) = match e.as_bytes().first() {
+            Some(b'-') => (-1i64, &e[1..]),
+            Some(b'+') => (1i64, &e[1..]),
+            _ => (1i64, e),
         };
-        // Integer part: `0` alone, or a nonzero digit followed by more digits.
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-            }
-            Some(c) if c.is_ascii_digit() => {
-                while matches!(self.peek(), Some(d) if d.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(malformed("invalid number")),
+        let mut mag: i64 = 0;
+        for d in digits.bytes() {
+            // Clamp to the decimal exponent limit while scanning (decimal.rs EXP_LIMIT); an
+            // exponent this large already drives the value past the caps → 22003.
+            mag =
+                (mag.saturating_mul(10).saturating_add((d - b'0') as i64)).min(decimal::EXP_LIMIT);
         }
-        let int_end = self.pos;
-        let int_part = std::str::from_utf8(&self.buf[(start + neg as usize)..int_end]).unwrap();
-
-        // Fractional part.
-        let mut frac = "";
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            let fs = self.pos;
-            while matches!(self.peek(), Some(d) if d.is_ascii_digit()) {
-                self.pos += 1;
-            }
-            if self.pos == fs {
-                return Err(malformed("expected digits after decimal point"));
-            }
-            frac = std::str::from_utf8(&self.buf[fs..self.pos]).unwrap();
-        }
-
-        // Exponent.
-        let mut exp: Option<i64> = None;
-        if matches!(self.peek(), Some(b'e') | Some(b'E')) {
-            self.pos += 1;
-            let esign = match self.peek() {
-                Some(b'-') => {
-                    self.pos += 1;
-                    -1i64
-                }
-                Some(b'+') => {
-                    self.pos += 1;
-                    1
-                }
-                _ => 1,
-            };
-            let es = self.pos;
-            let mut mag: i64 = 0;
-            while matches!(self.peek(), Some(d) if d.is_ascii_digit()) {
-                let d = (self.buf[self.pos] - b'0') as i64;
-                // Clamp to the decimal exponent limit while scanning (decimal.rs EXP_LIMIT);
-                // an exponent this large already drives the value past the caps → 22003.
-                mag = (mag.saturating_mul(10).saturating_add(d)).min(decimal::EXP_LIMIT);
-                self.pos += 1;
-            }
-            if self.pos == es {
-                return Err(malformed("expected digits in exponent"));
-            }
-            exp = Some(esign * mag);
-        }
-
-        let (digits, scale) = decimal::decimal_from_parts(int_part, frac, exp);
-        let d = Decimal::from_digits_scale(neg, &digits, scale).check_cap()?;
-        Ok(JsonNode::Number(d))
-    }
+        esign * mag
+    });
+    let (digits, scale) = decimal::decimal_from_parts(int_part, frac, exp);
+    let d = Decimal::from_digits_scale(neg, &digits, scale).check_cap()?;
+    Ok(JsonNode::Number(d))
 }
 
 /// UTF-8 lead-byte length (1..4). A continuation/invalid lead byte returns 1 so the copy path's

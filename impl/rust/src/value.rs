@@ -445,35 +445,6 @@ pub fn check_array_bounds(dims: &[usize], lbounds: &[i32]) -> EngineResult<()> {
     Ok(())
 }
 
-/// Map a [`parse_array_literal`] failure to its error: a malformed literal is `22P02`, an inverted
-/// bound `2202E`, and the three PG dimension-limit failures `54000` with PG's messages
-/// (spec/design/array.md §7).
-pub fn array_in_error(e: ArrayInError) -> crate::error::EngineError {
-    use crate::error::{EngineError, SqlState};
-    match e {
-        ArrayInError::Malformed => EngineError::new(
-            SqlState::InvalidTextRepresentation,
-            "malformed array literal".to_string(),
-        ),
-        ArrayInError::BoundFlip => EngineError::new(
-            SqlState::ArraySubscriptError,
-            "upper bound cannot be less than lower bound".to_string(),
-        ),
-        ArrayInError::BoundOutOfInt => EngineError::new(
-            SqlState::ProgramLimitExceeded,
-            "array bound is out of integer range".to_string(),
-        ),
-        ArrayInError::UpperBoundMax => EngineError::new(
-            SqlState::ProgramLimitExceeded,
-            format!("array upper bound is too large: {}", i32::MAX),
-        ),
-        ArrayInError::SizeOverflow => EngineError::new(
-            SqlState::ProgramLimitExceeded,
-            format!("array size exceeds the maximum allowed ({ARRAY_MAX_SIZE})"),
-        ),
-    }
-}
-
 /// A range value (spec/design/ranges.md §4). Either the distinguished **empty** range (`empty =
 /// true`, both bounds `None`) or a non-empty range with optional `lower`/`upper` bound values — a
 /// `None` bound is **unbounded/infinite** on that side (and its inclusivity flag is then always
@@ -1455,319 +1426,407 @@ fn render_array_elem(
 }
 
 /// The structured result of [`parse_array_literal`]: the shape (`dims`, `lbounds`) and the
-/// flattened row-major element tokens (`None` = a NULL element). The caller coerces each token to
-/// the element type and assembles the [`ArrayVal`].
-pub struct ParsedArray {
+/// row-major elements, each already converted by the caller's element conversion. No elements is
+/// the empty array (`dims` and `lbounds` empty).
+pub struct ParsedArray<T> {
     pub dims: Vec<usize>,
     pub lbounds: Vec<i32>,
-    pub tokens: Vec<Option<String>>,
-}
-
-/// Why an array literal failed to parse — mapped by the caller to a SQLSTATE.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum ArrayInError {
-    /// A malformed literal, or declared `[l:u]` dimensions that do not match the brace contents
-    /// → `22P02`.
-    Malformed,
-    /// A declared `[l:u]` bound with `u < l` → `2202E`.
-    BoundFlip,
-    /// A declared bound outside the i32 domain → `54000` "array bound is out of integer range".
-    BoundOutOfInt,
-    /// A declared upper bound of exactly `i32::MAX` → `54000` "array upper bound is too large".
-    UpperBoundMax,
-    /// A declared dimension's length `u - l + 1` overflows an i32 → `54000` "array size exceeds
-    /// the maximum allowed (134217727)".
-    SizeOverflow,
+    pub elements: Vec<T>,
 }
 
 /// The PostgreSQL maximum array dimensionality (`MAXDIM`).
 const ARRAY_MAXDIM: usize = 6;
 
-/// PostgreSQL `array_in` (spec/design/array.md §7) — the inverse of `array_out`. Parses an array
-/// literal: an optional dimension prefix `[l1:u1][l2:u2]…=`, then a (possibly nested) brace
-/// structure `{…}`. Returns the shape (`dims`/`lbounds`) and the flattened row-major raw element
-/// tokens **without** type coercion (the caller coerces each to the element type). An element is
-/// quoted (`"…"`, `\"`→`"`, `\\`→`\`) or unquoted (to the next top-level `,`/`}`, whitespace
-/// trimmed, `\x`→`x`); an **unquoted** `NULL` (any case) is a NULL element (`None`), a quoted
-/// `"NULL"` the 4-char string. `{}` is the empty array (`ndim 0`). A multidim literal must be
-/// rectangular and, if a prefix is given, the contents must match the declared dimensions (else
-/// `Malformed`); a prefix with `u < l` is `BoundFlip`.
-pub fn parse_array_literal(input: &str) -> Result<ParsedArray, ArrayInError> {
-    let chars: Vec<char> = input
-        .trim_matches(|c: char| c.is_ascii_whitespace())
-        .chars()
-        .collect();
-    let mut p = ArrParser {
-        chars: &chars,
-        i: 0,
-    };
+/// A malformed array literal: `22P02` `malformed array literal: "{input}"` with PostgreSQL's
+/// `array_in` Detail (spec/design/error-fields.md §9.9.2), or none (`detail` = `None`, jed's
+/// seventh-dimension divergence, §9.7).
+fn array_malformed(input: &str, detail: Option<&str>) -> crate::error::EngineError {
+    crate::error::EngineError::new(
+        crate::error::SqlState::InvalidTextRepresentation,
+        format!("malformed array literal: \"{input}\""),
+    )
+    .with_detail(detail.map(str::to_string))
+}
 
-    // Optional dimension prefix `[l:u][l:u]…=`.
-    let mut prefix_lbounds: Vec<i32> = Vec::new();
-    let mut prefix_dims: Vec<usize> = Vec::new();
-    if p.peek() == Some('[') {
-        while p.peek() == Some('[') {
-            p.bump(); // [
-            let lb = p.parse_int()?;
-            if p.peek() != Some(':') {
-                return Err(ArrayInError::Malformed);
-            }
-            p.bump(); // :
-            let ub = p.parse_int()?;
-            if p.peek() != Some(']') {
-                return Err(ArrayInError::Malformed);
-            }
-            p.bump(); // ]
-            // PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly
-            // i32::MAX (disallowed so `lb + len` stays computable — `check_array_bounds`), then a
-            // dimension length that overflows an i32.
-            if ub < lb {
-                return Err(ArrayInError::BoundFlip);
-            }
-            if ub == i32::MAX as i64 {
-                return Err(ArrayInError::UpperBoundMax);
-            }
-            if ub - lb + 1 > i32::MAX as i64 {
-                return Err(ArrayInError::SizeOverflow);
-            }
-            prefix_lbounds.push(lb as i32);
-            prefix_dims.push((ub - lb + 1) as usize);
+/// PostgreSQL's `scanner_isspace` set (spec/design/error-fields.md §9.9).
+fn is_array_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// One `ReadArrayToken` token.
+enum ArrayToken {
+    LevelStart,
+    LevelEnd,
+    Delim,
+    /// An element: `None` is the unquoted, unescaped `NULL`.
+    Elem(Option<String>),
+}
+
+/// PostgreSQL 18 `array_in` (spec/design/array.md §7, step for step per
+/// spec/design/error-fields.md §9.9.2) — the inverse of `array_out`. Parses an optional dimension
+/// prefix (`[l:u]` or `[u]` items, then `=`), then the brace structure `{…}` as a token loop. Each
+/// element is handed to `convert` **as it is read** (`None` is a NULL element), so an element's own
+/// error precedes any later structural error. Returns the shape and the converted elements; a
+/// malformed literal is `22P02` with the Detail naming where the scan stopped, an inverted declared
+/// bound `2202E`, and the dimension limits `54000`.
+pub fn parse_array_literal<T>(
+    input: &str,
+    convert: &mut dyn FnMut(Option<String>) -> EngineResult<T>,
+) -> EngineResult<ParsedArray<T>> {
+    use crate::error::{EngineError, SqlState};
+    let b = input.as_bytes();
+    let mut p = 0usize;
+
+    // ReadArrayDimensions.
+    let mut ndim = 0usize;
+    let mut dim: [i64; ARRAY_MAXDIM] = [-1; ARRAY_MAXDIM];
+    let mut lbound: [i32; ARRAY_MAXDIM] = [1; ARRAY_MAXDIM];
+    loop {
+        while p < b.len() && is_array_space(b[p]) {
+            p += 1;
         }
-        if p.peek() != Some('=') {
-            return Err(ArrayInError::Malformed);
+        if b.get(p) != Some(&b'[') {
+            break;
         }
-        p.bump(); // =
-        p.skip_ws();
+        p += 1;
+        if ndim >= ARRAY_MAXDIM {
+            // jed's 22P02 with no Detail where PostgreSQL raises 54000 (error-fields.md §9.7).
+            return Err(array_malformed(input, None));
+        }
+        let Some(first) = read_dimension_int(b, &mut p)? else {
+            return Err(array_malformed(
+                input,
+                Some("\"[\" must introduce explicitly-specified array dimensions."),
+            ));
+        };
+        let (lb, ub) = if b.get(p) == Some(&b':') {
+            p += 1;
+            match read_dimension_int(b, &mut p)? {
+                Some(u) => (first, u),
+                None => {
+                    return Err(array_malformed(
+                        input,
+                        Some("Missing array dimension value."),
+                    ));
+                }
+            }
+        } else {
+            (1, first)
+        };
+        if b.get(p) != Some(&b']') {
+            return Err(array_malformed(
+                input,
+                Some("Missing \"]\" after array dimensions."),
+            ));
+        }
+        p += 1;
+        // PG ReadArrayDimensions, in its order: an inverted bound, an upper bound of exactly
+        // i32::MAX (disallowed so `lb + len` stays computable — `check_array_bounds`), then a
+        // dimension length that overflows an i32.
+        if ub < lb {
+            return Err(EngineError::new(
+                SqlState::ArraySubscriptError,
+                "upper bound cannot be less than lower bound".to_string(),
+            ));
+        }
+        if ub == i32::MAX {
+            return Err(EngineError::new(
+                SqlState::ProgramLimitExceeded,
+                format!("array upper bound is too large: {}", i32::MAX),
+            ));
+        }
+        let len = ub as i64 - lb as i64 + 1;
+        if len > i32::MAX as i64 {
+            return Err(EngineError::new(
+                SqlState::ProgramLimitExceeded,
+                format!("array size exceeds the maximum allowed ({ARRAY_MAX_SIZE})"),
+            ));
+        }
+        dim[ndim] = len;
+        lbound[ndim] = lb;
+        ndim += 1;
+    }
+    let dimensions_specified = ndim != 0;
+
+    // The opening brace.
+    if !dimensions_specified {
+        if b.get(p) != Some(&b'{') {
+            return Err(array_malformed(
+                input,
+                Some("Array value must start with \"{\" or dimension information."),
+            ));
+        }
+    } else {
+        if b.get(p) != Some(&b'=') {
+            return Err(array_malformed(
+                input,
+                Some("Missing \"=\" after array dimensions."),
+            ));
+        }
+        p += 1;
+        while p < b.len() && is_array_space(b[p]) {
+            p += 1;
+        }
+        if b.get(p) != Some(&b'{') {
+            return Err(array_malformed(
+                input,
+                Some("Array contents must start with \"{\"."),
+            ));
+        }
     }
 
-    // The brace structure.
-    let node = p.parse_node(0)?;
-    p.skip_ws();
-    if p.i != p.chars.len() {
-        return Err(ArrayInError::Malformed); // trailing junk
-    }
-    let Node::Arr(top) = &node else {
-        return Err(ArrayInError::Malformed); // a literal must start with a brace
-    };
-
-    // The empty array `{}` (only the bare top-level empty brace; `ndim 0`).
-    if top.is_empty() {
-        if !prefix_dims.is_empty() {
-            return Err(ArrayInError::Malformed); // a prefix on an empty array is contradictory
+    // ReadArrayStr: the token loop.
+    let dimension_error = |input: &str| {
+        if dimensions_specified {
+            array_malformed(
+                input,
+                Some("Specified array dimensions do not match array contents."),
+            )
+        } else {
+            array_malformed(
+                input,
+                Some("Multidimensional arrays must have sub-arrays with matching dimensions."),
+            )
         }
+    };
+    let mut elements: Vec<T> = Vec::new();
+    let mut nest_level = 0usize;
+    let mut nelems: [i64; ARRAY_MAXDIM] = [0; ARRAY_MAXDIM];
+    let mut ndim_frozen = dimensions_specified;
+    let mut expect_delim = false;
+    loop {
+        match read_array_token(input, &mut p)? {
+            ArrayToken::LevelStart => {
+                if expect_delim {
+                    return Err(array_malformed(input, Some("Unexpected \"{\" character.")));
+                }
+                if nest_level >= ARRAY_MAXDIM {
+                    // jed's 22P02 with no Detail where PostgreSQL raises 54000 (§9.7).
+                    return Err(array_malformed(input, None));
+                }
+                nelems[nest_level] = 0;
+                nest_level += 1;
+                if nest_level > ndim {
+                    if ndim_frozen {
+                        return Err(dimension_error(input));
+                    }
+                    ndim = nest_level;
+                }
+            }
+            ArrayToken::LevelEnd => {
+                if nelems[nest_level - 1] > 0 && !expect_delim {
+                    return Err(array_malformed(input, Some("Unexpected \"}\" character.")));
+                }
+                nest_level -= 1;
+                if nest_level > 0 {
+                    nelems[nest_level - 1] += 1;
+                }
+                if dim[nest_level] < 0 {
+                    dim[nest_level] = nelems[nest_level];
+                } else if nelems[nest_level] != dim[nest_level] {
+                    return Err(dimension_error(input));
+                }
+                expect_delim = true;
+            }
+            ArrayToken::Delim => {
+                if !expect_delim {
+                    return Err(array_malformed(input, Some("Unexpected \",\" character.")));
+                }
+                expect_delim = false;
+            }
+            ArrayToken::Elem(tok) => {
+                if expect_delim {
+                    return Err(array_malformed(input, Some("Unexpected array element.")));
+                }
+                elements.push(convert(tok)?);
+                ndim_frozen = true;
+                if nest_level != ndim {
+                    return Err(dimension_error(input));
+                }
+                nelems[nest_level - 1] += 1;
+                expect_delim = true;
+            }
+        }
+        if nest_level == 0 {
+            break;
+        }
+    }
+
+    // Only whitespace may follow the closing brace.
+    while p < b.len() {
+        if !is_array_space(b[p]) {
+            return Err(array_malformed(
+                input,
+                Some("Junk after closing right brace."),
+            ));
+        }
+        p += 1;
+    }
+    if elements.is_empty() {
         return Ok(ParsedArray {
             dims: Vec::new(),
             lbounds: Vec::new(),
-            tokens: Vec::new(),
+            elements,
         });
     }
-
-    let dims = node_dims(&node)?;
-    if dims.len() > ARRAY_MAXDIM {
-        return Err(ArrayInError::Malformed);
-    }
-    let mut tokens = Vec::new();
-    flatten_nodes(&node, &mut tokens);
-
-    let lbounds = if prefix_dims.is_empty() {
-        vec![1; dims.len()]
-    } else {
-        // A declared prefix must match the parsed contents exactly (PG 22P02 otherwise).
-        if prefix_dims != dims {
-            return Err(ArrayInError::Malformed);
-        }
-        prefix_lbounds
-    };
+    let dims: Vec<usize> = dim[..ndim].iter().map(|&d| d as usize).collect();
+    let lbounds: Vec<i32> = lbound[..ndim].to_vec();
     Ok(ParsedArray {
         dims,
         lbounds,
-        tokens,
+        elements,
     })
 }
 
-/// A parsed brace node: a scalar token (`None` = the NULL token) or a braced level.
-enum Node {
-    Leaf(Option<String>),
-    Arr(Vec<Node>),
+/// PostgreSQL's `ReadDimensionInt`: an optional `+`/`-` then decimal digits at `*p`. `None` (with
+/// `*p` unchanged) when there is no integer — the next byte is not a digit or sign, or no digit
+/// follows the sign. An integer outside the i32 domain is `54000`.
+fn read_dimension_int(b: &[u8], p: &mut usize) -> EngineResult<Option<i32>> {
+    let mut i = *p;
+    let mut negative = false;
+    match b.get(i) {
+        Some(b'+') => i += 1,
+        Some(b'-') => {
+            negative = true;
+            i += 1;
+        }
+        Some(c) if c.is_ascii_digit() => {}
+        _ => return Ok(None),
+    }
+    let digits_start = i;
+    let mut magnitude: i64 = 0;
+    while let Some(c) = b.get(i).copied().filter(u8::is_ascii_digit) {
+        // Saturate well past the i32 domain; the range check below rejects it.
+        magnitude = (magnitude * 10 + (c - b'0') as i64).min(1 << 40);
+        i += 1;
+    }
+    if i == digits_start {
+        return Ok(None);
+    }
+    let value = if negative { -magnitude } else { magnitude };
+    if value > i32::MAX as i64 || value < i32::MIN as i64 {
+        return Err(crate::error::EngineError::new(
+            crate::error::SqlState::ProgramLimitExceeded,
+            "array bound is out of integer range".to_string(),
+        ));
+    }
+    *p = i;
+    Ok(Some(value as i32))
 }
 
-/// A char-slice cursor for [`parse_array_literal`].
-struct ArrParser<'a> {
-    chars: &'a [char],
-    i: usize,
-}
-
-impl ArrParser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.i).copied()
-    }
-    fn bump(&mut self) {
-        self.i += 1;
-    }
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(c) if c.is_ascii_whitespace()) {
-            self.bump();
-        }
-    }
-
-    /// Parse a signed decimal integer (a dimension bound).
-    fn parse_int(&mut self) -> Result<i64, ArrayInError> {
-        let mut s = String::new();
-        if self.peek() == Some('-') {
-            s.push('-');
-            self.bump();
-        }
-        let mut digits = 0usize;
-        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-            s.push(self.peek().unwrap());
-            self.bump();
-            digits += 1;
-        }
-        if digits == 0 {
-            return Err(ArrayInError::Malformed);
-        }
-        // A dimension bound must lie in the i32 domain (PG ReadDimensionInt): a digit string too
-        // long for an i64 is the same out-of-range bound, not a malformed literal.
-        match s.parse::<i64>() {
-            Ok(n) if (i32::MIN as i64..=i32::MAX as i64).contains(&n) => Ok(n),
-            _ => Err(ArrayInError::BoundOutOfInt),
-        }
-    }
-
-    /// Parse one element: a nested `{…}` (→ `Node::Arr`) or a scalar token (→ `Node::Leaf`).
-    /// `depth` is the number of enclosing braces: a brace past `ARRAY_MAXDIM` is rejected as it is
-    /// read — the same `Malformed` the post-parse dimension check gives — so the recursion never
-    /// exceeds `ARRAY_MAXDIM + 1` levels on a deeply nested literal (spec/design/json.md §6.4).
-    fn parse_node(&mut self, depth: usize) -> Result<Node, ArrayInError> {
-        self.skip_ws();
-        if self.peek() == Some('{') {
-            if depth >= ARRAY_MAXDIM {
-                return Err(ArrayInError::Malformed);
+/// PostgreSQL's `ReadArrayToken`: one token from `*p` (spec/design/error-fields.md §9.9.2).
+fn read_array_token(input: &str, p: &mut usize) -> EngineResult<ArrayToken> {
+    let b = input.as_bytes();
+    let end_of_input = || array_malformed(input, Some("Unexpected end of input."));
+    let mut i = *p;
+    loop {
+        match b.get(i) {
+            None => return Err(end_of_input()),
+            Some(b'{') => {
+                *p = i + 1;
+                return Ok(ArrayToken::LevelStart);
             }
-            self.bump(); // {
-            self.skip_ws();
-            let mut children = Vec::new();
-            if self.peek() == Some('}') {
-                self.bump(); // empty braces
-                return Ok(Node::Arr(children));
+            Some(b'}') => {
+                *p = i + 1;
+                return Ok(ArrayToken::LevelEnd);
             }
-            loop {
-                children.push(self.parse_node(depth + 1)?);
-                self.skip_ws();
-                match self.peek() {
-                    Some(',') => {
-                        self.bump();
-                        continue;
-                    }
-                    Some('}') => {
-                        self.bump();
-                        break;
-                    }
-                    _ => return Err(ArrayInError::Malformed),
+            Some(b',') => {
+                *p = i + 1;
+                return Ok(ArrayToken::Delim);
+            }
+            Some(&c) if is_array_space(c) => i += 1,
+            Some(_) => break,
+        }
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    if b[i] == b'"' {
+        // A quoted element.
+        i += 1;
+        loop {
+            match b.get(i) {
+                None => return Err(end_of_input()),
+                Some(b'\\') => {
+                    i += 1;
+                    let Some(&c) = b.get(i) else {
+                        return Err(end_of_input());
+                    };
+                    buf.push(c);
+                    i += 1;
                 }
-            }
-            Ok(Node::Arr(children))
-        } else {
-            Ok(Node::Leaf(self.parse_scalar()?))
-        }
-    }
-
-    /// Parse one scalar token (quoted or unquoted) — `None` is the unquoted `NULL` token.
-    fn parse_scalar(&mut self) -> Result<Option<String>, ArrayInError> {
-        let mut buf = String::new();
-        if self.peek() == Some('"') {
-            self.bump(); // opening quote
-            loop {
-                match self.peek() {
-                    None => return Err(ArrayInError::Malformed), // unterminated
-                    Some('"') => {
-                        self.bump();
-                        break;
-                    }
-                    Some('\\') => {
-                        self.bump();
-                        match self.peek() {
-                            Some(c) => {
-                                buf.push(c);
-                                self.bump();
+                Some(b'"') => {
+                    i += 1;
+                    loop {
+                        match b.get(i) {
+                            None => return Err(end_of_input()),
+                            Some(b',') | Some(b'}') | Some(b'{') => {
+                                *p = i;
+                                return Ok(ArrayToken::Elem(Some(bytes_to_string(buf))));
                             }
-                            None => return Err(ArrayInError::Malformed),
+                            Some(&c) if is_array_space(c) => i += 1,
+                            Some(_) => {
+                                return Err(array_malformed(
+                                    input,
+                                    Some("Incorrectly quoted array element."),
+                                ));
+                            }
                         }
                     }
-                    Some(c) => {
-                        buf.push(c);
-                        self.bump();
-                    }
+                }
+                Some(&c) => {
+                    buf.push(c);
+                    i += 1;
                 }
             }
-            Ok(Some(buf))
-        } else {
-            // Unquoted: read until a top-level `,`/`}`/`{`, processing `\x`→`x`.
-            loop {
-                match self.peek() {
-                    None => return Err(ArrayInError::Malformed),
-                    Some(',') | Some('}') | Some('{') => break,
-                    Some('\\') => {
-                        self.bump();
-                        match self.peek() {
-                            Some(c) => {
-                                buf.push(c);
-                                self.bump();
-                            }
-                            None => return Err(ArrayInError::Malformed),
-                        }
-                    }
-                    Some(c) => {
-                        buf.push(c);
-                        self.bump();
-                    }
-                }
+        }
+    }
+    // An unquoted element: trailing whitespace is dropped unless escaped (`dstlen`).
+    let mut dstlen = 0usize;
+    let mut has_escapes = false;
+    loop {
+        match b.get(i) {
+            None => return Err(end_of_input()),
+            Some(b'{') => return Err(array_malformed(input, Some("Unexpected \"{\" character."))),
+            Some(b'"') => {
+                return Err(array_malformed(
+                    input,
+                    Some("Incorrectly quoted array element."),
+                ));
             }
-            let trimmed = buf.trim_matches(|c: char| c.is_ascii_whitespace());
-            if trimmed.is_empty() {
-                Err(ArrayInError::Malformed) // a bare empty unquoted element is malformed (PG)
-            } else if trimmed.eq_ignore_ascii_case("NULL") {
-                Ok(None)
-            } else {
-                Ok(Some(trimmed.to_string()))
+            Some(b'\\') => {
+                i += 1;
+                let Some(&c) = b.get(i) else {
+                    return Err(end_of_input());
+                };
+                buf.push(c);
+                i += 1;
+                dstlen = buf.len();
+                has_escapes = true;
+            }
+            Some(b',') | Some(b'}') => {
+                buf.truncate(dstlen);
+                *p = i;
+                if !has_escapes && buf.eq_ignore_ascii_case(b"NULL") {
+                    return Ok(ArrayToken::Elem(None));
+                }
+                return Ok(ArrayToken::Elem(Some(bytes_to_string(buf))));
+            }
+            Some(&c) => {
+                buf.push(c);
+                if !is_array_space(c) {
+                    dstlen = buf.len();
+                }
+                i += 1;
             }
         }
     }
 }
 
-/// The dimensions of a parsed brace `node` (recursing). All sub-arrays at a level must share the
-/// same shape and kind — a mismatch (including a leaf-vs-array mix) is a malformed multidim literal.
-fn node_dims(node: &Node) -> Result<Vec<usize>, ArrayInError> {
-    match node {
-        Node::Leaf(_) => Ok(Vec::new()),
-        Node::Arr(children) => {
-            if children.is_empty() {
-                // A nested empty brace is not a valid sub-array (the bare top-level `{}` is handled
-                // by the caller).
-                return Err(ArrayInError::Malformed);
-            }
-            let child0 = node_dims(&children[0])?;
-            for c in &children[1..] {
-                if node_dims(c)? != child0 {
-                    return Err(ArrayInError::Malformed);
-                }
-            }
-            let mut d = vec![children.len()];
-            d.extend(child0);
-            Ok(d)
-        }
-    }
-}
-
-/// Collect the leaf tokens of a parsed brace `node` in row-major order (a left-to-right DFS).
-fn flatten_nodes(node: &Node, out: &mut Vec<Option<String>>) {
-    match node {
-        Node::Leaf(t) => out.push(t.clone()),
-        Node::Arr(children) => {
-            for c in children {
-                flatten_nodes(c, out);
-            }
-        }
+/// An element's bytes as text. The scan removes only ASCII bytes from valid UTF-8 input, so the
+/// result stays valid UTF-8.
+fn bytes_to_string(buf: Vec<u8>) -> String {
+    match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
     }
 }
 

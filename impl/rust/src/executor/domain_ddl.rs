@@ -748,6 +748,7 @@ impl Engine {
                 names.push(n.clone());
             }
         }
+        let roots: Vec<DepObject> = names.iter().cloned().map(DepObject::Type).collect();
         for n in &names {
             if let Some(dep) = self.domain_dependent(n, &names) {
                 if dd.cascade {
@@ -761,7 +762,8 @@ impl Engine {
                 return Err(EngineError::new(
                     SqlState::DependentObjectsStillExist,
                     format!("cannot drop type {n} because other objects depend on it: {dep}"),
-                ));
+                )
+                .with_detail(self.dependents_detail(&roots)));
             }
         }
         // A stored expression that names a domain in a cast or typed literal depends on it
@@ -779,14 +781,16 @@ impl Engine {
                 return Err(EngineError::new(
                     SqlState::DependentObjectsStillExist,
                     format!("cannot drop type {n} because other objects depend on it: {dep}"),
-                ));
+                )
+                .with_detail(self.dependents_detail(&roots)));
             }
         }
         let deps: Vec<(ViewDepKind, String)> = names
             .iter()
             .map(|n| (ViewDepKind::Type, n.clone()))
             .collect();
-        let views = self.drop_dependent_views(&deps, dd.cascade, |d| format!("type {}", d.name))?;
+        let views =
+            self.drop_dependent_views(&deps, dd.cascade, &roots, |d| format!("type {}", d.name))?;
         for v in &views {
             self.remove_view_scoped(v);
         }

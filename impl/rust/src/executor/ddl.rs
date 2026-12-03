@@ -2712,7 +2712,29 @@ impl Engine {
                                 format!("column does not exist: {name}"),
                             ));
                         };
+                        // The 2BP01 Detail lists the column's dependents as the catalog held them
+                        // before the statement (error-fields.md §9.11).
+                        let col_roots = [DepObject::Column {
+                            table: original.name.clone(),
+                            column: match column_sources[ci] {
+                                ColumnSource::Original(o) => original.columns[o].name.clone(),
+                                ColumnSource::Added => name.clone(),
+                            },
+                        }];
                         if table.pk.contains(&ci) {
+                            // Dependents refuse the drop under RESTRICT before the unsupported
+                            // primary-key column drop is reached.
+                            if !cascade && let Some(detail) = self.dependents_detail(&col_roots) {
+                                return Err(EngineError::new(
+                                    SqlState::DependentObjectsStillExist,
+                                    format!(
+                                        "cannot drop column {name} of table {} because other objects depend on it",
+                                        table.name
+                                    ),
+                                )
+                                .with_detail(Some(detail))
+                                .hinted(error_hint::DROP_CASCADE));
+                            }
                             return Err(EngineError::new(
                                 SqlState::FeatureNotSupported,
                                 "dropping a primary-key column is not supported yet".to_string(),
@@ -2735,7 +2757,7 @@ impl Engine {
                             })
                             .map(|(_, c)| c.name.clone())
                             .collect();
-                        if let Some(first) = gen_deps.first() {
+                        if !gen_deps.is_empty() {
                             if !cascade {
                                 return Err(EngineError::new(
                                     SqlState::DependentObjectsStillExist,
@@ -2744,10 +2766,7 @@ impl Engine {
                                         table.name
                                     ),
                                 )
-                                .with_detail(Some(format!(
-                                    "column {first} of table {} depends on column {name} of table {}",
-                                    table.name, table.name
-                                )))
+                                .with_detail(self.dependents_detail(&col_roots))
                                 .hinted(error_hint::DROP_CASCADE));
                             }
                             actions.push_front(AlterTableEdit::DropColumn {
@@ -2781,6 +2800,7 @@ impl Engine {
                                         original.name
                                     ),
                                 )
+                                .with_detail(self.dependents_detail(&col_roots))
                                 .hinted(error_hint::DROP_CASCADE));
                             }
                             if !users.is_empty() {
@@ -2843,6 +2863,7 @@ impl Engine {
                                     "cannot drop column {name} because other objects depend on it"
                                 ),
                             )
+                            .with_detail(self.dependents_detail(&col_roots))
                             .hinted(error_hint::DROP_CASCADE));
                         }
                         if cascade && let ColumnSource::Original(old_ci) = column_sources[ci] {
@@ -2978,6 +2999,7 @@ impl Engine {
                                 &owned,
                                 cascade,
                                 &format!("column {name} of table {}", original.name),
+                                &col_roots,
                             )?;
                             if !closure.is_empty() {
                                 if let Some(vp) = &mut view_plan {
@@ -3078,6 +3100,11 @@ impl Engine {
                                 "cannot drop primary key because other objects depend on it"
                                     .to_string(),
                             )
+                            .with_detail(self.dependents_detail(&[DepObject::Index {
+                                name: format!("{}_pkey", original.name),
+                                table: original.name.clone(),
+                                columns: original.pk.clone(),
+                            }]))
                             .hinted(error_hint::DROP_CASCADE));
                         }
                         if cascade {
@@ -3557,6 +3584,11 @@ impl Engine {
                                         "cannot drop constraint {name} because other objects depend on it"
                                     ),
                                 )
+                                .with_detail(self.dependents_detail(&[DepObject::Index {
+                                    name: name.clone(),
+                                    table: original.name.clone(),
+                                    columns: original_cols.clone().unwrap_or_default(),
+                                }]))
                                 .hinted(error_hint::DROP_CASCADE));
                             }
                             if cascade {
@@ -3917,6 +3949,7 @@ impl Engine {
                                         std::slice::from_ref(&key),
                                         false,
                                         &format!("sequence {key}"),
+                                        &[DepObject::Sequence(key.clone())],
                                     )?;
                                     dropped_owned_sequences.insert(key.clone());
                                     self.remove_sequence_routed(&key);
@@ -4050,6 +4083,7 @@ impl Engine {
                                 pos: SrcPos::NONE,
                                 cast_pos: SrcPos::NONE,
                                 type_pos: SrcPos::NONE,
+                                noop: Default::default(),
                             };
                             let (value, ty) = resolve(
                                 &Scope::single(self, &table),
@@ -4104,6 +4138,7 @@ impl Engine {
                                     pos: SrcPos::NONE,
                                     cast_pos: SrcPos::NONE,
                                     type_pos: SrcPos::NONE,
+                                    noop: Default::default(),
                                 };
                                 let (node, _) = resolve(
                                     &Scope::single(self, &default_table),
@@ -4154,6 +4189,7 @@ impl Engine {
                                     pos: SrcPos::NONE,
                                     cast_pos: SrcPos::NONE,
                                     type_pos: SrcPos::NONE,
+                                    noop: Default::default(),
                                 };
                                 resolve(
                                     &Scope::empty(self),
@@ -6022,6 +6058,15 @@ impl Engine {
             .collect();
         let all_targets: Vec<String> = targets.iter().map(|(key, _)| key.clone()).collect();
         let cascade_views = self.drop_table_views(&all_targets, dt.cascade)?;
+        let table_roots: Vec<DepObject> = all_targets
+            .iter()
+            .map(|key| {
+                DepObject::Table(
+                    self.table(key)
+                        .map_or_else(|| key.clone(), |t| t.name.clone()),
+                )
+            })
+            .collect();
         let temp_seen: BTreeSet<String> = targets
             .iter()
             .filter(|(_, scope)| matches!(scope, Scope::Temp))
@@ -6048,6 +6093,7 @@ impl Engine {
                         d.dropped_name, d.fk_name, d.ref_table_name
                     ),
                 )
+                .with_detail(self.dependents_detail(&table_roots))
                 .hinted(error_hint::DROP_CASCADE));
             }
             (Vec::new(), Vec::new())
@@ -6901,7 +6947,12 @@ impl Engine {
                             "cannot drop index {} because other objects depend on it: constraint {} on table {}",
                             def.name, fk.name, child.name
                         ),
-                    ));
+                    )
+                    .with_detail(self.dependents_detail(&[DepObject::Index {
+                        name: def.name.to_string(),
+                        table: t.name.clone(),
+                        columns: cols.clone(),
+                    }])));
                 }
             }
         }
@@ -7182,7 +7233,8 @@ impl Engine {
                     "cannot drop type {} because other objects depend on it: {}",
                     dt.name, dep
                 ),
-            ));
+            )
+            .with_detail(self.dependents_detail(&[DepObject::Type(dt.name.clone())])));
         }
         // A stored expression that names the type in a cast or typed literal depends on it
         // (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
@@ -7201,14 +7253,17 @@ impl Engine {
                     "cannot drop type {} because other objects depend on it: {dep}",
                     dt.name
                 ),
-            ));
+            )
+            .with_detail(self.dependents_detail(&[DepObject::Type(dt.name.clone())])));
         }
         // A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it,
         // with every view that depends on it (views.md §6.1).
-        let views =
-            self.drop_dependent_views(&[(ViewDepKind::Type, dt.name.clone())], dt.cascade, |d| {
-                format!("type {}", d.name)
-            })?;
+        let views = self.drop_dependent_views(
+            &[(ViewDepKind::Type, dt.name.clone())],
+            dt.cascade,
+            &[DepObject::Type(dt.name.clone())],
+            |d| format!("type {}", d.name),
+        )?;
         for name in &views {
             self.remove_view_scoped(name);
         }
@@ -7309,7 +7364,8 @@ impl Engine {
                     format!(
                         "cannot drop sequence {seq_name} because other objects depend on it: default value for column {col_name} of table {table_name} depends on sequence {seq_name}"
                     ),
-                ));
+                )
+                .with_detail(self.dependents_detail(&[DepObject::Sequence(seq_name.clone())])));
             }
             // A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
             // PostgreSQL. Its CASCADE would drop the default too: not supported.
@@ -7332,13 +7388,15 @@ impl Engine {
                     format!(
                         "cannot drop sequence {seq_name} because other objects depend on it: {dep} depends on sequence {seq_name}"
                     ),
-                ));
+                )
+                .with_detail(self.dependents_detail(&[DepObject::Sequence(seq_name.clone())])));
             }
             // A view that depends on the sequence blocks the drop under RESTRICT (2BP01); CASCADE
             // drops it, with every view that depends on it (views.md §6.1).
             let views = self.drop_dependent_views(
                 &[(ViewDepKind::Sequence, name.clone())],
                 ds.cascade,
+                &[DepObject::Sequence(name.clone())],
                 |d| format!("sequence {}", d.name),
             )?;
             for view in &views {

@@ -60,6 +60,10 @@ pub(crate) struct ScopeRel<'a> {
     /// exposes: a base table or view under a column alias list keeps its catalog names, as in
     /// PostgreSQL (its row type is the table's). `None` = the exposed column names.
     pub(crate) row_names: Option<Vec<String>>,
+    /// `Some` when this relation is an ALIASED parenthesized join: the inner relations its alias
+    /// hides, which a hint still walks in its place (spec/design/error-fields.md §11.8). `None` for
+    /// every other relation.
+    pub(crate) join_hidden: Option<Vec<UnseenRel>>,
 }
 
 impl ScopeRel<'_> {
@@ -159,6 +163,8 @@ pub(crate) struct FinalRel<'a> {
     pub(crate) nullable: bool,
     /// The whole-row field names when they differ from the exposed columns (`ScopeRel::row_names`).
     pub(crate) row_names: Option<Vec<String>>,
+    /// The inner relations an aliased parenthesized join hides (`ScopeRel::join_hidden`).
+    pub(crate) join_hidden: Option<Vec<UnseenRel>>,
 }
 
 impl<'a> FinalRel<'a> {
@@ -211,6 +217,7 @@ pub(crate) fn build_prefix_scope<'s>(
                 layer: None,
                 nullable: fr.nullable,
                 row_names: fr.row_names.clone(),
+                join_hidden: fr.join_hidden.clone(),
             })
             .collect(),
         parent,
@@ -731,6 +738,7 @@ impl<'a> Scope<'a> {
                 layer: None,
                 nullable: false,
                 row_names: None,
+                join_hidden: None,
             }],
             parent: None,
             catalog,
@@ -802,6 +810,7 @@ impl<'a> Scope<'a> {
             layer: Some(layer),
             nullable: false,
             row_names: None,
+            join_hidden: None,
         });
         scope
     }
@@ -890,6 +899,7 @@ impl<'a> Scope<'a> {
                     // `old` of an INSERT / `new` of a DELETE is all NULL (generated-columns.md §5.3).
                     nullable: true,
                     row_names: None,
+                    join_hidden: None,
                 });
             }
         }
@@ -910,6 +920,7 @@ impl<'a> Scope<'a> {
                     layer,
                     nullable: true,
                     row_names: None,
+                    join_hidden: None,
                 });
             }
         }
@@ -961,6 +972,7 @@ impl<'a> Scope<'a> {
             layer: vw.map(|vw| &vw.top),
             nullable: false,
             row_names: None,
+            join_hidden: None,
         }
     }
 
@@ -993,6 +1005,7 @@ impl<'a> Scope<'a> {
                 layer: vw.map(|vw| &vw.top),
                 nullable: false,
                 row_names: None,
+                join_hidden: None,
             },
         ];
         Scope {
@@ -1450,33 +1463,56 @@ impl<'a> Scope<'a> {
         }
     }
 
-    /// The labeled relations this level can see, in the §11.1 walk order: the FROM relations in
-    /// order, then the inner relations of an unaliased parenthesized join. Each yields its label,
-    /// column names, and the base table or view it names (§11.2).
-    pub(crate) fn hint_relations(&self) -> Vec<(&str, Vec<&str>, Option<&str>)> {
+    /// The labeled relations at this level, in the §11.1 walk order: the FROM relations in order —
+    /// an aliased parenthesized join replaced by the inner relations its alias hides (§11.8) — then
+    /// the inner relations of an unaliased parenthesized join. Each yields its label, column names,
+    /// the base table or view it names (§11.2), and whether a reference here can see it.
+    pub(crate) fn hint_relations(&self) -> Vec<(String, Vec<String>, Option<String>, bool)> {
         let mut out = Vec::new();
         for r in &self.rels {
+            if let Some(hidden) = &r.join_hidden {
+                for u in hidden {
+                    out.push((u.label.clone(), u.columns.clone(), u.catalog.clone(), false));
+                }
+                continue;
+            }
             if r.label.is_empty() {
                 continue;
             }
             let cols = match r.layer {
-                Some(layer) => layer.columns.iter().map(|c| c.name.as_str()).collect(),
-                None => r.table.columns.iter().map(|c| c.name.as_str()).collect(),
+                Some(layer) => layer.columns.iter().map(|c| c.name.clone()).collect(),
+                None => r.table.columns.iter().map(|c| c.name.clone()).collect(),
             };
             let catalog = match &r.view {
-                Some(v) => Some(v.as_str()),
-                None if r.base => Some(r.table.name.as_str()),
+                Some(v) => Some(v.clone()),
+                None if r.base => Some(r.table.name.clone()),
                 None => None,
             };
-            out.push((r.label.as_str(), cols, catalog));
+            out.push((r.label.clone(), cols, catalog, true));
         }
         for sr in &self.sub_rels {
             if !sr.label.is_empty() {
-                let cols = sr.table.columns.iter().map(|c| c.name.as_str()).collect();
-                out.push((sr.label.as_str(), cols, None));
+                let cols = sr.table.columns.iter().map(|c| c.name.clone()).collect();
+                out.push((sr.label.clone(), cols, None, true));
             }
         }
         out
+    }
+
+    /// The inner relations of a parenthesized join's body scope, which the join's alias hides
+    /// (spec/design/error-fields.md §11.8): every labeled relation of the body — a nested aliased
+    /// join replaced by its own hidden relations — then a nested unaliased join's inner relations.
+    pub(crate) fn join_inner_relations(&self) -> Vec<UnseenRel> {
+        self.hint_relations()
+            .into_iter()
+            .map(|(label, columns, catalog, _)| UnseenRel {
+                label,
+                columns,
+                catalog,
+                lateral_ok: false,
+                qualified_only: false,
+            })
+            .collect()
     }
 
     /// The scope-chain depth of this scope (1 for a scope with no parent).
@@ -1506,12 +1542,12 @@ impl<'a> Scope<'a> {
             for u in &s.hints.unseen {
                 out.push(unseen(u, true));
             }
-            for (label, cols, catalog) in s.hint_relations() {
+            for (label, columns, catalog, visible) in s.hint_relations() {
                 out.push(HintEntry {
-                    label: label.to_string(),
-                    columns: cols.into_iter().map(str::to_string).collect(),
-                    catalog: catalog.map(str::to_string),
-                    visible: true,
+                    label,
+                    columns,
+                    catalog,
+                    visible,
                     lateral_ok: false,
                     qualified_only: false,
                 });

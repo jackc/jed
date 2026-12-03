@@ -1277,10 +1277,12 @@ impl Eq for TableRefPos {}
 
 /// The token position of a written `*` / `rel.*` select item (views.md §5): the `*` token for a
 /// bare star, the qualifier token for `rel . *` (a three-token span). `None` for a star the parser
-/// synthesized (an unparenthesized join group's `SELECT *`) — never frozen. Invisible to AST
-/// equality, like [`TableRefPos`].
+/// synthesized (an unparenthesized join group's `SELECT *`) — never frozen. The second field is
+/// the same token's character position (error-fields.md §10.2: a scalar subquery's collation is
+/// located at its first output column, the `*` or the qualifier for an expanded one). Invisible to
+/// AST equality, like [`TableRefPos`].
 #[derive(Clone, Copy, Default, Debug)]
-pub struct StarPos(pub Option<usize>);
+pub struct StarPos(pub Option<usize>, pub SrcPos);
 
 impl PartialEq for StarPos {
     fn eq(&self, _: &Self) -> bool {
@@ -1309,6 +1311,57 @@ impl PartialEq for SrcPos {
 }
 
 impl Eq for SrcPos {}
+
+/// The resolver's verdict on whether a `CAST(x AS t)` is a **no-op** (spec/design/error-fields.md
+/// §10.2): PostgreSQL locates a no-op cast at `x` and any other at the `CAST` keyword. Unset until
+/// the cast is resolved — the cast is then unlocated. Set through `&Expr` by the resolver, so it
+/// is interior-mutable (an atomic, as ASTs can be shared across threads); invisible to AST
+/// equality, like [`SrcPos`].
+#[derive(Default)]
+pub struct CastNoop(std::sync::atomic::AtomicU8);
+
+impl CastNoop {
+    // 0 (the default) is unset.
+    const NOOP: u8 = 1;
+    const CONVERTS: u8 = 2;
+
+    /// Record the resolver's verdict.
+    pub fn set(&self, noop: bool) {
+        let v = if noop { Self::NOOP } else { Self::CONVERTS };
+        self.0.store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The recorded verdict, or `None` when the cast was not resolved.
+    pub fn get(&self) -> Option<bool> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            Self::NOOP => Some(true),
+            Self::CONVERTS => Some(false),
+            _ => None,
+        }
+    }
+}
+
+impl Clone for CastNoop {
+    fn clone(&self) -> Self {
+        CastNoop(std::sync::atomic::AtomicU8::new(
+            self.0.load(std::sync::atomic::Ordering::Relaxed),
+        ))
+    }
+}
+
+impl std::fmt::Debug for CastNoop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "CastNoop({:?})", self.get())
+    }
+}
+
+impl PartialEq for CastNoop {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CastNoop {}
 
 /// A `JSON_TABLE(ctx, path [AS name] COLUMNS (col, …))` table source (json-table.md §3, T1). The
 /// root `path` is evaluated over `ctx` to a sequence of row items; the `COLUMNS` tree projects each
@@ -1782,6 +1835,8 @@ pub enum Expr {
         cast_pos: SrcPos,
         /// The target type name's character position — an unknown type's `42704` (§10.2).
         type_pos: SrcPos,
+        /// Whether a `CAST(x AS t)` resolved to a no-op, deciding its location (§10.2).
+        noop: CastNoop,
     },
     /// `EXTRACT(field FROM source)` (spec/design/timezones.md §9.2, grammar.md §50) — the datetime
     /// field special form. `field` is the syntactic field name (an identifier or a string literal,
@@ -1803,6 +1858,9 @@ pub enum Expr {
     Collate {
         inner: Box<Expr>,
         collation: String,
+        /// The `COLLATE` keyword's character position — where an explicit collation's derivation
+        /// is located (spec/design/error-fields.md §10.2).
+        pos: SrcPos,
     },
     /// A prefix operator; `pos` is the operator token's character position
     /// (spec/design/error-fields.md §10.2).
@@ -2126,17 +2184,23 @@ impl Expr {
             | Expr::JsonQuery { pos, .. } => *pos,
             // A `::` cast is located at its operand (the leftmost token). `CAST(x AS t)` is located
             // at a string or NULL literal operand (PostgreSQL coerces it in place); any other
-            // operand's location depends on whether the coercion is a no-op, so it is unknown.
-            Expr::Cast { inner, pos, .. } => {
+            // `CAST(x AS t)` at `x` when the resolver found it a no-op and at `CAST` otherwise —
+            // unlocated if it was never resolved.
+            Expr::Cast {
+                inner, pos, noop, ..
+            } => {
                 if pos.0 == 0
                     || matches!(
                         inner.as_ref(),
                         Expr::Literal(Literal::Text(_) | Literal::Null, _)
                     )
                 {
-                    inner.location()
-                } else {
-                    SrcPos::NONE
+                    return inner.location();
+                }
+                match noop.get() {
+                    Some(true) => inner.location(),
+                    Some(false) => *pos,
+                    None => SrcPos::NONE,
                 }
             }
             Expr::Collate { inner, .. } => inner.location(),

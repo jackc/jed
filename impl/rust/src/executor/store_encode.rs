@@ -1027,20 +1027,20 @@ pub(crate) fn scalar_pair_castable(from: ScalarType, to: ScalarType) -> bool {
 }
 
 pub(crate) fn coerce_string_to_array(s: &str, elem: &ColType, iz: &InputZone) -> Result<Value> {
-    let parsed = crate::value::parse_array_literal(s).map_err(crate::value::array_in_error)?;
-    let mut elements = Vec::with_capacity(parsed.tokens.len());
-    for tok in parsed.tokens {
+    // Each element converts as it is read (spec/design/error-fields.md §9.9.2): a NULL token is a
+    // NULL element; a scalar goes through the string-literal coercion, a composite through
+    // record_in (array-of-composite, spec/design/array.md §12 AC1).
+    let mut convert = |tok: Option<String>| -> Result<Value> {
         match tok {
-            None => elements.push(Value::Null),
-            // Coerce the token to the element type (a scalar via the string-literal coercion, a
-            // composite via record_in — array-of-composite, spec/design/array.md §12 AC1).
-            Some(t) => elements.push(coerce_array_element_text(&t, elem, iz)?),
+            None => Ok(Value::Null),
+            Some(t) => coerce_array_element_text(&t, elem, iz),
         }
-    }
+    };
+    let parsed = crate::value::parse_array_literal(s, &mut convert)?;
     Ok(Value::Array(ArrayVal {
         dims: parsed.dims,
         lbounds: parsed.lbounds,
-        elements,
+        elements: parsed.elements,
     }))
 }
 

@@ -3007,6 +3007,7 @@ impl Engine {
                 layer: None,
                 nullable: false,
                 row_names: None,
+                join_hidden: None,
             };
             let candidates = inventory_single_relation_candidates(Some(f), &rel, self);
             let estimates = estimate_scan_candidates(&candidates, &rel, self, false);
@@ -7816,6 +7817,7 @@ mod candidate_inventory_tests {
             layer: None,
             nullable: false,
             row_names: None,
+            join_hidden: None,
         };
         let candidates = inventory_scan_candidates(Some(&filter), &rel, &db);
         let got: Vec<String> = candidates

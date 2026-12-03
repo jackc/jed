@@ -2142,6 +2142,10 @@ pub(crate) struct ParamTypes {
     pub(crate) last_subquery_attempt_safe: bool,
     pub(crate) index_context: bool,
     pub(crate) timezone_deps: TimeZoneDeps,
+    /// The operands of the `CAST(x AS t)` nodes being resolved, innermost last: each `x`'s address
+    /// and, once [`resolve`] has resolved it, its type — what decides whether the cast is a no-op
+    /// and so where it is located (spec/design/error-fields.md §10.2).
+    pub(crate) cast_operands: Vec<(usize, Option<ResolvedType>)>,
 }
 
 /// Resolve a date-context string literal naming one of the special values beyond ±infinity
@@ -5094,7 +5098,72 @@ pub(crate) fn resolve(
     agg: &mut AggCtx,
     params: &mut ParamTypes,
 ) -> Result<(RExpr, ResolvedType)> {
-    resolve_node(scope, e, ctx, agg, params).map_err(|err| locate_node_error(err, e))
+    let r = resolve_node(scope, e, ctx, agg, params).map_err(|err| locate_node_error(err, e))?;
+    note_cast_operand(params, e, &r.1);
+    Ok(r)
+}
+
+/// Record `e`'s resolved type when it is the operand of the innermost `CAST(x AS t)` being
+/// resolved (spec/design/error-fields.md §10.2).
+fn note_cast_operand(params: &mut ParamTypes, e: &Expr, ty: &ResolvedType) {
+    if let Some((addr, slot)) = params.cast_operands.last_mut()
+        && *addr == e as *const Expr as usize
+    {
+        *slot = Some(ty.clone());
+    }
+}
+
+/// Whether `CAST(inner AS t)` — resolved to type `target_ty` with typmod `target_tm` — is a
+/// **no-op**, PostgreSQL's `coerce_to_target_type` returning `inner` itself (spec/design/
+/// error-fields.md §10.2): `inner`'s type is exactly the target's and its typmod equals the
+/// target's. A numeric literal has PostgreSQL's literal type (an integer that fits `i32` is
+/// `i32`, else `i64`; one with a point is `decimal`), a bind parameter is never a no-op, and a
+/// domain-typed operand is its own type (never a no-op to a base type). `operand_ty` is
+/// `inner`'s resolved type, when it was observed.
+fn cast_is_noop(
+    scope: &Scope,
+    inner: &Expr,
+    operand_ty: Option<&ResolvedType>,
+    target_ty: &ResolvedType,
+    target_tm: Typmod,
+) -> Option<bool> {
+    let inner_ty = match inner {
+        Expr::Param(..) => return Some(false),
+        Expr::Literal(Literal::Int(n), _) => {
+            if i32::try_from(*n).is_ok() {
+                ResolvedType::Int(ScalarType::Int32)
+            } else {
+                ResolvedType::Int(ScalarType::Int64)
+            }
+        }
+        Expr::Literal(Literal::Decimal(_), _) => ResolvedType::Decimal,
+        _ => operand_ty?.clone(),
+    };
+    if operand_domain(scope, inner).is_some() {
+        return Some(false);
+    }
+    Some(&inner_ty == target_ty && derive_typmod(scope, inner) == target_tm)
+}
+
+/// The domain `e` is typed by syntactically: a column declared with a domain, or a cast to one
+/// (spec/design/error-fields.md §10.2 — a domain is its own type for the no-op test).
+fn operand_domain(scope: &Scope, e: &Expr) -> Option<String> {
+    match e {
+        Expr::Column(..) | Expr::QualifiedColumn { .. } => {
+            let r = match e {
+                Expr::Column(name, _) => scope.resolve_bare(name).ok()?,
+                Expr::QualifiedColumn {
+                    qualifier, name, ..
+                } => scope.resolve_qualified(qualifier, name).ok()?,
+                _ => return None,
+            };
+            scope.column_of(r).domain.as_ref().map(|d| d.type_text())
+        }
+        Expr::Cast { type_name, .. } if is_domain_cast_target(scope, type_name) => {
+            Some(type_name.clone())
+        }
+        _ => None,
+    }
 }
 
 /// An operand's first, hint-free resolution, kept so a second, hinted pass can reuse it
@@ -5196,7 +5265,9 @@ fn resolve_first_node(
                 shape: Shape::Array(shapes),
             })
         }
-        Expr::Collate { inner, collation } => {
+        Expr::Collate {
+            inner, collation, ..
+        } => {
             let first = resolve_first(scope, inner, agg, params)?;
             let (node, ty) = collate_node(scope, collation, (first.node, first.ty.clone()))?;
             Ok(FirstPass {
@@ -5267,7 +5338,13 @@ fn re_resolve_node(
             }
             array_ctor_node(items, nodes, &elem_types)
         }
-        (Expr::Collate { inner, collation }, Shape::Wrap(ty, shape), node) => {
+        (
+            Expr::Collate {
+                inner, collation, ..
+            },
+            Shape::Wrap(ty, shape),
+            node,
+        ) => {
             let first = FirstPass {
                 node,
                 ty,
@@ -5949,6 +6026,7 @@ fn resolve_node(
                 pos: *pos,
                 cast_pos: *pos,
                 type_pos: *type_pos,
+                noop: Default::default(),
             };
             outline(|| resolve(scope, &cast, ctx, agg, params))
         }
@@ -6083,7 +6161,9 @@ fn resolve_node(
         // a collation only changes the ORDERING comparisons / ORDER BY, derived from the AST at those
         // sites (`explicit_collation` / `OrderKey.collation`), so resolving returns the inner resolved
         // expr + type unchanged. The hint flows through (COLLATE never changes the type).
-        Expr::Collate { inner, collation } => outline(|| {
+        Expr::Collate {
+            inner, collation, ..
+        } => outline(|| {
             let inner = resolve(scope, inner, ctx, agg, params)?;
             collate_node(scope, collation, inner)
         }),
@@ -6135,146 +6215,133 @@ fn resolve_node(
             ))
         }),
         Expr::Cast {
+            inner,
             type_name,
             type_mod,
+            noop,
             ..
         } if is_domain_cast_target(scope, type_name) => {
-            outline(|| resolve_domain_cast(scope, e, type_name, type_mod, ctx, agg, params))
+            let r =
+                outline(|| resolve_domain_cast(scope, e, type_name, type_mod, ctx, agg, params));
+            // A cast to a domain is a no-op only for an operand of that domain (§10.2).
+            if r.is_ok() {
+                noop.set(operand_domain(scope, inner).as_deref() == Some(type_name.as_str()));
+            }
+            r
         }
         Expr::Cast {
             inner,
             type_name,
             type_mod,
+            pos,
+            noop,
             ..
-        } => outline(|| {
-            // A cast to a composite type with domain-typed fields (or an array of one) runs the
-            // fields' domain plan on the converted value (spec/design/domain.md §4).
-            let field_plan = composite_cast_domain_plan(scope, type_name, params)?;
-            let r = (|| -> Result<(RExpr, ResolvedType)> {
-                // An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the
-                // string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
-                // text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
-                // The element is a scalar or a previously-defined composite (array-of-composite, §12 AC1).
-                if let Some(base) = type_name.strip_suffix("[]") {
-                    let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
-                        match ScalarType::from_name(base) {
-                            Some(s) => (ColType::Scalar(s), resolved_type_of(s), Type::Scalar(s)),
-                            None => match scope.catalog.read_snap().user_type(base) {
-                                Some(cty) => {
-                                    scope.catalog.trace_type(base);
-                                    let col = scope.catalog.read_snap().resolve_col_type(&cty);
-                                    let rt = resolved_type_of_col(&cty, scope.catalog);
-                                    (col, rt, cty)
+        } => {
+            // A `CAST(x AS t)` of a non-literal is located by whether it is a no-op, decided from
+            // `x`'s resolved type (spec/design/error-fields.md §10.2).
+            let decide = pos.0 != 0
+                && !matches!(
+                    inner.as_ref(),
+                    Expr::Literal(Literal::Text(_) | Literal::Null, _)
+                );
+            if decide {
+                params
+                    .cast_operands
+                    .push((inner.as_ref() as *const Expr as usize, None));
+            }
+            let r = outline(|| {
+                // A cast to a composite type with domain-typed fields (or an array of one) runs the
+                // fields' domain plan on the converted value (spec/design/domain.md §4).
+                let field_plan = composite_cast_domain_plan(scope, type_name, params)?;
+                let r = (|| -> Result<(RExpr, ResolvedType)> {
+                    // An array cast target `…::T[]` (spec/design/array.md §7). v1 supports only the
+                    // string-literal form `'{…}'::T[]` and a bare NULL; every other array cast (runtime
+                    // text→array, array→text, element-wise array→array) is a documented 0A000 narrowing.
+                    // The element is a scalar or a previously-defined composite (array-of-composite, §12 AC1).
+                    if let Some(base) = type_name.strip_suffix("[]") {
+                        let (elem_col, elem_rt, elem_ty): (ColType, ResolvedType, Type) =
+                            match ScalarType::from_name(base) {
+                                Some(s) => {
+                                    (ColType::Scalar(s), resolved_type_of(s), Type::Scalar(s))
                                 }
-                                None => {
-                                    return Err(EngineError::new(
-                                        SqlState::UndefinedObject,
-                                        format!("type does not exist: {base}"),
-                                    ));
-                                }
-                            },
-                        };
-                    // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to
-                    // every element of the converted value under the explicit-cast rule.
-                    let etm = array_element_typmod(&elem_ty, type_mod)?;
-                    let typmod = (etm != Typmod::NONE).then(|| Box::new(etm));
-                    if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                        let val = fold_in_session_zone(scope, params, |iz| {
-                            cast_array_typmod(coerce_string_to_array(s, &elem_col, iz)?, etm)
-                        })
-                        .map_err(|e| e.with_position(pos.0))?;
-                        return Ok((value_to_rexpr(&val), ResolvedType::Array(Box::new(elem_rt))));
-                    }
-                    if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
-                        return Ok((RExpr::ConstNull, ResolvedType::Array(Box::new(elem_rt))));
-                    }
-                    // A bind parameter cast to an array type takes that type (api.md §5), and a
-                    // typmod'd target coerces its elements.
-                    if let Expr::Param(n1, _) = inner.as_ref() {
-                        let (node, rt) = resolve_param_node(
-                            scope,
-                            *n1,
-                            Some(ColType::Array(Box::new(elem_col.clone()))),
-                            ResolvedType::Array(Box::new(elem_rt)),
-                            params,
-                        )?;
-                        if typmod.is_none() {
-                            return Ok((node, rt));
+                                None => match scope.catalog.read_snap().user_type(base) {
+                                    Some(cty) => {
+                                        scope.catalog.trace_type(base);
+                                        let col = scope.catalog.read_snap().resolve_col_type(&cty);
+                                        let rt = resolved_type_of_col(&cty, scope.catalog);
+                                        (col, rt, cty)
+                                    }
+                                    None => {
+                                        return Err(EngineError::new(
+                                            SqlState::UndefinedObject,
+                                            format!("type does not exist: {base}"),
+                                        ));
+                                    }
+                                },
+                            };
+                        // The target's element typmod (`…::numeric(5,2)[]`, array.md §13), applied to
+                        // every element of the converted value under the explicit-cast rule.
+                        let etm = array_element_typmod(&elem_ty, type_mod)?;
+                        let typmod = (etm != Typmod::NONE).then(|| Box::new(etm));
+                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
+                            let val = fold_in_session_zone(scope, params, |iz| {
+                                cast_array_typmod(coerce_string_to_array(s, &elem_col, iz)?, etm)
+                            })
+                            .map_err(|e| e.with_position(pos.0))?;
+                            return Ok((
+                                value_to_rexpr(&val),
+                                ResolvedType::Array(Box::new(elem_rt)),
+                            ));
                         }
-                        return Ok((
-                            RExpr::ArrayCast {
-                                inner: Box::new(node),
-                                to_elem: Some(elem_col),
-                                typmod,
-                            },
-                            rt,
-                        ));
-                    }
-                    // A runtime (non-literal) operand: the two follow-on array-producing casts
-                    // (spec/design/array.md §7). A `text` expression coerces per row via `array_in`
-                    // (runtime text→T[]); an array of the SAME element type is the identity (no node);
-                    // an array of a DIFFERENT element type is an element-wise array→array cast (each
-                    // element through the scalar cast, when the element pair is castable); a non-literal
-                    // NULL adapts. Any other source is a 42804 datatype mismatch.
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    let result_rt = ResolvedType::Array(Box::new(elem_rt.clone()));
-                    return match ity {
-                        ResolvedType::Null => Ok((rinner, result_rt)),
-                        ResolvedType::Text => Ok((
-                            RExpr::ArrayCast {
-                                inner: Box::new(rinner),
-                                to_elem: Some(elem_col),
-                                typmod,
-                            },
-                            result_rt,
-                        )),
-                        // The identity cast — same element type — is no node, unless the target
-                        // has a typmod to apply to each element.
-                        ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
+                        if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
+                            return Ok((RExpr::ConstNull, ResolvedType::Array(Box::new(elem_rt))));
+                        }
+                        // A bind parameter cast to an array type takes that type (api.md §5), and a
+                        // typmod'd target coerces its elements.
+                        if let Expr::Param(n1, _) = inner.as_ref() {
+                            let (node, rt) = resolve_param_node(
+                                scope,
+                                *n1,
+                                Some(ColType::Array(Box::new(elem_col.clone()))),
+                                ResolvedType::Array(Box::new(elem_rt)),
+                                params,
+                            )?;
                             if typmod.is_none() {
-                                return Ok((rinner, result_rt));
+                                return Ok((node, rt));
                             }
-                            Ok((
+                            return Ok((
+                                RExpr::ArrayCast {
+                                    inner: Box::new(node),
+                                    to_elem: Some(elem_col),
+                                    typmod,
+                                },
+                                rt,
+                            ));
+                        }
+                        // A runtime (non-literal) operand: the two follow-on array-producing casts
+                        // (spec/design/array.md §7). A `text` expression coerces per row via `array_in`
+                        // (runtime text→T[]); an array of the SAME element type is the identity (no node);
+                        // an array of a DIFFERENT element type is an element-wise array→array cast (each
+                        // element through the scalar cast, when the element pair is castable); a non-literal
+                        // NULL adapts. Any other source is a 42804 datatype mismatch.
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        let result_rt = ResolvedType::Array(Box::new(elem_rt.clone()));
+                        return match ity {
+                            ResolvedType::Null => Ok((rinner, result_rt)),
+                            ResolvedType::Text => Ok((
                                 RExpr::ArrayCast {
                                     inner: Box::new(rinner),
                                     to_elem: Some(elem_col),
                                     typmod,
                                 },
                                 result_rt,
-                            ))
-                        }
-                        // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
-                        // (the label per element) — the enum casts one level down (enum.md §2); stable.
-                        // Any other pair with an enum element is 42846.
-                        ResolvedType::Array(ref src_elem)
-                            if matches!(**src_elem, ResolvedType::Enum(_))
-                                || matches!(elem_col, ColType::Enum(_)) =>
-                        {
-                            let ok = matches!(
-                                (&**src_elem, &elem_col),
-                                (ResolvedType::Text, ColType::Enum(_))
-                                    | (ResolvedType::Enum(_), ColType::Scalar(ScalarType::Text))
-                            );
-                            if !ok {
-                                return Err(enum_cast_error(&ity, &format!("{base}[]")));
-                            }
-                            params.nonimmutable = true;
-                            Ok((
-                                RExpr::ArrayCast {
-                                    inner: Box::new(rinner),
-                                    to_elem: Some(elem_col),
-                                    typmod,
-                                },
-                                result_rt,
-                            ))
-                        }
-                        ResolvedType::Array(ref src_elem) => {
-                            match (resolved_to_scalar(src_elem), &elem_col) {
-                            (Some(src_s), ColType::Scalar(tgt_s))
-                                if scalar_pair_castable(src_s, *tgt_s) =>
-                            {
-                                // timestamptz elements render in the session zone (STABLE).
-                                params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();
+                            )),
+                            // The identity cast — same element type — is no node, unless the target
+                            // has a typmod to apply to each element.
+                            ResolvedType::Array(ref src_elem) if **src_elem == elem_rt => {
+                                if typmod.is_none() {
+                                    return Ok((rinner, result_rt));
+                                }
                                 Ok((
                                     RExpr::ArrayCast {
                                         inner: Box::new(rinner),
@@ -6284,723 +6351,787 @@ fn resolve_node(
                                     result_rt,
                                 ))
                             }
-                            // A composite element on either side is the composite cast surface
-                            // (0A000 — composite casts are deferred, composite.md §8/§12).
-                            (None, _) | (_, ColType::Composite { .. }) => Err(EngineError::new(
-                                SqlState::FeatureNotSupported,
-                                "casting between composite-element arrays is not supported yet"
-                                    .to_string(),
-                            )),
-                            // Both elements are scalars but no cast exists between them — forbidden
-                            // (42804, jed's strict-matrix convention; PG reports 42846).
+                            // Element-wise text[] → enum[] (`enum_in` per element) and enum[] → text[]
+                            // (the label per element) — the enum casts one level down (enum.md §2); stable.
+                            // Any other pair with an enum element is 42846.
+                            ResolvedType::Array(ref src_elem)
+                                if matches!(**src_elem, ResolvedType::Enum(_))
+                                    || matches!(elem_col, ColType::Enum(_)) =>
+                            {
+                                let ok = matches!(
+                                    (&**src_elem, &elem_col),
+                                    (ResolvedType::Text, ColType::Enum(_))
+                                        | (
+                                            ResolvedType::Enum(_),
+                                            ColType::Scalar(ScalarType::Text)
+                                        )
+                                );
+                                if !ok {
+                                    return Err(enum_cast_error(&ity, &format!("{base}[]")));
+                                }
+                                params.nonimmutable = true;
+                                Ok((
+                                    RExpr::ArrayCast {
+                                        inner: Box::new(rinner),
+                                        to_elem: Some(elem_col),
+                                        typmod,
+                                    },
+                                    result_rt,
+                                ))
+                            }
+                            ResolvedType::Array(ref src_elem) => {
+                                match (resolved_to_scalar(src_elem), &elem_col) {
+                                (Some(src_s), ColType::Scalar(tgt_s))
+                                    if scalar_pair_castable(src_s, *tgt_s) =>
+                                {
+                                    // timestamptz elements render in the session zone (STABLE).
+                                    params.nonimmutable |= src_s.is_timestamptz() && tgt_s.is_text();
+                                    Ok((
+                                        RExpr::ArrayCast {
+                                            inner: Box::new(rinner),
+                                            to_elem: Some(elem_col),
+                                            typmod,
+                                        },
+                                        result_rt,
+                                    ))
+                                }
+                                // A composite element on either side is the composite cast surface
+                                // (0A000 — composite casts are deferred, composite.md §8/§12).
+                                (None, _) | (_, ColType::Composite { .. }) => Err(EngineError::new(
+                                    SqlState::FeatureNotSupported,
+                                    "casting between composite-element arrays is not supported yet"
+                                        .to_string(),
+                                )),
+                                // Both elements are scalars but no cast exists between them — forbidden
+                                // (42804, jed's strict-matrix convention; PG reports 42846).
+                                _ => Err(type_error(format!(
+                                    "cannot cast {} to {base}[]",
+                                    ity.type_name()
+                                ))),
+                            }
+                            }
                             _ => Err(type_error(format!(
                                 "cannot cast {} to {base}[]",
                                 ity.type_name()
                             ))),
+                        };
+                    }
+                    // A range cast target (`'[1,5)'::i32range`, `…::int4range`). Like array, v1 supports the
+                    // string-literal form and a bare NULL; every other range cast (runtime text→range,
+                    // range→text) is a documented 0A000 narrowing (spec/design/ranges.md §1/§5).
+                    if let Some(desc) = crate::range::range_by_name(type_name) {
+                        if type_mod.is_some() {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "a type modifier on a range type is not supported".to_string(),
+                            ));
                         }
+                        let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
+                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
+                            return fold_in_session_zone(scope, params, |iz| {
+                                coerce_string_to_range_expr(s, desc, iz)
+                            })
+                            .map_err(|e| e.with_position(pos.0));
                         }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to {base}[]",
-                            ity.type_name()
-                        ))),
-                    };
-                }
-                // A range cast target (`'[1,5)'::i32range`, `…::int4range`). Like array, v1 supports the
-                // string-literal form and a bare NULL; every other range cast (runtime text→range,
-                // range→text) is a documented 0A000 narrowing (spec/design/ranges.md §1/§5).
-                if let Some(desc) = crate::range::range_by_name(type_name) {
-                    if type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier on a range type is not supported".to_string(),
-                        ));
-                    }
-                    let elem_rt = resolved_type_of(crate::range::element_scalar(desc));
-                    if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                        return fold_in_session_zone(scope, params, |iz| {
-                            coerce_string_to_range_expr(s, desc, iz)
-                        })
-                        .map_err(|e| e.with_position(pos.0));
-                    }
-                    if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
-                        return Ok((RExpr::ConstNull, ResolvedType::Range(Box::new(elem_rt))));
-                    }
-                    // A bind parameter cast to a range type takes that type (api.md §5).
-                    if let Expr::Param(n1, _) = inner.as_ref() {
-                        let elem = ColType::Scalar(crate::range::element_scalar(desc));
-                        return resolve_param_node(
-                            scope,
-                            *n1,
-                            Some(ColType::Range(Box::new(elem))),
-                            ResolvedType::Range(Box::new(elem_rt)),
-                            params,
-                        );
-                    }
-                    // A runtime operand: a range of the SAME element type is the identity (no node — the
-                    // array branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a
-                    // non-literal NULL adapts; every other source stays the documented 0A000 narrowing.
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    let result_rt = ResolvedType::Range(Box::new(elem_rt.clone()));
-                    match ity {
-                        ResolvedType::Null => return Ok((rinner, result_rt)),
-                        ResolvedType::Range(ref src_elem) if **src_elem == elem_rt => {
-                            return Ok((rinner, result_rt));
+                        if let Expr::Literal(Literal::Null, _) = inner.as_ref() {
+                            return Ok((RExpr::ConstNull, ResolvedType::Range(Box::new(elem_rt))));
                         }
-                        _ => {}
-                    }
-                    return Err(EngineError::new(
-                    SqlState::FeatureNotSupported,
-                    "casting to a range type is only supported from a string literal this slice"
-                        .to_string(),
-                ));
-                }
-                // An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by
-                // `enum_in` now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's
-                // enum_in); a bare NULL adapts; the same enum is the identity; a bind parameter takes the
-                // type (its text read by `enum_in`). Any other operand is 42846.
-                if let Some(et) = scope.catalog.enum_type(type_name) {
-                    let et = et.clone();
-                    scope.catalog.trace_type(&et.name);
-                    if type_mod.is_some() {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier is not supported on an enum type",
-                        ));
-                    }
-                    let target_rt = ResolvedType::Enum(et.clone());
-                    match inner.as_ref() {
-                        Expr::Literal(Literal::Text(s), pos) => {
-                            let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
-                            return Ok((RExpr::ConstEnum(e), target_rt));
-                        }
-                        Expr::Literal(Literal::Null, _) => {
-                            return Ok((RExpr::ConstNull, target_rt));
-                        }
-                        Expr::Param(n1, _) => {
+                        // A bind parameter cast to a range type takes that type (api.md §5).
+                        if let Expr::Param(n1, _) = inner.as_ref() {
+                            let elem = ColType::Scalar(crate::range::element_scalar(desc));
                             return resolve_param_node(
                                 scope,
                                 *n1,
-                                Some(ColType::Enum(et.clone())),
-                                target_rt,
+                                Some(ColType::Range(Box::new(elem))),
+                                ResolvedType::Range(Box::new(elem_rt)),
                                 params,
                             );
                         }
-                        _ => {}
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match &ity {
-                        ResolvedType::Null => Ok((rinner, target_rt)),
-                        ResolvedType::Enum(src) if src.name == et.name => Ok((rinner, ity)),
-                        ResolvedType::Text => {
-                            params.nonimmutable = true;
-                            Ok((
-                                RExpr::CompositeCast {
-                                    inner: Box::new(rinner),
-                                    to: Some(ColType::Enum(et.clone())),
-                                },
-                                target_rt,
-                            ))
+                        // A runtime operand: a range of the SAME element type is the identity (no node — the
+                        // array branch's rule, so `ROW(int4range(1,3), 1)::rr` casts its field), and a
+                        // non-literal NULL adapts; every other source stays the documented 0A000 narrowing.
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        let result_rt = ResolvedType::Range(Box::new(elem_rt.clone()));
+                        match ity {
+                            ResolvedType::Null => return Ok((rinner, result_rt)),
+                            ResolvedType::Range(ref src_elem) if **src_elem == elem_rt => {
+                                return Ok((rinner, result_rt));
+                            }
+                            _ => {}
                         }
-                        _ => Err(enum_cast_error(&ity, &et.name)),
-                    };
-                }
-                // A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
-                // (spec/design/composite.md §8). A STRING LITERAL operand coerces via `record_in` (the
-                // `'(…)'::addr` headline); a bare NULL adapts to the composite; a same-named composite
-                // operand is the identity. Every other operand (a runtime text expression, an anonymous
-                // `ROW(…)`) is a documented `0A000` narrowing this slice — relaxable. A type modifier on
-                // a composite is meaningless (`0A000`).
-                if let Some(ct) = scope.catalog.composite_type(type_name) {
-                    scope.catalog.trace_type(&ct.name);
-                    if type_mod.is_some() {
                         return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "a type modifier is not supported on a composite type",
-                        ));
+                        SqlState::FeatureNotSupported,
+                        "casting to a range type is only supported from a string literal this slice"
+                            .to_string(),
+                    ));
                     }
+                    // An enum cast target (`'ok'::mood`, spec/design/enum.md §2): a string literal reads by
+                    // `enum_in` now; a runtime text / varchar operand reads per row (stable, like PostgreSQL's
+                    // enum_in); a bare NULL adapts; the same enum is the identity; a bind parameter takes the
+                    // type (its text read by `enum_in`). Any other operand is 42846.
+                    if let Some(et) = scope.catalog.enum_type(type_name) {
+                        let et = et.clone();
+                        scope.catalog.trace_type(&et.name);
+                        if type_mod.is_some() {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "a type modifier is not supported on an enum type",
+                            ));
+                        }
+                        let target_rt = ResolvedType::Enum(et.clone());
+                        match inner.as_ref() {
+                            Expr::Literal(Literal::Text(s), pos) => {
+                                let e = et.parse(s).map_err(|e| e.with_position(pos.0))?;
+                                return Ok((RExpr::ConstEnum(e), target_rt));
+                            }
+                            Expr::Literal(Literal::Null, _) => {
+                                return Ok((RExpr::ConstNull, target_rt));
+                            }
+                            Expr::Param(n1, _) => {
+                                return resolve_param_node(
+                                    scope,
+                                    *n1,
+                                    Some(ColType::Enum(et.clone())),
+                                    target_rt,
+                                    params,
+                                );
+                            }
+                            _ => {}
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match &ity {
+                            ResolvedType::Null => Ok((rinner, target_rt)),
+                            ResolvedType::Enum(src) if src.name == et.name => Ok((rinner, ity)),
+                            ResolvedType::Text => {
+                                params.nonimmutable = true;
+                                Ok((
+                                    RExpr::CompositeCast {
+                                        inner: Box::new(rinner),
+                                        to: Some(ColType::Enum(et.clone())),
+                                    },
+                                    target_rt,
+                                ))
+                            }
+                            _ => Err(enum_cast_error(&ity, &et.name)),
+                        };
+                    }
+                    // A composite cast target (`'(…)'::addr`) — a CREATE TYPE name, not a built-in scalar
+                    // (spec/design/composite.md §8). A STRING LITERAL operand coerces via `record_in` (the
+                    // `'(…)'::addr` headline); a bare NULL adapts to the composite; a same-named composite
+                    // operand is the identity. Every other operand (a runtime text expression, an anonymous
+                    // `ROW(…)`) is a documented `0A000` narrowing this slice — relaxable. A type modifier on
+                    // a composite is meaningless (`0A000`).
+                    if let Some(ct) = scope.catalog.composite_type(type_name) {
+                        scope.catalog.trace_type(&ct.name);
+                        if type_mod.is_some() {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "a type modifier is not supported on a composite type",
+                            ));
+                        }
+                        if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
+                            return fold_in_session_zone(scope, params, |iz| {
+                                coerce_string_to_composite(s, ct, scope.catalog, iz)
+                            })
+                            .map_err(|e| e.with_position(pos.0));
+                        }
+                        // An anonymous `ROW(…)` (or bare `(a, b, …)`) constructor casts structurally: each
+                        // field is explicitly cast to its field type (composite.md §8, PostgreSQL's
+                        // record → composite coercion under the explicit context).
+                        if let Expr::Row(items, _) = inner.as_ref() {
+                            return resolve_row_to_composite(
+                                scope,
+                                items,
+                                ct,
+                                RowCoercion::Explicit,
+                                agg,
+                                params,
+                            );
+                        }
+                        let ct_name = ct.name.clone();
+                        let cty = Type::Composite(crate::types::CompositeRef {
+                            name: ct_name.clone(),
+                        });
+                        let target_rt = resolved_type_of_col(&cty, scope.catalog);
+                        // A bind parameter cast to a composite type takes that type (api.md §5).
+                        if let Expr::Param(n1, _) = inner.as_ref() {
+                            let col = scope.catalog.read_snap().resolve_col_type(&cty);
+                            return resolve_param_node(scope, *n1, Some(col), target_rt, params);
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match &ity {
+                            ResolvedType::Null => Ok((rinner, target_rt)),
+                            // An identical named composite is the identity cast.
+                            ResolvedType::Composite(c)
+                                if c.name.as_deref() == Some(ct_name.as_str()) =>
+                            {
+                                Ok((rinner, ity))
+                            }
+                            // A runtime text value parses through `record_in` per row (22P02 malformed, a
+                            // field's own input error otherwise). A timestamptz field reads an offset-less
+                            // string in the session zone, so the cast is then STABLE (42P17 in an index
+                            // expression), like the array_in cast.
+                            ResolvedType::Text => {
+                                params.nonimmutable |= target_rt.contains_timestamptz();
+                                Ok((
+                                    RExpr::CompositeCast {
+                                        inner: Box::new(rinner),
+                                        to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
+                                    },
+                                    target_rt,
+                                ))
+                            }
+                            // An anonymous record that is not a ROW constructor (a derived column, a
+                            // subquery) has no field expressions to cast — PostgreSQL's "cannot cast type
+                            // record to addr" (42846 there).
+                            ResolvedType::Composite(c) if c.name.is_none() => {
+                                Err(record_cast_error(&ct_name, ""))
+                            }
+                            _ => Err(EngineError::new(
+                                SqlState::CannotCoerce,
+                                format!("cannot cast type {} to {ct_name}", ity.type_name()),
+                            )),
+                        };
+                    }
+                    let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
+                    let typmod = tm.decimal;
+                    let varchar_len = tm.varchar_len;
+                    // A `timestamp(p)` / `timestamptz(p)` / qualified-interval target rounds or cuts the
+                    // converted value — PostgreSQL's `timestamp_scale` / `interval_scale` (timestamp.md §8,
+                    // interval.md §6.1): a non-literal operand gets a scaling `Cast` over its conversion.
+                    let scale = |node: RExpr| match tm.temporal {
+                        Some(t) => RExpr::Cast {
+                            inner: Box::new(node),
+                            target,
+                            typmod: None,
+                            varchar_len: None,
+                            trap: TrapClass::May,
+                            temporal: Some(t),
+                        },
+                        None => node,
+                    };
+                    // A string LITERAL operand is coerced to the target at resolve — `CAST('42' AS int)`,
+                    // the same primitive as the `type 'string'` typed literal (grammar.md §36, types.md §5).
+                    // This is the ONLY text→T cast admitted ahead of the general cast slice; a non-literal
+                    // text operand still falls through to the deferred 0A000 below. A `varchar(n)` target
+                    // truncates the literal to n code points (types.md §15).
                     if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
+                        // 'today'::date / CAST('now' AS date) — the clock-relative specials become the
+                        // STABLE DateClock node, exactly like the ctx-adaptation form (date.md §6).
+                        if target.is_date()
+                            && let Some((node, rt)) = date_clock_literal(s, params)
+                        {
+                            return Ok((node, rt));
+                        }
+                        // The literal's input error points at the literal (PostgreSQL coerces it at parse
+                        // time — spec/design/error-fields.md §10.2).
                         return fold_in_session_zone(scope, params, |iz| {
-                            coerce_string_to_composite(s, ct, scope.catalog, iz)
+                            coerce_string_literal(s, target, tm, iz)
                         })
                         .map_err(|e| e.with_position(pos.0));
                     }
-                    // An anonymous `ROW(…)` (or bare `(a, b, …)`) constructor casts structurally: each
-                    // field is explicitly cast to its field type (composite.md §8, PostgreSQL's
-                    // record → composite coercion under the explicit context).
-                    if let Expr::Row(items, _) = inner.as_ref() {
-                        return resolve_row_to_composite(
-                            scope,
-                            items,
-                            ct,
-                            RowCoercion::Explicit,
-                            agg,
-                            params,
-                        );
+                    // Datetime casts (timezones.md §9.3, types.md §5): a `timestamp`/`timestamptz`/`date`
+                    // TARGET from another datetime family or from runtime text. A same-family cast is the
+                    // identity; a cross-family or text cast becomes a `DateConvert` node (the zone-crossing
+                    // ones read the session zone at eval); any other source is a forbidden pair (42804).
+                    // `text`-literal operands and bind params are handled above / just below. A `NULL`
+                    // operand adapts to the target.
+                    if target.is_timestamp() || target.is_timestamptz() || target.is_date() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            // `$1::timestamp` declares the parameter as the target type (the cast-target
+                            // parameter-typing case, api.md §5), exactly like the generic path below.
+                            let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
+                            return Ok((scale(rinner), resolved_type_of(target)));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        let to_rt = resolved_type_of(target);
+                        return match ity {
+                            ResolvedType::Null => Ok((rinner, to_rt)),
+                            ResolvedType::Timestamp if target.is_timestamp() => {
+                                Ok((scale(rinner), ity))
+                            }
+                            ResolvedType::Timestamptz if target.is_timestamptz() => {
+                                Ok((scale(rinner), ity))
+                            }
+                            ResolvedType::Date if target.is_date() => Ok((rinner, ity)),
+                            ResolvedType::Timestamp
+                            | ResolvedType::Timestamptz
+                            | ResolvedType::Date => {
+                                params.nonimmutable |= matches!(ity, ResolvedType::Timestamptz)
+                                    || target.is_timestamptz();
+                                Ok((
+                                    scale(RExpr::DateConvert {
+                                        inner: Box::new(rinner),
+                                        to: target,
+                                    }),
+                                    to_rt,
+                                ))
+                            }
+                            ResolvedType::Text | ResolvedType::Bpchar => {
+                                // The runtime text → date / timestamp / timestamptz casts (date.md §6,
+                                // types.md §5): a NON-literal text source (a string LITERAL operand was folded
+                                // by `coerce_string_literal` above) parses per row via the literal's own parser
+                                // (22007/22008 per row); text → timestamptz reads an offset-less string in the
+                                // session zone. STABLE, not immutable — like PostgreSQL's date_in /
+                                // timestamp_in / timestamptz_in — so it flags the plan non-immutable (42P17 in
+                                // an index expression, as in PG).
+                                params.nonimmutable = true;
+                                Ok((
+                                    scale(RExpr::DateConvert {
+                                        inner: Box::new(rinner),
+                                        to: target,
+                                    }),
+                                    to_rt,
+                                ))
+                            }
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to {}",
+                                ity.type_name(),
+                                target.canonical_name()
+                            ))),
+                        };
                     }
-                    let ct_name = ct.name.clone();
-                    let cty = Type::Composite(crate::types::CompositeRef {
-                        name: ct_name.clone(),
-                    });
-                    let target_rt = resolved_type_of_col(&cty, scope.catalog);
-                    // A bind parameter cast to a composite type takes that type (api.md §5).
-                    if let Expr::Param(n1, _) = inner.as_ref() {
-                        let col = scope.catalog.read_snap().resolve_col_type(&cty);
-                        return resolve_param_node(scope, *n1, Some(col), target_rt, params);
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match &ity {
-                        ResolvedType::Null => Ok((rinner, target_rt)),
-                        // An identical named composite is the identity cast.
-                        ResolvedType::Composite(c)
-                            if c.name.as_deref() == Some(ct_name.as_str()) =>
-                        {
-                            Ok((rinner, ity))
+                    // The JSON cast matrix (spec/design/json.md §6.1): casting TO json/jsonb from a runtime
+                    // text/json/jsonb expression (a string LITERAL operand was already coerced above by
+                    // `coerce_string_literal`). text → json validates + stores verbatim; text → jsonb parses
+                    // + canonicalizes; json → jsonb re-parses + canonicalizes; jsonb → json renders the
+                    // canonical text; same-type is the identity. Any other source is a 42846 cast error.
+                    if target.is_json() || target.is_jsonb() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
+                            return Ok((rinner, resolved_type_of(target)));
                         }
-                        // A runtime text value parses through `record_in` per row (22P02 malformed, a
-                        // field's own input error otherwise). A timestamptz field reads an offset-less
-                        // string in the session zone, so the cast is then STABLE (42P17 in an index
-                        // expression), like the array_in cast.
-                        ResolvedType::Text => {
-                            params.nonimmutable |= target_rt.contains_timestamptz();
-                            Ok((
-                                RExpr::CompositeCast {
-                                    inner: Box::new(rinner),
-                                    to: Some(scope.catalog.read_snap().resolve_col_type(&cty)),
-                                },
-                                target_rt,
-                            ))
-                        }
-                        // An anonymous record that is not a ROW constructor (a derived column, a
-                        // subquery) has no field expressions to cast — PostgreSQL's "cannot cast type
-                        // record to addr" (42846 there).
-                        ResolvedType::Composite(c) if c.name.is_none() => {
-                            Err(record_cast_error(&ct_name, ""))
-                        }
-                        _ => Err(EngineError::new(
-                            SqlState::CannotCoerce,
-                            format!("cannot cast type {} to {ct_name}", ity.type_name()),
-                        )),
-                    };
-                }
-                let (target, tm) = resolve_type_and_typmod(type_name, type_mod)?;
-                let typmod = tm.decimal;
-                let varchar_len = tm.varchar_len;
-                // A `timestamp(p)` / `timestamptz(p)` / qualified-interval target rounds or cuts the
-                // converted value — PostgreSQL's `timestamp_scale` / `interval_scale` (timestamp.md §8,
-                // interval.md §6.1): a non-literal operand gets a scaling `Cast` over its conversion.
-                let scale = |node: RExpr| match tm.temporal {
-                    Some(t) => RExpr::Cast {
-                        inner: Box::new(node),
-                        target,
-                        typmod: None,
-                        varchar_len: None,
-                        trap: TrapClass::May,
-                        temporal: Some(t),
-                    },
-                    None => node,
-                };
-                // A string LITERAL operand is coerced to the target at resolve — `CAST('42' AS int)`,
-                // the same primitive as the `type 'string'` typed literal (grammar.md §36, types.md §5).
-                // This is the ONLY text→T cast admitted ahead of the general cast slice; a non-literal
-                // text operand still falls through to the deferred 0A000 below. A `varchar(n)` target
-                // truncates the literal to n code points (types.md §15).
-                if let Expr::Literal(Literal::Text(s), pos) = inner.as_ref() {
-                    // 'today'::date / CAST('now' AS date) — the clock-relative specials become the
-                    // STABLE DateClock node, exactly like the ctx-adaptation form (date.md §6).
-                    if target.is_date()
-                        && let Some((node, rt)) = date_clock_literal(s, params)
-                    {
-                        return Ok((node, rt));
-                    }
-                    // The literal's input error points at the literal (PostgreSQL coerces it at parse
-                    // time — spec/design/error-fields.md §10.2).
-                    return fold_in_session_zone(scope, params, |iz| {
-                        coerce_string_literal(s, target, tm, iz)
-                    })
-                    .map_err(|e| e.with_position(pos.0));
-                }
-                // Datetime casts (timezones.md §9.3, types.md §5): a `timestamp`/`timestamptz`/`date`
-                // TARGET from another datetime family or from runtime text. A same-family cast is the
-                // identity; a cross-family or text cast becomes a `DateConvert` node (the zone-crossing
-                // ones read the session zone at eval); any other source is a forbidden pair (42804).
-                // `text`-literal operands and bind params are handled above / just below. A `NULL`
-                // operand adapts to the target.
-                if target.is_timestamp() || target.is_timestamptz() || target.is_date() {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        // `$1::timestamp` declares the parameter as the target type (the cast-target
-                        // parameter-typing case, api.md §5), exactly like the generic path below.
-                        let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
-                        return Ok((scale(rinner), resolved_type_of(target)));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    let to_rt = resolved_type_of(target);
-                    return match ity {
-                        ResolvedType::Null => Ok((rinner, to_rt)),
-                        ResolvedType::Timestamp if target.is_timestamp() => {
-                            Ok((scale(rinner), ity))
-                        }
-                        ResolvedType::Timestamptz if target.is_timestamptz() => {
-                            Ok((scale(rinner), ity))
-                        }
-                        ResolvedType::Date if target.is_date() => Ok((rinner, ity)),
-                        ResolvedType::Timestamp
-                        | ResolvedType::Timestamptz
-                        | ResolvedType::Date => {
-                            params.nonimmutable |=
-                                matches!(ity, ResolvedType::Timestamptz) || target.is_timestamptz();
-                            Ok((
-                                scale(RExpr::DateConvert {
-                                    inner: Box::new(rinner),
-                                    to: target,
-                                }),
-                                to_rt,
-                            ))
-                        }
-                        ResolvedType::Text | ResolvedType::Bpchar => {
-                            // The runtime text → date / timestamp / timestamptz casts (date.md §6,
-                            // types.md §5): a NON-literal text source (a string LITERAL operand was folded
-                            // by `coerce_string_literal` above) parses per row via the literal's own parser
-                            // (22007/22008 per row); text → timestamptz reads an offset-less string in the
-                            // session zone. STABLE, not immutable — like PostgreSQL's date_in /
-                            // timestamp_in / timestamptz_in — so it flags the plan non-immutable (42P17 in
-                            // an index expression, as in PG).
-                            params.nonimmutable = true;
-                            Ok((
-                                scale(RExpr::DateConvert {
-                                    inner: Box::new(rinner),
-                                    to: target,
-                                }),
-                                to_rt,
-                            ))
-                        }
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to {}",
-                            ity.type_name(),
-                            target.canonical_name()
-                        ))),
-                    };
-                }
-                // The JSON cast matrix (spec/design/json.md §6.1): casting TO json/jsonb from a runtime
-                // text/json/jsonb expression (a string LITERAL operand was already coerced above by
-                // `coerce_string_literal`). text → json validates + stores verbatim; text → jsonb parses
-                // + canonicalizes; json → jsonb re-parses + canonicalizes; jsonb → json renders the
-                // canonical text; same-type is the identity. Any other source is a 42846 cast error.
-                if target.is_json() || target.is_jsonb() {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        let (rinner, _) = resolve(scope, inner, Some(target), agg, params)?;
-                        return Ok((rinner, resolved_type_of(target)));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    let to_rt = resolved_type_of(target);
-                    return match ity {
-                        ResolvedType::Null => Ok((rinner, to_rt)),
-                        ResolvedType::Text
-                        | ResolvedType::Bpchar
-                        | ResolvedType::Json
-                        | ResolvedType::Jsonb => Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                typmod: None,
-                                varchar_len: None,
-                                trap: TrapClass::May,
-                                temporal: None,
-                            },
-                            to_rt,
-                        )),
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast type {} to {}",
-                            ity.type_name(),
-                            target.canonical_name()
-                        ))),
-                    };
-                }
-                // Casting TO text (casts.toml, types.md §5): every built-in scalar renders its own output
-                // form, the text a result cell shows — json verbatim, jsonb canonical, uuid lowercase,
-                // bytea `\x` hex, timestamptz in the SESSION zone (timezones.md §9.5). Explicit only —
-                // stricter than PG's assignment cast to text (a documented divergence), so `INSERT INTO
-                // text_col VALUES (1)` / `text_col = 1` stay 42804. A `varchar(n)` length truncates the
-                // rendered text (types.md §15). `$1::text` declares the parameter as text, like every
-                // other cast target (api.md §5). Composite and range sources stay 0A000.
-                // Casting TO bpchar (bpchar.md §6): text and bpchar keep their value; any scalar with a
-                // text cast renders through it; then the char(n) length pads or cuts. `$1::char(n)`
-                // declares the parameter as bpchar.
-                if target.is_bpchar() {
-                    let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        resolve(scope, inner, Some(ScalarType::Bpchar), agg, params)?
-                    } else {
-                        resolve(scope, inner, None, agg, params)?
-                    };
-                    let cast = cast_to_bpchar(rinner, ity, varchar_len, params)?;
-                    return Ok((cast, ResolvedType::Bpchar));
-                }
-                if target.is_text() {
-                    let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        resolve(scope, inner, Some(ScalarType::Text), agg, params)?
-                    } else {
-                        resolve(scope, inner, None, agg, params)?
-                    };
-                    let cast = cast_to_text(rinner, ity, target, varchar_len, params)?;
-                    return Ok((cast, ResolvedType::Text));
-                }
-                // A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
-                // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32
-                // / NULL / bool source is castable), so it is handled AFTER the inner is resolved, below
-                // — not guarded here.
-                // A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own
-                // bytea input (types.md §5/§13 — immutable, like PG's byteain), and the uuid cast slice
-                // admits uuid → bytea (the 16 raw bytes — a jed cast PG lacks; casts.toml, types.md §14).
-                // A string LITERAL was coerced above; a NULL adapts; a bytea operand is the identity. Any
-                // other source is a forbidden pair (42804).
-                if target.is_bytea() {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        let (rinner, _) =
-                            resolve(scope, inner, Some(ScalarType::Bytea), agg, params)?;
-                        return Ok((rinner, ResolvedType::Bytea));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match ity {
-                        ResolvedType::Null | ResolvedType::Bytea => {
-                            Ok((rinner, ResolvedType::Bytea))
-                        }
-                        ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Uuid => Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                typmod: None,
-                                varchar_len: None,
-                                trap: TrapClass::May,
-                                temporal: None,
-                            },
-                            ResolvedType::Bytea,
-                        )),
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to bytea",
-                            ity.type_name()
-                        ))),
-                    };
-                }
-                // The uuid cast slice (spec/types/casts.toml, types.md §14): a uuid TARGET from a runtime
-                // text or bytea expression. text → uuid runs uuid_in at eval (22P02 on malformed);
-                // bytea → uuid takes the 16 raw bytes (22P02 on a length ≠ 16) — a jed cast PG lacks. A
-                // string LITERAL operand was already coerced above (the §6 adaptation); `$1::uuid`
-                // declares the param as uuid; a NULL adapts; a uuid operand is the identity.
-                if target.is_uuid() {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        let (rinner, _) =
-                            resolve(scope, inner, Some(ScalarType::Uuid), agg, params)?;
-                        return Ok((rinner, ResolvedType::Uuid));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match ity {
-                        ResolvedType::Null | ResolvedType::Uuid => Ok((rinner, ResolvedType::Uuid)),
-                        ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Bytea => Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                typmod: None,
-                                varchar_len: None,
-                                trap: TrapClass::May,
-                                temporal: None,
-                            },
-                            ResolvedType::Uuid,
-                        )),
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to uuid",
-                            ity.type_name()
-                        ))),
-                    };
-                }
-                // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per
-                // row through the literal's own parser (42601 malformed; `jsonpath_compile` charged per
-                // byte, §7) and yields the canonical path text, as PostgreSQL's jsonpath_in. A string
-                // LITERAL was coerced above; `$1::jsonpath` declares the param as jsonpath; a NULL adapts;
-                // a jsonpath operand is the identity. Any other source is 42846 (cannot_coerce, as
-                // PostgreSQL).
-                if target == ScalarType::JsonPath {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        let (rinner, _) =
-                            resolve(scope, inner, Some(ScalarType::JsonPath), agg, params)?;
-                        return Ok((rinner, ResolvedType::JsonPath));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match ity {
-                        ResolvedType::Null | ResolvedType::JsonPath => {
-                            Ok((rinner, ResolvedType::JsonPath))
-                        }
-                        ResolvedType::Text | ResolvedType::Bpchar => Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                typmod: None,
-                                varchar_len: None,
-                                trap: TrapClass::May,
-                                temporal: None,
-                            },
-                            ResolvedType::JsonPath,
-                        )),
-                        _ => Err(EngineError::new(
-                            SqlState::CannotCoerce,
-                            format!("cannot cast type {} to jsonpath", ity.type_name()),
-                        )),
-                    };
-                }
-                // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the
-                // per-row string with the literal's own `parse_interval` (22007/22008 per row) — STABLE,
-                // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
-                // expression). An interval operand is the identity; `$1::interval` declares the param as
-                // interval; a NULL adapts. Any other source is a forbidden pair (42804).
-                if target.is_interval() {
-                    if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                        let (rinner, _) =
-                            resolve(scope, inner, Some(ScalarType::Interval), agg, params)?;
-                        return Ok((scale(rinner), ResolvedType::Interval));
-                    }
-                    let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
-                    return match ity {
-                        ResolvedType::Null => Ok((rinner, ResolvedType::Interval)),
-                        ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
-                        // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast
-                        // both parses and scales.
-                        ResolvedType::Text | ResolvedType::Bpchar => {
-                            params.nonimmutable = true;
-                            Ok((
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        let to_rt = resolved_type_of(target);
+                        return match ity {
+                            ResolvedType::Null => Ok((rinner, to_rt)),
+                            ResolvedType::Text
+                            | ResolvedType::Bpchar
+                            | ResolvedType::Json
+                            | ResolvedType::Jsonb => Ok((
                                 RExpr::Cast {
                                     inner: Box::new(rinner),
                                     target,
                                     typmod: None,
                                     varchar_len: None,
                                     trap: TrapClass::May,
-                                    temporal: tm.temporal,
+                                    temporal: None,
                                 },
-                                ResolvedType::Interval,
-                            ))
-                        }
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to interval",
-                            ity.type_name()
-                        ))),
-                    };
-                }
-                // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int`
-                // (and `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
-                // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
-                // context — its value is range-checked / coerced against `target` at eval — so changing
-                // the context only for a parameter leaves all existing CAST behavior untouched.
-                let inner_ctx = if matches!(inner.as_ref(), Expr::Param(_, _)) {
-                    Some(target)
-                } else if target.is_bool() {
-                    // A boolean TARGET accepts only an i32 source (the boolean cast slice). An untyped
-                    // integer literal operand therefore adapts to i32 — `CAST(5 AS boolean)` / `5::boolean`
-                    // — matching PG (a bare `5` is int4, then int4→bool). Without this the literal would
-                    // default to i64 and the i64→boolean pair is forbidden. A column/expression operand
-                    // ignores this literal context and keeps its own type (an i64 column → 42804). A
-                    // literal beyond i32 range then traps 22003 (PG says 42846 — a documented divergence).
-                    Some(ScalarType::Int32)
-                } else {
-                    None
-                };
-                let (rinner, ity) = resolve(scope, inner, inner_ctx, agg, params)?;
-                // The boolean cast slice (spec/types/casts.toml, types.md §9): PG ties boolean↔integer to
-                // i32 ONLY and makes both directions explicit. A boolean TARGET takes an i32 / NULL / bool
-                // source (the eval maps 0→false, nonzero→true); a boolean SOURCE produces an i32 (true→1,
-                // false→0). Both are handled here, ahead of the generic numeric cast logic below — the
-                // generic `result_ty` assumes an int/decimal/float target, so a boolean target must not
-                // fall through. A bool⇄i16 / bool⇄i64 pair is a forbidden 42804 (jed's datatype-mismatch
-                // convention; PG reports 42846 — a documented divergence, casts.toml).
-                if target.is_bool() {
-                    return match ity {
-                        // A runtime `text` source is the runtime-text-cast slice (grammar.md §36): the
-                        // eval parses the per-row string via the same `parse_bool_literal` (PG boolin)
-                        // the `'t'::boolean` literal uses. A string LITERAL operand was already coerced
-                        // above, so a `Text` here is non-literal (a column / expression).
-                        ResolvedType::Int(ScalarType::Int32)
-                        | ResolvedType::Bool
-                        | ResolvedType::Text
-                        | ResolvedType::Bpchar
-                        | ResolvedType::Null => Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                trap: cast_trap_class(&ity, target, typmod.as_ref()),
-                                typmod,
-                                varchar_len: None,
-                                temporal: None,
-                            },
-                            ResolvedType::Bool,
-                        )),
-                        ResolvedType::Enum(_) => {
-                            Err(enum_cast_error(&ity, target.canonical_name()))
-                        }
-                        _ => Err(type_error(format!(
-                            "cannot cast {} to boolean",
-                            ity.type_name()
-                        ))),
-                    };
-                }
-                if matches!(ity, ResolvedType::Bool) {
-                    if target == ScalarType::Int32 {
-                        return Ok((
-                            RExpr::Cast {
-                                inner: Box::new(rinner),
-                                target,
-                                trap: cast_trap_class(&ity, target, typmod.as_ref()),
-                                typmod,
-                                varchar_len: None,
-                                temporal: None,
-                            },
-                            ResolvedType::Int(ScalarType::Int32),
-                        ));
-                    }
-                    return Err(type_error(format!(
-                        "cannot cast boolean to {}",
-                        target.canonical_name()
-                    )));
-                }
-                match ity {
-                    // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
-                    // decimal→decimal (re-scale), and NULL are all castable. Floats add int↔float,
-                    // decimal↔float, and float↔float (spec/design/float.md §6 — all explicit; the
-                    // eval does the rounding/range-check), so a Float inner is castable too.
-                    ResolvedType::Int(_)
-                    | ResolvedType::Decimal
-                    | ResolvedType::Float(_)
-                    | ResolvedType::Null => {}
-                    // A boolean source is handled above (the boolean cast slice) — unreachable here.
-                    ResolvedType::Bool => unreachable!("boolean cast operand handled above"),
-                    // A runtime `text` source to a numeric target is the runtime-text-cast slice
-                    // (grammar.md §36): the only targets reaching this generic path are int / decimal /
-                    // float (text / bytea / uuid / datetime / interval / bool / json targets all return
-                    // in their own blocks above), so a `Text` here casts to a number. The eval coerces
-                    // the per-row string via the same parse functions the literal form uses (22P02 /
-                    // 22003 per row). A string LITERAL operand was already folded above, so this `Text`
-                    // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
-                    // A bpchar source reads its padded string the same way (bpchar.md §6).
-                    ResolvedType::Text | ResolvedType::Bpchar => {}
-                    // Casting FROM bytea is likewise deferred (0A000).
-                    // Casting FROM bytea is likewise deferred (0A000).
-                    ResolvedType::Bytea => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting from bytea is not supported yet",
-                        ));
-                    }
-                    // Casting FROM uuid is likewise deferred (0A000).
-                    ResolvedType::Uuid => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting from uuid is not supported yet",
-                        ));
-                    }
-                    // Casting FROM a timestamp is likewise deferred (0A000).
-                    ResolvedType::Timestamp | ResolvedType::Timestamptz => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting from a timestamp type is not supported yet",
-                        ));
-                    }
-                    // Casting FROM an interval is likewise deferred (0A000).
-                    ResolvedType::Interval => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting from an interval type is not supported yet",
-                        ));
-                    }
-                    // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the
-                    // cross-family comparison — spec/design/date.md §4/§6).
-                    ResolvedType::Date => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting from a date type is not supported yet",
-                        ));
-                    }
-                    // An enum casts only to text / varchar / itself (enum.md §2): 42846.
-                    ResolvedType::Enum(_) => {
-                        return Err(enum_cast_error(&ity, target.canonical_name()));
-                    }
-                    // A composite casts only to text or a composite (composite.md §8): a numeric
-                    // target is a forbidden pair (42846 cannot_coerce, as PostgreSQL).
-                    ResolvedType::Composite(_) => {
-                        return Err(EngineError::new(
-                            SqlState::CannotCoerce,
-                            format!(
+                                to_rt,
+                            )),
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
                                 "cannot cast type {} to {}",
                                 ity.type_name(),
                                 target.canonical_name()
-                            ),
-                        ));
+                            ))),
+                        };
                     }
-                    // Casting FROM an array (array→text, element-wise array→array) is deferred
-                    // (spec/design/array.md §7/§12).
-                    ResolvedType::Array(_) => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting an array value is not supported yet",
-                        ));
+                    // Casting TO text (casts.toml, types.md §5): every built-in scalar renders its own output
+                    // form, the text a result cell shows — json verbatim, jsonb canonical, uuid lowercase,
+                    // bytea `\x` hex, timestamptz in the SESSION zone (timezones.md §9.5). Explicit only —
+                    // stricter than PG's assignment cast to text (a documented divergence), so `INSERT INTO
+                    // text_col VALUES (1)` / `text_col = 1` stay 42804. A `varchar(n)` length truncates the
+                    // rendered text (types.md §15). `$1::text` declares the parameter as text, like every
+                    // other cast target (api.md §5). Composite and range sources stay 0A000.
+                    // Casting TO bpchar (bpchar.md §6): text and bpchar keep their value; any scalar with a
+                    // text cast renders through it; then the char(n) length pads or cuts. `$1::char(n)`
+                    // declares the parameter as bpchar.
+                    if target.is_bpchar() {
+                        let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            resolve(scope, inner, Some(ScalarType::Bpchar), agg, params)?
+                        } else {
+                            resolve(scope, inner, None, agg, params)?
+                        };
+                        let cast = cast_to_bpchar(rinner, ity, varchar_len, params)?;
+                        return Ok((cast, ResolvedType::Bpchar));
                     }
-                    // Casting FROM a range (range→text, range→range) is deferred (ranges.md §5/§10);
-                    // a range cast TARGET is handled above (the string-literal form).
-                    ResolvedType::Range(_) => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting a range value is not supported yet",
-                        ));
+                    if target.is_text() {
+                        let (rinner, ity) = if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            resolve(scope, inner, Some(ScalarType::Text), agg, params)?
+                        } else {
+                            resolve(scope, inner, None, agg, params)?
+                        };
+                        let cast = cast_to_text(rinner, ity, target, varchar_len, params)?;
+                        return Ok((cast, ResolvedType::Text));
                     }
-                    // Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
-                    // (spec/design/json.md §6); deferred this slice.
-                    ResolvedType::Json | ResolvedType::Jsonb | ResolvedType::JsonPath => {
-                        return Err(EngineError::new(
-                            SqlState::FeatureNotSupported,
-                            "casting a json value is not supported yet",
-                        ));
+                    // A boolean target (`CAST(x AS boolean)`, `x::boolean`) is the boolean cast slice
+                    // (spec/types/casts.toml, types.md §9). It needs the inner type to decide (only an i32
+                    // / NULL / bool source is castable), so it is handled AFTER the inner is resolved, below
+                    // — not guarded here.
+                    // A bytea TARGET: runtime text → bytea decodes the per-row string with the literal's own
+                    // bytea input (types.md §5/§13 — immutable, like PG's byteain), and the uuid cast slice
+                    // admits uuid → bytea (the 16 raw bytes — a jed cast PG lacks; casts.toml, types.md §14).
+                    // A string LITERAL was coerced above; a NULL adapts; a bytea operand is the identity. Any
+                    // other source is a forbidden pair (42804).
+                    if target.is_bytea() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) =
+                                resolve(scope, inner, Some(ScalarType::Bytea), agg, params)?;
+                            return Ok((rinner, ResolvedType::Bytea));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match ity {
+                            ResolvedType::Null | ResolvedType::Bytea => {
+                                Ok((rinner, ResolvedType::Bytea))
+                            }
+                            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Uuid => Ok((
+                                RExpr::Cast {
+                                    inner: Box::new(rinner),
+                                    target,
+                                    typmod: None,
+                                    varchar_len: None,
+                                    trap: TrapClass::May,
+                                    temporal: None,
+                                },
+                                ResolvedType::Bytea,
+                            )),
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to bytea",
+                                ity.type_name()
+                            ))),
+                        };
                     }
+                    // The uuid cast slice (spec/types/casts.toml, types.md §14): a uuid TARGET from a runtime
+                    // text or bytea expression. text → uuid runs uuid_in at eval (22P02 on malformed);
+                    // bytea → uuid takes the 16 raw bytes (22P02 on a length ≠ 16) — a jed cast PG lacks. A
+                    // string LITERAL operand was already coerced above (the §6 adaptation); `$1::uuid`
+                    // declares the param as uuid; a NULL adapts; a uuid operand is the identity.
+                    if target.is_uuid() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) =
+                                resolve(scope, inner, Some(ScalarType::Uuid), agg, params)?;
+                            return Ok((rinner, ResolvedType::Uuid));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match ity {
+                            ResolvedType::Null | ResolvedType::Uuid => {
+                                Ok((rinner, ResolvedType::Uuid))
+                            }
+                            ResolvedType::Text | ResolvedType::Bpchar | ResolvedType::Bytea => {
+                                Ok((
+                                    RExpr::Cast {
+                                        inner: Box::new(rinner),
+                                        target,
+                                        typmod: None,
+                                        varchar_len: None,
+                                        trap: TrapClass::May,
+                                        temporal: None,
+                                    },
+                                    ResolvedType::Uuid,
+                                ))
+                            }
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to uuid",
+                                ity.type_name()
+                            ))),
+                        };
+                    }
+                    // A jsonpath TARGET (casts.toml, jsonpath.md §1): a runtime text expression compiles per
+                    // row through the literal's own parser (42601 malformed; `jsonpath_compile` charged per
+                    // byte, §7) and yields the canonical path text, as PostgreSQL's jsonpath_in. A string
+                    // LITERAL was coerced above; `$1::jsonpath` declares the param as jsonpath; a NULL adapts;
+                    // a jsonpath operand is the identity. Any other source is 42846 (cannot_coerce, as
+                    // PostgreSQL).
+                    if target == ScalarType::JsonPath {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) =
+                                resolve(scope, inner, Some(ScalarType::JsonPath), agg, params)?;
+                            return Ok((rinner, ResolvedType::JsonPath));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match ity {
+                            ResolvedType::Null | ResolvedType::JsonPath => {
+                                Ok((rinner, ResolvedType::JsonPath))
+                            }
+                            ResolvedType::Text | ResolvedType::Bpchar => Ok((
+                                RExpr::Cast {
+                                    inner: Box::new(rinner),
+                                    target,
+                                    typmod: None,
+                                    varchar_len: None,
+                                    trap: TrapClass::May,
+                                    temporal: None,
+                                },
+                                ResolvedType::JsonPath,
+                            )),
+                            _ => Err(EngineError::new(
+                                SqlState::CannotCoerce,
+                                format!("cannot cast type {} to jsonpath", ity.type_name()),
+                            )),
+                        };
+                    }
+                    // An interval TARGET (interval.md §6, types.md §5): runtime text → interval parses the
+                    // per-row string with the literal's own `parse_interval` (22007/22008 per row) — STABLE,
+                    // like PostgreSQL's interval_in, so it flags the plan non-immutable (42P17 in an index
+                    // expression). An interval operand is the identity; `$1::interval` declares the param as
+                    // interval; a NULL adapts. Any other source is a forbidden pair (42804).
+                    if target.is_interval() {
+                        if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                            let (rinner, _) =
+                                resolve(scope, inner, Some(ScalarType::Interval), agg, params)?;
+                            return Ok((scale(rinner), ResolvedType::Interval));
+                        }
+                        let (rinner, ity) = resolve(scope, inner, None, agg, params)?;
+                        return match ity {
+                            ResolvedType::Null => Ok((rinner, ResolvedType::Interval)),
+                            ResolvedType::Interval => Ok((scale(rinner), ResolvedType::Interval)),
+                            // A qualified target cuts the parsed text (interval.md §6.1), so the one Cast
+                            // both parses and scales.
+                            ResolvedType::Text | ResolvedType::Bpchar => {
+                                params.nonimmutable = true;
+                                Ok((
+                                    RExpr::Cast {
+                                        inner: Box::new(rinner),
+                                        target,
+                                        typmod: None,
+                                        varchar_len: None,
+                                        trap: TrapClass::May,
+                                        temporal: tm.temporal,
+                                    },
+                                    ResolvedType::Interval,
+                                ))
+                            }
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to interval",
+                                ity.type_name()
+                            ))),
+                        };
+                    }
+                    // A bind-parameter operand takes the cast TARGET as its inferred type — `$1::int`
+                    // (and `CAST($1 AS int)`) declares `$1` as int, the cast-target parameter-typing case
+                    // (spec/design/api.md §5, grammar.md §37). Every other operand resolves with NO literal
+                    // context — its value is range-checked / coerced against `target` at eval — so changing
+                    // the context only for a parameter leaves all existing CAST behavior untouched.
+                    let inner_ctx = if matches!(inner.as_ref(), Expr::Param(_, _)) {
+                        Some(target)
+                    } else if target.is_bool() {
+                        // A boolean TARGET accepts only an i32 source (the boolean cast slice). An untyped
+                        // integer literal operand therefore adapts to i32 — `CAST(5 AS boolean)` / `5::boolean`
+                        // — matching PG (a bare `5` is int4, then int4→bool). Without this the literal would
+                        // default to i64 and the i64→boolean pair is forbidden. A column/expression operand
+                        // ignores this literal context and keeps its own type (an i64 column → 42804). A
+                        // literal beyond i32 range then traps 22003 (PG says 42846 — a documented divergence).
+                        Some(ScalarType::Int32)
+                    } else {
+                        None
+                    };
+                    let (rinner, ity) = resolve(scope, inner, inner_ctx, agg, params)?;
+                    // The boolean cast slice (spec/types/casts.toml, types.md §9): PG ties boolean↔integer to
+                    // i32 ONLY and makes both directions explicit. A boolean TARGET takes an i32 / NULL / bool
+                    // source (the eval maps 0→false, nonzero→true); a boolean SOURCE produces an i32 (true→1,
+                    // false→0). Both are handled here, ahead of the generic numeric cast logic below — the
+                    // generic `result_ty` assumes an int/decimal/float target, so a boolean target must not
+                    // fall through. A bool⇄i16 / bool⇄i64 pair is a forbidden 42804 (jed's datatype-mismatch
+                    // convention; PG reports 42846 — a documented divergence, casts.toml).
+                    if target.is_bool() {
+                        return match ity {
+                            // A runtime `text` source is the runtime-text-cast slice (grammar.md §36): the
+                            // eval parses the per-row string via the same `parse_bool_literal` (PG boolin)
+                            // the `'t'::boolean` literal uses. A string LITERAL operand was already coerced
+                            // above, so a `Text` here is non-literal (a column / expression).
+                            ResolvedType::Int(ScalarType::Int32)
+                            | ResolvedType::Bool
+                            | ResolvedType::Text
+                            | ResolvedType::Bpchar
+                            | ResolvedType::Null => Ok((
+                                RExpr::Cast {
+                                    inner: Box::new(rinner),
+                                    target,
+                                    trap: cast_trap_class(&ity, target, typmod.as_ref()),
+                                    typmod,
+                                    varchar_len: None,
+                                    temporal: None,
+                                },
+                                ResolvedType::Bool,
+                            )),
+                            ResolvedType::Enum(_) => {
+                                Err(enum_cast_error(&ity, target.canonical_name()))
+                            }
+                            _ => Err(type_error(format!(
+                                "cannot cast {} to boolean",
+                                ity.type_name()
+                            ))),
+                        };
+                    }
+                    if matches!(ity, ResolvedType::Bool) {
+                        if target == ScalarType::Int32 {
+                            return Ok((
+                                RExpr::Cast {
+                                    inner: Box::new(rinner),
+                                    target,
+                                    trap: cast_trap_class(&ity, target, typmod.as_ref()),
+                                    typmod,
+                                    varchar_len: None,
+                                    temporal: None,
+                                },
+                                ResolvedType::Int(ScalarType::Int32),
+                            ));
+                        }
+                        return Err(type_error(format!(
+                            "cannot cast boolean to {}",
+                            target.canonical_name()
+                        )));
+                    }
+                    match ity {
+                        // int→int (range check), int→decimal (widen), decimal→int (explicit, round),
+                        // decimal→decimal (re-scale), and NULL are all castable. Floats add int↔float,
+                        // decimal↔float, and float↔float (spec/design/float.md §6 — all explicit; the
+                        // eval does the rounding/range-check), so a Float inner is castable too.
+                        ResolvedType::Int(_)
+                        | ResolvedType::Decimal
+                        | ResolvedType::Float(_)
+                        | ResolvedType::Null => {}
+                        // A boolean source is handled above (the boolean cast slice) — unreachable here.
+                        ResolvedType::Bool => unreachable!("boolean cast operand handled above"),
+                        // A runtime `text` source to a numeric target is the runtime-text-cast slice
+                        // (grammar.md §36): the only targets reaching this generic path are int / decimal /
+                        // float (text / bytea / uuid / datetime / interval / bool / json targets all return
+                        // in their own blocks above), so a `Text` here casts to a number. The eval coerces
+                        // the per-row string via the same parse functions the literal form uses (22P02 /
+                        // 22003 per row). A string LITERAL operand was already folded above, so this `Text`
+                        // is non-literal (a column / expression). Fall through to the numeric `Cast` node.
+                        // A bpchar source reads its padded string the same way (bpchar.md §6).
+                        ResolvedType::Text | ResolvedType::Bpchar => {}
+                        // Casting FROM bytea is likewise deferred (0A000).
+                        // Casting FROM bytea is likewise deferred (0A000).
+                        ResolvedType::Bytea => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting from bytea is not supported yet",
+                            ));
+                        }
+                        // Casting FROM uuid is likewise deferred (0A000).
+                        ResolvedType::Uuid => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting from uuid is not supported yet",
+                            ));
+                        }
+                        // Casting FROM a timestamp is likewise deferred (0A000).
+                        ResolvedType::Timestamp | ResolvedType::Timestamptz => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting from a timestamp type is not supported yet",
+                            ));
+                        }
+                        // Casting FROM an interval is likewise deferred (0A000).
+                        ResolvedType::Interval => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting from an interval type is not supported yet",
+                            ));
+                        }
+                        // Casting FROM a date is likewise deferred (0A000; date↔timestamp unblocks the
+                        // cross-family comparison — spec/design/date.md §4/§6).
+                        ResolvedType::Date => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting from a date type is not supported yet",
+                            ));
+                        }
+                        // An enum casts only to text / varchar / itself (enum.md §2): 42846.
+                        ResolvedType::Enum(_) => {
+                            return Err(enum_cast_error(&ity, target.canonical_name()));
+                        }
+                        // A composite casts only to text or a composite (composite.md §8): a numeric
+                        // target is a forbidden pair (42846 cannot_coerce, as PostgreSQL).
+                        ResolvedType::Composite(_) => {
+                            return Err(EngineError::new(
+                                SqlState::CannotCoerce,
+                                format!(
+                                    "cannot cast type {} to {}",
+                                    ity.type_name(),
+                                    target.canonical_name()
+                                ),
+                            ));
+                        }
+                        // Casting FROM an array (array→text, element-wise array→array) is deferred
+                        // (spec/design/array.md §7/§12).
+                        ResolvedType::Array(_) => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting an array value is not supported yet",
+                            ));
+                        }
+                        // Casting FROM a range (range→text, range→range) is deferred (ranges.md §5/§10);
+                        // a range cast TARGET is handled above (the string-literal form).
+                        ResolvedType::Range(_) => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting a range value is not supported yet",
+                            ));
+                        }
+                        // Casting FROM json/jsonb (json↔jsonb, json[b]→text, text→json[b]) lands in J3
+                        // (spec/design/json.md §6); deferred this slice.
+                        ResolvedType::Json | ResolvedType::Jsonb | ResolvedType::JsonPath => {
+                            return Err(EngineError::new(
+                                SqlState::FeatureNotSupported,
+                                "casting a json value is not supported yet",
+                            ));
+                        }
+                    }
+                    let result_ty = if target.is_decimal() {
+                        ResolvedType::Decimal
+                    } else if target.is_float() {
+                        ResolvedType::Float(target)
+                    } else {
+                        ResolvedType::Int(target)
+                    };
+                    Ok((
+                        RExpr::Cast {
+                            inner: Box::new(rinner),
+                            target,
+                            trap: cast_trap_class(&ity, target, typmod.as_ref()),
+                            typmod,
+                            varchar_len: None,
+                            temporal: None,
+                        },
+                        result_ty,
+                    ))
+                })()?;
+                Ok(match field_plan {
+                    Some(plan) => (
+                        RExpr::DomainCoerce {
+                            inner: Box::new(r.0),
+                            plan,
+                            label: None,
+                        },
+                        r.1,
+                    ),
+                    None => r,
+                })
+            });
+            if decide {
+                let (_, operand_ty) = params.cast_operands.pop().expect("pushed above");
+                if let Ok((_, target_ty)) = &r
+                    && let Some(v) = cast_is_noop(
+                        scope,
+                        inner,
+                        operand_ty.as_ref(),
+                        target_ty,
+                        derive_typmod(scope, e),
+                    )
+                {
+                    noop.set(v);
                 }
-                let result_ty = if target.is_decimal() {
-                    ResolvedType::Decimal
-                } else if target.is_float() {
-                    ResolvedType::Float(target)
-                } else {
-                    ResolvedType::Int(target)
-                };
-                Ok((
-                    RExpr::Cast {
-                        inner: Box::new(rinner),
-                        target,
-                        trap: cast_trap_class(&ity, target, typmod.as_ref()),
-                        typmod,
-                        varchar_len: None,
-                        temporal: None,
-                    },
-                    result_ty,
-                ))
-            })()?;
-            Ok(match field_plan {
-                Some(plan) => (
-                    RExpr::DomainCoerce {
-                        inner: Box::new(r.0),
-                        plan,
-                        label: None,
-                    },
-                    r.1,
-                ),
-                None => r,
-            })
-        }),
+            }
+            r
+        }
         Expr::Unary {
             op: UnaryOp::Neg,
             operand,
@@ -7299,6 +7430,7 @@ fn resolve_node(
                         pos: SrcPos::NONE,
                         cast_pos: SrcPos::NONE,
                         type_pos: SrcPos::NONE,
+                        noop: Default::default(),
                     }
                 } else {
                     elem.clone()
@@ -7749,15 +7881,19 @@ pub(crate) fn resolve_collation_name(
 /// `C`-vs-`en-US` conflicts — PG-matching). `Explicit(name)` ⇒ an explicit `COLLATE`.
 /// `Indeterminate` ⇒ two different implicit collations met with no explicit override — an error only
 /// when the collation is consumed (42P22, at `resolve_deriv`); it dominates an implicit neighbour.
+/// Each derivation carries a location (spec/design/error-fields.md §10.2): an implicit or explicit
+/// one the reference or `COLLATE` keyword it came from, an indeterminate one the input that brought
+/// the second implicit collation (`SrcPos::NONE` when it reached here through a derived relation).
+/// The locations are invisible to equality (`SrcPos`).
 /// `Conflicted` ⇒ a collatable column whose inputs settled to NO collation (PostgreSQL's InvalidOid —
 /// a UNION ALL / VALUES column over conflicting implicit collations, or a derived column over an
 /// indeterminate body output): it yields to any neighbour, but consuming it alone is 42P22.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Deriv {
     None,
-    Implicit(String),
-    Explicit(String),
-    Indeterminate,
+    Implicit(String, SrcPos),
+    Explicit(String, SrcPos),
+    Indeterminate(SrcPos),
     Conflicted,
 }
 
@@ -7771,11 +7907,13 @@ pub(crate) enum Deriv {
 /// index expression's scope (`storage_collation`) keeps the earlier rule (column, `COLLATE`, `||`).
 pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
     Ok(match e {
-        Expr::Collate { collation, .. } => Deriv::Explicit(collation.clone()),
-        Expr::Column(name, _) => column_deriv(scope, scope.resolve_bare(name).ok()),
+        Expr::Collate { collation, pos, .. } => Deriv::Explicit(collation.clone(), *pos),
+        Expr::Column(name, pos) => column_deriv(scope, scope.resolve_bare(name).ok(), *pos),
         Expr::QualifiedColumn {
-            qualifier, name, ..
-        } => column_deriv(scope, scope.resolve_qualified(qualifier, name).ok()),
+            qualifier,
+            name,
+            pos,
+        } => column_deriv(scope, scope.resolve_qualified(qualifier, name).ok(), *pos),
         Expr::Binary {
             op: BinaryOp::Concat,
             lhs,
@@ -7858,16 +7996,21 @@ pub(crate) fn derive_collation(scope: &Scope, e: &Expr) -> Result<Deriv> {
             Some(k) => combine_deriv(Deriv::None, order_key_deriv(scope, k)?)?,
             None => Deriv::None,
         },
-        // A scalar subquery: its output column's collation, recorded when `resolve` planned it.
+        // A scalar subquery: its output column's collation, recorded when `resolve` planned it,
+        // located at that column's expression (error-fields.md §10.2).
         Expr::ScalarSubquery(q, _) => {
             let key: *const QueryExpr = q.as_ref();
-            scope
+            let d = scope
                 .subquery_derivs
                 .borrow()
                 .iter()
                 .rev()
                 .find(|(k, _, _)| *k == key)
-                .map_or(Deriv::None, |(_, d, _)| d.clone())
+                .map_or(Deriv::None, |(_, d, _)| d.clone());
+            match d {
+                Deriv::Implicit(n, _) => Deriv::Implicit(n, query_first_column_location(q)),
+                other => other,
+            }
         }
         _ => Deriv::None,
     })
@@ -8052,15 +8195,20 @@ pub(crate) fn composite_of_expr<'s>(
 /// expression's (or bare / qualified column's) own derivation.
 pub(crate) fn order_key_deriv(scope: &Scope, key: &OrderKey) -> Result<Deriv> {
     if let Some(name) = &key.collation {
-        return Ok(Deriv::Explicit(name.clone()));
+        return Ok(Deriv::Explicit(name.clone(), SrcPos::NONE));
     }
     match (&key.expr, &key.qualifier) {
         (Some(e), _) => derive_collation(scope, e),
         (None, Some(q)) => Ok(column_deriv(
             scope,
             scope.resolve_qualified(q, &key.column).ok(),
+            key.pos,
         )),
-        (None, None) => Ok(column_deriv(scope, scope.resolve_bare(&key.column).ok())),
+        (None, None) => Ok(column_deriv(
+            scope,
+            scope.resolve_bare(&key.column).ok(),
+            key.pos,
+        )),
     }
 }
 
@@ -8092,11 +8240,29 @@ fn note_subquery_deriv(scope: &Scope, q: &QueryExpr, body: &Deriv, typmod: Typmo
 
 /// A subquery output column's derivation as seen from outside it (collation.md §1): implicit for a
 /// body collation, none for none, indeterminate for a conflicted or indeterminate body output.
+/// Where a query's first output column is written (error-fields.md §10.2): its expression's
+/// location; for a `*`-expanded column the `*`, or the qualifier of `t.*`; for a set operation, its
+/// first arm's column.
+fn query_first_column_location(q: &QueryExpr) -> SrcPos {
+    match q {
+        QueryExpr::Select(sel) => match &sel.items {
+            SelectItems::All(star) => star.1,
+            SelectItems::Items(items) => match items.first().map(|i| &i.expr) {
+                Some(Expr::QualifiedStar { pos, .. }) => pos.1,
+                Some(e) => e.location(),
+                None => SrcPos::NONE,
+            },
+        },
+        QueryExpr::SetOp(op) => query_first_column_location(&op.lhs),
+        QueryExpr::With(w) => query_first_column_location(&w.body),
+    }
+}
+
 fn subquery_output_deriv(body: &Deriv) -> Deriv {
     match body {
-        Deriv::Implicit(n) | Deriv::Explicit(n) => Deriv::Implicit(n.clone()),
+        Deriv::Implicit(n, pos) | Deriv::Explicit(n, pos) => Deriv::Implicit(n.clone(), *pos),
         Deriv::None => Deriv::None,
-        Deriv::Indeterminate | Deriv::Conflicted => Deriv::Indeterminate,
+        Deriv::Indeterminate(_) | Deriv::Conflicted => Deriv::Indeterminate(SrcPos::NONE),
     }
 }
 
@@ -8114,12 +8280,13 @@ pub(crate) fn sort_target_collation(
 
 /// 42P21 for an indeterminate sort / grouping target (see [`sort_target_collation`]).
 pub(crate) fn reject_indeterminate_target(d: &Deriv) -> Result<()> {
-    if matches!(d, Deriv::Indeterminate) {
+    if let Deriv::Indeterminate(pos) = d {
         return Err(EngineError::new(
             SqlState::CollationMismatch,
             "collation mismatch between implicit collations",
         )
-        .hinted(error_hint::COLLATION_IMPLICIT_MISMATCH));
+        .hinted(error_hint::COLLATION_IMPLICIT_MISMATCH)
+        .with_position(pos.0));
     }
     Ok(())
 }
@@ -8232,13 +8399,13 @@ pub(crate) fn common_collation(inputs: &[Deriv], none_ok: bool) -> Result<Deriv>
         d = combine_deriv(d, x.clone())?;
     }
     Ok(match d {
-        Deriv::Explicit(name) => Deriv::Implicit(name),
-        Deriv::Indeterminate if none_ok => Deriv::Conflicted,
-        Deriv::Indeterminate => {
+        Deriv::Explicit(name, pos) => Deriv::Implicit(name, pos),
+        Deriv::Indeterminate(_) if none_ok => Deriv::Conflicted,
+        Deriv::Indeterminate(pos) => {
             let names: Vec<&str> = inputs
                 .iter()
                 .filter_map(|x| match x {
-                    Deriv::Implicit(n) => Some(n.as_str()),
+                    Deriv::Implicit(n, _) => Some(n.as_str()),
                     _ => Option::None,
                 })
                 .collect();
@@ -8249,17 +8416,22 @@ pub(crate) fn common_collation(inputs: &[Deriv], none_ok: bool) -> Result<Deriv>
                 _ => "collation mismatch between implicit collations".to_string(),
             };
             return Err(EngineError::new(SqlState::CollationMismatch, msg)
-                .hinted(error_hint::COLLATION_IMPLICIT_MISMATCH));
+                .hinted(error_hint::COLLATION_IMPLICIT_MISMATCH)
+                .with_position(pos.0));
         }
         other => other,
     })
 }
 
-/// The implicit derivation of a resolved column reference: a text column carries `Implicit(name)`
-/// (its frozen collation, `C` if none); a non-text column or an unresolvable reference is `None`.
-pub(crate) fn column_deriv(scope: &Scope, r: Option<Resolved>) -> Deriv {
+/// The implicit derivation of a resolved column reference written at `pos`: a text column carries
+/// `Implicit(name)` (its frozen collation, `C` if none); a non-text column or an unresolvable
+/// reference is `None`.
+pub(crate) fn column_deriv(scope: &Scope, r: Option<Resolved>, pos: SrcPos) -> Deriv {
     match r {
-        Some(r) => cat_column_deriv(scope.column_of(r)),
+        Some(r) => match cat_column_deriv(scope.column_of(r)) {
+            Deriv::Implicit(n, _) => Deriv::Implicit(n, pos),
+            other => other,
+        },
         None => Deriv::None,
     }
 }
@@ -8275,7 +8447,10 @@ pub(crate) fn cat_column_deriv(col: &Column) -> Deriv {
     if col.collation_conflict {
         return Deriv::Conflicted;
     }
-    Deriv::Implicit(col.collation.clone().unwrap_or_else(|| "C".to_string()))
+    Deriv::Implicit(
+        col.collation.clone().unwrap_or_else(|| "C".to_string()),
+        SrcPos::NONE,
+    )
 }
 
 /// The concrete collation a sort over a bare column reference uses absent an explicit `COLLATE`:
@@ -8290,31 +8465,36 @@ pub(crate) fn column_collation(
 /// Combine two operands' derivations (spec/design/collation.md §1/§7, PG's rules). Explicit
 /// dominates; two DIFFERENT explicit collations conflict eagerly (42P21); two different implicit
 /// collations yield `Indeterminate` (deferred to 42P22 on use); explicit resolves an indeterminacy.
+/// `a` is the state so far and `b` the next input, PostgreSQL's `merge_collation_state`: a
+/// stronger input brings its own location, an equal one keeps the state's, and two different
+/// implicit collations record `b`'s location — the input that brought the second (§10.2). The
+/// explicit conflict is located at `b`'s `COLLATE`.
 pub(crate) fn combine_deriv(a: Deriv, b: Deriv) -> Result<Deriv> {
     use Deriv::*;
     Ok(match (a, b) {
         // A conflicted (no-collation) input yields to anything — PostgreSQL's InvalidOid strength.
         (Conflicted, x) | (x, Conflicted) => x,
-        (Explicit(x), Explicit(y)) => {
+        (Explicit(x, lx), Explicit(y, ly)) => {
             if x != y {
                 return Err(EngineError::new(
                     SqlState::CollationMismatch,
                     format!("collation mismatch between explicit collations \"{x}\" and \"{y}\""),
                 )
-                .no_hint());
+                .no_hint()
+                .with_position(ly.0));
             }
-            Explicit(x)
+            Explicit(x, lx)
         }
-        (Explicit(x), _) | (_, Explicit(x)) => Explicit(x),
-        (Indeterminate, _) | (_, Indeterminate) => Indeterminate,
-        (Implicit(x), Implicit(y)) => {
+        (Explicit(x, l), _) | (_, Explicit(x, l)) => Explicit(x, l),
+        (Indeterminate(l), _) | (_, Indeterminate(l)) => Indeterminate(l),
+        (Implicit(x, lx), Implicit(y, ly)) => {
             if x == y {
-                Implicit(x)
+                Implicit(x, lx)
             } else {
-                Indeterminate
+                Indeterminate(ly)
             }
         }
-        (Implicit(x), None) | (None, Implicit(x)) => Implicit(x),
+        (Implicit(x, l), None) | (None, Implicit(x, l)) => Implicit(x, l),
         (None, None) => None,
     })
 }
@@ -8328,8 +8508,10 @@ pub(crate) fn resolve_deriv(
 ) -> Result<Option<std::sync::Arc<Collation>>> {
     match d {
         Deriv::None => Ok(None),
-        Deriv::Implicit(name) | Deriv::Explicit(name) => resolve_collation_name(catalog, &name),
-        Deriv::Indeterminate | Deriv::Conflicted => Err(EngineError::new(
+        Deriv::Implicit(name, _) | Deriv::Explicit(name, _) => {
+            resolve_collation_name(catalog, &name)
+        }
+        Deriv::Indeterminate(_) | Deriv::Conflicted => Err(EngineError::new(
             SqlState::IndeterminateCollation,
             "could not determine which collation to use for string comparison",
         )

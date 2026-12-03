@@ -144,6 +144,8 @@ pub(crate) use host_batch::{HostBatch, ReadAhead, read_ahead_cap};
 mod snapshot;
 mod statistics;
 pub(crate) use statistics::*;
+mod dependents;
+pub(crate) use dependents::DepObject;
 mod views;
 pub(crate) use views::*;
 mod matviews;

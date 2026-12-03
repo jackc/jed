@@ -273,6 +273,7 @@ impl Engine {
             layer: None,
             nullable: false,
             row_names: None,
+            join_hidden: None,
         })
     }
 
@@ -1487,6 +1488,7 @@ impl Engine {
             layer: None,
             nullable: false,
             row_names: None,
+            join_hidden: None,
         };
         let contradiction = where_contradicts(filter);
         let mutation = self.plan_mutation_scan(db, table, filter, contradiction);
@@ -1603,6 +1605,7 @@ impl Engine {
                 layer: None,
                 nullable: false,
                 row_names: None,
+                join_hidden: None,
             };
             // Each key's width is its target column's: the type's fixed width, else the column's
             // analyzed average width, else the default variable-width key (§8.4).

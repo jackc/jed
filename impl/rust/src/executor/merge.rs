@@ -179,6 +179,7 @@ fn source_rel<'a>(table: &'a Table, label: &str, offset: usize) -> ScopeRel<'a> 
         layer: None,
         nullable: false,
         row_names: None,
+        join_hidden: None,
     }
 }
 
@@ -202,6 +203,7 @@ fn version_rel<'a>(
         layer: vw.map(|vw| &vw.top),
         nullable: false,
         row_names: None,
+        join_hidden: None,
     }
 }
 

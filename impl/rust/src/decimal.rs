@@ -93,6 +93,21 @@ fn overflow() -> EngineError {
     .with_data_type("decimal")
 }
 
+/// A value that does not fit `numeric(precision, scale)`: `22003` `numeric field overflow` with
+/// PostgreSQL's `apply_typmod` Detail (spec/design/error-fields.md §9.10). The bound is
+/// `10^{p−s}`, written `1` when `p − s` is 0.
+pub fn typmod_overflow(precision: i64, scale: i64) -> EngineError {
+    let diff = precision - scale;
+    let bound = if diff == 0 {
+        "1".to_string()
+    } else {
+        format!("10^{diff}")
+    };
+    EngineError::new(SqlState::NumericValueOutOfRange, "numeric field overflow").with_detail(Some(format!(
+            "A field with precision {precision}, scale {scale} must round to an absolute value less than {bound}."
+        )))
+}
+
 fn div_by_zero() -> EngineError {
     EngineError::new(SqlState::DivisionByZero, "division by zero")
 }
@@ -835,7 +850,9 @@ impl Decimal {
         // The rounded coefficient is the unscaled integer followed by `zeros` zeros (a negative
         // scale); zero always fits.
         if !rounded.is_zero() && rounded.precision() > precision + zeros {
-            return Err(overflow());
+            return Err(
+                typmod_overflow(i64::from(precision), i64::from(scale)).with_data_type("decimal")
+            );
         }
         Ok(rounded)
     }

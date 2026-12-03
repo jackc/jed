@@ -564,6 +564,9 @@ pub(crate) struct SelectPlan {
     /// The output layout of an unaliased parenthesized join's body (planner.rs
     /// `join_group_outputs`; spec/design/grammar.md §15); `None` for every written SELECT.
     pub(crate) group: Option<JoinGroupLayout>,
+    /// The inner relations of an ALIASED parenthesized join's body, which its alias hides (spec/
+    /// design/error-fields.md §11.8): `Some` (possibly empty) only for such a body.
+    pub(crate) join_hidden: Option<Vec<crate::executor::scope::UnseenRel>>,
     /// The plan's physical / access-path decisions — set ONLY by the `optimize_select` pass
     /// (optimize.rs); default (zero-valued) when resolve hands the plan over
     /// (spec/design/planner.md §4).
