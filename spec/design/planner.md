@@ -715,10 +715,18 @@ the three preceding sort-elision decisions. Rules 4–6 that select scan order r
 exclusive by their gates; hash join preserves the same physical-outer then physical-inner candidate
 enumeration and may compose with join sort-elision.
 
-A `DISTINCT ON` plan ([grammar.md](grammar.md) §11.1) sets none of the order fields. Rules 4–8
-treat it as having no `ORDER BY` and no `LIMIT`/`OFFSET`: its access path and join order are
-chosen as for the unordered, unlimited query, and the executor always sorts and then dedups. A sort
-the scan could have served, and the top-N it would allow, are a follow-on.
+A `DISTINCT ON` plan ([grammar.md](grammar.md) §11.1) is planned without its `LIMIT`/`OFFSET`:
+rules 4–8 see no LIMIT, so its access path and join order are chosen as for the unlimited query, an
+order-only index walk (rule 5 adds one only under a LIMIT) is never a candidate, and rule 8 never
+fires. A single-base-relation plan with no aggregate or window keeps its **effective sort** — the
+`ORDER BY` with the unmatched `ON` keys appended — for rules 4 and 5, so the primary-key order
+(forward or reverse) or the walk of a bounding ordered index may serve it like any `ORDER BY`. When
+it does, the sort is elided and the executor deduplicates as rows stream: a row whose `ON` key
+equals the previous kept row's is dropped unprojected (the compare is unmetered, as after a sort),
+and `LIMIT` stops the scan once its window is full (cost.md §3 "`SELECT DISTINCT ON`"). Every other
+`DISTINCT ON` plan sets none of the order fields, and the executor sorts and then dedups. As for a
+streaming plain `DISTINCT`, the estimate does not model the early stop: it is the unlimited
+pipeline's, sliced at the `Limit` node (estimator.md §8.3).
 
 The physical fields live in a dedicated sub-struct of the plan (`phys` — Go
 `physicalPlan`, Rust/TS `PhysicalPlan`), so the stage boundary is visible in the type: the

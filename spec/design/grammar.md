@@ -777,13 +777,15 @@ traps only on the emitted row's `b`. This diverges from PostgreSQL, which comput
 item below its sort, over every row, and so can trap on a row the dedup drops (the override ledger
 records the case).
 
-**Planning.** A `DISTINCT ON` query always takes the blocking sort path. The streaming scan, the
-`ORDER BY` top-k, and the `LIMIT` early-out over an ordered scan are not used, since a row the sort
-keeps may still be dropped. A WHERE conjunct is never pushed into a `DISTINCT ON` derived-table or
+**Planning.** When the scan already yields the effective sort order — the primary-key order, or
+the walk of a bounding ordered index, of a single-table query with no aggregate or window — the sort
+is elided and the dedup runs as rows stream, so a `LIMIT` stops the scan once its window is full
+(planner.md §4). Otherwise the query takes the blocking sort path; the `ORDER BY` top-k never
+applies, since a row the top-k keeps may still be dropped. A WHERE conjunct is never pushed into a `DISTINCT ON` derived-table or
 CTE body (planner.md §3): filtering before the dedup changes which row survives. A `DISTINCT ON`
 view is not automatically updatable (views.md §15). EXPLAIN renders `Distinct` with detail `on=N`
-(the dedup key count) *above* the `Sort`, its execution order (explain.md §4). Streaming dedup over
-an order-satisfying scan, and pushdown of conjuncts that read only `ON` keys, are follow-ons.
+(the dedup key count) *above* the `Sort`, its execution order (explain.md §4). Pushdown of conjuncts
+that read only `ON` keys is a follow-on.
 
 ## 12. Multi-row `INSERT`
 

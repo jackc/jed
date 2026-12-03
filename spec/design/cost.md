@@ -1004,7 +1004,7 @@ primary-key order", and its index and join variants) and a `DISTINCT` streamed i
 |---|---|---|
 | Query `ORDER BY`: the eager sort, the external sorter, the collated survivor buffer, the top-k heap, and the bounded-spill lane | each pre-sort row (post-`WHERE`; in a grouped query each group row; a `SELECT DISTINCT` query sorts before it dedups, so every row) | the `ORDER BY` keys |
 | A set operation's trailing `ORDER BY` | each combined output row | its `ORDER BY` keys |
-| `DISTINCT ON` | each pre-sort row | the `ON` expressions, then the remaining `ORDER BY` keys |
+| `DISTINCT ON` (unless the scan order serves it, planner.md §4) | each pre-sort row | the `ON` expressions, then the remaining `ORDER BY` keys |
 | A window, once per shared partition/sort group with an `ORDER BY` ([window.md](window.md) §5.2) | each input row | the group's `ORDER BY` keys |
 | An in-aggregate `ORDER BY` ([aggregates.md](aggregates.md) §22) | each input that passes the aggregate's `FILTER`, as its keys are evaluated (before a `DISTINCT` check) | its `ORDER BY` keys |
 | An ordered-set aggregate's `WITHIN GROUP` sort (`mode`, `percentile_disc`, `percentile_cont`) | each retained (non-NULL) input, as it is retained | the `WITHIN GROUP` key, as it is sorted: numeric `percentile_cont` sorts its inputs widened to `f64`, which measure 0 |
@@ -1412,9 +1412,17 @@ it needs no projection to decide a duplicate. Its charges are the plain `ORDER B
 expression key is materialized once per sorted row and charges its `operator_eval`s. The sort charges
 each row's keys, the `ON` expressions first (§ "`sort_key` / `hash_key`"); the sort's comparisons and the dedup
 compare are unmetered. Projection `operator_eval` and `row_produced` are charged only for
-emitted rows, after `LIMIT`/`OFFSET`. A `DISTINCT ON` query never takes the streaming scan, the
-`ORDER BY` top-k, or a `LIMIT` early-out, so every filtered row is still scanned
-(`storage_row_read`) whatever the `LIMIT`.
+emitted rows, after `LIMIT`/`OFFSET`. A `DISTINCT ON` query never takes the `ORDER BY` top-k.
+
+When the scan already yields the effective sort order (planner.md §4: the primary-key order,
+forward or reverse, or the walk of a bounding ordered index), the sort is **elided** and charges no
+`sort_key`; each scanned row that passes the `WHERE` is compared with the previous kept row's `ON`
+key (unmetered) and, when equal, dropped unprojected. With a `LIMIT` the scan **stops** once
+`OFFSET + LIMIT` rows are kept, so `storage_row_read` and the `WHERE` charges cover only the rows
+read up to the last kept row; the rows skipped by `OFFSET` are kept but never projected. Rows are
+byte-identical to the sort-then-dedup answer. `query/distinct_on_streaming.test` pins the
+primary-key, reverse and index-walk cases. Otherwise every filtered row is scanned whatever the
+`LIMIT`.
 
 ### JOIN — nested-loop and deterministic hash contracts
 

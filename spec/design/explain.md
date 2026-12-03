@@ -133,7 +133,8 @@ The fixed node vocabulary is:
 A SELECT renders outermost first in this order: Limit → non-elided Sort → Distinct → Window →
 Aggregate → Filter → FROM tree. A `DISTINCT ON` query ([grammar.md](grammar.md) §11.1) dedups
 after its sort, so its `Distinct` renders above the `Sort` (Limit → Distinct → non-elided Sort →
-Window → …), with detail `on=N`, the number of dedup keys. Plain `DISTINCT` keeps detail `-`. The FROM tree is the selected left-deep physical join order. A sort
+Window → …), with detail `on=N`, the number of dedup keys; when the scan order serves its sort
+(planner.md §4) the `Sort` is omitted and `Distinct` sits on the ordered FROM root. Plain `DISTINCT` keeps detail `-`. The FROM tree is the selected left-deep physical join order. A sort
 served by scan/join order is omitted and its `ordered:` note is placed on the FROM root.
 
 `LANE TRUE` repeats one statement-level tag on every row:
