@@ -1921,6 +1921,63 @@ fn index_set_structural_selectivity(
     )
 }
 
+/// A PK candidate's estimated point descents (cost.md §3 "`index_fetch`", estimator.md §8.1): 1 for a
+/// whole-key equality bound; for an interval set, its structurally non-empty pure-equality disjuncts
+/// (a single-column key) or, for a composite tuple set consuming every member as a point member, the
+/// product of the member counts. Any other candidate makes none.
+pub(crate) fn pk_point_probes(bound: Option<&ScanBound>) -> i64 {
+    match bound {
+        Some(ScanBound::Pk(bound)) => {
+            let whole = bound.eq_cols.len() == bound.member_count && bound.range.is_none();
+            let impossible = bound
+                .eq_cols
+                .iter()
+                .any(|column| estimator_equality_sources_impossible(&column.srcs, column.col_type));
+            i64::from(whole && !impossible)
+        }
+        Some(ScanBound::PkSet(bound)) if bound.tuple.is_empty() => {
+            estimator_interval_terms(&bound.specs, bound.pk_type)
+                .iter()
+                .filter(|terms| {
+                    !terms.is_empty()
+                        && terms.iter().all(|term| term.op == CmpOp::Eq)
+                        && !matches!(
+                            estimator_range_terms(terms, bound.pk_type),
+                            crate::estimator::Selectivity::Zero
+                        )
+                })
+                .count() as i64
+        }
+        Some(ScanBound::PkSet(bound)) => {
+            let mut product = 1i64;
+            let mut consumed = 0usize;
+            for (i, m) in bound.tuple.iter().enumerate() {
+                if tuple_member_empty(m) {
+                    return 0;
+                }
+                let count = tuple_member_count(m);
+                if i > 0
+                    && count > 1
+                    && crate::estimator::sat_mul(product, count) > MAX_KEY_SET_PROBES as i64
+                {
+                    break;
+                }
+                if !m.point {
+                    return 0;
+                }
+                product = crate::estimator::sat_mul(product, count);
+                consumed += 1;
+            }
+            if consumed == bound.member_count {
+                product
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
 /// A PK interval set's structural access selectivity: the single-key interval estimate, or the
 /// composite tuple-set walk.
 fn pk_set_structural_selectivity(bound: &PkKeySet) -> crate::estimator::Selectivity {
@@ -2911,6 +2968,7 @@ pub(crate) fn estimate_scan_candidates(
                 table_height,
                 filter_nodes,
                 access_work,
+                point_probes: pk_point_probes(candidate.bound.as_ref()),
                 produces_rows,
             })
         })
@@ -3054,6 +3112,7 @@ pub(crate) fn estimate_selected_scan(
         table_height,
         filter_nodes: estimator_operator_nodes(residual),
         access_work,
+        point_probes: pk_point_probes(bound),
         produces_rows: false,
     });
     candidate.units[crate::estimator_constants::UNIT_OPERATOR_EVAL] = 0;

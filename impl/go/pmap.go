@@ -1160,6 +1160,21 @@ type keyBound struct {
 	hiInc bool
 }
 
+// isPoint reports whether the bound is a whole-key point: both endpoints present, inclusive and
+// equal. A point descent charges one index_fetch (cost.md §3 "index_fetch"); a range — merged
+// adjacent points or a composite prefix [p, succ(p)) included — charges none.
+func (b keyBound) isPoint() bool {
+	return b.loInc && b.hiInc && b.lo != nil && b.hi != nil && bytes.Equal(b.lo, b.hi)
+}
+
+// pointFetches is the index_fetch count a scan of the bound charges: 1 for a point, else 0.
+func (b keyBound) pointFetches() int {
+	if b.isPoint() {
+		return 1
+	}
+	return 0
+}
+
 // unboundedBound is the full-table bound (−∞..+∞): every node overlaps it, so it reproduces the
 // full scan exactly.
 func unboundedBound() keyBound { return keyBound{} }

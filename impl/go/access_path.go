@@ -2839,17 +2839,18 @@ func tupleIntervalSet(ks *pkKeySetPlan, params []Value, outer []storedRow, left 
 
 // pkKeySetRows executes canonical logical intervals over the row's own B-tree. It retains storage
 // keys for mutation consumers and sums each disjoint interval's page/slab block.
-func (db *engine) pkKeySetRows(store *tableStore, ks *pkKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow, masked bool) (entries []entry, pages, slabs int, err error) {
+func (db *engine) pkKeySetRows(store *tableStore, ks *pkKeySetPlan, params []Value, outer []storedRow, mask []bool, left storedRow, masked bool) (entries []entry, pages, slabs, fetches int, err error) {
 	for _, b := range ks.intervals(params, outer, left) {
 		es, p, sl, err := store.RangeScanWithUnits(b, mask)
 		if err != nil {
-			return nil, 0, 0, err
+			return nil, 0, 0, 0, err
 		}
 		entries = append(entries, es...)
 		pages += p
 		slabs += sl
+		fetches += b.pointFetches() // a point interval is a PK point descent (cost.md §3)
 	}
-	return entries, pages, slabs, nil
+	return entries, pages, slabs, fetches, nil
 }
 
 // indexKeySetRows probes the set's canonical intervals in the secondary index's key space. Each admitted index entry point-looks-up the table row; the complete WHERE remains residual.
@@ -2961,7 +2962,7 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 			return mutationScanBatch{empty: true}, nil
 		}
 		entries, pages, slabs, err := store.RangeScanWithUnits(kb, mask)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: kb.pointFetches()}, err
 	}
 	if b.index != nil {
 		entries, pages, slabs, fetches, err := db.indexBoundEntries(tableName, b.index, params, env.outer, mask, nil)
@@ -2978,8 +2979,8 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.pkSet != nil {
-		entries, pages, slabs, err := db.pkKeySetRows(store, b.pkSet, params, env.outer, mask, nil, false)
-		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs}, err
+		entries, pages, slabs, fetches, err := db.pkKeySetRows(store, b.pkSet, params, env.outer, mask, nil, false)
+		return mutationScanBatch{entries: entries, pages: pages, slabs: slabs, fetches: fetches}, err
 	}
 	if b.indexSet != nil {
 		entries, pages, slabs, fetches, err := db.indexKeySetEntries(tableName, b.indexSet, params, env.outer, mask, nil)

@@ -513,6 +513,7 @@ import {
   colNumSlot,
   colIsNull,
   compareBytes,
+  pointFetches,
   unboundedBound,
 } from "./pmap.ts";
 import {
@@ -5499,6 +5500,9 @@ export class Engine {
     } else {
       const pages = estimatorClampPages(cap, BigInt(store.nodeCount()), height);
       if (pages < plan.root.units[UNIT_PAGE_READ]!) plan.root.units[UNIT_PAGE_READ] = pages;
+      // A streaming PK interval set starts only the point intervals the prefix needs.
+      if (bound !== null && bound.kind === "pkSet" && plan.root.units[UNIT_INDEX_FETCH]! > cap)
+        plan.root.units[UNIT_INDEX_FETCH] = cap;
     }
     plan.nodes[0] = plan.root;
   }
@@ -14417,7 +14421,8 @@ export class Engine {
   }
 
   // Execute canonical logical intervals over the row's own B-tree. Storage keys are retained for
-  // mutation consumers, and each disjoint interval's page/slab block is summed.
+  // mutation consumers, and each disjoint interval's page/slab block is summed; a point interval is a
+  // PK point descent and adds one index_fetch (cost.md §3).
   pkKeySetRows(
     store: TableStore,
     ks: PkKeySet,
@@ -14440,6 +14445,7 @@ export class Engine {
     const entries: Entry[] = [];
     let pages = 0;
     let slabs = 0;
+    let fetches = 0;
     for (const b of pkKeySetIntervals(ks, params, outer, left)) {
       if (shouldCooperate()) yield COOPERATE;
       const u = yield* store.rangeScanWithUnitsSteps(b, mask);
@@ -14449,8 +14455,9 @@ export class Engine {
       }
       pages += u.pages;
       slabs += u.slabs;
+      fetches += pointFetches(b);
     }
-    return { entries, pages, slabs, fetches: 0 };
+    return { entries, pages, slabs, fetches };
   }
 
   // Map canonical logical intervals into the secondary index's present-value key space. Each
@@ -14566,7 +14573,13 @@ export class Engine {
       case "pk": {
         const r = yield* scanEntriesSteps(store, b.pk, params, mask, env.outer);
         if (r.entries === null) return { entries: [], pages: 0, slabs: 0, fetches: 0, empty: true };
-        return { entries: r.entries, pages: r.overlap, slabs: r.slabs, fetches: 0, empty: false };
+        return {
+          entries: r.entries,
+          pages: r.overlap,
+          slabs: r.slabs,
+          fetches: r.fetches,
+          empty: false,
+        };
       }
       case "index": {
         const r = yield* this.indexBoundEntriesSteps(
@@ -27723,25 +27736,34 @@ export class Engine {
         | { kind: "deferred"; key: Uint8Array }
         | { kind: "prefetched"; row: Row | undefined }
         | null = null;
+      // fetches: a whole-key descent charges one index_fetch (cost.md §3 "index_fetch").
       let su: { pages: number; slabs: number };
+      let fetches = 0;
       if (point.kind === "key" && store.anySpillableTouched(sp.relMasks[0]!)) {
         const got = yield* store.getWithUnitsSteps(point.key, sp.relMasks[0]!);
         su = { pages: got.pages, slabs: got.slabs };
+        fetches = 1;
         pointInput = { kind: "prefetched", row: got.row };
       } else if (point.kind === "key") {
         su = { pages: store.pointNodeCount(), slabs: 0 };
+        fetches = 1;
         pointInput = { kind: "deferred", key: point.key };
       } else if (point.kind === "empty") {
         su = { pages: 0, slabs: 0 };
         pointInput = { kind: "prefetched", row: undefined };
+      } else if (empty) {
+        su = { pages: 0, slabs: 0 };
       } else {
-        su = empty
-          ? { pages: 0, slabs: 0 }
-          : yield* store.overlapScanUnitsSteps(keyB, sp.relMasks[0]!);
+        su = yield* store.overlapScanUnitsSteps(keyB, sp.relMasks[0]!);
+        fetches = pointFetches(keyB);
       }
       const meter = snap.session.newMeter();
       meter.accrued = subqueryCost; // the folded constant cost (lifetime already charged)
-      meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
+      meter.charge(
+        COSTS.pageRead * BigInt(su.pages) +
+          COSTS.valueDecompress * BigInt(su.slabs) +
+          COSTS.indexFetch * BigInt(fetches),
+      );
 
       const env: EvalEnv = {
         params: bound,
@@ -28076,7 +28098,11 @@ export class Engine {
         reverse: boolean,
       ): Steps<boolean> {
         const su = yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
-        meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
+        meter.charge(
+          COSTS.pageRead * BigInt(su.pages) +
+            COSTS.valueDecompress * BigInt(su.slabs) +
+            COSTS.indexFetch * BigInt(pointFetches(bound)),
+        );
         if (!canPull) return false;
         if (ra !== null) {
           // Read the interval ahead: the pull charges nothing, and a storage error is deferred to the
@@ -28368,7 +28394,12 @@ export class Engine {
     const su = empty
       ? { pages: 0, slabs: 0 }
       : yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
-    meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
+    const fetches = empty ? 0 : pointFetches(bound);
+    meter.charge(
+      COSTS.pageRead * BigInt(su.pages) +
+        COSTS.valueDecompress * BigInt(su.slabs) +
+        COSTS.indexFetch * BigInt(fetches),
+    );
 
     const limit = plan.limit!; // non-null (windowTopNEligible)
     const offset = plan.offset ?? 0n;
@@ -28564,7 +28595,12 @@ export class Engine {
     const su = empty
       ? { pages: 0, slabs: 0 }
       : yield* store.overlapScanUnitsSteps(bound, plan.relMasks[0]!);
-    meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
+    const fetches = empty ? 0 : pointFetches(bound);
+    meter.charge(
+      COSTS.pageRead * BigInt(su.pages) +
+        COSTS.valueDecompress * BigInt(su.slabs) +
+        COSTS.indexFetch * BigInt(fetches),
+    );
 
     // Build the sorted source in ORDER BY order, deferring the window's rowProduced + projection to the
     // lazy emitter drive (the caller). Two ways to sort, both yielding a SortedRows pull iterator over
@@ -29478,6 +29514,7 @@ export class Engine {
         rows = u.entries.map((e) => e.row);
         nodeCount = u.pages;
         slabs = u.slabs;
+        fetches = pointFetches(b); // a whole-key point is a PK point descent (cost.md §3)
       }
     } else if (relBound !== null && relBound.kind === "pkSet") {
       // Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the distinct
@@ -29493,6 +29530,7 @@ export class Engine {
       rows = r.entries.map((e) => e.row);
       nodeCount = r.pages;
       slabs = r.slabs;
+      fetches = r.fetches;
     } else if (relBound !== null && relBound.kind === "indexSet") {
       // Merged secondary-index point-set (cost.md §3 "OR / IN-list").
       const r = yield* this.indexKeySetRowsSteps(
@@ -29756,6 +29794,8 @@ export class Engine {
       if (bb === null) doScan = false;
       else b = bb;
     }
+    // A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
+    const fetchCost = doScan ? COSTS.indexFetch * BigInt(pointFetches(b)) : 0n;
     const span =
       plan.filter === null ? null : compileLaneFilter(plan.filter, store.columnTypes(), mask, env);
     const scratch = new ScratchRow(mask.length);
@@ -29825,6 +29865,7 @@ export class Engine {
           // Preserve consumed work even though successful scans charge in bulk.
           meter.charge(
             COSTS.pageRead * BigInt(progress.nodes + units.pages) +
+              fetchCost +
               COSTS.valueDecompress * BigInt(units.decompress) +
               COSTS.storageRowRead * BigInt(visited),
           );
@@ -29836,6 +29877,7 @@ export class Engine {
           meter.charge(
             COSTS.valueDecompress * BigInt(block.slabs) +
               COSTS.pageRead * BigInt(block.pages) +
+                fetchCost +
               COSTS.storageRowRead * BigInt(all.rowCount),
           );
         }
@@ -29848,6 +29890,7 @@ export class Engine {
     // operator_eval was charged per scanned record inside the walk.
     meter.charge(
       COSTS.pageRead * BigInt(pages + units.pages) +
+        fetchCost +
         COSTS.valueDecompress * BigInt(units.decompress) +
         COSTS.storageRowRead * BigInt(rowCount),
     );
@@ -30134,6 +30177,8 @@ export class Engine {
       if (bb === null) doScan = false;
       else b = bb;
     }
+    // A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
+    const fetchCost = doScan ? COSTS.indexFetch * BigInt(pointFetches(b)) : 0n;
 
     const grouped = gset.keyCols.length === 1;
     const keyCol = grouped ? gset.keyCols[0]! : 0;
@@ -30518,6 +30563,7 @@ export class Engine {
           if (error instanceof EngineError && error.state === "query_canceled") {
             meter.charge(
               COSTS.pageRead * BigInt(progress.nodes + units.pages) +
+              fetchCost +
                 COSTS.valueDecompress * BigInt(units.decompress) +
                 COSTS.storageRowRead * BigInt(visited),
             );
@@ -30536,6 +30582,7 @@ export class Engine {
             meter.charge(
               COSTS.valueDecompress * BigInt(block.slabs) +
                 COSTS.pageRead * BigInt(block.pages) +
+                fetchCost +
                 COSTS.storageRowRead * BigInt(all.rowCount),
             );
           }
@@ -30549,6 +30596,7 @@ export class Engine {
       // row inside the walk.
       meter.charge(
         COSTS.pageRead * BigInt(pages + units.pages) +
+        fetchCost +
           COSTS.valueDecompress * BigInt(units.decompress) +
           COSTS.storageRowRead * BigInt(rowCount),
       );
@@ -31119,7 +31167,9 @@ export class Engine {
         if (bound !== null) {
           const units = yield* store.overlapScanUnitsSteps(bound, mask);
           meter.charge(
-            COSTS.valueDecompress * BigInt(units.slabs) + COSTS.pageRead * BigInt(units.pages),
+            COSTS.valueDecompress * BigInt(units.slabs) +
+              COSTS.pageRead * BigInt(units.pages) +
+              COSTS.indexFetch * BigInt(pointFetches(bound)),
           );
           // Walk the bound a leaf at a time reading only the touched columns, each resolved
           // straight from its leaf (the columnar lanes' walk, packed-leaf.md §11 Track A5): an
@@ -36362,6 +36412,47 @@ function estimatorIntervalSelectivity(
   return clip.length === 0 ? result : andSelectivity(result, estimatorRangeTerms(clip, keyType));
 }
 
+// pkPointProbes is a PK candidate's estimated point descents (cost.md §3 "index_fetch", estimator.md
+// §8.1): 1 for a whole-key equality bound; for an interval set, its structurally non-empty
+// pure-equality disjuncts (a single-column key) or, for a composite tuple set consuming every member
+// as a point member, the product of the member counts. Any other candidate makes none.
+function pkPointProbes(bound: ScanBound | null): bigint {
+  if (bound === null) return 0n;
+  if (bound.kind === "pk") {
+    const pk = bound.pk;
+    if (pk.eqCols.length !== pk.memberCount || pk.range !== null) return 0n;
+    if (pk.eqCols.some((column) => estimatorEqualitySourcesImpossible(column.srcs, column.colType)))
+      return 0n;
+    return 1n;
+  }
+  if (bound.kind !== "pkSet") return 0n;
+  const ks = bound.pkSet;
+  if (ks.tuple === undefined) {
+    let count = 0n;
+    for (const spec of estimatorIntervalSpecs(ks.specs, ks.pkType)) {
+      if (
+        spec.terms.length > 0 &&
+        spec.terms.every((term) => term.op === "eq") &&
+        estimatorRangeTerms(spec.terms, ks.pkType).kind !== "zero"
+      )
+        count++;
+    }
+    return count;
+  }
+  let product = 1;
+  let consumed = 0;
+  for (let i = 0; i < ks.tuple.length; i++) {
+    const m = ks.tuple[i]!;
+    if (tupleMemberEmpty(m)) return 0n;
+    const count = tupleMemberCount(m);
+    if (i > 0 && count > 1 && product * count > MAX_KEY_SET_PROBES) break;
+    if (!m.point) return 0n;
+    product *= count;
+    consumed++;
+  }
+  return consumed === ks.memberCount ? BigInt(product) : 0n;
+}
+
 function estimatorCandidateSelectivity(candidate: ScanCandidate, rel: ScopeRel): Selectivity {
   const bound = candidate.bound;
   if (bound === null) return { kind: "all" };
@@ -37121,6 +37212,7 @@ export function estimateScanCandidates(
       tableHeight,
       filterNodes,
       accessWork,
+      pointProbes: pkPointProbes(candidate.bound),
       producesRows,
     });
   });
@@ -42357,7 +42449,7 @@ export function scanEntries(
   pkBound: PkBound | null,
   params: Value[],
   mask: boolean[],
-): { entries: Entry[] | null; overlap: number; slabs: number } {
+): { entries: Entry[] | null; overlap: number; slabs: number; fetches: number } {
   return runSync(scanEntriesSteps(store, pkBound, params, mask));
 }
 
@@ -42367,17 +42459,18 @@ export function* scanEntriesSteps(
   params: Value[],
   mask: boolean[],
   outer: Row[] = [],
-): Steps<{ entries: Entry[] | null; overlap: number; slabs: number }> {
+): Steps<{ entries: Entry[] | null; overlap: number; slabs: number; fetches: number }> {
   if (pkBound !== null) {
     // outer is empty for a top-level statement; a MERGE target probe's bound reads the source row
     // as a correlated outer column (merge.md §3).
     const b = buildKeyBound(pkBound, params, outer, []);
-    if (b === null) return { entries: null, overlap: 0, slabs: 0 };
+    if (b === null) return { entries: null, overlap: 0, slabs: 0, fetches: 0 };
     const u = yield* store.rangeScanWithUnitsSteps(b, mask);
-    return { entries: u.entries, overlap: u.pages, slabs: u.slabs };
+    // A whole-key point bound is a PK point descent: one index_fetch (cost.md §3).
+    return { entries: u.entries, overlap: u.pages, slabs: u.slabs, fetches: pointFetches(b) };
   }
   const u = yield* store.scanWithUnitsSteps(mask);
-  return { entries: u.entries, overlap: u.pages, slabs: u.slabs };
+  return { entries: u.entries, overlap: u.pages, slabs: u.slabs, fetches: 0 };
 }
 
 // ---- Subquery helpers (spec/design/grammar.md §26) ----------------------

@@ -12,7 +12,7 @@
 # is the first DISALLOWED value: accrued *reaching* it (≥) aborts, so a ceiling equal to a query's
 # true cost aborts and one above it succeeds. The abort is an ordinary error, so an aborted DELETE /
 # UPDATE rolls back its (autocommit) transaction and leaves the table untouched.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, expr.arithmetic, types.i32, query.point_lookup, resource.cost_metering, resource.cost_limit, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -68,20 +68,27 @@ SELECT v FROM t
 40
 50
 
-# The bound is on ACTUAL accrued cost, not table size: a primary-key point lookup costs only
-# 1 page + 1 scanned + 1 filter (`id = 3`) + 1 produced = 4, so it runs under a ceiling of 8...
-# max_cost: 8
-# cost: 4
+# The bound is on ACTUAL accrued cost, not table size: on a 200-row table a primary-key point
+# lookup costs 1 page + 1 index_fetch (32, its descent — cost.md §3) + 1 scanned + 1 filter
+# (`id = 3`) + 1 produced = 36, so it runs under a ceiling of 40...
+statement ok
+CREATE TABLE big (id i32 PRIMARY KEY, v i32)
+
+statement ok
+INSERT INTO big SELECT g, g * 10 FROM generate_series(1, 200) AS g
+
+# max_cost: 40
+# cost: 36
 query I rowsort
-SELECT v FROM t WHERE id = 3
+SELECT v FROM big WHERE id = 3
 ----
 30
 
-# ...while the full scan (11) aborts under that SAME ceiling of 8. The point-lookup pushdown is
-# what makes a low ceiling usable: legitimate keyed queries pass, runaway scans do not.
-# max_cost: 8
+# ...while the full scan aborts under that SAME ceiling of 40. The point-lookup pushdown is what
+# makes a low ceiling usable: legitimate keyed queries pass, runaway scans do not.
+# max_cost: 40
 statement error 54P01
-SELECT v FROM t
+SELECT v FROM big
 
 # A primary-key range scan reads rows 2..5: 1 page + 4 scanned + 4 filter (`id >= 2`) + 4 produced
 # = 13. A ceiling equal to it aborts...

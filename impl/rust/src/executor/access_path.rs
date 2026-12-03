@@ -75,7 +75,8 @@ impl Engine {
     }
 
     /// Execute canonical logical intervals over the row's own B-tree. Storage keys are retained for
-    /// mutation consumers, and each disjoint interval's page/slab block is summed.
+    /// mutation consumers, and each disjoint interval's page/slab block is summed; a point interval is
+    /// a PK point descent and adds one `index_fetch` (cost.md §3).
     pub(crate) fn pk_key_set_rows(
         &self,
         store: &TableStore,
@@ -88,13 +89,15 @@ impl Engine {
         let mut entries: Vec<(Vec<u8>, Row)> = Vec::new();
         let mut pages = 0usize;
         let mut slabs = 0usize;
+        let mut fetches = 0usize;
         for b in ks.intervals(params, outer, left) {
             let (es, p, s) = store.range_scan_with_units(&b, mask)?;
             entries.extend(es);
             pages += p;
             slabs += s;
+            fetches += b.point_fetches();
         }
-        Ok((entries, (pages, slabs, 0)))
+        Ok((entries, (pages, slabs, fetches)))
     }
 
     /// Probe the set's canonical intervals in the secondary index's key space. Each admitted index
@@ -176,7 +179,7 @@ impl Engine {
             Some(ScanBound::Pk(bp)) => match build_key_bound(bp, params, env.outer, &[]) {
                 Some(bound) => {
                     let (entries, pages, slabs) = store.range_scan_with_units(&bound, mask)?;
-                    (entries, (pages, slabs, 0))
+                    (entries, (pages, slabs, bound.point_fetches()))
                 }
                 None => (Vec::new(), (0, 0, 0)),
             },

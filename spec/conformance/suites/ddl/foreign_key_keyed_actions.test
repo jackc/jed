@@ -6,7 +6,9 @@
 # FK tuple is one of the batch's parent tuples, and ON UPDATE CASCADE takes its new values from the
 # batch's old -> new map. Both are unmetered set membership. The rows then run the ordinary
 # pipeline. Every unit weighs 1 except index_fetch (32, charged once per child row point-looked-up
-# through an index), and every table fits in one leaf unless stated otherwise.
+# through an index or per PK point descent), and every table fits in one leaf unless stated
+# otherwise. kp is so small that each parent statement below full-scans it (with its WHERE as the
+# scan's filter) rather than pay a PK point descent's index_fetch.
 # requires: ddl.create_table, ddl.primary_key, ddl.foreign_key, ddl.foreign_key_child_index, ddl.secondary_index, ddl.column_default, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.order_by, query.aggregates, query.set_returning, query.where_eq, query.comparison_order, query.point_lookup, types.i32, types.text, types.varchar_length, ddl.unique, expr.in_list, query.logical_connectives, null.three_valued, resource.cost_metering, resource.cost_limit
 
 # --- ON DELETE CASCADE: full-scan fallback vs an index on the FK column -------------------------
@@ -23,9 +25,9 @@ INSERT INTO kp VALUES (1), (2), (3), (4)
 statement ok
 INSERT INTO kc VALUES (10, 1), (20, 1), (30, 2), (40, 3)
 
-# The parent point delete is 1 page + 1 row + 1 filter eval = 3. The cascade has no usable key, so
-# it scans kc once: 1 page + 4 rows. 3 + 5 = 8.
-# cost: 8
+# The parent delete scans kp's four rows: 1 page + 4 rows + 4 filter evals = 9. The cascade has no
+# usable key, so it scans kc once: 1 page + 4 rows. 9 + 5 = 14.
+# cost: 14
 statement ok
 DELETE FROM kp WHERE id = 1
 
@@ -41,8 +43,9 @@ statement ok
 CREATE INDEX kc_pid ON kc (pid)
 
 # With kc_pid, the cascade probes the index for pid = 2 (1 index page) and point-looks-up the one
-# admitted row (1 table page + 1 index_fetch of 32), then reads it (1 row). 3 + 3 + 32 = 38.
-# cost: 38
+# admitted row (1 table page + 1 index_fetch of 32), then reads it (1 row). The parent delete scans
+# kp's three remaining rows: 1 page + 3 rows + 3 filter evals = 7. 7 + 3 + 32 = 42.
+# cost: 42
 statement ok
 DELETE FROM kp WHERE id = 2
 
@@ -52,8 +55,9 @@ SELECT id, pid FROM kc
 40
 3
 
-# A parent with no children probes and gathers nothing: 3 + 1 index page = 4.
-# cost: 4
+# A parent with no children probes and gathers nothing: the parent scan of kp's two rows (1 page +
+# 2 rows + 2 filter evals = 5) + 1 index page = 6.
+# cost: 6
 statement ok
 DELETE FROM kp WHERE id = 4
 
@@ -83,11 +87,11 @@ SELECT id, pid FROM kc
 60
 16
 
-# The parent UPDATE is 1 page + 1 row + 1 filter eval = 3, and RETURNING adds 1 produced row. The
-# cascade probes kc_pid for pid = 3 (1 index page), point-looks-up its one child (1 page) and
+# The parent UPDATE scans kp's three rows (3, 15, 16): 1 page + 3 rows + 3 filter evals = 7, and
+# RETURNING adds 1 produced row. The cascade probes kc_pid for pid = 3 (1 index page), point-looks-up its one child (1 page) and
 # reads it (1 row), plus the 32 index_fetch. The cascade's assignment is a placeholder self-reference:
-# 0 evals. 4 + 3 + 32 = 39.
-# cost: 39
+# 0 evals. 8 + 3 + 32 = 43.
+# cost: 43
 query I nosort
 UPDATE kp SET id = 30 WHERE id = 3 RETURNING id
 ----

@@ -10,6 +10,8 @@ package jed
 // (tests/overflow_cost.test.ts).
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -52,6 +54,11 @@ func TestOverflowCostFullScanChargesChainPages(t *testing.T) {
 func TestOverflowCostBoundedScanChargesOnlyAdmittedChains(t *testing.T) {
 	t.Parallel()
 	db := overflowTables(t)
+	// Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+	// point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+	// (and pay row 1's chain for every lookup). Both trees stay one leaf.
+	mustExec(t, db, inlineFillerRows("spill", 3, 30))
+	mustExec(t, db, inlineFillerRows("control", 3, 30))
 	// The point lookup that admits the spilled record pays its chain ...
 	spillHit := mustCost(t, db, "SELECT * FROM spill WHERE id = 1")
 	controlHit := mustCost(t, db, "SELECT * FROM control WHERE id = 1")
@@ -69,6 +76,20 @@ func TestOverflowCostBoundedScanChargesOnlyAdmittedChains(t *testing.T) {
 	if spillInline != controlInline {
 		t.Fatalf("inline lookup: cost %d, want %d", spillInline, controlInline)
 	}
+}
+
+// inlineFillerRows is an INSERT of rows lo..hi into an (id, body text) table, each body the short
+// inline 'f'.
+func inlineFillerRows(table string, lo, hi int) string {
+	var b strings.Builder
+	b.WriteString("INSERT INTO " + table + " VALUES ")
+	for i := lo; i <= hi; i++ {
+		if i > lo {
+			b.WriteByte(',')
+		}
+		fmt.Fprintf(&b, "(%d,'f')", i)
+	}
+	return b.String()
 }
 
 func TestOverflowCostLimitDoesNotLowerTheBlock(t *testing.T) {

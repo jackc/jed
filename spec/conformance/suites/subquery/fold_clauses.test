@@ -106,7 +106,7 @@ SELECT (SELECT count(*) FROM t i WHERE i.a = o.a GROUP BY (SELECT 1)) FROM t o O
 
 # A CORRELATED GROUP BY key is not folded: it re-executes per input row.
 # names: count
-# cost: 39
+# cost: 79
 query I rowsort
 SELECT count(*) FROM t GROUP BY (SELECT o.a FROM t o WHERE o.id = t.id)
 ----

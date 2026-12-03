@@ -29,7 +29,7 @@ INSERT INTO o VALUES (1), (2), (3), (4)
 # --- key-bound membership subqueries in a body probe the key ---------------------------------------
 
 # A derived table's IN (SELECT …) bounds its scan: three probes, not the whole table.
-# cost: 39
+# cost: 135
 query I rowsort
 SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
 ----
@@ -41,7 +41,7 @@ SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
 statement ok
 CREATE VIEW picked AS SELECT id, v FROM big WHERE id IN (SELECT k FROM pick)
 
-# cost: 39
+# cost: 135
 query I rowsort
 SELECT v FROM picked
 ----
@@ -50,7 +50,7 @@ SELECT v FROM picked
 70
 
 # A single-reference CTE is inlined; its body bounds the same way.
-# cost: 33
+# cost: 129
 query I rowsort
 WITH c AS (SELECT v FROM big WHERE id = ANY (SELECT k FROM pick)) SELECT v FROM c
 ----
@@ -59,7 +59,7 @@ WITH c AS (SELECT v FROM big WHERE id = ANY (SELECT k FROM pick)) SELECT v FROM 
 70
 
 # A MATERIALIZED CTE body runs once and bounds the same way.
-# cost: 42
+# cost: 138
 query I rowsort
 WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) SELECT v FROM c
 ----
@@ -69,7 +69,7 @@ WITH c AS MATERIALIZED (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) SELE
 
 # A LATERAL body run once per outer row: the subquery runs once, the key set reads its values on
 # every run.
-# cost: 162
+# cost: 546
 query II rowsort
 SELECT o.id, l.v FROM o, LATERAL (SELECT v FROM big WHERE id IN (SELECT k FROM pick) AND id > o.id * 10) AS l
 ----

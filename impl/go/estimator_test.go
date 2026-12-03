@@ -89,6 +89,7 @@ func TestSharedEstimatorVectors(t *testing.T) {
 			scanRows: row.int("scan_rows"), outputRows: row.int("output_rows"),
 			accessPages: row.int("access_pages"), tableHeight: row.int("table_height"),
 			filterNodes: row.int("filter_nodes"), accessWork: row.int("access_work"),
+			pointProbes:  optionalInt(row, "point_probes"),
 			producesRows: row.boolVal("produces_rows"),
 		})
 		if estimate.rows != row.int("est_rows") || estimate.cost != row.int("est_cost") || estimate.tieKey != row.str("tie_key") {
@@ -104,4 +105,12 @@ func TestSharedEstimatorVectors(t *testing.T) {
 			}
 		}
 	}
+}
+
+// optionalInt reads an optional integer field, 0 when absent.
+func optionalInt(row tomlRow, key string) int64 {
+	if !row.has(key) {
+		return 0
+	}
+	return row.int(key)
 }

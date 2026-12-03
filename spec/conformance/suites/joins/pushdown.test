@@ -5,11 +5,12 @@
 # point lookup (query.point_lookup), applied per relation. The bound only narrows the scan; every
 # WHERE conjunct is still evaluated — a single-relation conjunct by its relation's scan as each row
 # is read (query.where_pushdown, planner.md §3.2), the rest over the joined rows — so the ROWS are
-# unchanged; only the cost drops. That drop is the cross-core contract pinned here with `# cost:`. All units weigh 1; `a` and `b` are three rows in
-# one leaf each, so page_read is 1 per non-empty scan and 0 for an empty bound. Sound for outer joins:
+# unchanged; only the cost drops. That drop is the cross-core contract pinned here with `# cost:`. All
+# units weigh 1 except `index_fetch` (32 per PK point descent, cost.md §3); `a` and `b` are three rows
+# plus 101 filler rows in one leaf each, so page_read is 1 per non-empty scan and 0 for an empty bound. Sound for outer joins:
 # a non-NULL PK conjunct in WHERE eliminates that relation's NULL-extended rows, so bounding the
 # NULL-extended side cannot drop a surviving row (the `WHERE b.id = …` LEFT-JOIN case below).
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_pushdown, query.index_nested_loop, query.hash_join, query.point_lookup, types.i32, resource.cost_metering, query.where_pushdown
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_pushdown, query.index_nested_loop, query.hash_join, query.point_lookup, types.i32, resource.cost_metering, query.where_pushdown, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE a (id i32 PRIMARY KEY, k i32)
@@ -23,9 +24,17 @@ INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)
 statement ok
 INSERT INTO b VALUES (10, 10), (20, 20), (30, 99)
 
+# Filler rows no join key reaches (k is NULL) and no bound below admits (a's are negative): they make
+# a and b large enough that a PK point descent (an index_fetch, cost.md §3) beats a full scan.
+statement ok
+INSERT INTO a SELECT g, NULL FROM generate_series(-1100, -1000) AS g
+
+statement ok
+INSERT INTO b SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
 # INNER, WHERE on a's PK bounds a to one row; b materializes fully. The selected nested loop checks
 # that row against b, rechecks ON/WHERE, and produces the one match.
-# cost: 11
+# cost: 245
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 ORDER BY a.id, b.id
 ----
@@ -33,14 +42,14 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 ORDER BY a.id, b.id
 10
 
 # INNER, WHERE `a.id = 999` is a point-lookup MISS. b still materializes, but there is no ON/output.
-# cost: 5
+# cost: 138
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 999
 ----
 
 # INNER, range `a.id >= 2` bounds a to rows 2,3, and a's scan rechecks the pushed conjunct on both.
-# Their nested-loop pairs yield one match.
-# cost: 16
+# Their hash-join probes yield one match.
+# cost: 241
 query I nosort
 SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.id >= 2 ORDER BY a.id, b.id
 ----
@@ -48,7 +57,7 @@ SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.id >= 2 ORDER BY a.id, b.id
 
 # Both sides bounded to one row and rechecked by their scans; the one nested-loop pair matches, and
 # nothing is left to apply after the join.
-# cost: 8
+# cost: 72
 query II nosort
 SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 AND b.id = 10 ORDER BY a.id
 ----
@@ -57,7 +66,7 @@ SELECT a.id, b.id FROM a JOIN b ON a.k = b.k WHERE a.id = 1 AND b.id = 10 ORDER 
 
 # LEFT JOIN, WHERE on the LEFT (preserved) side's PK bounds a to row 3, which has no b match and is
 # NULL-extended. Its hash probe misses, then WHERE keeps the extended row.
-# cost: 24
+# cost: 258
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE a.id = 3 ORDER BY a.id
 ----
@@ -65,10 +74,11 @@ SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE a.id = 3 ORDER BY a.id
 NULL
 
 # LEFT JOIN, WHERE on the RIGHT (NULL-extended) side's PK — the soundness case. `b.id = 10` bounds b
-# to one row; a is a full scan. The two a rows that do not match the single b row are NULL-extended,
+# to one row; a is a full scan. The a rows that do not match the single b row are NULL-extended,
 # then `b.id = 10` (NULL = 10 -> unknown) discards them — exactly as a full scan would. b: 1 page + 1
-# row. Three probes yield one match and two NULL-extensions; WHERE keeps only the match.
-# cost: 35
+# row + 1 index_fetch. a's 104 hash probes yield one match and 103 NULL-extensions; WHERE keeps only
+# the match.
+# cost: 370
 query II nosort
 SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id = 10 ORDER BY a.id
 ----
@@ -77,19 +87,26 @@ SELECT a.id, b.id FROM a LEFT JOIN b ON a.k = b.k WHERE b.id = 10 ORDER BY a.id
 
 # Contrast 1 — a NON-key WHERE does not bound: `a.k = 10` full-scans a, but a's scan applies it to
 # each row, so only row 1 reaches the nested-loop ON.
-# cost: 15
+# cost: 419
 query I nosort
 SELECT a.id FROM a JOIN b ON a.k = b.k WHERE a.k = 10 ORDER BY a.id
 ----
 1
 
-# Contrast 2 — a CROSS-relation PK predicate `b.id = a.id` DOES bound now, via index-nested-loop
-# (query.index_nested_loop): b's PK is compared to the sibling column `a.id`, so b is re-materialized
-# per a-row and seeks `b.id = a.id` instead of a full scan. a: 1 page + 3 rows. Per a-row seek b.id =
-# a.id: a.id ∈ {1,2,3} but b's PKs are {10,20,30}, so all THREE are point-lookup MISSES — 1 page + 0
-# rows each. b: 3 page + 0 rows. No combined pair survives the seek, so 0 ON, 0 WHERE, 0 produced.
-# 2 (a page + b's 3 seek pages... a:1 + b:3 = 4) + 3 (a rows) = 7. (The full-double-scan baseline was 19.)
-# cost: 7
+statement ok
+CREATE TABLE s (id i32 PRIMARY KEY, k i32)
+
+statement ok
+INSERT INTO s VALUES (1, 10), (2, 20), (3, 30)
+
+# Contrast 2 — a CROSS-relation PK predicate `b.id = s.id` DOES bound now, via index-nested-loop
+# (query.index_nested_loop): b's PK is compared to the sibling column `s.id`, so b is re-materialized
+# per s-row and seeks `b.id = s.id` instead of a full scan. s is a's three original rows without the
+# filler (a small outer keeps the per-row seeks cheaper than a full scan of b). s: 1 page + 3 rows = 4.
+# Per s-row seek b.id = s.id: s.id ∈ {1,2,3} but b's PKs are {10,20,30,1000..1100}, so all THREE are
+# point-lookup MISSES — 1 page + 0 rows + 1 index_fetch each. b: 3 page + 0 rows + 96 = 99. No combined
+# pair survives the seek, so 0 ON, 0 WHERE, 0 produced. 4 + 99 = 103.
+# cost: 103
 query I nosort
-SELECT a.id FROM a JOIN b ON a.k = b.k WHERE b.id = a.id ORDER BY a.id
+SELECT s.id FROM s JOIN b ON s.k = b.k WHERE b.id = s.id ORDER BY s.id
 ----

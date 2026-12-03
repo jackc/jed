@@ -916,6 +916,18 @@ export function unboundedBound(): KeyBound {
   return { lo: null, loInc: false, hi: null, hiInc: false };
 }
 
+// isPointBound reports whether the bound is a whole-key point: both endpoints present, inclusive and
+// equal. A point descent charges one index_fetch (cost.md §3 "index_fetch"); a range — merged
+// adjacent points or a composite prefix [p, succ(p)) included — charges none.
+export function isPointBound(b: KeyBound): boolean {
+  return b.loInc && b.hiInc && b.lo !== null && b.hi !== null && compareBytes(b.lo, b.hi) === 0;
+}
+
+// pointFetches is the index_fetch count a scan of the bound charges: 1 for a point, else 0.
+export function pointFetches(b: KeyBound): number {
+  return isPointBound(b) ? 1 : 0;
+}
+
 // lowerBoundGT / lowerBoundGE: the first index whose key is > / ≥ `key` — the binary-search
 // backbone of the window helpers below. Written as two direct loops (no predicate closure): the
 // windows run per node on every descent, and a per-call closure allocation is measurable there.

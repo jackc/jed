@@ -220,6 +220,9 @@ export type CandidateEstimateInputs = {
   tableHeight: bigint;
   filterNodes: bigint;
   accessWork: bigint;
+  // A PK candidate's point descents (cost.md §3 "index_fetch", estimator.md §8.1): 1 for a whole-key
+  // equality, the point count of an interval set whose points are whole keys, else 0.
+  pointProbes: bigint;
   producesRows: boolean;
 };
 
@@ -241,6 +244,9 @@ export function estimateCandidate(input: CandidateEstimateInputs): CandidateEsti
       saturatingEstimateMultiply(scanRows, clampEstimate(input.tableHeight)),
     );
     units[UNIT_INDEX_FETCH] = scanRows;
+  }
+  if (input.kind === "pk" || input.kind === "pk_interval") {
+    units[UNIT_INDEX_FETCH] = clampEstimate(input.pointProbes);
   }
   units[UNIT_OPERATOR_EVAL] = saturatingEstimateMultiply(
     scanRows,

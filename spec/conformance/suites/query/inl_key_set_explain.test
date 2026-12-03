@@ -3,7 +3,7 @@
 # set on the inner Scan. Rows and costs are pinned in inl_key_set.test. The plans are jed-owned, so
 # this file is cross-core checked, not oracle-checked.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.join_inner, query.join_left, query.index_nested_loop, query.logical_connectives, query.explain, query.set_returning, func.array_quantified, types.array, cast.array, types.i32, types.i64
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.join_inner, query.join_left, query.index_nested_loop, query.logical_connectives, query.explain, query.set_returning, func.array_quantified, types.array, cast.array, types.i32, types.i64, maintenance.analyze
 
 statement ok
 CREATE TABLE orders (id i64 PRIMARY KEY, v i64)
@@ -28,7 +28,7 @@ EXPLAIN SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids)
 Nested Loop
 inner; on:conjuncts=1
 40
-137
+1417
 1
 Scan lists
 Full scan; touched=2
@@ -38,7 +38,7 @@ Full scan; touched=2
 Scan orders
 Index-nested-loop PK interval set: id; intervals=1; arrays=1; touched=2
 40
-52
+1332
 
 # A promoted i32[] converts each element to the i64 key.
 query ITTII nosort
@@ -48,7 +48,7 @@ EXPLAIN SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids32)
 Nested Loop
 inner; on:conjuncts=1
 40
-137
+1417
 1
 Scan lists
 Full scan; touched=2
@@ -58,7 +58,7 @@ Full scan; touched=2
 Scan orders
 Index-nested-loop PK interval set: id; intervals=1; arrays=1; touched=2
 40
-52
+1332
 
 # A same-key range clips each outer row's points.
 query ITTII nosort
@@ -68,7 +68,7 @@ EXPLAIN SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids) AND o.id
 Nested Loop
 inner; on:conjuncts=1
 8
-61
+1341
 1
 Scan lists
 Full scan; touched=2
@@ -78,7 +78,7 @@ Full scan; touched=2
 Scan orders
 Index-nested-loop PK interval set: id; intervals=1; arrays=1; touched=2; filter:conjuncts=1
 8
-40
+1320
 
 # A LEFT JOIN keeps the outer rows with no match.
 query ITTII nosort
@@ -88,7 +88,7 @@ EXPLAIN SELECT l.k, o.v FROM lists l LEFT JOIN orders o ON o.id = ANY(l.ids)
 Nested Loop
 left; on:conjuncts=1
 40
-137
+1417
 1
 Scan lists
 Full scan; touched=2
@@ -98,7 +98,7 @@ Full scan; touched=2
 Scan orders
 Index-nested-loop PK interval set: id; intervals=1; arrays=1; touched=2
 40
-52
+1332
 
 # --- an inner secondary index -----------------------------------------------------------------------
 
@@ -150,6 +150,11 @@ CREATE TABLE tp (tenant i64, id i64, w i64, PRIMARY KEY (tenant, id))
 statement ok
 INSERT INTO tp SELECT t, i, t * 10000 + i FROM generate_series(1, 4) AS t, generate_series(1, 2000) AS i
 
+# Analyzed, so a tenant prefix estimates its 2,000 rows: unanalyzed it estimates 40, cheaper than the
+# ten point descents (each an index_fetch, cost.md §3) assumed for an outer array.
+statement ok
+ANALYZE tp
+
 # The sibling tenant is each probe's leading point, then the IN list's points.
 query ITTII nosort
 EXPLAIN SELECT t.name, tp.w FROM tenants t JOIN tp ON tp.tenant = t.tenant AND tp.id IN (1, 5, 1999)
@@ -157,8 +162,8 @@ EXPLAIN SELECT t.name, tp.w FROM tenants t JOIN tp ON tp.tenant = t.tenant AND t
 0
 Nested Loop
 inner; on:conjuncts=1
-6
-55
+2
+239
 1
 Scan tenants
 Full scan; touched=2
@@ -167,8 +172,8 @@ Full scan; touched=2
 1
 Scan tp
 Index-nested-loop PK interval set: tenant, id; intervals=3; touched=3; filter:conjuncts=1
-6
-40
+2
+232
 
 # A final range member under the sibling point.
 query ITTII nosort
@@ -177,8 +182,8 @@ EXPLAIN SELECT t.name, tp.w FROM tenants t JOIN tp ON tp.tenant = t.tenant AND t
 0
 Nested Loop
 inner; on:conjuncts=1
-10
-83
+2
+23
 1
 Scan tenants
 Full scan; touched=2
@@ -187,8 +192,8 @@ Full scan; touched=2
 1
 Scan tp
 Index-nested-loop PK bound: tenant = join and id > 1997; touched=3; filter:conjuncts=1
-10
-60
+2
+16
 
 # The sibling array as the set of a later member.
 query ITTII nosort
@@ -197,8 +202,8 @@ EXPLAIN SELECT l.k, tp.w FROM lists l JOIN tp ON tp.tenant = 3 AND tp.id = ANY(l
 0
 Nested Loop
 inner; on:conjuncts=1
-4
-101
+12
+1397
 1
 Scan lists
 Full scan; touched=2
@@ -207,8 +212,8 @@ Full scan; touched=2
 1
 Scan tp
 Index-nested-loop PK interval set: tenant, id; intervals=1; arrays=1; touched=3; filter:conjuncts=1
-4
-88
+12
+1368
 
 statement ok
 CREATE TABLE ti (id i64 PRIMARY KEY, tenant i64, k i64)

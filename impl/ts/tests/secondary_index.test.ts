@@ -161,7 +161,7 @@ test("planner costs are pinned", () => {
   assert.deepEqual(ids(db, "SELECT id FROM t WHERE v = 3 ORDER BY id"), [3n, 8n, 13n, 18n]);
   assert.equal(cost(db, "SELECT id FROM t WHERE v = NULL"), 0n); // 3VL-empty
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 1 AND v = 2"), 0n); // contradiction
-  assert.equal(cost(db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 6n); // PK bound wins
+  assert.equal(cost(db, "SELECT id FROM t WHERE id = 7 AND v = 2"), 38n); // PK bound wins: 6 + one index_fetch (32)
   run(db, "CREATE INDEX two ON t (w, v)");
   assert.equal(cost(db, "SELECT id FROM t WHERE v = 3"), 145n); // t_v_idx still serves v
   run(db, "DROP INDEX t_v_idx");

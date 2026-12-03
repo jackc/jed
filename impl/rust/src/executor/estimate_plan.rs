@@ -167,6 +167,10 @@ impl Engine {
         } else {
             let pages = estimator_clamp_pages(cap, store.node_count() as i64, height);
             plan.root.units[UNIT_PAGE_READ] = plan.root.units[UNIT_PAGE_READ].min(pages);
+            // A streaming PK interval set starts only the point intervals the prefix needs.
+            if matches!(bound, Some(ScanBound::PkSet(_))) {
+                plan.root.units[UNIT_INDEX_FETCH] = plan.root.units[UNIT_INDEX_FETCH].min(cap);
+            }
         }
         plan.nodes[0] = plan.root.clone();
     }

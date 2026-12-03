@@ -79,7 +79,7 @@ CREATE TABLE g (id i32 PRIMARY KEY, a i32, q i32 GENERATED ALWAYS AS (coalesce(a
 statement ok
 INSERT INTO g (id, a) VALUES (1, NULL)
 
-# cost: 20
+# cost: 116
 query II nosort
 SELECT t.id, g.q FROM t LEFT JOIN g ON g.id = t.id
 ----

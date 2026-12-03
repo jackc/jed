@@ -211,11 +211,12 @@ statement error 21000
 SELECT s1.id, (SELECT s2.v FROM s2 WHERE s2.v = s1.k) FROM s1 WHERE s1.id = 2
 
 # The other outer row (s1.id=1, k=100) is fine on its own — the same scalar subquery returns exactly
-# one row. This is the data baseline the variant below builds on. Outer point lookup: 1 page + 1
-# scanned + 1 filter (s1.id=1) + 1 subquery node; inner per-row run: 1 page + 3 scanned s2 + 3
-# `s2.v = s1.k` compares + 1 inner produced; + 1 outer produced = 13.
+# one row. This is the data baseline the variant below builds on. Outer scan (two rows: a full scan
+# beats a PK point descent's index_fetch): 1 page + 2 scanned + 2 filter (s1.id=1) + 1 subquery node;
+# inner per-row run: 1 page + 3 scanned s2 + 3 `s2.v = s1.k` compares + 1 inner produced; + 1 outer
+# produced = 15.
 # names: id, ?column?
-# cost: 13
+# cost: 15
 query II nosort
 SELECT s1.id, (SELECT s2.v FROM s2 WHERE s2.v = s1.k) FROM s1 WHERE s1.id = 1
 ----

@@ -63,7 +63,7 @@ statement error 42501
 DELETE FROM t WHERE 1 = (SELECT min(k) FROM o)
 
 # default_privileges: DELETE, SELECT
-# cost: 9
+# cost: 15
 statement ok
 DELETE FROM t WHERE 1 = (SELECT min(k) FROM o) AND id = 3
 
@@ -99,7 +99,7 @@ UPDATE t SET v = 6 WHERE false RETURNING 1
 
 # With both privileges the column-reading forms succeed.
 # default_privileges: SELECT, UPDATE
-# cost: 5
+# cost: 7
 query II nosort
 UPDATE t SET v = v + 1 WHERE id = 1 RETURNING id, v
 ----

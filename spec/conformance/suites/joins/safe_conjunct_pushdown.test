@@ -67,7 +67,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE starts_with(a.s, 'ab') ORDE
 501
 
 # A LIKE with a literal pattern that cannot trap moves, over a classified function as well.
-# cost: 44
+# cost: 51
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE upper(a.s) LIKE 'AB%' AND b.w > 100 ORDER BY b.w
 ----
@@ -78,7 +78,7 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE upper(a.s) LIKE 'AB%' AND b
 5
 501
 
-# cost: 33
+# cost: 31
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.s NOT ILIKE '%B%' ORDER BY b.w
 ----
@@ -187,7 +187,7 @@ NULL
 
 # Widened set-operation arms: an i32 arm under an i64 output takes the conjunct as written, and seeks
 # its primary key with a value beyond its own range (finding nothing).
-# cost: 5
+# cost: 7
 query I nosort
 SELECT s.id FROM (SELECT id FROM a UNION ALL SELECT id FROM n) s WHERE s.id = 5000000000
 ----
@@ -233,7 +233,7 @@ NULL
 # The planner classifies only explicitly non-trapping catalog cast pairs. An identity
 # cast has no such row: neither its parameter nor column form moves into a scan.
 # params: 2
-# cost: 46
+# cost: 79
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST($1 AS i32) ORDER BY b.w
 ----
@@ -241,16 +241,17 @@ SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST($1 AS i32) ORDE
 200
 
 # params: 2
-# cost: 46
+# cost: 79
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE CAST(a.id AS i32) = $1 ORDER BY b.w
 ----
 2
 200
 
-# The literal-cast form folds to the plain literal 2 at plan time (planner.md §3.7), so it bounds `a`
-# like `a.id = 2` and costs less than the bound-parameter forms above.
-# cost: 21
+# The literal-cast form folds to the plain literal 2 at plan time (planner.md §3.7), so it moves into
+# a's scan like `a.id = 2` (on six rows that scan filters rather than taking a PK point descent, whose
+# index_fetch costs more — cost.md §3) and costs less than the bound-parameter forms above.
+# cost: 31
 query II nosort
 SELECT a.id, b.w FROM a JOIN b ON a.id = b.aid WHERE a.id = CAST(2 AS i32) ORDER BY b.w
 ----

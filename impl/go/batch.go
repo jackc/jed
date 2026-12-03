@@ -496,6 +496,11 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 			scan = false
 		}
 	}
+	// A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
+	var fetchCost int64
+	if scan {
+		fetchCost = costs.IndexFetch * int64(b.pointFetches())
+	}
 
 	grouped := len(gset.keyCols) == 1
 	zone := db.session.timeZone
@@ -783,7 +788,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 		if werr != nil {
 			if e, ok := werr.(*EngineError); ok && e.Code() == "57014" {
 				// Bulk accrual must not erase work already done by a canceled scan.
-				meter.Charge(costs.PageRead*int64(nodes+unitPages) + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(visited))
+				meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(visited))
 				meter.Charge(costs.AggregateAccumulate * int64(nsurv) * int64(len(plan.aggSpecs)))
 			} else if filterFailed && meter.canBatchCosts() && !exprOps {
 				// A filter error leaves what the row path would have accrued at the same error (cost.md
@@ -804,7 +809,7 @@ func (db *engine) aggColumnar(plan *selectPlan, gset *groupSetPlan, env *evalEnv
 	// per (survivor × spec), in bulk (charge order is invisible: the caller accepts the lane's result
 	// only where the totals decide — cost.md §6.1). The filter's operator_eval was charged per scanned
 	// row inside foldScan.
-	meter.Charge(costs.PageRead*int64(nodes+unitPages) + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
+	meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
 	meter.Charge(costs.AggregateAccumulate * int64(nsurv) * int64(len(plan.aggSpecs)))
 
 	if spilled != nil {
@@ -963,6 +968,11 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 			}
 		}
 	}
+	// A PK point bound is a point descent: one index_fetch with the block (cost.md §3).
+	var fetchCost int64
+	if scan {
+		fetchCost = costs.IndexFetch * int64(b.pointFetches())
+	}
 	var span *laneFilter
 	if plan.filter != nil {
 		span = compileLaneFilter(plan.filter, store.colTypes, mask, env)
@@ -1022,7 +1032,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 		})
 		if err != nil {
 			if e, ok := err.(*EngineError); ok && e.Code() == "57014" {
-				meter.Charge(costs.PageRead*int64(nodes+unitPages) + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(visited))
+				meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(visited))
 			} else if filterFailed && meter.canBatchCosts() {
 				// A filter error leaves what the row path would have accrued at the same error (cost.md
 				// §6.2): it scans the whole bound before it filters.
@@ -1037,7 +1047,7 @@ func (db *engine) projectColumnar(plan *selectPlan, env *evalEnv, meter *costMet
 	// pages), value_decompress × slabs, storage_row_read × rowCount. On the unmetered lane (the caller
 	// gates) this bulk charge reproduces the scanSource's per-row accrual. The filter's operator_eval
 	// was charged per scanned record inside the walk.
-	meter.Charge(costs.PageRead*int64(nodes+unitPages) + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
+	meter.Charge(costs.PageRead*int64(nodes+unitPages) + fetchCost + costs.ValueDecompress*int64(unitSlabs) + costs.StorageRowRead*int64(rowCount))
 	// The gathered lanes are operator state, reserved once the bulk gather completes (memory.md §6.5)
 	// and returned when the emission completes.
 	charge := meter.stateCharge()

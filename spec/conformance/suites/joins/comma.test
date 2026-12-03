@@ -147,9 +147,10 @@ SELECT a.id, b.id, c.id FROM a, b JOIN c ON b.id = c.id ORDER BY a.id, b.id
 2
 
 # SELECT * expands across the comma items in FROM order, each in catalog order: a(id, k) then
-# b(id, w). a row 1 crossed with both b rows; `a.id = 1` bounds a and is rechecked by its scan.
+# b(id, w). a row 1 crossed with both b rows; `a.id = 1` is pushed to a's scan as its filter (on
+# three rows a full scan is cheaper than a PK point descent and its index_fetch).
 # names: id, k, id, w
-# cost: 8
+# cost: 12
 query IIII nosort
 SELECT * FROM a, b WHERE a.id = 1 ORDER BY b.id
 ----
@@ -168,7 +169,7 @@ SELECT k FROM a, c
 
 # A qualified column from either comma item resolves. a.id = 1 keeps a's one row crossed with c.
 # names: k, k
-# cost: 8
+# cost: 12
 query II nosort
 SELECT a.k, c.k FROM a, c WHERE a.id = 1 ORDER BY c.k
 ----
@@ -253,13 +254,13 @@ NULL
 2
 
 # The item's chain continues after the RIGHT JOIN, and a third comma item follows it.
-# cost: 47
+# cost: 111
 query I nosort
 SELECT count(*) FROM c x, a RIGHT JOIN b ON a.id = b.id + 5 JOIN c ON c.id = b.id, a y
 ----
 12
 
-# cost: 32
+# cost: 96
 query IIII nosort
 SELECT x.id, a.id, b.id, c.id FROM c x, a RIGHT JOIN b ON a.id = b.id + 1 LEFT JOIN c ON c.id = a.id ORDER BY 1, 3
 ----

@@ -109,9 +109,22 @@ fn external_compressed_charges_chain_pages_plus_decompress_slabs() {
     assert_eq!(comp, control + 1 + SLABS_400);
 }
 
+/// An INSERT of rows `lo..=hi` into an (id, body text) table, each body the short inline 'f'.
+fn inline_filler_rows(table: &str, lo: i64, hi: i64) -> String {
+    let rows: Vec<String> = (lo..=hi).map(|i| format!("({i},'f')")).collect();
+    format!("INSERT INTO {table} VALUES {}", rows.join(","))
+}
+
 #[test]
 fn bounded_scan_charges_only_admitted_values_and_limit_does_not_lower() {
     let mut db = two_tables();
+    // Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+    // point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+    // (and decompress row 1 for every lookup). Both trees stay one leaf; LIMIT 1 still emits row 1.
+    db.query_outcome(&inline_filler_rows("comp", 3, 30), &[])
+        .unwrap();
+    db.query_outcome(&inline_filler_rows("control", 3, 30), &[])
+        .unwrap();
     // The point lookup that admits the compressed record pays its slabs ...
     let comp_hit = cost(&mut db, "SELECT * FROM comp WHERE id = 1");
     let control_hit = cost(&mut db, "SELECT * FROM control WHERE id = 1");

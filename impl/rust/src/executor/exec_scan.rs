@@ -165,7 +165,7 @@ fn scan_stream_table_interval(
     ahead: &mut Option<ReadAhead>,
 ) -> Result<bool> {
     let (overlap, slabs) = store.overlap_scan_units(bound, &plan.rel_masks[0])?;
-    meter.charge_block(overlap, slabs);
+    meter.charge_fetch_block(overlap, slabs, bound.point_fetches());
     if !can_pull {
         return Ok(false);
     }
@@ -705,12 +705,13 @@ impl Engine {
             }
             None => (KeyBound::unbounded(), false),
         };
-        let (overlap, slabs) = if empty {
-            (0, 0)
+        let (overlap, slabs, fetches) = if empty {
+            (0, 0, 0)
         } else {
-            store.overlap_scan_units(&bound, &plan.rel_masks[0])?
+            let (overlap, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
+            (overlap, slabs, bound.point_fetches())
         };
-        meter.charge_block(overlap, slabs);
+        meter.charge_fetch_block(overlap, slabs, fetches);
 
         let limit = plan.limit.expect("window_top_n_eligible requires a LIMIT");
         let offset = plan.offset.unwrap_or(0);
@@ -1078,7 +1079,7 @@ impl Engine {
             };
             let snap = self.snapshot_engine();
             let store = snap.store_scoped(plan.rels[0].db.as_deref(), &plan.rels[0].table_name);
-            let (overlap, slabs, scan) = match point {
+            let (overlap, slabs, fetches, scan) = match point {
                 CompletePkPoint::Key(key) if store.any_spillable_touched(&plan.rel_masks[0]) => {
                     // The old up-front slab block already reconstructed spillable point rows here.
                     // Keep that error/cost timing, but retain the row for first pull instead of
@@ -1088,35 +1089,41 @@ impl Engine {
                     (
                         pages,
                         slabs,
+                        1,
                         StreamingFeed::Point(store.point_scan_prefetched(row)),
                     )
                 }
                 CompletePkPoint::Key(key) => (
                     store.point_node_count(),
                     0,
+                    1,
                     StreamingFeed::Point(store.point_scan_deferred(key)),
                 ),
                 CompletePkPoint::Empty => (
                     0,
                     0,
+                    0,
                     StreamingFeed::Point(store.point_scan_prefetched(None)),
                 ),
                 CompletePkPoint::NotPoint => {
-                    let (pages, slabs) = if empty {
-                        (0, 0)
+                    let (pages, slabs, fetches) = if empty {
+                        (0, 0, 0)
                     } else {
-                        store.overlap_scan_units(&bound, &plan.rel_masks[0])?
+                        let (pages, slabs) =
+                            store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
+                        (pages, slabs, bound.point_fetches())
                     };
                     (
                         pages,
                         slabs,
+                        fetches,
                         StreamingFeed::Range(store.store_scan(bound, reverse)),
                     )
                 }
             };
             let mut meter = snap.session.new_meter();
             meter.accrued = subquery_cost; // the folded constant cost (lifetime already charged)
-            meter.charge_block(overlap, slabs);
+            meter.charge_fetch_block(overlap, slabs, fetches);
 
             let limit = plan.limit;
             let offset = plan.offset.unwrap_or(0);
@@ -1520,12 +1527,13 @@ impl Engine {
             }
             None => (KeyBound::unbounded(), false),
         };
-        let (overlap, slabs) = if empty {
-            (0, 0)
+        let (overlap, slabs, fetches) = if empty {
+            (0, 0, 0)
         } else {
-            store.overlap_scan_units(&bound, &plan.rel_masks[0])?
+            let (overlap, slabs) = store.overlap_scan_units(&bound, &plan.rel_masks[0])?;
+            (overlap, slabs, bound.point_fetches())
         };
-        meter.charge_block(overlap, slabs);
+        meter.charge_fetch_block(overlap, slabs, fetches);
 
         // Build the sorted source in `ORDER BY` order, deferring the window's row_produced +
         // projection to the lazy emitter drive (the caller). Two ways to sort, both yielding a
@@ -2402,7 +2410,7 @@ impl Engine {
                         let (entries, pages, slabs) =
                             store.range_scan_with_units(&b, &plan.rel_masks[ri])?;
                         let rows = entries.into_iter().map(|(_, v)| v).collect();
-                        (rows, (pages, slabs, 0))
+                        (rows, (pages, slabs, b.point_fetches()))
                     }
                     None => (Vec::new(), (0, 0, 0)),
                 },
@@ -2885,6 +2893,12 @@ impl Engine {
                 None => do_scan = false,
             }
         }
+        // A PK point bound is a point descent: one `index_fetch` with the block (cost.md §3).
+        let fetch_cost = if do_scan {
+            COSTS.index_fetch * b.point_fetches() as i64
+        } else {
+            0
+        };
         let span = plan
             .filter
             .get()
@@ -2948,6 +2962,7 @@ impl Engine {
                     // Preserve consumed work even though successful scans charge in bulk.
                     meter.charge(
                         COSTS.page_read * (pages + units.pages) as i64
+                            + fetch_cost
                             + COSTS.value_decompress * units.decompress as i64
                             + COSTS.storage_row_read * visited as i64,
                     );
@@ -2960,6 +2975,7 @@ impl Engine {
                     meter.charge(
                         COSTS.value_decompress * slabs as i64
                             + COSTS.page_read * all_pages as i64
+                            + fetch_cost
                             + COSTS.storage_row_read * all_rows as i64,
                     );
                 }
@@ -2975,6 +2991,7 @@ impl Engine {
         // was charged per scanned record inside the walk.
         meter.charge(
             COSTS.page_read * (pages + units.pages) as i64
+                + fetch_cost
                 + COSTS.value_decompress * units.decompress as i64
                 + COSTS.storage_row_read * row_count as i64,
         );
@@ -3335,6 +3352,12 @@ impl Engine {
                 None => do_scan = false,
             }
         }
+        // A PK point bound is a point descent: one `index_fetch` with the block (cost.md §3).
+        let fetch_cost = if do_scan {
+            COSTS.index_fetch * b.point_fetches() as i64
+        } else {
+            0
+        };
 
         let grouped = !gset.key_cols.is_empty();
         let key_col = gset.key_cols.first().copied().unwrap_or(0);
@@ -3609,6 +3632,7 @@ impl Engine {
                     // Preserve consumed work even though successful scans charge in bulk.
                     meter.charge(
                         COSTS.page_read * (pages + units.pages) as i64
+                            + fetch_cost
                             + COSTS.value_decompress * units.decompress as i64
                             + COSTS.storage_row_read * visited as i64,
                     );
@@ -3628,6 +3652,7 @@ impl Engine {
                     meter.charge(
                         COSTS.value_decompress * slabs as i64
                             + COSTS.page_read * all_pages as i64
+                            + fetch_cost
                             + COSTS.storage_row_read * all_rows as i64,
                     );
                 }
@@ -3644,6 +3669,7 @@ impl Engine {
         // per scanned row inside the walk.
         meter.charge(
             COSTS.page_read * (pages + units.pages) as i64
+                + fetch_cost
                 + COSTS.value_decompress * units.decompress as i64
                 + COSTS.storage_row_read * row_count as i64,
         );

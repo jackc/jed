@@ -230,14 +230,18 @@ func addEstimatedRoot(plan *estimatedPlan, unit int, count int64) {
 }
 
 type candidateEstimateInputs struct {
-	kind         string
-	indexName    string
-	scanRows     int64
-	outputRows   int64
-	accessPages  int64
-	tableHeight  int64
-	filterNodes  int64
-	accessWork   int64
+	kind        string
+	indexName   string
+	scanRows    int64
+	outputRows  int64
+	accessPages int64
+	tableHeight int64
+	filterNodes int64
+	accessWork  int64
+	// pointProbes is a PK candidate's point descents (cost.md §3 "index_fetch", estimator.md §8.1):
+	// 1 for a whole-key equality, the point count of an interval set whose points are whole keys,
+	// else 0.
+	pointProbes  int64
 	producesRows bool
 }
 
@@ -274,6 +278,9 @@ func estimateCandidate(input candidateEstimateInputs) candidateEstimate {
 			satEstimateMul(scanRows, clampEstimate(input.tableHeight)),
 		)
 		units[estimatorUnitIndexFetch] = scanRows
+	}
+	if input.kind == "pk" || input.kind == "pk_interval" {
+		units[estimatorUnitIndexFetch] = clampEstimate(input.pointProbes)
 	}
 	units[estimatorUnitOperatorEval] = satEstimateMul(scanRows, clampEstimate(input.filterNodes))
 	if input.producesRows {
@@ -1203,6 +1210,66 @@ func tupleSetSelectivity(tuple []tupleMember, memberCount int, unique bool, memb
 	return result
 }
 
+// pkPointProbes is a PK candidate's estimated point descents (cost.md §3 "index_fetch", estimator.md
+// §8.1): 1 for a whole-key equality bound; for an interval set, its structurally non-empty
+// pure-equality disjuncts (a single-column key) or, for a composite tuple set consuming every member
+// as a point member, the product of the member counts. Any other candidate makes none.
+func pkPointProbes(candidate scanCandidate) int64 {
+	switch {
+	case candidate.identity.kind == scanCandidatePK && candidate.bound != nil && candidate.bound.pk != nil:
+		bound := candidate.bound.pk
+		if len(bound.eqCols) != bound.memberCount || len(bound.rangeTerms) != 0 {
+			return 0
+		}
+		for _, eqCol := range bound.eqCols {
+			if estimatorEqualitySourcesImpossible(eqCol.srcs, eqCol.colType) {
+				return 0
+			}
+		}
+		return 1
+	case candidate.identity.kind == scanCandidatePKInterval && candidate.bound != nil && candidate.bound.pkSet != nil:
+		ks := candidate.bound.pkSet
+		if ks.tuple == nil {
+			count := int64(0)
+			for _, spec := range estimatorIntervalSpecs(ks.specs, ks.pkType) {
+				if len(spec.terms) == 0 {
+					continue
+				}
+				allEq := true
+				for _, t := range spec.terms {
+					allEq = allEq && t.op == opEq
+				}
+				if allEq && rangeTermsSelectivity(spec.terms, ks.pkType).kind != selectivityZero {
+					count++
+				}
+			}
+			return count
+		}
+		product := int64(1)
+		consumed := 0
+		for i := range ks.tuple {
+			m := &ks.tuple[i]
+			if tupleMemberEmpty(m) {
+				return 0
+			}
+			count := tupleMemberCount(m)
+			if i > 0 && count > 1 && satEstimateMul(product, count) > maxKeySetProbes {
+				break
+			}
+			if !m.point {
+				return 0
+			}
+			product = satEstimateMul(product, count)
+			consumed++
+		}
+		if consumed == ks.memberCount {
+			return product
+		}
+		return 0
+	}
+	return 0
+}
+
 func candidateAccessSelectivity(candidate scanCandidate, rel scopeRel) selectivityExpr {
 	switch candidate.identity.kind {
 	case scanCandidatePK:
@@ -1625,7 +1692,8 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 		out = append(out, estimateCandidate(candidateEstimateInputs{
 			kind: kind, indexName: candidate.identity.indexName, scanRows: scanRows,
 			outputRows: outputRows, accessPages: accessPages, tableHeight: tableHeight,
-			filterNodes: filterNodes, accessWork: accessWork, producesRows: producesRows,
+			filterNodes: filterNodes, accessWork: accessWork, pointProbes: pkPointProbes(candidate),
+			producesRows: producesRows,
 		}))
 	}
 	return out
@@ -2040,6 +2108,10 @@ func (db *engine) capStreamingScanEstimate(plan *estimatedPlan, sp *selectPlan, 
 			pages := clampEstimatedPages(cap, int64(store.NodeCount()), height)
 			if pages < plan.root.units[estimatorUnitPageRead] {
 				plan.root.units[estimatorUnitPageRead] = pages
+			}
+			// A streaming PK interval set starts only the point intervals the prefix needs.
+			if bound != nil && bound.pkSet != nil && cap < plan.root.units[estimatorUnitIndexFetch] {
+				plan.root.units[estimatorUnitIndexFetch] = cap
 			}
 		}
 	}

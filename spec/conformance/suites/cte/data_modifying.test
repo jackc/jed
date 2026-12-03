@@ -57,7 +57,7 @@ SELECT id, v FROM u ORDER BY id
 # Row-version aliases participate in the CTE's planned output schema and its materialized
 # RETURNING buffer exactly like the standard old/new qualifiers.
 # names: v, v
-# cost: 7
+# cost: 17
 query II nosort
 WITH u AS (
   UPDATE t SET v = v + 1 WHERE id = 3
@@ -70,7 +70,7 @@ SELECT * FROM u
 
 # A DELETE-CTE returns the deleted OLD row, fed to the main query (id 6 was added above).
 # names: id, v
-# cost: 6
+# cost: 16
 query II nosort
 WITH d AS (DELETE FROM t WHERE id = 6 RETURNING id, v) SELECT id, v FROM d
 ----
@@ -120,14 +120,14 @@ WITH ins (k) AS (INSERT INTO t VALUES (9, 90, 900) RETURNING id) SELECT k FROM i
 # A side-effect-only data-modifying CTE (no RETURNING), unreferenced, still runs to completion: the
 # SELECT primary returns its own row while the DELETE removes id 9.
 # names: ok
-# cost: 4
+# cost: 18
 query I nosort
 WITH d AS (DELETE FROM t WHERE id = 9) SELECT 1 AS ok
 ----
 1
 
 # ... id 9 is gone (the side-effect landed).
-# cost: 1
+# cost: 15
 query I rowsort
 SELECT id FROM t WHERE id = 9
 ----

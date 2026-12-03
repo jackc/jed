@@ -71,8 +71,20 @@ test("external-compressed charges chain pages plus decompress slabs", () => {
   assert.equal(cost(db, "SELECT * FROM comp"), cost(db, "SELECT * FROM control") + 1n + SLABS_400);
 });
 
+// An INSERT of rows lo..hi into an (id, body text) table, each body the short inline 'f'.
+function inlineFillerRows(table: string, lo: number, hi: number): string {
+  const parts: string[] = [];
+  for (let i = lo; i <= hi; i++) parts.push(`(${i},'f')`);
+  return `INSERT INTO ${table} VALUES ` + parts.join(",");
+}
+
 test("bounded scan charges only admitted values and LIMIT does not lower", () => {
   const db = twoTables();
+  // Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+  // point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+  // (and decompress row 1 for every lookup). Both trees stay one leaf; LIMIT 1 still emits row 1.
+  db.execute(inlineFillerRows("comp", 3, 30));
+  db.execute(inlineFillerRows("control", 3, 30));
   // The point lookup that admits the compressed record pays its slabs ...
   assert.equal(
     cost(db, "SELECT * FROM comp WHERE id = 1"),

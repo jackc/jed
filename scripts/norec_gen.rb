@@ -82,6 +82,10 @@
 #   body_fold — a key-bound IN / = ANY (SELECT …) inside a derived-table, view, CTE, or LATERAL body
 #              runs when the body is set up, so the body probes its values; `id + 0` full-scans. A
 #              scalar subquery in a body runs once (cost.md §3 "Subqueries").
+#   pk_point_descent — PK point descents are priced (one index_fetch each, cost.md §3), so a large
+#              table probes its PK (points, IN / = ANY sets, a composite tuple set, index-nested-loop
+#              and correlated probes) while a tiny one full-scans the same predicates; every form,
+#              its `+ 0` full-scan twin, and the end state after PK-point DML must agree.
 #   values_slot_params — a subquery in an INSERT ... VALUES slot is planned with the bound values
 #              (estimator.md §6.1): the bound slot, its literal twin, and a `c + 0` full-scan twin
 #              over a skewed, indexed, analyzed column insert the same rows.
@@ -777,6 +781,15 @@ VALUES_SLOT_PARAMS_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index
                             dml.insert_multi_row maintenance.analyze harness.params query.select
                             query.where_eq query.order_by query.subquery_scalar query.aggregates
                             expr.arithmetic types.i32 types.i64].freeze
+PK_POINT_DESCENT_REQ = %w[ddl.create_table ddl.primary_key ddl.composite_primary_key dml.insert
+                          dml.insert_multi_row dml.update dml.delete query.select query.where_eq
+                          query.comparison_order query.order_by query.limit query.logical_connectives
+                          query.qualified_column query.point_lookup query.composite_pk_pushdown
+                          query.or_in_point_lookup query.interval_set query.any_array_point_lookup
+                          func.array_quantified types.array query.join_inner query.join_left
+                          query.index_nested_loop query.subquery_scalar query.subquery_correlated
+                          query.correlated_pushdown expr.in_list expr.arithmetic types.i32
+                          null.three_valued].freeze
 VIEW_REQ = %w[ddl.view ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
               query.where_eq query.comparison_order query.logical_connectives query.order_by
               query.order_by_keys query.qualified_column query.join_inner query.aggregates
@@ -2366,6 +2379,91 @@ def gen_values_slot_params(seed)
     end
   end
   q(out, "III", "SELECT r, n, m FROM dst ORDER BY r", exp)
+  out.join("\n") + "\n"
+end
+
+# --- scenario: priced PK point descents ---------------------------------------------------------
+def gen_pk_point_descent(seed)
+  rng = Random.new(seed)
+  # A large table whose PK points beat a full scan, and a tiny one whose full scan beats them: the same
+  # predicates take a point descent on one and a full scan on the other.
+  big = (1..2000).to_a.sample(rng.rand(150..300), random: rng).sort.map { |id| [id, rng.rand(-500..500)] }
+  tiny = (1..20).to_a.sample(rng.rand(4..10), random: rng).sort.map { |id| [id, rng.rand(-500..500)] }
+  out = header(seed, PK_POINT_DESCENT_REQ, "priced PK point descents (point / set / INL / correlated vs full scan)")
+  [["big", big], ["tiny", tiny]].each do |name, rows|
+    stmt(out, "CREATE TABLE #{name} (id i32 PRIMARY KEY, w i32)")
+    stmt(out, "INSERT INTO #{name} VALUES #{rows.map { |id, w| "(#{id}, #{w})" }.join(', ')}")
+  end
+  state = { "big" => big, "tiny" => tiny }
+  flat = ->(rs) { rs.flat_map { |id, w| [id.to_s, w.to_s] } }
+  pair = lambda do |title, name, opt, scan, keys|
+    exp = flat.call(state[name].select { |id, _w| keys.include?(id) })
+    out << "# #{title} on #{name}"
+    q(out, "II", "SELECT id, w FROM #{name} WHERE #{opt} ORDER BY id", exp)
+    out << "# full scan (+0 defeats the bound) — MUST match"
+    q(out, "II", "SELECT id, w FROM #{name} WHERE #{scan} ORDER BY id", exp)
+  end
+  sweep = lambda do |name|
+    ids = state[name].map(&:first)
+    domain = name == "big" ? (1..2000).to_a : (1..20).to_a
+    absent = (domain - ids).sample(random: rng)
+    k = ids.sample(random: rng)
+    set = ids.sample(3, random: rng) + [absent]
+    run = ids.sample(random: rng)
+    adjacent = [run, run + 1, run + 2] # adjacent points merge into one range
+    pair.call("id = #{k}", name, "id = #{k}", "id + 0 = #{k}", [k])
+    pair.call("id = #{absent} (absent)", name, "id = #{absent}", "id + 0 = #{absent}", [absent])
+    pair.call("IN-list", name, "id IN (#{set.join(', ')})", "id + 0 IN (#{set.join(', ')})", set)
+    pair.call("= ANY(ARRAY)", name, "id = ANY(ARRAY[#{set.join(', ')}])", "id + 0 IN (#{set.join(', ')})", set)
+    pair.call("adjacent points", name, "id IN (#{adjacent.join(', ')})", "id + 0 IN (#{adjacent.join(', ')})", adjacent)
+    pair.call("OR with a NULL arm", name, "id = #{k} OR id = NULL", "id + 0 = #{k}", [k])
+    # A LIMIT that stops a point set early.
+    lim = set.select { |x| ids.include?(x) }.sort.first(2)
+    out << "# IN-list LIMIT 2 on #{name}"
+    exp = flat.call(state[name].select { |id, _w| lim.include?(id) })
+    q(out, "II", "SELECT id, w FROM #{name} WHERE id IN (#{set.join(', ')}) ORDER BY id LIMIT 2", exp)
+    q(out, "II", "SELECT id, w FROM #{name} WHERE id + 0 IN (#{set.join(', ')}) ORDER BY id LIMIT 2", exp)
+    set
+  end
+  sets = { "big" => sweep.call("big"), "tiny" => sweep.call("tiny") }
+
+  # Probes from an outer relation: an index nested loop (INNER and LEFT) and a correlated subquery,
+  # each against its `+ 0` twin that cannot probe the PK.
+  probe = (big.map(&:first).sample(4, random: rng) + [2001, 2002]).uniq.sort
+  stmt(out, "CREATE TABLE p (k i32 PRIMARY KEY)")
+  stmt(out, "INSERT INTO p VALUES #{probe.map { |x| "(#{x})" }.join(', ')}")
+  bw = big.to_h
+  inner = probe.select { |x| bw.key?(x) }.flat_map { |x| [x.to_s, bw[x].to_s] }
+  left = probe.flat_map { |x| [x.to_s, bw.key?(x) ? bw[x].to_s : "NULL"] }
+  ["t.id = p.k", "t.id + 0 = p.k"].each do |on|
+    q(out, "II", "SELECT p.k, t.w FROM p JOIN big t ON #{on} ORDER BY p.k", inner)
+    q(out, "II", "SELECT p.k, t.w FROM p LEFT JOIN big t ON #{on} ORDER BY p.k", left)
+    q(out, "II", "SELECT p.k, (SELECT t.w FROM big t WHERE #{on}) FROM p ORDER BY p.k", left)
+  end
+
+  # A composite PK tuple set: every member a point, so each tuple is one descent.
+  crow = (1..30).flat_map { |a| (1..8).map { |b| [a, b, rng.rand(-500..500)] } }
+  stmt(out, "CREATE TABLE cp (a i32, b i32, w i32, PRIMARY KEY (a, b))")
+  stmt(out, "INSERT INTO cp VALUES #{crow.map { |r| "(#{r.join(', ')})" }.join(', ')}")
+  as = (1..31).to_a.sample(2, random: rng)
+  bs = (1..9).to_a.sample(2, random: rng)
+  cexp = crow.select { |a, b, _w| as.include?(a) && bs.include?(b) }.sort.flat_map { |r| r.map(&:to_s) }
+  q(out, "III", "SELECT a, b, w FROM cp WHERE a IN (#{as.join(', ')}) AND b IN (#{bs.join(', ')}) ORDER BY a, b", cexp)
+  q(out, "III", "SELECT a, b, w FROM cp WHERE a + 0 IN (#{as.join(', ')}) AND b IN (#{bs.join(', ')}) ORDER BY a, b", cexp)
+
+  # PK-point DML: an IN-list UPDATE and a point DELETE, then the end state through both forms.
+  %w[big tiny].each do |name|
+    set = sets[name]
+    upd = set.first(2)
+    state[name] = state[name].map { |id, w| upd.include?(id) ? [id, w + 1000] : [id, w] }
+    stmt(out, "UPDATE #{name} SET w = w + 1000 WHERE id IN (#{upd.join(', ')})")
+    gone = set[2]
+    state[name] = state[name].reject { |id, _w| id == gone }
+    stmt(out, "DELETE FROM #{name} WHERE id = #{gone}")
+    pair.call("IN-list after DML", name, "id IN (#{set.join(', ')})", "id + 0 IN (#{set.join(', ')})", set)
+    out << "# whole table after DML on #{name}"
+    q(out, "II", "SELECT id, w FROM #{name} ORDER BY id", flat.call(state[name]))
+  end
   out.join("\n") + "\n"
 end
 
@@ -7074,6 +7172,7 @@ SCENARIOS = {
   "any_array" => method(:gen_any_array),
   "body_fold" => method(:gen_body_fold),
   "values_slot_params" => method(:gen_values_slot_params),
+  "pk_point_descent" => method(:gen_pk_point_descent),
   "composite_key_set" => method(:gen_composite_key_set),
   "index_key_set" => method(:gen_index_key_set),
   "bounded_limit" => method(:gen_bounded_limit),

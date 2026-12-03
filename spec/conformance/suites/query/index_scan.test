@@ -63,8 +63,8 @@ SELECT id FROM t WHERE v = 99
 ----
 
 # the single-column PK bound wins over the index when both apply:
-# page_read(1) + 1 row + 3 evals (=, =, AND) + 1 produced = 6
-# cost: 6
+# page_read(1) + 32 index_fetch + 1 row + 3 evals (=, =, AND) + 1 produced = 38
+# cost: 38
 query II nosort
 SELECT id, v FROM t WHERE id = 7 AND v = 2
 ----
@@ -139,9 +139,10 @@ statement ok
 INSERT INTO side VALUES (1, 3), (2, 4)
 
 # a JOIN base relation index-bounds independently: t fetches via t_v_idx (4 entries) and rechecks its
-# pushed `x.v = 3`; the ON `s.k = 1` is pushed to side, where it also bounds side's PK (planner.md
-# §3.3): 1 page + 1 row + 1 recheck. No ON remains, so each t row pairs with the one side row.
-# cost: 148
+# pushed `x.v = 3`; the ON `s.k = 1` is pushed to side (planner.md §3.3), whose two rows full-scan
+# cheaper than a PK point descent (an index_fetch): 1 page + 2 rows + 2 rechecks. No ON remains, so
+# each t row pairs with the one side row.
+# cost: 150
 query II nosort
 SELECT s.k, x.id FROM side s JOIN t x ON s.k = 1 WHERE x.v = 3 ORDER BY x.id
 ----

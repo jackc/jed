@@ -97,9 +97,22 @@ fn full_scan_charges_chain_pages() {
     assert_eq!(spill, control + TEXT_CHAIN_PAGES);
 }
 
+/// An INSERT of rows `lo..=hi` into an (id, body text) table, each body the short inline 'f'.
+fn inline_filler_rows(table: &str, lo: i64, hi: i64) -> String {
+    let rows: Vec<String> = (lo..=hi).map(|i| format!("({i},'f')")).collect();
+    format!("INSERT INTO {table} VALUES {}", rows.join(","))
+}
+
 #[test]
 fn bounded_scan_charges_only_admitted_chains() {
     let mut db = two_tables();
+    // Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+    // point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+    // (and pay row 1's chain for every lookup). Both trees stay one leaf.
+    db.query_outcome(&inline_filler_rows("spill", 3, 30), &[])
+        .unwrap();
+    db.query_outcome(&inline_filler_rows("control", 3, 30), &[])
+        .unwrap();
     // The point lookup that admits the spilled record pays its chain ...
     let spill_hit = cost(&mut db, "SELECT * FROM spill WHERE id = 1");
     let control_hit = cost(&mut db, "SELECT * FROM control WHERE id = 1");

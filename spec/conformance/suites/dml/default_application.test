@@ -62,8 +62,9 @@ CREATE TABLE u (id i32 PRIMARY KEY, n i32 DEFAULT 6 * 7, note text)
 statement ok
 INSERT INTO u VALUES (1, 5, 'keep'), (2, 6, 'clear'), (3, 7, 'stay')
 
-# PK point read + residual predicate + one default-expression node + RETURNING row = 5.
-# cost: 5
+# On u's three rows a full scan beats a PK point descent and its index_fetch (cost.md §3): 1 page +
+# 3 rows + 3 residual-predicate evals + one default-expression node + RETURNING row = 9.
+# cost: 9
 query IIT nosort
 UPDATE u SET n = DEFAULT, note = DEFAULT WHERE id = 2 RETURNING id, n, note
 ----

@@ -5,7 +5,7 @@
 # subquery_point_set.test. The plans are jed-owned, so this file is cross-core checked, not
 # oracle-checked.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.subquery_in, query.subquery_quantified, query.subquery_correlated, query.explain, query.set_returning, func.array_quantified, types.i32, types.i64, types.decimal
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, dml.delete, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.subquery_in, query.subquery_quantified, query.subquery_correlated, query.explain, query.set_returning, func.array_quantified, types.i32, types.i64, types.decimal, maintenance.analyze
 
 statement ok
 CREATE TABLE big (id i64 PRIMARY KEY, v i64)
@@ -26,12 +26,12 @@ EXPLAIN SELECT id, v FROM big WHERE id IN (SELECT k FROM pick)
 Filter
 conjuncts=1
 10
-44
+364
 1
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 10
-13
+333
 
 query ITTII nosort
 EXPLAIN SELECT id, v FROM big WHERE id = ANY(SELECT ki FROM pick)
@@ -40,12 +40,12 @@ EXPLAIN SELECT id, v FROM big WHERE id = ANY(SELECT ki FROM pick)
 Filter
 conjuncts=1
 10
-44
+364
 1
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 10
-13
+333
 
 # NOT IN and a correlated subquery do not bound.
 query ITTII nosort
@@ -88,23 +88,28 @@ EXPLAIN SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS 
 Subquery d
 -
 10
-54
+374
 1
 Filter
 conjuncts=1
 10
-44
+364
 2
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 10
-13
+333
 
 statement ok
 CREATE TABLE tp (tenant i64, id i64, w i64, PRIMARY KEY (tenant, id))
 
 statement ok
 INSERT INTO tp SELECT t, i, t * 10000 + i FROM generate_series(1, 4) AS t, generate_series(1, 2000) AS i
+
+# Analyzed, so the tenant 2 prefix estimates its 2,000 rows: unanalyzed it estimates 40, cheaper than
+# the ten point descents (each an index_fetch, cost.md §3) assumed for the subquery's values.
+statement ok
+ANALYZE tp
 
 query ITTII nosort
 EXPLAIN SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
@@ -113,12 +118,12 @@ EXPLAIN SELECT w FROM tp WHERE tenant = 2 AND id IN (SELECT k FROM pick)
 Filter
 conjuncts=2
 10
-63
+383
 1
 Scan tp
 PK interval set: tenant, id; intervals=1; arrays=1; touched=3
 10
-12
+332
 
 query ITTII nosort
 EXPLAIN DELETE FROM big WHERE id = ANY(SELECT k FROM pick WHERE k < 100)
@@ -127,14 +132,14 @@ EXPLAIN DELETE FROM big WHERE id = ANY(SELECT k FROM pick WHERE k < 100)
 Delete big
 -
 10
-36
+356
 1
 Filter
 conjuncts=1
 10
-36
+356
 2
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=1
 10
-13
+333

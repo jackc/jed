@@ -127,7 +127,7 @@ SELECT d.k, d.w, d.n FROM (SELECT t.k, u.w, count(*) AS n FROM t JOIN u ON t.k =
 3
 
 # A grouped body in a join takes the body form too.
-# cost: 43
+# cost: 107
 query III nosort
 SELECT d.k, d.n, u.w FROM (SELECT k, count(*) AS n FROM t GROUP BY k) d JOIN u ON d.k = u.id WHERE d.k < 3 ORDER BY d.k
 ----
@@ -165,8 +165,9 @@ SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t WHERE v > 20 GROUP BY k) d 
 2
 2
 
-# Set operations: the conjunct is pushed into every arm, where each seeks its own primary key.
-# cost: 10
+# Set operations: the conjunct is pushed into every arm, where it filters that arm's own scan (over
+# these tiny tables a full scan beats a PK point descent's index_fetch).
+# cost: 36
 query I nosort
 SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s WHERE s.id = 2
 ----
@@ -249,8 +250,8 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u INTERSECT SELECT k
 2
 
 # An arm the set operation widens without changing a value (i32 under an i64 output) takes the
-# conjunct as written, so each arm seeks its own primary key (planner.md §3.6).
-# cost: 10
+# conjunct as written, so each arm filters its own scan (planner.md §3.6).
+# cost: 34
 query I nosort
 SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM n) s WHERE s.id = 2
 ----
@@ -273,7 +274,7 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u ORDER BY id) s WHE
 12
 
 # A grouped arm takes the conjunct below its grouping.
-# cost: 35
+# cost: 39
 query II nosort
 SELECT s.k, s.n FROM (SELECT k, count(*) AS n FROM t GROUP BY k UNION ALL SELECT id, w FROM u) s WHERE s.k = 3 ORDER BY s.n
 ----
@@ -291,7 +292,7 @@ SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id + 0 FROM u) s WHERE s.id 
 2
 
 # Moving the conjunct into the arm skips the arm's select-list error at id = 3.
-# cost: 8
+# cost: 36
 query II nosort
 SELECT s.id, s.q FROM (SELECT id, 60 / (id - 3) AS q FROM t UNION ALL SELECT id, w FROM u) s WHERE s.id = 5
 ----
@@ -299,7 +300,7 @@ SELECT s.id, s.q FROM (SELECT id, 60 / (id - 3) AS q FROM t UNION ALL SELECT id,
 30
 
 # Through a derived SELECT into the set operation below it.
-# cost: 10
+# cost: 36
 query I nosort
 SELECT * FROM (SELECT * FROM (SELECT id FROM t UNION SELECT id FROM u) x) y WHERE y.id = 3
 ----

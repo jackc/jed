@@ -21,25 +21,25 @@ EXPLAIN ANALYZE SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pi
 ----
 0
 Analyze
-cost=39 rows=3
+cost=135 rows=3
 10
-52
-39
+372
+135
 1
 Subquery d
 -
 10
-52
-39
+372
+135
 2
 Filter
 conjuncts=1
 10
-42
-36
+362
+132
 3
 Scan big
 PK interval set: id; intervals=1; arrays=1; touched=2
 10
-13
-9
+333
+105

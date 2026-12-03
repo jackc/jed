@@ -4,7 +4,8 @@
 # by the fixture harness: leaves name estimator.toml selectivities (plus all/zero/unique), and
 # and/or/not use estimator.md §7.1's source-order folds. Candidate vectors feed already-derived scan
 # and logical-output rows into the common unit estimator so a mismatch identifies the exact runtime
-# unit. `units` is sparse: omitted schedule.toml units are expected zero.
+# unit. `units` is sparse: omitted schedule.toml units are expected zero. `point_probes` (optional,
+# default 0) is a PK candidate's point descents, each one `index_fetch` (estimator.md §8.1).
 
 schema_version = 1
 
@@ -134,11 +135,12 @@ access_pages = 3
 table_height = 3
 filter_nodes = 1
 access_work = 0
+point_probes = 1
 produces_rows = true
 tie_key = "0:"
-units = { storage_row_read = 1, page_read = 3, row_produced = 1, operator_eval = 1 }
+units = { storage_row_read = 1, page_read = 3, row_produced = 1, operator_eval = 1, index_fetch = 1 }
 est_rows = 1
-est_cost = 6
+est_cost = 38
 
 [[candidate]]
 id = "pk_generic_range"
@@ -230,11 +232,12 @@ access_pages = 6
 table_height = 3
 filter_nodes = 3
 access_work = 0
+point_probes = 2
 produces_rows = true
 tie_key = "4:"
-units = { storage_row_read = 10, page_read = 6, row_produced = 10, operator_eval = 30 }
+units = { storage_row_read = 10, page_read = 6, row_produced = 10, operator_eval = 30, index_fetch = 2 }
 est_rows = 10
-est_cost = 56
+est_cost = 120
 
 [[candidate]]
 id = "index_interval_two_points"

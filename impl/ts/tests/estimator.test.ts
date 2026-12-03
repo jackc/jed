@@ -107,6 +107,7 @@ test("shared candidate runtime-unit vectors", () => {
       tableHeight: row.big("table_height"),
       filterNodes: row.big("filter_nodes"),
       accessWork: row.big("access_work"),
+      pointProbes: row.has("point_probes") ? row.big("point_probes") : 0n,
       producesRows: row.bool("produces_rows"),
     });
     assert.equal(estimate.rows, row.big("est_rows"), `${row.str("id")} rows`);

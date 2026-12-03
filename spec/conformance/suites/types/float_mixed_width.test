@@ -203,7 +203,7 @@ SELECT CASE a WHEN b THEN 1 ELSE 0 END FROM t ORDER BY id
 0
 0
 
-# cost: 33
+# cost: 41
 query B nosort
 SELECT a = (SELECT b FROM u WHERE id = 1) FROM t ORDER BY id
 ----
@@ -261,7 +261,7 @@ Infinity
 NULL
 
 # A float function that computes at f64 casts its f32 argument; abs keeps the f32 width.
-# cost: 35
+# cost: 58
 query RR nosort
 SELECT sqrt(abs(a)), round(a) FROM t WHERE id IN (1, 2, 4) ORDER BY id
 ----
@@ -286,7 +286,7 @@ SELECT power(2::f32, 0.5::f32), power(0.1::f32, 2::f64)
 1.4142135623730951
 0.010000000298023226
 
-# cost: 27
+# cost: 50
 query R nosort
 SELECT sum(a + b) FROM t WHERE id IN (1, 2, 4)
 ----

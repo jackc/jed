@@ -89,11 +89,11 @@ SELECT a AS b FROM t WHERE b = 10
 ----
 20
 
-# `# names:` and `# cost:` bind the same query independently. `id = 1` is a primary-key point
-# lookup (cost.md §3 "bounded scan") — it reads only the one matched row, not both: 1 page + 1
-# scanned + 1 filter (one `=`) + 1 produced + 1 projection (`a + b` is one Add) = 5.
+# `# names:` and `# cost:` bind the same query independently. On this two-row table `id = 1` is a
+# full scan — cheaper than a primary-key point descent's index_fetch (cost.md §3): 1 page + 2
+# scanned + 2 filter (one `=` per row) + 1 produced + 1 projection (`a + b` is one Add) = 7.
 # names: total
-# cost: 5
+# cost: 7
 query I nosort
 SELECT a + b AS total FROM t WHERE id = 1
 ----

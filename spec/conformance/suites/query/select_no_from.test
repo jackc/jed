@@ -204,7 +204,7 @@ statement ok
 INSERT INTO t SELECT 3
 
 # names: id
-# cost: 4
+# cost: 8
 query I nosort
 SELECT id FROM t WHERE id = 3
 ----

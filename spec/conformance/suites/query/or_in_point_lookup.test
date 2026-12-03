@@ -8,15 +8,16 @@
 # LAST RESORT — it fires only where no contiguous PK/index/GIN/GiST bound already applies.
 #
 # The metered cost is the SUM of the per-probe bounded scans (page_read to each probe's access-path
-# nodes + storage_row_read to the rows it admits + residual-filter operator_evals per scanned row +
-# row_produced + projection). That is the CROSS-CORE contract pinned here with `# cost:` (cost.md §3;
-# the same units in Rust, Go, TS). `t` is six rows in one leaf, so each point probe charges 1
-# page_read (whether it hits or misses); the win over a full scan shows in storage_row_read and the
-# residual filter — a 3-key IN reads 3 rows, not 6, and re-filters only those. Rows verified against
+# nodes + one index_fetch (32) per point descent + storage_row_read to the rows it admits +
+# residual-filter operator_evals per scanned row + row_produced + projection). That is the CROSS-CORE
+# contract pinned here with `# cost:` (cost.md §3; the same units in Rust, Go, TS). `t` is six rows
+# plus 100 filler rows in one leaf, so each point probe charges 1 page_read and 1 index_fetch
+# (whether it hits or misses); the win over a full scan shows in storage_row_read and the residual
+# filter — a 3-key IN reads 3 rows, not 106, and re-filters only those. Rows verified against
 # the live PostgreSQL 18 oracle; the merged bound is jed-internal (PG has no comparable cost), so the
 # `# cost:` lines are the jed cross-core pin.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.logical_connectives, query.order_by, query.explain, expr.in_list, expr.comparison_value, types.i32, types.text, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.delete, dml.update, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.logical_connectives, query.order_by, query.explain, expr.in_list, expr.comparison_value, types.i32, types.text, resource.cost_metering, dml.insert_select, query.set_returning, expr.text_concat
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, a i32)
@@ -24,11 +25,17 @@ CREATE TABLE t (id i32 PRIMARY KEY, a i32)
 statement ok
 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60)
 
+# Filler rows no predicate below admits: they make the table large enough that a PK point descent
+# (an index_fetch, cost.md §3) beats a full scan.
+statement ok
+INSERT INTO t SELECT n, NULL FROM generate_series(1001, 1100) AS n
+
 # IN-list of three PK values → three point probes over the distinct sorted keys {1,3,5}. 3 page_read
-# (one per probe) + 3 storage_row_read + the residual `Or(Or(Eq,Eq),Eq)` — 2 or + the Eqs up to the
-# first TRUE one: 3 for id 1, 4 for id 3, 5 for id 5 = 12 — + 3 row_produced + 0 projection (`a` is a
-# leaf) = 21. A full scan of the same query would be 1 + 6 + 27 + 3 = 37.
-# cost: 21
+# + 3 index_fetch (96, one each per probe) + 3 storage_row_read + the residual `Or(Or(Eq,Eq),Eq)` — 2
+# or + the Eqs up to the first TRUE one: 3 for id 1, 4 for id 3, 5 for id 5 = 12 — + 3 row_produced +
+# 0 projection (`a` is a leaf) = 117. A full scan of the same query would be 1 + 106 + 527 (12 + 5 for
+# each of the 103 misses) + 3 = 637.
+# cost: 117
 query I rowsort
 SELECT a FROM t WHERE id IN (1, 3, 5)
 ----
@@ -37,9 +44,9 @@ SELECT a FROM t WHERE id IN (1, 3, 5)
 50
 
 # The OR spelling is identical after desugaring — a bare `pk = a OR pk = b` is the same merged bound.
-# 2 probes: 2 page + 2 scanned + `Or(Eq,Eq)` (2 nodes for id 1, where the first Eq decides it; 3 for
-# id 6) = 5 + 2 produced = 11.
-# cost: 11
+# 2 probes: 2 page + 2 index_fetch (64) + 2 scanned + `Or(Eq,Eq)` (2 nodes for id 1, where the first
+# Eq decides it; 3 for id 6) = 5 + 2 produced = 75.
+# cost: 75
 query I rowsort
 SELECT a FROM t WHERE id = 1 OR id = 6
 ----
@@ -47,46 +54,48 @@ SELECT a FROM t WHERE id = 1 OR id = 6
 60
 
 # A probe that misses still visits the leaf it would live in (page_read 1) but reads no row: {2,99}
-# → 2 page + 1 scanned (only id=2) + `Or(Eq,Eq)` stopping at its TRUE first Eq = 2 + 1 produced = 6.
-# cost: 6
+# → 2 page + 2 index_fetch (64) + 1 scanned (only id=2) + `Or(Eq,Eq)` stopping at its TRUE first Eq =
+# 2 + 1 produced = 70.
+# cost: 70
 query I rowsort
 SELECT a FROM t WHERE id IN (2, 99)
 ----
 20
 
 # Duplicate list elements de-duplicate to ONE probe (a bitmap-OR merges equal keys): {3,3,3} → {3}.
-# 1 page + 1 scanned + the residual STILL has all three Eq nodes (the desugar is not deduplicated), but
-# `Or(Or(Eq,Eq),Eq)` stops at the first TRUE Eq = 3 + 1 produced = 6. The bound merged; the residual
-# did not.
-# cost: 6
+# 1 page + 1 index_fetch (32) + 1 scanned + the residual STILL has all three Eq nodes (the desugar is
+# not deduplicated), but `Or(Or(Eq,Eq),Eq)` stops at the first TRUE Eq = 3 + 1 produced = 38. The
+# bound merged; the residual did not.
+# cost: 38
 query I rowsort
 SELECT a FROM t WHERE id IN (3, 3, 3)
 ----
 30
 
 # Adjacent fixed-width points {99,100} canonicalize to one closed interval by byte adjacency, so the
-# all-miss range visits the leaf once and reads no rows.
+# all-miss range visits the leaf once and reads no rows. A range is not a point descent, so it charges
+# no index_fetch: 1 page.
 # cost: 1
 query I rowsort
 SELECT a FROM t WHERE id IN (99, 100)
 ----
 
 # The OR conjunct can sit inside an AND: `(id = 1 OR id = 4) AND a > 15` bounds by the disjunction
-# {1,4} (2 probes = 2 page, 2 rows scanned), and the WHOLE filter is the residual re-applied per
-# scanned row, its cheaper `a > 15` first (planner.md §3.0): `And(Gt, Or(Eq,Eq))` = 2 nodes for id 1
-# (a=10, its FALSE Gt stops the filter) + 5 for id 4 = 7. Only id=4 (a=40>15) survives → 1 produced.
-# 2 + 2 + 7 + 1 = 12.
-# cost: 12
+# {1,4} (2 probes = 2 page + 2 index_fetch, 2 rows scanned), and the WHOLE filter is the residual
+# re-applied per scanned row, its cheaper `a > 15` first (planner.md §3.0): `And(Gt, Or(Eq,Eq))` = 2
+# nodes for id 1 (a=10, its FALSE Gt stops the filter) + 5 for id 4 = 7. Only id=4 (a=40>15) survives
+# → 1 produced. 2 + 64 + 2 + 7 + 1 = 76.
+# cost: 76
 query I rowsort
 SELECT id FROM t WHERE (id = 1 OR id = 4) AND a > 15
 ----
 4
 
 # A NULL element contributes no key (3VL-never-true), so `id IN (2, NULL, 4)` probes only {2,4} — the
-# residual re-checks and the NULL disjunct keeps no extra row. 2 page + 2 scanned + `Or(Or(Eq,Eq),Eq)`
-# where the middle Eq is `id = NULL` (still an interior node): 3 for id 2 (its first Eq is TRUE), 5
-# for id 4 = 8 + 2 produced = 14.
-# cost: 14
+# residual re-checks and the NULL disjunct keeps no extra row. 2 page + 2 index_fetch (64) + 2 scanned
+# + `Or(Or(Eq,Eq),Eq)` where the middle Eq is `id = NULL` (still an interior node): 3 for id 2 (its
+# first Eq is TRUE), 5 for id 4 = 8 + 2 produced = 78.
+# cost: 78
 query I rowsort
 SELECT id FROM t WHERE id IN (2, NULL, 4)
 ----
@@ -95,9 +104,9 @@ SELECT id FROM t WHERE id IN (2, NULL, 4)
 
 # A mixed disjunction (one disjunct is NOT an equality on the key) does NOT lower to a point set — it
 # falls back to the full scan + residual filter (rows unchanged). `id = 2 OR a = 60` cannot bound by
-# the key alone (a row with a=60 has an unknown id). Full scan: 1 page + 6 scanned + `Or(Eq,Eq)` (3,
-# but 2 on id 2 where `id = 2` decides it) = 17 + 2 produced = 26.
-# cost: 26
+# the key alone (a row with a=60 has an unknown id). Full scan: 1 page + 106 scanned + `Or(Eq,Eq)` (3,
+# but 2 on id 2 where `id = 2` decides it) = 317 + 2 produced = 426.
+# cost: 426
 query I rowsort
 SELECT id FROM t WHERE id = 2 OR a = 60
 ----
@@ -112,12 +121,12 @@ EXPLAIN SELECT a FROM t WHERE id IN (1, 3, 5)
 Filter
 conjuncts=1
 3
-22
+118
 1
 Scan t
 PK interval set: id; intervals=3; touched=2
 3
-4
+100
 
 query ITTII nosort
 EXPLAIN SELECT id FROM t WHERE id = 1 OR id = 4 OR id = 7
@@ -126,12 +135,12 @@ EXPLAIN SELECT id FROM t WHERE id = 1 OR id = 4 OR id = 7
 Filter
 conjuncts=1
 3
-22
+118
 1
 Scan t
 PK interval set: id; intervals=3; touched=1
 3
-4
+100
 
 # --- Secondary-index point set (indexes.md §5) ---
 # The same merge over a leading B-tree secondary-index column: each distinct value is an index point
@@ -195,6 +204,10 @@ CREATE TABLE w (name text PRIMARY KEY, n i32)
 statement ok
 INSERT INTO w VALUES ('alice', 1), ('bob', 2), ('carol', 3), ('dave', 4)
 
+# Filler keys the list does not name, so the two point descents beat a full scan.
+statement ok
+INSERT INTO w SELECT 'x' || n, NULL FROM generate_series(1001, 1100) AS n
+
 # A text PK IN-list merges by the C collation's byte order: {alice, carol} probe two keys.
 query T rowsort
 SELECT name FROM w WHERE name IN ('alice', 'carol')
@@ -203,24 +216,24 @@ alice
 carol
 
 # --- UPDATE / DELETE bound by the PK point set ---
-# A mutation lowers the same merged PK bound. DELETE {2,4}: 2 page + 2 storage_row_read +
-# `Or(Eq,Eq)` (2 for id 2, 3 for id 4) = 5 → 9. No rows
+# A mutation lowers the same merged PK bound. DELETE {2,4}: 2 page + 2 index_fetch (64) + 2
+# storage_row_read + `Or(Eq,Eq)` (2 for id 2, 3 for id 4) = 5 → 73. No rows
 # produced (a bare statement).
-# cost: 9
+# cost: 73
 statement ok
 DELETE FROM t WHERE id IN (2, 4)
 
 query I rowsort
-SELECT id FROM t
+SELECT id FROM t WHERE id < 1000
 ----
 1
 3
 5
 6
 
-# UPDATE {1,6}: 2 page + 2 storage_row_read + the residual `Or(Eq,Eq)` (2 for id 1, 3 for id 6) = 5
-# → 9 (the `0` RHS is a leaf).
-# cost: 9
+# UPDATE {1,6}: 2 page + 2 index_fetch (64) + 2 storage_row_read + the residual `Or(Eq,Eq)` (2 for
+# id 1, 3 for id 6) = 5 → 73 (the `0` RHS is a leaf).
+# cost: 73
 statement ok
 UPDATE t SET a = 0 WHERE id = 1 OR id = 6
 

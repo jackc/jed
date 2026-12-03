@@ -7,11 +7,13 @@
 # sibling column of the current combined left-hand row rather than an enclosing query's column, so the
 # whole ON/WHERE stays the residual filter and the ROWS are identical with or without the pushdown;
 # only the inner re-scan COST drops (O(N·M) → O(N·log M)). That drop is the cross-core contract pinned
-# here with `# cost:` (the same units in Rust, Go, TS). All units weigh 1. `o` and `inr` are four/three
-# rows in one leaf each, so page_read is 1 for any non-empty inner bound and 0 for an empty one; the
-# win shows in storage_row_read + the ON operator_evals — a point lookup reads 0/1 inner rows per outer
-# row and evaluates the ON only over the hits, not all of `inr` for every `o`.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_right, query.cross_join, query.index_nested_loop, query.point_lookup, types.i32, types.text, null.three_valued, resource.cost_metering
+# here with `# cost:` (the same units in Rust, Go, TS). All units weigh 1 except `index_fetch` (32),
+# charged once per PK point descent or index-fetched row (cost.md §3 "index_fetch"). `o` is four rows
+# and `inr` three plus 101 filler rows no bound admits, each in one leaf, so page_read is 1 for any
+# non-empty inner bound and 0 for an empty one; the win shows in storage_row_read + the ON
+# operator_evals — a point lookup reads 0/1 inner rows per outer row and evaluates the ON only over the
+# hits, not all of `inr` for every `o`.
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.where_eq, query.comparison_order, query.order_by, query.order_by_keys, query.qualified_column, query.join_inner, query.join_left, query.join_right, query.cross_join, query.index_nested_loop, query.point_lookup, types.i32, types.text, null.three_valued, resource.cost_metering, dml.insert_select, query.set_returning, query.where_pushdown
 
 statement ok
 CREATE TABLE o (id i32 PRIMARY KEY, k i32)
@@ -25,12 +27,18 @@ INSERT INTO o VALUES (1, 2), (2, 5), (3, 9), (4, NULL)
 statement ok
 INSERT INTO inr VALUES (2, 20), (4, 40), (5, 50)
 
+# Filler rows no o.k reaches (and no bound below admits): they make inr large enough that its
+# per-outer PK point descents (each an index_fetch, cost.md §3) beat re-reading the whole inner.
+statement ok
+INSERT INTO inr SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
 # INNER, the ON compares inr's PK to the sibling o.k → index-nested-loop: inr seeks `inr.id = o.k`
 # per o-row. o (outer): 1 page + 4 rows = 5. Per o-row: o.k=2 → inr.id=2 HIT (1 page + 1 row); o.k=5
 # → inr.id=5 HIT (1 page + 1 row); o.k=9 → MISS (1 page + 0 rows); o.k=NULL → 3VL-empty (0 page + 0
-# rows) → inr: 3 page + 2 rows = 5. ON `inr.id = o.k` over the 2 hits = 2. 2 produced. 5+5+2+2 = 14.
+# rows) → inr: 3 page + 2 rows + 3 index_fetch (one per descent, hit or miss: 96) = 101. ON
+# `inr.id = o.k` over the 2 hits = 2. 2 produced. 5+101+2+2 = 110.
 # (A full re-scan of inr per o-row — no pushdown — would be 4×|inr| = far more.)
-# cost: 14
+# cost: 110
 query II nosort
 SELECT o.id, inr.v FROM o JOIN inr ON inr.id = o.k ORDER BY o.id
 ----
@@ -41,9 +49,9 @@ SELECT o.id, inr.v FROM o JOIN inr ON inr.id = o.k ORDER BY o.id
 
 # LEFT join — index-nested-loop is SOUND for the nullable (inner) side: an empty per-outer bound
 # NULL-extends that outer row, exactly as a full scan with no match would. Same inr seeks as above
-# (3 page + 2 rows = 5); o 5. o.k=9 (MISS) and o.k=NULL (empty) NULL-extend o3/o4; o.k=2/5 match. ON
-# over 2 hits = 2. 4 produced (2 matched + 2 NULL-extended). 5+5+2+4 = 16.
-# cost: 16
+# (3 page + 2 rows + 96 index_fetch = 101); o 5. o.k=9 (MISS) and o.k=NULL (empty) NULL-extend o3/o4;
+# o.k=2/5 match. ON over 2 hits = 2. 4 produced (2 matched + 2 NULL-extended). 5+101+2+4 = 112.
+# cost: 112
 query II nosort
 SELECT o.id, inr.v FROM o LEFT JOIN inr ON inr.id = o.k ORDER BY o.id
 ----
@@ -59,7 +67,8 @@ NULL
 # RANGE sibling bound — `inr.id < o.k` bounds inr to (−∞, o.k) per o-row (the inner still reads every
 # match; it is not LIMIT 1). o 5. o.k=2 → inr.id<2 → none (1 page, 0 rows); o.k=5 → {2,4} (1 page + 2
 # rows); o.k=9 → {2,4,5} (1 page + 3 rows); o.k=NULL → empty (0 page, 0 rows) → inr: 3 page + 5 rows =
-# 8. ON `inr.id < o.k` over 5 combined pairs = 5. 5 produced. 5+8+5+5 = 23.
+# 8 (a range charges no index_fetch). ON `inr.id < o.k` over 5 combined pairs = 5. 5 produced.
+# 5+8+5+5 = 23.
 # cost: 23
 query II nosort
 SELECT o.id, inr.id FROM o JOIN inr ON inr.id < o.k ORDER BY o.id, inr.id
@@ -77,7 +86,7 @@ SELECT o.id, inr.id FROM o JOIN inr ON inr.id < o.k ORDER BY o.id, inr.id
 
 # The bound may come from the WHERE, not only the ON: an INNER `ON true` with `WHERE inr.id = o.k`
 # bounds inr per o-row identically (the residual WHERE re-checks). Same rows + cost as the ON form.
-# cost: 14
+# cost: 110
 query II nosort
 SELECT o.id, inr.v FROM o JOIN inr ON true WHERE inr.id = o.k ORDER BY o.id
 ----
@@ -89,10 +98,11 @@ SELECT o.id, inr.v FROM o JOIN inr ON true WHERE inr.id = o.k ORDER BY o.id
 # A constant term co-occurring with the sibling term tightens the per-outer seek: `inr_wide.id = o.k
 # AND inr_wide.id > 3` seeks the intersection each o-row. The constant term is also pushed to
 # inr_wide as a filter (planner.md §3.3), rechecked on each fetched row; the ON keeps only the sibling
-# equality. (inr_wide is wide enough that per-row seeks beat a once-materialized `id > 3` range.)
-# o 5. o.k=2 → seek id=2 ∩ id>3 → empty (0 page/rows); o.k=5 → id=5 HIT (1 page + 1 row); o.k=9 →
-# id=9 HIT (1 page + 1 row); o.k=NULL → empty. inr_wide: 2 page + 2 rows = 4, pushed filter over the
-# 2 fetched rows = 2. ON over the 2 hits = 2. 2 produced. 5+4+2+2+2 = 15.
+# equality. (inr_wide, with filler rows no o.k reaches, is wide enough that per-row seeks beat a
+# once-materialized `id > 3` range.) o 5. o.k=2 → seek id=2 ∩ id>3 → empty (0 page/rows, no descent);
+# o.k=5 → id=5 HIT (1 page + 1 row); o.k=9 → id=9 HIT (1 page + 1 row); o.k=NULL → empty. inr_wide:
+# 2 page + 2 rows + 2 index_fetch (64) = 68, pushed filter over the 2 fetched rows = 2. ON over the 2
+# hits = 2. 2 produced. 5+68+2+2+2 = 79.
 statement ok
 CREATE TABLE inr_wide (id i32 PRIMARY KEY, v i32)
 
@@ -100,7 +110,10 @@ statement ok
 INSERT INTO inr_wide VALUES (1, 10), (2, 20), (3, 30), (4, 40), (5, 50), (6, 60), (7, 70), (8, 80),
   (9, 90), (10, 100), (11, 110), (12, 120), (13, 130), (14, 140), (15, 150), (16, 160)
 
-# cost: 15
+statement ok
+INSERT INTO inr_wide SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
+# cost: 79
 query II nosort
 SELECT o.id, inr_wide.v FROM o JOIN inr_wide ON inr_wide.id = o.k AND inr_wide.id > 3 ORDER BY o.id
 ----
@@ -111,12 +124,13 @@ SELECT o.id, inr_wide.v FROM o JOIN inr_wide ON inr_wide.id = o.k AND inr_wide.i
 
 # CONTRAST — a RIGHT join does NOT bound the (preserved) inner side: `o RIGHT JOIN inr ON inr.id =
 # o.k` must emit every inr row, including those matching no o, so inr cannot be bounded per o-row and
-# is full-scanned. o: 1 page + 4 rows; inr: 1 page + 3 rows. 4×3 = 12 ON evals; inr.id=2↔o.k=2 and
-# inr.id=5↔o.k=5 match, inr.id=4 matches no o → NULL-extended. 4+3(materialize) + 2 page... the
-# full-double-scan baseline. 1+4 + 1+3 + 12 ON + 3 produced = 24.
-# cost: 24
+# is scanned once in full — here only its `WHERE inr.id < 1000` range (the WHERE on the preserved side
+# is pushed to its scan, excluding the filler). o: 1 page + 4 rows; inr: 1 page + 3 rows + 3 pushed
+# filter evals. 4×3 = 12 ON evals; inr.id=2↔o.k=2 and inr.id=5↔o.k=5 match, inr.id=4 matches no o →
+# NULL-extended. 1+4 + 1+3+3 + 12 ON + 3 produced = 27.
+# cost: 27
 query II rowsort
-SELECT o.id, inr.id FROM o RIGHT JOIN inr ON inr.id = o.k
+SELECT o.id, inr.id FROM o RIGHT JOIN inr ON inr.id = o.k WHERE inr.id < 1000
 ----
 1
 2
@@ -142,14 +156,20 @@ INSERT INTO parent VALUES (1, 'a'), (2, 'b'), (3, 'c')
 statement ok
 INSERT INTO child VALUES (10, 1), (11, 1), (12, 2)
 
+# Filler rows no parent.id reaches: they make child large enough that the per-parent index bound
+# beats re-reading the whole inner.
+statement ok
+INSERT INTO child SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
 # child is bound per parent-row through the `child_pref` index to `child.pref = parent.id`. parent1 →
 # child 10,11; parent2 → child 12; parent3 → none. The rows are identical to a full-scan join; the
 # index bound only narrows which child rows are fetched per parent-row. parent (outer) 1 page + 3
 # rows = 4. Per parent-row the index bound reads the `child_pref` entry-tree overlap (1 page) then a
 # table point lookup per admitted entry (1 page + 1 row each): p1 → 2 entries (child 10,11) = 1 + 2×1
 # = 3 page, 2 rows; p2 → 1 entry (child 12) = 1 + 1 = 2 page, 1 row; p3 → 0 entries = 1 page, 0 rows.
-# child: 6 page + 3 rows = 9. ON `child.pref = parent.id` over 3 hits = 3. 3 produced. 4+9+3+3 = 19.
-# cost: 16
+# child: 6 page + 3 rows + 3 index_fetch (one per fetched row: 96) = 105. ON `child.pref = parent.id`
+# over 3 hits = 3. 3 produced. 4+105+3+3 = 115.
+# cost: 115
 query II nosort
 SELECT parent.id, child.id FROM parent JOIN child ON child.pref = parent.id ORDER BY parent.id, child.id
 ----
@@ -162,15 +182,15 @@ SELECT parent.id, child.id FROM parent JOIN child ON child.pref = parent.id ORDE
 
 # Three-table chain: o JOIN inr (index-nested-loop) then CROSS a two-row tag table — the INL bound on
 # the middle relation composes with a following join. o 5; inr (INL, same seeks as case 1) 3 page + 2
-# rows = 5, leaving 2 combined rows; tag (CROSS, materialized once) 1 page + 2 rows = 3, crossing to
-# 4 rows; ON on the first join = 2; 4 produced. 5+5+2+3+4 = 19.
+# rows + 96 index_fetch = 101, leaving 2 combined rows; tag (CROSS, materialized once) 1 page + 2 rows
+# = 3, crossing to 4 rows; ON on the first join = 2; 4 produced. 5+101+2+3+4 = 115.
 statement ok
 CREATE TABLE tag (id i32 PRIMARY KEY)
 
 statement ok
 INSERT INTO tag VALUES (1), (2)
 
-# cost: 28
+# cost: 115
 query III nosort
 SELECT o.id, inr.v, tag.id FROM o JOIN inr ON inr.id = o.k CROSS JOIN tag ORDER BY o.id, tag.id
 ----

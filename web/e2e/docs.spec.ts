@@ -1165,18 +1165,19 @@ test('the explain page shows a WHERE conjunct moved into a FROM subquery', async
 
 test('the explain page shows a WHERE conjunct moved below a grouped subquery', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // The grouping-column `region = 2` filters city's scan under the Aggregate (§3.2).
+  // The grouping-column `region = 2` bounds city's region index under the Aggregate (§3.2).
   const panel = livePanel(page, 'groupedPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('Aggregate');
-  await expect(panel.getByTestId('result-rows')).toContainText('Filter');
+  await expect(panel.getByTestId('result-rows')).toContainText('Index bound: using city_region');
 });
 
 test('the explain page shows a WHERE conjunct moved below a window', async ({ page }) => {
   await page.goto('./docs/sql/explain/');
-  // `region = 2` is every window's PARTITION BY key, so it filters city's scan below the Window (§3.2).
+  // `region = 2` is every window's PARTITION BY key, so it bounds city's region index below the
+  // Window (§3.2).
   const panel = livePanel(page, 'windowPushdown');
   await expect(panel.getByTestId('result-rows')).toContainText('Window');
-  await expect(panel.getByTestId('result-rows')).toContainText('Filter');
+  await expect(panel.getByTestId('result-rows')).toContainText('Index bound: using city_region');
 });
 
 test('the explain page shows a WHERE conjunct moved into an inlined CTE', async ({ page }) => {

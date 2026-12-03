@@ -58,8 +58,20 @@ test("a full scan charges the chain pages", () => {
   assert.strictEqual(spill, control + TEXT_CHAIN_PAGES);
 });
 
+// An INSERT of rows lo..hi into an (id, body text) table, each body the short inline 'f'.
+function inlineFillerRows(table: string, lo: number, hi: number): string {
+  const parts: string[] = [];
+  for (let i = lo; i <= hi; i++) parts.push(`(${i},'f')`);
+  return `INSERT INTO ${table} VALUES ` + parts.join(",");
+}
+
 test("a bounded scan charges only the admitted records' chains", () => {
   const db = overflowTables();
+  // Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+  // point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+  // (and pay row 1's chain for every lookup). Both trees stay one leaf.
+  db.execute(inlineFillerRows("spill", 3, 30));
+  db.execute(inlineFillerRows("control", 3, 30));
   // The point lookup that admits the spilled record pays its chain ...
   const spillHit = cost(db, "SELECT * FROM spill WHERE id = 1");
   const controlHit = cost(db, "SELECT * FROM control WHERE id = 1");

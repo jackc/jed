@@ -453,8 +453,11 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 		}
 		snap := db.snapshotEngine()
 		store := snap.lkpStoreScoped(sp.rels[0].db, sp.rels[0].tableName)
-		overlap, slabs := 0, 0
+		overlap, slabs, fetches := 0, 0, 0
 		var pointScan *pointStoreScan
+		if isPoint && !empty {
+			fetches = 1 // a whole-key descent (cost.md §3 "index_fetch")
+		}
 		if isPoint && !empty && store.anySpillableTouched(sp.relMasks[0]) {
 			row, found, pages, decompress, getErr := store.GetWithUnits(pointKey, sp.relMasks[0])
 			if getErr != nil {
@@ -475,10 +478,11 @@ func (db *engine) buildScanRows(sp *selectPlan, resultTypes []string, bound []Va
 			if overlap, slabs, err = store.OverlapScanUnits(b, sp.relMasks[0]); err != nil {
 				return nil, false, err
 			}
+			fetches = b.pointFetches()
 		}
 		meter := snap.session.newMeter()
 		meter.Accrued = subqueryCost // the folded constant cost (lifetime already charged)
-		meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs))
+		meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
 		var offset int64
 		if sp.offset != nil {
@@ -1211,7 +1215,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if err != nil {
 				return false, err
 			}
-			meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs))
+			meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(b.pointFetches()))
 		}
 		if !canPull {
 			return false, nil
@@ -1443,7 +1447,7 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 	// The scan bound (the PK pushdown, if any) + its page_read block, exactly as execStreamingScan.
 	b := unboundedBound()
 	empty := false
-	overlap, slabs := 0, 0
+	overlap, slabs, fetches := 0, 0, 0
 	if plan.phys.relBounds[0] != nil && plan.phys.relBounds[0].pk != nil {
 		b, empty = db.buildKeyBound(plan.phys.relBounds[0].pk, params, env.outer, nil)
 	}
@@ -1452,8 +1456,9 @@ func (db *engine) execWindowTopN(plan *selectPlan, env *evalEnv, meter *costMete
 		if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
 			return emitter{}, err
 		}
+		fetches = b.pointFetches()
 	}
-	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs))
+	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
 	limit := *plan.limit // non-nil (windowTopNEligible)
 	var offset int64
@@ -1676,7 +1681,7 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 	// block up front — identical to the eager scan (cost.md §3). An INDEX bound never reaches here.
 	b := unboundedBound()
 	empty := false
-	overlap, slabs := 0, 0
+	overlap, slabs, fetches := 0, 0, 0
 	if plan.phys.relBounds[0] != nil && plan.phys.relBounds[0].pk != nil {
 		b, empty = db.buildKeyBound(plan.phys.relBounds[0].pk, params, env.outer, nil)
 	}
@@ -1685,8 +1690,9 @@ func (db *engine) execStreamingSort(plan *selectPlan, env *evalEnv, meter *costM
 		if overlap, slabs, err = store.OverlapScanUnits(b, plan.relMasks[0]); err != nil {
 			return emitter{}, err
 		}
+		fetches = b.pointFetches()
 	}
-	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs))
+	meter.Charge(costs.PageRead*int64(overlap) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(fetches))
 
 	// Build the sorted source in ORDER BY order, deferring the window's row_produced + projection to
 	// the lazy emitter drive (the caller). Two ways to sort, both yielding a `sortedRows` pull iterator
@@ -2536,12 +2542,12 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 			for i := range entries {
 				rows[i] = entries[i].Row
 			}
-			nodeCount, slabs = pages, sl
+			nodeCount, slabs, fetches = pages, sl, b.pointFetches()
 		}
 	} else if sb != nil && sb.pkSet != nil {
 		// Merged PK point-set (cost.md §3 "OR / IN-list"): a union of point probes over the
 		// distinct sorted keys; the whole WHERE stays the residual filter downstream.
-		entries, pages, sl, err := db.pkKeySetRows(store, sb.pkSet, params, outer, plan.relMasks[ri], left, true)
+		entries, pages, sl, f, err := db.pkKeySetRows(store, sb.pkSet, params, outer, plan.relMasks[ri], left, true)
 		if err != nil {
 			return nil, err
 		}
@@ -2549,7 +2555,7 @@ func (db *engine) materializeRelRows(plan *selectPlan, ri int, params []Value, o
 		for i := range entries {
 			rows[i] = entries[i].Row
 		}
-		nodeCount, slabs = pages, sl
+		nodeCount, slabs, fetches = pages, sl, f
 	} else if sb != nil && sb.indexSet != nil {
 		// Merged secondary-index point-set (cost.md §3 "OR / IN-list").
 		var err error

@@ -6,7 +6,9 @@
 # are metered: an index probe charges the probed tree's overlapping pages, and the scan charges the
 # child's full-scan block plus one storage_row_read per row pulled, up to the first match. The
 # visible behavior — whether 23503 fires — is identical on every path; only cost and work change.
-# All units weigh 1, and every table here fits in one leaf unless stated otherwise.
+# All units weigh 1, and every table here fits in one leaf unless stated otherwise. The parent tables
+# are small enough that each parent statement full-scans its parent, the WHERE as the scan's filter,
+# rather than pay a PK point descent's index_fetch (32, cost.md §3).
 # requires: ddl.create_table, ddl.primary_key, ddl.foreign_key, ddl.foreign_key_child_index, ddl.secondary_index, ddl.index_expr, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.insert_select, dml.update, dml.delete, query.select, query.set_returning, query.aggregates, query.where_eq, query.comparison_order, query.point_lookup, types.i32, resource.cost_metering, resource.cost_limit
 
 statement ok
@@ -23,9 +25,9 @@ INSERT INTO ci_c VALUES (10, 1, 0), (20, 1, 0), (30, 2, 0)
 
 # --- No usable child key: the full-scan fallback ----------------------------------------------
 
-# The parent point delete is 1 page + 1 row + 1 filter eval = 3. The reverse scan of ci_c (no key
-# leads with pid) adds 1 page + 3 rows pulled = 4, for 7 in total.
-# cost: 7
+# The parent delete scans ci_p's six rows: 1 page + 6 rows + 6 filter evals = 13. The reverse scan of
+# ci_c (no key leads with pid) adds 1 page + 3 rows pulled = 4, for 17 in total.
+# cost: 17
 statement ok
 DELETE FROM ci_p WHERE id = 6
 
@@ -33,11 +35,12 @@ DELETE FROM ci_p WHERE id = 6
 statement error 23503
 DELETE FROM ci_p WHERE id = 2
 
-# An index whose LEADING column is not the FK column cannot serve the probe: still a scan.
+# An index whose LEADING column is not the FK column cannot serve the probe: still a scan. The parent
+# scan now reads five rows (1 + 5 + 5 = 11), + 4 = 15.
 statement ok
 CREATE INDEX ci_c_other_pid ON ci_c (other, pid)
 
-# cost: 7
+# cost: 15
 statement ok
 DELETE FROM ci_p WHERE id = 5
 
@@ -52,18 +55,18 @@ CREATE INDEX ci_c_pid_expr ON ci_c ((pid + 0))
 statement ok
 INSERT INTO ci_p VALUES (5)
 
-# cost: 7
+# cost: 15
 statement ok
 DELETE FROM ci_p WHERE id = 5
 
 # --- A usable index: the probe ------------------------------------------------------------------
 
 # A plain index on pid (trailing columns are ignored) is probed for the parent key: 1 page in place
-# of the scan's 1 page + 3 rows. 3 + 1 = 4.
+# of the scan's 1 page + 3 rows. The parent scan of ci_p's four rows is 1 + 4 + 4 = 9; 9 + 1 = 10.
 statement ok
 CREATE INDEX ci_c_pid ON ci_c (pid, other)
 
-# cost: 4
+# cost: 10
 statement ok
 DELETE FROM ci_p WHERE id = 4
 
@@ -74,18 +77,20 @@ DELETE FROM ci_p WHERE id = 1
 statement error 23503
 DELETE FROM ci_p WHERE id = 2
 
-# Deleting the last child releases the parent. The child delete itself is 1 page + 1 row + 1 eval.
-# cost: 3
+# Deleting the last child releases the parent. The child delete itself scans ci_c: 1 page + 3 rows +
+# 3 evals = 7. The parent delete then scans ci_p's three rows (1 + 3 + 3 = 7) + the 1-page probe = 8.
+# cost: 7
 statement ok
 DELETE FROM ci_c WHERE id = 30
 
-# cost: 4
+# cost: 8
 statement ok
 DELETE FROM ci_p WHERE id = 2
 
 # A parent key UPDATE re-probes the parent (unmetered), then probes the child for the old key.
-# The parent UPDATE is 1 page + 1 row + 1 filter eval = 3; the child probe is 1 page.
-# cost: 4
+# The parent UPDATE scans ci_p's two rows, 1 page + 2 rows + 2 filter evals = 5; the child probe is
+# 1 page.
+# cost: 6
 statement ok
 UPDATE ci_p SET id = 30 WHERE id = 3
 
@@ -109,8 +114,9 @@ INSERT INTO ci_p VALUES (7), (8)
 statement ok
 INSERT INTO ci_line VALUES (7, 1), (7, 2)
 
-# Two referencing tables (ci_c by its index, ci_line by its PK prefix): one page each. 3 + 1 + 1 = 5.
-# cost: 5
+# Two referencing tables (ci_c by its index, ci_line by its PK prefix): one page each. The parent scan
+# of ci_p's four rows (1, 30, 7, 8) is 1 + 4 + 4 = 9. 9 + 1 + 1 = 11.
+# cost: 11
 statement ok
 DELETE FROM ci_p WHERE id = 8
 
@@ -131,9 +137,10 @@ INSERT INTO ci_cp VALUES (1, 1), (1, 2), (2, 1)
 statement ok
 INSERT INTO ci_cc VALUES (1, 1, 2), (2, 2, 1), (3, NULL, 1)
 
-# Unindexed: the parent point delete (1 page + 1 row + 3 filter evals: two `=` and the AND) plus
-# the scan (1 page + 3 rows) = 9. The (NULL, 1) child references nothing (MATCH SIMPLE).
-# cost: 9
+# Unindexed: the parent delete scans ci_cp's three rows (1 page + 3 rows + 8 filter evals: two `=`
+# and the AND on each a = 1 row, one `=` and the AND on (2, 1)) = 12, plus the child scan (1 page + 3
+# rows) = 16. The (NULL, 1) child references nothing (MATCH SIMPLE).
+# cost: 16
 statement ok
 DELETE FROM ci_cp WHERE a = 1 AND b = 1
 
@@ -141,11 +148,11 @@ statement ok
 INSERT INTO ci_cp VALUES (1, 1)
 
 # The index lists the FK columns as (y, x); their set is the FK's, so it serves the probe, which
-# encodes the parent tuple in the index's column order. 5 + 1 page = 6.
+# encodes the parent tuple in the index's column order. 12 (the same parent scan) + 1 page = 13.
 statement ok
 CREATE INDEX ci_cc_yx ON ci_cc (y, x)
 
-# cost: 6
+# cost: 13
 statement ok
 DELETE FROM ci_cp WHERE a = 1 AND b = 1
 
@@ -165,9 +172,10 @@ CREATE INDEX ci_cc2_x ON ci_cc2 (x)
 statement ok
 INSERT INTO ci_cp VALUES (3, 3)
 
-# 5 (parent) + 1 page (the ci_cc probe) + 0 (the ci_cc2 scan: an empty table has no root, so
-# its scan block is 0 pages and it pulls no row) = 6.
-# cost: 6
+# 11 (the parent scan of (1, 2), (2, 1), (3, 3): 1 page + 3 rows + 2 + 2 + 3 filter evals) + 1 page
+# (the ci_cc probe) + 0 (the ci_cc2 scan: an empty table has no root, so its scan block is 0 pages and
+# it pulls no row) = 12.
+# cost: 12
 statement ok
 DELETE FROM ci_cp WHERE a = 3 AND b = 3
 

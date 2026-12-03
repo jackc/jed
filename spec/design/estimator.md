@@ -467,6 +467,16 @@ weight; the owning base unit still counts the operation. Runtime metering remain
   `index_fetch` per fetched row ([cost.md](cost.md) §3 "`index_fetch`"). The fetch count follows the
   candidate's fetched rows: its scan rows, capped by a streaming `OFFSET + LIMIT` prefix exactly as
   its `storage_row_read` is; an order-only B-tree walk fetches one row per row it reads.
+- A PK candidate estimates one `index_fetch` per point descent it will make ([cost.md](cost.md) §3
+  "`index_fetch`"), with no extra `page_read` (the descent's pages are its bound's pages): `1` for a
+  whole-key equality bound that is not structurally impossible; for a single-column interval set,
+  the number of its estimator disjuncts (§7, an array expanded to its elements) that are non-empty
+  and made only of equalities; for a composite tuple set, the product of the member counts when the
+  member walk below consumes every PK member as a point member, else `0`. Any other PK bound — a
+  range, a composite prefix, a disjunct mixing an equality with a range comparison — estimates none.
+  A streaming PK interval set under an `OFFSET + LIMIT` prefix caps this count at the capped
+  `storage_row_read`, as it starts only the intervals the prefix needs. The count is structural:
+  adjacent fixed-width points that execution merges into one range still estimate one descent each.
 - `storage_row_read` equals the candidate rows fetched from table storage, before residual filter.
 - Overflow-chain `page_read` and `value_decompress` are zero until persisted size statistics exist;
   planning never scans leaves to discover them.

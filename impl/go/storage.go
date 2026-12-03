@@ -472,7 +472,7 @@ func (s *tableStore) chargeWholeBound(b keyBound, mask []bool, m *costMeter) err
 	if err != nil {
 		return err
 	}
-	m.Charge(costs.ValueDecompress*int64(slabs) + costs.PageRead*int64(pages) + costs.StorageRowRead*int64(rows))
+	m.Charge(costs.ValueDecompress*int64(slabs) + costs.PageRead*int64(pages) + costs.IndexFetch*int64(b.pointFetches()) + costs.StorageRowRead*int64(rows))
 	return nil
 }
 

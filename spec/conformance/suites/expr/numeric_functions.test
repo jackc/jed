@@ -491,7 +491,7 @@ SELECT id FROM nm WHERE floor(d) = 1 ORDER BY id
 ----
 1
 
-# cost: 5
+# cost: 11
 query D nosort
 SELECT trunc(d, 1) FROM nm WHERE id = 1
 ----

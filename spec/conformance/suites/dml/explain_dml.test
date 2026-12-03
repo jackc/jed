@@ -4,7 +4,7 @@
 # subplan, and UPDATE/DELETE render the residual Filter + the target Scan. The scan access path is
 # chosen by the same policy-driven inventory the executor uses (PK, ordered B-tree, GIN/GiST,
 # interval set), so the reported path matches what the statement would run.
-# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, ddl.index_partial, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_select, dml.insert_select_setop, dml.insert_multi_row, dml.insert_on_conflict, dml.update, dml.delete, dml.costed_access, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.point_lookup, query.composite_pk_pushdown, query.index_range, query.index_partial, query.or_in_point_lookup, query.interval_set, query.index_mutation, query.gin_scan, query.gist_scan, query.subquery_scalar, query.union, query.explain, query.explain_analyze, dml.explain, dml.explain_analyze, dml.where_contradiction, query.where_contradiction, expr.arithmetic, expr.in_list, types.i32, types.text, types.array, types.range, func.array_containment, func.range_constructors, func.range_operators
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, ddl.index_partial, ddl.gin_index, ddl.gist_index, dml.insert, dml.insert_select, dml.insert_select_setop, dml.insert_multi_row, dml.insert_on_conflict, dml.update, dml.delete, dml.costed_access, query.select, query.where_eq, query.comparison_order, query.logical_connectives, query.point_lookup, query.composite_pk_pushdown, query.index_range, query.index_partial, query.or_in_point_lookup, query.interval_set, query.index_mutation, query.gin_scan, query.gist_scan, query.subquery_scalar, query.union, query.explain, query.explain_analyze, dml.explain, dml.explain_analyze, dml.where_contradiction, query.where_contradiction, expr.arithmetic, expr.in_list, types.i32, types.text, types.array, types.range, func.array_containment, func.range_constructors, func.range_operators, query.set_returning
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32, s text)
@@ -17,6 +17,11 @@ INSERT INTO t VALUES (1, 10, 'a')
 
 statement ok
 INSERT INTO t VALUES (2, 20, 'b')
+
+# Filler rows no predicate below admits (v is NULL): they make t large enough that a PK point
+# descent (an index_fetch, cost.md §3) beats a full scan.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
 
 # INSERT … VALUES: an Insert root over a Values leaf carrying the row count.
 query ITTII nosort
@@ -41,17 +46,17 @@ EXPLAIN INSERT INTO u SELECT id, v FROM t WHERE id = 1
 Insert u
 -
 1
-4
+36
 1
 Filter
 conjuncts=1
 1
-4
+36
 2
 Scan t
 PK bound: id = 1; touched=2
 1
-2
+34
 
 # A set-operation source renders the set-op plan under the Insert root; its estimate is the set
 # operation's (grammar.md §24/§25).
@@ -62,32 +67,32 @@ EXPLAIN INSERT INTO u SELECT id, v FROM t WHERE id = 1 UNION ALL SELECT id, v FR
 Insert u
 -
 2
-8
+72
 1
 Union
 all
 2
-8
+72
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan t
 PK bound: id = 1; touched=2
 1
-2
+34
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan t
 PK bound: id = 2; touched=2
 1
-2
+34
 
 # ON CONFLICT is noted on the Insert root.
 query ITTII nosort
@@ -112,17 +117,17 @@ EXPLAIN UPDATE t SET v = 99 WHERE id = 1
 Update t
 sets=1
 1
-3
+35
 1
 Filter
 conjuncts=1
 1
-3
+35
 2
 Scan t
 PK bound: id = 1; touched=1
 1
-2
+34
 
 # A bare UPDATE (no WHERE) is a full scan with no Filter node.
 query ITTII nosort
@@ -131,13 +136,13 @@ EXPLAIN UPDATE t SET v = v + 1
 0
 Update t
 sets=1
-2
-3
+103
+104
 1
 Scan t
 Full scan; touched=1
-2
-3
+103
+104
 
 # DELETE with a PK predicate bounds to a PK point lookup.
 query ITTII nosort
@@ -147,17 +152,17 @@ EXPLAIN DELETE FROM t WHERE id = 2
 Delete t
 -
 1
-3
+35
 1
 Filter
 conjuncts=1
 1
-3
+35
 2
 Scan t
 PK bound: id = 2; touched=1
 1
-2
+34
 
 # DELETE on a non-key predicate is a full scan (a mutation never uses a secondary B-tree index).
 query ITTII nosort
@@ -167,17 +172,17 @@ EXPLAIN DELETE FROM t WHERE v = 10
 Delete t
 -
 1
-5
+207
 1
 Filter
 conjuncts=1
 1
-5
+207
 2
 Scan t
 Full scan; touched=1
-2
-3
+103
+104
 
 # A scalar subquery in a mutation filter is hidden from the rendered tree but still contributes its
 # uncorrelated body once to the Filter/DML cumulative estimate.
@@ -188,17 +193,17 @@ EXPLAIN DELETE FROM t WHERE v = (SELECT 10)
 Delete t
 -
 1
-8
+311
 1
 Filter
 conjuncts=1
 1
-8
+311
 2
 Scan t
 Full scan; touched=1
-2
-3
+103
+104
 
 # SELECT and mutation planning share one bound inventory and one cost selector (estimator.md §9.3).
 # Over this empty table every candidate estimates zero, so the canonical kind order breaks the tie:
@@ -435,15 +440,19 @@ Full scan; touched=1
 0
 0
 
-# The no-mutation proof: after all the EXPLAINs above, t still has exactly its two original rows.
+# The no-mutation proof: after all the EXPLAINs above, t still has exactly its original rows.
 query I nosort
 SELECT count(*) FROM t
 ----
-2
+103
 
 # Mutation planning uses the same composite-PK tuple bound and renders members in key order.
 statement ok
 CREATE TABLE dml_cpk (a i32, b i32, v text, PRIMARY KEY (b, a))
+
+# Rows the point does not match, so its descent (an index_fetch) beats a full scan.
+statement ok
+INSERT INTO dml_cpk SELECT g, g, NULL FROM generate_series(1000, 1100) AS g
 
 query ITTII nosort
 EXPLAIN UPDATE dml_cpk SET v = 'x' WHERE a = 1 AND b = 1
@@ -451,18 +460,18 @@ EXPLAIN UPDATE dml_cpk SET v = 'x' WHERE a = 1 AND b = 1
 0
 Update dml_cpk
 sets=1
-0
-0
+1
+37
 1
 Filter
 conjuncts=2
-0
-0
+1
+37
 2
 Scan dml_cpk
 PK bound: b = 1 and a = 1; touched=2
-0
-0
+1
+34
 
 # A WHERE contradiction (planner.md §3.1) keeps the plan shape — the target scan still renders the
 # path it would have selected — appends `; contradiction` to the Filter, and estimates the Filter,

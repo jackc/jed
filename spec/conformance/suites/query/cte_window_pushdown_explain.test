@@ -4,7 +4,7 @@
 # `CTE Scan` node — like a `Subquery` — and its definition under the WITH node carries no body; a
 # materialized CTE (MATERIALIZED, or referenced twice) keeps its body under the WITH node. This
 # rendering is jed-specific and not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.column_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.qualified_column, query.join_inner, query.derived_table, query.cte, query.window, query.window_ranking, query.point_lookup, query.join_pushdown, query.hash_join, query.where_pushdown, query.derived_pushdown, query.explain, query.explain_analyze, null.three_valued, types.i32, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, dml.insert, dml.insert_multi_row, query.select, query.select_star, query.column_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.qualified_column, query.join_inner, query.derived_table, query.cte, query.window, query.window_ranking, query.point_lookup, query.join_pushdown, query.hash_join, query.where_pushdown, query.derived_pushdown, query.explain, query.explain_analyze, null.three_valued, types.i32, resource.cost_metering, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)
@@ -18,6 +18,14 @@ INSERT INTO t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30), (4, 1, 40), (5, 2, NULL
 statement ok
 INSERT INTO u VALUES (1, 10), (2, NULL), (3, 30)
 
+# Filler rows no predicate below admits: they make the table large enough that a PK point descent
+# (an index_fetch, cost.md §3) beats a full scan.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
+
+statement ok
+INSERT INTO u SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
 # A partition-key conjunct renders as the body's Filter, below the Window.
 query ITTII nosort
 EXPLAIN SELECT d.id, d.rn FROM (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY id) AS rn FROM t) d WHERE d.k = 2
@@ -26,22 +34,22 @@ EXPLAIN SELECT d.id, d.rn FROM (SELECT id, k, row_number() OVER (PARTITION BY k 
 Subquery d
 -
 1
-20
+222
 1
 Window
 funcs=1
 1
-19
+221
 2
 Filter
 conjuncts=1
 1
-17
+219
 3
 Scan t
 Full scan; touched=2
-8
-9
+109
+110
 
 # A conjunct over a column the window does not partition by stays in the outer Filter.
 query ITTII nosort
@@ -50,23 +58,23 @@ EXPLAIN SELECT d.id, d.rn FROM (SELECT id, k, v, row_number() OVER (PARTITION BY
 0
 Filter
 conjuncts=1
-3
-36
+37
+474
 1
 Subquery d
 -
-8
-25
+109
+328
 2
 Window
 funcs=1
-8
-25
+109
+328
 3
 Scan t
 Full scan; touched=3
-8
-9
+109
+110
 
 # VERBOSE shows the moved conjunct in the body's own slots.
 query ITTII nosort
@@ -76,22 +84,22 @@ EXPLAIN (VERBOSE) SELECT d.id, d.rn FROM (SELECT id, k, row_number() OVER (PARTI
 Subquery d
 output=[#0, #2]
 1
-20
+222
 1
 Window
 funcs=1; output=[#0, #1, #3]
 1
-19
+221
 2
 Filter
 filter=(#1 = 2)
 1
-17
+219
 3
 Scan t
 Full scan; touched=2
-8
-9
+109
+110
 
 # An inlined CTE renders its body under its CTE Scan, where the moved conjunct bounds t's key.
 query ITTII nosort
@@ -101,27 +109,27 @@ EXPLAIN WITH c AS (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.id = 5
 WITH
 ctes=1
 1
-5
+37
 1
 CTE c
 inlined
-8
+109
 0
 1
 CTE Scan c
 -
 1
-5
+37
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan t
 PK bound: id = 5; touched=3
 1
-2
+34
 
 # With nothing to push, an inlined CTE still renders its body at its reference.
 query ITTII nosort
@@ -130,23 +138,23 @@ EXPLAIN WITH c AS (SELECT id, v FROM t) SELECT * FROM c
 0
 WITH
 ctes=1
-8
-25
+109
+328
 1
 CTE c
 inlined
-8
+109
 0
 1
 CTE Scan c
 -
-8
-25
+109
+328
 2
 Scan t
 Full scan; touched=2
-8
-17
+109
+219
 
 # MATERIALIZED keeps the body under the WITH node; the outer Filter judges the buffered rows.
 query ITTII nosort
@@ -156,27 +164,27 @@ EXPLAIN WITH c AS MATERIALIZED (SELECT id, k, v FROM t) SELECT * FROM c WHERE c.
 WITH
 ctes=1
 1
-34
+438
 1
 CTE c
 materialized
-8
-17
+109
+219
 2
 Scan t
 Full scan; touched=3
-8
-17
+109
+219
 1
 Filter
 conjuncts=1
 1
-17
+219
 2
 CTE Scan c
 -
-8
-8
+109
+109
 
 # Two references materialize the CTE: its body stays under the WITH node and each CTE Scan carries
 # its own scan-pushed filter.
@@ -187,32 +195,32 @@ EXPLAIN WITH c AS (SELECT id, k FROM t) SELECT c1.id, c2.id FROM c c1 JOIN c c2 
 WITH
 ctes=1
 1
-75
+817
 1
 CTE c
 materialized
-8
-17
+109
+219
 2
 Scan t
 Full scan; touched=2
-8
-17
+109
+219
 1
 Hash Join
 inner; keys=1; on:conjuncts=1
 1
-58
+598
 2
 CTE Scan c
 filter:conjuncts=1
 1
-16
+218
 2
 CTE Scan c
 filter:conjuncts=1
-3
-16
+37
+218
 
 # A chain of inlined CTEs nests at the references; both conjuncts reach t.
 query ITTII nosort
@@ -222,11 +230,11 @@ EXPLAIN WITH a AS (SELECT id, k, v FROM t), b AS (SELECT id, v FROM a WHERE a.k 
 WITH
 ctes=2
 1
-16
+152
 1
 CTE a
 inlined
-8
+109
 0
 1
 CTE b
@@ -237,22 +245,22 @@ inlined
 CTE Scan b
 -
 1
-16
+152
 2
 CTE Scan a
 -
 1
-15
+151
 3
 Filter
 conjuncts=2
 1
-14
+150
 4
 Scan t
 PK bound: id < 5; touched=3
-3
-4
+37
+38
 
 # An unreferenced CTE keeps its body under the WITH node as plan metadata; the referenced one renders
 # at its reference.
@@ -263,37 +271,37 @@ EXPLAIN WITH unused AS (SELECT v FROM t), c AS (SELECT id, w FROM u) SELECT c.w 
 WITH
 ctes=2
 1
-5
+37
 1
 CTE unused
 inlined
-8
+109
 0
 2
 Scan t
 Full scan; touched=1
-8
-17
+109
+219
 1
 CTE c
 inlined
-3
+104
 0
 1
 CTE Scan c
 -
 1
-5
+37
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan u
 PK bound: id = 3; touched=2
 1
-2
+34
 
 # A CTE whose body has a window takes the partition-key conjunct below its Window.
 query ITTII nosort
@@ -303,32 +311,32 @@ EXPLAIN WITH r AS (SELECT id, k, row_number() OVER (PARTITION BY k ORDER BY v DE
 WITH
 ctes=1
 1
-20
+222
 1
 CTE r
 inlined
-8
+109
 0
 1
 CTE Scan r
 -
 1
-20
+222
 2
 Window
 funcs=1
 1
-19
+221
 3
 Filter
 conjuncts=1
 1
-17
+219
 4
 Scan t
 Full scan; touched=3
-8
-9
+109
+110
 
 # ANALYZE attributes the inlined body's actual work to the nodes under its CTE Scan.
 query ITTI nosort
@@ -336,12 +344,12 @@ EXPLAIN (ANALYZE, COSTS FALSE) WITH c AS (SELECT id, k, v FROM t) SELECT c.id, u
 ----
 0
 Analyze
-cost=22 rows=3
-22
+cost=118 rows=3
+118
 1
 WITH
 ctes=1
-22
+118
 2
 CTE c
 inlined
@@ -349,7 +357,7 @@ inlined
 2
 Nested Loop
 inner; on:conjuncts=1
-22
+118
 3
 CTE Scan c
 -
@@ -365,4 +373,4 @@ PK bound: id < 4; touched=3
 3
 Scan u
 Index-nested-loop PK bound: id = join; touched=2
-6
+102

@@ -3,7 +3,7 @@
 # Aggregate (or as its access bound); a conjunct moved into a set operation appears once in every
 # SELECT of the tree, each in its own slots. A conjunct that cannot move stays in the outer Filter.
 # This rendering is jed-specific and not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_multi_row, query.select, query.column_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.qualified_column, query.join_inner, query.aggregates, query.group_by, query.grouping_sets, query.having, query.union, query.intersect, query.derived_table, query.point_lookup, query.composite_pk_pushdown, query.join_pushdown, query.index_nested_loop, query.where_pushdown, query.derived_pushdown, query.is_null, query.explain, null.three_valued, types.i32, types.i64, resource.cost_metering
+# requires: ddl.create_table, ddl.primary_key, ddl.composite_primary_key, dml.insert, dml.insert_multi_row, query.select, query.column_alias, query.where_eq, query.comparison_order, query.logical_connectives, query.qualified_column, query.join_inner, query.aggregates, query.group_by, query.grouping_sets, query.having, query.union, query.intersect, query.derived_table, query.point_lookup, query.composite_pk_pushdown, query.join_pushdown, query.index_nested_loop, query.where_pushdown, query.derived_pushdown, query.is_null, query.explain, null.three_valued, types.i32, types.i64, resource.cost_metering, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)
@@ -28,6 +28,17 @@ INSERT INTO g VALUES (1, 1, 5), (1, 2, 6), (2, 1, 7), (2, 2, 8), (2, 3, NULL), (
 
 statement ok
 INSERT INTO n VALUES (2), (5)
+
+# Filler rows no predicate below admits: they make the table large enough that a PK point descent
+# (an index_fetch, cost.md §3) beats a full scan.
+statement ok
+INSERT INTO t SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
+
+statement ok
+INSERT INTO u SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
+statement ok
+INSERT INTO n SELECT g FROM generate_series(1000, 1100) AS g
 
 # A conjunct over a grouping column moves below the Aggregate and bounds g's primary-key prefix.
 query ITTII nosort
@@ -62,28 +73,28 @@ EXPLAIN (VERBOSE) SELECT d.k, d.s FROM (SELECT k, sum(v) AS s FROM t GROUP BY k 
 0
 Filter
 filter=(#1 < 300); output=[#0, #1]
-1
-42
+5
+372
 1
 Subquery d
 -
-2
-39
+13
+354
 2
 Aggregate
 groups=1 aggs=2; having=(#2 > 150); output=[#0, #1]
-2
-39
+13
+354
 3
 Filter
 filter=(#1 >= 2)
-4
-25
+38
+227
 4
 Scan t
 Full scan; touched=2
-12
-13
+113
+114
 
 # ROLLUP keeps the conjunct above the Subquery.
 query ITTII nosort
@@ -92,23 +103,23 @@ EXPLAIN SELECT d.k, d.n FROM (SELECT k, count(*) AS n FROM t GROUP BY ROLLUP (k)
 0
 Filter
 conjuncts=1
-1
-74
+2
+681
 1
 Subquery d
 -
-24
-49
+226
+453
 2
 Aggregate
 groups=1 aggs=1; sets=2
-24
-49
+226
+453
 3
 Scan t
 Full scan; touched=1
-12
-13
+113
+114
 
 # Each Union arm gets its own copy of the conjunct and seeks its own primary key.
 query ITTII nosort
@@ -118,32 +129,32 @@ EXPLAIN SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s WHERE s
 Subquery s
 -
 2
-10
+74
 1
 Union
 all
 2
-8
+72
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan t
 PK bound: id = 2; touched=1
 1
-2
+34
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan u
 PK bound: id = 2; touched=1
 1
-2
+34
 
 # VERBOSE over nested INTERSECT/UNION: every SELECT of the tree filters in its own slots; the
 # grouped arm filters below its Aggregate.
@@ -153,53 +164,53 @@ EXPLAIN (VERBOSE) SELECT s.k FROM (SELECT k FROM t GROUP BY k UNION SELECT id FR
 0
 Subquery s
 output=[#0]
-5
-67
+50
+686
 1
 Union
 distinct
-5
-62
+50
+636
 2
 Aggregate
 groups=1 aggs=0; output=[#0]
-4
-29
+38
+265
 3
 Filter
 filter=(#1 > 1)
-4
-25
+38
+227
 4
 Scan t
 Full scan; touched=1
-12
-13
+113
+114
 2
 Intersect
 distinct
-1
-33
+12
+371
 3
 Filter
 filter=(#0 > 1); output=[#0]
-1
-4
+35
+106
 4
 Scan u
 PK bound: id > 1; touched=1
-1
-2
+35
+36
 3
 Filter
 filter=(#1 > 1); output=[#1]
-4
-29
+38
+265
 4
 Scan t
 Full scan; touched=1
-12
-13
+113
+114
 
 # A widened arm (i32 under an i64 output) takes the conjunct as written: the set operation's integer
 # widening changes no value, so each arm seeks its own primary key (planner.md §3.6).
@@ -210,32 +221,32 @@ EXPLAIN SELECT s.id FROM (SELECT id FROM t UNION ALL SELECT id FROM n) s WHERE s
 Subquery s
 -
 2
-10
+74
 1
 Union
 all
 2
-8
+72
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan t
 PK bound: id = 2; touched=1
 1
-2
+34
 2
 Filter
 conjuncts=1
 1
-4
+36
 3
 Scan n
 PK bound: id = 2; touched=1
 1
-2
+34
 
 # In a join, a set-operation body takes the conjunct into its arms rather than filtering its rows.
 query ITTII nosort
@@ -244,40 +255,40 @@ EXPLAIN SELECT s.id, u.w FROM (SELECT id FROM t UNION ALL SELECT id FROM u) s JO
 0
 Nested Loop
 inner; on:conjuncts=1
-5
-37
+73
+2849
 1
 Subquery s
 -
-5
-17
+73
+221
 2
 Union
 all
-5
-17
+73
+221
 3
 Filter
 conjuncts=1
-4
-13
+38
+115
 4
 Scan t
 PK bound: id >= 2; touched=1
-4
-5
+38
+39
 3
 Filter
 conjuncts=1
-1
-4
+35
+106
 4
 Scan u
 PK bound: id >= 2; touched=1
-1
-2
+35
+36
 1
 Scan u
 Index-nested-loop PK bound: id = join; touched=2
-5
-10
+73
+2482

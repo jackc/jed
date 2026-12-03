@@ -1507,6 +1507,12 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
     let mut pending_clock: Option<i64> = None;
     let mut pending_clock_advance: Option<(i64, i64)> = None;
     let mut pending_params: Vec<jed::Value> = Vec::new();
+    // The per-record privilege envelope, exactly as `run_file` applies it (session.md §5.3).
+    let mut pending_default_privileges: Option<jed::PrivilegeSet> = None;
+    let mut pending_grants: Vec<(jed::PrivilegeSet, String)> = Vec::new();
+    let mut pending_revokes: Vec<(jed::PrivilegeSet, String)> = Vec::new();
+    let mut pending_allow_ddl: Option<bool> = None;
+    let mut pending_allow_temp_ddl: Option<bool> = None;
     let mut changed = false;
     let mut i = 0;
     while i < out.len() {
@@ -1552,6 +1558,16 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
                 pending_clock_advance = Some(sa);
             } else if let Some(params) = parse_params_directive(rest) {
                 pending_params = params.ok()?;
+            } else if let Some(p) = parse_default_privileges_directive(rest) {
+                pending_default_privileges = Some(p);
+            } else if let Some(g) = parse_grant_directive(rest) {
+                pending_grants.push(g);
+            } else if let Some(r) = parse_revoke_directive(rest) {
+                pending_revokes.push(r);
+            } else if let Some(a) = parse_allow_ddl_directive(rest) {
+                pending_allow_ddl = Some(a);
+            } else if let Some(a) = parse_allow_temp_ddl_directive(rest) {
+                pending_allow_temp_ddl = Some(a);
             }
             i += 1;
             continue;
@@ -1570,6 +1586,22 @@ fn rebaseline_file(text: &str, explain_too: bool) -> Option<String> {
             pending_clock.take(),
             pending_clock_advance.take(),
         );
+        sess.reset_privileges();
+        if let Some(p) = pending_default_privileges.take() {
+            sess.set_default_privileges(p);
+        }
+        for (privs, object) in pending_grants.drain(..) {
+            sess.grant(privs, &object);
+        }
+        for (privs, object) in pending_revokes.drain(..) {
+            sess.revoke(privs, &object);
+        }
+        if let Some(a) = pending_allow_ddl.take() {
+            sess.set_allow_ddl(a);
+        }
+        if let Some(a) = pending_allow_temp_ddl.take() {
+            sess.set_allow_temp_ddl(a);
+        }
         let params = std::mem::take(&mut pending_params);
         let mut parts = trimmed.split_whitespace();
         let kind = parts.next().unwrap();

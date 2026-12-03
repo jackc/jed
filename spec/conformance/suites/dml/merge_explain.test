@@ -36,12 +36,12 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.w)
 Merge t
 when=2
 2
-10
+74
 1
 Nested Loop
 left; on:conjuncts=1
 2
-10
+74
 2
 Subquery s
 -
@@ -56,7 +56,7 @@ rows=2
 Scan t
 PK bound: id = outer; touched=2
 2
-4
+68
 
 # Plain EXPLAIN wrote nothing.
 query II nosort
@@ -135,22 +135,22 @@ WHEN NOT MATCHED THEN INSERT VALUES (s.k, s.w)
 ----
 0
 Analyze
-cost=115 rows=3
+cost=179 rows=3
 55
-64
-115
+128
+179
 1
 Merge t
 when=3
 55
-64
-115
+128
+179
 2
 Nested Loop
 left; on:conjuncts=1
 2
-10
-8
+74
+72
 3
 Subquery s
 -
@@ -167,8 +167,8 @@ rows=2
 Scan t
 PK bound: id = outer; touched=2
 2
-4
-3
+68
+67
 2
 Scan t
 Full scan; touched=2
@@ -217,17 +217,17 @@ WHEN NOT MATCHED THEN INSERT VALUES (a.k + 1, o.v)
 Merge t
 when=1
 2
-331
+395
 1
 Nested Loop
 left; on:conjuncts=1
 2
-331
+395
 2
 Nested Loop
 inner; on:conjuncts=1
 2
-11
+75
 3
 Scan a
 Full scan; touched=2
@@ -237,7 +237,7 @@ Full scan; touched=2
 Scan t
 Index-nested-loop PK bound: id = join; touched=2
 2
-4
+68
 2
 Scan t
 Full scan; touched=1
@@ -257,22 +257,22 @@ SELECT id FROM m
 WITH
 ctes=1
 1
-7
+39
 1
 CTE m
 materialized
 1
-5
+37
 2
 Merge t
 when=1
 1
-5
+37
 3
 Nested Loop
 left; on:conjuncts=1
 1
-5
+37
 4
 Subquery s
 -
@@ -287,7 +287,7 @@ rows=1
 Scan t
 PK bound: id = outer; touched=1
 1
-2
+34
 1
 CTE Scan m
 -
@@ -314,12 +314,12 @@ WHEN NOT MATCHED BY SOURCE THEN DELETE
 Merge t
 when=2
 4
-113
+145
 1
 Nested Loop
 left; on:conjuncts=2
 1
-7
+39
 2
 Subquery s
 -
@@ -334,7 +334,7 @@ rows=1
 Scan t
 PK bound: id = outer; touched=2
 1
-2
+34
 1
 Filter
 conjuncts=1
@@ -368,12 +368,12 @@ WHEN MATCHED THEN UPDATE SET n = hs.d
 Merge hb
 when=1
 60
-421
+2341
 1
 Nested Loop
 left; on:conjuncts=2
 60
-421
+2341
 2
 Scan hs
 Full scan; touched=2
@@ -383,7 +383,7 @@ Full scan; touched=2
 Scan hb
 PK bound: id = outer; touched=2
 60
-120
+2040
 
 query ITTIII nosort
 EXPLAIN ANALYZE MERGE INTO hb USING hs ON hb.grp + 0 = hs.grp AND hb.n = hs.d
@@ -466,34 +466,34 @@ SELECT id FROM m
 ----
 0
 Analyze
-cost=10 rows=1
+cost=42 rows=1
 1
-9
-10
+41
+42
 1
 WITH
 ctes=1
 1
-9
-10
+41
+42
 2
 CTE m
 materialized
 1
-7
-8
+39
+40
 3
 Merge t
 when=1
 1
-7
-8
+39
+40
 4
 Nested Loop
 left; on:conjuncts=2
 1
-7
-7
+39
+39
 5
 Subquery s
 -
@@ -510,8 +510,8 @@ rows=1
 Scan t
 PK bound: id = outer; touched=2
 1
-2
-2
+34
+34
 2
 CTE Scan m
 -

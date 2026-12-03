@@ -374,14 +374,14 @@ SELECT id FROM b WHERE s :: bytea = '\x00ff' :: bytea
 # ============================================================================================
 
 # timezone: America/New_York
-# cost: 7
+# cost: 25
 query T nosort
 SELECT (s :: timestamptz) :: timestamp FROM ts WHERE id = 4
 ----
 2024-07-01 02:30:00
 
 # timezone: America/New_York
-# cost: 8
+# cost: 26
 query T nosort
 SELECT (s :: timestamptz) :: timestamp FROM ts WHERE id = 1
 ----

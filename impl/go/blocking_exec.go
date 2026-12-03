@@ -128,7 +128,7 @@ func (db *engine) scanBlockingRel(p *selectPlan, i int, env *evalEnv, m *costMet
 	if err != nil {
 		return nil, err
 	}
-	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs))
+	m.Charge(costs.PageRead*int64(pages) + costs.ValueDecompress*int64(slabs) + costs.IndexFetch*int64(b.pointFetches()))
 	_, pushed := p.pushedFilter(i)
 	// Walk the bound reading only the touched columns, each resolved straight from its leaf (the
 	// columnar lanes' walk, packed-leaf.md §11 Track A5): an untouched column is not a SQL input to

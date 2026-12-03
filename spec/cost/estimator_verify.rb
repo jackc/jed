@@ -171,6 +171,9 @@ def main
     %w[scan_rows output_rows access_pages table_height filter_nodes access_work est_rows est_cost].each do |field|
       fail!("candidate #{id}: #{field} must be a nonnegative integer") unless entry[field].is_a?(Integer) && entry[field] >= 0
     end
+    if entry.key?("point_probes") && !(entry["point_probes"].is_a?(Integer) && entry["point_probes"] >= 0)
+      fail!("candidate #{id}: point_probes must be a nonnegative integer")
+    end
     fail!("candidate #{id}: produces_rows must be boolean") unless [true, false].include?(entry["produces_rows"])
     fail!("candidate #{id}: est_rows must equal output_rows") unless entry["est_rows"] == entry["output_rows"]
     units = entry["units"] || {}

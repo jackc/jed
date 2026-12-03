@@ -387,12 +387,12 @@ EXPLAIN SELECT cat FROM items WHERE id = ANY($1)
 Filter
 conjuncts=1
 2
-12
+76
 1
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-4
+68
 
 query ITTII nosort
 EXPLAIN SELECT cat FROM items WHERE id = ANY('{70,80}'::i32[])
@@ -401,22 +401,22 @@ EXPLAIN SELECT cat FROM items WHERE id = ANY('{70,80}'::i32[])
 Filter
 conjuncts=1
 2
-12
+76
 1
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=2
 2
-4
+68
 
 # params: ARRAY[70, 80]
-# cost: 13
+# cost: 77
 query I nosort
 SELECT cat FROM items WHERE id = ANY($1) ORDER BY cat
 ----
 70
 80
 
-# cost: 13
+# cost: 77
 query I nosort
 SELECT cat FROM items WHERE id = ANY('{70,80}'::i32[]) ORDER BY cat
 ----
@@ -617,17 +617,17 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = $1)
 Delete items
 -
 10
-63
+383
 1
 Filter
 conjuncts=1
 10
-63
+383
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
 10
-15
+335
 
 query ITTII nosort
 EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
@@ -636,17 +636,17 @@ EXPLAIN DELETE FROM items WHERE id IN (SELECT id FROM items WHERE cat = 70)
 Delete items
 -
 10
-63
+383
 1
 Filter
 conjuncts=1
 10
-63
+383
 2
 Scan items
 PK interval set: id; intervals=1; arrays=1; touched=1
 10
-15
+335
 
 # EXPLAIN ANALYZE executes, so each run is followed by restoring row 70.
 # params: 70

@@ -1,6 +1,6 @@
 # jed-specific hash-join plan shapes and structural fallbacks. PostgreSQL exposes different plan
 # text, so this suite is cross-core checked and intentionally not oracle-imported.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit
+# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, query.select, query.join_inner, query.join_left, query.join_right, query.qualified_column, query.logical_connectives, query.explain, query.hash_join, query.index_nested_loop, types.i32, resource.cost_limit, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE hx_l (id i32 PRIMARY KEY, k i32, v i32)
@@ -57,25 +57,36 @@ Full scan; touched=3
 2
 3
 
-# A usable inner PK lookup has first refusal and remains index-nested-loop.
+# A usable inner PK lookup has first refusal and remains index-nested-loop. hx_rp is hx_r plus
+# filler rows no hx_l.k reaches, large enough that the PK probe's point descents (each an
+# index_fetch, cost.md §3) beat a full scan of the inner.
+statement ok
+CREATE TABLE hx_rp (id i32 PRIMARY KEY, k i32, v i32)
+
+statement ok
+INSERT INTO hx_rp VALUES (10, 1, 30), (11, 2, 40)
+
+statement ok
+INSERT INTO hx_rp SELECT g, NULL, NULL FROM generate_series(1000, 1100) AS g
+
 query ITTII nosort
-EXPLAIN SELECT l.id, r.id FROM hx_l l JOIN hx_r r ON r.id = l.k
+EXPLAIN SELECT l.id, r.id FROM hx_l l JOIN hx_rp r ON r.id = l.k
 ----
 0
 Nested Loop
 inner; on:conjuncts=1
 2
-11
+75
 1
 Scan hx_l
 Full scan; touched=2
 2
 3
 1
-Scan hx_r
+Scan hx_rp
 Index-nested-loop PK bound: id = join; touched=1
 2
-4
+68
 
 # Expression keys and potentially trapping residuals retain nested loop.
 query ITTII nosort

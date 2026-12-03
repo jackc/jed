@@ -223,6 +223,9 @@ pub(crate) struct CandidateInputs {
     pub(crate) table_height: i64,
     pub(crate) filter_nodes: i64,
     pub(crate) access_work: i64,
+    /// A PK candidate's point descents (cost.md §3 "`index_fetch`", estimator.md §8.1): 1 for a
+    /// whole-key equality, the point count of an interval set whose points are whole keys, else 0.
+    pub(crate) point_probes: i64,
     pub(crate) produces_rows: bool,
 }
 
@@ -251,6 +254,12 @@ pub(crate) fn estimate_candidate(input: CandidateInputs) -> CandidateEstimate {
             sat_mul(scan_rows, input.table_height.clamp(0, MAX_ESTIMATE)),
         );
         units[UNIT_INDEX_FETCH] = scan_rows;
+    }
+    if matches!(
+        input.kind,
+        ScanCandidateKind::Pk | ScanCandidateKind::PkInterval
+    ) {
+        units[UNIT_INDEX_FETCH] = input.point_probes.clamp(0, MAX_ESTIMATE);
     }
     units[UNIT_OPERATOR_EVAL] = sat_mul(scan_rows, input.filter_nodes.clamp(0, MAX_ESTIMATE));
     if input.produces_rows {
@@ -408,6 +417,10 @@ mod tests {
                 table_height: row["table_height"].as_integer().unwrap(),
                 filter_nodes: row["filter_nodes"].as_integer().unwrap(),
                 access_work: row["access_work"].as_integer().unwrap(),
+                point_probes: row
+                    .get("point_probes")
+                    .and_then(|v| v.as_integer())
+                    .unwrap_or(0),
                 produces_rows: row["produces_rows"].as_bool().unwrap(),
             });
             assert_eq!(

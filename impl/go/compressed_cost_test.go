@@ -75,6 +75,11 @@ func TestCompressedCostExternalCompressedChargesChainPlusSlabs(t *testing.T) {
 func TestCompressedCostBoundedScanAndLimit(t *testing.T) {
 	t.Parallel()
 	db := compressedTables(t)
+	// Identical inline filler rows 3..30 in both tables, which no predicate below admits: each PK
+	// point descent charges an index_fetch (32, cost.md §3), so on two rows a full scan would win
+	// (and decompress row 1 for every lookup). Both trees stay one leaf; LIMIT 1 still emits row 1.
+	mustExec(t, db, inlineFillerRows("comp", 3, 30))
+	mustExec(t, db, inlineFillerRows("control", 3, 30))
 	// The point lookup that admits the compressed record pays its slabs ...
 	if d := mustCost(t, db, "SELECT * FROM comp WHERE id = 1") - mustCost(t, db, "SELECT * FROM control WHERE id = 1"); d != slabs600 {
 		t.Fatalf("admitting lookup delta = %d, want %d", d, slabs600)

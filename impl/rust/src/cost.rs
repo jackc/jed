@@ -250,8 +250,9 @@ pub(crate) fn block_cost(pages: usize, slabs: usize) -> i64 {
 
 /// The up-front units of a scan that may point-fetch table rows: `(page_read nodes,
 /// value_decompress slabs, index_fetch rows)`. A secondary B-tree, GIN, or GiST gather counts one
-/// fetch per table row it point-looks-up after the index admitted it (cost.md §3 "index_fetch"); a
-/// table scan, PK bound, or PK key set counts none.
+/// fetch per table row it point-looks-up after the index admitted it (cost.md §3 "index_fetch"), and
+/// a PK bound or key set one per point descent (a whole-key interval); a table scan or PK range
+/// counts none.
 pub(crate) type ScanUnits = (usize, usize, usize);
 
 /// [`block_cost`] plus the block's `index_fetch` charge.

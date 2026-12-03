@@ -61,7 +61,9 @@ func TestOrInPointSetMultiLeaf(t *testing.T) {
 	if out.Cost >= full.Cost {
 		t.Errorf("IN-list point-set cost %d should be far below full-scan cost %d", out.Cost, full.Cost)
 	}
-	if out.Cost > 60 {
+	// Three probes, each a point descent charging one index_fetch (32, cost.md §3) beside its few
+	// page/row units: 60 of slack plus 3 × 32 (actual: 3 × 35 scan + the IN filter and rows = 120).
+	if out.Cost > 60+3*32 {
 		t.Errorf("IN-list point-set cost %d should be small (≈ 3 probes), not ~%d", out.Cost, n)
 	}
 
@@ -175,7 +177,8 @@ func TestOrInPointSetMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Cost > 60 {
+	// Three point descents, each one index_fetch (32) beside its few page/row units.
+	if d.Cost > 60+3*32 {
 		t.Errorf("DELETE point-set cost %d should be small (sublinear in %d)", d.Cost, n)
 	}
 	if got := queryIDs(t, db, "SELECT id FROM t WHERE id IN (100, 300, 500)"); len(got) != 0 {
@@ -189,7 +192,8 @@ func TestOrInPointSetMutation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if u.Cost > 60 {
+	// Two point descents, each one index_fetch (32).
+	if u.Cost > 60+2*32 {
 		t.Errorf("UPDATE point-set cost %d should be small", u.Cost)
 	}
 	if rows := query(t, db, "SELECT a FROM t WHERE id IN (200, 400)"); len(rows) != 2 ||
@@ -199,12 +203,23 @@ func TestOrInPointSetMutation(t *testing.T) {
 }
 
 // EXPLAIN surfaces the point-set access path (the label the corpus pins on single-leaf, re-asserted
-// here as the introspection contract; also the secondary-index variant).
+// here as the introspection contract; also the secondary-index variant). t carries filler rows 4..30
+// that no predicate admits: each point descent charges an index_fetch (32, cost.md §3), so on t's
+// first three rows alone a full scan would win and hide the point-set label.
 func TestOrInPointSetExplain(t *testing.T) {
 	t.Parallel()
+	var filler strings.Builder
+	filler.WriteString("INSERT INTO t VALUES ")
+	for i := 4; i <= 30; i++ {
+		if i > 4 {
+			filler.WriteByte(',')
+		}
+		fmt.Fprintf(&filler, "(%d,%d)", i, i*10)
+	}
 	db := dbWith(t,
 		"CREATE TABLE t (id i32 PRIMARY KEY, a i32)",
 		"INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)",
+		filler.String(),
 		"CREATE TABLE s (id i32 PRIMARY KEY, x i32)",
 		"INSERT INTO s VALUES (1, 10), (2, 20)",
 		"CREATE INDEX sx ON s (x)")

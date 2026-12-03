@@ -239,9 +239,33 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     floats and `interval` ([statistics.md §6.2](spec/design/statistics.md)).
   - [ ] _follow-on:_ broader physical search — costed outer/barrier shapes, bushy trees, adaptive
     re-planning; each needs a bounded deterministic contract.
-  - [ ] _follow-on:_ price PK point descents like secondary-index fetches (`index_fetch`,
-    [cost.md §3](spec/design/cost.md)); a large PK `IN` list or PK index-nested-loop now looks
-    cheaper than it runs. Re-pins every point-lookup cost. _(size: M)_
+  - [ ] _follow-on:_ cost the joins that still take an index nested loop unconditionally — a
+    derived table, `VALUES`, set-returning function, CTE or set operation as the outer side, and a
+    `LEFT JOIN` onto a PK. Since PK point descents charge `index_fetch`, each probe of a tiny inner
+    costs 32 more than a hash join or plain nested loop would (e.g. `subquery/derived_pushdown.test`
+    31 → 159). Compare them with hash join / nested loop like a base-table join. _(size: M)_
+  - [ ] _follow-on:_ an un-analyzed composite-PK prefix bound's structural estimate now beats a small
+    tuple point set whose members are all points (`query/composite_key_set_explain.test` before
+    `ANALYZE`, `subquery_point_set_explain`, `inl_key_set_explain`): the prefix estimates far fewer
+    rows than it reads. Estimate a prefix's rows no lower than the point set it contains. _(size: S)_
+  - [ ] _follow-on:_ the estimator counts one `index_fetch` per point disjunct, but execution merges
+    adjacent fixed-width points (`id IN (1, 2, 3)`) into one range that charges none. Estimate the
+    merged runs when every point is a readable constant. _(size: S)_
+  - [ ] _follow-on:_ the `OFFSET + LIMIT` cap on an ordered, filtered full scan assumes survivors
+    come almost at once: `LIMIT 2` over a predicate admitting 10 of 2,000 rows estimates 4 rows read
+    (310 actual), even after `ANALYZE`. Since PK point descents are priced, this cap makes a
+    PK-ordered full scan beat a PK point set under every `ORDER BY id LIMIT n`
+    (`query/subquery_point_set.test`, `any_array_point_lookup.test`). Scale the cap by the filter's
+    selectivity. _(size: S)_
+  - [ ] _follow-on:_ with statistics, a PK range estimated at zero rows ties a provably empty tuple set
+    at estimated cost 0 and wins on tie order, though it still descends at run time
+    (`query/composite_key_set.test`, `tenant IN (1, 2) AND tenant > 5 AND id = ANY(…)`). Prefer a
+    provably empty candidate in a tie. _(size: S)_
+  - [ ] _follow-on:_ NoREC generators built on tables of about a dozen rows (`or_in`, `interval_set`,
+    `any_array`, `composite_key_set`, `pushdown`, `composite_pk`, `correlated`, `index_nested_loop`)
+    now full-scan the PK predicates they meant to lower, now that PK point descents are priced. Grow
+    each with filler rows no predicate admits so the optimized PK path stays exercised;
+    `pk_point_descent` covers those paths at scale meanwhile. _(size: S)_
 - [ ] **Parallel execution within a query** — scans, joins, aggregation and sorts across threads over
   the pinned snapshot, with results, cost and errors identical to serial execution
   ([determinism.md](spec/design/determinism.md)). Needs the thread-count `CreateOptions` knob and a

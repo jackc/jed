@@ -8,7 +8,7 @@
 # PostgreSQL 18 oracle; the costs are jed-owned, so the `# cost:` lines are the cross-core pin. The
 # plans are pinned in inl_key_set_explain.test.
 # Format + `requires`: ../../../design/conformance.md.
-# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.join_inner, query.join_left, query.index_nested_loop, query.logical_connectives, query.set_returning, func.array_quantified, types.array, cast.array, types.i32, types.i64, null.three_valued, resource.cost_metering
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.secondary_index, dml.insert, dml.insert_multi_row, dml.insert_select, query.select, query.where_eq, query.point_lookup, query.or_in_point_lookup, query.interval_set, query.any_array_point_lookup, query.composite_key_set, query.join_inner, query.join_left, query.index_nested_loop, query.logical_connectives, query.set_returning, func.array_quantified, types.array, cast.array, types.i32, types.i64, null.three_valued, resource.cost_metering, maintenance.analyze
 
 statement ok
 CREATE TABLE orders (id i64 PRIMARY KEY, v i64)
@@ -26,7 +26,7 @@ INSERT INTO lists VALUES (1, '{5,1999,5,4000}', '{5,1999}'), (2, '{17,NULL}', '{
 
 # Each outer row's array is a set of PK points: a duplicate, an absent key, a NULL element, a NULL
 # array, and an empty array contribute nothing.
-# cost: 26
+# cost: 154
 query II rowsort
 SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids)
 ----
@@ -38,7 +38,7 @@ SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids)
 170
 
 # A promoted i32[] converts each element to the i64 key.
-# cost: 24
+# cost: 120
 query II rowsort
 SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids32)
 ----
@@ -50,7 +50,7 @@ SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids32)
 170
 
 # A same-key range clips each outer row's points.
-# cost: 19
+# cost: 83
 query II rowsort
 SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids) AND o.id < 100
 ----
@@ -60,7 +60,7 @@ SELECT l.k, o.v FROM lists l JOIN orders o ON o.id = ANY(l.ids) AND o.id < 100
 170
 
 # A LEFT JOIN keeps the outer rows with no match.
-# cost: 28
+# cost: 156
 query II rowsort
 SELECT l.k, o.v FROM lists l LEFT JOIN orders o ON o.id = ANY(l.ids)
 ----
@@ -126,8 +126,13 @@ CREATE TABLE tp (tenant i64, id i64, w i64, PRIMARY KEY (tenant, id))
 statement ok
 INSERT INTO tp SELECT t, i, t * 10000 + i FROM generate_series(1, 4) AS t, generate_series(1, 2000) AS i
 
+# Analyzed, so a tenant prefix estimates its 2,000 rows: unanalyzed it estimates 40, cheaper than the
+# ten point descents (each an index_fetch, cost.md §3) assumed for an outer array.
+statement ok
+ANALYZE tp
+
 # The sibling tenant is each probe's leading point, then the IN list's points.
-# cost: 57
+# cost: 249
 query II rowsort
 SELECT t.name, tp.w FROM tenants t JOIN tp ON tp.tenant = t.tenant AND tp.id IN (1, 5, 1999)
 ----
@@ -163,7 +168,7 @@ SELECT t.name, tp.w FROM tenants t JOIN tp ON tp.tenant = t.tenant AND tp.id > 1
 32000
 
 # The sibling array as the set of a later member.
-# cost: 29
+# cost: 157
 query II rowsort
 SELECT l.k, tp.w FROM lists l JOIN tp ON tp.tenant = 3 AND tp.id = ANY(l.ids)
 ----

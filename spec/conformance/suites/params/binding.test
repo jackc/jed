@@ -2,7 +2,7 @@
 # its contexts, each value is coerced before any row is touched, and every occurrence reads that
 # binding with its local expression type. Each `# params:` record binds host values (conformance.md §1.2).
 # Format + the `requires` directive: ../../../design/conformance.md.
-# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.not_null, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.interval_set, query.join_inner, query.qualified_column, expr.in_list, expr.arithmetic, cast.operator, cast.explicit, types.i16, types.i32, types.i64, types.text, types.f64, types.decimal, types.uuid, types.timestamp, types.date, null.three_valued, resource.cost_metering
+# requires: harness.params, ddl.create_table, ddl.primary_key, ddl.composite_primary_key, ddl.not_null, dml.insert, dml.insert_multi_row, dml.update, dml.delete, query.select, query.select_no_from, query.where_eq, query.order_by, query.interval_set, query.join_inner, query.qualified_column, expr.in_list, expr.arithmetic, cast.operator, cast.explicit, types.i16, types.i32, types.i64, types.text, types.f64, types.decimal, types.uuid, types.timestamp, types.date, null.three_valued, resource.cost_metering, dml.insert_select, query.set_returning
 
 statement ok
 CREATE TABLE t (id i32 PRIMARY KEY, v i32)
@@ -10,15 +10,21 @@ CREATE TABLE t (id i32 PRIMARY KEY, v i32)
 statement ok
 INSERT INTO t VALUES (1, 10), (2, 20), (3, 30), (4, 40)
 
+# Filler rows no predicate below admits: they make t large enough that a PK point descent (an
+# index_fetch, cost.md §3) beats a full scan. They are deleted again before the key ranges, which
+# would read them.
+statement ok
+INSERT INTO t SELECT g, NULL FROM generate_series(1000, 1100) AS g
+
 # A point lookup on the primary key, bound and literal, reads the same row at the same cost.
 # params: 2
-# cost: 4
+# cost: 36
 query I nosort
 SELECT v FROM t WHERE id = $1
 ----
 20
 
-# cost: 4
+# cost: 36
 query I nosort
 SELECT v FROM t WHERE id = 2
 ----
@@ -48,6 +54,9 @@ SELECT id FROM t WHERE id IN ($1, $2)
 ----
 1
 3
+
+statement ok
+DELETE FROM t WHERE id >= 1000
 
 # A union of bound key ranges, and an IN list clipped by a bound bound (interval sets).
 # params: 3, 4

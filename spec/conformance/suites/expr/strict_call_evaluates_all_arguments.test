@@ -66,15 +66,15 @@ NULL
 
 # --- cost: a NULL first argument does not skip the second argument's charges ------------------
 # The two calls differ only in the second argument: length(s) adds its own operator_eval to the
-# NULL-first call, as it would to a non-NULL one. Stopping at the NULL made both cost 5.
+# NULL-first call, as it would to a non-NULL one. Stopping at the NULL made both cost 7.
 
-# cost: 5
+# cost: 7
 query T nosort
 SELECT lpad(n, 2) FROM t WHERE id = 1
 ----
 NULL
 
-# cost: 6
+# cost: 8
 query T nosort
 SELECT lpad(n, length(s)) FROM t WHERE id = 1
 ----
