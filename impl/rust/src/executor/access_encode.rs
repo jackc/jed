@@ -190,9 +190,9 @@ pub(crate) struct IndexRange {
 }
 
 /// How one index key component's nullable slot is skipped to recover an entry's storage-key suffix
-/// (indexes.md §5.1, encoding.md §2.2): every scalar key encoding is self-delimiting, either by a
-/// fixed width or by its own terminator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (indexes.md §5.1, encoding.md §2.2): every key encoding is self-delimiting, either by a fixed
+/// width or by its own terminator / structure.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum KeySlotKind {
     /// A fixed-width body (the integers, bool, uuid, date, timestamps, floats, interval's 16 bytes).
     Fixed(usize),
@@ -202,6 +202,9 @@ pub(crate) enum KeySlotKind {
     Decimal,
     /// `text-collated-sortkey` (encoding.md §2.12).
     Collated,
+    /// A container or enum element (range §2.11, array §2.14, composite §2.15, enum §2.17), skipped
+    /// by its structure ([`key_body_len`]); the flag selects a collated text element's sort-key form.
+    Typed(std::sync::Arc<(ColType, bool)>),
 }
 
 /// One index key component's slot form (indexes.md §5.1) under its sort order (indexes.md §11,
@@ -209,7 +212,7 @@ pub(crate) enum KeySlotKind {
 /// complement of the ASC body, which the skip reads through an XOR mask (inversion keeps every body
 /// self-delimiting — the no-prefix property, spec/encoding/ordered.toml). The default order is the
 /// plain §2.2 `ASC NULLS LAST` slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeySlot {
     pub(crate) kind: KeySlotKind,
     pub(crate) order: KeyOrder,
@@ -237,6 +240,23 @@ impl KeySlot {
         }))
     }
 
+    /// The slot form of a key element of resolved catalog type `ty` (a column's type, or an
+    /// expression key's result type): a scalar's [`for_scalar`](KeySlot::for_scalar) form, else a
+    /// container / enum element's structural form ([`KeySlotKind::Typed`], indexes.md §5.1).
+    /// `collated` selects a non-`C` text key's sort-key form. `None` for a type with no key encoding.
+    pub(crate) fn for_type(ty: &Type, collated: bool, catalog: &Engine) -> Option<KeySlot> {
+        if let Some(s) = ty.as_scalar() {
+            return KeySlot::for_scalar(s, collated);
+        }
+        if matches!(ty, Type::Record(_)) {
+            return None;
+        }
+        let ct = catalog.read_snap().resolve_col_type(ty);
+        Some(KeySlot::asc(KeySlotKind::Typed(std::sync::Arc::new((
+            ct, collated,
+        )))))
+    }
+
     /// This slot under the key element's sort order `order`.
     pub(crate) fn with_order(self, order: KeyOrder) -> KeySlot {
         KeySlot { order, ..self }
@@ -245,7 +265,7 @@ impl KeySlot {
     /// The byte length of the nullable slot starting at `key[at]` (its tag included): `1` for the
     /// order's NULL tag, else `1` + the self-delimited body (inverted under `DESC`). `None` for a
     /// malformed (truncated) slot.
-    pub(crate) fn slot_len(self, key: &[u8], at: usize) -> Option<usize> {
+    pub(crate) fn slot_len(&self, key: &[u8], at: usize) -> Option<usize> {
         if *key.get(at)? == self.order.null_tag() {
             return Some(1);
         }
@@ -258,13 +278,14 @@ impl KeySlot {
 impl KeySlotKind {
     /// The byte length of a key body of this kind at the start of `body`, each byte read as
     /// `b ^ m` (`m = 0xFF` for a DESC slot's inverted body). `None` for a malformed (truncated) body.
-    pub(crate) fn body_len(self, body: &[u8], m: u8) -> Option<usize> {
+    pub(crate) fn body_len(&self, body: &[u8], m: u8) -> Option<usize> {
         Some(match self {
+            KeySlotKind::Typed(form) => key_body_len(&form.0, form.1, body, m)?,
             KeySlotKind::Fixed(w) => {
-                if body.len() < w {
+                if body.len() < *w {
                     return None;
                 }
-                w
+                *w
             }
             KeySlotKind::Terminated => terminated_len(body, m)?,
             KeySlotKind::Decimal => match *body.first()? ^ m {
@@ -428,8 +449,8 @@ pub(crate) enum BoundKey {
 /// conjunct into the prefix and stopping at the first column that has no equality (taking its range
 /// conjuncts, if any, as the trailing range). Returns `None` for a non-B-tree index, a `Skewed`
 /// collated bound column (whose stored keys are at the file's pinned version — collation.md §12), no
-/// bound at all, or an ineligible suffix (a column after the equality prefix that is not a
-/// fixed-width scalar — the width-based key-suffix skip needs it). `sibling_cutoff` opens the
+/// bound at all, or an ineligible suffix (an element after the equality prefix with no key slot
+/// rule — every keyable scalar, container and enum element has one, indexes.md §5.1). `sibling_cutoff` opens the
 /// index-nested-loop door (`Some(cut)` admits a bare sibling `Column(g)` with `g < cut` as a bound
 /// source, resolved per outer row); `None` is the ordinary once-materialized bound.
 pub(crate) fn build_index_access_predicate(
@@ -519,7 +540,7 @@ pub(crate) fn build_index_access_predicate(
     if eq_cols.is_empty() && range.is_none() {
         return None; // nothing bound
     }
-    let suffix = index_suffix_slots(rel, &rindex, eq_cols.len())?;
+    let suffix = index_suffix_slots(rel, &rindex, eq_cols.len(), catalog)?;
     Some(IndexBound {
         name_key: idx.name.to_string(),
         eq_cols,
@@ -529,24 +550,23 @@ pub(crate) fn build_index_access_predicate(
 }
 
 /// The slot forms of the resolved index's key elements from `from` onward (indexes.md §5.1): each is
-/// skipped past the known equality prefix to recover an entry's storage key, so each must be a
-/// scalar with a key encoding (a column's type, or an expression's result type). `None` when one is
-/// a container (range/array/composite) element.
+/// skipped past the known equality prefix to recover an entry's storage key — a scalar by its width
+/// or terminator, a container or enum element (a column's type, or an expression's result type) by
+/// its structure. `None` only for a type with no key encoding.
 pub(crate) fn index_suffix_slots(
     rel: &ScopeRel,
     rindex: &ResolvedIndex,
     from: usize,
+    catalog: &Engine,
 ) -> Option<Vec<KeySlot>> {
     let mut suffix = Vec::with_capacity(rindex.keys.len().saturating_sub(from));
     for (j, key) in rindex.keys[from..].iter().enumerate() {
         let slot = match key {
             ResolvedKey::Column(ci) => {
                 let col = &rel.table.columns[*ci];
-                KeySlot::for_scalar(col.ty.as_scalar()?, col.collation.is_some())?
+                KeySlot::for_type(&col.ty, col.collation.is_some(), catalog)?
             }
-            ResolvedKey::Expr(_, ety, ecoll) => {
-                KeySlot::for_scalar(ety.as_scalar()?, ecoll.is_some())?
-            }
+            ResolvedKey::Expr(_, ety, ecoll) => KeySlot::for_type(ety, ecoll.is_some(), catalog)?,
         };
         // The slot reads the element's own NULL tag and (DESC) inverted body (indexes.md §11).
         suffix.push(slot.with_order(rindex.orders.get(from + j).copied().unwrap_or_default()));
@@ -580,7 +600,7 @@ pub(crate) fn build_partial_index_full_scan(
             key_collation_ctx(catalog, &rel.table.columns[*ci])?;
         }
     }
-    let suffix = index_suffix_slots(rel, &rindex, 0)?;
+    let suffix = index_suffix_slots(rel, &rindex, 0, catalog)?;
     Some(IndexBound {
         name_key: idx.name.to_string(),
         eq_cols: Vec::new(),
@@ -666,7 +686,7 @@ pub(crate) enum ScanOrderCapability {
     /// Table storage-key order. Full/PK/PK-set scans walk it directly; GIN/GiST gathers normalize to
     /// it. The current executor supports both forward and reverse traversal.
     StorageKey { reversible: bool },
-    /// One ordered B-tree's key order. The current ordered-index path walks only forward.
+    /// One ordered B-tree's key order, walked forward or backward (indexes.md §11.1).
     IndexKey {
         index_name: String,
         reversible: bool,
@@ -2985,7 +3005,7 @@ fn build_index_interval_set_plan_conjuncts(
     // text included, can be stepped over without knowing its value.
     let slot_of = |c: usize| {
         let col = &rel.table.columns[c];
-        KeySlot::for_scalar(col.ty.as_scalar()?, col.collation.is_some())
+        KeySlot::for_type(&col.ty, col.collation.is_some(), catalog)
     };
     let skippable = |c: usize| slot_of(c).is_some();
     // A leading range, or a leading membership subquery (which widens to the whole index if it is
@@ -3776,7 +3796,7 @@ pub(crate) fn inventory_inl_candidates<'a>(
             .map(|(j, &c)| {
                 let col = &rel.table.columns[c];
                 Some(
-                    KeySlot::for_scalar(col.ty.as_scalar()?, col.collation.is_some())?
+                    KeySlot::for_type(&col.ty, col.collation.is_some(), catalog)?
                         .with_order(idx.key_order(j + 1)),
                 )
             })

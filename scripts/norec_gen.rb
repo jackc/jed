@@ -52,6 +52,9 @@
 #   index_vartail — a text / decimal range or trailing element of an ordered-index bound skips its
 #              slot by its own terminator (indexes.md §5.1); `a + 0` / `s || ''` / `d + 0` defeat the
 #              bounds. NULLs, prefix strings, '' and negative / zero decimals must match.
+#   index_container_tail — a range / array key element after the equality prefix (or a leading range,
+#              or a key-set probe) is stepped over by its structural key encoding (indexes.md §5.1);
+#              NULL, empty, and NULL-element values and a DESC body exercise it. `a + 0` defeats it.
 #   partial_index — partial indexes serve a WHERE that implies their predicate (indexes.md §9.1-§9.3):
 #              comparison implication, the full partial-index scan and its ORDER BY walk, OR/IN sets,
 #              and INL inners (ON-implied; a LEFT JOIN whose WHERE alone implies a predicate a
@@ -425,6 +428,13 @@ INDEX_VARTAIL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index dml.
                        query.order_by query.index_prefix query.index_range
                        query.index_variable_width_tail expr.arithmetic expr.comparison_value
                        expr.text_concat types.i32 types.text types.decimal null.three_valued].freeze
+INDEX_CONTAINER_TAIL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_key_order
+                              dml.insert dml.insert_multi_row query.select query.where_eq
+                              query.comparison_order query.order_by query.index_prefix query.index_range
+                              query.or_in_point_lookup query.interval_set expr.in_list
+                              query.index_variable_width_tail query.index_container_tail
+                              expr.arithmetic expr.comparison_value types.i32 types.array types.range
+                              null.three_valued].freeze
 PARTIAL_INDEX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_partial
                        dml.insert dml.insert_multi_row dml.delete query.select query.where_eq
                        query.comparison_order query.logical_connectives query.order_by
@@ -1725,6 +1735,50 @@ def gen_index_vartail(seed)
   pair.call("a = #{ka} AND d > #{d1} (decimal range element)", "a = #{ka} AND d > #{d1}",
             "a + 0 = #{ka} AND d + 0 > #{d1}", ->(r) { r[1] == ka && r[3] && dv.call(r[3]) > dv.call(d1) })
 
+  out.join("\n") + "\n"
+end
+
+# --- scenario: container key elements after the equality prefix vs full scan --------------------
+def gen_index_container_tail(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(30, random: rng).sort
+  rows = ids.map do |id|
+    span = case rng.rand(6)
+           when 0 then "NULL"
+           when 1 then "'empty'::int4range"
+           else lo = rng.rand(-5..5); "int4range(#{lo}, #{lo + rng.rand(1..4)})"
+           end
+    tags = case rng.rand(6)
+           when 0 then "NULL"
+           when 1 then "'{}'::i32[]"
+           else "ARRAY[#{Array.new(rng.rand(1..3)) { rng.rand(4).zero? ? 'NULL' : rng.rand(-9..9).to_s }.join(', ')}]::i32[]"
+           end
+    [id, rng.rand(0..3), span, tags, rng.rand(-50..50)]
+  end
+  flat = ->(rs) { rs.flat_map { |r| [r[0].to_s, r[4].to_s] } }
+
+  out = header(seed, INDEX_CONTAINER_TAIL_REQ, "container key elements after the prefix (structural skip vs full scan)")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, a i32, b i32, span int4range, tags i32[], w i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, a, span, tags, w| "(#{id}, #{a}, #{a}, #{span}, #{tags}, #{w})" }.join(', ')}")
+  stmt(out, "CREATE INDEX t_a_span ON t (a, span)")
+  stmt(out, "CREATE INDEX t_b_tags ON t (b, tags DESC, w)")
+
+  pair = lambda do |title, opt, plus, sel|
+    exp = flat.call(rows.select { |r| sel.call(r) })
+    out << "# #{title}"
+    q(out, "II", "SELECT id, w FROM t WHERE #{opt} ORDER BY id", exp)
+    out << "# full scan (wrapped keys defeat the bound) — MUST match"
+    q(out, "II", "SELECT id, w FROM t WHERE #{plus} ORDER BY id", exp)
+  end
+  ka = rng.rand(0..3)
+  kb = rng.rand(0..3)
+  pick = (0..3).to_a.sample(2, random: rng)
+  pair.call("a = #{ka} (range trailing slot)", "a = #{ka}", "a + 0 = #{ka}", ->(r) { r[1] == ka })
+  pair.call("a >= #{ka} (leading range, range trailing slot)", "a >= #{ka}", "a + 0 >= #{ka}", ->(r) { r[1] >= ka })
+  pair.call("b = #{kb} (DESC array, then a scalar)", "b = #{kb}", "b + 0 = #{kb}", ->(r) { r[1] == kb })
+  pair.call("b < #{kb} (leading range, DESC array)", "b < #{kb}", "b + 0 < #{kb}", ->(r) { r[1] < kb })
+  pair.call("b IN (#{pick.join(', ')}) (key-set probes)", "b IN (#{pick.join(', ')})",
+            "b + 0 IN (#{pick.join(', ')})", ->(r) { pick.include?(r[1]) })
   out.join("\n") + "\n"
 end
 
@@ -6170,6 +6224,7 @@ SCENARIOS = {
   "index_range" => method(:gen_index_range),
   "index_prefix" => method(:gen_index_prefix),
   "index_vartail" => method(:gen_index_vartail),
+  "index_container_tail" => method(:gen_index_container_tail),
   "partial_index" => method(:gen_partial_index),
   "or_in" => method(:gen_or_in),
   "interval_set" => method(:gen_interval_set),

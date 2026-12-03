@@ -353,9 +353,19 @@ whose length its own encoding fixes:
 | `decimal` (`decimal-order-preserving`, §2.5) | `1` for zero (`0x04`); else the class byte, the 4-byte exponent, and the pair bytes through the terminator — `0x00` for a positive (`0x05`), `0xFF` for a negative (`0x03`) |
 | collated `text` (`text-collated-sortkey`, §2.12) | 2-byte weight units through the third `0x0000` separator, then a terminated `C` text body |
 
-A container (range/array/composite) element after the equality prefix has no slot rule here, so
-such an index is not used for the bound (the full scan + residual filter; rows identical). The
-suffix after the skipped slots names the row's storage key, which is fetched from the table tree by
+A **container or enum element** — a range ([encoding.md §2.11](encoding.md)), an array (§2.14), a
+composite (§2.15), or an enum (§2.17), a column's type or an expression key's result type — has a
+structural slot rule: its body is self-delimiting by construction, so it is stepped over exactly as
+the integrity check splits an entry ([integrity-check.md §3.4](integrity-check.md)) — a range's empty
+byte or its two bounds (each an infinite marker, or `0x01` ‖ the element body ‖ an inclusivity byte);
+an array's per-element `0x01` ‖ body or `0x02` NULL marker up to the `0x00` end marker, then `ndim`
+and 8 bytes per dimension; a composite's per-field §2.2 slot; an enum's sort key through its only
+`0x00`; a collated text element by its sort-key rule; every byte read inverted under `DESC`. So such an
+element may be a trailing element of an equality prefix or of a leading range, or any element of a
+key-set probe's skipped tail, an index-nested-loop seek's tail, or a full partial-index scan (§9.2):
+`WHERE a = 1` over `(a i32, span int4range)` seeks. Seeking an **equality or range on** a container
+or enum element — encoding its constant — is a separate follow-on: such an element still ends the
+equality prefix. The suffix after the skipped slots names the row's storage key, which is fetched from the table tree by
 **point lookup**, in index-entry order (= key order, then storage-key order, so downstream
 order-determinism — ORDER BY tie-breaking, DISTINCT first-occurrence — is unchanged). The WHERE
 stays the **residual filter**, re-applied to every fetched row: the bound only narrows which rows
@@ -649,7 +659,7 @@ the slot rule and point-looking-up its row. It is a B-tree candidate under the i
 takes part in cost selection like any bound ([estimator.md §9](estimator.md)), composes with an
 exact same-index `ORDER BY` (the sort is elided) and with LIMIT streaming exactly as a bound over
 that index does, and appears in EXPLAIN as `Index scan: using <index>`. It is offered only when every
-key element is a scalar with a slot rule (§5.1) and no key column is a version-skewed collated
+key element has a slot rule (§5.1 — every keyable type does) and no key column is a version-skewed collated
 column ([collation.md §12](collation.md)), and never in a multi-relation scope: there a relation may
 be NULL-extended, and an implied predicate such as `deleted_at IS NULL` is TRUE for a NULL-extended
 row the index does not hold. The structural selector used by fixed-policy (multi-relation)

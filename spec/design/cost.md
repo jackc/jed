@@ -649,7 +649,8 @@ point-set/range intersection).
     or `0x00` and a body whose length its own encoding fixes (a fixed width, `interval`'s 16 bytes,
     the C `text`/`bytea` terminator, the `decimal` class byte or terminator, or a collated `text`
     sort key's three weight levels and its terminated identical level). Every scalar key type is
-    steppable; a container (range/array/composite) column and the unkeyed JSON types are not. Let `t` be the position of the first consumed member after the
+    steppable, and so is a container or enum column by its structural rule (indexes.md §5.1); only
+    the unkeyed JSON types are not. Let `t` be the position of the first consumed member after the
     leading one that has a set or is the final member (the number of consumed members if none):
     every key column at position `t` or later must be steppable, and a leading member whose set or
     clip holds a non-equality comparison must be steppable too. Otherwise the index has no
@@ -716,8 +717,8 @@ is charged up front, while admitted-row point-lookups, `storage_row_read`, resid
 projection stop at `OFFSET+LIMIT` survivors. An `ORDER BY` can elide its sort only when it is exactly
 this same index order; an incompatible order keeps eager gather + sort. Every scalar key element
 may follow the equality prefix — fixed-width or variable-width, its slot skipped by its own
-encoding (indexes.md §5.1, `query.index_variable_width_tail`); a container element after the
-prefix leaves the index out of the bound. A **full partial-index scan** (indexes.md §9.2) is this
+encoding (indexes.md §5.1, `query.index_variable_width_tail`), and so may a container or enum
+element, stepped over by its structure (`query.index_container_tail`). A **full partial-index scan** (indexes.md §9.2) is this
 same block over the whole index range: the index's full node count, then one point fetch per entry.
 
 **DDL costs.** `CREATE INDEX` charges its build scan over the existing rows: `page_read` ×
