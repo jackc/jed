@@ -662,6 +662,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "query.distinct",
     "query.distinct_on",
     "query.distinct_on_streaming",
+    "query.distinct_on_pushdown",
     // FROM-less SELECT: one virtual zero-column row, no scan cost (grammar.md §34).
     "query.select_no_from",
     // Set-returning functions in FROM: generate_series, a computed row source, including
