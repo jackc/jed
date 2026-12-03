@@ -123,15 +123,17 @@ budgets do not cap all process memory.
 
 ## Indexes
 
-A standalone `CREATE INDEX` — B-tree, `USING gin`, or `USING gist` — works on a temp table — the index lives in the same in-memory temp
-snapshot, so it makes no writes to the file, is built and used to speed up queries, and is dropped
-with its table. An `EXCLUDE` constraint's backing index lives there too:
+A standalone `CREATE INDEX` on a temp table — B-tree, `USING gin`, or `USING gist` — lives in the same
+in-memory temp snapshot, so it makes no writes to the file, is built and used to speed up queries, and
+is dropped with its table. An `EXCLUDE` constraint's backing index lives there too:
 
 ```sql
 CREATE TEMP TABLE hold (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&));
 INSERT INTO hold VALUES (1, '[1,10)');
 INSERT INTO hold VALUES (2, '[5,6)');   -- error 23P01: overlaps hold 1
-``` Its DDL is gated by the same `allow_temp_ddl` capability as the table.
+```
+
+Index DDL on a temp table is gated by the same `allow_temp_ddl` capability as the table.
 
 ## Auto-numbered columns
 

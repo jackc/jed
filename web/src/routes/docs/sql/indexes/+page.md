@@ -139,13 +139,41 @@ ORDER BY id;`;
 WHERE body ? 'tags'
 ORDER BY id;`;
 
+	const gistSeed = `CREATE TABLE booking (
+  id     i32 PRIMARY KEY,
+  room   i32,
+  during i32range,
+  live   boolean
+);
+CREATE INDEX booking_during ON booking USING gist (during);
+CREATE INDEX booking_room_during ON booking USING gist (room, during);
+CREATE INDEX booking_live ON booking USING gist (during) WHERE live;
+INSERT INTO booking VALUES
+  (1, 101, '[10,20)', true),
+  (2, 101, '[15,25)', false),
+  (3, 102, '[12,18)', true),
+  (4, 101, '[40,50)', true),
+  (5, NULL, '[16,17)', true);`;
+
+	const gistQuery = `SELECT id FROM booking
+WHERE during && '[14,16)'
+ORDER BY id;`;
+
+	const gistMultiQuery = `SELECT id FROM booking
+WHERE room = 101 AND during && '[14,16)'
+ORDER BY id;`;
+
+	const gistPartialQuery = `SELECT id FROM booking
+WHERE live AND during && '[16,17)'
+ORDER BY id;`;
+
 	const reindexQuery = `REINDEX TABLE city;
 SELECT name FROM city WHERE region = 2 ORDER BY name;`;
 </script>
 
 <svelte:head>
 	<title>Indexes — jed</title>
-	<meta name="description" content="CREATE INDEX in jed — ordered B-tree indexes (with ASC/DESC and NULLS FIRST/LAST keys), expression and partial (WHERE) indexes, and GIN inverted indexes that accelerate array containment (both ways), overlap, membership, and exact equality, and jsonb containment and key existence, run live." />
+	<meta name="description" content="CREATE INDEX in jed — ordered B-tree indexes (with ASC/DESC and NULLS FIRST/LAST keys), expression and partial (WHERE) indexes, GIN inverted indexes that accelerate array containment (both ways), overlap, membership, and exact equality, and jsonb containment and key existence, and GiST indexes for range overlap and containment (multi-column and partial), run live." />
 </svelte:head>
 
 # Indexes
@@ -263,6 +291,8 @@ A general operator expression must be parenthesized (`(a + b)`); a bare `a + b` 
 a parenthesized bare column `(a)` is just a column key. The expression's result must be a
 key-encodable type. Matching is **syntactic**, as in PostgreSQL: an index on `(a + b)` accelerates
 `WHERE a + b = …` but not the re-associated `WHERE b + a = …`.
+
+<span id="partial-indexes"></span>
 
 ## Partial indexes (`WHERE`)
 
@@ -516,6 +546,43 @@ GIN this release covers a focused surface (it grows from here):
   is rejected (`0A000`), matching PostgreSQL.
 
 `DROP INDEX`, auto-naming, and the `DROP TABLE` cascade work the same as for an ordered index.
+
+<span id="gist-indexes"></span>
+
+## GiST indexes (`USING gist`)
+
+A GiST index stores a tree of bounding keys, so it can answer questions an ordered index cannot —
+above all **range overlap and containment**. It is also what backs an
+[`EXCLUDE` constraint](../tables/#exclusion-constraints).
+
+<LiveSql seed={gistSeed} query={gistQuery} rows={6} />
+
+- **Range columns** — the planner considers the index for `col && Q` (overlaps) and `col @> Q`
+  (contains a range) when `Q` is a constant or an earlier table's column in the same `FROM`. The other
+  range operators, and `@>` of a single element, read the table.
+- **Scalar columns** — integers, `boolean`, `uuid`, `date`, `timestamp`, and `timestamptz` take a
+  GiST index, considered for `col = Q`. PostgreSQL needs the `btree_gist` extension for this; jed ships it
+  built in. An ordinary index is the better choice for a scalar column on its own; the scalar form
+  exists so a multi-column index can pair it with a range, as an `EXCLUDE (room WITH =, during WITH
+  &&)` constraint does.
+- **Several columns** — `CREATE INDEX … USING gist (room, during)` takes up to 32 columns. It is
+  considered when the `WHERE` constrains **every** key column (`room = 101 AND during && '[14,16)'`,
+  in the panel below). A row with `NULL` in any key column is not in the index, so a query that
+  leaves a column unconstrained reads another way. The index behind a multi-column `EXCLUDE`
+  constraint serves reads under the same rule.
+- **Partial** — `CREATE INDEX … USING gist (during) WHERE live` indexes only the live rows and is
+  considered when the query's `WHERE` implies the predicate, as for a [partial index](#partial-indexes).
+- **Temporary tables** take GiST indexes and `EXCLUDE` constraints too.
+- **No `UNIQUE`** — `CREATE UNIQUE INDEX … USING gist` is `0A000`; express uniqueness as
+  `EXCLUDE (col WITH =)`.
+
+<LiveSql seed={gistSeed} query={gistMultiQuery} rows={6} />
+
+The partial index is a candidate for `WHERE live AND during && '[16,17)'`, which returns rows 1, 3,
+and 5. On tables this small the planner still picks the full scan, which costs less; the answer is
+the same either way:
+
+<LiveSql seed={gistSeed} query={gistPartialQuery} rows={6} />
 
 <span id="reindex"></span>
 

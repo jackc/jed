@@ -281,6 +281,8 @@ and `DROP NOT NULL` on it are errors; change it with the identity actions
 object, so renaming the derived `account_pkey` handle reports `42704`; an explicit name on an added
 primary key is accepted but the handle remains derived.
 
+<span id="exclusion-constraints"></span>
+
 ## Exclusion constraints — `EXCLUDE`
 
 An `EXCLUDE` constraint generalizes `UNIQUE`: instead of forbidding two rows with the *equal* key,
@@ -304,7 +306,9 @@ range. A different room, or a non-overlapping range, is fine. The supported oper
 fixed-width scalar) and `&&` (range overlap); `UNIQUE` is the special all-`=` case. A row with `NULL`
 in an excluded column — or an empty range under `&&` — never conflicts (it is exempt). The constraint
 is backed by a GiST index (`USING gist`) and enforced on every write, all-or-nothing like the others. (PostgreSQL
-needs `CREATE EXTENSION btree_gist` for the scalar `=` member; jed ships it in-core.)
+needs `CREATE EXTENSION btree_gist` for the scalar `=` member; jed ships it in-core.) The backing index
+can also serve reads: the planner considers it for `WHERE room = 101 AND during && '[12,14)'`, which
+constrains every column it indexes ([GiST indexes](../indexes/#gist-indexes)).
 
 Rescheduling is just an `UPDATE` — assigning a range (or array) column re-checks every constraint
 over the statement's end state, so moving a booking to a free slot succeeds and one that would

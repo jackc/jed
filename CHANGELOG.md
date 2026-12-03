@@ -12,7 +12,7 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 64.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 65.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
@@ -20,13 +20,20 @@ All notable changes to jed are documented here. The format follows
   domains, array element typmods and `char(n)`. Format 61 stores a `numeric(p,s)` scale as a signed
   value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot. Format 62
   marks virtual generated columns. Format 63 adds materialized views. Format 64 makes GIN array
-  indexes record rows holding an empty array, so `<@` and `= '{}'` can use them.
+  indexes record rows holding an empty array, so `<@` and `= '{}'` can use them. Format 65 lets a
+  GiST index be partial without backing an `EXCLUDE` constraint.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
 
 ### Added
 
+- **More GiST indexes, and `EXCLUDE` on temporary tables** ([gist.md](spec/design/gist.md)): a
+  partial GiST index (`CREATE INDEX … USING gist (col) WHERE …`) serves a query whose `WHERE`
+  implies its predicate, as the backing index of a partial `EXCLUDE … WHERE` now does too; a GiST
+  index can have up to 32 columns (`USING gist (room, during)`) and serves a query that constrains
+  every one of them, as the backing index of a multi-column `EXCLUDE` now does too; and temporary
+  tables take GiST indexes and `EXCLUDE` constraints (previously `0A000`).
 - **GIN indexes accelerate more queries** ([gin.md](spec/design/gin.md)): array containment in the
   other direction (`col <@ ARRAY[…]`, and `col = '{}'`); an `OR` of GIN-indexable conditions,
   unioned across indexes; conditions on several columns of one multi-column GIN index, gathered
