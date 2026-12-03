@@ -70,7 +70,9 @@ impl Engine {
     pub(crate) fn dependents_detail(&self, roots: &[DepObject]) -> Option<String> {
         let mut seen: BTreeSet<String> = roots.iter().map(|r| self.describe_dep(r)).collect();
         let mut lines: Vec<String> = Vec::new();
-        for root in roots {
+        // Every target is marked visited; they are walked in reverse statement order (PostgreSQL
+        // reports its deletion list backwards).
+        for root in roots.iter().rev() {
             self.walk_dependents(root, roots, &mut seen, &mut lines);
         }
         if lines.is_empty() {
@@ -85,7 +87,8 @@ impl Engine {
         Some(lines.join("\n"))
     }
 
-    /// List `object`'s dependents depth-first: each one, then (for a column or a view) its own.
+    /// List `object`'s dependents depth-first: each one, then (for a column, a view, or a domain)
+    /// its own.
     fn walk_dependents(
         &self,
         object: &DepObject,
@@ -100,7 +103,12 @@ impl Engine {
                 continue;
             }
             lines.push(format!("{} depends on {}", d.desc, d.referenced));
-            if matches!(d.object, DepObject::Column { .. } | DepObject::View(_)) {
+            let walks = match &d.object {
+                DepObject::Column { .. } | DepObject::View(_) => true,
+                DepObject::Type(name) => self.read_snap().domain(name).is_some(),
+                _ => false,
+            };
+            if walks {
                 self.walk_dependents(&d.object, roots, seen, lines);
             }
         }
@@ -425,6 +433,11 @@ impl Engine {
             });
         };
         for t in self.dep_tables() {
+            // A materialized view's own columns are never columns of a type: the view is reached
+            // through the table column it reads, or as a view naming the type.
+            if self.read_snap().matview(&t.name).is_some() {
+                continue;
+            }
             let listed: Vec<usize> = t
                 .columns
                 .iter()
