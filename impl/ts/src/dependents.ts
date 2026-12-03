@@ -83,7 +83,11 @@ export function dependentsDetail(cat: DepCatalog, roots: DepObject[]): string | 
   for (const r of roots) visited.add(describeDep(r));
   const droppedTables = new Set<string>();
   for (const r of roots) if (r.kind === "table") droppedTables.add(r.name);
-  for (const r of roots) walk(cat, r, true, droppedTables, visited, lines);
+  // The targets are walked in reverse statement order: PostgreSQL reports its deletion list
+  // backwards (error-fields.md §9.11).
+  for (let i = roots.length - 1; i >= 0; i--) {
+    walk(cat, roots[i]!, true, droppedTables, visited, lines);
+  }
   return formatDependentLines(lines);
 }
 
@@ -166,8 +170,9 @@ function dependentsOf(
       return root ? tableDependents(cat, obj, droppedTables) : [];
     case "sequence":
       return root ? sequenceDependents(cat, obj) : [];
+    // A listed domain's dependents are those of a dropped domain (error-fields.md §9.11).
     case "type":
-      return root ? typeDependents(cat, obj) : [];
+      return root || cat.domains.some((d) => d.name === obj.name) ? typeDependents(cat, obj) : [];
     default:
       return [];
   }
@@ -335,7 +340,11 @@ function typeDependents(cat: DepCatalog, obj: { kind: "type"; name: string }): D
   const out: DepEdge[] = [];
   const names = (e: { exprText: string; expr: Expr; unparsed?: true }): boolean =>
     e.unparsed ? textNamesIdentifier(e.exprText, ty) : exprNamesType(e.expr, ty);
+  // A view's or materialized view's own columns are never listed as columns of a type: a materialized
+  // view's storage table is skipped (error-fields.md §9.11).
+  const viewNames = new Set(cat.views.map((v) => v.name));
   for (const t of cat.tables) {
+    if (viewNames.has(t.name)) continue;
     const listed: number[] = [];
     t.columns.forEach((c, ci) => {
       if (declaredTypeName(c) === ty) {

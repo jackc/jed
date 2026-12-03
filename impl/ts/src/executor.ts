@@ -14072,11 +14072,15 @@ export class Engine {
         const owner = seq.ownedBy;
         const t = this.lkpTable(owner.table);
         const tableName = t?.name ?? owner.table;
-        const colName = t?.columns[owner.column]?.name ?? "";
+        const ownerCol = t?.columns[owner.column];
+        const colName = ownerCol?.name ?? "";
+        // An identity column's sequence keeps this message with no Detail: PostgreSQL reports it
+        // differently, with none (error-fields.md §11.9); a serial column's carries the Detail.
+        const identity = ownerCol !== undefined && ownerCol.identity !== null;
         throw engineError(
           "dependent_objects_still_exist",
           `cannot drop sequence ${seq.name} because other objects depend on it: default value for column ${colName} of table ${tableName} depends on sequence ${seq.name}`,
-        ).withDetail(seqDetail());
+        ).withDetail(identity ? undefined : seqDetail());
       }
       // A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
       // PostgreSQL. Its CASCADE would drop the default too: not supported.
