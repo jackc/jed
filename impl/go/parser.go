@@ -4434,16 +4434,21 @@ func (p *parser) parseInsert() (*insert, error) {
 }
 
 // parseConflictColumn parses one `ON CONFLICT ( … )` inference element (spec/design/upsert.md §2):
-// a column, an optional `COLLATE "name"`, an optional operator-class word (any word other than
+// a key spelled as a CREATE INDEX key element (a column, a bare function call, or a parenthesized
+// expression), an optional `COLLATE "name"`, an optional operator-class word (any word other than
 // ASC/DESC/NULLS — positional, so non-reserved), then PostgreSQL's ASC/DESC and NULLS FIRST|LAST,
 // which are recorded for resolution to reject (42P10).
 func (p *parser) parseConflictColumn() (conflictColumn, error) {
 	var col conflictColumn
-	name, err := p.expectIdentifier()
+	key, err := p.parseIndexElement()
 	if err != nil {
 		return col, err
 	}
-	col.Name = name
+	if key.isExpr() {
+		col.Expr = key.Expr
+	} else {
+		col.Name = key.Column
+	}
 	if p.peekKeyword() == "collate" {
 		p.advance()
 		coll, err := p.expectCollationName()

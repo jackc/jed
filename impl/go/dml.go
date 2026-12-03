@@ -12,7 +12,7 @@ func singleValuesInsertEligible(candidateCount int, hasConflict bool) bool {
 
 // Row mutation — INSERT / UPDATE / DELETE and ON CONFLICT (spec/design/constraints.md, upsert.md).
 // This file holds secondary-index entry encoding (indexEntryKey/indexPrefixKey/gistEntries/ginEntries,
-// exclusion-constraint probing), the ON CONFLICT arbiter and conflict plan (resolveArbiter/
+// exclusion-constraint probing), the ON CONFLICT arbiters and conflict plan (resolveArbiters/
 // resolveOnConflict), executeInsert and its row engine (insertRows/runInsertRows/insertRowsOnConflict),
 // executeDelete and executeUpdate (two-phase, all-or-nothing, PK re-keying), and RETURNING projection.
 
@@ -755,9 +755,10 @@ type arbiter struct {
 
 // conflictPlan is a resolved ON CONFLICT clause (spec/design/upsert.md), built by resolveOnConflict.
 type conflictPlan struct {
-	// arb is the arbiter constraint; nil = no target (legal only with DO NOTHING — any
-	// uniqueness conflict is then skipped).
-	arb *arbiter
+	// arbiters are the arbiter constraints whose violation triggers the action, in the upsert.md §2
+	// order (primary key, then unique indexes in catalog order). Empty only with DO NOTHING and no
+	// target (any uniqueness conflict is then skipped); an ON CONSTRAINT target names exactly one.
+	arbiters []arbiter
 	// doUpdate true = DO UPDATE (assignments + filter); false = DO NOTHING.
 	doUpdate    bool
 	assignments []assignPlan
@@ -843,18 +844,19 @@ func columnBtreeOpclass(t dataType) string {
 	return t.Scalar.BtreeOpclass()
 }
 
-// conflictDecorationsHold reports whether a column's index keys satisfy an inference element's
-// decorations (upsert.md §2): a COLLATE needs a collatable column (text / bpchar, or an array of either) frozen under that
-// collation, an operator class needs the column type's default class. Every jed key over a column
-// shares the column's collation and class, so this depends on the column alone.
-func conflictDecorationsHold(col *catColumn, c conflictColumn) bool {
+// keyDecorationsHold reports whether index keys of type t under keyCollation ("" is C) satisfy an
+// inference element's decorations (upsert.md §2): a COLLATE needs a collatable key (text / bpchar,
+// or an array of either) under that collation, an operator class needs the key type's default
+// class. Every jed key over a column shares the column's collation and class, and an expression
+// key's are its result's, so this depends on the key alone.
+func keyDecorationsHold(t dataType, keyCollation string, c conflictColumn) bool {
 	if c.Collation != nil {
-		t := col.Type
-		if t.IsArray() {
-			t = *t.Array
+		et := t
+		if et.IsArray() {
+			et = *et.Array
 		}
-		collatable := t.isScalar() && (t.Scalar == scalarText || t.Scalar == scalarBpchar)
-		effective := col.Collation
+		collatable := et.isScalar() && (et.Scalar == scalarText || et.Scalar == scalarBpchar)
+		effective := keyCollation
 		if effective == "" {
 			effective = "C"
 		}
@@ -862,96 +864,250 @@ func conflictDecorationsHold(col *catColumn, c conflictColumn) bool {
 			return false
 		}
 	}
-	if c.Opclass != nil && canonicalBtreeOpclass(*c.Opclass) != columnBtreeOpclass(col.Type) {
+	if c.Opclass != nil && canonicalBtreeOpclass(*c.Opclass) != columnBtreeOpclass(t) {
 		return false
 	}
 	return true
 }
 
-// resolveArbiter resolves an ON CONFLICT target into an *arbiter (spec/design/upsert.md §2): a
-// column list is matched as an order-independent SET against a unique index / the primary key (no
-// match → 42P10), each element first checked in order (ASC/DESC 42P10, column 42703, collation /
-// operator class 42704) and its decorations then narrowing the match; ON CONSTRAINT name names a
-// unique index or the synthesized <table>_pkey (miss → 42704). A nil target → nil arbiter (legal
-// only with DO NOTHING).
-//
-// indexPredicate is the resolved `WHERE index_predicate` of a column target (table-local columns):
-// with it, a PARTIAL unique index whose predicate it implies (indexes.md §9.1) is also inferable,
-// after the PK and every non-partial unique index (each in name byte order). Without it no partial
-// index is inferred, as in PostgreSQL. The decorations narrow partial candidates too.
-func (db *engine) resolveArbiter(table *catTable, target *conflictTarget, indexPredicate *rExpr) (*arbiter, error) {
+// inferKey is one resolved ON CONFLICT inference element (upsert.md §2): a column of the target
+// table (expr nil, col its ordinal), or an expression over its columns (resolved and
+// constant-folded like an index expression key).
+type inferKey struct {
+	col  int
+	expr *rExpr
+	elem conflictColumn
+}
+
+// resolveArbiters resolves an ON CONFLICT target into its arbiters (spec/design/upsert.md §2). An
+// inference list resolves element by element — the written ordering (42P10), then the column
+// (42703) or the expression (resolved against the table like an index expression key, or against
+// the view's columns for a write through vw — views.md §15.7), then the collation / operator-class
+// names (42704) — then the WHERE index_predicate resolves the same way, and only then are the
+// unique indexes / primary key matched: every inferable one is an arbiter, primary key first, then
+// the unique indexes in catalog order; none is 42P10. ON CONSTRAINT name names one unique index,
+// the synthesized <table>_pkey, or an exclusion constraint (miss 42704; always 42704 through a
+// view). No target → no arbiters (legal only with DO NOTHING).
+func (db *engine) resolveArbiters(table *catTable, vw *viewWrite, target *conflictTarget, indexPredicate *exprNode) ([]arbiter, error) {
 	if target == nil {
 		return nil, nil
 	}
-	pk := table.PKIndices()
-	if !target.IsConstraint {
-		want := make(map[int]struct{}, len(target.Columns))
-		decorationsHold := true
-		for _, c := range target.Columns {
-			if err := checkConflictOrdering(c); err != nil {
-				return nil, err
-			}
+	if target.IsConstraint {
+		if vw != nil {
+			return nil, newError(UndefinedObject, fmt.Sprintf(
+				"constraint %s for table %s does not exist", target.Constraint, vw.view))
+		}
+		arb, err := resolveConstraintArbiter(table, target.Constraint)
+		if err != nil {
+			return nil, err
+		}
+		return []arbiter{arb}, nil
+	}
+	// The scope elements and the predicate resolve in: the table's columns (an index expression's
+	// scope), or the view's, each denoting its base column or read-only select item.
+	s := writeTargetScope(db, table, vw)
+	s.storageCollation = true
+	resolveExpr := func(e exprNode) (*rExpr, error) {
+		if err := rejectIndexPredicateStructure(e); err != nil {
+			return nil, err
+		}
+		pt := &paramTypes{indexContext: true}
+		node, _, err := resolve(s, e, nil, &aggCtx{collecting: false}, pt)
+		if err != nil {
+			return nil, err
+		}
+		return foldConstants(s, node), nil
+	}
+	elems := make([]inferKey, 0, len(target.Columns))
+	for _, c := range target.Columns {
+		if err := checkConflictOrdering(c); err != nil {
+			return nil, err
+		}
+		key := inferKey{col: -1, elem: c}
+		var node *rExpr
+		switch {
+		case c.Expr == nil && vw == nil:
 			idx := table.ColumnIndex(c.Name)
 			if idx < 0 {
-				return nil, newError(UndefinedColumn, "column does not exist: "+c.Name)
+				return nil, undefinedColumn(c.Name)
 			}
-			if err := checkConflictNames(db, c); err != nil {
-				return nil, err
-			}
-			if !conflictDecorationsHold(&table.Columns[idx], c) {
-				decorationsHold = false
-			}
-			want[idx] = struct{}{}
-		}
-		// A decoration its column's keys do not satisfy rules out every index (upsert.md §2).
-		if !decorationsHold {
-			return nil, newError(InvalidColumnReference,
-				"there is no unique or exclusion constraint matching the ON CONFLICT specification")
-		}
-		if len(pk) > 0 && sameIntSet(pk, want) {
-			return &arbiter{isPK: true}, nil
-		}
-		for i, def := range table.Indexes {
-			// A conflict-target COLUMN list matches only a plain-column unique index (an expression
-			// unique index is arbitrated by ON CONSTRAINT <name> — upsert.md §3). A PARTIAL unique
-			// index is matched only through an implying WHERE index_predicate (below), as in
-			// PostgreSQL.
-			if def.Unique && def.Predicate == nil {
-				if cols := def.columnOrdinals(); cols != nil && sameIntSet(cols, want) {
-					return &arbiter{indexPos: i}, nil
+			key.col = idx
+		case c.Expr == nil:
+			found := false
+			for _, col := range vw.top.columns {
+				if col.Name == c.Name {
+					found = true
+					break
 				}
 			}
+			if !found {
+				return nil, undefinedColumn(c.Name)
+			}
+			n, err := resolveExpr(exprNode{Kind: exprColumn, Column: c.Name})
+			if err != nil {
+				return nil, err
+			}
+			node = n
+		default:
+			n, err := resolveExpr(*c.Expr)
+			if err != nil {
+				return nil, err
+			}
+			node = n
 		}
-		if indexPredicate != nil {
-			for i, def := range table.Indexes {
-				if def.Unique && def.Predicate != nil {
-					if cols := def.columnOrdinals(); cols != nil && sameIntSet(cols, want) &&
-						db.partialIndexImplied(indexPredicate, table, 0, def) {
-						return &arbiter{indexPos: i}, nil
+		if node != nil {
+			if node.kind == reColumn {
+				key.col = node.index
+			} else {
+				key.expr = node
+			}
+		}
+		if err := checkConflictNames(db, c); err != nil {
+			return nil, err
+		}
+		elems = append(elems, key)
+	}
+	var filter *rExpr
+	if indexPredicate != nil {
+		f, err := resolveExpr(*indexPredicate)
+		if err != nil {
+			return nil, err
+		}
+		filter = f
+	}
+
+	want := make(map[int]struct{}, len(elems))
+	hasExpr := false
+	// A column element's decorations hold for every index or none (a key over a column has the
+	// column's collation and class); one that fails rules out every index (upsert.md §2).
+	columnsHold := true
+	for _, k := range elems {
+		if k.expr != nil {
+			hasExpr = true
+			continue
+		}
+		want[k.col] = struct{}{}
+		col := &table.Columns[k.col]
+		if !keyDecorationsHold(col.Type, col.Collation, k.elem) {
+			columnsHold = false
+		}
+	}
+	if !columnsHold {
+		return nil, noMatchingArbiter()
+	}
+	var arbiters []arbiter
+	pk := table.PKIndices()
+	if !hasExpr && len(pk) > 0 && sameIntSet(pk, want) {
+		arbiters = append(arbiters, arbiter{isPK: true})
+	}
+	for i, def := range table.Indexes {
+		if !def.Unique {
+			continue
+		}
+		var plain []int
+		indexHasExpr := false
+		for _, k := range def.Keys {
+			if c, ok := k.asColumn(); ok {
+				plain = append(plain, c)
+			} else {
+				indexHasExpr = true
+			}
+		}
+		if !sameIntSet(plain, want) || indexHasExpr != hasExpr {
+			continue
+		}
+		// A partial index needs a WHERE that implies its predicate.
+		if def.Predicate != nil && (filter == nil || !db.partialIndexImplied(filter, table, 0, def)) {
+			continue
+		}
+		if hasExpr {
+			// An index whose stored text does not parse cannot be resolved, so it matches nothing.
+			rindex, err := db.resolveIndex(table, def)
+			if err != nil {
+				continue
+			}
+			var keys []resolvedKey
+			for _, k := range rindex.Keys {
+				if k.Expr != nil {
+					keys = append(keys, k)
+				}
+			}
+			// Every element equals a key that satisfies its decorations, and every key equals an
+			// element (PostgreSQL's infer_arbiter_indexes).
+			matched := true
+			for _, e := range elems {
+				if e.expr == nil {
+					continue
+				}
+				hit := false
+				for _, k := range keys {
+					coll := ""
+					if k.Coll != nil {
+						coll = k.Coll.Name
+					}
+					if rexprEqShifted(e.expr, k.Expr, 0) && keyDecorationsHold(k.Ty, coll, e.elem) {
+						hit = true
+						break
+					}
+				}
+				if !hit {
+					matched = false
+					break
+				}
+			}
+			if matched {
+				for _, k := range keys {
+					hit := false
+					for _, e := range elems {
+						if e.expr != nil && rexprEqShifted(e.expr, k.Expr, 0) {
+							hit = true
+							break
+						}
+					}
+					if !hit {
+						matched = false
+						break
 					}
 				}
 			}
+			if !matched {
+				continue
+			}
 		}
-		return nil, newError(InvalidColumnReference,
-			"there is no unique or exclusion constraint matching the ON CONFLICT specification")
+		arbiters = append(arbiters, arbiter{indexPos: i})
 	}
-	pkey := pkeyName(table.Name)
-	if len(pk) > 0 && target.Constraint == pkey {
-		return &arbiter{isPK: true}, nil
+	if len(arbiters) == 0 {
+		return nil, noMatchingArbiter()
+	}
+	return arbiters, nil
+}
+
+// noMatchingArbiter is the 42P10 of an inference target no unique index / primary key matches
+// (upsert.md §2).
+func noMatchingArbiter() error {
+	return newError(InvalidColumnReference,
+		"there is no unique or exclusion constraint matching the ON CONFLICT specification")
+}
+
+// resolveConstraintArbiter resolves ON CONSTRAINT name (upsert.md §2): the synthesized
+// <table>_pkey, else a unique constraint index, else an exclusion constraint of that name; a miss
+// is 42704.
+func resolveConstraintArbiter(table *catTable, name string) (arbiter, error) {
+	if len(table.PKIndices()) > 0 && name == pkeyName(table.Name) {
+		return arbiter{isPK: true}, nil
 	}
 	for i, def := range table.Indexes {
-		if def.isUniqueConstraint() && def.Name == target.Constraint {
-			return &arbiter{indexPos: i}, nil
+		if def.isUniqueConstraint() && def.Name == name {
+			return arbiter{indexPos: i}, nil
 		}
 	}
 	for i, e := range table.Exclusions {
-		if e.Name == target.Constraint {
-			return &arbiter{isExclusion: true, exclusionPos: i}, nil
+		if e.Name == name {
+			return arbiter{isExclusion: true, exclusionPos: i}, nil
 		}
 	}
-	return nil, newError(UndefinedObject, fmt.Sprintf(
-		"constraint %s for table %s does not exist", target.Constraint, table.Name,
-	))
+	return arbiter{}, newError(UndefinedObject, fmt.Sprintf(
+		"constraint %s for table %s does not exist", name, table.Name))
 }
 
 // sameIntSet reports whether the slice's values (as a set) equal the given set.
@@ -987,67 +1143,32 @@ func arbiterKey(arb *arbiter, colTypes []colType, pk []int, colls []*compiledCol
 }
 
 // resolveOnConflict resolves an ON CONFLICT clause (spec/design/upsert.md §2/§5) into a
-// conflictPlan: the arbiter, plus — for DO UPDATE — the resolved SET assignment plans and the
+// conflictPlan: the arbiters, plus — for DO UPDATE — the resolved SET assignment plans and the
 // optional WHERE filter, both resolved against the [existing | excluded] scope. Threads the
 // statement ptypes so a $N in a SET/WHERE unifies with the rest of the INSERT. For an INSERT
-// through an updatable view (vw, views.md §15.7) the target maps through the view and the scope
-// exposes the view's columns, on the existing row and on `excluded`; the SET columns were already
+// through an updatable view (vw, views.md §15.7) the target resolves in the view's columns and the
+// scope exposes them, on the existing row and on `excluded`; the SET columns were already
 // retargeted at the base table.
 func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *string, vw *viewWrite, ptypes *paramTypes) (*conflictPlan, error) {
-	// `ON CONFLICT (cols) WHERE index_predicate` (upsert.md §2): the target's elements are checked
-	// first, in order (ASC/DESC 42P10, column 42703, collation / operator class 42704), then the predicate resolves against the table like a partial-index predicate
-	// (subquery 0A000, $N 42P02, aggregate 42803, window 42P20; no type or mutability check —
-	// PostgreSQL's), and only then is the arbiter inferred (42P10).
-	var indexPredicate *rExpr
-	if oc.IndexPredicate != nil {
-		if vw != nil {
-			return nil, newError(FeatureNotSupported, "ON CONFLICT ... WHERE through a view is not supported")
-		}
-		if oc.Target != nil && !oc.Target.IsConstraint {
-			for _, c := range oc.Target.Columns {
-				if err := checkConflictOrdering(c); err != nil {
-					return nil, err
-				}
-				if table.ColumnIndex(c.Name) < 0 {
-					return nil, newError(UndefinedColumn, "column does not exist: "+c.Name)
-				}
-				if err := checkConflictNames(db, c); err != nil {
-					return nil, err
-				}
-			}
-		}
-		if err := rejectIndexPredicateStructure(*oc.IndexPredicate); err != nil {
-			return nil, err
-		}
-		s := indexScope(db, table)
-		pt := &paramTypes{indexContext: true}
-		node, _, err := resolve(s, *oc.IndexPredicate, nil, &aggCtx{collecting: false}, pt)
-		if err != nil {
-			return nil, err
-		}
-		indexPredicate = node
-	}
-	target := oc.Target
-	if vw != nil {
-		var err error
-		if target, err = vw.conflictTarget(db, table, target); err != nil {
-			return nil, err
-		}
-	}
-	arb, err := db.resolveArbiter(table, target, indexPredicate)
+	// The arbiters (upsert.md §2): the target's elements in order (ASC/DESC 42P10, the column 42703
+	// or the expression's own errors, collation / operator class 42704), then the WHERE
+	// index_predicate, which resolves like a partial-index predicate (subquery 0A000, $N 42P02,
+	// aggregate 42803, window 42P20; no type or mutability check — PostgreSQL's), and only then the
+	// index search (42P10). Through a view both are written in its columns (views.md §15.7).
+	arbiters, err := db.resolveArbiters(table, vw, oc.Target, oc.IndexPredicate)
 	if err != nil {
 		return nil, err
 	}
 	if !oc.DoUpdate {
-		return &conflictPlan{arb: arb, doUpdate: false}, nil
+		return &conflictPlan{arbiters: arbiters, doUpdate: false}, nil
 	}
 	// DO UPDATE requires a target (spec/design/upsert.md §2) — PostgreSQL's message.
-	if arb == nil {
+	if len(arbiters) == 0 {
 		return nil, newError(SyntaxError,
 			"ON CONFLICT DO UPDATE requires inference specification or constraint name")
 	}
 	// An exclusion constraint arbitrates DO NOTHING only (PostgreSQL's infer_arbiter_indexes).
-	if arb.isExclusion {
+	if arbiters[0].isExclusion {
 		return nil, newError(WrongObjectType,
 			"ON CONFLICT DO UPDATE not supported with exclusion constraints")
 	}
@@ -1157,7 +1278,7 @@ func (db *engine) resolveOnConflict(table *catTable, oc *onConflict, alias *stri
 		}
 		generated = g
 	}
-	return &conflictPlan{arb: arb, doUpdate: true, assignments: plans, filter: filter, generated: generated}, nil
+	return &conflictPlan{arbiters: arbiters, doUpdate: true, assignments: plans, filter: filter, generated: generated}, nil
 }
 
 // arbiterExisting looks up the EXISTING (committed) conflicting row for an arbiter key
@@ -2999,10 +3120,13 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 	}
 	var inserts []storedRow
 	var updates []pendingUpdate
-	// The overlay (upsert.md §3): the arbiter keys of rows this statement inserted or updated (an
-	// update's NEW key — the §4 second-affect rule), and the storage keys of the committed rows it
-	// updated (their committed arbiter entry no longer describes them).
-	affectedArb := make(map[string]struct{})
+	// The overlay (upsert.md §3): per arbiter, the arbiter keys of rows this statement inserted or
+	// updated (an update's NEW key — the §4 second-affect rule), and the storage keys of the
+	// committed rows it updated (their committed arbiter entry no longer describes them).
+	affectedArb := make([]map[string]struct{}, len(plan.arbiters))
+	for a := range affectedArb {
+		affectedArb[a] = make(map[string]struct{})
+	}
 	affectedStored := make(map[string]struct{})
 	pkAssigned := false
 	if plan.doUpdate {
@@ -3044,7 +3168,7 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			}
 		}
 
-		if plan.arb == nil {
+		if len(plan.arbiters) == 0 {
 			// No-target DO NOTHING: skip on ANY uniqueness conflict (committed OR an earlier
 			// planned insert); else insert (upsert.md §2/§3).
 			var pkk []byte
@@ -3120,8 +3244,8 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 		// An ON CONSTRAINT exclusion arbiter (DO NOTHING only — resolveOnConflict rejects DO UPDATE
 		// with 42809): skip a row this constraint excludes against a stored row or an earlier planned
 		// insert; any other conflict is caught by the end-state validation.
-		if plan.arb.isExclusion {
-			hit, err := db.exclusionConflictsPlanned(dbScope, table.Name, &excChecks[plan.arb.exclusionPos], table.Columns, store.colTypes, colls, row, inserts)
+		if len(plan.arbiters) == 1 && plan.arbiters[0].isExclusion {
+			hit, err := db.exclusionConflictsPlanned(dbScope, table.Name, &excChecks[plan.arbiters[0].exclusionPos], table.Columns, store.colTypes, colls, row, inserts)
 			if err != nil {
 				return 0, nil, err
 			}
@@ -3135,43 +3259,61 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 			continue
 		}
 
-		// Arbiter present (DO UPDATE always; DO NOTHING with a target).
-		ak, ok, err := db.arbiterProbeKey(plan.arb, store.colTypes, pk, colls, rindexes, row)
-		if err != nil {
-			return 0, nil, err
-		}
-		if !ok {
-			// A NULL-bearing arbiter key never conflicts (NULLS DISTINCT) — plain insert.
-			if err := viewCheck(row); err != nil {
+		// Arbiters present (DO UPDATE always; DO NOTHING with a target). §3 step 1: the row's key on
+		// each arbiter (none when NULL-bearing, or outside a partial arbiter's predicate — it never
+		// conflicts there).
+		keys := make([][]byte, len(plan.arbiters))
+		hasKey := make([]bool, len(plan.arbiters))
+		for a := range plan.arbiters {
+			ak, ok, err := db.arbiterProbeKey(&plan.arbiters[a], store.colTypes, pk, colls, rindexes, row)
+			if err != nil {
 				return 0, nil, err
 			}
-			inserts = append(inserts, row)
-			continue
+			keys[a], hasKey[a] = ak, ok
 		}
-		// §3 step 2: an UNAFFECTED committed row holding the arbiter key. A committed row this
-		// statement already updated is found, if at all, by its new key (step 3).
-		existKey, existRow, found, err := db.arbiterExisting(plan.arb, store, table, ak)
-		if err != nil {
-			return 0, nil, err
-		}
-		if found {
-			if _, done := affectedStored[string(existKey)]; done {
-				found = false
+		// §3 steps 2–3, arbiter by arbiter in order: the first arbiter on which the row meets an
+		// UNAFFECTED committed row decides a conflict with it; the first on which it meets a row this
+		// statement already inserted or updated decides a second affect (§4). A committed row this
+		// statement already updated is found, if at all, by its new key.
+		var existKey []byte
+		var existRow storedRow
+		found := false
+		secondAffect := false
+		for a := range plan.arbiters {
+			if !hasKey[a] {
+				continue
+			}
+			ak := keys[a]
+			ek, er, hit, err := db.arbiterExisting(&plan.arbiters[a], store, table, ak)
+			if err != nil {
+				return 0, nil, err
+			}
+			if hit {
+				if _, done := affectedStored[string(ek)]; !done {
+					existKey, existRow, found = ek, er, true
+					break
+				}
+			}
+			if _, dup := affectedArb[a][string(ak)]; dup {
+				secondAffect = true
+				break
 			}
 		}
 		if !found {
-			// §3 step 3: a row this statement already inserted or updated holds the key — it may
-			// not be affected again (§4).
-			if _, dup := affectedArb[string(ak)]; dup {
+			if secondAffect {
 				if plan.doUpdate {
 					return 0, nil, newError(CardinalityViolation,
 						"ON CONFLICT DO UPDATE command cannot affect row a second time")
 				}
 				continue // DO NOTHING → skip
 			}
-			// No conflict on the arbiter → insert (a non-arbiter conflict is caught by the
+			// No conflict on any arbiter → insert (a non-arbiter conflict is caught by the
 			// end-state validation below).
-			affectedArb[string(ak)] = struct{}{}
+			for a, k := range keys {
+				if hasKey[a] {
+					affectedArb[a][string(k)] = struct{}{}
+				}
+			}
 			if err := viewCheck(row); err != nil {
 				return 0, nil, err
 			}
@@ -3252,12 +3394,14 @@ func (db *engine) insertRowsOnConflict(table *catTable, store *tableStore, dbSco
 				return 0, nil, err
 			}
 		}
-		nak, ok, err := db.arbiterProbeKey(plan.arb, store.colTypes, pk, colls, rindexes, newRow)
-		if err != nil {
-			return 0, nil, err
-		}
-		if ok {
-			affectedArb[string(nak)] = struct{}{}
+		for a := range plan.arbiters {
+			nak, ok, err := db.arbiterProbeKey(&plan.arbiters[a], store.colTypes, pk, colls, rindexes, newRow)
+			if err != nil {
+				return 0, nil, err
+			}
+			if ok {
+				affectedArb[a][string(nak)] = struct{}{}
+			}
 		}
 		affectedStored[string(existKey)] = struct{}{}
 		updates = append(updates, pendingUpdate{key: existKey, newKey: newKey, newRow: newRow, oldRow: existRow})

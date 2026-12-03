@@ -969,10 +969,15 @@ type conflictTarget struct {
 }
 
 // conflictColumn is one element of an `ON CONFLICT ( … )` inference list (spec/design/upsert.md
-// §2): a column and PostgreSQL's optional decorations. Ordering / Nulls record a written ASC/DESC /
-// NULLS FIRST|LAST, parsed only so resolution can reject them (42P10) in element order.
+// §2): a column or an expression (spelled like a CREATE INDEX key) and PostgreSQL's optional
+// decorations. Ordering / Nulls record a written ASC/DESC / NULLS FIRST|LAST, parsed only so
+// resolution can reject them (42P10) in element order.
 type conflictColumn struct {
+	// Name is the column, for a column element (empty for an expression element).
 	Name string
+	// Expr is the expression, for an expression element (`lower(email)`, `(a + b)`); a
+	// parenthesized bare column (`(a)`) is a column element. Nil for a column element.
+	Expr *exprNode
 	// Collation is a `COLLATE "name"` (nil = none) — the collation the column's key must use.
 	Collation *string
 	// Opclass is a bare B-tree operator-class name (nil = none) the column's key must use.

@@ -330,6 +330,9 @@ var supportedCapabilities = []string{
 	// ON CONFLICT (cols) WHERE index_predicate — partial unique-index arbiter inference
 	// (spec/design/upsert.md §2).
 	"dml.upsert_partial_arbiter",
+	// Expression inference elements, several arbiters at once, and the target through a view
+	// (upsert.md §2/§3, views.md §15.7).
+	"dml.upsert_arbiter_inference",
 	// EXPLAIN — render the selected plan as deterministic depth/node/detail/est_rows/est_cost rows
 	// without executing it (spec/design/explain.md).
 	"query.explain",
