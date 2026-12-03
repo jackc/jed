@@ -4737,9 +4737,9 @@ pub(crate) fn build_gist_bound_for_index(
         return None;
     }
     let columns = &rel.table.columns;
-    let cols = idx.column_ordinals()?;
-    let mut comps = Vec::with_capacity(cols.len());
-    for &ci in &cols {
+    let mut comps = Vec::with_capacity(idx.keys.len());
+    for key in &idx.keys {
+        let ci = key.as_column()?;
         let col_global = rel.offset + ci;
         let col_ty = &columns[ci].ty;
         if col_ty.range_element().is_some() {

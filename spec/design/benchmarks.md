@@ -468,10 +468,11 @@ key column bound applies. Median per query, two alternating base/after rounds, G
 | `gist_partial_select` vs `_fallback` | 2.6 µs vs 7.3 ms | 2.0–3.1 µs vs 11.2–13.4 ms |
 | `gist_multicol_select` vs `_fallback` | 57–61 µs vs 7.8 ms | 72–73 µs vs 11.8–12.3 ms |
 
-Every lane's checksum agreed across cores and rounds. The existing single-column lanes moved within
-noise or slightly: `gist_range_select` Rust 6.5 → 6.85 µs, Go 7.9 → 7.9–8.4 µs (the bound now carries a
-component vector, a few small allocations per query); `gist_inl` unchanged (Rust 0.24 ms, Go 0.24–0.26
-ms). The TypeScript and PostgreSQL lanes were not run for this result.
+Every lane's checksum agreed across cores and rounds. The existing single-column lanes stayed within
+noise: `gist_range_select` Go 7.8–7.9 → 7.9–8.4 µs, Rust 6.5–6.75 → 6.5–6.6 µs (three further
+alternating Rust rounds, after the gather stopped allocating a separate operand vector; the first
+version read 6.85 µs); `gist_inl` Rust 0.24 ms and Go 0.24–0.26 ms both sides. The TypeScript and
+PostgreSQL lanes were not run for this result.
 
 **Hash-join result (2026-07-13).** The permanent `hash_join_equijoin` /
 `hash_join_nested_fallback` pair joins two 2,500-row inputs into the same 12,500-row logical result
