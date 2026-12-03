@@ -1150,14 +1150,23 @@ file = "query/distinct.test"
 sql = "SELECT DISTINCT distinct FROM tk"
 reason = "query/distinct.test poisoned-prefix tail: the first `distinct` is the modifier, the second the column (jed lookahead), so the 100s collapse. PostgreSQL cannot parse the `tk` table; the oracle has no relation to describe. jed's committed rows are kept."
 
-# --- GIN narrowings: PostgreSQL BUILDS these GIN indexes; jed defers them 0A000 this slice
-# (spec/design/gin.md §3/§10 — the "lift it when its key encoding lands" narrowing the ordered
-# index makes for non-integer keys, plus multicolumn GIN). PG would succeed (the CREATE returns
-# no error), so each is a deliberate jed-stricter divergence recorded here.
+# --- GIN narrowings: PostgreSQL BUILDS these GIN indexes (or rejects one with another code); jed
+# defers them 0A000 (spec/design/gin.md §3/§10 — a composite element whose key would need a jsonb
+# field key or an array-of-composite key, neither of which an ordered key has yet).
 [[override]]
-file = "ddl/create_gin_index.test"
-sql = "CREATE INDEX i ON t USING gin (notes)"
-reason = "jed: a GIN over a non-integer element array (text[]) is 0A000 this slice (gin.md §3/§10 — the array_ops opclass covers the integer element types only, the same lift-when-encoded narrowing as a text ordered key). PostgreSQL builds a text[] GIN and the CREATE succeeds. A deliberate, documented narrowing; relaxable when the text element key encoding lifts."
+file = "query/gin_container_elements.test"
+sql = "CREATE INDEX tn_a_gin ON tn USING gin (a)"
+reason = "jed: a GIN over an array of a composite with a jsonb field is 0A000 (gin.md §3/§10): the element term is the composite's key, and a jsonb field has no ordered key yet. PostgreSQL compares the composite with record_eq (jsonb has a btree opclass) and builds the index."
+
+[[override]]
+file = "query/gin_container_elements.test"
+sql = "CREATE INDEX tn_b_gin ON tn USING gin (b)"
+reason = "jed: a GIN over an array of a composite with a json field is 0A000 with the other non-keyable composites (gin.md §3/§10). PostgreSQL raises 42883 (could not identify a comparison function for the composite type, since json has no equality). Both reject; the codes differ."
+
+[[override]]
+file = "query/gin_container_elements.test"
+sql = "CREATE INDEX tn_c_gin ON tn USING gin (c)"
+reason = "jed: a GIN over an array of a composite with an array-of-composite field is 0A000 (gin.md §3/§10): the element term is the composite's key, and an array-of-composite field has no key yet (encoding.md §2.14). PostgreSQL builds the index."
 
 # --- regex `~` non-text operand: jed reports 42804 (the same text-operator type error it gives
 # `5 LIKE '5'`); PostgreSQL resolves `~` through its operator catalog and reports 42883.
@@ -1684,12 +1693,8 @@ file = "json/jsonpath_vars.test"
 sql = "SELECT JSON_VALUE('{}', '$x' PASSING '-Infinity'::f32 AS x)"
 reason = "jed: the same deferred 0A000 as a NaN PASSING value, for an f32 -Infinity (float4_numeric's numeric -Infinity item). PostgreSQL returns -Infinity."
 
-# --- ALTER COLUMN TYPE re-applies the CREATE INDEX column gate (alter.md §3.3). Both divergences
-# are the CREATE INDEX narrowings, reached through a retype.
-[[override]]
-file = "ddl/alter_column_type_index_gate.test"
-sql = "ALTER TABLE t ALTER COLUMN a TYPE jsonb[] USING NULL"
-reason = "jed: a GIN index over a jsonb[] column is deferred 0A000 (gin.md §3/§10), so a retype that would need one is rejected as CREATE INDEX would be. PostgreSQL's array_ops GIN covers jsonb[] and rebuilds the index."
+# --- ALTER COLUMN TYPE re-applies the CREATE INDEX column gate (alter.md §3.3). The divergence
+# is the CREATE INDEX one, reached through a retype.
 [[override]]
 file = "ddl/alter_column_type_index_gate.test"
 sql = "ALTER TABLE t ALTER COLUMN n TYPE json USING NULL"

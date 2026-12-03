@@ -30,8 +30,11 @@ gains a leading **category byte**, PostgreSQL's `GinNullCategory`: `0x00` then t
 element term, and `0x02` alone for the **empty item**, one posting per row whose array has no element
 (previously such a row had no entry). `0x01` and `0x03` are reserved and never written. A `jsonb_ops`
 posting prefix is unchanged. No catalog byte layout changes. A file with no array GIN index changes
-only by its version byte + meta CRC; every array GIN golden's index tree changes. Readers accept only
-the exact current version.
+only by its version byte + meta CRC; every array GIN golden's index tree changes. The same version
+admits GIN over enum, keyable-composite, and `jsonb` element arrays, whose element key is the
+element's own key cut at 128 bytes ([../design/gin.md §4.6](../design/gin.md); the `jsonb` key bytes
+are pinned by [../encoding/jsonb.toml](../encoding/jsonb.toml)); a statistics summary's `term_eligible`
+bit follows that wider eligibility. Readers accept only the exact current version.
 
 `format_version` **63** — **materialized views**
 ([../design/materialized-views.md](../design/materialized-views.md) §5). The *View entry*'s

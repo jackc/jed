@@ -603,6 +603,12 @@ GIN_RUNS_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan 
 GIN_EQ_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_array_eq dml.insert
                 dml.insert_multi_row query.select query.order_by query.where_eq types.i32
                 types.array].freeze
+GIN_CONTAINER_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_element_types
+                       query.gin_container_elements query.gin_scan query.gin_any_eq query.gin_array_eq
+                       query.gin_contained query.gin_mutation dml.insert dml.insert_multi_row dml.update
+                       dml.delete query.select query.order_by types.composite types.array_composite
+                       types.enum types.jsonb types.i32 types.text types.array func.array_containment
+                       func.array_quantified cast.operator].freeze
 GIN_CONTAINED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_array_eq
                        query.gin_contained query.gin_mutation dml.insert dml.insert_multi_row dml.update
                        dml.delete query.select query.order_by query.logical_connectives types.i32
@@ -4197,6 +4203,114 @@ def gen_gin_contained(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GIN over enum, composite, and jsonb element arrays (index vs wrapped full scan) ----
+# A GIN index over a `pt[]` (a composite with an integer and a text field), a `mood[]` (an enum),
+# and a `jsonb[]` column terms each element by its own key (spec/design/gin.md §4.6,
+# query.gin_container_elements): a composite's NULL field is one slot byte (two NULL fields are
+# equal), and a jsonb number keys by value (1.0 = 1). `@>`, `&&`, `<@`, and `= ANY` take the GIN
+# bound; the SEMANTICALLY IDENTICAL predicates over `COALESCE(col, col)` full scan. Expected rows
+# are computed here from each element's canonical form, so a key that splits equal elements (or
+# merges unequal ones past the recheck) fails every core.
+GIN_CONTAINER_PTS = [[0, "a"], [0, nil], [1, "a"], [1, "b"], [nil, "a"], [nil, nil], [2, nil]].freeze
+GIN_CONTAINER_MOODS = %w[sad ok happy].freeze
+# [SQL literal, canonical form]: documents equal under jsonb `=` share a canonical form.
+GIN_CONTAINER_DOCS = [["1", "1"], ["1.0", "1"], ["2", "2"], ['"x"', '"x"'], ['{"a": 1}', '{"a":1}'],
+                      ['{"a": 1.00}', '{"a":1}'], ["[]", "[]"], ["null", "null"], ["[1, 2]", "[1,2]"],
+                      ['{"b": [1], "a": "x"}', '{"a":"x","b":[1]}'],
+                      ['{"a": "x", "b": [1.0]}', '{"a":"x","b":[1]}']].freeze
+
+def gen_gin_container(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(26, random: rng).sort
+  pick = lambda do |pool|
+    case rng.rand(10)
+    when 0 then nil
+    when 1 then []
+    else
+      a = Array.new(rng.rand(1..3)) { pool.sample(random: rng) }
+      a[rng.rand(a.size)] = :null if rng.rand(7).zero?
+      a
+    end
+  end
+  docs_idx = (0...GIN_CONTAINER_DOCS.size).to_a
+  rows = ids.map { |id| [id, pick.call(GIN_CONTAINER_PTS), pick.call(GIN_CONTAINER_MOODS), pick.call(docs_idx)] }
+
+  # Each column's element: its SQL spelling and its canonical (equality) form; :null is a NULL element.
+  cols = {
+    "ps" => { type: "pt", sql: ->(e) { "ROW(#{e[0].nil? ? 'NULL' : e[0]}, #{e[1].nil? ? 'NULL' : "'#{e[1]}'"})::pt" },
+              canon: ->(e) { e } },
+    "ms" => { type: "mood", sql: ->(e) { "'#{e}'::mood" }, canon: ->(e) { e } },
+    "js" => { type: "jsonb", sql: ->(e) { "'#{GIN_CONTAINER_DOCS[e][0]}'::jsonb" },
+              canon: ->(e) { GIN_CONTAINER_DOCS[e][1] } },
+  }
+  col_index = { "ps" => 1, "ms" => 2, "js" => 3 }
+  arr = lambda do |col, a|
+    c = cols[col]
+    next "NULL::#{c[:type]}[]" if a.nil?
+    next "'{}'::#{c[:type]}[]" if a.empty?
+
+    "ARRAY[#{a.map { |e| e == :null ? "NULL::#{c[:type]}" : c[:sql].call(e) }.join(', ')}]"
+  end
+  canon_set = ->(col, a) { a.reject { |e| e == :null }.map { |e| cols[col][:canon].call(e) } }
+  contains = lambda do |col, t, qq|
+    !t.nil? && !qq.include?(:null) && (canon_set.call(col, qq) - canon_set.call(col, t)).empty?
+  end
+  overlaps = ->(col, t, qq) { !t.nil? && !(canon_set.call(col, t) & canon_set.call(col, qq)).empty? }
+  contained = lambda do |col, t, qq|
+    !t.nil? && !t.include?(:null) && (canon_set.call(col, t) - canon_set.call(col, qq)).empty?
+  end
+  ids_where = ->(col, &blk) { rows.select { |r| blk.call(r[col_index[col]]) }.map { |r| r[0].to_s } }
+
+  out = header(seed, GIN_CONTAINER_REQ, "GIN over enum, composite, and jsonb elements (index vs wrapped full scan)")
+  stmt(out, "CREATE TYPE pt AS (x i32, tag text)")
+  stmt(out, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, ps pt[], ms mood[], js jsonb[])")
+  cols.each_key { |c| stmt(out, "CREATE INDEX t_#{c}_gin ON t USING gin (#{c})") }
+  values = rows.map { |id, ps, ms, js| "(#{id}, #{arr.call('ps', ps)}, #{arr.call('ms', ms)}, #{arr.call('js', js)})" }
+  stmt(out, "INSERT INTO t VALUES #{values.join(', ')}")
+
+  pools = { "ps" => GIN_CONTAINER_PTS, "ms" => GIN_CONTAINER_MOODS, "js" => docs_idx }
+  check = lambda do |phase|
+    cols.each_key do |col|
+      2.times do
+        qq = Array.new(rng.rand(1..3)) { pools[col].sample(random: rng) }
+        qq << :null if rng.rand(8).zero?
+        q_sql = arr.call(col, qq)
+        [["@>", contains], ["&&", overlaps], ["<@", contained]].each do |op, pred|
+          exp = ids_where.call(col) { |t| pred.call(col, t, qq) }
+          out << "# #{phase}: #{col} #{op} Q — GIN bound"
+          q(out, "I", "SELECT id FROM t WHERE #{col} #{op} #{q_sql} ORDER BY id", exp)
+          out << "# full scan (the wrapped column defeats the GIN bound) — MUST match"
+          q(out, "I", "SELECT id FROM t WHERE COALESCE(#{col}, #{col}) #{op} #{q_sql} ORDER BY id", exp)
+        end
+      end
+      e = pools[col].sample(random: rng)
+      exp = ids_where.call(col) { |t| overlaps.call(col, t, [e]) }
+      e_sql = cols[col][:sql].call(e)
+      out << "# #{phase}: #{e_sql} = ANY(#{col}) — GIN bound"
+      q(out, "I", "SELECT id FROM t WHERE #{e_sql} = ANY(#{col}) ORDER BY id", exp)
+      out << "# full scan — MUST match"
+      q(out, "I", "SELECT id FROM t WHERE #{e_sql} = ANY(COALESCE(#{col}, #{col})) ORDER BY id", exp)
+    end
+  end
+  check.call("initial")
+
+  # Churn through the bounds: rewrite some rows, then delete through an overlap bound.
+  rows.sample(5, random: rng).each do |r|
+    col = cols.keys.sample(random: rng)
+    v = pick.call(pools[col])
+    stmt(out, "UPDATE t SET #{col} = #{arr.call(col, v)} WHERE id = #{r[0]}")
+    r[col_index[col]] = v
+  end
+  dcol = cols.keys.sample(random: rng)
+  dq = [pools[dcol].sample(random: rng)]
+  stmt(out, "DELETE FROM t WHERE #{dcol} && #{arr.call(dcol, dq)}")
+  rows.reject! { |r| overlaps.call(dcol, r[col_index[dcol]], dq) }
+  check.call("after churn")
+
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN multi-arm OR (one bound across indexes/columns vs the wrapped full scan) ------
 # An `OR` whose arms different GIN indexes — or different key columns of one multi-column GIN index —
 # serve is one multi-arm GIN bound when the relation has no other GIN candidate (spec/design/gin.md
@@ -6626,6 +6740,7 @@ SCENARIOS = {
   "gin_any" => method(:gen_gin_any),
   "gin_eq" => method(:gen_gin_eq),
   "gin_contained" => method(:gen_gin_contained),
+  "gin_container" => method(:gen_gin_container),
   "gin_bitmap_or" => method(:gen_gin_bitmap_or),
   "gin_multi_and" => method(:gen_gin_multi_and),
   "gin_correlated" => method(:gen_gin_correlated),

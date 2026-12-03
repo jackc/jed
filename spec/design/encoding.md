@@ -576,35 +576,53 @@ text *values* are unaffected — they still use the compact length-prefixed valu
 ([../fileformat/format.md](../fileformat/format.md)); only the *key* takes the collated form, the §3
 key/value seam diverging exactly as it does for `decimal` (§2.5) and `interval` (§2.10).
 
-### 2.13 `jsonb` — `jsonb-order-preserving` (authored; unexercised — deferred follow-on)
+### 2.13 `jsonb` — `jsonb-order-preserving` (exercised as a GIN term; not yet an ordered key)
 
-`jsonb` has a total btree order ([json.md §5](json.md)) but is **not** a key type in the first
-JSON slices (`0A000`, the staged-key narrowing text/decimal/bytea/array all carried). The
-order-preserving encoding is authored here ahead of use — as the float §2.8 and range §2.11 rules
-were authored before they landed — and a follow-on slice exercises it ([json.md §12](json.md)). The
-rule recurses over the node tree,
-mirroring the §2.11 range-bounds container recursion:
+`jsonb` has a total btree order ([json.md §5](json.md)) but is **not** a key type
+(`0A000`, the staged-key narrowing text/decimal/bytea/array all carried). The order-preserving
+encoding below is pinned and **exercised as the GIN element term of a `jsonb[]` column**
+([gin.md §4.6](gin.md)), which needs only its equality half; a follow-on slice makes it an ordered
+key ([json.md §12](json.md)). The rule recurses over the node tree, mirroring the §2.11 range-bounds
+container recursion:
+
+```
+key(root)  = 0x01                                   the root empty array `[]` (no body)
+           │ node(root)                             every other root
+node(v)    = 0x02                                   null
+           │ 0x03 ‖ text-terminated-escape(utf8)    string (§2.4)
+           │ 0x04 ‖ decimal-order-preserving(n)     number, by value (§2.5)
+           │ 0x05                                   false
+           │ 0x06                                   true
+           │ 0x07 ‖ count u32 BE ‖ node(e)…         array, its elements in order
+           │ 0x08 ‖ count u32 BE ‖ (text-terminated-escape(key) ‖ node(value))…
+                                                    object, its members in canonical key order
+```
 
 1. A leading **type-rank discriminator byte** encoding the §5 order `Null < String < Number <
-   Boolean < Array < Object` (one byte, ascending, so the rank dominates the sort exactly as the
-   range empty/±∞ markers dominate §2.11) — with the root-level raw-scalar rule folded in: the
-   **empty array** takes its own, lowest rank value (it sorts before every scalar — json.md §5
-   rule 0), and a non-empty array the ordinary array rank above the scalars. Nested nodes use the
-   plain rank.
-2. Then the per-kind body, each in its **own order-preserving, self-delimiting** form:
-   `null`/`false`/`true` carry no body (the rank byte suffices, with `false`/`true` split into
-   two rank values); a **string** uses the `text-terminated-escape` rule (§2.4); a **number**
-   uses `decimal-order-preserving` (§2.5); an **array** frames its element count then each
-   element body recursively; an **object** frames its member count then, in canonical key order
-   ([json.md §2.3](json.md)), each key (`text-terminated-escape`) then value body recursively.
-   Count-first framing reproduces the §5 "fewer elements/members sort first" rule, and the
-   terminated-escape key bytes compare bytewise — exactly the §5 key comparison (keys walked in
-   storage order, compared bytewise), so no extra transform is needed.
+   Boolean < Array < Object` (ascending, so the rank dominates the sort exactly as the range
+   empty/±∞ markers dominate §2.11), with `false`/`true` split into two rank values and the
+   root-level raw-scalar rule folded in: the **root empty array** takes its own, lowest rank `0x01`
+   (it sorts before every scalar — json.md §5 rule 0), and a non-empty root array the ordinary array
+   rank above the scalars. Nested nodes use the plain rank, so a nested `[]` is `07 00000000`, above
+   every scalar (`'[null]' < '[[]]'`).
+2. Then the per-kind body, each in its **own order-preserving, self-delimiting** form: `null`/
+   `false`/`true` carry none; a **string** uses `text-terminated-escape` (§2.4) over its UTF-8 bytes;
+   a **number** uses `decimal-order-preserving` (§2.5), which keys the value, not the display scale,
+   so `1`, `1.0`, and `1.00` are one key; an **array** is its element count (`u32` big-endian) then
+   each element's node; an **object** is its member count then, in canonical key order
+   ([json.md §2.3](json.md)), each key (`text-terminated-escape`) then its value's node. Count-first
+   framing reproduces the §5 "fewer elements/members sort first" rule, and the terminated-escape key
+   bytes compare bytewise — exactly the §5 key comparison (keys walked in storage order, compared
+   bytewise).
+3. **Self-delimiting and canonical.** Every body is fixed-width, terminated, or count-framed over
+   self-delimiting nodes, so no key is a proper prefix of another. Two documents have one key exactly
+   when they are `=` ([json.md §5](json.md)): the structural walk, strings by bytes, numbers by value.
 
 This composes with the §2.2 nullable slot and §2.3 descending inversion unchanged. **Status —
-AUTHORED, UNEXERCISED.** It is written but not yet a live key — the way the float (§2.8) and range
-(§2.11) rules were authored before they landed; `json` (never comparable) and `jsonpath` get no key
-rule at all.
+EXERCISED as the `jsonb[]` GIN term** (no ordered `jsonb` key yet). The `(document → bytes)` vectors,
+in ascending order, are in [../encoding/jsonb.toml](../encoding/jsonb.toml), checked by
+`verify.rb`'s independent encoder and by each core. `json` (never comparable) and `jsonpath` get no
+key rule at all.
 
 ### 2.14 Array — `array-elements-terminated` (the second container key)
 
@@ -762,7 +780,7 @@ type graph is proven acyclic at `CREATE TYPE`, so the gate and the encoder both 
 **Status — EXERCISED.** A `composite`-typed column of an all-keyable-field type is a valid `PRIMARY
 KEY` / ordered secondary index / `UNIQUE` key. Like the other container keys, point-lookup pushdown
 stays **deferred** (a composite PK/index `WHERE k = …` full-scans + residual-filters — correct, just
-unindexed), a composite is **not** a GIN element, and **array-of-composite** as a key and a composite
+unindexed), a composite element of a GIN-indexed array terms by this key ([gin.md §4.6](gin.md)), and **array-of-composite** as a key and a composite
 **FK** pairing are deferred follow-ons. The `(value → bytes)` vectors are in
 [../encoding/composite.toml](../encoding/composite.toml); the on-disk image is pinned cross-core by the
 `composite_key_table.jed` golden (`rust == go == ts == ruby`, via `spec/fileformat/verify.rb`'s
@@ -906,6 +924,8 @@ to become keyable — so **every scalar is now keyable**. (This §2.3 "composite
 — a single column whose type is a `CREATE TYPE … AS (…)` row type — has since landed as the third
 container key, the recursive `composite-field-slots` rule §2.15, `composite_key_table.jed` golden, so
 the only remaining `0A000` key is an array whose element is itself a composite.)
+The `jsonb` rule (§2.13) is exercised only as the GIN element term of a `jsonb[]` column
+([gin.md §4.6](gin.md)), not yet as an ordered key.
 
 ## 4. NULL ordering — NULL is the largest value (the PostgreSQL model)
 

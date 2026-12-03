@@ -1,0 +1,179 @@
+# Order-preserving key vectors for `jsonb` -- method `jsonb-order-preserving` (../design/encoding.md
+# S2.13), exercised as the GIN element term of a `jsonb[]` column (../design/gin.md S4.6):
+#
+#   key(root) = 0x01 (the root empty array) | node(root)
+#   node      = 0x02 null | 0x03 string text-terminated-escape | 0x04 number decimal-order-preserving
+#             | 0x05 false | 0x06 true | 0x07 array u32-BE count, element nodes
+#             | 0x08 object u32-BE count, (terminated key, value node) in canonical key order
+#
+# Each `doc` is JSON text (as `jsonb` input); `key` is its key in hex. Cases ascend; `equal = true`
+# marks a document `=` to its predecessor (one key). Verified by verify.rb against an independent
+# Ruby reference; each core checks its own encoder against this file.
+
+schema_version = 1
+
+# the root empty array: rank 0x01, below every scalar (json.md §5 rule 0)
+[[case]]
+doc = '[]'
+key = "01"
+
+# null
+[[case]]
+doc = 'null'
+key = "02"
+
+# strings: text-terminated-escape, C byte order
+[[case]]
+doc = '""'
+key = "030001"
+
+[[case]]
+doc = '"a"'
+key = "03610001"
+
+[[case]]
+doc = '"ab"'
+key = "0361620001"
+
+[[case]]
+doc = '"b"'
+key = "03620001"
+
+# U+00E9 (a JSON escape, decoded by jsonb input): two UTF-8 bytes
+[[case]]
+doc = '"\u00e9"'
+key = "03c3a90001"
+
+# numbers: decimal-order-preserving, by value
+[[case]]
+doc = '-1.5'
+key = "04037ffffffefdccff"
+
+[[case]]
+doc = '0'
+key = "0404"
+
+# negative zero is zero
+[[case]]
+doc = '-0'
+equal = true
+key = "0404"
+
+[[case]]
+doc = '0.000'
+equal = true
+key = "0404"
+
+[[case]]
+doc = '1'
+key = "0405800000010200"
+
+# the display scale is not keyed
+[[case]]
+doc = '1.0'
+equal = true
+key = "0405800000010200"
+
+[[case]]
+doc = '1.50e0'
+key = "040580000001023300"
+
+[[case]]
+doc = '1.5'
+equal = true
+key = "040580000001023300"
+
+[[case]]
+doc = '2'
+key = "0405800000010300"
+
+[[case]]
+doc = '1e2'
+key = "0405800000020200"
+
+# booleans: two rank values
+[[case]]
+doc = 'false'
+key = "05"
+
+[[case]]
+doc = 'true'
+key = "06"
+
+# arrays: count first, then each element's node with the plain (nested) ranks
+[[case]]
+doc = '[null]'
+key = "070000000102"
+
+[[case]]
+doc = '["z"]'
+key = "0700000001037a0001"
+
+[[case]]
+doc = '[1]'
+key = "07000000010405800000010200"
+
+# a nested empty array is the array rank (07 00000000), above every scalar
+[[case]]
+doc = '[[]]'
+key = "07000000010700000000"
+
+[[case]]
+doc = '[1, 2]'
+key = "070000000204058000000102000405800000010300"
+
+[[case]]
+doc = '[1.0, 2.00]'
+equal = true
+key = "070000000204058000000102000405800000010300"
+
+[[case]]
+doc = '[2, 1]'
+key = "070000000204058000000103000405800000010200"
+
+[[case]]
+doc = '[1, 2, 3]'
+key = "0700000003040580000001020004058000000103000405800000010400"
+
+# objects: count first, then members in canonical key order (shorter key first)
+[[case]]
+doc = '{}'
+key = "0800000000"
+
+# keys compare bytewise: "aa" < "b" (json.md §5)
+[[case]]
+doc = '{"aa": 1}'
+key = "0800000001616100010405800000010200"
+
+[[case]]
+doc = '{"b": 1}'
+key = "08000000016200010405800000010200"
+
+[[case]]
+doc = '{"b": 1.0}'
+equal = true
+key = "08000000016200010405800000010200"
+
+[[case]]
+doc = '{"b": 2}'
+key = "08000000016200010405800000010300"
+
+# storage order a, b; a nested [] value
+[[case]]
+doc = '{"b": [], "a": null}'
+key = "0800000002610001026200010700000000"
+
+# a duplicate key keeps its last value
+[[case]]
+doc = '{"a": 1, "a": 2, "b": 3}'
+key = "080000000261000104058000000103006200010405800000010400"
+
+[[case]]
+doc = '{"b": 3, "a": 2}'
+equal = true
+key = "080000000261000104058000000103006200010405800000010400"
+
+# storage order c, bb (length first)
+[[case]]
+doc = '{"bb": 1, "c": 2}'
+key = "08000000026300010405800000010300626200010405800000010200"

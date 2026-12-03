@@ -748,6 +748,51 @@ def check_gin_jsonb_file(filename)
   checked
 end
 
+# --- jsonb-order-preserving (encoding.md §2.13) --------------------------------------------------
+# A rank byte then a self-delimiting body, recursively: 0x01 the root empty array; 0x02 null;
+# 0x03 string (text-terminated-escape); 0x04 number (decimal-order-preserving, by value); 0x05 false;
+# 0x06 true; 0x07 array (u32 BE count, then each element's node); 0x08 object (u32 BE count, then per
+# member in canonical key order — shorter key first, ties bytewise — the key's terminated escape and
+# its value's node).
+def jsonb_key_node(v)
+  case v
+  when nil then "\x02".b
+  when String then "\x03".b + enc_terminated(v.b)
+  when GinJsonbNumber then "\x04".b + enc_decimal(v.plain)
+  when false then "\x05".b
+  when true then "\x06".b
+  when Array then "\x07".b + [v.length].pack("N") + v.map { |e| jsonb_key_node(e) }.join.b
+  when Hash
+    members = v.keys.sort_by { |k| [k.bytesize, k.b] }
+    "\x08".b + [members.length].pack("N") + members.map { |k| enc_terminated(k.b) + jsonb_key_node(v[k]) }.join.b
+  else raise "bad jsonb node #{v.inspect}"
+  end
+end
+
+def jsonb_key(doc_text)
+  node = GinJsonbParser.new(doc_text).parse
+  node == [] ? "\x01".b : jsonb_key_node(node)
+end
+
+# Verify spec/encoding/jsonb.toml: each document's key is byte-exact against this reference, and the
+# cases ascend (a case marked `equal` has its predecessor's key — the two documents are `=`).
+def check_jsonb_file(filename)
+  data = TomlRB.load_file(File.join(__dir__, filename))
+  checked = 0
+  prev = nil
+  (data["case"] || []).each do |c|
+    got = jsonb_key(c["doc"])
+    fail!("jsonb #{c['doc'].inspect}: key=#{hex(got)} want=#{c['key']}") unless hex(got) == c["key"]
+    if prev
+      ok = c["equal"] ? prev[1] == got : prev[1] < got
+      fail!("jsonb order: #{prev[0].inspect} -> #{c['doc'].inspect}") unless ok
+    end
+    prev = [c["doc"], got]
+    checked += 1
+  end
+  checked
+end
+
 # --- ordered index slots (encoding.md §2.16) ----------------------------------------------------
 # One value's bare order-preserving key body, from a tagged inline table: an integer width
 # (`i16`/`i32`/`i64`, `timestamp` = the i64 rule, `date` = the i32 rule), `boolean`, `uuid`, `f32`/`f64`
@@ -1059,6 +1104,9 @@ def main
   # GIN jsonb_ops terms (gin.md §4.1): not a key encoding of a value, but the inverted index's term
   # bytes, built from the text/decimal key rules above — a flag byte + a cut, terminated body.
   checked += check_gin_jsonb_file("gin_jsonb_terms.toml")
+
+  # jsonb (§2.13): the rank byte + self-delimiting body recursion, exercised as the jsonb[] GIN term.
+  checked += check_jsonb_file("jsonb.toml")
 
   # Ordered index slots (§2.16): every keyable type's body in all four ASC/DESC x NULLS orders.
   checked += check_ordered_file("ordered.toml")

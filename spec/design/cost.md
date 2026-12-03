@@ -775,10 +775,11 @@ A GIN-bounded scan accrues, in place of the full-scan block:
 
 A **provably-empty** bound charges nothing — a NULL `Q` (or array-`=` against NULL), an `@>` whose
 `Q` holds a NULL element (never TRUE under strict equality), an `&&` whose `Q` has no non-NULL
-element, a NULL `<@` query, or a NULL `= ANY` scalar. Two **full-scan fallbacks** charge the full
-scan (rows the index cannot enumerate, having no entry): `@> '{}'` (every non-NULL array contains the
-empty array), and array `=` whose non-empty `Q` has no non-NULL element (`col = ARRAY[NULL,…]`);
-`col = '{}'` reads the empty item's posting list alone. An `IN` list or `OR` of GIN arms (gin.md
+element, a NULL `<@` query, or a NULL `= ANY` scalar. Three **full-scan fallbacks** charge the full
+scan: `@> '{}'` (every non-NULL array contains the empty array) and array `=` whose non-empty `Q` has
+no non-NULL element (`col = ARRAY[NULL,…]`), whose rows the index cannot enumerate, having no entry;
+and a composite query element whose field values are not of the column's field types (an anonymous
+record, gin.md §4.6), whose key the stored keys need not share; `col = '{}'` reads the empty item's posting list alone. An `IN` list or `OR` of GIN arms (gin.md
 §6.3) charges each arm's gather as above, in source order, then one candidate fetch per storage key
 of the union; a multi-arm bound whose arms use different GIN indexes or key columns
 (`query.gin_bitmap_or`) charges each arm against its own index. Deterministic and

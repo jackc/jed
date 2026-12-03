@@ -38,9 +38,11 @@ CREATE [UNIQUE] INDEX [name] ON table USING gin (col [, col …])
   whose order-preserving key encoding has landed ([encoding.md §2.1](encoding.md), [§2.4](encoding.md)
   for text, [§2.5](encoding.md) for decimal, [§2.6](encoding.md) for bytea, [§2.8](encoding.md) for
   floats, [§2.10](encoding.md) for interval), the keys an ordered-index / `PRIMARY KEY` column
-  accepts. Arrays of composite, `jsonb`, or other non-scalar elements are `0A000` this slice (§3,
-  §10). A `json` column has no GIN operator class (`42704`, as in
-  PostgreSQL).
+  accepts — and, since their element terms landed (§4.6), an **enum** element, a **composite** element
+  whose type is keyable (every field a key type — [composite.md §6](composite.md)), and a **`jsonb`**
+  element. An array of a composite with a `jsonb`, `json`, or array-of-composite field is `0A000` this
+  slice (§3, §10). A `json` column has no GIN operator class (`42704`), and a `json[]` column has no
+  element comparison (`42883`), as in PostgreSQL.
 - **Accelerates `@>`, `<@`, `&&`, `const = ANY(col)` membership, and array `=`.** A `WHERE`
   conjunct `col @> const` (contains, also spelled `const <@ col`), `col <@ const` (contained by,
   also spelled `const @> col` — a broad gather plus the rows holding an empty array, §2), `col &&
@@ -289,14 +291,20 @@ like a type name.
    - any other **non-array** column (including `json`) has no GIN operator class — **42704**
      (PG's "data type … has no default operator class for access method gin"; jed matches the
      code, house-style message);
+   - a **`json[]`** column is **42883** — `json` has no equality, so array containment cannot
+     compare its elements (PG's "could not identify a comparison function for type json"; jed
+     matches the code, house-style message);
    - an array whose element type is **not admitted** is **0A000** this slice. The admitted
      element types are the integers (`i16`/`i32`/`i64`), `boolean`, `uuid`, `date`, `timestamp`,
      `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` — the scalar keys a
      `PRIMARY KEY` / ordered-index key column accepts ([indexes.md §1](indexes.md)), because a GIN
-     term is that key encoding (§4, §4.2, §4.3). Arrays of composite, `jsonb`, and other non-scalar
-     elements stay **0A000** (§10; PG *would* build them, a documented divergence recorded in the
-     oracle override ledger). A `text[]` column with any collation is admitted; its terms do not
-     depend on the collation (§4.2).
+     term is that key encoding (§4, §4.2, §4.3) — plus an **enum**, a **keyable composite** (every
+     field, recursively, a key type — the gate a composite `PRIMARY KEY` passes,
+     [composite.md §6](composite.md)), and **`jsonb`**, each termed by its key (§4.6). A composite
+     with a `jsonb`, `json`, or array-of-composite field stays **0A000** (§10; PG builds the first and
+     third and raises `42883` for the second — documented divergences recorded in the oracle override
+     ledger). A `text[]` column with any collation is admitted; its terms do not depend on the
+     collation (§4.2).
 4. **`UNIQUE` with `USING gin`** is **0A000** (uniqueness is undefined for an inverted
    index — §1; PG raises `0A000` too: "access method gin does not support unique indexes").
 5. **More than 32 key columns** is **54011** ("cannot use more than 32 columns in an index",
@@ -352,7 +360,8 @@ posting_prefix = 0x00 ‖ element_key      (array_ops: an element term — forma
   `interval[]` term the 16-byte `interval-span-i128` span (§2 *Interval terms*) — each
   already byte-pinned by that type's key-encoding vectors and PK goldens; a `text[]` term is the
   `C` text key of the element's first 128 bytes (§4.2); a `bytea[]` term the bytea key of its first
-  128 bytes and a `decimal[]` term the first 128 bytes of its value-based key (§4.3).
+  128 bytes and a `decimal[]` term the first 128 bytes of its value-based key (§4.3); an enum,
+  composite, or `jsonb` element's term is the first 128 bytes of its key (§4.6).
 - The **row storage key** (the encoded PK, or the synthetic-rowid key) is the **suffix**,
   exactly as in an ordered index: it makes every entry unique, names the row, and — since
   every posting prefix self-delimits — is recovered by skipping the prefix. So all rows
@@ -567,6 +576,42 @@ correct for `@>`/`<@`/`&&`/`= ANY` (a NULL array matches nothing, and a NULL ele
 contains, and overlaps nothing). An empty array `{}` yields exactly **one** entry, the empty item
 (§4, `format_version` 64), which only the `<@` and `= '{}'` gathers read. For `jsonb_ops` a
 document's terms are deduplicated by bytes, and a NULL, `{}`, or `[]` document has no entry.
+
+### 4.6 Enum, composite, and `jsonb` element terms
+
+Each is the first 128 bytes of the element's own key, with no re-escaping:
+
+```
+enum term      = enum-sortkey-terminated(element)[0 .. min(k, 128)]   (encoding.md §2.17)
+composite term = composite-field-slots(element)[0 .. min(k, 128)]     (encoding.md §2.15)
+jsonb term     = jsonb-order-preserving(element)[0 .. min(k, 128)]    (encoding.md §2.13)
+```
+
+- **Equal elements, equal terms.** Array containment, overlap, membership, and equality compare
+  elements with the element type's btree equality — PostgreSQL's `array_contain_compare` through the
+  type cache — and each key is canonical under it. A **composite** compares field by field with two
+  NULL fields equal (PostgreSQL's `record_eq`, so `ARRAY[ROW(2,NULL)::t] <@ ARRAY[ROW(2,NULL)::t]` is
+  TRUE), and its key gives a NULL field the one byte `0x01` and keys every present field by value
+  (`1.5`/`1.50`, `-0`/`0`, `'a'`/`'a  '` for a `bpchar` field, span-equal intervals). A **`jsonb`**
+  key keys numbers by value and strings by bytes, over the canonical member order. An **enum** keys
+  its label's sort key, one per label. So the gather finds every row an exact comparison would.
+- **The 128-byte cut.** A longer key keeps its first 128 bytes; elements sharing them share the
+  term, and the residual operator rechecks, as for `text` (§4.2). A key of at most 128 bytes is
+  whole.
+- **Self-delimiting after the cut.** Each key is self-delimiting, so no whole key is a proper prefix
+  of another. A whole key (at most 128 bytes) cannot be a proper prefix of a cut one, since it would
+  then be a prefix of the longer key that was cut. A cut key (exactly 128 bytes) cannot be a proper
+  prefix of any term, which is at most 128 bytes. So no term is a proper prefix of another, and the
+  posting-list and storage-key rules of §4 hold.
+- **Query values.** An array operand `Q` has the column's array type (resolution coerces it —
+  [array-functions.md §10](array-functions.md)), so its elements key by the column's field types. A
+  `c = ANY(col)` scalar may instead be an anonymous record (`ROW(2, 'x'::text) = ANY(col)`), which jed
+  compares with each composite element field by field. Its key is the stored key of an equal element
+  only when every field value is of the composite field's type: the same kind, and an integer within
+  the field's width. When one is not, the bound gathers by the **full scan** and the residual
+  decides — the record is never converted. An enum or `jsonb` operand always has the column's
+  element type. (PostgreSQL rejects a record whose field types differ, `42804`; jed compares it.)
+- PostgreSQL's `array_ops` stores whole elements and has no cut.
 
 ## 5. Maintenance (every write path, phase 2)
 
@@ -934,14 +979,17 @@ rows, `gin_entry` reads, and index pages, and the predicate's logical selectivit
   per-core tests), as for the ordered index ([indexes.md §7](indexes.md)).
 - **Element-type subset** — PG's `array_ops` GIN indexes an array of any element type with a
   btree operator class; jed covers every scalar key type: the integers, `boolean`, `uuid`, `date`,
-  `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` (§3).
-  Arrays of composite, `jsonb`, and other non-scalar elements are `0A000` (PG builds, jed `0A000`),
-  oracle-override-ledgered, and so is `bpchar[]` ([bpchar.md](bpchar.md), a TODO follow-on).
-- **`text[]`, `bytea[]`, and `decimal[]` terms are cut at 128 bytes** (§4.2, §4.3) — PG keeps the
-  whole element. Lossy and rechecked; unobservable in results.
-- **Multi-column GIN** matches PostgreSQL's surface (§4.4), with two plan narrowings: conjuncts on
-  two columns of one index are not combined into one scan (PG combines them in one index scan), and
-  an `OR` across two columns is not a bound. Same rows either way.
+  `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, and `decimal` (§3), plus
+  enum, keyable-composite, and `jsonb` elements (§4.6). An array of a composite with a `jsonb` or
+  array-of-composite field is `0A000` (PG builds), and one with a `json` field is `0A000` where PG
+  raises `42883`; both oracle-override-ledgered, and so is `bpchar[]` ([bpchar.md](bpchar.md), a TODO
+  follow-on).
+- **`text[]`, `bytea[]`, `decimal[]`, enum, composite, and `jsonb` element terms are cut at 128
+  bytes** (§4.2, §4.3, §4.6) — PG keeps the whole element. Lossy and rechecked; unobservable in
+  results.
+- **Multi-column GIN** matches PostgreSQL's surface (§4.4): conjuncts on several columns of one index
+  are one combined gather, and an `OR` across its columns is a bound (§6.3), as PG's one index scan
+  and `BitmapOr` are. A combined bound takes one conjunct per column. Same rows either way.
 - **Posting storage** — PostgreSQL keeps a short posting list inline in its entry tuple and a long
   one in a separate posting tree, varbyte-coding item pointers; jed keeps every posting list as 64-byte
   front-coded runs in the one entry tree (§4.5). Storage only; unobservable in results.
@@ -1012,9 +1060,10 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   way, plus the cross-width query-value conversion (§2 *Float terms*), and `interval[]` over its
   span key (§2 *Interval terms*), `text[]` over its cut `C` key (§4.2), and `bytea[]` and
   `decimal[]` over their cut keys (§4.3), with integer↔decimal query-value conversion (§2 *Numeric
-  terms*). Every scalar key type is now admitted. Arrays of composite or `jsonb` elements remain
-  `0A000`: each needs a term rule for a non-scalar value (a composite key exists,
-  [encoding.md §2.15](encoding.md); `jsonb` has none).
+  terms*). Every scalar key type is now admitted, and enum, keyable-composite, and `jsonb` elements
+  over their cut keys (§4.6). A composite with a `jsonb`, `json`, or array-of-composite field remains
+  `0A000`: its key would need a `jsonb` field key and an array-of-composite key, neither of which an
+  ordered key has yet ([encoding.md §2.13–§2.15](encoding.md)).
 - **More operators** — (`<@`, `const = ANY(col)` membership, array `=`, and `IN` lists / `OR`s of
   GIN arms have landed — §1/§2/§6/§6.3, including an `OR` whose arms use different GIN indexes or
   columns.) An `OR` mixing GIN arms with ordered-index or GiST arms is not combined.

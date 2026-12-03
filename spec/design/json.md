@@ -49,7 +49,8 @@ SELECT jsonb_build_object('id', id, 'doc', body) FROM docs
   operator class): those uses raise `42883`; only whole-value `IS [NOT] NULL` works.
 - **Keys.** A `jsonb` column is **not** a valid `PRIMARY KEY` / index / `UNIQUE` target
   in the first slices (`0A000`, the array/text/decimal staged-key narrowing, §5); the
-  order-preserving encoding is authored but unexercised ([encoding.md §2.13](encoding.md)).
+  order-preserving encoding is pinned and exercised only as the `jsonb[]` GIN element term
+  ([encoding.md §2.13](encoding.md), [gin.md §4.6](gin.md)).
   `json` is never keyable (it is not even comparable).
 - **The dictionary door.** The `jsonb` value format reserves a per-token mechanism to encode
   a string or object key as a reference into a future column/table **string dictionary**
@@ -342,8 +343,9 @@ with jsonpath's own escape set ([jsonpath.md](jsonpath.md) §2.1).
   orderable without an order-preserving key encoding). A `jsonb` `PRIMARY KEY` / index /
   `UNIQUE` raises `0A000` in the first slices. The order-preserving encoding is **authored**
   in [encoding.md §2.13](encoding.md) (a type-rank discriminator byte, then per-kind
-  self-delimiting bodies, recursively — mirroring the §2.11 range-key recursion) and marked
-  unexercised; a follow-on slice (§12) exercises it. This is the established staged-key
+  self-delimiting bodies, recursively — mirroring the §2.11 range-key recursion), pinned by
+  `spec/encoding/jsonb.toml` and exercised as the `jsonb[]` GIN element term
+  ([gin.md §4.6](gin.md)); a follow-on slice (§12) makes it an ordered key. This is the established staged-key
   narrowing (text/decimal/bytea/array all carried it), recorded as a deliberate, time-boxed
   divergence, not a permanent one.
 
