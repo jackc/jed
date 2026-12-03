@@ -44,8 +44,14 @@ A **recursive** CTE's body must be a top-level `UNION` or `UNION ALL`:
 - The **non-recursive term** (the `UNION`'s left side) does **not** reference the CTE. It seeds the
   computation. It may itself be any non-self-referencing query — including a further `UNION` (a
   left-deep `a UNION ALL b UNION ALL <recursive>` makes `a UNION ALL b` the combined anchor).
-- The **recursive term** (the `UNION`'s right side) references the CTE **exactly once**, as a direct
-  `FROM`/`JOIN` relation. It is re-evaluated against the rows the previous iteration produced.
+- The **recursive term** (the `UNION`'s right side) references the CTE **exactly once**. It is
+  re-evaluated against the rows the previous iteration produced. The reference may be a direct
+  `FROM`/`JOIN` relation, or sit inside a `FROM` derived table (`LATERAL` or not, at any depth) or
+  a nested `WITH`; and the recursive term may itself be a **set operation** whose operands are
+  queries — `anchor UNION (SELECT … FROM c … UNION SELECT 10)`. Each iteration evaluates the whole
+  recursive term, so an operand that does not read the CTE contributes its rows on every iteration
+  (the outer `UNION`'s de-duplication drops the repeats; under `UNION ALL` they make the working
+  table non-empty forever, as in PostgreSQL). Where the reference may sit is §6.
 - **`UNION ALL`** keeps every row; **`UNION`** (≡ `UNION DISTINCT`) discards rows that duplicate any
   row already emitted (which is also what makes a cyclic graph walk terminate).
 
@@ -94,11 +100,21 @@ CTE's synthetic relation, whose columns are the anchor's). Every other rule is u
 CTEs are visible, the catalog is shadowed, a body is not correlated to its reference site (a nested
 `WITH RECURSIVE` body may still correlate to an enclosing query level — [cte.md](cte.md) §7).
 
-**Mutual recursion is not supported.** A reference to a *later* CTE in the same list stays out of
-scope and resolves to `42P01` (the forward-only rule). PostgreSQL detects the mutual-recursion case
-specifically and raises `0A000` *mutual recursion between WITH items is not implemented*; jed
-surfaces the same unsupported case as `42P01` instead — a **documented divergence** on the error
-code for a case neither engine executes.
+**The list is planned in dependency order** (PostgreSQL's). In a `RECURSIVE` list every CTE name is
+visible to every body, so a CTE may read one declared *after* it: `WITH RECURSIVE a AS (SELECT n
+FROM b), b AS (…) SELECT * FROM a` reads `b`, which shadows a same-named table in every body. Each
+CTE depends on the other CTEs of the list its body names (a self-reference is recursion, not a
+dependency; a name an inner `WITH` rebinds is not the list's). The list is sorted by PostgreSQL's
+`TopologicalSort`: for each position in turn, the first remaining CTE whose dependencies are all
+placed is swapped into it. That order is the planning order and the materialization order — so it
+is also the order the CTEs' costs accrue in — and a list with no forward reference keeps its
+written order. Duplicate names (`42712`) are checked first, in written order.
+
+**Mutual recursion is not supported.** When no remaining CTE is free of unplaced dependencies, the
+list has a cycle between CTEs (`a` reads `b` and `b` reads `a`, recursive or not): **`0A000`**
+*mutual recursion between WITH items is not implemented*, PostgreSQL's code and message, raised
+before any body's well-formedness check (§6). Without `RECURSIVE` a forward reference stays out of
+scope (`42P01`, [cte.md](cte.md) §2).
 
 ## 4. The fixpoint algorithm
 
@@ -152,7 +168,27 @@ directive pins these cross-core ([cost.md](cost.md) §3).
 
 The structural well-formedness of a recursive CTE is validated on the parsed AST before planning,
 the way PostgreSQL's `checkWellFormedRecursion` does. A CTE that does not reference itself skips all
-of this (it is non-recursive). For one that does:
+of this (it is non-recursive). For one that does, after the top-level checks (the `UNION` form,
+then `ORDER BY` / `LIMIT`), each term is **walked once with a context**, PostgreSQL's walker:
+
+- The non-recursive term is walked in the *non-recursive* context, the recursive term in the *ok*
+  one; only *ok* admits the reference, and a second reference in it is *more than once*.
+- A set operation in the *ok* context: `UNION [ALL]` and `INTERSECT` walk both operands *ok*;
+  `INTERSECT ALL` walks both in the *within INTERSECT* context; `EXCEPT` walks its left operand *ok*
+  and its right *within EXCEPT*; `EXCEPT ALL` both *within EXCEPT*. In any other context the
+  operands inherit it.
+- A SELECT is walked in PostgreSQL's order: the select list, the `FROM` items left to right (each
+  join's right operand, then its `ON`), `WHERE`, `GROUP BY`, `HAVING`. A `FROM` item on the
+  nullable side of an outer join (a `LEFT` join's right, everything left of a `RIGHT` join, both
+  sides of a `FULL` one) is walked *within an outer join* when the SELECT's context is *ok*. A
+  derived table, and a nested `WITH`'s bodies and main query, are walked in their item's context.
+- An expression reaches the CTE only through a sublink, and a reference there is *within a
+  subquery* whatever the context — in the non-recursive term too.
+
+The first offending reference in that order is the one reported. Then, as PostgreSQL's parse
+analysis does, an **aggregate** in the query level that reads the reference *directly* is `42P19`;
+an aggregate at a level that reads it only through a derived table is allowed (`SELECT max(n) + 1
+FROM (SELECT n FROM c) s`).
 
 | Condition | Code | Notes |
 |---|---|---|
@@ -161,11 +197,11 @@ of this (it is non-recursive). For one that does:
 | Self-reference appears more than once | `42P19` | *recursive reference to query "c" must not appear more than once* |
 | Self-reference inside an expression subquery (sublink) | `42P19` | *…must not appear within a subquery* |
 | Self-reference on the nullable side of an outer join | `42P19` | *…must not appear within an outer join* |
-| Aggregate in the recursive term | `42P19` | *aggregate functions are not allowed in a recursive query's recursive term* |
+| Self-reference under `INTERSECT ALL` | `42P19` | *…must not appear within INTERSECT* |
+| Self-reference under `EXCEPT ALL`, or in `EXCEPT`'s right operand | `42P19` | *…must not appear within EXCEPT* |
+| Aggregate in the query level that reads the self-reference | `42P19` | *aggregate functions are not allowed in a recursive query's recursive term* |
 | `ORDER BY` / `LIMIT` / `OFFSET` on a recursive body | `0A000` | Not implemented (PostgreSQL also `0A000`). |
-| Recursive term is itself a set operation | `0A000` | jed narrowing — PostgreSQL sometimes allows; deferred. |
-| Self-reference inside a `FROM` derived table | `0A000` | jed narrowing — PostgreSQL allows a `FROM (… c …)`; deferred. |
-| Mutual recursion (reference to a later CTE) | `42P01` | Surfaces via forward-only visibility (§3); PostgreSQL uses `0A000`. |
+| Mutual recursion (a cycle between CTEs of the list) | `0A000` | *mutual recursion between WITH items is not implemented* (§3); PostgreSQL's. |
 | Recursive-term column wider than the anchor's | `42804` | §2; matches PostgreSQL. |
 
 `42P19` (`invalid_recursion`) is registered in [../errors/registry.toml](../errors/registry.toml).
@@ -192,12 +228,12 @@ the structural `42P19` checks, cost-ceiling termination, and ordinary (non-self-
 a `RECURSIVE` list. No on-disk format change (a CTE is a query-plan construct — no `format_version`
 bump). **Since landed:** the `SEARCH` / `CYCLE` clauses (§9).
 
-**Deferred (each its own slice):**
+**Since landed (no format change):** a set-operation recursive term, a self-reference inside a
+`FROM` derived table or nested `WITH`, PostgreSQL's context-carrying well-formedness walk (§6), and
+the `RECURSIVE` list's dependency order with PostgreSQL's `0A000` for mutual recursion (§3).
 
-- **Recursive reference inside a `FROM` derived table** or **a set-operation recursive term**
-  (`0A000` today; PostgreSQL allows both).
-- **Mutual recursion** between WITH items (`0A000` in PostgreSQL; `42P01` in jed today).
-- **`ORDER BY` / `LIMIT` in a recursive query** (`0A000` in both engines today).
+**Not planned:** `ORDER BY` / `LIMIT` in a recursive query and mutual recursion are `0A000` in
+PostgreSQL too, so there is no behavior to follow.
 
 ## 9. `SEARCH` and `CYCLE`
 

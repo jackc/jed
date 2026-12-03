@@ -128,9 +128,6 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 ## Relational depth + constraints
 
-- [x] **Common table expressions.** → [cte.md](spec/design/cte.md), [recursive-cte.md](spec/design/recursive-cte.md), [writable-cte.md](spec/design/writable-cte.md)
-  - [ ] _follow-on:_ a set-operation or `FROM`-subquery recursive term, and mutual recursion
-    ([recursive-cte.md §8](spec/design/recursive-cte.md)).
 - [x] **Secondary indexes.** → [indexes.md](spec/design/indexes.md)
   - [ ] _follow-on (each its own slice + NoREC relation):_ a backward walk serving `DESC` from an
     `ASC` index; a container element after the equality prefix; a full partial-index scan inside a

@@ -158,7 +158,9 @@ purely a query-plan construct — no `format_version` bump).
 - ~~**`WITH RECURSIVE`**~~ — ✅ **landed** ([recursive-cte.md](recursive-cte.md)): the
   iterate-to-fixpoint (working-table) executor, anchor-fixed column types (`42804`), the structural
   `42P19` checks, and cost-ceiling termination (the `54P01` ceiling does real work there). It lifts
-  exactly the forward-only visibility rule (§2) — a recursive CTE sees its own name.
+  the forward-only visibility rule (§2): a recursive CTE sees its own name, and a `RECURSIVE` list
+  is planned in dependency order, so any body may read a CTE declared after it
+  ([recursive-cte.md](recursive-cte.md) §3).
 - ~~**Data-modifying CTEs**~~ — ✅ **landed** ([writable-cte.md](writable-cte.md)):
   `WITH x AS (INSERT/UPDATE/DELETE … [RETURNING …]) …`. The body/scope machinery here is reused
   unchanged; the new layer is the **shared pre-statement read pin** (every sub-statement reads the

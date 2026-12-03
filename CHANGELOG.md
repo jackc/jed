@@ -56,6 +56,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`WITH RECURSIVE` accepts PostgreSQL's wider recursive terms:** a set operation
+  (`anchor UNION (SELECT … FROM c UNION SELECT …)`, `INTERSECT`, and `EXCEPT` with the reference on
+  its left), and a self-reference inside a `FROM` derived table or a nested `WITH`, with
+  PostgreSQL's `42P19` rules for where the reference may sit. A `RECURSIVE` list is ordered by its
+  dependencies, so a CTE may read one declared after it; a cycle between CTEs is now PostgreSQL's
+  `0A000` (*mutual recursion between WITH items is not implemented*) instead of `42P01`
+  ([recursive-cte.md](spec/design/recursive-cte.md)).
 - **`DROP TYPE` and `DROP DOMAIN` refuse (`2BP01`) while a stored expression names the type** in a
   cast or typed literal: a column `DEFAULT`, a `CHECK`, a stored generation expression, an
   expression index key or partial-index predicate, or another domain's default or check, as in

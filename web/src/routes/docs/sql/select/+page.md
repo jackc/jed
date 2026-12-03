@@ -414,8 +414,14 @@ against the rows the previous step produced until it yields none:
 `UNION ALL` keeps every row; `UNION` drops rows that duplicate one already produced (which is what
 makes a cyclic graph walk terminate). The column types are fixed by the non-recursive term. A
 recursion with no stopping condition runs until it hits the statement's
-[cost ceiling](../../api/resource-limits/) — set one when running untrusted queries. Mutual
-recursion is not yet supported.
+[cost ceiling](../../api/resource-limits/) — set one when running untrusted queries.
+
+As in PostgreSQL, the recursive term may itself be a set operation (`SELECT … FROM tree … UNION
+SELECT …`), and the self-reference may sit inside a `FROM` subquery; it may appear only once, and
+not inside an expression subquery, on the nullable side of an outer join, or under `INTERSECT ALL`
+or `EXCEPT`'s right side (`42P19`). In a `RECURSIVE` list a CTE may read one declared after it;
+two CTEs that read each other are mutual recursion, which PostgreSQL does not support either
+(`0A000`).
 
 A recursive CTE may end with `SEARCH` and `CYCLE` clauses, as in PostgreSQL. `SEARCH DEPTH FIRST BY
 cols SET ord` adds a column whose order is depth-first (`BREADTH FIRST` for breadth-first), and
