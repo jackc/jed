@@ -4874,8 +4874,11 @@ pub(crate) fn gin_match(
     opclass: GinOpclass,
 ) -> Option<(GinStrategy, &RExpr)> {
     match opclass {
-        GinOpclass::Array(_) => gin_match_operand(filter, col_global, rexpr_is_constant),
-        GinOpclass::Jsonb => gin_jsonb_match_operand(filter, col_global, rexpr_is_constant),
+        // A correlated subquery's outer columns are fixed for one execution (gin.md §6).
+        GinOpclass::Array(_) => gin_match_operand(filter, col_global, rexpr_is_correlated_constant),
+        GinOpclass::Jsonb => {
+            gin_jsonb_match_operand(filter, col_global, rexpr_is_correlated_constant)
+        }
     }
 }
 
@@ -4885,7 +4888,14 @@ pub(crate) fn gin_sibling_match<'a>(
     opclass: GinOpclass,
     sibling_columns: &[(usize, usize)],
 ) -> Option<(GinStrategy, &'a RExpr)> {
-    let sibling = |q: &RExpr| matches!(q, RExpr::Column(i) if sibling_columns.iter().any(|(start, end)| *i >= *start && *i < *end));
+    // An expression over earlier-sibling columns (and outer columns, params, literals) reading at
+    // least one sibling column (gin.md §6.1).
+    let is_sibling = |i: usize| {
+        sibling_columns
+            .iter()
+            .any(|(start, end)| i >= *start && i < *end)
+    };
+    let sibling = |q: &RExpr| rexpr_is_sibling_expression(q, &is_sibling);
     match opclass {
         GinOpclass::Array(_) => gin_match_operand(filter, col_global, sibling),
         GinOpclass::Jsonb => gin_jsonb_match_operand(filter, col_global, sibling),
@@ -5022,11 +5032,35 @@ pub(crate) fn is_column(e: &RExpr, col_global: usize) -> bool {
 /// subquery; true for literals, params, and pure operations over them. Used to admit a GIN query
 /// operand `Q` (spec/design/gin.md §6: a constant query only this slice).
 pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
+    rexpr_available(e, &|_| false, false)
+}
+
+/// Is `e` a **correlated constant** — constant except for outer columns of an enclosing query
+/// (spec/design/gin.md §6, `query.gin_correlated`)? An outer column is fixed for one execution of a
+/// correlated subquery, so a GIN bound evaluates such an operand once per execution, at scan open.
+pub(crate) fn rexpr_is_correlated_constant(e: &RExpr) -> bool {
+    rexpr_available(e, &|_| false, true)
+}
+
+/// Is `e` an earlier-sibling **expression** of an index-nested-loop inner (gin.md §6.1,
+/// `query.gin_sibling_expression`): every column it reads is an earlier sibling's (`col_ok`), it may
+/// read outer columns, and it reads at least one sibling column (else it is a constant operand)?
+pub(crate) fn rexpr_is_sibling_expression(e: &RExpr, col_ok: &dyn Fn(usize) -> bool) -> bool {
+    rexpr_available(e, col_ok, true) && !rexpr_is_correlated_constant(e)
+}
+
+/// Is `e` evaluable once before the scan — reading only the columns `col_ok` admits, outer columns
+/// when `outer`, literals, params, and pure (non-volatile, non-host) operations over them?
+pub(crate) fn rexpr_available(e: &RExpr, col_ok: &dyn Fn(usize) -> bool, outer: bool) -> bool {
     match e {
-        RExpr::Column(_) | RExpr::OuterColumn { .. } | RExpr::Subquery { .. } => false,
+        RExpr::Column(i) => col_ok(*i),
+        RExpr::OuterColumn { .. } => outer,
+        RExpr::Subquery { .. } => false,
         // An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
         // quantified one is constant when its left operand is.
-        RExpr::InitPlan { lhs, .. } => lhs.as_deref().is_none_or(rexpr_is_constant),
+        RExpr::InitPlan { lhs, .. } => lhs
+            .as_deref()
+            .is_none_or(|x| rexpr_available(x, col_ok, outer)),
         // A DateClock is row-independent but EXECUTION-scoped (the statement clock + session
         // zone) — conservatively not a "constant", so no plan-time consumer ever evaluates it
         // without a live statement environment (date.md §6).
@@ -5060,56 +5094,64 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         | RExpr::ConstArray(_)
         | RExpr::ConstRange(_)
         | RExpr::Param(_) => true,
-        RExpr::Row(xs) | RExpr::Array { elems: xs, .. } => xs.iter().all(rexpr_is_constant),
-        RExpr::Field { base, .. } => rexpr_is_constant(base),
+        RExpr::Row(xs) | RExpr::Array { elems: xs, .. } => {
+            xs.iter().all(|x| rexpr_available(x, col_ok, outer))
+        }
+        RExpr::Field { base, .. } => rexpr_available(base, col_ok, outer),
         RExpr::Subscript {
             base, subscripts, ..
         } => {
-            rexpr_is_constant(base)
+            rexpr_available(base, col_ok, outer)
                 && subscripts
                     .iter()
                     .flat_map(subscript_bounds)
-                    .all(rexpr_is_constant)
+                    .all(|x| rexpr_available(x, col_ok, outer))
         }
         // A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
         RExpr::DomainCoerce { .. } | RExpr::AssignCoerce { .. } => false,
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
-        | RExpr::CompositeCast { inner, .. } => rexpr_is_constant(inner),
-        RExpr::Neg { operand, .. } => rexpr_is_constant(operand),
-        RExpr::Not(x) => rexpr_is_constant(x),
-        RExpr::Casing { arg, .. } => rexpr_is_constant(arg),
+        | RExpr::CompositeCast { inner, .. } => rexpr_available(inner, col_ok, outer),
+        RExpr::Neg { operand, .. } => rexpr_available(operand, col_ok, outer),
+        RExpr::Not(x) => rexpr_available(x, col_ok, outer),
+        RExpr::Casing { arg, .. } => rexpr_available(arg, col_ok, outer),
         RExpr::AtTimeZone { zone, value, .. } => {
-            rexpr_is_constant(zone) && rexpr_is_constant(value)
+            rexpr_available(zone, col_ok, outer) && rexpr_available(value, col_ok, outer)
         }
         RExpr::DateTrunc { unit, value, zone } => {
-            rexpr_is_constant(unit)
-                && rexpr_is_constant(value)
-                && zone.as_ref().is_none_or(|z| rexpr_is_constant(z))
+            rexpr_available(unit, col_ok, outer)
+                && rexpr_available(value, col_ok, outer)
+                && zone
+                    .as_ref()
+                    .is_none_or(|z| rexpr_available(z, col_ok, outer))
         }
-        RExpr::Extract { value, .. } => rexpr_is_constant(value),
-        RExpr::DateConvert { inner, .. } => rexpr_is_constant(inner),
+        RExpr::Extract { value, .. } => rexpr_available(value, col_ok, outer),
+        RExpr::DateConvert { inner, .. } => rexpr_available(inner, col_ok, outer),
         RExpr::Arith { lhs, rhs, .. }
         | RExpr::Compare { lhs, rhs, .. }
         | RExpr::Distinct { lhs, rhs, .. }
         | RExpr::Like { lhs, rhs, .. }
         | RExpr::Regex { lhs, rhs, .. }
         | RExpr::And(lhs, rhs)
-        | RExpr::Or(lhs, rhs) => rexpr_is_constant(lhs) && rexpr_is_constant(rhs),
-        RExpr::InList(operands) => operands.iter().all(rexpr_is_constant),
+        | RExpr::Or(lhs, rhs) => {
+            rexpr_available(lhs, col_ok, outer) && rexpr_available(rhs, col_ok, outer)
+        }
+        RExpr::InList(operands) => operands.iter().all(|x| rexpr_available(x, col_ok, outer)),
         RExpr::JsonGet { base, arg, .. }
         | RExpr::JsonHasKey { base, arg, .. }
-        | RExpr::JsonDelete { base, arg, .. } => rexpr_is_constant(base) && rexpr_is_constant(arg),
+        | RExpr::JsonDelete { base, arg, .. } => {
+            rexpr_available(base, col_ok, outer) && rexpr_available(arg, col_ok, outer)
+        }
         RExpr::JsonContains { a, b } | RExpr::JsonConcat { a, b } => {
-            rexpr_is_constant(a) && rexpr_is_constant(b)
+            rexpr_available(a, col_ok, outer) && rexpr_available(b, col_ok, outer)
         }
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
-        | RExpr::JsonCtor { operand, .. } => rexpr_is_constant(operand),
+        | RExpr::JsonCtor { operand, .. } => rexpr_available(operand, col_ok, outer),
         RExpr::Case { arms, els, .. } => {
-            arms.iter()
-                .all(|(c, r)| rexpr_is_constant(c) && rexpr_is_constant(r))
-                && rexpr_is_constant(els)
+            arms.iter().all(|(c, r)| {
+                rexpr_available(c, col_ok, outer) && rexpr_available(r, col_ok, outer)
+            }) && rexpr_available(els, col_ok, outer)
         }
         RExpr::Coalesce { args, .. }
         | RExpr::GreatestLeast { args, .. }
@@ -5127,7 +5169,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         | RExpr::JsonSetInsert { args, .. }
         | RExpr::JsonObjectFromArrays { args, .. }
         | RExpr::JsonImage { args, .. }
-        | RExpr::JsonPathFn { args, .. } => args.iter().all(rexpr_is_constant),
+        | RExpr::JsonPathFn { args, .. } => args.iter().all(|x| rexpr_available(x, col_ok, outer)),
         RExpr::JsonSqlFn {
             ctx,
             path,
@@ -5136,21 +5178,21 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
             on_error_default,
             ..
         } => {
-            rexpr_is_constant(ctx)
-                && rexpr_is_constant(path)
+            rexpr_available(ctx, col_ok, outer)
+                && rexpr_available(path, col_ok, outer)
                 && passing
                     .iter()
                     .chain(on_empty_default.as_deref())
                     .chain(on_error_default.as_deref())
-                    .all(rexpr_is_constant)
+                    .all(|x| rexpr_available(x, col_ok, outer))
         }
-        RExpr::InValues { lhs, .. } => rexpr_is_constant(lhs),
+        RExpr::InValues { lhs, .. } => rexpr_available(lhs, col_ok, outer),
         RExpr::Quantified { lhs, array, .. }
         | RExpr::WidthBucketArray {
             operand: lhs,
             thresholds: array,
             ..
-        } => rexpr_is_constant(lhs) && rexpr_is_constant(array),
+        } => rexpr_available(lhs, col_ok, outer) && rexpr_available(array, col_ok, outer),
     }
 }
 

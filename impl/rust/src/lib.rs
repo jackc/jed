@@ -637,6 +637,8 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "query.gin_disjunction",
     "query.gin_bitmap_or",
     "query.gin_multi_column_and",
+    "query.gin_correlated",
+    "query.gin_sibling_expression",
     "query.gin_jsonb_jsonpath",
     "query.is_null",
     "query.order_by",
