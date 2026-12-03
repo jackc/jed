@@ -91,7 +91,7 @@ const (
 )
 
 // proverConst is a comparison constant the prover can order: one scalar family, compared within its
-// own family.
+// own family (and integer against decimal, by value).
 type proverConst struct {
 	kind proverConstKind
 	i    int64  // pcInt / pcDate / pcTimestamp / pcTimestamptz / pcBool (0/1)
@@ -114,11 +114,7 @@ func proverConstFromRExpr(e *rExpr) (proverConst, bool) {
 	case reConstTimestamptz:
 		return proverConst{kind: pcTimestamptz, i: e.cInt}, true
 	case reConstBool:
-		b := int64(0)
-		if e.cBool {
-			b = 1
-		}
-		return proverConst{kind: pcBool, i: b}, true
+		return proverBool(e.cBool), true
 	case reConstUuid:
 		return proverConst{kind: pcUuid, s: string(e.cBytea)}, true
 	}
@@ -140,19 +136,29 @@ func proverConstFromValue(v Value) (proverConst, bool) {
 	case ValTimestamptz:
 		return proverConst{kind: pcTimestamptz, i: v.num}, true
 	case ValBool:
-		b := int64(0)
-		if v.num != 0 {
-			b = 1
-		}
-		return proverConst{kind: pcBool, i: b}, true
+		return proverBool(v.num != 0), true
 	case ValUUID:
 		return proverConst{kind: pcUuid, s: v.str()}, true
 	}
 	return proverConst{}, false
 }
 
-// cmp is the order of two constants of the SAME family; ok=false across families (never compared).
+func proverBool(b bool) proverConst {
+	if b {
+		return proverConst{kind: pcBool, i: 1}
+	}
+	return proverConst{kind: pcBool, i: 0}
+}
+
+// cmp is the order of two constants of the same family, or of an integer and a decimal (by value);
+// ok=false across any other pair of families (never compared).
 func (a proverConst) cmp(b proverConst) (int, bool) {
+	switch {
+	case a.kind == pcInt && b.kind == pcDecimal:
+		return decimalFromInt64(a.i).Cmp(b.dec), true
+	case a.kind == pcDecimal && b.kind == pcInt:
+		return a.dec.Cmp(decimalFromInt64(b.i)), true
+	}
 	if a.kind != b.kind {
 		return 0, false
 	}
@@ -172,30 +178,115 @@ func (a proverConst) cmp(b proverConst) (int, bool) {
 	}
 }
 
-// implicationPremise is a premise atom `operand op value` known TRUE for every row the filter
-// admits. cOrder is whether the source comparison carried no collation (a C/byte or non-text
-// comparison) — only then may an ordering operator take part in a comparison implication.
-type implicationPremise struct {
+// constSrcKind is where a premise atom's constant comes from.
+type constSrcKind uint8
+
+const (
+	// srcLit is a literal (constSrc.lit).
+	srcLit constSrcKind = iota
+	// srcParam is a bound parameter $N (constSrc.param), read only when the comparison needs its
+	// value (estimator.md §6.1).
+	srcParam
+	// srcBool is the true / false of a bare boolean atom (constSrc.b).
+	srcBool
+)
+
+// constSrc is where a premise atom's constant comes from: a literal, a bound parameter, or the
+// boolean of a bare boolean atom.
+type constSrc struct {
+	kind  constSrcKind
+	lit   *rExpr // srcLit
+	param *rExpr // srcParam: the reParam node (its index and planning frame)
+	b     bool   // srcBool
+}
+
+// constSrcOf is e as a constant source: a parameter, or a literal the prover can order.
+func constSrcOf(e *rExpr) (constSrc, bool) {
+	if e.kind == reParam {
+		return constSrc{kind: srcParam, param: e}, true
+	}
+	if _, ok := proverConstFromRExpr(e); ok {
+		return constSrc{kind: srcLit, lit: e}, true
+	}
+	return constSrc{}, false
+}
+
+// read is the constant; a parameter reads its bound value (ok=false in a probe frame, which marks
+// the statement parameter-sensitive, and for a NULL or non-prover value).
+func (s constSrc) read() (proverConst, bool) {
+	switch s.kind {
+	case srcLit:
+		return proverConstFromRExpr(s.lit)
+	case srcBool:
+		return proverBool(s.b), true
+	default:
+		v, ok := s.param.plan.boundValue(s.param.index)
+		if !ok {
+			return proverConst{}, false
+		}
+		return proverConstFromValue(v)
+	}
+}
+
+// implicationAtom is a comparison atom `operand op const` (indexes.md §9.1): a comparison with a
+// prover constant or a parameter on one side (normalized to the right, the operator flipped when it
+// is on the left; the right side tried first), NOT of one (the operator negated), a bare column
+// (`col = true`), or NOT of a bare column (`col = false`). cOrder is whether the comparison carried
+// no collation — only then may an ordering operator take part in a proof.
+type implicationAtom struct {
 	operand *rExpr
 	op      binaryOp
-	value   proverConst
+	value   constSrc
 	cOrder  bool
 }
 
-// comparisonAtom normalizes w to `operand op const` when it is a comparison with a non-NULL prover
-// constant on one side (the operator flipped when the constant is on the left).
-func comparisonAtom(w *rExpr) (implicationPremise, bool) {
-	if w.kind != reCompare {
-		return implicationPremise{}, false
+func comparisonAtom(w *rExpr) (implicationAtom, bool) {
+	switch w.kind {
+	case reCompare:
+		cOrder := w.collation == nil
+		if value, ok := constSrcOf(w.rhs); ok {
+			return implicationAtom{operand: w.lhs, op: w.op, value: value, cOrder: cOrder}, true
+		}
+		if value, ok := constSrcOf(w.lhs); ok {
+			return implicationAtom{operand: w.rhs, op: flipCompare(w.op), value: value, cOrder: cOrder}, true
+		}
+		return implicationAtom{}, false
+	case reColumn:
+		return implicationAtom{operand: w, op: opEq, value: constSrc{kind: srcBool, b: true}, cOrder: true}, true
+	case reNot:
+		inner := w.operand
+		switch inner.kind {
+		case reColumn:
+			return implicationAtom{operand: inner, op: opEq, value: constSrc{kind: srcBool, b: false}, cOrder: true}, true
+		case reCompare:
+			a, ok := comparisonAtom(inner)
+			if !ok {
+				return implicationAtom{}, false
+			}
+			a.op = negateCompare(a.op)
+			return a, true
+		}
 	}
-	cOrder := w.collation == nil
-	if c, ok := proverConstFromRExpr(w.rhs); ok {
-		return implicationPremise{operand: w.lhs, op: w.op, value: c, cOrder: cOrder}, true
+	return implicationAtom{}, false
+}
+
+// negateCompare is the operator whose result is the negation of op's for non-NULL operands.
+func negateCompare(op binaryOp) binaryOp {
+	switch op {
+	case opEq:
+		return opNe
+	case opNe:
+		return opEq
+	case opLt:
+		return opGe
+	case opLe:
+		return opGt
+	case opGt:
+		return opLe
+	case opGe:
+		return opLt
 	}
-	if c, ok := proverConstFromRExpr(w.lhs); ok {
-		return implicationPremise{operand: w.rhs, op: flipCompare(w.op), value: c, cOrder: cOrder}, true
-	}
-	return implicationPremise{}, false
+	return op
 }
 
 // comparisonImplies reports whether `x op1 c1` (TRUE) implies `x op2 c2`, given ord = cmp(c1, c2).
@@ -244,9 +335,78 @@ func comparisonImplies(op1, op2 binaryOp, ord int) bool {
 	return false
 }
 
+// comparisonRefutes reports whether `x op1 c1` (TRUE) makes `x op2 c2` FALSE, given
+// ord = cmp(c1, c2). PostgreSQL's btree refutation table (predtest.c BT_refute_table): x is
+// non-NULL, so the predicate is FALSE exactly when it is not TRUE.
+func comparisonRefutes(op1, op2 binaryOp, ord int) bool {
+	switch op1 {
+	case opEq:
+		return !comparisonImplies(opEq, op2, ord)
+	case opLt:
+		return (op2 == opEq || op2 == opGe || op2 == opGt) && ord <= 0
+	case opLe:
+		switch op2 {
+		case opEq, opGe:
+			return ord < 0
+		case opGt:
+			return ord <= 0
+		}
+		return false
+	case opGt:
+		return (op2 == opLt || op2 == opLe || op2 == opEq) && ord >= 0
+	case opGe:
+		switch op2 {
+		case opLt:
+			return ord >= 0
+		case opLe, opEq:
+			return ord > 0
+		}
+		return false
+	case opNe:
+		return op2 == opEq && ord == 0
+	}
+	return false
+}
+
 type implicationProver struct {
 	offset int
 	steps  int
+}
+
+// implicationMentions reports whether the prover's descent through p (AND / OR / NOT / IN-list /
+// comparison / NULL test) reaches a sub-expression structurally equal to x — the gate before a
+// parameter premise is read: without such an atom no proof could use the value.
+func implicationMentions(p, x *rExpr, offset int) bool {
+	if rexprEqShifted(x, p, offset) {
+		return true
+	}
+	switch p.kind {
+	case reAnd, reOr:
+		return implicationMentions(p.lhs, x, offset) || implicationMentions(p.rhs, x, offset)
+	case reInList:
+		for _, o := range p.sargs {
+			if implicationMentions(o, x, offset) {
+				return true
+			}
+		}
+		return false
+	case reNot:
+		return implicationMentions(p.operand, x, offset)
+	case reCompare:
+		return rexprEqShifted(x, p.lhs, offset) || rexprEqShifted(x, p.rhs, offset)
+	case reIsNull:
+		return rexprEqShifted(x, p.operand, offset)
+	}
+	return false
+}
+
+// premiseValue is a premise's constant, read for a proof against p: a parameter is read only when
+// p mentions the premise's operand.
+func premiseValue(a implicationAtom, p *rExpr, offset int) (proverConst, bool) {
+	if a.value.kind == srcParam && !implicationMentions(p, a.operand, offset) {
+		return proverConst{}, false
+	}
+	return a.value.read()
 }
 
 func (p *implicationProver) tick() bool {
@@ -270,10 +430,10 @@ func (p *implicationProver) impliedByConjuncts(ws []*rExpr, pred *rExpr) bool {
 			return true
 		}
 	}
-	if pred.kind == reOr {
+	switch pred.kind {
+	case reOr:
 		return p.impliedByConjuncts(ws, pred.lhs) || p.impliedByConjuncts(ws, pred.rhs)
-	}
-	if pred.kind == reInList {
+	case reInList:
 		// An IN list is an n-ary OR of its equalities (indexes.md §9.1).
 		for _, operand := range pred.sargs {
 			if p.impliedByConjuncts(ws, operand) {
@@ -281,6 +441,39 @@ func (p *implicationProver) impliedByConjuncts(ws []*rExpr, pred *rExpr) bool {
 			}
 		}
 		return false
+	case reNot:
+		return p.refutedByConjuncts(ws, pred.operand)
+	}
+	return false
+}
+
+// refutedByConjuncts is procedure 1′ — the filter's top-level conjunct list ws makes q FALSE, so
+// implies NOT q (PostgreSQL pushes NOT down before proving; this is that push, taken lazily).
+func (p *implicationProver) refutedByConjuncts(ws []*rExpr, q *rExpr) bool {
+	if !p.tick() {
+		return false
+	}
+	switch q.kind {
+	case reOr:
+		return p.refutedByConjuncts(ws, q.lhs) && p.refutedByConjuncts(ws, q.rhs)
+	case reInList:
+		for _, operand := range q.sargs {
+			if !p.refutedByConjuncts(ws, operand) {
+				return false
+			}
+		}
+		return true
+	}
+	for _, w := range ws {
+		if p.clauseRefutes(w, q) {
+			return true
+		}
+	}
+	switch q.kind {
+	case reAnd:
+		return p.refutedByConjuncts(ws, q.lhs) || p.refutedByConjuncts(ws, q.rhs)
+	case reNot:
+		return p.impliedByConjuncts(ws, q.operand)
 	}
 	return false
 }
@@ -309,7 +502,7 @@ func (p *implicationProver) clauseImplies(w, pred *rExpr) bool {
 	case reAnd:
 		return p.clauseImplies(w.lhs, pred) || p.clauseImplies(w.rhs, pred)
 	}
-	if operand, elems, cOrder, ok := anyArrayPremise(w); ok {
+	if operand, elems, cOrder, ok := p.anyArrayPremise(w, pred); ok {
 		// `x = ANY(array)` is TRUE only when x equals some non-NULL element, so it implies pred iff
 		// every non-NULL element's `x = e` does (and at least one element is non-NULL).
 		any := false
@@ -318,8 +511,7 @@ func (p *implicationProver) clauseImplies(w, pred *rExpr) bool {
 				continue
 			}
 			any = true
-			premise := implicationPremise{operand: operand, op: opEq, value: *e, cOrder: cOrder}
-			if !p.atomImplies(premise, pred) {
+			if !p.atomImplies(operand, opEq, *e, cOrder, pred) {
 				return false
 			}
 		}
@@ -337,25 +529,33 @@ func (p *implicationProver) clauseImplies(w, pred *rExpr) bool {
 			}
 		}
 	}
-	if premise, ok := comparisonAtom(w); ok {
-		return p.atomImplies(premise, pred)
+	if pred.kind == reNot && p.clauseRefutes(w, pred.operand) {
+		return true
 	}
-	return false
+	a, ok := comparisonAtom(w)
+	if !ok {
+		return false
+	}
+	value, ok := premiseValue(a, pred, p.offset)
+	if !ok {
+		return false
+	}
+	return p.atomImplies(a.operand, a.op, value, a.cOrder, pred)
 }
 
-// atomImplies is procedure 3 — a premise atom implies pred.
-func (p *implicationProver) atomImplies(premise implicationPremise, pred *rExpr) bool {
+// atomImplies is procedure 3 — a premise atom `x op1 c1` implies pred.
+func (p *implicationProver) atomImplies(x *rExpr, op1 binaryOp, c1 proverConst, cOrder1 bool, pred *rExpr) bool {
 	if !p.tick() {
 		return false
 	}
 	switch pred.kind {
 	case reAnd:
-		return p.atomImplies(premise, pred.lhs) && p.atomImplies(premise, pred.rhs)
+		return p.atomImplies(x, op1, c1, cOrder1, pred.lhs) && p.atomImplies(x, op1, c1, cOrder1, pred.rhs)
 	case reOr:
-		return p.atomImplies(premise, pred.lhs) || p.atomImplies(premise, pred.rhs)
+		return p.atomImplies(x, op1, c1, cOrder1, pred.lhs) || p.atomImplies(x, op1, c1, cOrder1, pred.rhs)
 	case reInList:
 		for _, operand := range pred.sargs {
-			if p.atomImplies(premise, operand) {
+			if p.atomImplies(x, op1, c1, cOrder1, operand) {
 				return true
 			}
 		}
@@ -363,70 +563,218 @@ func (p *implicationProver) atomImplies(premise implicationPremise, pred *rExpr)
 	case reIsNull:
 		// A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
 		if pred.negated {
-			return rexprEqShifted(premise.operand, pred.operand, p.offset)
+			return rexprEqShifted(x, pred.operand, p.offset)
 		}
+	case reNot:
+		return p.atomRefutes(x, op1, c1, cOrder1, pred.operand)
 	}
-	target, ok := comparisonAtom(pred)
+	return p.atomCompare(x, op1, c1, cOrder1, pred, comparisonImplies)
+}
+
+// atomCompare is the comparison step shared by procedures 3 and 5: pred is a comparison atom
+// `y op2 c2` on the premise's operand, with an ordering operator only between uncollated
+// comparisons, and table(op1, op2, cmp(c1, c2)).
+func (p *implicationProver) atomCompare(x *rExpr, op1 binaryOp, c1 proverConst, cOrder1 bool, pred *rExpr, table func(op1, op2 binaryOp, ord int) bool) bool {
+	b, ok := comparisonAtom(pred)
 	if !ok {
 		return false
 	}
-	if !rexprEqShifted(premise.operand, target.operand, p.offset) {
+	if !rexprEqShifted(x, b.operand, p.offset) {
 		return false
 	}
 	ordering := func(op binaryOp) bool { return op != opEq && op != opNe }
-	if (ordering(premise.op) || ordering(target.op)) && !(premise.cOrder && target.cOrder) {
+	if (ordering(op1) || ordering(b.op)) && !(cOrder1 && b.cOrder) {
 		return false
 	}
-	ord, ok := premise.value.cmp(target.value)
+	// The predicate is stored DDL: its constants are literals, never parameters.
+	c2, ok := b.value.read()
 	if !ok {
 		return false
 	}
-	return comparisonImplies(premise.op, target.op, ord)
+	ord, ok := c1.cmp(c2)
+	if !ok {
+		return false
+	}
+	return table(op1, b.op, ord)
 }
 
-// anyArrayPremise recognizes `x = ANY(array)` over a constant array of at most implicationMaxArray
-// elements, as its operand and the elements (nil for a NULL element — a NULL never makes the ANY
-// TRUE; any other non-prover element makes the whole premise unusable), plus whether the quantifier
-// carried no collation.
-func anyArrayPremise(w *rExpr) (operand *rExpr, elems []*proverConst, cOrder bool, ok bool) {
+// clauseRefutes is procedure 4 — one filter clause w makes q FALSE (strong refutation, so w implies
+// NOT q).
+func (p *implicationProver) clauseRefutes(w, q *rExpr) bool {
+	if !p.tick() {
+		return false
+	}
+	switch q.kind {
+	case reOr:
+		return p.clauseRefutes(w, q.lhs) && p.clauseRefutes(w, q.rhs)
+	case reInList:
+		for _, operand := range q.sargs {
+			if !p.clauseRefutes(w, operand) {
+				return false
+			}
+		}
+		return true
+	case reAnd:
+		return p.clauseRefutes(w, q.lhs) || p.clauseRefutes(w, q.rhs)
+	}
+	switch w.kind {
+	case reAnd:
+		return p.clauseRefutes(w.lhs, q) || p.clauseRefutes(w.rhs, q)
+	case reOr:
+		return p.clauseRefutes(w.lhs, q) && p.clauseRefutes(w.rhs, q)
+	case reInList:
+		for _, operand := range w.sargs {
+			if !p.clauseRefutes(operand, q) {
+				return false
+			}
+		}
+		return true
+	}
+	// `NOT r` TRUE makes r FALSE.
+	if w.kind == reNot && rexprEqShifted(w.operand, q, p.offset) {
+		return true
+	}
+	// `x IS NULL` and `x IS NOT NULL` make each other FALSE.
+	if w.kind == reIsNull && q.kind == reIsNull && w.negated != q.negated &&
+		rexprEqShifted(w.operand, q.operand, p.offset) {
+		return true
+	}
+	if operand, elems, cOrder, ok := p.anyArrayPremise(w, q); ok {
+		any := false
+		for _, e := range elems {
+			if e == nil {
+				continue
+			}
+			any = true
+			if !p.atomRefutes(operand, opEq, *e, cOrder, q) {
+				return false
+			}
+		}
+		return any
+	}
+	if q.kind == reNot && p.clauseImplies(w, q.operand) {
+		return true
+	}
+	a, ok := comparisonAtom(w)
+	if !ok {
+		return false
+	}
+	value, ok := premiseValue(a, q, p.offset)
+	if !ok {
+		return false
+	}
+	return p.atomRefutes(a.operand, a.op, value, a.cOrder, q)
+}
+
+// atomRefutes is procedure 5 — a premise atom `x op1 c1` makes q FALSE.
+func (p *implicationProver) atomRefutes(x *rExpr, op1 binaryOp, c1 proverConst, cOrder1 bool, q *rExpr) bool {
+	if !p.tick() {
+		return false
+	}
+	switch q.kind {
+	case reOr:
+		return p.atomRefutes(x, op1, c1, cOrder1, q.lhs) && p.atomRefutes(x, op1, c1, cOrder1, q.rhs)
+	case reInList:
+		for _, operand := range q.sargs {
+			if !p.atomRefutes(x, op1, c1, cOrder1, operand) {
+				return false
+			}
+		}
+		return true
+	case reAnd:
+		return p.atomRefutes(x, op1, c1, cOrder1, q.lhs) || p.atomRefutes(x, op1, c1, cOrder1, q.rhs)
+	case reIsNull:
+		// The premise's operand is non-NULL.
+		if !q.negated {
+			return rexprEqShifted(x, q.operand, p.offset)
+		}
+	case reNot:
+		return p.atomImplies(x, op1, c1, cOrder1, q.operand)
+	}
+	return p.atomCompare(x, op1, c1, cOrder1, q, comparisonRefutes)
+}
+
+// anyArrayPremise recognizes `x = ANY(array)` over a constant array — or a bound array parameter,
+// read only when pred mentions x — of at most implicationMaxArray elements, as its operand and the
+// elements (nil for a NULL element, which never makes the ANY TRUE; any other non-prover element
+// makes the whole premise unusable), plus whether the quantifier carried no collation.
+func (p *implicationProver) anyArrayPremise(w, pred *rExpr) (operand *rExpr, elems []*proverConst, cOrder bool, ok bool) {
 	if w.kind != reQuantified || w.op != opEq || w.quantAll || w.rowWise {
 		return nil, nil, false, false
 	}
 	arr := w.rhs
 	switch {
 	case arr.kind == reConstArray:
-		a := arr.cArray
-		if len(a.Elements) > implicationMaxArray {
+		if elems, ok = implicationArrayElems(arr.cArray.Elements); !ok {
 			return nil, nil, false, false
 		}
-		for _, v := range a.Elements {
-			if v.kind == ValNull {
-				elems = append(elems, nil)
-				continue
-			}
-			c, cok := proverConstFromValue(v)
-			if !cok {
-				return nil, nil, false, false
-			}
-			elems = append(elems, &c)
+	case arr.kind == reParam:
+		if !implicationMentions(pred, w.lhs, p.offset) {
+			return nil, nil, false, false
+		}
+		v, bound := arr.plan.boundValue(arr.index)
+		if !bound || v.kind != ValArray {
+			return nil, nil, false, false
+		}
+		if elems, ok = implicationArrayElems(v.arrayVal().Elements); !ok {
+			return nil, nil, false, false
 		}
 	case arr.kind == reArray && !arr.nested:
 		if len(arr.sargs) > implicationMaxArray {
 			return nil, nil, false, false
 		}
 		for _, e := range arr.sargs {
-			if e.kind == reConstNull {
+			switch e.kind {
+			case reConstNull:
 				elems = append(elems, nil)
-				continue
+			case reParam:
+				if !implicationMentions(pred, w.lhs, p.offset) {
+					return nil, nil, false, false
+				}
+				v, bound := e.plan.boundValue(e.index)
+				if !bound {
+					return nil, nil, false, false
+				}
+				if v.kind == ValNull {
+					elems = append(elems, nil)
+					continue
+				}
+				c, cok := proverConstFromValue(v)
+				if !cok {
+					return nil, nil, false, false
+				}
+				elems = append(elems, &c)
+			default:
+				c, cok := proverConstFromRExpr(e)
+				if !cok {
+					return nil, nil, false, false
+				}
+				elems = append(elems, &c)
 			}
-			c, cok := proverConstFromRExpr(e)
-			if !cok {
-				return nil, nil, false, false
-			}
-			elems = append(elems, &c)
 		}
 	default:
 		return nil, nil, false, false
 	}
 	return w.lhs, elems, w.collation == nil, true
+}
+
+// implicationArrayElems is the elements of a constant array premise, at most implicationMaxArray
+// (nil for a NULL element); ok=false for a longer array or a non-prover element.
+func implicationArrayElems(elements []Value) ([]*proverConst, bool) {
+	if len(elements) > implicationMaxArray {
+		return nil, false
+	}
+	out := make([]*proverConst, 0, len(elements))
+	for _, v := range elements {
+		if v.kind == ValNull {
+			out = append(out, nil)
+			continue
+		}
+		c, ok := proverConstFromValue(v)
+		if !ok {
+			return nil, false
+		}
+		out = append(out, &c)
+	}
+	return out, true
 }

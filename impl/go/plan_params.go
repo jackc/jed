@@ -59,6 +59,24 @@ func (f *planFrame) value(i int) *rExpr {
 	return c
 }
 
+// boundValue is the bound value of parameter i itself, for a plan-time read that needs the value
+// rather than its literal constant (the partial-index prover's premise, indexes.md §9.1). ok=false
+// when it is unavailable — a probe frame, which records the statement as parameter-sensitive so the
+// custom plan reads it, or no frame.
+func (f *planFrame) boundValue(i int) (Value, bool) {
+	if f == nil || f.ended {
+		return Value{}, false
+	}
+	if !f.custom {
+		f.sensitive = true
+		return Value{}, false
+	}
+	if i >= len(f.values) {
+		return Value{}, false
+	}
+	return f.values[i], true
+}
+
 // isNull reports whether bound parameter i is NULL. An unbound parameter is assumed non-NULL; a
 // probe frame records the assumption so a NULL binding is planned again with its value.
 func (f *planFrame) isNull(i int) bool {

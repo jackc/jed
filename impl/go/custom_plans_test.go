@@ -260,3 +260,43 @@ func TestCustomPlanLimitOffsetParameterIsSensitive(t *testing.T) {
 		t.Fatalf("negative LIMIT: %v", err)
 	}
 }
+
+// The partial-index prover reads a parameter premise only when the predicate mentions its operand
+// (indexes.md §9.1, estimator.md §6.1): a key lookup on a table with a partial index stays
+// value-blind, while a premise on the predicate's column makes the statement sensitive and each
+// value plans its own proof.
+func TestCustomPlanPartialIndexProverReadsParameters(t *testing.T) {
+	t.Parallel()
+	s := mustSession(memDB(), SessionOptions{})
+	mustExec(t, s, "CREATE TABLE pp (id i32 PRIMARY KEY, amt i32, n i32)")
+	mustExec(t, s, "INSERT INTO pp SELECT g, g % 50 - 10, g % 37 FROM generate_series(1, 400) AS g")
+	mustExec(t, s, "INSERT INTO pp SELECT g, NULL, NULL FROM generate_series(1001, 3000) AS g")
+	mustExec(t, s, "ANALYZE pp")
+	mustExec(t, s, "CREATE INDEX pp_amt_pos ON pp (n) WHERE amt > 0")
+	lookup, err := s.Prepare("SELECT amt FROM pp WHERE id = $1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	drainValues(t, s, lookup, &lookup.sc, IntValue(5))
+	if entry := lookup.sc.p.Load(); entry == nil || entry.sensitive {
+		t.Fatal("no predicate mentions id: value-blind")
+	}
+	stmt, err := s.Prepare("SELECT id FROM pp WHERE amt > $1 AND n = 7")
+	if err != nil {
+		t.Fatal(err)
+	}
+	implied, impliedCost := drainValues(t, s, stmt, &stmt.sc, IntValue(30))
+	if entry := stmt.sc.p.Load(); entry == nil || !entry.sensitive {
+		t.Fatal("the prover read $1: sensitive")
+	}
+	notImplied, fullCost := drainValues(t, s, stmt, &stmt.sc, IntValue(-5))
+	if rows, c := runValues(t, s, "SELECT id FROM pp WHERE amt > 30 AND n = 7"); !reflect.DeepEqual(rows, implied) || c != impliedCost {
+		t.Fatalf("implied: %v cost %d, literal %v cost %d", implied, impliedCost, rows, c)
+	}
+	if rows, c := runValues(t, s, "SELECT id FROM pp WHERE amt > -5 AND n = 7"); !reflect.DeepEqual(rows, notImplied) || c != fullCost {
+		t.Fatalf("not implied: %v cost %d, literal %v cost %d", notImplied, fullCost, rows, c)
+	}
+	if impliedCost >= fullCost {
+		t.Fatalf("only the implied value uses the index: %d vs %d", impliedCost, fullCost)
+	}
+}
