@@ -89,6 +89,10 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     nesting gate (`XX001` on a crafted body), as the `jsonb` decoder does ([json.md §6.4](spec/design/json.md)).
 - [x] **Composite types.** → [composite.md](spec/design/composite.md)
   - [ ] _follow-on:_ an array-of-composite field as a key, and a composite foreign key (`0A000`).
+  - [ ] _follow-on:_ comparing an anonymous record with a composite of dissimilar field types:
+    `ROW(2.0, 'x') = ANY(pts)` over a `(x i32, tag text)` array returns false where PostgreSQL raises
+    `42804` (*cannot compare dissimilar column types*), and an integer field of another width is
+    accepted where PostgreSQL rejects it ([composite.md](spec/design/composite.md)).
   - [ ] _follow-on:_ `DROP TYPE` / `DROP DOMAIN … CASCADE` dropping what uses the type — a column or
     composite field of it, and a default, constraint, index, or generated column whose stored
     expression names it, as PostgreSQL does (`0A000` today — [composite.md §7](spec/design/composite.md)).
@@ -99,8 +103,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ point-lookup / range / key-set pushdown over an enum key, which today scans and
     filters like a composite key ([enum.md §5](spec/design/enum.md)).
   - [ ] _follow-on:_ adapt a bare string literal to an enum inside a row constructor
-    (`(m, n) = ('ok', 'sad')`, `42883` today) and in a recursive CTE's recursive term (`42804` today),
-    as PostgreSQL does ([enum.md §8](spec/design/enum.md)).
+    (`(m, n) = ('ok', 'sad')`, `42883` today), in a recursive CTE's recursive term (`42804` today),
+    and in an `ARRAY[…]` constructor after an enum element (`ARRAY['sad'::mood, 'happy']`, `42804`
+    today), as PostgreSQL does ([enum.md §8](spec/design/enum.md)).
 - [x] **Domains.** → [domain.md](spec/design/domain.md)
   - [ ] _follow-on:_ keep the domain of a `CREATE TABLE … AS` / view output column that is a bare
     domain-typed column or a domain cast, so the new table's column keeps the constraints (it takes
@@ -140,10 +145,23 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     element (encoding the constant into the bound); today such an element is only stepped over
     after the equality prefix (indexes.md §5.1).
 - [x] **GIN indexes.** → [gin.md](spec/design/gin.md)
-  - [ ] _follow-on (each its own slice):_ `<@` (needs the index to record empty/NULL-array rows); a
-    `BitmapOr` across indexes; composite- and `jsonb`-element arrays; one gather over conjuncts on
-    several columns of a multi-column index; correlated and array-column query operands; an
-    object/document opclass.
+  - [ ] _follow-on (needs a maintainer decision):_ `jsonb_path_ops`. PostgreSQL defines it clearly
+    (path-hash terms; `@>`, `@?`, `@@` only), but jed has no SQL to choose a non-default opclass
+    (gin.md §1: the opclass follows from the column type and is not persisted). Adding it needs
+    opclass names in `CREATE INDEX` key elements, a persisted per-column opclass (a format bump),
+    path-term bytes, and the path_ops jsonpath extraction. Choosing the syntax and catalog shape
+    belongs with the opclass registry (extensibility.md §8.2, §14 steps 7–8), not inside a GIN
+    follow-on. Another object/document opclass waits on such a type existing.
+  - [ ] _follow-on (each its own slice):_ `OR` arms mixing GIN with B-tree or GiST bounds (today a
+    `BitmapOr` unions GIN arms only); the multi-arm OR bound offered alongside another GIN candidate
+    (today only when none exists); a combined multi-column gather taking more than one conjunct per
+    column.
+  - [ ] _follow-on:_ composite elements with a `jsonb`, `json`, or array-of-composite field (0A000 —
+    gin.md §3/§10; PostgreSQL builds the `jsonb` and array cases and raises 42883 for `json`).
+  - [ ] _follow-on:_ a `ROW(...)` constructor query operand is not constant-folded, so a composite
+    GIN bound gets the structural estimate instead of term statistics (gin.md §4.6).
+  - [ ] _follow-on:_ TS `commit_manifest.ts` hard-codes the format version (64) instead of reading
+    the shared constant.
 - [x] **GiST and `EXCLUDE` constraints.** → [gist.md](spec/design/gist.md), [constraints.md §5](spec/design/constraints.md)
   - [ ] _follow-on (each its own slice):_ `DEFERRABLE` constraints (jed has no deferred-constraint
     machinery); SP-GiST and KNN `ORDER BY col <-> const`; general-expression `WITH` operands;

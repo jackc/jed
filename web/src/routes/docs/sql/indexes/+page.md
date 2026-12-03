@@ -380,9 +380,16 @@ It accelerates the array set operators, array membership, and exact equality:
   residual `=` enforces order and length — **stricter** than containment.
 
 An **`IN` list** over the column (`tags IN (ARRAY[1, 2], ARRAY[3])`), or any **`OR`** whose every
-arm is one of these on the same column (`tags @> ARRAY[3] OR 7 = ANY(tags)`), uses the index too:
-jed gathers each arm's rows and takes their union, as PostgreSQL's bitmap OR does. An `OR` with an
-arm the index cannot serve (`tags @> ARRAY[3] OR n = 5`) is a full scan.
+arm is one of these (`tags @> ARRAY[3] OR 7 = ANY(tags)`), uses the index too: jed gathers each
+arm's rows and takes their union, as PostgreSQL's bitmap OR does. The arms may use different GIN
+indexes or columns (`tags @> ARRAY[3] OR labels && ARRAY['x']`), each gathered through its own
+index. An `OR` with an arm no GIN index can serve (`tags @> ARRAY[3] OR n = 5`) is a full scan.
+
+The query value need not be a constant. Inside a correlated subquery it may read the outer row
+(`WHERE d.tags @> o.wanted`), and is evaluated once each time the subquery runs. In a join it may
+be an expression over an earlier table in the `FROM` (`JOIN d ON d.tags && ARRAY[p.k, p.k + 1]`),
+evaluated once per row of that table. A volatile operand, such as `random()`, is never used to
+bound the scan.
 
 The original `WHERE` stays as the residual filter, so the answer is identical to the full-scan
 answer — the index is transparent. The same bound applies to **`UPDATE` and `DELETE`**: a mutation
@@ -464,18 +471,22 @@ GIN this release covers a focused surface (it grows from here):
 - **A `jsonb` column** — the `jsonb_ops` operator class above, for `@>`, `<@`, `?`, `?|`, `?&`,
   `@?`, and `@@`.
 
-- **An array** of the integers (`i16[]`, `i32[]`, `i64[]`), `text[]`, `bytea[]`,
-  `numeric[]`, `uuid[]`, `date[]`, `timestamp[]`, `timestamptz[]`, `boolean[]`, `interval[]`, or
-  the binary floats (`f32[]`, `f64[]`). A GIN term *is* the element's key encoding. Arrays of
-  composite or `jsonb` elements are rejected (`0A000`) for now.
+- **An array** of the integers (`i16[]`, `i32[]`, `i64[]`), `text[]`, `char(n)[]` / `bpchar[]`,
+  `bytea[]`, `numeric[]`, `uuid[]`, `date[]`, `timestamp[]`, `timestamptz[]`, `boolean[]`,
+  `interval[]`, the binary floats (`f32[]`, `f64[]`), an enum, a composite type, or `jsonb`. A GIN
+  term *is* the element's key encoding. A composite with a `jsonb`, `json`, or array-of-composite
+  field is rejected (`0A000`) for now, and a `json[]` column has no element comparison (`42883`, as
+  in PostgreSQL).
 - **Several columns in one index** — `CREATE INDEX … USING gin (tags, body)` indexes every listed
   column (up to 32, arrays and `jsonb` mixed), and a query on any one of them uses it. When a query
-  constrains two of its columns, one bounds the scan and the other filters the fetched rows.
+  constrains several of its columns (`tags @> ARRAY[1] AND body ? 'kind'`), jed gathers them in one
+  pass over the index and keeps only the rows that match every condition.
 - **Text elements match byte for byte** — `'Red' = ANY(tags)` does not find `{red}`, under any
   collation, as with text `=`. A `text[]` column with a `COLLATE` clause indexes the same way. An
   element longer than 128 bytes is indexed by its first 128 bytes, so very long elements that share
   a prefix share an index entry; the recheck tells them apart, and a long element never makes its
-  row unindexable.
+  row unindexable. A `char(n)` element ignores trailing spaces, as `char(n)` `=` does: `'a'` and
+  `'a  '` are one term.
 - **Numeric elements match by value** — `1.5`, `1.50`, and `1.500` are one term, so
   `1.5 = ANY(prices)` finds a stored `{1.50}`. An integer works against a `numeric[]` column
   (`2 = ANY(prices)` finds `{2.0}`), and a numeric against an integer array (`2.0 = ANY(ids)` finds
@@ -490,6 +501,12 @@ GIN this release covers a focused surface (it grows from here):
   counts as 30 days, a day as 24 hours), so `1 mon`, `30 days`, and `720:00:00` are one term:
   `'1 mon'::interval = ANY(col)` finds a stored `{30 days}`, exactly as the full scan would. The
   stored values keep their own spelling.
+- **Enum, composite, and `jsonb` elements match like their `=`** — an enum by its label, a
+  composite field by field (two `NULL` fields count as equal inside an array, as in PostgreSQL), and
+  a `jsonb` document by value (a query for `{"a": 1}` finds a stored `{"a": 1.00}`, and object
+  member order does not matter). An element whose key is longer than 128 bytes is indexed by its first 128 bytes and
+  rechecked. An anonymous `ROW(…)` whose field types differ from the composite's reads the whole
+  table, with the same answer.
 - **For arrays, `@>`, `<@`, `&&`, `= ANY`, and array `=`**, and `IN` lists or `OR`s of them.
   `tags = '{}'` finds the empty arrays through the index too; `tags @> '{}'` (true for every
   non-NULL array) and `tags = '{NULL}'` read the whole table.

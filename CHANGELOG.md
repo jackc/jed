@@ -12,20 +12,28 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 63.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 64.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
   and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)). Formats 57–60 add enum types,
   domains, array element typmods and `char(n)`. Format 61 stores a `numeric(p,s)` scale as a signed
   value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot. Format 62
-  marks virtual generated columns. Format 63 adds materialized views.
+  marks virtual generated columns. Format 63 adds materialized views. Format 64 makes GIN array
+  indexes record rows holding an empty array, so `<@` and `= '{}'` can use them.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
 
 ### Added
 
+- **GIN indexes accelerate more queries** ([gin.md](spec/design/gin.md)): array containment in the
+  other direction (`col <@ ARRAY[…]`, and `col = '{}'`); an `OR` of GIN-indexable conditions,
+  unioned across indexes; conditions on several columns of one multi-column GIN index, gathered
+  together; query operands taken from an outer query (correlated) or from an earlier table in the
+  same `FROM`; and arrays of enums, of composite types, of `jsonb`, and of `char(n)`/`bpchar`.
+  `jsonb[]` element keys are now pinned bytes shared by every core
+  ([encoding.md §2.13](spec/design/encoding.md)).
 - **Materialized views:** `CREATE MATERIALIZED VIEW … [WITH [NO] DATA]`, `REFRESH MATERIALIZED VIEW
   [CONCURRENTLY] … [WITH [NO] DATA]`, `ALTER MATERIALIZED VIEW … RENAME`, and `DROP MATERIALIZED
   VIEW`, with indexes, `ANALYZE`, dependency tracking, and the `jed_matviews` catalog. Reading an

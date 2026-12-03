@@ -1065,7 +1065,12 @@ Each is `0A000`-free (simply not built) or `0A000` (rejected at DDL), relaxable 
 vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
 
 - **More opclasses** — `jsonb_ops` has **landed** (§2.1); a future object/document type would be a
-  new opclass behind the §2 seam; `jsonb_path_ops` (path hashes) later still.
+  new opclass behind the §2 seam. `jsonb_path_ops` (path hashes; `@>`, `@?`, `@@` only) is
+  well-defined by PostgreSQL but waits on SQL to choose a **non-default** opclass: today the opclass
+  follows from the column type and is not persisted (§1), so it needs opclass names in index key
+  elements, a persisted per-column opclass (a format bump), and a decision on the syntax and catalog
+  shape that belongs with the opclass registry ([extensibility.md §8.2](extensibility.md), §14
+  steps 7–8).
 - **More array element types** — the **fixed-width key-encodable** elements (`uuid`, `date`,
   `timestamp`, `timestamptz`, `boolean`, alongside the integers) have **landed** (§3): the GIN
   term is their existing key encoding, so the inverted core was unchanged — only the DDL gate
