@@ -373,8 +373,12 @@ A **partial** B-tree or GiST index holds only its qualifying rows ([indexes.md](
 [gist.md §5.1](gist.md)), so a bound or interval set over one (and the full partial-index scan,
 indexes.md §9.2) further ANDs into its
 scan-row program, after the access predicate's own (statistics-refined) program, each top-level
-conjunct of the index predicate — in predicate order, with the structural (statistics-free) rules
-above — that reads no column of the key elements the access predicate constrains (the equality
+conjunct of the index predicate — in predicate order, each estimated as a WHERE conjunct of the
+same relation is: the structural rules above, refined by the table's column statistics where
+[statistics.md §6](statistics.md) applies (so an un-analyzed table keeps the structural estimate,
+and an analyzed one prices `WHERE hot` from `hot`'s TRUE MCV; conjuncts apply one at a time, never
+paired as a range) — that reads no column of the key
+elements the access predicate constrains (the equality
 prefix and range element; for an interval set, its consumed members; for a GiST bound, its key
 columns). A skipped conjunct usually
 restates the access predicate's own range (an index `ON t (amt) WHERE amt > 0` bounded by

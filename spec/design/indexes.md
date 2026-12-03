@@ -730,7 +730,9 @@ complete source of every row the statement can return. The planner then inventor
 candidate for that index: a **full partial-index scan** — the §5.1 bound with an empty equality
 prefix and no range (the range `[ε, ∞)` over the index tree), recovering each entry's storage key by
 the slot rule and point-looking-up its row. It is a B-tree candidate under the index's name, so it
-takes part in cost selection like any bound ([estimator.md §9](estimator.md)), composes with an
+takes part in cost selection like any bound ([estimator.md §9](estimator.md)) — its rows are the
+index predicate's selectivity, refined by column statistics once the table is analyzed
+([estimator.md §7](estimator.md)) — composes with an
 exact same-index `ORDER BY` (the sort is elided) and with LIMIT streaming exactly as a bound over
 that index does, and appears in EXPLAIN as `Index scan: using <index>`. It is offered only when every
 key element has a slot rule (§5.1 — every keyable type does) and no key column is a version-skewed collated

@@ -2098,7 +2098,8 @@ fn estimator_candidate_selectivity_with_statistics(
 /// A PARTIAL index holds only its qualifying rows (indexes.md §9), so its scan rows are the access
 /// predicate's rows further narrowed by the index predicate (estimator.md §7): each top-level
 /// predicate conjunct that reads no column of a key element the access predicate constrains applies
-/// its structural (statistics-free) selectivity, in predicate order. A conjunct over a constrained
+/// its selectivity, in predicate order — refined by the table's column statistics where they apply,
+/// else structural, exactly as a WHERE leaf is (statistics.md §6). A conjunct over a constrained
 /// column is skipped, since it usually restates the access predicate's own range.
 fn partial_index_scan_selectivity(
     access: crate::estimator::Selectivity,
@@ -2144,6 +2145,11 @@ fn partial_index_scan_selectivity(
     }
     let mut conjuncts = Vec::new();
     estimator_flatten_boolean(pred, true, &mut conjuncts);
+    // The predicate reads the table's own columns (offset 0), wherever the relation sits in a join.
+    let table_rel = ScopeRel {
+        offset: 0,
+        ..rel.clone()
+    };
     let mut result = access;
     for conjunct in conjuncts {
         let mut touched = vec![false; rel.table.columns.len()];
@@ -2151,7 +2157,11 @@ fn partial_index_scan_selectivity(
         if touched.iter().zip(&read).any(|(t, r)| *t && *r) {
             continue;
         }
-        result = result.and(estimator_predicate_selectivity(Some(conjunct)));
+        result = result.and(estimator_predicate_selectivity_with_statistics(
+            Some(conjunct),
+            &table_rel,
+            catalog,
+        ));
     }
     result
 }

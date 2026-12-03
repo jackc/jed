@@ -36576,8 +36576,9 @@ function estimatorCandidateSelectivityWithStatistics(
 // partialIndexScanSelectivity: a PARTIAL index holds only its qualifying rows (indexes.md §9), so its
 // scan rows are the access predicate's rows further narrowed by the index predicate (estimator.md
 // §7): each top-level predicate conjunct that reads no column of a key element the access predicate
-// constrains applies its structural (statistics-free) selectivity, in predicate order. A conjunct
-// over a constrained column is skipped, since it usually restates the access predicate's own range.
+// constrains applies its selectivity, in predicate order — refined by the table's column statistics
+// where they apply, else structural, exactly as a WHERE leaf is (statistics.md §6). A conjunct over a
+// constrained column is skipped, since it usually restates the access predicate's own range.
 function partialIndexScanSelectivity(
   access: Selectivity,
   candidate: ScanCandidate,
@@ -36615,12 +36616,17 @@ function partialIndexScanSelectivity(
   }
   const conjuncts: RExpr[] = [];
   estimatorFlattenBoolean(pred, "and", conjuncts);
+  // The predicate reads the table's own columns (offset 0), wherever the relation sits in a join.
+  const tableRel: ScopeRel = { ...rel, offset: 0 };
   let result = access;
   for (const conjunct of conjuncts) {
     const touched = new Array<boolean>(width).fill(false);
     collectTouched(conjunct, 0, touched);
     if (touched.some((t, i) => t && read[i] === true)) continue;
-    result = andSelectivity(result, estimatorPredicateSelectivity(conjunct));
+    result = andSelectivity(
+      result,
+      estimatorPredicateSelectivityWithStatistics(conjunct, tableRel, engine),
+    );
   }
   return result;
 }

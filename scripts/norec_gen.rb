@@ -461,7 +461,7 @@ INDEX_CONTAINER_TAIL_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_ind
                               query.index_variable_width_tail query.index_container_tail
                               expr.arithmetic expr.comparison_value types.i32 types.array types.range
                               null.three_valued].freeze
-PARTIAL_INDEX_REQ = %w[ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_partial
+PARTIAL_INDEX_REQ = %w[maintenance.analyze ddl.create_table ddl.primary_key ddl.secondary_index ddl.index_partial
                        dml.insert dml.insert_multi_row dml.delete query.select query.where_eq
                        query.comparison_order query.logical_connectives query.order_by
                        query.order_by_keys query.limit query.qualified_column query.join_inner
@@ -1950,6 +1950,22 @@ def gen_partial_index(seed)
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w = u.x WHERE t.st IS NULL ORDER BY u.k, t.id",
            "SELECT u.k, t.id FROM u LEFT JOIN t ON t.w + 0 = u.x WHERE t.st || '' IS NULL ORDER BY u.k, t.id",
            jflat.call(join.call(true, ->(x, r) { r[3] == x }).select { |_k, id| id.nil? || rows.find { |r| r[0] == id }[1].nil? }))
+
+  # Analyzed, a partial index's predicate selectivity comes from column statistics (estimator.md §7),
+  # which may change which candidate wins; the rows must not change.
+  stmt(out, "ANALYZE t")
+  two.call("analyzed: st IS NULL (full partial-index scan)", "II",
+           "SELECT id, w FROM t WHERE st IS NULL ORDER BY id",
+           "SELECT id, w FROM t WHERE st || '' IS NULL ORDER BY id",
+           sel.call(->(r) { r[1].nil? }))
+  two.call("analyzed: amt > #{k1} implies amt > 0", "II",
+           "SELECT id, w FROM t WHERE amt > #{k1} ORDER BY id",
+           "SELECT id, w FROM t WHERE amt + 0 > #{k1} ORDER BY id",
+           sel.call(->(r) { r[2] && r[2] > k1 }))
+  two.call("analyzed: st = '#{which}' AND amt IN (...) (partial OR/IN set)", "II",
+           "SELECT id, w FROM t WHERE st = '#{which}' AND amt IN (#{pts.join(', ')}) ORDER BY id",
+           "SELECT id, w FROM t WHERE st || '' = '#{which}' AND amt + 0 IN (#{pts.join(', ')}) ORDER BY id",
+           sel.call(->(r) { r[1] == which && r[2] && pts.include?(r[2]) }))
 
   out.join("\n") + "\n"
 end

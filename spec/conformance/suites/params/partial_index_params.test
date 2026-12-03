@@ -39,12 +39,12 @@ EXPLAIN SELECT id FROM pp WHERE amt > $1 AND n = 7
 Filter
 conjuncts=2
 1
-154
+78
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE amt > 30 AND n = 7
@@ -53,12 +53,12 @@ EXPLAIN SELECT id FROM pp WHERE amt > 30 AND n = 7
 Filter
 conjuncts=2
 1
-154
+78
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 # params: 30
 # cost: 301
@@ -143,12 +143,12 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY($1) AND n = 7
 Filter
 conjuncts=2
 1
-162
+82
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
@@ -157,12 +157,12 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
 Filter
 conjuncts=2
 1
-162
+82
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 # params: ARRAY[4, 33]
 # cost: 321
@@ -226,12 +226,12 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[$1, $2]) AND n = 7
 Filter
 conjuncts=2
 1
-166
+84
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
@@ -240,12 +240,12 @@ EXPLAIN SELECT id FROM pp WHERE amt = ANY(ARRAY[4, 33]) AND n = 7
 Filter
 conjuncts=2
 1
-162
+82
 1
 Scan pp
 Index bound: using pp_amt_pos; touched=3
-4
-141
+2
+71
 
 # params: 4, 33
 # cost: 329
@@ -267,12 +267,12 @@ EXPLAIN SELECT id FROM pp WHERE price > $1 AND n = 7
 Filter
 conjuncts=2
 1
-154
+78
 1
 Scan pp
 Index bound: using pp_price_pos; touched=3
-4
-141
+2
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE price > 2.5 AND n = 7
@@ -281,12 +281,12 @@ EXPLAIN SELECT id FROM pp WHERE price > 2.5 AND n = 7
 Filter
 conjuncts=2
 1
-154
+78
 1
 Scan pp
 Index bound: using pp_price_pos; touched=3
-4
-141
+2
+71
 
 # params: 2.5
 # cost: 338
@@ -312,12 +312,12 @@ EXPLAIN SELECT id FROM pp WHERE deleted = $1 AND n = 7
 Filter
 conjuncts=2
 2
-192
+79
 1
 Scan pp
 Index bound: using pp_live; touched=3
-5
-175
+2
+71
 
 query ITTII nosort
 EXPLAIN SELECT id FROM pp WHERE deleted = false AND n = 7
@@ -326,12 +326,12 @@ EXPLAIN SELECT id FROM pp WHERE deleted = false AND n = 7
 Filter
 conjuncts=2
 2
-192
+79
 1
 Scan pp
 Index bound: using pp_live; touched=3
-5
-175
+2
+71
 
 # params: false
 # cost: 352

@@ -6,7 +6,7 @@
 # serves UPDATE/DELETE targets. The canonical shape is a soft-delete index over the few live rows.
 # Rows never change; the `# cost:` lines pin the walk (each costs far less than the full scan).
 # Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.aggregates, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, types.boolean, null.three_valued, resource.cost_metering
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.update, dml.delete, dml.returning, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.aggregates, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, types.boolean, null.three_valued, resource.cost_metering
 
 statement ok
 CREATE TABLE sd (id i32 PRIMARY KEY, name text, rank i32, deleted_at i32, hot boolean)
@@ -135,9 +135,9 @@ DELETE FROM sd WHERE deleted_at IS NULL AND name >= 'n275' RETURNING id
 50
 75
 
-# a bare boolean predicate estimates at the default boolean selectivity (the partial index's own
-# `hot` conjunct is estimated structurally, 1/2, whatever the data), so this DELETE's full scan is
-# cheaper than walking the index with a point lookup (index_fetch) per entry
+# a bare boolean predicate estimates at the default boolean selectivity (on this un-analyzed table
+# the partial index's own `hot` conjunct is estimated structurally, 1/2, whatever the data), so this
+# DELETE's full scan is cheaper than walking the index with a point lookup (index_fetch) per entry
 # cost: 305
 query I rowsort
 DELETE FROM sd WHERE hot RETURNING id
@@ -162,3 +162,39 @@ query I rowsort
 SELECT count(*) FROM sd WHERE hot
 ----
 0
+
+# --- an analyzed table: the predicate's selectivity comes from column statistics -------------------
+
+statement ok
+CREATE TABLE sa (id i32 PRIMARY KEY, name text, hot boolean)
+
+statement ok
+INSERT INTO sa SELECT g, 'n' || g, g % 40 = 3 FROM generate_series(1, 400) AS g
+
+statement ok
+CREATE INDEX sa_hot ON sa (name) WHERE hot
+
+# un-analyzed, `hot` keeps its structural 1/2, so walking the index (a point lookup per entry) looks
+# dearer than the full scan
+# cost: 412
+query I rowsort
+SELECT count(*) FROM sa WHERE hot
+----
+10
+
+statement ok
+ANALYZE sa
+
+# analyzed, `hot` estimates from its TRUE MCV (10 of 400 rows), so the walk wins
+# cost: 352
+query I rowsort
+SELECT count(*) FROM sa WHERE hot
+----
+10
+
+# cost: 77
+query I rowsort
+DELETE FROM sa WHERE hot AND name < 'n2' RETURNING id
+----
+123
+163

@@ -140,13 +140,13 @@ EXPLAIN SELECT id, span FROM pc WHERE live = true
 0
 Filter
 conjuncts=1
-2
-73
+8
+289
 1
 Scan pc
 Index scan: using pc_live; touched=3
-2
-69
+8
+273
 
 query ITTII nosort
 EXPLAIN SELECT id, span FROM pc WHERE live = true ORDER BY span LIMIT 3
@@ -154,15 +154,15 @@ EXPLAIN SELECT id, span FROM pc WHERE live = true ORDER BY span LIMIT 3
 0
 Limit
 limit=3
-2
-73
+3
+284
 1
 Filter
 conjuncts=1
-2
-71
+8
+281
 2
 Scan pc
 Index scan: using pc_live; touched=3; ordered: index order: pc_live
-2
-69
+8
+273

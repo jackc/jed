@@ -1316,7 +1316,8 @@ func (db *engine) candidateAccessSelectivityWithStatistics(candidate scanCandida
 // the index holds only its qualifying rows (indexes.md §9), so its scan rows are the access
 // predicate's rows further narrowed by the index predicate (estimator.md §7). Each top-level
 // predicate conjunct that reads no column of a key element the access predicate constrains applies
-// its structural (statistics-free) selectivity, in predicate order. A conjunct over a constrained
+// its selectivity, in predicate order — refined by the table's column statistics where they apply,
+// else structural, exactly as a WHERE leaf is (statistics.md §6). A conjunct over a constrained
 // column is skipped, since it usually restates the access predicate's own range.
 func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate scanCandidate, rel scopeRel) selectivityExpr {
 	if access.kind == selectivityZero || access.kind == selectivityUnique {
@@ -1367,6 +1368,9 @@ func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate 
 	}
 	var conjuncts []*rExpr
 	flattenEstimatorBoolean(rindex.Predicate, reAnd, &conjuncts)
+	// The predicate reads the table's own columns (offset 0), wherever the relation sits in a join.
+	tableRel := rel
+	tableRel.offset = 0
 	result := access
 	for _, conjunct := range conjuncts {
 		touched := make([]bool, len(rel.table.Columns))
@@ -1381,7 +1385,7 @@ func (db *engine) partialIndexScanSelectivity(access selectivityExpr, candidate 
 		if overlaps {
 			continue
 		}
-		result = result.And(predicateSelectivity(conjunct))
+		result = result.And(db.predicateSelectivityWithStatistics(conjunct, tableRel))
 	}
 	return result
 }

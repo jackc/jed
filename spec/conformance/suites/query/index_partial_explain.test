@@ -3,7 +3,7 @@
 # predicate the WHERE implies (but does not restate) renders the ordinary `Index bound`. The
 # estimates apply the predicate's structural selectivity to the partial index's scan rows
 # (estimator.md §7). jed-only output. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.delete, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.explain, dml.explain, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, null.three_valued
+# requires: maintenance.analyze, ddl.create_table, ddl.primary_key, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_select, dml.delete, query.select, query.where_eq, query.comparison_order, query.order_by, query.limit, query.set_returning, query.explain, dml.explain, query.order_by_index_scan, query.index_partial, query.index_partial_implication, query.index_partial_full_scan, types.i32, types.text, null.three_valued
 
 statement ok
 CREATE TABLE ex (id i32 PRIMARY KEY, k i32, gone i32)
@@ -92,3 +92,57 @@ Scan ex
 Index bound: using ex_pos; touched=2
 36
 1225
+
+# --- an analyzed table: the predicate's selectivity comes from column statistics -------------------
+
+statement ok
+CREATE TABLE sa (id i32 PRIMARY KEY, name text, hot boolean)
+
+statement ok
+INSERT INTO sa SELECT g, 'n' || g, g % 40 = 3 FROM generate_series(1, 400) AS g
+
+statement ok
+CREATE INDEX sa_hot ON sa (name) WHERE hot
+
+# un-analyzed, `hot` keeps its structural 1/2: the full scan
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sa WHERE hot
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+602
+1
+Filter
+conjuncts=1
+200
+401
+2
+Scan sa
+Full scan; touched=1
+400
+401
+
+statement ok
+ANALYZE sa
+
+# analyzed, the full partial-index scan's rows come from `hot`'s TRUE MCV (10 of 400): the walk
+query ITTII nosort
+EXPLAIN SELECT count(*) FROM sa WHERE hot
+----
+0
+Aggregate
+groups=0 aggs=1
+1
+352
+1
+Filter
+conjuncts=1
+10
+341
+2
+Scan sa
+Index scan: using sa_hot; touched=1
+10
+341
