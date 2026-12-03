@@ -2140,6 +2140,71 @@ code: 42P21
 position: 40
 hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
 
+case: a scalar subquery brings the second collation
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY c || (SELECT s FROM ct LIMIT 1)
+code: 42P21
+position: 40
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a scalar subquery brings the first collation
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY (SELECT s FROM ct LIMIT 1) || c
+code: 42P21
+position: 57
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a set-operation scalar subquery is located at its first arm's column
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY c || (SELECT s FROM ct UNION SELECT s FROM ct LIMIT 1)
+code: 42P21
+position: 40
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a star-expanded scalar subquery column is located at the star
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
+setup: CREATE TABLE one (s text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY c || (SELECT * FROM one LIMIT 1)
+code: 42P21
+position: 40
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a qualified star is located at its qualifier
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
+setup: CREATE TABLE one (s text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY c || (SELECT one.* FROM one LIMIT 1)
+code: 42P21
+position: 40
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: two explicit collations in an ORDER BY key
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY s COLLATE "C" || c COLLATE "unicode"
+code: 42P21
+position: 46
+
+case: a function result keeps its argument's location
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY lower(c) || 'x' || upper(s)
+code: 42P21
+position: 52
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: UNION with a function result on the right
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct UNION SELECT upper(c) FROM ct
+code: 42P21
+position: 37
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
 case: two explicit collations in a concatenation
 load-unicode
 run: SELECT 'a' COLLATE "C" || ('b' COLLATE "unicode")

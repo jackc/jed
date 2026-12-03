@@ -569,12 +569,21 @@ identifier rule (grammar.md §3, `quote_identifier`); column and constraint name
 
 | dropped object | dependents (`{referenced}` in parentheses when it is not the dropped object) |
 |---|---|
-| table | views and materialized views reading it; foreign keys referencing it (`constraint {fk} on table {child}`) |
+| table | views and materialized views reading it; foreign keys referencing it (`constraint {fk} on table {child}`); views reading a sequence the table owns, serial or identity (`sequence {seq}`) |
 | view, materialized view | views and materialized views reading it |
-| column | generated columns reading it; views and materialized views reading it; foreign keys referencing it or declared on it (a self-reference); an `EXCLUDE` constraint whose predicate (not element) reads it; for an identity column, views reading its owned sequence (`sequence {seq}`) |
+| column | generated columns reading it; views and materialized views reading it; foreign keys referencing it or declared on it (a self-reference); an `EXCLUDE` constraint whose predicate (not element) reads it; for a column owning a sequence (serial or identity), views reading that sequence (`sequence {seq}`) |
 | a primary key or unique constraint, or a unique index | foreign keys whose referenced columns it backs, against `index {name}` (the constraint's name) |
-| type, domain | table columns of the type (or an array of it); composite fields of it; domains over it (`type {d}`); stored expressions naming it — a column default, a generated column (`column {c} of table {t}`), a CHECK, an expression index's key or predicate (`index {i}`), a domain default (`type {d}`) or CHECK (`constraint {name}`); views reading it |
+| type, domain | table columns of the type (or an array of it; a column declared with a domain is a column of that domain only, not of its base type); composite fields of it; domains over it (`type {d}`); stored expressions naming it — a column default, a generated column (`column {c} of table {t}`), a CHECK, an expression index's key or predicate (`index {i}`), a domain default (`type {d}`) or CHECK (`constraint {name}`); views reading it |
 | sequence | column defaults naming it (also a serial column's owned sequence); views reading it |
+
+A materialized view's column is described `column {c} of materialized view {m}`. The Detail of an
+`ALTER TABLE` drop is built from the catalog as it was before the statement. A statement that drops
+several objects (`DROP TABLE a, b`) marks every target visited, so no target is listed as another's
+dependent, and walks the targets in statement order. `ALTER TABLE … DROP COLUMN` of a primary-key
+column that has dependents is `2BP01` with this Detail before jed's own `0A000` for a primary-key
+column, PostgreSQL's order. `DROP CONSTRAINT {t}_pkey` stays `42704`, since jed has no
+primary-key constraint object ([alter.md](alter.md) §2.3); `DROP PRIMARY KEY` carries the Detail
+PostgreSQL gives for that drop.
 
 A listed column's own dependents follow it: a view over a generated column that depends on the dropped
 column (`view v depends on column c of table t`), or a view over a column of the dropped type. A
@@ -671,7 +680,9 @@ indeterminate-collation errors (raised at execution in PostgreSQL).
 
 **Collation conflicts** (`42P21`) are positioned as PostgreSQL's `assign_collations_walker` /
 `select_common_collation` do. Every collation derivation (collation.md §1) carries a location: a
-column reference's is the reference, a `COLLATE` clause's is its `COLLATE` keyword, and a derivation
+column reference's is the reference, a `COLLATE` clause's is its `COLLATE` keyword, a scalar
+subquery's is its first output column's expression (for a set-operation body, the first arm's; for a
+`*`-expanded column, the `*`, or the qualifier of `t.*`), and a derivation
 a node takes from its inputs keeps the location of the input it came from (the first input that
 carried it; an explicit input replacing an implicit one brings its own). When two different implicit
 collations combine, the conflict records the location of the input that brought the **second** —

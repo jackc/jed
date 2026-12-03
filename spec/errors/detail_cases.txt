@@ -902,12 +902,13 @@ run: DROP TABLE "My T"
 code: 2BP01
 detail: constraint Fk K on table "C c" depends on table "My T"
 
+# jed: no PRIMARY KEY constraint object exists, so t_pkey is unknown (alter.md §2.3); PostgreSQL
+# gives 2BP01 here, with the Detail jed gives for DROP PRIMARY KEY (next case).
 case: drop primary key constraint with a foreign key
 setup: CREATE TABLE t (a int PRIMARY KEY, b int)
 setup: CREATE TABLE c (x int REFERENCES t)
 run: ALTER TABLE t DROP CONSTRAINT t_pkey
-code: 2BP01
-detail: constraint c_x_fkey on table c depends on index t_pkey
+code: 42704
 
 # jed: PostgreSQL has no DROP PRIMARY KEY; its DROP CONSTRAINT t_pkey gives this Detail.
 case: drop primary key with a foreign key
