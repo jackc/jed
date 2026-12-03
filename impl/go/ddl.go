@@ -5494,16 +5494,24 @@ func (db *engine) executeDropSequence(ds *dropSequence) (outcome, error) {
 			// first), so the column name for the detail resolves. The scope-aware lkpTable finds an
 			// owned TEMP sequence's temp owner (temp-tables.md §8).
 			colName, tableName := "", seq.OwnedBy.Table
+			identity := false
 			if t, ok := db.lkpTable(seq.OwnedBy.Table); ok {
 				tableName = t.Name
 				if int(seq.OwnedBy.Column) < len(t.Columns) {
 					colName = t.Columns[seq.OwnedBy.Column].Name
+					identity = t.Columns[seq.OwnedBy.Column].Identity != nil
 				}
+			}
+			// An identity column's sequence is internal to the column: PostgreSQL refuses the drop
+			// as "column … requires it", with no dependent list (error-fields.md §9.11).
+			detail := ""
+			if !identity {
+				detail = db.dropSequenceDetail(seq, true)
 			}
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 				"cannot drop sequence %s because other objects depend on it: default value for column %s of table %s depends on sequence %s",
 				seq.Name, colName, tableName, seq.Name,
-			)).withDetail(db.dropSequenceDetail(seq, true))
+			)).withDetail(detail)
 		}
 		// A column DEFAULT that names the sequence depends on it (sequences.md §1): 2BP01, as in
 		// PostgreSQL. Its CASCADE would drop the default too: not supported.

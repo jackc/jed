@@ -17,14 +17,15 @@ import (
 // depMaxReported is PostgreSQL's MAX_REPORTED_DEPS.
 const depMaxReported = 100
 
-// depKind is what further dependents a listed object has: views and columns have their own, every
-// other object (a foreign key, a constraint, a default, an index, a domain) lists none.
+// depKind is what further dependents a listed object has: views, columns, and domains have their
+// own, every other object (a foreign key, a constraint, a default, an index) lists none.
 type depKind int
 
 const (
 	depLeaf depKind = iota
 	depView
 	depColumn
+	depDomain
 )
 
 // depObject is one object of the walk: its description (PostgreSQL's getObjectDescription) and, for
@@ -32,7 +33,7 @@ const (
 type depObject struct {
 	desc string
 	kind depKind
-	view string        // depView: the view's name
+	view string        // depView: the view's name; depDomain: the domain's name
 	col  *depColumnRef // depColumn: the column
 }
 
@@ -60,6 +61,9 @@ type depWalker struct {
 	db    *engine
 	seen  map[string]bool
 	lines []string
+	// dropping is the domains a DROP TYPE / DROP DOMAIN statement drops, which a listed domain's
+	// walk skips like the dropped one's.
+	dropping []string
 }
 
 func (db *engine) newDepWalker(roots ...string) *depWalker {
@@ -84,6 +88,8 @@ func (w *depWalker) add(edges []depEdge) {
 			w.add(w.viewDependents(e.dep.view, e.dep.desc))
 		case depColumn:
 			w.add(w.columnDependents(e.dep.col, e.dep.desc))
+		case depDomain:
+			w.add(w.typeDependents(e.dep.view, w.dropping))
 		}
 	}
 }
@@ -285,8 +291,11 @@ func (w *depWalker) typeDependents(name string, dropping []string) []depEdge {
 		}
 		for _, t := range snap.tablesSorted() {
 			listed := make([]bool, len(t.Columns))
+			// A materialized view's own columns are never listed as columns of the type: it is
+			// reached through the table column it reads, or as a view naming the type.
+			matview := w.db.depRelationWord(t) != "table"
 			for ci, c := range t.Columns {
-				if ofType(c.Type, c.Domain) {
+				if !matview && ofType(c.Type, c.Domain) {
 					listed[ci] = true
 					out = append(out, depEdge{w.db.depColumnObject(&depColumnRef{
 						snap: snap, tableKey: t.Name, table: t, ci: ci, original: t, origOf: identityOrdinal}), via})
@@ -347,7 +356,7 @@ func (w *depWalker) typeDependents(name string, dropping []string) []depEdge {
 		}
 		over := (d.BaseDomain != nil && d.BaseDomain.Name == name) || (d.BaseDomain == nil && d.Type.userTypeName() == name)
 		if over || (d.Default != nil && names(d.Default.ExprText, &d.Default.Expr, d.Default.Unparsed)) {
-			out = append(out, depEdge{depObject{desc: "type " + quoteIdentifier(d.Name)}, via})
+			out = append(out, depEdge{depObject{desc: "type " + quoteIdentifier(d.Name), kind: depDomain, view: d.Name}, via})
 		}
 		for i := range d.Checks {
 			ck := &d.Checks[i]
@@ -401,7 +410,8 @@ func (w *depWalker) sequenceDependents(seq *sequenceDef, withOwner bool) []depEd
 
 // --- the Details of each drop ------------------------------------------------------------------------
 
-// dropTablesDetail is the Detail of a DROP TABLE of the tables keyed targets (in statement order).
+// dropTablesDetail is the Detail of a DROP TABLE of the tables keyed targets (in statement order),
+// walked in reverse statement order as PostgreSQL reports its deletion list backwards.
 func (db *engine) dropTablesDetail(targets []string) string {
 	dropping := map[string]bool{}
 	var roots []string
@@ -410,7 +420,8 @@ func (db *engine) dropTablesDetail(targets []string) string {
 		roots = append(roots, "table "+quoteIdentifier(key))
 	}
 	w := db.newDepWalker(roots...)
-	for _, key := range targets {
+	for i := len(targets) - 1; i >= 0; i-- {
+		key := targets[i]
 		snap := db.readSnap()
 		if db.isTempTable(key) {
 			snap = db.tempSnap()
@@ -424,15 +435,16 @@ func (db *engine) dropTablesDetail(targets []string) string {
 	return w.detail()
 }
 
-// dropViewsDetail is the Detail of a DROP VIEW / DROP MATERIALIZED VIEW of targets.
+// dropViewsDetail is the Detail of a DROP VIEW / DROP MATERIALIZED VIEW of targets, walked in
+// reverse statement order.
 func (db *engine) dropViewsDetail(targets []string) string {
 	var roots []string
 	for _, v := range targets {
 		roots = append(roots, db.depViewObject(v).desc)
 	}
 	w := db.newDepWalker(roots...)
-	for _, v := range targets {
-		w.add(w.viewDependents(v, db.depViewObject(v).desc))
+	for i := len(targets) - 1; i >= 0; i-- {
+		w.add(w.viewDependents(targets[i], db.depViewObject(targets[i]).desc))
 	}
 	return w.detail()
 }
@@ -449,6 +461,7 @@ func (db *engine) dropColumnDetail(ref *depColumnRef) string {
 // statement drops).
 func (db *engine) dropTypeDetail(name string, dropping []string) string {
 	w := db.newDepWalker("type " + quoteIdentifier(name))
+	w.dropping = dropping
 	w.add(w.typeDependents(name, dropping))
 	return w.detail()
 }
