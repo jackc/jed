@@ -1256,7 +1256,9 @@ export function analyzeRecursiveCte(
 // wrapping it whose list does not shadow `name`. undefined when the reference sits anywhere deeper.
 export function searchCycleSelect(term: QueryExpr, name: string): Select | undefined {
   if (term.kind === "select") {
-    return fromRelations(term).some((t) => isPlainRelation(t) && t.name === name) ? term : undefined;
+    return fromRelations(term).some((t) => isPlainRelation(t) && t.name === name)
+      ? term
+      : undefined;
   }
   if (term.kind === "withExpr" && !term.ctes.some((c) => c.name === name)) {
     return searchCycleSelect(term.body, name);
