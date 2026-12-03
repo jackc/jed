@@ -873,7 +873,9 @@ also be an array element (`mood[]`) or a composite field:
 
 A label is at most 63 bytes. An enum compares only with values of its own type: comparing it with
 another enum or a `text` value is `42883`, and casts go only to and from `text`. `DROP TYPE` fails
-with `2BP01` while a column, field, or view uses the type. `ALTER TYPE … RENAME VALUE` is not
+with `2BP01` while a column, field, or view uses the type, or while a stored expression — a
+`DEFAULT`, a `CHECK`, an index expression, a generated column, or a domain's check — names it in a
+cast such as `'ok'::mood`. `ALTER TYPE … RENAME VALUE` is not
 supported yet.
 
 ## Domains
@@ -903,8 +905,10 @@ is added `NOT VALID`, which checks only values assigned from then on:
 <LiveSql demo="domainAlterDemo" query={domainAlterDemo} rows={7} />
 
 `DROP DOMAIN` fails with `2BP01` while a column, a composite field, another domain, or a view uses
-it. A few edges differ from PostgreSQL: a `CREATE TABLE … AS` column computed from a domain value
-has the base type, and `RENAME TO` is refused while a view or a stored expression names the domain.
+it, or while a stored expression names it in a cast (`CHECK (a::posint > 0)`). A few edges differ
+from PostgreSQL: a `CREATE TABLE … AS` column computed from a domain value has the base type,
+`RENAME TO` is refused while a view or a stored expression names the domain as a type, and
+`DROP … CASCADE` does not drop the columns or expressions that use a type.
 
 <span id="time-zones"></span>
 

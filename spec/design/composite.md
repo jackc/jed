@@ -247,8 +247,36 @@ structural comparator (§5) whether or not the column is a key.
 
 `DROP TYPE` is **`RESTRICT` by default**. It
 fails with **`2BP01`** if any table column or any other composite type's field still references
-the type, or a view depends on it ([views.md](views.md) §6.2). `CASCADE` drops the dependent views;
-`CASCADE` of a type a column or field references is `0A000` (PostgreSQL would drop the column too); otherwise it removes the type from the catalog. `DROP TYPE IF EXISTS` on a missing type
+the type, a stored expression names it (below), or a view depends on it ([views.md](views.md) §6.2).
+`CASCADE` drops the dependent views; `CASCADE` of a type a column, field, or stored expression uses
+is `0A000` (PostgreSQL would drop the column, default, constraint, or index too); otherwise it
+removes the type from the catalog.
+
+**Stored expressions.** A stored expression *depends on* every user-defined type — composite, enum
+([enum.md](enum.md) §1.2), or domain ([domain.md](domain.md) §6) — it names **as a type**: a cast
+target (`'ok'::mood`, `CAST(x AS addr)`, `'{ok}'::mood[]` with every array suffix stripped) or a
+typed literal (`mood 'ok'`, `addr '(x,1)'`) — exactly the positions a view body's trace records. The
+stored expressions are a table's column `DEFAULT`s, stored generation expressions, `CHECK`s,
+expression index keys and partial-index predicates (main and session-temporary tables), and every
+domain's default and checks. A name in any other position (a column or function spelled like the
+type) is no dependency, as in PostgreSQL. The `2BP01` message names the first dependent in a fixed
+order (CLAUDE.md §8), with PostgreSQL's descriptions: the tables in name byte order (main, then
+temporary), each table's columns in ordinal order (`default value for column c of table t`, then a
+generation expression's `column c of table t`), its checks (`constraint n on table t`), its indexes in
+name order (`index i`); then the domains in name order (a default's `type d`, then each check's
+`constraint n`). Domains the same `DROP DOMAIN` drops are skipped.
+
+*Derived, not persisted.* The dependency is computed when the `DROP` runs, by walking the parsed AST
+the catalog already holds for every stored expression; nothing is persisted and the file format is
+unchanged. A persisted dependency list would need a format bump and a migration of every existing
+expression, and would duplicate what the expression already says. The walk is deterministic (the
+fixed order above, no hash iteration) and bounded by the catalog's total stored-expression size —
+the same order of work as the existing column and field scans, and DDL is not metered. An expression
+whose stored text this binary cannot parse ([unparsable-definitions.md](unparsable-definitions.md))
+falls back to a conservative scan: any identifier token spelled as the type counts. The same walk
+decides `ALTER DOMAIN … RENAME TO`'s refusal ([domain.md](domain.md) §5). (A virtual generated
+column cannot name a user-defined type at all — `0A000`, PostgreSQL's rule,
+[generated-columns.md](generated-columns.md).) `DROP TYPE IF EXISTS` on a missing type
 is a no-op success; without `IF EXISTS`, a missing type is `42704`. The check runs against the
 writer's pending catalog under the single-writer staging model (CLAUDE.md §3) — the type set a
 `DROP` sees is the same one a concurrent reader does not, until commit.

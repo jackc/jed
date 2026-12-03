@@ -213,10 +213,11 @@ catalog and commits or rolls back with its transaction.
 - **`RENAME TO new`** — `42710` when any type has the name `new`. Every by-name reference (columns,
   composite fields, array elements, other domains' bases) follows the new name. Because jed persists
   expressions as canonical text, a rename is **`0A000`** while a view depends on the domain, or while
-  any stored expression text — a table's `CHECK`, `DEFAULT`, generation expression, expression index
-  key or partial-index predicate, or any domain's check or default — contains an identifier token
-  spelled as the domain's name (a conservative token scan; a column that happens to share the name
-  blocks it too). PostgreSQL stores parse trees by OID and has no such limit; this is ledgered.
+  a stored expression — a table's `CHECK`, `DEFAULT`, generation expression, expression index key or
+  partial-index predicate, or any domain's check or default — names the domain **as a type** (a cast
+  target or typed literal: the dependency walk of [composite.md](composite.md) §7). A column or
+  function that merely shares the name does not block it. PostgreSQL stores parse trees by OID and
+  has no such limit; this is ledgered.
 - `OWNER TO`, `SET SCHEMA`, and every other form are `0A000`.
 
 ## 6. `DROP DOMAIN`
@@ -229,9 +230,12 @@ base, or a view depends on it — dependents that the same statement also drops 
 outer, inner`). `CASCADE` drops dependent views and is `0A000` while a column, field, or domain uses
 the domain — the rule `DROP TYPE … CASCADE` has (composite.md §7); PostgreSQL drops those columns.
 
-A stored expression that names a domain in a cast (a table `CHECK (a::d > 0)`, a column `DEFAULT
-1::d`) is not a tracked dependency, as for composite and enum types; after the drop that expression
-fails to resolve (`42704`) when next used. This is a shared follow-on for every user-defined type.
+A stored expression that names a domain in a cast or typed literal (a table `CHECK (a::d > 0)`, a
+column `DEFAULT 1::d`, an index key `(a::d)`, another domain's `CHECK (VALUE::d > 0)`) depends on it,
+as for composite and enum types ([composite.md](composite.md) §7): `RESTRICT` is `2BP01` naming the
+first dependent, and `CASCADE` is `0A000` (PostgreSQL drops the default, constraint, or index). A
+domain the same statement drops is no dependent (`DROP DOMAIN p2, pos` where `p2`'s check names
+`pos`).
 
 ## 7. Catalog bytes (`format_version` 58)
 
@@ -272,8 +276,9 @@ corpus exercises them:
 2. **A same-domain value re-checks** — a cast `x::d` or an assignment `SET a = a` where the value is
    already a `d`: PostgreSQL adds no domain coercion when the expression's type is already the
    domain. Observable only on a value stored before a `NOT VALID` constraint.
-3. **`RENAME TO` is `0A000`** while a view or a stored expression names the domain (§5).
-4. **`DROP … CASCADE` does not drop dependent columns** (`0A000`), as for every user-defined type.
+3. **`RENAME TO` is `0A000`** while a view or a stored expression names the domain as a type (§5).
+4. **`DROP … CASCADE` does not drop dependent columns, defaults, constraints, or indexes**
+   (`0A000`), as for every user-defined type.
 5. **`d[]` of a domain over an array** is `0A000` (jed has no nested array types); PostgreSQL
    creates an array of the array domain.
 6. **No `NOTICE`** for `DROP CONSTRAINT IF EXISTS` / `DROP DOMAIN IF EXISTS` of a missing name.
@@ -288,8 +293,9 @@ corpus exercises them:
 - Domains in column-definition lists and `json[b]_populate_record` (§4).
 - Host functions in domain checks and defaults, with persisted host-function dependencies (§1).
 - A cast to a collated domain deriving the domain's collation (§8.8).
-- `RENAME TO` rewriting the stored expressions that name the domain (§5); tracked dependencies for a
-  domain named inside a stored expression (§6).
+- `RENAME TO` rewriting the stored expressions and view bodies that name the domain (§5).
+- `DROP … CASCADE` dropping the defaults, constraints, indexes, and columns whose stored expressions
+  name the domain (§6), shared with every user-defined type ([composite.md](composite.md) §7).
 - The integrity check's `constraints` pass re-checking domain constraints against stored values
   ([integrity-check.md](integrity-check.md) §8).
 - An array of a domain whose base is an array (§2), with nested arrays. (One whose base carries a
@@ -308,7 +314,7 @@ corpus exercises them:
 | A missing base type, domain, or constraint | `42704` undefined_object |
 | `ALTER DOMAIN` / `DROP DOMAIN` of a composite or enum; `VALIDATE` of the `NOT NULL` | `42809` wrong_object_type |
 | `COLLATE` on a non-collatable base; a non-boolean check; a default not assignable to the base | `42804` datatype_mismatch |
-| A subquery in a check or default; a column reference in a default; `NOT NULL NOT VALID`; `ADD`/`SET NOT NULL`/`VALIDATE` while a container column uses the domain; `RENAME TO` blocked (§5); `DROP … CASCADE` with column dependents; a host function in a check or default; `OWNER TO` / `SET SCHEMA`; `d[]` over an array or typmod domain | `0A000` feature_not_supported |
+| A subquery in a check or default; a column reference in a default; `NOT NULL NOT VALID`; `ADD`/`SET NOT NULL`/`VALIDATE` while a container column uses the domain; `RENAME TO` blocked (§5); `DROP … CASCADE` with column or stored-expression dependents; a host function in a check or default; `OWNER TO` / `SET SCHEMA`; `d[]` over an array or typmod domain | `0A000` feature_not_supported |
 | A NULL assigned to a `NOT NULL` domain; `SET NOT NULL` over a stored NULL | `23502` not_null_violation |
 | A value failing a domain check; `ADD CHECK` / `VALIDATE` over a failing stored value | `23514` check_violation |
 | An identity column of a domain type | `22023` invalid_parameter_value |

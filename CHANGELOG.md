@@ -56,6 +56,13 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`DROP TYPE` and `DROP DOMAIN` refuse (`2BP01`) while a stored expression names the type** in a
+  cast or typed literal: a column `DEFAULT`, a `CHECK`, a stored generation expression, an
+  expression index key or partial-index predicate, or another domain's default or check, as in
+  PostgreSQL. Before this change the drop succeeded and left the expression failing (`42704`) when
+  next used. `CASCADE` of such a type is `0A000`. `ALTER DOMAIN … RENAME TO` is now refused only
+  when a stored expression names the domain as a type, not when a column merely shares its name
+  ([composite.md §7](spec/design/composite.md)).
 - **`numeric(p,s)` columns with `19 ≤ p ≤ 38` use a 16-byte fixed-width slot** instead of the
   variable-length form: scans of such columns run up to about 20% faster in the Rust and Go cores, and a
   table of typical values is about 15% larger on disk ([decimal.md §6a](spec/design/decimal.md)).

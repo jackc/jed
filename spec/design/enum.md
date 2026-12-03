@@ -86,8 +86,10 @@ a rewrite of every persisted text first.
 ### 1.2 `DROP TYPE`
 
 Shared with composite types ([composite.md §7](composite.md)): `RESTRICT` by default, `2BP01` while
-a table column, a composite field, an array column or field of `mood[]`, or a view depends on the
-type; `CASCADE` drops dependent views, and is `0A000` while a column or field uses the type;
+a table column, a composite field, an array column or field of `mood[]`, a stored expression that
+names the type in a cast or typed literal (a `DEFAULT`, `CHECK`, generation expression, index key or
+predicate, or a domain's default or check), or a view depends on the type; `CASCADE` drops dependent
+views, and is `0A000` while a column, field, or stored expression uses the type;
 `IF EXISTS` on a missing type is a no-op; a missing type is `42704`.
 
 ## 2. Values, input and output

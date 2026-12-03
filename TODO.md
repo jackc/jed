@@ -93,9 +93,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     nesting gate (`XX001` on a crafted body), as the `jsonb` decoder does ([json.md §6.4](spec/design/json.md)).
 - [x] **Composite types.** → [composite.md](spec/design/composite.md)
   - [ ] _follow-on:_ an array-of-composite field as a key, and a composite foreign key (`0A000`).
-  - [ ] _follow-on:_ `DROP TYPE` dependencies from stored expressions. A `DEFAULT`, `CHECK` or
-    expression-index key that names the type only in a cast records no dependency, so `DROP TYPE`
-    succeeds and leaves the expression failing; PostgreSQL refuses (`2BP01`) ([composite.md §7](spec/design/composite.md)).
+  - [ ] _follow-on:_ `DROP TYPE` / `DROP DOMAIN … CASCADE` dropping what uses the type — a column or
+    composite field of it, and a default, constraint, index, or generated column whose stored
+    expression names it, as PostgreSQL does (`0A000` today — [composite.md §7](spec/design/composite.md)).
 - [x] **Enum types.** → [enum.md](spec/design/enum.md)
   - [ ] _follow-on:_ `ALTER TYPE … RENAME VALUE` — needs every persisted expression text that names
     the old label (defaults, checks, predicates, view bodies, generated columns) rewritten first
@@ -117,8 +117,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a cast to a collated domain derives the domain's collation, as PostgreSQL's
     `CoerceToDomain` does ([domain.md §8](spec/design/domain.md)).
   - [ ] _follow-on:_ `ALTER DOMAIN … RENAME TO` while a view or stored expression names the domain —
-    rewrite those texts instead of refusing (`0A000` today — [domain.md §5](spec/design/domain.md)).
-    `DROP DOMAIN` dependencies from stored expressions are the composite follow-on above.
+    rewrite those texts instead of refusing (`0A000` today, only while one names the domain as a
+    type — [domain.md §5](spec/design/domain.md)).
   - [ ] _follow-on:_ an array of a domain whose base is an array (`0A000` today), with nested-array
     domains ([domain.md §2](spec/design/domain.md)).
   - [ ] _follow-on:_ `jed_types` rows for domains and enums, with their `kind`
