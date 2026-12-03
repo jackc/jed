@@ -33475,8 +33475,8 @@ export type IndexRange = {
 };
 
 // KeySlot is how one index key component's nullable slot is skipped to recover an entry's
-// storage-key suffix (indexes.md §5.1, encoding.md §2.2): every scalar key encoding is
-// self-delimiting, either by a fixed width or by its own terminator. "fixed" is a fixed-width body
+// storage-key suffix (indexes.md §5.1, encoding.md §2.2): every key encoding is self-delimiting,
+// either by a fixed width or by its own terminator / structure. "fixed" is a fixed-width body
 // (the integers, bool, uuid, date, timestamps, floats, interval's 16 bytes); "terminated" is
 // text-/bytea-terminated-escape (encoding.md §2.4/§2.6); "decimal" is decimal-order-preserving
 // (§2.5); "collated" is text-collated-sortkey (§2.12).
@@ -33490,6 +33490,9 @@ export type KeySlot = (
   | { kind: "terminated" }
   | { kind: "decimal" }
   | { kind: "collated" }
+  // A container or enum element (range §2.11, array §2.14, composite §2.15, enum §2.17), skipped by
+  // its structure (keyTypeBodyLen); collated selects a collated text element's sort-key form.
+  | { kind: "typed"; ct: ColType; collated: boolean }
 ) & { readonly order?: KeyOrder };
 
 // keySlotWithOrder is slot under the key element's sort order.
@@ -33523,6 +33526,16 @@ export function keySlotForScalar(ty: ScalarType, collated: boolean): KeySlot | n
   }
 }
 
+// keySlotForType is the slot form of a key element of catalog type ty (a column's type, or an
+// expression key's result type): a scalar's keySlotForScalar form, else a container / enum element's
+// structural "typed" form (indexes.md §5.1), resolved against snap. collated selects a non-C text
+// key's sort-key form. null for a type with no key encoding.
+export function keySlotForType(ty: Type, collated: boolean, snap: Snapshot): KeySlot | null {
+  if (ty.kind === "scalar") return keySlotForScalar(ty.scalar, collated);
+  if (ty.kind === "record") return null;
+  return { kind: "typed", ct: snap.resolveColType(ty), collated };
+}
+
 // terminatedLen is the length of a `*-terminated-escape` body starting at key[from] (`0x00 0xFF` an
 // escaped NUL, `0x00 0x01` the end), each byte read as b ^ m (m = 0xFF for a DESC slot's inverted
 // body); null when truncated.
@@ -33536,6 +33549,80 @@ function terminatedLen(key: Uint8Array, from: number, m: number): number | null 
       i += 2;
     } else {
       i++;
+    }
+  }
+}
+
+// keyTypeBodyLen is the length of a key body of type ct at key[at], each byte read as b ^ m (m = 0xFF
+// under DESC): a scalar's self-delimited body, or a container's framing around its elements' bodies
+// (encoding.md §2.11 range, §2.14 array, §2.15 composite), or an enum's sort key (§2.17). Every
+// key body is self-delimiting, so an index entry splits into its key slots and its storage-key
+// suffix (the integrity check's uniqueness pass, integrity-check.md §3.4, and the key-suffix skip,
+// indexes.md §5.1). null when it does not read.
+export function keyTypeBodyLen(
+  ct: ColType,
+  collated: boolean,
+  key: Uint8Array,
+  at: number,
+  m: number,
+): number | null {
+  // enum-sortkey-terminated (encoding.md §2.17): the sort key ends at its only 0x00.
+  const enumLen = (pos: number): number | null => {
+    for (let i = pos; i < key.length; i++) if ((key[i]! ^ m) === 0x00) return i + 1 - pos;
+    return null;
+  };
+  const scalarLen = (s: ColType, coll: boolean, pos: number): number | null => {
+    if (s.kind === "enum") return enumLen(pos);
+    if (s.kind !== "scalar") return null;
+    const slot = keySlotForScalar(s.scalar, coll);
+    return slot === null ? null : keyBodyLen(slot, key, pos, m);
+  };
+  let pos = at;
+  const byte = (): number | null => (pos < key.length ? key[pos++]! ^ m : null);
+  switch (ct.kind) {
+    case "scalar":
+      return scalarLen(ct, collated, at);
+    case "enum":
+      return enumLen(at);
+    case "range": {
+      const b = byte();
+      if (b === 0) return 1; // empty
+      if (b !== 1) return null;
+      for (const unbounded of [0x00, 0x02]) {
+        const marker = byte();
+        if (marker === unbounded) continue;
+        if (marker !== 1) return null;
+        const n = scalarLen(ct.elem, false, pos);
+        if (n === null) return null;
+        pos += n + 1; // the element body, then its inclusivity byte
+      }
+      return pos <= key.length ? pos - at : null;
+    }
+    case "array": {
+      for (;;) {
+        const marker = byte();
+        if (marker === 0) break;
+        if (marker === 2) continue; // a NULL element
+        if (marker !== 1) return null;
+        const n = scalarLen(ct.elem, collated, pos);
+        if (n === null) return null;
+        pos += n;
+      }
+      const ndim = byte();
+      if (ndim === null) return null;
+      pos += ndim * 8; // per dimension a u32 length and an i32 lower bound
+      return pos <= key.length ? pos - at : null;
+    }
+    case "composite": {
+      for (const f of ct.fields) {
+        const tag = byte();
+        if (tag === 1) continue; // a NULL field
+        if (tag !== 0) return null;
+        const n = keyTypeBodyLen(f.type, false, key, pos, m);
+        if (n === null) return null;
+        pos += n;
+      }
+      return pos - at;
     }
   }
 }
@@ -33606,6 +33693,12 @@ export function keyBodyLen(slot: KeySlot, key: Uint8Array, body: number, m: numb
       const t = terminatedLen(key, body + i, m);
       if (t === null) return null;
       n = i + t;
+      break;
+    }
+    case "typed": {
+      const t = keyTypeBodyLen(slot.ct, slot.collated, key, body, m);
+      if (t === null) return null;
+      n = t;
       break;
     }
   }
@@ -33696,8 +33789,9 @@ export type IndexBound = {
 // agreed equality conjunct into the prefix and stopping at the first column that has no equality
 // (taking its range conjuncts, if any, as the trailing range). null for a non-B-tree index, a Skewed
 // collated bound column (whose stored keys are at the file's pinned version — collation.md §12), no
-// bound at all, or an ineligible suffix (an element after the equality prefix that is not a scalar
-// with a self-delimiting key encoding — the key-suffix skip needs it). siblingRange opens the index-nested-loop door:
+// bound at all, or an ineligible suffix (an element after the equality prefix with no key slot rule —
+// every keyable scalar, container and enum element has one, indexes.md §5.1). siblingRange opens the
+// index-nested-loop door:
 // a bare sibling "column" node inside that global slot interval is resolved per outer row. null is
 // the ordinary once-materialized bound.
 export function buildIndexAccessPredicate(
@@ -33785,19 +33879,20 @@ export function buildIndexAccessPredicate(
     break; // first non-equality element ends the prefix (with or without a trailing range)
   }
   if (eqCols.length === 0 && range === null) return null; // nothing bound
-  const suffix = indexSuffixSlots(rel, rindex, eqCols.length);
+  const suffix = indexSuffixSlots(rel, rindex, eqCols.length, snap);
   if (suffix === null) return null;
   return { nameKey: idx.name, eqCols, range, suffix };
 }
 
 // indexSuffixSlots are the slot forms of the resolved index's key elements from `from` onward
 // (indexes.md §5.1): each is skipped past the known equality prefix to recover an entry's storage
-// key, so each must be a scalar with a key encoding (a column's type, or an expression's result
-// type). null when one is a container (range/array/composite) element.
+// key — a scalar by its width or terminator, a container or enum element (a column's type, or an
+// expression's result type) by its structure. null only for a type with no key encoding.
 export function indexSuffixSlots(
   rel: ScopeRel,
   rindex: ResolvedIndex,
   from: number,
+  snap: Snapshot,
 ): KeySlot[] | null {
   const suffix: KeySlot[] = [];
   for (let ki = from; ki < rindex.keys.length; ki++) {
@@ -33805,13 +33900,9 @@ export function indexSuffixSlots(
     let slot: KeySlot | null;
     if (key.kind === "column") {
       const col = rel.table.columns[key.column]!;
-      const s = typeAsScalar(col.type);
-      if (s === undefined) return null;
-      slot = keySlotForScalar(s, col.collation !== null);
+      slot = keySlotForType(col.type, col.collation !== null, snap);
     } else {
-      const s = typeAsScalar(key.type);
-      if (s === undefined) return null;
-      slot = keySlotForScalar(s, key.coll !== null);
+      slot = keySlotForType(key.type, key.coll !== null, snap);
     }
     if (slot === null) return null;
     // The slot reads the element's own NULL tag and (DESC) inverted body (indexes.md §11).
@@ -33849,7 +33940,7 @@ export function buildPartialIndexFullScan(
       return null;
     }
   }
-  const suffix = indexSuffixSlots(rel, rindex, 0);
+  const suffix = indexSuffixSlots(rel, rindex, 0, snap);
   if (suffix === null) return null;
   return { nameKey: idx.name, eqCols: [], range: null, suffix };
 }
@@ -36734,11 +36825,10 @@ function buildIndexIntervalSetPlanConjuncts(
   const { tuple, hasSet } = walkTupleMembers(conjuncts, rel, cols, snap, siblingRange);
   if (!hasSet) return null;
   // A key column's self-delimiting slot form (indexes.md §5.1): every scalar key type, collated text
-  // included, can be stepped over without knowing its value.
+  // included, and every container or enum element can be stepped over without knowing its value.
   const slotOf = (c: number): KeySlot | null => {
     const col = rel.table.columns[c]!;
-    const ty = typeAsScalar(col.type);
-    return ty === undefined ? null : keySlotForScalar(ty, col.collation !== null);
+    return keySlotForType(col.type, col.collation !== null, snap);
   };
   const skippable = (c: number): boolean => slotOf(c) !== null;
   // A leading range, or a leading membership subquery (which widens to the whole index if it is
@@ -37394,8 +37484,7 @@ export function inventoryINLCandidates(
     let skippable = true;
     for (let j = 1; j < cols.length; j++) {
       const col = rel.table.columns[cols[j]!]!;
-      const ts = typeAsScalar(col.type);
-      const slot = ts === undefined ? null : keySlotForScalar(ts, col.collation !== null);
+      const slot = keySlotForType(col.type, col.collation !== null, snap);
       if (slot === null) {
         skippable = false;
         break;

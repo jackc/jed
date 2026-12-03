@@ -55,8 +55,7 @@ import {
   fkProbeSteps,
   gistOpclassFor,
   indexEntryKeysSteps,
-  keyBodyLen,
-  keySlotForScalar,
+  keyTypeBodyLen,
   type ResolvedIndex,
   type RExpr,
   sameSet,
@@ -1805,77 +1804,6 @@ function splitIndexEntry(
     at += 1 + n;
   }
   return at <= entry.length ? { prefixLen: at, hasNull } : null;
-}
-
-// keyTypeBodyLen is the length of a key body of type ct at key[at], each byte read as b ^ m (m = 0xFF
-// under DESC): a scalar's self-delimited body, or a container's framing around its elements' bodies
-// (encoding.md §2.11 range, §2.14 array, §2.15 composite). null when it does not read.
-function keyTypeBodyLen(
-  ct: ColType,
-  collated: boolean,
-  key: Uint8Array,
-  at: number,
-  m: number,
-): number | null {
-  // enum-sortkey-terminated (encoding.md §2.17): the sort key ends at its only 0x00.
-  const enumLen = (pos: number): number | null => {
-    for (let i = pos; i < key.length; i++) if ((key[i]! ^ m) === 0x00) return i + 1 - pos;
-    return null;
-  };
-  const scalarLen = (s: ColType, coll: boolean, pos: number): number | null => {
-    if (s.kind === "enum") return enumLen(pos);
-    if (s.kind !== "scalar") return null;
-    const slot = keySlotForScalar(s.scalar, coll);
-    return slot === null ? null : keyBodyLen(slot, key, pos, m);
-  };
-  let pos = at;
-  const byte = (): number | null => (pos < key.length ? key[pos++]! ^ m : null);
-  switch (ct.kind) {
-    case "scalar":
-      return scalarLen(ct, collated, at);
-    case "enum":
-      return enumLen(at);
-    case "range": {
-      const b = byte();
-      if (b === 0) return 1; // empty
-      if (b !== 1) return null;
-      for (const unbounded of [0x00, 0x02]) {
-        const marker = byte();
-        if (marker === unbounded) continue;
-        if (marker !== 1) return null;
-        const n = scalarLen(ct.elem, false, pos);
-        if (n === null) return null;
-        pos += n + 1; // the element body, then its inclusivity byte
-      }
-      return pos <= key.length ? pos - at : null;
-    }
-    case "array": {
-      for (;;) {
-        const marker = byte();
-        if (marker === 0) break;
-        if (marker === 2) continue; // a NULL element
-        if (marker !== 1) return null;
-        const n = scalarLen(ct.elem, collated, pos);
-        if (n === null) return null;
-        pos += n;
-      }
-      const ndim = byte();
-      if (ndim === null) return null;
-      pos += ndim * 8; // per dimension a u32 length and an i32 lower bound
-      return pos <= key.length ? pos - at : null;
-    }
-    case "composite": {
-      for (const f of ct.fields) {
-        const tag = byte();
-        if (tag === 1) continue; // a NULL field
-        if (tag !== 0) return null;
-        const n = keyTypeBodyLen(f.type, false, key, pos, m);
-        if (n === null) return null;
-        pos += n;
-      }
-      return pos - at;
-    }
-  }
 }
 
 // typmodViolated reports whether a stored non-NULL value of a column would raise, or change its

@@ -485,6 +485,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // A variable-width (text/decimal/bytea/interval) range or trailing index key element, skipped
   // by its self-delimiting encoding (spec/design/indexes.md §5.1).
   "query.index_variable_width_tail",
+  "query.index_container_tail",
   // The partial-index predicate-implication prover (spec/design/indexes.md §9.1).
   "query.index_partial_implication",
   // A full partial-index scan with no access predicate, and its ORDER BY walk (indexes.md §9.2).
