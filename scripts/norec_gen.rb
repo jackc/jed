@@ -134,6 +134,10 @@
 #              on to the body's own scans), or onto a CTE reference / SRF in a join (planner.md §3.2);
 #              `col + 0` keeps them outside. Bodies with LIMIT, DISTINCT, an own WHERE, a join, and a
 #              NULL-extended derived table must match by-construction rows.
+#   distinct_on_pushdown — conjuncts over a DISTINCT ON body's bare ON-key outputs move into the body
+#              (planner.md §3.2); an `OFFSET 0` fence keeps them outside. Each must match the
+#              by-construction dedup-then-filter answer, as must a conjunct over a non-key column,
+#              which stays above the dedup.
 #   grouped_setop_pushdown — conjuncts over a grouped body's grouping columns move below its grouping,
 #              and conjuncts over a set operation move into every arm (planner.md §3.2); `col + 0`
 #              keeps them outside. Grouped bodies (HAVING, joined), a never-pushed ROLLUP body, all
@@ -635,6 +639,12 @@ ON_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_mult
                      query.join_right query.join_full query.is_null query.is_distinct_from
                      query.where_pushdown query.derived_pushdown query.on_pushdown query.derived_table
                      expr.arithmetic expr.between expr.comparison_value null.three_valued types.i32].freeze
+DISTINCT_ON_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row
+                              query.select query.where_eq query.comparison_order
+                              query.logical_connectives query.order_by query.order_by_keys
+                              query.offset query.distinct_on query.distinct_on_pushdown query.is_null
+                              query.derived_table query.derived_pushdown query.where_pushdown
+                              query.cte types.i32].freeze
 DERIVED_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
                           query.where_eq query.comparison_order query.logical_connectives query.order_by
                           query.order_by_keys query.qualified_column query.join_inner query.join_left
@@ -5254,6 +5264,47 @@ def gen_on_pushdown(seed)
 end
 
 # --- scenario: pushdown into derived tables and onto computed relations ---------------------------
+# --- scenario: WHERE pushdown into a DISTINCT ON body vs an OFFSET 0 fence ------------------------
+def gen_distinct_on_pushdown(seed)
+  rng = Random.new(seed)
+  ids = (1..40).to_a.sample(rng.rand(10..16), random: rng).sort
+  # k repeats and is sometimes NULL (one class); v decides the kept row, ties broken by id.
+  t = ids.map { |id| [id, rng.rand(5).zero? ? nil : rng.rand(1..5), rng.rand(0..9)] }
+  lit = ->(x) { x.nil? ? "NULL" : x.to_s }
+  nkey = ->(x) { x.nil? ? [1, 0] : [0, x] } # ASC NULLS LAST
+  # DISTINCT ON (k) ... ORDER BY k, v DESC, id: per class the highest v, then the lowest id.
+  kept = t.sort_by { |id, k, v| [nkey.call(k), -v, id] }.chunk_while { |a, b| a[1] == b[1] }.map(&:first)
+  flat = ->(rows) { rows.flat_map { |id, k, v| [id.to_s, lit.call(k), v.to_s] } }
+  c = rng.rand(1..5)
+  d = rng.rand(1..5)
+  e = rng.rand(0..9)
+  preds = [
+    ["k = #{c}", ->(_, k, _) { k == c }],
+    ["k > #{c}", ->(_, k, _) { !k.nil? && k > c }],
+    ["k IS NULL", ->(_, k, _) { k.nil? }],
+    ["k IS NOT NULL AND k <= #{c}", ->(_, k, _) { !k.nil? && k <= c }],
+    ["(k = #{c} OR k = #{d})", ->(_, k, _) { k == c || k == d }],
+    ["k >= #{c} AND v < #{e}", ->(_, k, v) { !k.nil? && k >= c && v < e }],
+    ["v >= #{e}", ->(_, _, v) { v >= e }],
+  ]
+  body = "SELECT DISTINCT ON (k) id, k, v FROM t ORDER BY k, v DESC, id"
+
+  out = header(seed, DISTINCT_ON_PUSHDOWN_REQ, "WHERE pushdown into a DISTINCT ON body")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, k i32, v i32)")
+  stmt(out, "INSERT INTO t VALUES #{t.map { |id, k, v| "(#{id}, #{lit.call(k)}, #{v})" }.join(', ')}")
+  preds.each do |sql, fn|
+    exp = flat.call(kept.select { |r| fn.call(*r) }.sort_by { |id, _, _| id })
+    out << "# WHERE #{sql}: pushed when it reads only the ON key"
+    q(out, "III", "SELECT * FROM (#{body}) s WHERE #{sql} ORDER BY id", exp)
+    out << "# ... behind an OFFSET 0 fence (never pushed) — MUST match"
+    q(out, "III", "SELECT * FROM (#{body} OFFSET 0) s WHERE #{sql} ORDER BY id", exp)
+    out << "# ... through an inlined CTE"
+    q(out, "III", "WITH s AS (#{body}) SELECT * FROM s WHERE #{sql} ORDER BY id", exp)
+  end
+
+  out.join("\n") + "\n"
+end
+
 def gen_derived_pushdown(seed)
   rng = Random.new(seed)
   val = -> { rng.rand < 0.2 ? nil : rng.rand(0..10) }
@@ -6069,6 +6120,7 @@ SCENARIOS = {
   "index_key_order" => method(:gen_index_key_order),
   "distinct_order" => method(:gen_distinct_order),
   "distinct_on_order" => method(:gen_distinct_on_order),
+  "distinct_on_pushdown" => method(:gen_distinct_on_pushdown),
   "agg_order" => method(:gen_agg_order),
   "join_order" => method(:gen_join_order),
   "join_inl_topn" => method(:gen_join_inl_topn),
