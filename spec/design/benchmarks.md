@@ -2104,6 +2104,31 @@ within noise. What remains is `decimal_arith_scan`, whose `sum(amount * fee)` pa
 as a `Decimal` from there, and `decimal_order_by_limit`, which still builds a decimal value per row
 and accrues its per-row charges as bigints.
 
+### Flat IN list and DISTINCT ON planning
+
+Three scratch lanes land with the flat `IN` list (cost.md §7f) and the `DISTINCT ON` streaming and
+pushdown follow-ons (planner.md §3.2, §4). `distinct_on_pk_limit` takes each of ten customers'
+first order over a 100k-row `(cust, id)` primary key: the PK order serves the sort, so the dedup
+streams and `LIMIT` stops the scan. `distinct_on_pushdown` reads one customer's latest order
+through a `DISTINCT ON` derived table: the `cust = $1` conjunct now bounds the body's PK scan.
+`in_list_pk_1000` plans a 1,000-literal `IN` list on a primary key, the longest list the old
+`OR`-chain desugar admitted, and reads the 1,000 rows. Alternating runs of base `0e35a875a` and the
+branch (base, after, base, after), each core's own jed harness, p50:
+
+| lane | Rust base → after | Go base → after | TS base → after |
+|---|---|---|---|
+| `distinct_on_pk_limit` | 25.1–26.1 ms → 51 µs | 45.0–45.9 ms → 65 µs | 54.3 ms → 243 µs |
+| `distinct_on_pushdown` | 33.4–33.5 ms → 34 µs | 56.7–57.1 ms → 65–67 µs | 55.2–55.6 ms → 214 µs |
+| `in_list_pk_1000` | 15.2–16.1 → 13.7 ms | 19.5–21.7 → 10.3–10.7 ms | 41.3–42.3 → 37.9–38.3 ms |
+
+Every run of every core returned the same checksum per lane. The controls with short `IN` lists or
+`ORDER BY` over the PK — `in_list_pk`, `in_list_secondary`, `index_tuple_text`, `inl_tuple_set`,
+`order_by_pk_limit` — stayed within run-to-run noise in Rust and TS. Go's `in_list_pk`
+(`id IN ($1, …, $10)`) first measured 12.7–13.8 → 16.5–16.7 µs. Its duplicate-equality check
+allocated a map sized to the list even when no element was a literal, so it now compares a list of
+up to 32 disjuncts pairwise, as before. Pinned to one CPU, base and branch then both measured
+12.6–12.9 µs.
+
 ### GIN follow-ons (format_version 47)
 
 The GIN disjunction, multi-column, jsonpath, and posting-run slices (gin.md §2.2/§4.4/§4.5/§6.3) add
