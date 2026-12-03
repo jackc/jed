@@ -60,6 +60,8 @@ engine in context (CLAUDE.md §10). A doc's own status line says what is built; 
 - [upsert.md](upsert.md) — `INSERT … ON CONFLICT`.
 - [constraints.md](constraints.md) — `NOT NULL`, `DEFAULT`, `CHECK`, `UNIQUE`, foreign keys,
   `EXCLUDE`.
+- [deferrable-constraints.md](deferrable-constraints.md) — **design only, awaiting decisions**:
+  `DEFERRABLE` constraints and `SET CONSTRAINTS`.
 - [generated-columns.md](generated-columns.md) — stored and virtual generated columns.
 - [sequences.md](sequences.md) — sequences, `serial`, identity columns.
 - [views.md](views.md) — views, including updatable and recursive views.

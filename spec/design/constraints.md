@@ -802,7 +802,8 @@ The grammar and executor support the full `ON DELETE` / `ON UPDATE` action set:
 - **`NO ACTION` / `RESTRICT`** reject a parent mutation whose final action-closure state would
   orphan a child (`23503`, §6.5). They are identical in jed: PostgreSQL distinguishes them through
   deferrability (`NO ACTION` may be deferred, `RESTRICT` is immediate), but jed has no deferred
-  constraints and validates both at the statement boundary.
+  constraints and validates both at the statement boundary (the deferred design, awaiting
+  decisions: [deferrable-constraints.md](deferrable-constraints.md)).
 - **`ON DELETE CASCADE`** deletes every child row whose complete, non-NULL FK tuple matched a
   deleted parent tuple. Those child deletes recursively apply their own inbound actions.
 - **`ON UPDATE CASCADE`** assigns each matching child FK tuple the parent row's new referenced

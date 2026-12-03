@@ -715,3 +715,5 @@ a")` drives the same mechanism ([api.md](api.md) §2.2).
 - **Isolation levels other than snapshot** — no `SET TRANSACTION ISOLATION LEVEL`; snapshot
   isolation is the single level (§5). `READ UNCOMMITTED` is impossible by construction.
 - **Two-phase commit / distributed transactions** — out of scope (single embedded file).
+- **Deferred constraints** — a per-transaction pending-check set run at `COMMIT` (design only,
+  awaiting decisions: [deferrable-constraints.md](deferrable-constraints.md)).
