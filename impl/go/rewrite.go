@@ -249,15 +249,15 @@ func bodyPushable(rel planRel) *queryPlan {
 }
 
 // queryBodyPushable is the structural half of body-pushability (planner.md §3.2): a SELECT with no
-// LIMIT, OFFSET, or DISTINCT ON (whose kept row a filter could change — grammar.md §11.1) that is
-// either ungrouped or grouped by exactly one grouping set with at least one
+// LIMIT or OFFSET that is either ungrouped or grouped by exactly one grouping set with at least one
 // key (window functions admitted — bodyInputColumn then requires every window to partition by the
-// column); or a set operation without LIMIT/OFFSET whose two arms are body-pushable.
+// column; DISTINCT ON admitted — it then requires the column to be an ON key); or a set operation
+// without LIMIT/OFFSET whose two arms are body-pushable.
 func queryBodyPushable(q *queryPlan) bool {
 	switch {
 	case q.sel != nil:
 		b := q.sel
-		if b.limit != nil || b.offset != nil || b.distinctOn > 0 {
+		if b.limit != nil || b.offset != nil {
 			return false
 		}
 		return !b.isAgg || len(b.groupSets) == 1 && len(b.groupKeys) > 0
@@ -273,7 +273,9 @@ func queryBodyPushable(q *queryPlan) bool {
 // the select-list item is not a bare column. In a grouped body the item must be a grouping column:
 // a plain input column of the master grouping list (an expression key's synthetic slot is not).
 // Below a window the item's slot must also be a bare PARTITION BY key of every window function, so a
-// conjunct over it keeps or drops whole partitions.
+// conjunct over it keeps or drops whole partitions. Under DISTINCT ON the slot must be a bare ON key,
+// so a conjunct over it keeps or drops whole key classes and never changes which row of a class
+// survives (grammar.md §11.1).
 func bodyInputColumn(b *selectPlan, j int) (int, bool) {
 	if j < 0 || j >= len(b.projections) || b.projections[j].kind != reColumn {
 		return 0, false
@@ -285,6 +287,9 @@ func bodyInputColumn(b *selectPlan, j int) (int, bool) {
 				return 0, false
 			}
 		}
+	}
+	if b.distinctOn > 0 && !slices.ContainsFunc(b.order[:b.distinctOn], func(k orderSlot) bool { return k.idx == idx }) {
+		return 0, false
 	}
 	if !b.isAgg {
 		return idx, true
