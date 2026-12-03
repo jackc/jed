@@ -96,7 +96,9 @@ numeric(p,s))`): **(1)** round the value to scale `s` (§3; for `s < 0` the roun
 integer digits too, `round(x, s)`); **(2)** check that the rounded value's unscaled integer
 **`u = value × 10^s` has `|u| < 10^p`** — equivalently, that its integer-part digit count is at
 most `p − s` (a negative bound when `s > p`: `numeric(2,5)` requires `|value| < 10^−3`); if not,
-trap **`22003`** ("numeric field overflow"). Zero always fits. The stored value's display scale
+trap **`22003`** ("numeric field overflow", with PostgreSQL's Detail `A field with precision p,
+scale s must round to an absolute value less than 10^(p−s).` — [error-fields.md](error-fields.md)
+§9.10). Zero always fits. The stored value's display scale
 becomes exactly **`max(s, 0)`** — trailing zeros are materialized, so `1.5::numeric(10,2)` is
 `1.50`, and a negative scale displays as an integer, so `12345.678::numeric(5,-2)` is `12300`
 (PostgreSQL `apply_typmod`: `round_var` to `s`, then a negative dscale is raised to 0). This is the

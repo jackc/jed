@@ -219,13 +219,17 @@ column's range type, or an untyped `NULL`, is stored through `store_range`; a di
   or empty) is **double-quoted** with `"` doubled and `\` escaped — so a `tsrange` bound
   (a timestamp has a space) renders quoted: `["2020-01-01 00:00:00","2020-02-01 12:30:00")`,
   while `daterange` bounds (no special char) are bare: `[2020-01-01,2020-02-02)`.
-- **Input.** Optional leading/trailing whitespace; `empty` (case-insensitive) is the empty
-  range; otherwise a `[`/`(`, the lower text (possibly quoted/empty-for-infinite), a `,`, the
-  upper text, a `]`/`)`. Each bound text is fed to the **element type's** own input function
-  (so `'[1,5)'::i32range` parses `1`/`5` as `i32`, `'["2020-01-01",...]'::tsrange` parses the
-  quoted timestamp). A malformed range literal (bad brackets, missing comma, element-parse
-  failure) is **`22P02`** invalid_text_representation. After parsing, the canonicalization /
-  order-check / empty rules of §4 apply.
+- **Input.** PostgreSQL's `range_parse`, step for step ([error-fields.md](error-fields.md)
+  §9.9.1): optional leading/trailing whitespace; `empty` (case-insensitive) is the empty range;
+  otherwise a `[`/`(`, the lower text, a `,`, the upper text, a `]`/`)`. A bound is absent
+  (infinite) when the next character is `,`/`)`/`]`; otherwise it runs to the next unquoted
+  `,`/`)`/`]`, with `\` escaping one character and `"` quoting (`""` inside quotes is a `"`)
+  anywhere in it. Each bound text is fed **unchanged** (untrimmed) to the **element type's** own
+  input function (so `'[1,5)'::i32range` parses `1`/`5` as `i32`, `'["2020-01-01",...]'::tsrange`
+  parses the quoted timestamp, and `'( , )'` hands `" "` to it — `22P02`, as in PostgreSQL). A
+  malformed range literal is **`22P02`** invalid_text_representation, `malformed range literal:
+  "…"`, with PostgreSQL's Detail naming where the scan stopped; an element's own parse error is
+  that type's. After parsing, the canonicalization / order-check / empty rules of §4 apply.
 
 **Casting to a range type** (`…::i32range`, `CAST(… AS int4range)`): a string literal parses through
 `range_in` (above), a bare `NULL` adapts, `$1::i32range` types the parameter, and a runtime operand

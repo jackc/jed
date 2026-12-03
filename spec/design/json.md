@@ -392,7 +392,7 @@ them too).
 
 | failure | code |
 |---|---|
-| malformed JSON in `json_in` / `jsonb_in` (incl. literal cast) | `22P02` invalid_text_representation |
+| malformed JSON in `json_in` / `jsonb_in` (incl. literal cast) — message `invalid input syntax for type json`, with PostgreSQL's Detail ([error-fields.md](error-fields.md) §9.9.3) | `22P02` invalid_text_representation |
 | an unpaired surrogate `\u` escape, where escapes are decoded (§4.2) | `22P02` invalid_text_representation |
 | a `\u0000` escape, where escapes are decoded (§4.2) | `22P05` untranslatable_character |
 | `json`/`jsonb` value too large to store after compress + spill | `0A000` (the existing oversized narrowing) |

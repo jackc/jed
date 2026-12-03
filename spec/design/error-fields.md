@@ -196,11 +196,11 @@ error surface.
   (§11.8, with their Details), PostgreSQL's fixed sentences for the conditions jed shares
   (§11.4–§11.7), and the collation, identity-column, dependent-object, and materialized-view hints (§11.9).
 - **`DatabaseName`** — no longer deferred; specified in §12.
-- **Still open:** PostgreSQL's input-syntax Details for malformed `json` / array / range literals
-  ("The input string ended unexpectedly.", "Unexpected end of input."), the `numeric field overflow`
-  Detail, the `2BP01` Detail listing the dependent objects (jed names the first dependent in its
-  message), and positions for collation conflicts, a `CREATE TYPE` field's type, and a `CAST(x AS t)`
-  of a non-literal (§10.2).
+- **No longer open:** the input-syntax Details for malformed range, array, and `json` / `jsonb`
+  literals (§9.9), the `numeric field overflow` Detail (§9.10), the `2BP01` Detail listing every
+  dependent object (§9.11), the Detail for a relation hidden behind a join alias (§11.8), and the
+  positions of collation conflicts and a `CAST(x AS t)` of a non-literal (§10.2). A `CREATE TYPE`
+  field's unknown type carries no position, as in PostgreSQL (§10.2).
 
 Each deferred field is purely additive to the struct, so shipping v1 forecloses none of them.
 
@@ -261,6 +261,11 @@ when `Detail` is set ([cli.md](cli.md) §5).
 | 42P10 | a reference from the right side of a `RIGHT` / `FULL` join to that join's left side ([grammar.md](grammar.md) §44) | `The combining JOIN type must be INNER or LEFT for a LATERAL reference.` |
 | 42804 | a column-definition list on `unnest(record[])` whose column count differs from the record's ([composite.md](composite.md) §13) | `Returned row contains {n} attribute[s], but query expects {m}.` |
 | 42804 | the same list, a field type that does not fit its column | `Returned type {ft} at ordinal position {i}, but query expects {ct}.` |
+| 22P02 | a malformed range literal ([ranges.md](ranges.md) §5) | one of PostgreSQL's `range_in` sentences (§9.9.1) |
+| 22P02 | a malformed array literal ([array.md](array.md) §7) | one of PostgreSQL's `array_in` sentences (§9.9.2) |
+| 22P02 | malformed `json` / `jsonb` input ([json.md](json.md) §6.2) | one of PostgreSQL's `json_errdetail` sentences (§9.9.3) |
+| 22003 | a `numeric(p,s)` value whose rounded value does not fit ([decimal.md](decimal.md) §2) | `A field with precision {p}, scale {s} must round to an absolute value less than {bound}.` (§9.10) |
+| 2BP01 | a drop that other objects depend on, under RESTRICT | one `{dependent} depends on {referenced}` line per dependent (§9.11) |
 
 `{row}` is every column of the target table in ordinal order, from the candidate (new) row.
 
@@ -364,6 +369,11 @@ There is no format bump and no cost-schedule change.
   writer sees no values (§9.4).
 - The `unnest(record[])` type-mismatch sentence names types by jed's canonical names (`i32`), not PostgreSQL's (`integer`).
 - `Detail` is a structured field. It is never appended to the rendered message (§9.1).
+- An array literal nested, or declared, deeper than six dimensions is jed's `22P02` with no Detail,
+  where PostgreSQL raises `54000` (§9.9.2; the standing ledger entry in
+  [../conformance/oracle_overrides.toml](../conformance/oracle_overrides.toml)).
+- The `2BP01` Detail orders sibling dependents by their description's bytes, where PostgreSQL orders
+  them by object OID, which is roughly creation order (§9.11).
 
 ### 9.8 Testing
 
@@ -373,6 +383,210 @@ envelope, the failing statement, the expected code, and the expected `Detail` (o
 core's `error_fields` test runs every case. The fixture's expected texts were captured from
 PostgreSQL 18 wherever a PostgreSQL equivalent exists. The cases that differ by design (truncated keys,
 privilege-gated forms, expression labels) are marked in the fixture.
+
+### 9.9 Input-syntax Details
+
+A malformed range, array, or JSON literal carries the sentence PostgreSQL's input function reports
+for the same text, byte-for-byte. Each input function is specified below as PostgreSQL's algorithm,
+because which sentence applies depends on where the scan stops. jed's acceptance follows the same
+algorithm, so the Detail and the accept/reject decision cannot disagree. The Details are constant
+text plus a slice of the input, so they are deterministic, cross-core identical, and unmetered.
+
+**Whitespace** below means PostgreSQL's `scanner_isspace` set: space, `\t`, `\n`, `\r`, `\v`, `\f`.
+
+#### 9.9.1 Range literals (`range_in`, PostgreSQL's `range_parse`)
+
+The message is `malformed range literal: "{input}"`. The scan, in order:
+
+1. Skip whitespace. If the rest begins with `empty` (any case), skip it and any whitespace; anything
+   left is `Junk after "empty" key word.`, else the value is the empty range.
+2. Expect `[` or `(`; otherwise `Missing left parenthesis or bracket.`
+3. Read the lower bound (below).
+4. Expect `,`; otherwise `Missing comma after lower bound.`
+5. Read the upper bound.
+6. Expect `]` or `)`; otherwise (the scan stopped at a `,`) `Too many commas.`
+7. Skip whitespace; anything left is `Junk after right parenthesis or bracket.`
+
+**A bound.** When the next character is `,`, `)`, or `]`, the bound is absent (infinite). Otherwise
+read characters until, outside double quotes, one of `,` `)` `]`: a `\` copies the next character
+literally; a `"` opens or closes quoting, and inside quotes `""` is one literal `"`; any other
+character is copied. Reaching the end of input — including right after a `\` — is
+`Unexpected end of input.` The bound's text is passed **unchanged** to the element type's input
+function: it is not trimmed, so `( , )` hands `" "` to the element input (a `22P02` from that type),
+and quotes may stand anywhere in a bound (`["1"2,3)` reads `12`).
+
+Every structural error precedes the element conversions: the lower bound converts after the whole
+literal scanned, then the upper.
+
+#### 9.9.2 Array literals (`array_in`, PostgreSQL 18's `ReadArrayDimensions` / `ReadArrayStr`)
+
+The message is `malformed array literal: "{input}"`. The scan, in order:
+
+1. **Dimensions.** Repeat: skip whitespace; stop unless the next character is `[`. Past `[`:
+   - Read an integer: an optional `+` or `-`, then decimal digits. When the next character is not a
+     digit, `+`, or `-`, or no digit follows the sign, there is no integer:
+     `"[" must introduce explicitly-specified array dimensions.` An integer outside `i32` is
+     `54000` `array bound is out of integer range`.
+   - If `:` follows, that integer is the lower bound; read the upper the same way, and no integer is
+     `Missing array dimension value.` Without `:`, the lower bound is 1 and the integer the upper.
+   - Expect `]`; otherwise `Missing "]" after array dimensions.`
+   - Then, in order: an upper below the lower is `2202E`; an upper of `2147483647` is `54000`; a
+     length `upper − lower + 1` past `i32` is `54000` (array.md §7). A seventh dimension is jed's
+     `22P02` with no Detail (§9.7; PostgreSQL's `54000`).
+2. **The opening brace.** With no dimensions the next character must be `{`, else
+   `Array value must start with "{" or dimension information.` With dimensions it must be `=`, else
+   `Missing "=" after array dimensions.`; then skip whitespace, and the next character must be `{`,
+   else `Array contents must start with "{".`
+3. **The contents**, a token loop. State: the nesting level (0), the dimension count (the declared
+   count, or 0), each level's length (declared, or unknown), each open level's element count,
+   *frozen* (true when dimensions were declared), and *expect-delimiter* (false). Read tokens until
+   the level returns to 0:
+   - `{`: with expect-delimiter, `Unexpected "{" character.` A seventh level is jed's `22P02` with
+     no Detail. Open a level with count 0. When the level now exceeds the dimension count: frozen is
+     a dimension error, else the dimension count becomes the level.
+   - `}`: when the level's count is above 0 and not expect-delimiter, `Unexpected "}" character.`
+     Close the level; the enclosing level's count (if any) grows by one. If the closed level's length
+     is unknown it becomes the closed count; a different count is a dimension error. Set
+     expect-delimiter.
+   - `,`: without expect-delimiter, `Unexpected "," character.` Clear expect-delimiter.
+   - an element: with expect-delimiter, `Unexpected array element.` **Convert the element now**
+     (its own input error is raised here). Set frozen. When the level differs from the dimension
+     count, a dimension error. Count it; set expect-delimiter.
+
+   A **dimension error** is `Specified array dimensions do not match array contents.` when
+   dimensions were declared, else
+   `Multidimensional arrays must have sub-arrays with matching dimensions.`
+4. **Trailing text.** After the closing brace only whitespace may follow; otherwise
+   `Junk after closing right brace.`
+5. With no elements the value is the empty array, however many empty braces nested (`{{}}` is `{}`).
+
+**Tokens.** Skip whitespace. The end of input is `Unexpected end of input.` `{`, `}`, and `,` are
+tokens. A `"` starts a **quoted element**: characters up to the closing `"`, where `\` copies the next
+character literally; the end of input (also right after `\`) is `Unexpected end of input.` After the
+closing quote skip whitespace up to the next `,`, `{`, or `}` (which ends the token and is read next);
+any other character is `Incorrectly quoted array element.`, and the end of input is
+`Unexpected end of input.` Anything else starts an **unquoted element**, read up to the next `,` or
+`}`: the end of input is `Unexpected end of input.`; a `{` is `Unexpected "{" character.`; a `"` is
+`Incorrectly quoted array element.`; a `\` copies the next character literally (the end of input
+after it is `Unexpected end of input.`). Trailing whitespace is dropped unless escaped, and the
+unquoted text `NULL` (any case) **with no backslash** is a NULL element (`{N\ULL}` is the string
+`NULL`).
+
+**Order.** Because each element converts when it is read, an element's own error precedes a
+structural error later in the literal (`'{1,abc}x'::i32[]` reports `abc`), and a dimension error found
+at an element follows that element's conversion. The caller may parse first and convert after, as
+long as on a structural error it first converts the elements read before it, in order.
+
+#### 9.9.3 JSON text (`json_in`, `jsonb_in`, PostgreSQL's `pg_parse_json` and `json_errdetail`)
+
+The message is `invalid input syntax for type json` for both `json` and `jsonb` (PostgreSQL's).
+The `\u`-escape sentences (§9.2) and their codes are unchanged. The Detail is the error PostgreSQL's
+recursive-descent parser meets first, over these tokens:
+
+- **Whitespace** is space, `\t`, `\n`, `\r` only.
+- **Punctuation**: `{` `}` `[` `]` `,` `:`, one character each.
+- **A string**: `"` to the closing unescaped `"`. Reaching the end of input inside it (also inside an
+  escape) is `Token "{text}" is invalid.`, where `{text}` runs from the opening `"` to the end of the
+  input. A `\` followed by a character outside `"` `\` `/` `b` `f` `n` `r` `t` `u` is
+  `Escape sequence "\{c}" is invalid.` (`{c}` that one character). A byte `0x00`–`0x1F` is
+  `Character with value 0x{hh} must be escaped.` (two lowercase hex digits).
+- **A number**, starting at `-` or a digit: `-`? then `0` or `1-9` digits, then optionally `.` and
+  digits, then optionally `e`/`E`, a sign, and digits. A missing digit sequence marks the token
+  invalid without ending it, and any letters, digits, `_`, or non-ASCII bytes that follow are taken
+  into it and also mark it invalid. An invalid number is `Token "{text}" is invalid.` (`01`, `1.`,
+  `1.e5`, `-`, `-a`, `1x`).
+- **A word**: otherwise, the run of letters, digits, `_`, and non-ASCII bytes. Exactly `true`,
+  `false`, or `null` is a keyword; any other run is `Token "{text}" is invalid.` An empty run (the
+  character is none of these, e.g. `@` or `+`) is `Token "{c}" is invalid.` with that one character.
+
+The parser lexes the first token; a `{` parses an object, a `[` an array, anything else a scalar; then
+it expects the end. The current token is lexed when the previous one is consumed, so a lexing error
+is reported where that token is reached.
+
+- **scalar**: a string, number, or keyword, else `Expected JSON value, but found "{tok}".`
+- **object**: past `{`, a `}` ends it; a string starts a member, and members repeat while a `,`
+  follows; any other first token is `Expected string or "}", but found "{tok}".` After the members
+  the token must be `}`, else `Expected "," or "}", but found "{tok}".`
+- **member**: a string, else `Expected string, but found "{tok}".`; then `:`, else
+  `Expected ":", but found "{tok}".`; then a value (object, array, or scalar by its first token).
+- **array**: past `[`, unless `]` follows, elements (values) repeat while a `,` follows. Then the
+  token must be `]`, else `Expected "," or "]", but found "{tok}".`
+- **end**: after the value, `Expected end of input, but found "{tok}".`
+
+Whenever the parser reports an `Expected …` error at the end of input, the Detail is
+`The input string ended unexpectedly.` instead. `{tok}` is the current token's text: a string token
+with its quotes, a number or word as written, a punctuation character.
+
+jed's nesting-depth limit (json.md §6.4) is its own error and is unchanged.
+
+### 9.10 `numeric field overflow`
+
+A value coerced into `numeric(p,s)` whose rounded value does not fit (decimal.md §2: a cast, a stored
+column or array element, a domain over it, `to_number`'s template typmod — formatting.md §7) raises
+`22003` with PostgreSQL's message `numeric field overflow` and its `apply_typmod` Detail:
+
+`A field with precision {p}, scale {s} must round to an absolute value less than {bound}.`
+
+`{bound}` is `10^{p−s}`, written with `p − s` in decimal and signed when negative (`10^-4`), except
+that `p − s = 0` is written `1`. jed's `decimal` has no infinities, so PostgreSQL's
+`cannot hold an infinite value` sentence has no case. Constant text and the typmod's integers:
+deterministic and unmetered.
+
+### 9.11 Dependent objects (`2BP01`)
+
+A drop refused under RESTRICT because other objects depend on the dropped object — `DROP TABLE`,
+`DROP VIEW`, `DROP MATERIALIZED VIEW`, `DROP INDEX`, `DROP TYPE`, `DROP DOMAIN`, `DROP SEQUENCE`,
+and `ALTER TABLE … DROP COLUMN / DROP CONSTRAINT / DROP PRIMARY KEY / DROP IDENTITY` — carries
+PostgreSQL's `reportDependentObjects` Detail: one line per dependent, joined by `\n`,
+
+`{dependent} depends on {referenced}`
+
+listing **every** object the drop would have to remove with it: each direct dependent of the dropped
+object, and transitively each object that depends on a listed one (what PostgreSQL's CASCADE would
+drop, whether or not jed's CASCADE supports that drop). `{referenced}` is the object through which
+the dependent was reached. The walk is depth-first: a dependent's own dependents follow it
+immediately. Siblings — the dependents of one object — are ordered by their `{dependent}` text's
+bytes (PostgreSQL orders them by OID, §9.7). An object reached twice is listed once, at its first
+place. At most 100 lines are listed; the rest are summarized as a last line
+`and {n} other object(s) (see server log for list)` (`object` when `n` is 1, `objects` otherwise).
+jed's messages are unchanged (informational; several still name the first dependent). The
+`DROP TABLE` / `DROP VIEW` / `ALTER TABLE` forms keep their CASCADE Hint (§11.9).
+
+**Descriptions** (PostgreSQL's `getObjectDescription`). A relation or type name is quoted by jed's
+identifier rule (grammar.md §3, `quote_identifier`); column and constraint names are verbatim.
+
+| object | description |
+|---|---|
+| a table, view, materialized view, index, sequence | `table {t}`, `view {v}`, `materialized view {m}`, `index {i}`, `sequence {s}` |
+| a type (composite, enum, domain) | `type {ty}` |
+| a table column | `column {c} of table {t}` |
+| a composite type's field | `column {f} of composite type {ty}` |
+| a column default | `default value for column {c} of table {t}` (`… of view {v}` for a view column default) |
+| a table constraint (FK, CHECK, EXCLUDE) | `constraint {name} on table {t}` |
+| a domain's CHECK constraint | `constraint {name}` |
+
+**Who depends on what.** The dependents jed records, and the object each is listed against:
+
+| dropped object | dependents (`{referenced}` in parentheses when it is not the dropped object) |
+|---|---|
+| table | views and materialized views reading it; foreign keys referencing it (`constraint {fk} on table {child}`) |
+| view, materialized view | views and materialized views reading it |
+| column | generated columns reading it; views and materialized views reading it; foreign keys referencing it or declared on it (a self-reference); an `EXCLUDE` constraint whose predicate (not element) reads it; for an identity column, views reading its owned sequence (`sequence {seq}`) |
+| a primary key or unique constraint, or a unique index | foreign keys whose referenced columns it backs, against `index {name}` (the constraint's name) |
+| type, domain | table columns of the type (or an array of it); composite fields of it; domains over it (`type {d}`); stored expressions naming it — a column default, a generated column (`column {c} of table {t}`), a CHECK, an expression index's key or predicate (`index {i}`), a domain default (`type {d}`) or CHECK (`constraint {name}`); views reading it |
+| sequence | column defaults naming it (also a serial column's owned sequence); views reading it |
+
+A listed column's own dependents follow it: a view over a generated column that depends on the dropped
+column (`view v depends on column c of table t`), or a view over a column of the dropped type. A
+listed view's dependents are the views and materialized views reading it. Foreign keys, constraints,
+defaults, indexes, and domains list no further dependents.
+
+PostgreSQL's automatic dependents are never listed: an index or CHECK on a dropped column, a serial
+column's owned sequence when its table drops, and — when a `DROP TYPE` / `DROP DOMAIN` lists a column
+— that column's own default and generation expression, and every CHECK or index that reads it (they
+go with the column). So `a ty DEFAULT 'a'::ty CHECK (a = 'a'::ty)` lists only `column a of table t`,
+while a CHECK on another column naming the type is listed. `DROP INDEX` of an index a
+constraint owns keeps its own message and Hint with no Detail (§11.9).
 
 ## 10. `Position` — where in the query
 
@@ -423,16 +637,26 @@ query surfaces (CLAUDE.md §13). jed adds it as a sixth structured field.
 | a simple `CASE`'s comparison of its operand with a `WHEN` value | `42804` / `42883` | the `WHEN` keyword |
 | a sort key with no ordering operator; a grouping key, `DISTINCT` output column, or set-operation column with no equality operator | `42883` | the key as written (an ordinal's number); the select item; the left operand's column |
 | a recursive CTE whose recursive term changes a column's type, typmod, or collation | `42804`, `42P21` | the non-recursive term's column |
+| two different implicit collations where one must be chosen; two different explicit collations | `42P21` | the expression that brought the second collation; the second `COLLATE` keyword (below) |
 
 An expression's **location** is PostgreSQL's `exprLocation`: the leftmost character the expression was
 written at, grouping parentheses excluded — a function call's name, an operator expression's left
 operand's location, a prefix operator, a `CASE` keyword, a literal (a folded negative number's minus
 sign), a `::` cast's operand, a bind parameter's `$N`, a scalar subquery's `(`, the keyword of
 `EXISTS`, `ROW(…)` (the `(` of a bare `(a, b)` row), `ARRAY[…]`, `COALESCE`, `GREATEST` / `LEAST`,
-`EXTRACT`, `JSON(…)`, and `JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY`. The one expression whose
-location jed leaves unknown is a `CAST(x AS t)` of a non-literal: PostgreSQL locates it at `x` when
-the cast is a no-op and at `CAST` otherwise, a decision jed does not make syntactically. Its error
-carries no position, rather than a wrong one.
+`EXTRACT`, `JSON(…)`, and `JSON_EXISTS` / `JSON_VALUE` / `JSON_QUERY`.
+
+A `CAST(x AS t)` is located at a string or `NULL` literal `x` (PostgreSQL coerces it in place).
+For any other `x` it is located at `x` when the cast is a **no-op** and at the `CAST` keyword
+otherwise — PostgreSQL's `coerce_to_target_type` returns `x` itself for a no-op and builds a node
+at the `CAST` otherwise, and `exprLocation` takes the leftmost of that node and `x`. The resolver
+decides it once `x` is resolved: the cast is a no-op when `x`'s type is exactly `t` and `x`'s typmod
+(create-table-as.md §2, `derive_typmod`) equals `t`'s, both none or the same. A domain is its own type
+here: a cast to domain `d` is a no-op only for a column of `d` or a cast to `d`. A numeric literal
+`x` has PostgreSQL's literal type for this test (an integer that fits `i32` is `i32`, else `i64`,
+else `decimal`; one with a point or exponent is `decimal`), and a bind parameter `x` is never a
+no-op (PostgreSQL types it from the cast and locates it at `CAST`). A `::` cast is always located at
+its operand (the leftmost of the two).
 
 The class-54 program limits (`54000` statement too long, `54001` nesting too deep) are resource
 limits, not mistakes at a place, and carry no position (PostgreSQL's stack-depth error has none).
@@ -441,9 +665,25 @@ run time (`'abc'::text::int`, `text_col::int`), a length check (`22001`) or a nu
 (`22003`) when an `INSERT … VALUES` literal is stored. jed converts a bare literal slot when it stores
 the row, where PostgreSQL coerces it at parse time; the row builder records which slot an error came
 from, so the statement points it at that literal exactly when PostgreSQL would. Every other error
-leaves the field absent, among them collation conflicts other than a recursive term's (PostgreSQL
-positions them at the second collation's expression; jed does not track that) and an unknown type of a
-`CREATE TYPE` field.
+leaves the field absent, among them an unknown type of a `CREATE TYPE` field (PostgreSQL's
+`DefineCompositeType` passes no parse state, so it reports none either) and the `42P22`
+indeterminate-collation errors (raised at execution in PostgreSQL).
+
+**Collation conflicts** (`42P21`) are positioned as PostgreSQL's `assign_collations_walker` /
+`select_common_collation` do. Every collation derivation (collation.md §1) carries a location: a
+column reference's is the reference, a `COLLATE` clause's is its `COLLATE` keyword, and a derivation
+a node takes from its inputs keeps the location of the input it came from (the first input that
+carried it; an explicit input replacing an implicit one brings its own). When two different implicit
+collations combine, the conflict records the location of the input that brought the **second** —
+and keeps it as the conflict is combined further (a later implicit input does not move it; an
+explicit input resolves the conflict). Then:
+
+- two different implicit collations where one must be chosen — a sort, grouping, or `DISTINCT` key,
+  or a set-operation column — are positioned at the conflict's recorded location (for a set
+  operation, the right operand's column);
+- two different explicit collations are positioned at the second one's `COLLATE` keyword;
+- a conflict that reached the key through a derived relation's output column (a subquery or CTE
+  column over conflicting inputs) has no recorded location and stays unpositioned.
 
 jed reports most operator type mismatches as `42804` (its strict type check) where PostgreSQL's
 operator lookup reports `42883` (`1 + 'a'::text`); the position is the same operator token. The
@@ -572,9 +812,6 @@ Recorded divergences from PostgreSQL:
 - PostgreSQL visits an unaliased join's inner relations at their place in the range table; jed visits
   a level's visible ones after its FROM relations. This can change which of two equally close
   candidates is named first.
-- An aliased parenthesized join hides its inner relations, and jed does not record them among the
-  relations a reference cannot see (§11.8). PostgreSQL still offers them as misspelled-column
-  candidates; jed does not.
 - Every other PostgreSQL hint is absent (§7), except those of §11.4–§11.9.
 
 ### 11.4 `jsonb_set_lax`'s `raise_exception` (`22004`)
@@ -656,7 +893,16 @@ then. These conditions carry **no** hint, as in PostgreSQL:
 
 PostgreSQL's range table at each query level holds every FROM relation processed so far, including
 ones a reference there cannot see. Its hint search (`errorMissingColumn`, `errorMissingRTE`) walks
-them too. jed reproduces that walk for the two places it hides relations at a level:
+them too, and skips join entries. jed reproduces that walk for the three places it hides relations at
+a level:
+
+- **An aliased parenthesized join** (`(t JOIN u ON …) j`, also with a column alias list). Its alias
+  is a join, which the search skips as a candidate; its inner relations (recursively through nested
+  joins, aliased or not) are hidden at that level wherever the join is visible, neither
+  LATERAL-reachable nor qualifier-only, and the walk visits them in the join's place (in FROM order,
+  where the join itself would be). So `SELECT * FROM (t JOIN u ON true) j WHERE t.a = 1` carries the
+  `42P01` Detail below, a bare `a` from a subquery to the right carries the `42703` Detail, and a
+  misspelled `aa` suggests `"t.a"`, not `"j.a"`.
 
 - **A non-LATERAL derived table, `VALUES` list, or parenthesized join at FROM position `i > 0`.** While
   its body is planned, the relations to its left are recorded: base tables, views, CTE references,
@@ -737,8 +983,8 @@ Two different **explicit** collations (`42P21`) carry no hint, as in PostgreSQL.
 
 - jed's `DROP TYPE` and `DROP SEQUENCE` take no `CASCADE`, so their `2BP01` carries no hint:
   PostgreSQL's sentence would suggest a form jed rejects.
-- PostgreSQL's `2BP01` Detail lists every dependent object; jed names the first dependent in its
-  message and gives no Detail (§7).
+- jed's `2BP01` Detail lists every dependent object as PostgreSQL's does, but orders siblings by
+  their description's bytes rather than by OID (§9.11).
 
 ## 12. `DatabaseName` — PostgreSQL's `SchemaName`
 

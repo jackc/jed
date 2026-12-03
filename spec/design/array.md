@@ -354,12 +354,17 @@ bytea/uuid/composite; [conformance.md §1](conformance.md)) — **no new tag**.
   `ARRAY[ROW('',5)::addr, ROW('a"b\c',6)::addr]` → `{"(\"\",5)","(\"a\"\"b\\\\c\",6)"}`; a whole-element
   `NULL::addr` is the unquoted `NULL` and a NULL *field* is the empty inter-delimiter string
   (`ROW('Main',NULL)::addr` → `"(Main,)"`).
-- **`array_in`** parses an optional dimension prefix `[l1:u1][l2:u2]…=`, then a (possibly nested)
-  brace structure `{…}` into elements (top-level commas, respecting quotes/escapes/braces) and
-  coerces each token to the element type — an **unquoted** `NULL` (any case) is a NULL element,
-  `"NULL"` is the 4-char text string, `\x`→`x` un-escapes. It is the inverse of `array_out` (values
+- **`array_in`** is PostgreSQL 18's `array_in`, step for step ([error-fields.md](error-fields.md)
+  §9.9.2): an optional dimension prefix `[l1:u1][l2:u2]…=` (or `[u]`, lower bound 1; signs and
+  whitespace between items and before `=` allowed), then a (possibly nested) brace structure `{…}`
+  read as tokens, each element coerced to the element type **as it is read** (so an element's own
+  error precedes a later structural one) — an **unquoted** `NULL` (any case, with no backslash) is
+  a NULL element, `"NULL"` and `N\ULL` are the 4-char text string, `\x`→`x` un-escapes, and an
+  unquoted element's trailing whitespace is dropped unless escaped. Empty braces at any depth with
+  no element are the empty array (`{{}}` is `{}`). It is the inverse of `array_out` (values
   round-trip). A multidim literal must be **rectangular**, and a declared prefix's dimensions must
-  match the contents (else `22P02`); a prefix with `u < l` is `2202E`. The declared bounds follow PG
+  match the contents (else `22P02`); a prefix with `u < l` is `2202E`. A malformed literal is
+  `22P02` `malformed array literal: "…"` with PostgreSQL's Detail naming where the scan stopped. The declared bounds follow PG
   `ReadArrayDimensions`: a bound outside the i32 domain is **`54000`** *"array bound is out of
   integer range"*, an upper bound of exactly `2147483647` is **`54000`** *"array upper bound is too
   large: 2147483647"* (so `lb + len` stays computable — PG `ArrayCheckBounds`, which `array_in`,

@@ -16,6 +16,7 @@
 #   no-position      instead of `position:`: the Position field must be absent
 #   hint: <text>     its exact Hint (to end of line); when no `hint:` line is given, the Hint must be
 #                    absent
+#   detail: <text>   its exact Detail (to end of line); `detail+: <text>` appends a newline and <text>
 #
 # Expected values are PostgreSQL 18's wherever PostgreSQL rejects the same statement at the same
 # token. A case marked `# jed:` has no PostgreSQL equivalent or differs from it by design.
@@ -664,13 +665,14 @@ position: 48
 hint: To reference that table, you must mark this subquery with LATERAL.
 detail: There is an entry for table "t", but it cannot be referenced from this part of the query.
 
-# PostgreSQL's Detail names the column of `t` hidden behind the join alias; jed's does not yet.
+# The Detail names the column of `t` hidden behind the join alias (error-fields.md §11.8).
 case: aliased join to the left
 setup: CREATE TABLE t (a int, b int)
 setup: CREATE TABLE u (c int)
 run: SELECT * FROM (t JOIN u ON true) j, (SELECT a) s
 code: 42703
 position: 45
+detail: There is a column named "a" in table "t", but it cannot be referenced from this part of the query.
 
 case: unaliased join to the left
 setup: CREATE TABLE t (a int, b int)
@@ -711,6 +713,74 @@ code: 42703
 position: 34
 hint: To reference that column, you must mark this subquery with LATERAL.
 detail: There is a column named "a" in table "t", but it cannot be referenced from this part of the query.
+
+# --- relations hidden behind a join alias (error-fields.md §11.8) --------------------------------
+# An aliased parenthesized join hides its inner relations; PostgreSQL's search still walks them (and
+# skips the join itself), so a reference to one carries the hidden-relation Detail and no hint.
+
+case: bare column of a relation behind a join alias
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j, (SELECT a) s
+code: 42703
+position: 45
+detail: There is a column named "a" in table "t", but it cannot be referenced from this part of the query.
+
+case: qualified column of a relation behind a join alias
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j, (SELECT t.a) s
+code: 42P01
+position: 45
+detail: There is an entry for table "t", but it cannot be referenced from this part of the query.
+
+case: qualifier of a relation behind a join alias in WHERE
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j WHERE t.a = 1
+code: 42P01
+position: 42
+detail: There is an entry for table "t", but it cannot be referenced from this part of the query.
+
+case: qualifier behind a join alias in the select list
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT j.a, t.a FROM (t JOIN u ON true) j
+code: 42P01
+position: 13
+detail: There is an entry for table "t", but it cannot be referenced from this part of the query.
+
+case: qualifier behind a join alias in a later ON
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j JOIN (SELECT 1 x) s ON t.a = 1
+code: 42P01
+position: 59
+detail: There is an entry for table "t", but it cannot be referenced from this part of the query.
+
+case: bare column behind a join alias with a column list
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) AS j(x, y) WHERE a = 1
+code: 42703
+position: 51
+detail: There is a column named "a" in table "t", but it cannot be referenced from this part of the query.
+
+case: misspelled column suggests the relation behind a join alias
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j WHERE aa = 1
+code: 42703
+position: 42
+hint: Perhaps you meant to reference the column "t.a".
+
+case: misspelled column from a subquery past a join alias
+setup: CREATE TABLE t (a int)
+setup: CREATE TABLE u (b int)
+run: SELECT * FROM (t JOIN u ON true) j, (SELECT aa) s
+code: 42703
+position: 45
+hint: Perhaps you meant to reference the column "t.a".
 
 # --- LATERAL reference across a RIGHT or FULL join (42P10) ----------------------------------------
 # PostgreSQL's check_lateral_ref_ok: positioned at the reference, with a Detail and no hint
@@ -1648,6 +1718,158 @@ run: SELECT CAST(a AS uuid) FROM t
 code: 42804
 position: 8
 
+# --- CAST(x AS t) location (error-fields.md §10.2) -----------------------------------------------
+# A CAST of a non-literal is located at its operand when the cast is a no-op (same type and typmod),
+# else at the CAST keyword (PostgreSQL's exprLocation over coerce_to_target_type).
+
+case: CAST to another type is located at CAST
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(a AS text)
+code: 42804
+position: 23
+
+case: CAST to the same type is located at its operand
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(a AS int)
+code: 42804
+position: 28
+
+case: CAST no-op as the second AND argument
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(b AS boolean) AND CAST(a AS int)
+code: 42804
+position: 51
+
+case: CAST of an expression to its own type
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(a + 1 AS int)
+code: 42804
+position: 28
+
+case: CAST widening is located at CAST
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(a AS bigint)
+code: 42804
+position: 23
+
+case: CAST no-op over a CAST
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(CAST(a AS text) AS text)
+code: 42804
+position: 28
+
+case: CAST to the same varchar length
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(v AS varchar(3))
+code: 42804
+position: 28
+
+case: CAST to another varchar length
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(v AS varchar(5))
+code: 42804
+position: 23
+
+case: CAST of text to a varchar length
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(s AS varchar(3))
+code: 42804
+position: 23
+
+case: CAST to the same numeric typmod
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(n AS numeric(5,2))
+code: 42804
+position: 28
+
+case: CAST dropping a numeric typmod
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(n AS numeric)
+code: 42804
+position: 23
+
+case: CAST to the same array type
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(ar AS int[])
+code: 42804
+position: 28
+
+case: CAST to another array type
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(ar AS bigint[])
+code: 42804
+position: 23
+
+case: CAST of a domain column to its domain
+setup: CREATE DOMAIN d AS int
+setup: CREATE TABLE td (a d, i int)
+run: SELECT * FROM td WHERE CAST(a AS d)
+code: 42804
+position: 29
+
+case: CAST of a base column to a domain
+setup: CREATE DOMAIN d AS int
+setup: CREATE TABLE td (a d, i int)
+run: SELECT * FROM td WHERE CAST(i AS d)
+code: 42804
+position: 24
+
+case: CAST of an integer literal to its own type
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(1 AS int)
+code: 42804
+position: 28
+
+case: CAST of an integer literal to bigint
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(1 AS bigint)
+code: 42804
+position: 23
+
+case: CAST of a big integer literal to bigint
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(3000000000 AS bigint)
+code: 42804
+position: 28
+
+case: CAST of a decimal literal to numeric
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(1.5 AS numeric)
+code: 42804
+position: 28
+
+case: CAST of a NULL literal
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT * FROM t WHERE CAST(NULL AS int)
+code: 42804
+position: 28
+
+case: CAST no-op as a CASE result
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: SELECT CASE WHEN b THEN CAST(a AS int) ELSE s END FROM t
+code: 42804
+position: 30
+
+case: CAST no-op as an INSERT SELECT column
+setup: CREATE TABLE t (a int, s text, b boolean, v varchar(3), n numeric(5,2), ar int[])
+run: INSERT INTO t (a) SELECT CAST(s AS text) FROM t
+code: 42804
+position: 31
+hint: You will need to rewrite or cast the expression.
+
+# --- CREATE TYPE field type ------------------------------------------------------------------------
+# PostgreSQL's DefineCompositeType resolves field types without a parse state: no position.
+
+case: unknown type of a CREATE TYPE field
+run: CREATE TYPE c AS (a int, b nosuch)
+code: 42704
+no-position
+
+case: unknown array type of a CREATE TYPE field
+run: CREATE TYPE c AS (a nosuch[])
+code: 42704
+no-position
+
 # --- simple CASE comparisons ------------------------------------------------------------------------
 # A simple CASE compares its operand with each WHEN value at the WHEN keyword (PostgreSQL builds the
 # `=` there).
@@ -1808,48 +2030,121 @@ database: main
 # must be chosen at plan time, a recursive term that changes a column's collation, and a value whose
 # collation cannot be determined. Two different explicit collations carry no hint.
 
-# jed: jed does not position a collation conflict yet (PostgreSQL: 32); the code and hint match.
 case: ORDER BY two implicit collations
 load-unicode
 setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
 run: SELECT s FROM ct ORDER BY s || c
 code: 42P21
-no-position
+position: 32
 hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
 
-# jed: jed does not position a collation conflict yet (PostgreSQL: 32); the code and hint match.
 case: GROUP BY two implicit collations
 load-unicode
 setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
 run: SELECT s FROM ct GROUP BY s || c
 code: 42P21
-no-position
+position: 32
 hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
 
-# jed: jed does not position a collation conflict yet (PostgreSQL: 22); the code and hint match.
 case: DISTINCT over two implicit collations
 load-unicode
 setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
 run: SELECT DISTINCT s || c FROM ct
 code: 42P21
-no-position
+position: 22
 hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
 
-# jed: jed does not position a collation conflict yet (PostgreSQL: 31); the code and hint match.
 case: UNION of two implicit collations
 load-unicode
 setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C")
 run: SELECT s FROM ct UNION SELECT c FROM ct
 code: 42P21
-no-position
+position: 31
 hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
 
-# jed: jed does not position a collation conflict yet (PostgreSQL: 30); the code and hint match.
 case: two explicit collations
 load-unicode
 run: SELECT 'a' COLLATE "C" < 'b' COLLATE "unicode"
 code: 42P21
-no-position
+position: 30
+
+case: ORDER BY a function result and a column
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY upper(s) || c
+code: 42P21
+position: 39
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: ORDER BY a column and a function result
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY c || upper(s)
+code: 42P21
+position: 38
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a third implicit collation keeps the conflict
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY s || c || s2
+code: 42P21
+position: 32
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: CASE results of two implicit collations
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY CASE WHEN true THEN s ELSE c END
+code: 42P21
+position: 54
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: COALESCE of two implicit collations
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY coalesce(c, s)
+code: 42P21
+position: 39
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a literal between two implicit collations
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY s || 'x' || c
+code: 42P21
+position: 39
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: three-arm UNION
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct UNION SELECT s FROM ct UNION SELECT c FROM ct
+code: 42P21
+position: 54
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: GROUP BY an ordinal over two implicit collations
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s || c FROM ct GROUP BY 1
+code: 42P21
+position: 13
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: a conflict nested in parentheses
+load-unicode
+setup: CREATE TABLE ct (s text COLLATE "unicode", c text COLLATE "C", s2 text COLLATE "unicode")
+run: SELECT s FROM ct ORDER BY 'x' || (s || c)
+code: 42P21
+position: 40
+hint: You can choose the collation by applying the COLLATE clause to one or both expressions.
+
+case: two explicit collations in a concatenation
+load-unicode
+run: SELECT 'a' COLLATE "C" || ('b' COLLATE "unicode")
+code: 42P21
+position: 32
 
 case: recursive term changes a column's collation
 load-unicode
@@ -1921,9 +2216,8 @@ detail: Column "id" is an identity column defined as GENERATED ALWAYS.
 # --- literal input --------------------------------------------------------------------------------
 # A string literal converted at resolve time — cast, typed, or adapting to its context — points any
 # input error at the literal, as PostgreSQL's parse-time coercion does. A conversion of a value at run
-# time has no position. PostgreSQL also attaches a Detail to a malformed json, array, or range literal
-# ("The input string ended unexpectedly.", "Unexpected end of input."); jed does not carry those yet,
-# so those cases assert none.
+# time has no position. A malformed json, array, or range literal also carries PostgreSQL's Detail
+# (error-fields.md §9.9); an element's own input error carries none.
 
 case: cast literal
 run: SELECT 'abc'::int
@@ -1969,6 +2263,7 @@ case: cast jsonb literal
 run: SELECT '{'::jsonb
 code: 22P02
 position: 8
+detail: The input string ended unexpectedly.
 
 case: cast date literal
 run: SELECT 'xx'::date
@@ -1989,16 +2284,19 @@ case: cast malformed array literal
 run: SELECT '{1,2'::int[]
 code: 22P02
 position: 8
+detail: Unexpected end of input.
 
 case: cast range literal
 run: SELECT '[1,'::int4range
 code: 22P02
 position: 8
+detail: Unexpected end of input.
 
 case: typed range literal
 run: SELECT int4range '[1,'
 code: 22P02
 position: 18
+detail: Unexpected end of input.
 
 case: literal adapting to a uuid column
 setup: CREATE TABLE w (u uuid)
@@ -2028,6 +2326,7 @@ case: literal adapting to jsonb
 run: SELECT '{"a":1}'::jsonb @> '{'
 code: 22P02
 position: 28
+detail: The input string ended unexpectedly.
 
 case: literal in UPDATE SET
 setup: CREATE TABLE w (u uuid)
@@ -2245,9 +2544,9 @@ code: 42703
 position: 8
 
 # --- dependent objects (2BP01) ---------------------------------------------------------------------
-# PostgreSQL's hints on a DROP that other objects block (error-fields.md §11.9). jed names the first
-# dependent in its message rather than in a Detail, so the cases pin only the hint. A DROP whose jed
-# form does not accept CASCADE (DROP TYPE, DROP SEQUENCE) carries no hint.
+# PostgreSQL's hints on a DROP that other objects block (error-fields.md §11.9), with the Detail
+# listing the dependents (§9.11; detail_cases.txt pins more forms). A DROP whose jed form does not
+# accept CASCADE (DROP TYPE, DROP SEQUENCE) carries no hint.
 
 case: DROP TABLE referenced by a foreign key
 setup: CREATE TABLE p (id int PRIMARY KEY)
@@ -2256,6 +2555,7 @@ run: DROP TABLE p
 code: 2BP01
 no-position
 hint: Use DROP ... CASCADE to drop the dependent objects too.
+detail: constraint c_pid_fkey on table c depends on table p
 
 case: DROP TABLE a view depends on
 setup: CREATE TABLE p (id int PRIMARY KEY)
@@ -2264,6 +2564,7 @@ run: DROP TABLE p
 code: 2BP01
 no-position
 hint: Use DROP ... CASCADE to drop the dependent objects too.
+detail: view v depends on table p
 
 case: DROP VIEW another view depends on
 setup: CREATE TABLE p (id int PRIMARY KEY)
@@ -2273,6 +2574,7 @@ run: DROP VIEW v
 code: 2BP01
 no-position
 hint: Use DROP ... CASCADE to drop the dependent objects too.
+detail: view w depends on view v
 
 case: DROP COLUMN a view depends on
 setup: CREATE TABLE p (id int PRIMARY KEY, a int)
@@ -2281,6 +2583,7 @@ run: ALTER TABLE p DROP COLUMN a
 code: 2BP01
 no-position
 hint: Use DROP ... CASCADE to drop the dependent objects too.
+detail: view v depends on column a of table p
 
 case: DROP CONSTRAINT a foreign key depends on
 setup: CREATE TABLE p (id int PRIMARY KEY, a int, CONSTRAINT p_a_key UNIQUE (a))
@@ -2289,6 +2592,7 @@ run: ALTER TABLE p DROP CONSTRAINT p_a_key
 code: 2BP01
 no-position
 hint: Use DROP ... CASCADE to drop the dependent objects too.
+detail: constraint c_pa_fkey on table c depends on index p_a_key
 
 case: DROP INDEX an EXCLUDE constraint owns
 setup: CREATE TABLE x (id int PRIMARY KEY, r int4range, CONSTRAINT x_r_excl EXCLUDE USING gist (r WITH &&))
@@ -2311,6 +2615,7 @@ setup: CREATE TABLE ta (q addr)
 run: DROP TYPE addr
 code: 2BP01
 no-position
+detail: column q of table ta depends on type addr
 
 # jed: jed's DROP SEQUENCE takes no CASCADE, so PostgreSQL's CASCADE hint would mislead.
 case: DROP SEQUENCE a serial column owns
@@ -2318,6 +2623,7 @@ setup: CREATE TABLE ts (id serial)
 run: DROP SEQUENCE ts_id_seq
 code: 2BP01
 no-position
+detail: default value for column id of table ts depends on sequence ts_id_seq
 
 # jed: DROP SEQUENCE ... CASCADE of a sequence a column default uses is 0A000, so PostgreSQL's
 # CASCADE hint would mislead.
@@ -2327,3 +2633,4 @@ setup: CREATE TABLE td (id bigint PRIMARY KEY DEFAULT nextval('ds'))
 run: DROP SEQUENCE ds
 code: 2BP01
 no-position
+detail: default value for column id of table td depends on sequence ds
