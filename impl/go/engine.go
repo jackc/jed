@@ -1259,6 +1259,16 @@ func (db *engine) lkpIndexStore(nameKey string) *tableStore {
 	return db.readSnap().indexStore(nameKey)
 }
 
+// lkpGistTree returns the resident GiST R-tree of the named index for the planner gather and the
+// exclusion probe (gist.md §5/§7), routed like lkpIndexStore: a temp table's index keeps its tree on
+// the session temp snapshot (gist.md §4.2).
+func (db *engine) lkpGistTree(nameKey string) *gistTree {
+	if db.tempSnap().hasIndexStore(nameKey) {
+		return db.tempSnap().gistTreeFor(nameKey)
+	}
+	return db.readSnap().gistTreeFor(nameKey)
+}
+
 // writeIndexStore returns a secondary index's store for MUTATION, walking session-local → main
 // (flagging the matching dirty bit).
 func (db *engine) writeIndexStore(nameKey string) *tableStore {

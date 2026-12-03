@@ -1,7 +1,7 @@
 // GiST indexes (spec/design/gist.md) — GX1: CREATE INDEX … USING gist over a range column, its
 // maintenance, the planner &&/@> gather (descending the resident R-tree), and whole-image
 // persistence (the page-5/6 R-tree, format_version 20, the toImage→loadEngine round-trip). Covers
-// what the corpus cannot: the deliberate divergences (UNIQUE/multi-column/temp → 0A000), the
+// what the corpus cannot: the deliberate divergences (UNIQUE/multi-column → 0A000), the
 // unknown-method / non-range 42704s, and the on-disk round-trip. Lockstep peer of the Rust/Go tests.
 
 import assert from "node:assert/strict";
@@ -64,12 +64,6 @@ test("gist divergences (42704 / 0A000)", () => {
   );
   assert.equal(
     errCode(() => db.execute("CREATE INDEX ON t USING gist (r, s)")),
-    "0A000",
-  );
-  // A GiST index on a TEMP table → 0A000 (resident tree on the temp snapshot is deferred).
-  db.execute("CREATE TEMP TABLE tmp (id i32 PRIMARY KEY, r i32range)");
-  assert.equal(
-    errCode(() => db.execute("CREATE INDEX ON tmp USING gist (r)")),
     "0A000",
   );
 });
@@ -285,14 +279,6 @@ test("exclude type errors", () => {
   assert.equal(
     errCode(() =>
       db.execute("CREATE TABLE d (id i32 PRIMARY KEY, n i32, EXCLUDE USING gist (n WITH <))"),
-    ),
-    "0A000",
-  );
-  assert.equal(
-    errCode(() =>
-      db.execute(
-        "CREATE TEMP TABLE e (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&))",
-      ),
     ),
     "0A000",
   );

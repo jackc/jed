@@ -2990,7 +2990,7 @@ func (db *engine) exclusionStoredConflict(dbScope *string, table string, chk *ex
 			hit, found = suffix, true
 			break
 		}
-	} else if tree := db.readSnap().gistTreeFor(chk.rindex.Name); tree != nil {
+	} else if tree := db.lkpGistTree(chk.rindex.Name); tree != nil {
 		hits, _, _ := tree.search(key.query, key.strats)
 		hit, found = leastKey(hits, rewritten)
 	}

@@ -301,11 +301,21 @@ func (db *engine) dispatchStmtCached(stmt statement, params []Value, ic *insertS
 // rebuildMainGistTreesIfDirty refreshes the main working snapshot's resident GiST trees iff the
 // current statement mutated the main image (gist.md §3/§4.1). Gated on mainDirty (set by the
 // statement's own working() writes): a read or a temp-only write leaves it unset, so this is a no-op
-// and never forces a spurious main-image persist (the temp-no-file-write invariant). GiST on a temp
-// table is 0A000 this slice, so only the main working snapshot is refreshed.
+// and never forces a spurious main-image persist (the temp-no-file-write invariant). A temp table's
+// GiST trees live on the session temp snapshot and are refreshed the same way, gated on tempDirty
+// (gist.md §4.2).
 func (db *engine) rebuildMainGistTreesIfDirty() error {
-	if db.session.tx != nil && db.session.tx.mainDirty {
-		return db.session.tx.working.rebuildGistTrees()
+	tx := db.session.tx
+	if tx == nil {
+		return nil
+	}
+	if tx.mainDirty {
+		if err := tx.working.rebuildGistTrees(); err != nil {
+			return err
+		}
+	}
+	if tx.tempDirty {
+		return tx.tempWorking.rebuildGistTrees()
 	}
 	return nil
 }
@@ -773,11 +783,6 @@ func (db *engine) createTableWithColumns(ct *createTable, prebuilt []catColumn) 
 	// (PostgreSQL's DefineRelation order; temp-tables.md §5.1).
 	if ct.OnCommit != nil && !targetTemp {
 		return outcome{}, newError(InvalidTableDefinition, "ON COMMIT can only be used on temporary tables")
-	}
-	if targetTemp && len(ct.Excludes) > 0 {
-		// An EXCLUDE constraint's backing GiST index would live on the temp snapshot — deferred with
-		// the rest of the GiST-on-temp narrowing (spec/design/gist.md §11), a clean 0A000.
-		return outcome{}, newError(FeatureNotSupported, "an EXCLUDE constraint on a temporary table is not yet supported")
 	}
 	// Deferred narrowings on an attached-database table this slice (attached-databases.md §8), each a
 	// clean 0A000 before any column work: FOREIGN KEY and EXCLUDE (their probe/backing structures would
@@ -2797,9 +2802,6 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				continue
 			}
 			if a.Add != nil {
-				if (snap == db.tempSnap()) && a.Add.Exclude != nil {
-					return outcome{}, newError(FeatureNotSupported, "this constraint is not supported on a temporary table")
-				}
 				if isAttachmentScope(at.DB) && (a.Add.Foreign != nil || a.Add.Exclude != nil) {
 					return outcome{}, newError(FeatureNotSupported, "this constraint is not supported on an attached-database table")
 				}
@@ -4606,18 +4608,14 @@ func (db *engine) executeCreateIndex(ci *createIndex) (outcome, error) {
 		}
 	}
 	// GiST narrowings (gist.md §1/§5/§11): no uniqueness (express it as EXCLUDE … WITH =, GX3) and a
-	// single column only (multi-column GiST is GX2/GX3). A GiST index on a TEMP table is 0A000 (its
-	// resident R-tree would live on the temp snapshot — deferred, gist.md §11). File persistence
-	// landed in GX1b, so a file-backed GiST index is supported.
+	// single column only (multi-column GiST is GX2/GX3). A temp table's GiST index keeps its resident
+	// R-tree on the session temp snapshot (gist.md §4.2).
 	if kind == indexGist {
 		if ci.Unique {
 			return outcome{}, newError(FeatureNotSupported, "access method gist does not support unique indexes")
 		}
 		if len(ciKeys) != 1 {
 			return outcome{}, newError(FeatureNotSupported, "a multi-column gist index is not supported yet")
-		}
-		if db.isTempTable(ci.Table) {
-			return outcome{}, newError(FeatureNotSupported, "a gist index on a temporary table is not supported yet")
 		}
 	}
 	// A non-btree (GIN / GiST) index on an attached-database table is a deferred narrowing this slice

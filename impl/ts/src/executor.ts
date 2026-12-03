@@ -704,6 +704,7 @@ import {
   type GistQuery,
   type GistStrategy,
   gistSearch,
+  type GistTree,
 } from "./gist.ts";
 import {
   captureArray,
@@ -3345,6 +3346,14 @@ export class Engine {
     return this.readSnap().indexStore(nameKey);
   }
 
+  // lkpGistTree returns the resident GiST R-tree of the named index for the planner gather and the
+  // exclusion probe (gist.md §5/§7), routed like lkpIndexStore: a temp table's index keeps its tree
+  // on the session temp snapshot (gist.md §4.2).
+  private lkpGistTree(nameKey: string): GistTree | undefined {
+    if (this.tempSnap().hasIndexStore(nameKey)) return this.tempSnap().gistTreeFor(nameKey);
+    return this.readSnap().gistTreeFor(nameKey);
+  }
+
   // writeIndexStore returns a secondary index's store for MUTATION, walking session-local → main
   // (flagging the matching dirty bit).
   private writeIndexStore(nameKey: string): TableStore {
@@ -4302,6 +4311,9 @@ export class Engine {
     let changed: boolean;
     try {
       changed = tx.tempWorking.applyOnCommitActions();
+      // A DELETE ROWS truncation empties a GiST index's leaf store; rebuild its resident tree so the
+      // committed temp snapshot descends the emptied tree (gist.md §4.2).
+      if (changed) yield* tx.tempWorking.rebuildGistTreesSteps();
     } catch (e) {
       this.restoreSessionState(tx);
       throw e;
@@ -5042,10 +5054,11 @@ export class Engine {
     // Keep each GiST index's resident R-tree current: after a statement that mutated the main image,
     // rebuild it from the (now-updated) leaf store so the next read descends a fresh tree (gist.md
     // §3/§4.1). A no-op for reads / temp-only writes (mainDirty unset), preserving the
-    // temp-no-file-write invariant. GiST on a temp table is 0A000, so only the main snapshot is
-    // refreshed.
+    // temp-no-file-write invariant. A temp table's GiST trees live on the session temp snapshot and
+    // are refreshed the same way, gated on tempDirty (gist.md §4.2).
     const tx = this.session.tx;
     if (tx?.mainDirty) yield* tx.working.rebuildGistTreesSteps();
+    if (tx?.tempDirty) yield* tx.tempWorking.rebuildGistTreesSteps();
     return out;
   }
 
@@ -7998,14 +8011,6 @@ export class Engine {
         "ON COMMIT can only be used on temporary tables",
       );
     }
-    if (targetTemp && ct.excludes.length > 0) {
-      // An EXCLUDE constraint's backing GiST index would live on the temp snapshot — deferred with
-      // the rest of the GiST-on-temp narrowing (spec/design/gist.md §11), a clean 0A000.
-      throw engineError(
-        "feature_not_supported",
-        "an EXCLUDE constraint on a temporary table is not yet supported",
-      );
-    }
     // Deferred narrowings on an attached-database table this slice (attached-databases.md §8), each a
     // clean 0A000 before any column work: FOREIGN KEY and EXCLUDE (their probe/backing structures would
     // need cross-scope catalog access this slice does not thread). Serial/IDENTITY and composite/collated
@@ -10737,11 +10742,6 @@ export class Engine {
           if (action.kind === "addConstraint") {
             const c = action.constraint;
             if (c.kind === "foreignKey" || c.kind === "exclude") {
-              if (tempScope && c.kind === "exclude")
-                throw engineError(
-                  "feature_not_supported",
-                  "this constraint is not supported on a temporary table",
-                );
               if (attachmentScope)
                 throw engineError(
                   "feature_not_supported",
@@ -12789,12 +12789,6 @@ export class Engine {
         throw engineError(
           "feature_not_supported",
           "a multi-column gist index is not supported yet",
-        );
-      }
-      if (this.isTempTable(ci.table)) {
-        throw engineError(
-          "feature_not_supported",
-          "a gist index on a temporary table is not supported yet",
         );
       }
     }
@@ -14885,7 +14879,7 @@ export class Engine {
     // build. page_read per node touched + gist_descent per interior node.
     let pages = 0;
     let skeys: Uint8Array[] = [];
-    const tree = this.readSnap().gistTreeFor(gb.nameKey);
+    const tree = this.lkpGistTree(gb.nameKey);
     if (tree !== undefined) {
       const r = gistSearch(tree, [gq], [gb.strategy]);
       skeys = r.keys;
@@ -16684,7 +16678,7 @@ export class Engine {
         }
       }
     } else {
-      const tree = this.readSnap().gistTreeFor(chk.rindex.name);
+      const tree = this.lkpGistTree(chk.rindex.name);
       if (tree !== undefined)
         hit = leastKey(
           gistSearch(tree, key.query, key.strats).keys.filter((h) => !rewritten.has(h.join(","))),

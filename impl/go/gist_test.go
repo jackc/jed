@@ -3,7 +3,7 @@ package jed
 // GiST indexes (spec/design/gist.md) — GX1: CREATE INDEX … USING gist over a range column, its
 // maintenance, the planner &&/@> gather (descending the resident R-tree), and file persistence (the
 // page-5/6 R-tree, format_version 20, the close/reopen round-trip). Covers what the corpus cannot:
-// the deliberate divergences (UNIQUE/multi-column/temp → 0A000), the unknown-method / non-range
+// the deliberate divergences (UNIQUE/multi-column → 0A000), the unknown-method / non-range
 // 42704s, and the on-disk round-trip. The lockstep peer of impl/rust/tests/gist_index.rs.
 
 import (
@@ -76,11 +76,6 @@ func TestGistDivergences(t *testing.T) {
 	}
 	if got := errCode(t, db, "CREATE INDEX ON t USING gist (r, s)"); got != "0A000" {
 		t.Errorf("multi-column gist: got %s, want 0A000", got)
-	}
-	// A GiST index on a TEMP table → 0A000 (resident tree on the temp snapshot is deferred).
-	run(t, db, "CREATE TEMP TABLE tmp (id i32 PRIMARY KEY, r i32range)")
-	if got := errCode(t, db, "CREATE INDEX ON tmp USING gist (r)"); got != "0A000" {
-		t.Errorf("gist on temp: got %s, want 0A000", got)
 	}
 }
 
@@ -313,9 +308,6 @@ func TestExcludeTypeErrors(t *testing.T) {
 	}
 	if got := errCode(t, db, "CREATE TABLE d (id i32 PRIMARY KEY, n i32, EXCLUDE USING gist (n WITH <))"); got != "0A000" {
 		t.Errorf("unsupported operator: got %s, want 0A000", got)
-	}
-	if got := errCode(t, db, "CREATE TEMP TABLE e (id i32 PRIMARY KEY, during i32range, EXCLUDE USING gist (during WITH &&))"); got != "0A000" {
-		t.Errorf("exclude on temp: got %s, want 0A000", got)
 	}
 }
 

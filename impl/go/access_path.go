@@ -3618,7 +3618,7 @@ func (db *engine) gistBoundRows(tableName string, gb *gistBoundPlan, query *rExp
 	// Descend the resident R-tree (rebuilt at each mutating statement, gist.md §3/§4.1) — no per-query
 	// build. page_read per node touched + gist_descent per interior node.
 	var skeys [][]byte
-	if tree := db.readSnap().gistTreeFor(gb.nameKey); tree != nil {
+	if tree := db.lkpGistTree(gb.nameKey); tree != nil {
 		nodes, interior := 0, 0
 		skeys, nodes, interior = tree.search([]gistQuery{gq}, []gistStrategy{gb.strategy})
 		pages += nodes
