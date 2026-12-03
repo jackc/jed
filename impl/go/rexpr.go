@@ -1864,6 +1864,9 @@ const (
 	// srfJedViews is the jed_views catalog relation (introspection.md §5.4, views V1) — one row per
 	// view of the qualified database, in ascending name byte order.
 	srfJedViews
+	// srfJedMatviews is the jed_matviews catalog relation (introspection.md §5.5) — one row per
+	// materialized view of the qualified database, in ascending name byte order.
+	srfJedMatviews
 )
 
 // isCatalog reports whether the kind is a built-in catalog relation (introspection.md §5) rather
@@ -1871,7 +1874,7 @@ const (
 func (k srfKind) isCatalog() bool {
 	switch k {
 	case srfJedTables, srfJedColumns, srfJedIndexes, srfJedConstraints, srfJedStatistics,
-		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews:
+		srfJedSequences, srfJedTypes, srfJedTypeFields, srfJedViews, srfJedMatviews:
 		return true
 	}
 	return false

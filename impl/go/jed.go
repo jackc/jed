@@ -1103,6 +1103,8 @@ var supportedCapabilities = []string{
 	"ddl.view",
 	// The jed_views catalog relation (introspection.md §5.4).
 	"introspect.views",
+	// Materialized views and the jed_matviews catalog relation (spec/design/materialized-views.md).
+	"ddl.materialized_view",
 	// View text rewrites for ALTER TABLE RENAME TO / RENAME COLUMN / DROP COLUMN (views.md §7, V2 +
 	// V4).
 	"ddl.view_rename",

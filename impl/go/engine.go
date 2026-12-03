@@ -148,6 +148,10 @@ type engine struct {
 	// viewBase is the nesting depth, within the statement, at which the text being planned starts: 0
 	// for the statement, else the depth of the view body being expanded (views.md §4.1).
 	viewBase int
+	// matviewFill is set while a materialized view's fill runs its internal INSERT, or its rename
+	// renames the table half (materialized-views.md §3.1, §9): the one writer a materialized view's
+	// table half admits.
+	matviewFill bool
 	// planShape is whether the planner is building a derived body's SHAPE (spec/design/planner.md
 	// §3.2): a first plan read only for its output columns and pushability, then discarded and
 	// planned again. A shape skips its own bodies' second planning and stage 3, so every derived body

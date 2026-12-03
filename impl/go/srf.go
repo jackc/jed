@@ -830,6 +830,8 @@ func catalogRelKind(name string) (srfKind, bool) {
 		return srfJedTypeFields, true
 	case "jed_views":
 		return srfJedViews, true
+	case "jed_matviews":
+		return srfJedMatviews, true
 	}
 	return 0, false
 }
@@ -968,6 +970,13 @@ func catalogRelTable(kind srfKind) *catTable {
 			{Name: "security_barrier", Type: scalarT(scalarBool), NotNull: true},
 			{Name: "security_invoker", Type: scalarT(scalarBool), NotNull: true},
 		}}
+	case srfJedMatviews:
+		return &catTable{Name: "jed_matviews", Columns: []catColumn{
+			{Name: "name", Type: scalarT(scalarText), NotNull: true},
+			{Name: "definition", Type: scalarT(scalarText), NotNull: true},
+			{Name: "columns", Type: textArr, NotNull: true},
+			{Name: "populated", Type: scalarT(scalarBool), NotNull: true},
+		}}
 	default: // srfJedStatistics
 		return &catTable{Name: "jed_statistics", Columns: []catColumn{
 			{Name: "table_name", Type: scalarT(scalarText), NotNull: true},
@@ -1065,6 +1074,10 @@ func (db *engine) jedTablesRows(sp *srfPlan, m *costMeter) ([]storedRow, error) 
 	}
 	var out []storedRow
 	for _, t := range snap.tablesSorted() {
+		// A materialized view is listed by jed_matviews, not here (introspection.md §5.5).
+		if snap.matview(t.Name) != nil {
+			continue
+		}
 		if err := m.Step(); err != nil {
 			return nil, err
 		}
@@ -1143,6 +1156,10 @@ func (db *engine) jedColumnsRows(sp *srfPlan, m *costMeter) ([]storedRow, error)
 	// views are not readable (views.md §10), so their columns are not listed.
 	if sp.introspectScope == "main" || sp.introspectScope == "temp" {
 		for _, v := range snap.viewsSorted() {
+			// A materialized view's columns are its table half's, listed above.
+			if v.Materialized {
+				continue
+			}
 			types, err := db.viewColumnTypes(v)
 			if err != nil {
 				return nil, err
@@ -1517,6 +1534,9 @@ func (db *engine) jedViewsRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
 	}
 	var out []storedRow
 	for _, v := range snap.viewsSorted() {
+		if v.Materialized {
+			continue
+		}
 		if err := m.Step(); err != nil {
 			return nil, err
 		}
@@ -1536,6 +1556,32 @@ func (db *engine) jedViewsRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
 			TextValue(v.Name), TextValue(v.Definition), ArrayValue(cols), TextValue(check),
 			BoolValue(v.SecurityBarrier), BoolValue(v.SecurityInvoker),
 		})
+	}
+	return out, nil
+}
+
+// jedMatviewsRows generates the rows of the jed_matviews catalog relation (introspection.md §5.5): one
+// row per materialized view of the scope's snapshot, in ascending name byte order — the stored
+// definition, the column names, and whether it is populated. Cost mirrors jedTablesRows.
+func (db *engine) jedMatviewsRows(sp *srfPlan, m *costMeter) ([]storedRow, error) {
+	snap := db.snapForScope(sp.introspectScope)
+	if snap == nil {
+		return nil, newError(UndefinedTable, `database "`+sp.introspectScope+`" is not attached`)
+	}
+	var out []storedRow
+	for _, v := range snap.viewsSorted() {
+		if !v.Materialized {
+			continue
+		}
+		if err := m.Step(); err != nil {
+			return nil, err
+		}
+		m.Charge(costs.GeneratedRow)
+		cols := make([]Value, len(v.Columns))
+		for i, c := range v.Columns {
+			cols[i] = TextValue(c)
+		}
+		out = append(out, storedRow{TextValue(v.Name), TextValue(v.Definition), ArrayValue(cols), BoolValue(v.Populated)})
 	}
 	return out, nil
 }

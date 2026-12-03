@@ -26,7 +26,7 @@ func stmtIsWrite(stmt statement) bool {
 		stmt.CreateType != nil || stmt.DropType != nil || stmt.AlterType != nil ||
 		stmt.CreateDomain != nil || stmt.AlterDomain != nil || stmt.DropDomain != nil ||
 		stmt.CreateSequence != nil || stmt.AlterSequence != nil || stmt.DropSequence != nil ||
-		stmt.CreateView != nil || stmt.DropView != nil || stmt.AlterView != nil ||
+		stmt.CreateView != nil || stmt.DropView != nil || stmt.AlterView != nil || stmt.RefreshMatView != nil ||
 		stmt.Insert != nil || stmt.Update != nil || stmt.Delete != nil || stmt.Merge != nil {
 		return true
 	}
@@ -493,6 +493,20 @@ func (db *engine) checkPrivileges(stmt statement) error {
 	// before execution resolves/evaluates them, so a revoked function cannot be invoked through them
 	// (session.md §5.3).
 	db.collectCatalogExprPrivs(stmt, &req)
+	// REFRESH runs the stored body: EXECUTE on the functions it calls, and on those of the views it
+	// reads (materialized-views.md §8). Its relations are read with the creator's authority and are
+	// not checked.
+	if rm := stmt.RefreshMatView; rm != nil && (rm.DB == nil || *rm.DB == "main") {
+		if v := db.matview(rm.Name); v != nil && !v.Unparsed {
+			var inner privReq
+			collectQueryPrivs(v.Body, &inner, map[string]bool{})
+			functions := inner.functions
+			through := privReq{relations: inner.relations}
+			db.collectViewFunctionPrivs(&through)
+			functions = append(functions, through.functions...)
+			req.functions = append(req.functions, functions...)
+		}
+	}
 	// REINDEX INDEX reads its owning table's rows: SELECT on that table (indexes.md §10).
 	if rx := stmt.Reindex; rx != nil && rx.Kind == reindexIndex && rx.HasName {
 		var tableKey string
@@ -861,7 +875,10 @@ func (db *engine) gateReadLanes(stmt statement) error {
 	if err := db.checkLifetimeAdmission(); err != nil {
 		return err
 	}
-	return db.checkPrivileges(stmt)
+	if err := db.checkPrivileges(stmt); err != nil {
+		return err
+	}
+	return db.checkMatviewsPopulated(stmt)
 }
 
 // failOpenBlock puts an open, failable transaction block into the aborted state (tx.failed). A no-op
@@ -933,7 +950,21 @@ func collectStmtPrivs(stmt statement, req *privReq) {
 	case stmt.DropTable != nil, stmt.AlterTable != nil, stmt.CreateIndex != nil, stmt.DropIndex != nil,
 		stmt.CreateType != nil, stmt.DropType != nil, stmt.AlterType != nil, stmt.CreateSequence != nil, stmt.DropSequence != nil,
 		stmt.CreateDomain != nil, stmt.AlterDomain != nil, stmt.DropDomain != nil,
-		stmt.AlterSequence != nil, stmt.CreateView != nil, stmt.DropView != nil, stmt.AlterView != nil:
+		stmt.AlterSequence != nil, stmt.DropView != nil, stmt.AlterView != nil:
+		req.isDDL = true
+	case stmt.CreateView != nil:
+		req.isDDL = true
+		// A materialized view's body is read with the creator's authority at every refresh, so CREATE
+		// checks SELECT and EXECUTE on what it names — under WITH NO DATA too (materialized-views.md
+		// §8). A plain view checks its owner privileges after planning.
+		if stmt.CreateView.Materialized {
+			if body, _, err := parseViewDefinition(stmt.CreateView.Body); err == nil {
+				collectQueryPrivs(body, req, locals)
+			}
+		}
+	case stmt.RefreshMatView != nil:
+		// REFRESH is maintenance (allowDDL); the EXECUTE on its stored body's functions is added by
+		// checkPrivileges, which can read the catalog (materialized-views.md §8).
 		req.isDDL = true
 	case stmt.Insert != nil:
 		collectInsertPrivs(stmt.Insert, req, locals)

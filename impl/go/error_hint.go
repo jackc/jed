@@ -56,6 +56,21 @@ const (
 	// hintDropCascade — 2BP01, a DROP (or ALTER TABLE … DROP) that other objects depend on, where the
 	// statement accepts CASCADE (reportDependentObjects, dependency.c).
 	hintDropCascade = "Use DROP ... CASCADE to drop the dependent objects too."
+	// hintMatviewNotPopulated — 55000, reading an unpopulated materialized view
+	// (materialized-views.md §4).
+	hintMatviewNotPopulated = "Use the REFRESH MATERIALIZED VIEW command."
+	// hintMatviewConcurrentIndex — 55000, REFRESH … CONCURRENTLY without a qualifying unique index
+	// (matview.c).
+	hintMatviewConcurrentIndex = "Create a unique index with no WHERE clause on one or more columns of the materialized view."
+	// hintDropMatviewInstead — 42809, DROP TABLE / DROP VIEW naming a materialized view
+	// (DropErrorMsgWrongType).
+	hintDropMatviewInstead = "Use DROP MATERIALIZED VIEW to remove a materialized view."
+	// hintDrop*Instead — 42809, DROP MATERIALIZED VIEW naming another relation kind
+	// (DropErrorMsgWrongType).
+	hintDropTableInstead    = "Use DROP TABLE to remove a table."
+	hintDropViewInstead     = "Use DROP VIEW to remove a view."
+	hintDropIndexInstead    = "Use DROP INDEX to remove an index."
+	hintDropSequenceInstead = "Use DROP SEQUENCE to remove a sequence."
 )
 
 // dropOwnerInsteadHint — 2BP01, dropping an index a constraint owns (findDependentObjects,

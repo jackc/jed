@@ -119,6 +119,15 @@ func (s *tableStore) truncated() *tableStore {
 	return &tableStore{nextRowid: s.nextRowid, cap: s.cap, colTypes: s.colTypes, shape: s.shape, paging: s.paging, net: s.net, symTrained: s.symTrained, symChain: s.symChain, symChainLen: s.symChainLen}
 }
 
+// emptied returns an empty store with this store's shape and paging whose synthetic rowid counter
+// restarts at 0 — a materialized view's table half emptied for a refresh
+// (spec/design/materialized-views.md §3.1), PostgreSQL's new heap.
+func (s *tableStore) emptied() *tableStore {
+	e := s.truncated()
+	e.nextRowid = 0
+	return e
+}
+
 // replaceColTypes replaces the table's resolved column types with an equivalent re-resolution — after
 // ALTER TYPE … ADD VALUE gave an enum column a new label table (spec/design/enum.md §3). The leaf
 // layout is unchanged (an enum column is variable-width whatever its labels), so the tree and every

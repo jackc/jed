@@ -2114,8 +2114,15 @@ func (db *engine) estimateCatalogRows(srf *srfPlan) int64 {
 		return satEstimateAdd(0, int64(len(snap.sequences)))
 	case srfJedTypes:
 		return satEstimateAdd(0, int64(len(snap.types)))
-	case srfJedViews:
-		return satEstimateAdd(0, int64(len(snap.views)))
+	case srfJedViews, srfJedMatviews:
+		materialized := srf.kind == srfJedMatviews
+		var rows int64
+		for _, v := range snap.views {
+			if v.Materialized == materialized {
+				rows = satEstimateAdd(rows, 1)
+			}
+		}
+		return rows
 	case srfJedTypeFields:
 		var rows int64
 		for _, ct := range snap.types {
@@ -2127,13 +2134,18 @@ func (db *engine) estimateCatalogRows(srf *srfPlan) int64 {
 	// jed_columns lists the main database's view columns after its tables' (introspection.md §5).
 	if srf.kind == srfJedColumns && (srf.introspectScope == "main" || srf.introspectScope == "temp") {
 		for _, view := range snap.viewsSorted() {
-			rows = satEstimateAdd(rows, int64(len(view.Columns)))
+			if !view.Materialized {
+				rows = satEstimateAdd(rows, int64(len(view.Columns)))
+			}
 		}
 	}
 	for _, table := range snap.tablesSorted() {
 		switch srf.kind {
 		case srfJedTables:
-			rows = satEstimateAdd(rows, 1)
+			// A materialized view's table half is not a jed_tables row (§5.5).
+			if snap.matview(table.Name) == nil {
+				rows = satEstimateAdd(rows, 1)
+			}
 		case srfJedColumns:
 			rows = satEstimateAdd(rows, int64(len(table.Columns)))
 		case srfJedIndexes:

@@ -1356,6 +1356,21 @@ func viewTableDB(t *testing.T) *Session {
 	return db
 }
 
+// matviewTableDB is the matview_table.jed golden (format_version 63,
+// spec/design/materialized-views.md §5): a populated materialized view with a unique index, an
+// unpopulated one, and a view over the first (a dep_kind 1 dependency). Must match the Ruby
+// reference's MATVIEW_TABLE.
+func matviewTableDB(t *testing.T) *Session {
+	db := mustSession(newInMemoryWithPageSize(goldenPageSize, goldenEnv()), SessionOptions{})
+	run(t, db, "CREATE TABLE t (a i32 PRIMARY KEY, b text)")
+	run(t, db, "INSERT INTO t VALUES (1, 'x'), (2, 'y'), (3, NULL)")
+	run(t, db, "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM t WHERE a > 1")
+	run(t, db, "CREATE UNIQUE INDEX mv_a ON mv (a)")
+	run(t, db, "CREATE MATERIALIZED VIEW mz AS SELECT * FROM t WITH NO DATA")
+	run(t, db, "CREATE VIEW w AS SELECT a FROM mv")
+	return db
+}
+
 // viewOptionsTableDB is the view_options_table.jed golden (format_version 48, spec/design/views.md
 // §6/§16): column defaults, the view flags byte, sequence and type dependencies, and a view entry
 // spanning catalog pages.
@@ -1506,6 +1521,7 @@ func TestWriteMatchesGoldens(t *testing.T) {
 		{"serial_table.jed", serialTableDB},
 		{"identity_table.jed", identityTableDB},
 		{"view_table.jed", viewTableDB},
+		{"matview_table.jed", matviewTableDB},
 		{"view_options_table.jed", viewOptionsTableDB},
 		{"collation_table.jed", collationTableDB},
 		{"collation_pk_table.jed", collationPKTableDB},
@@ -1611,6 +1627,7 @@ func TestReadGoldensReproducesRows(t *testing.T) {
 		{"serial_table.jed", serialTableDB, "t"},
 		{"identity_table.jed", identityTableDB, "t"},
 		{"view_table.jed", viewTableDB, "t"},
+		{"matview_table.jed", matviewTableDB, "mv"},
 		{"view_options_table.jed", viewOptionsTableDB, "t"},
 		{"collation_table.jed", collationTableDB, "t"},
 		{"collation_pk_table.jed", collationPKTableDB, "t"},
@@ -1907,6 +1924,59 @@ func TestViewGoldenReadsBack(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("jed_views check_option = %v, want %v", got, want)
+	}
+}
+
+// Loading matview_table.jed restores both materialized views: the rows, the populated state, the
+// index, and the view over one (materialized-views.md §5).
+func TestMatviewGoldenReadsBack(t *testing.T) {
+	loaded, err := loadEngine(fixture(t, "matview_table.jed"), NewEnvironment())
+	if err != nil {
+		t.Fatalf("load matview_table.jed: %v", err)
+	}
+	got := queryRows(t, loaded, "SELECT name, definition, populated FROM jed_matviews ORDER BY name")
+	want := [][]Value{
+		{TextValue("mv"), TextValue("select a , b from t where a > 1"), BoolValue(true)},
+		{TextValue("mz"), TextValue(`select "t" . "a" , "t" . "b" from t`), BoolValue(false)},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("jed_matviews = %v, want %v", got, want)
+	}
+	if got := queryRows(t, loaded, "SELECT a FROM w ORDER BY a"); !reflect.DeepEqual(got, [][]Value{{IntValue(2)}, {IntValue(3)}}) {
+		t.Fatalf("SELECT a FROM w = %v", got)
+	}
+	if code := paramErrCode(t, loaded, "SELECT * FROM mz"); code != "55000" {
+		t.Fatalf("SELECT FROM mz: want 55000, got %s", code)
+	}
+	if got := queryRows(t, loaded, "SELECT name FROM jed_indexes WHERE table_name = 'mv'"); !reflect.DeepEqual(got, [][]Value{{TextValue("mv_a")}}) {
+		t.Fatalf("jed_indexes for mv = %v", got)
+	}
+	run(t, loaded, "REFRESH MATERIALIZED VIEW mz")
+	if got := queryRows(t, loaded, "SELECT count(*) FROM mz"); !reflect.DeepEqual(got, [][]Value{{IntValue(3)}}) {
+		t.Fatalf("SELECT count(*) FROM mz = %v", got)
+	}
+}
+
+// A view entry flagged populated but not materialized is corruption (XX001, format.md *A
+// materialized view*).
+func TestMatviewPopulatedWithoutMaterializedIsRejected(t *testing.T) {
+	image := fixture(t, "matview_table.jed")
+	// mz's entry ends with its definition, its one dependency (kind 0, "t", columns "a" and "b"),
+	// check_option 0, and view_flags 4 (materialized, unpopulated).
+	ends := []byte(`select "t" . "a" , "t" . "b" from t`)
+	defAt := bytes.Index(image, ends)
+	if defAt < 0 {
+		t.Fatal("locate mz's definition")
+	}
+	flagsAt := defAt + len(ends) + 2 + 1 + 3 + 2 + 3 + 3 + 1
+	if image[flagsAt] != 4 {
+		t.Fatalf("unexpected view_flags byte %d", image[flagsAt])
+	}
+	image[flagsAt] = 8
+	refreshGoldenPageCRC(image, flagsAt)
+	_, err := loadEngine(image, NewEnvironment())
+	if err == nil || err.(*EngineError).Code() != "XX001" {
+		t.Fatalf("a populated view that is not materialized: want XX001, got %v", err)
 	}
 }
 

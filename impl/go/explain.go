@@ -81,6 +81,19 @@ func (db *engine) executeExplain(ex *explain, params []Value) (outcome, error) {
 		query := ctasQueryStatement(ct.AsQuery.Query)
 		inner, run = &query, ex.Inner
 	}
+	// `EXPLAIN CREATE MATERIALIZED VIEW` (materialized-views.md §7) renders its body's plan after the
+	// checks before anything is created; only ANALYZE creates it.
+	if cv := ex.Inner.CreateView; cv != nil && cv.Materialized {
+		prep, err := db.matviewPrepare(cv)
+		if err != nil {
+			return outcome{}, err
+		}
+		if prep == nil {
+			return db.explainOutcome(nil, ex)
+		}
+		query := ctasQueryStatement(*prep.nb.body)
+		inner, run = &query, ex.Inner
+	}
 	// Bound values make EXPLAIN show the custom plan (estimator.md §6.1): a probe pass types each $N,
 	// then every planning pass below — and an ANALYZE's execution — sees the values. A $N still
 	// renders symbolically. Without values a $N is planned unbound.

@@ -256,11 +256,19 @@ func (db *engine) dmlTargetView(q *string, name string) (*viewDef, error) {
 	switch {
 	case q == nil:
 		if _, ok := db.lkpTable(name); ok {
+			if !db.isTempTable(name) {
+				if err := db.rejectMatviewWrite(name); err != nil {
+					return nil, err
+				}
+			}
 			return nil, nil
 		}
 		return db.visibleView(name), nil
 	case *q == "main":
 		if _, ok := db.readSnap().table(name); ok {
+			if err := db.rejectMatviewWrite(name); err != nil {
+				return nil, err
+			}
 			return nil, nil
 		}
 		return db.readSnap().view(name), nil
@@ -306,6 +314,10 @@ func (db *engine) updatableShape(body *queryExpr, checkCols bool) (*selectStmt, 
 		return nil, nil
 	}
 	if _, ok := db.lkpTable(tref.Name); !ok && db.visibleView(tref.Name) == nil {
+		return nil, nil
+	}
+	// A materialized view is not an updatable base (materialized-views.md §6).
+	if !db.isTempTable(tref.Name) && db.matview(tref.Name) != nil {
 		return nil, nil
 	}
 	if checkCols {

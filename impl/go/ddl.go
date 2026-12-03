@@ -226,12 +226,20 @@ func stmtKind(stmt statement) string {
 		return "ALTER SEQUENCE"
 	case stmt.DropSequence != nil:
 		return "DROP SEQUENCE"
+	case stmt.CreateView != nil && stmt.CreateView.Materialized:
+		return "CREATE MATERIALIZED VIEW"
 	case stmt.CreateView != nil:
 		return "CREATE VIEW"
+	case stmt.DropView != nil && stmt.DropView.Materialized:
+		return "DROP MATERIALIZED VIEW"
 	case stmt.DropView != nil:
 		return "DROP VIEW"
+	case stmt.AlterView != nil && stmt.AlterView.Materialized:
+		return "ALTER MATERIALIZED VIEW"
 	case stmt.AlterView != nil:
 		return "ALTER VIEW"
+	case stmt.RefreshMatView != nil:
+		return "REFRESH MATERIALIZED VIEW"
 	case stmt.Insert != nil:
 		return "INSERT"
 	case stmt.Update != nil:
@@ -271,6 +279,11 @@ func (db *engine) dispatchStmtCached(stmt statement, params []Value, ic *insertS
 	// physical access-mode gate (25006) is checked earlier in ExecuteStmtParams, so it wins when both
 	// apply.
 	if err := db.checkPrivileges(stmt); err != nil {
+		return outcome{}, err
+	}
+	// A statement that reads an unpopulated materialized view is 55000 before it runs
+	// (materialized-views.md §4).
+	if err := db.checkMatviewsPopulated(stmt); err != nil {
 		return outcome{}, err
 	}
 	out, err := db.dispatchStmtBodyCached(stmt, params, ic, allowInsertFill)
@@ -412,11 +425,21 @@ func (db *engine) dispatchStmtTarget(stmt statement, params []Value, ic *insertS
 			return outcome{}, err
 		}
 		return db.executeDropSequence(stmt.DropSequence)
+	case stmt.CreateView != nil && stmt.CreateView.Materialized:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeCreateMatView(stmt.CreateView)
 	case stmt.CreateView != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err
 		}
 		return db.executeCreateView(stmt.CreateView)
+	case stmt.RefreshMatView != nil:
+		if err := rejectParamsForDDL(params); err != nil {
+			return outcome{}, err
+		}
+		return db.executeRefreshMatView(stmt.RefreshMatView)
 	case stmt.DropView != nil:
 		if err := rejectParamsForDDL(params); err != nil {
 			return outcome{}, err
@@ -2095,6 +2118,8 @@ func (db *engine) executeDropTable(dt *dropTable) (outcome, error) {
 		switch {
 		case db.isTempTable(name):
 			scope = dropTemp
+		case db.readSnap().matview(name) != nil:
+			return outcome{}, newError(WrongObjectType, fmt.Sprintf("\"%s\" is not a table", name)).hinted(hintDropMatviewInstead)
 		default:
 			if _, ok := db.readSnap().table(name); ok {
 				scope = dropPersistent
@@ -2226,10 +2251,12 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 	// Resolve the database separately from the relation so IF EXISTS suppresses a missing table but
 	// never an unknown attachment/database qualifier.
 	var snap *snapshot
+	tempScope := false
 	if at.DB == nil {
 		_, _, tempIndex := db.tempSnap().findIndex(at.Name)
 		if db.isTempTable(at.Name) || tempIndex || db.tempSnap().sequence(at.Name) != nil {
 			snap = db.tempSnap()
+			tempScope = true
 		} else {
 			snap = db.readSnap()
 		}
@@ -2237,6 +2264,7 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 		switch *at.DB {
 		case "temp":
 			snap = db.tempSnap()
+			tempScope = true
 		case "main":
 			snap = db.readSnap()
 		default:
@@ -2245,6 +2273,20 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				return outcome{}, newError(UndefinedTable, `database "`+*at.DB+`" is not attached`)
 			}
 		}
+	}
+	// A materialized view (materialized-views.md §6, §9): its renames are ALTER MATERIALIZED VIEW's,
+	// which rename the table half through this function with matviewFill set; every other action is
+	// the wrong object kind.
+	if !db.matviewFill && !tempScope && (at.DB == nil || *at.DB == "main") && snap.matview(at.Name) != nil {
+		if at.RenameConstraint == nil && (at.RenameTable != "" || at.RenameColumn != nil) {
+			return db.executeAlterView(&alterView{
+				Name: at.Name, DB: at.DB, IfExists: at.IfExists,
+				RenameTo: at.RenameTable, RenameColumn: at.RenameColumn, Materialized: true,
+			})
+		}
+		return outcome{}, newError(WrongObjectType, fmt.Sprintf(
+			"ALTER action cannot be performed on relation \"%s\"", at.Name)).
+			withDetail("This operation is not supported for materialized views.")
 	}
 	original, ok := snap.table(at.Name)
 	if !ok {
@@ -4315,6 +4357,9 @@ func (db *engine) lkpFkParent(q *string, name string) (parent *catTable, isTemp 
 			return t, true, nil
 		}
 		if t, ok := db.readSnap().table(name); ok {
+			if err := rejectMatviewParent(db.readSnap(), name); err != nil {
+				return nil, false, err
+			}
 			return t, false, nil
 		}
 		return nil, false, fkParentMissing(db.readSnap(), name)
@@ -4327,6 +4372,9 @@ func (db *engine) lkpFkParent(q *string, name string) (parent *catTable, isTemp 
 		return nil, false, fkParentMissing(db.tempSnap(), name)
 	case "main":
 		if t, ok := db.readSnap().table(name); ok {
+			if err := rejectMatviewParent(db.readSnap(), name); err != nil {
+				return nil, false, err
+			}
 			return t, false, nil
 		}
 		return nil, false, fkParentMissing(db.readSnap(), name)
@@ -4337,6 +4385,15 @@ func (db *engine) lkpFkParent(q *string, name string) (parent *catTable, isTemp 
 		return nil, false, newError(FeatureNotSupported,
 			"a foreign key may not reference a table in another database")
 	}
+}
+
+// rejectMatviewParent refuses a materialized view's table half as a FOREIGN KEY parent
+// (materialized-views.md §6, 42809).
+func rejectMatviewParent(snap *snapshot, name string) error {
+	if snap.matview(name) != nil {
+		return newError(WrongObjectType, `referenced relation "`+name+`" is not a table`)
+	}
+	return nil
 }
 
 // fkQualifierInScope reports whether a REFERENCES database qualifier names the child's own domain —

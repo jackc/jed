@@ -30,8 +30,10 @@ type statement struct {
 	CreateView *createView
 	DropView   *dropView
 	AlterView  *alterView
-	Insert     *insert
-	Select     *selectStmt
+	// RefreshMatView is `REFRESH MATERIALIZED VIEW` (spec/design/materialized-views.md §3.2).
+	RefreshMatView *refreshMatView
+	Insert         *insert
+	Select         *selectStmt
 	// SetOp is a set operation (UNION/INTERSECT/EXCEPT) combining two query expressions
 	// (spec/design/grammar.md §25). Non-nil only when at least one set operator is present; a
 	// lone SELECT stays in Select, so the plain-query path and host API are untouched.
@@ -693,6 +695,19 @@ type createView struct {
 	// Options are the `WITH ( name [= value], … )` view options after the name (views.md §16),
 	// unvalidated.
 	Options []viewOption
+	// Materialized is `CREATE MATERIALIZED VIEW` (spec/design/materialized-views.md §2).
+	Materialized bool
+	// WithData is a materialized view's trailing `WITH [NO] DATA` (true for `WITH DATA` or none).
+	WithData bool
+}
+
+// refreshMatView is `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+// (spec/design/materialized-views.md §3.2).
+type refreshMatView struct {
+	Name         string
+	DB           *string
+	Concurrently bool
+	WithData     bool
 }
 
 // viewOption is one `name [= value]` entry of a view option list (spec/design/views.md §16). The name
@@ -748,6 +763,8 @@ type alterView struct {
 	// Edits is a comma list of the non-rename actions (views.md §16), applied in order; when set,
 	// RenameTo and RenameColumn are unset.
 	Edits []viewEdit
+	// Materialized is `ALTER MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+	Materialized bool
 }
 
 // dropView is `DROP VIEW [IF EXISTS] name [, …] [CASCADE | RESTRICT]` (spec/design/views.md §1). Each
@@ -757,6 +774,8 @@ type dropView struct {
 	Names    []qualifiedName
 	IfExists bool
 	Cascade  bool
+	// Materialized is `DROP MATERIALIZED VIEW` (spec/design/materialized-views.md §9).
+	Materialized bool
 }
 
 // qualifiedName is an optionally database-qualified relation name.

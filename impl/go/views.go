@@ -220,8 +220,14 @@ func (db *engine) traceTableItem(tref *tableRef, table *catTable) error {
 	if temp {
 		db.viewTrace.readsTemp = true
 	}
+	// A materialized view's table half is a view dependency, with no columns (materialized-views.md
+	// §5).
+	kind := viewDepTable
+	if !temp && db.matview(table.Name) != nil {
+		kind = viewDepView
+	}
 	db.viewTrace.items[tref.NamePos] = traceItem{
-		kind: viewDepTable, name: table.Name,
+		kind: kind, name: table.Name,
 		namePos: tref.NamePos, aliasPos: tref.AliasPos, listOpen: tref.ListOpen, listClose: tref.ListClose,
 	}
 	return nil
@@ -628,12 +634,18 @@ func (db *engine) putViewScoped(def *viewDef, temp bool) {
 	}
 }
 
-// removeViewScoped removes the view name from whichever domain holds it.
+// removeViewScoped removes the view name from whichever domain holds it. A materialized view goes
+// with its table half: rows, indexes, and statistics (materialized-views.md §9).
 func (db *engine) removeViewScoped(name string) {
 	if db.isTempView(name) {
 		db.tempWorking().removeView(name)
 	} else {
-		db.working().removeView(name)
+		materialized := db.readSnap().matview(name) != nil
+		w := db.working()
+		w.removeView(name)
+		if materialized {
+			w.removeTable(name)
+		}
 	}
 }
 
@@ -645,7 +657,7 @@ func (db *engine) dropDependentViews(dropped []viewObject, cascade bool, describ
 	users := db.viewsDependingOnSet(dropped)
 	if len(users) > 0 && !cascade {
 		return nil, newError(DependentObjectsStillExist, fmt.Sprintf(
-			"cannot drop %s because view %s depends on it", describe(users[0].dep), users[0].view)).hinted(hintDropCascade)
+			"cannot drop %s because %s %s depends on it", describe(users[0].dep), db.viewKindWord(users[0].view), users[0].view)).hinted(hintDropCascade)
 	}
 	if len(users) == 0 {
 		return nil, nil
@@ -685,26 +697,12 @@ func (db *engine) executeCreateView(cv *createView) (outcome, error) {
 	if cv.IfNotExists && db.relationExists(cv.Name) {
 		return outcome{Kind: outcomeStatement}, nil
 	}
-	// 4. Plan the body in the isolated view scope. A $N is 42P02 where the resolver meets it; one
-	//    consumed by a special-cased form (a parameter CAST) is caught on the tokens right after
-	//    planning.
-	tokens, err := lex(cv.Body)
+	// 4. Plan the body in the isolated view scope.
+	nb, err := db.planNewViewBody(cv)
 	if err != nil {
 		return outcome{}, err
 	}
-	body, depth, err := parseViewDefinitionAt(cv.Body, cv.BodyPositions)
-	if err != nil {
-		return outcome{}, err
-	}
-	plan, trace, err := db.traceViewBody(body)
-	if err != nil {
-		return outcome{}, err
-	}
-	for _, t := range tokens {
-		if t.Kind == tokParam {
-			return outcome{}, newError(UndefinedParameter, fmt.Sprintf("there is no parameter $%d", t.Int))
-		}
-	}
+	tokens, body, depth, plan, trace := nb.tokens, nb.body, nb.depth, nb.plan, nb.trace
 	// The WITH ( … ) options (§16.2, 22023), merged with a trailing check option.
 	options, err := parseViewOptions(cv.Options)
 	if err != nil {
@@ -740,36 +738,9 @@ func (db *engine) executeCreateView(cv *createView) (outcome, error) {
 		}
 	}
 	// 6. Freeze every expanded `*` and verify the expanded text plans to the same output.
-	definition := cv.Body
-	if len(trace.stars) > 0 {
-		frozen := freezeStars(tokens, trace)
-		notByName := viewNotSupported("a view's * expansion cannot be written by name")
-		refrozen, refrozenDepth, perr := parseViewDefinition(frozen)
-		if perr != nil {
-			return outcome{}, notByName
-		}
-		plan2, trace2, terr := db.traceViewBody(refrozen)
-		if terr != nil {
-			return outcome{}, notByName
-		}
-		names2, types2 := plan2.columnNames(), plan2.columnTypes()
-		if !slices.Equal(names2, bodyNames) || len(types2) != len(bodyTypes) {
-			return outcome{}, notByName
-		}
-		for i := range types2 {
-			if !resolvedTypeEqual(types2[i], bodyTypes[i]) {
-				return outcome{}, notByName
-			}
-		}
-		definition, body, depth, trace = frozen, refrozen, refrozenDepth, trace2
-	} else if len(cv.BodyPositions) > 0 {
-		// The stored body carries no positions: they point into this statement, not into the
-		// view's later uses (spec/design/error-fields.md §10.1).
-		stored, _, perr := parseViewDefinition(cv.Body)
-		if perr != nil {
-			return outcome{}, perr
-		}
-		body = stored
+	definition, body, depth, trace, err := db.freezeNewViewBody(cv, tokens, body, depth, trace, bodyNames, bodyTypes)
+	if err != nil {
+		return outcome{}, err
 	}
 	deps := db.traceDependencies(trace, bodyTypes)
 	// A body that reads a temporary relation makes the view temporary, as in PostgreSQL (§10).
@@ -786,7 +757,7 @@ func (db *engine) executeCreateView(cv *createView) (outcome, error) {
 			return outcome{}, newError(DuplicateTable, fmt.Sprintf("relation \"%s\" already exists", cv.Name))
 		}
 		replaced = db.visibleView(cv.Name)
-		if replaced == nil {
+		if replaced == nil || replaced.Materialized {
 			return outcome{}, notAView(cv.Name)
 		}
 		// A temporary view stays temporary under OR REPLACE; a persistent view cannot be replaced by
@@ -825,6 +796,80 @@ func (db *engine) executeCreateView(cv *createView) (outcome, error) {
 		}
 	}
 	return outcome{Kind: outcomeStatement}, nil
+}
+
+// newViewBody is a CREATE [MATERIALIZED] VIEW body planned in the isolated view scope: its tokens,
+// its parse, its nesting depth, its plan, and its dependency trace.
+type newViewBody struct {
+	tokens []token
+	body   *queryExpr
+	depth  int
+	plan   queryPlan
+	trace  *viewTrace
+}
+
+// planNewViewBody is step 4 of CREATE VIEW (views.md §1.1), shared with CREATE MATERIALIZED VIEW
+// (materialized-views.md §2 step 3): lex and parse the captured body, then plan it in the isolated
+// view scope with a dependency trace. A $N is 42P02 where the resolver meets it; one consumed by a
+// special-cased form (a parameter CAST) is caught on the tokens right after.
+func (db *engine) planNewViewBody(cv *createView) (newViewBody, error) {
+	tokens, err := lex(cv.Body)
+	if err != nil {
+		return newViewBody{}, err
+	}
+	body, depth, err := parseViewDefinitionAt(cv.Body, cv.BodyPositions)
+	if err != nil {
+		return newViewBody{}, err
+	}
+	plan, trace, err := db.traceViewBody(body)
+	if err != nil {
+		return newViewBody{}, err
+	}
+	for _, t := range tokens {
+		if t.Kind == tokParam {
+			return newViewBody{}, newError(UndefinedParameter, fmt.Sprintf("there is no parameter $%d", t.Int))
+		}
+	}
+	return newViewBody{tokens: tokens, body: body, depth: depth, plan: plan, trace: trace}, nil
+}
+
+// freezeNewViewBody is step 6 of CREATE VIEW (views.md §5), shared with CREATE MATERIALIZED VIEW:
+// freeze every expanded `*` and verify the frozen text plans to the same output names and types. It
+// returns the stored definition, its parsed body (without statement positions), its depth, and the
+// trace to take the dependencies from.
+func (db *engine) freezeNewViewBody(cv *createView, tokens []token, body *queryExpr, depth int, trace *viewTrace, bodyNames []string, bodyTypes []resolvedType) (string, *queryExpr, int, *viewTrace, error) {
+	if len(trace.stars) == 0 {
+		if len(cv.BodyPositions) > 0 {
+			// The stored body carries no positions: they point into this statement, not into the
+			// view's later uses (spec/design/error-fields.md §10.1).
+			stored, _, perr := parseViewDefinition(cv.Body)
+			if perr != nil {
+				return "", nil, 0, nil, perr
+			}
+			body = stored
+		}
+		return cv.Body, body, depth, trace, nil
+	}
+	frozen := freezeStars(tokens, trace)
+	notByName := viewNotSupported("a view's * expansion cannot be written by name")
+	refrozen, refrozenDepth, perr := parseViewDefinition(frozen)
+	if perr != nil {
+		return "", nil, 0, nil, notByName
+	}
+	plan2, trace2, terr := db.traceViewBody(refrozen)
+	if terr != nil {
+		return "", nil, 0, nil, notByName
+	}
+	names2, types2 := plan2.columnNames(), plan2.columnTypes()
+	if !slices.Equal(names2, bodyNames) || len(types2) != len(bodyTypes) {
+		return "", nil, 0, nil, notByName
+	}
+	for i := range types2 {
+		if !resolvedTypeEqual(types2[i], bodyTypes[i]) {
+			return "", nil, 0, nil, notByName
+		}
+	}
+	return frozen, refrozen, refrozenDepth, trace2, nil
 }
 
 // checkViewOwnerPrivileges is the owner check of a view (views.md §9): the session needs SELECT on
@@ -1036,6 +1081,9 @@ func (db *engine) traceDependencies(trace *viewTrace, output []resolvedType) []v
 		add(viewDepType, name)
 	}
 	for col := range trace.columns {
+		if db.matview(col.table) != nil {
+			continue
+		}
 		table, ok := db.lkpTable(col.table)
 		if !ok || col.ordinal >= len(table.Columns) {
 			continue
@@ -1204,6 +1252,23 @@ func (db *engine) executeDropView(dv *dropView) (outcome, error) {
 		if slices.Contains(targets, name) {
 			continue
 		}
+		matview := db.matview(name) != nil
+		if dv.Materialized {
+			if matview {
+				targets = append(targets, name)
+				continue
+			}
+			if isCatalogRelName(name) || db.relationExists(name) {
+				return outcome{}, notAMatview(name, db.dropHintFor(name))
+			}
+			if dv.IfExists {
+				continue
+			}
+			return outcome{}, newError(UndefinedTable, fmt.Sprintf("materialized view \"%s\" does not exist", name))
+		}
+		if matview {
+			return outcome{}, newError(WrongObjectType, fmt.Sprintf("\"%s\" is not a view", name)).hinted(hintDropMatviewInstead)
+		}
 		if db.isView(name) {
 			targets = append(targets, name)
 			continue
@@ -1231,7 +1296,8 @@ func (db *engine) executeDropView(dv *dropView) (outcome, error) {
 				continue
 			}
 			return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
-				"cannot drop view %s because view %s depends on it", d.Name, dependent.Name)).hinted(hintDropCascade)
+				"cannot drop %s %s because %s %s depends on it", db.viewKindWord(d.Name), d.Name,
+				db.viewKindWord(dependent.Name), dependent.Name)).hinted(hintDropCascade)
 		}
 	}
 	// Phase 3: remove.
@@ -1710,6 +1776,14 @@ func (db *engine) executeAlterView(av *alterView) (outcome, error) {
 		}
 		return outcome{}, viewNotSupported("views in an attached database are not supported")
 	}
+	// ALTER MATERIALIZED VIEW names materialized views only, ALTER VIEW plain views only
+	// (materialized-views.md §6), neither suppressed by IF EXISTS.
+	if view != nil && view.Materialized != av.Materialized {
+		if av.Materialized {
+			return outcome{}, notAMatview(av.Name, "")
+		}
+		return outcome{}, notAView(av.Name)
+	}
 	// 2. The name: a view, else 42809 for another relation, else 42P01 (IF EXISTS: no-op).
 	if view == nil {
 		// Another relation of the named database (the session's whole namespace when bare).
@@ -1726,6 +1800,9 @@ func (db *engine) executeAlterView(av *alterView) (outcome, error) {
 			other = isTable || isIndex || snap.sequence(av.Name) != nil
 		}
 		if isCatalogRelName(av.Name) || other {
+			if av.Materialized {
+				return outcome{}, notAMatview(av.Name, "")
+			}
 			return outcome{}, notAView(av.Name)
 		}
 		if av.IfExists {
@@ -1745,7 +1822,11 @@ func (db *engine) executeAlterView(av *alterView) (outcome, error) {
 		db.putViewScoped(edited, temp)
 		return done, nil
 	case av.RenameColumn == nil:
-		if err := checkReservedName("view", av.RenameTo); err != nil {
+		kind := "view"
+		if view.Materialized {
+			kind = "materialized view"
+		}
+		if err := checkReservedName(kind, av.RenameTo); err != nil {
 			return outcome{}, err
 		}
 		if isCatalogRelName(av.RenameTo) || db.relationExists(av.RenameTo) {
@@ -1769,10 +1850,19 @@ func (db *engine) executeAlterView(av *alterView) (outcome, error) {
 	if err != nil {
 		return outcome{}, err
 	}
+	if view.Materialized {
+		if err := db.renameMatviewTable(view, change); err != nil {
+			return outcome{}, err
+		}
+	}
 	renamed := *view
 	renamed.Columns = append([]string(nil), view.Columns...)
 	if change.kind == viewAlterRenameRelation {
-		db.removeViewScoped(view.Name)
+		if view.Materialized {
+			db.working().removeView(view.Name)
+		} else {
+			db.removeViewScoped(view.Name)
+		}
 		renamed.Name = change.newName
 	} else {
 		renamed.Columns[change.ordinal] = change.newName

@@ -243,6 +243,13 @@ func (p *parser) parseStatement() (statement, error) {
 			return statement{}, err
 		}
 		return statement{Analyze: analyze}, nil
+	// REFRESH MATERIALIZED VIEW (materialized-views.md §3.2).
+	case "refresh":
+		rm, err := p.parseRefreshMatView()
+		if err != nil {
+			return statement{}, err
+		}
+		return statement{RefreshMatView: rm}, nil
 	case "reindex":
 		rx, err := p.parseReindex()
 		if err != nil {
@@ -288,8 +295,17 @@ func (p *parser) parseStatement() (statement, error) {
 		// CREATE VIEW (views.md §1, grammar.md §54) — VIEW is recognized positionally, so `CREATE
 		// TABLE view (…)` still names a table. The deferred forms are recognized by their keyword
 		// sequence and refused with 0A000 before the body is parsed (§12).
-		if p.atDeferredCreateView() {
-			return statement{}, newError(FeatureNotSupported, "this form of CREATE VIEW is not supported")
+		// CREATE [UNLOGGED] MATERIALIZED VIEW (materialized-views.md §1): MATERIALIZED is recognized
+		// positionally; UNLOGGED is PostgreSQL's 0A000.
+		if p.peekKeywordAt(1) == "unlogged" && p.peekKeywordAt(2) == "materialized" {
+			return statement{}, newError(FeatureNotSupported, "materialized views cannot be unlogged")
+		}
+		if p.atCreateMatView() {
+			cv, err := p.parseCreateMatView()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateView: cv}, nil
 		}
 		if p.atCreateView() {
 			cv, err := p.parseCreateView()
@@ -332,7 +348,7 @@ func (p *parser) parseStatement() (statement, error) {
 			}
 			return statement{DropSequence: ds}, nil
 		}
-		if p.peekKeywordAt(1) == "view" {
+		if p.peekKeywordAt(1) == "view" || (p.peekKeywordAt(1) == "materialized" && p.peekKeywordAt(2) == "view") {
 			dv, err := p.parseDropView()
 			if err != nil {
 				return statement{}, err
@@ -372,7 +388,7 @@ func (p *parser) parseStatement() (statement, error) {
 			return statement{AlterType: at}, nil
 		}
 		// ALTER VIEW … RENAME (views.md §7.1); its other actions are recognized and refused.
-		if p.peekKeywordAt(1) == "view" {
+		if p.peekKeywordAt(1) == "view" || (p.peekKeywordAt(1) == "materialized" && p.peekKeywordAt(2) == "view") {
 			av, err := p.parseAlterView()
 			if err != nil {
 				return statement{}, err
@@ -528,10 +544,109 @@ func unloggedNotSupported() error {
 	return newError(FeatureNotSupported, "unlogged tables are not supported")
 }
 
-// atDeferredCreateView reports whether the statement is the deferred `CREATE MATERIALIZED VIEW`
-// (views.md §12), recognized by keyword sequence so it fails 0A000, not 42601.
-func (p *parser) atDeferredCreateView() bool {
+// atCreateMatView reports whether the statement is `CREATE MATERIALIZED VIEW`
+// (materialized-views.md §1).
+func (p *parser) atCreateMatView() bool {
 	return p.peekKeywordAt(1) == "materialized" && p.peekKeywordAt(2) == "view"
+}
+
+// parseCreateMatView parses `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [db.]name [(col, …)] AS
+// subquery_expr [WITH [NO] DATA]` (materialized-views.md §1, grammar.md §61). The body is captured as
+// a view body is (views.md §1); a trailing `WITH [NO] DATA` is cut off before it, as `CREATE TABLE …
+// AS` cuts it. `WITH ( … )` storage parameters, `USING`, and `TABLESPACE` are syntax errors.
+func (p *parser) parseCreateMatView() (*createView, error) {
+	for _, kw := range []string{"create", "materialized", "view"} {
+		if err := p.expectKeyword(kw); err != nil {
+			return nil, err
+		}
+	}
+	ifNotExists := false
+	if p.peekKeyword() == "if" && p.peekKeywordAt(1) == "not" {
+		var err error
+		if ifNotExists, err = p.parseIfNotExists(); err != nil {
+			return nil, err
+		}
+	}
+	db, name, err := p.parseQualifiedTableName()
+	if err != nil {
+		return nil, err
+	}
+	var columns []string
+	if p.peek().Kind == tokLParen {
+		p.advance()
+		for {
+			col, err := p.expectIdentifier()
+			if err != nil {
+				return nil, err
+			}
+			columns = append(columns, col)
+			if p.peek().Kind != tokComma {
+				break
+			}
+			p.advance()
+		}
+		if err := p.expect(tokRParen); err != nil {
+			return nil, err
+		}
+	}
+	if err := p.expectKeyword("as"); err != nil {
+		return nil, err
+	}
+	dataAt, withData := p.trailingWithData()
+	if dataAt >= 0 {
+		p.tokens[dataAt] = token{Kind: tokEof}
+	}
+	start := p.pos
+	p.intoOK, p.intoTop, p.intoView = true, true, true
+	if _, err := p.parseSubquery(); err != nil {
+		return nil, err
+	}
+	p.intoOK, p.intoTop, p.intoView = false, false, false
+	end := p.pos
+	if dataAt >= 0 && end != dataAt {
+		return nil, newError(SyntaxError, "unexpected trailing input")
+	}
+	var bodyPositions []int32
+	if end < len(p.positions) {
+		bodyPositions = append([]int32(nil), p.positions[start:end+1]...)
+	}
+	return &createView{
+		Name: name, DB: db, IfNotExists: ifNotExists, Columns: columns,
+		Body: renderTokens(p.tokens[start:end]), BodyPositions: bodyPositions,
+		Materialized: true, WithData: withData,
+	}, nil
+}
+
+// parseRefreshMatView parses `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [db.]name [WITH [NO] DATA]`
+// (materialized-views.md §3.2).
+func (p *parser) parseRefreshMatView() (*refreshMatView, error) {
+	for _, kw := range []string{"refresh", "materialized", "view"} {
+		if err := p.expectKeyword(kw); err != nil {
+			return nil, err
+		}
+	}
+	// CONCURRENTLY here is always the option, as in PostgreSQL (where it is reserved); a view named
+	// "concurrently" is written quoted.
+	rm := &refreshMatView{WithData: true}
+	if p.peekKeyword() == "concurrently" {
+		p.advance()
+		rm.Concurrently = true
+	}
+	var err error
+	if rm.DB, rm.Name, err = p.parseQualifiedTableName(); err != nil {
+		return nil, err
+	}
+	if p.peekKeyword() == "with" {
+		p.advance()
+		if p.peekKeyword() == "no" {
+			p.advance()
+			rm.WithData = false
+		}
+		if err := p.expectKeyword("data"); err != nil {
+			return nil, err
+		}
+	}
+	return rm, nil
 }
 
 // atCreateView reports whether the statement is `CREATE [OR REPLACE] [TEMP | TEMPORARY] [RECURSIVE]
@@ -765,10 +880,14 @@ func (p *parser) parseAlterView() (*alterView, error) {
 	if err := p.expectKeyword("alter"); err != nil {
 		return nil, err
 	}
+	materialized := p.peekKeyword() == "materialized"
+	if materialized {
+		p.advance()
+	}
 	if err := p.expectKeyword("view"); err != nil {
 		return nil, err
 	}
-	av := &alterView{}
+	av := &alterView{Materialized: materialized}
 	if p.peekKeyword() == "if" {
 		p.advance()
 		if err := p.expectKeyword("exists"); err != nil {
@@ -779,6 +898,11 @@ func (p *parser) parseAlterView() (*alterView, error) {
 	var err error
 	if av.DB, av.Name, err = p.parseQualifiedTableName(); err != nil {
 		return nil, err
+	}
+	if materialized && p.peekKeyword() != "rename" {
+		// PostgreSQL's other ALTER MATERIALIZED VIEW actions change objects jed does not have
+		// (materialized-views.md §9).
+		return nil, newError(FeatureNotSupported, "this form of ALTER MATERIALIZED VIEW is not supported")
 	}
 	if p.peekKeyword() != "rename" {
 		edit, err := p.parseViewEdit()
@@ -917,6 +1041,10 @@ func (p *parser) parseDropView() (*dropView, error) {
 	if err := p.expectKeyword("drop"); err != nil {
 		return nil, err
 	}
+	materialized := p.peekKeyword() == "materialized"
+	if materialized {
+		p.advance()
+	}
 	if err := p.expectKeyword("view"); err != nil {
 		return nil, err
 	}
@@ -945,7 +1073,7 @@ func (p *parser) parseDropView() (*dropView, error) {
 	case "restrict":
 		p.advance()
 	}
-	return &dropView{Names: names, IfExists: ifExists, Cascade: cascade}, nil
+	return &dropView{Names: names, IfExists: ifExists, Cascade: cascade, Materialized: materialized}, nil
 }
 
 // parseAnalyze parses `ANALYZE qualified_table [(identifier [, identifier ...])]`.
@@ -1284,6 +1412,14 @@ func (p *parser) parseExplainInner() (statement, error) {
 	// `EXPLAIN CREATE TABLE … AS` (create-table-as.md §7); the column-definition form has no plan
 	// to render.
 	case "create":
+		// `EXPLAIN CREATE MATERIALIZED VIEW` renders its body's plan (materialized-views.md §7).
+		if p.atCreateMatView() {
+			cv, err := p.parseCreateMatView()
+			if err != nil {
+				return statement{}, err
+			}
+			return statement{CreateView: cv}, nil
+		}
 		if p.atCreateView() {
 			return statement{}, newError(SyntaxError, "EXPLAIN does not support 'create'")
 		}

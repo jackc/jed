@@ -1441,6 +1441,39 @@ func (s *snapshot) truncateTable(t *catTable) bool {
 	return true
 }
 
+// emptyMatviewTable empties a materialized view's table half for a refresh
+// (spec/design/materialized-views.md §3.1): every row and index entry goes, the synthetic rowid
+// counter restarts at 0, and the statistics are marked stale as after any write.
+func (s *snapshot) emptyMatviewTable(name string) {
+	s.catGen++
+	t := s.tables[name]
+	s.stores[name] = s.stores[name].emptied()
+	for _, ix := range t.Indexes {
+		s.indexStores[ix.Name] = s.indexStores[ix.Name].truncated()
+	}
+	s.markStatisticsStale(name)
+}
+
+// matview returns the materialized view name of this database (materialized-views.md §5): the view
+// entry flagged materialized, whose rows live in the same-named table. nil when there is none.
+func (s *snapshot) matview(name string) *viewDef {
+	if v := s.views[name]; v != nil && v.Materialized {
+		return v
+	}
+	return nil
+}
+
+// hasUnpopulatedMatview reports whether this database holds an unpopulated materialized view (the
+// fast path of the 55000 admission gate, materialized-views.md §4).
+func (s *snapshot) hasUnpopulatedMatview() bool {
+	for _, v := range s.views {
+		if v.Materialized && !v.Populated {
+			return true
+		}
+	}
+	return false
+}
+
 // indexStore returns a secondary index's store (the index is known to exist). nameKey is
 // the exact index name.
 func (s *snapshot) indexStore(nameKey string) *tableStore { return s.indexStores[nameKey] }
