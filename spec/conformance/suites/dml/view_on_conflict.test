@@ -1,7 +1,7 @@
 # INSERT … ON CONFLICT through an automatically updatable view (spec/design/views.md §15.7). The
 # clause is rewritten onto the base table: the conflict target's columns are view columns, each
-# mapped to its base column (a read-only column matches no unique index: 42P10; ON CONSTRAINT names
-# no constraint of the view: 42704). DO UPDATE SET assigns view columns (a read-only one is 0A000,
+# mapped to what it denotes on the base table (a read-only column, its select item — which here no
+# unique index matches: 42P10; ON CONSTRAINT names no constraint of the view: 42704). DO UPDATE SET assigns view columns (a read-only one is 0A000,
 # `= DEFAULT` the view column's default, NULL); its SET and WHERE read the existing row through the
 # view's columns, and `excluded` exposes the view's columns over the proposed row. The view's WHERE
 # does not limit which existing row the conflict path updates, but a check option applies to every
@@ -178,7 +178,7 @@ INSERT INTO v (id, bb) VALUES (1, 1) ON CONFLICT (zz) DO NOTHING
 statement error 42703
 INSERT INTO v (id, bb) VALUES (1, 1) ON CONFLICT (u) DO NOTHING
 
-# A read-only arbiter column is an expression, which no unique constraint matches.
+# A read-only arbiter column denotes its select item (c + 1), which no unique index has as a key.
 statement error 42P10
 INSERT INTO v (id, bb) VALUES (1, 1) ON CONFLICT (cc) DO NOTHING
 

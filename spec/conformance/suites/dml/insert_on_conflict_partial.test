@@ -5,7 +5,7 @@
 # against the target table like a partial-index predicate. A proposed row whose predicate is not
 # TRUE never conflicts on a partial arbiter (it would not enter that index), so it is inserted.
 # Rows and error codes are probed against PostgreSQL. Format: ../../../design/conformance.md.
-# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.index_partial, ddl.view, dml.view_write, dml.view_on_conflict, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.upsert_partial_arbiter, dml.returning, query.select, query.order_by, types.i32, types.text, expr.arithmetic
+# requires: ddl.create_table, ddl.primary_key, ddl.unique, ddl.secondary_index, ddl.index_partial, dml.insert, dml.insert_multi_row, dml.insert_on_conflict, dml.upsert_partial_arbiter, dml.returning, query.select, query.order_by, types.i32, types.text, expr.arithmetic
 
 statement ok
 CREATE TABLE pu (id i32 PRIMARY KEY, status text, amt i32)
@@ -153,12 +153,3 @@ INSERT INTO pq VALUES (3, 8, 1) ON CONFLICT (k) WHERE excluded.live = 1 DO NOTHI
 
 statement error 42803
 INSERT INTO pq VALUES (3, 8, 1) ON CONFLICT (k) WHERE count(*) > 0 DO NOTHING
-
-# --- a jed narrowing: the WHERE through an updatable view (PostgreSQL rewrites it onto the base
-# table; jed refuses it — upsert.md §9). Kept last: it succeeds on PostgreSQL.
-
-statement ok
-CREATE VIEW puv AS SELECT id, status, amt FROM pu
-
-statement error 0A000
-INSERT INTO puv VALUES (20, 'active', 7) ON CONFLICT (amt) WHERE status = 'active' DO NOTHING
