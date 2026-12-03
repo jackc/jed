@@ -570,9 +570,11 @@ point-set/range intersection).
   identity, only on a key with no collation; the float pair is an array-only promotion, so
   `f64key IN (SELECT f32col)` does not bound — memory.md §5.4 *Folded membership lists* keys its lane
   rule to the integer/decimal pairs): the fold runs it once before the scan opens, and its
-  value list is the array. One inside a derived-table, view, or CTE body is not folded (§ "Subqueries
-  — Where an uncorrelated subquery is not folded", a pin marked artifact), so it has no values when
-  the scan opens and its disjunct widens to every key; NOT IN and
+  value list is the array. One inside a derived-table, view, `LATERAL`, or statement-level CTE body
+  runs when the body's block is set up, before the body's scan opens, so that body's set reads its
+  values too (§ "Subqueries — Key-bound sources"); one inside a nested `WITH` node is not folded (§
+  "Subqueries — Where an uncorrelated subquery is not folded", a pin marked artifact), so it has no
+  values when the scan opens and its disjunct widens to every key; NOT IN and
   a correlated subquery do not bound. A mutation plans over its already-folded `IN` list. At
   execution, the disjunct contributes **one point per element**, over all of a multidimensional array's elements in
   storage order; a NULL element, an element no key can equal, and a NULL or empty array contribute
@@ -1880,7 +1882,11 @@ Both are fully deterministic and identical across cores: the same `(query, datab
 visits the same outer rows in the same order and runs the subquery the same number of times.
 
 **Where an uncorrelated subquery runs once.** In a `SELECT`: every expression slot listed above,
-`VALUES` rows, each set-operation arm, and the body of another subquery. The DML positions are below. A subquery that plan-time constant folding removes
+`VALUES` rows, each set-operation arm, the body of another subquery, and the body of a derived
+table, a `LATERAL` subquery, a view reference, or a statement-level CTE (inlined or `MATERIALIZED`,
+its recursive term included) — however many body rows reach it and however many times the body runs
+(a `LATERAL` body per outer row, an inlined CTE per reference, a recursive term per iteration). The
+DML positions are below. A subquery that plan-time constant folding removes
 ([planner.md](planner.md) §3.7 — `WHERE false AND …`) never runs.
 
 **When it runs. Decision.** At its first use: when an evaluation first reaches it, in the
@@ -1897,6 +1903,10 @@ query block is set up — before the block's scans open, in `ON`-then-`WHERE` or
 whether or not a row reaches it. A key bound reads its values when its scan starts (§ "Bounded scan
 / OR / IN-list"), and an `UPDATE` / `DELETE` / `MERGE` chooses its target's access path from them
 (estimator.md §9.3). The positions are structural, so the rule does not depend on which plan wins.
+In a derived-table, `LATERAL`, view, or CTE body (above) the block is the body's, so such a source
+runs when the body's block is first set up, before the body's scans open — not with the statement's
+block, whose CTE context the body may not see yet: a body never run never runs it, and the body's key
+set reads its values on every run.
 A better rule would run such a subquery only when a chosen bound reads it. A mutation's estimate
 reads a run `IN` / `= ANY` source as its value list. Every other uncorrelated subquery has not run
 when the access path is chosen, so the estimate treats it as an unknown value, as a `SELECT`'s
@@ -1906,15 +1916,18 @@ does (planned before any subquery runs).
 subquery runs each time its node is evaluated, charging one `operator_eval` plus its full cost each
 time, exactly as a correlated one does (the second formula, with every `cost(s | r)` equal):
 
-- anywhere in the body of a derived table, a `LATERAL` subquery, a view reference, a CTE (inlined or
-  `MATERIALIZED`), or a nested `WITH`. Such a subquery runs with that body, once for each body row
-  that reaches it, each time the body runs. An uncorrelated `IN` / `= ANY` subquery there still
-  serves as a key source for the body's scan, but has no values when the scan opens, so its disjunct
-  widens to every key (§ "Bounded scan / OR / IN-list").
+- anywhere inside a nested `WITH` node (cte.md §7 — any `WITH` but the statement's own leading one):
+  its CTE bodies and its body, including a derived table or view reference inside them. Such a
+  subquery runs with that body, once for each body row that reaches it, each time the body runs. An
+  uncorrelated `IN` / `= ANY` subquery there still serves as a key source for the body's scan, but
+  has no values when the scan opens, so its disjunct widens to every key (§ "Bounded scan / OR /
+  IN-list").
 
-The less accidental behavior is to fold every globally uncorrelated subquery once, wherever it
-appears. `subquery/values_order_by.test` (a derived body's `ORDER BY`) and
-`query/subquery_point_set.test` (a derived body's `IN`) pin the current behavior.
+A subquery there may read one of the node's CTEs, whose rows change with each run of the node when a
+CTE body is correlated (cte.md §7); folding it once would freeze the first run's rows. The less
+accidental behavior folds every globally uncorrelated subquery that reads none of a nested node's
+CTEs, which needs a per-subquery CTE-dependency test. `subquery/fold_bodies.test` pins both the
+folded bodies and this position.
 
 A **row-valued** subquery (grammar.md §26 "Row-valued subqueries" — a row constructor on the left)
 costs exactly as its single-column form: packaging each body row into an anonymous composite is

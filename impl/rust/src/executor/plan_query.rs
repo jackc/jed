@@ -515,6 +515,7 @@ impl Engine {
         if planning.bind(&bound) {
             (bindings, plan) = plan_all(&mut ParamTypes::default())?;
         }
+        self.fold_uncorrelated_in_bindings(&mut bindings, &bound)?;
         let modes = cte_modes(&bindings);
         let (buffers, total_cost) =
             self.materialize_ctes(&bindings, &modes, &bound, CteCtx::empty(), &[])?;
@@ -811,7 +812,7 @@ impl Engine {
         } = wq;
         let mut ptypes = ParamTypes::default();
         // (1) Plan every CTE binding (query plans + data-modifying RETURNING schemas).
-        let bindings = self.plan_cte_bindings(
+        let mut bindings = self.plan_cte_bindings(
             &ctes,
             recursive,
             &[],
@@ -856,6 +857,7 @@ impl Engine {
         }
         // Every data-modifying part takes the statement's bound values.
         let _part_binding = plan_params::begin_part_binding(bound.clone());
+        self.fold_uncorrelated_in_bindings(&mut bindings, &bound)?;
 
         // (3) Run each CTE in list order, filling its buffer. A data-modifying CTE executes for its
         //     effect + RETURNING buffer; the query/recursive CTEs use the shared materialize loop.

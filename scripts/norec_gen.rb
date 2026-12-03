@@ -77,7 +77,11 @@
 #              multidimensional arrays, NULL/duplicate/absent elements, an empty array, an OR
 #              disjunct, a range clip, an ANY under an AND leaf of an OR, an uncorrelated IN / = ANY
 #              subquery, promoted element types (an out-of-range i64, a fractional
-#              decimal, integers against a decimal key), and a mutation end state must all agree.
+#              decimal, integers against a decimal key, the float pair), and a mutation end state must
+#              all agree.
+#   body_fold — a key-bound IN / = ANY (SELECT …) inside a derived-table, view, CTE, or LATERAL body
+#              runs when the body is set up, so the body probes its values; `id + 0` full-scans. A
+#              scalar subquery in a body runs once (cost.md §3 "Subqueries").
 #   composite_key_set — IN / OR / `= ANY` sets on a composite PK's members lower to a tuple
 #              interval set (cost.md §3 "Composite primary keys"): the cartesian product of the
 #              point members' keys, with a final range member mapped under each prefix. Spelling
@@ -761,6 +765,11 @@ CTE_WINDOW_PUSHDOWN_REQ = %w[ddl.create_table ddl.primary_key dml.insert dml.ins
                              query.derived_table query.cte query.window query.window_aggregate
                              expr.arithmetic expr.between expr.comparison_value null.three_valued
                              types.i32].freeze
+BODY_FOLD_REQ = %w[ddl.create_table ddl.primary_key ddl.view dml.insert dml.insert_multi_row query.select
+                   query.where_eq query.comparison_order query.order_by query.point_lookup
+                   query.or_in_point_lookup query.interval_set query.subquery_scalar query.subquery_in
+                   query.subquery_quantified query.aggregates query.cte query.derived_table query.lateral
+                   query.cross_join expr.arithmetic types.i32].freeze
 VIEW_REQ = %w[ddl.view ddl.create_table ddl.primary_key dml.insert dml.insert_multi_row query.select
               query.where_eq query.comparison_order query.logical_connectives query.order_by
               query.order_by_keys query.qualified_column query.join_inner query.aggregates
@@ -2236,6 +2245,69 @@ def gen_any_array(seed)
   q(out, "II", "SELECT id, w FROM t ORDER BY id", flat.call(updated))
   q(out, "II", "SELECT id, w FROM t_scan ORDER BY id", flat.call(updated))
 
+  out.join("\n") + "\n"
+end
+
+# --- scenario: uncorrelated subqueries folded once inside bodies ----------------------------------
+# A key-bound `IN (SELECT …)` / `= ANY (SELECT …)` inside a derived-table, view, CTE, or LATERAL body
+# runs when the body's block is set up, so the body's scan probes the subquery's values (cost.md §3
+# "Subqueries"); writing the key as `id + 0` makes the same body full-scan. A scalar subquery in a
+# body runs once for the statement. Every optimized form must match its full-scan twin and the
+# by-construction rows.
+def gen_body_fold(seed)
+  rng = Random.new(seed)
+  ids = (1..60).to_a.sample(20, random: rng).sort
+  rows = ids.map { |id| [id, rng.rand(-50..50)] }
+  picks = ids.sample(4, random: rng) + [((1..60).to_a - ids).sample(random: rng)]
+  out = header(seed, BODY_FOLD_REQ, "uncorrelated subqueries folded once inside derived / view / CTE / LATERAL bodies")
+  stmt(out, "CREATE TABLE t (id i32 PRIMARY KEY, w i32)")
+  stmt(out, "INSERT INTO t VALUES #{rows.map { |id, w| "(#{id}, #{w})" }.join(', ')}")
+  stmt(out, "CREATE TABLE pick (k i32)")
+  stmt(out, "INSERT INTO pick VALUES #{(picks + [nil]).map { |k| k.nil? ? '(NULL)' : "(#{k})" }.join(', ')}")
+  hit = rows.select { |id, _w| picks.include?(id) }
+  flat = ->(rs) { rs.flat_map { |id, w| [id.to_s, w.to_s] } }
+
+  forms = lambda do |key|
+    {
+      "derived table" => "SELECT d.id, d.w FROM (SELECT id, w FROM t WHERE #{key} IN (SELECT k FROM pick)) AS d ORDER BY d.id",
+      "inlined CTE" => "WITH c AS (SELECT id, w FROM t WHERE #{key} = ANY (SELECT k FROM pick)) SELECT id, w FROM c ORDER BY id",
+      "materialized CTE" => "WITH c AS MATERIALIZED (SELECT id, w FROM t WHERE #{key} IN (SELECT k FROM pick)) " \
+                            "SELECT id, w FROM c ORDER BY id",
+    }
+  end
+  opt = forms.call("id")
+  ref = forms.call("id + 0")
+  opt.each_key do |name|
+    out << "# #{name}"
+    q(out, "II", opt[name], flat.call(hit))
+    q(out, "II", ref[name], flat.call(hit))
+  end
+
+  stmt(out, "CREATE VIEW v_opt AS SELECT id, w FROM t WHERE id IN (SELECT k FROM pick)")
+  stmt(out, "CREATE VIEW v_ref AS SELECT id, w FROM t WHERE id + 0 IN (SELECT k FROM pick)")
+  out << "# a view body"
+  q(out, "II", "SELECT id, w FROM v_opt ORDER BY id", flat.call(hit))
+  q(out, "II", "SELECT id, w FROM v_ref ORDER BY id", flat.call(hit))
+
+  # A LATERAL body runs per outer row; its key-bound subquery runs once.
+  stmt(out, "CREATE TABLE o (n i32 PRIMARY KEY)")
+  outs = [0, 15, 30, 45]
+  stmt(out, "INSERT INTO o VALUES #{outs.map { |n| "(#{n})" }.join(', ')}")
+  lat = outs.flat_map { |n| hit.select { |id, _w| id > n }.map { |id, w| [n, id, w] } }
+  lat_exp = lat.flat_map { |r| r.map(&:to_s) }
+  out << "# a LATERAL body"
+  q(out, "III", "SELECT o.n, l.id, l.w FROM o, LATERAL (SELECT id, w FROM t WHERE id IN (SELECT k FROM pick) " \
+                "AND id > o.n) AS l ORDER BY o.n, l.id", lat_exp)
+  q(out, "III", "SELECT o.n, l.id, l.w FROM o, LATERAL (SELECT id, w FROM t WHERE id + 0 IN (SELECT k FROM pick) " \
+                "AND id > o.n) AS l ORDER BY o.n, l.id", lat_exp)
+
+  # A scalar subquery in a body's select list, folded once, against its literal value.
+  mx = picks.max
+  out << "# a scalar subquery in a derived body's select list"
+  q(out, "II", "SELECT d.id, d.m FROM (SELECT id, (SELECT max(k) FROM pick) AS m FROM t) AS d ORDER BY d.id",
+    rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
+  q(out, "II", "SELECT d.id, d.m FROM (SELECT id, #{mx} AS m FROM t) AS d ORDER BY d.id",
+    rows.flat_map { |id, _w| [id.to_s, mx.to_s] })
   out.join("\n") + "\n"
 end
 
@@ -6942,6 +7014,7 @@ SCENARIOS = {
   "or_in" => method(:gen_or_in),
   "interval_set" => method(:gen_interval_set),
   "any_array" => method(:gen_any_array),
+  "body_fold" => method(:gen_body_fold),
   "composite_key_set" => method(:gen_composite_key_set),
   "index_key_set" => method(:gen_index_key_set),
   "bounded_limit" => method(:gen_bounded_limit),

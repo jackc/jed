@@ -116,10 +116,9 @@ SELECT id, v FROM big WHERE id IN (SELECT k FROM pick WHERE pick.k = big.id AND 
 42
 420
 
-# Inside a derived table body the subquery is evaluated with the body, not folded before its scan
-# opens, so the set has no values when the scan reads it and widens to every key: the cost is the
-# unbounded scan's, and the rows are unchanged.
-# cost: 36009
+# Inside a derived table body the subquery runs when the body's block is set up, before its scan
+# opens, so the body's set reads its values exactly as at top level (subquery/fold_bodies.test).
+# cost: 44
 query I rowsort
 SELECT d.v FROM (SELECT v FROM big WHERE id IN (SELECT k FROM pick)) AS d
 ----

@@ -473,6 +473,11 @@ func (em emitter) drainEager(db *engine, plan *selectPlan, outer []storedRow, pa
 // (bufferedCursor, the Query path). The shared rng threads the per-statement entropy through both the
 // blocking part and the (possibly deferred) projection (streaming.md §6).
 func (db *engine) execSelectEmit(plan *selectPlan, outer []storedRow, params []Value, ctes cteCtx, rng *stmtRng, meter *costMeter) (emitter, error) {
+	// A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any scan
+	// opens (cost.md §3 "Subqueries").
+	if err := db.runBlockBoundInits(plan, params, ctes, meter); err != nil {
+		return emitter{}, err
+	}
 	env := &evalEnv{exec: db, params: params, outer: outer, rng: rng, ctes: ctes}
 	// A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
 	// over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
@@ -1657,8 +1662,23 @@ func (db *engine) runBoundCapableInits(filter *rExpr, bound []Value, ctes cteCtx
 	if db.explainMarkOnly {
 		return nil
 	}
-	// An explicit stack, so a long AND / OR chain (an IN list's desugar) does not grow the native
-	// stack (cost.md §7f); pushing the right side first keeps left-to-right order.
+	for _, e := range boundCapableInits(filter) {
+		c, err := db.runInitPlan(e, bound, ctes)
+		if err != nil {
+			return err
+		}
+		*cost += c
+	}
+	return nil
+}
+
+// boundCapableInits is a filter's key-bound uncorrelated subqueries, in filter order: `col IN
+// (SELECT …)` and `col = ANY (SELECT …)` over a bare column with point-capable values, reached from
+// the filter root through AND / OR alone. An explicit stack, so a long AND / OR chain (an IN list's
+// desugar) does not grow the native stack (cost.md §7f); pushing the right side first keeps
+// left-to-right order.
+func boundCapableInits(filter *rExpr) []*rExpr {
+	var out []*rExpr
 	stack := []*rExpr{filter}
 	for len(stack) > 0 {
 		e := stack[len(stack)-1]
@@ -1671,12 +1691,66 @@ func (db *engine) runBoundCapableInits(filter *rExpr, bound []Value, ctes cteCtx
 				stack = append(stack, e.sargs[i])
 			}
 		case boundCapableInit(e):
-			c, err := db.runInitPlan(e, bound, ctes)
-			if err != nil {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// foldUncorrelatedDeferred folds a derived-table, view, or CTE body (cost.md §3 "Subqueries"): its
+// uncorrelated subqueries become shared slots exactly as anywhere else, but nothing runs now — the
+// body's key-bound ones run when its block is set up (runBlockBoundInits), every other one on first
+// use. Marking runs nothing (the explainMarkOnly rule), so the pass needs no CTE context for the
+// body.
+func (db *engine) foldUncorrelatedDeferred(plan *queryPlan, bound []Value, ctes cteCtx, cost *int64) error {
+	was := db.explainMarkOnly
+	db.explainMarkOnly = true
+	err := db.foldUncorrelatedInPlan(plan, bound, ctes, cost)
+	db.explainMarkOnly = was
+	return err
+}
+
+// foldUncorrelatedInBindings folds every query CTE body of a statement-level WITH (and each
+// recursive term) as a deferred body (foldUncorrelatedDeferred).
+func (db *engine) foldUncorrelatedInBindings(bindings []*cteBinding, bound []Value) error {
+	var ignored int64
+	for _, b := range bindings {
+		if b.dm == nil {
+			if err := db.foldUncorrelatedDeferred(&b.plan, bound, cteCtx{}, &ignored); err != nil {
 				return err
 			}
-			*cost += c
 		}
+		if b.recursive != nil {
+			if err := db.foldUncorrelatedDeferred(&b.recursive.plan, bound, cteCtx{}, &ignored); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// runBlockBoundInits runs a deferred body's key-bound uncorrelated subqueries as its block is set
+// up — before its scans open, in ON-then-WHERE order (cost.md §3 "Subqueries"). Each runs once per
+// statement; a later run of the body finds it done.
+func (db *engine) runBlockBoundInits(plan *selectPlan, params []Value, ctes cteCtx, meter *costMeter) error {
+	if !plan.deferredBoundInits {
+		return nil
+	}
+	run := func(f *rExpr) error {
+		var cost int64
+		err := db.runBoundCapableInits(f, params, ctes, &cost)
+		meter.chargeNested(cost)
+		return err
+	}
+	for k := range plan.joins {
+		if plan.joins[k].on != nil {
+			if err := run(plan.joins[k].on); err != nil {
+				return err
+			}
+		}
+	}
+	if plan.filter != nil {
+		return run(plan.filter)
 	}
 	return nil
 }
@@ -1840,6 +1914,24 @@ func (db *engine) foldUncorrelatedInSelectAt(sp *selectPlan, bound []Value, ctes
 				}
 			}
 		}
+	}
+	// A derived-table, view, LATERAL, or planned CTE-reference body folds too, as a deferred body:
+	// its globally-uncorrelated subqueries run once per statement, not with each body row (cost.md
+	// §3 "Subqueries").
+	for i := range sp.rels {
+		if sp.rels[i].derived != nil {
+			if err := db.foldUncorrelatedDeferred(sp.rels[i].derived, bound, ctes, cost); err != nil {
+				return err
+			}
+		}
+	}
+	// In a deferred body nothing ran above; its key-bound subqueries run when the block is set up.
+	if db.explainMarkOnly {
+		has := sp.filter != nil && len(boundCapableInits(sp.filter)) > 0
+		for k := range sp.joins {
+			has = has || (sp.joins[k].on != nil && len(boundCapableInits(sp.joins[k].on)) > 0)
+		}
+		sp.deferredBoundInits = has
 	}
 	return nil
 }

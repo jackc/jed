@@ -2128,6 +2128,7 @@ impl Engine {
                     group,
                     join_hidden,
                     phys: PhysicalPlan::default(),
+                    deferred_bound_inits: false,
                 },
             );
             plan.rel_masks = compute_rel_masks(&plan);

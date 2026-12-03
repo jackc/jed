@@ -2303,6 +2303,9 @@ resolves a subquery during planning). What happens next depends on correlation:
   evaluation reaches its node, after which every evaluation reads the kept result. One that no row
   reaches never runs, so it raises nothing and costs nothing — `CASE WHEN false-for-every-row THEN
   (SELECT 1/0) END`, a projection over an empty table, the operand `AND`/`OR`/`COALESCE` skip.
+  This holds inside a derived-table, view, `LATERAL`, or statement-level CTE body too, however many
+  times the body runs; only a nested `WITH` node keeps a per-evaluation pin ([cost.md](cost.md) §3
+  "Where an uncorrelated subquery is not folded").
   **Decision**, matching PostgreSQL. The one exception is a key-bound source: an uncorrelated
   `col IN (SELECT …)` or `col = ANY (SELECT …)` over a bare column whose values could be the
   column's key points, reached from a `WHERE` or `ON` root through `AND` / `OR` alone, runs when

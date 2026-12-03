@@ -571,6 +571,11 @@ pub(crate) struct SelectPlan {
     /// (optimize.rs); default (zero-valued) when resolve hands the plan over
     /// (spec/design/planner.md §4).
     pub(crate) phys: PhysicalPlan,
+    /// Set by the uncorrelated pass when this SELECT is a derived-table, view, or CTE body whose
+    /// `ON` / `WHERE` holds a key-bound uncorrelated subquery (cost.md §3 "Subqueries"): the body
+    /// runs it when its block is set up ([`Executor::run_block_bound_inits`]), not at the
+    /// statement's fold, since the body's CTE context exists only when it runs.
+    pub(crate) deferred_bound_inits: bool,
 }
 
 impl SelectPlan {

@@ -2070,6 +2070,11 @@ type selectPlan struct {
 	// phys is the plan's physical / access-path decisions — set ONLY by the optimizeSelect pass
 	// (optimize.go); zero-valued when resolve hands the plan over (spec/design/planner.md §4).
 	phys physicalPlan
+	// deferredBoundInits is set by the uncorrelated pass when this SELECT is a derived-table, view,
+	// or CTE body whose ON / WHERE holds a key-bound uncorrelated subquery (cost.md §3
+	// "Subqueries"): the body runs it when its block is set up (runBlockBoundInits), not at the
+	// statement's fold, since the body's CTE context exists only when it runs.
+	deferredBoundInits bool
 }
 
 // physicalPlan is the physical/access-path half of a selectPlan: every field is the output of one

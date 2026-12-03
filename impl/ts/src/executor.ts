@@ -20947,6 +20947,7 @@ export class Engine {
     let { bindings, plan } = planAll(ptypes);
     const bound = bindParams(params, ptypes.finalize(), this.inputZone());
     if (planning.bind(bound)) ({ bindings, plan } = planAll(new ParamTypes()));
+    yield* this.foldUncorrelatedInBindingsSteps(bindings, bound);
     const modes = cteModes(bindings);
     const { buffers, totalCost } = yield* this.materializeCtesSteps(
       bindings,
@@ -21328,6 +21329,7 @@ export class Engine {
     const prevParams = this.stmtParams;
     this.stmtParams = { typing: null, bound };
     try {
+      yield* this.foldUncorrelatedInBindingsSteps(bindings, bound);
       return yield* this.runWithDmlPartsSteps(body, primaryPlan, modes, bindings, bound, params);
     } finally {
       this.stmtParams = prevParams;
@@ -31791,6 +31793,9 @@ export class Engine {
     meter: Meter,
     params: Value[],
   ): Steps<Emitter> {
+    // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any scan
+    // opens (cost.md §3 "Subqueries").
+    yield* this.runBlockBoundInitsSteps(plan, params, env.ctes, meter);
     // A WHERE contradiction (planner.md §3.1) skips every scan lane: the eager pipeline below runs
     // over an empty FROM (materializeRel reads nothing), so aggregates still see their empty input.
     const fast = !whereContradiction(plan);
@@ -32833,6 +32838,64 @@ export class Engine {
     }
   }
 
+  // foldUncorrelatedDeferredSteps folds a derived-table, view, or CTE body (cost.md §3
+  // "Subqueries"): its uncorrelated subqueries become shared slots exactly as anywhere else, but
+  // nothing runs now — the body's key-bound ones run when its block is set up
+  // (runBlockBoundInitsSteps), every other one on first use. Marking runs nothing (the
+  // explainMarkOnly rule), so the pass needs no CTE context for the body.
+  private *foldUncorrelatedDeferredSteps(
+    plan: QueryPlan,
+    bound: Value[],
+    ctes: CteCtx,
+    cost: { value: bigint },
+  ): Steps<void> {
+    const was = this.explainMarkOnly;
+    this.explainMarkOnly = true;
+    try {
+      yield* this.foldUncorrelatedInPlanSteps(plan, bound, ctes, cost);
+    } finally {
+      this.explainMarkOnly = was;
+    }
+  }
+
+  // foldUncorrelatedInBindingsSteps folds every query CTE body of a statement-level WITH (and each
+  // recursive term) as a deferred body (foldUncorrelatedDeferredSteps).
+  private *foldUncorrelatedInBindingsSteps(bindings: CteBinding[], bound: Value[]): Steps<void> {
+    const ignored = { value: 0n };
+    for (const b of bindings) {
+      if (shouldCooperate()) yield COOPERATE;
+      if (b.source.kind === "query") {
+        yield* this.foldUncorrelatedDeferredSteps(b.source.plan, bound, EMPTY_CTE_CTX, ignored);
+      }
+      if (b.recursive !== null) {
+        yield* this.foldUncorrelatedDeferredSteps(b.recursive.plan, bound, EMPTY_CTE_CTX, ignored);
+      }
+    }
+  }
+
+  // runBlockBoundInitsSteps runs a deferred body's key-bound uncorrelated subqueries as its block is
+  // set up — before its scans open, in ON-then-WHERE order (cost.md §3 "Subqueries"). Each runs once
+  // per statement; a later run of the body finds it done.
+  private *runBlockBoundInitsSteps(
+    plan: SelectPlan,
+    params: Value[],
+    ctes: CteCtx,
+    meter: Meter,
+  ): Steps<void> {
+    if (plan.deferredBoundInits !== true) return;
+    const filters: RExpr[] = [];
+    for (const j of plan.joins) if (j.on !== null) filters.push(j.on);
+    if (plan.filter !== null) filters.push(plan.filter);
+    for (const f of filters) {
+      const cost = { value: 0n };
+      try {
+        yield* this.runBoundCapableInitsSteps(f, params, ctes, cost);
+      } finally {
+        meter.chargeNested(cost.value);
+      }
+    }
+  }
+
   // foldUncorrelatedInFilterSteps marks a WHERE / ON filter's uncorrelated subqueries and runs the
   // bound-capable ones now.
   private *foldUncorrelatedInFilterSteps(
@@ -33017,6 +33080,21 @@ export class Engine {
       if (rel.srf !== undefined) {
         rel.srf.args = yield* this.foldUncorrelatedInRExprsSteps(rel.srf.args, bound, ctes, cost);
       }
+    }
+    // A derived-table, view, LATERAL, or planned CTE-reference body folds too, as a deferred body:
+    // its globally-uncorrelated subqueries run once per statement, not with each body row (cost.md
+    // §3 "Subqueries").
+    for (const rel of sp.rels) {
+      if (shouldCooperate()) yield COOPERATE;
+      if (rel.derived !== undefined) {
+        yield* this.foldUncorrelatedDeferredSteps(rel.derived, bound, ctes, cost);
+      }
+    }
+    // In a deferred body nothing ran above; its key-bound subqueries run when the block is set up.
+    if (this.explainMarkOnly) {
+      sp.deferredBoundInits =
+        sp.joins.some((j) => j.on !== null && hasBoundCapableInit(j.on)) ||
+        (sp.filter !== null && hasBoundCapableInit(sp.filter));
     }
   }
 
@@ -46413,6 +46491,11 @@ export type SelectPlan = {
   // phys is the plan's physical / access-path decisions — set ONLY by the optimizeSelect pass
   // (optimize.ts); zero-valued when resolve hands the plan over (spec/design/planner.md §4).
   phys: PhysicalPlan;
+  // deferredBoundInits is set by the uncorrelated pass when this SELECT is a derived-table, view, or
+  // CTE body whose ON / WHERE holds a key-bound uncorrelated subquery (cost.md §3 "Subqueries"): the
+  // body runs it when its block is set up (runBlockBoundInitsSteps), not at the statement's fold,
+  // since the body's CTE context exists only when it runs.
+  deferredBoundInits?: boolean;
 };
 
 // pushedFilterDetail appends relation i's scan-pushed filter (planner.md §3.2) to its node detail:
@@ -53422,6 +53505,30 @@ function endAttemptInits(accepted: boolean): void {
 
 // boundCapable reports whether an uncorrelated membership subquery's values can be a key's points
 // (cost.md §3 "OR / IN-list"): a non-negated, non-row-valued IN or `= ANY` with point-capable values.
+// hasBoundCapableInit reports whether a filter holds a key-bound uncorrelated subquery: `col IN
+// (SELECT …)` or `col = ANY (SELECT …)` over a bare column with point-capable values, reached from the
+// filter root through AND / OR alone (runBoundCapableInitsSteps's walk).
+function hasBoundCapableInit(filter: RExpr): boolean {
+  const stack: RExpr[] = [filter];
+  while (stack.length > 0) {
+    const e = stack.pop()!;
+    if (e.kind === "and" || e.kind === "or") {
+      stack.push(e.rhs);
+      stack.push(e.lhs);
+    } else if (e.kind === "inList") {
+      for (let i = e.operands.length - 1; i >= 0; i--) stack.push(e.operands[i]!);
+    } else if (
+      e.kind === "initPlan" &&
+      e.lhs !== null &&
+      e.lhs.kind === "column" &&
+      boundCapable(e.slot)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function boundCapable(slot: InitPlanSlot): boolean {
   return (
     slot.points !== undefined &&

@@ -450,6 +450,9 @@ func (db *engine) runWith(wq *withQuery, params []Value) (selectResult, error) {
 			return selectResult{}, err
 		}
 	}
+	if err := db.foldUncorrelatedInBindings(bindings, bound); err != nil {
+		return selectResult{}, err
+	}
 	modes := cteModes(bindings)
 	buffers, totalCost, err := db.materializeCtes(bindings, modes, bound, cteCtx{}, nil)
 	if err != nil {
@@ -799,6 +802,9 @@ func (db *engine) runWithDml(wq *withQuery, params []Value) (outcome, error) {
 	prevParams := db.stmtParams
 	db.stmtParams = &stmtParams{bound: bound}
 	defer func() { db.stmtParams = prevParams }()
+	if err := db.foldUncorrelatedInBindings(bindings, bound); err != nil {
+		return outcome{}, err
+	}
 
 	// (3) Run each CTE in list order, filling its buffer. A data-modifying CTE executes for its effect
 	//     + RETURNING buffer; the query/recursive CTEs use the shared materialize loop's logic.

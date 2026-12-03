@@ -545,6 +545,9 @@ impl Engine {
         stmt_rng: &std::cell::Cell<crate::seam::StmtRng>,
         meter: &mut Meter,
     ) -> Result<Emitter> {
+        // A deferred body's key-bound uncorrelated subqueries run as its block is set up, before any
+        // scan opens (cost.md §3 "Subqueries").
+        self.run_block_bound_inits(plan, params, ctes, meter)?;
         let env = EvalEnv {
             exec: self,
             params,
@@ -1607,22 +1610,77 @@ impl Engine {
         if self.explain_mark_only.get() {
             return Ok(());
         }
-        let mut stack: Vec<&RExpr> = vec![filter];
-        while let Some(e) = stack.pop() {
-            match e {
-                RExpr::And(l, r) | RExpr::Or(l, r) => {
-                    stack.push(r);
-                    stack.push(l);
-                }
-                RExpr::InList(operands) => stack.extend(operands.iter().rev()),
-                RExpr::InitPlan {
-                    slot,
-                    lhs: Some(lhs),
-                } if bound_capable(slot) && matches!(**lhs, RExpr::Column(_)) => {
-                    *cost += self.run_init_plan(slot, bound, ctes)?.1;
-                }
-                _ => {}
+        for slot in bound_capable_inits(filter) {
+            *cost += self.run_init_plan(slot, bound, ctes)?.1;
+        }
+        Ok(())
+    }
+
+    /// Fold a derived-table, view, or CTE body (cost.md §3 "Subqueries"): its uncorrelated
+    /// subqueries become shared slots exactly as anywhere else, but nothing runs now — the body's
+    /// key-bound ones run when its block is set up (`run_block_bound_inits`), every other one on
+    /// first use. Marking runs nothing (the `explain_mark_only` rule), so the pass needs no CTE
+    /// context for the body.
+    pub(crate) fn fold_uncorrelated_deferred(
+        &self,
+        plan: &mut QueryPlan,
+        bound: &[Value],
+        ctes: CteCtx,
+        cost: &mut i64,
+    ) -> Result<()> {
+        let was = self.explain_mark_only.replace(true);
+        let r = self.fold_uncorrelated_in_plan(plan, bound, ctes, cost);
+        self.explain_mark_only.set(was);
+        r
+    }
+
+    /// Fold every query CTE body of a statement-level `WITH` (and each recursive term) as a deferred
+    /// body (`fold_uncorrelated_deferred`).
+    pub(crate) fn fold_uncorrelated_in_bindings(
+        &self,
+        bindings: &mut [CteBinding],
+        bound: &[Value],
+    ) -> Result<()> {
+        let mut ignored = 0i64;
+        for b in bindings.iter_mut() {
+            if let CteSource::Query(plan) = &mut b.source {
+                self.fold_uncorrelated_deferred(plan, bound, CteCtx::empty(), &mut ignored)?;
             }
+            if let Some(rt) = &mut b.recursive {
+                self.fold_uncorrelated_deferred(
+                    &mut rt.plan,
+                    bound,
+                    CteCtx::empty(),
+                    &mut ignored,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a deferred body's key-bound uncorrelated subqueries as its block is set up — before its
+    /// scans open, in `ON`-then-`WHERE` order (cost.md §3 "Subqueries"). Each runs once per
+    /// statement; a later run of the body finds it done.
+    pub(crate) fn run_block_bound_inits(
+        &self,
+        plan: &SelectPlan,
+        params: &[Value],
+        ctes: CteCtx,
+        meter: &mut Meter,
+    ) -> Result<()> {
+        if !plan.deferred_bound_inits {
+            return Ok(());
+        }
+        let filters = plan
+            .joins
+            .iter()
+            .filter_map(|j| j.on.as_ref())
+            .chain(plan.filter.get());
+        for f in filters {
+            let mut cost = 0i64;
+            let r = self.run_bound_capable_inits(f, params, ctes, &mut cost);
+            meter.charge_nested(cost);
+            r?;
         }
         Ok(())
     }
@@ -1793,6 +1851,24 @@ impl Engine {
                     self.fold_uncorrelated_in_rexpr(a, bound, ctes, cost)?;
                 }
             }
+        }
+        // A derived-table, view, LATERAL, or planned CTE-reference body folds too, as a deferred
+        // body: its globally-uncorrelated subqueries run once per statement, not with each body row
+        // (cost.md §3 "Subqueries").
+        for r in &mut sp.rels {
+            if let Some(body) = &mut r.derived {
+                self.fold_uncorrelated_deferred(body, bound, ctes, cost)?;
+            }
+        }
+        // In a deferred body nothing ran above; its key-bound subqueries run when the block is set
+        // up.
+        if self.explain_mark_only.get() {
+            sp.deferred_bound_inits = sp
+                .joins
+                .iter()
+                .filter_map(|j| j.on.as_ref())
+                .chain(sp.filter.get())
+                .any(|f| !bound_capable_inits(f).is_empty());
         }
         Ok(())
     }
@@ -2509,6 +2585,31 @@ impl FkKeyedTarget {
         };
         Ok(self.keys.get(probe.bytes()).copied())
     }
+}
+
+/// A filter's key-bound uncorrelated subqueries, in filter order: `col IN (SELECT …)` and
+/// `col = ANY (SELECT …)` over a bare column with point-capable values, reached from the filter
+/// root through AND / OR alone. An explicit stack, so a long AND / OR chain (an IN list's desugar)
+/// does not grow the native stack (cost.md §7f); pushing the right side first keeps left-to-right
+/// order.
+fn bound_capable_inits(filter: &RExpr) -> Vec<&std::sync::Arc<InitPlan>> {
+    let mut out = Vec::new();
+    let mut stack: Vec<&RExpr> = vec![filter];
+    while let Some(e) = stack.pop() {
+        match e {
+            RExpr::And(l, r) | RExpr::Or(l, r) => {
+                stack.push(r);
+                stack.push(l);
+            }
+            RExpr::InList(operands) => stack.extend(operands.iter().rev()),
+            RExpr::InitPlan {
+                slot,
+                lhs: Some(lhs),
+            } if bound_capable(slot) && matches!(**lhs, RExpr::Column(_)) => out.push(slot),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Whether an uncorrelated membership subquery's values can be a key's points (cost.md §3 "OR /
