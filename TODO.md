@@ -31,19 +31,15 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 ## Core query / DML completeness
 
 - [x] **Predicate forms** (`IN`/`BETWEEN`/`LIKE`/`ILIKE`/`CASE`, regex, `SIMILAR TO`). → grammar.md §20–§23, [regex.md](spec/design/regex.md)
-  - [ ] _follow-on:_ a flat N-ary `IN (list)` node in place of the resolve-time OR-chain desugar
-    (cost.md §7f). The chain is as deep as the list is long, so lists are capped at 1000 elements
-    (`54001`); a flat node lifts the cap but must reproduce the chain's costs, EXPLAIN rendering and
-    point-lookup extraction exactly.
 - [x] **Scalar string functions.** → [string-functions.md](spec/design/string-functions.md)
   - [ ] _follow-on:_ full-Unicode `initcap` word classification and non-ASCII titlecasing.
 - [x] **Named and DEFAULT function arguments.** → [functions.md §11](spec/design/functions.md)
   - [ ] _follow-on:_ non-integer DEFAULT values (no consumer yet).
 - [x] **`DISTINCT ON`.** → [grammar.md §11.1](spec/design/grammar.md)
-  - [ ] _follow-on:_ streaming dedup over a scan that already satisfies the order, so `LIMIT` stops
-    the scan early (planner.md §4).
-  - [ ] _follow-on:_ push WHERE conjuncts that read only `ON` keys into a `DISTINCT ON` body
-    (planner.md §3).
+  - [ ] _follow-on:_ plan a `DISTINCT ON` with its `LIMIT`. Today an order-only index walk, which
+    rule 5 adds only under a `LIMIT`, is never a candidate, and the estimate of a streaming
+    `DISTINCT ON` (like a streaming `DISTINCT`) does not model the early stop (planner.md §4,
+    estimator.md §8.3).
 
 ---
 

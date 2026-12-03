@@ -312,6 +312,12 @@ remain, and window functions see every row. When the `ORDER BY` leaves a tie ins
 keeps the first row by primary key, where PostgreSQL's choice is unspecified. Only the rows that are
 kept evaluate the select list.
 
+When the table's primary-key order, or the walk of an index the `WHERE` already bounds, yields the
+sort order, jed skips the sort and drops duplicates as rows arrive, so a `LIMIT` stops reading the
+table early. Over a `DISTINCT ON` subquery, CTE or view, an outer `WHERE` condition that reads only
+its key columns filters before the duplicates are dropped, so it can use the table's keys and
+indexes, as in PostgreSQL. A condition on any other column still filters the kept rows.
+
 ## Window functions and named windows
 
 A window function (`row_number`, `rank`, `dense_rank`, `percent_rank`, `cume_dist`, `ntile`, `lag`,

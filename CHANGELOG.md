@@ -56,6 +56,20 @@ All notable changes to jed are documented here. The format follows
 
 ### Changed
 
+- **`x IN (…)` lists are no longer capped at 1000 elements.** An `IN` list now plans as one flat
+  node rather than a chain of `OR`s, with the same costs, EXPLAIN text and index lookups. The limit
+  is now an expansion bound: the list length times the tokens of `x` may not exceed 1 048 576
+  (`54001`); over a bare column the default 1 MiB `max_sql_length` binds first. Planning stays linear,
+  and a 200 000-element list runs within each core's stack budget
+  ([cost.md §7f](spec/design/cost.md)). The partial-index prover now checks an `IN` list against an
+  `IN` or `OR` predicate element by element. Its answers are unchanged except when its step budget
+  runs out ([indexes.md §9.1](spec/design/indexes.md)).
+- **`DISTINCT ON` can skip its sort and stop early.** When the primary-key order, or the walk of an
+  index the `WHERE` bounds, already yields the sort order, duplicates are dropped as rows stream, so
+  `LIMIT` stops the scan once it has its rows ([planner.md §4](spec/design/planner.md)).
+- **An outer `WHERE` moves into a `DISTINCT ON` subquery, CTE or view** when it reads only the
+  `DISTINCT ON` key columns, as in PostgreSQL. It then filters before the duplicates are dropped and
+  can bound the body's scan ([planner.md §3.2](spec/design/planner.md)).
 - **More errors carry PostgreSQL's `detail` and `position`** ([error-fields.md](spec/design/error-fields.md)):
   - malformed array, range, and JSON input (`22P02`) and `numeric field overflow` (`22003`) carry
     PostgreSQL's Detail sentence;
