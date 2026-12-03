@@ -50,6 +50,12 @@ export function ginTreeFromTerms(any: boolean, terms: Uint8Array[]): GinTree {
   );
 }
 
+// ginTreeAndOf is the AND of non-empty nodes, normalized (a combined multi-column gather, gin.md
+// §4.4): ALL-mode leaves of every node merge into one skip-scan.
+export function ginTreeAndOf(nodes: GinTree[]): GinTree {
+  return normalize("and", nodes);
+}
+
 // ginTreeMapTerms is the tree with every leaf term mapped through f (a multi-column index's column
 // tag, gin.md §4.4); the mapping preserves byte order and distinctness.
 export function ginTreeMapTerms(t: GinTree, f: (term: Uint8Array) => Uint8Array): GinTree {

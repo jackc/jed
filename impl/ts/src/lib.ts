@@ -549,6 +549,7 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   "query.gin_jsonb_ops",
   "query.gin_disjunction",
   "query.gin_bitmap_or",
+  "query.gin_multi_column_and",
   "query.gin_jsonb_jsonpath",
   "query.is_null",
   "query.order_by",

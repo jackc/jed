@@ -605,6 +605,7 @@ import {
 } from "./gin_runs.ts";
 import {
   type GinTree,
+  ginTreeAndOf,
   ginTreeFromTerms,
   ginTreeMapTerms,
   jsonPathGinTree,
@@ -14656,6 +14657,44 @@ export class Engine {
     // §3): evaluate Q on a scratch meter. queryRow is empty for a constant bound and the combined
     // left row for a sibling INL. A disjunctive bound's query is its OR node (gin.md §6.3): every
     // arm's operand is extracted, in source order, before any posting list is read.
+    // A combined multi-column bound (gin.md §4.4): every column's tree, tagged, under one AND on the
+    // one index — ALL-mode terms of every column merge into one skip-scan.
+    if (gb.andCols.length > 0) {
+      const trees: GinTree[] = [];
+      for (const col of gb.andCols) {
+        if (shouldCooperate()) yield COOPERATE;
+        const opclass = ginStrategyOpclass(col.strategy);
+        const m = ginMatch(query, col.colGlobal, opclass);
+        if (m === null)
+          throw new Error("a combined GIN bound's columns each match (plan-time detection)");
+        const qv = yield* evalUnmeteredSteps(m.query, queryRow, env, meter);
+        const extracted = ginQueryTerms(m.strategy, col.elemType, qv);
+        // One provably-empty column empties the whole conjunction.
+        if (extracted.kind === "empty") return { entries: [], pages: 0, slabs: 0, fetches: 0 };
+        // Rows the index cannot enumerate: this column bounds nothing (the residual filter applies
+        // it).
+        if (extracted.kind === "fullScan") continue;
+        if (extracted.kind === "withEmpty") {
+          const prefixes = extracted.terms.map((t) => ginPostingPrefix(col.tag, opclass, t));
+          prefixes.push(ginEmptyItemPrefix(col.tag));
+          trees.push(ginTreeFromTerms(true, prefixes));
+          continue;
+        }
+        const tree =
+          extracted.kind === "tree"
+            ? extracted.tree
+            : ginTreeFromTerms(ginStrategyIsAny(m.strategy), extracted.terms);
+        trees.push(ginTreeMapTerms(tree, (t) => ginPostingPrefix(col.tag, opclass, t)));
+      }
+      if (trees.length === 0) {
+        const u = yield* store.scanWithUnitsSteps(mask);
+        return { entries: u.entries, pages: u.pages, slabs: u.slabs, fetches: 0 };
+      }
+      const gather = new GinGather(this.lkpIndexStore(gb.nameKey));
+      const cand = yield* gather.evalSteps(ginTreeAndOf(trees));
+      meter.charge(COSTS.ginEntry * BigInt(gather.entries));
+      return yield* this.ginFetchCandidatesSteps(store, cand, gather.pages, mask, keysOnly);
+    }
     // Each arm gathers through its own (index, column) — several for a multi-arm bound.
     const arms: { arm: GinArm; query: RExpr }[] =
       gb.orArms.length === 0
@@ -14727,7 +14766,19 @@ export class Engine {
       cand = unionPostings(postings);
     }
     meter.charge(COSTS.ginEntry * BigInt(ginEntries));
+    return yield* this.ginFetchCandidatesSteps(store, cand, pages, mask, keysOnly);
+  }
 
+  // ginFetchCandidatesSteps point-looks-up a GIN gather's candidates in storage-key order (gin.md §6
+  // step 4), adding each lookup's nodes to the gather's pages.
+  *ginFetchCandidatesSteps(
+    store: TableStore,
+    cand: Uint8Array[],
+    gatherPages: number,
+    mask: boolean[],
+    keysOnly: boolean,
+  ): Steps<{ entries: Entry[]; pages: number; slabs: number; fetches: number }> {
+    let pages = gatherPages;
     let slabs = 0;
     let fetches = 0;
     const entries: Entry[] = [];
@@ -33493,6 +33544,10 @@ export type GinBound = {
   // disjunction's arms all name this bound's index and column; a multi-arm bound's
   // (query.gin_bitmap_or) use several, and nameKey is then their distinct names joined.
   orArms: GinArm[];
+  // A combined multi-column bound (gin.md §4.4, query.gin_multi_column_and): every key column of the
+  // index, in key order, with an accelerable conjunct — two or more — each with its strategy. Empty
+  // otherwise; non-empty, strategy, colGlobal and tag are the first's.
+  andCols: GinArm[];
   // A multi-column GIN index's column tag for the bound's column (gin.md §4.4), prefixed to every
   // query term; null for a single-column index.
   tag: number | null;
@@ -33536,6 +33591,12 @@ export function ginBoundIndexNames(gb: GinBound): string[] {
 // strategy's access-method class, or for a disjunctive bound the OR fold of every arm's class in
 // source order.
 function ginStructuralSelectivity(gb: GinBound): Selectivity {
+  if (gb.andCols.length > 0) {
+    let sel = selectivityClass(ginAccessClass(gb.andCols[0]!.strategy));
+    for (const col of gb.andCols.slice(1))
+      sel = andSelectivity(sel, selectivityClass(ginAccessClass(col.strategy)));
+    return sel;
+  }
   if (gb.orArms.length === 0) return selectivityClass(ginAccessClass(gb.strategy));
   return orSelectivities(gb.orArms.map((arm) => selectivityClass(ginAccessClass(arm.strategy))));
 }
@@ -34946,6 +35007,7 @@ function ginCandidateTermEstimate(
 ): { rows: bigint; entries: bigint; pages: bigint } | null {
   if (bound === null || bound.kind !== "gin" || residual === null) return null;
   const gb = bound.gin;
+  if (gb.andCols.length > 0) return ginCombinedTermEstimate(gb, residual, rel, engine);
   // A single-conjunct bound is one arm on its own index and column.
   const arms: { arm: GinArm; query: RExpr }[] = [];
   if (gb.orArms.length === 0) {
@@ -35027,6 +35089,52 @@ function ginCandidateTermEstimate(
     );
   }
   return { rows, entries, pages };
+}
+
+// ginCombinedTermEstimate is a combined multi-column bound's term estimate (gin.md §4.4,
+// statistics.md §6.1): its key columns' estimates folded in key order like a term tree's AND node —
+// the first column's rows and entries, then each later column adds its entries and scales the rows by
+// its rows / N — or null when any column has no term estimate. Pages scale the summed entries over
+// the index's total occurrences.
+function ginCombinedTermEstimate(
+  gb: GinBound,
+  filter: RExpr,
+  rel: ScopeRel,
+  engine: Engine,
+): { rows: bigint; entries: bigint; pages: bigint } | null {
+  let folded: { rows: bigint; entries: bigint } | null = null;
+  for (const col of gb.andCols) {
+    const m = ginMatch(filter, col.colGlobal, ginStrategyOpclass(col.strategy));
+    if (m === null || m.strategy !== col.strategy) return null;
+    if (col.colGlobal < rel.offset) return null;
+    const column = col.colGlobal - rel.offset;
+    const e = statisticsGinEstimate(rel, column, m.strategy, m.query, engine);
+    if (e === null) return null;
+    const current = currentColumnStatistics(engine, rel, column);
+    if (current === null) return null;
+    folded =
+      folded === null
+        ? { rows: e.rows, entries: e.entries }
+        : {
+            rows: statisticsScale(folded.rows, e.rows, current.rows),
+            entries: saturatingEstimateAdd(folded.entries, e.entries),
+          };
+  }
+  if (folded === null) return null;
+  let total = 0n;
+  const idx = rel.table.indexes.find((i) => i.name === gb.nameKey);
+  const cols = idx === undefined ? null : indexColumnOrdinals(idx);
+  for (const c of cols ?? [])
+    total = saturatingEstimateAdd(total, statisticsGinTotalEntries(rel, c, engine) ?? 0n);
+  const index = engine.estimatorIndexStore(rel.db, gb.nameKey);
+  const nodes = BigInt(index.nodeCount());
+  const height = BigInt(index.height());
+  const pages = estimatorClampPages(
+    statisticsScale(nodes, folded.entries, total < 1n ? 1n : total),
+    nodes,
+    height,
+  );
+  return { rows: folded.rows, entries: folded.entries, pages };
 }
 
 // ginStructuralPages is a GIN bound's structural index pages (gin.md §6.3, estimator.md §8.1): for
@@ -37998,9 +38106,10 @@ export function buildGinBoundForIndex(
 ): GinBound | null {
   if (idx.kind !== "gin") return null;
   const cols = indexColumnOrdinals(idx) ?? [];
-  // A multi-column index serves a query on any of its columns (gin.md §4.4): the first key column, in
-  // key order, with a single accelerable conjunct is the bound; failing that, the first with a
-  // disjunctive one (§6.3).
+  // A multi-column index serves a query on any of its columns (gin.md §4.4): every key column, in
+  // key order, with a single accelerable conjunct — one is the ordinary bound, two or more one
+  // combined gather; failing that, the first with a disjunctive one (§6.3).
+  const matched: GinArm[] = [];
   for (let pos = 0; pos < cols.length; pos++) {
     const ci = cols[pos]!;
     const colType = columns[ci]!.type;
@@ -38008,11 +38117,25 @@ export function buildGinBoundForIndex(
     if (opclass === null) continue; // defensive: CREATE INDEX enforces an operator class
     const m = ginMatch(filter, offset + ci, opclass);
     if (m !== null)
-      return {
-        ...ginBoundOf(idx.name, colType, m.strategy, offset + ci),
+      matched.push({
+        strategy: m.strategy,
+        nameKey: idx.name,
+        elemType: ginBoundOf(idx.name, colType, m.strategy, offset + ci).elemType,
+        colGlobal: offset + ci,
         tag: ginColumnTag(cols.length, pos),
-      };
+      });
   }
+  const first = matched[0];
+  if (first !== undefined)
+    return {
+      nameKey: idx.name,
+      elemType: first.elemType,
+      strategy: first.strategy,
+      colGlobal: first.colGlobal,
+      orArms: [],
+      andCols: matched.length > 1 ? matched : [],
+      tag: first.tag,
+    };
   // No single accelerable conjunct: an OR conjunct whose every arm is one (an IN list over the
   // column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
   for (let pos = 0; pos < cols.length; pos++) {
@@ -38070,6 +38193,7 @@ export function ginBoundOf(
     strategy,
     colGlobal,
     orArms: [],
+    andCols: [],
     tag: null,
   };
 }
@@ -38113,6 +38237,13 @@ export function ginSiblingMatch(
 // bound's own opclass (so it re-finds the conjunct the planner matched): the single conjunct's query
 // operand, or a disjunctive bound's OR node (gin.md §6.3).
 export function ginQueryOperand(filter: RExpr, gb: GinBound): RExpr | null {
+  if (gb.andCols.length > 0) {
+    // A combined bound re-finds each column's conjunct in the whole filter (gin.md §4.4).
+    const all = gb.andCols.every(
+      (col) => ginMatch(filter, col.colGlobal, ginStrategyOpclass(col.strategy)) !== null,
+    );
+    return all ? filter : null;
+  }
   if (gb.orArms.length > 0) return ginOrMatchArms(filter, gb.orArms);
   return ginMatch(filter, gb.colGlobal, ginStrategyOpclass(gb.strategy))?.query ?? null;
 }
@@ -38196,6 +38327,7 @@ export function buildGinMultiArmBound(filter: RExpr, rel: ScopeRel): GinBound | 
       strategy: first.strategy,
       colGlobal: first.colGlobal,
       orArms: arms,
+      andCols: [],
       tag: first.tag,
     };
     bound.nameKey = ginBoundIndexNames(bound).join(", ");
