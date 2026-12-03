@@ -5596,21 +5596,22 @@ pub(crate) fn exclusion_pair_conflicts(
 }
 
 /// Is `elem` (a resolved array element type) one a GIN (`array_ops`) index admits (spec/design/gin.md
-/// §3)? Every key scalar but `bpchar` — the integers, `boolean`, `uuid`, `date`, `timestamp`,
-/// `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, `decimal` — plus an enum, a keyable
+/// §3)? Every key scalar — the integers, `boolean`, `uuid`, `date`, `timestamp`, `timestamptz`,
+/// `f32`, `f64`, `interval`, `text`, `bpchar`, `bytea`, `decimal` — plus an enum, a keyable
 /// composite (every field, recursively, a key type), and `jsonb`. The GIN term IS the element's
 /// order-preserving key encoding (§4), self-delimiting for every one of them. A float term is the
 /// canonicalizing `float-order-preserving` key (encoding.md §2.8: `-0 → +0`, every NaN → one NaN),
 /// and an interval term the 16-byte `interval-span-i128` span key (encoding.md §2.10: `1 mon`,
 /// `30 days`, `720:00:00` share one key), so term equality is exactly SQL `=` for both. A text term
 /// is the `C` (byte) key of its first 128 bytes (§4.2) whatever the column's collation — every
-/// collation is deterministic, so text `=` is byte identity. A bytea term is its key over its first
+/// collation is deterministic, so text `=` is byte identity — and a bpchar term the same over the
+/// value with its trailing spaces stripped. A bytea term is its key over its first
 /// 128 bytes, and a decimal term its value-based key (`1.5` and `1.50` share it) cut at 128 bytes
 /// (§4.3). An enum, composite, or `jsonb` term is its key cut at 128 bytes (§4.6).
 pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
     match elem {
         ColType::Scalar(ScalarType::Jsonb) => true,
-        ColType::Scalar(s) => s.is_keyable() && *s != ScalarType::Bpchar,
+        ColType::Scalar(s) => s.is_keyable(),
         ColType::Enum(_) => true,
         ColType::Composite { .. } => elem.keyable(),
         _ => false,
@@ -5711,7 +5712,8 @@ pub(crate) fn gin_value_terms(
 /// (§4.2) — never the column collation's sort key, since text `=` is byte identity under every
 /// collation — so the key encoding never collates. A bytea element keys its first
 /// [`GIN_MAX_TERM_BYTES`] raw bytes the same way, and a decimal element keeps the first
-/// [`GIN_MAX_TERM_BYTES`] bytes of its value-based key (§4.3); an enum, composite (its fields from
+/// [`GIN_MAX_TERM_BYTES`] bytes of its value-based key (§4.3); a bpchar element is stripped of its
+/// trailing spaces before the text rule; an enum, composite (its fields from
 /// `elem`), or `jsonb` element the first [`GIN_MAX_TERM_BYTES`] bytes of its key (§4.6). It fails
 /// only on a value whose kind disagrees with `elem` (`XX001`, a corrupt page).
 ///
@@ -5719,6 +5721,14 @@ pub(crate) fn gin_value_terms(
 pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
     const MAX: usize = crate::encoding::GIN_MAX_TERM_BYTES;
     let mut key = match (elem, v) {
+        // A bpchar element keys its value with the trailing spaces stripped (gin.md §4.2), and so
+        // does a text query value against one: equal under either comparison, equal stripped.
+        (ColType::Scalar(ScalarType::Bpchar), Value::Bpchar(s) | Value::Text(s)) => {
+            let bytes = crate::value::bpchar_trim(s).as_bytes();
+            return Ok(crate::encoding::encode_terminated(
+                &bytes[..bytes.len().min(MAX)],
+            ));
+        }
         (_, Value::Text(s)) => {
             let bytes = s.as_bytes();
             return Ok(crate::encoding::encode_terminated(

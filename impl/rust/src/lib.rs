@@ -640,6 +640,7 @@ pub const SUPPORTED_CAPABILITIES: &[&str] = &[
     "query.gin_correlated",
     "query.gin_sibling_expression",
     "query.gin_container_elements",
+    "query.gin_bpchar_elements",
     "query.gin_jsonb_jsonpath",
     "query.is_null",
     "query.order_by",
