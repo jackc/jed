@@ -50,6 +50,35 @@ func rejectGeneratedStructure(e exprNode) error {
 	return nil
 }
 
+// exprNamesType reports whether expression e names the user-defined type name as a type: a cast
+// target (`::name`, `CAST(… AS name[])`, every array suffix stripped) or a typed literal
+// (`name '…'`) — the positions a view body's trace records (views.md §6.2) and the DROP TYPE /
+// DROP DOMAIN dependency of a stored expression (composite.md §7). A stored expression holds no
+// subquery, so the row-level walk reaches every position.
+func exprNamesType(e *exprNode, name string) bool {
+	typeName := ""
+	switch e.Kind {
+	case exprCast:
+		typeName = e.Cast.TypeName
+	case exprTypedLiteral:
+		typeName = e.TypeLitName
+	}
+	if typeName != "" {
+		for strings.HasSuffix(typeName, "[]") {
+			typeName = strings.TrimSuffix(typeName, "[]")
+		}
+		if typeName == name {
+			return true
+		}
+	}
+	for _, c := range generatedExprChildren(e) {
+		if exprNamesType(c, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // generatedExprChildren is the direct sub-expressions of e a row-level walk descends into (a
 // subquery's body is not one: it is rejected before its children matter).
 func generatedExprChildren(e *exprNode) []*exprNode {

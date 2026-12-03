@@ -5330,6 +5330,16 @@ func (db *engine) executeDropType(dt *dropType) (outcome, error) {
 		return outcome{}, newError(DependentObjectsStillExist,
 			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep)
 	}
+	// A stored expression that names the type in a cast or typed literal depends on it
+	// (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+	if dep, ok := db.storedExprTypeDependent(dt.Name, nil); ok {
+		if dt.Cascade {
+			return outcome{}, newError(FeatureNotSupported,
+				"DROP TYPE ... CASCADE of a type a stored expression uses is not supported: "+dep)
+		}
+		return outcome{}, newError(DependentObjectsStillExist,
+			"cannot drop type "+dt.Name+" because other objects depend on it: "+dep)
+	}
 	// A view that depends on the type blocks the drop under RESTRICT (2BP01); CASCADE drops it, with
 	// every view that depends on it (views.md §6.1).
 	views, err := db.dropDependentViews([]viewObject{{kind: viewDepType, name: dt.Name}}, dt.Cascade,

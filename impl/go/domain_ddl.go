@@ -452,7 +452,7 @@ func (db *engine) executeAlterDomain(ad *alterDomain) (outcome, error) {
 
 func renameDomainBlocked(name, why string) error {
 	return newError(FeatureNotSupported, fmt.Sprintf(
-		"cannot rename domain %s: %s (stored expression text names it)", name, why))
+		"cannot rename domain %s: %s", name, why))
 }
 
 // renameDomain is ALTER DOMAIN d RENAME TO new (domain.md §5): every by-name reference follows;
@@ -468,8 +468,8 @@ func (db *engine) renameDomain(d *domainType, newName string) (outcome, error) {
 	if len(db.viewsDependingOnSet([]viewObject{{kind: viewDepType, name: old}})) > 0 {
 		return outcome{}, renameDomainBlocked(old, "a view depends on it")
 	}
-	if what, ok := db.storedTextNaming(old); ok {
-		return outcome{}, renameDomainBlocked(old, what)
+	if what, ok := db.storedExprTypeDependent(old, nil); ok {
+		return outcome{}, renameDomainBlocked(old, what+" names it in its stored expression text")
 	}
 	renameUse := func(u *domainUse) *domainUse {
 		if u != nil && u.Name == old {
@@ -543,49 +543,69 @@ func textNamesIdentifier(text, name string) bool {
 	return false
 }
 
-// storedTextNaming is the first stored expression text naming name as an identifier token — a
-// table's CHECK, DEFAULT, generation expression, expression index key or partial-index predicate, or
-// a domain's check or default (domain.md §5).
-func (db *engine) storedTextNaming(name string) (string, bool) {
-	names := func(text string) bool { return textNamesIdentifier(text, name) }
-	for _, d := range db.readSnap().domainsSorted() {
-		if d.Default != nil && names(d.Default.ExprText) {
-			return "domain " + d.Name + " names it", true
+// storedExprTypeDependent is the first stored expression that names the user-defined type name as a
+// type — a cast target or a typed literal (exprNamesType) — described as PostgreSQL's 2BP01 detail
+// names the dependent (composite.md §7). Scanned in a fixed order (CLAUDE.md §8): the main then the
+// session-temporary tables in name byte order, each table's columns in ordinal order (DEFAULT, then
+// generation expression), its CHECKs in stored order, its indexes' key expressions and predicates in
+// index-name order; then the domains in name order (default, then checks), skipping the domains in
+// dropping. Stored text this binary cannot parse falls back to the conservative identifier-token
+// scan.
+func (db *engine) storedExprTypeDependent(name string, dropping []string) (string, bool) {
+	names := func(text string, expr *exprNode, unparsed bool) bool {
+		if unparsed {
+			return textNamesIdentifier(text, name)
 		}
-		for _, c := range d.Checks {
-			if names(c.ExprText) {
-				return "domain " + d.Name + " names it", true
-			}
-		}
+		return exprNamesType(expr, name)
 	}
 	for _, snap := range []*snapshot{db.readSnap(), db.tempSnap()} {
 		if snap == nil {
 			continue
 		}
 		for _, t := range snap.tablesSorted() {
-			hit := false
 			for _, c := range t.Columns {
-				if (c.DefaultExpr != nil && names(c.DefaultExpr.ExprText)) || (c.Generated != nil && names(c.Generated.ExprText)) {
-					hit = true
+				if de := c.DefaultExpr; de != nil && names(de.ExprText, &de.Expr, de.Unparsed) {
+					return "default value for column " + c.Name + " of table " + t.Name, true
+				}
+				if de := c.Generated; de != nil && names(de.ExprText, &de.Expr, de.Unparsed) {
+					return "column " + c.Name + " of table " + t.Name, true
 				}
 			}
-			for _, c := range t.Checks {
-				if names(c.ExprText) {
-					hit = true
+			for i := range t.Checks {
+				ck := &t.Checks[i]
+				if names(ck.ExprText, &ck.Expr, ck.Unparsed) {
+					return "constraint " + ck.Name + " on table " + t.Name, true
 				}
 			}
-			for _, ix := range t.Indexes {
+			indexes := slices.Clone(t.Indexes)
+			slices.SortFunc(indexes, func(a, b indexDef) int { return strings.Compare(a.Name, b.Name) })
+			for _, ix := range indexes {
+				hit := false
 				for _, k := range ix.Keys {
-					if k.Expr != nil && names(k.Expr.ExprText) {
+					if k.Expr != nil && names(k.Expr.ExprText, &k.Expr.Expr, k.Expr.Unparsed) {
 						hit = true
 					}
 				}
-				if ix.Predicate != nil && names(ix.Predicate.ExprText) {
+				if p := ix.Predicate; p != nil && names(p.ExprText, &p.Expr, p.Unparsed) {
 					hit = true
 				}
+				if hit {
+					return "index " + ix.Name, true
+				}
 			}
-			if hit {
-				return "a stored expression of table " + t.Name + " names it", true
+		}
+	}
+	for _, d := range db.readSnap().domainsSorted() {
+		if slices.Contains(dropping, d.Name) {
+			continue
+		}
+		if de := d.Default; de != nil && names(de.ExprText, &de.Expr, de.Unparsed) {
+			return "type " + d.Name, true
+		}
+		for i := range d.Checks {
+			ck := &d.Checks[i]
+			if names(ck.ExprText, &ck.Expr, ck.Unparsed) {
+				return "constraint " + ck.Name, true
 			}
 		}
 	}
@@ -645,6 +665,18 @@ func (db *engine) executeDropDomain(dd *dropDomain) (outcome, error) {
 			if dd.Cascade {
 				return outcome{}, newError(FeatureNotSupported,
 					"DROP DOMAIN ... CASCADE of a domain a column, field, or domain uses is not supported: "+dep)
+			}
+			return outcome{}, newError(DependentObjectsStillExist,
+				"cannot drop type "+n+" because other objects depend on it: "+dep)
+		}
+	}
+	// A stored expression that names a domain in a cast or typed literal depends on it
+	// (composite.md §7). CASCADE would drop the default, constraint, index, or column: 0A000.
+	for _, n := range names {
+		if dep, ok := db.storedExprTypeDependent(n, names); ok {
+			if dd.Cascade {
+				return outcome{}, newError(FeatureNotSupported,
+					"DROP DOMAIN ... CASCADE of a domain a stored expression uses is not supported: "+dep)
 			}
 			return outcome{}, newError(DependentObjectsStillExist,
 				"cannot drop type "+n+" because other objects depend on it: "+dep)
