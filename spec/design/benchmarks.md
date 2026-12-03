@@ -13,7 +13,9 @@ ANY(array)` point sets) with `any_array_pk_promoted` (a correlated `integer[]` a
 `gin_contains` and `interval_set_pk` for its cross-method matrix. `join_inl_topn` covers the
 combined join rule, while P7 adds the reversed-source-order
 `join_reverse_inl` / `join_reverse_nested_fallback` pair alongside `gin_inl` and the
-`gist_inl` / `gist_inl_nested_fallback` pair for opclass sibling bounds, and the
+`gist_inl` / `gist_inl_nested_fallback` pair for opclass sibling bounds, the
+`gist_partial_select` / `gist_multicol_select` pairs (each with a `_fallback` lane) for partial and
+multi-column GiST reads, and the
 `hash_join_equijoin` / `hash_join_nested_fallback` pair. `order_by_limit`
 is the permanent blocking-sort top-k lane: one million fixed
 rows, K=100, cross-engine checksum equality, and the scan-dominated timing/memory payoff. This document is the
@@ -452,6 +454,24 @@ checksum.
 The scratch setup begins with explicit drops, so the pair is repeatable across sequential language
 harnesses. Timings remain non-gating; the checksum, shared GiST range/scalar corpus, and NoREC
 optimized/fallback relations are the correctness proof.
+
+**Partial and multi-column GiST result (2026-12-03).** Two optimized/fallback pairs over 50,000
+scratch rows ([gist.md §5.1/§5.2](gist.md)). `gist_partial_select` reads one row through a partial
+GiST index (`WHERE live`, 5,000 rows indexed); its fallback hides the predicate as
+`COALESCE(live, false)`, so the prover cannot admit the index and the query scans.
+`gist_multicol_select` reads 100 rows through `gist (room, span)`; its fallback writes `room + 0`, so no
+key column bound applies. Median per query, two alternating base/after rounds, Go and Rust harnesses
+(base, the pre-change master, rejects both index shapes, so these lanes run on the branch only):
+
+| Lane | Rust | Go |
+|---|---|---|
+| `gist_partial_select` vs `_fallback` | 2.6 µs vs 7.3 ms | 2.0–3.1 µs vs 11.2–13.4 ms |
+| `gist_multicol_select` vs `_fallback` | 57–61 µs vs 7.8 ms | 72–73 µs vs 11.8–12.3 ms |
+
+Every lane's checksum agreed across cores and rounds. The existing single-column lanes moved within
+noise or slightly: `gist_range_select` Rust 6.5 → 6.85 µs, Go 7.9 → 7.9–8.4 µs (the bound now carries a
+component vector, a few small allocations per query); `gist_inl` unchanged (Rust 0.24 ms, Go 0.24–0.26
+ms). The TypeScript and PostgreSQL lanes were not run for this result.
 
 **Hash-join result (2026-07-13).** The permanent `hash_join_equijoin` /
 `hash_join_nested_fallback` pair joins two 2,500-row inputs into the same 12,500-row logical result
