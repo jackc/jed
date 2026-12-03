@@ -102,7 +102,8 @@ CREATE VIEW active_staff AS
 SELECT name FROM active_staff WHERE dept = 'eng';
 ```
 
-A view stores no rows. Each time a query reads it, jed runs its saved query in place. A simple view
+A view stores no rows. Each time a query reads it, jed runs its saved query in place. (A
+[materialized view](../materialized-views/) stores its query's rows instead, until you refresh it.) A simple view
 over one table can also be written to: `INSERT`, `UPDATE`, and `DELETE` on it change the table
 underneath ([below](#writing-through-a-view)).
 
@@ -469,6 +470,5 @@ over the view produces (with no length or precision: `text`, not `varchar(80)`).
 
 Each of these is `0A000` today:
 
-- `CREATE MATERIALIZED VIEW`.
 - `ALTER VIEW … OWNER TO` and `SET SCHEMA`.
 - Views in an attached database, and views whose query reads an attached database.

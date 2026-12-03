@@ -12,20 +12,27 @@ All notable changes to jed are documented here. The format follows
 
 ### Upgrading
 
-- **The on-disk format moves from 54 to 62.** There is no automatic migration; see the v0.3.0
+- **The on-disk format moves from 54 to 63.** There is no automatic migration; see the v0.3.0
   upgrade notes. Format 55 adds stored generated columns. Format 56 stores the catalog as a
   copy-on-write tree, so a commit rewrites only the catalog entries it changes: a single-row commit
   in a database with 40 analyzed tables went from about 4 ms and 1.1 MiB written to about 0.13 ms
   and 32 KiB ([catalog-tree.md](spec/design/catalog-tree.md)). Formats 57–60 add enum types,
   domains, array element typmods and `char(n)`. Format 61 stores a `numeric(p,s)` scale as a signed
   value and gives `numeric(p,s)` columns with `19 ≤ p ≤ 38` a 16-byte fixed-width slot. Format 62
-  marks virtual generated columns.
+  marks virtual generated columns. Format 63 adds materialized views.
 - **`GENERATED ALWAYS AS (expr)` without `STORED` or `VIRTUAL` now creates a virtual generated
   column**, PostgreSQL 18's default. Until this release jed rejected that form (`0A000`), so no
   statement that used to succeed changes meaning; write `STORED` to keep a computed value on disk.
 
 ### Added
 
+- **Materialized views:** `CREATE MATERIALIZED VIEW … [WITH [NO] DATA]`, `REFRESH MATERIALIZED VIEW
+  [CONCURRENTLY] … [WITH [NO] DATA]`, `ALTER MATERIALIZED VIEW … RENAME`, and `DROP MATERIALIZED
+  VIEW`, with indexes, `ANALYZE`, dependency tracking, and the `jed_matviews` catalog. Reading an
+  unpopulated one is `55000`. `CONCURRENTLY` checks PostgreSQL's conditions and then refreshes
+  normally, since jed's readers never wait for a writer
+  ([materialized-views.md](spec/design/materialized-views.md)). The CLI's `--dump` recreates them
+  and refreshes the populated ones, as `pg_dump` does.
 - **Generated columns:** `GENERATED ALWAYS AS (expr) STORED`, and virtual ones
   (`GENERATED ALWAYS AS (expr) [VIRTUAL]`), which are never stored and read as their expression,
   with PostgreSQL 18's rules: no keys, indexes or foreign keys on a virtual column, and no domain or

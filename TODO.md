@@ -169,7 +169,11 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
   - [ ] _follow-on:_ a host-configurable spill directory (shared with the external sort, so WASI/OPFS
     hosts can offer one); moving a shrunken spilled domain back into RAM.
 - [x] **Views.** → [views.md](spec/design/views.md)
-  - [ ] _follow-on:_ materialized views; views in or over attached databases ([views.md §12](spec/design/views.md)).
+  - [ ] _follow-on:_ views in or over attached databases ([views.md §12](spec/design/views.md)).
+- [x] **Materialized views.** → [materialized-views.md](spec/design/materialized-views.md)
+  - [ ] _follow-on:_ materialized views in or over attached databases (with views').
+  - [ ] _follow-on:_ an incremental `REFRESH … CONCURRENTLY` that applies only the difference, should
+    a host need a refresh that rewrites fewer pages ([materialized-views.md §13](spec/design/materialized-views.md)).
 
 ---
 

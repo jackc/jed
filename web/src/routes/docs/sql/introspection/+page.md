@@ -90,6 +90,11 @@ Nine relations ship today:
   `security_invoker` options (booleans). Views are not listed in `jed_tables`; their columns are
   listed in `jed_columns`, with a view column default as `column_default`. `temp.jed_views` lists the
   session's temporary views.
+- **`jed_matviews`** — one row per [materialized view](../materialized-views/): `name`,
+  `definition` (stored as a view's is), `columns` (a `text[]`), and `populated` (`false` until its
+  first refresh after `WITH NO DATA`). Materialized views are not listed in `jed_tables` or
+  `jed_views`; `jed_columns` lists their columns with their stored types, and `jed_indexes` their
+  indexes.
 
 <LiveSql {seed} {query} rows={10} />
 

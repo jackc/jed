@@ -57,7 +57,7 @@ Each intentional divergence is recorded in the relevant design doc in the
 jed implements a broad surface, but notable gaps remain. As representative (not exhaustive) examples:
 
 - A separate `time` type, and renaming an enum label.
-- Generated stored columns, materialized views, and views in or over attached databases.
+- Views and materialized views in or over attached databases.
 - Deferred constraints, custom range types, and multiranges.
 - Ordered `jsonb` primary/index keys and arrays of composites as keys; composite foreign keys.
 - Browser/OPFS disk spill. Native file hosts spill sorts, hash joins, aggregates, and `DISTINCT`;

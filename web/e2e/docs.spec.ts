@@ -829,6 +829,37 @@ test('the views page reads views live and rejects bad writes and breaking drops'
   await expect(panel.getByTestId('result-rows')).toContainText('19400.00');
 });
 
+test('the materialized views page shows stale rows until a refresh', async ({ page }) => {
+  await page.goto('./docs/sql/materialized-views/');
+  // The new south sale is not in the stored rows (south: 1 sale, 200.00) until REFRESH
+  // (south: 2 sales, 299.99) — materialized-views.md §3.
+  const stale = livePanel(page, 'query');
+  await expect(stale.getByTestId('result-rows')).toContainText('200.00');
+  await expect(stale.getByTestId('result-rows')).not.toContainText('299.99');
+  const fresh = livePanel(page, 'refresh');
+  await expect(fresh.getByTestId('result-rows')).toContainText('299.99');
+
+  // A materialized view refuses writes (42809) and protects the table it reads (2BP01).
+  await stale.getByTestId('sql-input').fill('DELETE FROM region_totals');
+  await stale.getByTestId('run-button').click();
+  await expect(stale.getByTestId('error-code')).toHaveText('42809');
+  await stale.getByTestId('sql-input').fill('DROP TABLE sale');
+  await stale.getByTestId('run-button').click();
+  await expect(stale.getByTestId('error-code')).toHaveText('2BP01');
+});
+
+test('the materialized views page reads an unpopulated view as 55000', async ({ page }) => {
+  await page.goto('./docs/sql/materialized-views/');
+  const panel = livePanel(page, 'noData');
+  await expect(panel.getByTestId('result-rows')).toContainText('false');
+  await panel.getByTestId('sql-input').fill('SELECT * FROM region_totals');
+  await panel.getByTestId('run-button').click();
+  await expect(panel.getByTestId('error-code')).toHaveText('55000');
+  // The index on the stored rows is a table index the planner uses.
+  const explain = livePanel(page, 'explain');
+  await expect(explain.getByTestId('result-rows')).toContainText('using sensor_peak_sensor');
+});
+
 test('the views page plans a view like its derived table', async ({ page }) => {
   await page.goto('./docs/sql/views/');
   // EXPLAIN over the view: a Subquery node whose outer id = 2 became a PK lookup.
