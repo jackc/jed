@@ -317,9 +317,14 @@ PostgreSQL's checks, codes, and messages:
 | An added column's name is one of the CTE's, or two added columns share a name | `42601` |
 | Mark constants with no common type / no equality operator / a malformed string | `42804` / `42883` / `22P02` |
 | A signed mark constant (`TO -1`) | `42601` |
+| The self-reference is not a relation of the right-hand SELECT's own `FROM` / `JOIN` list | `0A000` |
 
-The self-reference must be a direct `FROM` / `JOIN` relation of the recursive term, which §6 already
-requires (PostgreSQL's *must be at the top level of its right-hand SELECT*, `0A000`).
+The added columns are carried through the self-reference, so it must be a direct `FROM` / `JOIN`
+relation of the right-hand SELECT — of the SELECT a `WITH` wraps when the right side is `(WITH …
+SELECT …)` (and that `WITH` does not itself define the name) — not inside a derived table or a nested
+`WITH` body, which §6 otherwise admits (PostgreSQL's *with a SEARCH or CYCLE clause, the recursive
+reference to WITH query "r" must be at the top level of its right-hand SELECT*). PostgreSQL raises it
+in the rewriter; jed raises it with the §6 shape checks, right after the recursive term's walk.
 
 ### 9.4 Deliberate divergences
 
