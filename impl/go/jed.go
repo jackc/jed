@@ -364,6 +364,7 @@ var supportedCapabilities = []string{
 	// GIN-bounded array equality `col = Q` — the `@> distinct(Q)` superset gather + residual = over
 	// a GIN-indexed array column (spec/design/gin.md §6); same rows as the full scan.
 	"query.gin_array_eq",
+	"query.gin_contained",
 	// GIN-bounded UPDATE/DELETE — a mutation whose WHERE has a GIN-accelerable conjunct bounds its
 	// target-row scan through the GIN index, same end state as the full scan (spec/design/gin.md §6).
 	"query.gin_mutation",

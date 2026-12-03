@@ -378,7 +378,9 @@ func (db *engine) statisticsGinEstimate(rel scopeRel, column int, opclass ginOpc
 	switch query.kind {
 	case ginQueryEmpty:
 		return &ginTermEstimate{totalEntries: totalEntries}
-	case ginQueryFullScan:
+	case ginQueryFullScan, ginQueryWithEmpty:
+		// The empty item has no term statistics (an empty array has no term): no estimate
+		// (statistics.md §6.1).
 		return nil
 	}
 	termRows := func(term []byte) int64 {

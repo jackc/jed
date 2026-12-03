@@ -1643,6 +1643,8 @@ func (s ginStrategy) accessSelectivity() selectivityExpr {
 	switch s {
 	case ginContains:
 		return estimatorSelectivityClass(accessGinContains)
+	case ginContainedBy:
+		return estimatorSelectivityClass(accessGinContained)
 	case ginOverlaps:
 		return estimatorSelectivityClass(accessGinOverlaps)
 	case ginMember:

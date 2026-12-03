@@ -395,13 +395,17 @@ type gistBoundPlan struct {
 }
 
 // ginStrategy is which array operator a GIN bound accelerates (spec/design/gin.md §6): @>
-// (contains, mode ALL → posting-list intersection), && (overlaps, mode ANY → union), = ANY
+// (contains, mode ALL → posting-list intersection), <@ (contained by, mode ANY → union of the
+// element terms' and the empty item's postings), && (overlaps, mode ANY → union), = ANY
 // (member — `c = ANY(col)`, the single-term @> reduction: one scalar term, its lone posting list),
 // or array = (equal — `col = Q`, the @>-superset gather + residual =).
 type ginStrategy int
 
 const (
 	ginContains ginStrategy = iota
+	// ginContainedBy is `col <@ Q` (or `Q @> col`): Q's distinct non-NULL element terms plus the
+	// empty item, mode ANY; the residual <@ makes the superset exact (gin.md §2).
+	ginContainedBy
 	ginOverlaps
 	// ginMember is `c = ANY(col)`: c is a constant SCALAR (not an array); its single term is
 	// gathered like a one-element @>. The query operand recovered by ginMatch is the scalar c.
@@ -409,8 +413,8 @@ const (
 	// ginEqual is `col = Q`: exact array equality. The query operand is the constant array Q; its
 	// distinct non-NULL elements gather the SAME candidate superset as `@> Q` (equal arrays have
 	// identical element multisets, so col = Q ⟹ col @> Q), and the residual = filter makes it
-	// exact. Unlike ginContains, a NULL ELEMENT of Q does not empty the bound; and a Q with no
-	// non-NULL element ('{}'/all-NULL) falls back to the full scan, not a provably-empty bound.
+	// exact. Unlike ginContains, a NULL ELEMENT of Q does not empty the bound; Q = '{}' gathers the
+	// empty item, and an all-NULL Q ('{NULL}') falls back to the full scan, not a provably-empty bound.
 	ginEqual
 	// The jsonb_ops strategies (gin.md §2.1), matched only on a jsonb GIN column: `col @> Q` (Q <@ col
 	// resolves to the same node — the column is the CONTAINING operand; Q's index terms, mode ALL),
@@ -1781,9 +1785,9 @@ func newGinBoundPlan(name string, colTy dataType, s ginStrategy, colGlobal int) 
 
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
 // (spec/design/gin.md §6): `col @> Q` (contains), `col && Q` (overlaps), `c = ANY(col)`
-// (membership), or `col = Q` (exact array equality) where the query operand is a constant
-// (references no column / outer / subquery). @> is asymmetric (the indexed column must be the LEFT
-// operand — `Q @> col` is the non-accelerated <@); && and array = are symmetric; = ANY requires the
+// (membership), `col <@ Q` (contained by), or `col = Q` (exact array equality) where the query
+// operand is a constant (references no column / outer / subquery). @> / <@ are asymmetric: `col @> Q`
+// and `Q <@ col` contain, `Q @> col` and `col <@ Q` are contained by; && and array = are symmetric; = ANY requires the
 // column be ANY's array operand and c the scalar. Returns the strategy and the constant query
 // operand (the scalar c for ginMember, the array Q otherwise). Used at plan time (strategy) and exec
 // time (recover the operand from plan.filter), so the two agree on the same conjunct by construction.
@@ -1843,9 +1847,18 @@ func ginMatchOperand(filter *rExpr, colGlobal int, jsonb bool, queryOK func(*rEx
 	if filter.kind == reArrayFunc && len(filter.sargs) == 2 {
 		a, b := filter.sargs[0], filter.sargs[1]
 		switch filter.afunc {
-		case afContains:
-			if isColumn(a, colGlobal) && queryOK(b) {
-				return ginContains, b, true
+		case afContains, afContainedBy:
+			// `col @> Q` contains; `Q @> col` is `col <@ Q`, contained by (gin.md §2). <@ is @> with
+			// its operands swapped, so `col <@ Q` is contained by and `Q <@ col` contains.
+			container, contained := a, b
+			if filter.afunc == afContainedBy {
+				container, contained = b, a
+			}
+			if isColumn(container, colGlobal) && queryOK(contained) {
+				return ginContains, contained, true
+			}
+			if isColumn(contained, colGlobal) && queryOK(container) {
+				return ginContainedBy, container, true
 			}
 		case afOverlaps:
 			if isColumn(a, colGlobal) && queryOK(b) {
@@ -2762,23 +2775,32 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 			// whole disjunction fall back.
 			entries, p, sl, e := store.ScanWithUnits(mask)
 			return entries, p, sl, 0, e
+		case ginQueryWithEmpty:
+			// <@ / = '{}': the element terms (if any) and then the empty item, one union (gin.md
+			// §2/§6). The empty item's prefix sorts after every element's.
+			prefixes := make([][]byte, 0, len(q.terms)+1)
+			for _, t := range q.terms {
+				prefixes = append(prefixes, ginPostingPrefix(gb.tag, gb.tagged, gb.opclass(), t))
+			}
+			prefixes = append(prefixes, ginEmptyItemPrefix(gb.tag, gb.tagged))
+			queries = append(queries, ginTreeFromTerms(true, prefixes))
+			continue
 		}
 		tree := q.tree
 		if tree == nil {
 			tree = ginTreeFromTerms(arm.strategy.isAny(), q.terms)
 		}
-		if gb.tagged {
-			tree = tree.mapTerms(func(t []byte) []byte { return ginTaggedTerm(gb.tag, t) })
-		}
+		opclass := gb.opclass()
+		tree = tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(gb.tag, gb.tagged, opclass, t) })
 		queries = append(queries, tree)
 	}
 	return db.ginGather(store, gb, queries, meter, mask, keysOnly)
 }
 
-// isAny reports whether the strategy's posting lists combine by union (mode ANY: `&&`, `?|`) rather
-// than intersection (mode ALL).
+// isAny reports whether the strategy's posting lists combine by union (mode ANY: `<@`, `&&`, `?|`)
+// rather than intersection (mode ALL).
 func (s ginStrategy) isAny() bool {
-	return s == ginOverlaps || s == ginJsonbExistsAny
+	return s == ginOverlaps || s == ginContainedBy || s == ginJsonbExistsAny
 }
 
 // opclass is the bound column's GIN operator class.
@@ -2858,12 +2880,15 @@ func ginProbeGroupScan(istore *tableStore, term []byte, group [][]byte, first, l
 }
 
 // ginQueryKind is the outcome of a GIN opclass's extract_query_terms (gin.md §2/§6): distinct query
-// terms to gather (sorted), a provably-empty bound, or the full-scan fallback for a query whose
-// matches the index cannot enumerate.
+// terms to gather (sorted), the distinct element terms plus the empty item, a provably-empty bound,
+// or the full-scan fallback for a query whose matches the index cannot enumerate.
 type ginQueryKind int
 
 const (
 	ginQueryGather ginQueryKind = iota
+	// ginQueryWithEmpty is the distinct element terms (sorted, possibly none) plus the empty item,
+	// mode ANY: <@, and array = against an empty array (gin.md §2, format v64).
+	ginQueryWithEmpty
 	ginQueryEmpty
 	ginQueryFullScan
 )
@@ -2911,7 +2936,7 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 		}
 		// unmatchable: a query element no stored element can equal (an f64 not exactly an f32 against
 		// an f32[] index — ginQueryTerm). It reaches no posting list, so @> and array = (which need
-		// EVERY query element present) are provably empty; && skips it.
+		// EVERY query element present) are provably empty; && and <@ skip it.
 		unmatchable := false
 		seen := make(map[string]bool)
 		for _, el := range qv.arrayVal().Elements {
@@ -2930,7 +2955,7 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 			}
 		}
 		isEmpty = len(qv.arrayVal().Elements) == 0
-		if unmatchable && strategy != ginOverlaps {
+		if unmatchable && strategy != ginOverlaps && strategy != ginContainedBy {
 			return ginQuery{kind: ginQueryEmpty}
 		}
 		slices.SortFunc(terms, bytes.Compare)
@@ -2946,13 +2971,21 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 		if hasNull {
 			return ginQuery{kind: ginQueryEmpty} // @> a query with a NULL element is never TRUE
 		}
+	case ginContainedBy:
+		// col <@ Q: Q's element terms and the empty item (a NULL element of Q matches nothing, so it
+		// is skipped like &&'s) — gin.md §2.
+		return ginQuery{kind: ginQueryWithEmpty, terms: terms}
 	case ginEqual:
+		if isEmpty {
+			// col = '{}' equals exactly the rows holding an empty array, which carry the empty item.
+			return ginQuery{kind: ginQueryWithEmpty, terms: terms}
+		}
 		if len(terms) == 0 {
-			// col = Q with NO non-NULL term — '{}' (isEmpty) or an all-NULL Q (hasNull, no non-NULL
-			// element). The rows it matches ({}, {NULL}, …) carry NO index terms, so the index cannot
-			// enumerate them: fall back to the full scan and let the residual = keep them (gin.md §6).
-			// NOT a provably-empty bound — and a Q with ≥1 non-NULL element is NOT caught here (it
-			// gathers, even when it also has a NULL element).
+			// col = Q with NO non-NULL term and some NULL element ('{NULL}'). The rows it matches
+			// ({NULL}, …) carry NO index entry, so the index cannot enumerate them: fall back to the
+			// full scan and let the residual = keep them (gin.md §6). NOT a provably-empty bound —
+			// and a Q with ≥1 non-NULL element is NOT caught here (it gathers, even when it also has
+			// a NULL element).
 			return ginQuery{kind: ginQueryFullScan}
 		}
 	case ginOverlaps:

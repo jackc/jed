@@ -502,17 +502,18 @@ func isGistDeferredScalarType(ty dataType) bool {
 }
 
 // ginEntries builds a GIN index's entry keys for one row (spec/design/gin.md §4): one entry per
-// DISTINCT non-NULL array element — encode(element) ‖ storage_key, NO presence tag (a term is never
-// NULL) and an empty payload. A NULL array column value and an empty array yield no entries (so
-// they appear in no posting list). Returned sorted by encoded term (= key-encoding byte order, which
-// is order-preserving for every admitted element type). array_ops over any admitted element type
-// (§3).
+// DISTINCT non-NULL array element — [tag] ‖ 0x00 ‖ encode(element) ‖ storage_key, NO presence tag (a
+// term is never NULL) and an empty payload. An array with no element carries the empty item
+// [tag] ‖ 0x02 ‖ storage_key instead (format v64, so <@ can enumerate it); a NULL array column value
+// and an array of only NULL elements yield no entries (no accelerated operator can be TRUE on them).
+// Returned sorted by posting prefix, so the per-row order is deterministic. array_ops over any
+// admitted element type (§3).
 //
 // A jsonb column (jsonb_ops, gin.md §2.1/§4.1) contributes one entry per DISTINCT term of its
 // document (ginJsonbIndexTerms) instead; a NULL document yields none.
 //
-// A multi-column index (gin.md §4.4) prefixes each column's terms with its column tag — the 0-based
-// key position as one byte — so the entries are tag ‖ term ‖ storage key.
+// A multi-column index (gin.md §4.4) prefixes each column's posting prefixes with its column tag —
+// the 0-based key position as one byte — so the entries are tag ‖ prefix ‖ storage key.
 func ginEntries(columns []catColumn, cols []int, storageKey []byte, row storedRow) ([][]byte, error) {
 	var out [][]byte
 	for pos, ci := range cols {
@@ -528,10 +529,15 @@ func ginEntries(columns []catColumn, cols []int, storageKey []byte, row storedRo
 			panic("a GIN index column has an operator class (CREATE INDEX / ALTER gate)")
 		}
 		tag, tagged := ginColumnTag(len(cols), pos)
-		terms := ginValueTerms(opclass, v)
-		if tagged {
+		var terms [][]byte
+		if !opclass.jsonb && v.kind == ValArray && len(v.arrayVal().Elements) == 0 {
+			// An array with no element at all carries the empty item (gin.md §4, format v64); an
+			// array of only NULL elements and a NULL value carry nothing.
+			terms = [][]byte{ginEmptyItemPrefix(tag, tagged)}
+		} else {
+			terms = ginValueTerms(opclass, v)
 			for i, t := range terms {
-				terms[i] = ginTaggedTerm(tag, t)
+				terms[i] = ginPostingPrefix(tag, tagged, opclass, t)
 			}
 		}
 		out = append(out, ginEntriesFromTerms(terms, storageKey)...)
@@ -553,11 +559,35 @@ func ginColumnTag(keyCount, pos int) (byte, bool) {
 	return byte(pos), true
 }
 
-// ginTaggedTerm is tag ‖ term (a fresh slice).
-func ginTaggedTerm(tag byte, term []byte) []byte {
-	out := make([]byte, 0, len(term)+1)
-	out = append(out, tag)
+// ginCatNormKey is the array_ops category byte of an element term (gin.md §4, format v64):
+// PostgreSQL's GIN_CAT_NORM_KEY.
+const ginCatNormKey byte = 0x00
+
+// ginCatEmptyItem is the array_ops empty item's whole posting prefix (gin.md §4, format v64):
+// PostgreSQL's GIN_CAT_EMPTY_ITEM, carried by a row whose array has no element.
+const ginCatEmptyItem byte = 0x02
+
+// ginPostingPrefix is an opclass term's posting prefix in an index (gin.md §4/§4.4), a fresh slice:
+// a multi-column index's column tag (when tagged), then — for array_ops — the element category
+// byte, then the term. A jsonb_ops term is its own prefix.
+func ginPostingPrefix(tag byte, tagged bool, opclass ginOpclass, term []byte) []byte {
+	out := make([]byte, 0, len(term)+2)
+	if tagged {
+		out = append(out, tag)
+	}
+	if !opclass.jsonb {
+		out = append(out, ginCatNormKey)
+	}
 	return append(out, term...)
+}
+
+// ginEmptyItemPrefix is the empty item's posting prefix under a multi-column index's column tag
+// (when tagged) — gin.md §4/§4.4.
+func ginEmptyItemPrefix(tag byte, tagged bool) []byte {
+	if tagged {
+		return []byte{tag, ginCatEmptyItem}
+	}
+	return []byte{ginCatEmptyItem}
 }
 
 // ginOpclass is a GIN column's operator class (gin.md §2/§2.1): jsonb_ops for a jsonb column, else
