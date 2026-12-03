@@ -336,9 +336,9 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 - [x] **jed-migrate.** → [migrate/design.md](migrate/design.md)
   - [ ] _follow-on:_ an all-or-nothing whole-run transaction mode ([design.md §11](migrate/design.md)).
 - [x] **Structured error fields.** → [error-fields.md](spec/design/error-fields.md)
-  - [ ] _follow-on:_ PostgreSQL's remaining Details (malformed json/array/range input, numeric field
-    overflow, every `2BP01` dependent, the LATERAL alias hint) and positions (collation conflicts, a
-    `CREATE TYPE` field's type, `CAST` of a non-literal) ([error-fields.md §7, §10.2](spec/design/error-fields.md)).
+  - [ ] _follow-on:_ `DROP SEQUENCE` of an identity column's sequence: PostgreSQL's *… because column c
+    of table t requires it* message and its *You can drop column … instead* Hint
+    ([error-fields.md §11.9](spec/design/error-fields.md)).
 
 ---
 

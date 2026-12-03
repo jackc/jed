@@ -1000,6 +1000,9 @@ Two different **explicit** collations (`42P21`) carry no hint, as in PostgreSQL.
   PostgreSQL's sentence would suggest a form jed rejects.
 - jed's `2BP01` Detail lists every dependent object as PostgreSQL's does, but orders siblings by
   their description's bytes rather than by OID (§9.11).
+- `DROP SEQUENCE` of an identity column's owned sequence keeps jed's owned-sequence `2BP01` message
+  with no Detail and no Hint. PostgreSQL says *cannot drop sequence {s} because column {c} of table
+  {t} requires it* with the Hint *You can drop column {c} of table {t} instead.* (TODO.md).
 
 ## 12. `DatabaseName` — PostgreSQL's `SchemaName`
 

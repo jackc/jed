@@ -909,6 +909,7 @@ setup: CREATE TABLE t (a int PRIMARY KEY, b int)
 setup: CREATE TABLE c (x int REFERENCES t)
 run: ALTER TABLE t DROP CONSTRAINT t_pkey
 code: 42704
+no-detail
 
 # jed: PostgreSQL has no DROP PRIMARY KEY; its DROP CONSTRAINT t_pkey gives this Detail.
 case: drop primary key with a foreign key
@@ -1119,6 +1120,14 @@ setup: CREATE TABLE t (a serial)
 run: DROP SEQUENCE t_a_seq
 code: 2BP01
 detail: default value for column a of table t depends on sequence t_a_seq
+
+# jed: PostgreSQL reports this as "cannot drop sequence t_a_seq because column a of table t requires
+# it" with a Hint and no Detail; jed keeps its owned-sequence message, also with no Detail.
+case: drop sequence an identity column owns has no detail
+setup: CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY)
+run: DROP SEQUENCE t_a_seq
+code: 2BP01
+no-detail
 
 case: drop sequence a view reads
 setup: CREATE SEQUENCE s
