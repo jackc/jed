@@ -11,7 +11,7 @@ type kernelScanCursor struct {
 }
 
 func specializeScanCursor(c *streamingCursor) cursor {
-	if !specializationScan || specializationMode == "ordinary" || c.plan.kernels == nil || c.distinct || c.ahead != nil {
+	if !specializationScan || specializationMode == "ordinary" || c.plan.kernels == nil || c.distinct || c.plan.distinctOn > 0 || c.ahead != nil {
 		return c
 	}
 	ks := c.plan.kernels

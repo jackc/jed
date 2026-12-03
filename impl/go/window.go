@@ -1146,6 +1146,37 @@ func dedupSortedRuns[R ~[]Value](rows []R, keys []orderSlot, dropped func(R)) []
 	return out
 }
 
+// distinctOnRun is a streaming scan's DISTINCT ON state over an input that already arrives in its
+// sort order (planner.md §4): the previous kept row's ON key.
+type distinctOnRun struct {
+	prev []Value
+	set  bool
+}
+
+// newRun reports whether row starts a new run of the DISTINCT ON keys — the compare dedupSortedRuns
+// makes after the sort, against the previous kept row's key. A new run's key is kept for the next
+// row.
+func (d *distinctOnRun) newRun(row storedRow, keys []orderSlot) bool {
+	if d.set {
+		same := true
+		for i, k := range keys {
+			if keyCmp(d.prev[i], row[k.idx], k.descending, k.nullsFirst) != 0 {
+				same = false
+				break
+			}
+		}
+		if same {
+			return false
+		}
+	}
+	d.prev = d.prev[:0]
+	for _, k := range keys {
+		d.prev = append(d.prev, row[k.idx])
+	}
+	d.set = true
+	return true
+}
+
 // cmpRowsByOrder compares two rows by the (all-C) ORDER BY keys — the first non-equal key decides; a
 // full tie is 0 (the stable sort then keeps input order). Only used when no key is collated.
 func cmpRowsByOrder[R ~[]Value](a, b R, order []orderSlot) int {

@@ -543,9 +543,11 @@ type streamingCursor struct {
 	limit    *int64
 	distinct bool
 	seen     *stateMap // the DISTINCT dedup set (memory.md §6.2), returned when the scan ends
-	passed   int64     // survivors past the filter+dedup so far (OFFSET runs against this)
-	produced int64     // output rows produced so far (the LIMIT short-circuit runs against this)
-	done     bool      // scan exhausted, LIMIT window full, or empty bound — then nextRow is a no-op
+	// onRun is DISTINCT ON's last kept key over the scan's own order (planner.md §4).
+	onRun    distinctOnRun
+	passed   int64 // survivors past the filter+dedup so far (OFFSET runs against this)
+	produced int64 // output rows produced so far (the LIMIT short-circuit runs against this)
+	done     bool  // scan exhausted, LIMIT window full, or empty bound — then nextRow is a no-op
 	// ahead is the read-ahead window when the WHERE or projection has an eligible host call
 	// (extensibility.md §4.2.1 "In-hand and pulled sites"), with the env each prefetch evaluates on.
 	ahead      *readAhead
@@ -634,6 +636,11 @@ func (c *streamingCursor) nextRow() ([]Value, bool, error) {
 			if !v {
 				continue
 			}
+		}
+		// DISTINCT ON over the scan's own order (planner.md §4): a row of the previous kept row's key
+		// run is dropped unprojected, as after the sort (grammar.md §11.1).
+		if c.plan.distinctOn > 0 && !c.onRun.newRun(row, c.plan.order[:c.plan.distinctOn]) {
+			continue
 		}
 		if c.distinct {
 			// DISTINCT (cost.md §3): project EVERY scanned filtered row (the dedup key, charged even
@@ -1079,6 +1086,8 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	// elided; the projection is charged per scanned filtered row (the §3 asymmetry).
 	seen := newStateMapCharged(db, meter.stateCharge())
 	defer seen.close()
+	// DISTINCT ON over a scan that already yields its sort order (planner.md §4): the last kept key.
+	var onRun distinctOnRun
 	var passed int64
 	// A host call in the WHERE or projection reads each table interval ahead into a window and replays
 	// it row by row (extensibility.md §4.2.1 "In-hand and pulled sites"); the filter's and the
@@ -1117,6 +1126,12 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 			if !v {
 				return true, nil
 			}
+		}
+		// DISTINCT ON over a scan that already yields its sort order (planner.md §4): a row whose key
+		// equals the previous kept row's is dropped unprojected, as dedupSortedRuns drops it after the
+		// sort (grammar.md §11.1).
+		if plan.distinctOn > 0 && !onRun.newRun(row, plan.order[:plan.distinctOn]) {
+			return true, nil
 		}
 		if plan.distinct {
 			// Project per scanned filtered row (the dedup key) and drop duplicates by first
@@ -1391,7 +1406,7 @@ func (db *engine) execStreamingScan(plan *selectPlan, env *evalEnv, meter *costM
 	if plan.filter != nil && selectActualRootNode(plan) != "Filter" {
 		db.explainActual.recordParent("Filter", throughFilter)
 	}
-	if plan.distinct && selectActualRootNode(plan) != "Distinct" {
+	if (plan.distinct || plan.distinctOn > 0) && selectActualRootNode(plan) != "Distinct" {
 		db.explainActual.recordParent("Distinct", throughFilter+distinctWork)
 	}
 	return selectResult{columnNames: plan.columnNames, columnTypes: plan.columnTypes, rows: out, cost: meter.Accrued}, nil

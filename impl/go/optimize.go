@@ -34,13 +34,23 @@ func relationColumnRange(plan *selectPlan, ordinal int) columnRanges {
 // scope's relation list — the rules need the *catTable pointers the owned plan deliberately drops
 // (planRel carries only names, so the plan outlives the scope).
 func (db *engine) optimizeSelect(plan *selectPlan, rels []scopeRel) {
-	// A DISTINCT ON plan always sorts and then dedups, so no rule may elide its sort or stop its
-	// input early: it is optimized as the unordered, unlimited query (planner.md §4).
+	// A DISTINCT ON plan's LIMIT/OFFSET window its deduplicated rows, so no rule may stop its input
+	// at them: it is optimized without them (planner.md §4). A single-relation plain plan keeps its
+	// sort, which the PK or an index walk may satisfy — the executor then dedups as the rows stream
+	// and the window stops the scan; any other plan is optimized unordered too, and sorts and then
+	// dedups.
 	if plan.distinctOn > 0 {
+		keepOrder := len(plan.rels) == 1 && !plan.isAgg && !plan.hasWindow
 		order, limit, offset, distinctOn := plan.order, plan.limit, plan.offset, plan.distinctOn
-		plan.order, plan.limit, plan.offset, plan.distinctOn = nil, nil, nil, 0
+		if !keepOrder {
+			plan.order = nil
+		}
+		plan.limit, plan.offset, plan.distinctOn = nil, nil, 0
 		db.optimizeSelectRules(plan, rels)
-		plan.order, plan.limit, plan.offset, plan.distinctOn = order, limit, offset, distinctOn
+		if !keepOrder {
+			plan.order = order
+		}
+		plan.limit, plan.offset, plan.distinctOn = limit, offset, distinctOn
 		return
 	}
 	db.optimizeSelectRules(plan, rels)
