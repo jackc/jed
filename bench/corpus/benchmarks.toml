@@ -708,6 +708,79 @@ setup_sql = [
   "CREATE INDEX softdel_orders_live_idx ON softdel_orders (k) WHERE deleted IS NULL"
 ]
 
+# Backward index walk (indexes.md §11.1): ORDER BY x DESC, id over an ASC index on x walks the index
+# backward — tie groups in reverse, each group's entries in primary-key order — and LIMIT stops after
+# five lookups. Before, only an index declared DESC served a DESC order, so jed full-scanned and sorted.
+[[bench]]
+name = "order_index_backward_limit"
+description = "ORDER BY x DESC, id LIMIT 5 over an ASC secondary index on 100k rows (two rows per x): a backward walk"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id, x FROM backward_orders ORDER BY x DESC, id LIMIT 5"
+warmup = 100
+iterations = 3000
+seed = 4311
+expect_rows_per_iter = 5
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS backward_orders",
+  "CREATE TABLE backward_orders (id bigint PRIMARY KEY, x bigint)",
+  "INSERT INTO backward_orders SELECT g, g % 50000 FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX backward_orders_x_idx ON backward_orders (x)"
+]
+
+# A container key element after the equality prefix (indexes.md §5.1): an index on (a, tags) serves
+# WHERE a = $1 by stepping over each entry's array key. Before, a container element anywhere in the key
+# made the index unusable for a bound, so jed full-scanned.
+[[bench]]
+name = "index_container_tail_eq"
+description = "Equality on the leading key of an (a, tags bigint[]) index on 100k rows (50 rows per value)"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM ctail_orders WHERE a = $1 ORDER BY id"
+warmup = 100
+iterations = 3000
+seed = 4312
+expect_rows_per_iter = 50
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS ctail_orders",
+  "CREATE TABLE ctail_orders (id bigint PRIMARY KEY, a bigint, tags bigint[])",
+  "INSERT INTO ctail_orders SELECT g, g % 2000, ARRAY[g, g % 7] FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX ctail_orders_a_tags_idx ON ctail_orders (a, tags)"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 1999
+
+# Partial-index refutation (indexes.md §9.1): `deleted = false` refutes `deleted`, so it implies the
+# index predicate `NOT deleted` and the 1%-live partial index serves the lookup. Before, the prover had
+# no NOT reasoning, so jed full-scanned.
+[[bench]]
+name = "partial_index_not_deleted"
+description = "WHERE deleted = false AND k = $1 over a NOT deleted partial index (1% live of 100k rows)"
+dataset = "scratch"
+kind = "query"
+sql = "SELECT id FROM notdel_orders WHERE deleted = false AND k = $1 ORDER BY id"
+warmup = 100
+iterations = 3000
+seed = 4313
+expect_rows_per_iter = 20
+engines = ["jed", "postgres"]
+setup_sql = [
+  "DROP TABLE IF EXISTS notdel_orders",
+  "CREATE TABLE notdel_orders (id bigint PRIMARY KEY, k bigint, deleted boolean)",
+  "INSERT INTO notdel_orders SELECT g, (g / 100) % 50, g % 100 <> 0 FROM generate_series(1, 100000) AS g",
+  "CREATE INDEX notdel_orders_live_idx ON notdel_orders (k) WHERE NOT deleted"
+]
+
+[[bench.param]]
+gen = "int_uniform"
+min = 0
+max = 49
+
 # P6b makes GiST a cost-selected single-relation candidate. Ten ranges contain the fixed one-point
 # query range; the complete path competes with the 50k-row full scan.
 [[bench]]

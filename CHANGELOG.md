@@ -53,9 +53,27 @@ All notable changes to jed are documented here. The format follows
   the precision ([decimal.md §2](spec/design/decimal.md)).
 - `generate_series(numeric, numeric[, numeric])`.
 - Typed literals with a type modifier, such as `INTERVAL(2) '1.2345'`.
+- **`DROP INDEX db.name`:** a database qualifier (`main.`, `temp.`, or an attached database), resolved
+  as `REINDEX INDEX`'s is ([indexes.md §2](spec/design/indexes.md)).
 
 ### Changed
 
+- **An index is walked backward to serve the reverse of its order.** `ORDER BY a DESC` (NULLs first)
+  now reads an `ASC` index on `a` without sorting, and `ORDER BY … DESC LIMIT n` stops after `n`
+  entries; rows with equal keys still come in primary-key order. The `ORDER BY` may also continue
+  past the index keys with a leading primary-key prefix. EXPLAIN shows `index order: <index>
+  (reverse)` ([indexes.md §11.1](spec/design/indexes.md)).
+- **A range, array, composite or enum index key after the equality prefix no longer blocks a
+  lookup.** An index on `(a, span)` now serves `WHERE a = 1`, `a > 47`, `a IN (…)` and an
+  index-nested-loop on `a`, stepping over the container key ([indexes.md §5.1](spec/design/indexes.md)).
+- **The partial-index prover handles `NOT`, booleans, mixed integer/decimal constants and bound
+  parameters.** A predicate `NOT q` is implied when the `WHERE` makes `q` false (PostgreSQL's
+  refutation rules, so `deleted = false` implies `NOT deleted` and `status = 'a'` implies
+  `NOT (status IN ('c', 'z'))`); a bare boolean column means `= true`; `price > 2.5` implies
+  `price > 0`; and a `$N` counts as its bound value, which makes such a statement plan per value
+  ([indexes.md §9.1](spec/design/indexes.md), [estimator.md §6.1](spec/design/estimator.md)). On an
+  integer column, `ON CONFLICT … WHERE amt > 0.5` now infers a partial arbiter `WHERE amt > 0` where
+  PostgreSQL raises `42P10`.
 - **`x IN (…)` lists are no longer capped at 1000 elements.** An `IN` list now plans as one flat
   node rather than a chain of `OR`s, with the same costs, EXPLAIN text and index lookups. The limit
   is now an expansion bound: the list length times the tokens of `x` may not exceed 1 048 576

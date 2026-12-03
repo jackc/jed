@@ -126,11 +126,19 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
 
 - [x] **Common table expressions.** → [cte.md](spec/design/cte.md), [recursive-cte.md](spec/design/recursive-cte.md), [writable-cte.md](spec/design/writable-cte.md)
 - [x] **Secondary indexes.** → [indexes.md](spec/design/indexes.md)
-  - [ ] _follow-on (each its own slice + NoREC relation):_ a backward walk serving `DESC` from an
-    `ASC` index; a container element after the equality prefix; a full partial-index scan inside a
-    join (indexes.md §9.2); prover extensions — refutation, cross-family constants, `NOT`, and bound
-    `$N` values (estimator.md §6.1).
-  - [ ] _follow-on:_ a database qualifier on `DROP INDEX`.
+  - [ ] _follow-on (needs a maintainer decision):_ a full partial-index scan inside a join
+    (indexes.md §9.2). Tried and stopped: offered to the join search, the full partial scan's rows
+    take the predicate's *structural* selectivity (estimator.md §7 — 0.005 for an equality or
+    `IS NULL`) even on an analyzed table, so on `query/index_partial_access_paths.test`
+    (`po JOIN pa ON pa.amt = po.want AND pa.status = 'active'`) it estimated 2 rows against 40 and
+    displaced the index-nested-loop (cost 177 → 1770). It needs a statistics-aware row estimate for
+    a partial scan, and a decision for un-analyzed tables, where a soft-delete predicate
+    (`deleted_at IS NULL`) is usually not selective. Outer-joined relations also keep the structural
+    access selector, so only inner-join islands would gain it; that needs its own NULL-extension
+    guard (a predicate a NULL-extended row satisfies).
+  - [ ] _follow-on (its own slice + NoREC relation):_ equality or a range *on* a container or enum key
+    element (encoding the constant into the bound); today such an element is only stepped over
+    after the equality prefix (indexes.md §5.1).
 - [x] **GIN indexes.** → [gin.md](spec/design/gin.md)
   - [ ] _follow-on (each its own slice):_ `<@` (needs the index to record empty/NULL-array rows); a
     `BitmapOr` across indexes; composite- and `jsonb`-element arrays; one gather over conjuncts on
