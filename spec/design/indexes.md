@@ -605,8 +605,14 @@ A **comparison atom** is a comparison (`= <> < <= > >=`) with a **prover constan
 tried first). The prover constant families, each ordered within itself only: integer literals (by
 value), `text` (byte order — `C`), `decimal` (by value), `date`, `timestamp`, `timestamptz`,
 `boolean` (`false < true`), `uuid` (byte order). A NULL literal, a parameter `$N`, a float, an
-interval, a cast, or any other expression is not a prover constant. `IN (…)` is its desugared OR of
-equalities, and `BETWEEN` its AND of two comparisons.
+interval, a cast, or any other expression is not a prover constant. `BETWEEN` is its AND of two
+comparisons. An `IN (…)` list (its flat node, [cost.md §7f](cost.md)) is an **n-ary OR** of its
+equalities: wherever a procedure above takes `A OR B` apart, it takes the list apart into its
+elements in order — `conj(W, P)` for a list `P` tries every `w ∈ W` against the whole list, then
+`conj(W, e)` for each element `e` until one holds; `clause(w, p)` requires `clause(e, p)` for every
+element of a list `w`, and accepts when `clause(w, e)` holds for some element of a list `p`;
+`atom(…, p)` accepts when some element does. The answer is the binary chain's except when the
+budget runs out (a list's prefixes are not visited).
 
 The comparison implication table (PostgreSQL's btree `BT_implic_table`): `x op₁ c₁` implies
 `x op₂ c₂` when

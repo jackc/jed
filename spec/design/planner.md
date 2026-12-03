@@ -642,7 +642,8 @@ value:
 | `FALSE OR x`, `x OR FALSE` | `x` |
 | `TRUE OR x` | `TRUE` |
 
-Each is exact under three-valued logic and in both filter and value contexts. A constant **left**
+An `IN (…)` list folds exactly as the left-deep OR chain it stands for folds bottom-up
+([cost.md §7f](cost.md)). Each is exact under three-valued logic and in both filter and value contexts. A constant **left**
 operand that decides the connective drops the right operand, which the left-to-right short-circuit
 ([cost.md](cost.md) §3) would never evaluate either. A constant **right** operand is dropped only
 when it is the identity: a right operand that decides the connective (`x AND FALSE`) is kept, so in

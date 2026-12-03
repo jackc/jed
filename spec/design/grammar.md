@@ -1676,9 +1676,12 @@ FROM`. `NOT IN` is the negation. The whole form is the first of the Phase-2 pred
 
 - **Semantics = the OR-chain PostgreSQL defines it as.** `x IN (a,b,c)` is exactly
   `x = a OR x = b OR x = c`, and `x NOT IN (a,b,c)` is its negation `NOT (x = a OR …)` =
-  `x <> a AND x <> b AND …`. The engine **desugars** to that tree at resolve time
-  (`Expr::In` → `Binary{Or, …}` of `Binary{Eq}`, wrapped in `Unary{Not}` when negated), so
-  every property below is inherited from `=`/`OR`/`NOT` rather than re-specified.
+  `x <> a AND x <> b AND …`. The engine resolves each `x = elem` with the `=` machinery and holds
+  the list as **one flat node** over those comparisons — the left-deep chain
+  `((x = a OR x = b) OR x = c)` in every observable (value, cost, folding, estimate, EXPLAIN
+  rendering, point extraction — [cost.md §7f](cost.md)) but with no tree as deep as the list. A
+  one-element list is its single `=`; `NOT IN` wraps the node in `NOT`. So every property below is
+  inherited from `=`/`OR`/`NOT` rather than re-specified.
 - **Three-valued NULL** falls out of the Kleene OR. A NULL `x`, or a non-matching list with a
   NULL element, yields UNKNOWN (rendered NULL): `1 IN (2, NULL)` is NULL, `NULL IN (1,2)` is
   NULL. But a matching element still wins (TRUE dominates): `1 IN (1, NULL)` is TRUE. `NOT IN`
@@ -1693,12 +1696,13 @@ FROM`. `NOT IN` is the negation. The whole form is the first of the Phase-2 pred
 - **The list is non-empty.** `x IN ()` is a **42601** syntax error (the parser requires at
   least one element; PostgreSQL rejects the empty list too). The `IN (subquery)` form is a
   separate, later feature (Phase 4 subqueries) — this slice is the value-list form only.
-- **The list has at most 1000 elements** (`MAX_IN_LIST_ELEMENTS`, [cost.md §7f](cost.md)): a
-  longer list is **54001** `statement_too_complex` at parse time. The list is parsed flat, so the
-  nesting-depth gate never counts it, but it resolves to the OR chain above — as deep as the list
-  is long — which the walks below the parser descend; the cap is what keeps that depth bounded
-  (a documented PG divergence: PostgreSQL bounds it only by its runtime stack probe). The
-  `IN (subquery)` form is not capped.
+- **The list has no element cap; its expansion is bounded** (`MAX_IN_LIST_EXPANSION`,
+  [cost.md §7f](cost.md)). Each element's `x = elem` holds its own copy of `x`, so a list of two or
+  more elements whose left operand's token count times its element count exceeds **1 048 576** is
+  **54001** `statement_too_complex` at parse time, with no position. A bare-column list therefore
+  takes up to 1 048 576 elements (the statement's length, `max_sql_length`, binds first by default).
+  A documented PG divergence: PostgreSQL evaluates `x` once and bounds a list only by memory. The
+  `IN (subquery)` form is not bounded by it.
 - **Precedence narrowing.** PostgreSQL binds `IN` slightly tighter than the comparison
   operators; the engine collapses it into the single non-associative comparison level. This is
   unobservable here because chaining comparisons (`a = b IN (…)`) is already a 42601 syntax

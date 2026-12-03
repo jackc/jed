@@ -2398,8 +2398,8 @@ limit is ever constructed**, so every downstream walk (resolve, eval, fold, the 
 `CHECK`/`DEFAULT` validators, the touched-column collector) is transitively safe with **zero
 extra guard sites** — one mechanism, one place. (`BETWEEN`, `LIKE`, `CASE` resolve to a bounded
 number of nodes per source level, so bounding source-AST depth bounds the resolved tree to within
-a constant — the bound is tight. The one exception is `IN (list)`, which is parsed flat but
-resolves to an OR chain as deep as the list is long; it has its own element cap, §7f.)
+a constant — the bound is tight. `IN (list)` is parsed flat and resolves to one flat node, so it
+adds one level however long the list is; its own bound is on the copies of its left operand, §7f.)
 
 **Why `256`, and why a fixed number rather than PG's probe.** PostgreSQL raises this same
 `54001` from `check_stack_depth()`, which compares the *actual* stack pointer against
@@ -2686,44 +2686,71 @@ cross-core constant (§8), pinned by
 [../conformance/suites/resource/view_expansion_limit.test](../conformance/suites/resource/view_expansion_limit.test)
 (gated by `resource.view_expansion_limit`; jed-specific, **not** oracle-checked).
 
-## 7f. IN-list element limit (landed)
+## 7f. IN-list expansion limit (landed)
 
 `x IN (v1, v2, …)` is parsed **flat** — the parser collects the elements in a loop, one nesting
-level for the whole list — so the §7 counter never sees it. But the engine desugars the list at
-resolve into the left-deep OR chain PostgreSQL defines `IN` as, `x = v1 OR x = v2 OR …`
-([grammar.md §20](grammar.md)), which is **as deep as the list is long**: the one place a
-statement's resolved depth is not bounded by its written nesting. The walks below the parser —
-resolve, the uncorrelated-subquery fold, the estimator, evaluation — recurse down that chain, so
-before this gate a 50 000-element list overflowed the native stack in every core (a crash, not an
-engine error, even at `max_cost = 1`).
+level for the whole list — so the §7 counter never sees it. It resolves to **one flat node** whose
+operands are the per-element `x = vi` resolutions, in list order ([grammar.md §20](grammar.md)). The
+node *is* the left-deep OR chain PostgreSQL defines `IN` as, `((x = v1 OR x = v2) OR …) OR x = vn`,
+in every observable, and each core implements every consumer against that chain:
 
-**The gate: `MAX_IN_LIST_ELEMENTS = 1000`, checked in the parser.** A list with more elements
-aborts with **`54001` `statement_too_complex`** at parse time, with no position (a program limit,
-not a mistake at a place — [error-fields.md §10.2](error-fields.md)), identically in every core.
-The constant is deliberately generous for real queries (ORM-generated membership lists run to a
-few hundred elements) and deliberately **not** a change of representation: the chain, its costs
-(`n−1` `or` nodes always, `=` nodes up to the first TRUE — grammar.md §20), its EXPLAIN rendering,
-and the planner's OR-chain point-lookup extraction are untouched. The `IN (subquery)` form is a
-separate shape and is not capped; `x = ANY(ARRAY[…])` is a flat node and needs no cap.
+- **Value and cost** — the chain's `n − 1` `or` charges before any operand, then the operands left
+  to right with the Kleene OR, stopping at the first TRUE (grammar.md §20).
+- **EXPLAIN** — the chain's fully parenthesized rendering, `((((#1 = 1) or (#1 = 2)) or …)`.
+- **Constant folding** ([planner.md §3.7](planner.md)) — the chain's bottom-up fold: while the folded
+  prefix is a single operand, the next chain node folds as an `OR` does (evaluated when both
+  operands are constants, else the connective rule); once the prefix is a chain, a node drops only a
+  FALSE right operand. A list folded to one operand is that operand.
+- **Estimates** ([estimator.md §7](estimator.md)) — the OR rule over the flattened equalities; the
+  operator-node count (`n − 1` OR nodes plus the operands'); the owning relation of a join filter
+  merged left to right, a prefix that a single relation owns being priced by its statistics exactly
+  as the chain's node for that prefix is.
+- **Point extraction** — the chain's disjuncts, in order, for the PK / index interval sets, tuple
+  sets and GIN disjunctions of §3 "OR / IN-list".
+- **Structural equality** (index-expression and partial-index matching) — an OR node and a list
+  compare by their left spines: the same disjuncts in the same order. So `x IN (1, 2)` still matches
+  a predicate written `x = 1 OR x = 2`.
+- **The partial-index prover** ([indexes.md §9.1](indexes.md)) is the one consumer that visits the
+  list as an *n*-ary OR rather than through its prefixes. Its answer is the chain's — OR is
+  associative and every prefix match is also an element match — except where its step budget runs
+  out, which now counts one step per element rather than per chain node. A compatibility pin,
+  re-pinned in every core.
 
-**The chain's recursion is trimmed where it is deepest, in the same way in every core.** The cap
-alone did not fit the §7.1 budgets — a 1 000-element list used ~1 MiB of Rust stack and ~800 KB of
-V8 stack — so the passes that recursed once per element now walk a left-deep `AND`/`OR` spine
-iteratively, with the recursive form's order and charges: the resolver builds the chain in a loop
-from per-element `x = v` resolutions; the evaluator charges every spine node first, then folds the
-operands left to right with the Kleene OR, stopping at the first TRUE (an inline buffer keeps a
-short chain allocation-free); the uncorrelated-subquery fold, the estimator's node count and
-subquery accounting, and the correlated-subquery test iterate the spine. Measured at the cap on
-x86_64: Rust needs ~768 KiB of a 1 MiB thread (every statement shape, before trimming ~1 MiB),
-TS ~320 KB of its 512 KB budget (before ~800 KB), Go ~2 MB of its 1 GB default. The remaining
-margin is below the ×4 the depth limit enjoys; a flat N-ary `IN` node (one `RExpr`, no chain at
-all) is the follow-on that would remove the cap's reason, and must reproduce the chain's costs,
-plan extraction, and rendering exactly.
+So no walk below the parser descends once per element, and the native stack a list needs does not
+grow with its length.
 
-**Conformance.** [../conformance/suites/resource/in_list_limit.test](../conformance/suites/resource/in_list_limit.test)
-pins the boundary cross-core (a 1 000-element list runs with the chain's costs; 1 001 elements is
-`statement error 54001` in every clause), gated by `resource.in_list_limit`. jed-specific (PG
-bounds this only by its runtime stack probe), so not oracle-checked.
+**Before (the element cap).** The list used to *desugar* into the binary chain itself, as deep as
+the list was long, and the recursive walks below the parser descended it: a 50 000-element list
+overflowed the native stack in every core. A cap of 1000 elements (`MAX_IN_LIST_ELEMENTS`, `54001`)
+bounded that depth, and the deepest passes walked the chain's spine iteratively to fit the §7.1
+budgets. The flat node removes the cap's reason; the cap is gone.
+
+**What is still bounded, and how.** Each operand `x = vi` holds its **own copy of `x`** — the
+OR-chain model evaluates the left operand once per element compared (§3), so the resolved tree
+carries it per element. The resolved size, and the resolve work, therefore grow as the size of `x`
+times the element count: the one place a statement's resolved size is not linear in its text. The
+gate: **`MAX_IN_LIST_EXPANSION = 1 048 576`, checked in the parser.** A list of two or more elements
+whose left operand's **token count** times its **element count** exceeds it aborts with **`54001`
+`statement_too_complex`** at parse time, with no position (a program limit — [error-fields.md
+§10.2](error-fields.md)), identically in every core: the lexers produce the same tokens
+([grammar.md §3](grammar.md); a negative literal `-1` is two). A one-element list is its single `=`
+and copies nothing, so it is never rejected. A bare-column list takes up to 1 048 576 elements —
+more than a statement under the default `max_sql_length` (1 MiB, §7a) can hold — so for the common
+shape the input-size limit binds first; a trusted caller who lifts `max_sql_length` gets lists of a
+million keys. Everything else a list costs is linear or `n log n` in its text: parsing, resolving
+each element, the point set's canonicalization (sorted, de-duplicated — §3), the estimator's
+duplicate-equality test (bucketed by literal), and EXPLAIN's rendering; evaluation is metered per
+element (`or` and `=` charges, §3). The `IN (subquery)` form is a separate shape and is not bounded
+by this gate (its folded list is a value list, §3); `x = ANY(ARRAY[…])` is a flat node with one copy
+of `x` and needs no gate.
+
+**Conformance.** [../conformance/suites/resource/in_list_expansion.test](../conformance/suites/resource/in_list_expansion.test)
+pins the chain's costs on a 1 000-element and a 5 000-element list, the merged point lookup, and the
+expansion boundary on two operand shapes (`statement error 54001` one element past it), gated by
+`resource.in_list_expansion`; [../conformance/suites/query/in_list_flat_explain.test](../conformance/suites/query/in_list_flat_explain.test)
+pins the chain's rendering, folding, estimates and join-prefix pricing. jed-specific (PostgreSQL
+bounds a list only by memory), so not oracle-checked. Each core's stack-budget test (§7.1) runs a
+200 000-element list on the budgeted stack.
 
 ## 7g. Bind-parameter index limit (landed)
 
