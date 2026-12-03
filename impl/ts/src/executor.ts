@@ -7500,6 +7500,7 @@ export class Engine {
         if (sp.phys.pkReverse) orderNote += " (reverse)";
       } else if (sp.phys.indexOrder !== null) {
         orderNote = "index order: " + sp.phys.indexOrder.nameKey;
+        if (sp.phys.indexOrder.reverse) orderNote += " (reverse)";
       } else if (sp.phys.joinPkOrdered) {
         orderNote = "join pk ordered";
       } else {
@@ -27963,26 +27964,36 @@ export class Engine {
         meter.charge(COSTS.pageRead * BigInt(su.pages) + COSTS.valueDecompress * BigInt(su.slabs));
         if (!canPull) return false;
         let more = true;
-        yield* istore.scanRangeSteps(
-          bound,
-          function* (this: Engine, entryKey: Uint8Array): Steps<boolean> {
-            meter.guard();
-            // A corrupt entry shorter than its components yields an empty storage key (no row).
-            const rowKey = indexEntryRowKey(entryKey, prefixLen, suffix) ?? new Uint8Array(0);
-            const u = yield* store.getWithUnitsSteps(rowKey, plan.relMasks[0]!);
-            if (u.row === undefined)
-              throw engineError("data_corrupted", "an index entry references a stored row");
-            meter.charge(
-              COSTS.pageRead * BigInt(u.pages) +
-                COSTS.valueDecompress * BigInt(u.slabs) +
-                COSTS.indexFetch,
-            );
-            more = yield* processRow(u.row, true, -1);
-            return more;
-          }.bind(this),
-        );
+        const visit = function* (this: Engine, entryKey: Uint8Array): Steps<boolean> {
+          meter.guard();
+          // A corrupt entry shorter than its components yields an empty storage key (no row).
+          const rowKey = indexEntryRowKey(entryKey, prefixLen, suffix) ?? new Uint8Array(0);
+          const u = yield* store.getWithUnitsSteps(rowKey, plan.relMasks[0]!);
+          if (u.row === undefined)
+            throw engineError("data_corrupted", "an index entry references a stored row");
+          meter.charge(
+            COSTS.pageRead * BigInt(u.pages) +
+              COSTS.valueDecompress * BigInt(u.slabs) +
+              COSTS.indexFetch,
+          );
+          more = yield* processRow(u.row, true, -1);
+          return more;
+        }.bind(this);
+        if (reverseIndex) {
+          // A tie group is the entry key minus its slot-skipped row-key suffix.
+          yield* walkIndexReverseGroupedSteps(
+            istore,
+            bound,
+            (k) => k.length - (indexEntryRowKey(k, prefixLen, suffix)?.length ?? 0),
+            visit,
+          );
+        } else {
+          yield* istore.scanRangeSteps(bound, visit);
+        }
         return more;
       }.bind(this);
+      // A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
+      const reverseIndex = plan.phys.indexOrder?.reverse === true;
 
       const sb = plan.phys.relBounds[0]!;
       if (sb === null) {
@@ -28006,7 +28017,10 @@ export class Engine {
       } else if (sb.kind === "indexSet") {
         if (canPull) {
           const ks = sb.indexSet;
-          for (const probe of indexKeySetProbes(ks, params, env.outer, [])) {
+          const probes = indexKeySetProbes(ks, params, env.outer, []);
+          // A backward walk takes the probes (emitted in physical byte order) high to low.
+          if (reverseIndex) probes.reverse();
+          for (const probe of probes) {
             if (shouldCooperate()) yield COOPERATE;
             if (!(yield* scanIndex(ks.nameKey, probe.bound, probe.prefixLen, probe.suffix))) break;
           }
@@ -28284,10 +28298,7 @@ export class Engine {
     const out: Value[][] = [];
     if (limit !== 0n) {
       let passed = 0n;
-      // An index store has no payload columns, so its rows carry nothing to mask — whole-row scan.
-      yield* istore.scanRangeSteps(
-        unboundedBound(),
-        function* (this: Engine, ekey: Uint8Array): Steps<boolean> {
+      const visit = function* (this: Engine, ekey: Uint8Array): Steps<boolean> {
           meter.guard(); // enforce the cost ceiling per scanned entry (CLAUDE.md §13)
           // Peel the fixed-width PK suffix off the END of the index entry key (indexes.md §3): the
           // entry key is `<index columns> ‖ storage_key`, and storage_key is exactly io.pkWidth bytes.
@@ -28321,8 +28332,20 @@ export class Engine {
           out.push(projected);
           // Stop once a LIMIT window is filled (a top-N over the index order).
           return limit === null ? true : BigInt(out.length) < limit;
-        }.bind(this),
-      );
+        }.bind(this);
+      // An index store has no payload columns, so its rows carry nothing to mask — whole-row scan.
+      if (io.reverse) {
+        // A backward walk (indexes.md §11.1): a tie group is the entry key minus its PK suffix.
+        const pkWidth = io.pkWidth;
+        yield* walkIndexReverseGroupedSteps(
+          istore,
+          unboundedBound(),
+          (ekey) => Math.max(ekey.length - pkWidth, 0),
+          visit,
+        );
+      } else {
+        yield* istore.scanRangeSteps(unboundedBound(), visit);
+      }
     }
     const totalWork = meter.accrued - profileStart;
     const scanWork = totalWork - filterWork - outputWork;
@@ -33589,6 +33612,50 @@ export function keyBodyLen(slot: KeySlot, key: Uint8Array, body: number, m: numb
   return n;
 }
 
+// walkIndexReverseGroupedSteps walks the index entries within bound BACKWARD BY TIE GROUP, FORWARD
+// WITHIN EACH GROUP (indexes.md §11.1): a tie group is the run of entries whose key bytes before the
+// storage-key suffix are equal (groupLen(entry) is that prefix's length). The groups are visited from
+// the high end of the bound, and each group's entries in ascending storage-key order — so the rows
+// come out in the inverse of the index order with ties broken PK-ascending, exactly the eager stable
+// sort's order. Memory stays O(1): the reverse cursor finds a group's high entry and runs on to the
+// first entry of the next group, and a forward range scan [group prefix, high entry] (which holds
+// exactly the group) then emits it. Stops (without reading further) once visit returns false. The
+// index tree's pageRead is the caller's up-front block, so the second pass over a group's entries is
+// not metered (cost.md §3).
+export function* walkIndexReverseGroupedSteps(
+  istore: TableStore,
+  bound: KeyBound,
+  groupLen: (key: Uint8Array) => number,
+  visit: (key: Uint8Array, row: Row) => Steps<boolean>,
+): Steps<void> {
+  // Emit one group: the entries extending prefix up to and including high.
+  const emitGroup = function* (prefix: Uint8Array, high: Uint8Array): Steps<boolean> {
+    let more = true;
+    const group: KeyBound = { lo: prefix, loInc: true, hi: high, hiInc: true };
+    yield* istore.scanRangeSteps(group, function* (k: Uint8Array, r: Row): Steps<boolean> {
+      more = yield* visit(k, r);
+      return more;
+    });
+    return more;
+  };
+  // The group being collected: its key prefix and its highest entry key.
+  let prefix: Uint8Array | null = null;
+  let high: Uint8Array | null = null;
+  let stopped = false;
+  yield* istore.scanRangeRevSteps(bound, function* (k: Uint8Array): Steps<boolean> {
+    const p = k.subarray(0, Math.min(groupLen(k), k.length));
+    if (prefix !== null && bytesEq(prefix, p)) return true;
+    if (prefix !== null && !(yield* emitGroup(prefix, high!))) {
+      stopped = true;
+      return false;
+    }
+    prefix = p.slice();
+    high = k.slice();
+    return true;
+  });
+  if (!stopped && prefix !== null) yield* emitGroup(prefix, high!);
+}
+
 // indexEntryRowKey skips slots past prefixLen in an index entry key and returns the storage-key
 // suffix after them (indexes.md §3); null for a corrupt entry shorter than its components, which
 // names no row.
@@ -37570,18 +37637,31 @@ export function pkStorageWidth(table: Table): number | null {
 }
 
 // IndexOrder is the secondary-index-order plan: walk a B-tree index in key order to satisfy an ORDER
-// BY without a sort, point-looking-up each row by its primary key (cost.md §3).
-export type IndexOrder = { nameKey: string; pkWidth: number };
+// BY without a sort, point-looking-up each row by its primary key (cost.md §3). reverse is a
+// BACKWARD walk (indexes.md §11.1): the ORDER BY reverses every key element's declared order, so the
+// walk visits the index's tie groups (entries with equal key bytes) from the high end, each group in
+// ascending storage-key order — the eager stable sort's PK-ascending tie-break.
+export type IndexOrder = { nameKey: string; pkWidth: number; reverse: boolean };
 
-// orderSatisfiedByIndex reports whether a single base relation's ORDER BY is satisfied by walking one
-// of its B-tree SECONDARY indexes in key order (cost.md §3 "secondary-index order"), and which index.
-// The index store holds its entries in (indexed columns, storage key) order, so a forward walk
-// delivers rows in ORDER BY <indexed columns> ASC NULLS LAST order, ties broken by the PK — exactly
-// the eager stable sort's tie-break. Returns non-null iff the ORDER BY keys are EXACTLY a B-tree
-// index's columns (same count, same columns in key order), each with the direction and NULL
-// placement the index element declares (indexes.md §11, encoding.md §2.16) and sorting by the column's stored key collation (Skewed/unresolvable → refuse, §12), AND
-// the table's PK is fixed-width. The exact-match requirement is load-bearing: a strict prefix of a
-// multi-column index would tie-break by the remaining index columns, not the PK.
+// orderSatisfiedByIndexes reports whether a single base relation's ORDER BY is satisfied by walking
+// one of its B-tree SECONDARY indexes (cost.md §3 "secondary-index order"), and which index, in which
+// direction. The index store holds its entries in (indexed columns, storage key) order, so a forward
+// walk delivers rows in each key element's declared order, ties broken by the storage key (= the PK
+// columns ascending) — exactly the eager stable sort's tie-break.
+//
+// Returns every index whose key elements (column keys only) are the leading ORDER BY keys, in key
+// order, sorting by the column's stored key collation (Skewed/unresolvable → refuse, the §12
+// read-safety rule), when the table's PK is fixed-width, where:
+//   - forward: every element key matches the element's declared direction and effective NULL
+//     placement (indexes.md §11, encoding.md §2.16);
+//   - reverse (indexes.md §11.1): every element key is the element's order inverted (direction and
+//     NULL placement both flipped). The walk is backward over tie groups, forward within each, so
+//     ties still break PK-ascending.
+// Either direction admits trailing ORDER BY keys past the index elements only as a leading prefix of
+// the PK columns, each ASC, by the stored key collation: the walk breaks every index tie by the
+// storage key ascending, so those keys sort exactly as the walk already does. Any other trailing key,
+// or fewer keys than elements (a strict prefix of a multi-column index ties by the remaining
+// elements, not the PK), refuses.
 export function orderSatisfiedByIndexes(
   snap: Snapshot,
   table: Table,
@@ -37592,6 +37672,14 @@ export function orderSatisfiedByIndexes(
 ): IndexOrder[] {
   const pkWidth = pkStorageWidth(table);
   if (pkWidth === null) return [];
+  // Whether the ORDER BY key sorts by the stored key form of column ci (§12 read safety).
+  const collationMatches = (ci: number, coll: OrderSlot["collation"]): boolean => {
+    const ctx = keyCollationCtx(snap, table.columns[ci]!);
+    if (ctx === null) return false; // Skewed / unresolvable — never walked for order (§12)
+    if (ctx.coll === null) return coll === null;
+    return coll !== null && coll.name === ctx.coll.name;
+  };
+  const pk = pkIndices(table);
   const matchingIndexes: IndexOrder[] = [];
   for (const idx of table.indexes) {
     if (idx.kind !== "btree") continue; // only an ordered B-tree realizes the column order
@@ -37606,37 +37694,42 @@ export function orderSatisfiedByIndexes(
     // is a follow-on — indexes.md §5).
     const cols = indexColumnOrdinals(idx);
     if (cols === null) continue;
-    if (order.length !== cols.length) continue; // ORDER BY must be EXACTLY the index columns
+    // Every element, then at most the PK columns (see above — tie-break).
+    if (order.length < cols.length || order.length - cols.length > pk.length) continue;
+    // The direction comes from the first element: forward iff its key matches the declared order,
+    // reverse iff it matches the inverted order.
+    const first = indexKeyOrder(idx, 0);
+    const o0 = order[0]!;
+    let reverse: boolean;
+    if (o0.descending === first.desc && o0.nullsFirst === first.nullsFirst) reverse = false;
+    else if (o0.descending !== first.desc && o0.nullsFirst !== first.nullsFirst) reverse = true;
+    else continue;
     let matches = true;
-    for (let i = 0; i < order.length; i++) {
-      const o = order[i]!;
-      // A forward walk realizes each key element's declared order (indexes.md §11): the ORDER BY
-      // key's direction and effective NULL placement must both match.
-      const ko = indexKeyOrder(idx, i);
-      if (o.descending !== ko.desc || o.nullsFirst !== ko.nullsFirst) {
-        matches = false;
-        break;
-      }
-      if (o.idx !== offset + cols[i]!) {
-        matches = false;
-        break;
-      }
-      const ctx = keyCollationCtx(snap, table.columns[cols[i]!]!);
-      if (ctx === null) {
-        matches = false; // Skewed / unresolvable — never walked for order (§12)
-        break;
-      }
-      if (ctx.coll === null) {
-        if (o.collation !== null) {
-          matches = false;
-          break;
-        }
-      } else if (o.collation === null || o.collation.name !== ctx.coll.name) {
+    for (let i = 0; i < cols.length; i++) {
+      const key = order[i]!;
+      const ci = cols[i]!;
+      const declared = indexKeyOrder(idx, i);
+      // A forward walk realizes each element's declared order, a backward walk its inverse
+      // (indexes.md §11/§11.1): direction and effective NULL placement must both match.
+      if (
+        key.descending !== (declared.desc !== reverse) ||
+        key.nullsFirst !== (declared.nullsFirst !== reverse) ||
+        key.idx !== offset + ci ||
+        !collationMatches(ci, key.collation)
+      ) {
         matches = false;
         break;
       }
     }
-    if (matches) matchingIndexes.push({ nameKey: idx.name, pkWidth });
+    // Trailing keys: a leading PK prefix, ascending — the walk's tie-break (PK columns are NOT NULL,
+    // so the NULL placement is a no-op).
+    for (let j = 0; matches && cols.length + j < order.length; j++) {
+      const key = order[cols.length + j]!;
+      const pj = pk[j]!;
+      if (key.descending || key.idx !== offset + pj || !collationMatches(pj, key.collation))
+        matches = false;
+    }
+    if (matches) matchingIndexes.push({ nameKey: idx.name, pkWidth, reverse });
   }
   matchingIndexes.sort((a, b) => compareName({ name: a.nameKey }, { name: b.nameKey }));
   return matchingIndexes;
