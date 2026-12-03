@@ -298,7 +298,8 @@ func (w *depWalker) typeDependents(name string, dropping []string) []depEdge {
 				if !matview && ofType(c.Type, c.Domain) {
 					listed[ci] = true
 					out = append(out, depEdge{w.db.depColumnObject(&depColumnRef{
-						snap: snap, tableKey: t.Name, table: t, ci: ci, original: t, origOf: identityOrdinal}), via})
+						snap: snap, tableKey: t.Name, table: t, ci: ci, original: t, origOf: identityOrdinal,
+					}), via})
 				}
 			}
 			readsListed := func(e exprNode) bool {
@@ -313,7 +314,8 @@ func (w *depWalker) typeDependents(name string, dropping []string) []depEdge {
 				}
 				if de := c.Generated; de != nil && names(de.ExprText, &de.Expr, de.Unparsed) {
 					out = append(out, depEdge{w.db.depColumnObject(&depColumnRef{
-						snap: snap, tableKey: t.Name, table: t, ci: ci, original: t, origOf: identityOrdinal}), via})
+						snap: snap, tableKey: t.Name, table: t, ci: ci, original: t, origOf: identityOrdinal,
+					}), via})
 				}
 			}
 			for i := range t.Checks {

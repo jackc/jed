@@ -2634,8 +2634,10 @@ func (db *engine) executeAlterTable(at *alterTable) (outcome, error) {
 				depDetail := ""
 				if ci >= 0 && !a.DropColumn.Cascade {
 					sources := columnSources
-					depDetail = db.dropColumnDetail(&depColumnRef{snap: snap, tableKey: oldKey, table: &table, ci: ci,
-						original: original, origOf: func(j int) int { return sources[j].original }})
+					depDetail = db.dropColumnDetail(&depColumnRef{
+						snap: snap, tableKey: oldKey, table: &table, ci: ci,
+						original: original, origOf: func(j int) int { return sources[j].original },
+					})
 					if depDetail != "" && slices.Contains(table.PK, ci) {
 						return outcome{}, newError(DependentObjectsStillExist, fmt.Sprintf(
 							"cannot drop column %s of table %s because other objects depend on it", a.DropColumn.Name, table.Name)).
