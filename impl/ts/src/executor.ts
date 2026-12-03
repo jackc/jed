@@ -38201,9 +38201,9 @@ export function ginBoundOf(
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
 // (spec/design/gin.md §6): `col @> Q` / `Q <@ col` (contains), `col <@ Q` / `Q @> col` (contained
 // by), `col && Q` (overlaps), `c = ANY(col)` (membership), or `col = Q` (exact array equality) where
-// the query operand is a constant (references no column / outer / subquery). && and array = are
-// symmetric; = ANY requires the
-// column be ANY's array operand and c the scalar. Returns the strategy and the constant query
+// the query operand is a constant (references no column / subquery; an enclosing query's outer
+// column is admitted — fixed for one execution of a correlated subquery, query.gin_correlated).
+// && and array = are symmetric; = ANY requires the column be ANY's array operand and c the scalar. Returns the strategy and the constant query
 // operand (the scalar c for "member", the array Q otherwise). Used at plan time (strategy) and exec
 // time (recover the operand from plan.filter), so the two agree on the same conjunct by construction.
 //
@@ -38216,7 +38216,8 @@ export function ginMatch(
   colGlobal: number,
   opclass: GinOpclass,
 ): { strategy: GinStrategy; query: RExpr } | null {
-  return ginMatchOperand(filter, colGlobal, opclass, rexprIsConstant);
+  // A correlated subquery's outer columns are fixed for one execution (gin.md §6).
+  return ginMatchOperand(filter, colGlobal, opclass, rexprIsCorrelatedConstant);
 }
 
 export function ginSiblingMatch(
@@ -38225,11 +38226,10 @@ export function ginSiblingMatch(
   opclass: GinOpclass,
   siblingRange: ColumnRange,
 ): { strategy: GinStrategy; query: RExpr } | null {
-  return ginMatchOperand(
-    filter,
-    colGlobal,
-    opclass,
-    (q) => q.kind === "column" && columnRangeContains(siblingRange, q.index),
+  // An expression over earlier-sibling columns (and outer columns, params, literals) reading at
+  // least one sibling column (gin.md §6.1).
+  return ginMatchOperand(filter, colGlobal, opclass, (q) =>
+    rexprIsSiblingExpression(q, (i) => columnRangeContains(siblingRange, i)),
   );
 }
 
@@ -38560,9 +38560,39 @@ export function isColumnRef(e: RExpr, colGlobal: number): boolean {
 // subquery; true for literals, params, and pure operations over them. Used to admit a GIN query
 // operand Q (spec/design/gin.md §6: a constant query only this slice).
 export function rexprIsConstant(e: RExpr): boolean {
+  return rexprAvailable(e, () => false, false);
+}
+
+// rexprIsCorrelatedConstant reports whether e is a correlated constant — constant except for outer
+// columns of an enclosing query (spec/design/gin.md §6, query.gin_correlated). An outer column is
+// fixed for one execution of a correlated subquery, so a GIN bound evaluates such an operand once per
+// execution, at scan open.
+export function rexprIsCorrelatedConstant(e: RExpr): boolean {
+  return rexprAvailable(e, () => false, true);
+}
+
+// rexprIsSiblingExpression reports whether e is an earlier-sibling expression of an
+// index-nested-loop inner (gin.md §6.1, query.gin_sibling_expression): every column it reads is an
+// earlier sibling's (colOk), it may read outer columns, and it reads at least one sibling column
+// (else it is a constant operand).
+export function rexprIsSiblingExpression(e: RExpr, colOk: (index: number) => boolean): boolean {
+  return rexprAvailable(e, colOk, true) && !rexprIsCorrelatedConstant(e);
+}
+
+// rexprAvailable reports whether e is evaluable once before the scan — reading only the columns colOk
+// admits, outer columns when outer, literals, params, and pure (non-volatile, non-host) operations
+// over them.
+export function rexprAvailable(
+  e: RExpr,
+  colOk: (index: number) => boolean,
+  outer: boolean,
+): boolean {
+  const av = (x: RExpr): boolean => rexprAvailable(x, colOk, outer);
   switch (e.kind) {
     case "column":
+      return colOk(e.index);
     case "outerColumn":
+      return outer;
     case "subquery":
       return false;
     case "dateClock":
@@ -38571,19 +38601,18 @@ export function rexprIsConstant(e: RExpr): boolean {
       // live statement environment (date.md §6).
       return false;
     case "row":
-      return e.fields.every(rexprIsConstant);
+      return e.fields.every(av);
     case "array":
-      return e.elements.every(rexprIsConstant);
+      return e.elements.every(av);
     case "field":
-      return rexprIsConstant(e.base);
+      return av(e.base);
     case "subscript":
       return (
-        rexprIsConstant(e.base) &&
+        av(e.base) &&
         e.subscripts.every((s) =>
           s.isSlice
-            ? (s.lower === null || rexprIsConstant(s.lower)) &&
-              (s.upper === null || rexprIsConstant(s.upper))
-            : rexprIsConstant(s.index),
+            ? (s.lower === null || av(s.lower)) && (s.upper === null || av(s.upper))
+            : av(s.index),
         )
       );
     // A domain cast is never folded: its check runs where it is evaluated (domain.md §4).
@@ -38598,7 +38627,7 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "isNull":
     case "isJson":
     case "jsonCtor":
-      return rexprIsConstant(e.operand);
+      return av(e.operand);
     case "arith":
     case "compare":
     case "and":
@@ -38606,41 +38635,34 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "distinct":
     case "like":
     case "regex":
-      return rexprIsConstant(e.lhs) && rexprIsConstant(e.rhs);
+      return av(e.lhs) && av(e.rhs);
     case "inList":
-      return e.operands.every(rexprIsConstant);
+      return e.operands.every(av);
     case "jsonGet":
     case "jsonHasKey":
     case "jsonDelete":
-      return rexprIsConstant(e.base) && rexprIsConstant(e.arg);
+      return av(e.base) && av(e.arg);
     case "jsonContains":
     case "jsonConcat":
-      return rexprIsConstant(e.a) && rexprIsConstant(e.b);
+      return av(e.a) && av(e.b);
     case "casing":
-      return rexprIsConstant(e.arg);
+      return av(e.arg);
     case "atTimeZone":
-      return rexprIsConstant(e.zone) && rexprIsConstant(e.value);
+      return av(e.zone) && av(e.value);
     case "dateTrunc":
-      return (
-        rexprIsConstant(e.unit) &&
-        rexprIsConstant(e.value) &&
-        (e.zone === null || rexprIsConstant(e.zone))
-      );
+      return av(e.unit) && av(e.value) && (e.zone === null || av(e.zone));
     case "extract":
-      return rexprIsConstant(e.value);
+      return av(e.value);
     case "dateConvert":
-      return rexprIsConstant(e.inner);
+      return av(e.inner);
     case "case":
-      return (
-        e.arms.every((a) => rexprIsConstant(a.cond) && rexprIsConstant(a.result)) &&
-        rexprIsConstant(e.els)
-      );
+      return e.arms.every((a) => av(a.cond) && av(a.result)) && av(e.els);
     case "scalarFunc":
       // A volatile built-in (entropy, the per-call clock, the sequence functions) yields a new
       // value per evaluation, so it is never a one-time constant: an index operand built from it
       // would be evaluated once for the gather and again per row by the residual (gin.md §6).
       if (VOLATILE_SCALAR_FUNCS.has(e.func)) return false;
-      return e.args.every(rexprIsConstant);
+      return e.args.every(av);
     case "greatestLeast":
     case "nullIf":
     case "coalesce":
@@ -38658,17 +38680,17 @@ export function rexprIsConstant(e: RExpr): boolean {
     case "jsonImage":
     case "jsonPathFn":
     case "jsonSqlFn":
-      return e.args.every(rexprIsConstant);
+      return e.args.every(av);
     case "inValues":
-      return rexprIsConstant(e.lhs);
+      return av(e.lhs);
     // An uncorrelated subquery is one value per statement, as its folded constant was; an IN /
     // quantified one is constant when its left operand is.
     case "initPlan":
-      return e.lhs === null || rexprIsConstant(e.lhs);
+      return e.lhs === null || av(e.lhs);
     case "quantified":
-      return rexprIsConstant(e.lhs) && rexprIsConstant(e.array);
+      return av(e.lhs) && av(e.array);
     case "widthBucketArray":
-      return rexprIsConstant(e.operand) && rexprIsConstant(e.thresholds);
+      return av(e.operand) && av(e.thresholds);
     default:
       // Every leaf constant (constInt/constArray/param/…) is constant; any other node
       // is treated conservatively as non-constant (no GIN accel; the residual filter still applies).
