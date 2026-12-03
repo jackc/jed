@@ -451,6 +451,10 @@ type ginBoundPlan struct {
 	// single-column disjunction's arms all name this bound's index and column; a multi-arm bound's
 	// (query.gin_bitmap_or) use several, and nameKey is then their distinct names joined.
 	orArms []ginArm
+	// andCols is a combined multi-column bound (gin.md §4.4, query.gin_multi_column_and): every key
+	// column of the index, in key order, with an accelerable conjunct — two or more — each with its
+	// strategy. Empty otherwise; non-empty, strategy, colGlobal and tag are the first's.
+	andCols []ginArm
 	// tag/tagged is a multi-column GIN index's column tag for the bound's column (gin.md §4.4),
 	// prefixed to every query term; untagged for a single-column index.
 	tag    byte
@@ -1732,9 +1736,11 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 		return nil
 	}
 	cols := idx.columnOrdinals()
-	// A multi-column index serves a query on any of its columns (gin.md §4.4): the first key column,
-	// in key order, with a single accelerable conjunct is the bound; failing that, the first with a
-	// disjunctive one (§6.3).
+	// A multi-column index serves a query on any of its columns (gin.md §4.4): every key column, in
+	// key order, with a single accelerable conjunct — one is the ordinary bound, two or more one
+	// combined gather; failing that, the first with a disjunctive one (§6.3).
+	var first *ginBoundPlan
+	var matched []ginArm
 	for pos, ci := range cols {
 		at := columns[ci].Type
 		jsonb := at.IsJsonb()
@@ -1744,8 +1750,17 @@ func buildGinBoundForIndex(filter *rExpr, idx indexDef, columns []catColumn, off
 		if s, _, ok := ginMatch(filter, offset+ci, jsonb); ok {
 			gb := newGinBoundPlan(idx.Name, at, s, offset+ci)
 			gb.tag, gb.tagged = ginColumnTag(len(cols), pos)
-			return gb
+			if first == nil {
+				first = gb
+			}
+			matched = append(matched, gb.singleArm())
 		}
+	}
+	if first != nil {
+		if len(matched) > 1 {
+			first.andCols = matched
+		}
+		return first
 	}
 	// No single accelerable conjunct: an OR conjunct whose every arm is one (an IN list over the
 	// column) bounds the scan by the union of the arms' gathers (gin.md §6.3).
@@ -1810,6 +1825,15 @@ func ginOrArms(or *rExpr) []*rExpr {
 // execution: the single conjunct's query operand, or a disjunctive bound's OR node (gin.md §6.3).
 // Plan time and execution use the same matchers, so they agree on the conjunct by construction.
 func ginBoundQuery(filter *rExpr, gb *ginBoundPlan) *rExpr {
+	if len(gb.andCols) > 0 {
+		// A combined bound re-finds each column's conjunct in the whole filter (gin.md §4.4).
+		for _, col := range gb.andCols {
+			if _, _, ok := ginMatch(filter, col.colGlobal, col.opclass.jsonb); !ok {
+				return nil
+			}
+		}
+		return filter
+	}
 	if len(gb.orArms) == 0 {
 		if _, q, ok := ginMatch(filter, gb.colGlobal, gb.jsonb); ok {
 			return q
@@ -2902,6 +2926,51 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 	// combined left-hand row for an index-nested-loop sibling bound. A disjunctive bound's query is its
 	// OR node (gin.md §6.3): every arm's operand is extracted, in source order, before any posting
 	// list is read.
+	// A combined multi-column bound (gin.md §4.4): every column's tree, tagged, under one AND on the
+	// one index — ALL-mode terms of every column merge into one skip-scan.
+	if len(gb.andCols) > 0 {
+		trees := make([]*ginTree, 0, len(gb.andCols))
+		for _, col := range gb.andCols {
+			strategy, operand, _ := ginMatch(query, col.colGlobal, col.opclass.jsonb)
+			qv, err := operand.evalUnmetered(queryRow, env, meter)
+			if err != nil {
+				return nil, 0, 0, 0, err
+			}
+			if col.opclass.jsonb {
+				if qv, err = residentValue(qv); err != nil {
+					return nil, 0, 0, 0, err
+				}
+			}
+			q := ginQueryTerms(col.opclass, strategy, qv)
+			switch q.kind {
+			case ginQueryEmpty:
+				// One provably-empty column empties the whole conjunction.
+				return nil, 0, 0, 0, nil
+			case ginQueryFullScan:
+				// Rows the index cannot enumerate: this column bounds nothing (the residual filter
+				// applies it).
+				continue
+			case ginQueryWithEmpty:
+				prefixes := make([][]byte, 0, len(q.terms)+1)
+				for _, t := range q.terms {
+					prefixes = append(prefixes, ginPostingPrefix(col.tag, col.tagged, col.opclass, t))
+				}
+				prefixes = append(prefixes, ginEmptyItemPrefix(col.tag, col.tagged))
+				trees = append(trees, ginTreeFromTerms(true, prefixes))
+				continue
+			}
+			tree := q.tree
+			if tree == nil {
+				tree = ginTreeFromTerms(strategy.isAny(), q.terms)
+			}
+			trees = append(trees, tree.mapTerms(func(t []byte) []byte { return ginPostingPrefix(col.tag, col.tagged, col.opclass, t) }))
+		}
+		if len(trees) == 0 {
+			entries, p, sl, e := store.ScanWithUnits(mask)
+			return entries, p, sl, 0, e
+		}
+		return db.ginGather(store, []ginArmTree{{gb.nameKey, ginTreeNormalize(true, trees)}}, meter, mask, keysOnly)
+	}
 	// Each arm gathers through its own (index, column) — several for a multi-arm bound.
 	type armQuery struct {
 		arm     ginArm

@@ -1631,6 +1631,14 @@ func (db *engine) estimateScanCandidates(candidates []scanCandidate, rel scopeRe
 // strategy's access-method class, or for a disjunctive bound the OR fold of every arm's class in
 // source order.
 func (gb *ginBoundPlan) structuralSelectivity() selectivityExpr {
+	if len(gb.andCols) > 0 {
+		// A combined multi-column bound: the AND fold of its columns' classes in key order.
+		sel := gb.andCols[0].strategy.accessSelectivity()
+		for _, col := range gb.andCols[1:] {
+			sel = sel.And(col.strategy.accessSelectivity())
+		}
+		return sel
+	}
 	if len(gb.orArms) == 0 {
 		return gb.strategy.accessSelectivity()
 	}
@@ -1682,6 +1690,9 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 		return ginCandidateTermOverride{}, false
 	}
 	gb := bound.gin
+	if len(gb.andCols) > 0 {
+		return db.ginCombinedTermEstimate(gb, residual, rel)
+	}
 	type armOperand struct {
 		arm     ginArm
 		operand *rExpr
@@ -1794,6 +1805,55 @@ func (db *engine) ginCandidateTermEstimate(bound *scanBound, residual *rExpr, re
 		nodes, height := int64(index.NodeCount()), int64(index.Height())
 		pages = satEstimateAdd(pages, clampEstimatedPages(statisticsScale(nodes, ie.entries, max64(1, ie.total)), nodes, height))
 	}
+	return ginCandidateTermOverride{rows: rows, entries: entries, pages: pages}, true
+}
+
+// ginCombinedTermEstimate is a combined multi-column bound's term estimate (gin.md §4.4,
+// statistics.md §6.1): its key columns' estimates folded in key order like a term tree's AND node —
+// the first column's rows and entries, then each later column adds its entries and scales the rows by
+// its rows / N — or ok=false when any column has no term estimate. Pages scale the summed entries
+// over the index's total occurrences.
+func (db *engine) ginCombinedTermEstimate(gb *ginBoundPlan, filter *rExpr, rel scopeRel) (ginCandidateTermOverride, bool) {
+	var rows, entries int64
+	for i, col := range gb.andCols {
+		strategy, operand, ok := ginMatch(filter, col.colGlobal, col.opclass.jsonb)
+		if !ok || strategy != col.strategy || col.colGlobal < rel.offset {
+			return ginCandidateTermOverride{}, false
+		}
+		column := col.colGlobal - rel.offset
+		e := db.statisticsGinEstimate(rel, column, col.opclass, strategy, operand)
+		if e == nil {
+			return ginCandidateTermOverride{}, false
+		}
+		current := db.currentColumnStatistics(rel, column)
+		if current == nil {
+			return ginCandidateTermOverride{}, false
+		}
+		if i == 0 {
+			rows, entries = e.rows, e.entries
+		} else {
+			rows = statisticsScale(rows, e.rows, current.rows)
+			entries = satEstimateAdd(entries, e.entries)
+		}
+	}
+	var total int64
+	for _, idx := range rel.table.Indexes {
+		if idx.Name != gb.nameKey {
+			continue
+		}
+		for _, c := range idx.columnOrdinals() {
+			if t, ok := db.statisticsGinTotalEntries(rel, c); ok {
+				total = satEstimateAdd(total, t)
+			}
+		}
+		break
+	}
+	index := db.lkpIndexStoreScoped(rel.db, gb.nameKey)
+	if index == nil {
+		return ginCandidateTermOverride{}, false
+	}
+	nodes, height := int64(index.NodeCount()), int64(index.Height())
+	pages := clampEstimatedPages(statisticsScale(nodes, entries, max64(1, total)), nodes, height)
 	return ginCandidateTermOverride{rows: rows, entries: entries, pages: pages}, true
 }
 
