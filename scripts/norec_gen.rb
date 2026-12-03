@@ -230,6 +230,9 @@
 #   gin_multi_and — conjuncts on two or three key columns of one multi-column GIN index are one
 #              combined gather (gin.md §4.4); the same conjunction over COALESCE-wrapped columns full
 #              scans. Both must return the by-construction rows.
+#   gin_correlated — a correlated subquery's GIN conjunct over an outer column, and a join inner's
+#              over an earlier-sibling expression, gather through the index (gin.md §6/§6.1); the
+#              COALESCE-wrapped spellings full scan. Both must return the by-construction rows.
 #   gin_float — GIN over f64[]/f32[] (gin.md §3/§6): `k = ANY(col)` / `col @> Q` / `col = Q`, incl.
 #              the cross-width `f64 = ANY(f32[])` / `f32 = ANY(f64[])` memberships, gather through the
 #              canonicalizing float key (-0 = +0, NaN = NaN); the equivalent `NOT (k <> ALL(col))` /
@@ -614,6 +617,13 @@ GIN_MULTI_AND_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index ddl.gin_mu
                        dml.insert dml.insert_multi_row query.select query.order_by
                        query.logical_connectives types.i32 types.array func.array_containment
                        func.array_quantified].freeze
+GIN_CORRELATED_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
+                        query.gin_contained query.gin_index_nested_loop query.gin_correlated
+                        query.gin_sibling_expression query.index_nested_loop query.join_inner
+                        query.qualified_column query.table_alias query.subquery_scalar
+                        query.subquery_correlated query.aggregates dml.insert dml.insert_multi_row
+                        query.select query.order_by types.i32 types.array func.array
+                        func.array_containment func.array_quantified expr.arithmetic].freeze
 GIN_FLOAT_REQ = %w[ddl.create_table ddl.primary_key ddl.gin_index query.gin_scan query.gin_any_eq
                    query.gin_array_eq query.gin_float_elements dml.insert dml.insert_multi_row
                    query.select query.order_by query.logical_connectives types.i32 types.f64
@@ -4306,6 +4316,66 @@ def gen_gin_multi_and(seed)
   out.join("\n") + "\n"
 end
 
+# --- scenario: GIN correlated and sibling-expression operands (bound vs wrapped) -----------------
+# A correlated subquery's GIN conjunct over an outer column gathers through the index once per
+# execution (spec/design/gin.md §6, query.gin_correlated), and a join inner's GIN conjunct over an
+# expression of earlier-sibling columns is an index-nested-loop bound (§6.1,
+# query.gin_sibling_expression). The SEMANTICALLY IDENTICAL spellings over `COALESCE(tags, tags)`
+# match no GIN strategy and full scan. Outer values include NULL, `{}`, and NULL elements, so every
+# per-execution provably-empty and fallback path runs. Expected rows are known by construction.
+def gen_gin_correlated(seed)
+  rng = Random.new(seed)
+  arr = lambda do
+    case rng.rand(8)
+    when 0 then nil
+    when 1 then []
+    when 2 then [rng.rand(0..5), nil]
+    else Array.new(rng.rand(1..3)) { rng.rand(0..5) }
+    end
+  end
+  outer = (1..8).map { |id| [id, arr.call, rng.rand(6).zero? ? nil : rng.rand(0..6)] }
+  docs = (1..30).to_a.sample(20, random: rng).sort.map { |id| [id, arr.call] }
+  lit = ->(t) { t.nil? ? "NULL" : "'{#{t.map { |e| e.nil? ? 'NULL' : e }.join(',')}}'" }
+  contains = ->(t, q) { !t.nil? && !q.nil? && q.all? { |e| !e.nil? && t.include?(e) } }
+  overlaps = ->(t, q) { !t.nil? && !q.nil? && q.any? { |e| !e.nil? && t.include?(e) } }
+  contained = ->(t, q) { !t.nil? && !q.nil? && t.all? { |e| !e.nil? && q.include?(e) } }
+
+  out = header(seed, GIN_CORRELATED_REQ, "GIN correlated and sibling-expression operands (bound vs wrapped)")
+  stmt(out, "CREATE TABLE o (id i32 PRIMARY KEY, q i32[], k i32)")
+  stmt(out, "CREATE TABLE d (id i32 PRIMARY KEY, tags i32[])")
+  stmt(out, "CREATE INDEX d_tags_gin ON d USING gin (tags)")
+  stmt(out, "INSERT INTO o VALUES #{outer.map { |id, q, k| "(#{id}, #{lit.call(q)}, #{k.nil? ? 'NULL' : k})" }.join(', ')}")
+  stmt(out, "INSERT INTO d VALUES #{docs.map { |id, t| "(#{id}, #{lit.call(t)})" }.join(', ')}")
+
+  w = "COALESCE(d.tags, d.tags)"
+  [["d.tags @> o.q", "#{w} @> o.q", contains],
+   ["d.tags && o.q", "#{w} && o.q", overlaps],
+   ["d.tags <@ o.q", "#{w} <@ o.q", contained]].each do |bound, wrapped, pr|
+    exp = outer.flat_map { |id, q, _| [id.to_s, docs.count { |_, t| pr.call(t, q) }.to_s] }
+    out << "# correlated: #{bound} — gathered once per execution"
+    q(out, "II", "SELECT o.id, (SELECT count(*) FROM d WHERE #{bound}) FROM o ORDER BY o.id", exp)
+    out << "# full scan (wrapped) — MUST match"
+    q(out, "II", "SELECT o.id, (SELECT count(*) FROM d WHERE #{wrapped}) FROM o ORDER BY o.id", exp)
+  end
+  exp = outer.flat_map { |id, _, k| [id.to_s, docs.count { |_, t| !k.nil? && !t.nil? && t.include?(k) }.to_s] }
+  out << "# correlated: o.k = ANY(d.tags)"
+  q(out, "II", "SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(d.tags)) FROM o ORDER BY o.id", exp)
+  q(out, "II", "SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(#{w})) FROM o ORDER BY o.id", exp)
+
+  pairs = ->(pr) { outer.flat_map { |oid, q, k| docs.select { |_, t| pr.call(t, q, k) }.map { |did, _| [oid.to_s, did.to_s] } }.flatten }
+  [["d.tags @> ARRAY[o.k]", "#{w} @> ARRAY[o.k]", ->(t, _q, k) { contains.call(t, [k]) }],
+   ["d.tags && (o.q || ARRAY[o.k])", "#{w} && (o.q || ARRAY[o.k])",
+    ->(t, q, k) { overlaps.call(t, (q.nil? ? [] : q) + [k]) }],
+   ["o.k + 1 = ANY(d.tags)", "o.k + 1 = ANY(#{w})", ->(t, _q, k) { !k.nil? && !t.nil? && t.include?(k + 1) }]].each do |bound, wrapped, pr|
+    exp = pairs.call(pr)
+    out << "# sibling expression: #{bound} — an index-nested-loop GIN bound"
+    q(out, "II", "SELECT o.id, d.id FROM o JOIN d ON #{bound} ORDER BY o.id, d.id", exp)
+    out << "# nested loop over a full scan (wrapped) — MUST match"
+    q(out, "II", "SELECT o.id, d.id FROM o JOIN d ON #{wrapped} ORDER BY o.id, d.id", exp)
+  end
+  out.join("\n") + "\n"
+end
+
 # --- scenario: GIN over float element arrays (bounded vs full-scan spellings) --------------------
 # A GIN term over `f64[]`/`f32[]` is the canonicalizing `float-order-preserving` key (encoding.md
 # §2.8), so `-0`/`+0` share a term and every NaN is one term — term equality must be exactly SQL
@@ -6558,6 +6628,7 @@ SCENARIOS = {
   "gin_contained" => method(:gen_gin_contained),
   "gin_bitmap_or" => method(:gen_gin_bitmap_or),
   "gin_multi_and" => method(:gen_gin_multi_and),
+  "gin_correlated" => method(:gen_gin_correlated),
   "gin_or" => method(:gen_gin_or),
   "gin_multi" => method(:gen_gin_multi),
   "gin_float" => method(:gen_gin_float),

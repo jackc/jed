@@ -741,7 +741,9 @@ the PK bound and the ordered-index equality bound). For a base relation of a **`
 or `DELETE`** scan whose WHERE has a conjunct `col @> Q` (contains), `col <@ Q` (contained by),
 `col && Q` (overlaps), `c = ANY(col)` (membership), or `col = Q` (exact array equality) where `col` is
 GIN-indexed and the
-query operand is a **constant** (or, for the join-INL form below, a bare earlier-sibling column), the
+query operand is a **constant** — which may read an enclosing query's outer columns, evaluated once per
+execution of a correlated subquery (`query.gin_correlated`) — (or, for the join-INL form below, an
+earlier-sibling column or expression), the
 scan gathers candidates from the index instead of full-scanning. Gated by the `query.gin_scan`
 capability (with `query.gin_any_eq` for `= ANY`,
 `query.gin_array_eq` for array `=`, `query.gin_contained` for `<@`, and `query.gin_mutation` for the
@@ -784,8 +786,8 @@ byte-identical across cores: the term extraction, the term encoding, the entry-t
 overlap rule are all §8 contracts (gin.md §8). With a non-blocking `LIMIT`, term scans and posting
 combine remain complete and charge every `page_read`/`gin_entry`; only candidate table point-lookups,
 `storage_row_read`, residual evaluation, and output after the window disappear. **Narrowings this
-slice** (gin.md §6): ordinary bounds require a constant query operand; join INL additionally admits
-a bare earlier-sibling operand; the array operators are `@>`/`<@`/`&&`/`= ANY`/`=`. A **GIN-bounded
+slice** (gin.md §6): ordinary bounds require a constant (possibly correlated) query operand; join INL
+additionally admits an earlier-sibling column or expression; the array operators are `@>`/`<@`/`&&`/`= ANY`/`=`. A **GIN-bounded
 `UPDATE`/`DELETE`** accrues this same scan block in place of its full-scan block when the costed
 mutation selector ([estimator.md §9.3](estimator.md)) chooses it; so a
 `DELETE … WHERE col @> Q` costs the matching `SELECT`'s scan minus the `row_produced` a bare mutation
@@ -1132,8 +1134,9 @@ charged as the same sum of bounded scans; EXPLAIN shows `Index-nested-loop PK in
 
 The same rule admits **opclass sibling bounds** after the cheaper PK and ordered-B-tree checks:
 
-- GIN `@>` / `<@` / `&&` / array `=` and scalar `= ANY(array)` evaluate a bare earlier-sibling query
-  operand once per outer row, then charge the ordinary posting-list `page_read` + `gin_entry` gather
+- GIN `@>` / `<@` / `&&` / array `=` and scalar `= ANY(array)` (and the `jsonb_ops` shapes) evaluate
+  an earlier-sibling query operand — the bare column or, with `query.gin_sibling_expression`, an
+  expression over earlier-sibling columns (gin.md §6.1) — once per outer row, unmetered, then charge the ordinary posting-list `page_read` + `gin_entry` gather
   and candidate point-lookups for that value.
 - single-column GiST range `&&` / `@>` and fixed-width scalar `=` form one query per outer row, then
   charge the ordinary visited-node `page_read` + `gist_descent` + candidate point-lookups. A
@@ -1144,8 +1147,8 @@ empty value reads nothing, while GIN no-term and GiST empty-containment fallback
 once for the current outer row. Candidate rows stay in storage-key order and the complete ON/WHERE is
 residual-rechecked; therefore lossy candidates, misses, and LEFT NULL extension are results-identical
 to nested loop. An unsupported runtime value yields the specified empty/fallback behavior, never an
-unsound prune. The operand must be the bare earlier column — the inner's own column and a later
-sibling are rejected. A usable sibling bound takes precedence over the relation's once-materialized
+unsound prune. A GiST operand must be the bare earlier column; a GIN operand may be an expression
+over earlier siblings. The inner's own column and a later sibling are rejected. A usable sibling bound takes precedence over the relation's once-materialized
 constant bound; within INL the fixed order is PK → ordered B-tree → GiST → GIN → PK interval set →
 index interval set. Gated by
 `query.gin_index_nested_loop` / `query.gist_index_nested_loop`, with cross-core costs pinned in the

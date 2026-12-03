@@ -606,9 +606,15 @@ column (§2.1, §2.2) — and **the
 query operand is a constant** — the plan bounds the scan through the GIN index. A constant is
 built from literals and `$N` parameters by operators, casts, constructors, subscripts and built-in
 function calls (`Q` an array literal, `ARRAY['a', $1]`, `ARRAY[abs(-1)]`, `(ARRAY[1, 2])[1:1]`, or a
-literal/`$N`-param `jsonb`; `c`/`k` a scalar or key; `K` a `text[]`). It contains no column, outer
-column, subquery, statement-clock read, host function ([extensibility.md](extensibility.md) §4.2),
-or call to a built-in the catalog marks `volatile` (`nextval`, `uuidv4`, `clock_timestamp`, …).
+literal/`$N`-param `jsonb`; `c`/`k` a scalar or key; `K` a `text[]`). It contains no column of the
+query's own relations, subquery, statement-clock read, host function
+([extensibility.md](extensibility.md) §4.2), or call to a built-in the catalog marks `volatile`
+(`nextval`, `uuidv4`, `clock_timestamp`, …). It **may** read **outer columns** of an enclosing query
+(capability `query.gin_correlated`): inside a correlated subquery an outer column is fixed for one
+execution, so the operand is evaluated once each time the subquery's scan opens — PostgreSQL's
+parameterized Bitmap Index Scan in a SubPlan (`… WHERE d.tags @> o.q`, `… WHERE o.k = ANY(d.tags)`,
+`… WHERE d.tags && ARRAY[o.k, 1]`). An operand reading an outer column estimates as an unknown value
+(the structural `matching` default, like an unbound parameter).
 **Decision.** A volatile call is excluded because the bound evaluates its operand once while the
 residual filter evaluates it per row: the two would disagree, and the result and the sequence or
 entropy draws would depend on whether an index exists. With a volatile operand the predicate is a
@@ -790,8 +796,13 @@ provably-empty/full-scan-fallback paths above **per outer row**. A fallback scan
 outer row; it never turns an unsupported runtime value into an unsound prune. An empty/miss candidate
 set on a LEFT join produces the normal NULL extension.
 
-Detection reads ON before WHERE and requires the query node itself to be that bare earlier column.
-An inner array column and a later sibling are unavailable and remain full-scan shapes. PK and ordered
+Detection reads ON before WHERE. The query operand is the bare earlier column or, with capability
+`query.gin_sibling_expression`, any **expression** over earlier-sibling columns — reading at least one
+of them, and otherwise only outer columns, literals, `$N` parameters and pure operations, under the
+§6 constant rules (`d.tags @> ARRAY[p.k]`, `d.tags && p.q || p.r`, `p.k + 1 = ANY(d.tags)`,
+`d.doc ? p.key`). It is evaluated once per outer row, before the inner's posting reads, unmetered like
+a constant operand's extraction. An expression reading the inner relation's own column, a later
+sibling, or a subquery remains a full-scan shape. PK and ordered
 B-tree INL have precedence; then GiST precedes GIN, matching SELECT bound precedence. A usable GIN
 sibling bound overrides an ordinary once-materialized constant bound because it must be rebuilt for
 each outer row. Capability `query.gin_index_nested_loop` and
@@ -1011,9 +1022,10 @@ vertical slice with a NoREC obligation ([conformance.md §8](conformance.md)):
   multi-column index, and an `OR` across its columns, have landed (§4.4, §6.3); a combined bound does
   not also take a second conjunct on the same column, and the sibling index-nested-loop bound uses one
   column.
-- General correlated / expression / same-or-later-relation query operands.
-  (Bare earlier-sibling operands, GIN and ordered-index bounds for `UPDATE`/`DELETE` scans, and
-  bounded LIMIT streaming have landed — §6/§6.1 and
+- Same-relation and later-sibling query operands (a per-row operand no gather can serve), and a
+  correlated operand feeding a sibling index-nested-loop's statistics (it keeps the structural
+  default). (Correlated outer-column operands, earlier-sibling expressions, GIN and ordered-index
+  bounds for `UPDATE`/`DELETE` scans, and bounded LIMIT streaming have landed — §6/§6.1 and
   [indexes.md §5.1](indexes.md).)
 - **Posting runs** have landed (§4.5). Runs are never merged after deletes, and a posting list
   stays inside the one entry tree (no separate posting tree, PostgreSQL's layout for a very long list).

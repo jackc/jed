@@ -1,0 +1,153 @@
+# Correlated GIN query operands — inside a correlated subquery a GIN query operand may read the
+# enclosing query's outer columns: fixed for one execution, the operand is evaluated once each time
+# the subquery's scan opens and gathers like a constant (spec/design/gin.md §6; PostgreSQL's
+# parameterized Bitmap Index Scan in a SubPlan). Each execution takes the provably-empty and
+# full-scan-fallback paths for its own value, and the WHERE stays the residual, so the rows are the
+# full scan's — the oracle agrees.
+#
+# The `# cost:` assertions pin the per-execution gathers (page_read + gin_entry, one point lookup with
+# its index_fetch per candidate, the residual operator_eval per candidate). Costs are cross-core
+# identical (CLAUDE.md §8); query/gin_correlated_explain.test pins the plans.
+# Format: ../../../design/conformance.md.
+# requires: query.constant_folding, ddl.create_table, ddl.primary_key, ddl.gin_index, query.gin_scan, query.gin_any_eq, query.gin_array_eq, query.gin_contained, query.gin_jsonb_ops, query.gin_correlated, query.subquery_scalar, query.subquery_correlated, query.subquery_exists, query.aggregates, query.logical_connectives, dml.insert, dml.insert_multi_row, dml.update, query.select, query.order_by, types.i32, types.text, types.array, types.jsonb, func.array_containment, func.array_quantified, func.jsonb_contains, resource.cost_metering
+
+statement ok
+CREATE TABLE o (id i32 PRIMARY KEY, q i32[], k i32, key text)
+
+statement ok
+CREATE TABLE d (id i32 PRIMARY KEY, tags i32[], doc jsonb)
+
+statement ok
+CREATE INDEX d_tags_gin ON d USING gin (tags)
+
+statement ok
+CREATE INDEX d_doc_gin ON d USING gin (doc)
+
+statement ok
+INSERT INTO o VALUES
+  (1, '{1,2}', 1, 'a'),
+  (2, '{3}', 3, 'b'),
+  (3, '{}', NULL, NULL),
+  (4, NULL, 9, 'z'),
+  (5, '{1,NULL}', 2, 'a')
+
+statement ok
+INSERT INTO d VALUES
+  (10, '{1,2,3}', '{"a": 1}'),
+  (11, '{1}', '{"b": 2}'),
+  (12, '{2,3}', '{"a": 3, "b": 4}'),
+  (13, '{}', '{}'),
+  (14, NULL, NULL),
+  (15, '{3,NULL}', '{"c": 5}')
+
+# Filler rows no predicate below admits: they make the table large enough that the index bound's
+# point fetches beat a full scan (cost.md §3 "index_fetch").
+statement ok
+INSERT INTO d SELECT g, NULL, NULL FROM generate_series(1001, 1060) g
+
+# a correlated `@>`: an empty Q falls back to the full scan, a NULL Q or a NULL element reads nothing
+# cost: 314
+query II nosort
+SELECT o.id, (SELECT count(*) FROM d WHERE d.tags @> o.q) FROM o ORDER BY o.id
+----
+1
+1
+2
+3
+3
+5
+4
+0
+5
+0
+
+# a correlated `= ANY` membership
+# cost: 295
+query II nosort
+SELECT o.id, (SELECT count(*) FROM d WHERE o.k = ANY(d.tags)) FROM o ORDER BY o.id
+----
+1
+2
+2
+3
+3
+0
+4
+0
+5
+2
+
+# an expression over the outer column
+# cost: 856
+query II nosort
+SELECT o.id, (SELECT count(*) FROM d WHERE d.tags && ARRAY[o.k, 99]) FROM o ORDER BY o.id
+----
+1
+2
+2
+3
+3
+0
+4
+0
+5
+2
+
+# `<@`, with its empty item
+# cost: 468
+query II nosort
+SELECT o.id, (SELECT count(*) FROM d WHERE d.tags <@ o.q) FROM o ORDER BY o.id
+----
+1
+2
+2
+1
+3
+1
+4
+0
+5
+2
+
+# a jsonb key existence against an outer key
+# cost: 247
+query II nosort
+SELECT o.id, (SELECT count(*) FROM d WHERE d.doc ? o.key) FROM o ORDER BY o.id
+----
+1
+2
+2
+2
+3
+0
+4
+0
+5
+2
+
+# EXISTS, with a residual conjunct
+# cost: 382
+query I nosort
+SELECT o.id FROM o WHERE EXISTS (SELECT 1 FROM d WHERE d.tags @> o.q AND d.id > 10) ORDER BY o.id
+----
+2
+3
+
+# an UPDATE's correlated subquery
+# cost: 317
+statement ok
+UPDATE o SET k = (SELECT count(*) FROM d WHERE d.tags && o.q)
+
+query II nosort
+SELECT id, k FROM o ORDER BY id
+----
+1
+3
+2
+3
+3
+0
+4
+0
+5
+2
