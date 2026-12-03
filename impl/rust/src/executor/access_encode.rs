@@ -4115,23 +4115,33 @@ pub(crate) struct IndexOrder {
     /// The fixed byte width of the PK suffix to peel off the END of each index entry key
     /// ([`pk_storage_width`]) — the row's storage key, fed to the table point lookup.
     pub(crate) pk_width: usize,
+    /// A **backward** walk (indexes.md §11.1): the `ORDER BY` reverses every key element's declared
+    /// order, so the walk visits the index's tie groups (entries with equal key bytes) from the high
+    /// end, each group in ascending storage-key order — the eager stable sort's PK-ascending
+    /// tie-break.
+    pub(crate) reverse: bool,
 }
 
 /// Reports whether a single base relation's `ORDER BY` is satisfied by walking one of its **B-tree
-/// secondary indexes** in key order (cost.md §3 "secondary-index order"), and which index. The index
-/// store holds its entries in `(indexed columns, storage key)` order, so a forward walk delivers rows
-/// in `ORDER BY <indexed columns> ASC NULLS LAST` order, ties broken by the PK — exactly the eager
-/// stable sort's tie-break.
+/// secondary indexes** (cost.md §3 "secondary-index order"), and which index, in which direction.
+/// The index store holds its entries in `(indexed columns, storage key)` order, so a forward walk
+/// delivers rows in each key element's declared order, ties broken by the storage key (= the PK
+/// columns ascending) — exactly the eager stable sort's tie-break.
 ///
-/// Returns `Some` iff the `ORDER BY` keys are **exactly** a B-tree index's columns (same count, same
-/// columns in key order), each with the index element's declared direction and NULL placement
-/// (indexes.md §11 — a forward walk realizes exactly the declared order) and
-/// sorting by the column's stored key collation (`Skewed`/unresolvable → refuse, the §12 read-safety
-/// rule), **and** the table's PK is fixed-width ([`pk_storage_width`]). The exact-match requirement is
-/// load-bearing: a strict prefix of a *multi*-column index would tie-break by the remaining index
-/// columns rather than the PK, diverging from the eager sort (the same tie-break trap the
-/// composite-PK reverse case carries). A backward walk (an ASC index for a DESC order) is a
-/// follow-on: it would reverse the storage-key tie-break.
+/// Returns every index whose key elements (column keys only) are the leading `ORDER BY` keys, in key
+/// order, sorting by the column's stored key collation (`Skewed`/unresolvable → refuse, the §12
+/// read-safety rule), when the table's PK is fixed-width ([`pk_storage_width`]), where:
+/// - **forward**: every element key matches the element's declared direction and effective NULL
+///   placement (indexes.md §11);
+/// - **reverse** (indexes.md §11.1): every element key is the element's order inverted (direction
+///   and NULL placement both flipped). The walk is backward over tie groups, forward within each, so
+///   ties still break PK-ascending.
+///
+/// Either direction admits trailing `ORDER BY` keys past the index elements only as a leading prefix
+/// of the PK columns, each `ASC`, by the stored key collation: the walk breaks every index tie by
+/// the storage key ascending, so those keys sort exactly as the walk already does. Any other trailing
+/// key, or fewer keys than elements (a strict prefix of a multi-column index ties by the remaining
+/// elements, not the PK), refuses.
 pub(crate) fn order_satisfied_by_indexes(
     table: &Table,
     offset: usize,
@@ -4142,6 +4152,17 @@ pub(crate) fn order_satisfied_by_indexes(
     let Some(pk_width) = pk_storage_width(table) else {
         return Vec::new();
     };
+    // Whether the ORDER BY key sorts by the stored key form of column `ci` (§12 read safety).
+    let collation_matches =
+        |ci: usize, coll: &Option<std::sync::Arc<Collation>>| match key_collation_ctx(
+            catalog,
+            &table.columns[ci],
+        ) {
+            None => false, // Skewed / unresolvable — never walked for order (§12)
+            Some(None) => coll.is_none(),
+            Some(Some(c)) => matches!(coll, Some(c2) if c2.name == c.name),
+        };
+    let pk = table.pk_indices();
     let mut matching_indexes = Vec::new();
     for idx in &table.indexes {
         if idx.kind != IndexKind::Btree {
@@ -4162,39 +4183,41 @@ pub(crate) fn order_satisfied_by_indexes(
         let Some(cols) = idx.column_ordinals() else {
             continue;
         };
-        if order.len() != cols.len() {
-            continue; // the ORDER BY must be EXACTLY the index columns (see the doc — tie-break)
+        if order.len() < cols.len() || order.len() - cols.len() > pk.len() {
+            continue; // every element, then at most the PK columns (see the doc — tie-break)
         }
-        let matches_order = order.iter().enumerate().all(
-            |(
-                i,
-                SortKey {
-                    col: slot,
-                    descending,
-                    nulls_first,
-                    collation: coll,
-                },
-            )| {
-                // A forward walk realizes each key element's declared order (indexes.md §11):
-                // the ORDER BY key's direction and effective NULL placement must both match.
-                let order = idx.key_order(i);
-                if *descending != order.desc || *nulls_first != order.nulls_first {
-                    return false;
-                }
-                if *slot != offset + cols[i] {
-                    return false; // the i-th index column, in key order
-                }
-                match key_collation_ctx(catalog, &table.columns[cols[i]]) {
-                    None => false, // Skewed / unresolvable — never walked for order (§12)
-                    Some(None) => coll.is_none(),
-                    Some(Some(c)) => matches!(coll, Some(c2) if c2.name == c.name),
-                }
-            },
-        );
-        if matches_order {
+        // The direction comes from the first element: forward iff its key matches the declared
+        // order, reverse iff it matches the inverted order.
+        let first = idx.key_order(0);
+        let reverse = if order[0].descending == first.desc
+            && order[0].nulls_first == first.nulls_first
+        {
+            false
+        } else if order[0].descending != first.desc && order[0].nulls_first != first.nulls_first {
+            true
+        } else {
+            continue;
+        };
+        let elements_match = cols.iter().enumerate().all(|(i, &ci)| {
+            let key = &order[i];
+            let declared = idx.key_order(i);
+            // A forward walk realizes each element's declared order, a backward walk its inverse
+            // (indexes.md §11/§11.1): direction and effective NULL placement must both match.
+            key.descending == (declared.desc != reverse)
+                && key.nulls_first == (declared.nulls_first != reverse)
+                && key.col == offset + ci
+                && collation_matches(ci, &key.collation)
+        });
+        // Trailing keys: a leading PK prefix, ascending — the walk's tie-break (PK columns are NOT
+        // NULL, so the NULL placement is a no-op).
+        let tail_matches = order[cols.len()..].iter().enumerate().all(|(j, key)| {
+            !key.descending && key.col == offset + pk[j] && collation_matches(pk[j], &key.collation)
+        });
+        if elements_match && tail_matches {
             matching_indexes.push(IndexOrder {
                 name_key: idx.name.to_string(),
                 pk_width,
+                reverse,
             });
         }
     }

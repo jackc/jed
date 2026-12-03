@@ -879,6 +879,9 @@ impl Engine {
                 }
             } else if let Some(io) = &sp.phys.index_order {
                 order_note = format!("index order: {}", io.name_key);
+                if io.reverse {
+                    order_note.push_str(" (reverse)");
+                }
             } else if sp.phys.join_pk_ordered {
                 order_note = "join pk ordered".to_string();
             } else {

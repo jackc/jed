@@ -246,6 +246,8 @@ impl Engine {
             self.session.env.functions(),
         );
 
+        // A backward secondary-index walk (indexes.md §11.1) over a compatible index bound.
+        let reverse_index = plan.phys.index_order.as_ref().is_some_and(|io| io.reverse);
         match &plan.phys.rel_bounds[0] {
             None => {
                 scan_stream_table_interval(
@@ -361,13 +363,30 @@ impl Engine {
                                 None,
                             )
                         };
-                        istore.scan_range(&bound, &mut visit)?;
+                        if reverse_index {
+                            let suffix = &ib.suffix;
+                            walk_index_reverse_grouped(
+                                istore,
+                                &bound,
+                                &|k: &[u8]| {
+                                    k.len() - index_entry_row_key(k, prefix_len, suffix).len()
+                                },
+                                &mut visit,
+                            )?;
+                        } else {
+                            istore.scan_range(&bound, &mut visit)?;
+                        }
                     }
                 }
             }
             Some(ScanBound::IndexSet(ks)) => {
                 if can_pull {
-                    for probe in ks.probes(params, env.outer, &[]) {
+                    let mut probes = ks.probes(params, env.outer, &[]);
+                    // A backward walk takes the probes (emitted in physical byte order) high to low.
+                    if reverse_index {
+                        probes.reverse();
+                    }
+                    for probe in probes {
                         let (physical, prefix_len, suffix) =
                             (probe.bound, probe.prefix_len, probe.suffix);
                         let istore = self.index_store(&ks.name_key);
@@ -401,7 +420,19 @@ impl Engine {
                             )?;
                             Ok(more)
                         };
-                        istore.scan_range(&physical, &mut visit)?;
+                        if reverse_index {
+                            let suffix = &suffix;
+                            walk_index_reverse_grouped(
+                                istore,
+                                &physical,
+                                &|k: &[u8]| {
+                                    k.len() - index_entry_row_key(k, prefix_len, suffix).len()
+                                },
+                                &mut visit,
+                            )?;
+                        } else {
+                            istore.scan_range(&physical, &mut visit)?;
+                        }
                         if !more {
                             break;
                         }
@@ -1416,7 +1447,17 @@ impl Engine {
                 })
             };
             // An index store has no payload columns, so its rows carry nothing to mask — whole-row scan.
-            istore.scan_range(&KeyBound::unbounded(), &mut visit)?;
+            if io.reverse {
+                let pk_width = io.pk_width;
+                walk_index_reverse_grouped(
+                    istore,
+                    &KeyBound::unbounded(),
+                    &|ekey: &[u8]| ekey.len().saturating_sub(pk_width),
+                    &mut visit,
+                )?;
+            } else {
+                istore.scan_range(&KeyBound::unbounded(), &mut visit)?;
+            }
         }
         if let Some(profile) = self.explain_actual.borrow_mut().as_mut() {
             let total_work = meter.accrued - profile_start;
@@ -3661,4 +3702,66 @@ enum OperandRead {
     Reuse(usize),
     /// A variable-width column with no filter: resolved straight from the leaf.
     Variable(usize),
+}
+
+/// Walk the index entries within `bound` **backward by tie group, forward within each group**
+/// (indexes.md §11.1): a tie group is the run of entries whose key bytes before the storage-key
+/// suffix are equal (`group_len(entry)` is that prefix's length). The groups are visited from the
+/// high end of the bound, and each group's entries in ascending storage-key order — so the rows come
+/// out in the inverse of the index order with ties broken PK-ascending, exactly the eager stable
+/// sort's order. Memory stays O(1): the reverse cursor finds a group's high entry and runs on to the
+/// first entry of the next group, and a forward range scan `[group prefix, high entry]` (which holds
+/// exactly the group) then emits it. Stops (without reading further) once `visit` returns `false`.
+/// The index tree's `page_read` is the caller's up-front block, so the second pass over a group's
+/// entries is not metered (cost.md §3).
+pub(crate) fn walk_index_reverse_grouped(
+    istore: &TableStore,
+    bound: &KeyBound,
+    group_len: &dyn Fn(&[u8]) -> usize,
+    visit: &mut dyn FnMut(&[u8], &Row) -> Result<bool>,
+) -> Result<()> {
+    // Emit one group: the entries extending `prefix` up to and including `high`.
+    fn emit_group(
+        istore: &TableStore,
+        prefix: Vec<u8>,
+        high: Vec<u8>,
+        visit: &mut dyn FnMut(&[u8], &Row) -> Result<bool>,
+    ) -> Result<bool> {
+        let mut more = true;
+        let group = KeyBound {
+            lo: Some(prefix),
+            lo_inc: true,
+            hi: Some(high),
+            hi_inc: true,
+        };
+        istore.scan_range(&group, &mut |k: &[u8], r: &Row| {
+            more = visit(k, r)?;
+            Ok(more)
+        })?;
+        Ok(more)
+    }
+    // The group being collected: its key prefix and its highest entry key.
+    let mut current: Option<(Vec<u8>, Vec<u8>)> = None;
+    let mut stopped = false;
+    istore.scan_range_rev(bound, &mut |k: &[u8], _row: &Row| {
+        let prefix = &k[..group_len(k).min(k.len())];
+        if current
+            .as_ref()
+            .is_some_and(|(p, _)| p.as_slice() == prefix)
+        {
+            return Ok(true);
+        }
+        if let Some((p, high)) = current.take()
+            && !emit_group(istore, p, high, visit)?
+        {
+            stopped = true;
+            return Ok(false);
+        }
+        current = Some((prefix.to_vec(), k.to_vec()));
+        Ok(true)
+    })?;
+    if !stopped && let Some((p, high)) = current {
+        emit_group(istore, p, high, visit)?;
+    }
+    Ok(())
 }
