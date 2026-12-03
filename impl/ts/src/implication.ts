@@ -8,13 +8,14 @@
 // `offset` (the relation's global column base), exactly as rexprEqShifted does.
 
 import type { BinaryOp } from "./ast.ts";
-import type { Decimal } from "./decimal.ts";
+import { Decimal } from "./decimal.ts";
 import { flipCmp, type RExpr, rexprEqShifted } from "./executor.ts";
+import { paramValue } from "./plan_params.ts";
 import { compareBytes } from "./pmap.ts";
 import { compareTextC, type Value } from "./value.ts";
 
-// The prover's step budget (indexes.md §9.1): every invocation of one of its three procedures
-// consumes one step, and an exhausted budget answers "not proven".
+// The prover's step budget (indexes.md §9.1): every invocation of one of its six procedures consumes
+// one step, and an exhausted budget answers "not proven".
 const IMPLICATION_STEP_BUDGET = 10_000;
 // The largest `x = ANY(array)` premise the prover expands (PostgreSQL's MAX_SAOP_ARRAY_SIZE).
 const IMPLICATION_MAX_ARRAY = 100;
@@ -88,7 +89,8 @@ function flattenAnd(e: RExpr, out: RExpr[]): void {
   }
 }
 
-// A comparison constant the prover can order: one scalar family, compared within its own variant.
+// A comparison constant the prover can order: one scalar family, compared within its own variant
+// (and integer against decimal, by value).
 type ProverConst =
   | { kind: "int"; v: bigint }
   | { kind: "text"; v: string }
@@ -153,8 +155,11 @@ function cmpBig(a: bigint, b: bigint): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-// The order of two constants of the SAME family (-1/0/1); null across families (never compared).
+// The order of two constants of the same family, or of an integer and a decimal (by value, exactly);
+// null across any other pair of families (never compared).
 function constCmp(a: ProverConst, b: ProverConst): number | null {
+  if (a.kind === "int" && b.kind === "decimal") return sign(Decimal.fromBigInt(a.v).cmpValue(b.v));
+  if (a.kind === "decimal" && b.kind === "int") return sign(a.v.cmpValue(Decimal.fromBigInt(b.v)));
   if (a.kind !== b.kind) return null;
   switch (a.kind) {
     case "int":
@@ -176,23 +181,86 @@ function constCmp(a: ProverConst, b: ProverConst): number | null {
   }
 }
 
-// A premise atom `operand op value` known TRUE for every row the filter admits. cOrder is whether the
-// source comparison carried no collation (a C/byte or non-text comparison) — only then may an
-// ordering operator take part in a comparison implication.
-type Premise = { operand: RExpr; op: CmpOp; value: ProverConst; cOrder: boolean };
+// Where a premise atom's constant comes from: a literal, a bound parameter $N read only when the
+// comparison needs its value (estimator.md §6.1), or the true / false of a bare boolean atom.
+type ConstSrc =
+  | { kind: "lit"; e: RExpr }
+  | { kind: "param"; index: number }
+  | { kind: "bool"; v: boolean };
 
-// Normalize w to `operand op const` when it is a comparison with a non-NULL prover constant on one
-// side (the operator flipped when the constant is on the left).
-function comparisonAtom(w: RExpr): Premise | null {
-  if (w.kind !== "compare") return null;
-  const op = asCmpOp(w.op);
-  if (op === null) return null;
-  const cOrder = w.collation === null;
-  const r = constFromRExpr(w.rhs);
-  if (r !== null) return { operand: w.lhs, op, value: r, cOrder };
-  const l = constFromRExpr(w.lhs);
-  if (l !== null) return { operand: w.rhs, op: flipCmp(op) as CmpOp, value: l, cOrder };
-  return null;
+function constSrcOf(e: RExpr): ConstSrc | null {
+  if (e.kind === "param") return { kind: "param", index: e.index };
+  return constFromRExpr(e) !== null ? { kind: "lit", e } : null;
+}
+
+// readConst is the constant; a parameter reads its bound value (null in a probe frame, which marks
+// the statement parameter-sensitive, and for a NULL or non-prover value).
+function readConst(src: ConstSrc): ProverConst | null {
+  switch (src.kind) {
+    case "lit":
+      return constFromRExpr(src.e);
+    case "bool":
+      return { kind: "bool", v: src.v };
+    case "param": {
+      const v = paramValue(src.index);
+      return v === null ? null : constFromValue(v);
+    }
+  }
+}
+
+// A comparison atom `operand op value` (indexes.md §9.1): a comparison with a prover constant or a
+// parameter on one side (normalized to the right, the operator flipped when it is on the left; the
+// right side tried first), NOT of one (the operator negated), a bare column (`col = true`), or NOT of
+// a bare column (`col = false`). cOrder is whether the comparison carried no collation — only then
+// may an ordering operator take part in a proof.
+type Atom = { operand: RExpr; op: CmpOp; value: ConstSrc; cOrder: boolean };
+
+function comparisonAtom(w: RExpr): Atom | null {
+  switch (w.kind) {
+    case "compare": {
+      const op = asCmpOp(w.op);
+      if (op === null) return null;
+      const cOrder = w.collation === null;
+      const r = constSrcOf(w.rhs);
+      if (r !== null) return { operand: w.lhs, op, value: r, cOrder };
+      const l = constSrcOf(w.lhs);
+      if (l !== null) return { operand: w.rhs, op: flipCmp(op) as CmpOp, value: l, cOrder };
+      return null;
+    }
+    case "column":
+      return { operand: w, op: "eq", value: { kind: "bool", v: true }, cOrder: true };
+    case "not": {
+      const inner = w.operand;
+      if (inner.kind === "column") {
+        return { operand: inner, op: "eq", value: { kind: "bool", v: false }, cOrder: true };
+      }
+      if (inner.kind === "compare") {
+        const a = comparisonAtom(inner);
+        return a === null ? null : { ...a, op: negateCmp(a.op) };
+      }
+      return null;
+    }
+    default:
+      return null;
+  }
+}
+
+// negateCmp is the operator whose result is the negation of op's for non-NULL operands.
+function negateCmp(op: CmpOp): CmpOp {
+  switch (op) {
+    case "eq":
+      return "ne";
+    case "ne":
+      return "eq";
+    case "lt":
+      return "ge";
+    case "le":
+      return "gt";
+    case "gt":
+      return "le";
+    case "ge":
+      return "lt";
+  }
 }
 
 // Does `x op1 c1` (TRUE) imply `x op2 c2`, given ord = cmp(c1, c2)? PostgreSQL's btree implication
@@ -232,44 +300,77 @@ function comparisonImplies(op1: CmpOp, op2: CmpOp, ord: number): boolean {
   }
 }
 
-// `x = ANY(array)` over a constant array of at most IMPLICATION_MAX_ARRAY elements, as its operand
-// and the elements (null for a NULL element — a NULL never makes the ANY TRUE; any other non-prover
-// element makes the whole premise unusable), plus whether the quantifier carried no collation.
-function anyArrayPremise(
-  w: RExpr,
-): { operand: RExpr; elems: (ProverConst | null)[]; cOrder: boolean } | null {
-  if (w.kind !== "quantified" || w.op !== "eq" || w.all || w.rowWise) return null;
-  const out: (ProverConst | null)[] = [];
-  const array = w.array;
-  if (array.kind === "constArray") {
-    if (array.value.kind !== "array") return null;
-    const elements = array.value.elements;
-    if (elements.length > IMPLICATION_MAX_ARRAY) return null;
-    for (const v of elements) {
-      if (v.kind === "null") {
-        out.push(null);
-      } else {
-        const c = constFromValue(v);
-        if (c === null) return null;
-        out.push(c);
-      }
-    }
-  } else if (array.kind === "array" && !array.nested) {
-    if (array.elements.length > IMPLICATION_MAX_ARRAY) return null;
-    for (const e of array.elements) {
-      if (e.kind === "constNull") {
-        out.push(null);
-      } else {
-        const c = constFromRExpr(e);
-        if (c === null) return null;
-        out.push(c);
-      }
-    }
-  } else {
-    return null;
+// Does `x op1 c1` (TRUE) make `x op2 c2` FALSE, given ord = cmp(c1, c2)? PostgreSQL's btree
+// refutation table (predtest.c BT_refute_table): x is non-NULL, so the predicate is FALSE exactly
+// when it is not TRUE.
+function comparisonRefutes(op1: CmpOp, op2: CmpOp, ord: number): boolean {
+  switch (op1) {
+    case "eq":
+      return !comparisonImplies("eq", op2, ord);
+    case "lt":
+      return (op2 === "eq" || op2 === "ge" || op2 === "gt") && ord <= 0;
+    case "le":
+      if (op2 === "eq" || op2 === "ge") return ord < 0;
+      if (op2 === "gt") return ord <= 0;
+      return false;
+    case "gt":
+      return (op2 === "lt" || op2 === "le" || op2 === "eq") && ord >= 0;
+    case "ge":
+      if (op2 === "lt") return ord >= 0;
+      if (op2 === "le" || op2 === "eq") return ord > 0;
+      return false;
+    case "ne":
+      return op2 === "eq" && ord === 0;
   }
-  return { operand: w.lhs, elems: out, cOrder: w.collation === null };
 }
+
+// mentions reports whether the prover's descent through p (AND / OR / NOT / IN-list / comparison /
+// NULL test) reaches a sub-expression structurally equal to x — the gate before a parameter premise
+// is read: without such an atom no proof could use the value.
+function mentions(p: RExpr, x: RExpr, offset: number): boolean {
+  if (rexprEqShifted(x, p, offset)) return true;
+  switch (p.kind) {
+    case "and":
+    case "or":
+      return mentions(p.lhs, x, offset) || mentions(p.rhs, x, offset);
+    case "inList":
+      return p.operands.some((o) => mentions(o, x, offset));
+    case "not":
+      return mentions(p.operand, x, offset);
+    case "compare":
+      return rexprEqShifted(x, p.lhs, offset) || rexprEqShifted(x, p.rhs, offset);
+    case "isNull":
+      return rexprEqShifted(x, p.operand, offset);
+    default:
+      return false;
+  }
+}
+
+// premiseValue is a premise's constant, read for a proof against p: a parameter is read only when p
+// mentions the premise's operand.
+function premiseValue(a: Atom, p: RExpr, offset: number): ProverConst | null {
+  if (a.value.kind === "param" && !mentions(p, a.operand, offset)) return null;
+  return readConst(a.value);
+}
+
+// The elements of a constant array premise, at most IMPLICATION_MAX_ARRAY (null for a NULL element);
+// null when any other element is not a prover constant.
+function arrayElems(elements: Value[]): (ProverConst | null)[] | null {
+  if (elements.length > IMPLICATION_MAX_ARRAY) return null;
+  const out: (ProverConst | null)[] = [];
+  for (const v of elements) {
+    if (v.kind === "null") {
+      out.push(null);
+    } else {
+      const c = constFromValue(v);
+      if (c === null) return null;
+      out.push(c);
+    }
+  }
+  return out;
+}
+
+type AnyPremise = { operand: RExpr; elems: (ProverConst | null)[]; cOrder: boolean };
 
 class Prover {
   private readonly offset: number;
@@ -299,6 +400,25 @@ class Prover {
       return this.impliedByConjuncts(ws, p.lhs) || this.impliedByConjuncts(ws, p.rhs);
     }
     if (p.kind === "inList") return p.operands.some((o) => this.impliedByConjuncts(ws, o));
+    if (p.kind === "not") return this.refutedByConjuncts(ws, p.operand);
+    return false;
+  }
+
+  // Procedure 1′ — the filter's top-level conjunct list ws makes q FALSE, so implies NOT q
+  // (PostgreSQL pushes NOT down before proving; this is that push, taken lazily).
+  private refutedByConjuncts(ws: RExpr[], q: RExpr): boolean {
+    if (!this.tick()) return false;
+    if (q.kind === "or") {
+      return this.refutedByConjuncts(ws, q.lhs) && this.refutedByConjuncts(ws, q.rhs);
+    }
+    if (q.kind === "inList") return q.operands.every((o) => this.refutedByConjuncts(ws, o));
+    for (const w of ws) {
+      if (this.clauseRefutes(w, q)) return true;
+    }
+    if (q.kind === "and") {
+      return this.refutedByConjuncts(ws, q.lhs) || this.refutedByConjuncts(ws, q.rhs);
+    }
+    if (q.kind === "not") return this.impliedByConjuncts(ws, q.operand);
     return false;
   }
 
@@ -310,7 +430,7 @@ class Prover {
     if (w.kind === "or") return this.clauseImplies(w.lhs, p) && this.clauseImplies(w.rhs, p);
     if (w.kind === "inList") return w.operands.every((o) => this.clauseImplies(o, p));
     if (w.kind === "and") return this.clauseImplies(w.lhs, p) || this.clauseImplies(w.rhs, p);
-    const anyPremise = anyArrayPremise(w);
+    const anyPremise = this.anyArrayPremise(w, p);
     if (anyPremise !== null) {
       // `x = ANY(array)` is TRUE only when x equals some non-NULL element, so it implies p iff every
       // non-NULL element's `x = e` does (and at least one element is non-NULL).
@@ -318,44 +438,180 @@ class Prover {
       for (const value of anyPremise.elems) {
         if (value === null) continue;
         any = true;
-        const premise: Premise = {
-          operand: anyPremise.operand,
-          op: "eq",
-          value,
-          cOrder: anyPremise.cOrder,
-        };
-        if (!this.atomImplies(premise, p)) return false;
+        if (!this.atomImplies(anyPremise.operand, "eq", value, anyPremise.cOrder, p)) return false;
       }
       return any;
     }
-    if (p.kind === "or") {
-      if (this.clauseImplies(w, p.lhs) || this.clauseImplies(w, p.rhs)) return true;
+    if (p.kind === "or" && (this.clauseImplies(w, p.lhs) || this.clauseImplies(w, p.rhs))) {
+      return true;
     }
     if (p.kind === "inList" && p.operands.some((o) => this.clauseImplies(w, o))) return true;
-    const premise = comparisonAtom(w);
-    return premise !== null && this.atomImplies(premise, p);
+    if (p.kind === "not" && this.clauseRefutes(w, p.operand)) return true;
+    const a = comparisonAtom(w);
+    if (a === null) return false;
+    const value = premiseValue(a, p, this.offset);
+    return value !== null && this.atomImplies(a.operand, a.op, value, a.cOrder, p);
   }
 
-  // Procedure 3 — a premise atom implies p.
-  private atomImplies(premise: Premise, p: RExpr): boolean {
+  // Procedure 3 — a premise atom `x op1 c1` implies p.
+  private atomImplies(x: RExpr, op1: CmpOp, c1: ProverConst, cOrder1: boolean, p: RExpr): boolean {
     if (!this.tick()) return false;
-    if (p.kind === "and")
-      return this.atomImplies(premise, p.lhs) && this.atomImplies(premise, p.rhs);
-    if (p.kind === "or")
-      return this.atomImplies(premise, p.lhs) || this.atomImplies(premise, p.rhs);
-    if (p.kind === "inList") return p.operands.some((o) => this.atomImplies(premise, o));
-    // A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
-    if (p.kind === "isNull" && p.negated) {
-      return rexprEqShifted(premise.operand, p.operand, this.offset);
+    switch (p.kind) {
+      case "and":
+        return (
+          this.atomImplies(x, op1, c1, cOrder1, p.lhs) &&
+          this.atomImplies(x, op1, c1, cOrder1, p.rhs)
+        );
+      case "or":
+        return (
+          this.atomImplies(x, op1, c1, cOrder1, p.lhs) ||
+          this.atomImplies(x, op1, c1, cOrder1, p.rhs)
+        );
+      case "inList":
+        return p.operands.some((o) => this.atomImplies(x, op1, c1, cOrder1, o));
+      case "isNull":
+        // A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
+        if (p.negated) return rexprEqShifted(x, p.operand, this.offset);
+        break;
+      case "not":
+        return this.atomRefutes(x, op1, c1, cOrder1, p.operand);
     }
-    const target = comparisonAtom(p);
-    if (target === null) return false;
-    if (!rexprEqShifted(premise.operand, target.operand, this.offset)) return false;
+    return this.atomCompare(x, op1, c1, cOrder1, p, comparisonImplies);
+  }
+
+  // The comparison step shared by procedures 3 and 5: p is a comparison atom `y op2 c2` on the
+  // premise's operand, with an ordering operator only between uncollated comparisons, and
+  // table(op1, op2, cmp(c1, c2)).
+  private atomCompare(
+    x: RExpr,
+    op1: CmpOp,
+    c1: ProverConst,
+    cOrder1: boolean,
+    p: RExpr,
+    table: (op1: CmpOp, op2: CmpOp, ord: number) => boolean,
+  ): boolean {
+    const b = comparisonAtom(p);
+    if (b === null) return false;
+    if (!rexprEqShifted(x, b.operand, this.offset)) return false;
     const ordering = (op: CmpOp): boolean => op !== "eq" && op !== "ne";
-    if ((ordering(premise.op) || ordering(target.op)) && !(premise.cOrder && target.cOrder)) {
-      return false;
+    if ((ordering(op1) || ordering(b.op)) && !(cOrder1 && b.cOrder)) return false;
+    // The predicate is stored DDL: its constants are literals, never parameters.
+    const c2 = readConst(b.value);
+    if (c2 === null) return false;
+    const ord = constCmp(c1, c2);
+    return ord !== null && table(op1, b.op, ord);
+  }
+
+  // Procedure 4 — one filter clause w makes q FALSE (strong refutation, so w implies NOT q).
+  private clauseRefutes(w: RExpr, q: RExpr): boolean {
+    if (!this.tick()) return false;
+    if (q.kind === "or") return this.clauseRefutes(w, q.lhs) && this.clauseRefutes(w, q.rhs);
+    if (q.kind === "inList") return q.operands.every((o) => this.clauseRefutes(w, o));
+    if (q.kind === "and") return this.clauseRefutes(w, q.lhs) || this.clauseRefutes(w, q.rhs);
+    if (w.kind === "and") return this.clauseRefutes(w.lhs, q) || this.clauseRefutes(w.rhs, q);
+    if (w.kind === "or") return this.clauseRefutes(w.lhs, q) && this.clauseRefutes(w.rhs, q);
+    if (w.kind === "inList") return w.operands.every((o) => this.clauseRefutes(o, q));
+    // `NOT r` TRUE makes r FALSE.
+    if (w.kind === "not" && rexprEqShifted(w.operand, q, this.offset)) return true;
+    // `x IS NULL` and `x IS NOT NULL` make each other FALSE.
+    if (
+      w.kind === "isNull" &&
+      q.kind === "isNull" &&
+      w.negated !== q.negated &&
+      rexprEqShifted(w.operand, q.operand, this.offset)
+    ) {
+      return true;
     }
-    const ord = constCmp(premise.value, target.value);
-    return ord !== null && comparisonImplies(premise.op, target.op, ord);
+    const anyPremise = this.anyArrayPremise(w, q);
+    if (anyPremise !== null) {
+      let any = false;
+      for (const value of anyPremise.elems) {
+        if (value === null) continue;
+        any = true;
+        if (!this.atomRefutes(anyPremise.operand, "eq", value, anyPremise.cOrder, q)) return false;
+      }
+      return any;
+    }
+    if (q.kind === "not" && this.clauseImplies(w, q.operand)) return true;
+    const a = comparisonAtom(w);
+    if (a === null) return false;
+    const value = premiseValue(a, q, this.offset);
+    return value !== null && this.atomRefutes(a.operand, a.op, value, a.cOrder, q);
+  }
+
+  // Procedure 5 — a premise atom `x op1 c1` makes q FALSE.
+  private atomRefutes(x: RExpr, op1: CmpOp, c1: ProverConst, cOrder1: boolean, q: RExpr): boolean {
+    if (!this.tick()) return false;
+    switch (q.kind) {
+      case "or":
+        return (
+          this.atomRefutes(x, op1, c1, cOrder1, q.lhs) &&
+          this.atomRefutes(x, op1, c1, cOrder1, q.rhs)
+        );
+      case "inList":
+        return q.operands.every((o) => this.atomRefutes(x, op1, c1, cOrder1, o));
+      case "and":
+        return (
+          this.atomRefutes(x, op1, c1, cOrder1, q.lhs) ||
+          this.atomRefutes(x, op1, c1, cOrder1, q.rhs)
+        );
+      case "isNull":
+        // The premise's operand is non-NULL.
+        if (!q.negated) return rexprEqShifted(x, q.operand, this.offset);
+        break;
+      case "not":
+        return this.atomImplies(x, op1, c1, cOrder1, q.operand);
+    }
+    return this.atomCompare(x, op1, c1, cOrder1, q, comparisonRefutes);
+  }
+
+  // `x = ANY(array)` over a constant array — or a bound array parameter, read only when p mentions x
+  // — of at most IMPLICATION_MAX_ARRAY elements, as its operand and the elements (null for a NULL
+  // element, which never makes the ANY TRUE; any other non-prover element makes the whole premise
+  // unusable), plus whether the quantifier carried no collation.
+  private anyArrayPremise(w: RExpr, p: RExpr): AnyPremise | null {
+    if (w.kind !== "quantified" || w.op !== "eq" || w.all || w.rowWise) return null;
+    const lhs = w.lhs;
+    const array = w.array;
+    let out: (ProverConst | null)[];
+    if (array.kind === "constArray") {
+      if (array.value.kind !== "array") return null;
+      const elems = arrayElems(array.value.elements);
+      if (elems === null) return null;
+      out = elems;
+    } else if (array.kind === "param") {
+      if (!mentions(p, lhs, this.offset)) return null;
+      const v = paramValue(array.index);
+      if (v === null || v.kind !== "array") return null;
+      const elems = arrayElems(v.elements);
+      if (elems === null) return null;
+      out = elems;
+    } else if (array.kind === "array" && !array.nested) {
+      if (array.elements.length > IMPLICATION_MAX_ARRAY) return null;
+      out = [];
+      for (const e of array.elements) {
+        if (e.kind === "constNull") {
+          out.push(null);
+        } else if (e.kind === "param") {
+          if (!mentions(p, lhs, this.offset)) return null;
+          const v = paramValue(e.index);
+          if (v === null) return null;
+          if (v.kind === "null") {
+            out.push(null);
+          } else {
+            const c = constFromValue(v);
+            if (c === null) return null;
+            out.push(c);
+          }
+        } else {
+          const c = constFromRExpr(e);
+          if (c === null) return null;
+          out.push(c);
+        }
+      }
+    } else {
+      return null;
+    }
+    return { operand: lhs, elems: out, cOrder: w.collation === null };
   }
 }

@@ -141,6 +141,29 @@ test("custom plans: the value-blind classification is sound", () => {
   }
 });
 
+// The partial-index prover reads a parameter premise only when the predicate mentions its operand
+// (indexes.md §9.1, estimator.md §6.1): a key lookup on a table with a partial index stays
+// value-blind, while a premise on the predicate's column makes the statement sensitive and each value
+// plans its own proof.
+test("custom plans: the partial-index prover reads parameters", () => {
+  const db = new Engine();
+  execute(db, "CREATE TABLE pp (id i32 PRIMARY KEY, amt i32, n i32)");
+  execute(db, "INSERT INTO pp SELECT g, g % 50 - 10, g % 37 FROM generate_series(1, 400) AS g");
+  execute(db, "INSERT INTO pp SELECT g, NULL, NULL FROM generate_series(1001, 3000) AS g");
+  execute(db, "ANALYZE pp");
+  execute(db, "CREATE INDEX pp_amt_pos ON pp (n) WHERE amt > 0");
+  const lookup = prepare(db, "SELECT amt FROM pp WHERE id = $1");
+  drain(db, lookup, [intValue(5n)]);
+  assert.ok(!cacheOf(lookup)!.sensitive, "no predicate mentions id: value-blind");
+  const stmt = prepare(db, "SELECT id FROM pp WHERE amt > $1 AND n = 7");
+  const implied = drain(db, stmt, [intValue(30n)]);
+  assert.ok(cacheOf(stmt)!.sensitive, "the prover read $1: sensitive");
+  const notImplied = drain(db, stmt, [intValue(-5n)]);
+  assert.deepEqual(implied, run(db, "SELECT id FROM pp WHERE amt > 30 AND n = 7"));
+  assert.deepEqual(notImplied, run(db, "SELECT id FROM pp WHERE amt > -5 AND n = 7"));
+  assert.ok(implied.cost < notImplied.cost, "only the implied value uses the index");
+});
+
 // A LIMIT / OFFSET count parameter is read at plan time (grammar.md §9), so it makes the statement
 // parameter-sensitive: a prepared statement run with different counts never reuses a plan planned for
 // another count, and a memo hit returns the rows of its own binding.
