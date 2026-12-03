@@ -1,0 +1,226 @@
+# DROP TYPE / DROP DOMAIN dependencies from stored expressions (spec/design/composite.md §7,
+# domain.md §6): a column DEFAULT, a CHECK, a stored generation expression, an expression index key, a
+# partial-index predicate, or a domain's default or check that names a user-defined type in a cast or
+# a typed literal depends on it, so the drop is 2BP01 until the expression goes. The dependency is
+# derived from the stored expression when the drop runs (no persisted list). A name that is only a
+# column or function spelling is no dependency. Views and materialized views already depend on the
+# types their bodies name (views.md §6.2). A temporary table's expressions are in
+# type_expression_dependencies_temp.test.
+# Ledgered divergence exercised here: CASCADE of a type a stored expression uses is 0A000
+# (PostgreSQL drops the default, constraint, index, or column).
+# Format: ../../../design/conformance.md.
+# requires: ddl.type_expression_dependencies, ddl.create_table, ddl.drop_table, ddl.alter_table, ddl.check, ddl.column_default_expr, ddl.generated_column, ddl.index_expr, ddl.index_partial, ddl.secondary_index, ddl.view, ddl.materialized_view, dml.insert, query.select, types.composite, types.enum, types.domain, types.array, types.i32, types.text, cast.explicit, cast.operator
+
+statement ok
+CREATE TYPE mood AS ENUM ('ok', 'sad')
+
+statement ok
+CREATE TYPE addr AS (s text, n i32)
+
+statement ok
+CREATE DOMAIN pos AS i32 CHECK (VALUE > 0)
+
+# --- A column DEFAULT ---
+
+statement ok
+CREATE TABLE tdef (a text DEFAULT ('ok'::mood)::text)
+
+statement error 2BP01
+DROP TYPE mood
+
+statement error 0A000
+DROP TYPE mood CASCADE
+
+statement ok
+ALTER TABLE tdef ALTER COLUMN a DROP DEFAULT
+
+statement ok
+DROP TABLE tdef
+
+# An array cast target and a bare NULL cast name the element type too.
+statement ok
+CREATE TABLE tarr (a text DEFAULT ('{ok}'::mood[])::text, b text DEFAULT NULL::mood::text)
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+ALTER TABLE tarr ALTER COLUMN a DROP DEFAULT
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+DROP TABLE tarr
+
+# --- A CHECK, table-level and column-level ---
+
+statement ok
+CREATE TABLE tchk (a text, CHECK (a::mood <> 'sad'))
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+INSERT INTO tchk VALUES ('ok')
+
+statement error 23514
+INSERT INTO tchk VALUES ('sad')
+
+statement ok
+DROP TABLE tchk
+
+statement ok
+CREATE TABLE tchk2 (a text CHECK (a::mood IS NOT NULL), b i32 CONSTRAINT bpos CHECK (b::pos > 0))
+
+statement error 2BP01
+DROP TYPE mood
+
+statement error 2BP01
+DROP DOMAIN pos
+
+statement error 0A000
+DROP DOMAIN pos CASCADE
+
+statement ok
+ALTER TABLE tchk2 DROP CONSTRAINT bpos
+
+statement ok
+DROP TABLE tchk2
+
+# --- A stored generation expression ---
+
+statement ok
+CREATE TABLE tgen (a i32, b i32 GENERATED ALWAYS AS (a::pos) STORED)
+
+statement error 2BP01
+DROP DOMAIN pos
+
+statement error 2BP01
+DROP TYPE pos
+
+statement ok
+DROP TABLE tgen
+
+# --- An expression index key and a partial-index predicate ---
+
+statement ok
+CREATE TABLE tix (a i32)
+
+statement ok
+CREATE INDEX tix_k ON tix (((ROW(a::text, a)::addr).n))
+
+statement error 2BP01
+DROP TYPE addr
+
+statement ok
+DROP INDEX tix_k
+
+statement ok
+CREATE INDEX tix_p ON tix (a) WHERE a::pos > 0
+
+statement error 2BP01
+DROP DOMAIN pos
+
+statement ok
+DROP INDEX tix_p
+
+statement ok
+DROP TABLE tix
+
+# --- A domain's default and check ---
+
+statement ok
+CREATE DOMAIN dchk AS text CHECK (VALUE::mood <> 'sad')
+
+statement error 2BP01
+DROP TYPE mood
+
+statement error 23514
+SELECT 'sad'::dchk
+
+statement ok
+DROP DOMAIN dchk
+
+statement ok
+CREATE DOMAIN ddef AS text DEFAULT 'ok'::mood::text
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+DROP DOMAIN ddef
+
+statement ok
+CREATE DOMAIN p2 AS i32 CHECK (VALUE::pos > 0)
+
+statement error 2BP01
+DROP DOMAIN pos
+
+# Dropping the dependent domain in the same statement is no conflict.
+statement ok
+DROP DOMAIN p2, pos
+
+statement ok
+CREATE DOMAIN pos AS i32 CHECK (VALUE > 0)
+
+# --- A typed literal ---
+
+statement ok
+CREATE TABLE tlit (a text DEFAULT (mood 'ok')::text, b text DEFAULT (addr '(x,1)')::text)
+
+statement error 2BP01
+DROP TYPE mood
+
+statement error 2BP01
+DROP TYPE addr
+
+statement ok
+DROP TABLE tlit
+
+# --- A name that is not a type position is no dependency ---
+
+statement ok
+CREATE TABLE tname (mood text DEFAULT 'x', pos i32 CHECK (pos > 0))
+
+statement ok
+CREATE INDEX tname_i ON tname (lower(mood))
+
+# --- Views and materialized views (views.md §6.2) ---
+
+statement ok
+CREATE VIEW vm AS SELECT 'ok'::mood AS m
+
+statement error 2BP01
+DROP TYPE mood
+
+statement ok
+DROP VIEW vm
+
+statement ok
+CREATE MATERIALIZED VIEW mvp AS SELECT 1::pos AS p
+
+statement error 2BP01
+DROP DOMAIN pos
+
+statement ok
+DROP MATERIALIZED VIEW mvp
+
+# With every expression gone the drops succeed.
+statement ok
+DROP TYPE mood
+
+statement ok
+DROP TYPE addr
+
+statement ok
+DROP DOMAIN pos
+
+statement ok
+INSERT INTO tname VALUES ('Ab', 1)
+
+query TI
+SELECT lower(mood), pos FROM tname
+----
+ab
+1

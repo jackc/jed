@@ -461,7 +461,7 @@ SELECT a, b FROM trn
 1
 {2}
 
-# A view or a stored expression naming the domain blocks a rename (jed persists expression text;
+# A view or a stored expression naming the domain as a type blocks a rename (jed persists expression text;
 # PostgreSQL renames freely — ledgered, domain.md §8.3).
 statement ok
 CREATE TABLE tchk (a i32 CHECK (a::renamed > 0))
@@ -481,8 +481,16 @@ ALTER DOMAIN renamed RENAME TO r3
 statement ok
 DROP VIEW vrn
 
+# Only a type position (a cast target or typed literal) names the domain: a column that shares its
+# name does not block the rename.
+statement ok
+CREATE TABLE tcolname (renamed i32 DEFAULT 1 CHECK (renamed > 0))
+
 statement ok
 ALTER DOMAIN renamed RENAME TO r3
+
+statement ok
+DROP TABLE tcolname
 
 statement error 23514
 SELECT 0::rn2

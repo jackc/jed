@@ -2244,7 +2244,7 @@ reason = "A duplicate label in CREATE TYPE … AS ENUM is 42710 (enum label alre
 [[override]]
 file = "ddl/domain_ddl.test"
 sql = "ALTER DOMAIN renamed RENAME TO r3"
-reason = "jed persists stored expressions (CHECK, DEFAULT, view bodies, …) as canonical text, so ALTER DOMAIN … RENAME TO is 0A000 while a view depends on the domain or any stored expression text names it; PostgreSQL stores parse trees by OID and renames freely (spec/design/domain.md §5, §8.3)."
+reason = "jed persists stored expressions (CHECK, DEFAULT, view bodies, …) as canonical text, so ALTER DOMAIN … RENAME TO is 0A000 while a view depends on the domain or a stored expression names it as a type (a cast target or typed literal); PostgreSQL stores parse trees by OID and renames freely (spec/design/domain.md §5, §8.3)."
 
 [[override]]
 file = "ddl/domain_ddl.test"
@@ -2276,3 +2276,16 @@ reason = "ALTER VIEW names plain views only in jed (views.md §12, materialized-
 file = "storage/matview_reopen.test"
 sql = "SELECT count(*) FROM jed_statistics WHERE table_name = 'mv'"
 reason = "jed_statistics is a jed catalog relation (introspection.md, statistics.md); PostgreSQL has no counterpart to describe. The record checks that a materialized view's statistics survive a reopen (materialized-views.md §5, §7)."
+
+# --- DROP TYPE / DROP DOMAIN ... CASCADE of a type a stored expression names (composite.md §7). PG drops
+# the dependent default, constraint, index, or generated column with the type; jed refuses (0A000), the
+# narrowing it already takes for a type a column, field, or domain uses.
+[[override]]
+file = "ddl/type_expression_dependencies.test"
+sql = "DROP TYPE mood CASCADE"
+reason = "jed: DROP TYPE ... CASCADE is 0A000 while a stored expression (a DEFAULT, CHECK, generation expression, index key or predicate, or domain default/check) names the type in a cast or typed literal (composite.md §7); PostgreSQL drops that expression's owner too."
+
+[[override]]
+file = "ddl/type_expression_dependencies.test"
+sql = "DROP DOMAIN pos CASCADE"
+reason = "jed: DROP DOMAIN ... CASCADE is 0A000 while a stored expression names the domain in a cast (composite.md §7, domain.md §6); PostgreSQL drops the dependent constraint."
