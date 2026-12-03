@@ -3,13 +3,14 @@ package jed
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
 // Query-expression orchestration — the layer above planSelect that composes SELECT, set operations,
 // CTEs, and VALUES into a runnable query (spec/design/recursive-cte.md). This file holds the
 // executeSelect/executeSetOp/executeWith entry points, CTE binding/planning and materialization
 // (planCteBindings/materializeCtes/materializeRecursive) including WITH-on-DML, recursive-CTE
-// analysis (analyzeRecursiveCte/countSelfRefs*), the planQuery/planSetOp/planValues planners and their
+// analysis (analyzeRecursiveCte/recursionWalk/recursiveCteOrder), the planQuery/planSetOp/planValues planners and their
 // execQueryPlan/execSetOpPlan/execValuesPlan executors, and set-operation type unification + combine.
 
 // selectResult is the full result of running a SELECT (runSelect): the output column names and
@@ -79,16 +80,33 @@ func (db *engine) planCteBindings(ctes []cte, recursive bool, inherited []*cteBi
 	bindings := make([]*cteBinding, 0, len(ctes))
 	// The static reference counts behind the inline-candidate decision, one walk per part.
 	refs := newCteRefTally(ctes, primary)
-	// Duplicate names are rejected as they are met, so a name indexes at most one binding.
+	// Duplicate names are rejected in list order, before anything is planned, so a name indexes at
+	// most one binding.
 	seen := make(map[string]struct{}, len(ctes))
 	for i := range ctes {
+		if _, dup := seen[ctes[i].Name]; dup {
+			return nil, newError(DuplicateAlias,
+				"WITH query name "+ctes[i].Name+" specified more than once")
+		}
+		seen[ctes[i].Name] = struct{}{}
+	}
+	// A RECURSIVE list is planned in dependency order, so a CTE may read one declared after it; a
+	// cycle between CTEs is mutual recursion, 0A000 (recursive-cte.md §3). The bindings keep that
+	// order, which is also their materialization order.
+	order := make([]int, len(ctes))
+	for i := range order {
+		order[i] = i
+	}
+	if recursive {
+		o, err := recursiveCteOrder(ctes)
+		if err != nil {
+			return nil, err
+		}
+		order = o
+	}
+	for _, i := range order {
 		cte := &ctes[i]
 		lname := cte.Name
-		if _, dup := seen[lname]; dup {
-			return nil, newError(DuplicateAlias,
-				"WITH query name "+lname+" specified more than once")
-		}
-		seen[lname] = struct{}{}
 		searchCycle := cte.Search != nil || cte.Cycle != nil
 		isRecursive, unionAll := false, false
 		if recursive {
@@ -980,9 +998,10 @@ func (db *engine) execDmCte(i int, bindings []*cteBinding, params []Value, ctx c
 //
 // A WITH RECURSIVE CTE is recursive iff its body references its own name (anywhere, deep). A
 // recursive CTE must take the well-formed shape `non_recursive_term UNION [ALL] recursive_term`
-// with the self-reference appearing exactly once, as a direct FROM/JOIN relation of the recursive
-// term. These structural checks mirror PostgreSQL's checkWellFormedRecursion, run on the parsed AST
-// before planning; the error surface is recursive-cte.md §6.
+// with the self-reference appearing exactly once in the recursive term, in a position the
+// context-carrying recursionWalk admits. These structural checks mirror PostgreSQL's
+// checkWellFormedRecursion, run on the parsed AST before planning; the error surface is
+// recursive-cte.md §6.
 
 // analyzeRecursiveCte classifies a CTE body for WITH RECURSIVE (recursive-cte.md §6). It returns
 // (false, _, nil) when the body does not reference name (an ordinary CTE, even under RECURSIVE);
@@ -1004,10 +1023,12 @@ func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool) (bool, b
 	if so.Limit != nil || so.Offset != nil {
 		return false, false, newError(FeatureNotSupported, "LIMIT in a recursive query is not implemented")
 	}
-	if countSelfRefsQuery(so.Lhs, name) > 0 {
-		return false, false, newError(InvalidRecursion, fmt.Sprintf(
-			"recursive reference to query %q must not appear within its non-recursive term", name,
-		))
+	// The non-recursive (anchor) term — the UNION's left — must not reference the CTE; the
+	// recursive term must reference it exactly once, in a valid position (PostgreSQL's
+	// checkWellFormedRecursion, one context-carrying walk per term — recursive-cte.md §6).
+	anchorWalk := &recursionWalk{name: name}
+	if err := anchorWalk.query(so.Lhs, recursionNonRecursiveTerm, nil); err != nil {
+		return false, false, err
 	}
 	// SEARCH / CYCLE need each side of the UNION to be one SELECT (PostgreSQL's messages and codes).
 	if searchCycle {
@@ -1020,52 +1041,309 @@ func analyzeRecursiveCte(name string, body queryExpr, searchCycle bool) (bool, b
 				"with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT")
 		}
 	}
-	if so.Rhs.With != nil {
-		return false, false, newError(FeatureNotSupported,
-			"a nested WITH in the recursive term of a recursive query is not supported yet")
-	}
-	if so.Rhs.Select == nil {
-		return false, false, newError(FeatureNotSupported,
-			"a set operation in the recursive term of a recursive query is not supported yet")
-	}
-	if err := validateRecursiveTerm(name, so.Rhs.Select); err != nil {
+	walk := &recursionWalk{name: name}
+	if err := walk.query(so.Rhs, recursionOk, nil); err != nil {
 		return false, false, err
+	}
+	// An aggregate in the query level that reads the self-reference directly is rejected after the
+	// structural walk (PostgreSQL's parse-analysis check, which follows it).
+	if walk.aggregateLevel {
+		return false, false, newError(InvalidRecursion,
+			"aggregate functions are not allowed in a recursive query's recursive term")
+	}
+	// SEARCH / CYCLE carry their columns through the self-reference, which must therefore be a
+	// relation of the right-hand SELECT's own FROM (PostgreSQL's rewriter check, after analysis).
+	if searchCycle && searchCycleSelect(so.Rhs, name) == nil {
+		return false, false, newError(FeatureNotSupported, fmt.Sprintf(
+			"with a SEARCH or CYCLE clause, the recursive reference to WITH query \"%s\" must be at the top level of its right-hand SELECT", name))
 	}
 	return true, so.All, nil
 }
 
-// validateRecursiveTerm validates the recursive term (the UNION's right SELECT) of a recursive CTE
-// (recursive-cte.md §6). The self-reference must appear exactly once, as a direct FROM/JOIN
-// relation, not on the nullable side of an outer join; the term must contain no aggregate. The
-// checks fire in PostgreSQL's order — a self-reference in a bad CONTEXT (a sublink, an outer join)
-// is reported as that context even when a valid FROM reference also exists.
-func validateRecursiveTerm(name string, sel *selectStmt) error {
-	if countSublinkSelfRefs(sel, name) >= 1 {
-		return newError(InvalidRecursion, fmt.Sprintf(
-			"recursive reference to query %q must not appear within a subquery", name,
-		))
-	}
-	if countFromSubquerySelfRefs(sel, name) >= 1 {
-		return newError(FeatureNotSupported, fmt.Sprintf(
-			"recursive reference to query %q inside a FROM subquery is not supported yet", name,
-		))
-	}
-	direct := countDirectFromSelfRefs(sel, name)
-	if direct > 1 {
-		return newError(InvalidRecursion, fmt.Sprintf(
-			"recursive reference to query %q must not appear more than once", name,
-		))
-	}
-	if itemsHaveAggregate(sel.Items) || (sel.Having != nil && exprHasAggregate(*sel.Having)) {
-		return newError(InvalidRecursion,
-			"aggregate functions are not allowed in a recursive query's recursive term")
-	}
-	if direct == 1 && directSelfRefOnNullableSide(sel, name) {
-		return newError(InvalidRecursion, fmt.Sprintf(
-			"recursive reference to query %q must not appear within an outer join", name,
-		))
+// searchCycleSelect returns the SELECT whose own FROM / JOIN list holds the self-reference to name in
+// a SEARCH / CYCLE recursive term (recursive-cte.md §9): the term itself, or the body of a WITH
+// wrapping it whose list does not shadow name. nil when the reference sits anywhere deeper.
+func searchCycleSelect(term queryExpr, name string) *selectStmt {
+	switch {
+	case term.Select != nil:
+		for _, t := range fromRelations(term.Select) {
+			if isPlainRelation(t) && t.Name == name {
+				return term.Select
+			}
+		}
+	case term.With != nil:
+		for _, c := range term.With.Ctes {
+			if c.Name == name {
+				return nil
+			}
+		}
+		return searchCycleSelect(*term.With.Body, name)
 	}
 	return nil
+}
+
+// recursionContext is where a recursive self-reference sits during a recursionWalk — PostgreSQL's
+// RecursionContext. Only recursionOk admits it; each other context is its own 42P19 message.
+type recursionContext int
+
+const (
+	recursionOk recursionContext = iota
+	recursionNonRecursiveTerm
+	recursionSublink
+	recursionOuterJoin
+	recursionIntersect
+	recursionExcept
+)
+
+// recursionWalk is one walk of a recursive CTE's term for self-references (PostgreSQL's
+// checkWellFormedRecursionWalker, recursive-cte.md §6). A reference in a disallowed context is that
+// context's 42P19; a second reference in an allowed one is "must not appear more than once". The
+// walk visits a SELECT's parts in PostgreSQL's order — the select list, then the FROM items (each
+// join's right operand followed by its ON), then WHERE, GROUP BY, HAVING — so the first offending
+// reference is the one PostgreSQL reports.
+type recursionWalk struct {
+	name string
+	refs int
+	// aggregateLevel is whether the SELECT that reads the self-reference directly has an aggregate.
+	aggregateLevel bool
+}
+
+func (w *recursionWalk) referenceError(ctx recursionContext) error {
+	name := w.name
+	var msg string
+	switch ctx {
+	case recursionNonRecursiveTerm:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear within its non-recursive term", name)
+	case recursionSublink:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear within a subquery", name)
+	case recursionOuterJoin:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear within an outer join", name)
+	case recursionIntersect:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear within INTERSECT", name)
+	case recursionExcept:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear within EXCEPT", name)
+	default:
+		msg = fmt.Sprintf("recursive reference to query %q must not appear more than once", name)
+	}
+	return newError(InvalidRecursion, msg)
+}
+
+// visitor is the single-name visitor for the sublink walks, masked when an inner WITH shadows the
+// CTE's name.
+func (w *recursionWalk) visitor(shadowed []string) cteRefVisitor {
+	visit := matchCteName(w.name)
+	if slices.Contains(shadowed, w.name) {
+		visit = visit.shadow(w.name)
+	}
+	return visit
+}
+
+func (w *recursionWalk) query(qe queryExpr, ctx recursionContext, shadowed []string) error {
+	switch {
+	case qe.Select != nil:
+		return w.selectStmt(qe.Select, ctx, shadowed)
+	case qe.SetOp != nil:
+		so := qe.SetOp
+		// Under a disallowed context the operands inherit it; in an allowed one, INTERSECT ALL and
+		// EXCEPT ALL disallow both operands, and EXCEPT always disallows its right.
+		lhs, rhs := ctx, ctx
+		if ctx == recursionOk {
+			switch {
+			case so.Op == setOpIntersect && so.All:
+				lhs, rhs = recursionIntersect, recursionIntersect
+			case so.Op == setOpExcept && so.All:
+				lhs, rhs = recursionExcept, recursionExcept
+			case so.Op == setOpExcept:
+				lhs, rhs = recursionOk, recursionExcept
+			}
+		}
+		if err := w.query(so.Lhs, lhs, shadowed); err != nil {
+			return err
+		}
+		return w.query(so.Rhs, rhs, shadowed)
+	default:
+		we := qe.With
+		// An inner WITH's names shadow the CTE: a RECURSIVE list's for every body, a plain list's
+		// for the bodies after each and the main query (cte.md §7).
+		inner := append([]string{}, shadowed...)
+		if we.Recursive {
+			for i := range we.Ctes {
+				inner = append(inner, we.Ctes[i].Name)
+			}
+		}
+		for i := range we.Ctes {
+			c := &we.Ctes[i]
+			if q := c.Body.AsQuery(); q != nil {
+				if err := w.query(*q, ctx, inner); err != nil {
+					return err
+				}
+			} else if cteRefsDml(&c.Body, w.visitor(inner)) > 0 {
+				return w.referenceError(recursionSublink)
+			}
+			if !we.Recursive {
+				inner = append(inner, c.Name)
+			}
+		}
+		return w.query(*we.Body, ctx, inner)
+	}
+}
+
+func (w *recursionWalk) selectStmt(s *selectStmt, ctx recursionContext, shadowed []string) error {
+	if !s.Items.All {
+		for i := range s.Items.Items {
+			if err := w.expr(s.Items.Items[i].Expr, shadowed); err != nil {
+				return err
+			}
+		}
+	}
+	// A LEFT join makes its right operand nullable, a RIGHT join everything to its left, a FULL join
+	// both — the left-deep chain's outer-join contexts.
+	rels := fromRelations(s)
+	nullable := make([]bool, len(rels))
+	for j := range s.Joins {
+		right := j + 1
+		switch s.Joins[j].Kind {
+		case joinLeft:
+			nullable[right] = true
+		case joinRight:
+			for i := 0; i < right; i++ {
+				nullable[i] = true
+			}
+		case joinFull:
+			for i := 0; i <= right; i++ {
+				nullable[i] = true
+			}
+		}
+	}
+	for i, tref := range rels {
+		relCtx := ctx
+		if ctx == recursionOk && nullable[i] {
+			relCtx = recursionOuterJoin
+		}
+		if err := w.tableRef(tref, relCtx, shadowed, s); err != nil {
+			return err
+		}
+		if i > 0 && s.Joins[i-1].On != nil {
+			if err := w.expr(*s.Joins[i-1].On, shadowed); err != nil {
+				return err
+			}
+		}
+	}
+	if s.Filter != nil {
+		if err := w.expr(*s.Filter, shadowed); err != nil {
+			return err
+		}
+	}
+	for i := range s.GroupBy {
+		var exprs []exprNode
+		s.GroupBy[i].forEachExpr(func(e *exprNode) {
+			exprs = append(exprs, *e)
+		})
+		for _, e := range exprs {
+			if err := w.expr(e, shadowed); err != nil {
+				return err
+			}
+		}
+	}
+	if s.Having != nil {
+		if err := w.expr(*s.Having, shadowed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (w *recursionWalk) tableRef(tref *tableRef, ctx recursionContext, shadowed []string, owner *selectStmt) error {
+	if isPlainRelation(tref) {
+		if tref.Name != w.name || slices.Contains(shadowed, tref.Name) {
+			return nil
+		}
+		if ctx != recursionOk {
+			return w.referenceError(ctx)
+		}
+		w.refs++
+		if w.refs > 1 {
+			return w.referenceError(recursionOk)
+		}
+		w.aggregateLevel = itemsHaveAggregate(owner.Items) || (owner.Having != nil && exprHasAggregate(*owner.Having))
+		return nil
+	}
+	// A derived table is walked in the item's own context; a table function's or VALUES list's
+	// expressions can reach the CTE only through a sublink.
+	if tref.Subquery != nil {
+		if err := w.query(*tref.Subquery, ctx, shadowed); err != nil {
+			return err
+		}
+	}
+	for _, a := range tref.Args {
+		if err := w.expr(*a, shadowed); err != nil {
+			return err
+		}
+	}
+	for _, row := range tref.Values {
+		for _, e := range row {
+			if err := w.expr(*e, shadowed); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// expr checks an expression, which reaches the CTE only through a sublink, whose query is
+// independent: any reference there is "within a subquery", whatever the enclosing context.
+func (w *recursionWalk) expr(e exprNode, shadowed []string) error {
+	if cteRefsExpr(e, w.visitor(shadowed)) > 0 {
+		return w.referenceError(recursionSublink)
+	}
+	return nil
+}
+
+// recursiveCteOrder is the order a WITH RECURSIVE list is planned in (recursive-cte.md §3):
+// PostgreSQL's topological sort, so a CTE may read one declared after it. Each CTE depends on every
+// other CTE of the list its body names (a self-reference is recursion, not a dependency). Position by
+// position, the first remaining CTE with no unplanned dependency is swapped into place; when none is
+// left, the list has a cycle — mutual recursion, 0A000 as in PostgreSQL. A list without forward
+// references keeps its order.
+func recursiveCteOrder(ctes []cte) ([]int, error) {
+	deps := make([]map[int]struct{}, len(ctes))
+	for i := range ctes {
+		set := map[int]struct{}{}
+		cteRefsDml(&ctes[i].Body, func(ref string) int {
+			for j := range ctes {
+				if ctes[j].Name == ref {
+					if j != i {
+						set[j] = struct{}{}
+					}
+					break
+				}
+			}
+			return 0
+		})
+		deps[i] = set
+	}
+	order := make([]int, len(ctes))
+	for i := range order {
+		order[i] = i
+	}
+	for i := range order {
+		j := -1
+		for k := i; k < len(order); k++ {
+			if len(deps[order[k]]) == 0 {
+				j = k
+				break
+			}
+		}
+		if j < 0 {
+			return nil, newError(FeatureNotSupported, "mutual recursion between WITH items is not implemented")
+		}
+		order[i], order[j] = order[j], order[i]
+		done := order[i]
+		for _, k := range order[i+1:] {
+			delete(deps[k], done)
+		}
+	}
+	return order, nil
 }
 
 // cteRefVisitor is what the cteRefs* walkers do at each plain relation reference they reach: it
@@ -1510,70 +1788,6 @@ func cteRefsReturning(returning *returningClause, visit cteRefVisitor) int {
 		n += cteRefsExpr(returning.Items.Items[i].Expr, visit)
 	}
 	return n
-}
-
-// countDirectFromSelfRefs counts self-references that are DIRECT FROM/JOIN relations of this SELECT
-// (a plain table ref matching the name). This is the only valid position for a recursive reference.
-func countDirectFromSelfRefs(s *selectStmt, name string) int {
-	n := 0
-	for _, tref := range fromRelations(s) {
-		if isPlainRelation(tref) && tref.Name == name {
-			n++
-		}
-	}
-	return n
-}
-
-// countFromSubquerySelfRefs counts self-references nested inside a FROM-position subquery /
-// table-function args / VALUES of this SELECT (the deferred 0A000 shape).
-func countFromSubquerySelfRefs(s *selectStmt, name string) int {
-	n := 0
-	for _, tref := range fromRelations(s) {
-		if !isPlainRelation(tref) {
-			n += cteRefsTableref(tref, matchCteName(name))
-		}
-	}
-	return n
-}
-
-// countSublinkSelfRefs counts self-references reachable only through an expression sublink in this
-// SELECT's top-level expressions — the `within a subquery` position.
-func countSublinkSelfRefs(s *selectStmt, name string) int {
-	n := 0
-	for _, e := range selectExprs(s) {
-		n += cteRefsExpr(e, matchCteName(name))
-	}
-	return n
-}
-
-// directSelfRefOnNullableSide reports whether the SELECT's single direct self-reference sits on the
-// NULLABLE side of an outer join — the position PostgreSQL rejects. The FROM is a left-deep chain:
-// relation 0 is From, relation i+1 is Joins[i].Table, combined by Joins[i].Kind. A LEFT/FULL join
-// makes its right operand nullable; a RIGHT/FULL join makes the whole accumulated left nullable.
-func directSelfRefOnNullableSide(s *selectStmt, name string) bool {
-	rels := fromRelations(s)
-	nullable := make([]bool, len(rels))
-	for j := range s.Joins {
-		right := j + 1
-		switch s.Joins[j].Kind {
-		case joinLeft:
-			nullable[right] = true
-		case joinRight:
-			for i := 0; i <= j; i++ {
-				nullable[i] = true
-			}
-		case joinFull:
-			for i := 0; i <= right; i++ {
-				nullable[i] = true
-			}
-		}
-	}
-	for i, tref := range rels {
-		if isPlainRelation(tref) && tref.Name == name && nullable[i] {
-			return true
-		}
-	}
-	return false
 }
 
 // isPlainRelation reports whether a FROM relation is a plain table NAME — not a derived-table

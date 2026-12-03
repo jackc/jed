@@ -341,9 +341,16 @@ func starHiddenCount(rel *scopeRel, ctes []*cteBinding) int {
 
 // withCarriedColumns returns the recursive term with the self-reference's added columns appended as
 // hidden trailing outputs (`self.seq`, `self.mark`, `self.path` — recursive-cte.md §9). The
-// self-reference is a direct FROM / JOIN relation of the term's SELECT (analyzeRecursiveCte verified
-// it); its label is its alias or the CTE's name.
+// self-reference is a direct FROM / JOIN relation of the term's SELECT, possibly under a WITH
+// (analyzeRecursiveCte verified it — searchCycleSelect); its label is its alias or the CTE's name.
 func withCarriedColumns(term queryExpr, cteName string, added []string) queryExpr {
+	// A WITH wrapping the term's SELECT carries the columns through its body.
+	if term.With != nil {
+		w := *term.With
+		body := withCarriedColumns(*w.Body, cteName, added)
+		w.Body = &body
+		return queryExpr{With: &w}
+	}
 	sel := *term.Select
 	label := ""
 	refs := []*tableRef{sel.From}
