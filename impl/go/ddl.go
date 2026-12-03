@@ -621,10 +621,10 @@ func gistExclusionOp(ty dataType, operator string) (exclusionOp, error) {
 // surviving index keying a retyped column (alter.md §3.3):
 //   - an ordered B-tree needs a key-encodable type (0A000);
 //   - GIN needs an operator class: a jsonb column takes jsonb_ops (gin.md §2.1); any other non-array
-//     type has none (42704); an array takes array_ops only over an admitted key-encodable element
-//     type (isGinElementType, else 0A000) — the integers, boolean, uuid, date, timestamp,
-//     timestamptz, f32, f64, interval, text, bytea, decimal (the GIN term IS that element's
-//     key encoding, gin.md §4);
+//     type has none (42704); an array takes array_ops only over an admitted element
+//     (ginElementAdmitted — every key scalar, an enum, a keyable composite, jsonb; else 0A000; the
+//     GIN term IS that element's key encoding, gin.md §4), and a json[] has no element comparison
+//     (42883);
 //   - GiST: range_ops over a range column, or the in-core btree_gist-equivalent scalar `=` opclass
 //     over a FIXED-WIDTH keyable scalar (integers / boolean / uuid / date / timestamp / timestamptz);
 //     a keyable-but-deferred scalar (text / bytea / decimal / interval) is 0A000, any other type
@@ -643,7 +643,12 @@ func (db *engine) indexColumnTypeGate(kind indexKind, ty dataType) error {
 			return newError(UndefinedObject,
 				"data type "+ty.CanonicalName()+" has no default operator class for access method gin")
 		}
-		if elem, ok := ty.Array.AsScalar(); !ok || !isGinElementType(elem) {
+		if ty.Array.IsJson() {
+			return newError(UndefinedFunction,
+				"could not identify a comparison function for type "+ty.Array.CanonicalName())
+		}
+		snap := db.readSnap()
+		if !ginElementAdmitted(resolveColType(*ty.Array, snap.types, snap.enums)) {
 			return newError(FeatureNotSupported, "a gin index on "+ty.CanonicalName()+" is not supported yet")
 		}
 	case indexGist:

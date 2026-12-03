@@ -5299,7 +5299,7 @@ func decodeStatisticsEntry(buf []byte, pos *int, s *snapshot, expected map[strin
 			termCount = int(termRaw)
 		}
 		if flags&^byte(7) != 0 || analyzedRows < 0 || nullCount < 0 || nullCount > analyzedRows || widthSum < 0 || int64(sampleRows) > analyzedRows || int(sampleRows) > statisticsSampleRows || sampleNonNull > sampleRows || int(mcvRaw) > statisticsMCVEntries || int(histRaw) > statisticsHistogramBounds || (distribution && distinctRaw < 0) || (!distribution && distinctRaw != 0) || (distribution && distinctRaw > analyzedRows-nullCount) || (histRaw != 0 && histRaw < 2) || distribution != statisticsDistributionEligible(table.Columns[column].Type) ||
-			termFlag != termEligible(table.Columns[column].Type) || termOccurrences < 0 || untrackedRows < 0 ||
+			termFlag != termEligible(s.stores[tableKey].colTypes[column]) || termOccurrences < 0 || untrackedRows < 0 ||
 			untrackedRows > analyzedRows-nullCount || termCount > statisticsTermEntries {
 			return newError(DataCorrupted, "invalid statistics summary")
 		}
@@ -5465,7 +5465,7 @@ func validateLoadedReferences(snap *snapshot) error {
 				return newError(DataCorrupted, fmt.Sprintf("GIN index %s has %d key columns", idx.Name, len(idx.Keys)))
 			}
 			for _, key := range idx.Keys {
-				if _, ok := ginOpclassFor(t.Columns[key.Col].Type); !ok {
+				if !termEligible(colTypes[key.Col]) {
 					return newError(DataCorrupted, "GIN index "+idx.Name+" column has no operator class")
 				}
 			}

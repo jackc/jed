@@ -391,6 +391,8 @@ var supportedCapabilities = []string{
 	"query.gin_multi_column_and",
 	"query.gin_correlated",
 	"query.gin_sibling_expression",
+	"query.gin_container_elements",
+	"query.gin_bpchar_elements",
 	"query.gin_jsonb_jsonpath",
 	"query.is_null",
 	"query.order_by",

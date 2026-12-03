@@ -326,7 +326,7 @@ func indexEntryKeys(columns []catColumn, colTypes []colType, colls []*compiledCo
 		return nil, nil // partial index: a non-qualifying row contributes no entry
 	}
 	if rindex.Kind == indexGin {
-		return ginEntries(columns, rindex.columnOrdinals(), storageKey, row)
+		return ginEntries(columns, colTypes, rindex.columnOrdinals(), storageKey, row)
 	}
 	if rindex.Kind == indexGist {
 		return gistEntries(columns, rindex.columnOrdinals(), storageKey, row)
@@ -468,26 +468,35 @@ func exclusionPairConflicts(columns []catColumn, exc exclusionConstraint, a, b s
 	return true, nil
 }
 
-// isGinElementType reports whether elem is an element type a GIN (array_ops) index admits —
-// the integers, boolean, uuid, date, timestamp, timestamptz, f32, f64, interval, and text
-// (spec/design/gin.md §3): a GIN term IS the element's order-preserving key encoding (§4),
-// self-delimiting for every one of them. A float term is the canonicalizing float-order-preserving
-// key (encoding.md §2.8: -0 → +0, every NaN → one NaN), and an interval term the 16-byte
-// interval-span-i128 span key (encoding.md §2.10: 1 mon, 30 days, 720:00:00 share one key), so term
-// equality is exactly SQL = for both. A text term is the C (byte) key of its first 128 bytes (§4.2)
-// whatever the column's collation — every collation is deterministic, so text = is byte identity. A
-// bytea term is its key over its first 128 bytes, and a decimal term its value-based key (1.5 and 1.50
-// share it) cut at 128 bytes (§4.3).
-func isGinElementType(elem scalarType) bool {
-	return elem.IsText() || elem.IsBytea() || elem.IsDecimal() || elem.IsInteger() || elem.IsBool() || elem.IsUuid() ||
-		elem.IsTimestamp() || elem.IsTimestamptz() || elem.IsDate() || elem.IsFloat() ||
-		elem.IsInterval()
+// ginElementAdmitted reports whether elem (a resolved array element type) is one a GIN (array_ops)
+// index admits (spec/design/gin.md §3): every key scalar — the integers, boolean, uuid, date,
+// timestamp, timestamptz, f32, f64, interval, text, bpchar, bytea, decimal — plus an enum, a keyable
+// composite (every field, recursively, a key type), and jsonb. The GIN term IS the element's
+// order-preserving key encoding (§4), self-delimiting for every one of them. A float term is the
+// canonicalizing float-order-preserving key (encoding.md §2.8: -0 → +0, every NaN → one NaN), and an
+// interval term the 16-byte interval-span-i128 span key (encoding.md §2.10: 1 mon, 30 days,
+// 720:00:00 share one key), so term equality is exactly SQL = for both. A text term is the C (byte)
+// key of its first 128 bytes (§4.2) whatever the column's collation — every collation is
+// deterministic, so text = is byte identity — and a bpchar term the same over the value with its
+// trailing spaces stripped. A bytea term is its key over its first 128 bytes, and a decimal term its
+// value-based key (1.5 and 1.50 share it) cut at 128 bytes (§4.3). An enum, composite, or jsonb term
+// is its key cut at 128 bytes (§4.6).
+func ginElementAdmitted(elem colType) bool {
+	switch {
+	case elem.Enum != nil:
+		return true
+	case elem.Composite:
+		return elem.keyable()
+	case elem.isScalar():
+		return elem.Scalar == scalarJsonb || elem.Scalar.IsKeyable()
+	}
+	return false
 }
 
 // isGistScalarType reports whether the scalar `=` GiST opclass admits this column type (gist.md §6):
 // the FIXED-WIDTH keyables — integers, boolean, uuid, date, timestamp, timestamptz — whose bound is
 // [min,max] over the order-preserving key encoding, compared as raw bytes (no decode, no collation).
-// isGinElementType's set minus the floats, interval, and text, kept a separate predicate so the two
+// the scalar GIN element set minus the floats, interval, text, bytea, and decimal, kept a separate predicate so the two
 // surfaces evolve independently.
 func isGistScalarType(ty dataType) bool {
 	return ty.IsInteger() || ty.IsBool() || ty.IsUuid() ||
@@ -514,7 +523,7 @@ func isGistDeferredScalarType(ty dataType) bool {
 //
 // A multi-column index (gin.md §4.4) prefixes each column's posting prefixes with its column tag —
 // the 0-based key position as one byte — so the entries are tag ‖ prefix ‖ storage key.
-func ginEntries(columns []catColumn, cols []int, storageKey []byte, row storedRow) ([][]byte, error) {
+func ginEntries(columns []catColumn, colTypes []colType, cols []int, storageKey []byte, row storedRow) ([][]byte, error) {
 	var out [][]byte
 	for pos, ci := range cols {
 		// A large array / document spills like any variable-width value, so a stored row's value may
@@ -535,7 +544,9 @@ func ginEntries(columns []catColumn, cols []int, storageKey []byte, row storedRo
 			// array of only NULL elements and a NULL value carry nothing.
 			terms = [][]byte{ginEmptyItemPrefix(tag, tagged)}
 		} else {
-			terms = ginValueTerms(opclass, v)
+			if terms, err = ginValueTerms(opclass, colTypes[ci], v); err != nil {
+				return nil, err
+			}
 			for i, t := range terms {
 				terms[i] = ginPostingPrefix(tag, tagged, opclass, t)
 			}
@@ -591,14 +602,14 @@ func ginEmptyItemPrefix(tag byte, tagged bool) []byte {
 }
 
 // ginOpclass is a GIN column's operator class (gin.md §2/§2.1): jsonb_ops for a jsonb column, else
-// array_ops over the array's element type elem.
+// array_ops over an array of an admitted element (whose key encoding is each term — the term
+// functions take the column's resolved colType for it).
 type ginOpclass struct {
 	jsonb bool
-	elem  scalarType
 }
 
-// ginOpclassFor is the GIN operator class of a column type, or ok=false when it has none: jsonb, or
-// an array whose element type a GIN index admits.
+// ginOpclassFor is the GIN operator class a column type implies, or ok=false when it has none: jsonb,
+// or any array (whether a GIN index admits its element is ginElementAdmitted's gate).
 func ginOpclassFor(ty dataType) (ginOpclass, bool) {
 	if ty.IsJsonb() {
 		return ginOpclass{jsonb: true}, true
@@ -606,26 +617,22 @@ func ginOpclassFor(ty dataType) (ginOpclass, bool) {
 	if ty.Array == nil {
 		return ginOpclass{}, false
 	}
-	elem, ok := ty.Array.AsScalar()
-	if !ok || !isGinElementType(elem) {
-		return ginOpclass{}, false
-	}
-	return ginOpclass{elem: elem}, true
+	return ginOpclass{}, true
 }
 
 // ginValueTerms is one resident value's GIN term set (gin.md §4): its distinct terms in ascending
 // byte order — an array's non-NULL element terms, or a jsonb document's jsonb_ops terms. A NULL value
 // has none. The entries of a GIN index and ANALYZE's term counts (statistics.md §4.5) share this one
-// extraction.
-func ginValueTerms(opclass ginOpclass, v Value) [][]byte {
+// extraction. col is the column's resolved type, whose element type keys an array's terms.
+func ginValueTerms(opclass ginOpclass, col colType, v Value) ([][]byte, error) {
 	if opclass.jsonb {
 		if v.kind != ValJSONB {
-			return nil
+			return nil, nil
 		}
-		return ginJsonbIndexTerms(v.jsonb())
+		return ginJsonbIndexTerms(v.jsonb()), nil
 	}
-	if v.kind != ValArray {
-		return nil
+	if v.kind != ValArray || col.Elem == nil {
+		return nil, nil
 	}
 	// Dedup by the encoded term (the key is canonical under SQL =: a float -0/+0 or two NaNs, or
 	// span-equal intervals like 1 mon/30 days, share one key — so byte-dedup == =-dedup, and
@@ -634,44 +641,70 @@ func ginValueTerms(opclass ginOpclass, v Value) [][]byte {
 	var terms [][]byte
 	for _, el := range v.arrayVal().Elements {
 		if el.kind == ValNull {
-			continue // a NULL element carries no term; a non-keyable element is impossible under the gate
+			continue // a NULL element carries no term; a non-admitted element is impossible under the gate
 		}
-		t := ginElementTerm(opclass.elem, el)
+		t, err := ginElementTerm(*col.Elem, el)
+		if err != nil {
+			return nil, err
+		}
 		if !seen[string(t)] {
 			seen[string(t)] = true
 			terms = append(terms, t)
 		}
 	}
 	slices.SortFunc(terms, bytes.Compare)
-	return terms
+	return terms, nil
 }
 
 // ginElementTerm is the array_ops term of one non-NULL element (gin.md §4): the element type's
 // order-preserving key encoding. A text element keys its C (byte) form over its first
 // ginMaxTermBytes bytes (§4.2) — never the column collation's sort key, since text = is byte
-// identity under every collation — so the key encoding never collates and is infallible. A bytea
-// element keys its first ginMaxTermBytes raw bytes the same way, and a decimal element keeps the first
-// ginMaxTermBytes bytes of its value-based key (§4.3).
-func ginElementTerm(elem scalarType, v Value) []byte {
-	switch v.kind {
-	case ValText, ValBytea:
-		b := []byte(v.str())
+// identity under every collation — so the key encoding never collates. A bpchar element (and a
+// text query value against one) is stripped of its trailing spaces first. A bytea element keys its
+// first ginMaxTermBytes raw bytes the same way, and a decimal element keeps the first ginMaxTermBytes
+// bytes of its value-based key (§4.3); an enum, composite (its fields from elem), or jsonb element
+// the first ginMaxTermBytes bytes of its key (§4.6). It fails only on a value whose kind disagrees
+// with elem (XX001, a corrupt page).
+func ginElementTerm(elem colType, v Value) ([]byte, error) {
+	cut := func(b []byte) []byte {
 		if len(b) > ginMaxTermBytes {
 			b = b[:ginMaxTermBytes]
 		}
-		return encodeTerminated(b)
-	case ValDecimal:
-		key := v.decimal().encodeKey()
-		if len(key) > ginMaxTermBytes {
-			key = key[:ginMaxTermBytes]
+		return b
+	}
+	var key []byte
+	switch {
+	case elem.isScalar() && elem.Scalar == scalarBpchar && (v.kind == ValBpchar || v.kind == ValText):
+		// Equal under either comparison, equal stripped (gin.md §4.2).
+		return encodeTerminated(cut([]byte(bpcharTrim(v.str())))), nil
+	case v.kind == ValText, v.kind == ValBytea:
+		return encodeTerminated(cut([]byte(v.str()))), nil
+	case v.kind == ValDecimal:
+		key = v.decimal().encodeKey()
+	case v.kind == ValJSONB:
+		key = jsonbKey(v.jsonb())
+	case elem.Composite:
+		if v.kind != ValComposite {
+			return nil, newError(DataCorrupted, "a key value does not match its column type")
 		}
-		return key
+		var err error
+		if key, err = encodeColTypeKey(elem, v, nil); err != nil {
+			return nil, err
+		}
+	case elem.Enum != nil:
+		if v.kind != ValEnum {
+			return nil, newError(DataCorrupted, "a key value does not match its column type")
+		}
+		key = enumKeyBody(v.enumLabel())
+	default:
+		var err error
+		if key, err = encodeKeyValue(elem.Scalar, v, nil); err != nil {
+			return nil, err
+		}
 	}
-	t, err := encodeKeyValue(elem, v, nil)
-	if err != nil {
-		panic("a GIN element key is infallible (no collation, a bounded width)")
-	}
-	return t
+	// A decimal, enum, composite, or jsonb key keeps its first ginMaxTermBytes bytes (gin.md
+	// §4.3/§4.6); every other key is fixed-width and shorter.
+	return cut(key), nil
 }
 
 // ginEntriesFromTerms appends the row's storage key to each term of a deduplicated, byte-sorted term

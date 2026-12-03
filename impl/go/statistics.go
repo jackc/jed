@@ -52,11 +52,13 @@ type termStatisticsEntry struct {
 	Rows int64
 }
 
-// termEligible reports whether this column type has a GIN operator class (statistics.md §4.5):
-// jsonb, or an array whose element type a GIN index admits.
-func termEligible(ty dataType) bool {
-	_, ok := ginOpclassFor(ty)
-	return ok
+// termEligible reports whether this resolved column type has a GIN operator class (statistics.md
+// §4.5): jsonb, or an array whose element type a GIN index admits.
+func termEligible(ct colType) bool {
+	if ct.isScalar() {
+		return ct.Scalar == scalarJsonb
+	}
+	return ct.Elem != nil && ginElementAdmitted(*ct.Elem)
 }
 
 // termCounter is PostgreSQL's lossy counting over GIN term occurrences (statistics.md §4.5), bucket
@@ -374,7 +376,14 @@ func (db *engine) statisticsGinEstimate(rel scopeRel, column int, opclass ginOpc
 	}
 	n := current.rows
 	totalEntries := statisticsScale(n, termFacts.Occurrences, fact.AnalyzedRows)
-	query := ginQueryTerms(opclass, strategy, value)
+	store := db.lkpStoreScoped(rel.db, rel.table.Name)
+	if store == nil {
+		return nil
+	}
+	query, err := ginQueryTerms(opclass, store.columnType(column), strategy, value)
+	if err != nil {
+		return nil
+	}
 	switch query.kind {
 	case ginQueryEmpty:
 		return &ginTermEstimate{totalEntries: totalEntries}
@@ -516,6 +525,7 @@ func (db *engine) statisticsGinLeafSelectivity(expr *rExpr, rel scopeRel) (selec
 		return selectivityExpr{}, false
 	}
 	for column, declared := range rel.table.Columns {
+		// A column without term facts (not term-eligible when analyzed) prices nothing below.
 		opclass, ok := ginOpclassFor(declared.Type)
 		if !ok {
 			continue
@@ -1530,7 +1540,8 @@ func (db *engine) executeAnalyze(analyze *analyzeStmt) (outcome, error) {
 	for _, column := range columns {
 		meter.Charge(costs.PageRead * int64(store.NodeCount()))
 		eligible := statisticsDistributionEligible(table.Columns[column].Type)
-		termOpclass, termsEligible := ginOpclassFor(table.Columns[column].Type)
+		termOpclass, _ := ginOpclassFor(table.Columns[column].Type)
+		termsEligible := termEligible(store.columnType(column))
 		var terms termCounter
 		scan := store.storeScan(unboundedBound(), false)
 		sample := &sampleHeap{}
@@ -1597,7 +1608,11 @@ func (db *engine) executeAnalyze(analyze *analyzeStmt) (outcome, error) {
 				if err != nil {
 					return outcome{}, err
 				}
-				for _, term := range ginValueTerms(termOpclass, resident) {
+				valueTerms, err := ginValueTerms(termOpclass, store.columnType(column), resident)
+				if err != nil {
+					return outcome{}, err
+				}
+				for _, term := range valueTerms {
 					meter.Charge(costs.StatisticsValue * int64(max(1, len(term))))
 					terms.add(term)
 				}

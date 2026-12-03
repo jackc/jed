@@ -439,11 +439,11 @@ const (
 // evaluated there.
 type ginBoundPlan struct {
 	nameKey   string
-	elemType  scalarType
 	strategy  ginStrategy
 	colGlobal int
-	// jsonb is true for a jsonb column (the jsonb_ops opclass, gin.md §2.1; elemType unused), false
-	// for an array column (array_ops). It selects which strategies ginMatch admits.
+	// jsonb is true for a jsonb column (the jsonb_ops opclass, gin.md §2.1), false for an array
+	// column (array_ops, whose element type the gather reads from the index's key column type). It
+	// selects which strategies ginMatch admits.
 	jsonb bool
 	// orArms is a disjunctive bound's arms (gin.md §6.3): every arm of an OR conjunct (an IN list
 	// desugars to one), in source order, each with the strategy, index and key column that serve
@@ -1947,8 +1947,7 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 		}
 		first := arms[0]
 		gb := &ginBoundPlan{
-			strategy: first.strategy, colGlobal: first.colGlobal,
-			elemType: first.opclass.elem, jsonb: first.opclass.jsonb,
+			strategy: first.strategy, colGlobal: first.colGlobal, jsonb: first.opclass.jsonb,
 			tag: first.tag, tagged: first.tagged, orArms: arms,
 		}
 		gb.nameKey = strings.Join(gb.indexNames(), ", ")
@@ -1960,11 +1959,7 @@ func buildGinMultiArmBound(filter *rExpr, rel scopeRel) *ginBoundPlan {
 // newGinBoundPlan builds the plan for one GIN index over a column of type colTy (an array — array_ops
 // — or jsonb — jsonb_ops).
 func newGinBoundPlan(name string, colTy dataType, s ginStrategy, colGlobal int) *ginBoundPlan {
-	gb := &ginBoundPlan{nameKey: name, strategy: s, colGlobal: colGlobal, jsonb: colTy.IsJsonb()}
-	if colTy.Array != nil {
-		gb.elemType = colTy.Array.ScalarTy()
-	}
-	return gb
+	return &ginBoundPlan{nameKey: name, strategy: s, colGlobal: colGlobal, jsonb: colTy.IsJsonb()}
 }
 
 // ginMatch finds the first WHERE AND-chain conjunct a GIN index on colGlobal accelerates
@@ -2948,6 +2943,28 @@ func (db *engine) executeMutationScan(plan mutationScanPlan, tableName string, p
 // (the candidate set IS the storage keys), with the up-front (page_read nodes, value_decompress
 // slabs) block. SELECT drops the keys; UPDATE/DELETE keep them to rewrite/remove the rows
 // (gin.md §6). GinEntry is charged inside (during the gather); the caller charges the block.
+// ginKeyColType is the resolved type of the key column a GIN arm reads — its index's key column at
+// the arm's column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the
+// query terms (gin.md §4.6).
+func (db *engine) ginKeyColType(store *tableStore, tableName, index string, tag byte, tagged bool) colType {
+	table, ok := db.lkpTable(tableName)
+	if !ok {
+		panic("a GIN bound names a table")
+	}
+	for _, idx := range table.Indexes {
+		if idx.Name != index {
+			continue
+		}
+		cols := idx.columnOrdinals()
+		pos := 0
+		if tagged {
+			pos = int(tag)
+		}
+		return store.columnType(cols[pos])
+	}
+	panic("a GIN bound names an index of its table")
+}
+
 func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr, queryRow storedRow, env *evalEnv, meter *costMeter, mask []bool, keysOnly bool) (out []entry, pages, slabs, fetches int, err error) {
 	store := db.lkpStore(tableName)
 	if query == nil {
@@ -2973,7 +2990,10 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 					return nil, 0, 0, 0, err
 				}
 			}
-			q := ginQueryTerms(col.opclass, strategy, qv)
+			q, err := ginQueryTerms(col.opclass, db.ginKeyColType(store, tableName, col.nameKey, col.tag, col.tagged), strategy, qv)
+			if err != nil {
+				return nil, 0, 0, 0, err
+			}
 			switch q.kind {
 			case ginQueryEmpty:
 				// One provably-empty column empties the whole conjunction.
@@ -3029,7 +3049,10 @@ func (db *engine) ginBoundRows(tableName string, gb *ginBoundPlan, query *rExpr,
 				return nil, 0, 0, 0, err
 			}
 		}
-		q := ginQueryTerms(arm.opclass, arm.strategy, qv)
+		q, err := ginQueryTerms(arm.opclass, db.ginKeyColType(store, tableName, arm.nameKey, arm.tag, arm.tagged), arm.strategy, qv)
+		if err != nil {
+			return nil, 0, 0, 0, err
+		}
 		switch q.kind {
 		case ginQueryEmpty:
 			continue
@@ -3074,7 +3097,7 @@ func (s ginStrategy) isAny() bool {
 
 // opclass is the bound column's GIN operator class.
 func (gb *ginBoundPlan) opclass() ginOpclass {
-	return ginOpclass{jsonb: gb.jsonb, elem: gb.elemType}
+	return ginOpclass{jsonb: gb.jsonb}
 }
 
 // ginGroupLookups: a skip-scan leaf group of at most this many candidates finds each candidate's run
@@ -3171,18 +3194,43 @@ type ginQuery struct {
 
 // ginQueryTerms is a resident GIN query value's terms under its operator class and strategy — what
 // the gather reads, and what the planner prices from GIN term statistics (statistics.md §6.1).
-func ginQueryTerms(opclass ginOpclass, strategy ginStrategy, qv Value) ginQuery {
+// col is the indexed column's resolved type (an array's element type keys its terms). Fails only on
+// a query value whose kind disagrees with it, which resolution rules out.
+func ginQueryTerms(opclass ginOpclass, col colType, strategy ginStrategy, qv Value) (ginQuery, error) {
 	if opclass.jsonb {
-		return jsonbQueryTerms(strategy, qv)
+		return jsonbQueryTerms(strategy, qv), nil
 	}
-	return arrayQueryTerms(strategy, opclass.elem, qv)
+	if col.Elem == nil {
+		panic("an array_ops column is an array")
+	}
+	return arrayQueryTerms(strategy, *col.Elem, qv)
 }
 
 // arrayQueryTerms is the array_ops query terms (gin.md §2/§6). Each term is the element's
 // order-preserving key encoding (gin.md §4) — the SAME bytes the entries carry, so a term doubles as
 // its posting-list prefix. Encoding now lets us dedup distinct terms by bytes (a bijection:
 // byte-dedup == value-dedup, byte-sort == value-sort) generically over every admitted element type.
-func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
+func arrayQueryTerms(strategy ginStrategy, elem colType, qv Value) (ginQuery, error) {
+	// A composite query element whose fields are not of the column's field types (an anonymous
+	// ROW(…) compared field by field) would not key like the stored elements it may equal, so the
+	// bound reads every row and the residual decides (gin.md §4.6).
+	if elem.Composite {
+		fits := true
+		switch {
+		case strategy == ginMember:
+			fits = ginValueFits(elem, qv)
+		case qv.kind == ValArray:
+			for _, v := range qv.arrayVal().Elements {
+				if !ginValueFits(elem, v) {
+					fits = false
+					break
+				}
+			}
+		}
+		if !fits {
+			return ginQuery{kind: ginQueryFullScan}, nil
+		}
+	}
 	var terms [][]byte
 	hasNull := false
 	isEmpty := false
@@ -3192,16 +3240,19 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 		// elements (an integer against decimal[], a decimal against i32[]); ginQueryTerm converts it to
 		// the element type or reports that no element can equal it.
 		if qv.kind == ValNull {
-			return ginQuery{kind: ginQueryEmpty}
+			return ginQuery{kind: ginQueryEmpty}, nil
 		}
-		t, ok := ginQueryTerm(elem, qv)
+		t, ok, err := ginQueryTerm(elem, qv)
+		if err != nil {
+			return ginQuery{}, err
+		}
 		if !ok {
-			return ginQuery{kind: ginQueryEmpty} // c equals no element of the indexed type
+			return ginQuery{kind: ginQueryEmpty}, nil // c equals no element of the indexed type
 		}
 		terms = append(terms, t)
 	} else {
 		if qv.kind != ValArray {
-			return ginQuery{kind: ginQueryEmpty} // a NULL whole-array (or non-array) query → provably empty
+			return ginQuery{kind: ginQueryEmpty}, nil // a NULL whole-array (or non-array) query → provably empty
 		}
 		// unmatchable: a query element no stored element can equal (an f64 not exactly an f32 against
 		// an f32[] index — ginQueryTerm). It reaches no posting list, so @> and array = (which need
@@ -3213,7 +3264,10 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 				hasNull = true // a NULL element carries no term
 				continue
 			}
-			t, ok := ginQueryTerm(elem, el)
+			t, ok, err := ginQueryTerm(elem, el)
+			if err != nil {
+				return ginQuery{}, err
+			}
 			if !ok {
 				unmatchable = true
 				continue
@@ -3225,7 +3279,7 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 		}
 		isEmpty = len(qv.arrayVal().Elements) == 0
 		if unmatchable && strategy != ginOverlaps && strategy != ginContainedBy {
-			return ginQuery{kind: ginQueryEmpty}
+			return ginQuery{kind: ginQueryEmpty}, nil
 		}
 		slices.SortFunc(terms, bytes.Compare)
 	}
@@ -3235,19 +3289,19 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 		if isEmpty {
 			// @> '{}': every non-NULL array contains the empty array — not derivable from the index;
 			// fall back to the full scan (the residual filter keeps the right rows — gin.md §6).
-			return ginQuery{kind: ginQueryFullScan}
+			return ginQuery{kind: ginQueryFullScan}, nil
 		}
 		if hasNull {
-			return ginQuery{kind: ginQueryEmpty} // @> a query with a NULL element is never TRUE
+			return ginQuery{kind: ginQueryEmpty}, nil // @> a query with a NULL element is never TRUE
 		}
 	case ginContainedBy:
 		// col <@ Q: Q's element terms and the empty item (a NULL element of Q matches nothing, so it
 		// is skipped like &&'s) — gin.md §2.
-		return ginQuery{kind: ginQueryWithEmpty, terms: terms}
+		return ginQuery{kind: ginQueryWithEmpty, terms: terms}, nil
 	case ginEqual:
 		if isEmpty {
 			// col = '{}' equals exactly the rows holding an empty array, which carry the empty item.
-			return ginQuery{kind: ginQueryWithEmpty, terms: terms}
+			return ginQuery{kind: ginQueryWithEmpty, terms: terms}, nil
 		}
 		if len(terms) == 0 {
 			// col = Q with NO non-NULL term and some NULL element ('{NULL}'). The rows it matches
@@ -3255,14 +3309,92 @@ func arrayQueryTerms(strategy ginStrategy, elem scalarType, qv Value) ginQuery {
 			// full scan and let the residual = keep them (gin.md §6). NOT a provably-empty bound —
 			// and a Q with ≥1 non-NULL element is NOT caught here (it gathers, even when it also has
 			// a NULL element).
-			return ginQuery{kind: ginQueryFullScan}
+			return ginQuery{kind: ginQueryFullScan}, nil
 		}
 	case ginOverlaps:
 		if len(terms) == 0 {
-			return ginQuery{kind: ginQueryEmpty} // && with no non-NULL term overlaps nothing
+			return ginQuery{kind: ginQueryEmpty}, nil // && with no non-NULL term overlaps nothing
 		}
 	}
-	return ginQuery{kind: ginQueryGather, terms: terms}
+	return ginQuery{kind: ginQueryGather, terms: terms}, nil
+}
+
+// ginValueFits reports whether v is a value of the resolved type ct exactly — the kind the column
+// stores, an integer within its width — so its key is the key of an equal stored value (gin.md
+// §4.6). NULL fits anywhere (a NULL field keys as the NULL slot).
+func ginValueFits(ct colType, v Value) bool {
+	if v.kind == ValNull {
+		return true
+	}
+	switch {
+	case ct.Composite:
+		if v.kind != ValComposite {
+			return false
+		}
+		vals := *v.composite()
+		if len(vals) != len(ct.Fields) {
+			return false
+		}
+		for i, f := range ct.Fields {
+			if !ginValueFits(f.Type, vals[i]) {
+				return false
+			}
+		}
+		return true
+	case ct.Elem != nil:
+		if v.kind != ValArray {
+			return false
+		}
+		for _, el := range v.arrayVal().Elements {
+			if !ginValueFits(*ct.Elem, el) {
+				return false
+			}
+		}
+		return true
+	case ct.RangeElem != nil:
+		if v.kind != ValRange {
+			return false
+		}
+		r := v.rangeVal()
+		for _, b := range []*Value{r.Lower, r.Upper} {
+			if b != nil && !ginValueFits(*ct.RangeElem, *b) {
+				return false
+			}
+		}
+		return true
+	case ct.Enum != nil:
+		return v.kind == ValEnum
+	}
+	s := ct.Scalar
+	switch v.kind {
+	case ValInt:
+		return s.IsInteger() && s.InRange(v.num)
+	case ValText:
+		return s == scalarText
+	case ValBpchar:
+		return s == scalarBpchar
+	case ValBool:
+		return s == scalarBool
+	case ValDecimal:
+		return s == scalarDecimal
+	case ValBytea:
+		return s == scalarBytea
+	case ValUUID:
+		return s == scalarUuid
+	case ValTimestamp:
+		return s == scalarTimestamp
+	case ValTimestamptz:
+		return s == scalarTimestamptz
+	case ValDate:
+		return s == scalarDate
+	case ValInterval:
+		return s == scalarInterval
+	case ValFloat32:
+		return s == scalarFloat32
+	case ValFloat64:
+		return s == scalarFloat64
+	}
+	return false
 }
 
 // ginGather is the shared inverted gather (gin.md §6 steps 2–4) over a non-empty, deduplicated,
@@ -3393,33 +3525,42 @@ func jsonbQueryTerms(strategy ginStrategy, qv Value) ginQuery {
 // decimal becomes an integer only when it is integral and in the element's range, else no element can
 // equal it. An integer outside a narrower element's range equals no element either. Every other value
 // takes the shared element term (ginElementTerm), which never collates or fails.
-func ginQueryTerm(elem scalarType, v Value) ([]byte, bool) {
+func ginQueryTerm(elem colType, v Value) ([]byte, bool, error) {
+	if !elem.isScalar() {
+		// An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
+		t, err := ginElementTerm(elem, v)
+		return t, err == nil, err
+	}
+	scalar := elem.Scalar
 	switch {
-	case elem == scalarDecimal && v.kind == ValInt:
-		return ginElementTerm(elem, DecimalValue(decimalFromInt64(v.num))), true
-	case elem.IsInteger() && v.kind == ValDecimal:
+	case scalar == scalarDecimal && v.kind == ValInt:
+		t, err := ginElementTerm(elem, DecimalValue(decimalFromInt64(v.num)))
+		return t, err == nil, err
+	case scalar.IsInteger() && v.kind == ValDecimal:
 		d := *v.decimal()
 		if d.truncToScale(0).Cmp(d) != 0 {
-			return nil, false
+			return nil, false, nil
 		}
 		n, ok := d.toInt64Round()
-		if !ok || !elem.InRange(n) {
-			return nil, false
+		if !ok || !scalar.InRange(n) {
+			return nil, false, nil
 		}
-		return ginElementTerm(elem, IntValue(n)), true
-	case elem.IsInteger() && v.kind == ValInt && !elem.InRange(v.num):
-		return nil, false
-	case elem == scalarFloat32 && v.kind == ValFloat64:
+		t, err := ginElementTerm(elem, IntValue(n))
+		return t, err == nil, err
+	case scalar.IsInteger() && v.kind == ValInt && !scalar.InRange(v.num):
+		return nil, false, nil
+	case scalar == scalarFloat32 && v.kind == ValFloat64:
 		x := v.f64()
 		narrowed := float32(x)
 		if !math.IsNaN(x) && float64(narrowed) != x {
-			return nil, false
+			return nil, false, nil
 		}
-		return encodeFloat32Key(math.Float32bits(narrowed)), true
-	case elem == scalarFloat64 && v.kind == ValFloat32:
-		return encodeFloat64Key(math.Float64bits(float64(v.f32()))), true
+		return encodeFloat32Key(math.Float32bits(narrowed)), true, nil
+	case scalar == scalarFloat64 && v.kind == ValFloat32:
+		return encodeFloat64Key(math.Float64bits(float64(v.f32()))), true, nil
 	}
-	return ginElementTerm(elem, v), true
+	t, err := ginElementTerm(elem, v)
+	return t, err == nil, err
 }
 
 // gistBoundRows gathers a GiST-bounded scan's candidate rows (spec/design/gist.md §5). Evaluates the

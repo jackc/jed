@@ -6,6 +6,7 @@ package jed
 // can observe (CLAUDE.md §8/§10).
 
 import (
+	"bytes"
 	"encoding/hex"
 	"os"
 	"strconv"
@@ -95,5 +96,65 @@ func TestGinJsonbTermVectors(t *testing.T) {
 		if got := hex.EncodeToString(ginJsonbKeyTerm(v.key)); got != v.term {
 			t.Errorf("key term of %.60q: got %s want %s", v.key, got, v.term)
 		}
+	}
+}
+
+// TestJsonbKeyVectors checks the jsonb-order-preserving key vectors (spec/encoding/jsonb.toml,
+// encoding.md §2.13): each document's key, the cases ascending, and a case marked `equal` sharing
+// its predecessor's key.
+func TestJsonbKeyVectors(t *testing.T) {
+	t.Parallel()
+	data, err := os.ReadFile(specPath(t, "encoding/jsonb.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type vector struct {
+		doc, key string
+		equal    bool
+	}
+	var cases []vector
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case line == "[[case]]":
+			cases = append(cases, vector{})
+		case len(cases) == 0:
+		case strings.HasPrefix(line, "doc = '"):
+			cases[len(cases)-1].doc = strings.TrimSuffix(strings.TrimPrefix(line, "doc = '"), "'")
+		case strings.HasPrefix(line, "key = "):
+			k, err := strconv.Unquote(strings.TrimPrefix(line, "key = "))
+			if err != nil {
+				t.Fatalf("bad key line %q: %v", line, err)
+			}
+			cases[len(cases)-1].key = k
+		case line == "equal = true":
+			cases[len(cases)-1].equal = true
+		}
+	}
+	if len(cases) <= 20 {
+		t.Fatalf("only %d vectors read", len(cases))
+	}
+	var prev []byte
+	for i, c := range cases {
+		if c.doc == "" || c.key == "" {
+			t.Fatalf("case %d incomplete: %+v", i, c)
+		}
+		node, err := jsonbIn(c.doc)
+		if err != nil {
+			t.Fatalf("jsonbIn(%q): %v", c.doc, err)
+		}
+		key := jsonbKey(&node)
+		if got := hex.EncodeToString(key); got != c.key {
+			t.Errorf("key of %q: got %s want %s", c.doc, got, c.key)
+		}
+		if i > 0 {
+			cmp := bytes.Compare(prev, key)
+			if c.equal && cmp != 0 {
+				t.Errorf("%q should equal its predecessor", c.doc)
+			} else if !c.equal && cmp >= 0 {
+				t.Errorf("%q should sort after its predecessor", c.doc)
+			}
+		}
+		prev = key
 	}
 }

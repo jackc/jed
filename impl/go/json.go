@@ -11,6 +11,7 @@ package jed
 // per-language), cross-checked across cores by the conformance corpus + golden fixtures.
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"slices"
@@ -2304,6 +2305,53 @@ func (n *JSONNode) clone() JSONNode {
 		out.Obj = make([]JSONMember, len(n.Obj))
 		for i, m := range n.Obj {
 			out.Obj[i] = JSONMember{Key: m.Key, Val: m.Val.clone()}
+		}
+	}
+	return out
+}
+
+// jsonbKey is the jsonb-order-preserving key of a document (encoding.md §2.13): a rank byte then a
+// self-delimiting body, recursively — 0x01 the root empty array, 0x02 null, 0x03 string
+// (text-terminated-escape), 0x04 number (the value's decimal key, scale-independent), 0x05 false,
+// 0x06 true, 0x07 array (u32 BE count, then each element's node), 0x08 object (u32 BE count, then
+// each member's terminated key and value node in canonical key order). Two documents share a key
+// exactly when they are =. Exercised as the jsonb[] GIN element term (gin.md §4.6).
+func jsonbKey(doc *JSONNode) []byte {
+	if doc.Kind == JArray && len(doc.Arr) == 0 {
+		return []byte{0x01}
+	}
+	return jsonbKeyNode(doc, nil)
+}
+
+func jsonbKeyNode(node *JSONNode, out []byte) []byte {
+	switch node.Kind {
+	case JNull:
+		out = append(out, 0x02)
+	case JString:
+		out = append(out, 0x03)
+		out = append(out, encodeTerminated([]byte(node.S))...)
+	case JNumber:
+		out = append(out, 0x04)
+		out = append(out, node.Num.encodeKey()...)
+	case JBool:
+		if node.B {
+			out = append(out, 0x06)
+		} else {
+			out = append(out, 0x05)
+		}
+	case JArray:
+		out = append(out, 0x07)
+		out = binary.BigEndian.AppendUint32(out, uint32(len(node.Arr)))
+		for i := range node.Arr {
+			out = jsonbKeyNode(&node.Arr[i], out)
+		}
+	case JObject:
+		// A jsonb object's members are already in canonical key order with unique keys.
+		out = append(out, 0x08)
+		out = binary.BigEndian.AppendUint32(out, uint32(len(node.Obj)))
+		for i := range node.Obj {
+			out = append(out, encodeTerminated([]byte(node.Obj[i].Key))...)
+			out = jsonbKeyNode(&node.Obj[i].Val, out)
 		}
 	}
 	return out
