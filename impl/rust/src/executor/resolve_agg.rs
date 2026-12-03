@@ -246,6 +246,11 @@ pub(crate) fn rebase_placeholder_cols(e: &mut RExpr, from: usize, target: usize)
             rebase_placeholder_cols(l, from, target);
             rebase_placeholder_cols(r, from, target);
         }
+        RExpr::InList(operands) => {
+            for o in operands {
+                rebase_placeholder_cols(o, from, target);
+            }
+        }
         RExpr::IsNull { operand, .. } => rebase_placeholder_cols(operand, from, target),
         RExpr::Case { arms, els, .. } => {
             for (c, r) in arms {

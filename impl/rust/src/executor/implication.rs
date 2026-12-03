@@ -40,6 +40,7 @@ pub(crate) fn predicate_rejects_null(pred: &RExpr) -> bool {
     match pred {
         RExpr::And(a, b) => predicate_rejects_null(a) || predicate_rejects_null(b),
         RExpr::Or(a, b) => predicate_rejects_null(a) && predicate_rejects_null(b),
+        RExpr::InList(operands) => operands.iter().all(predicate_rejects_null),
         RExpr::Compare { lhs, rhs, .. } => bare(lhs) || bare(rhs),
         RExpr::IsNull {
             operand,
@@ -214,6 +215,9 @@ impl Prover {
         if let RExpr::Or(a, b) = p {
             return self.implied_by_conjuncts(ws, a) || self.implied_by_conjuncts(ws, b);
         }
+        if let RExpr::InList(operands) = p {
+            return operands.iter().any(|o| self.implied_by_conjuncts(ws, o));
+        }
         false
     }
 
@@ -230,6 +234,7 @@ impl Prover {
         }
         match w {
             RExpr::Or(a, b) => return self.clause_implies(a, p) && self.clause_implies(b, p),
+            RExpr::InList(operands) => return operands.iter().all(|o| self.clause_implies(o, p)),
             RExpr::And(a, b) => return self.clause_implies(a, p) || self.clause_implies(b, p),
             _ => {}
         }
@@ -254,6 +259,11 @@ impl Prover {
         }
         if let RExpr::Or(a, b) = p
             && (self.clause_implies(w, a) || self.clause_implies(w, b))
+        {
+            return true;
+        }
+        if let RExpr::InList(operands) = p
+            && operands.iter().any(|o| self.clause_implies(w, o))
         {
             return true;
         }
@@ -282,6 +292,9 @@ impl Prover {
             }
             RExpr::Or(a, b) => {
                 return self.atom_implies(premise, a) || self.atom_implies(premise, b);
+            }
+            RExpr::InList(operands) => {
+                return operands.iter().any(|o| self.atom_implies(premise, o));
             }
             // A TRUE comparison with a non-NULL scalar constant has a non-NULL operand.
             RExpr::IsNull {

@@ -1614,6 +1614,7 @@ impl Engine {
                     stack.push(r);
                     stack.push(l);
                 }
+                RExpr::InList(operands) => stack.extend(operands.iter().rev()),
                 RExpr::InitPlan {
                     slot,
                     lhs: Some(lhs),
@@ -1930,6 +1931,13 @@ impl Engine {
                 }
                 *e = chain;
                 result
+            }
+            // The chain's order: each operand in list order, stopping at the first error.
+            RExpr::InList(operands) => {
+                for operand in operands {
+                    self.fold_uncorrelated_in_rexpr(operand, bound, ctes, cost)?;
+                }
+                Ok(())
             }
             RExpr::JsonGet { base, arg, .. }
             | RExpr::JsonHasKey { base, arg, .. }

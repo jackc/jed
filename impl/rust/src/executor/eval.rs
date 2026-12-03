@@ -1342,6 +1342,7 @@ impl RExpr {
                 let rv = r.eval(row, env, m)?;
                 Ok(or3(&lv, &rv))
             }),
+            RExpr::InList(operands) => outline(|| eval_in_list(operands, row, env, m)),
             RExpr::IsNull { operand, negated } => outline(|| {
                 m.charge(COSTS.operator_eval);
                 // IS [NOT] NULL is always a definite boolean, never unknown (CLAUDE.md §4). For a
@@ -3972,6 +3973,24 @@ fn eval_or_chain(e: &RExpr, row: &[Value], env: &EvalEnv, m: &mut Meter) -> Resu
             unreachable!("the spine holds OR nodes only")
         };
         let rv = r.eval(row, env, m)?;
+        acc = or3(&acc, &rv);
+    }
+    Ok(acc)
+}
+
+/// Evaluate an `InList` (`x IN (…)`, grammar.md §20) exactly as its left-deep OR chain evaluates
+/// (cost.md §7f): one `or` charge per chain node — `n − 1` — before any operand, then the operands
+/// left to right, folding with the Kleene OR and stopping at the first TRUE, which is returned as is.
+fn eval_in_list(operands: &[RExpr], row: &[Value], env: &EvalEnv, m: &mut Meter) -> Result<Value> {
+    for _ in 1..operands.len() {
+        m.charge(operator_cost("or"));
+    }
+    let mut acc = operands[0].eval(row, env, m)?;
+    for operand in &operands[1..] {
+        if matches!(acc, Value::Bool(true)) {
+            return Ok(acc);
+        }
+        let rv = operand.eval(row, env, m)?;
         acc = or3(&acc, &rv);
     }
     Ok(acc)

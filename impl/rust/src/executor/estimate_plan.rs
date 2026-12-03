@@ -95,6 +95,12 @@ fn estimate_expression_owner(
         RExpr::Not(child) | RExpr::IsNull { operand: child, .. } => {
             estimate_expression_owner(sp, child)
         }
+        // The chain's owner: its operands merged left to right, as the nested pairs merge.
+        RExpr::InList(operands) => operands
+            .iter()
+            .map(|o| estimate_expression_owner(sp, o))
+            .reduce(merge_expression_owner)
+            .expect("an InList has operands"),
         RExpr::InValues { lhs, .. } => estimate_expression_owner(sp, lhs),
         // The GIN-served shapes, which GIN term statistics price (statistics.md §6.1).
         RExpr::ArrayFunc { args, .. } if args.len() == 2 => merge_expression_owner(
@@ -388,6 +394,48 @@ impl Engine {
             RExpr::Or(lhs, rhs) => self
                 .estimate_predicate_selectivity_with_statistics(sp, Some(lhs))
                 .or(self.estimate_predicate_selectivity_with_statistics(sp, Some(rhs))),
+            // The left-deep chain's recursion, unrolled: descend the prefixes `o1 … ok` until one
+            // has a single owning relation (priced by its statistics, as the chain's node is) or
+            // only `o1` is left, then OR in each later operand. The OR rule's capped sum is
+            // associative, so the parts fold as a balanced tree (estimator.rs `or_selectivities`).
+            RExpr::InList(operands) => {
+                let mut owners = Vec::with_capacity(operands.len());
+                let mut owner = Ok(None);
+                for (i, o) in operands.iter().enumerate() {
+                    let own = estimate_expression_owner(sp, o);
+                    owner = if i == 0 {
+                        own
+                    } else {
+                        merge_expression_owner(owner, own)
+                    };
+                    owners.push(owner);
+                }
+                let mut k = operands.len() - 1; // the whole list was not single-owned
+                let mut parts = Vec::with_capacity(operands.len());
+                loop {
+                    if k == 1 {
+                        parts.push(self.estimate_predicate_selectivity_with_statistics(
+                            sp,
+                            Some(&operands[0]),
+                        ));
+                        break;
+                    }
+                    if let Ok(Some(rel)) = owners[k - 1]
+                        && let Some(rel) = self.estimate_plan_rel_scope(&sp.rels[rel])
+                    {
+                        let prefix: Vec<&RExpr> = operands[..k].iter().collect();
+                        parts.push(estimator_disjunction_selectivity_with_statistics(
+                            &prefix, &rel, self,
+                        ));
+                        break;
+                    }
+                    k -= 1;
+                }
+                for o in &operands[k..] {
+                    parts.push(self.estimate_predicate_selectivity_with_statistics(sp, Some(o)));
+                }
+                crate::estimator::or_selectivities(parts)
+            }
             RExpr::Not(child) => self
                 .estimate_predicate_selectivity_with_statistics(sp, Some(child))
                 .not(),

@@ -866,32 +866,20 @@ pub(crate) fn estimator_predicate_selectivity(
             }
             result
         }
-        RExpr::Or(..) => {
+        RExpr::Or(..) | RExpr::InList(..) => {
             let mut disjuncts = Vec::new();
             estimator_flatten_boolean(expr, false, &mut disjuncts);
-            let mut result: Option<Selectivity> = None;
-            for (i, disjunct) in disjuncts.iter().enumerate() {
-                let duplicate =
-                    estimator_equality_parts(disjunct).is_some_and(|(operand, literal)| {
-                        disjuncts[..i].iter().any(|prior| {
-                            estimator_equality_parts(prior).is_some_and(
-                                |(prior_operand, prior_literal)| {
-                                    rexpr_eq_shifted(operand, prior_operand, 0)
-                                        && rexpr_eq_shifted(literal, prior_literal, 0)
-                                },
-                            )
-                        })
-                    });
+            let mut parts = Vec::with_capacity(disjuncts.len());
+            let duplicates = estimator_duplicate_equalities(&disjuncts);
+            for (disjunct, duplicate) in disjuncts.iter().zip(duplicates) {
                 if duplicate {
                     continue;
                 }
-                let part = estimator_predicate_selectivity(Some(disjunct));
-                result = Some(match result {
-                    None => part,
-                    Some(lhs) => lhs.or(part),
-                });
+                parts.push(estimator_predicate_selectivity(Some(disjunct)));
             }
-            result.unwrap_or(Selectivity::Zero)
+            // The OR rule's capped sum is associative: a balanced fold keeps a long IN list's
+            // program shallow (estimator.rs `or_selectivities`).
+            crate::estimator::or_selectivities(parts)
         }
         RExpr::Not(child) => estimator_predicate_selectivity(Some(child)).not(),
         RExpr::Compare { lhs, rhs, .. } if estimator_is_null(lhs) || estimator_is_null(rhs) => {
@@ -1020,38 +1008,8 @@ pub(crate) fn estimator_predicate_selectivity_with_statistics(
             estimator_flatten_boolean(expr, true, &mut conjuncts);
             estimator_conjunction_selectivity_with_statistics(&conjuncts, rel, catalog)
         }
-        RExpr::Or(..) => {
-            if let Some(estimate) =
-                statistics_equality_disjunction_selectivity(expr, rel, catalog, false)
-            {
-                return estimate;
-            }
-            let mut disjuncts = Vec::new();
-            estimator_flatten_boolean(expr, false, &mut disjuncts);
-            let mut result: Option<Selectivity> = None;
-            for (i, disjunct) in disjuncts.iter().enumerate() {
-                let duplicate =
-                    estimator_equality_parts(disjunct).is_some_and(|(operand, literal)| {
-                        disjuncts[..i].iter().any(|prior| {
-                            estimator_equality_parts(prior).is_some_and(
-                                |(prior_operand, prior_literal)| {
-                                    rexpr_eq_shifted(operand, prior_operand, 0)
-                                        && rexpr_eq_shifted(literal, prior_literal, 0)
-                                },
-                            )
-                        })
-                    });
-                if duplicate {
-                    continue;
-                }
-                let part =
-                    estimator_predicate_selectivity_with_statistics(Some(disjunct), rel, catalog);
-                result = Some(match result {
-                    None => part,
-                    Some(lhs) => lhs.or(part),
-                });
-            }
-            result.unwrap_or(Selectivity::Zero)
+        RExpr::Or(..) | RExpr::InList(..) => {
+            estimator_disjunction_selectivity_with_statistics(&[expr], rel, catalog)
         }
         RExpr::Not(child) => statistics_negated_leaf_selectivity(child, rel, catalog)
             .unwrap_or_else(|| {
@@ -1062,11 +1020,48 @@ pub(crate) fn estimator_predicate_selectivity_with_statistics(
     }
 }
 
+/// The relation-aware selectivity of the OR of `sources` in order (each an OR, an `InList`, or a
+/// disjunct): the OR arm of [`estimator_predicate_selectivity_with_statistics`], also used for an
+/// `InList` prefix (estimate_plan.rs).
+pub(crate) fn estimator_disjunction_selectivity_with_statistics(
+    sources: &[&RExpr],
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+) -> crate::estimator::Selectivity {
+    if let Some(estimate) =
+        statistics_equality_disjunction_selectivity_over(sources, rel, catalog, false)
+    {
+        return estimate;
+    }
+    let mut disjuncts = Vec::new();
+    for source in sources {
+        estimator_flatten_boolean(source, false, &mut disjuncts);
+    }
+    let mut parts = Vec::with_capacity(disjuncts.len());
+    let duplicates = estimator_duplicate_equalities(&disjuncts);
+    for (disjunct, duplicate) in disjuncts.iter().zip(duplicates) {
+        if duplicate {
+            continue;
+        }
+        parts.push(estimator_predicate_selectivity_with_statistics(
+            Some(disjunct),
+            rel,
+            catalog,
+        ));
+    }
+    crate::estimator::or_selectivities(parts)
+}
+
 pub(crate) fn estimator_flatten_boolean<'a>(expr: &'a RExpr, and: bool, out: &mut Vec<&'a RExpr>) {
     match (and, expr) {
         (true, RExpr::And(lhs, rhs)) | (false, RExpr::Or(lhs, rhs)) => {
             estimator_flatten_boolean(lhs, and, out);
             estimator_flatten_boolean(rhs, and, out);
+        }
+        (false, RExpr::InList(operands)) => {
+            for operand in operands {
+                estimator_flatten_boolean(operand, and, out);
+            }
         }
         _ => out.push(expr),
     }
@@ -1165,6 +1160,49 @@ pub(crate) fn estimator_bound_is_null(src: &BoundSrc) -> bool {
         BoundSrc::Param(i) => plan_params::param_is_null(*i),
         _ => false,
     }
+}
+
+/// For each disjunct, whether an earlier one is the same equality: both `operand = literal`
+/// (`estimator_equality_parts`) with structurally equal operands and literals (`rexpr_eq_shifted`).
+/// Only an integer, boolean, text or NULL literal is ever structurally equal to another, so the
+/// earlier equalities are bucketed by that literal and a disjunct is compared only with its bucket —
+/// the same answer as comparing it with every earlier disjunct, without the quadratic walk over a
+/// long `IN` list (cost.md §7f).
+fn estimator_duplicate_equalities(disjuncts: &[&RExpr]) -> Vec<bool> {
+    #[derive(PartialEq, Eq, Hash)]
+    enum LiteralKey<'a> {
+        Int(i64),
+        Bool(bool),
+        Text(&'a str),
+        Null,
+    }
+    let mut seen: HashMap<LiteralKey<'_>, Vec<&RExpr>> = HashMap::new();
+    let mut out = Vec::with_capacity(disjuncts.len());
+    for disjunct in disjuncts {
+        let Some((operand, literal)) = estimator_equality_parts(disjunct) else {
+            out.push(false);
+            continue;
+        };
+        let key = match literal {
+            RExpr::ConstInt(n) => LiteralKey::Int(*n),
+            RExpr::ConstBool(b) => LiteralKey::Bool(*b),
+            RExpr::ConstText(t) => LiteralKey::Text(t),
+            RExpr::ConstNull => LiteralKey::Null,
+            _ => {
+                out.push(false);
+                continue;
+            }
+        };
+        let bucket = seen.entry(key).or_default();
+        let duplicate = bucket
+            .iter()
+            .any(|prior| rexpr_eq_shifted(operand, prior, 0));
+        if !duplicate {
+            bucket.push(operand);
+        }
+        out.push(duplicate);
+    }
+    out
 }
 
 fn estimator_equality_parts(expr: &RExpr) -> Option<(&RExpr, &RExpr)> {
@@ -2236,6 +2274,12 @@ pub(crate) fn estimator_operator_nodes(expr: Option<&RExpr>) -> i64 {
             }
             sat_add(total, estimator_operator_nodes(Some(spine)))
         }
+        // The chain's `n − 1` OR nodes (this one is counted below) and every operand.
+        RExpr::InList(operands) => operands
+            .iter()
+            .fold((operands.len() as i64).saturating_sub(2), |total, o| {
+                sat_add(total, estimator_operator_nodes(Some(o)))
+            }),
         RExpr::Cast { inner, .. }
         | RExpr::ArrayCast { inner, .. }
         | RExpr::CompositeCast { inner, .. }
@@ -2433,7 +2477,9 @@ pub(crate) fn estimator_expression_children(expr: &RExpr) -> Vec<&RExpr> {
             children.extend(on_error_default.as_deref());
             children
         }
-        RExpr::Row(fields) | RExpr::Array { elems: fields, .. } => fields.iter().collect(),
+        RExpr::Row(fields) | RExpr::Array { elems: fields, .. } | RExpr::InList(fields) => {
+            fields.iter().collect()
+        }
         RExpr::Field { base, .. } => vec![base],
         RExpr::Subscript {
             base, subscripts, ..
@@ -3051,6 +3097,7 @@ fn detect_interval_set_conjuncts(
         if !matches!(
             e,
             RExpr::Or(_, _)
+                | RExpr::InList(_)
                 | RExpr::Quantified { .. }
                 | RExpr::Subquery { .. }
                 | RExpr::InitPlan { .. }
@@ -3162,6 +3209,7 @@ fn walk_tuple_members(
             if !matches!(
                 e,
                 RExpr::Or(_, _)
+                    | RExpr::InList(_)
                     | RExpr::Quantified { .. }
                     | RExpr::Subquery { .. }
                     | RExpr::InitPlan { .. }
@@ -3233,6 +3281,15 @@ pub(crate) fn reduce_interval_union(
         let right = reduce_interval_union(r, key_idx, key_type, col_coll, siblings)?;
         left.extend(right);
         return Some(left);
+    }
+    if let RExpr::InList(operands) = e {
+        let mut specs = Vec::with_capacity(operands.len());
+        for operand in operands {
+            specs.extend(reduce_interval_union(
+                operand, key_idx, key_type, col_coll, siblings,
+            )?);
+        }
+        return Some(specs);
     }
     if let Some(spec) = as_array_point_spec(e, key_idx, key_type, col_coll, siblings) {
         return Some(vec![spec]);
@@ -4252,7 +4309,7 @@ pub(crate) fn gin_or_match(
         RExpr::And(l, r) => {
             gin_or_match(l, col_global, opclass).or_else(|| gin_or_match(r, col_global, opclass))
         }
-        RExpr::Or(..) => gin_or_arms(filter)
+        RExpr::Or(..) | RExpr::InList(..) => gin_or_arms(filter)
             .into_iter()
             .all(|arm| gin_match(arm, col_global, opclass).is_some())
             .then_some(filter),
@@ -4668,6 +4725,7 @@ pub(crate) fn rexpr_is_constant(e: &RExpr) -> bool {
         | RExpr::Regex { lhs, rhs, .. }
         | RExpr::And(lhs, rhs)
         | RExpr::Or(lhs, rhs) => rexpr_is_constant(lhs) && rexpr_is_constant(rhs),
+        RExpr::InList(operands) => operands.iter().all(rexpr_is_constant),
         RExpr::JsonGet { base, arg, .. }
         | RExpr::JsonHasKey { base, arg, .. }
         | RExpr::JsonDelete { base, arg, .. } => rexpr_is_constant(base) && rexpr_is_constant(arg),
@@ -6264,8 +6322,19 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
                 && rexpr_eq_shifted(la, lb, offset)
                 && rexpr_eq_shifted(ra, rb, offset)
         }
-        (And(la, ra), And(lb, rb)) | (Or(la, ra), Or(lb, rb)) => {
+        (And(la, ra), And(lb, rb)) => {
             rexpr_eq_shifted(la, lb, offset) && rexpr_eq_shifted(ra, rb, offset)
+        }
+        // An `InList` is its left-deep OR chain (cost.md §7f), so OR nodes and lists compare by
+        // their left spines: the same disjuncts in the same order. For two `Or` nodes this is the
+        // pairwise rule, unrolled.
+        (Or(..) | InList(_), Or(..) | InList(_)) => {
+            let (sa, sb) = (or_spine(a), or_spine(b));
+            sa.len() == sb.len()
+                && sa
+                    .iter()
+                    .zip(&sb)
+                    .all(|(x, y)| rexpr_eq_shifted(x, y, offset))
         }
         (
             IsNull {
@@ -6287,6 +6356,29 @@ pub(crate) fn rexpr_eq_shifted(a: &RExpr, b: &RExpr, offset: usize) -> bool {
         }
         _ => false,
     }
+}
+
+/// The disjuncts of an OR's left spine in order — an `InList`'s operands are its own left-deep
+/// chain's — with the leftmost being no OR. A right operand stays whole.
+fn or_spine(e: &RExpr) -> Vec<&RExpr> {
+    let mut rights = Vec::new();
+    let mut node = e;
+    loop {
+        match node {
+            RExpr::Or(l, r) => {
+                rights.push(r.as_ref());
+                node = l;
+            }
+            RExpr::InList(operands) => {
+                rights.extend(operands[1..].iter().rev());
+                node = &operands[0];
+            }
+            _ => break,
+        }
+    }
+    rights.push(node);
+    rights.reverse();
+    rights
 }
 
 pub(crate) fn collect_bound_terms(
@@ -7641,6 +7733,7 @@ pub(crate) fn discard_safe(e: &RExpr) -> bool {
         RExpr::Cast { inner, .. } => discard_safe(inner),
         RExpr::Neg { operand, .. } | RExpr::IsNull { operand, .. } => discard_safe(operand),
         RExpr::And(lhs, rhs) | RExpr::Or(lhs, rhs) => discard_safe(lhs) && discard_safe(rhs),
+        RExpr::InList(operands) => operands.iter().all(discard_safe),
         RExpr::Arith { lhs, rhs, .. }
         | RExpr::Compare { lhs, rhs, .. }
         | RExpr::Distinct { lhs, rhs, .. }

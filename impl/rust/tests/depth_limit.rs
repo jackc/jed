@@ -415,3 +415,34 @@ fn a_view_chain_fits_the_stack_budget() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn a_long_in_list_fits_the_stack_budget() {
+    // An IN list has no element cap (spec/design/cost.md §7f): it resolves to one flat node, so no walk
+    // descends once per element. A list far longer than any nesting limit — on a bound column, so it
+    // neither folds nor lowers to a point set, and on the primary key, so it does — plans, estimates,
+    // renders and evaluates on a thread of the documented budget.
+    std::thread::Builder::new()
+        .stack_size(TEST_STACK)
+        .spawn(|| {
+            let mut db = db();
+            db.set_max_sql_length(0);
+            db.query_outcome("INSERT INTO t VALUES (199999, 2)", &[])
+                .unwrap();
+            let list = (1..=200_000)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            for sql in [
+                format!("SELECT count(*) FROM t WHERE v + 0 IN ({list})"),
+                format!("SELECT count(*) FROM t WHERE v NOT IN ({list})"),
+                format!("SELECT count(*) FROM t WHERE id IN ({list})"),
+                format!("EXPLAIN (VERBOSE) SELECT id FROM t WHERE v IN ({list}) OR id IN ({list})"),
+            ] {
+                assert_eq!(code(&mut db, &sql), "ok", "{}", &sql[..60]);
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

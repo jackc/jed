@@ -1026,6 +1026,12 @@ pub(crate) enum RExpr {
     },
     And(Box<RExpr>, Box<RExpr>),
     Or(Box<RExpr>, Box<RExpr>),
+    /// A literal `x IN (v1, …, vn)` list with `n ≥ 2` (grammar.md §20, cost.md §7f): the operands
+    /// are the resolved `x = vi`, in list order, and the node is exactly the left-deep OR chain
+    /// `((x = v1 OR x = v2) OR …) OR x = vn` — its value, charges, folding, estimate, rendering and
+    /// point extraction are the chain's — held flat, so no walk descends once per element. A
+    /// one-element list resolves to its single `=`. `NOT IN` wraps it in `Not`.
+    InList(Vec<RExpr>),
     /// A jsonb accessor operator (`-> ->> #> #>>`, spec/design/json-sql-functions.md §1, J4). `op`
     /// selects field/index vs path and text-vs-jsonb; `base` evaluates to a jsonb document; `arg` is
     /// the key (text), array index (integer), or path (`text[]`). The result is jsonb (`-> #>`) or

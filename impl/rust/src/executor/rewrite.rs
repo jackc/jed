@@ -666,6 +666,7 @@ fn relation_of_slot(plan: &SelectPlan, slot: usize) -> Option<usize> {
 fn pushdown_safe(e: &RExpr) -> bool {
     match e {
         RExpr::And(l, r) | RExpr::Or(l, r) => pushdown_safe(l) && pushdown_safe(r),
+        RExpr::InList(operands) => operands.iter().all(pushdown_safe),
         RExpr::Not(operand) => pushdown_safe(operand),
         RExpr::Compare {
             op,
@@ -715,6 +716,12 @@ fn map_pushdown_safe(e: &RExpr, column: &dyn Fn(usize) -> Option<RExpr>) -> Opti
         RExpr::Param(i) => RExpr::Param(*i),
         RExpr::And(l, r) => RExpr::And(boxed(l)?, boxed(r)?),
         RExpr::Or(l, r) => RExpr::Or(boxed(l)?, boxed(r)?),
+        RExpr::InList(operands) => RExpr::InList(
+            operands
+                .iter()
+                .map(|o| map_pushdown_safe(o, column))
+                .collect::<Option<Vec<_>>>()?,
+        ),
         RExpr::Not(operand) => RExpr::Not(boxed(operand)?),
         RExpr::Compare {
             op,

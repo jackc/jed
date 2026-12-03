@@ -17,6 +17,15 @@ const FOLD_COST_LIMIT: i64 = 10000;
 /// Fold `e` in place.
 pub(crate) fn fold_constants(engine: &Engine, e: &mut RExpr) {
     fold_children(engine, e);
+    if matches!(e, RExpr::InList(_)) {
+        fold_in_list(engine, e);
+        return;
+    }
+    fold_node(engine, e);
+}
+
+/// Fold `e` itself, its children already folded.
+fn fold_node(engine: &Engine, e: &mut RExpr) {
     if !fold_admitted(e) {
         return;
     }
@@ -82,6 +91,11 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         RExpr::And(l, r) | RExpr::Or(l, r) => {
             fold_constants(engine, l);
             fold_constants(engine, r);
+        }
+        RExpr::InList(operands) => {
+            for o in operands {
+                fold_constants(engine, o);
+            }
         }
         RExpr::JsonGet { base, arg, .. }
         | RExpr::JsonHasKey { base, arg, .. }
@@ -202,6 +216,40 @@ fn fold_children(engine: &Engine, e: &mut RExpr) {
         | RExpr::DateClock { .. }
         | RExpr::ConstNull => {}
     }
+}
+
+/// Fold an `InList` (its operands already folded) exactly as its left-deep OR chain folds bottom-up
+/// (cost.md §7f). While the folded prefix is a single operand, the next chain node `prefix OR o` is
+/// folded as an `Or` is — evaluated when both are constants, else reduced by [`fold_connective`].
+/// Once the prefix is a chain it is no constant, so a node only drops a FALSE right operand. A list
+/// left with one operand becomes it.
+fn fold_in_list(engine: &Engine, e: &mut RExpr) {
+    let RExpr::InList(operands) = e else {
+        return;
+    };
+    let mut rest = std::mem::take(operands).into_iter();
+    let mut acc: Vec<RExpr> = rest.next().into_iter().collect();
+    for r in rest {
+        if acc.len() == 1 {
+            let l = acc.pop().expect("one operand");
+            let mut node = RExpr::Or(Box::new(l), Box::new(r));
+            fold_node(engine, &mut node);
+            match node {
+                RExpr::Or(l, r) => {
+                    acc.push(*l);
+                    acc.push(*r);
+                }
+                other => acc.push(other),
+            }
+        } else if !matches!(r, RExpr::ConstBool(false)) {
+            acc.push(r);
+        }
+    }
+    *e = if acc.len() == 1 {
+        acc.pop().expect("one operand")
+    } else {
+        RExpr::InList(acc)
+    };
 }
 
 /// Drop a constant operand of AND/OR that cannot change the value (planner.md §3.7): a left operand

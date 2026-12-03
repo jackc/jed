@@ -1155,6 +1155,7 @@ pub(crate) fn rexpr_references_outer(e: &RExpr, depth: usize) -> bool {
         RExpr::And(l, r) | RExpr::Or(l, r) => {
             rexpr_references_outer(l, depth) || rexpr_references_outer(r, depth)
         }
+        RExpr::InList(operands) => operands.iter().any(|o| rexpr_references_outer(o, depth)),
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }
         | RExpr::JsonCtor { operand, .. } => rexpr_references_outer(operand, depth),
@@ -1351,6 +1352,11 @@ fn collect_touched_mode(e: &RExpr, depth: usize, touched: &mut [bool], direct: b
         RExpr::And(l, r) | RExpr::Or(l, r) => {
             collect_touched_mode(l, depth, touched, direct);
             collect_touched_mode(r, depth, touched, direct);
+        }
+        RExpr::InList(operands) => {
+            for o in operands {
+                collect_touched_mode(o, depth, touched, direct);
+            }
         }
         RExpr::IsNull { operand, .. }
         | RExpr::IsJson { operand, .. }

@@ -1249,6 +1249,11 @@ fn statistics_collect_equality_disjunction<'a>(
         return statistics_collect_equality_disjunction(lhs, rel, column, literals)
             && statistics_collect_equality_disjunction(rhs, rel, column, literals);
     }
+    if let RExpr::InList(operands) = expr {
+        return operands
+            .iter()
+            .all(|o| statistics_collect_equality_disjunction(o, rel, column, literals));
+    }
     let Some((candidate, CmpOp::Eq, literal)) = statistics_comparison(expr, rel) else {
         return false;
     };
@@ -1268,9 +1273,23 @@ pub(crate) fn statistics_equality_disjunction_selectivity(
     catalog: &Engine,
     negated: bool,
 ) -> Option<crate::estimator::Selectivity> {
+    statistics_equality_disjunction_selectivity_over(&[expr], rel, catalog, negated)
+}
+
+/// [`statistics_equality_disjunction_selectivity`] of the OR of `exprs`, in order — an `InList`
+/// prefix is its operands (estimate_plan.rs).
+pub(crate) fn statistics_equality_disjunction_selectivity_over(
+    exprs: &[&RExpr],
+    rel: &ScopeRel<'_>,
+    catalog: &Engine,
+    negated: bool,
+) -> Option<crate::estimator::Selectivity> {
     let mut column = None;
     let mut literals = Vec::new();
-    if !statistics_collect_equality_disjunction(expr, rel, &mut column, &mut literals) {
+    if !exprs
+        .iter()
+        .all(|e| statistics_collect_equality_disjunction(e, rel, &mut column, &mut literals))
+    {
         return None;
     }
     let column = column?;

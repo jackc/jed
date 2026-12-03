@@ -39,12 +39,13 @@ use crate::token::Token;
 /// 1 MiB native stack in an optimized build (spec/design/cost.md §7.1).
 pub const MAX_EXPR_DEPTH: usize = 256;
 
-/// The maximum number of elements in an `IN (…)` value list (spec/design/cost.md §7f, grammar.md
-/// §20). The list is parsed flat, so `MAX_EXPR_DEPTH` never counts it, but it resolves to a
-/// left-deep OR chain of as many levels — the one place a statement's resolved depth is not bounded
-/// by its written nesting — and the walks below the parser recurse down that chain. The cap bounds
-/// it at 54001, like the depth limit: a fixed, cross-core-identical constant.
-pub const MAX_IN_LIST_ELEMENTS: usize = 1000;
+/// The largest `IN (…)` value list expansion (spec/design/cost.md §7f, grammar.md §20): the left
+/// operand's token count times the number of elements. An IN list resolves to one `x = vi` per
+/// element, each holding its own copy of `x`, so the resolved size grows as that product — the one
+/// place it is not linear in the statement's text. A larger product is 54001 at parse time, like the
+/// depth limit: a fixed, cross-core-identical constant. A bare-column list stays within it up to
+/// 1 048 576 elements.
+pub const MAX_IN_LIST_EXPANSION: usize = 1 << 20;
 
 /// Maximum length, in **bytes**, of a single identifier — table / column / type / alias /
 /// function name (spec/design/cost.md §7; CLAUDE.md §13). The §13 identifier-hardening gate for
@@ -6638,9 +6639,10 @@ impl Parser {
     fn parse_comparison(&mut self) -> Result<Expr> {
         // The operand, and an early return when no comparison follows, take a small frame; the
         // comparison itself is parsed in its own (spec/design/cost.md §7.1).
+        let start = self.pos;
         let lhs = self.parse_concat();
         if lhs.is_ok() && self.at_comparison() {
-            return self.parse_comparison_tail(lhs);
+            return self.parse_comparison_tail(lhs, start);
         }
         lhs
     }
@@ -6675,7 +6677,8 @@ impl Parser {
     }
 
     #[inline(never)]
-    fn parse_comparison_tail(&mut self, lhs: Result<Expr>) -> Result<Expr> {
+    /// `start` is the token index where the left operand began (an IN list's expansion bound).
+    fn parse_comparison_tail(&mut self, lhs: Result<Expr>, start: usize) -> Result<Expr> {
         let lhs = lhs?;
         if self.peek_keyword().as_deref() == Some("is") {
             return outline(|| {
@@ -6784,20 +6787,22 @@ impl Parser {
                         pos: op_pos,
                     });
                 }
+                // The list is parsed flat and resolves to one flat node (grammar.md §20), but each
+                // element holds its own copy of the left operand, so the operand's token count
+                // times the element count is bounded (spec/design/cost.md §7f): 54001, no position.
+                let lhs_tokens = self
+                    .pos
+                    .saturating_sub(start + usize::from(negated) + 2)
+                    .max(1);
                 let mut list = vec![self.parse_concat()?];
                 while matches!(self.peek(), Token::Comma) {
                     self.bump();
                     list.push(self.parse_concat()?);
-                    // The list is parsed flat, so the nesting counter never sees it — but it
-                    // resolves to an OR chain as deep as the list is long (grammar.md §20), which
-                    // the recursive walks below the parser descend. The element cap bounds that
-                    // depth the way MAX_EXPR_DEPTH bounds written nesting (spec/design/cost.md
-                    // §7f): 54001, no position.
-                    if list.len() > MAX_IN_LIST_ELEMENTS {
+                    if lhs_tokens.saturating_mul(list.len()) > MAX_IN_LIST_EXPANSION {
                         return Err(EngineError::new(
                             SqlState::StatementTooComplex,
                             format!(
-                                "statement too complex: IN list exceeds the maximum of {MAX_IN_LIST_ELEMENTS} elements"
+                                "statement too complex: IN list expansion exceeds the maximum of {MAX_IN_LIST_EXPANSION}"
                             ),
                         ));
                     }

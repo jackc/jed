@@ -3227,6 +3227,18 @@ pub(crate) fn render_rexpr(e: &RExpr) -> String {
         RExpr::Compare { op, lhs, rhs, .. } => binary(lhs, bound_op_text(*op), rhs),
         RExpr::And(lhs, rhs) => binary(lhs, "and", rhs),
         RExpr::Or(lhs, rhs) => binary(lhs, "or", rhs),
+        // The left-deep chain's rendering, built in one pass (cost.md §7f): every chain node's
+        // opening parenthesis, then each operand closing one.
+        RExpr::InList(operands) => {
+            let mut text = "(".repeat(operands.len() - 1);
+            text.push_str(&render_rexpr(&operands[0]));
+            for operand in &operands[1..] {
+                text.push_str(" or ");
+                text.push_str(&render_rexpr(operand));
+                text.push(')');
+            }
+            text
+        }
         RExpr::JsonGet { op, base, arg } => binary(base, explain_json_get(*op), arg),
         RExpr::JsonContains { a, b } => binary(a, "@>", b),
         RExpr::JsonHasKey { kind, base, arg } => binary(base, explain_json_has_key(*kind), arg),
@@ -7408,16 +7420,16 @@ fn resolve_node(
             // → 22003, a cross-family element → 42804) falls out; the OR / NOT nodes are built
             // here exactly as resolve_and_or / the NOT arm build them (both operands bool — an
             // `=` always is), so the three-valued NULL semantics and cost fall out too. The chain
-            // is assembled in a loop, not resolved as one tree: it is as deep as the list is
-            // long, and resolving it recursively would use native stack per element (cost.md
-            // §7). The LHS is evaluated once per element (the OR-chain model — a documented cost
-            // consequence, cost.md §3).
+            // is held flat, as one `InList` node over the per-element `=` resolutions — the chain
+            // in every observable, but no walk descends once per element (cost.md §7f). The LHS
+            // is evaluated once per element (the OR-chain model — a documented cost consequence,
+            // cost.md §3).
             // A bpchar left operand makes the list's common type bpchar (PostgreSQL resolves IN by
             // select_common_type over the operand and the list, the left operand first), so a text
             // element is read as bpchar rather than comparing as text (bpchar.md §5).
             let bpchar_lhs = !is_adaptable_operand(lhs)
                 && resolve(scope, lhs, None, agg, params)?.1 == ResolvedType::Bpchar;
-            let mut folded: Option<RExpr> = None;
+            let mut operands: Vec<RExpr> = Vec::with_capacity(list.len());
             for elem in list {
                 let elem = if bpchar_lhs
                     && !is_adaptable_operand(elem)
@@ -7437,12 +7449,15 @@ fn resolve_node(
                 };
                 let eq = binary_expr(BinaryOp::Eq, (**lhs).clone(), elem, *pos);
                 let (req, _) = resolve(scope, &eq, None, agg, params)?;
-                folded = Some(match folded {
-                    None => req,
-                    Some(acc) => RExpr::Or(Box::new(acc), Box::new(req)),
-                });
+                operands.push(req);
             }
-            let mut node = folded.expect("IN list is non-empty (parser guarantees ≥1)");
+            let mut node = if operands.len() == 1 {
+                operands
+                    .pop()
+                    .expect("IN list is non-empty (parser guarantees ≥1)")
+            } else {
+                RExpr::InList(operands)
+            };
             if *negated {
                 node = RExpr::Not(Box::new(node));
             }
