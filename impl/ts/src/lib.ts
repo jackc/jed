@@ -578,6 +578,9 @@ export const SUPPORTED_CAPABILITIES: readonly string[] = [
   // DISTINCT ON over a scan that already yields its sort order dedups as rows stream, and LIMIT
   // stops the scan (planner.md §4).
   "query.distinct_on_streaming",
+  // A WHERE conjunct over a DISTINCT ON body's bare ON-key columns is pushed into the body
+  // (planner.md §3.2).
+  "query.distinct_on_pushdown",
   // FROM-less SELECT: one virtual zero-column row, no scan cost (grammar.md §34).
   "query.select_no_from",
   // Set-returning functions in FROM: generate_series, a computed row source, including
