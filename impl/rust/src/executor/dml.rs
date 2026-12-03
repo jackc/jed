@@ -1890,41 +1890,19 @@ impl Engine {
                 format!("table does not exist: {table}"),
             )
         })?;
-        // `ON CONFLICT (cols) WHERE index_predicate` (upsert.md §2): the target's elements are
-        // checked first, in order (ASC/DESC 42P10, column 42703, collation / operator class 42704),
-        // then the predicate resolves against the table like a partial-index predicate (subquery
-        // 0A000, `$N` 42P02, aggregate 42803, window 42P20; no type or mutability check —
-        // PostgreSQL's), and only then is the arbiter inferred (42P10).
-        let index_predicate = match &oc.index_predicate {
-            None => None,
-            Some(pred) => {
-                if vw.is_some() {
-                    return Err(EngineError::new(
-                        SqlState::FeatureNotSupported,
-                        "ON CONFLICT ... WHERE through a view is not supported",
-                    ));
-                }
-                if let Some(ConflictTarget::Columns(cols)) = &oc.target {
-                    for c in cols {
-                        check_conflict_ordering(c)?;
-                        col_idx(tdef, &c.name)?;
-                        check_conflict_names(self, c)?;
-                    }
-                }
-                reject_index_predicate_structure(pred)?;
-                let scope = Scope::index(self, tdef);
-                let mut pt = ParamTypes::for_index();
-                let mut agg = AggCtx::Forbidden;
-                Some(resolve(&scope, pred, None, &mut agg, &mut pt)?.0)
-            }
-        };
-        let arbiter = match vw {
-            Some(vw) => {
-                let mapped = vw.conflict_target(self, tdef, oc.target.as_ref())?;
-                resolve_arbiter(self, tdef, mapped.as_ref(), None)?
-            }
-            None => resolve_arbiter(self, tdef, oc.target.as_ref(), index_predicate.as_ref())?,
-        };
+        // The arbiters (upsert.md §2): the target's elements in order (ASC/DESC 42P10, the column
+        // 42703 or the expression's own errors, collation / operator class 42704), then the `WHERE
+        // index_predicate`, which resolves like a partial-index predicate (subquery 0A000, `$N`
+        // 42P02, aggregate 42803, window 42P20; no type or mutability check — PostgreSQL's), and
+        // only then the index search (42P10). Through a view both are written in its columns
+        // (views.md §15.7).
+        let arbiters = resolve_arbiters(
+            self,
+            tdef,
+            vw,
+            oc.target.as_ref(),
+            oc.index_predicate.as_ref(),
+        )?;
         let action = match &oc.action {
             ConflictAction::DoNothing => ConflictActionPlan::DoNothing,
             ConflictAction::DoUpdate {
@@ -1932,7 +1910,7 @@ impl Engine {
                 filter,
             } => {
                 // DO UPDATE requires a target (spec/design/upsert.md §2) — PostgreSQL's message.
-                if arbiter.is_none() {
+                if arbiters.is_empty() {
                     return Err(EngineError::new(
                         SqlState::SyntaxError,
                         "ON CONFLICT DO UPDATE requires inference specification or constraint name",
@@ -1940,7 +1918,7 @@ impl Engine {
                 }
                 // An exclusion constraint arbitrates DO NOTHING only (PostgreSQL's
                 // infer_arbiter_indexes).
-                if matches!(arbiter, Some(Arbiter::Exclusion(_))) {
+                if matches!(arbiters.first(), Some(Arbiter::Exclusion(_))) {
                     return Err(EngineError::new(
                         SqlState::WrongObjectType,
                         "ON CONFLICT DO UPDATE not supported with exclusion constraints",
@@ -2050,7 +2028,7 @@ impl Engine {
                 }
             }
         };
-        Ok(ConflictPlan { arbiter, action })
+        Ok(ConflictPlan { arbiters, action })
     }
 
     /// Look up the EXISTING (committed) conflicting row for an arbiter key `ak`
@@ -2160,10 +2138,10 @@ impl Engine {
         // Planned updates: (old storage key, new storage key, new row, old row). The keys differ
         // when the DO UPDATE assigned a primary-key column (a re-key — upsert.md §5).
         let mut updates: Vec<(Vec<u8>, Vec<u8>, Row, Row)> = Vec::new();
-        // The overlay (upsert.md §3): the arbiter keys of rows this statement inserted or updated
-        // (an update's NEW key — the §4 second-affect rule), and the storage keys of the committed
-        // rows it updated (their committed arbiter entry no longer describes them).
-        let mut affected_arbiter: HashSet<Vec<u8>> = HashSet::new();
+        // The overlay (upsert.md §3): per arbiter, the arbiter keys of rows this statement inserted
+        // or updated (an update's NEW key — the §4 second-affect rule), and the storage keys of the
+        // committed rows it updated (their committed arbiter entry no longer describes them).
+        let mut affected_arbiter: Vec<HashSet<Vec<u8>>> = vec![HashSet::new(); plan.arbiters.len()];
         let mut affected_stored: HashSet<Vec<u8>> = HashSet::new();
         let pk_assigned = match &plan.action {
             ConflictActionPlan::DoUpdate {
@@ -2213,10 +2191,10 @@ impl Engine {
                 .map_err(|e| e.at_row(r))?;
             self.eval_checks(checks, &row, rng, &relation, meter)?;
 
-            match &plan.arbiter {
+            match plan.arbiters.as_slice() {
                 // No-target DO NOTHING: skip on ANY uniqueness conflict (committed OR an
                 // earlier planned insert); else insert (upsert.md §2/§3).
-                None => {
+                [] => {
                     let pkk = (!pk.is_empty())
                         .then(|| encode_pk_key(pk, &col_types, &colls, &row))
                         .transpose()?;
@@ -2264,7 +2242,7 @@ impl Engine {
                 // An `ON CONSTRAINT` exclusion arbiter (DO NOTHING only — resolve rejects DO UPDATE
                 // with 42809): skip a row this constraint excludes against a stored row or an
                 // earlier planned insert; any other conflict is caught by the end-state validation.
-                Some(Arbiter::Exclusion(e)) => {
+                [Arbiter::Exclusion(e)] => {
                     if self.exclusion_conflicts_planned(
                         table,
                         &exc_checks[*e],
@@ -2279,27 +2257,43 @@ impl Engine {
                     view_check(&row, meter)?;
                     inserts.push(row);
                 }
-                // Arbiter present (DO UPDATE always; DO NOTHING with a target).
-                Some(arb) => {
-                    let Some(ak) =
-                        self.arbiter_probe_key(arb, pk, &col_types, &colls, &rindexes, &row)?
-                    else {
-                        // A NULL-bearing arbiter key never conflicts (NULLS DISTINCT) — plain insert.
-                        view_check(&row, meter)?;
-                        inserts.push(row);
-                        continue;
-                    };
-                    // §3 step 2: an UNAFFECTED committed row holding the arbiter key. A committed row
-                    // this statement already updated is found, if at all, by its new key (step 3).
-                    let existing = match self.arbiter_existing(arb, table, &indexes, &ak)? {
-                        Some((ekey, _)) if affected_stored.contains(&ekey) => None,
-                        found => found,
-                    };
+                // Arbiters present (DO UPDATE always; DO NOTHING with a target).
+                arbs => {
+                    // §3 step 1: the row's key on each arbiter (`None` when NULL-bearing, or
+                    // outside a partial arbiter's predicate — it never conflicts there).
+                    let mut keys: Vec<Option<Vec<u8>>> = Vec::with_capacity(arbs.len());
+                    for arb in arbs {
+                        keys.push(
+                            self.arbiter_probe_key(arb, pk, &col_types, &colls, &rindexes, &row)?,
+                        );
+                    }
+                    // §3 steps 2–3, arbiter by arbiter in order: the first arbiter on which the row
+                    // meets an UNAFFECTED committed row decides a conflict with it; the first on
+                    // which it meets a row this statement already inserted or updated decides a
+                    // second affect (§4). A committed row this statement already updated is found,
+                    // if at all, by its new key.
+                    let mut existing = None;
+                    let mut second_affect = false;
+                    for (a, arb) in arbs.iter().enumerate() {
+                        let Some(ak) = &keys[a] else {
+                            continue;
+                        };
+                        match self.arbiter_existing(arb, table, &indexes, ak)? {
+                            Some((ekey, _)) if affected_stored.contains(&ekey) => {}
+                            Some(found) => {
+                                existing = Some(found);
+                                break;
+                            }
+                            None => {}
+                        }
+                        if affected_arbiter[a].contains(ak) {
+                            second_affect = true;
+                            break;
+                        }
+                    }
                     match existing {
                         None => {
-                            // §3 step 3: a row this statement already inserted or updated holds
-                            // the key — it may not be affected again (§4).
-                            if affected_arbiter.contains(&ak) {
+                            if second_affect {
                                 match &plan.action {
                                     ConflictActionPlan::DoNothing => continue, // skip
                                     ConflictActionPlan::DoUpdate { .. } => {
@@ -2310,9 +2304,13 @@ impl Engine {
                                     }
                                 }
                             }
-                            // No conflict on the arbiter → insert (a non-arbiter conflict is
+                            // No conflict on any arbiter → insert (a non-arbiter conflict is
                             // caught by the end-state validation below).
-                            affected_arbiter.insert(ak);
+                            for (a, k) in keys.into_iter().enumerate() {
+                                if let Some(k) = k {
+                                    affected_arbiter[a].insert(k);
+                                }
+                            }
                             view_check(&row, meter)?;
                             inserts.push(row);
                         }
@@ -2392,10 +2390,12 @@ impl Engine {
                                 } else {
                                     ekey.clone()
                                 };
-                                if let Some(nak) = self.arbiter_probe_key(
-                                    arb, pk, &col_types, &colls, &rindexes, &new_row,
-                                )? {
-                                    affected_arbiter.insert(nak);
+                                for (a, arb) in arbs.iter().enumerate() {
+                                    if let Some(nak) = self.arbiter_probe_key(
+                                        arb, pk, &col_types, &colls, &rindexes, &new_row,
+                                    )? {
+                                        affected_arbiter[a].insert(nak);
+                                    }
                                 }
                                 affected_stored.insert(ekey.clone());
                                 updates.push((ekey, new_key, new_row, erow));

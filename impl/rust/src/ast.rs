@@ -946,12 +946,17 @@ pub enum ConflictTarget {
     Constraint(String),
 }
 
-/// One element of an `ON CONFLICT ( … )` inference list (spec/design/upsert.md §2): a column and
-/// PostgreSQL's optional decorations. `ordering` / `nulls` record a written `ASC`/`DESC` /
-/// `NULLS FIRST|LAST`, parsed only so resolution can reject them (42P10) in element order.
+/// One element of an `ON CONFLICT ( … )` inference list (spec/design/upsert.md §2): a column or an
+/// expression (spelled like a `CREATE INDEX` key) and PostgreSQL's optional decorations.
+/// `ordering` / `nulls` record a written `ASC`/`DESC` / `NULLS FIRST|LAST`, parsed only so
+/// resolution can reject them (42P10) in element order.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ConflictColumn {
+    /// The column, for a column element (empty for an expression element).
     pub name: String,
+    /// The expression, for an expression element (`lower(email)`, `(a + b)`); a parenthesized bare
+    /// column (`(a)`) is a column element.
+    pub expr: Option<Expr>,
     /// `COLLATE "name"` — the collation the column's index key must use.
     pub collation: Option<String>,
     /// A bare B-tree operator-class name (`text_ops`) the column's index key must use.

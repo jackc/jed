@@ -2496,9 +2496,10 @@ pub(crate) fn parse_bool_literal(s: &str) -> Result<bool> {
 
 /// A resolved `ON CONFLICT` clause (spec/design/upsert.md), built by `resolve_on_conflict`.
 pub(crate) struct ConflictPlan {
-    /// The arbiter constraint whose violation triggers the action. `None` only with
-    /// `DoNothing` (any uniqueness conflict is then skipped).
-    pub(crate) arbiter: Option<Arbiter>,
+    /// The arbiter constraints whose violation triggers the action, in the upsert.md §2 order
+    /// (primary key, then unique indexes by name). Empty only with `DoNothing` and no target (any
+    /// uniqueness conflict is then skipped); an `ON CONSTRAINT` target names exactly one.
+    pub(crate) arbiters: Vec<Arbiter>,
     pub(crate) action: ConflictActionPlan,
 }
 
@@ -2609,127 +2610,235 @@ fn column_btree_opclass(ty: &Type) -> Option<&'static str> {
     }
 }
 
-/// Whether a column's index keys satisfy an inference element's decorations (upsert.md §2): a
-/// `COLLATE` needs a collatable column (text / bpchar, or an array of either) frozen under that
-/// collation, an operator class needs the column type's default class. Every jed key over a column shares the column's
-/// collation and class, so this depends on the column alone.
-fn conflict_decorations_hold(col: &Column, c: &ConflictColumn) -> bool {
+/// Whether index keys of type `ty` under `key_collation` (`None` is `C`) satisfy an inference
+/// element's decorations (upsert.md §2): a `COLLATE` needs a collatable key (text / bpchar, or an
+/// array of either) under that collation, an operator class needs the key type's default class.
+/// Every jed key over a column shares the column's collation and class, and an expression key's are
+/// its result's, so this depends on the key alone.
+fn key_decorations_hold(ty: &Type, key_collation: Option<&str>, c: &ConflictColumn) -> bool {
     if let Some(coll) = &c.collation {
-        let collatable = match &col.ty {
+        let collatable = match ty {
             Type::Scalar(ScalarType::Text | ScalarType::Bpchar) => true,
             Type::Array(e) => matches!(**e, Type::Scalar(ScalarType::Text | ScalarType::Bpchar)),
             _ => false,
         };
-        if !collatable || col.collation.as_deref().unwrap_or("C") != coll.as_str() {
+        if !collatable || key_collation.unwrap_or("C") != coll.as_str() {
             return false;
         }
     }
     if let Some(op) = &c.opclass
-        && canonical_btree_opclass(op) != column_btree_opclass(&col.ty)
+        && canonical_btree_opclass(op) != column_btree_opclass(ty)
     {
         return false;
     }
     true
 }
 
-/// Resolve an `ON CONFLICT` target into an `Arbiter` (spec/design/upsert.md §2): a column list is
-/// matched as an order-independent SET against a unique index / the primary key (no match →
-/// 42P10), each element first checked in order (ASC/DESC 42P10, column 42703, collation /
-/// operator class 42704) and its decorations then narrowing the match; `ON CONSTRAINT name` names
-/// a unique index or the synthesized `<table>_pkey` (miss → 42704). `None` target → `None`
-/// arbiter (legal only with `DO NOTHING`).
-///
-/// `index_predicate` is the resolved `WHERE index_predicate` of a column target (table-local
-/// columns): with it, a PARTIAL unique index whose predicate it implies (indexes.md §9.1) is also
-/// inferable, after the PK and every non-partial unique index (each in name byte order). Without it
-/// no partial index is inferred, as in PostgreSQL. The decorations narrow partial candidates too.
-pub(crate) fn resolve_arbiter(
+/// One resolved `ON CONFLICT` inference element (upsert.md §2): a column of the target table, or
+/// an expression over its columns (resolved and constant-folded like an index expression key).
+enum InferKey {
+    Column(usize),
+    Expr(RExpr),
+}
+
+/// The structural index-expression match (indexes.md §5.1) between two table-local trees.
+fn infer_expr_eq(a: &RExpr, b: &RExpr) -> bool {
+    rexpr_eq_shifted(a, b, 0)
+}
+
+/// Resolve an `ON CONFLICT` target into its arbiters (spec/design/upsert.md §2). An inference list
+/// resolves element by element — the written ordering (42P10), then the column (42703) or the
+/// expression (resolved against the table like an index expression key, or against the view's
+/// columns for a write through `vw` — views.md §15.7), then the collation / operator-class names
+/// (42704) — then the `WHERE index_predicate` resolves the same way, and only then are the unique
+/// indexes / primary key matched: every inferable one is an arbiter, primary key first, then the
+/// unique indexes in name byte order; none is 42P10. `ON CONSTRAINT name` names one unique index,
+/// the synthesized `<table>_pkey`, or an exclusion constraint (miss 42704; always 42704 through a
+/// view). No target → no arbiters (legal only with `DO NOTHING`).
+pub(crate) fn resolve_arbiters(
     catalog: &Engine,
     tdef: &Table,
+    vw: Option<&ViewWrite>,
     target: Option<&ConflictTarget>,
-    index_predicate: Option<&RExpr>,
-) -> Result<Option<Arbiter>> {
-    let target = match target {
-        None => return Ok(None),
-        Some(t) => t,
+    index_predicate: Option<&Expr>,
+) -> Result<Vec<Arbiter>> {
+    let Some(target) = target else {
+        return Ok(Vec::new());
     };
-    let pk = tdef.pk_indices();
-    match target {
-        ConflictTarget::Columns(cols) => {
-            let mut want = std::collections::BTreeSet::new();
-            let mut decorations_hold = true;
-            for c in cols {
-                check_conflict_ordering(c)?;
-                let idx = col_idx(tdef, &c.name)?; // unknown column → 42703
-                check_conflict_names(catalog, c)?;
-                decorations_hold &= conflict_decorations_hold(&tdef.columns[idx], c);
-                want.insert(idx);
-            }
-            // A decoration its column's keys do not satisfy rules out every index (upsert.md §2).
-            if decorations_hold
-                && !pk.is_empty()
-                && pk
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    == want
-            {
-                return Ok(Some(Arbiter::PrimaryKey));
-            }
-            for (i, def) in tdef.indexes.iter().enumerate() {
-                // A conflict-target COLUMN list matches only a plain-column unique index (an
-                // expression unique index is arbitrated by `ON CONSTRAINT <name>` — upsert.md §3).
-                // A PARTIAL unique index is matched only through an implying `WHERE
-                // index_predicate` (below), as in PostgreSQL.
-                if decorations_hold
-                    && def.unique
-                    && def.predicate.is_none()
-                    && def.column_ordinals().is_some_and(|c| {
-                        c.into_iter().collect::<std::collections::BTreeSet<_>>() == want
-                    })
-                {
-                    return Ok(Some(Arbiter::Index(i)));
-                }
-            }
-            if let Some(filter) = index_predicate.filter(|_| decorations_hold) {
-                for (i, def) in tdef.indexes.iter().enumerate() {
-                    if def.unique
-                        && def.predicate.is_some()
-                        && def.column_ordinals().is_some_and(|c| {
-                            c.into_iter().collect::<std::collections::BTreeSet<_>>() == want
-                        })
-                        && partial_index_implied(filter, tdef, 0, def, catalog)
-                    {
-                        return Ok(Some(Arbiter::Index(i)));
-                    }
-                }
-            }
-            Err(EngineError::new(
-                SqlState::InvalidColumnReference,
-                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-            ))
-        }
+    let cols = match target {
         ConflictTarget::Constraint(name) => {
-            let pkey = pkey_name(&tdef.name);
-            if !pk.is_empty() && name == &pkey {
-                return Ok(Some(Arbiter::PrimaryKey));
+            if let Some(vw) = vw {
+                return Err(EngineError::new(
+                    SqlState::UndefinedObject,
+                    format!("constraint {name} for table {} does not exist", vw.view),
+                ));
             }
-            if let Some(i) = tdef
-                .indexes
-                .iter()
-                .position(|d| d.is_unique_constraint() && d.name == *name)
-            {
-                return Ok(Some(Arbiter::Index(i)));
-            }
-            if let Some(i) = tdef.exclusions.iter().position(|e| e.name == *name) {
-                return Ok(Some(Arbiter::Exclusion(i)));
-            }
-            Err(EngineError::new(
-                SqlState::UndefinedObject,
-                format!("constraint {} for table {} does not exist", name, tdef.name),
-            ))
+            return resolve_constraint_arbiter(tdef, name).map(|a| vec![a]);
         }
+        ConflictTarget::Columns(cols) => cols,
+    };
+    // The scope elements and the predicate resolve in: the table's columns (an index expression's
+    // scope), or the view's, each denoting its base column or read-only select item.
+    let mut scope = Scope::write_target(catalog, tdef, vw);
+    scope.storage_collation = true;
+    let resolve_expr = |e: &Expr| -> Result<RExpr> {
+        reject_index_predicate_structure(e)?;
+        let mut pt = ParamTypes::for_index();
+        let (mut node, _) = resolve(&scope, e, None, &mut AggCtx::Forbidden, &mut pt)?;
+        fold::fold_constants(catalog, &mut node);
+        Ok(node)
+    };
+    let mut elems: Vec<(InferKey, &ConflictColumn)> = Vec::with_capacity(cols.len());
+    for c in cols {
+        check_conflict_ordering(c)?;
+        let key = match (&c.expr, vw) {
+            (None, None) => InferKey::Column(col_idx(tdef, &c.name)?),
+            (None, Some(vw)) => {
+                if !vw.top.columns.iter().any(|col| col.name == c.name) {
+                    return Err(undefined_column(&c.name));
+                }
+                match resolve_expr(&Expr::Column(c.name.clone(), SrcPos::NONE))? {
+                    RExpr::Column(i) => InferKey::Column(i),
+                    node => InferKey::Expr(node),
+                }
+            }
+            (Some(e), _) => match resolve_expr(e)? {
+                RExpr::Column(i) => InferKey::Column(i),
+                node => InferKey::Expr(node),
+            },
+        };
+        check_conflict_names(catalog, c)?;
+        elems.push((key, c));
     }
+    let filter = index_predicate.map(resolve_expr).transpose()?;
+
+    let want: std::collections::BTreeSet<usize> = elems
+        .iter()
+        .filter_map(|(k, _)| match k {
+            InferKey::Column(i) => Some(*i),
+            InferKey::Expr(_) => None,
+        })
+        .collect();
+    let has_expr = elems.iter().any(|(k, _)| matches!(k, InferKey::Expr(_)));
+    // A column element's decorations hold for every index or none (a key over a column has the
+    // column's collation and class); one that fails rules out every index (upsert.md §2).
+    let columns_hold = elems.iter().all(|(k, c)| match k {
+        InferKey::Column(i) => {
+            let col = &tdef.columns[*i];
+            key_decorations_hold(&col.ty, col.collation.as_deref(), c)
+        }
+        InferKey::Expr(_) => true,
+    });
+    let mut arbiters = Vec::new();
+    if !columns_hold {
+        return Err(no_matching_arbiter());
+    }
+    let pk = tdef.pk_indices();
+    if !has_expr
+        && !pk.is_empty()
+        && pk
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            == want
+    {
+        arbiters.push(Arbiter::PrimaryKey);
+    }
+    for (i, def) in tdef.indexes.iter().enumerate() {
+        if !def.unique {
+            continue;
+        }
+        let plain: std::collections::BTreeSet<usize> = def
+            .keys
+            .iter()
+            .filter_map(|k| match k {
+                IndexKey::Column(c) => Some(*c),
+                IndexKey::Expr(_) => None,
+            })
+            .collect();
+        let index_has_expr = def.keys.iter().any(|k| matches!(k, IndexKey::Expr(_)));
+        if plain != want || index_has_expr != has_expr {
+            continue;
+        }
+        // A partial index needs a WHERE that implies its predicate.
+        if def.predicate.is_some()
+            && !filter
+                .as_ref()
+                .is_some_and(|f| partial_index_implied(f, tdef, 0, def, catalog))
+        {
+            continue;
+        }
+        if has_expr {
+            // An index whose stored text does not parse cannot be resolved, so it matches nothing.
+            let Ok(rindex) = catalog.resolve_index(tdef, def) else {
+                continue;
+            };
+            let keys: Vec<(&RExpr, &Type, Option<&str>)> = rindex
+                .keys
+                .iter()
+                .filter_map(|k| match k {
+                    ResolvedKey::Expr(e, ty, coll) => {
+                        Some((e, ty, coll.as_ref().map(|c| c.name.as_str())))
+                    }
+                    ResolvedKey::Column(_) => None,
+                })
+                .collect();
+            let elem_exprs: Vec<(&RExpr, &ConflictColumn)> = elems
+                .iter()
+                .filter_map(|(k, c)| match k {
+                    InferKey::Expr(e) => Some((e, *c)),
+                    InferKey::Column(_) => None,
+                })
+                .collect();
+            // Every element equals a key that satisfies its decorations, and every key equals an
+            // element (PostgreSQL's infer_arbiter_indexes).
+            let elems_match = elem_exprs.iter().all(|(e, c)| {
+                keys.iter()
+                    .any(|(k, ty, coll)| infer_expr_eq(e, k) && key_decorations_hold(ty, *coll, c))
+            });
+            let keys_match = keys
+                .iter()
+                .all(|(k, ..)| elem_exprs.iter().any(|(e, _)| infer_expr_eq(e, k)));
+            if !elems_match || !keys_match {
+                continue;
+            }
+        }
+        arbiters.push(Arbiter::Index(i));
+    }
+    if arbiters.is_empty() {
+        return Err(no_matching_arbiter());
+    }
+    Ok(arbiters)
+}
+
+/// The 42P10 of an inference target no unique index / primary key matches (upsert.md §2).
+fn no_matching_arbiter() -> EngineError {
+    EngineError::new(
+        SqlState::InvalidColumnReference,
+        "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+    )
+}
+
+/// `ON CONSTRAINT name` (upsert.md §2): the synthesized `<table>_pkey`, else a unique constraint
+/// index, else an exclusion constraint of that name; a miss is 42704.
+fn resolve_constraint_arbiter(tdef: &Table, name: &str) -> Result<Arbiter> {
+    if !tdef.pk_indices().is_empty() && name == pkey_name(&tdef.name) {
+        return Ok(Arbiter::PrimaryKey);
+    }
+    if let Some(i) = tdef
+        .indexes
+        .iter()
+        .position(|d| d.is_unique_constraint() && d.name == name)
+    {
+        return Ok(Arbiter::Index(i));
+    }
+    if let Some(i) = tdef.exclusions.iter().position(|e| e.name == name) {
+        return Ok(Arbiter::Exclusion(i));
+    }
+    Err(EngineError::new(
+        SqlState::UndefinedObject,
+        format!("constraint {} for table {} does not exist", name, tdef.name),
+    ))
 }
 
 /// The arbiter key of a candidate row (spec/design/upsert.md §3): the storage key for a PK

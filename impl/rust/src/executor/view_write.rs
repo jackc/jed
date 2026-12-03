@@ -106,60 +106,6 @@ pub(crate) struct ViewWrite {
     pub(crate) default_overrides: Vec<(usize, DefaultExpr)>,
 }
 
-impl ViewWrite {
-    /// Map an `ON CONFLICT` target through the view to the base table (views.md §15.7): a column
-    /// list names view columns, each of which must exist (`42703`) and lead to a base column — a
-    /// read-only column leads to an expression, which no unique index's column list matches
-    /// (`42P10`). A view has no constraints, so `ON CONSTRAINT` is always `42704`.
-    pub(crate) fn conflict_target(
-        &self,
-        catalog: &Engine,
-        table: &Table,
-        target: Option<&ConflictTarget>,
-    ) -> Result<Option<ConflictTarget>> {
-        match target {
-            None => Ok(None),
-            Some(ConflictTarget::Constraint(name)) => Err(EngineError::new(
-                SqlState::UndefinedObject,
-                format!("constraint {name} for table {} does not exist", self.view),
-            )),
-            Some(ConflictTarget::Columns(cols)) => {
-                // Each element in order: its written ordering, the view column, then its
-                // decoration names (upsert.md §2) — PostgreSQL resolves the target against the
-                // view before the rewrite maps it.
-                let mut positions = Vec::with_capacity(cols.len());
-                for c in cols {
-                    check_conflict_ordering(c)?;
-                    let k = self
-                        .top
-                        .columns
-                        .iter()
-                        .position(|col| col.name == c.name)
-                        .ok_or_else(|| undefined_column(&c.name))?;
-                    check_conflict_names(catalog, c)?;
-                    positions.push(k);
-                }
-                let mut base = Vec::with_capacity(positions.len());
-                for (c, k) in cols.iter().zip(positions) {
-                    match self.top.follow(k) {
-                        Follow::Base(i) => base.push(ConflictColumn {
-                            name: table.columns[i].name.clone(),
-                            ..c.clone()
-                        }),
-                        Follow::Expr(..) => {
-                            return Err(EngineError::new(
-                                SqlState::InvalidColumnReference,
-                                "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-                            ));
-                        }
-                    }
-                }
-                Ok(Some(ConflictTarget::Columns(base)))
-            }
-        }
-    }
-}
-
 /// One level of the chain while it is validated top-down.
 struct ChainLevel {
     view: ViewDef,

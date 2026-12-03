@@ -4039,12 +4039,16 @@ impl Parser {
         }
     }
 
-    /// Parse one `ON CONFLICT ( … )` inference element (spec/design/upsert.md §2): a column, an
-    /// optional `COLLATE "name"`, an optional operator-class word (any word other than
+    /// Parse one `ON CONFLICT ( … )` inference element (spec/design/upsert.md §2): a key spelled as
+    /// a `CREATE INDEX` key element (a column, a bare function call, or a parenthesized expression),
+    /// an optional `COLLATE "name"`, an optional operator-class word (any word other than
     /// ASC/DESC/NULLS — positional, so non-reserved), then PostgreSQL's ASC/DESC and
     /// NULLS FIRST|LAST, which are recorded for resolution to reject (42P10).
     fn parse_conflict_column(&mut self) -> Result<ConflictColumn> {
-        let name = self.expect_identifier()?;
+        let (name, expr) = match self.parse_index_element()? {
+            IndexKeyElem::Column(name) => (name, None),
+            IndexKeyElem::Expr { expr, .. } => (String::new(), Some(expr)),
+        };
         let collation = if self.peek_keyword().as_deref() == Some("collate") {
             self.bump();
             Some(self.expect_collation_name()?)
@@ -4078,6 +4082,7 @@ impl Parser {
         }
         Ok(ConflictColumn {
             name,
+            expr,
             collation,
             opclass,
             ordering,
