@@ -1050,6 +1050,41 @@ pub(crate) fn dedup_sorted_runs(
     out
 }
 
+/// A streaming scan's dedup state: the `DISTINCT` set of projected rows, and `DISTINCT ON`'s last
+/// kept key over an input that already arrives in its sort order (planner.md §4).
+pub(crate) struct StreamDedup {
+    pub(crate) seen: crate::spill_buffer::SeenRows,
+    on_prev: Option<Vec<Value>>,
+}
+
+impl StreamDedup {
+    pub(crate) fn new(seen: crate::spill_buffer::SeenRows) -> Self {
+        Self {
+            seen,
+            on_prev: None,
+        }
+    }
+
+    /// Whether `row` starts a new run of the `DISTINCT ON` key `keys` — the compare
+    /// [`dedup_sorted_runs`] makes after the sort, against the previous kept row's key. A new run's
+    /// key is kept for the next row.
+    pub(crate) fn on_new_run(&mut self, row: &[Value], keys: &[SortKey]) -> bool {
+        if let Some(prev) = &self.on_prev
+            && keys.iter().zip(prev).all(|(k, p)| {
+                key_cmp(p, &row[k.col], k.descending, k.nulls_first) == std::cmp::Ordering::Equal
+            })
+        {
+            return false;
+        }
+        self.on_prev = Some(keys.iter().map(|k| row[k.col].clone()).collect());
+        true
+    }
+
+    pub(crate) fn release(&mut self) {
+        self.seen.release();
+    }
+}
+
 pub(crate) fn cmp_rows_by_order(a: &Row, b: &Row, order: &[SortKey]) -> std::cmp::Ordering {
     for SortKey {
         col: idx,

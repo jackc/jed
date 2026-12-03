@@ -44,7 +44,7 @@ fn process_streaming_row(
     meter: &mut Meter,
     offset: i64,
     passed: &mut i64,
-    seen: &mut crate::spill_buffer::SeenRows,
+    seen: &mut StreamDedup,
     out: &mut Vec<Vec<Value>>,
     actual: &mut StreamingActual,
     guarded: bool,
@@ -101,6 +101,12 @@ fn process_streaming_row(
             return Ok(true);
         }
     }
+    // DISTINCT ON over a scan that already yields its sort order (planner.md §4): a row whose key
+    // equals the previous kept row's is dropped unprojected, as `dedup_sorted_runs` drops it after the
+    // sort (grammar.md §11.1).
+    if plan.distinct_on > 0 && !seen.on_new_run(row, &plan.order[..plan.distinct_on]) {
+        return Ok(true);
+    }
     if plan.distinct {
         let before = meter.accrued;
         set_project_row(meter);
@@ -111,7 +117,7 @@ fn process_streaming_row(
         let charged = charge_hash_keys(meter, &projected);
         actual.distinct += meter.accrued - before;
         charged?;
-        let inserted = seen.insert(&projected);
+        let inserted = seen.seen.insert(&projected);
         if !meter.cost_first(inserted)? {
             return Ok(true);
         }
@@ -152,7 +158,7 @@ fn scan_stream_table_interval(
     meter: &mut Meter,
     offset: i64,
     passed: &mut i64,
-    seen: &mut crate::spill_buffer::SeenRows,
+    seen: &mut StreamDedup,
     out: &mut Vec<Vec<Value>>,
     actual: &mut StreamingActual,
     can_pull: bool,
@@ -226,11 +232,11 @@ impl Engine {
         let offset = plan.offset.unwrap_or(0);
         let mut out: Vec<Vec<Value>> = Vec::new();
         let mut passed = 0i64;
-        let mut seen = crate::spill_buffer::SeenRows::new(
+        let mut seen = StreamDedup::new(crate::spill_buffer::SeenRows::new(
             self.session.work_mem,
             self.spill.clone(),
             meter.state_charge(),
-        );
+        ));
         let can_pull = plan.limit != Some(0);
         let profile_start = meter.accrued;
         let mut actual = StreamingActual::default();
@@ -522,7 +528,7 @@ impl Engine {
             if plan.filter.is_some() && root != "Filter" {
                 profile.record_parent("Filter".to_string(), through_filter);
             }
-            if plan.distinct && root != "Distinct" {
+            if (plan.distinct || plan.distinct_on > 0) && root != "Distinct" {
                 profile.record_parent("Distinct".to_string(), through_filter + actual.distinct);
             }
         }
@@ -1101,11 +1107,11 @@ impl Engine {
                 offset,
                 limit,
                 distinct,
-                seen: crate::spill_buffer::SeenRows::new(
+                seen: StreamDedup::new(crate::spill_buffer::SeenRows::new(
                     self.session.work_mem,
                     self.spill.clone(),
                     seen_charge,
-                ),
+                )),
                 passed: 0,
                 produced: 0,
                 done,

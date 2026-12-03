@@ -160,15 +160,25 @@ impl Engine {
     /// (and the attachment flag) the owned plan deliberately drops (`PlanRel` carries only names,
     /// so the plan outlives the scope).
     pub(crate) fn optimize_select(&self, plan: &mut SelectPlan, scope: &Scope<'_>) {
-        // A DISTINCT ON plan always sorts and then dedups, so no rule may elide its sort or stop
-        // its input early: it is optimized as the unordered, unlimited query (planner.md §4).
+        // A DISTINCT ON plan's LIMIT/OFFSET window its deduplicated rows, so no rule may stop its
+        // input at them: it is optimized without them (planner.md §4). A single-relation plain plan
+        // keeps its sort, which the PK or an index walk may satisfy — the executor then dedups as the
+        // rows stream and the window stops the scan; any other plan is optimized unordered too, and
+        // sorts and then dedups.
         if plan.distinct_on > 0 {
-            let order = std::mem::take(&mut plan.order);
+            let keep_order = plan.rels.len() == 1 && !plan.is_agg && !plan.has_window;
+            let order = if keep_order {
+                Vec::new()
+            } else {
+                std::mem::take(&mut plan.order)
+            };
             let limit = plan.limit.take();
             let offset = plan.offset.take();
             let distinct_on = std::mem::take(&mut plan.distinct_on);
             self.optimize_select_rules(plan, scope);
-            plan.order = order;
+            if !keep_order {
+                plan.order = order;
+            }
             plan.limit = limit;
             plan.offset = offset;
             plan.distinct_on = distinct_on;

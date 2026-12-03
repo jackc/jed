@@ -290,7 +290,8 @@ pub(crate) struct StreamingScan {
     pub(crate) offset: i64,
     pub(crate) limit: Option<i64>,
     pub(crate) distinct: bool,
-    pub(crate) seen: crate::spill_buffer::SeenRows,
+    /// The DISTINCT set, and DISTINCT ON's last kept key (planner.md §4).
+    pub(crate) seen: StreamDedup,
     /// Survivors past the filter+dedup so far (the `OFFSET` runs against this), like
     /// `exec_streaming_scan`'s `passed`.
     pub(crate) passed: i64,
@@ -400,6 +401,15 @@ impl crate::cursor::RowStream for StreamingScan {
                     ra.set_row(b, i, &env, meter);
                 }
             };
+            // DISTINCT ON over the scan's own order (planner.md §4): a row of the previous kept row's
+            // key run is dropped unprojected, as after the sort (grammar.md §11.1).
+            if self.plan.distinct_on > 0
+                && !self
+                    .seen
+                    .on_new_run(row, &self.plan.order[..self.plan.distinct_on])
+            {
+                continue;
+            }
             if self.distinct {
                 // DISTINCT (cost.md §3): project EVERY scanned filtered row (the dedup key, charged
                 // even for a duplicate — the §3 asymmetry), drop a value already seen, then OFFSET/LIMIT
@@ -410,7 +420,7 @@ impl crate::cursor::RowStream for StreamingScan {
                     projected.push(p.eval(row, &project_env, &mut self.meter)?);
                 }
                 charge_hash_keys(&mut self.meter, &projected)?;
-                let inserted = self.seen.insert(&projected);
+                let inserted = self.seen.seen.insert(&projected);
                 if !self.meter.cost_first(inserted)? {
                     continue;
                 }
