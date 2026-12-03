@@ -110,11 +110,11 @@ impl GinStrategy {
 }
 
 /// A GIN index's operator class, implied by its column's type (gin.md §2): `array_ops` over an array
-/// of an admitted key-encodable element (carrying the element type, whose key encoding is each
-/// term), or `jsonb_ops` over a `jsonb` column (§2.1).
+/// of an admitted element (whose key encoding is each term — the term functions take the column's
+/// resolved [`ColType`] for it), or `jsonb_ops` over a `jsonb` column (§2.1).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GinOpclass {
-    Array(ScalarType),
+    Array,
     Jsonb,
 }
 
@@ -124,7 +124,7 @@ impl GinOpclass {
         if ty.is_jsonb() {
             return Some(GinOpclass::Jsonb);
         }
-        ty.array_element().map(|e| GinOpclass::Array(e.scalar()))
+        ty.array_element().map(|_| GinOpclass::Array)
     }
 }
 
@@ -4543,7 +4543,7 @@ pub(crate) const GIN_CAT_EMPTY_ITEM: u8 = 0x02;
 pub(crate) fn gin_posting_prefix(tag: Option<u8>, opclass: GinOpclass, term: &[u8]) -> Vec<u8> {
     let mut prefix = Vec::with_capacity(term.len() + 2);
     prefix.extend(tag);
-    if let GinOpclass::Array(_) = opclass {
+    if let GinOpclass::Array = opclass {
         prefix.push(GIN_CAT_NORM_KEY);
     }
     prefix.extend_from_slice(term);
@@ -4875,7 +4875,7 @@ pub(crate) fn gin_match(
 ) -> Option<(GinStrategy, &RExpr)> {
     match opclass {
         // A correlated subquery's outer columns are fixed for one execution (gin.md §6).
-        GinOpclass::Array(_) => gin_match_operand(filter, col_global, rexpr_is_correlated_constant),
+        GinOpclass::Array => gin_match_operand(filter, col_global, rexpr_is_correlated_constant),
         GinOpclass::Jsonb => {
             gin_jsonb_match_operand(filter, col_global, rexpr_is_correlated_constant)
         }
@@ -4897,7 +4897,7 @@ pub(crate) fn gin_sibling_match<'a>(
     };
     let sibling = |q: &RExpr| rexpr_is_sibling_expression(q, &is_sibling);
     match opclass {
-        GinOpclass::Array(_) => gin_match_operand(filter, col_global, sibling),
+        GinOpclass::Array => gin_match_operand(filter, col_global, sibling),
         GinOpclass::Jsonb => gin_jsonb_match_operand(filter, col_global, sibling),
     }
 }
@@ -5386,7 +5386,13 @@ pub(crate) fn index_entry_keys(
             row,
             env,
         )?],
-        IndexKind::Gin => gin_entries(columns, &rindex.column_ordinals(), storage_key, row)?,
+        IndexKind::Gin => gin_entries(
+            columns,
+            col_types,
+            &rindex.column_ordinals(),
+            storage_key,
+            row,
+        )?,
         IndexKind::Gist => gist_entries(columns, &rindex.column_ordinals(), storage_key, row)?,
     })
 }
@@ -5423,7 +5429,7 @@ pub(crate) fn index_entry_keys_columns(
             out.extend_from_slice(storage_key);
             vec![out]
         }
-        IndexKind::Gin => gin_entries(columns, &cols, storage_key, row)?,
+        IndexKind::Gin => gin_entries(columns, col_types, &cols, storage_key, row)?,
         IndexKind::Gist => gist_entries(columns, &cols, storage_key, row)?,
     })
 }
@@ -5589,28 +5595,26 @@ pub(crate) fn exclusion_pair_conflicts(
     Ok(true)
 }
 
-/// Is `elem` an element type a GIN (`array_ops`) index admits? The integers, `boolean`, `uuid`,
-/// `date`, `timestamp`, `timestamptz`, `f32`, `f64`, `interval`, and `text` (spec/design/gin.md §3):
-/// the GIN term IS the element's order-preserving key encoding (§4), self-delimiting for every one
-/// of them. A float term is the canonicalizing `float-order-preserving` key (encoding.md §2.8:
-/// `-0 → +0`, every NaN → one NaN), and an interval term the 16-byte `interval-span-i128` span key
-/// (encoding.md §2.10: `1 mon`, `30 days`, `720:00:00` share one key), so term equality is exactly
-/// SQL `=` for both. A text term is the `C` (byte) key of its first 128 bytes (§4.2) whatever the
-/// column's collation — every collation is deterministic, so text `=` is byte identity. A bytea term
-/// is its key over its first 128 bytes, and a decimal term its value-based key (`1.5` and `1.50`
-/// share it) cut at 128 bytes (§4.3).
-pub(crate) fn is_gin_element_type(elem: &Type) -> bool {
-    elem.is_text()
-        || elem.is_bytea()
-        || elem.is_decimal()
-        || elem.is_integer()
-        || elem.is_bool()
-        || elem.is_uuid()
-        || elem.is_timestamp()
-        || elem.is_timestamptz()
-        || elem.is_date()
-        || elem.is_float()
-        || elem.is_interval()
+/// Is `elem` (a resolved array element type) one a GIN (`array_ops`) index admits (spec/design/gin.md
+/// §3)? Every key scalar but `bpchar` — the integers, `boolean`, `uuid`, `date`, `timestamp`,
+/// `timestamptz`, `f32`, `f64`, `interval`, `text`, `bytea`, `decimal` — plus an enum, a keyable
+/// composite (every field, recursively, a key type), and `jsonb`. The GIN term IS the element's
+/// order-preserving key encoding (§4), self-delimiting for every one of them. A float term is the
+/// canonicalizing `float-order-preserving` key (encoding.md §2.8: `-0 → +0`, every NaN → one NaN),
+/// and an interval term the 16-byte `interval-span-i128` span key (encoding.md §2.10: `1 mon`,
+/// `30 days`, `720:00:00` share one key), so term equality is exactly SQL `=` for both. A text term
+/// is the `C` (byte) key of its first 128 bytes (§4.2) whatever the column's collation — every
+/// collation is deterministic, so text `=` is byte identity. A bytea term is its key over its first
+/// 128 bytes, and a decimal term its value-based key (`1.5` and `1.50` share it) cut at 128 bytes
+/// (§4.3). An enum, composite, or `jsonb` term is its key cut at 128 bytes (§4.6).
+pub(crate) fn gin_element_admitted(elem: &ColType) -> bool {
+    match elem {
+        ColType::Scalar(ScalarType::Jsonb) => true,
+        ColType::Scalar(s) => s.is_keyable() && *s != ScalarType::Bpchar,
+        ColType::Enum(_) => true,
+        ColType::Composite { .. } => elem.keyable(),
+        _ => false,
+    }
 }
 
 /// Does the scalar `=` GiST opclass admit this column type (spec/design/gist.md §6)? The FIXED-WIDTH
@@ -5642,6 +5646,7 @@ pub(crate) fn is_gist_deferred_scalar_type(ty: &Type) -> bool {
 /// can be TRUE on them). Returned sorted by posting prefix, so the per-row order is deterministic.
 pub(crate) fn gin_entries(
     columns: &[Column],
+    col_types: &[ColType],
     cols: &[usize],
     storage_key: &[u8],
     row: &Row,
@@ -5660,7 +5665,7 @@ pub(crate) fn gin_entries(
         let terms = if matches!(&*value, Value::Array(arr) if arr.elements.is_empty()) {
             vec![gin_empty_item_prefix(tag)]
         } else {
-            gin_value_terms(opclass, &value)
+            gin_value_terms(opclass, &col_types[ci], &value)?
                 .iter()
                 .map(|term| gin_posting_prefix(tag, opclass, term))
                 .collect()
@@ -5675,17 +5680,21 @@ pub(crate) fn gin_entries(
 /// One value's GIN term set (gin.md §4): its distinct terms in ascending byte order — an array's
 /// non-NULL element terms, or a `jsonb` document's `jsonb_ops` terms. A NULL value has none. The
 /// entries of a GIN index and ANALYZE's term counts (statistics.md §4.5) share this one extraction.
-pub(crate) fn gin_value_terms(opclass: GinOpclass, value: &Value) -> Vec<Vec<u8>> {
-    match (opclass, value) {
-        (GinOpclass::Jsonb, Value::Jsonb(doc)) => crate::json::gin_jsonb_index_terms(doc),
-        (GinOpclass::Array(elem_ty), Value::Array(arr)) => {
-            // a NULL element contributes no term; a non-keyable element is impossible under the gate
-            let mut terms: Vec<Vec<u8>> = arr
-                .elements
-                .iter()
-                .filter(|el| !matches!(el, Value::Null))
-                .map(|el| gin_element_term(elem_ty, el))
-                .collect();
+pub(crate) fn gin_value_terms(
+    opclass: GinOpclass,
+    col: &ColType,
+    value: &Value,
+) -> Result<Vec<Vec<u8>>> {
+    Ok(match (opclass, value, col) {
+        (GinOpclass::Jsonb, Value::Jsonb(doc), _) => crate::json::gin_jsonb_index_terms(doc),
+        (GinOpclass::Array, Value::Array(arr), ColType::Array(elem)) => {
+            // a NULL element contributes no term; a non-admitted element is impossible under the gate
+            let mut terms = Vec::with_capacity(arr.elements.len());
+            for el in &arr.elements {
+                if !matches!(el, Value::Null) {
+                    terms.push(gin_element_term(elem, el)?);
+                }
+            }
             // Dedup by the encoded term: the key is canonical under SQL `=` (a float -0/+0 or two
             // NaNs, or span-equal intervals like `1 mon`/`30 days`, share one key), so byte-dedup ==
             // `=`-dedup. Each distinct term yields one entry.
@@ -5694,33 +5703,40 @@ pub(crate) fn gin_value_terms(opclass: GinOpclass, value: &Value) -> Vec<Vec<u8>
             terms
         }
         _ => Vec::new(),
-    }
+    })
 }
 
 /// The `array_ops` term of one non-NULL element (gin.md §4): the element type's order-preserving key
 /// encoding. A text element keys its `C` (byte) form over its first [`GIN_MAX_TERM_BYTES`] bytes
 /// (§4.2) — never the column collation's sort key, since text `=` is byte identity under every
-/// collation — so the key encoding never collates and is infallible. A bytea element keys its first
+/// collation — so the key encoding never collates. A bytea element keys its first
 /// [`GIN_MAX_TERM_BYTES`] raw bytes the same way, and a decimal element keeps the first
-/// [`GIN_MAX_TERM_BYTES`] bytes of its value-based key (§4.3).
+/// [`GIN_MAX_TERM_BYTES`] bytes of its value-based key (§4.3); an enum, composite (its fields from
+/// `elem`), or `jsonb` element the first [`GIN_MAX_TERM_BYTES`] bytes of its key (§4.6). It fails
+/// only on a value whose kind disagrees with `elem` (`XX001`, a corrupt page).
 ///
 /// [`GIN_MAX_TERM_BYTES`]: crate::encoding::GIN_MAX_TERM_BYTES
-pub(crate) fn gin_element_term(elem: ScalarType, v: &Value) -> Vec<u8> {
+pub(crate) fn gin_element_term(elem: &ColType, v: &Value) -> Result<Vec<u8>> {
     const MAX: usize = crate::encoding::GIN_MAX_TERM_BYTES;
-    match v {
-        Value::Text(s) => {
+    let mut key = match (elem, v) {
+        (_, Value::Text(s)) => {
             let bytes = s.as_bytes();
-            crate::encoding::encode_terminated(&bytes[..bytes.len().min(MAX)])
+            return Ok(crate::encoding::encode_terminated(
+                &bytes[..bytes.len().min(MAX)],
+            ));
         }
-        Value::Bytea(b) => crate::encoding::encode_terminated(&b[..b.len().min(MAX)]),
-        Value::Decimal(d) => {
-            let mut key = d.encode_key();
-            key.truncate(MAX);
-            key
+        (_, Value::Bytea(b)) => {
+            return Ok(crate::encoding::encode_terminated(&b[..b.len().min(MAX)]));
         }
-        _ => encode_key_value(elem, v, None)
-            .expect("a GIN element key is infallible (no collation, a bounded width)"),
-    }
+        (_, Value::Decimal(d)) => d.encode_key(),
+        (_, Value::Jsonb(doc)) => crate::json::jsonb_key(doc),
+        (ColType::Composite { .. } | ColType::Enum(_), _) => encode_key_ct(elem, v, None)?,
+        (_, _) => encode_key_value(elem.scalar(), v, None)?,
+    };
+    // A decimal, enum, composite, or jsonb key keeps its first MAX bytes (gin.md §4.3/§4.6); every
+    // other key is fixed-width and shorter.
+    key.truncate(MAX);
+    Ok(key)
 }
 
 /// One index's phase-2 entry moves for one row: the `(entry key, storage-key length)` pairs to remove

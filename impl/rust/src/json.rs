@@ -1520,6 +1520,53 @@ fn gin_jsonb_walk(node: &JsonNode, out: &mut Vec<Vec<u8>>) {
     }
 }
 
+/// The `jsonb-order-preserving` key of a document (encoding.md §2.13): a rank byte then a
+/// self-delimiting body, recursively — `0x01` the root empty array, `0x02` null, `0x03` string
+/// (text-terminated-escape), `0x04` number (the value's decimal key, scale-independent), `0x05`
+/// false, `0x06` true, `0x07` array (u32 BE count, then each element's node), `0x08` object (u32 BE
+/// count, then each member's terminated key and value node in canonical key order). Two documents
+/// share a key exactly when they are `=`. Exercised as the `jsonb[]` GIN element term (gin.md §4.6).
+pub fn jsonb_key(doc: &JsonNode) -> Vec<u8> {
+    if matches!(doc, JsonNode::Array(elems) if elems.is_empty()) {
+        return vec![0x01];
+    }
+    let mut out = Vec::new();
+    jsonb_key_node(doc, &mut out);
+    out
+}
+
+fn jsonb_key_node(node: &JsonNode, out: &mut Vec<u8>) {
+    match node {
+        JsonNode::Null => out.push(0x02),
+        JsonNode::String(s) => {
+            out.push(0x03);
+            out.extend_from_slice(&crate::encoding::encode_terminated(s.as_bytes()));
+        }
+        JsonNode::Number(d) => {
+            out.push(0x04);
+            out.extend_from_slice(&d.encode_key());
+        }
+        JsonNode::Bool(false) => out.push(0x05),
+        JsonNode::Bool(true) => out.push(0x06),
+        JsonNode::Array(elems) => {
+            out.push(0x07);
+            out.extend_from_slice(&(elems.len() as u32).to_be_bytes());
+            for e in elems {
+                jsonb_key_node(e, out);
+            }
+        }
+        // A jsonb object's members are already in canonical key order with unique keys.
+        JsonNode::Object(members) => {
+            out.push(0x08);
+            out.extend_from_slice(&(members.len() as u32).to_be_bytes());
+            for (k, v) in members {
+                out.extend_from_slice(&crate::encoding::encode_terminated(k.as_bytes()));
+                jsonb_key_node(v, out);
+            }
+        }
+    }
+}
+
 /// The `jsonb_ops` index term SET of a document (PG `gin_extract_jsonb`): a KEY term per object key
 /// and per string array element (a top-level string included), a value term per other scalar, at
 /// every nesting level; deduplicated by bytes, in ascending byte order. `{}` / `[]` yield none.

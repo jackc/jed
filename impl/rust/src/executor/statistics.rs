@@ -47,10 +47,14 @@ pub(crate) struct TermStatistics {
     pub(crate) entries: Vec<(Vec<u8>, i64)>,
 }
 
-/// Does this column type have a GIN operator class (statistics.md §4.5)? `jsonb`, or an array whose
-/// element type a GIN index admits.
-pub(crate) fn term_eligible(ty: &Type) -> bool {
-    ty.is_jsonb() || ty.array_element().is_some_and(is_gin_element_type)
+/// Does this resolved column type have a GIN operator class (statistics.md §4.5)? `jsonb`, or an
+/// array whose element type a GIN index admits.
+pub(crate) fn term_eligible(ct: &ColType) -> bool {
+    match ct {
+        ColType::Scalar(ScalarType::Jsonb) => true,
+        ColType::Array(elem) => gin_element_admitted(elem),
+        _ => false,
+    }
 }
 
 /// PostgreSQL's lossy counting over GIN term occurrences (statistics.md §4.5), bucket width
@@ -522,7 +526,10 @@ pub(crate) fn statistics_gin_estimate(
     let current = current_column_statistics(rel, column, catalog)?;
     let n = current.rows;
     let total_entries = statistics_scale(n, term_facts.occurrences, fact.analyzed_rows);
-    let tree = match gin_query_terms(opclass, strategy, &value) {
+    let col = &catalog
+        .store_scoped(rel.db.as_deref(), &rel.table.name)
+        .col_types()[column];
+    let tree = match gin_query_terms(opclass, col, strategy, &value).ok()? {
         GinQuery::Empty => {
             return Some(GinTermEstimate {
                 rows: 0,
@@ -680,7 +687,8 @@ fn statistics_gin_leaf_selectivity(
         return None;
     }
     for (column, declared) in rel.table.columns.iter().enumerate() {
-        if !term_eligible(&declared.ty) {
+        // A column without term facts (not term-eligible when analyzed) prices nothing below.
+        if GinOpclass::for_type(&declared.ty).is_none() {
             continue;
         }
         let opclass = GinOpclass::for_type(&declared.ty)?;
@@ -1557,7 +1565,7 @@ impl Engine {
         for &column in &columns {
             meter.charge(COSTS.page_read * store.node_count() as i64);
             let eligible = distribution_eligible(&table.columns[column].ty);
-            let term_opclass = term_eligible(&table.columns[column].ty)
+            let term_opclass = term_eligible(store.column_type(column))
                 .then(|| GinOpclass::for_type(&table.columns[column].ty))
                 .flatten();
             let mut term_counter = TermCounter::default();
@@ -1619,7 +1627,7 @@ impl Engine {
                     kmv_overflow |= retain_kmv(&mut kmv, &mut kmv_seen, stats_hash(key));
                 }
                 if let Some(opclass) = term_opclass {
-                    for term in gin_value_terms(opclass, value) {
+                    for term in gin_value_terms(opclass, store.column_type(column), value)? {
                         meter.charge(
                             COSTS.statistics_value
                                 * i64::try_from(term.len().max(1)).unwrap_or(i64::MAX),

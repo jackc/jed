@@ -212,6 +212,26 @@ impl Engine {
         })
     }
 
+    /// The resolved type of the key column a GIN arm reads — its index's key column at the arm's
+    /// column tag (gin.md §4.4; untagged = the one key column) — whose element type keys the query
+    /// terms (gin.md §4.6).
+    fn gin_key_col_type<'s>(
+        &self,
+        store: &'s TableStore,
+        table_name: &str,
+        index: &str,
+        tag: Option<u8>,
+    ) -> &'s ColType {
+        let idx = self
+            .table(table_name)
+            .and_then(|t| t.indexes.iter().find(|i| i.name == index))
+            .expect("a GIN bound names an index of its table");
+        let cols = idx
+            .column_ordinals()
+            .expect("a GIN index keys plain columns");
+        &store.col_types()[cols[tag.map_or(0, usize::from)]]
+    }
+
     /// Execute a GIN-bounded scan (spec/design/gin.md §6, cost.md §3). Evaluates the
     /// query operand, extracts its terms + mode via the `array_ops` opclass (an array for `@>`/`&&`;
     /// a single scalar term for `= ANY` — `Member`; the array's distinct non-NULL terms for `=` —
@@ -259,7 +279,8 @@ impl Engine {
                 let (strategy, operand) = gin_match(query, col.col_global, col.opclass)
                     .expect("a combined GIN bound's columns each match (plan-time detection)");
                 let qv = operand.eval_unmetered(query_row, env, meter)?;
-                match gin_query_terms(col.opclass, strategy, &qv) {
+                let ct = self.gin_key_col_type(store, table_name, &col.name_key, col.tag);
+                match gin_query_terms(col.opclass, ct, strategy, &qv)? {
                     // One provably-empty column empties the whole conjunction.
                     GinQuery::Empty => return Ok((Vec::new(), (0, 0, 0))),
                     // Rows the index cannot enumerate: this column bounds nothing (the residual
@@ -323,7 +344,8 @@ impl Engine {
         for (arm, operand) in arms {
             let strategy = arm.strategy;
             let qv = operand.eval_unmetered(query_row, env, meter)?;
-            match gin_query_terms(arm.opclass, strategy, &qv) {
+            let ct = self.gin_key_col_type(store, table_name, &arm.name_key, arm.tag);
+            match gin_query_terms(arm.opclass, ct, strategy, &qv)? {
                 GinQuery::Empty => {}
                 // Rows the index cannot enumerate (they carry no terms) may match: scan them all and
                 // let the residual filter keep the right ones (gin.md §6 / §2.1). One such arm makes
@@ -815,18 +837,39 @@ pub(crate) enum GinQuery {
 
 /// A GIN query value's terms under its operator class and strategy — what the gather reads, and
 /// what the planner prices from GIN term statistics (statistics.md §6.1).
-pub(crate) fn gin_query_terms(opclass: GinOpclass, strategy: GinStrategy, qv: &Value) -> GinQuery {
-    match opclass {
-        GinOpclass::Array(elem) => array_query_terms(strategy, elem, qv),
-        GinOpclass::Jsonb => jsonb_query_terms(strategy, qv),
-    }
+/// `col` is the indexed column's resolved type (an array's element type keys its terms). Fails only
+/// on a query value whose kind disagrees with it, which resolution rules out.
+pub(crate) fn gin_query_terms(
+    opclass: GinOpclass,
+    col: &ColType,
+    strategy: GinStrategy,
+    qv: &Value,
+) -> Result<GinQuery> {
+    Ok(match (opclass, col) {
+        (GinOpclass::Array, ColType::Array(elem)) => array_query_terms(strategy, elem, qv)?,
+        (GinOpclass::Array, _) => unreachable!("an array_ops column is an array"),
+        (GinOpclass::Jsonb, _) => jsonb_query_terms(strategy, qv),
+    })
 }
 
 /// `array_ops` query terms (gin.md §2/§6). Each term is the element's order-preserving key encoding
 /// (§4) — the SAME bytes the entries carry, so a term doubles as its posting-list prefix. Encoding
 /// now (vs. later) lets us dedup distinct terms by bytes (the encoding is a bijection: byte-dedup ==
 /// value-dedup, byte-sort == value-sort) generically over every admitted element type.
-fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> GinQuery {
+fn array_query_terms(strategy: GinStrategy, elem: &ColType, qv: &Value) -> Result<GinQuery> {
+    // A composite query element whose fields are not of the column's field types (an anonymous
+    // `ROW(…)` compared field by field) would not key like the stored elements it may equal, so
+    // the bound reads every row and the residual decides (gin.md §4.6).
+    if matches!(elem, ColType::Composite { .. }) {
+        let fits = match (strategy, qv) {
+            (GinStrategy::Member, v) => gin_value_fits(elem, v),
+            (_, Value::Array(arr)) => arr.elements.iter().all(|v| gin_value_fits(elem, v)),
+            _ => true,
+        };
+        if !fits {
+            return Ok(GinQuery::FullScan);
+        }
+    }
     let mut terms: Vec<Vec<u8>> = Vec::new();
     let mut has_null = false;
     let mut is_empty = false;
@@ -836,17 +879,17 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
         // type than the elements (an integer against `decimal[]`, a decimal against `i32[]`);
         // gin_query_term converts it to the element type or reports that no element can equal it.
         match qv {
-            Value::Null => return GinQuery::Empty,
-            v => match gin_query_term(elem, v) {
+            Value::Null => return Ok(GinQuery::Empty),
+            v => match gin_query_term(elem, v)? {
                 Some(term) => terms.push(term),
-                None => return GinQuery::Empty,
+                None => return Ok(GinQuery::Empty),
             },
         }
     } else {
         let arr = match qv {
             // A NULL whole-array query is 3VL-NULL for every row → never TRUE (both @> and &&).
             Value::Array(a) => a,
-            _ => return GinQuery::Empty, // NULL (or not an array — impossible post-resolve)
+            _ => return Ok(GinQuery::Empty), // NULL (or not an array — impossible post-resolve)
         };
         // A query element no stored element can equal (an `f64` constant not exactly representable
         // as `f32` against an `f32[]` index — gin_query_term). It reaches no posting list, so `@>`
@@ -855,7 +898,7 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
         for el in &arr.elements {
             match el {
                 Value::Null => has_null = true, // a NULL element carries no term
-                v => match gin_query_term(elem, v) {
+                v => match gin_query_term(elem, v)? {
                     Some(term) => terms.push(term),
                     None => unmatchable = true,
                 },
@@ -864,12 +907,12 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
         is_empty = arr.elements.is_empty();
         // `<@` and `&&` merely skip an unmatchable query element; `@>` and `=` need every one.
         if unmatchable && !matches!(strategy, GinStrategy::Overlaps | GinStrategy::ContainedBy) {
-            return GinQuery::Empty;
+            return Ok(GinQuery::Empty);
         }
     }
     terms.sort_unstable();
     terms.dedup();
-    match strategy {
+    Ok(match strategy {
         // `@> '{}'`: every non-NULL array contains the empty array — not derivable from the
         // index (which knows only rows that HAVE terms), so fall back to the full scan.
         GinStrategy::Contains if is_empty => GinQuery::FullScan,
@@ -888,6 +931,47 @@ fn array_query_terms(strategy: GinStrategy, elem: ScalarType, qv: &Value) -> Gin
         // `&&` with no non-NULL term (empty or all-NULL `Q`) overlaps nothing.
         GinStrategy::Overlaps if terms.is_empty() => GinQuery::Empty,
         _ => GinQuery::Terms(terms),
+    })
+}
+
+/// Whether `v` is a value of the resolved type `ct` exactly — the kind the column stores, an integer
+/// within its width — so its key is the key of an equal stored value (gin.md §4.6). NULL fits
+/// anywhere (a NULL field keys as the NULL slot).
+fn gin_value_fits(ct: &ColType, v: &Value) -> bool {
+    match (ct, v) {
+        (_, Value::Null) => true,
+        (ColType::Composite { fields, .. }, Value::Composite(vals)) => {
+            fields.len() == vals.len()
+                && fields
+                    .iter()
+                    .zip(vals)
+                    .all(|(f, v)| gin_value_fits(&f.ty, v))
+        }
+        (ColType::Array(e), Value::Array(arr)) => arr.elements.iter().all(|v| gin_value_fits(e, v)),
+        (ColType::Range(e), Value::Range(r)) => [&r.lower, &r.upper]
+            .into_iter()
+            .flatten()
+            .all(|b| gin_value_fits(e, b)),
+        (ColType::Enum(_), Value::Enum(_)) => true,
+        // A composite field is never the top-level fixed-width decimal slot.
+        (ColType::FixedDecimal { .. }, v) => matches!(v, Value::Decimal(_)),
+        (ColType::Scalar(s), v) => match v {
+            Value::Int(n) => s.is_integer() && *n >= s.min() && *n <= s.max(),
+            Value::Text(_) => *s == ScalarType::Text,
+            Value::Bpchar(_) => *s == ScalarType::Bpchar,
+            Value::Bool(_) => *s == ScalarType::Bool,
+            Value::Decimal(_) => *s == ScalarType::Decimal,
+            Value::Bytea(_) => *s == ScalarType::Bytea,
+            Value::Uuid(_) => *s == ScalarType::Uuid,
+            Value::Timestamp(_) => *s == ScalarType::Timestamp,
+            Value::Timestamptz(_) => *s == ScalarType::Timestamptz,
+            Value::Date(_) => *s == ScalarType::Date,
+            Value::Interval(_) => *s == ScalarType::Interval,
+            Value::Float32(_) => *s == ScalarType::Float32,
+            Value::Float64(_) => *s == ScalarType::Float64,
+            _ => false,
+        },
+        _ => false,
     }
 }
 
@@ -960,8 +1044,13 @@ fn jsonb_query_terms(strategy: GinStrategy, qv: &Value) -> GinQuery {
 /// the element's range, else no element can equal it. An integer outside a narrower element's range
 /// equals no element either. Every other value takes the shared element term ([`gin_element_term`]),
 /// which never collates or fails.
-fn gin_query_term(elem: ScalarType, v: &Value) -> Option<Vec<u8>> {
-    match (elem, v) {
+fn gin_query_term(elem: &ColType, v: &Value) -> Result<Option<Vec<u8>>> {
+    let ColType::Scalar(scalar) = elem else {
+        // An enum, composite, or jsonb query element has the column's element type (gin.md §4.6).
+        return gin_element_term(elem, v).map(Some);
+    };
+    let scalar = *scalar;
+    Ok(match (scalar, v) {
         (ScalarType::Float32, Value::Float64(x)) => {
             let narrowed = *x as f32;
             (x.is_nan() || f64::from(narrowed) == *x).then(|| encode_f32_key(narrowed))
@@ -970,13 +1059,19 @@ fn gin_query_term(elem: ScalarType, v: &Value) -> Option<Vec<u8>> {
         (ScalarType::Decimal, Value::Int(n)) => Some(gin_element_term(
             elem,
             &Value::Decimal(Decimal::from_i64(*n)),
-        )),
-        (_, Value::Decimal(d)) if elem.is_integer() => {
+        )?),
+        (_, Value::Decimal(d)) if scalar.is_integer() => {
             let integral = d.trunc_to_scale(0).cmp_value(d) == std::cmp::Ordering::Equal;
-            let n = d.to_i64_round().filter(|_| integral)?;
-            (n >= elem.min() && n <= elem.max()).then(|| gin_element_term(elem, &Value::Int(n)))
+            match d.to_i64_round().filter(|_| integral) {
+                Some(n) if n >= scalar.min() && n <= scalar.max() => {
+                    Some(gin_element_term(elem, &Value::Int(n))?)
+                }
+                _ => None,
+            }
         }
-        (_, Value::Int(n)) if elem.is_integer() && (*n < elem.min() || *n > elem.max()) => None,
-        _ => Some(gin_element_term(elem, v)),
-    }
+        (_, Value::Int(n)) if scalar.is_integer() && (*n < scalar.min() || *n > scalar.max()) => {
+            None
+        }
+        _ => Some(gin_element_term(elem, v)?),
+    })
 }

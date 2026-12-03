@@ -5460,7 +5460,10 @@ fn decode_statistics_entry(
                 || (distribution && distinct_raw > analyzed_rows - null_count)
                 || (histogram_count != 0 && histogram_count < 2)
                 || distribution != crate::executor::distribution_eligible(&table.columns[column].ty)
-                || term_flag != crate::executor::term_eligible(&table.columns[column].ty)
+                || term_flag
+                    != crate::executor::term_eligible(
+                        snapshot.store(&table_key).column_type(column),
+                    )
                 || term_occurrences < 0
                 || untracked_rows < 0
                 || untracked_rows > analyzed_rows - null_count
@@ -8535,7 +8538,7 @@ fn validate_loaded_references(snap: &Snapshot) -> Result<()> {
                         let IndexKey::Column(c) = *key else {
                             return Err(corrupt("a non-btree index cannot have an expression key"));
                         };
-                        if !crate::executor::term_eligible(&t.columns[c].ty) {
+                        if !crate::executor::term_eligible(&col_types[c]) {
                             return Err(corrupt(&format!(
                                 "GIN index {} column has no operator class",
                                 idx.name

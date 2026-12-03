@@ -624,9 +624,9 @@ impl Engine {
             }
             IndexKind::Gin => {
                 // GIN needs an operator class for the column type (gin.md §3): `jsonb_ops` for a
-                // jsonb column (§2.1); `array_ops` for an array whose element is an admitted
-                // key-encodable type (is_gin_element_type — the integers, boolean, uuid, date,
-                // timestamp, timestamptz, f32, f64, interval, text, bytea, decimal), else 0A000. Any
+                // jsonb column (§2.1); `array_ops` for an array whose element is admitted
+                // (gin_element_admitted — every key scalar but bpchar, an enum, a keyable
+                // composite, jsonb), else 0A000; a `json[]` has no element comparison (42883). Any
                 // other type has no GIN operator class (42704).
                 if ty.is_jsonb() {
                     return Ok(());
@@ -641,7 +641,18 @@ impl Engine {
                             ),
                         ));
                     }
-                    Some(elem) if !is_gin_element_type(elem) => {
+                    Some(elem) if elem.is_json() => {
+                        return Err(EngineError::new(
+                            SqlState::UndefinedFunction,
+                            format!(
+                                "could not identify a comparison function for type {}",
+                                elem.canonical_name()
+                            ),
+                        ));
+                    }
+                    Some(elem)
+                        if !gin_element_admitted(&self.read_snap().resolve_col_type(elem)) =>
+                    {
                         return Err(EngineError::new(
                             SqlState::FeatureNotSupported,
                             format!(

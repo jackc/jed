@@ -185,6 +185,30 @@ fn gin_jsonb_terms_match_vectors() {
     assert!(checked > 20);
 }
 
+/// The `jsonb-order-preserving` key vectors (spec/encoding/jsonb.toml, encoding.md §2.13): each
+/// document's key, the cases ascending, and a case marked `equal` sharing its predecessor's key.
+#[test]
+fn jsonb_keys_match_vectors() {
+    let v: toml::Value = toml::from_str(&spec("encoding/jsonb.toml")).unwrap();
+    let mut prev: Option<Vec<u8>> = None;
+    let mut checked = 0;
+    for case in v["case"].as_array().unwrap() {
+        let doc = case["doc"].as_str().unwrap();
+        let key = jed::json::jsonb_key(&jed::json::jsonb_in(doc).unwrap());
+        assert_eq!(hex(&key), case["key"].as_str().unwrap(), "key of {doc}");
+        if let Some(p) = &prev {
+            if case.get("equal").and_then(|e| e.as_bool()) == Some(true) {
+                assert_eq!(p, &key, "{doc} equals its predecessor");
+            } else {
+                assert!(p < &key, "{doc} sorts after its predecessor");
+            }
+        }
+        prev = Some(key);
+        checked += 1;
+    }
+    assert!(checked > 20);
+}
+
 fn unhex(s: &str) -> Vec<u8> {
     (0..s.len())
         .step_by(2)
