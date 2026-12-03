@@ -266,7 +266,8 @@ A derived body is **body-pushable** when it is
 
 - a SELECT with no `LIMIT` or `OFFSET` that is either ungrouped or **grouped by exactly one grouping
   set with at least one key** — a plain `GROUP BY` (`HAVING` admitted), not `ROLLUP`, `CUBE`, several
-  `GROUPING SETS`, or an aggregate without grouping keys — with or without window functions; or
+  `GROUPING SETS`, or an aggregate without grouping keys — with or without window functions, and with
+  or without `DISTINCT ON`; or
 - a **set operation** (`UNION`, `INTERSECT`, `EXCEPT`, each with or without `ALL`, nested to any
   depth) with no `LIMIT` or `OFFSET` of its own, whose two arms are both body-pushable.
 
@@ -282,6 +283,11 @@ A derived body is **body-pushable** when it is
   that partitions by an expression (`PARTITION BY k + 0`) or by other columns only, blocks the column.
   In a grouped SELECT the key is the grouping column itself (window keys resolve against the grouped
   row);
+- for a SELECT with `DISTINCT ON`, additionally, the item's column is one of the `ON` keys
+  (grammar.md §11.1): an output that is not an `ON` key, or an expression key such as
+  `DISTINCT ON (k % 2)` (whose output is computed, and whose input column is not itself a key), blocks
+  the column. This matches PostgreSQL, which pushes a qual into a `DISTINCT ON` subquery only when it
+  references `DISTINCT ON` columns alone;
 - for a set operation, column `j` is pushable in both arms **and** each arm's column type reaches the
   set operation's unified output type by a **value-preserving widening** (§3.6), recursively: the same
   type, an integer width (`i32` under `i64`, and arrays or records that differ only in integer
@@ -295,8 +301,9 @@ admitted comparison, NULLs are one class to IS [NOT] NULL / IS [NOT] DISTINCT FR
 collation is deterministic):
 
 - `DISTINCT` keeps or drops whole classes, so filtering before or after deduplication agrees.
-  `DISTINCT ON` does not: it keeps one row of each key class, so filtering first can change which
-  row survives. A body with `DISTINCT ON` admits no pushdown (grammar.md §11.1);
+  `DISTINCT ON` keeps one row of each `ON`-key class, so a conjunct over a non-key column could
+  change which row survives; a conjunct over `ON` keys alone keeps or drops whole classes, so it
+  moves (grammar.md §11.1);
   `ORDER BY` (without `LIMIT`) reorders only.
 - A grouped body's groups are classes of its grouping keys, so a conjunct over grouping columns keeps
   or drops **whole groups** before they are aggregated; `HAVING` then judges the surviving groups as

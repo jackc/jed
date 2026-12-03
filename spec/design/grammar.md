@@ -781,11 +781,12 @@ records the case).
 the walk of a bounding ordered index, of a single-table query with no aggregate or window — the sort
 is elided and the dedup runs as rows stream, so a `LIMIT` stops the scan once its window is full
 (planner.md §4). Otherwise the query takes the blocking sort path; the `ORDER BY` top-k never
-applies, since a row the top-k keeps may still be dropped. A WHERE conjunct is never pushed into a `DISTINCT ON` derived-table or
-CTE body (planner.md §3): filtering before the dedup changes which row survives. A `DISTINCT ON`
+applies, since a row the top-k keeps may still be dropped. An outer WHERE conjunct moves into a
+`DISTINCT ON` derived-table, view or CTE body only when every output column it reads is a bare `ON`
+key (planner.md §3.2): it then keeps or drops whole key classes. A conjunct over any other column
+filters the deduplicated rows, since filtering first could change which row survives. A `DISTINCT ON`
 view is not automatically updatable (views.md §15). EXPLAIN renders `Distinct` with detail `on=N`
-(the dedup key count) *above* the `Sort`, its execution order (explain.md §4). Pushdown of conjuncts
-that read only `ON` keys is a follow-on.
+(the dedup key count) *above* the `Sort`, its execution order (explain.md §4).
 
 ## 12. Multi-row `INSERT`
 
