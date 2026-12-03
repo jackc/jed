@@ -2690,6 +2690,14 @@ code: 2BP01
 no-position
 detail: default value for column id of table ts depends on sequence ts_id_seq
 
+# jed: PostgreSQL says "… because column id of table ti requires it" with the Hint "You can drop
+# column id of table ti instead."; jed keeps its owned-sequence message with no Hint (TODO.md).
+case: DROP SEQUENCE an identity column owns
+setup: CREATE TABLE ti (id int GENERATED ALWAYS AS IDENTITY)
+run: DROP SEQUENCE ti_id_seq
+code: 2BP01
+no-position
+
 # jed: DROP SEQUENCE ... CASCADE of a sequence a column default uses is 0A000, so PostgreSQL's
 # CASCADE hint would mislead.
 case: DROP SEQUENCE a column default uses
