@@ -64,8 +64,11 @@ rewrites rows). A rename lists both names. This is per relation the same test tr
 applies per database: the relation's committed row store differs from the one the transaction
 started from, so an UPDATE assigning a row its existing value lists the table, and a zero-row DELETE
 does not. A table whose only change is in the catalog (a new index, a constraint, a comment, a
-column default) is not listed; `schema_changed` reports it. A commit that only advances sequences
-yields an event with no tables and `schema_changed` false.
+column default) is not listed; `schema_changed` reports it. A sequence is not a table and is never
+listed. Creating, dropping, renaming or redefining one (`ALTER SEQUENCE s INCREMENT BY 2`) is a
+catalog change and sets `schema_changed`. Moving only its counter (`nextval`, `setval`,
+`ALTER SEQUENCE s RESTART`) is not: a commit that only does that yields an event with no tables and
+`schema_changed` false.
 
 Names are the relations' exact names, sorted by bytes (UTF-8), so every core lists the same names in
 the same order (CLAUDE.md §8).
@@ -159,7 +162,8 @@ watched.
 - **Local commits.** When a hook is installed or the handle is a page client or a serving owner, the
   commit computes each changed database's table set by comparing every relation's row store in the
   working snapshot with the committed one (the identity test the unchanged-commit rule already uses,
-  per relation instead of per database) and its `schema_changed` from the catalog generation. Once
+  per relation instead of per database) and its `schema_changed` from the catalog generation and a
+  sequence-definition generation (a sequence's counter moves without bumping either). Once
   the database's commit is durable, it queues the event and raises `seen`, before publishing the new
   root. A page client sends main's set in its `commit_end`.
 - **Owner.** When it publishes a client commit, an owner queues the commit's event (from the
@@ -186,10 +190,10 @@ stale connection closed after a reconnect leaves the new connection's watch alon
 
 Per-core host-API tests (api.md is a per-core surface, conformance.md §1.2) cover: an autocommit and
 a block commit's event; table sets for INSERT, a zero-row DELETE, an UPDATE to the same value,
-deleting every row, CREATE/DROP/RENAME, DDL with no row change, a sequence-only commit, a writable CTE and a
-foreign-key cascade; main plus an in-memory attachment in one transaction; an unchanged commit and a
-rollback reporting nothing; reentrant commits from inside the hook; replacing and removing the hook;
-and `data_version` over all of these.
+deleting every row, CREATE/DROP/RENAME, DDL with no row change, sequence DDL and counter-only
+sequence commits, a writable CTE and a foreign-key cascade; main plus an in-memory attachment in
+one transaction; an unchanged commit and a rollback reporting nothing; reentrant commits from inside
+the hook; replacing and removing the hook; and `data_version` over all of these.
 
 The cross-process case lives in the process corpus
 (`spec/conformance/process/change_notifications.process.toml`, concurrency-testing.md §10): an owner

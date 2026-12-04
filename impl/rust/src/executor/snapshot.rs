@@ -44,7 +44,7 @@ impl Snapshot {
         crate::notify::PendingEvent {
             database: database.to_string(),
             tables: self.changed_relations(base),
-            schema_changed: self.cat_gen != base.cat_gen,
+            schema_changed: self.cat_gen != base.cat_gen || self.seq_gen != base.seq_gen,
         }
     }
 
@@ -439,14 +439,32 @@ impl Snapshot {
 
     /// Register a sequence (CREATE SEQUENCE). The exact name is the key. The caller has already
     /// validated the option set and checked the relation namespace for a collision.
+    /// A new sequence or a changed definition bumps the sequence-definition generation; a counter-only
+    /// update (`last_value`/`is_called`) does not (change-notifications.md §2.1).
     pub(crate) fn put_sequence(&mut self, seq: SequenceDef) {
         self.data_gen += 1;
+        let redefined = match self.sequences.get(seq.name.as_str()) {
+            None => true,
+            Some(old) => {
+                old.increment != seq.increment
+                    || old.min_value != seq.min_value
+                    || old.max_value != seq.max_value
+                    || old.start != seq.start
+                    || old.cache != seq.cache
+                    || old.cycle != seq.cycle
+                    || old.owned_by != seq.owned_by
+            }
+        };
+        if redefined {
+            self.seq_gen += 1;
+        }
         std::sync::Arc::make_mut(&mut self.sequences).insert(seq.name.to_string(), seq);
     }
 
     /// Remove a sequence (DROP SEQUENCE). The caller has checked it exists.
     pub(crate) fn remove_sequence(&mut self, key: &str) {
         self.data_gen += 1;
+        self.seq_gen += 1;
         std::sync::Arc::make_mut(&mut self.sequences).remove(key);
     }
 

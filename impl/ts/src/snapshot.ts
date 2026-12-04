@@ -16,7 +16,7 @@ import type {
   ViewDef,
   ViewDepKind,
 } from "./catalog.ts";
-import { indexColumnOrdinals } from "./catalog.ts";
+import { indexColumnOrdinals, sameSequenceDefinition } from "./catalog.ts";
 import { TableStore } from "./storage.ts";
 import { unboundedBound } from "./pmap.ts";
 import type { Collation } from "./collation.ts";
@@ -65,6 +65,10 @@ export class Snapshot {
   catGen: bigint = 0n;
   // Runtime-only sequence/statistics mutation generation, cloned with the working snapshot.
   private dataGen = 0n;
+  // Sequence-definition generation: bumped when a sequence is created, dropped, renamed or
+  // redefined, not when only its counter moves (nextval/setval/RESTART). Runtime-only; with catGen
+  // it decides a commit event's schemaChanged (change-notifications.md §2.1).
+  private seqGen = 0n;
   // Exact, opaque prepared-cache identity/revision tokens (estimator.md §6). They are never
   // serialized or rendered. A clone shares them until a relevant table mutation replaces its
   // revision; a fresh create/open/attachment starts with a fresh database identity.
@@ -196,6 +200,7 @@ export class Snapshot {
     c.domains = new Map(this.domains);
     c.catGen = this.catGen;
     c.dataGen = this.dataGen;
+    c.seqGen = this.seqGen;
     c.estimatorIdentity = this.estimatorIdentity;
     c.estimatorBaseRevision = this.estimatorBaseRevision;
     c.estimatorRevisions = new Map(this.estimatorRevisions);
@@ -234,7 +239,7 @@ export class Snapshot {
     return {
       database,
       tables: this.changedRelations(base),
-      schemaChanged: this.catGen !== base.catGen,
+      schemaChanged: this.catGen !== base.catGen || this.seqGen !== base.seqGen,
     };
   }
 
@@ -653,14 +658,19 @@ export class Snapshot {
 
   // putSequence registers a sequence (CREATE SEQUENCE). The exact name is the key. The caller has
   // already validated the option set and checked the relation namespace for a collision.
+  // A new sequence or a changed definition bumps seqGen; a counter-only update (lastValue/isCalled)
+  // does not (change-notifications.md §2.1).
   putSequence(seq: SequenceDef): void {
     this.dataGen++;
+    const old = this.sequences.get(seq.name);
+    if (old === undefined || !sameSequenceDefinition(old, seq)) this.seqGen++;
     this.sequences.set(seq.name, seq);
   }
 
   // removeSequence removes a sequence (DROP SEQUENCE). The caller has checked it exists.
   removeSequence(key: string): void {
     this.dataGen++;
+    this.seqGen++;
     this.sequences.delete(key);
   }
 

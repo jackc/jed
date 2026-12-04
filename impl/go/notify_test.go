@@ -151,6 +151,28 @@ func TestCommitsReportTheirTables(t *testing.T) {
 	}
 }
 
+func TestSequenceDDLChangesTheSchemaAndItsCounterDoesNot(t *testing.T) {
+	db := notifyMemory(t)
+	base := dataVersion(t, db, "main")
+	log := recordEvents(db)
+	notifyExec(t, db, "CREATE SEQUENCE s")
+	notifyExec(t, db, "SELECT nextval('s')")
+	notifyExec(t, db, "SELECT setval('s', 10)")
+	notifyExec(t, db, "ALTER SEQUENCE s RESTART")
+	notifyExec(t, db, "ALTER SEQUENCE s INCREMENT BY 2")
+	notifyExec(t, db, "ALTER SEQUENCE s RENAME TO s2")
+	notifyExec(t, db, "DROP SEQUENCE s2")
+	expectEvents(t, log.take(),
+		fmt.Sprintf("main %d - schema", base+1),
+		fmt.Sprintf("main %d -", base+2),
+		fmt.Sprintf("main %d -", base+3),
+		fmt.Sprintf("main %d -", base+4),
+		fmt.Sprintf("main %d - schema", base+5),
+		fmt.Sprintf("main %d - schema", base+6),
+		fmt.Sprintf("main %d - schema", base+7),
+	)
+}
+
 func TestABlockReportsOnceAndARollbackNotAtAll(t *testing.T) {
 	ctx := context.Background()
 	db := notifyMemory(t)

@@ -162,6 +162,41 @@ command = "commit_events_wait"
 argument = "1"
 expect = "main 8 - schema"
 
+# A sequence's DDL changes the schema; moving its counter does not. The client's commit_end carries
+# the flag to the owner.
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "CREATE SEQUENCE s"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 9 - schema"
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 9 - schema"
+
+[[step]]
+actor = "b"
+command = "exec"
+sql = "SELECT nextval('s')"
+
+[[step]]
+actor = "b"
+command = "commit_events"
+expect = "main 10 -"
+
+[[step]]
+actor = "a"
+command = "commit_events_wait"
+argument = "1"
+expect = "main 10 -"
+
 [[step]]
 actor = "b"
 command = "exec"
@@ -175,12 +210,12 @@ expect = ""
 [[step]]
 actor = "a"
 command = "data_version"
-expect = "8"
+expect = "10"
 
 [[step]]
 actor = "b"
 command = "data_version"
-expect = "8"
+expect = "10"
 
 [[step]]
 actor = "a"

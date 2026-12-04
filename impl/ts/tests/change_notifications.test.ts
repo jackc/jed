@@ -85,6 +85,28 @@ test("commits report their tables", () => {
   assert.equal(db.dataVersion("main"), base + 9n);
 });
 
+test("sequence DDL changes the schema and its counter does not", () => {
+  const db = memDb();
+  const base = db.dataVersion("main");
+  const log = record(db);
+  db.execute("CREATE SEQUENCE s");
+  db.all("SELECT nextval('s')");
+  db.all("SELECT setval('s', 10)");
+  db.execute("ALTER SEQUENCE s RESTART");
+  db.execute("ALTER SEQUENCE s INCREMENT BY 2");
+  db.execute("ALTER SEQUENCE s RENAME TO s2");
+  db.execute("DROP SEQUENCE s2");
+  assert.deepEqual(take(log), [
+    `main ${base + 1n} - schema`,
+    `main ${base + 2n} -`,
+    `main ${base + 3n} -`,
+    `main ${base + 4n} -`,
+    `main ${base + 5n} - schema`,
+    `main ${base + 6n} - schema`,
+    `main ${base + 7n} - schema`,
+  ]);
+});
+
 test("a block reports once and a rollback not at all", () => {
   const db = memDb();
   db.execute("CREATE TABLE b (id i64 PRIMARY KEY)");

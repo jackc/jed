@@ -355,7 +355,7 @@ func (s *snapshot) pendingEvent(database string, base *snapshot) pendingEvent {
 	return pendingEvent{
 		database:      database,
 		tables:        s.changedRelations(base),
-		schemaChanged: s.catGen != base.catGen,
+		schemaChanged: s.catGen != base.catGen || s.seqGen != base.seqGen,
 	}
 }
 

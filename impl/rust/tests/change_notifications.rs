@@ -85,6 +85,32 @@ fn commits_report_their_tables() {
 }
 
 #[test]
+fn sequence_ddl_changes_the_schema_and_its_counter_does_not() {
+    let db = memory();
+    let base = db.data_version("main").unwrap();
+    let log = record(&db);
+    db.execute("CREATE SEQUENCE s", &[]).unwrap();
+    db.query("SELECT nextval('s')", &[]).unwrap().count();
+    db.query("SELECT setval('s', 10)", &[]).unwrap().count();
+    db.execute("ALTER SEQUENCE s RESTART", &[]).unwrap();
+    db.execute("ALTER SEQUENCE s INCREMENT BY 2", &[]).unwrap();
+    db.execute("ALTER SEQUENCE s RENAME TO s2", &[]).unwrap();
+    db.execute("DROP SEQUENCE s2", &[]).unwrap();
+    assert_eq!(
+        take(&log),
+        vec![
+            format!("main {} - schema", base + 1),
+            format!("main {} -", base + 2),
+            format!("main {} -", base + 3),
+            format!("main {} -", base + 4),
+            format!("main {} - schema", base + 5),
+            format!("main {} - schema", base + 6),
+            format!("main {} - schema", base + 7),
+        ]
+    );
+}
+
+#[test]
 fn a_block_reports_once_and_a_rollback_not_at_all() {
     let db = memory();
     db.execute("CREATE TABLE b (id i64 PRIMARY KEY)", &[])

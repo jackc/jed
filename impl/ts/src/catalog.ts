@@ -510,6 +510,21 @@ export type SequenceDef = {
   ownedBy?: SeqOwner;
 };
 
+// sameSequenceDefinition reports whether a and b define the same sequence, ignoring the counter
+// (lastValue/isCalled): the test for a sequence catalog change (change-notifications.md §2.1).
+export function sameSequenceDefinition(a: SequenceDef, b: SequenceDef): boolean {
+  return (
+    a.increment === b.increment &&
+    a.minValue === b.minValue &&
+    a.maxValue === b.maxValue &&
+    a.start === b.start &&
+    a.cache === b.cache &&
+    a.cycle === b.cycle &&
+    a.ownedBy?.table === b.ownedBy?.table &&
+    a.ownedBy?.column === b.ownedBy?.column
+  );
+}
+
 // SeqOwner is the OWNED BY reference of a serial-created sequence (spec/design/sequences.md §12):
 // the owning table (original case) and the owning column's 0-based ordinal. Persisted on the
 // sequence catalog entry (format.ts / format.md *Sequence entry*, v13).

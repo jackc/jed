@@ -422,6 +422,10 @@ pub struct Snapshot {
     pub(crate) cat_gen: u64,
     // Sequence/statistics metadata mutation generation; runtime-only and cloned transactionally.
     data_gen: u64,
+    /// Sequence-definition generation: bumped when a sequence is created, dropped, renamed or
+    /// redefined, but not when only its counter moves (nextval/setval/RESTART). Runtime-only; with
+    /// `cat_gen` it decides a commit event's `schema_changed` (change-notifications.md §2.1).
+    seq_gen: u64,
     /// Opaque, non-persisted identity for this database domain. Snapshot/transaction clones share
     /// it; every fresh create/open/attachment gets a new token (estimator.md §6).
     pub(crate) estimator_identity: std::sync::Arc<EstimatorDatabaseIdentity>,

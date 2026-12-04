@@ -591,6 +591,19 @@ type seqOwner struct {
 	Column uint16
 }
 
+// sameSequenceDefinition reports whether a and b define the same sequence, ignoring the counter
+// (LastValue/IsCalled): the test for a sequence catalog change (change-notifications.md §2.1).
+func sameSequenceDefinition(a, b *sequenceDef) bool {
+	if a.Increment != b.Increment || a.MinValue != b.MinValue || a.MaxValue != b.MaxValue ||
+		a.Start != b.Start || a.Cache != b.Cache || a.Cycle != b.Cycle {
+		return false
+	}
+	if a.OwnedBy == nil || b.OwnedBy == nil {
+		return a.OwnedBy == nil && b.OwnedBy == nil
+	}
+	return *a.OwnedBy == *b.OwnedBy
+}
+
 // SeqDataType is a sequence's value data type (`AS smallint | integer | bigint`,
 // spec/design/sequences.md §14). Its only effect is on the bounds: it sets the default + validated
 // MINVALUE/MAXVALUE. The counter is always an i64, and the type is not persisted (it is reducible to

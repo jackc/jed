@@ -31,6 +31,10 @@ type snapshot struct {
 	catGen uint64
 	// dataGen tracks sequence/statistics metadata mutations, independently of plan validity.
 	dataGen uint64
+	// seqGen is the sequence-definition generation: bumped when a sequence is created, dropped,
+	// renamed or redefined, not when only its counter moves (nextval/setval/RESTART). Runtime-only;
+	// with catGen it decides a commit event's schemaChanged (change-notifications.md §2.1).
+	seqGen uint64
 	// estimatorIdentity is this database domain's cache-identity token. Transaction/snapshot clones
 	// share it; a fresh create/open/attachment gets a fresh token. It is deliberately opaque and
 	// never serialized or exposed to planning/EXPLAIN (estimator.md §6).
@@ -214,7 +218,7 @@ func (s *snapshot) clone() *snapshot {
 		}
 		statistics[table] = copyColumns
 	}
-	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
+	return &snapshot{txid: s.txid, catGen: s.catGen, dataGen: s.dataGen, seqGen: s.seqGen, estimatorIdentity: s.estimatorIdentity, estimatorBaseRevision: s.estimatorBaseRevision, estimatorRevisions: estimatorRevisions, statistics: statistics, tables: tables, types: types, enums: enums, domains: domains, stores: stores, indexStores: indexStores, sequences: sequences, views: views, collations: collations, defaultCollation: s.defaultCollation, gistTrees: gistTrees, storePaging: s.storePaging, env: s.env, catSync: s.catSync}
 }
 
 // changedSince refines candidate dirty domains without reading rows or serializing. A cloned
@@ -810,14 +814,21 @@ func (s *snapshot) sequence(name string) *sequenceDef {
 
 // putSequence registers a sequence (CREATE SEQUENCE). The exact name is the key. The caller
 // has already validated the option set and checked the relation namespace for a collision.
+//
+// A new sequence or a changed definition bumps seqGen; a counter-only update (LastValue/IsCalled)
+// does not (change-notifications.md §2.1).
 func (s *snapshot) putSequence(seq *sequenceDef) {
 	s.dataGen++
+	if old := s.sequences[seq.Name]; old == nil || !sameSequenceDefinition(old, seq) {
+		s.seqGen++
+	}
 	s.sequences[seq.Name] = seq
 }
 
 // removeSequence removes a sequence (DROP SEQUENCE). The caller has checked it exists.
 func (s *snapshot) removeSequence(key string) {
 	s.dataGen++
+	s.seqGen++
 	delete(s.sequences, key)
 }
 
