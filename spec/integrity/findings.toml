@@ -105,6 +105,13 @@ fresh = true
 description = "A node holds a key outside the bounds its parent's separators give it. Reported at most once per page."
 
 [[finding]]
+kind = "leaf_not_canonical"
+check = "trees"
+fields = ["object", "page"]
+fresh = true
+description = "A leaf parses but is not the writer's encoding of its own keys and stored values: its key prefix is not the longest one stored exactly when it saves bytes, or a column region is not of its smallest kind (or not that kind's one layout). Reported at most once per page."
+
+[[finding]]
 kind = "row_key_not_primary_key"
 check = "trees"
 fields = ["object", "page", "key"]

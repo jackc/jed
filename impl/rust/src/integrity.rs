@@ -757,6 +757,19 @@ impl Checker<'_> {
                         self.check_leaf_depth(object, page, v.depth, &mut leaf_depth)?;
                         let n = node.len();
                         self.check_keys(object, page, n, &|i| node.key_at(i), &v.lo, &v.hi)?;
+                        // The catalog tree is compared entry for entry instead (§3.1).
+                        let canonical = node.packed.as_ref().is_none_or(|p| p.is_canonical());
+                        if !self.catalog_walk && !canonical {
+                            let detail =
+                                "the leaf is not the writer's encoding of its keys and values";
+                            self.add(
+                                kinds::LEAF_NOT_CANONICAL,
+                                Some(object),
+                                Some(page),
+                                None,
+                                detail.to_string(),
+                            )?;
+                        }
                     }
                     leaf(self, page, &node)?;
                 }

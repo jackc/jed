@@ -82,6 +82,7 @@ import {
   PAGE_TYPE_LEAF,
   type PageFetch,
   parseInterior,
+  leafCanonical,
   parseLeafView,
   parsePage,
   type TreeRef,
@@ -1096,6 +1097,16 @@ class Checker {
           }
           if (leaf !== null) {
             this.checkKeys(object, node.page, leaf.keys, node.lo, node.hi);
+            // The catalog tree is compared entry for entry instead (§3.1).
+            if (!this.catalogWalk && !leafCanonical(leaf, colTypes)) {
+              this.add(
+                "leaf_not_canonical",
+                object,
+                node.page,
+                null,
+                "the leaf is not the writer's encoding of its keys and values",
+              );
+            }
             if (gin) {
               // A GIN tree's records are posting runs, counted from their tails (§3.2); the first run
               // that does not parse makes the leaf unreadable.

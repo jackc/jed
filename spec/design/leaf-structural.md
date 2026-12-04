@@ -284,8 +284,9 @@ and CRC-32-manifest switches; the randomized comparison test with every switch o
 trip points. Against steps 1 to 4 the new failures are two costs and one `EXPLAIN` estimate. With the
 switches off the unit tests pass.
 
-**Not done.** Interior pages keep whole separators. The integrity check does not verify that a stored
-prefix is the longest one.
+**Not done.** Interior pages keep whole separators. (The integrity check verifies that a stored
+prefix is the longest one, and every other content-dependent choice: `leaf_not_canonical`,
+[integrity-check.md](integrity-check.md) §3.2.)
 
 ## 8. Step 6: narrow integers (prototyped)
 
@@ -945,7 +946,8 @@ memory mode.
   were not examined further (§9).
 - Timings are single-machine, two alternating runs each, and several had unexplained outliers,
   noted where they occur.
-- The integrity check does not verify that a stored key prefix is the longest one (§7).
+- ~~The integrity check does not verify that a stored key prefix is the longest one (§7).~~ It now
+  verifies every leaf is the writer's encoding of its keys and values (`leaf_not_canonical`).
 - Open points listed under §9, §10, §10.1, §10.2 and §11.
 
 ## 14. Work if adopted

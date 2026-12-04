@@ -1088,6 +1088,11 @@ func (w *integrityTree) visit(ref pageRef, depth int, lo, hi []byte) error {
 		if err := w.checkKeys(ref.page, keys, lo, hi); err != nil {
 			return err
 		}
+		if !w.catalog && !leafCanonical(leaf, keys, w.colTypes) {
+			if err := w.k.add(IntegrityLeafNotCanonical, w.object, integrityPage(ref.page), nil, "the leaf is not the writer's encoding of its keys and values"); err != nil {
+				return err
+			}
+		}
 		if w.gin {
 			var postings uint64
 			for _, key := range keys {
@@ -1113,6 +1118,55 @@ func (w *integrityTree) visit(ref pageRef, depth int, lo, hi []byte) error {
 		w.readable = false
 		return w.k.add(IntegrityPageTypeWrong, w.object, integrityPage(ref.page), nil, fmt.Sprintf("page type %d in a B-tree", pg.pageType))
 	}
+}
+
+// leafCanonical reports whether a parsed leaf is the writer's encoding of its own keys and stored
+// values (integrity-check.md §3.2): the content-dependent choices of format.md "Leaf node" — the
+// longest key prefix, stored exactly when it saves bytes, and each region's smallest kind — are part
+// of the byte contract, which a reader otherwise does not re-derive. The fixed key length is the
+// page's own.
+func leafCanonical(leaf *paxLeaf, keys [][]byte, colTypes []colType) bool {
+	want, err := encodeLeafKeys(leaf.keyLen, keys)
+	if err != nil {
+		return false
+	}
+	n, k := len(keys), len(colTypes)
+	regions := make([][]byte, k)
+	var buf [16]byte
+	for c, ty := range colTypes {
+		if leaf.regions[c].elided {
+			continue
+		}
+		w, fixed := fixedValueWidth(ty)
+		vb := make([][]byte, n)
+		nulls := make([]bool, n)
+		for i := 0; i < n; i++ {
+			if leaf.isNull(c, i) {
+				nulls[i] = true
+				if fixed {
+					vb[i] = make([]byte, w) // a NULL's slot is zero-filled
+				}
+				continue
+			}
+			v, err := leaf.value(c, i, &buf)
+			if err != nil {
+				return false
+			}
+			vb[i] = append([]byte(nil), v...)
+		}
+		regions[c] = encodeRegion(ty, n, vb, nulls)
+	}
+	cur := len(want) + 2*(k+1)
+	for c := 0; c <= k; c++ {
+		want = append(want, byte(cur>>8), byte(cur))
+		if c < k {
+			cur += len(regions[c])
+		}
+	}
+	for _, r := range regions {
+		want = append(want, r...)
+	}
+	return len(want) <= len(leaf.payload) && bytes.Equal(leaf.payload[:len(want)], want)
 }
 
 // checkKeys reports at most one keys_unordered and one separator_violation for a node's keys: they

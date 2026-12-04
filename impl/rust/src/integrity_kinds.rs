@@ -26,6 +26,8 @@ pub const TREE_DEPTH_UNEVEN: &str = "tree_depth_uneven";
 pub const KEYS_UNORDERED: &str = "keys_unordered";
 /// A node holds a key outside the bounds its parent's separators give it. Reported at most once per page.
 pub const SEPARATOR_VIOLATION: &str = "separator_violation";
+/// A leaf parses but is not the writer's encoding of its own keys and stored values: its key prefix is not the longest one stored exactly when it saves bytes, or a column region is not of its smallest kind (or not that kind's one layout). Reported at most once per page.
+pub const LEAF_NOT_CANONICAL: &str = "leaf_not_canonical";
 /// A row is stored under a key that is not the primary-key encoding of its values.
 pub const ROW_KEY_NOT_PRIMARY_KEY: &str = "row_key_not_primary_key";
 /// A stored inline value does not decode as its column's type.
@@ -81,6 +83,7 @@ pub const FINDING_KINDS: &[&str] = &[
     TREE_DEPTH_UNEVEN,
     KEYS_UNORDERED,
     SEPARATOR_VIOLATION,
+    LEAF_NOT_CANONICAL,
     ROW_KEY_NOT_PRIMARY_KEY,
     VALUE_UNDECODABLE,
     OVERFLOW_CHAIN_CORRUPT,

@@ -23,8 +23,8 @@ use super::leaf_compact::{ColAcc, ForCol, ForFacts, for_eligible, for_slot, row_
 use super::{
     Cap, ChainSource, CompressMemo, Disp, Item, LeafShape, LeafSizes, PackedLeaf, PaxDirs,
     RegionDir, Result, Row, Sealer, Unfetched, Value, VarSpan, all_inline_size,
-    encode_disposed_value, encode_leaf_keys, encode_leaf_pax, encode_region, encode_value,
-    fixed_value_width, payload_bytes, put16, record_max, same_leaf_codecs, span_item,
+    encode_disposed_value, encode_leaf_keys, encode_leaf_keys_len, encode_leaf_pax, encode_region,
+    encode_value, fixed_value_width, payload_bytes, put16, record_max, same_leaf_codecs, span_item,
     string_payload, value_facts,
 };
 use crate::pmap::Node;
@@ -91,6 +91,55 @@ fn arr_span_len(count: u8, w: usize) -> usize {
 }
 
 impl PackedLeaf {
+    /// Whether this page is the writer's encoding of its own keys and stored values
+    /// (integrity-check.md §3.2): the content-dependent choices of format.md "Leaf node" — the
+    /// longest key prefix, stored exactly when it saves bytes, and each region's smallest kind — are
+    /// part of the byte contract, which a reader otherwise does not re-derive. The fixed key length
+    /// is the page's own.
+    pub(crate) fn is_canonical(&self) -> bool {
+        let shape = &self.shape;
+        let (n, k) = (self.n, shape.k());
+        let payload = self.payload();
+        let dirs = &self.dirs;
+        let keys: Vec<Cow<'_, [u8]>> = (0..n).map(|i| self.key(i)).collect();
+        let mut out = Vec::with_capacity(dirs.end);
+        if encode_leaf_keys_len(dirs.key_len, &keys, &mut out).is_err() {
+            return false;
+        }
+        let dir = out.len();
+        out.resize(dir + 2 * (k + 1), 0);
+        let (mut body, mut ends, mut nulls) = (Vec::new(), Vec::new(), Vec::new());
+        for (c, ty) in shape.col_types.iter().enumerate() {
+            let end = out.len();
+            put16(&mut out, dir + 2 * c, end);
+            if !shape.stored(c) {
+                continue;
+            }
+            body.clear();
+            ends.clear();
+            nulls.clear();
+            let fixed = fixed_value_width(ty);
+            for i in 0..n {
+                // The value's bytes as the full encoder lays them out: a fixed-width slot (zeros
+                // for NULL) or a tagged span (nothing for NULL).
+                let is_null = dirs.is_null(payload, c, i);
+                match fixed {
+                    Some(w) if is_null => body.resize(body.len() + w, 0),
+                    Some(_) => body.extend_from_slice(dirs.slot(payload, c, i, &mut [0; 16])),
+                    None => body.extend_from_slice(&self.stored_span(c, i)),
+                }
+                nulls.push(is_null);
+                if fixed.is_none() {
+                    ends.push(body.len() as u32);
+                }
+            }
+            encode_region(shape, c, n, &body, &ends, &nulls, &mut out);
+        }
+        let end = out.len();
+        put16(&mut out, dir + 2 * k, end);
+        payload.get(..out.len()) == Some(&out[..])
+    }
+
     /// Column `c`'s region extent in the payload, from the column directory.
     fn extent(&self, c: usize) -> (usize, usize) {
         let payload = self.payload();

@@ -11442,6 +11442,63 @@ export function parseLeafView(payload: Uint8Array, n: number, colTypes: ColType[
   return { n, keys, payload, dirs };
 }
 
+// leafCanonical reports whether a parsed leaf is the writer's encoding of its own keys and stored
+// values (integrity-check.md §3.2): the content-dependent choices of format.md "Leaf node" — the
+// longest key prefix, stored exactly when it saves bytes, and each region's smallest kind — are part
+// of the byte contract, which a reader otherwise does not re-derive. The fixed key length is the
+// page's own.
+export function leafCanonical(leaf: LeafView, colTypes: ColType[]): boolean {
+  const { n, payload, dirs: d } = leaf;
+  const k = colTypes.length;
+  let head: Uint8Array;
+  try {
+    head = encodeLeafKeys(d.keyLen, leaf.keys);
+  } catch {
+    return false;
+  }
+  const regions = new Array<Uint8Array>(k);
+  const bm = Math.ceil(n / 8);
+  const sp: Span = { buf: payload, start: 0, end: 0 };
+  for (let c = 0; c < k; c++) {
+    const ty = colTypes[c]!;
+    if (isElided(ty)) {
+      regions[c] = EMPTY_BYTES;
+      continue;
+    }
+    const w = fixedValueWidth(ty);
+    if (w !== null) {
+      // The plain form: kind 0, the null bitmap, the dense slots (a NULL's zero-filled).
+      const fr = d.regions[c] as FixedRegion;
+      const plain = new Uint8Array(1 + bm + n * w);
+      for (let i = 0, o = 1 + bm; i < n; i++, o += w) {
+        if (paxIsNull(payload, d, c, i)) {
+          plain[1 + (i >> 3)]! |= 0x80 >> (i % 8);
+        } else {
+          paxFixedSpan(payload, d, fr, i, sp, FIXED_SPAN_SCRATCH);
+          plain.set(sp.buf.subarray(sp.start, sp.end), o);
+        }
+      }
+      regions[c] = fixedRegion(ty, w, n, plain);
+      continue;
+    }
+    const vb = new Array<Uint8Array>(n);
+    for (let i = 0; i < n; i++) {
+      if (paxIsNull(payload, d, c, i)) {
+        vb[i] = EMPTY_BYTES;
+        continue;
+      }
+      paxSpan(payload, d, c, i, sp);
+      if (sp.end > sp.buf.length) return false;
+      vb[i] = sp.buf.slice(sp.start, sp.end); // a rebuilt span may share a scratch buffer
+    }
+    regions[c] = varRegion(ty, n, vb);
+  }
+  const want = assembleLeaf(head, regions);
+  if (want.length > payload.length) return false;
+  for (let i = 0; i < want.length; i++) if (want[i] !== payload[i]) return false;
+  return true;
+}
+
 // leafValueTag reports a stored value's form: null for NULL, "fixed" for an untagged fixed-width slot,
 // else its presence tag byte (TAG_EXTERNAL / TAG_EXTERNAL_COMP name an overflow chain).
 export function leafValueTag(

@@ -152,6 +152,15 @@ Neither page is read. Then:
   parent's separators give it (`separator_violation`: child `i` holds `[sep[i−1], sep[i])`). These
   three together imply key order across the whole tree; the simulation leaves them to its digest
   (simulation-testing.md §8.3). The last two are reported at most once per page;
+- every table and index leaf is the writer's encoding of its own keys and stored values: its key
+  section and each stored region equal what the writer's rules give those keys and values
+  ([format.md](../fileformat/format.md) *Leaf node*), the fixed key length being the page's own. This
+  checks the content-dependent choices a reader does not re-derive — the key prefix is the longest
+  one, stored exactly when it saves bytes, and each region has its smallest kind (kind 0 on a tie,
+  kind 1 over kind 6 on a tie) and that kind's one layout — else one `leaf_not_canonical` for the
+  page. Such a leaf still reads as the rows it holds, so the finding leaves its tree readable. The
+  catalog tree is not checked this way: its entries are compared with the catalog's encoding
+  (§3.1);
 - table rows, in leaf order: each value decodes as its column's type (`value_undecodable`), and an
   out-of-line value's chain verifies, ends at its recorded length, and decompresses
   ([../fileformat/lz4.md](../fileformat/lz4.md)) and decodes (`overflow_chain_corrupt`). A row stops
@@ -319,7 +328,7 @@ on a freshly opened handle (`fresh`), and a description. The kinds, by check:
 | check | kinds |
 |---|---|
 | generation | `meta_invalid`, `manifest_page_mismatch`, `catalog_page_corrupt`, `catalog_mismatch`, `sequence_out_of_range` |
-| trees and pages | `page_out_of_range`, `page_reached_twice`, `page_corrupt`, `page_type_wrong`, `tree_depth_uneven`, `keys_unordered`, `separator_violation`, `row_key_not_primary_key`, `value_undecodable`, `overflow_chain_corrupt`, `row_count_mismatch`, `gist_bounds_violation` |
+| trees and pages | `page_out_of_range`, `page_reached_twice`, `page_corrupt`, `page_type_wrong`, `tree_depth_uneven`, `keys_unordered`, `separator_violation`, `leaf_not_canonical`, `row_key_not_primary_key`, `value_undecodable`, `overflow_chain_corrupt`, `row_count_mismatch`, `gist_bounds_violation` |
 | space accounting | `live_count_mismatch`, `free_list_corrupt`, `free_page_out_of_range`, `free_page_duplicate`, `free_page_live`, `free_page_manifest_dependency` |
 | index agreement | `index_entry_missing`, `index_entry_count_mismatch`, `index_entry_error` |
 | constraints | `not_null_violation`, `typmod_violation`, `check_violation`, `check_error`, `unique_violation`, `foreign_key_violation` |
@@ -344,7 +353,7 @@ walks the same bytes with the same rules in the same order:
 
 Within a tree, findings follow a depth-first walk in child order, so page and row findings come in
 key order. On one page the order is `tree_depth_uneven`, `keys_unordered`, `separator_violation`,
-then its rows; on one row, its value finding, then `row_key_not_primary_key`. The column pass reports
+then `leaf_not_canonical`, then its rows; on one row, its value finding, then `row_key_not_primary_key`. The column pass reports
 per row in column ordinal order. A skip is recorded where its check would have run.
 
 `max_findings` truncates this sequence, so a truncated report is a prefix of the full one. When the
@@ -382,7 +391,7 @@ with bounded stacks. Such a page, or a row that stopped at a value finding, make
 **unreadable**. The pinned generation's `meta_invalid` names the meta slot it was read from; a tree
 whose root is known only from a damaged catalog page is not walked and counts as unreadable. Order and
 bounds findings (`keys_unordered`, `separator_violation`, `tree_depth_uneven`,
-`row_key_not_primary_key`) do not: every row was still read.
+`leaf_not_canonical`, `row_key_not_primary_key`) do not: every row was still read.
 
 An unreadable table skips its row count, and reports `table_unreadable` in `skipped` for each of its
 indexes' agreement (and its constraint checks), since every comparison against a partly read table
@@ -444,7 +453,10 @@ The check is host API, so it is not in the SQL corpus. Its contract is tested wi
   keyed by a `text` column (stored in the leaf, so not derivable from the key) has a clean fixture and
   one with a row re-keyed into the gap above its key (`row_key_not_primary_key`; under `full` also
   `index_entry_missing` and `index_entry_count_mismatch`, since its index entry names the old storage
-  key). I3 adds
+  key). Two more leaves are re-encoded against the writer's choices, each reporting only
+  `leaf_not_canonical`: `s`'s last leaf with its key prefix one byte short (`leaf_prefix_short`),
+  and `t`'s one-row last leaf with its `v` column as base plus offsets where the plain region is
+  smaller (`leaf_region_kind_wrong`). I3 adds
   fixtures over a second table, `u`, carrying an expression index `(v + 1)`, a partial index `(v) WHERE
   v < 50`, a GIN over an `i32[]` and a GiST over an `i32range`, each several pages deep, with damage
   to each kind: a posting dropped from a run and one added, a run whose recorded body overruns it

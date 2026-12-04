@@ -1951,7 +1951,8 @@ dictionary code for range, and every region's extent against its kind during the
 zero-copy retention does not defer corruption detection. The **choices** above are part of the byte
 contract — the prefix is the longest one, stored exactly when it saves bytes; a region has the kind
 that is smallest, kind 0 on a tie. A reader does not re-derive them: a leaf that parses but was not
-written by these rules reads as the rows it holds.
+written by these rules reads as the rows it holds. The integrity check re-derives them and reports
+such a leaf as `leaf_not_canonical` ([../design/integrity-check.md](../design/integrity-check.md) §3.2).
 
 **Rewriting a leaf from its page.** Each region is a function of its own column's stored values and
 `N`, and the key section of the keys alone. A writer that changes some rows of a leaf it read may

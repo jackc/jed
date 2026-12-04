@@ -623,12 +623,13 @@ class IntegrityCheck
                                               detail: "leaf at depth #{depth}, others at #{@leaf_depth}")
         end
         begin
-          keys, regions = parse_pax_leaf(pg[:payload], pg[:item_count], @columns || [])
+          keys, regions, info = parse_pax_leaf(pg[:payload], pg[:item_count], @columns || [])
         rescue StandardError => e
           return corrupt(page, e.message)
         end
         keys = keys.map(&:b)
         check_keys(page, keys, lo, hi)
+        check_canonical(page, pg, keys, regions, info)
         if @gin
           begin
             @postings += keys.sum { |key| gin_run_postings(key) }
@@ -645,6 +646,23 @@ class IntegrityCheck
         @check.finding("page_type_wrong", object: @object, page: page,
                                           detail: "page type #{pg[:type]} in a B-tree")
       end
+    end
+
+    # The leaf's content-dependent choices (format.md "Leaf node": the longest key prefix, stored
+    # exactly when it saves bytes; each region's smallest kind, kind 0 on a tie) are the writer's: its
+    # key section and every stored region equal the encoding of its own keys and stored values
+    # (integrity-check.md §3.2). The fixed_key flag and key length are the page's own.
+    def check_canonical(page, pg, keys, regions, info)
+      fixed = (info[:flags] & LEAF_FIXED_KEY) != 0
+      want = begin
+        encode_leaf(@columns || [], keys, leaf_region_vals(regions, keys.size), fixed).first
+      rescue StandardError
+        nil
+      end
+      return if want && pg[:payload].byteslice(0, want.bytesize) == want
+
+      @check.finding("leaf_not_canonical", object: @object, page: page,
+                                           detail: "the leaf is not the writer's encoding of its keys and values")
     end
 
     def corrupt(page, message)
@@ -1053,6 +1071,8 @@ INTEGRITY_FIXTURES = [
     tables: INTEGRITY_DECIMAL_SCALE_TABLES, runs: INTEGRITY_CONSTRAINT_RUNS },
   { name: "text_pk_clean", damage: nil, table: INTEGRITY_TEXT_PK_TABLE },
   { name: "text_pk_rekeyed", damage: :text_pk_rekeyed, table: INTEGRITY_TEXT_PK_TABLE },
+  { name: "leaf_prefix_short", damage: :leaf_prefix_short, table: INTEGRITY_TEXT_PK_TABLE },
+  { name: "leaf_region_kind_wrong", damage: :leaf_region_kind_wrong },
   { name: "matview_clean", damage: nil, tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS },
   { name: "matview_index_entry_dropped", damage: :matview_index_entry_dropped,
     tables: INTEGRITY_MATVIEW_TABLES, views: INTEGRITY_MATVIEW_VIEWS }
@@ -1171,6 +1191,10 @@ def integrity_fixture_image(fx)
     image[slot * ps + 24, 4] = u32(index + 1)
     image[slot * ps + 28, 4] = u32(index)
     refresh_meta_crc(image, ps, slot)
+  when :leaf_region_kind_wrong
+    # t's last leaf (one row, with room) writes its v column as base plus offsets although the plain
+    # region is smaller: the row reads as before, so only leaf_not_canonical reports it.
+    rewrite_leaf(image, ps, table_leaves.last, table_cols, forge: { offsets: [1] })
   when :tree_shares_page
     # t's root names the index's first leaf as its second child, in place of its own second leaf.
     set_page_u32(image, ps, roots["t"], PAGE_HEADER + 4, index_leaves[0])
@@ -1319,10 +1343,22 @@ end
 # storage key, which the index does not hold: index_entry_missing and a count mismatch.
 def integrity_text_pk_damage(image, ps, roots, damage)
   return image if damage.nil?
-  raise "unknown text-primary-key integrity damage #{damage}" unless damage == :text_pk_rekeyed
 
   leaves = integrity_leaves(image, ps, roots["s"])
   raise "the text-keyed table needs several leaves" unless leaves.size >= 3
+
+  if damage == :leaf_prefix_short
+    # s's last leaf (the one with room) stores its keys' shared prefix one byte short of the longest:
+    # the keys read as before, so only leaf_not_canonical reports it.
+    pg = read_page(image, ps, leaves.last)
+    _, _, info = parse_pax_leaf(pg[:payload], pg[:item_count], leaf_table_cols(INTEGRITY_TEXT_PK_TABLE))
+    raise "the last leaf stores no prefix" if info[:prefix].to_s.empty?
+
+    rewrite_leaf(image, ps, leaves.last, leaf_table_cols(INTEGRITY_TEXT_PK_TABLE),
+                 forge: { prefix_len: info[:prefix].bytesize - 1 })
+    return image
+  end
+  raise "unknown text-primary-key integrity damage #{damage}" unless damage == :text_pk_rekeyed
 
   rewrite_leaf(image, ps, leaves[1], leaf_table_cols(INTEGRITY_TEXT_PK_TABLE)) do |keys, _vals|
     k = INTEGRITY_TEXT_PK_TABLE[:rows].map(&:first).find { |v| key_body("text", v).b == keys[1].b }

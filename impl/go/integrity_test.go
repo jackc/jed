@@ -249,6 +249,7 @@ func TestIntegrityKindsRegistered(t *testing.T) {
 		string(IntegrityPageReachedTwice): "IntegrityPageReachedTwice", string(IntegrityPageCorrupt): "IntegrityPageCorrupt",
 		string(IntegrityPageTypeWrong): "IntegrityPageTypeWrong", string(IntegrityTreeDepthUneven): "IntegrityTreeDepthUneven",
 		string(IntegrityKeysUnordered): "IntegrityKeysUnordered", string(IntegritySeparatorViolation): "IntegritySeparatorViolation",
+		string(IntegrityLeafNotCanonical):    "IntegrityLeafNotCanonical",
 		string(IntegrityRowKeyNotPrimaryKey): "IntegrityRowKeyNotPrimaryKey", string(IntegrityValueUndecodable): "IntegrityValueUndecodable",
 		string(IntegrityOverflowChainCorrupt): "IntegrityOverflowChainCorrupt", string(IntegrityRowCountMismatch): "IntegrityRowCountMismatch",
 		string(IntegrityLiveCountMismatch): "IntegrityLiveCountMismatch", string(IntegrityFreeListCorrupt): "IntegrityFreeListCorrupt",

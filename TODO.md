@@ -361,8 +361,8 @@ Size key: **S** ≈ hours · **M** ≈ a day · **L** ≈ multi-day · **XL** �
     measurements in §10.3).
   - [x] _follow-on:_ an integrity fixture with a `text` primary key, so `row_key_not_primary_key` is
     produced again (`text_pk_rekeyed`).
-  - [ ] _follow-on:_ have the integrity check verify content-dependent choices (the longest stored
-    prefix, each region's smallest kind). _(size: S)_
+  - [x] _follow-on:_ have the integrity check verify content-dependent choices (the longest stored
+    prefix, each region's smallest kind): `leaf_not_canonical`.
   - [ ] _follow-on:_ fixed-length keys for index trees with all-`NOT NULL` key columns, and a shared
     prefix in interior pages (leaf-structural.md §5, §7).
   - [ ] _follow-on, only if wanted:_ drift compression for base-plus-offsets columns

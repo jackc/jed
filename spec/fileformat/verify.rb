@@ -4917,14 +4917,22 @@ end
 # One stored column region's bytes: the kind byte, then the kind's body. `vals[i]` is record i's
 # slot (fixed-width) or leaf span (variable), nil for NULL. A region takes kind 1, 2 or 4 exactly
 # when that kind applies to the column and its saving is positive.
-def encode_leaf_region(c, n, vals)
+def encode_leaf_region(c, n, vals, force: nil)
+  plain = force == :plain
   if (w = fixed_width(c))
     bitmap = Array.new((n + 7) / 8, 0)
     vals.each_with_index { |v, i| bitmap[i / 8] |= (0x80 >> (i % 8)) if v.nil? }
     bitmap = bitmap.pack("C*")
-    plain = [REGION_PLAIN].pack("C") + bitmap + vals.map { |v| v || ("\x00".b * w) }.join.b
-    saving, base, bw, exc = offset_col?(c) ? offsets_plan(n, w, vals) : [0]
-    return [plain, 0] unless saving.positive?
+    plain_bytes = [REGION_PLAIN].pack("C") + bitmap + vals.map { |v| v || ("\x00".b * w) }.join.b
+    saving, base, bw, exc = offset_col?(c) && !plain ? offsets_plan(n, w, vals) : [0]
+    if force == :offsets # forged: kind 1 whatever its saving
+      present = vals.compact.map { |v| be_uint(v) }
+      base = present.min || 0
+      bw = offset_width((present.max || 0) - base)
+      saving = 1
+      exc = nil
+    end
+    return [plain_bytes, 0] unless saving.positive?
 
     if exc
       out = [REGION_OFFSETS_EXC].pack("C") + bitmap + be_bytes(base, w) + [bw, exc.size].pack("CC")
@@ -4940,10 +4948,12 @@ def encode_leaf_region(c, n, vals)
   else
     spans = vals.map { |v| v || "".b }
     off = 0
-    plain = [REGION_PLAIN].pack("C") + spans.map { |s| u16(off += s.bytesize) }.join.b + spans.join.b
+    plain_bytes = [REGION_PLAIN].pack("C") + spans.map { |s| u16(off += s.bytesize) }.join.b + spans.join.b
+    return [plain_bytes, 0] if plain
+
     if string_col?(c)
       saving, entries, codes = dict_plan(n, spans)
-      return [plain, 0] unless saving.positive?
+      return [plain_bytes, 0] unless saving.positive?
 
       off = 0
       out = [REGION_DICT].pack("C") + u16(entries.size) + entries.map { |s| u16(off += s.bytesize) }.join.b +
@@ -4951,7 +4961,7 @@ def encode_leaf_region(c, n, vals)
       [out, saving]
     elsif (aw = packed_width(c))
       saving, counts, elems, base, b = packed_plan(n, aw, spans)
-      return [plain, 0] unless saving.positive?
+      return [plain_bytes, 0] unless saving.positive?
 
       bits = elems.inject(0) { |acc, x| (acc << b) | (x - base) }
       nbytes = (elems.size * b + 7) / 8
@@ -4959,7 +4969,7 @@ def encode_leaf_region(c, n, vals)
       out = [REGION_PACKED].pack("C") + counts.pack("C*") + be_bytes(base, aw) + [b].pack("C") + be_bytes(bits, nbytes)
       [out, saving]
     else
-      [plain, 0]
+      [plain_bytes, 0]
     end
   end
 end
@@ -4968,10 +4978,13 @@ end
 # slot or leaf span of record i, nil for NULL; ignored for an elided column): leaf flags | key
 # length (fixed-key) | prefix length + prefix | key directory (no fixed key) | stored keys | column
 # directory (K+1 absolute offsets) | the stored regions. Returns [payload, total saving].
-def encode_leaf(cols, keys, vals, fixed_key)
+# `forge` builds a leaf the writer never would (integrity fixtures only): `prefix_len:` stores that
+# many bytes of the first key as the prefix, `plain:` lists column ordinals written as kind 0 and
+# `offsets:` ordinals written as kind 1 (base plus offsets, whatever its saving).
+def encode_leaf(cols, keys, vals, fixed_key, forge: nil)
   n = keys.size
   k = cols.size
-  prefix = leaf_key_prefix(keys)
+  prefix = forge&.key?(:prefix_len) ? keys[0].byteslice(0, forge[:prefix_len]) : leaf_key_prefix(keys)
   p = prefix.bytesize
   saving = p.zero? ? 0 : n * p - p - 2
   out = [(fixed_key ? LEAF_FIXED_KEY : 0) | (p.zero? ? 0 : LEAF_KEY_PREFIX)].pack("C")
@@ -4991,7 +5004,9 @@ def encode_leaf(cols, keys, vals, fixed_key)
   regions = cols.each_with_index.map do |c, ci|
     next "".b if c[:key_at] # an elided key column: an empty region
 
-    bytes, s = encode_leaf_region(c, n, vals[ci])
+    force = (:plain if forge && (forge[:plain] || []).include?(ci)) ||
+            (:offsets if forge && (forge[:offsets] || []).include?(ci))
+    bytes, s = encode_leaf_region(c, n, vals[ci], force: force)
     saving += s
     bytes
   end
@@ -7759,12 +7774,12 @@ end
 # Forge support: re-encode leaf `page` of a plaintext image after the block edits its keys and
 # per-column values in place (encode_leaf's forms), by the writer's own rules, resealing its
 # checksum. `cols` are the tree's leaf columns ([] for an index tree).
-def rewrite_leaf(image, ps, page, cols)
+def rewrite_leaf(image, ps, page, cols, forge: nil)
   pg = read_page(image, ps, page)
   keys, regions, info = parse_pax_leaf(pg[:payload], pg[:item_count], cols)
   vals = leaf_region_vals(regions, keys.size)
-  yield keys, vals
-  payload, = encode_leaf(cols, keys, vals, (info[:flags] & LEAF_FIXED_KEY) != 0)
+  yield keys, vals if block_given?
+  payload, = encode_leaf(cols, keys, vals, (info[:flags] & LEAF_FIXED_KEY) != 0, forge: forge)
   raise "rewritten leaf overflows the page" if payload.bytesize > ps - PAGE_HEADER
 
   image[page * ps + PAGE_HEADER, ps - PAGE_HEADER] = payload + "\x00".b * (ps - PAGE_HEADER - payload.bytesize)

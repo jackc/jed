@@ -26,6 +26,8 @@ export const IntegrityKind = {
   keysUnordered: "keys_unordered",
   /** A node holds a key outside the bounds its parent's separators give it. Reported at most once per page. */
   separatorViolation: "separator_violation",
+  /** A leaf parses but is not the writer's encoding of its own keys and stored values: its key prefix is not the longest one stored exactly when it saves bytes, or a column region is not of its smallest kind (or not that kind's one layout). Reported at most once per page. */
+  leafNotCanonical: "leaf_not_canonical",
   /** A row is stored under a key that is not the primary-key encoding of its values. */
   rowKeyNotPrimaryKey: "row_key_not_primary_key",
   /** A stored inline value does not decode as its column's type. */
