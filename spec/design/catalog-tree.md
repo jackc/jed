@@ -314,8 +314,8 @@ Each step is testable on its own:
    the regenerated fixtures. With it: §3.4's rules in [deferred-interior.md](deferred-interior.md)
    and [memory.md](memory.md), and a corpus entry for the stricter repair exemption (§10.3).
    **Done 2026-11-28: format.md (§11), encrypted.md (§11.4), the design docs that described the
-   chain (§11.3), and the Ruby reference and the goldens (§11.5).** Still to do in this step: the
-   corpus entry for the stricter repair exemption, which needs a core that implements it.
+   chain (§11.3), and the Ruby reference and the goldens (§11.5).** The corpus entry for the
+   stricter repair exemption landed 2026-12 (§10.3).
 3. Rust and TypeScript, the integrity checker, backup, and the page-service delta check, with the
    mixed-core process corpus. **Done: Go (§11.7), Rust (§13) and TypeScript (§14). v56 is the
    only format of each, and the mixed-core corpora pass for every pairing.**
@@ -558,6 +558,13 @@ the statistics `stale` bit all leave every body the same length or remove it.
 - **Not exact about pages.** An edit that adds nothing and lengthens nothing cannot split a node.
   A large body replaced by one of equal length that compresses worse can still take more overflow
   pages. The rule is about entries, and that case is left to the limit's ordinary overshoot.
+- **Pinned (2026-12).** `resource/storage_memory_catalog_exemption.test` takes an in-memory database
+  to a six-page limit with a two-leaf catalog whose last commit wrote three catalog pages, then
+  refuses `54P06` for a new view (adds an entry), a longer `CREATE OR REPLACE VIEW` (lengthens a
+  body), and a transaction that drops one view and creates another (the clause is per entry, not
+  net), each writing at most two or three catalog pages, which the old count admitted. A drop plus a
+  shorter definition in one commit is admitted over the limit. With the catalog clause removed, the
+  refusals in it and in the two other catalog storage files commit instead.
 
 ## 11. The byte specification (2026-11-28)
 
