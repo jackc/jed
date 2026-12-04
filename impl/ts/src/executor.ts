@@ -796,6 +796,7 @@ import {
 } from "./eval_ops.ts";
 import {
   coerceStringLiteral,
+  containerParamType,
   requireTextOrNull,
   recordCastError,
   resolveContainerAssign,
@@ -826,8 +827,11 @@ import {
   orderKeyDeriv,
   rejectIndeterminateTarget,
   type FirstPass,
+  adoptUnknownArg,
+  opaqueFirstPass,
   reResolve,
   resolve,
+  resolveArg,
   resolveBinary,
   resolveBooleanFilter,
   resolveCollationName,
@@ -51442,19 +51446,36 @@ export function pickByUnknownPositions(
   candidates: OperatorDesc[],
   unknown: boolean[],
 ): OperatorDesc {
+  const k = pickUnknownCandidate(
+    candidates.map((o) => o.argFamilies),
+    unknown,
+  );
+  if (k < 0) throw ambiguousFuncOverload(name);
+  return candidates[k]!;
+}
+
+// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's slots — catalog
+// families, or a host function's declared type names, where "text" is the string slot. It returns
+// the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
+export function pickUnknownCandidate(
+  candidates: readonly (readonly string[])[],
+  unknown: boolean[],
+): number {
   const picked: (string | null)[] = unknown.map(() => null);
   for (let i = 0; i < unknown.length; i++) {
     if (!unknown[i]) continue;
-    const first = candidates[0]!.argFamilies[i]!;
-    if (candidates.some((o) => o.argFamilies[i] === "text")) picked[i] = "text";
-    else if (candidates.every((o) => o.argFamilies[i] === first)) picked[i] = first;
-    else throw ambiguousFuncOverload(name);
+    const first = candidates[0]![i]!;
+    if (candidates.some((c) => c[i] === "text")) picked[i] = "text";
+    else if (candidates.every((c) => c[i] === first)) picked[i] = first;
+    else return -1;
   }
-  const kept = candidates.filter((o) =>
-    picked.every((p, i) => p === null || o.argFamilies[i] === p),
-  );
-  if (kept.length !== 1) throw ambiguousFuncOverload(name);
-  return kept[0]!;
+  let kept = -1;
+  for (let k = 0; k < candidates.length; k++) {
+    if (!picked.every((p, i) => p === null || candidates[k]![i] === p)) continue;
+    if (kept >= 0) return -1;
+    kept = k;
+  }
+  return kept;
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot of
@@ -51558,7 +51579,7 @@ function resolveAggArgs(
         "grouping_error",
         "aggregate function calls cannot contain window function calls",
       );
-    const r = resolve(scope, a, null, sub, params);
+    const r = resolveArg(scope, a, null, sub, params);
     nodes.push(r.node);
     tys.push(r.type);
   }
@@ -52475,7 +52496,7 @@ export function resolveScalarFunc(
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];
   for (const a of e.args) {
-    const r = resolve(scope, a, null, ag, params);
+    const r = resolveArg(scope, a, null, ag, params);
     rargs.push(r.node);
     tys.push(r.type);
   }
@@ -52501,9 +52522,16 @@ export function resolveScalarFunc(
     if (coerced !== null) desc = coerced.desc;
     if (!desc) {
       // No overload takes the bare string literals as text, so retry with them unknown-typed, as
-      // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input.
+      // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
+      // built-in overloads are tried first, then the host-registered functions.
       literals = bareStringLiterals(e.args);
-      if (literals) desc = selectUnknownOverload(name, tys, literals);
+      if (literals) {
+        desc = selectUnknownOverload(name, tys, literals);
+        if (!desc) {
+          const host = resolveHostLiteralCall(scope, name, e.args, rargs, tys, literals, ag, params);
+          if (host !== null) return host;
+        }
+      }
     }
     if (!desc) throw noFuncOverload(name);
   }
@@ -52684,7 +52712,7 @@ function scoreBuiltin(
 }
 
 // scoreHost scores a host function against the call: a host slot names one type, which only that
-// type matches at 0. An unknown-typed argument matches no host slot (functions.md §9.1).
+// type, or an unknown-typed argument (functions.md §9.1), matches at 0.
 function scoreHost(
   id: number,
   argTypes: readonly ScalarType[],
@@ -52695,7 +52723,10 @@ function scoreHost(
   for (let i = 0; i < srcs.length; i++) {
     const src = srcs[i]!;
     const slot = argTypes[i]!;
-    if (src.kind === "unknown") return null;
+    if (src.kind === "unknown") {
+      targets.push(null);
+      continue;
+    }
     const own: ScalarType | null =
       src.kind === "typed" ? src.ty : src.kind === "intLiteral" ? "i64" : "decimal";
     if (own === slot) {
@@ -52713,10 +52744,11 @@ function scoreHost(
 // resolveCoercedCall is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
 // row and no host signature matches the call as written. Every built-in row and host function of
 // the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
-// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among tied
-// built-ins, and anything still tied is 42725. null when no candidate admits the call. A selected
-// built-in row comes back as {desc}, with rargs and tys updated in place for the caller's adoption;
-// a selected host function comes back as its resolved node.
+// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
+// tied built-ins (or, with none, the tied host functions), and anything still tied is 42725. null
+// when no candidate admits the call. A selected built-in row comes back as {desc}, with rargs and
+// tys updated in place for the caller's adoption; a selected host function comes back as its
+// resolved node.
 function resolveCoercedCall(
   scope: Scope,
   name: string,
@@ -52744,11 +52776,11 @@ function resolveCoercedCall(
   const min = Math.min(...cands.map((c) => c.score));
   cands = cands.filter((c) => c.score === min);
   if (cands.some((c) => c.builtin !== null)) cands = cands.filter((c) => c.builtin !== null);
+  const unknown = srcs.map((s) => s.kind === "unknown");
   let chosen: CoercedCandidate;
   if (cands.length === 1) {
     chosen = cands[0]!;
   } else if (cands[0]!.builtin !== null) {
-    const unknown = srcs.map((s) => s.kind === "unknown");
     const pick = pickByUnknownPositions(
       name,
       cands.map((c) => c.builtin!),
@@ -52756,7 +52788,12 @@ function resolveCoercedCall(
     );
     chosen = cands.find((c) => c.builtin === pick)!;
   } else {
-    throw ambiguousFuncOverload(name);
+    const k = pickUnknownCandidate(
+      cands.map((c) => registry!.functionAt(c.host!).argTypes),
+      unknown,
+    );
+    if (k < 0) throw ambiguousFuncOverload(name);
+    chosen = cands[k]!;
   }
   // Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
   // or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -52781,11 +52818,75 @@ function resolveCoercedCall(
   }
   if (chosen.builtin !== null) return { desc: chosen.builtin };
   const id = chosen.host!;
+  // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
+  const argTypes = registry!.functionAt(id).argTypes;
+  for (let i = 0; i < argTypes.length; i++) {
+    if (!unknown[i]) continue;
+    const ct: ColType = { kind: "scalar", scalar: argTypes[i]! };
+    const r = adoptUnknownArg(scope, args[i]!, ct, rargs[i]!, params);
+    rargs[i] = r.node;
+    tys[i] = r.type;
+  }
   params.attemptUnsafe = true;
   const result = registry!.functionAt(id).result;
   return {
     node: { kind: "hostFunc", id, name, args: rargs, result },
     type: resolvedTypeOf(result),
+  };
+}
+
+// resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
+// host functions of the call's name and arity whose declared type matches every typed argument
+// exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
+// can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
+// function's unknown arguments then adopt their slots' types. null when no host function matches.
+function resolveHostLiteralCall(
+  scope: Scope,
+  name: string,
+  args: Expr[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  literals: boolean[],
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } | null {
+  const registry = scope.catalog.session.environment.hostFunctions();
+  if (!registry) return null;
+  const unknown = args.map((_, i) => literals[i]! || tys[i]!.kind === "null");
+  const ids: number[] = [];
+  const slots: (readonly ScalarType[])[] = [];
+  for (const { id, fn } of registry.overloads(name, args.length)) {
+    const match = fn.argTypes.every((slot, i) => {
+      if (literals[i]) {
+        const family = argFamily(resolvedTypeOf(slot));
+        return family !== null && LITERAL_FAMILIES.has(family);
+      }
+      return unknown[i] || resolvedToScalar(tys[i]!) === slot;
+    });
+    if (match) {
+      ids.push(id);
+      slots.push(fn.argTypes);
+    }
+  }
+  if (ids.length === 0) return null;
+  const k = pickUnknownCandidate(slots, unknown);
+  if (k < 0) throw ambiguousFuncOverload(name);
+  const id = ids[k]!;
+  const fn = registry.functionAt(id);
+  for (let i = 0; i < fn.argTypes.length; i++) {
+    if (!unknown[i]) continue;
+    const slot = fn.argTypes[i]!;
+    if (literals[i]) {
+      // The literal becomes the input of its slot's type (22P02 on malformed input).
+      rargs[i] = resolve(scope, args[i]!, slot, ag, params).node;
+    } else {
+      rargs[i] = adoptUnknownArg(scope, args[i]!, { kind: "scalar", scalar: slot }, rargs[i]!, params).node;
+    }
+  }
+  params.attemptUnsafe = true;
+  return {
+    node: { kind: "hostFunc", id, name, args: rargs, result: fn.result },
+    type: resolvedTypeOf(fn.result),
   };
 }
 
@@ -52873,7 +52974,7 @@ export function resolveVariadicFunc(
     for (let i = 0; i < e.args.length; i++) {
       // A fixed parameter offers its family's literal hint (format($1, …) types $1 text).
       const hint = i + 1 < k ? familyHint(desc.argFamilies[i]!) : null;
-      const r0 = resolve(scope, e.args[i]!, hint, ag, params);
+      const r0 = resolveArg(scope, e.args[i]!, hint, ag, params);
       // A text slot reads a bpchar argument stripped (bpchar.md §7).
       const r = i + 1 < k && desc.argFamilies[i] === "text" ? textOperand(r0) : r0;
       if (i + 1 === k) {
@@ -52902,7 +53003,7 @@ export function resolveVariadicFunc(
     for (let i = 0; i < e.args.length; i++) {
       const hint = i < k - 1 ? familyHint(desc.argFamilies[i]!) : null;
       const slot = i < k - 1 ? desc.argFamilies[i]! : varFamily;
-      const r0 = resolve(scope, e.args[i]!, hint, ag, params);
+      const r0 = resolveArg(scope, e.args[i]!, hint, ag, params);
       // A text slot reads a bpchar argument stripped (bpchar.md §7); an "any" slot keeps it.
       const r = slot === "text" ? textOperand(r0) : r0;
       const ok =
@@ -53345,10 +53446,15 @@ export function resolveArrayFunc(
   const slots = desc.argFamilies;
 
   const firsts: FirstPass[] = [];
-  for (const a of e.args) firsts.push(resolveFirst(scope, a, ag, params));
+  for (const a of e.args) {
+    // A bare $N an earlier occurrence typed is typed here (functions.md §9.1).
+    if (a.kind === "param") firsts.push(opaqueFirstPass(resolveArg(scope, a, null, ag, params)));
+    else firsts.push(resolveFirst(scope, a, ag, params));
+  }
   // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. The hint is the
   // element type of the first anyarray argument. Only an argument's hint-sensitive parts resolve again
-  // (reResolve), so nested array functions resolve each subexpression once.
+  // (reResolve), so nested array functions resolve each subexpression once. A bare untyped $N in an
+  // array slot is not an element: it adopts the array type below.
   let hint: ScalarType | null = null;
   for (let j = 0; j < slots.length; j++) {
     const t = firsts[j]!.type;
@@ -53362,8 +53468,12 @@ export function resolveArrayFunc(
   for (let j = 0; j < e.args.length; j++) {
     const first = firsts[j]!;
     const slot = slots[j]!;
+    const bareParam = e.args[j]!.kind === "param";
+    const typedParam = bareParam && first.type.kind !== "null";
     const r0 =
-      hint !== null && (isArraySlot(slot) || isElementSlot(slot))
+      hint !== null &&
+      !typedParam &&
+      (isElementSlot(slot) || (isArraySlot(slot) && !bareParam))
         ? reResolve(scope, e.args[j]!, hint, first, ag, params)
         : first;
     // A text slot reads a bpchar argument stripped (bpchar.md §7).
@@ -53371,8 +53481,10 @@ export function resolveArrayFunc(
     rargs.push(r.node);
     tys.push(r.type);
   }
-  const { elem, matched } = matchPoly(slots, tys);
-  if (!matched) throw noFuncOverload(name);
+  resolvePolyUnknowns(scope, e.args, slots, rargs, tys, params);
+  const matchedPoly = matchPoly(slots, tys);
+  if (!matchedPoly.matched) throw noFuncOverload(name);
+  const elem = polyUnknownElem(scope, e.args, slots, matchedPoly.elem, rargs, tys, params);
   const type = polyResultType(desc.result, elem);
   if (elem !== null) {
     for (let j = 0; j < slots.length; j++) {
@@ -53380,6 +53492,76 @@ export function resolveArrayFunc(
     }
   }
   return { node: { kind: "arrayFunc", func: name, args: rargs }, type };
+}
+
+// resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
+// function (functions.md §9.1): an untyped NULL or $N there takes the slot's family, as in the generic
+// path (array_length(xs, $1) types $1 i64).
+function resolvePolyUnknowns(
+  scope: Scope,
+  args: Expr[],
+  slots: readonly string[],
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  params: ParamTypes,
+): void {
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!;
+    if (tys[i]!.kind !== "null" || isPolySlot(slot)) continue;
+    const st = familyParamType(slot);
+    if (st === null) continue;
+    const r = adoptUnknownArg(scope, args[i]!, { kind: "scalar", scalar: st }, rargs[i]!, params);
+    rargs[i] = r.node;
+    tys[i] = r.type;
+  }
+}
+
+// isPolySlot reports whether a catalog slot is one of the polymorphic pseudo-families.
+function isPolySlot(slot: string): boolean {
+  return isArraySlot(slot) || isElementSlot(slot) || slot === "anyrange";
+}
+
+// polyUnknownElem settles the polymorphic slots' unknown-typed arguments once the overload matched
+// (functions.md §9.1). When every polymorphic argument is unknown, an anycompatible family takes text,
+// as PostgreSQL's common-type rule does (array_append(NULL, NULL) is a text[]), and a strict one
+// cannot determine its type: 42804. Then each untyped $N in a polymorphic slot adopts the bound type:
+// the element, its array, or its range. It returns the (possibly defaulted) element type.
+function polyUnknownElem(
+  scope: Scope,
+  args: Expr[],
+  slots: readonly string[],
+  matched: ResolvedType | null,
+  rargs: RExpr[],
+  tys: ResolvedType[],
+  params: ParamTypes,
+): ResolvedType {
+  let elem = matched;
+  if (elem === null) {
+    if (!slots.some((slot) => slot.startsWith("anycompatible"))) {
+      throw engineError(
+        "datatype_mismatch",
+        "could not determine polymorphic type because input has type unknown",
+      );
+    }
+    elem = { kind: "text" };
+  }
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i]!;
+    if (tys[i]!.kind !== "null" || args[i]!.kind !== "param") continue;
+    let ty: ResolvedType;
+    if (isArraySlot(slot)) ty = { kind: "array", elem };
+    else if (slot === "anyrange") ty = { kind: "range", elem };
+    else if (isElementSlot(slot)) ty = elem;
+    else continue;
+    const st = elemScalarHint(ty);
+    const ct: ColType | null =
+      st !== null ? { kind: "scalar", scalar: st } : containerParamType(scope, ty);
+    if (ct === null) continue;
+    const r = adoptUnknownArg(scope, args[i]!, ct, rargs[i]!, params);
+    rargs[i] = r.node;
+    tys[i] = r.type;
+  }
+  return elem;
 }
 
 // isRangeFuncName reports whether name (exact) is a polymorphic range function — a
@@ -53422,7 +53604,7 @@ export function resolveLowerUpper(
   params: ParamTypes,
 ): { node: RExpr; type: ResolvedType } {
   if (e.args.length !== 1) throw noFuncOverload(name);
-  const r = textOperand(resolve(scope, e.args[0], "text", ag, params));
+  const r = textOperand(resolveArg(scope, e.args[0]!, "text", ag, params));
   if (r.type.kind === "text" || r.type.kind === "null") {
     return {
       node: { kind: "casing", upper: name === "upper", arg: r.node },
@@ -53530,16 +53712,17 @@ export function resolveRangeFunc(
   const rargs: RExpr[] = [];
   const tys: ResolvedType[] = [];
   for (const a of e.args) {
-    const r = resolve(scope, a, null, ag, params);
+    const r = resolveArg(scope, a, null, ag, params);
     rargs.push(r.node);
     tys.push(r.type);
   }
-  const { elem, matched } = matchPoly(slots, tys);
-  if (!matched) throw noFuncOverload(name);
+  const matchedPoly = matchPoly(slots, tys);
+  if (!matchedPoly.matched) throw noFuncOverload(name);
+  const elem = polyUnknownElem(scope, e.args, slots, matchedPoly.elem, rargs, tys, params);
   const type = polyResultType(desc.result, elem);
   // range_merge(anyrange, anyrange) → anyrange is a SET operation (= union, non-strict), not a scalar
-  // accessor: emit the shared "rangeSetOp" node (range-functions.md §4). polyResultType already raised
-  // 42P18 if the element was indeterminate (both args untyped NULL), so the result type is bound here.
+  // accessor: emit the shared "rangeSetOp" node (range-functions.md §4). An element no argument
+  // determines was already 42804 (both args untyped NULL), so the result type is bound here.
   if (name === "range_merge") {
     return { node: { kind: "rangeSetOp", op: "merge", args: rargs }, type };
   }
@@ -53611,13 +53794,13 @@ export function resolveRangeCtor(
     if (i < 2) {
       // A bound: offer the element scalar as the literal-adaptation hint, then check the resolved
       // type is assignable to the element (else no overload).
-      const r = resolve(scope, a, elem, ag, params);
+      const r = resolveArg(scope, a, elem, ag, params);
       if (!rangeBoundAssignable(r.type, elem)) throw noFuncOverload(name);
       rargs.push(r.node);
     } else {
       // The bounds-flags argument: TEXT (a NULL is allowed at resolve — the kernel traps it 22000
-      // at eval, matching PG "flags argument must not be null").
-      const r = resolve(scope, a, null, ag, params);
+      // at eval, matching PG "flags argument must not be null"; an untyped $N is text).
+      const r = resolveArg(scope, a, "text", ag, params);
       if (r.type.kind !== "text" && r.type.kind !== "null") throw noFuncOverload(name);
       rargs.push(r.node);
     }

@@ -998,6 +998,11 @@ pub(crate) fn resolve_text_array_arg(
         return Ok(value_to_rexpr(&val));
     }
     let (r, t) = resolve(scope, rhs, None, agg, params)?;
+    text_array_operand(r, t, sym)
+}
+
+/// The text[] check of [`resolve_text_array_arg`] over a resolved operand.
+fn text_array_operand(r: RExpr, t: ResolvedType, sym: &str) -> Result<RExpr> {
     match t {
         ResolvedType::Array(elem) if matches!(*elem, ResolvedType::Text) => Ok(r),
         ResolvedType::Null => Ok(r),
@@ -1006,6 +1011,26 @@ pub(crate) fn resolve_text_array_arg(
             format!("the {sym} operator's right argument must be text[]"),
         )),
     }
+}
+
+/// [`resolve_text_array_arg`] for a function's text[] argument (functions.md §9.1): a bare `$N` an
+/// earlier occurrence typed keeps that type, and an untyped one is a text[].
+fn resolve_text_array_fn_arg(
+    scope: &Scope,
+    e: &Expr,
+    name: &str,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<RExpr> {
+    if !matches!(e, Expr::Param(_, _)) {
+        return resolve_text_array_arg(scope, e, name, agg, params);
+    }
+    let (mut r, mut t) = resolve_arg(scope, e, None, agg, params)?;
+    if matches!(t, ResolvedType::Null) {
+        let text_array = ColType::Array(Box::new(ColType::Scalar(ScalarType::Text)));
+        t = adopt_unknown_arg(scope, e, text_array, &mut r, params)?;
+    }
+    text_array_operand(r, t, name)
 }
 
 /// Resolve `jsonb_set` / `jsonb_set_lax` / `jsonb_insert` (json-sql-functions.md §2): `(jsonb_in
@@ -1037,18 +1062,18 @@ pub(crate) fn resolve_jsonb_set_insert(
     let slots = place_named_args(name, &param_names, args, arg_names)?;
     // The first three parameters have no DEFAULT.
     let required = |i: usize| slots[i].as_ref().ok_or_else(|| no_func_overload(name));
-    let (target, t0) = resolve(scope, required(0)?, Some(ScalarType::Jsonb), agg, params)?;
+    let (target, t0) = resolve_arg(scope, required(0)?, Some(ScalarType::Jsonb), agg, params)?;
     if !matches!(t0, ResolvedType::Jsonb | ResolvedType::Null) {
         return Err(no_func_overload(name));
     }
-    let path = resolve_text_array_arg(scope, required(1)?, name, agg, params)?;
-    let (value, t2) = resolve(scope, required(2)?, Some(ScalarType::Jsonb), agg, params)?;
+    let path = resolve_text_array_fn_arg(scope, required(1)?, name, agg, params)?;
+    let (value, t2) = resolve_arg(scope, required(2)?, Some(ScalarType::Jsonb), agg, params)?;
     if !matches!(t2, ResolvedType::Jsonb | ResolvedType::Null) {
         return Err(no_func_overload(name));
     }
     let flag = match &slots[3] {
         Some(e) => {
-            let (f, tf) = resolve(scope, e, Some(ScalarType::Bool), agg, params)?;
+            let (f, tf) = resolve_arg(scope, e, Some(ScalarType::Bool), agg, params)?;
             if !matches!(tf, ResolvedType::Bool | ResolvedType::Null) {
                 return Err(no_func_overload(name));
             }
@@ -1061,7 +1086,8 @@ pub(crate) fn resolve_jsonb_set_insert(
     if lax {
         let treatment = match &slots[4] {
             Some(e) => {
-                let (t, tt) = text_operand(resolve(scope, e, Some(ScalarType::Text), agg, params)?);
+                let (t, tt) =
+                    text_operand(resolve_arg(scope, e, Some(ScalarType::Text), agg, params)?);
                 if !matches!(tt, ResolvedType::Text | ResolvedType::Null) {
                     return Err(no_func_overload(name));
                 }
@@ -1097,7 +1123,7 @@ pub(crate) fn resolve_json_object(
     }
     let mut rargs = Vec::with_capacity(args.len());
     for a in args {
-        rargs.push(resolve_text_array_arg(scope, a, name, agg, params)?);
+        rargs.push(resolve_text_array_fn_arg(scope, a, name, agg, params)?);
     }
     let result = if json {
         ResolvedType::Json

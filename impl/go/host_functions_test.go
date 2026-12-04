@@ -111,12 +111,99 @@ func TestHostFunctionIsStrictOnTypedNull(t *testing.T) {
 	}
 }
 
-func TestBareNullLiteralFindsNoOverload(t *testing.T) {
+// oneValP is the last value of the single row sql returns with params bound.
+func oneValP(t *testing.T, s *Session, sql string, params ...Value) Value {
+	t.Helper()
+	out, err := queryOutcome(s, sql, params)
+	if err != nil {
+		t.Fatalf("%q: %v", sql, err)
+	}
+	if len(out.Rows) != 1 {
+		t.Fatalf("%q: expected exactly one row, got %d", sql, len(out.Rows))
+	}
+	return out.Rows[0][len(out.Rows[0])-1]
+}
+
+// wantErrP expects sql, with params bound, to fail with code.
+func wantErrP(t *testing.T, s *Session, sql, code string, params ...Value) {
+	t.Helper()
+	_, err := queryOutcome(s, sql, params)
+	if ee, ok := err.(*EngineError); !ok || ee.Code() != code {
+		t.Fatalf("%q: expected error %s, got %v", sql, code, err)
+	}
+}
+
+// pickFn is name(<ty>) -> text, returning tag — which overload a call reached.
+func pickFn(name, ty, tag string) *HostFunction {
+	return NewHostFunction(name, []string{ty}, "text",
+		func(args []Value) (Value, error) { return TextValue(tag), nil })
+}
+
+func TestUnknownArgumentAdoptsTheHostSlot(t *testing.T) {
 	t.Parallel()
-	// A bare untyped NULL matches no concrete scalar signature — 42883, exactly as a built-in
-	// (abs(NULL)) behaves. Strictness is an eval-time property of a TYPED null, not a resolution one.
-	s := dbExt(t, envWith(t, hostAdd()))
-	wantErr(t, s, "SELECT host_add(NULL, 3)", "42883")
+	// A bare NULL or untyped $N matches any host slot (functions.md §9.1). The typed 3 leaves only
+	// host_add(i64, i64), so the NULL is an i64 NULL and the strict call is NULL.
+	s := dbExt(t, envWith(t, hostAdd(), hostAddText()))
+	if v := oneVal(t, s, "SELECT host_add(NULL, 3)"); !v.IsNull() {
+		t.Fatalf("host_add(NULL, 3) = %v, want NULL", v)
+	}
+	if v := oneValP(t, s, "SELECT host_add($1, 3)", IntValue(4)); v.num != 7 {
+		t.Fatalf("host_add($1, 3) = %v, want 7", v.num)
+	}
+	// Every argument unknown: the text overload is preferred.
+	if v := oneVal(t, s, "SELECT host_add(NULL, NULL)"); !v.IsNull() {
+		t.Fatalf("host_add(NULL, NULL) = %v, want NULL", v)
+	}
+	if v := oneValP(t, s, "SELECT host_add($1, $2)", TextValue("a"), TextValue("b")); v.str() != "ab" {
+		t.Fatalf("host_add($1, $2) = %q, want ab", v.str())
+	}
+}
+
+func TestUnknownArgumentAmbiguousAmongHostOverloads(t *testing.T) {
+	t.Parallel()
+	// Neither slot is text and they disagree: 42725, until an earlier occurrence types $1.
+	s := dbExt(t, envWith(t, pickFn("pick", "i32", "i32"), pickFn("pick", "i64", "i64")))
+	wantErr(t, s, "SELECT pick(NULL)", "42725")
+	wantErrP(t, s, "SELECT pick($1)", "42725", IntValue(1))
+	if v := oneValP(t, s, "SELECT $1::i64, pick($1)", IntValue(1)); v.str() != "i64" {
+		t.Fatalf("pick($1) after $1::i64 = %q, want i64", v.str())
+	}
+}
+
+func TestUnknownParameterTakesTheHostSlotType(t *testing.T) {
+	t.Parallel()
+	// The parameter takes the slot's declared type exactly: i32, not the i64 integer default.
+	s := dbExt(t, envWith(t, pickFn("pick", "i32", "i32")))
+	if v := oneValP(t, s, "SELECT pick($1)", IntValue(5)); v.str() != "i32" {
+		t.Fatalf("pick($1) = %q, want i32", v.str())
+	}
+	wantErrP(t, s, "SELECT pick($1)", "22003", IntValue(3_000_000_000))
+}
+
+func TestBuiltinOverloadsDecideAnUnknownArgumentFirst(t *testing.T) {
+	t.Parallel()
+	// The built-in abs rows are candidates for abs(NULL), so they decide it (42725) and the host
+	// abs(text) is not consulted; a typed text argument reaches the host overload.
+	s := dbExt(t, envWith(t, pickFn("abs", "text", "host")))
+	wantErr(t, s, "SELECT abs(NULL)", "42725")
+	if v := oneVal(t, s, "SELECT abs('x')"); v.str() != "host" {
+		t.Fatalf("abs('x') = %q, want host", v.str())
+	}
+}
+
+func TestBareStringLiteralReadsAsHostSlotInput(t *testing.T) {
+	t.Parallel()
+	// No overload takes the literal as text, so it is unknown-typed and becomes bytea input.
+	hostLen := NewHostFunction("host_len", []string{"bytea"}, "i64",
+		func(args []Value) (Value, error) { return IntValue(int64(len(args[0].str()))), nil })
+	s := dbExt(t, envWith(t, hostLen))
+	if v := oneVal(t, s, `SELECT host_len('\x0102')`); v.num != 2 {
+		t.Fatalf("host_len('\\x0102') = %v, want 2", v.num)
+	}
+	if v := oneVal(t, s, "SELECT host_len(NULL)"); !v.IsNull() {
+		t.Fatalf("host_len(NULL) = %v, want NULL", v)
+	}
+	wantErr(t, s, `SELECT host_len('\xzz')`, "22P02")
 }
 
 func TestHostOverloadBySignature(t *testing.T) {

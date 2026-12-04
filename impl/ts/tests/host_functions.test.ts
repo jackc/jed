@@ -113,13 +113,85 @@ test("host function is strict on a typed NULL", () => {
   assert.equal(oneVal(s, "SELECT host_add(a, b) FROM t").kind, "null");
 });
 
-test("bare NULL literal finds no overload", () => {
-  // A bare untyped NULL matches no concrete scalar signature — 42883, exactly as a built-in
-  // (abs(NULL)) behaves. Strictness is an eval-time property of a TYPED null, not a resolution one.
-  const s = dbExt(regWith(hostAdd));
+// oneValP is the last value of the single row sql returns with params bound.
+function oneValP(s: Session, sql: string, ...params: Value[]): Value {
+  const o = queryOutcome(s, sql, params);
+  if (o.kind !== "query" || o.rows.length !== 1)
+    throw new Error(`expected exactly one row for ${sql}`);
+  const row = o.rows[0]!;
+  return row[row.length - 1]!;
+}
+
+// pickFn is name(<ty>) -> text, returning tag — which overload a call reached.
+function pickFn(name: string, ty: ScalarType, tag: string): HostFunctionSpec {
+  return { name, argTypes: [ty], result: "text", kernel: () => textValue(tag) };
+}
+
+test("unknown argument adopts the host slot", () => {
+  // A bare NULL or untyped $N matches any host slot (functions.md §9.1). The typed 3 leaves only
+  // host_add(i64, i64), so the NULL is an i64 NULL and the strict call is NULL.
+  const s = dbExt(regWith(hostAdd, hostAddText));
+  assert.equal(oneVal(s, "SELECT host_add(NULL, 3)").kind, "null");
+  assert.equal(asInt(oneValP(s, "SELECT host_add($1, 3)", intValue(4n))), 7n);
+  // Every argument unknown: the text overload is preferred.
+  assert.equal(oneVal(s, "SELECT host_add(NULL, NULL)").kind, "null");
+  assert.equal(asText(oneValP(s, "SELECT host_add($1, $2)", textValue("a"), textValue("b"))), "ab");
+});
+
+test("unknown argument ambiguous among host overloads", () => {
+  // Neither slot is text and they disagree: 42725, until an earlier occurrence types $1.
+  const s = dbExt(regWith(pickFn("pick", "i32", "i32"), pickFn("pick", "i64", "i64")));
   assert.equal(
-    errCodeOf(() => queryOutcome(s, "SELECT host_add(NULL, 3)")),
-    "42883",
+    errCodeOf(() => queryOutcome(s, "SELECT pick(NULL)")),
+    "42725",
+  );
+  assert.equal(
+    errCodeOf(() => queryOutcome(s, "SELECT pick($1)", [intValue(1n)])),
+    "42725",
+  );
+  assert.equal(asText(oneValP(s, "SELECT $1::i64, pick($1)", intValue(1n))), "i64");
+});
+
+test("unknown parameter takes the host slot type", () => {
+  // The parameter takes the slot's declared type exactly: i32, not the i64 integer default.
+  const s = dbExt(regWith(pickFn("pick", "i32", "i32")));
+  assert.equal(asText(oneValP(s, "SELECT pick($1)", intValue(5n))), "i32");
+  assert.equal(
+    errCodeOf(() => queryOutcome(s, "SELECT pick($1)", [intValue(3_000_000_000n)])),
+    "22003",
+  );
+});
+
+test("built-in overloads decide an unknown argument first", () => {
+  // The built-in abs rows are candidates for abs(NULL), so they decide it (42725) and the host
+  // abs(text) is not consulted; a typed text argument reaches the host overload.
+  const s = dbExt(regWith(pickFn("abs", "text", "host")));
+  assert.equal(
+    errCodeOf(() => queryOutcome(s, "SELECT abs(NULL)")),
+    "42725",
+  );
+  assert.equal(asText(oneVal(s, "SELECT abs('x')")), "host");
+});
+
+test("bare string literal reads as host slot input", () => {
+  // No overload takes the literal as text, so it is unknown-typed and becomes bytea input.
+  const s = dbExt(
+    regWith({
+      name: "host_len",
+      argTypes: ["bytea"],
+      result: "i64",
+      kernel: (args) => {
+        const a = args[0]!;
+        if (a.kind !== "bytea") throw new Error("expected bytea arg");
+        return intValue(BigInt(a.bytes.length));
+      },
+    }),
+  );
+  assert.equal(asInt(oneVal(s, "SELECT host_len('\\x0102')")), 2n);
+  assert.equal(oneVal(s, "SELECT host_len(NULL)").kind, "null");
+  assert.equal(
+    errCodeOf(() => queryOutcome(s, "SELECT host_len('\\xzz')")),
+    "22P02",
   );
 });
 

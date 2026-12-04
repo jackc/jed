@@ -2479,6 +2479,62 @@ func resolveParamNode(s *scope, e exprNode, ct *colType, rty resolvedType, param
 	return &rExpr{kind: reParam, index: idx0, plan: frame}, rty, nil
 }
 
+// resolvedOfParamType is the resolved form of a parameter type (a scalar, an enum, or an array,
+// range, or named composite).
+func resolvedOfParamType(ct colType) resolvedType {
+	switch {
+	case ct.Enum != nil:
+		return resolvedType{kind: rtEnum, enum: ct.Enum}
+	case ct.Elem != nil:
+		e := resolvedOfParamType(*ct.Elem)
+		return resolvedType{kind: rtArray, elem: &e}
+	case ct.RangeElem != nil:
+		e := resolvedOfParamType(*ct.RangeElem)
+		return resolvedType{kind: rtRange, elem: &e}
+	case ct.Composite:
+		fields := make([]compositeRField, len(ct.Fields))
+		for i, f := range ct.Fields {
+			fields[i] = compositeRField{name: f.Name, ty: resolvedOfParamType(f.Type)}
+		}
+		return resolvedType{kind: rtComposite, comp: &compositeRType{named: true, name: ct.Name, fields: fields}}
+	}
+	return resolvedTypeOf(ct.Scalar)
+}
+
+// resolveArg resolves a function argument whose slot offers hint (functions.md §9.1). A bare $N that
+// an earlier occurrence in resolution order already typed is typed: it keeps that type, and the hint
+// does not apply. Anything else resolves as resolve(s, e, hint, …), so an untyped $N adopts the hint,
+// or stays unknown-typed without one.
+func resolveArg(s *scope, e exprNode, hint *scalarType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, error) {
+	if e.Kind == exprParam {
+		if idx0 := int(e.Param) - 1; idx0 < len(params.types) && params.types[idx0] != nil {
+			ct := *params.types[idx0]
+			r, t, err := resolveParamNode(s, e, &ct, resolvedOfParamType(ct), params)
+			if err != nil {
+				return nil, resolvedType{}, locateNodeError(err, e)
+			}
+			return r, t, nil
+		}
+	}
+	return resolve(s, e, hint, ag, params)
+}
+
+// adoptUnknownArg types an unknown-typed function argument as ct (functions.md §9.1): a bare $N
+// records the type (replacing *r); a bare NULL keeps its node, now the NULL of that type. It returns
+// the argument's new type.
+func adoptUnknownArg(s *scope, e exprNode, ct colType, r **rExpr, params *paramTypes) (resolvedType, error) {
+	rty := resolvedOfParamType(ct)
+	if e.Kind == exprParam {
+		node, t, err := resolveParamNode(s, e, &ct, rty, params)
+		if err != nil {
+			return resolvedType{}, locateNodeError(err, e)
+		}
+		*r = node
+		return t, nil
+	}
+	return rty, nil
+}
+
 // adoptContainerParam types e as the container type other of the operand beside it, when e is a bare
 // parameter facing an array, range, or named composite (spec/design/api.md §5, container-typed
 // parameters), or a bare string literal facing an array or range. The literal is PostgreSQL's

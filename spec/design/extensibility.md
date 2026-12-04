@@ -307,6 +307,13 @@ must carry:
   ([arg-coercion.md](arg-coercion.md) §4.2): host candidates are scored with the built-ins by
   per-type coercion costs, a built-in wins a tie, and the kernel receives values converted to its
   declared types (an integer for a `decimal` parameter, an `f32` for an `f64` one).
+- **Unknown-typed arguments** — a bare `NULL`, an untyped `$N`, and a bare string literal no
+  overload takes as text — resolve against host signatures by the generic rule of
+  [functions.md](functions.md) §9.1, each declared type standing for a family of one type: an unknown
+  argument fits any slot, a `text` slot is preferred among several candidates, a disagreement
+  without one is `42725`, and the argument adopts the selected slot's declared type. The built-in
+  overloads are tried first, so a host overload never changes how a call that has a built-in
+  candidate resolves.
 - **A vectorized / batched signature** — column-in → column-out. This is the single decision
   [cores.md](cores.md) §2.1 says keeps a *wrapped* core viable (it amortizes the per-row FFI upcall
   for Swift/Java/C#). Define the **batch ABI now**, but the executor may call it with a **batch of

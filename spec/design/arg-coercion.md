@@ -174,19 +174,19 @@ Resolution of a generic-path call `f(a₁ … aₙ)` becomes:
    2. **Per-position cost.** For argument `aᵢ` against its slot:
       - `0` if `aᵢ`'s type matches the slot: a member of a built-in slot's family, the exact type
         of a host slot, or anything in an `any` slot;
-      - `0` if `aᵢ` is unknown-typed (a bare `NULL` or `$N`; §9.1) and the slot is a built-in one;
+      - `0` if `aᵢ` is unknown-typed (a bare `NULL` or `$N`; §9.1), in a built-in or a host slot;
       - the cheapest `[[arg_coercion]]` row from `aᵢ`'s source into the slot's type (into any
         member type, for a family slot), as §3 describes;
-      - otherwise the signature is **not a candidate**. An unknown-typed argument in a host slot
-        is not a candidate, as today ([functions.md §9.1](functions.md)).
+      - otherwise the signature is **not a candidate**.
    3. **Score** a candidate as the sum of its per-position costs. Keep the minimum-score set.
    4. **Select.** An empty set is `42883`, as today. With one candidate, select it. With several:
       1. if any are built-in, drop the host candidates (§4.2);
-      2. apply §9.1 step 3 to the unknown positions, if any;
+      2. apply §9.1 step 3 to the unknown positions, if any, over the built-in families or, when
+         every remaining candidate is a host function, over their declared types;
       3. if that does not leave exactly one, the call is **`42725`**.
 
       None of these steps looks at catalog or registration order.
-4. **Bare-string-literal fallback** (unchanged; §9.1).
+4. **Bare-string-literal fallback** (§9.1): the built-in rows, then the host functions.
 
 **Adoption.** In the selected row:
 
@@ -251,8 +251,10 @@ column was `42883`; the pass gives them the same implicit conversions built-ins 
 - **Built-in wins a tie.** When a built-in and a host candidate share the minimum score, the
   built-in is selected. This extends the existing rule that a built-in wins an identical-signature
   collision. A host that wants a call that would otherwise tie registers the exact signature.
-- **Unknown-typed arguments** (a bare `NULL` or `$N`) still never match a host slot, as
-  [functions.md §9.1](functions.md) says. Neither does the bare-string-literal fallback.
+- **Unknown-typed arguments** (a bare `NULL` or `$N`) fit any host slot at no cost and adopt its
+  declared type, and the bare-string-literal fallback tries the host functions after the built-in
+  rows ([functions.md §9.1](functions.md)). Step 1 still runs first: when a built-in row is a
+  candidate for a call with unknown arguments, the built-in rows decide it.
 - **Persisted dependencies.** An expression index, CHECK or view over a host call records the
   resolved host signature ([extensibility.md](extensibility.md) §8.1). A call resolved through
   coercion records the selected signature, and reopen verifies it the same way.

@@ -16,8 +16,9 @@ and `anyelement`.
   `anyelement`). A non-range where `anyrange` is required, or an element-type conflict, is
   `42883` (`undefined_function` — no matching overload), exactly as the array surface reports.
 - **`anyrange`** (result code) — `ELEM`-range, i.e. `Range(ELEM)` (used by the RF4 set operators
-  and `range_merge`; `42P18` if ELEM is undeterminable because every polymorphic argument was an
-  untyped `NULL`). The RF2 **constructors** do *not* use this code — each carries a **concrete**
+  and `range_merge`). A range function whose every `anyrange` argument is an untyped `NULL` or `$N`
+  cannot determine ELEM: `42804` (`range_merge(NULL, NULL)`, `isempty($1)` — functions.md §9.1), and
+  an untyped `$N` beside a typed range takes that range type. The RF2 **constructors** do *not* use this code — each carries a **concrete**
   range id (`i32range`, …) in its result, since the constructor name already fixes the type.
 - **`anyelement`** (result code) — reads `ELEM` back (the `lower`/`upper` bound value type).
 

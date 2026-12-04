@@ -218,18 +218,33 @@ func selectUnknownOverload(name string, tys []resolvedType, literals []bool) (*o
 // candidates that accept every picked family. Exactly one must remain; anything else is 42725. The
 // argument-coercion pass applies it to its tied built-in candidates too (arg-coercion.md §4).
 func pickByUnknownPositions(name string, candidates []*operatorDesc, unknown []bool) (*operatorDesc, error) {
+	slots := make([][]string, len(candidates))
+	for i, o := range candidates {
+		slots[i] = o.ArgFamilies
+	}
+	k := pickUnknownCandidate(slots, unknown)
+	if k < 0 {
+		return nil, ambiguousFuncOverload(name)
+	}
+	return candidates[k], nil
+}
+
+// pickUnknownCandidate is the rule of pickByUnknownPositions over each candidate's slots — catalog
+// families, or a host function's declared type names, where "text" is the string slot. It returns
+// the index of the one candidate it selects, or -1 when the call is ambiguous (42725).
+func pickUnknownCandidate(candidates [][]string, unknown []bool) int {
 	picked := make([]string, len(unknown))
 	for i := range unknown {
 		if !unknown[i] {
 			continue
 		}
-		first := candidates[0].ArgFamilies[i]
+		first := candidates[0][i]
 		hasText, agree := false, true
-		for _, o := range candidates {
-			if o.ArgFamilies[i] == "text" {
+		for _, c := range candidates {
+			if c[i] == "text" {
 				hasText = true
 			}
-			if o.ArgFamilies[i] != first {
+			if c[i] != first {
 				agree = false
 			}
 		}
@@ -239,26 +254,26 @@ func pickByUnknownPositions(name string, candidates []*operatorDesc, unknown []b
 		case agree:
 			picked[i] = first
 		default:
-			return nil, ambiguousFuncOverload(name)
+			return -1
 		}
 	}
-	var kept []*operatorDesc
-	for _, o := range candidates {
+	kept := -1
+	for k, c := range candidates {
 		keep := true
 		for i, p := range picked {
-			if p != "" && o.ArgFamilies[i] != p {
+			if p != "" && c[i] != p {
 				keep = false
 				break
 			}
 		}
 		if keep {
-			kept = append(kept, o)
+			if kept >= 0 {
+				return -1
+			}
+			kept = k
 		}
 	}
-	if len(kept) != 1 {
-		return nil, ambiguousFuncOverload(name)
-	}
-	return kept[0], nil
+	return kept
 }
 
 // familyParamType is the concrete type an unknown-typed bind parameter adopts in a function slot
@@ -1041,6 +1056,15 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 
 	firsts := make([]firstPass, len(fc.Args))
 	for i := range fc.Args {
+		// A bare $N an earlier occurrence typed is typed here (functions.md §9.1).
+		if fc.Args[i].Kind == exprParam {
+			r, t, err := resolveArg(s, *fc.Args[i], nil, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, err
+			}
+			firsts[i] = opaqueFirst(r, t)
+			continue
+		}
 		f, err := resolveFirst(s, *fc.Args[i], ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
@@ -1048,7 +1072,8 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		firsts[i] = f
 	}
 	// Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. The hint
-	// is the element type of the first anyarray argument.
+	// is the element type of the first anyarray argument. A bare untyped $N in an array slot is not
+	// an element: it adopts the array type below.
 	var hint *scalarType
 	for j, slot := range slots {
 		if isArraySlot(slot) && firsts[j].ty.kind == rtArray {
@@ -1061,7 +1086,9 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	rargs := make([]*rExpr, len(fc.Args))
 	tys := make([]resolvedType, len(fc.Args))
 	for j := range fc.Args {
-		if hint != nil && (isArraySlot(slots[j]) || isElementSlot(slots[j])) {
+		bareParam := fc.Args[j].Kind == exprParam
+		typedParam := bareParam && firsts[j].ty.kind != rtNull
+		if hint != nil && !typedParam && (isElementSlot(slots[j]) || (isArraySlot(slots[j]) && !bareParam)) {
 			r, t, err := reResolve(s, *fc.Args[j], hint, firsts[j], ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
@@ -1075,9 +1102,16 @@ func resolveArrayFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			rargs[j], tys[j] = textOperand(rargs[j], tys[j])
 		}
 	}
+	if err := resolvePolyUnknowns(s, fc, slots, rargs, tys, params); err != nil {
+		return nil, resolvedType{}, err
+	}
 	elem, matched := matchPoly(slots, tys)
 	if !matched {
 		return nil, resolvedType{}, noFuncOverload(name)
+	}
+	elem, err := polyUnknownElem(s, fc, slots, elem, rargs, tys, params)
+	if err != nil {
+		return nil, resolvedType{}, err
 	}
 	result, err := polyResultType(desc.Result, elem)
 	if err != nil {
@@ -1315,7 +1349,7 @@ func resolveLowerUpper(s *scope, name string, fc *funcCallExpr, ag *aggCtx, para
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
 	textHint := scalarText
-	r, t, err := resolve(s, *fc.Args[0], &textHint, ag, params)
+	r, t, err := resolveArg(s, *fc.Args[0], &textHint, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -1424,6 +1458,84 @@ func resolveDateTrunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	return &rExpr{kind: reDateTrunc, sargs: sargs}, result, nil
 }
 
+// resolvePolyUnknowns types the unknown-typed arguments in the concrete slots of a polymorphic
+// function (functions.md §9.1): an untyped NULL or $N there takes the slot's family, as in the generic
+// path (array_length(xs, $1) types $1 i64).
+func resolvePolyUnknowns(s *scope, fc *funcCallExpr, slots []string, rargs []*rExpr, tys []resolvedType, params *paramTypes) error {
+	for i, slot := range slots {
+		if tys[i].kind != rtNull || isPolySlot(slot) {
+			continue
+		}
+		st, ok := familyParamType(slot)
+		if !ok {
+			continue
+		}
+		t, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(st), &rargs[i], params)
+		if err != nil {
+			return err
+		}
+		tys[i] = t
+	}
+	return nil
+}
+
+// isPolySlot reports whether a catalog slot is one of the polymorphic pseudo-families.
+func isPolySlot(slot string) bool {
+	return isArraySlot(slot) || isElementSlot(slot) || slot == "anyrange"
+}
+
+// polyUnknownElem settles the polymorphic slots' unknown-typed arguments once the overload matched
+// (functions.md §9.1). When every polymorphic argument is unknown, an anycompatible family takes text,
+// as PostgreSQL's common-type rule does (array_append(NULL, NULL) is a text[]), and a strict one
+// cannot determine its type: 42804. Then each untyped $N in a polymorphic slot adopts the bound type:
+// the element, its array, or its range. It returns the (possibly defaulted) element type.
+func polyUnknownElem(s *scope, fc *funcCallExpr, slots []string, elem *resolvedType, rargs []*rExpr, tys []resolvedType, params *paramTypes) (*resolvedType, error) {
+	if elem == nil {
+		compatible := false
+		for _, slot := range slots {
+			if strings.HasPrefix(slot, "anycompatible") {
+				compatible = true
+			}
+		}
+		if !compatible {
+			return nil, newError(DatatypeMismatch, "could not determine polymorphic type because input has type unknown")
+		}
+		elem = &resolvedType{kind: rtText}
+	}
+	for i, slot := range slots {
+		if tys[i].kind != rtNull || fc.Args[i].Kind != exprParam {
+			continue
+		}
+		var ty resolvedType
+		switch {
+		case isArraySlot(slot):
+			e := *elem
+			ty = resolvedType{kind: rtArray, elem: &e}
+		case slot == "anyrange":
+			e := *elem
+			ty = resolvedType{kind: rtRange, elem: &e}
+		case isElementSlot(slot):
+			ty = *elem
+		default:
+			continue
+		}
+		var ct colType
+		if st, ok := elemScalarHint(ty); ok {
+			ct = scalarColType(st)
+		} else if c, ok := containerParamType(s, ty); ok {
+			ct = c
+		} else {
+			continue
+		}
+		t, err := adoptUnknownArg(s, *fc.Args[i], ct, &rargs[i], params)
+		if err != nil {
+			return nil, err
+		}
+		tys[i] = t
+	}
+	return elem, nil
+}
+
 // resolveRangeFunc resolves a polymorphic range accessor over the anyrange pseudo-family
 // (range-functions.md §1). Simpler than resolveArrayFunc — the accessors take a single anyrange arg
 // with no anyelement arg, so there is no element-hint literal adaptation. lower/upper resolve to ELEM
@@ -1449,7 +1561,7 @@ func resolveRangeFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	rargs := make([]*rExpr, len(fc.Args))
 	tys := make([]resolvedType, len(fc.Args))
 	for i := range fc.Args {
-		r, t, err := resolve(s, *fc.Args[i], nil, ag, params)
+		r, t, err := resolveArg(s, *fc.Args[i], nil, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -1460,13 +1572,17 @@ func resolveRangeFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 	if !matched {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
+	elem, err := polyUnknownElem(s, fc, slots, elem, rargs, tys, params)
+	if err != nil {
+		return nil, resolvedType{}, err
+	}
 	result, err := polyResultType(desc.Result, elem)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
 	// range_merge(anyrange, anyrange) → anyrange is a SET operation (= union, non-strict), not a scalar
-	// accessor: emit the shared reRangeSetOp node (range-functions.md §4). polyResultType already raised
-	// 42P18 if the element was indeterminate (both args untyped NULL), so the element is bound here.
+	// accessor: emit the shared reRangeSetOp node (range-functions.md §4). An element no argument
+	// determines was already 42804 (both args untyped NULL), so the element is bound here.
 	if name == "range_merge" {
 		return &rExpr{kind: reRangeSetOp, rsop: rsoMerge, sargs: rargs}, result, nil
 	}
@@ -1534,7 +1650,7 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 		if i < 2 {
 			// A bound: offer the element scalar as the literal-adaptation hint, then check the
 			// resolved type is assignable to the element (else no overload).
-			r, t, err := resolve(s, *fc.Args[i], &elem, ag, params)
+			r, t, err := resolveArg(s, *fc.Args[i], &elem, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -1544,8 +1660,9 @@ func resolveRangeCtor(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTypes
 			rargs[i] = r
 		} else {
 			// The bounds-flags argument: TEXT (a NULL is allowed at resolve — the kernel traps it
-			// 22000 at eval, matching PG "flags argument must not be null").
-			r, t, err := resolve(s, *fc.Args[i], nil, ag, params)
+			// 22000 at eval, matching PG "flags argument must not be null"; an untyped $N is text).
+			textTy := scalarText
+			r, t, err := resolveArg(s, *fc.Args[i], &textTy, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -2598,6 +2715,11 @@ func resolveTextArrayArg(s *scope, rhs exprNode, sym string, ag *aggCtx, params 
 	if err != nil {
 		return nil, err
 	}
+	return textArrayOperand(r, t, sym)
+}
+
+// textArrayOperand is resolveTextArrayArg's text[] check over a resolved operand.
+func textArrayOperand(r *rExpr, t resolvedType, sym string) (*rExpr, error) {
 	switch {
 	case t.kind == rtArray && t.elem != nil && t.elem.kind == rtText:
 		return r, nil
@@ -2607,6 +2729,25 @@ func resolveTextArrayArg(s *scope, rhs exprNode, sym string, ag *aggCtx, params 
 		return nil, newError(UndefinedFunction,
 			fmt.Sprintf("the %s operator's right argument must be text[]", sym))
 	}
+}
+
+// resolveTextArrayFnArg is resolveTextArrayArg for a function's text[] argument (functions.md §9.1):
+// a bare $N an earlier occurrence typed keeps that type, and an untyped one is a text[].
+func resolveTextArrayFnArg(s *scope, e exprNode, name string, ag *aggCtx, params *paramTypes) (*rExpr, error) {
+	if e.Kind != exprParam {
+		return resolveTextArrayArg(s, e, name, ag, params)
+	}
+	r, t, err := resolveArg(s, e, nil, ag, params)
+	if err != nil {
+		return nil, err
+	}
+	if t.kind == rtNull {
+		elem := scalarColType(scalarText)
+		if t, err = adoptUnknownArg(s, e, colType{Elem: &elem}, &r, params); err != nil {
+			return nil, err
+		}
+	}
+	return textArrayOperand(r, t, name)
 }
 
 // resolveJsonpathFn resolves a scalar jsonpath query function (P2, jsonpath.md §5): `(target jsonb,
@@ -3088,18 +3229,18 @@ func resolveJSONSetInsert(s *scope, name string, mode pathSetMode, fc *funcCallE
 		}
 	}
 	jsonbHint := scalarJsonb
-	target, t0, err := resolve(s, *slots[0], &jsonbHint, ag, params)
+	target, t0, err := resolveArg(s, *slots[0], &jsonbHint, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
 	if t0.kind != rtJsonb && t0.kind != rtNull {
 		return nil, resolvedType{}, noFuncOverload(name)
 	}
-	path, err := resolveTextArrayArg(s, *slots[1], name, ag, params)
+	path, err := resolveTextArrayFnArg(s, *slots[1], name, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
-	value, t2, err := resolve(s, *slots[2], &jsonbHint, ag, params)
+	value, t2, err := resolveArg(s, *slots[2], &jsonbHint, ag, params)
 	if err != nil {
 		return nil, resolvedType{}, err
 	}
@@ -3109,7 +3250,7 @@ func resolveJSONSetInsert(s *scope, name string, mode pathSetMode, fc *funcCallE
 	var flag *rExpr
 	if slots[3] != nil {
 		boolHint := scalarBool
-		f, tf, err := resolve(s, *slots[3], &boolHint, ag, params)
+		f, tf, err := resolveArg(s, *slots[3], &boolHint, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -3126,7 +3267,7 @@ func resolveJSONSetInsert(s *scope, name string, mode pathSetMode, fc *funcCallE
 		var treatment *rExpr
 		if slots[4] != nil {
 			textHint := scalarText
-			t, tt, err := resolve(s, *slots[4], &textHint, ag, params)
+			t, tt, err := resolveArg(s, *slots[4], &textHint, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -3154,7 +3295,7 @@ func resolveJSONObject(s *scope, name string, jsonResult bool, fc *funcCallExpr,
 	}
 	rargs := make([]*rExpr, 0, len(fc.Args))
 	for _, a := range fc.Args {
-		r, err := resolveTextArrayArg(s, *a, name, ag, params)
+		r, err := resolveTextArrayFnArg(s, *a, name, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4179,7 +4320,7 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 	rargs := make([]*rExpr, 0, len(fc.Args))
 	tys := make([]resolvedType, 0, len(fc.Args))
 	for _, a := range fc.Args {
-		r, t, err := resolve(s, *a, nil, ag, params)
+		r, t, err := resolveArg(s, *a, nil, ag, params)
 		if err != nil {
 			return nil, resolvedType{}, err
 		}
@@ -4216,7 +4357,8 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		return r, t, err
 	}
 	// No overload takes the bare string literals as text, so retry with them unknown-typed, as
-	// PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input.
+	// PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
+	// built-in overloads are tried first, then the host-registered functions.
 	if literals := bareStringLiterals(fc.Args); literals != nil {
 		desc, err := selectUnknownOverload(name, tys, literals)
 		if err != nil {
@@ -4225,8 +4367,78 @@ func resolveScalarFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramType
 		if desc != nil {
 			return adoptScalarOverload(s, fc, desc, rargs, tys, literals, ag, params)
 		}
+		if r, t, ok, err := resolveHostLiteralCall(s, fc, rargs, tys, literals, ag, params); err != nil || ok {
+			return r, t, err
+		}
 	}
 	return nil, resolvedType{}, noFuncOverload(name)
+}
+
+// resolveHostLiteralCall is the host half of the bare-string-literal retry (functions.md §9.1): the
+// host functions of the call's name and arity whose declared type matches every typed argument
+// exactly, an untyped NULL / $N matching any slot and a bare string literal any slot whose family it
+// can be read as. Among several, the unknown-position rule picks one (42725 otherwise). The selected
+// function's unknown arguments then adopt their slots' types. ok=false when no host function matches.
+func resolveHostLiteralCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, literals []bool, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
+	name := fc.Name
+	reg := s.catalog.session.env.hosts
+	unknown := make([]bool, len(fc.Args))
+	for i := range fc.Args {
+		unknown[i] = literals[i] || tys[i].kind == rtNull
+	}
+	var ids []int
+	var slots [][]string
+	for _, id := range reg.overloads(name, len(fc.Args)) {
+		argTypes := reg.function(id).argTypes
+		match := true
+		for i, slot := range argTypes {
+			switch {
+			case literals[i]:
+				match = literalAdapts(argFamily(resolvedTypeOf(slot)))
+			case unknown[i]:
+			default:
+				st, ok := resolvedToScalar(tys[i])
+				match = ok && st == slot
+			}
+			if !match {
+				break
+			}
+		}
+		if match {
+			names := make([]string, len(argTypes))
+			for i, t := range argTypes {
+				names[i] = t.CanonicalName()
+			}
+			ids = append(ids, id)
+			slots = append(slots, names)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, resolvedType{}, false, nil
+	}
+	k := pickUnknownCandidate(slots, unknown)
+	if k < 0 {
+		return nil, resolvedType{}, false, ambiguousFuncOverload(name)
+	}
+	id := ids[k]
+	for i, slot := range reg.function(id).argTypes {
+		if !unknown[i] {
+			continue
+		}
+		if literals[i] {
+			// The literal becomes the input of its slot's type (22P02 on malformed input).
+			r, _, err := resolve(s, *fc.Args[i], &slot, ag, params)
+			if err != nil {
+				return nil, resolvedType{}, false, err
+			}
+			rargs[i] = r
+		} else if _, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(slot), &rargs[i], params); err != nil {
+			return nil, resolvedType{}, false, err
+		}
+	}
+	params.attemptUnsafe = true
+	result := reg.function(id).result
+	return &rExpr{kind: reHostFunc, index: id, cText: name, sargs: rargs, result: result}, resolvedTypeOf(result), true, nil
 }
 
 // argSourceKind is where one argument of a call comes from, for the argument-coercion pass
@@ -4360,12 +4572,12 @@ func scoreBuiltin(desc *operatorDesc, srcs []argSource, tys []resolvedType) (coe
 }
 
 // scoreHost scores a host function against the call: a host slot names one type, which only that
-// type matches at 0. An unknown-typed argument matches no host slot (functions.md §9.1).
+// type, or an unknown-typed argument (functions.md §9.1), matches at 0.
 func scoreHost(id int, argTypes []scalarType, srcs []argSource) (coercedCandidate, bool) {
 	c := coercedCandidate{host: id, targets: make([]scalarType, len(srcs)), hasTarget: make([]bool, len(srcs))}
 	for i, slot := range argTypes {
 		if srcs[i].kind == argUnknown {
-			return coercedCandidate{}, false
+			continue
 		}
 		if own, ok := srcs[i].ownType(); ok && own == slot {
 			continue
@@ -4383,8 +4595,9 @@ func scoreHost(id int, argTypes []scalarType, srcs []argSource) (coercedCandidat
 // resolveCoercedCall is the argument-coercion pass (arg-coercion.md §4), reached when no built-in
 // row and no host signature matches the call as written. Every built-in row and host function of
 // the call's name and arity is scored by the summed cost of its coercions; the minimum wins. Among
-// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among tied
-// built-ins, and anything still tied is 42725. ok=false when no candidate admits the call.
+// tied candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the
+// tied built-ins (or, with none, the tied host functions), and anything still tied is 42725.
+// ok=false when no candidate admits the call.
 func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolvedType, ag *aggCtx, params *paramTypes) (*rExpr, resolvedType, bool, error) {
 	name := fc.Name
 	srcs := make([]argSource, len(fc.Args))
@@ -4433,15 +4646,15 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 		}
 		kept = builtins
 	}
+	unknown := make([]bool, len(srcs))
+	for i, src := range srcs {
+		unknown[i] = src.kind == argUnknown
+	}
 	var chosen coercedCandidate
 	switch {
 	case len(kept) == 1:
 		chosen = kept[0]
 	case kept[0].builtin != nil:
-		unknown := make([]bool, len(srcs))
-		for i, src := range srcs {
-			unknown[i] = src.kind == argUnknown
-		}
 		descs := make([]*operatorDesc, len(kept))
 		for i, c := range kept {
 			descs[i] = c.builtin
@@ -4457,7 +4670,19 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 			}
 		}
 	default:
-		return nil, resolvedType{}, false, ambiguousFuncOverload(name)
+		slots := make([][]string, len(kept))
+		for k, c := range kept {
+			argTypes := reg.function(c.host).argTypes
+			slots[k] = make([]string, len(argTypes))
+			for i, t := range argTypes {
+				slots[k][i] = t.CanonicalName()
+			}
+		}
+		k := pickUnknownCandidate(slots, unknown)
+		if k < 0 {
+			return nil, resolvedType{}, false, ambiguousFuncOverload(name)
+		}
+		chosen = kept[k]
 	}
 	// Adopt the coerced types. A bare numeric constant is resolved again in its slot's type (an f64
 	// or f32 float slot, a narrower host integer), as literal adaptation; an integer bound for a
@@ -4490,6 +4715,17 @@ func resolveCoercedCall(s *scope, fc *funcCallExpr, rargs []*rExpr, tys []resolv
 	if chosen.builtin != nil {
 		r, t, err := adoptScalarOverload(s, fc, chosen.builtin, rargs, ctys, nil, ag, params)
 		return r, t, true, err
+	}
+	// An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
+	for i, slot := range reg.function(chosen.host).argTypes {
+		if !unknown[i] {
+			continue
+		}
+		t, err := adoptUnknownArg(s, *fc.Args[i], scalarColType(slot), &rargs[i], params)
+		if err != nil {
+			return nil, resolvedType{}, false, err
+		}
+		ctys[i] = t
 	}
 	params.attemptUnsafe = true
 	result := reg.function(chosen.host).result
@@ -4626,7 +4862,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 			if i+1 < k {
 				hint = familyHint(desc.ArgFamilies[i])
 			}
-			r, t, err := resolve(s, *a, hint, ag, params)
+			r, t, err := resolveArg(s, *a, hint, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}
@@ -4668,7 +4904,7 @@ func resolveVariadicFunc(s *scope, fc *funcCallExpr, ag *aggCtx, params *paramTy
 			if i < k-1 {
 				hint = familyHint(desc.ArgFamilies[i])
 			}
-			r, t, err := resolve(s, *a, hint, ag, params)
+			r, t, err := resolveArg(s, *a, hint, ag, params)
 			if err != nil {
 				return nil, resolvedType{}, err
 			}

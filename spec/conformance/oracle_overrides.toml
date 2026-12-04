@@ -986,6 +986,17 @@ file = "expr/unknown_function_args.test"
 sql = "SELECT round(NULL, 2)"
 reason = "jed: round has (decimal, integer), (integer, integer), and (float, integer) rows, so a bare NULL first argument cannot decide among them: 42725 (functions.md §9.1). PostgreSQL has only round(numeric, integer) for two arguments and returns a numeric NULL. The catalogs differ (jed's integer rows stand in for PG's implicit int-to-numeric cast; round(float, integer) is a jed extension), and jed applies no preferred-type or same-as-known-argument heuristic, which here would pick an overload PostgreSQL does not have."
 
+# --- expr/unknown_poly_args.test: a bare NULL range argument with no multirange overloads.
+[[override]]
+file = "expr/unknown_poly_args.test"
+sql = "SELECT isempty(NULL)"
+reason = "jed: isempty has one anyrange overload, so a bare NULL argument cannot determine its range type: 42804, PostgreSQL's code for an undeterminable polymorphic type (functions.md §9.1). PostgreSQL also has isempty(anymultirange), and the unknown argument cannot choose between the two: 42725. jed has no multirange types."
+
+[[override]]
+file = "expr/unknown_poly_args.test"
+sql = "SELECT lower_inc(NULL)"
+reason = "jed: lower_inc has one anyrange overload, so a bare NULL argument cannot determine its range type: 42804, PostgreSQL's code for an undeterminable polymorphic type (functions.md §9.1). PostgreSQL also has lower_inc(anymultirange), and the unknown argument cannot choose between the two: 42725. jed has no multirange types."
+
 # --- expr/type_errors.test: strict-typing on boolean expressions, and the deferred boolean casts.
 [[override]]
 file = "expr/type_errors.test"
@@ -1816,6 +1827,16 @@ reason = "jed: an `any` slot fixes no type, so the parameter stays 42P18 indeter
 file = "params/inference.test"
 sql = "SELECT left($1, 'x')"
 reason = "jed types the string literal 'x' text, so no left(…, text) candidate exists, 42883 (functions.md §9.1). PostgreSQL types 'x' unknown, resolves left(text, int4), and fails reading 'x' as int4, 22P02."
+
+[[override]]
+file = "params/function_args.test"
+sql = "SELECT isempty($1)"
+reason = "jed: isempty has one anyrange overload, so an untyped parameter cannot determine its range type: 42804, PostgreSQL's code for an undeterminable polymorphic type (functions.md §9.1). PostgreSQL also has isempty(anymultirange), and the unknown parameter cannot choose between the two: 42725. jed has no multirange types."
+
+[[override]]
+file = "params/function_args.test"
+sql = "SELECT abs($1) FROM t WHERE n = $1"
+reason = "jed: the select list resolves before WHERE, so abs($1) meets an untyped parameter and its integer, decimal, and float overloads cannot decide: 42725 (functions.md §9.1). PostgreSQL also types $1 there first, but its preferred-type step picks float8, and n = $1 then compares integer with float8."
 
 [[override]]
 file = "params/binding.test"

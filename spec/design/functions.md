@@ -406,11 +406,70 @@ PostgreSQL also has `bit` overloads of `get_bit`/`set_bit`/`length`/`overlay`/`p
 jed lacks: there `set_bit('\x00', 0, 1)` reads the literal as a `bit` string and fails, while jed
 reads it as bytea.
 
-**Scope.** The rule covers the generic path only. The functions with their own resolvers
-(`make_interval`/`make_timestamp`/`make_date`, `lower`/`upper`, the regex, range, array, json-set
-and VARIADIC functions, aggregates) keep their own argument typing. An unknown argument never
-matches a host-registered function's signature ([extensibility.md](extensibility.md) §4.2), so it
-stays `42883` there.
+**Host-registered functions.** The same rule resolves an unknown argument against the host functions
+([extensibility.md](extensibility.md) §4.2), with each declared parameter type standing for a family
+of one type. The built-in overloads are tried first. When any built-in row of the call's name and
+arity is a candidate, the built-in rows decide the call, `42725` included, and no host function is
+consulted. Only when no built-in row is a candidate do the host functions take part. They are scored
+by the argument-coercion pass ([arg-coercion.md](arg-coercion.md) §4), where an unknown argument fits
+any host slot at no cost. If that finds nothing, the bare-string-literal retry above runs over the
+built-in rows and then over the host functions, a literal fitting a host slot whose type's family it
+can be read as. Among tied host candidates, step 3 applies to the declared types: a `text` slot is
+preferred, else every candidate must declare the same type at that position, else the call is
+`42725`. Adoption follows the declared type exactly. An unknown `$N` takes the slot's type (`i32` for
+an `i32` slot, not the `i64` default), a bare `NULL` is that type's NULL (host functions are strict,
+so the call is NULL), and a bare string literal is that type's input. With host overloads `g(i64, i64)`
+and `g(text, text)`, `g(NULL, 3)` calls `g(i64, i64)` and `g($1, $2)` binds text. With `f(i32)` and
+`f(i64)`, `f(NULL)` is `42725`.
+
+Trying the built-in rows first keeps a built-in name's resolution independent of what a host
+registers, as the exact-signature rule already does (a built-in wins an identical signature). A host
+`abs(text)` does not turn `abs(NULL)` from `42725` into a call to itself. PostgreSQL ranks every
+visible function together. jed keeps the built-in catalog first, the order it uses for typed calls.
+
+**Functions with their own resolvers.** The polymorphic array and range functions, the range
+constructors, `jsonb_set` / `jsonb_set_lax` / `jsonb_insert`, and `json_object` resolve outside the
+generic path. They type an unknown argument as PostgreSQL does:
+
+- A **concrete slot** of a polymorphic function takes its family, as above. `array_length(xs, NULL)`
+  is NULL, and `array_length(xs, $1)` and `array_position(xs, x, $1)` type `$1` `i64`. A NULL start
+  for `array_position` is `22004` at execution, as in PostgreSQL.
+- A **polymorphic slot** (`anyarray`, `anyelement`, `anycompatible`, `anycompatiblearray`,
+  `anyrange`) takes the type the other arguments fix: an unknown element takes the element type, an
+  unknown array the array of it, and an unknown range the range of it. So `array_append($1, 3::i32)`
+  types `$1` `i32[]`, `array_cat($1, xs)` types it as `xs`'s type, and `range_merge($1, r)` as `r`'s.
+- When **every** polymorphic argument is unknown, an `anycompatible` family resolves as `text`, as
+  PostgreSQL's common-type rule does for all-unknown inputs. `array_append(NULL, NULL)` is a `text[]`
+  holding one NULL, and `array_append($1, $2)` types `$1` `text[]` and `$2` `text`. A strict
+  `anyarray` or `anyrange` family cannot determine its type, so `array_ndims(NULL)`, `cardinality($1)`,
+  `array_length(NULL, 1)`, `range_merge(NULL, NULL)`, and `isempty($1)` are `42804`, PostgreSQL's
+  code. PostgreSQL reports `isempty`, `lower_inc`, and the other range accessors as `42725` instead,
+  because its multirange overloads make them ambiguous; jed has no multiranges.
+- A range constructor's bounds take its element type and its flags argument `text`
+  (`int4range(1, 5, $1)`). The `jsonb_set` / `jsonb_insert` path is `text[]`, the target and new value
+  `jsonb`, the flag `boolean`, and `jsonb_set_lax`'s treatment `text`. `json_object`'s arguments are
+  `text[]`.
+
+The other dedicated resolvers (`make_interval`/`make_timestamp`/`make_date`, the regex, JSON-image,
+and VARIADIC functions, aggregates) keep their own argument typing.
+
+**A parameter an earlier occurrence typed.** A `$N` is unknown-typed only until an occurrence fixes
+its type. Resolution meets a statement's occurrences in a fixed order (below). Once one has typed
+`$N`, a later `$N` function argument has that type: it selects the overload as a typed argument
+would, and a slot's literal hint does not retype it. So `SELECT $1::i64, abs($1)` calls `abs(i64)`,
+`SELECT $1::int4range, lower($1)` reads the range's lower bound, and `SELECT $1 = 5, length($1)` is
+`42883` because `length` has no integer overload, all as in PostgreSQL. A later occurrence never
+reaches back: `SELECT abs($1) FROM t WHERE n = $1` is still `42725`, because the select list
+resolves before `WHERE`. Where every occurrence only constrains the parameter, the order does not
+matter, because the constraints unify ([api.md](api.md) §5).
+
+The order is the same in every core. Within an expression, operands and arguments resolve left to
+right, except that a literal or `$N` operand of a binary operator resolves after its sibling, whose
+type it takes. A `SELECT` resolves its `FROM` clause first (each join's `ON` condition with its join),
+then `GROUP BY`, the select list, `HAVING`, `WHERE`, and `ORDER BY`. After `FROM`, PostgreSQL
+resolves the select list, `WHERE`, `HAVING`, `ORDER BY`, and then `GROUP BY`. The orders differ only
+in where `GROUP BY` and `HAVING` fall, so they can type a parameter differently only when it appears
+in one of those clauses and as a function argument in another.
 
 ### 9.2 Mixed numeric pairs — the argument-coercion pass
 

@@ -1,0 +1,124 @@
+# A bare NULL argument of a function with its own resolver (spec/design/functions.md §9.1): the
+# polymorphic array and range functions, the range constructors, and jsonb_set / jsonb_set_lax /
+# jsonb_insert. A NULL in a concrete slot is the NULL of that slot's family. A NULL in a polymorphic
+# slot takes the element type another argument fixes; when every polymorphic argument is a bare NULL,
+# an anycompatible family resolves as text (PostgreSQL's common-type rule) and a strict anyarray /
+# anyrange family cannot determine its type, 42804. The bind-parameter forms are in
+# params/function_args.test. PostgreSQL-oracle-verified (postgres:18); isempty(NULL) and
+# lower_inc(NULL) are 42725 in PostgreSQL, whose multirange overloads make them ambiguous
+# (oracle_overrides.toml).
+# requires: query.select_no_from, types.i32, types.text, types.array, types.range, types.jsonb, func.unknown_args, func.array, func.array_compatible, func.range_accessors, func.range_constructors, func.range_set_operators, func.json_set, func.json_set_lax
+
+# === a concrete slot takes its family ====================================================
+
+query III nosort
+SELECT array_length(ARRAY[1, 2], NULL), array_lower(ARRAY[1, 2], NULL), array_upper(ARRAY[1, 2], NULL)
+----
+NULL
+NULL
+NULL
+
+# array_position's start is the integer slot; a NULL start is a data exception at execution.
+statement error 22004
+SELECT array_position(ARRAY[1, 2], 2, NULL)
+
+# === a polymorphic slot takes the element another argument fixes ==========================
+
+# types: i32[], i32[], i32[], i32
+query TTTI nosort
+SELECT array_append(ARRAY[1::i32], NULL), array_remove(ARRAY[1, 2]::i32[], NULL), array_cat(NULL, ARRAY[1::i32]), array_position(ARRAY[1, 2]::i32[], NULL)
+----
+{1,NULL}
+{1,2}
+{1}
+NULL
+
+# === every polymorphic argument NULL: anycompatible resolves as text =====================
+
+# types: text[], text[], text[], text[]
+query TTTT nosort
+SELECT array_append(NULL, NULL), array_prepend(NULL, NULL), array_cat(NULL, NULL), array_remove(NULL, NULL)
+----
+{NULL}
+{NULL}
+NULL
+NULL
+
+# types: i32, i32[]
+query IT nosort
+SELECT array_position(NULL, NULL), array_positions(NULL, NULL)
+----
+NULL
+NULL
+
+# A bare string literal beside NULL fixes text too.
+# types: text[]
+query T nosort
+SELECT array_append(NULL, 'x')
+----
+{x}
+
+# === every polymorphic argument NULL: a strict family is 42804 ===========================
+
+statement error 42804
+SELECT array_ndims(NULL)
+
+statement error 42804
+SELECT array_length(NULL, 1)
+
+statement error 42804
+SELECT cardinality(NULL)
+
+statement error 42804
+SELECT array_dims(NULL)
+
+statement error 42804
+SELECT array_to_string(NULL, ',')
+
+statement error 42804
+SELECT range_merge(NULL, NULL)
+
+statement error 42804
+SELECT isempty(NULL)
+
+statement error 42804
+SELECT lower_inc(NULL)
+
+# A typed range beside the NULL fixes the element; range_merge is strict.
+# types: i32range
+query T nosort
+SELECT range_merge(NULL, int4range(1, 2))
+----
+NULL
+
+# === range constructors ==================================================================
+
+# A NULL bound is an infinite bound.
+query T nosort
+SELECT int4range(NULL, NULL)
+----
+(,)
+
+# A NULL bounds-flags argument is a data exception at execution.
+statement error 22000
+SELECT int4range(1, 5, NULL)
+
+# === jsonb_set / jsonb_set_lax / jsonb_insert ============================================
+
+query TTTT nosort
+SELECT jsonb_set(NULL, '{a}', '1'), jsonb_set('{}', NULL, '1'), jsonb_set('{}', '{a}', NULL), jsonb_set('{}', '{a}', '1', NULL)
+----
+NULL
+NULL
+NULL
+NULL
+
+query TT nosort
+SELECT jsonb_insert(NULL, '{a}', '2'), jsonb_set_lax('{}', '{a}', NULL)
+----
+NULL
+{"a": null}
+
+# jsonb_set_lax reads a NULL null_value_treatment as an invalid treatment.
+statement error 22023
+SELECT jsonb_set_lax('{}', '{a}', NULL, true, NULL)

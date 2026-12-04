@@ -96,10 +96,11 @@ If no overload matches, the call is `42883 undefined_function` (jed is strict �
 inter-family coercion, exactly as elsewhere; PG agrees here, e.g. `array_cat(int[], text[])` is
 `42883`). The matched overload's `result` is then computed from the binding: `anyarray →
 Array(elem)`, `anyelement → elem`. If `elem` is still unbound at this point — every polymorphic
-argument was an untyped `NULL` (`array_append(NULL, NULL)`) — the type is undeterminable and the
-call is **`42P18 indeterminate_datatype`** (a documented jed posture; PG happens to default the
-unknowns to `text`, but jed's literals are strictly typed so this only arises for a degenerate
-bare-`NULL` pair and is never in the oracle corpus).
+argument was an untyped `NULL` or `$N` — an `anycompatible` family binds `ELEM := text`, as
+PostgreSQL's common-type rule does for all-unknown inputs (`array_append(NULL, NULL)` is a `text[]`
+holding one NULL), and a strict `anyarray` family cannot determine its type: **`42804`**
+(`array_ndims(NULL)`, `array_length($1, 1)`), PostgreSQL's code and message
+([functions.md](functions.md) §9.1).
 
 A bare untyped `NULL` argument, once the overload is chosen, is **coerced to the resolved
 polymorphic type** (its `NULL` value carries the bound element/array type forward), so
@@ -287,13 +288,12 @@ corpus lands, in [../conformance/oracle_overrides.toml](../conformance/oracle_ov
 5. **`array_append`/`prepend` reject a multidimensional array `22000`**; **`array_cat` dim
    mismatch is `2202E`** — both match PG's codes exactly (PG uses the bare class-22 `22000`
    *data_exception* for the former).
-6. **All-untyped-`NULL` polymorphic call is `42P18`** — `array_append(NULL, NULL)` cannot
-   determine `ELEM`; jed raises indeterminate-datatype rather than PG's default-to-`text`. A
-   degenerate case, never oracle-checked.
-7. **A bare untyped `NULL` in a concrete slot is `42883`, not coerced** — `array_length(xs, NULL)`
-   is `42883` (jed's existing strictness — `round(5, NULL)` is likewise `42883`); the cast form
-   `array_length(xs, NULL::int4)` resolves and propagates to `NULL`. A divergence from PG (which
-   types the bare `NULL` as `int4`), inherited from jed's untyped-NULL posture, not new to AF1.
+6. **All-unknown polymorphic arguments follow PostgreSQL** — an `anycompatible` family resolves
+   as `text` (`array_append(NULL, NULL)` is `{NULL}` of type `text[]`); a strict `anyarray` one is
+   `42804` (functions.md §9.1). No longer a divergence.
+7. **A bare untyped `NULL` or `$N` in a concrete slot takes the slot's family** —
+   `array_length(xs, NULL)` is NULL and `array_length(xs, $1)` types `$1` `i64` (PostgreSQL: `int4`,
+   the integer default differing as everywhere). No longer a divergence (functions.md §9.1).
 8. **Element unification adapts literals to the *first* `anyarray` argument** — the literal-adaptation
    hint (above) comes from the first array argument. The realistic shapes (`array_append(col, lit)`,
    `array_cat(col, ARRAY[…])`, `array_cat(col, col)`, `array_cat(ARRAY[…], ARRAY[…])`) all resolve,
@@ -376,7 +376,8 @@ oracle-checked conformance — mirroring array.md S0–S5 and composite S0–S6.
 | `x op ANY/ALL(<non-array>)` — a non-array right side (AF5) | `42809` wrong_object_type |
 | `x op ANY/ALL(arr)` where `x` and the element type are not comparable (AF5) | `42883` undefined_function |
 | `op ANY/ALL(SELECT …)` — the subquery quantifier form (AF5, deferred) | `0A000` feature_not_supported |
-| Polymorphic type undeterminable (all polymorphic args untyped `NULL`, incl. bare `unnest(NULL)` and a bare `x op ANY(NULL)` array operand) | `42P18` indeterminate_datatype |
+| A strict `anyarray` function whose every polymorphic arg is an untyped `NULL` or `$N` (`array_ndims(NULL)`) | `42804` datatype_mismatch |
+| Polymorphic type undeterminable in an operator or SRF (a bare `unnest(NULL)`, a bare `x op ANY(NULL)` array operand) | `42P18` indeterminate_datatype |
 
 `22000` (`data_exception`) is registered in [../errors/registry.toml](../errors/registry.toml)
 (added with AF1); `22004` (`null_value_not_allowed`) was added with AF2; `0A000`, `2202E`, `42804`,
@@ -471,7 +472,7 @@ the SRF analogue of the `anyelement` code (§2). Resolution (hand-written per co
    adapt a literal toward, unlike the AF1/AF2 literal-adaptation hint). Its type must be an
    **array** `E[]` → bind `ELEM := E`, the output column type. A **non-array** (`unnest(5)`) is
    `42883` (no `anyarray` overload — exactly PG). A **bare untyped `NULL`** (`unnest(NULL)`) leaves
-   `ELEM` undeterminable → **`42P18`** (jed's polymorphic posture, §5 #6 — PG instead reports
+   `ELEM` undeterminable → **`42P18`** (the SRF keeps the older indeterminate posture — PG instead reports
    "function unnest(unknown) is not unique" because it ships several `unnest` overloads; jed has one,
    so the indeterminate case is the honest answer and is **out of the oracle corpus**). A **typed**
    NULL array (`NULL::i32[]`) resolves and yields zero rows at exec.
@@ -671,7 +672,7 @@ specialized to a scalar-vs-array pair). Then:
 1. the array operand must resolve to an **array** type `E[]`. A **non-array** right side (`1 = ANY(5)`)
    is **`42809`** (`op ANY/ALL (array) requires array on right side`, PG's exact code + message). A
    **bare untyped `NULL`** operand (`1 = ANY(NULL)`) leaves the array type undeterminable → **`42P18`**
-   (jed's polymorphic indeterminate posture, §5 #6 / the `unnest(NULL)` precedent; PG instead defaults
+   (the `unnest(NULL)` precedent; PG instead defaults
    it, a documented degenerate divergence, out of corpus). A **typed** NULL array (`NULL::i32[]`)
    resolves and yields NULL at exec.
 2. `x`'s type and the element type `E` must be **comparable** (jed's `classify_comparable`). An

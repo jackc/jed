@@ -1048,7 +1048,7 @@ pub(crate) fn resolve_scalar_func(
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for a in args {
-        let (r, t) = resolve(scope, a, None, agg, params)?;
+        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
         rargs.push(r);
         tys.push(t);
     }
@@ -1086,23 +1086,101 @@ pub(crate) fn resolve_scalar_func(
         return Ok(r);
     }
     // No overload takes the bare string literals as text, so retry with them unknown-typed, as
-    // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input.
-    if let Some(literals) = bare_string_literals(args)
-        && let Some(desc) = select_unknown_overload(name, &tys, Some(&literals))?
-    {
-        return adopt_scalar_overload(
-            scope,
-            name,
-            args,
-            desc,
-            rargs,
-            tys,
-            Some(&literals),
-            agg,
-            params,
-        );
+    // PostgreSQL types them (functions.md §9.1): sha256('abc') reads 'abc' as bytea input. The
+    // built-in overloads are tried first, then the host-registered functions.
+    if let Some(literals) = bare_string_literals(args) {
+        if let Some(desc) = select_unknown_overload(name, &tys, Some(&literals))? {
+            return adopt_scalar_overload(
+                scope,
+                name,
+                args,
+                desc,
+                rargs,
+                tys,
+                Some(&literals),
+                agg,
+                params,
+            );
+        }
+        if let Some(r) =
+            resolve_host_literal_call(scope, name, args, rargs, &tys, &literals, agg, params)?
+        {
+            return Ok(r);
+        }
     }
     Err(no_func_overload(name))
+}
+
+/// The host half of the bare-string-literal retry (functions.md §9.1): the host functions of the
+/// call's name and arity whose declared type matches every typed argument exactly, an untyped
+/// `NULL` / `$N` matching any slot and a bare string literal any slot whose family it can be read as.
+/// Among several, the unknown-position rule picks one (42725 otherwise). The selected function's
+/// unknown arguments then adopt their slots' types. `Ok(None)` when no host function matches.
+#[allow(clippy::too_many_arguments)]
+fn resolve_host_literal_call(
+    scope: &Scope,
+    name: &str,
+    args: &[Expr],
+    mut rargs: Vec<RExpr>,
+    tys: &[ResolvedType],
+    literals: &[bool],
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<Option<(RExpr, ResolvedType)>> {
+    let registry = scope.catalog.session.env.functions();
+    let unknown: Vec<bool> = (0..args.len())
+        .map(|i| literals[i] || matches!(tys[i], ResolvedType::Null))
+        .collect();
+    let cands: Vec<(usize, &[ScalarType])> = registry
+        .overloads(name, args.len())
+        .filter(|(_, f)| {
+            f.arg_types.iter().enumerate().all(|(i, slot)| {
+                if literals[i] {
+                    arg_family(&resolved_type_of(*slot)).is_some_and(literal_adapts)
+                } else {
+                    unknown[i] || resolved_to_scalar(&tys[i]) == Some(*slot)
+                }
+            })
+        })
+        .map(|(id, f)| (id, f.arg_types.as_slice()))
+        .collect();
+    if cands.is_empty() {
+        return Ok(None);
+    }
+    let slots: Vec<&[ScalarType]> = cands.iter().map(|(_, s)| *s).collect();
+    let Some(k) = pick_unknown_candidate(&slots, &unknown, ScalarType::Text) else {
+        return Err(ambiguous_func_overload(name));
+    };
+    let (id, arg_types) = cands[k];
+    for (i, slot) in arg_types.iter().enumerate() {
+        if !unknown[i] {
+            continue;
+        }
+        if literals[i] {
+            // The literal becomes the input of its slot's type (22P02 on malformed input).
+            let (r, _) = resolve(scope, &args[i], Some(*slot), agg, params)?;
+            rargs[i] = r;
+        } else {
+            adopt_unknown_arg(
+                scope,
+                &args[i],
+                ColType::Scalar(*slot),
+                &mut rargs[i],
+                params,
+            )?;
+        }
+    }
+    params.attempt_unsafe = true;
+    let result = registry.function(id).result;
+    Ok(Some((
+        RExpr::HostFunc {
+            id,
+            name: name.to_string(),
+            args: rargs,
+            result,
+        },
+        resolved_type_of(result),
+    )))
 }
 
 /// Where one argument of a call comes from, for the argument-coercion pass (arg-coercion.md §4): a
@@ -1212,8 +1290,8 @@ fn score_builtin(
     })
 }
 
-/// Score a host function against the call: a host slot names one type, which only that type
-/// matches at 0. An unknown-typed argument matches no host slot (functions.md §9.1).
+/// Score a host function against the call: a host slot names one type, which only that type, or
+/// an unknown-typed argument (functions.md §9.1), matches at 0.
 fn score_host(id: usize, arg_types: &[ScalarType], srcs: &[ArgSource]) -> Option<CoercedCandidate> {
     let mut score = 0;
     let mut targets = Vec::with_capacity(srcs.len());
@@ -1224,10 +1302,7 @@ fn score_host(id: usize, arg_types: &[ScalarType], srcs: &[ArgSource]) -> Option
             ArgSource::DecimalLiteral => Some(ScalarType::Decimal),
             ArgSource::Unknown => None,
         };
-        if matches!(src, ArgSource::Unknown) {
-            return None;
-        }
-        if own == Some(*slot) {
+        if matches!(src, ArgSource::Unknown) || own == Some(*slot) {
             targets.push(None);
             continue;
         }
@@ -1246,8 +1321,9 @@ fn score_host(id: usize, arg_types: &[ScalarType], srcs: &[ArgSource]) -> Option
 /// The argument-coercion pass (arg-coercion.md §4), reached when no built-in row and no host
 /// signature matches the call as written. Every built-in row and host function of the call's name
 /// and arity is scored by the summed cost of its coercions; the minimum wins. Among tied
-/// candidates a built-in beats a host function, the §9.1 unknown-position rule picks among tied
-/// built-ins, and anything still tied is 42725. `Ok(None)` when no candidate admits the call.
+/// candidates a built-in beats a host function, the §9.1 unknown-position rule picks among the tied
+/// built-ins (or, with none, the tied host functions), and anything still tied is 42725. `Ok(None)`
+/// when no candidate admits the call.
 #[allow(clippy::too_many_arguments)]
 fn resolve_coerced_call(
     scope: &Scope,
@@ -1279,13 +1355,13 @@ fn resolve_coerced_call(
     if cands.iter().any(|c| c.builtin.is_some()) {
         cands.retain(|c| c.builtin.is_some());
     }
+    let unknown: Vec<bool> = srcs
+        .iter()
+        .map(|s| matches!(s, ArgSource::Unknown))
+        .collect();
     let chosen = if cands.len() == 1 {
         cands.pop().expect("one candidate")
     } else if cands[0].builtin.is_some() {
-        let unknown: Vec<bool> = srcs
-            .iter()
-            .map(|s| matches!(s, ArgSource::Unknown))
-            .collect();
         let descs: Vec<&'static OperatorDesc> =
             cands.iter().map(|c| c.builtin.expect("built-in")).collect();
         let pick = pick_by_unknown_positions(name, descs, &unknown)?;
@@ -1294,7 +1370,19 @@ fn resolve_coerced_call(
             .find(|c| std::ptr::eq(c.builtin.expect("built-in"), pick))
             .expect("the picked candidate")
     } else {
-        return Err(ambiguous_func_overload(name));
+        let slots: Vec<&[ScalarType]> = cands
+            .iter()
+            .map(|c| {
+                registry
+                    .function(c.host.expect("a host candidate"))
+                    .arg_types
+                    .as_slice()
+            })
+            .collect();
+        let Some(k) = pick_unknown_candidate(&slots, &unknown, ScalarType::Text) else {
+            return Err(ambiguous_func_overload(name));
+        };
+        cands.swap_remove(k)
     };
     let mut rargs = std::mem::take(rargs);
     let mut tys = tys.to_vec();
@@ -1326,6 +1414,18 @@ fn resolve_coerced_call(
             .map(Some);
     }
     let id = chosen.host.expect("a host candidate");
+    // An unknown-typed argument adopts its slot's declared type (functions.md §9.1).
+    for (i, slot) in registry.function(id).arg_types.iter().enumerate() {
+        if unknown[i] {
+            tys[i] = adopt_unknown_arg(
+                scope,
+                &args[i],
+                ColType::Scalar(*slot),
+                &mut rargs[i],
+                params,
+            )?;
+        }
+    }
     params.attempt_unsafe = true;
     let result = registry.function(id).result;
     Ok(Some((
@@ -1497,7 +1597,7 @@ pub(crate) fn resolve_variadic_func(
             } else {
                 None
             };
-            let (r, t) = resolve(scope, a, hint, agg, params)?;
+            let (r, t) = resolve_arg(scope, a, hint, agg, params)?;
             let (r, t) = if i + 1 < k && desc.arg_families[i] == "text" {
                 text_operand((r, t))
             } else {
@@ -1547,7 +1647,7 @@ pub(crate) fn resolve_variadic_func(
             } else {
                 var_family
             };
-            let (r, t) = resolve(scope, a, hint, agg, params)?;
+            let (r, t) = resolve_arg(scope, a, hint, agg, params)?;
             // A text slot reads a bpchar argument stripped (bpchar.md §7); an "any" slot keeps it.
             let (r, t) = if slot == "text" {
                 text_operand((r, t))
@@ -2253,6 +2353,66 @@ pub(crate) fn resolve_param_node(
     let idx0 = (n1 as usize) - 1;
     params.note_col(idx0, ct)?;
     Ok((RExpr::Param(idx0), rty))
+}
+
+/// The resolved form of a parameter type (a scalar, an enum, or an array, range, or named
+/// composite).
+fn resolved_of_param_type(ct: &ColType) -> ResolvedType {
+    match ct {
+        ColType::Scalar(s) => resolved_type_of(*s),
+        ColType::FixedDecimal { .. } => ResolvedType::Decimal,
+        ColType::Enum(t) => ResolvedType::Enum(t.clone()),
+        ColType::Array(e) => ResolvedType::Array(Box::new(resolved_of_param_type(e))),
+        ColType::Range(e) => ResolvedType::Range(Box::new(resolved_of_param_type(e))),
+        ColType::Composite { name, fields } => ResolvedType::Composite(Box::new(CompositeRType {
+            name: Some(name.clone()),
+            fields: fields
+                .iter()
+                .map(|f| (f.name.clone(), resolved_of_param_type(&f.ty)))
+                .collect(),
+        })),
+    }
+}
+
+/// Resolve a function argument whose slot offers `hint` (functions.md §9.1). A bare `$N` that an
+/// earlier occurrence in resolution order already typed is typed: it keeps that type, and the hint
+/// does not apply. Anything else resolves as `resolve(scope, e, hint, …)`, so an untyped `$N`
+/// adopts the hint, or stays unknown-typed without one.
+pub(crate) fn resolve_arg(
+    scope: &Scope,
+    e: &Expr,
+    hint: Option<ScalarType>,
+    agg: &mut AggCtx,
+    params: &mut ParamTypes,
+) -> Result<(RExpr, ResolvedType)> {
+    if let Expr::Param(n1, _) = e
+        && let Some(Some(ct)) = params.types.get(*n1 as usize - 1)
+    {
+        let ct = ct.clone();
+        let rty = resolved_of_param_type(&ct);
+        return resolve_param_node(scope, *n1, Some(ct), rty, params)
+            .map_err(|err| locate_node_error(err, e));
+    }
+    resolve(scope, e, hint, agg, params)
+}
+
+/// Type an unknown-typed function argument as `ct` (functions.md §9.1): a bare `$N` records the
+/// type; a bare `NULL` keeps its node, now the NULL of that type. Returns the argument's new type.
+pub(crate) fn adopt_unknown_arg(
+    scope: &Scope,
+    e: &Expr,
+    ct: ColType,
+    r: &mut RExpr,
+    params: &mut ParamTypes,
+) -> Result<ResolvedType> {
+    let rty = resolved_of_param_type(&ct);
+    if let Expr::Param(n1, _) = e {
+        let (node, t) = resolve_param_node(scope, *n1, Some(ct), rty, params)
+            .map_err(|err| locate_node_error(err, e))?;
+        *r = node;
+        return Ok(t);
+    }
+    Ok(rty)
 }
 
 /// Type `e` as the container type `other` of the operand beside it, when `e` is a bare parameter

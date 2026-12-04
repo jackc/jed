@@ -1499,6 +1499,71 @@ function resolveParamExpr(
   );
 }
 
+// resolvedOfParamType is the resolved form of a parameter type (a scalar, an enum, or an array,
+// range, or named composite).
+export function resolvedOfParamType(ct: ColType): ResolvedType {
+  switch (ct.kind) {
+    case "scalar":
+      return resolvedTypeOf(ct.scalar);
+    case "enum":
+      return { kind: "enum", t: ct.t };
+    case "array":
+      return { kind: "array", elem: resolvedOfParamType(ct.elem) };
+    case "range":
+      return { kind: "range", elem: resolvedOfParamType(ct.elem) };
+    case "composite":
+      return {
+        kind: "composite",
+        name: ct.name,
+        fields: ct.fields.map((f) => ({ name: f.name, type: resolvedOfParamType(f.type) })),
+      };
+  }
+}
+
+// resolveArg resolves a function argument whose slot offers hint (functions.md §9.1). A bare $N that
+// an earlier occurrence in resolution order already typed is typed: it keeps that type, and the hint
+// does not apply. Anything else resolves as resolve(scope, e, hint, …), so an untyped $N adopts the
+// hint, or stays unknown-typed without one.
+export function resolveArg(
+  scope: Scope,
+  e: Expr,
+  hint: ScalarType | null,
+  ag: AggCtx,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  if (e.kind === "param") {
+    const ct = params.types[e.index - 1];
+    if (ct !== undefined && ct !== null) {
+      try {
+        return resolveParamNode(scope, e, ct, resolvedOfParamType(ct), params);
+      } catch (err) {
+        if (err instanceof EngineError) throw locateNodeError(err, e);
+        throw err;
+      }
+    }
+  }
+  return resolve(scope, e, hint, ag, params);
+}
+
+// adoptUnknownArg types an unknown-typed function argument as ct (functions.md §9.1): a bare $N
+// records the type (and its node is returned); a bare NULL keeps node, now the NULL of that type.
+export function adoptUnknownArg(
+  scope: Scope,
+  e: Expr,
+  ct: ColType,
+  node: RExpr,
+  params: ParamTypes,
+): { node: RExpr; type: ResolvedType } {
+  const type = resolvedOfParamType(ct);
+  if (e.kind !== "param") return { node, type };
+  try {
+    return resolveParamNode(scope, e, ct, type, params);
+  } catch (err) {
+    if (err instanceof EngineError) throw locateNodeError(err, e);
+    throw err;
+  }
+}
+
 function resolveFuncCallExpr(
   scope: Scope,
   e: Of<"funcCall">,
@@ -4819,10 +4884,32 @@ export function resolveTextArrayArg(
     );
     return valueToRExpr(val);
   }
-  const r = resolve(scope, rhs, null, ag, params);
+  return textArrayOperand(resolve(scope, rhs, null, ag, params), sym);
+}
+
+// textArrayOperand is resolveTextArrayArg's text[] check over a resolved operand.
+function textArrayOperand(r: { node: RExpr; type: ResolvedType }, sym: string): RExpr {
   const t = r.type;
   if ((t.kind === "array" && t.elem.kind === "text") || t.kind === "null") return r.node;
   throw engineError("undefined_function", `the ${sym} operator's right argument must be text[]`);
+}
+
+// resolveTextArrayFnArg is resolveTextArrayArg for a function's text[] argument (functions.md §9.1):
+// a bare $N an earlier occurrence typed keeps that type, and an untyped one is a text[].
+function resolveTextArrayFnArg(
+  scope: Scope,
+  e: Expr,
+  name: string,
+  ag: AggCtx,
+  params: ParamTypes,
+): RExpr {
+  if (e.kind !== "param") return resolveTextArrayArg(scope, e, name, ag, params);
+  let r = resolveArg(scope, e, null, ag, params);
+  if (r.type.kind === "null") {
+    const ct: ColType = { kind: "array", elem: { kind: "scalar", scalar: "text" } };
+    r = adoptUnknownArg(scope, e, ct, r.node, params);
+  }
+  return textArrayOperand(r, name);
 }
 
 // resolveJsonbSetInsert resolves jsonb_set / jsonb_set_lax / jsonb_insert (json-sql-functions.md
@@ -4856,15 +4943,15 @@ export function resolveJsonbSetInsert(
     if (a === null || a === undefined) throw noFuncOverload(name);
     return a;
   };
-  const target = resolve(scope, required(0), "jsonb", ag, params);
+  const target = resolveArg(scope, required(0), "jsonb", ag, params);
   if (target.type.kind !== "jsonb" && target.type.kind !== "null") throw noFuncOverload(name);
-  const path = resolveTextArrayArg(scope, required(1), name, ag, params);
-  const value = resolve(scope, required(2), "jsonb", ag, params);
+  const path = resolveTextArrayFnArg(scope, required(1), name, ag, params);
+  const value = resolveArg(scope, required(2), "jsonb", ag, params);
   if (value.type.kind !== "jsonb" && value.type.kind !== "null") throw noFuncOverload(name);
   let flag: RExpr;
   const flagArg = slots[3];
   if (flagArg !== null && flagArg !== undefined) {
-    const f = resolve(scope, flagArg, "boolean", ag, params);
+    const f = resolveArg(scope, flagArg, "boolean", ag, params);
     if (f.type.kind !== "bool" && f.type.kind !== "null") throw noFuncOverload(name);
     flag = f.node;
   } else {
@@ -4875,7 +4962,7 @@ export function resolveJsonbSetInsert(
   if (lax) {
     const treatmentArg = slots[4];
     if (treatmentArg !== null && treatmentArg !== undefined) {
-      const t = textOperand(resolve(scope, treatmentArg, "text", ag, params));
+      const t = textOperand(resolveArg(scope, treatmentArg, "text", ag, params));
       if (t.type.kind !== "text" && t.type.kind !== "null") throw noFuncOverload(name);
       rargs.push(t.node);
     } else {
@@ -4901,7 +4988,7 @@ export function resolveJsonObject(
 ): { node: RExpr; type: ResolvedType } {
   if (args.length === 0 || args.length > 2) throw noFuncOverload(name);
   const rargs: RExpr[] = [];
-  for (const a of args) rargs.push(resolveTextArrayArg(scope, a, name, ag, params));
+  for (const a of args) rargs.push(resolveTextArrayFnArg(scope, a, name, ag, params));
   return {
     node: { kind: "jsonObjectFromArrays", json, args: rargs },
     type: { kind: json ? "json" : "jsonb" },

@@ -831,7 +831,11 @@ operand does. A bare parameter as a scalar-function argument adopts
 the family the function declares for that slot, chosen among its overloads by
 [functions.md](functions.md) §9.1: `translate($1, 'a', 'b')` and `length($1)` type `$1` text,
 `left($1, $2)` types `$2` i64, and an overload set that cannot decide (`abs($1)`, `round($1, 2)`)
-is `42725 ambiguous_function`, so the caller writes a cast. A parameter operand of `LIKE`/`ILIKE`
+is `42725 ambiguous_function`, so the caller writes a cast. A polymorphic slot takes the type the
+other arguments fix (`array_append($1, x)` types `$1` as the array of `x`'s type), and a host
+function's slot its declared type. Once an occurrence earlier in resolution order has typed a
+parameter, a later function argument `$N` has that type rather than being unknown: `SELECT $1::i64,
+abs($1)` calls `abs(i64)` (functions.md §9.1 gives the order). A parameter operand of `LIKE`/`ILIKE`
 or a regex match (`~`, `~*`, `!~`, `!~*`) adopts `text`, the only operand type those operators
 declare, so `'x%' LIKE $1` and `$1 LIKE $2` bind text. The pattern or escape of a `LIKE … ESCAPE`
 is a `like_escape(text, text)` argument ([grammar.md](grammar.md) §22), so a parameter there is
@@ -861,8 +865,8 @@ takes the container's own type. So:
   DO UPDATE SET` assigned to a container column types the parameter as the column's type.
 
 An anonymous record (a `ROW(…)` expression) does not type a parameter (`42P18`; PostgreSQL types it
-`record` and then cannot read a text value into it), and neither does a polymorphic function slot
-(`array_length($1, 1)`, functions.md §9.1).
+`record` and then cannot read a text value into it). Neither does a polymorphic function slot that no
+other argument fixes: `array_length($1, 1)` is `42804`, as in PostgreSQL (functions.md §9.1).
 
 **Binding is two-phase / all-or-nothing**, like `INSERT`/`UPDATE`: every supplied value is
 coerced to its inferred type up front (out-of-range → `22003`, wrong family → `42804`, NULL

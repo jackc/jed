@@ -687,32 +687,44 @@ pub(crate) fn pick_by_unknown_positions(
     candidates: Vec<&'static OperatorDesc>,
     unknown: &[bool],
 ) -> Result<&'static OperatorDesc> {
-    let mut picked: Vec<Option<&str>> = vec![None; unknown.len()];
+    let slots: Vec<&[&str]> = candidates.iter().map(|o| o.arg_families).collect();
+    match pick_unknown_candidate(&slots, unknown, "text") {
+        Some(i) => Ok(candidates[i]),
+        None => Err(ambiguous_func_overload(name)),
+    }
+}
+
+/// The rule of [`pick_by_unknown_positions`] over each candidate's slots — catalog families, or a
+/// host function's declared types, where `text` is the string slot. The index of the one candidate
+/// it selects, or `None` when the call is ambiguous (42725).
+pub(crate) fn pick_unknown_candidate<T: Copy + PartialEq>(
+    candidates: &[&[T]],
+    unknown: &[bool],
+    text: T,
+) -> Option<usize> {
+    let mut picked: Vec<Option<T>> = vec![None; unknown.len()];
     for i in 0..unknown.len() {
         if !unknown[i] {
             continue;
         }
-        let first = candidates[0].arg_families[i];
-        picked[i] = if candidates.iter().any(|o| o.arg_families[i] == "text") {
-            Some("text")
-        } else if candidates.iter().all(|o| o.arg_families[i] == first) {
+        let first = candidates[0][i];
+        picked[i] = if candidates.iter().any(|c| c[i] == text) {
+            Some(text)
+        } else if candidates.iter().all(|c| c[i] == first) {
             Some(first)
         } else {
-            return Err(ambiguous_func_overload(name));
+            return None;
         };
     }
-    let kept: Vec<&'static OperatorDesc> = candidates
-        .into_iter()
-        .filter(|o| {
-            picked
-                .iter()
-                .enumerate()
-                .all(|(i, p)| p.is_none_or(|f| o.arg_families[i] == f))
-        })
-        .collect();
-    match kept.as_slice() {
-        [one] => Ok(*one),
-        _ => Err(ambiguous_func_overload(name)),
+    let mut kept = (0..candidates.len()).filter(|&k| {
+        picked
+            .iter()
+            .enumerate()
+            .all(|(i, p)| p.is_none_or(|f| candidates[k][i] == f))
+    });
+    match (kept.next(), kept.next()) {
+        (Some(k), None) => Some(k),
+        _ => None,
     }
 }
 
@@ -1217,9 +1229,14 @@ pub(crate) fn resolve_array_func(
 
     let mut firsts = Vec::with_capacity(args.len());
     for a in args {
-        firsts.push(resolve_first(scope, a, agg, params)?);
+        // A bare `$N` an earlier occurrence typed is typed here (functions.md §9.1).
+        firsts.push(match a {
+            Expr::Param(_, _) => FirstPass::opaque(resolve_arg(scope, a, None, agg, params)?),
+            _ => resolve_first(scope, a, agg, params)?,
+        });
     }
-    // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar.
+    // Pass 2: adapt the polymorphic args to the array's element type, if it is a scalar. A bare
+    // untyped `$N` in an array slot is not an element: it adopts the array type below.
     let hint = slots
         .iter()
         .zip(firsts.iter())
@@ -1230,8 +1247,13 @@ pub(crate) fn resolve_array_func(
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for ((a, slot), first) in args.iter().zip(slots.iter()).zip(firsts) {
+        let bare_param = matches!(a, Expr::Param(_, _));
+        let typed_param = bare_param && !matches!(first.ty, ResolvedType::Null);
         let (r, t) = match hint {
-            Some(s) if is_array_slot(slot) || is_element_slot(slot) => {
+            Some(s)
+                if !typed_param
+                    && (is_element_slot(slot) || (is_array_slot(slot) && !bare_param)) =>
+            {
                 re_resolve(scope, a, Some(s), first, agg, params)?
             }
             _ => first.into_pair(),
@@ -1245,7 +1267,9 @@ pub(crate) fn resolve_array_func(
         rargs.push(r);
         tys.push(t);
     }
+    resolve_poly_unknowns(scope, args, slots, &mut rargs, &mut tys, params)?;
     let elem = match_poly(slots, &tys).ok_or_else(|| no_func_overload(name))?;
+    let elem = poly_unknown_elem(scope, args, slots, elem, &mut rargs, &mut tys, params)?;
     let result = poly_result_type(desc.result, &elem)?;
     if let Some(e) = &elem {
         rargs = std::iter::zip(rargs, std::iter::zip(slots, &tys))
@@ -1259,6 +1283,82 @@ pub(crate) fn resolve_array_func(
         },
         result,
     ))
+}
+
+/// Type the unknown-typed arguments in the concrete slots of a polymorphic function (functions.md
+/// §9.1): an untyped `NULL` or `$N` there takes the slot's family, as in the generic path
+/// (`array_length(xs, $1)` types `$1` i64).
+fn resolve_poly_unknowns(
+    scope: &Scope,
+    args: &[Expr],
+    slots: &[&str],
+    rargs: &mut [RExpr],
+    tys: &mut [ResolvedType],
+    params: &mut ParamTypes,
+) -> Result<()> {
+    for (i, slot) in slots.iter().enumerate() {
+        if !matches!(tys[i], ResolvedType::Null) || is_poly_slot(slot) {
+            continue;
+        }
+        if let Some(st) = family_param_type(slot) {
+            tys[i] =
+                adopt_unknown_arg(scope, &args[i], ColType::Scalar(st), &mut rargs[i], params)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a catalog slot is one of the polymorphic pseudo-families.
+fn is_poly_slot(slot: &str) -> bool {
+    is_array_slot(slot) || is_element_slot(slot) || slot == "anyrange"
+}
+
+/// Settle the polymorphic slots' unknown-typed arguments once the overload matched (functions.md
+/// §9.1). When every polymorphic argument is unknown, an `anycompatible` family takes `text`, as
+/// PostgreSQL's common-type rule does (`array_append(NULL, NULL)` is a `text[]`), and a strict one
+/// cannot determine its type: 42804. Then each untyped `$N` in a polymorphic slot adopts the bound
+/// type: the element, its array, or its range. Returns the (possibly defaulted) element type.
+fn poly_unknown_elem(
+    scope: &Scope,
+    args: &[Expr],
+    slots: &[&str],
+    elem: Option<ResolvedType>,
+    rargs: &mut [RExpr],
+    tys: &mut [ResolvedType],
+    params: &mut ParamTypes,
+) -> Result<Option<ResolvedType>> {
+    let elem = match elem {
+        Some(e) => e,
+        None if slots.iter().any(|s| s.starts_with("anycompatible")) => ResolvedType::Text,
+        None => {
+            return Err(EngineError::new(
+                SqlState::DatatypeMismatch,
+                "could not determine polymorphic type because input has type unknown",
+            ));
+        }
+    };
+    for (i, slot) in slots.iter().enumerate() {
+        if !matches!(tys[i], ResolvedType::Null) || !matches!(args[i], Expr::Param(_, _)) {
+            continue;
+        }
+        let ty = if is_array_slot(slot) {
+            ResolvedType::Array(Box::new(elem.clone()))
+        } else if *slot == "anyrange" {
+            ResolvedType::Range(Box::new(elem.clone()))
+        } else if is_element_slot(slot) {
+            elem.clone()
+        } else {
+            continue;
+        };
+        let ct = match elem_scalar_hint(&ty) {
+            Some(st) => Some(ColType::Scalar(st)),
+            None => container_param_type(scope, &ty),
+        };
+        if let Some(ct) = ct {
+            tys[i] = adopt_unknown_arg(scope, &args[i], ct, &mut rargs[i], params)?;
+        }
+    }
+    Ok(Some(elem))
 }
 
 /// Whether `name` (exact, grammar.md §3) is a polymorphic range function — a `kind="function"` catalog
@@ -1305,16 +1405,16 @@ pub(crate) fn resolve_range_func(
     let mut rargs = Vec::with_capacity(args.len());
     let mut tys = Vec::with_capacity(args.len());
     for a in args {
-        let (r, t) = resolve(scope, a, None, agg, params)?;
+        let (r, t) = resolve_arg(scope, a, None, agg, params)?;
         rargs.push(r);
         tys.push(t);
     }
     let elem = match_poly(slots, &tys).ok_or_else(|| no_func_overload(name))?;
+    let elem = poly_unknown_elem(scope, args, slots, elem, &mut rargs, &mut tys, params)?;
     let result = poly_result_type(desc.result, &elem)?;
     // `range_merge(anyrange, anyrange) → anyrange` is a SET operation (= union, non-strict), not a
-    // scalar accessor: emit the shared `RangeSetOp` node (range-functions.md §4). `poly_result_type`
-    // already raised 42P18 if the element was indeterminate (both args untyped NULL), so `elem` is
-    // bound here.
+    // scalar accessor: emit the shared `RangeSetOp` node (range-functions.md §4). An element no
+    // argument determines was already 42804 (both args untyped NULL), so `elem` is bound here.
     if name == "range_merge" {
         return Ok((
             RExpr::RangeSetOp {
@@ -1349,7 +1449,7 @@ pub(crate) fn resolve_lower_upper(
     if args.len() != 1 {
         return Err(no_func_overload(name));
     }
-    let (r, t) = text_operand(resolve(
+    let (r, t) = text_operand(resolve_arg(
         scope,
         &args[0],
         Some(ScalarType::Text),
@@ -1536,15 +1636,15 @@ pub(crate) fn resolve_range_ctor(
         if i < 2 {
             // A bound: offer the element scalar as the literal-adaptation hint, then check the
             // resolved type is assignable to the element (else no overload).
-            let (r, t) = resolve(scope, a, Some(elem), agg, params)?;
+            let (r, t) = resolve_arg(scope, a, Some(elem), agg, params)?;
             if !range_bound_assignable(&t, elem) {
                 return Err(no_func_overload(name));
             }
             rargs.push(r);
         } else {
             // The bounds-flags argument: TEXT (a NULL is allowed at resolve — the kernel traps it
-            // 22000 at eval, matching PG "flags argument must not be null").
-            let (r, t) = resolve(scope, a, None, agg, params)?;
+            // 22000 at eval, matching PG "flags argument must not be null"; an untyped `$N` is text).
+            let (r, t) = resolve_arg(scope, a, Some(ScalarType::Text), agg, params)?;
             if !matches!(t, ResolvedType::Text | ResolvedType::Null) {
                 return Err(no_func_overload(name));
             }
@@ -1613,7 +1713,7 @@ pub(crate) fn resolve_agg_args(
                 "aggregate function calls cannot contain window function calls",
             ));
         }
-        let (r, t) = resolve(scope, a, None, sub, params)?;
+        let (r, t) = resolve_arg(scope, a, None, sub, params)?;
         rargs.push(r);
         tys.push(t);
     }

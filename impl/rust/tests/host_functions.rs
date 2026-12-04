@@ -126,17 +126,119 @@ fn host_function_is_strict_on_typed_null() {
     assert_eq!(one(&mut db, "SELECT host_add(a, b) FROM t"), Value::Null);
 }
 
+/// The single row's single value of `sql` run with `params`.
+fn one_p(db: &mut Session, sql: &str, params: &[Value]) -> Value {
+    match db
+        .query_outcome(sql, params)
+        .unwrap_or_else(|e| panic!("{sql:?}: {}", e.message))
+    {
+        Outcome::Query { rows, .. } => {
+            assert_eq!(rows.len(), 1, "{sql:?} expected exactly one row");
+            rows.into_iter().next().unwrap().into_iter().last().unwrap()
+        }
+        Outcome::Statement { .. } => panic!("expected a query result for {sql:?}"),
+    }
+}
+
+/// `pick(<ty>) -> text`, returning `tag` — which overload a call reached.
+fn pick(name: &str, ty: ScalarType, tag: &'static str) -> HostFunction {
+    HostFunction::new(
+        name,
+        vec![ty],
+        ScalarType::Text,
+        Box::new(move |_: &[Value]| -> jed::Result<Value> { Ok(Value::Text(tag.into())) }),
+    )
+}
+
 #[test]
-fn bare_null_literal_finds_no_overload() {
-    // A bare untyped NULL matches no concrete scalar signature — 42883, exactly as a built-in
-    // (`abs(NULL)`) behaves (resolve_agg.rs arg_family). Strictness is an eval-time property of a
-    // TYPED null, not a resolution one.
-    let mut db = db_with_ext(registry(vec![add_i64()]), &[]);
+fn unknown_argument_adopts_the_host_slot() {
+    // A bare NULL or untyped $N matches any host slot (functions.md §9.1). The typed 3 leaves only
+    // host_add(i64, i64), so the NULL is an i64 NULL and the strict call is NULL.
+    let mut db = db_with_ext(registry(vec![add_i64(), add_text()]), &[]);
+    assert_eq!(one(&mut db, "SELECT host_add(NULL, 3)"), Value::Null);
     assert_eq!(
-        db.query_outcome("SELECT host_add(NULL, 3)", &[])
-            .unwrap_err()
-            .code(),
-        "42883"
+        one_p(&mut db, "SELECT host_add($1, 3)", &[Value::Int(4)]),
+        Value::Int(7)
+    );
+    // Every argument unknown: the text overload is preferred.
+    assert_eq!(one(&mut db, "SELECT host_add(NULL, NULL)"), Value::Null);
+    assert_eq!(
+        one_p(
+            &mut db,
+            "SELECT host_add($1, $2)",
+            &[Value::Text("a".into()), Value::Text("b".into())]
+        ),
+        Value::Text("ab".into())
+    );
+}
+
+#[test]
+fn unknown_argument_ambiguous_among_host_overloads() {
+    // Neither slot is text and they disagree: 42725, until an earlier occurrence types $1.
+    let mut db = db_with_ext(
+        registry(vec![
+            pick("pick", ScalarType::Int32, "i32"),
+            pick("pick", ScalarType::Int64, "i64"),
+        ]),
+        &[],
+    );
+    assert_eq!(
+        err_code(db.query_outcome("SELECT pick(NULL)", &[])),
+        "42725"
+    );
+    assert_eq!(
+        err_code(db.query_outcome("SELECT pick($1)", &[Value::Int(1)])),
+        "42725"
+    );
+    assert_eq!(
+        one_p(&mut db, "SELECT $1::i64, pick($1)", &[Value::Int(1)]),
+        Value::Text("i64".into())
+    );
+}
+
+#[test]
+fn unknown_parameter_takes_the_host_slot_type() {
+    // The parameter takes the slot's declared type exactly: i32, not the i64 integer default.
+    let mut db = db_with_ext(registry(vec![pick("pick", ScalarType::Int32, "i32")]), &[]);
+    assert_eq!(
+        one_p(&mut db, "SELECT pick($1)", &[Value::Int(5)]),
+        Value::Text("i32".into())
+    );
+    assert_eq!(
+        err_code(db.query_outcome("SELECT pick($1)", &[Value::Int(3_000_000_000)])),
+        "22003"
+    );
+}
+
+#[test]
+fn builtin_overloads_decide_an_unknown_argument_first() {
+    // The built-in abs rows are candidates for abs(NULL), so they decide it (42725) and the host
+    // abs(text) is not consulted; a typed text argument reaches the host overload.
+    let mut db = db_with_ext(registry(vec![pick("abs", ScalarType::Text, "host")]), &[]);
+    assert_eq!(err_code(db.query_outcome("SELECT abs(NULL)", &[])), "42725");
+    assert_eq!(one(&mut db, "SELECT abs('x')"), Value::Text("host".into()));
+}
+
+#[test]
+fn bare_string_literal_reads_as_host_slot_input() {
+    // No overload takes 'x' as text, so the literal is unknown-typed and becomes bytea input.
+    let host_len = HostFunction::new(
+        "host_len",
+        vec![ScalarType::Bytea],
+        ScalarType::Int64,
+        Box::new(|args: &[Value]| -> jed::Result<Value> {
+            let Value::Bytea(b) = &args[0] else {
+                unreachable!("bytea argument")
+            };
+            Ok(Value::Int(b.len() as i64))
+        }),
+    );
+    let mut db = db_with_ext(registry(vec![host_len]), &[]);
+    assert_eq!(one(&mut db, "SELECT host_len('\\x0102')"), Value::Int(2));
+    assert_eq!(one(&mut db, "SELECT host_len(NULL)"), Value::Null);
+    assert_eq!(
+        err_code(db.query_outcome("SELECT host_len('\\xzz')", &[])),
+        "22P02"
     );
 }
 

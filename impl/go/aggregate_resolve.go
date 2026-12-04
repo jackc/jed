@@ -1317,7 +1317,7 @@ func resolveAggArgs(s *scope, fc *funcCallExpr, sub *aggCtx, params *paramTypes)
 		if exprHasWindow(*a) {
 			return nil, nil, nil, newError(GroupingError, "aggregate function calls cannot contain window function calls")
 		}
-		r, t, err := resolve(s, *a, nil, sub, params)
+		r, t, err := resolveArg(s, *a, nil, sub, params)
 		if err != nil {
 			return nil, nil, nil, err
 		}

@@ -165,8 +165,14 @@ use. jed picks the host function (or built-in) whose arguments need the cheapest
 So a host `discount(i64, i64)` also takes `i32` columns, and a host `scale_by(numeric)` takes
 `scale_by(3)`. Your kernel always receives values of the types it declared: jed converts the
 arguments first. A built-in wins a tie, two host functions that tie are `42725`, and a call no
-conversion can reach is `42883`, exactly as an unknown built-in. A bare `NULL` or `$1` never matches
-a host signature.
+conversion can reach is `42883`, exactly as an unknown built-in.
+
+A bare `NULL` or an untyped `$1` fits any parameter and takes its declared type: with `discount(i64,
+i64)` registered, `discount($1, 10)` binds `$1` as an `i64` and `discount(NULL, 10)` is `NULL`. When
+several overloads fit, a `text` parameter wins, and overloads that disagree on any other type are
+`42725` (add a cast). A bare string literal that no overload takes as `text` is read as the input of
+the parameter's type, so a host `f(bytea)` accepts `f('\x01')`. Built-in functions are tried first:
+if a built-in overload of the same name fits the call, the built-ins decide it.
 
 The registered name is used exactly as given. SQL folds a bare name to lowercase, so register names
 in lowercase: a function registered as `discount` is called as `discount(…)` or `DISCOUNT(…)`, but
